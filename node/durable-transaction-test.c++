@@ -7,7 +7,6 @@
 namespace coworkerd {
 namespace {
 
-using Result = TransactionBoundaryValidator::Result;
 
 constexpr uint32_t PAGE_BYTES = 512;
 constexpr uint32_t FRAME_BYTES = 24 + PAGE_BYTES;
@@ -45,17 +44,11 @@ struct Wal {
     }
   }
 
-  LogRecord record(uint64_t sequence, uint64_t txn, uint32_t start, uint32_t count, uint32_t commits) const {
-    LogRecord out;
-    out.nodeSeq = sequence;
-    out.nodeEpoch = 7;
-    out.shardEpoch = 3;
-    out.shard = 4;
+  ShippedCommitBatch record(uint32_t start, uint32_t count, uint32_t commits) const {
+    ShippedCommitBatch out;
     out.objectName = "namespace/object";
     out.storageId = "storage";
     out.facetId = 1;
-    out.txn = txn;
-    out.dataEpoch = 2;
     out.generation = 5;
     out.salt1 = SALT1;
     out.salt2 = SALT2;
@@ -87,145 +80,56 @@ private:
   std::string header, frames;
 };
 
-TransactionRecord roundTripPart(const LogRecord& record, TransactionPart part) {
-  const auto encoded = encodeTransactionPart(record, part);
-  KJ_REQUIRE(encoded.size() == encodedTransactionPartSize(record));
-  std::string error;
-  KJ_REQUIRE(!decodeLogRecord(encoded, &error) && error == "kind", "legacy readers must refuse part records");
-  auto corrupt = encoded;
-  corrupt.back() ^= 1;
-  KJ_REQUIRE(!decodeTransactionRecord(corrupt, &error) && error == "checksum");
-  // The final flag precedes the header flag, optional header, payload length,
-  // payload and CRC. A valid record CRC cannot make an unknown flag valid.
-  const auto finalFlag = corrupt.size() - record.frameBytes.size() - record.header.size() - 10;
-  corrupt[finalFlag] = 2;
-  const auto crc = crc32c(std::string_view(corrupt).substr(0, corrupt.size() - 4));
-  for (size_t i = 0; i < 4; ++i) corrupt[corrupt.size() - 4 + i] = char(crc >> (8 * i));
-  KJ_REQUIRE(!decodeTransactionRecord(corrupt, &error) && error == "transaction part final flag");
-
-  // Deliver each part in a separately framed batch, as tail pages would.
-  const auto page = frameRecords({encoded});
-  const auto records = splitRecords(page);
-  KJ_REQUIRE(records.size() == 1);
-  auto decoded = decodeTransactionRecord(records.front());
-  KJ_REQUIRE(decoded.has_value() && decoded->part.has_value());
-  KJ_REQUIRE(decoded->part->firstSequence == part.firstSequence &&
-      decoded->part->number == part.number && decoded->part->final == part.final);
-  KJ_REQUIRE(decoded->record.frameBytes == record.frameBytes && decoded->record.header == record.header);
-  KJ_REQUIRE(encodeTransactionPart(decoded->record, *decoded->part) == encoded);
-  return std::move(*decoded);
+void checkCommitBoundary() {
+  // A complete SQLite transaction followed by an uncommitted frame
+  // has a valid checksum and count but cannot be delivered as a batch.
+  auto message = [](const Wal& wal) {
+    auto little = [](uint64_t value, unsigned size) {
+      std::string bytes;
+      for (unsigned i = 0; i < size; ++i) bytes += char(value >> (8 * i));
+      return bytes;
+    };
+    auto text = [&](std::string s) { return little(s.size(), 2) + s; };
+    auto batch = wal.record(1, 2, 1);
+    return little(2, 1) + little(7, 8) + little(17, 8) + text("namespace/object/1") +
+        text(batch.objectName) + text(batch.storageId) + little(1, 4) + little(0, 4) + text("child") +
+        little(batch.generation, 8) + little(SALT1, 4) + little(SALT2, 4) + little(PAGE_BYTES, 4) +
+        little(1, 4) + little(2, 4) + little(1, 4) + std::string(24, 0) + little(1, 1) +
+        batch.header + batch.frameBytes;
+  };
+  uint64_t request = 0;
+  auto batch = readShippedCommitBatch(message(Wal(true, {0, 2})), 7, request);
+  KJ_REQUIRE(request == 17 && batch.frames == 2 && batch.commits == 1 && batch.facetName == "child");
+  request = 0;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    readShippedCommitBatch(message(Wal(true, {1, 0})), 7, request);
+  }) != kj::none && !request);
 }
 
 void validateHistory(bool bigEndianChecksum) {
-  const Wal wal(bigEndianChecksum, {1, 0, 0, 0, 5, 6});
-  const auto legacy = wal.record(8, 1, 1, 1, 1);
-  const auto encoded = encodeLogRecord(legacy);
-  KJ_REQUIRE(encoded.size() == encodedLogRecordSize(legacy));
-  const auto legacyRead = decodeLogRecord(encoded);
-  const auto prior = decodeTransactionRecord(encoded);
-  KJ_REQUIRE(legacyRead.has_value() && prior.has_value() && !prior->part && encodeLogRecord(prior->record) == encoded);
+  const Wal wal(bigEndianChecksum, {0, 2, 3});
+  WalValidator chain;
+  KJ_REQUIRE(chain.apply(wal.record(1, 2, 1), nullptr));
+  auto last = wal.record(3, 1, 1);
+  KJ_REQUIRE(chain.apply(last, nullptr));
+  KJ_REQUIRE(!chain.apply(last, nullptr), "repeated WAL frame");
 
-  const auto head = roundTripPart(wal.record(9, 2, 2, 2, 0), {9, 0, false});
-  const auto middle = roundTripPart(wal.record(12, 2, 4, 1, 0), {9, 1, false});
-  const auto final = roundTripPart(wal.record(14, 2, 5, 1, 1), {9, 2, true});
-  const TransactionRecord next{wal.record(15, 3, 6, 1, 1), std::nullopt};
-  TransactionBoundaryValidator complete;
-  KJ_REQUIRE(complete.push(*prior) == Result::COMPLETE);
-  KJ_REQUIRE(complete.push(head) == Result::INCOMPLETE && complete.hasUnfinishedTransaction());
-  KJ_REQUIRE(complete.push(middle) == Result::INCOMPLETE && complete.hasUnfinishedTransaction());
-  KJ_REQUIRE(complete.push(final) == Result::COMPLETE && !complete.hasUnfinishedTransaction());
-  KJ_REQUIRE(complete.push(next) == Result::COMPLETE);
-
-  auto rejectsAfterHead = [&](const TransactionRecord& corrupt, std::string_view reason) {
-    TransactionBoundaryValidator check;
-    std::string error;
-    KJ_REQUIRE(check.push(*prior) == Result::COMPLETE);
-    KJ_REQUIRE(check.push(head) == Result::INCOMPLETE);
-    KJ_REQUIRE(check.push(corrupt, &error) == Result::INVALID && error.find(reason) != std::string::npos,
-        error.c_str());
-    KJ_REQUIRE(check.push(middle) == Result::INVALID, "failed validation cannot advance the boundary");
-  };
-  rejectsAfterHead(final, "out-of-order");
-  rejectsAfterHead(head, "out-of-order");
-  rejectsAfterHead(next, "out-of-order");
-  auto corrupt = middle;
-  corrupt.part->firstSequence = 10;
-  rejectsAfterHead(corrupt, "identity");
-  corrupt = middle;
-  ++corrupt.record.nodeEpoch;
-  rejectsAfterHead(corrupt, "identity");
-  corrupt = middle;
-  ++corrupt.record.shardEpoch;
-  rejectsAfterHead(corrupt, "identity");
-  corrupt = middle;
-  ++corrupt.record.facetId;
-  rejectsAfterHead(corrupt, "another facet");
-  corrupt = middle;
-  ++corrupt.record.generation;
-  rejectsAfterHead(corrupt, "WAL generation");
-  corrupt = middle;
-  ++corrupt.record.salt1;
-  rejectsAfterHead(corrupt, "another generation");
-  corrupt = middle;
-  corrupt.record.frameBytes[8] ^= 1;
-  rejectsAfterHead(corrupt, "frame of another generation");
-  corrupt = middle;
-  ++corrupt.record.firstFrame;
-  rejectsAfterHead(corrupt, "gap in the frames");
-  corrupt = middle;
-  corrupt.record.frameBytes.back() ^= 1;
-  rejectsAfterHead(corrupt, "frame's checksum");
-  corrupt = middle;
-  corrupt.record.frameBytes.pop_back();
-  rejectsAfterHead(corrupt, "frame bytes");
-  corrupt = middle;
-  corrupt.part->final = true;
-  corrupt.record.commits = 1;
-  rejectsAfterHead(corrupt, "WAL commit frames");
-
-  // An interior commit also invalidates a non-final part when its last frame
-  // has no commit marker. The fixture supplies correct SQLite checksums.
-  const Wal earlyCommit(bigEndianChecksum, {1, 2, 0});
-  const TransactionRecord premature{earlyCommit.record(9, 2, 2, 2, 0), head.part};
-  TransactionBoundaryValidator truncated;
-  std::string error;
-  KJ_REQUIRE(truncated.push(*prior) == Result::COMPLETE);
-  KJ_REQUIRE(truncated.push(middle, &error) == Result::INVALID && error == "transaction starts without part zero");
-  TransactionBoundaryValidator early;
-  KJ_REQUIRE(early.push(*prior) == Result::COMPLETE);
-  KJ_REQUIRE(early.push(premature, &error) == Result::INVALID && error.starts_with("WAL commit frames"));
-  TransactionBoundaryValidator legacyIncomplete;
-  KJ_REQUIRE(legacyIncomplete.push(*prior) == Result::COMPLETE);
-  KJ_REQUIRE(legacyIncomplete.push({head.record, std::nullopt}) == Result::INVALID,
-      "a legacy record must end in a commit");
-
-  const Wal batched(bigEndianChecksum, {1, 0, 3});
-  TransactionBoundaryValidator legacyBatch;
-  KJ_REQUIRE(legacyBatch.push({batched.record(8, 1, 1, 3, 2), std::nullopt}) == Result::COMPLETE);
-
-  // Both frames fit when the second one has the largest SQLite frame number.
-  // The fixture has no earlier history at that position: replay still requires it.
-  const Wal lastFrames(bigEndianChecksum, {0, 2});
-  auto pair = lastFrames.record(1, 1, 1, 2, 1);
-  pair.firstFrame = UINT32_MAX - 1;
-  const TransactionPart single{1, 0, true};
-  const auto lastPair = roundTripPart(pair, single);
-  TransactionBoundaryValidator atLimit;
-  KJ_REQUIRE(atLimit.push(lastPair, &error) == Result::INVALID && error == "a gap in the frames");
-  ++pair.firstFrame;
-  KJ_REQUIRE(!decodeTransactionRecord(encodeTransactionPart(pair, single)));
-  TransactionBoundaryValidator pastLimit;
-  KJ_REQUIRE(pastLimit.push(pair, single, &error) == Result::INVALID && error == "invalid WAL frame range");
-
-  const Wal startingWal(bigEndianChecksum, {0, 2});
-  TransactionBoundaryValidator newGeneration;
-  KJ_REQUIRE(newGeneration.push(roundTripPart(startingWal.record(1, 1, 1, 1, 0), {1, 0, false})) == Result::INCOMPLETE);
-  KJ_REQUIRE(newGeneration.push(roundTripPart(startingWal.record(2, 1, 2, 1, 1), {1, 1, true})) == Result::COMPLETE);
+  WalValidator batch;
+  auto all = wal.record(1, 3, 2);
+  KJ_REQUIRE(batch.apply(all, nullptr));
+  WalValidator truncated;
+  auto shortBatch = all;
+  shortBatch.frameBytes.pop_back();
+  KJ_REQUIRE(!truncated.apply(shortBatch, nullptr));
+  WalValidator corrupt;
+  all.frameBytes.back() ^= 1;
+  KJ_REQUIRE(!corrupt.apply(all, nullptr), "corrupt second commit");
 }
 
 }  // namespace
 
 void runDurableTransactionTests() {
+  checkCommitBoundary();
   validateHistory(true);
   validateHistory(false);
 }

@@ -1,5 +1,6 @@
 #include "forwarding-loop.h"
 #include "asset-layer.h"
+#include "catalog/gateway-ingress.h"
 #include "log-cleaning.h"
 
 #include <capnp/compat/http-over-capnp.h>
@@ -29,6 +30,8 @@ class OwnerService final: public coworkerd::SelectedIngressOwner {
 public:
   explicit OwnerService(const kj::HttpHeaderTable& table): table(table) {}
   bool usesNativeIngressPreparation() const override { return true; }
+  bool selectsIngressOnControl() const override { return controlRoutes; }
+  bool controlRoutes = false;
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelected(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
     KJ_REQUIRE(std::this_thread::get_id() == owner);
@@ -91,6 +94,7 @@ public:
         selected->http->url == url.cStr(), "real listener carries owned request metadata");
     if (beforeConsume) beforeConsume(*selected);
     selected->http->wait.finish();
+    if (controlHandler) co_return co_await controlHandler->request(method, url, headers, body, response);
     if (deployment != nullptr) {
       const auto refusal = coworkerd::selectedIngressRefusal(*deployment, tenants, selected->selection);
       if (!refusal.first.empty()) {
@@ -103,6 +107,7 @@ public:
     co_await request(method, url, headers, body, response);
   }
   std::function<void(const coworkerd::SelectedIngressRequest&)> beforeConsume;
+  kj::HttpService* controlHandler = nullptr;
   const coworkerd::DeploymentState* deployment = nullptr;
   const coworkerd::TenantView* tenants = nullptr;
   unsigned cancelled = 0;
@@ -159,9 +164,10 @@ void metadataOwnership() {
     }
     KJ_REQUIRE(mailbox.reserveControlHeaders("/__coworkerd/drain", headers).isAcquired());
     auto tiny = std::make_shared<NativeExecutionByteBudget>(4096);
-    KJ_REQUIRE(!selectIngressRequest(reader, tiny, kj::HttpMethod::POST, url, headers));
+    KJ_REQUIRE(!captureIngressRequest(&reader, tiny, kj::HttpMethod::POST, url, headers));
+    KJ_REQUIRE(!captureIngressRequest(nullptr, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
-    selected = selectIngressRequest(reader, memory, kj::HttpMethod::POST, url, headers);
+    selected = captureIngressRequest(&reader, memory, kj::HttpMethod::POST, url, headers);
     KJ_REQUIRE(selected != nullptr);
     host[0] = 'x'; value[0] = 'x'; url[0] = 'x';
   }
@@ -317,7 +323,7 @@ void preparationRpc() {
     IngressRoutingPublication::Reader reader(publication);
     kj::HttpHeaders headers(*table); headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
     auto select = [&](ExecutionGrantHandoff::Receiver& receiver) {
-      return selectIngressRequest(reader, memory, kj::HttpMethod::POST, "/prepared?one=1", headers, receiver.sender());
+      return captureIngressRequest(&reader, memory, kj::HttpMethod::POST, "/prepared?one=1", headers, receiver.sender());
     };
     auto prepare = [&](uint64_t ticket) {
       auto request = gateway.prepareRequest(); request.setTicket(ticket); return request.send();
@@ -750,7 +756,7 @@ void mailboxLifetime() {
   KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
-enum class AssetExercise { NONE, ROUTE, REACQUIRE, DRAIN };
+enum class AssetExercise { NONE, ROUTE, REACQUIRE, DRAIN, CONTROL };
 
 void stalledControl(unsigned count, bool descriptors = false, AssetExercise exercise = AssetExercise::NONE) {
   const bool assetRouting = exercise != AssetExercise::NONE;
@@ -824,11 +830,102 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
   AssetStats assetStats;
   std::optional<ForwardingAssetConfig> assets;
   if (assetRouting) assets.emplace(ForwardingAssetConfig{assetReader, assetStats, 5000});
+  owner.controlRoutes = exercise == AssetExercise::CONTROL;
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
       std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory,
       nullptr, {}, std::nullopt, false, assets);
   auto& timer = io.provider->getTimer();
   auto running = loops.run(timer).eagerlyEvaluate(nullptr);
+  if (owner.controlRoutes) {
+    // The published view would serve /asset immediately. Until CONTROL
+    // admits the tenant even an asset hit must remain unavailable.
+    {
+      auto mailbox = std::make_shared<SelectedIngressMailbox>();
+      auto gateway = newSelectedIngressGateway(owner, factory, mailbox, memory);
+      auto selected = captureIngressRequest(nullptr, memory, kj::HttpMethod::GET, "/asset", kj::HttpHeaders(*table));
+      KJ_REQUIRE(selected != nullptr);
+      auto take = gateway.takeRequest();
+      take.setTicket(mailbox->put(selected));
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { take.send().wait(io.waitScope); }) != kj::none &&
+          mailbox->size() == 0, "an unprepared request cannot be taken directly");
+    }
+    class Refusal final: public kj::HttpService {
+    public:
+      kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream&, Response& response) override {
+        auto out = headers.cloneShallow();
+        out.clear();
+        kj::StringPtr error = "STORAGE_UNAVAILABLE";
+        auto body = response.send(503, "Service Unavailable", out, error.size());
+        co_await body->write(error.asBytes());
+      }
+    };
+    Refusal refusal;
+    owner.controlHandler = &refusal;
+    unsigned prepared = 0, dispatched = 0;
+    owner.beforeConsume = [&](const auto& selected) {
+      KJ_REQUIRE(sockets->waitingIngress() == 1 && selected.memory->isAcquired() &&
+          !selected.selection.version, "lost reservation before gateway admission");
+      ++dispatched;
+    };
+    owner.prepareNative = [&](auto request) -> kj::Promise<std::optional<PreparedIngressResult>> {
+      KJ_REQUIRE(request->host == "localhost" && request->path == "/asset" &&
+          request->http->url == "/asset?test" && request->memory->isAcquired() &&
+          sockets->waitingIngress() == 1 && !request->mayServeAssets && !request->selection.version);
+      if (++prepared == 2) co_return std::nullopt;
+      co_return catalog::GatewayIngress::prepare(owner, std::move(request));
+    };
+    auto address = io.provider->getNetwork().parseAddress("127.0.0.1", loops.port()).wait(io.waitScope);
+    auto get = [&](kj::StringPtr url, unsigned status, kj::StringPtr text) {
+      auto connection = address->connect().wait(io.waitScope);
+      auto http = kj::newHttpClient(*table, *connection);
+      kj::HttpHeaders headers(*table);
+      headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
+      auto response = timer.timeoutAfter(5 * kj::SECONDS,
+          http->request(kj::HttpMethod::GET, url, headers).response).wait(io.waitScope);
+      auto body = timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText(1024)).wait(io.waitScope);
+      KJ_REQUIRE(response.statusCode == status && body == text, status, text, response.statusCode, body);
+    };
+    auto settled = [&] {
+      // Reading the last response byte can precede cancellation of the
+      // one-shot HTTP capability and return of its ingress memory.
+      const auto deadline = timer.now() + 2 * kj::SECONDS;
+      while (memory->snapshot() != NativeExecutionByteBudget::Totals{} && timer.now() < deadline)
+        timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{} && !sockets->waitingIngress());
+    };
+    get("/__coworkerd/probe", 200, "ready");
+    get("/asset?test", 503, "STORAGE_UNAVAILABLE");
+    settled();
+    get("/asset?test", 500, "Coworkerd execution failed");
+    settled();
+    KJ_REQUIRE(prepared == 2 && dispatched == 1 && !assetReader.indexesRead.load());
+    owner.controlHandler = nullptr;
+    // A caller can also leave while the catalog is still loading. The
+    // accepting loop must cancel the preparation and return both credits.
+    auto loading = kj::newPromiseAndFulfiller<void>();
+    auto cancelled = kj::newPromiseAndFulfiller<void>();
+    owner.prepareNative = [&](auto request) -> kj::Promise<std::optional<PreparedIngressResult>> {
+      KJ_REQUIRE(request->memory->isAcquired() && sockets->waitingIngress() == 1);
+      loading.fulfiller->fulfill();
+      return kj::Promise<std::optional<PreparedIngressResult>>(kj::NEVER_DONE)
+          .attach(kj::defer([done = kj::mv(cancelled.fulfiller)]() mutable { done->fulfill(); }));
+    };
+    {
+      auto connection = address->connect().wait(io.waitScope);
+      auto http = kj::newHttpClient(*table, *connection);
+      kj::HttpHeaders headers(*table);
+      headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
+      auto pending = http->request(kj::HttpMethod::GET, "/asset", headers).response;
+      timer.timeoutAfter(5 * kj::SECONDS, kj::mv(loading.promise)).wait(io.waitScope);
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(cancelled.promise)).wait(io.waitScope);
+    settled();
+    owner.prepareNative = {};
+    owner.beforeConsume = {};
+    KJ_REQUIRE(prepared == 2 && dispatched == 1 && !assetReader.indexesRead.load());
+    return;
+  }
   if (reacquire || drainAsset) {
     unsigned controlPosts = 0;
     owner.prepareNative = [&](auto) -> kj::Promise<std::optional<PreparedIngressResult>> {
@@ -1364,7 +1461,11 @@ int main(int argc, char** argv) {
   }
 #endif
   if (kj::StringPtr(argv[1]) == "binding") { bindingPreparationRpc(); return 0; }
-  if (kj::StringPtr(argv[1]) == "prepare") { preparationRpc(); return 0; }
+  if (kj::StringPtr(argv[1]) == "prepare") {
+    preparationRpc();
+    stalledControl(2, false, AssetExercise::CONTROL);
+    return 0;
+  }
   if (kj::StringPtr(argv[1]) == "asset-reacquire") { stalledControl(2, false, AssetExercise::REACQUIRE); return 0; }
   if (kj::StringPtr(argv[1]) == "asset-drain") { stalledControl(2, false, AssetExercise::DRAIN); return 0; }
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();

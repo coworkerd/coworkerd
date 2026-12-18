@@ -9,6 +9,7 @@
 #include <kj/async.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -205,6 +206,12 @@ public:
   // stream closed through the decision. Retry a failed or cancelled fence.
   virtual void confirmed(const Database&, Term, uint64_t through) = 0;
   virtual void covered(const FileKey&) = 0;
+  // A store answer proves its positions published at once, even past the
+  // owner's flushed prefix. Their bytes stay charged while the log keeps
+  // the frames. covered() returns them once the log has retired the sends
+  // and dropped the frames. A hold that ends on teardown returns them too,
+  // unless a deletion fence still waits on borrows.
+  virtual void published(const FileKey&) = 0;
   // Reattach each still-outstanding record once before reopening admission.
   // Duplicate recovery of an existing charge must match without rebilling.
   // After process restart, use NEVER_EXPOSED only with durable evidence
@@ -252,6 +259,14 @@ std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ul
 
 enum class Confirmation { CONFIRMED, NOT_CONFIRMED };
 
+// ensureFacet() marks a failure no retry can clear with this detail: an
+// entry for this number with another parent or name, or its permanent
+// deletion mark. An unresolved deletion request is no such failure. The
+// owner log never retries a marked failure.
+constexpr kj::Exception::DetailTypeId FACET_MISMATCH_DETAIL = 0x636f776b2d666d6dull;
+void markFacetMismatch(kj::Exception&);
+bool isFacetMismatch(const kj::Exception&);
+
 // Fake the local flush and each partner separately. Hold back or duplicate
 // replies, deliver the upload first, and reconnect from a durable position.
 // The log owns commit bytes until the outstanding operation completes.
@@ -267,9 +282,10 @@ public:
   // and unexcluded deletion requests. Until registration succeeds, expose
   // no commits through send, retransmission or unuploaded. The owner
   // initiates deletion separately through Uploader::deleteFacet (§§2, 5).
-  // DISCONNECTED denotes an uncertain create to recheck on retry. A
-  // permanent mismatch or read failure rejects waiting requests as
+  // Only a marked mismatch is permanent. It rejects waiting requests as
   // post-commit NOT_CONFIRMED and surfaces on unuploaded(), even in drain.
+  // Any other failure, such as an uncertain create, a store timeout or a
+  // server error, is rechecked on the stream's retry timer.
   virtual kj::Promise<void> ensureFacet(Database, Term) = 0;
   // Cancellation ends the borrow, including any subordinate transfers.
   // Recompute for each send, including retries. The first record in the
@@ -284,9 +300,15 @@ public:
   // Remain true while the same owner drains its open term under a live
   // lease. stopConfirming() separately fences client replies and sends.
   virtual bool openAndLeased(const TermRecord&) const = 0;
+  // The CONTROL fence can precede the drain command reaching LOG.
+  // It stops replies without invalidating the lease used for uploads.
+  virtual bool mayConfirm() const { return true; }
+  virtual void writesPending(bool) {}
   // Retain the preimage at through until checksum processing is complete.
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
 };
+
+struct ConfirmationWatch;
 
 class OwnerLog final: public PendingAdmission {
 public:
@@ -301,6 +323,21 @@ public:
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
   Pending pending() const;
+  // Numbered commits beyond the confirmed prefix, without unused admission
+  // tickets. A client timeout does not release the underlying charge.
+  Pending unconfirmed() const;
+  // Cumulative recovery guarantee, including answers after the caller's
+  // deadline. Read on LOG with the corresponding size history.
+  uint64_t confirmedThrough(const Database&, Term) const;
+  // Observe each advance on LOG, independently of the client's deadline.
+  // Keep the returned subscription on the issuing ledger through channel
+  // loss. The observer must be synchronous and must not reenter the log.
+  [[nodiscard]] std::shared_ptr<const ConfirmationWatch> observeConfirmed(
+      const Database&, Term, std::function<void(uint64_t)>);
+  // Resolve once the confirmed position reaches this commit, on the same
+  // advance that the observer sees. Never resolves while confirmation is
+  // held back. Destroying the log first rejects the promise.
+  kj::Promise<void> reached(const Database&, Term, uint64_t through);
   // Before changing partners (§6.1), fence replies and admission, then
   // finish registration and upload the tail while still leased. An empty
   // upload page alone is insufficient while a local flush is in flight.
@@ -308,6 +345,7 @@ public:
   // this number across all openers, call stopConfirming() on its live
   // log and wait for drained(). Keep it fenced through an unknown result.
   // The shard may remain leased and other databases may keep writing.
+  // A drained log has no registration in flight and starts none.
   void stopConfirming();
   bool drained() const;
   // Reserve both limits or neither. Rollback releases both exactly once.
@@ -327,6 +365,9 @@ public:
   // still leased confirms only the file's actual contiguous range. Reject
   // gaps, future positions and late answers from expired epochs. Settle
   // each charge once and notify partners only through this bucket prefix.
+  // A snapshot can end past the flushed prefix. Record that proof with
+  // the node at once, remember its end and settle each later flush through
+  // it, with its node charge, as it lands.
   // Before a small log, merged log or snapshot first covers a commit
   // setting an alarm, the uploader makes its hint durable in the bucket
   // (§11). This includes a snapshot covering a still unlogged commit.
@@ -340,6 +381,14 @@ public:
   // At most limit consecutive records strictly after the cursor, skipping
   // already uploaded history. Never expose an unregistered facet.
   std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
+
+  // A timer needs a prefix, not copies of all its WAL frames. The newest
+  // admission sets the idle clock, but only contiguous released commits
+  // can be packed. A pinned read has the stricter confirmation boundary.
+  struct Publication {
+    uint64_t released, confirmed, lastWriteMs, databaseBytes;
+  };
+  Publication publication() const;
 
 private:
   struct State;

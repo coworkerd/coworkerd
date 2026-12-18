@@ -1,6 +1,7 @@
 #include "fresh-bucket.h"
 
 #include <algorithm>
+#include <format>
 #include <functional>
 #include <map>
 #include <memory>
@@ -642,24 +643,32 @@ void streamFeatures(kj::WaitScope& wait) {
       expect(token == (pages ? std::to_string(pages) : ""), "skipped a registry page");
       ObjectListingPage page;
       expect(prefix == featuresPrefix(), "wrong streaming prefix");
-      page.objects.push_back({key(FeatureKey{"field-" + std::to_string(++pages)})});
+      page.objects.push_back({key(FeatureKey{std::format("field-{:05}", ++pages)})});
       if (pages < 10000) page.nextToken = std::to_string(pages);
       return page;
     }
     kj::Promise<ObjectResponse> get(std::string name) {
       auto parsed = parseKey(name);
       if (!parsed || !std::holds_alternative<FeatureKey>(*parsed)) return Client::get(std::move(name));
-      auto kind = pages == 10000 ? Feature::MUST_UNDERSTAND : Feature::MAY_IGNORE;
-      return ObjectResponse{200, encodeFeature(feature("field-" + std::to_string(pages), kind))};
+      auto& field = std::get<FeatureKey>(*parsed).name;
+      auto kind = field == "field-10000" ? Feature::MUST_UNDERSTAND : Feature::MAY_IGNORE;
+      return ObjectResponse{200, encodeFeature(feature(field, kind))};
     }
   };
   Objects objects{{markerKey, encodeBucket({integration::FORMAT, first})}};
   Registry registry{{objects}};
   integration::SetupStore<Registry> store(registry);
+  std::string previous;
   store.visitFeatures([&](const Feature& f) {
-    expect(f.name == "field-" + std::to_string(++registry.visited), "feature order changed");
+    expect(f.name > previous && f.name == std::format("field-{:05}", ++registry.visited),
+        "feature order changed");
+    previous = f.name;
   }).wait(wait);
   expect(registry.visited == 10000, "incomplete feature scan");
+  auto earlier = registry.get(key(FeatureKey{"field-00009"})).wait(wait);
+  auto record = decodeFeature(earlier.bytes);
+  expect(record && record->name == "field-00009" && record->kind == Feature::MAY_IGNORE,
+      "feature body followed the listing cursor instead of the requested key");
   registry.pages = 0;
   registry.checkOrder = false;
   expect(integration::check(store, Access::HASHED_OBJECT, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
@@ -723,14 +732,20 @@ void featureCursors(kj::WaitScope& wait) {
 // store. L discards the winner's unanswered call and verifies by reading.
 // R starts a reader. If it starts before delivery (e.g. ABRaLb), recheck
 // that same reader after each create reaches the store.
-void races(kj::WaitScope& wait) {
-  std::string order = "ABLRab";
+// X is a late legacy PUT after at least one conditional create was sent.
+// A dispatched create can still win after X. No reader may use that win.
+void races(kj::WaitScope& wait, std::string legacy = {}) {
+  std::string order = legacy.empty() ? "ABLRab" : "ABLRXab";
   bool sawEarlyReader = false;
   do {
     auto at = [&](char event) { return order.find(event); };
     if (at('A') > at('a') || at('B') > at('b')) continue;
-    auto winner = at('a') < at('b') ? 0 : 1;
-    if (std::min(at('a'), at('b')) > at('L')) continue;
+    auto delivery = [&](char start, char finish) {
+      return at(start) < at('X') ? at(finish) : std::string::npos;
+    };
+    auto a = delivery('A', 'a'), b = delivery('B', 'b');
+    if (std::min(a, b) > at('L')) continue;
+    auto winner = a < b ? 0 : 1;
     Objects objects;
     Client clients[] = {{objects}, {objects}};
     Client fresh{objects};
@@ -742,7 +757,9 @@ void races(kj::WaitScope& wait) {
     auto observe = [&] {
       ++observations;
       auto result = integration::check(reader, Access::READ, members[winner]).wait(wait);
-      if (objects.empty()) {
+      if (objects.contains(legacy)) {
+        expect(result.has_value(), "running reader ignored a late legacy marker");
+      } else if (objects.empty()) {
         expect(result == BucketError::MISSING && !reader.localClusterId(), "reader pinned before delivery");
       } else {
         expect(!result && reader.localClusterId() == members[winner].clusterId, "reader missed the winner");
@@ -763,18 +780,22 @@ void races(kj::WaitScope& wait) {
         auto i = event - 'a';
         if (clients[i].pending.get()) clients[i].pending->fulfill();
         if (i == winner) {
-          expect(!calls[i]->poll(wait) && objects.size() == 1, "winner did not lose its reply");
+          expect(!calls[i]->poll(wait) && objects.contains(markerKey), "winner did not lose its reply");
         } else {
           expect(calls[i]->wait(wait) == BucketError::NONEMPTY, "loser adopted the winner");
         }
         if (at('R') < at(event)) observe();
+      } else if (event == 'X') {
+        objects.emplace(legacy, "old");
+        if (at('R') < at('X')) observe();
       } else if (event == 'R') {
         observe();
       } else {
         calls[winner].reset();
         Client recovery{objects};
         SetupStore retry(recovery);
-        expect(!integration::check(retry, Access::REWRITE, members[winner]).wait(wait), "winner could not restart");
+        auto error = integration::check(retry, Access::REWRITE, members[winner]).wait(wait);
+        expect(error.has_value() == objects.contains(legacy), "wrong recovery after a lost reply");
         expect(integration::check(retry, Access::REWRITE, members[1 - winner]).wait(wait).has_value(),
             "wrong id restarted");
         expect(recovery.writes.empty(), "lost reply triggered a second write");
@@ -784,13 +805,15 @@ void races(kj::WaitScope& wait) {
       expect(observations == 3 && reader.localClusterId() == first, "early reader did not recheck both writes");
       sawEarlyReader = true;
     }
-    expect(objects.size() == 1 && objects.contains(markerKey), "mixed marker writes");
+    Objects expected{{markerKey, encodeBucket({integration::FORMAT, members[winner].clusterId})}};
+    if (!legacy.empty()) expected.emplace(legacy, "old");
+    expect(objects == expected, "changed the winning or legacy marker");
     for (const auto& client: clients) {
       expect(client.writes.size() <= 1, "repeated setup write");
       for (const auto& name: client.writes) expect(name == markerKey, "unexpected setup key");
     }
   } while (std::next_permutation(order.begin(), order.end()));
-  expect(sawEarlyReader, "omitted ABRaLb");
+  if (legacy.empty()) expect(sawEarlyReader, "omitted ABRaLb");
 }
 }  // namespace
 
@@ -820,4 +843,6 @@ int main() {
   streamFeatures(wait);
   featureCursors(wait);
   races(wait);
+  races(wait, key(Marker::LEGACY_CLUSTER));
+  races(wait, key(Marker::LEGACY_ROOT));
 }

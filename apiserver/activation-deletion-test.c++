@@ -1,222 +1,131 @@
-#include "control.h"
-
-#include <kj/encoding.h>
-
-#include <iostream>
-#include <sstream>
-#include <strings.h>
-
-using namespace coworkerd;
+#include "state/bucket-removal.h"
+#include "state/bucket-test-support.h"
+#include "state/worker-requests.h"
+#include "state/worker-upload.h"
 
 namespace {
-class Store final: public kj::HttpService {
-public:
-  explicit Store(const kj::HttpHeaderTable& table): table(table) {}
-  std::map<std::string, std::string> objects;
-  uint32_t tenantPuts = 0;
+using namespace coworkerd;
+using namespace coworkerd::control;
+using namespace coworkerd::control::fixture;
+using namespace coworkerd::state;
 
-  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& input, Response& response) override {
-    std::string target = url.cStr(), key = target.substr(0, target.find('?'));
-    if (key == "/coworkerd") key.clear();
-    else {
-      KJ_REQUIRE(key.starts_with("/coworkerd/"));
-      key.erase(0, std::string("/coworkerd/").size());
-    }
-    uint status = 200;
-    std::string bytes;
-    if (method == kj::HttpMethod::GET && target.find("list-type=2") != std::string::npos) {
-      std::string prefix;
-      if (const auto at = target.find("prefix="); at != std::string::npos) {
-        auto encoded = target.substr(at + 7, target.find('&', at) - (at + 7));
-        prefix = kj::decodeUriComponent(kj::arrayPtr(encoded.data(), encoded.size())).cStr();
-      }
-      bytes = "<ListBucketResult><IsTruncated>false</IsTruncated>";
-      for (const auto& [name, value] : objects) if (name.starts_with(prefix)) {
-        bytes += "<Contents><Key>" + name + "</Key><Size>" + std::to_string(value.size()) + "</Size>"
-            "<LastModified>2026-01-01T00:00:00Z</LastModified></Contents>";
-      }
-      bytes += "</ListBucketResult>";
-    } else if (method == kj::HttpMethod::GET) {
-      if (auto found = objects.find(key); found != objects.end()) bytes = found->second;
-      else status = 404;
-    } else if (method == kj::HttpMethod::HEAD) {
-      status = objects.contains(key) ? 200 : 404;
-    } else if (method == kj::HttpMethod::DELETE) {
-      objects.erase(key);
-      status = 204;
-    } else if (method == kj::HttpMethod::PUT) {
-      auto data = co_await input.readAllText();
-      bool conditional = false;
-      headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-        if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") conditional = true;
-      });
-      if (key.starts_with("tenants/")) ++tenantPuts;
-      if (conditional && objects.contains(key)) status = 412;
-      else objects[key] = data.cStr();
-    } else KJ_FAIL_REQUIRE("unexpected store method");
-    kj::HttpHeaders answerHeaders(table);
-    auto output = response.send(status, "fixture", answerHeaders, uint64_t(bytes.size()));
-    if (!bytes.empty()) co_await output->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+struct Deployment {
+  Objects o{MemberFeatures::CONTROL_PLANE};
+  BucketWriter<Objects> api{o, o.marker, o.local, {"*", {}, 60000, ManifestLimits{}.encodedBytes,
+      [this] { return o.writerAllowed; }, [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }}};
+  VersionPin pin;
+
+  explicit Deployment(kj::WaitScope& wait) {
+    o.data[key(Marker::BUCKET)] = encodeBucket(o.marker);
+    api.check().wait(wait);
+    TenantRegistrationRequest request;
+    request.identity.id = "a";
+    request.quotas.maxWorkerCpuMs = 1000;
+    request.quotas.maxWorkerMemoryMiB = 512;
+    std::get<PublishedTenant>(api.create(request).wait(wait));
+    auto script = module("a", "export default {}");
+    auto contents = package("a", {{{"entry", "esm", script.key.hash, script.bytes.size()}}});
+    VersionDefinition source;
+    source.versionId = "v1";
+    source.compatibilityDate = "2025-01-01";
+    source.mainModule = "entry";
+    source.contentHash = contents.key.hash;
+    auto root = definition("a", "app", source);
+    pin = versionPin(readDefinition(root));
+    api.publish("a", [&](const Manifest& base) {
+      Revision edit{base};
+      auto& w = edit.manifest.workers["app"];
+      w.versions["v1"] = {root.key.hash, base.revision + 1};
+      w.active = ManifestPointer{"v1", root.key.hash, {100, 64}};
+      edit.content = {script, contents, root};
+      return edit;
+    }).wait(wait);
   }
-private:
-  const kj::HttpHeaderTable& table;
 };
 
-void activationDuringDeletion(bool remove) {
-  auto io = kj::setupAsyncIo();
-  auto& timer = io.provider->getTimer();
-  auto& network = io.provider->getNetwork();
-  auto address = network.parseAddress("127.0.0.1", 0).wait(io.waitScope);
-  auto listener = address->listen();
-  kj::HttpHeaderTable headers;
-  Store service(headers);
-  kj::HttpServer server(timer, headers, service);
-  auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-  ObjectStoreConfig config;
-  config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-  config.accessKey = "fixture";
-  config.secretKey = "fixture";
-  ObjectStore storage(config, network, timer);
-  std::ostringstream log;
-  ManifestStore state(storage, timer, std::nullopt, log);
-  ControlContext context{storage, state, timer, network, headers, "fixture"};
-  VersionDefinition version;
-  version.workerId = "gone/app";
-  version.versionId = "v1";
-  version.format = "v2";
-  version.compatibilityDate = "2026-01-01";
-  version.mainModule = "index.js";
-  version.contentHash = deploymentSha256(version.key());
-  version.definitionHash = deploymentSha256(definitionEncoding(version));
-  state.rememberDefinition(version);
-  state.writeTenant("gone", [&](TenantManifest& next) -> kj::Promise<void> {
-    next.record.emplace();
-    next.record->name = "gone";
-    next.workers["app"].versions["v1"] = {version.definitionHash, 1};
-    next.workers["app"].active = {"v1", version.definitionHash, {}};
-    co_return;
-  }, true).wait(io.waitScope);
-  const auto unchanged = controlActivate(context, "gone/app", "v1", std::nullopt).wait(io.waitScope);
-  KJ_REQUIRE(unchanged.find("\"unchanged\":true") != std::string::npos, unchanged.c_str());
+void activationDuringDeletion(kj::WaitScope& wait, bool purge) {
+  Deployment d(wait);
+  WorkerUpload request{"a", "app", "v1", true, true, 0, 0};
+  auto build = [&](const Manifest& base) {
+    Revision edit{base};
+    check(!request.activateIn(edit.manifest, d.pin, "*"), "unexpected activation refusal");
+    return edit;
+  };
+  auto unchanged = d.api.activate("a", "app", true, build, [](auto&, auto&) { return kj::READY_NOW; }).wait(wait);
+  check(unchanged.change && unchanged.manifest == d.o.revision(2), "unchanged activation must reannounce");
 
-  // Hold the tenant's turn while the mirror still names an active tenant. Queue
-  // deletion before activation, then let activation read that mirror and block
-  // behind deletion. No timer or network speed determines this ordering.
-  auto release = kj::newPromiseAndFulfiller<void>();
-  auto held = state.writeTenant("gone", [&](TenantManifest&) -> kj::Promise<void> {
-    co_await kj::mv(release.promise);
-  }, false).eagerlyEvaluate(nullptr);
-  KJ_REQUIRE(!held.poll(io.waitScope));
-  auto deleting = state.writeTenant("gone", [](TenantManifest& next) -> kj::Promise<void> {
-    next.record->status = "deleting";
-    co_return;
-  }, false).eagerlyEvaluate(nullptr);
-  KJ_REQUIRE(!deleting.poll(io.waitScope));
-  kj::Promise<void> forgotten = kj::READY_NOW;
-  if (remove) {
-    forgotten = state.forgetTenant("gone").then([](ManifestStore::Forgotten result) {
-      KJ_REQUIRE(result.failed == 0 && result.removed > 0);
-    }).eagerlyEvaluate(nullptr);
-    KJ_REQUIRE(!forgotten.poll(io.waitScope));
+  // The trial can start on a valid tenant. Its result cannot authorize a
+  // publication if deletion has since won, even after the directory is gone.
+  request.limits = WorkerLimits{200, 128};
+  BucketRemoval<Objects> removal(d.api);
+  bool ran = false;
+  failed(wait, d.api.activate("a", "app", true, build, [&](const Manifest& base, auto&) -> kj::Promise<void> {
+    if (purge) {
+      co_await removal.removeTenant("a");
+    } else {
+      auto closing = base;
+      ++closing.revision;
+      closing.status = "deleting";
+      d.o.seed(closing);
+    }
+    ran = true;
+  }));
+  check(ran && !d.o.data.contains(key(ManifestKey{"a", 4})), "activation wrote after deletion");
+  if (purge) {
+    for (const auto& [name, bytes]: d.o.data)
+      check(!name.starts_with("tenants/a/"), "activation recreated a purged object");
+  } else {
+    auto current = d.o.revision(3);
+    check(current.status == "deleting" && current.workers.at("app").active->limits.cpuMs == 100,
+        "activation changed a closing tenant");
   }
-  const auto putsBefore = service.tenantPuts;
-  auto activation = controlActivate(context, "gone/app", "v1", std::nullopt).eagerlyEvaluate(nullptr);
-  KJ_REQUIRE(!activation.poll(io.waitScope), "activation must wait behind deletion");
-  KJ_REQUIRE(service.tenantPuts == putsBefore, "the blocked activation must not write");
-  release.fulfiller->fulfill();
-  held.wait(io.waitScope);
-  deleting.wait(io.waitScope);
-  forgotten.wait(io.waitScope);
-  const auto answer = activation.wait(io.waitScope);
-  if (remove) {
-    for (const auto& [key, bytes] : service.objects)
-      KJ_REQUIRE(!key.starts_with("tenants/gone/"), "activation must not recreate deleted tenant objects", key.c_str());
-    KJ_REQUIRE(state.tenant("gone") == nullptr, "the deleted tenant must stay absent");
-  }
-  const auto reason = remove ? "there is no tenant gone" : "tenant gone is being deleted; nothing written";
-  KJ_REQUIRE(answer.find("\"ok\":false") != std::string::npos && answer.find(reason) != std::string::npos,
-      "activation must refuse the tenant state seen under its turn", answer.c_str());
-  KJ_REQUIRE(answer.find("unchanged") == std::string::npos);
 }
-void limitsDuringCeilingChange(bool cpu) {
-  auto io = kj::setupAsyncIo();
-  auto& timer = io.provider->getTimer();
-  auto& network = io.provider->getNetwork();
-  auto address = network.parseAddress("127.0.0.1", 0).wait(io.waitScope);
-  auto listener = address->listen();
-  kj::HttpHeaderTable headers;
-  Store service(headers);
-  kj::HttpServer server(timer, headers, service);
-  auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-  ObjectStoreConfig config;
-  config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-  config.accessKey = "fixture";
-  config.secretKey = "fixture";
-  ObjectStore storage(config, network, timer);
-  std::ostringstream log;
-  ManifestStore state(storage, timer, std::nullopt, log);
-  ControlContext context{storage, state, timer, network, headers, "fixture"};
-  state.writeTenant("limits", [](TenantManifest& next) -> kj::Promise<void> {
-    next.record.emplace();
-    next.record->name = "limits";
-    next.record->quotas.maxWorkerCpuMs = 1000;
-    next.record->quotas.maxWorkerMemoryMiB = 512;
-    next.workers["app"].active = {"v1", std::string(64, 'a'), {100, 64}};
-    co_return;
-  }, true).wait(io.waitScope);
-  const WorkerLimits requested{500, 256};
-  KJ_REQUIRE(workerLimitsRefusal(*state.tenant("limits")->record, requested).empty(), "the handler's earlier check passes");
 
-  auto release = kj::newPromiseAndFulfiller<void>();
-  auto held = state.writeTenant("limits", [&](TenantManifest&) -> kj::Promise<void> {
-    co_await kj::mv(release.promise);
-  }, false).eagerlyEvaluate(nullptr);
-  KJ_REQUIRE(!held.poll(io.waitScope));
-  auto lowering = state.writeTenant("limits", [&](TenantManifest& next) -> kj::Promise<void> {
-    if (cpu) next.record->quotas.maxWorkerCpuMs = 400;
-    else next.record->quotas.maxWorkerMemoryMiB = 128;
-    co_return;
-  }, false).eagerlyEvaluate(nullptr);
-  KJ_REQUIRE(!lowering.poll(io.waitScope));
-  auto updating = controlLimits(context, "limits/app", requested).eagerlyEvaluate(nullptr);
-  KJ_REQUIRE(!updating.poll(io.waitScope), "the limits write waits behind the ceiling change");
-  release.fulfiller->fulfill();
-  held.wait(io.waitScope);
-  const auto lowered = lowering.wait(io.waitScope);
-  const auto answer = updating.wait(io.waitScope);
-  const std::string quota = cpu ? "maxWorkerCpuMs" : "maxWorkerMemoryMiB";
-  KJ_REQUIRE(answer.find("\"ok\":false") != std::string::npos &&
-      answer.find("\"kind\":\"failed\"") != std::string::npos &&
-      answer.find("\"reason\":\"" + quota + ": ") != std::string::npos,
-      "the refusal must begin with the quota name for the API's 422 QUOTA_EXCEEDED mapping", answer.c_str());
-  KJ_REQUIRE(tenantManifestJson(*state.tenant("limits")) == tenantManifestJson(lowered.manifest),
-      "a refused limits write must not change the manifest or advance its revision");
-
-  const auto& ceilings = state.tenant("limits")->record->quotas;
-  const WorkerLimits boundary{static_cast<uint32_t>(ceilings.maxWorkerCpuMs), static_cast<uint32_t>(ceilings.maxWorkerMemoryMiB)};
-  for (const auto limits : {boundary, WorkerLimits{}}) {
-    const auto allowed = controlLimits(context, "limits/app", limits).wait(io.waitScope);
-    KJ_REQUIRE(allowed.find("\"ok\":true") != std::string::npos, allowed.c_str());
-    KJ_REQUIRE(state.tenant("limits")->workers.at("app").active->limits == limits,
-        "values at the ceilings and explicit inheritance remain allowed");
+void limitsDuringCeilingChange(kj::WaitScope& wait, bool cpu) {
+  Deployment d(wait);
+  WorkerRequests requests(d.api, d.o, {}, true);
+  Caller owner{false, "a", "key"};
+  WorkerTarget target{"a", "app", 42};
+  auto lowered = d.o.revision(2);
+  ++lowered.revision;
+  if (cpu) lowered.quotas.maxWorkerCpuMs = 400;
+  else lowered.quotas.maxWorkerMemoryMiB = 128;
+  d.o.beforeCreate = [&](auto name) {
+    if (name == key(ManifestKey{"a", 3})) d.o.seed(lowered);
+  };
+  auto update = [&](WorkerLimits limits) {
+    return requests.limits(owner, target, R"({"limits":)" + workerLimitsJson(limits) + "}").wait(wait);
+  };
+  auto answer = update({500, 256});
+  auto quota = cpu ? "maxWorkerCpuMs" : "maxWorkerMemoryMiB";
+  check(answer.status == 422 && answer.code == "QUOTA_EXCEEDED" && answer.reason.starts_with(quota),
+      "expected a refusal under the winning ceiling");
+  check(d.o.revision(3) == lowered && !d.o.data.contains(key(ManifestKey{"a", 4})), "refused limits advanced head");
+  WorkerLimits boundary{uint32_t(lowered.quotas.maxWorkerCpuMs), uint32_t(lowered.quotas.maxWorkerMemoryMiB)};
+  uint64_t revision = 3;
+  for (auto limits: {boundary, WorkerLimits{}}) {
+    check(update(limits).status == 200 && d.o.revision(++revision).workers.at("app").active->limits == limits,
+        "values at the ceilings and explicit inheritance must remain allowed");
   }
 }
 }  // namespace
 
-int main(int argc, char** argv) {
-  try {
-    if (argc == 2 && std::string_view(argv[1]) == "limits") {
-      limitsDuringCeilingChange(true);
-      limitsDuringCeilingChange(false);
-    } else {
-      KJ_REQUIRE(argc == 1);
-      activationDuringDeletion(true);
-      activationDuringDeletion(false);
-    }
-    return 0;
-  } catch (const kj::Exception& error) {
-    std::cerr << error.getDescription().cStr() << '\n';
-    return 1;
+int main(int argc, char** argv) try {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  if (argc == 2 && std::string_view(argv[1]) == "limits") {
+    limitsDuringCeilingChange(wait, true);
+    limitsDuringCeilingChange(wait, false);
+  } else {
+    KJ_REQUIRE(argc == 1);
+    activationDuringDeletion(wait, true);
+    activationDuringDeletion(wait, false);
   }
+  return 0;
+} catch (const kj::Exception& error) {
+  std::cerr << error.getDescription().cStr() << '\n';
+  return 1;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
 }

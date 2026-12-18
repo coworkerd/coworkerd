@@ -90,7 +90,9 @@ cowctl do list
 cowctl do inspect Counter
 ```
 
-The first lists this Worker's namespaces; the second reports its shard owners and approximate object and byte totals. Deleting a namespace through `/v1` or a migration makes it unreachable; retained deleting namespaces still count against the namespace quota. 0.5 does not reclaim their stored history or allow their names to be reused.
+The first lists this Worker's namespaces. The second reports shard owners and approximate object and byte totals.
+Deletion makes a namespace unreachable. Its name and quota slot become available after cleanup removes its entry.
+Recreating the class gives it a fresh namespace.
 
 ## 3. IDs, fetch and methods
 
@@ -194,7 +196,17 @@ async alarm({ retryCount, isRetry }) {
 
 Each object runs one alarm handler at a time. A failed handler gets up to six retries on the firing owner, with delays of about 2, 4, 8, 16, 32 and 64 seconds. A Worker whose code cannot be loaded (`LOAD_FAILED` with category `evaluation` or `limit`) counts as a failed handler: if it still cannot be loaded at the final retry, the alarm is cleared, and the clearing is tried about every 64 seconds until the Worker loads. `package-unavailable`, capacity and recovery deferrals leave the retry count unchanged. When the handler opts out of retries or reaches the final failed retry, the owner clears that schedule through the same confirmation path as other storage writes. A new owner starts its own retry count, so handlers must tolerate repeated delivery across takeover. Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
 
-After an owner node stops, the surviving nodes with durable processes find its shards that have pending alarms, and each such shard's next owner takes it without waiting for a request: at each membership change and every `durableObjects.alarmDiscoveryIntervalMs` (60 s), at most `durableObjects.alarmTakeoverConcurrency` (4) takeovers at a time on a node. An object is opened only when its alarm is due. A shard without pending alarms gets its new owner when a request reaches it. This needs the node storage permissions on `alarm-wake/by-owner/` (see the [installation guide](install.md)); without them alarms fire after the shard's next request.
+The alarm time lives in the root database, number 0. A facet cannot set an alarm. Before opening
+each term the owner publishes a locator for the shard, even if no alarm exists yet. After loss
+or release the successor follows these locators without waiting for client traffic. This also
+lets idle shards with no alarms change hands.
+
+An alarm can be confirmed before its hint reaches the bucket. Uploaders publish a hint before
+publishing the corresponding data. During takeover, the successor also records an immediate
+wake for each root named in the partners' answers before opening its term. A second takeover
+can find that work even if the first successor stopped before firing. A wake prompts the owner
+to check ownership and the time in SQLite. An old hint can cause an extra open, but cannot by
+itself make a cancelled alarm fire. Keep external effects idempotent across retries.
 
 Tenants take turns, and eligible alarms within a tenant run in due-time order. An unavailable durable process or a full node closes that destination's gate. One alarm probes it every 200 ms, and a cancelled probe releases the gate for another probe.
 
@@ -203,22 +215,8 @@ A cold alarm queues its rebuild and releases its firing slot. Completion wakes t
 
 Unknown namespace metadata and temporarily inactive namespaces retain their alarms. Local catalog rechecks start after 500 ms and back off to 60 seconds, with at most eight such namespaces checked per 500 ms batch. Once a namespace is enabled, its retained alarms resume in batches of 64 on successive scheduler turns, without waiting for that recheck timer or the remaining unknown namespaces. Catalog visibility and the bounded queue drain determine the enable-to-fire delay. Only a known deletion removes the schedule. Discovery resumes its saved LIST position when candidate capacity becomes available; an expired storage continuation token is retried from the directory's beginning on a later patrol. A node also checks markers left under its own live generation, at most 16 checks per minute. Retained markers use increasing retry intervals; one failed check does not interrupt publication or missing-marker repair.
 
-Loss of a machine has an additional per-object recovery cost: each cold object's first rebuild waits up to membership TTL plus liveness grace, and holds a rebuild slot while waiting. With the defaults this is 25 seconds and four slots per surviving node. A capacity estimate for `S` cold objects and `N` survivors is `ceil(S / (N * 4)) * 25 seconds`, plus detection, discovery, storage and handler work. For two survivors, the recovery portion alone is about 325 seconds for 100 objects and 3,125 seconds for 1,000. These are capacity estimates, not measured end-to-end latency or delivery guarantees.
-
-With `rebuildConcurrency` set to 1 and many objects left by a dead node, a user's first request can wait through the default 30-second `recoverTimeoutMs` and receive `503 DO_RECOVERING`; retry it. Promotion to the foreground queue still leaves that request behind earlier foreground requests, and the two classes alternate use of the single slot.
-
-Measured recovery of 24 small objects whose alarms were already due, with two survivors, four rebuild slots per node, the default 15-second TTL and 10-second grace, and concurrent user traffic:
-
-| Discovery path | Kill-to-fire median | Kill-to-fire p99 | Earlier design example |
-| --- | ---: | ---: | ---: |
-| Membership change | 75.19 s | 100.53 s | about 43 s |
-| Next 60-second patrol | 104.90 s | 130.28 s | about 98 s |
-
-Each node had a 1 CPU cgroup quota and 1,536 MiB memory, with one durable process. Eight clients each made ten hot-object requests per second, and two more continuously read other objects. Every measured alarm fired once and user requests had no failures. The member path took about 24.30 seconds to detect the loss; the patrol path added about 31.10 seconds between detection and its first metadata read. A rebuild occupied a slot for about 25.2 seconds, and the median object waited another 25.4 seconds in the rebuild queue. This per-object wait explains the additional time over the earlier examples. The measured drain rate was about 0.318 objects/second, close to the capacity estimate of `8 / 25 = 0.32`. Adding measured discovery overhead to the formula estimates about 350 / 379 seconds for 100 objects and 3,150 / 3,179 seconds for 1,000, for the member / patrol paths respectively. Those larger counts are projections.
-
-Object-store hints identify which objects the next shard owner should wake, but the database decides whether an alarm is due. A stale hint can cause a harmless wake; a missing hint delays discovery until the object is opened again. Treat delivery as retryable, with no exactly-once side-effect guarantee.
-
-An acknowledged alarm whose hint or owner marker has not published before its node stops can miss background discovery. Alarms set before the hint/marker implementation join background discovery when their shard is next opened. A large backlog, cold rebuilds, unavailable storage, or insufficient resources can delay firing further. Database fencing does not make external side effects exactly once; handlers must make those effects safe to retry.
+Storage outages, missing holders, a backlog and cold opens can all delay delivery. If an alarm
+appears late, check whether the shard is waiting for takeover before retrying work manually.
 
 ## 6. Limits and quotas
 
@@ -227,7 +225,7 @@ An acknowledged alarm whose hint or owner marker has not published before its no
 | CPU | 30,000 ms per fetch, RPC method, alarm or delivered WebSocket message; Worker / tenant limits can override it |
 | Memory | 128 MiB per version isolate copy by default, with a shared process budget. Objects and classes on a copy share its budget |
 | Resident objects | 4,096 resident object trees per durable process by default. `durableObjects.residentObjects: 0` removes the configured process-wide count limit |
-| Object bytes | 10 GiB (10,737,418,240 bytes), configurable with `durableObjects.objectBytes`; root and facet database sizes are measured at checkpoints / open / close, not exact pending transaction sizes |
+| Object bytes | 10 GiB (10,737,418,240 bytes), configurable with `durableObjects.objectBytes`. Includes the root, live facets (even when closed) and reserved growth |
 | Tenant namespaces | 16 by default (`durableObjectNamespaces`), counting DO class namespaces, D1 databases and deleting namespaces |
 | Tenant bytes | 10 GiB by default (`durableObjectBytes`), using lagging per-node summaries; deleting namespaces / databases stop counting |
 | Logs | 256 KiB per event before truncation; the tenant's line rate, line size and buffer limits also apply |
@@ -271,7 +269,18 @@ eligible tree or home can make room, the call receives `OVERLOADED` with `dispat
 the same capacity refusal. Per-copy placement, memory and descriptor limits also apply.
 An ordinary class exception leaves the instance available; fetch returns `500 EXECUTION_FAILED` with its message. CPU or memory termination resets the affected object tree, which is reconstructed on its next event. A durable slot does not move a suspect tenant into quarantine.
 
-A write past the object or tenant cap is refused at confirmation with `413 DO_OBJECT_TOO_LARGE` or `422 QUOTA_EXCEEDED`; reads and transactions that do not grow the database remain possible, including deleting rows. The size estimate can lag. A refusal immediately marks the object for repair; later requests wait for one consistent recovered history. The SQL statement may already have executed locally. A failed response alone does not prove rollback: records without a persistent exclusion remain possible writes. See [error codes](errors.md).
+The first growing write may wait for the sizes of all live databases of that object.
+A shrink frees space for another facet only once takeover can no longer recover the larger
+size. A growing transaction over the object or tenant cap is refused before commit
+with `DO_OBJECT_TOO_LARGE` or `QUOTA_EXCEEDED`. A change to the tenant limit applies to
+the next proposal after the owner loads that revision, including on an open connection.
+The node counts local reservations and uses the last reported totals from other nodes.
+The cap alone allows reads and writes that leave size unchanged or shrink it.
+
+A refused transaction leaves earlier commits intact. If the exception escapes the Worker,
+the outer HTTP request can still return `503 RESULT_UNCERTAIN`. Check the result of any
+earlier work before retrying the request.
+See [write outcomes](errors.md#8-durable-confirmation-is-not-a-rollback-guarantee).
 
 ### Threaded object admission
 
@@ -317,7 +326,8 @@ every 100 ms. Rotation can wait behind another rotation on the node.
 `rotation.termGraceMs` (5,000 ms by default) gives the child time to exit after `SIGTERM` before `SIGKILL`.
 Reaping, successor startup, and any storage rebuild add to the time before the object answers.
 `durableObjects.confirmTimeoutMs` sets the deadline for pending write confirmations during drain.
-`durableObjects.recoverTimeoutMs` limits how long a request waits for a storage rebuild.
+If another writer still holds the opening, the selected process can return `503 DO_RECOVERING`
+before execution. Retry once the owner has verified the database and installed the new writer.
 The management endpoint `/__coworkerd/rotation` records the `unconfirmed-close` reason and the queue,
 drain, exit, and readiness timing.
 
@@ -330,20 +340,112 @@ acknowledgement hold and 25 ms polling interval.
 
 ## 7. When ownership changes
 
-A class namespace has 1024 shards; the first eight ID bytes, interpreted big-endian, modulo the shard count select the shard. A live owner keeps it; it is not moved merely to balance load. Any eligible node may acquire the next immutable ownership epoch after release or confirmed expiry. A node with `durableObjects.processes: 0` forwards calls but owns no shards. A store without atomic create-if-absent serves no objects.
+A namespace has 1,024 shards. Interpret the first 16 hexadecimal digits of the object ID as an
+unsigned integer and take the remainder modulo 1,024. The root and every facet belong to that
+shard. A node with `durableObjects.processes: 0` only forwards calls. Adding a node can add
+partners without moving ownership.
 
-Before a write's response is released, reachable peers acknowledge its committed frames in memory; with an empty selected peer list the owner calls a local disk flush. If selected peers exist but all are unreachable, confirmation waits and can time out instead. A failed local flush is logged and returns `STORAGE_UNAVAILABLE`; it does not confirm the write. Confirmed frames enter uploaded segments and per-object manifests, with snapshots to bound replay. The new owner restores the snapshot, replays segments and asks surviving peers for the remaining tail. The request waits, with a default 30 s recovery timeout (`503 DO_RECOVERING`). The class is constructed again; volatile fields and connections on failed processes are gone.
+### What a successful write means
 
-An owner confirms a write only while its own membership lease holds, judged just before the answer by the node's own clock, so an owner whose process was stopped or whose event loop was stalled past its lease does not confirm on resuming -- even when a peer's acknowledgement is already there -- although another node may meanwhile have taken the shard over: that write returns `503 STORAGE_UNAVAILABLE` (retry it) and the node gives up its shards at once. While the store shows a previous owner's heartbeat still live -- or that heartbeat cannot be read, carries no time, or names another node or epoch -- a takeover does not cut its history short: the object stays in `503 DO_RECOVERING` until that owner answers or its heartbeat is seen old enough, with no upper bound. Both rely on every node using the same membership TTL, interval and grace ([installation guide](install.md)). An owner whose clock stood still -- its virtual machine was frozen -- is stopped by its peers instead: once the new owner has asked them for the tail, they refuse that owner's later writes, which fail with `503 STORAGE_UNAVAILABLE`; the owner then gives the shard up, and requests go to the new owner. This holds only for the peers the new owner asked, when every node runs a version that keeps that floor, and a peer forgets it when it restarts ([cluster state](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md), section 12). A write that a peer refused because its buffer was full is no longer counted as replicated: it is sent again for a while and otherwise fails the same way.
+Each open term fixes the owner, its partners and the required number of confirmations. A
+partner flushes the record to disk before answering. The owner needs a live lease and a
+contiguous local flush through the commit. With partners it also needs enough partner
+answers or verified bucket coverage through the commit. A new facet first needs its exact
+parent and name registered in the bucket, even on one node.
 
-Simultaneous loss of the owner and all confirming peers can lose the tail not yet uploaded. The normal segment interval is 30 s, but an upload outage can make that tail longer. Every daemon restart discards local database, WAL, SHM, facet-index and staging files; each object is rebuilt from stored history and surviving logs at its first request. While the object store is unreachable, objects of a restarted node answer `503`. A durable-process failure invalidates the objects it still had open. Raw log prefixes and durable exclusions are retained across power loss; losing the only disk before upload still loses its tail.
+| Members | Default partners | Partner answers for a write | Answers for takeover after owner loss |
+| --- | ---: | ---: | ---: |
+| 1 | 0 | 0 | Wait for the sole holder |
+| 2 | 1 | 1 | 1 |
+| 3 | 2 | 1 | 2 |
+| 4 or more | 3 | 2 | 2 |
 
-A failed confirmation returns `STORAGE_UNAVAILABLE`. The node synchronizes its repair/exclusion before replacing files, publishing exclusions or writing on a repaired image. Peers receive drops, including on reopened sessions; manifests carry the exclusions before the repaired object becomes LOCAL. Another node can still adopt an uncertain write before it receives that exclusion, but later history must remain consistent with that choice. A log append, short-write or flush failure freezes that epoch's append/confirmation: every later DO write
-on this node is refused, even after disk space is freed. Restart the node daemon to begin a new node epoch
-before retrying writes. A sidecar failure similarly freezes DO service until restart. If an open marker cannot be written, even a first read is unavailable. [Cluster state](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md), sections 11–12, explains the fences and recovery gates. Use application operation IDs or inspect state before retrying uncertain increments.
+These examples assume a full default term without release or permanent retirement.
+Takeover uses the counts in the last open term. A partner must close that term to new
+appends and settle its work, including uploading the live records it owes, before answering.
+A successor that was a partner can count its own completed answer. A release after settlement
+lets the successor skip this round. Otherwise, without enough answers or the sole holder's
+release, requests get `503 DO_SHARD_WAITING` before execution.
 
-The [installation guide](install.md#recovery-limits) lists the remaining WAL, recovery and resource limitations
-for Durable Objects and D1. Use new data directories, a new bucket and new configuration when moving from 0.5.
+**Two nodes.** Losing the partner can stall writes until the owner opens a term without
+partners. It can then confirm on its own disk. Losing that disk permanently before upload
+can lose confirmed data. Keep the original data directory with its node ID. A timeout cannot
+stand in for a release. Before declaring a node permanently lost, prevent it from running or
+restarting under that ID and wait for all its membership leases to expire. Keep it excluded
+through any uncertain result. Retirement can sacrifice the only remaining copy.
+
+When membership grows, writes can continue while no eligible increase is possible. A returning
+partner needs a full stable interval. As soon as an increase is possible the owner stops old
+confirmations, uploads outstanding data and opens a new term. A failed upload can prolong
+that pause. A partial increase can leave the shard below the default.
+
+### Inspect a shard without opening its databases
+
+Read the [node management endpoint](install.md) `GET /__coworkerd/state` with the management
+token and look at its `durableLog.data`. With the package, print that part (the node's
+ingress port, 8930 by default; 18080 for compose's `node-1`):
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8930/__coworkerd/state \
+  | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["durableLog"]["data"], indent=1))'
+```
+
+Every entry names its `namespaceId` and `shard`. Find yours with the full namespace ID from
+`cowctl do list --json` or `cowctl d1 list --json`. In a source checkout of the repository,
+`node node/data/inspect-state.mjs [--namespace ID] [--shard N] < state.json` prints one line
+per entry for a saved response, with both filters optional. The package does not include it.
+
+This reads just that node's `durableLog.data`. Check the owner for missing copies and
+the successor for waits. Repeat on other nodes if ownership has changed. Empty lists mean
+no matching conditions were reported in this sample. It says nothing about other nodes.
+
+| Field | How to read it |
+| --- | --- |
+| `shortfalls` | Each entry covers every database on that namespace and shard, even a cold facet. `recordedPartners` 0 and `defaultPartners` 2 (`partners 0/2 default` in the source checkout's script) mean the open term recorded zero partners and current membership calls for two. `localFlushAlone` true means the term still allows confirmation without a partner, subject to the ordinary write checks. `blocker` names what holds the change. |
+| `pending` | `databases` counts local databases with commits awaiting confirmation in that exact `generation` and `openTerm`. A reservation alone does not count. `heldBytes`, the bytes held after shrink, are the excess still protected for recovery, separate from log upload debt. An unavailable sample appears as `null`. |
+| `waiting` | Compare the candidate and last open terms (`candidateTerm`, `lastOpenTerm`), answers received and required (`receivedAnswers`, `requiredAnswers`), and missing holders (`missingPartners`). Restore contact with the holders and check their uploads. Once enough answers arrive the candidate can still be waiting for OPEN. |
+
+The blocker describes the partner change. Check peer reachability and the latest complete
+membership read if a selection needs revalidation. A stopped term can need a fresh partner
+selection even when a replacement is already eligible. A policy blocker calls
+for checking the confirmation count against eligible partners. During a drain, check
+pending writes and upload progress. After an upload failure, restore access to storage.
+While opening the next term, wait for its verified OPEN before assuming it protects writes.
+
+### What can be retried
+
+A refusal before commit leaves that transaction unwritten. A confirmation timeout or lost
+reply after commit leaves the caller uncertain. The owner retains the commit and keeps
+trying to replicate it. A timeout alone does not trigger a rebuild. The write may survive
+takeover.
+
+For the counter above, retrying `POST` blindly can increment twice. Give each increment an
+operation ID and store the ID, increment and resulting value in the same transaction.
+On a retry, return that stored result.
+
+Each database confirms independently. A root can commit an order and a facet can fail to
+record the corresponding stock change. Check each outcome before retrying. Put changes
+that must succeed together in one transaction in one database. Deleting and recreating
+a facet under the same name gives it a new database number.
+
+### What recovery reads
+
+The owner uploads per-database LTX logs, normally every 30 seconds. A partner that misses
+upload notices can upload independently. Large histories are merged or replaced by verified
+snapshots. `deleteAll()` is a write that leaves a small snapshot. The upload interval is
+not a bound on the amount of data awaiting upload during an outage.
+
+A new owner opens a database on demand. It verifies the selected snapshot and continuous log
+history, then fixes the point where its own history begins with a cut marker. Late files from
+the previous owner cannot extend that prefix. After a process restart, the node can reuse a
+cached image that matches the recorded term, commit and checksum. It discards any later
+local changes and replays subsequent logs. A mismatch requires rebuilding from the bucket.
+After a machine restart or power loss, the node rebuilds from the bucket even if that same
+image is still on disk. The class constructor runs again and volatile fields are lost.
+
+Upload frequency, merge and snapshot thresholds, cache management and retention are policies.
+The [reading rules](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md)
+for choosing a history and verifying its checksums stay the same across policy changes.
 
 ## 8. Checked differences from Cloudflare
 

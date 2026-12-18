@@ -109,11 +109,16 @@ try {
           assert.equal(membership.leaseFences, before[node].membership.leaseFences, `${node} lease fences`);
           assert.equal(durableLog.confirm.leaseLosses, before[node].durableLog.confirm.leaseLosses, `${node} lease losses`);
         }
-        const { activeRebuilds, activeBackgroundRebuilds, waitingRebuilds = 0 } = durableLog.objects;
-        assert.ok(activeBackgroundRebuilds <= activeRebuilds && activeRebuilds <= 4);
+        const { activeFileJobs, queuedFileJobs, activeRebuilds, activeBackgroundRebuilds } = durableLog.objects;
+        const baseline = process.env.COWORKERD_RECOVERY_MEASURE_BASELINE && activeFileJobs === undefined;
+        if (baseline) assert.ok(activeBackgroundRebuilds <= activeRebuilds);
+        const active = baseline ? activeRebuilds : activeFileJobs;
+        const queued = baseline ? durableLog.objects.waitingRebuilds ?? 0 : queuedFileJobs;
+        assert.ok(Number.isInteger(active) && active >= 0 && active <= 4);
+        assert.ok(Number.isInteger(queued) && queued >= 0);
         const item = sample[node] ??= { maxActive: 0, maxWaiting: 0 };
-        item.maxActive = Math.max(item.maxActive, activeRebuilds);
-        item.maxWaiting = Math.max(item.maxWaiting, waitingRebuilds);
+        item.maxActive = Math.max(item.maxActive, active);
+        item.maxWaiting = Math.max(item.maxWaiting, queued);
         if (peerConnectBudget) {
           assert.ok(peerConnectBudget.peak <= 4);
           item.peerConnectBudget = peerConnectBudget;

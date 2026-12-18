@@ -419,7 +419,14 @@ struct Source final: UploadSource {
   std::vector<std::string> events;
   std::map<std::string, std::string> cache;
   std::vector<File> publishedFiles;
-  unsigned snapshots = 0;
+  unsigned snapshots = 0, preparations = 0;
+  kj::Promise<void>* pin = nullptr;
+  std::optional<uint64_t> pinned;
+  kj::Promise<Snapshot> prepareSnapshot(const Database& database, uint64_t minimum) override {
+    ++preparations;
+    if (pin) co_await *std::exchange(pin, nullptr);
+    co_return co_await UploadSource::prepareSnapshot(database, minimum);
+  }
   uint64_t snapshotPre = 0;
   std::function<void()> onSnapshot, afterCommits;
   bool corrupt = false, largeImage = false;
@@ -427,6 +434,13 @@ struct Source final: UploadSource {
   std::optional<Term> heldCut;
   bool released = true, prefixConfirmed = true;
   uint64_t uploadedThrough = 0;
+  std::optional<uint64_t> liveBytes;
+  void resample(uint64_t& bytes, uint64_t& committed, uint64_t&) const override {
+    if (liveBytes) {
+      bytes = *liveBytes;
+      committed = history.commits.size();
+    }
+  }
   std::vector<AlarmHint> hints;
   kj::Promise<void>* holdHint = nullptr;
   kj::Promise<void>* holdHintReply = nullptr;
@@ -484,8 +498,9 @@ struct Source final: UploadSource {
       });
       return;
     }
-    const auto last = history.commits.back();
-    auto pages = history.states.back();
+    auto through = pinned.value_or(history.commits.size());
+    const auto last = history.commits.at(through - 1);
+    auto pages = history.states.at(through);
     if (corrupt) pages.at(1)[0] ^= 1;
     consume({0, 0, last.payload.pageSize, uint32_t(pages.size()), 1, last.number, snapshotPre, last.payload.unixMs},
         [&](const ltx::Page& emit) {
@@ -533,6 +548,7 @@ struct Store final: UploadStore {
   std::vector<std::pair<std::string, std::string>> discards;
   bool loseDiscard = false, wrongName = false;
   std::function<void()> changed, beginListing;
+  std::function<kj::Promise<void>(coworkerd::ObjectListingPage&)> afterPage;
   explicit Store(Source& source): source(source) { source.backend = this; }
 
   void mutate(std::string event) {
@@ -572,6 +588,7 @@ struct Store final: UploadStore {
       ++item;
     }
     if (item != objects.end()) page.nextToken = page.objects.back().key;
+    if (afterPage) co_await afterPage(page);
     co_return page;
   }
   kj::Promise<std::optional<coworkerd::ListedObject>> probe(FileKey file) override {
@@ -724,7 +741,7 @@ struct Planner final: ReadPlanner {
     for (auto name : page) {
       if (replaying) repeated.emplace_back(name);
       else {
-        KJ_REQUIRE(name.starts_with("log/") == logs);
+        KJ_REQUIRE((name.starts_with("log0-") || name.starts_with("log1-")) == logs);
         names.emplace_back(name);
       }
     }
@@ -832,6 +849,34 @@ constexpr File merged{File::MERGED_LOG, 1, 2, term};
 constexpr File snapshot{File::SNAPSHOT, 1, 2, term};
 
 std::string name(File file) { return key(FileKey{db, file}); }
+
+void restoreFirstFile(kj::WaitScope& wait) {
+  Fixture f;
+  RestoreUploader writer(f.store, f.codec, f.sums);
+  Pages image{{1, std::string(pageSize, 'a')}, {2, std::string(pageSize, 'b')}};
+  ltx::Pages pages = [&](const ltx::Page& sink) {
+    for (auto& [n, page] : image) sink(n, page);
+  };
+  ltx::Header header{0, 0, pageSize, 2, 1, 2, 0, 410};
+  bool current = false;
+  unsigned checks = 0;
+  RestoreUploader::Access access{"tenant", [&] { return current; },
+      [&]() -> kj::Promise<void> { ++checks; co_await kj::evalLater([] {}); },
+      [](auto work) { return kj::evalLater(std::move(work)); }};
+  auto publish = [&](uint64_t sum) {
+    writer.publish({db, snapshot}, header, sum, pages, access).wait(wait);
+  };
+  rejects([&] { publish(checksum(image)); });
+  current = true;
+  rejects([&] { publish(checksum(image) ^ 1); });
+  KJ_REQUIRE(!f.store.begins && !checks);
+  publish(checksum(image));
+  const auto& first = f.image(snapshot);
+  KJ_REQUIRE(first.header.first == 1 && first.header.last == 2 && !first.header.preChecksum &&
+      first.header.timestampMs == 410 && first.pages == image && first.post == checksum(image));
+  KJ_REQUIRE(checks == 3 && f.store.completes == 1 && f.source.publishedFiles.empty() &&
+      f.source.history.commits.empty());
+}
 
 void packing(kj::WaitScope& wait) {
   Fixture f;
@@ -1775,6 +1820,58 @@ void retiredDuringHint(kj::WaitScope& wait) {
   gate.fulfiller->fulfill();
   logs.wait(wait);
   KJ_REQUIRE(f.source.hints.empty() && !f.store.creates && f.source.publishedFiles == std::vector<File>{snap});
+}
+
+void crossingSnapshot(kj::WaitScope& wait) {
+  enum Order { BEFORE, AFTER, EXACT };
+  for (auto order: {BEFORE, AFTER, EXACT}) {
+    Fixture f;
+    auto& h = f.source.history;
+    constexpr unsigned width = 4096;
+    auto write = [&](unsigned count, char value) {
+      h.add(term, 1, value, count, width);
+      auto& c = h.commits.back();
+      c.payload.frames.clear();
+      for (unsigned page = 1; page <= count; ++page) {
+        c.payload.frames += frame(page, value, page == count ? count : 0, width);
+        h.states.back()[page] = std::string(width, value);
+      }
+      c.postChecksum = checksum(h.states.back());
+    };
+    write(1024, 'a');
+    h.add(term, 1, 'b', 1024, width);
+    File initial{File::SMALL_LOG, 1, 2, term};
+    f.uploader.upload({db, initial}, {}).wait(wait);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.source.pin = &gate.promise;
+    auto preparing = f.uploader.tick(4 * MiB, 2, 0);
+    KJ_REQUIRE(!preparing.poll(wait) && f.source.preparations == 1);
+    write(2048, 'c');
+    f.source.pinned = 3;
+    if (order != EXACT) h.add(term, 1, 'd', 2048, width);
+    File next{File::SMALL_LOG, 3, order == EXACT ? 3u : 4u, term};
+    if (order != AFTER) f.uploader.upload({db, next}, {}).wait(wait);
+    gate.fulfiller->fulfill();
+    preparing.wait(wait);
+    File atThree{File::SNAPSHOT, 1, 3, term}, atFour{File::SNAPSHOT, 1, 4, term};
+    if (order == EXACT) {
+      KJ_REQUIRE(f.store.begins == 1 && f.store.objects.contains(name(atThree)),
+          "log ending at pin was excluded");
+      continue;
+    }
+    KJ_REQUIRE(!f.store.begins && !f.store.objects.contains(name(atThree)),
+        "crossing log triggered a premature snapshot");
+    if (order == AFTER) {
+      f.uploader.tick(4 * MiB, 2, 0).wait(wait);
+      KJ_REQUIRE(f.source.preparations == 1, "unchanged snapshot prepared twice");
+      f.uploader.upload({db, next}, {}).wait(wait);
+    }
+    f.source.pinned.reset();
+    f.uploader.tick(8 * MiB, 4, 0).wait(wait);
+    KJ_REQUIRE(f.source.preparations == 2 && f.store.begins == 1 &&
+        f.store.objects.contains(name(atFour)) && f.read().through == 4,
+        "crossing log did not count at its endpoint");
+  }
 }
 
 void growingSnapshot(kj::WaitScope& wait) {
@@ -2943,6 +3040,38 @@ void retiredHints(kj::WaitScope& wait) {
   }
 }
 
+void shrinkDuringListing(kj::WaitScope& wait) {
+  Fixture f;
+  auto& store = f.store;
+  store.pageSizeLimit = 128;
+  std::vector<coworkerd::ListedObject> logs;
+  for (unsigned i = 1; i <= 63; ++i) {
+    f.source.history.add(term, 1, 'a', 1);
+    File log{File::SMALL_LOG, i, i, term};
+    f.uploader.upload({db, log}, {}).wait(wait);
+    store.encodedSizes[name(log)] = i == 63 ? 256 * 1024 : 128 * 1024;
+    logs.push_back(store.metadata(name(log)));
+  }
+  f.uploader.firstOpen(logs, f.read());
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.afterPage = [&](auto&) -> kj::Promise<void> {
+    if (store.scan == 1) co_await gate.promise;
+  };
+  f.source.liveBytes = 128 * MiB;
+  auto pass = f.uploader.tick(*f.source.liveBytes, 63, 0);
+  KJ_REQUIRE(!pass.poll(wait) && store.scan == 1);
+  f.source.liveBytes = 4 * MiB;
+  f.source.history.add(term, 1, 'b', 1);
+  f.source.now += policy.intervalMs;
+  f.uploader.uploadDue(64, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(f.source.uploadedThrough == 64 && !store.begins);
+  gate.fulfiller->fulfill();
+  pass.wait(wait);
+  File chosen{File::SNAPSHOT, 1, 64, term};
+  KJ_REQUIRE(f.source.snapshots == 1 && store.begins == 1 && store.objects.contains(name(chosen)),
+      "stale size selected a merge after LIST");
+}
+
 void scheduledSnapshot(kj::WaitScope& wait) {
   auto p = policy;
   p.snapshotFloorBytes = pageSize;
@@ -3060,6 +3189,92 @@ void pagedGap(kj::WaitScope& wait) {
     else rejects(upload);
     KJ_REQUIRE(scans == 2 && store.begins == 1 && store.objects.contains(name(base)));
   }
+}
+
+void successiveGaps(kj::WaitScope& wait, bool moved) {
+  auto p = policy;
+  p.idleMs = 1;
+  Fixture f(p);
+  auto& store = f.store;
+  const File third{File::SMALL_LOG, 3, 3, term}, fourth{File::SMALL_LOG, 4, 4, term};
+  const File fifth{File::SMALL_LOG, 5, 5, term}, sixth{File::SMALL_LOG, 6, 6, oldTerm};
+  const auto behindTwo = name(second) + ".ignored", behindFive = name(fifth) + ".ignored";
+  store.objects[name(first)] = "one";
+  store.objects[behindTwo] = store.objects[behindFive] = store.objects[databasePrefix(db) + "z"] = "";
+  f.uploader.firstOpen(std::array{store.metadata(name(first))}, {{}, {first}, {}, {}, {}, 1});
+  f.source.uploadedThrough = 1;
+  f.source.now = p.idleMs;  // A merge would be due if the pass continued.
+  store.afterPage = [&](auto& page) -> kj::Promise<void> {
+    if (store.scan == 1 && page.nextToken == behindTwo) {
+      if (moved) store.objects[name(second)] = "behind the cursor";
+      store.objects[name(third)] = store.objects[name(fourth)] = "ahead";
+    }
+    if (store.scan == 2 && page.nextToken == behindTwo && !moved) {
+      // A different later file still proves the same gap after 1.
+      store.objects.erase(name(third));
+      store.objects.erase(name(fourth));
+    }
+    if (store.scan == 2 && page.nextToken == behindFive) {
+      if (moved) store.objects[name(fifth)] = "behind the cursor";
+      store.objects[name(sixth)] = "old tail";
+    }
+    co_return;
+  };
+  auto tick = [&] { f.uploader.tick(4096, 1, 0).wait(wait); };
+  if (moved) tick();
+  else {
+    auto failure = kj::runCatchingExceptions(tick);
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    KJ_REQUIRE(coworkerd::isStorageFailure(error) && error.getDescription().contains("invalid upload directory"));
+  }
+  KJ_REQUIRE(store.scan == 2 && !store.begins && f.source.publishedFiles.empty());
+  if (!moved) return;
+  store.objects[name({File::CUT, 6, 6, term})] = "cut";
+  f.uploader.tick(4096, 5, f.source.now).wait(wait);
+  const std::vector<File> suffix{second, third, fourth, fifth};
+  KJ_REQUIRE(store.scan == 3 && f.source.uploadedThrough == 5 && f.source.publishedFiles == suffix);
+}
+
+void sweepGaps(kj::WaitScope& wait, bool moved, bool publish) {
+  Fixture f;
+  auto& store = f.store;
+  store.pageSizeLimit = 1000;
+  std::vector<coworkerd::ListedObject> listed;
+  ReadPlan opened{};
+  for (uint64_t i = 1; i <= 7; ++i) {
+    f.source.history.add(term, 1, 'a', 1);
+    if (i > 5) continue;
+    File log{File::SMALL_LOG, i, i, term};
+    store.objects[name(log)] = "log";
+    listed.push_back(store.metadata(name(log)));
+    opened.logs.push_back(log);
+  }
+  opened.through = f.source.uploadedThrough = 5;
+  f.uploader.firstOpen(listed, opened);
+  store.afterPage = [&](auto& page) -> kj::Promise<void> {
+    if (store.scan > 2) co_return;
+    // Each listed prefix is contiguous. Only replay against the installed
+    // plan or a local PUT answered during this walk exposes the gap.
+    page.objects.resize(store.scan == 2 && moved ? 4 : 1);
+    if (publish) {
+      uint64_t end = 5 + store.scan;
+      co_await f.uploader.upload({db, {File::SMALL_LOG, end, end, term}}, {});
+    }
+  };
+  auto tick = [&] { f.uploader.tick(4096, 5, 0).wait(wait); };
+  if (moved) tick();
+  else {
+    auto failure = kj::runCatchingExceptions(tick);
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    KJ_REQUIRE(coworkerd::isStorageFailure(error) && error.getDescription().contains("gap after fresh upload listing"));
+  }
+  KJ_REQUIRE(store.scan == 2 && f.source.publishedFiles.size() == (publish ? 2 : 0));
+  if (!moved) return;
+  uint64_t end = publish ? 8 : 6;
+  File next{File::SMALL_LOG, end, end, term};
+  store.objects[name(next)] = "next";
+  f.uploader.tick(4096, end, 0).wait(wait);
+  KJ_REQUIRE(store.scan == 3 && f.source.uploadedThrough == end && f.source.publishedFiles.back() == next);
 }
 
 void rejectedContinuation(kj::WaitScope& wait) {
@@ -3245,9 +3460,15 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  restoreFirstFile(io.waitScope);
   coveredRetry(io.waitScope);
   coveredFacet(io.waitScope);
   listedBeforeAnswer(io.waitScope);
+  for (bool moved : {true, false}) {
+    successiveGaps(io.waitScope, moved);
+    sweepGaps(io.waitScope, moved, true);
+    sweepGaps(io.waitScope, moved, false);
+  }
 #ifdef UPLOADER_REPLAY_TEST
   delayedSnapshot(io.waitScope);
   replayCapacity(io.waitScope);
@@ -3271,6 +3492,7 @@ int main() {
   unpublishedFacet(io.waitScope);
   absentOwnerCut(io.waitScope);
   retiredDuringHint(io.waitScope);
+  crossingSnapshot(io.waitScope);
   growingSnapshot(io.waitScope);
   recurringFlush(io.waitScope);
   largePageChange(io.waitScope);
@@ -3309,6 +3531,7 @@ int main() {
   largeFiles(io.waitScope);
   alarmHints(io.waitScope);
   snapshotAlarm(io.waitScope);
+  shrinkDuringListing(io.waitScope);
   scheduledSnapshot(io.waitScope);
   mergeAlarm(io.waitScope);
   retiredHints(io.waitScope);

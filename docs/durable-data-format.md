@@ -1,6 +1,8 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: design.** This is the format that 0.7 freezes. It is implemented in parts under the 0.7 tracking issue; until the cut-over merges, the product writes the 0.6 layout. A 0.7 node does not read 0.6 data: 0.7 starts on a new bucket, and this is the last time the format changes that way. After 0.7, changes follow section 9.
+**Status: 0.7.0.** [Bucket format 1](bucket-format.md#11-the-marker-the-cluster-id-features)
+covers both desired state and Durable Object data. Start with a fresh bucket.
+A 0.7 node refuses 0.6 and provisional buckets. Later changes follow section 9.
 
 It covers the data of Durable Objects (and of everything built on them, D1 included) below `do/<namespace>/`, and the ownership files that data depends on. The desired state (tenants, deployments, code), the bucket's own marker and the feature registry are in [bucket-format.md](bucket-format.md).
 
@@ -8,13 +10,16 @@ It covers the data of Durable Objects (and of everything built on them, D1 inclu
 
 Ownership is kept per shard; data is kept per database. Every database has one directory in the bucket with three kinds of data files (snapshots, merged logs and small logs) and, beside them, cut markers (6.5). Reading a database means taking the newest snapshot and applying the logs after it.
 
+Each file name starts with its kind. The [six keys from the fill test](#database-keys-for-the-fill-test) show the layout for one database.
+
 Three policies write these files (the numbers are defaults):
 
 - **Upload**: every 30 seconds, each database that was written gets one small log.
 - **Merge**: when replay selects at least 64 small logs or at least 32 MiB of them, the owner combines them
   into one merged log unless a snapshot is also due. In that case publish the snapshot first and check
   the thresholds again using only the remaining replay inputs (section 4.2).
-- **Snapshot**: when the logs a reader needs besides the snapshot reach max(database size, 4 MiB), a new snapshot is written.
+- **Snapshot**: write a snapshot when the selected logs ending at or before the pinned position
+  reach max(database size at that position, 4 MiB) in encoded bytes (section 4.2).
 
 Four things keep the format stable:
 
@@ -24,6 +29,24 @@ Four things keep the format stable:
 - Upgrades have a fixed order (section 9.4).
 
 ## 2. Layout
+
+**Facet registry fields**
+
+The registry key identifies the object and the nonzero database number. The key of a deletion
+request also identifies its term. Each record is an immutable JSON object with the following required fields.
+
+| Object | Field | JSON type | Meaning |
+| --- | --- | --- | --- |
+| Entry, deletion request and permanent mark | `format` | unsigned integer | The format number of the checked bucket. |
+| Entry | `parent` | unsigned 32-bit integer | The parent database number in this object, smaller than the child's number. Zero names the root. |
+| Entry | `name` | string | The exact facet name within that parent. No case folding or normalization. |
+
+The request and the permanent mark each contain only `format`. A request alone cannot free the name.
+Section 2.1 governs pending requests. A reader skips permanently marked entries but includes their
+numbers when allocating the next database. Recreating a parent gives it a new number, so its previous
+children's names cannot select databases under the new parent.
+
+**Object keys**
 
 ```
 do/<namespace>/
@@ -38,10 +61,10 @@ do/<namespace>/
   objects/<object>/facets/<db>.delete-<generation>-<term>    this term's request to delete the facet
   objects/<object>/facets/<db>.deleted     permanent decision to delete this database number
   objects/<object>/<db>/
-      snapshot/<end>-<generation>-<term>.ltx          the whole database up to commit <end>
-      log/1/<start>-<end>-<generation>-<term>.ltx     a merged log
-      log/0/<start>-<end>-<generation>-<term>.ltx     a small log
-      cut/<start>-<generation>-<term>-<generation>-<term>
+      snapshot-<end>-<generation>-<term>.ltx          the whole database up to commit <end>
+      log1-<start>-<end>-<generation>-<term>.ltx      a merged log
+      log0-<start>-<end>-<generation>-<term>.ltx      a small log
+      cut-<start>-<generation>-<term>-<generation>-<term>
                                                       a cut marker (6.5): where a term starts on this database,
                                                       and the term of the cut marker before it (zeros: none)
 ```
@@ -50,7 +73,7 @@ do/<namespace>/
 - A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the owner sends, uploads or confirms the first commit, even on a single node (4.1). The registry entry and a permanent `.deleted` mark stay for the life of the namespace. The deletion request and the mark each carry only the format number in their body.
 - A database is one SQLite database. An object has one of its own, number 0, which has no registry entry; an object that uses facets has one more per facet. Every database has its own directory and its own commit numbers. A database number is assigned when the database is created and never reused: a facet deleted and created again under the same name gets a new number.
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
-- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Sorting by name is sorting by position, and a listing can start from a position. The shard number is decimal without padding, as in 0.6.
+- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Within one database, names with the same kind prefix sort by the first position in the name. A listing under that prefix can start at a given position. Across kinds, section 3 determines replay order. The shard number is decimal without padding, as in 0.6.
 - An object id is 64 lowercase hexadecimal digits. Its shard is the number its first 16 digits spell, modulo the namespace's number of shards, as in 0.6.
 - D1 uses database number 0 of the root object named `database`. To derive
   its object id, decode the namespace id from hexadecimal to 32 bytes. Append
@@ -61,9 +84,33 @@ do/<namespace>/
 - A file holding LTX content ends in `.ltx`. Other content, if it ever comes, gets another ending; a node skips names it does not recognise.
 - The generation is reserved for moving a namespace between clusters and is 1 in 0.7. "A higher term" below always means: compare the generation first, then the term.
 - There is no manifest, no directory per node, and no file that holds data of two databases.
-- Open until the fill test of the layout reports: whether the four sub-directories of a database become name prefixes in one directory. The names are frozen after that.
+- The four kinds share the database directory. A reader recognises only files directly under that directory and skips names in subdirectories.
+
+### Database keys for the fill test
+
+For the six keys at index 7, the fill test derives the namespace and object ids
+from the lowercase hexadecimal SHA-256 digests of
+`bucket-fill namespace` and `object/7`, respectively. Database 0 has a snapshot
+through commit 100, a merged log for 101–164, three small logs for 165–167 and
+a cut at 1. The small log prefix is `log0-`.
+
+```text
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/snapshot-0000000000000064-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log1-0000000000000065-00000000000000a4-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a5-00000000000000a5-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a6-00000000000000a6-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a7-00000000000000a7-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/cut-0000000000000001-00000001-0000000000000001-00000000-0000000000000000
+```
 
 ### 2.1 Deleting a facet
+
+Explicitly deleting a facet deletes that facet and every stored descendant.
+Follow parent numbers in the registry, even through a marked entry. Apply
+the steps below to each number. A successor may mark the parent first,
+but it cannot report success for the deletion until every number in the
+subtree has a confirmed `.deleted`. Clearing a database instead keeps
+the selected database (section 10).
 
 1. The owner stops admitting work on that number and settles work already admitted. It creates its term's deletion request, confirms its presence, **then** checks that its term is still the shard's latest. Only then, under its lease, may it create `.deleted`. Only a confirmed `.deleted` allows a successful reply, reuse of the name or removal of the directory. A lost reply followed by a failed or empty probe leaves the outcome unknown and the number closed to writes.
 2. Before choosing its first cut on a facet, a successor lists that number's deletion
@@ -81,6 +128,12 @@ do/<namespace>/
    Leave higher terms' requests in place. No cut is needed for this cleanup.
    Later passes catch late requests.
 
+For example, confirm requests for a parent and child, then change owners
+before either mark lands. On the first attempt to open the parent, the
+successor marks it instead and finishes the child's deletion too.
+If the parent is already marked on retry, its registration still leads
+to the child. A missing live name alone cannot establish success.
+
 ## 3. Reading a database
 
 Reading needs only a listing of the database's directory.
@@ -96,7 +149,22 @@ Reading needs only a listing of the database's directory.
    the read without falling back to an overlapping log.
 4. **The higher term decides.** Two distinct cut markers of one term fail the read, even if excluded below. Consider terms from highest to lowest. Each snapshot that counts draws a line after its end, including a snapshot not chosen for replay. A cut on the chain draws a line at its start. A lower-term file reaching a line or beyond it does not count. This applies to cuts too. A cut starting beyond a higher-term snapshot’s end cannot head the chain or imply a gap. Start with the highest remaining cut, even if the excluded cut did not name it. From that head follow only its named predecessors, stopping at zero, a missing marker or an excluded one (6.5). A cut outside that chain does not count (6.5).
 5. **Checks.** Every file is verified on its own first. When a log's start equals the next position, its pre-apply checksum must equal the post-apply checksum of the file before it. In every case, after applying a file the checksum of the whole database must equal that file's post-apply checksum.
-6. **A broken chain is an error.** If the directory holds a file that counts and lies further on, and the chain does not reach it, the read fails. The reader does not guess and does not treat the database as empty. A listing comes in pages and is not one moment: a file created behind a page that was already read is missing from it, while a later one is seen. So a reader that finds a gap lists the directory again from the start, and it fails only on a gap that the fresh listing shows as well.
+6. **A broken chain is an error.** There is a gap if the chain stops before
+   a later file that counts. A file created behind a page already read can
+   be missing from that listing even though a later file appears in it.
+   A reader that finds a gap lists the directory again from the start, and
+   it fails only when the fresh listing stops at the same position. A gap
+   at another position means the directory moved, and it lists again.
+   Two consecutive complete listings must each show a gap after the same
+   last commit reached under the cut and snapshot rules. Different later
+   files can show that gap. Never combine listings, serve a partial chain
+   or treat a gap as an empty database.
+
+   A failed page or a resource limit proves no gap. Opening and cold
+   measurement keep their existing deadlines. If a deadline expires
+   first, return the usual result for expiry. If the uploader's pass ends
+   with a gap at a different position, it starts again on its next run.
+   A moving gap does not make the directory invalid.
 7. **Unknown names are skipped.**
 
 These seven rules are the whole meaning of the format. Who wrote a file, when, and through how many merges is of no concern to a reader.
@@ -109,15 +177,35 @@ differ. Restore also checks validators and modification times (section 4.2).
 
 ### 4.1 The path of a commit
 
-For choosing partners, the moment of term creation is dispatch of the conditional create.
-After any queueing, immediately before sending, check the proposal against the last complete
+For choosing partners, the moment of term creation is the first dispatch of the conditional create.
+After any queueing, immediately before that dispatch, check the proposal against the last complete
 bucket membership read in shard order, including epochs and protected restarts and excluding
 retired ids. On a partner change also recheck reachability and each return's continuous
 interval (6.3). Refuse a mismatch or uncertainty. A later join leaves the winning list and
 count intact even if it precedes acceptance. Fill any missing slots under 6.3.
+Section 6.2 distinguishes a fresh proposal from a replay after an uncertain dispatch.
+
+For example, a returning partner qualifies before a membership read but loses
+its connection during the read. Even if membership is unchanged, the owner
+must check again after the read and refuse that proposal before dispatch.
+A disconnect after dispatch leaves the winning term's list and count intact.
 
 - A write that will be refused is refused before it commits: over quota, object too large, commit too large. A refused request has certainly not written.
 - A commit is first written on the owner's own disk.
+- The owner samples its wall clock once at local settlement or, if the notice
+  was lost, when recovery first verifies the commit. The first durable owner
+  record fixes the commit's time. If a crash loses the sample before that
+  flush, recovery may take a new sample only if it verifies the commit and
+  proves that nothing left the owner. Never resample if exposure is possible.
+  Flush the sample with the record before confirmation or any send to a
+  partner or the bucket. Keep the time unchanged on every retry and upload.
+  A restarted owner reads it from the surviving record. A successor takes
+  it with the record it recovers.
+
+  For example, send a record to a partner, lose the answer and restart the
+  owner before confirmation. The partner sees the original time on the
+  repeated record and can acknowledge it under section 4.3. Sampling again
+  would make an otherwise identical repeat conflict.
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
 - A partner writes the record to its own disk and answers only after it is flushed (several records may share one flush). The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A repeat at or below the position never advances it (4.3). Any other record the partner does not keep: it says where it stands, and the owner sends from there. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner waits for its own flush, a contiguous recoverable prefix through that commit and the facet checks below. A later flush that finishes first cannot confirm across a missing predecessor, even on the original write path.
@@ -186,7 +274,7 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   the fence succeeds and the last borrower releases the bytes. Apply later
   coverage as it arrives. Neither waits for the deletion lookup. Keep the stream closed
   and retain every uncovered charge until its own obligation is resolved.
-- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
+- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. It does so only once its own contiguous flush through that commit has landed; a failed flush leaves that commit not confirmed. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads the records it still owes (section 6.3) in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
   A notice that the prefix is in the bucket gives no page size. Whenever
@@ -238,8 +326,8 @@ database of this object. The check needs no scan of other objects.
 | Rule | When | What |
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
-| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from its local copies, uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
+| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
+| Snapshot | At the final check for position P, selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
   Verify it before publication. After publishing it, recompute what is
@@ -272,12 +360,29 @@ database of this object. The check needs no scan of other objects.
   their encoded bytes. If they total less than 32 MiB, neither threshold
   is met. The tie gives no permission to delete either file (sections 5
   and 10).
-- The snapshot threshold measures replay bytes. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
+- The snapshot threshold measures eligible replay bytes at the pinned position. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
-- The owner keeps each database's unmerged small logs in memory. It lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
+- The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
-- The snapshot rule bounds the total upload: when a snapshot is written, at least as many bytes of logs as the database is large were uploaded since the last one.
+- The snapshot rule bounds each owner's upload. For a snapshot through P,
+  count each selected log ending at or before P at its full encoded size.
+  A log ending after P contributes nothing at P, even if it starts at or
+  before P. It counts from its end position onward while selected, until
+  a snapshot covers it. The logs counted for each snapshot must total at
+  least the size of the database at P. Each owner counts a log toward at
+  most one published snapshot in the history it selects for replay.
+  If a former owner sent a multipart completion while it held its term,
+  its snapshot may arrive under that term after the successor publishes
+  at the same end, without counting against the successor. After deferring
+  a snapshot, do not prepare it again while nothing has changed.
+- For example, 4 MiB of logs through 2 trigger preparation for a 4 MiB
+  database. The read transaction pins position 3 at 8 MiB. An 8 MiB log
+  [3,4] arrives just before or just after the final check. In either order
+  defer the snapshot at 3. At 4, with the database still 8 MiB, the log
+  counts in full and the owner writes one snapshot. A selected log ending
+  exactly at 3 would already count at 3. Merge thresholds still count
+  each selected input at its full size even when replay uses only a suffix.
 - After a database goes idle, the owner merges the remaining logs or writes
   a snapshot so that a cold read normally needs one or two data files.
   Count the files used for replay under section 3. For example, after a
@@ -286,7 +391,7 @@ database of this object. The check needs no scan of other objects.
   Four files remain in the directory. The snapshot and the new merge
   meet the two-file replay target. Both older merges stay until a snapshot
   covers them and sections 5 and 10 permit deletion.
-- A large, busy database whose merged logs pile up merges them once more inside `log/1/`. Listings are paged.
+- A large, busy database whose merged logs pile up merges them once more under the `log1-` prefix. Listings are paged.
 
 **Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
 applies a working limit of 65,536 records separately to compact input, expanded logs plus
@@ -298,6 +403,25 @@ directory the caller can feed cuts and snapshots first, then logs from the same 
 The limits apply to records held at once. A scan can pass over more snapshots than fit
 at once, or choose one covering merge without expanding every log it supersedes.
 This also applies to irregular log ranges and snapshots excluded by a later cut.
+
+At the start of each walk the uploader records the position of its
+installed plan. A complete, contiguous walk ending below that position
+has no gap under section 3, rule 6. The installed plan supplies no listed
+file. As a separate safeguard the uploader walks again from the start.
+Two walks ending at the same shorter position give a storage error.
+This also holds if one walk shows a gap after 3 and the other ends
+contiguously at 3 with 5 installed, in either order. Only the uploader's
+safeguard applies to that pair. Section 3 still requires two gaps.
+If the shorter position changes, defer the pass. A walk that reaches
+the installed position permits normal planning. With 5 installed, 3 then
+3 fails, 3 then 4 defers and 3 then 5 permits planning. Never roll back
+the plan, combine walks or prune from the shorter prefix.
+
+Keep local publications confirmed during the walk. For example, start
+with 5 installed, confirm the PUT for 6 while the listing reply is pending,
+then receive a contiguous listing through 5. That single walk suffices.
+The confirmed PUT gives coverage through 6.
+
 Restore compares names, validators and modification times across two successive complete listings
 (section 3). Page boundaries may differ. On agreement it uses the second listing, preserving each
 replacement's own page clock (section 10).
@@ -337,7 +461,12 @@ For clients there are two kinds of failure, with different errors: refused befor
 
 ### 4.4 Local copies
 
-The owner keeps a local copy of each uploaded small log until the next merge or snapshot; a merge reads these, not the bucket. The copies count against the node's existing disk budget; under pressure they are dropped before database files are evicted, and a merge fetches what is missing from the bucket.
+A node that may run the next merge can cache its uploaded small logs until
+that merge or snapshot, even across a failed release. On confirmed release
+the former owner drops all such copies. Cached logs count against the node's
+disk budget. Under pressure, evict them before database files. A merge fetches
+missing inputs from the bucket and checks every input against the chain,
+including cached copies.
 
 ## 5. Deleting
 
@@ -413,15 +542,76 @@ The three records are JSON objects. Readers ignore added fields and reject an un
 | Term | `partners`, `confirmations` | Array of distinct node ids in shard order excluding the owner, and an unsigned 32-bit count from 1 to the array length (0 for an empty array) |
 | Start | `start` | String `"open"` or `"void"` |
 
-All listed fields are required where shown. The first term omits `previous`. Both `epoch` and `nodeEpoch` are positive unsigned 64-bit integers written as decimal strings without leading zeros. The other numbers in the table are unsigned JSON integer tokens without fractions or exponents, below 2^53 for exact representation. The fields `instance` and `reason` contain no NUL. Node ids follow bucket-format.md §4. Field names must be distinct in a record and in `previous`, including names a reader ignores. The JSON reader accepts up to 64 levels of nested objects and arrays, counting the record itself, including in unknown fields.
+All listed fields are required where shown. The first term omits `previous`. Both `epoch` and `nodeEpoch` are positive unsigned 64-bit integers written as decimal strings without leading zeros. The other numbers in the table are unsigned JSON integer tokens without fractions or exponents.
+Compare `format` exactly with the bucket marker's integer token, up to 2^64 − 1 (bucket-format.md, section 11).
+For example, with marker `9007199254740993`, all three records must carry `9007199254740993`.
+Reject `9007199254740992` even if conversion would round both to the same number.
+The other JSON numbers must be below 2^53 for exact representation.
+The fields `instance` and `reason` contain no NUL. Node ids follow bucket-format.md §4. Field names must be distinct in a record and in `previous`, including names a reader ignores. The JSON reader accepts up to 64 levels of nested objects and arrays, counting the record itself, including in unknown fields.
 
 Ordinary traffic produces at most two levels of nesting. Reaching the nesting bound would require an extension. The 32-bit count would require more than four billion partners, and even a million term or membership changes per second would take over 580,000 years to exhaust a 64-bit epoch. The timestamp bound is more than 280,000 years from the Unix epoch. The format number changes only on a format change. Node id and nonce lengths are fixed when constructing identities, independent of traffic.
 
 For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Use the actual length of the list, including retained silent partners even if the configured partner limit fell during a drain. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
 
+Suppose term 7 is the latest. A candidate loses eligibility before it sends
+the create for 8. This attempt consumes no term number. If the candidate
+qualifies again and 7 is still the latest, it can compete for 8. A successful
+open and the authority checks above allow it to proceed. A delayed report
+of an earlier open cannot restore authority after release or replacement.
+
+Within a process, keep one tracker per shard across changes of the local
+membership epoch. A new process rebuilds its tracker from the bucket.
+Each takeover outcome carries the local membership epoch of the attempt
+and its candidate term number. Callers pass every outcome to the same
+tracker in arrival order without filtering. The tracker checks the epoch.
+
+In the same decision that expires the local epoch, the tracker fences
+all terms opened or awaited under it. None can enable service afterwards.
+An outcome from another epoch changes no authority. It cannot enable
+service, cancel a current wait, close a term opened under the current
+epoch or consume a term number. Whatever the reporting epoch, the tracker
+keeps verified facts from the bucket. A term seen created, released or
+replaced stays so.
+
+For example, C queues a proposal for 8 and its membership epoch expires
+before dispatch. With 7 still latest, C registers a higher epoch and wins
+8. The old proposal's refusal can arrive before the new wait, during it
+or after C verifies the open. In all three orders C can wait for the
+required answers and serve once it verifies the open.
+
+In the return case in section 6.4, A sees 4 released while B is present
+and declines to compete for 5. A delayed report of the open for 4 cannot
+revive 4. Term 5 remains available.
+
+#### Owner hint
+
+The overwritable JSON object at `do/<namespace>/shards/<shard>/owner`
+has no `format` field. It can be absent or out of date.
+
+| Field | Value |
+| --- | --- |
+| `epoch` | Shard term number as a positive unsigned 64-bit decimal string without leading zeros |
+| `nodeId` | Owner's node id as a string |
+| `nodeEpoch` | Owner's membership epoch in the same encoding as `epoch` |
+| `released` | JSON boolean indicating whether the writer saw a release for this term |
+| `writtenAtUnixMs` | Time the hint was written in milliseconds since the Unix epoch, a JSON integer |
+
+A reader can use `epoch` to fetch the term. The term record decides
+who owns it. If the hint is missing, cannot be decoded or leads to
+no matching term, list the terms. Always decide takeover from the
+listing and the records it names. Neither `released` nor the time
+of the hint proves release or liveness.
+
 ### 6.2 Who takes over
 
-Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
+Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. The walk wraps once and ends at the owner itself: a node that released the shard and is back, with a higher node epoch, as the only member takes its own released term, since a release needs no partner round (6.1). While another member is present, that member takes over. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
+
+Skip a member already draining when choosing a fresh partner for a slot.
+Take the next eligible member in shard order, limiting the count to the
+eligible set (4.1). With one slot and B before C, a drain of B known at
+dispatch gives the slot to eligible C. A drain first seen after dispatch
+leaves B on the winning list. Draining preserves existing roles, including
+retained partners, recorded votes and handover obligations.
 
 When the same owner only fills vacancies (6.3), keep healthy partners and the silent
 partners the owner must retain. Choose additions in the shard order above and record
@@ -435,6 +625,30 @@ even when the new target is three partners. If a returning candidate loses its l
 while waiting, its interval restarts. Replan before a fresh dispatch and keep the old
 term fenced.
 
+If the owner fenced 7 to change partners and the conditional create of 8
+had an unknown outcome, keep 7 fenced. Read back 8. An empty probe cannot
+rule out a late winner. In this local membership epoch the only permitted
+send for 8 is a conditional replay at the same key with exactly the original
+bytes, including the nonce. Retry automatically at the usual store retry
+intervals. Before each replay check the lease and namespace again. Verify
+that 7 is still the latest term, that this owner has it fenced and that
+handover obligations are met. If any check fails or is uncertain, withhold
+the send and follow the rules for loss of authority.
+
+The first dispatch fixed the proposal. A changed partner plan neither
+blocks a replay nor permits different bytes. If the first send never
+lands, the replay can still win. If either send finds a conflict, read
+back the winner. Exact bytes verify this proposal. Other bytes mean
+another writer won. Apply section 6.1 before taking authority. If a
+partner has left, open a winning 8 with its recorded list and follow
+the ordinary partner change rules for 9.
+
+A refusal before dispatch permits a fresh proposal for 8 (6.1) only
+if no earlier dispatch for 8 remains unresolved. For example, send 8,
+lose the reply, then refuse a queued retry before it leaves. Even if the
+partner plan changes, the next permitted replay must still use the
+original bytes and nonce.
+
 ### 6.3 After the owner is lost
 
 A different node may start takeover only if membership dropped the highest
@@ -444,7 +658,30 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 1. The successor creates the next term, with its own partners and confirmation count.
 2. It looks for the last opened term. Going back from the term before its own, it tries to create "void" for each: created -- that term is void for good, its partners need not be asked, go on; already void -- go on; already open -- stop at this term.
 3. It asks that term's partners to finish the term. Each partner accepting the request stops taking appends for the shard and term, settles admitted writes and meets section 6.1 for everything it holds, including writes that reached disk despite a reported failure. Before sending even the first page of its answer it must have both flushed the refusal to disk and completed the required uploads or settlements. A restart may forget the request only if the refusal had not become durable. Once durable, the refusal survives a lost answer and every restart. A retry completes any outstanding obligations before answering. A term without partners has nobody to ask. If the term has a release marker, this step and the next are skipped.
-4. For a term with partners, it waits for `partners - confirmations + 1` answers, using both numbers from that term’s file. At least one answering partner then holds each confirmed commit still owed to the bucket. A successor that is itself one of the partners counts itself. A term without partners has one holder, its owner, and nobody else can answer for it. Back, that node finds the later term in the bucket, meets section 6.1 under that term, and then writes the term's release marker. The bucket delivers this answer even when the two nodes cannot reach each other. When no later term exists, it opens the next term itself instead (6.4). A successor goes on without that marker only once the node is retired. An answer counts because a node id belongs to one data directory (bucket-format.md, section 11). Without enough answers the shard does not start writing.
+4. For a term with partners, read the partner count P and confirmation count Q
+   from that term's file. Let R count those partners whose retirement records
+   the successor has seen. Wait for `min(P − Q + 1, P − R)` distinct
+   `finish` answers from partners that have not retired. A successor that is
+   itself a partner counts itself after meeting step 3. A retirement supplies
+   no answer. A timeout cannot establish retirement. If all partners have retired,
+   the successor waits for no answers. If a takeover wait was already
+   recorded, inspection shows `0/0 awaiting OPEN` with no missing partners
+   until the term opens or the wait is invalidated. Retirement alone
+   neither creates a wait nor authorizes service.
+
+   With P − Q + 1 answers, every set of Q confirming partners includes at least
+   one that answered. If fewer than P − Q + 1 partners remain, every remaining
+   partner must answer. Either way a confirmed commit still owed to the bucket
+   is covered if any confirming partner still holds it and has not retired.
+
+   A term without partners has one holder, its owner, and nobody else can answer
+   for it. On return, that node finds the later term in the bucket, meets section
+   6.1 under that term, and then writes the term's release marker. The bucket
+   delivers this answer even when the two nodes cannot reach each other. When
+   no later term exists, it opens the next term itself instead (6.4). A successor
+   goes on without that marker only once the node is retired. An answer counts
+   because a node id belongs to one data directory (bucket-format.md, section 11).
+   Without enough answers the shard does not start writing.
 5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
@@ -580,8 +817,11 @@ restarts before that update is durable, it may revisit the upload.
 Proof that the same record is already in the bucket settles it without
 another PUT.
 
-When answering `finish`, complete the uploads before the first answer
-page. For a deleted namespace apply section 10 instead, without a vote.
+Before the first `finish` page the refusal must be durable. For each record
+the partner must also prove publication or complete the required settlement.
+It need not wait for local trim or its reply. Keep frames until coverage is durable
+and revisit them on restart if necessary. Local settlement supplies no vote.
+For a deleted namespace apply section 10.
 
 For example, after an owner restart the successor gets enough answers
 from T's other partners to open U without P. U's cut supersedes a record
@@ -593,9 +833,22 @@ record, it settles that record instead. P received no `finish` request,
 so it sends no answer. The refusal itself gives no vote or publication
 credit.
 
-A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
+A shard without enough answers does not write. Its existing data is unaffected.
+The node's state shows which shard waits for whom, and requests get an error
+of their own. An operator can declare a node lost for good under section 6.4.
+This can lose confirmed commits held only on retired nodes. The record is
+`cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A retired
+node that still runs stops for good when it reads its own record.
 
-| Cluster | Partners / answers awaited | One partner lost | Owner lost | Owner and one partner lost together |
+For example, B and C confirm W in a term with partners A, B and C and two
+confirmations required. The owner disappears without releasing the term.
+A answers with no databases. Whether the successor learns of B's retirement
+before or after A answers, it still needs two answers. It waits for C to
+publish W and name its database in its answer before opening the new term.
+If the operator also declares C lost before it publishes W, A's answer
+alone suffices and W can be lost.
+
+| Cluster | Partners / confirmations for a write | One partner lost | Owner lost | Owner and one partner lost together |
 | --- | --- | --- | --- | --- |
 | 1 node | none / own flush | -- | Stops until it returns | -- |
 | 2 nodes | 1 / 1 | Writes wait until the membership drops it and the owner opens a term without partners | The partner takes over and counts itself | Everything stops |
@@ -603,6 +856,16 @@ A shard without enough answers does not write; its existing data is unaffected. 
 | 4 and more | 3 / 2 | Goes on | Takeover needs 2 answers: one more of the 3 partners may be lost | Takeover still possible |
 
 The table shows the default numbers of 4.1. In a 2-node cluster that lost the partner, confirmed writes are on one disk until the next upload. If the owner is then lost for good, declaring it lost loses the writes after its last upload. When the partner returns, the owner uploads what it holds and opens a term with the partner; the switch pauses writes briefly.
+
+**A partner drops out of membership.** Exclude it immediately, even if its
+connection stays up. While the shard is idle, keep the open term unless
+another change requires a new one. If a write is waiting and the remaining
+eligible partners cannot confirm it, change partners at once (6.1), without
+waiting for the silence interval. This applies whether the write or the
+membership change comes first. If bucket coverage settles the last wait
+before fencing, skip this drain. Once fenced, the old term stays fenced.
+A surviving quorum needs no replacement. A stop notice that breaks quorum
+still acts immediately, even when idle (6.4).
 
 **Nodes that cannot reach each other but both reach the bucket.** The membership drops neither. For unannounced silence the owner changes partners only when a write awaits confirmation and too few partners remain to confirm it after excluding those silent for longer than the membership loss interval. An announced stop that breaks quorum triggers the change immediately, even when idle (6.4). The owner follows 6.1 and selects reachable partners in the order of 6.2, possibly none. While confirmations can still be collected, a silent partner stays in the list. Successors keep to the two cases above. A returning partner may fill a vacancy in a new term only after a full interval of stable reachability, measured separately for each returning node (6.2).
 
@@ -634,6 +897,8 @@ read lowers the default enough.
 
 ### 6.4 Restart and leaving
 
+In this release an ordinary stop follows the long maintenance row, and operators cannot yet select protected restart or permanent departure.
+
 | Case | What happens |
 | --- | --- |
 | Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. On return it follows the handover steps below. Partners and a returning sole holder meet section 6.1 before handover. It reuses matching local images under section 7 |
@@ -650,14 +915,41 @@ For its own last open term without partners it meets 6.1 itself in step 4.
 If a different node won, follow the ordinary successor and returning-holder
 rules. The restart mark alone grants no authority.
 
+Suppose A owns the highest term, 4, and returns at a higher node epoch with B next
+in shard order. If A sees a release for 4, B goes first (6.2). A failed lookup stops A.
+If A finds no release and a delayed release lands before A dispatches its proposal,
+B may see the release and both may compete for term 5. Each rechecks membership
+and authority at dispatch. The conditional create of term 5 alone decides the winner.
+After a lost reply, read back term 5 and continue only if it holds the contender's own
+proposal. A retry preserves that proposal. Neither node may serve before opening
+the term and completing the usual checks.
+
 Apply each stop notice to its sender. If enough partners remain when it arrives,
 a later loss of another connection follows the silence rule in 6.3. For that
 decision exclude the stopping partner at once and each silent partner only after
-its own interval. A duplicate notice cannot start a change. A fresh notice that
+its own interval. A partner the membership has dropped is excluded at once, even
+while its connection is still up. A duplicate notice cannot start a change. A fresh notice that
 leaves too few reachable partners to confirm triggers the change at once, even when idle.
 For silence, sample pending writes and eligibility just before fencing, without
-an intervening wait. For an announced stop keep the decision across a failed
-attempt before fencing while the decisive stop and shortage persist. Retrying it does not require another notice.
+an intervening wait. For a decisive stop keep the decision across a failed
+attempt before fencing. Retrying it does not require another notice.
+
+A higher membership epoch of the sender retires its announcement. The
+decision to replace partners survives until the change reaches its fence,
+the sender is reachable again in its current epoch, or enough other partners
+can confirm again. A connection from an older epoch cannot confirm in the
+new one. The epoch change preserves uninterrupted silence. A later outage
+follows section 6.3 and a stop in the new epoch is a fresh notice. A later
+loss cannot revive an ended decision. No return reopens a fenced term.
+
+For example, A needs two confirmations from B, C and D. C leaves membership
+with its link still up. B announces a stop in epoch 1. A's release read
+fails before fencing and B disconnects. A sees B listed in epoch 2 and
+learns that B is unreachable in that epoch, in either order. With only D
+available, retry the change immediately, even while idle. If B reconnects
+in epoch 2 before the fence, end that decision even if D has since gone
+silent. If B had stopped while C and D could still confirm, C's later
+departure alone would leave the idle term in place.
 
 Before giving up shards, stop confirmations and new acquisitions, then settle or
 fence outstanding changes of ownership and partners. Include every term that gained
@@ -681,7 +973,10 @@ The upload and handover duties in sections 4 and 6 apply while the namespace exi
 Once deletion is proven under section 10, settle the records locally even during
 recovery. Departure need not wait for removal of the registration.
 
-A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record. It keeps admission closed even if the reply is lost.
+A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record.
+It uses its own node identity to create only `cluster/retired-nodes/<its own id>`
+if absent. This requires no permission to overwrite or delete a record or
+to retire another id. It keeps admission closed even if the reply is lost.
 
 When a departing partner notifies an owner, a delayed reply must not
 hold up recovery of a missing predecessor page size (section 6.3).
@@ -702,8 +997,10 @@ An owner can stall as a whole (a frozen virtual machine) and wake without knowin
   refusal. After persistence it survives even a crash before the first answer
   page. That page waits for both durable refusal and completion of the work
   in section 6.3, step 3.
-  Once enough partners have answered or been retired, the old owner cannot
-  collect enough confirmations. It cannot switch to other partners because
+  For a term with partners, once the successor has the answers required by
+  section 6.3, step 4, fewer than Q partners can still confirm for the old
+  owner. Both the answering partners and the retired partners are excluded.
+  The old owner cannot switch to other partners because
   the term file fixes the list. An owner confirms a write, and a partner
   acknowledges a record, only while its own membership epoch has not expired
   by its lease clock (cluster-state.md, section 3). The owner makes the same
@@ -723,6 +1020,274 @@ A cut on the chain stays until a covering snapshot reaches the retention age. A 
 
 ## 7. Local files
 
+**Permanent departure**
+
+The node keeps `node-departure` beside its private `cluster-id`. Membership
+and the departure controller share one store for this directory. Only a
+missing file on first use means no local decision. A failed read, a bad
+digest or an identity mismatch blocks admission. The node holds the directory
+lock, syncs each replacement, checks the process fence, renames the file
+and syncs the directory before acknowledging the change. The first reader
+after a restart syncs the directory again in case the last sync was interrupted.
+
+| Order | Field | Encoding |
+| --- | --- | --- |
+| 1 | Version | `COWDEP01` and LF |
+| 2 | Cluster | 32 lowercase hexadecimal characters and LF, equal to `cluster-id` |
+| 3 | Node | Local node id and LF |
+| 4 | Closed operations | Sum of 1 for departure intent, 2 for partner admission closed, 4 for owner admission closed and 8 for retirement dispatched |
+| 5 | Admitted appends awaiting settlement | Count and identifiers |
+| 6 | Live records awaiting upload | Count and identifiers |
+| 7 | Deleted databases awaiting local reclamation | Count and identifiers |
+| 8 | Shards awaiting release | Count, then the 64 hexadecimal namespace characters and shard number for each entry |
+| 9 | Checksum | SHA-256 of all preceding bytes, 64 lowercase hexadecimal characters without LF |
+
+Every number is unsigned decimal followed by LF, with no leading zeros
+except for zero itself. Each identifier has a positive byte count followed
+by those exact bytes, with no trailing separator. Each set uses strict
+ascending byte order. Shards sort by namespace and then numeric shard.
+Bits in field 4 never clear. Dispatch requires all three earlier bits and
+four empty sets. Persist it before sending the retirement request. A lost
+reply cannot authorize a new registration.
+
+**Local owner recovery journal**
+
+The owner keeps this evidence with the durable log, outside the evictable database cache.
+One atomic replacement records the following lines in order. Each ends in a newline.
+Numbers are unsigned decimal with no leading zeros except for zero itself.
+
+| Line | Field | Meaning |
+| --- | --- | --- |
+| 1 | Stream | Database prefix with slashes replaced by hyphens, followed by `<generation>-<term>.recovery`. Must match the file name. |
+| 2 | Registered | One if the owner verified registration of this exact namespace, otherwise zero. |
+| 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
+| 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
+| 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
+| 6 | Deletion evidence | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read. |
+
+The owner syncs the file and the containing directory before returning charged bytes.
+A retry verifies the same stream and boundary. Settlement preserves confirmation history
+and possible exposure without advancing publication. These lines are private to the node.
+
+**Local owner coverage index**
+
+An independently verified bucket file can cover a later commit before the
+reply for an earlier one arrives. The owner can return those exact charges
+without trimming the local suffix. In `owner-records`, replace the stream
+journal's `.recovery` suffix with `.ranges` for this index.
+
+| Field in order | Representation |
+| --- | --- |
+| Stream | The exact index file name, then LF |
+| Accepted files | One or more relative data file names from section 2 in strictly increasing byte order, each followed by LF, under this term and ending at or below possible exposure |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes, without LF |
+
+Sync the replacement, install it atomically and sync the directory before
+returning credit. The index uses the existing limit of 65,536 file records
+per coverage query. Ordinary traffic reaches this bound when a missing
+first reply outlasts 65,536 distinct later files, about 23 days at one per
+30 seconds. A further distinct file stays charged. Keep every existing
+entry.
+
+Only independent contiguous proof advances Published. Sync that journal
+advance first, then drop entries ending at or below Published. Repeat this
+cleanup at restart, import the full retained suffix and apply only the
+remaining credits. An unreadable index grants no credit and does not block
+recovery. Remove the file and sync the directory when no entries remain,
+on settlement or when retiring a superseded term. The index grants no
+confirmation, upload notice or takeover vote. These lines are private to the node.
+
+**Local sole-holder term receipt**
+
+Before sending an OPEN for a term with no partners, the owner syncs a file in
+`owner-records`. Its name is the term key with slashes replaced by hyphens,
+followed by `.holder`. It has no trailing newline.
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| 0 | State | ASCII `0` before any database admission. ASCII `1` consumes this proof. |
+| 1 to end | Winner | The encoded term record, including the original owner, instance and nonce. |
+
+After syncing the first database journal and before admitting a write, the
+owner atomically replaces state `0` with `1` and syncs the directory. An OPEN
+retry cannot reset this state. Recovery scans the journals in either state.
+When none remain for this term, only an exact receipt in state `0` can prove
+an empty roster. This file is private to the holder.
+
+**Local owner commit records**
+
+One file in the node's private `owner-records` directory holds one SQLite
+commit. Replace the stream name's `.recovery` suffix with
+`-<commit>.commit` using the decimal commit number. The stream journal
+lives in the same directory. Neither file is a bucket object.
+
+Offsets count bytes from zero. Integers are unsigned little endian unless
+specified otherwise. The header occupies 209 bytes.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `COWOWN01` |
+| 8 | 64 | Namespace id in canonical text |
+| 72 | 64 | Object id in canonical text |
+| 136 | 4 | Database number |
+| 140 | 4 | Registered shard number |
+| 144 | 4 | Generation |
+| 148 | 8 | Term number |
+| 156 | 8 | Commit number |
+| 164 | 8 | Database checksum before the commit, zero before commit 1 |
+| 172 | 8 | Database checksum after the commit |
+| 180 | 8 | Signed Unix time in milliseconds, two's complement |
+| 188 | 4 | SQLite page size |
+| 192 | 1 | One for an alarm on database zero, otherwise zero |
+| 193 | 8 | Alarm due time in Unix milliseconds, zero if absent or due now |
+| 201 | 8 | Byte length N of the WAL frames |
+| 209 | N | Original WAL frames including their 24-byte headers, without the WAL file header |
+| 209 + N | 32 | Raw SHA-256 digest of the header and frames |
+
+The reservation includes all 241 bytes of framing and digest. For example,
+one 4,096-byte page costs 4,361 bytes with its WAL header. The single-log
+request bound in section 8 applies separately to the encoded LTX file.
+
+Prepare the journal from the verified bucket position under the answered
+cut. A continuous owner can carry the cut into a later term. A remaining
+local tail beyond the verified position blocks a fresh start. Recover that
+tail first. Sync the new file, install it without replacement and sync its
+directory. Persist the possible exposure position before returning a
+flush receipt. A retry at the same position must match every byte.
+Reject a missing exposed record or a mismatch in the identity, length or
+digest. For each accepted publication, save its contiguous coverage before
+removing the newly covered records and syncing the directory. Retrying a
+partial removal uses the same previous endpoint and accepted file.
+
+On startup, reconstruct the shared upload account before serving data.
+Read the local owner records on the file worker. Check each outstanding
+stream for a contiguous tail after its published position, a consistent
+shard and matching adjacent checksums. The serialized writer can install
+one more file than its last durable watermark records. Include that file
+in the account. Files left behind by an interrupted trim incur no second
+charge. Restore the durable closure of a deleted stream even if its files
+have already been removed.
+
+A surviving file establishes its size. Its presence alone proves neither
+confirmation nor non-exposure. If a live process loses a flush reply,
+destroy the old stream and queue inspection on the same worker using the
+original interrupted flush ticket. A late answer for an earlier ticket
+cannot settle a replacement charge. An unexplained hole below the exposure
+watermark blocks recovery. A local miss above it still requires the
+separate suffix proof in section 4.1 before any refund.
+
+**Local partner records**
+
+The node stores its partner journal in the private `partner-records`
+directory. A stream name is
+`<namespace>-<shard>-<generation>-<term>-<object>-<database>`.
+The namespace and object use their canonical 64-character IDs. Numbers
+are unsigned decimal without leading zeros. The registered shard count
+determines placement. A name alone cannot establish that registration.
+
+| File | Contents |
+| --- | --- |
+| `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
+| `<stream>.head` | The durable and covered positions of this stream |
+| `<namespace>-<shard>-<generation>-<term>.fence` | Permanent refusal of appends for this shard and term |
+| `closed` | Permanent refusal of all partner appends on the node |
+
+| Record offset | Bytes | Partner field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `COWPRT01` |
+| 192 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
+| 193 | 8 | Zero |
+
+Each head, fence and closure file starts with the ASCII line `COWPAR01`
+and a line containing its exact file name. Only a head has the following
+six unsigned decimal lines, plus three more for a closed facet.
+Every line ends in LF. Append the 32 raw
+bytes of SHA-256 over all the preceding bytes, including the last LF.
+
+| Line | Field | Meaning |
+| --- | --- | --- |
+| 3 | Durable through | Greatest contiguous position proved by retained commits and coverage |
+| 4 | Uploaded through | Prefix proved by a send, a verified upload or an owner notice |
+| 5 | Notified through | Prefix covered by actual owner notices |
+| 6 | Uploaded checksum | Post-checksum at line 4, zero if unknown |
+| 7 | Uploaded page size | Size at line 4 from the exact boundary record, zero if unknown |
+| 8 | Namespace discarded | One after confirmed namespace deletion, otherwise zero. A discarded stream retains its refusal with lines 3–7 zeroed. |
+| 9 | Closure bound | Highest upper bound recorded when the partner closed this facet stream |
+| 10 | Settlement recorded | One if settlement has reached disk, otherwise zero |
+| 11 | Settlement position | Greatest position settled, zero when line 10 is zero |
+
+For a closed facet, even a zero bound is present. Refuse further appends
+and notices. Retain all outstanding frames through closure. Only after
+the worker has settled the writes and synced the settlement may it remove
+those frames. Line 11 then covers at least line 3. A larger closure bound
+blocks finish until line 11 also reaches it. Keep the row in the finish
+roster even after removing the frames. Neither decision advances line 4
+or 5. A confirmed namespace discard resets the head to lines 3–8.
+
+A partner installs the initial head before the first record. Sync the
+record, install it without replacement and sync the directory before
+advancing the head. Sync each new head or refusal, atomically install it
+and sync its directory before returning success or removing any covered
+files. Sync the directory again after removal.
+
+At restart, check the full identity, length and digest of each retained
+commit, the complete unsettled suffix above line 4 and the checksum links. The
+serialized worker can leave one additional record awaiting a head update.
+Require that record's own prefix proof for a jump. A closed gate, facet closure
+or term fence rules out such unfinished writes. Finish interrupted removals under
+the durable head. Process clock readings expire at restart, so outstanding
+records are immediately eligible for upload.
+
+Keep a self-uploaded database in the finish roster until an owner notice
+covers it. A prefix proof can supply the predecessor checksum without
+supplying its page size. The partner still has to verify that size before
+publishing under section 6.3.
+
+**Local database cache**
+
+A node may save the following private receipt beside its cache after verifying
+and syncing a selected image. For its local filename, replace each slash in
+the database prefix with a hyphen and append `position`. Write a temporary file,
+sync it, replace the old receipt atomically and sync the directory.
+
+| Fields in order | Representation |
+| --- | --- |
+| Magic and boot session | `COWPOS01`, then the current boot UUID |
+| Bucket and owner | Format, cluster id, node id and registration epoch |
+| Serving database | Full database prefix, serving generation and term number |
+| Verified endpoint | Relative file name from section 2, exact LIST validator, file length, database checksum, page size and page count |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
+
+Each field before the digest is a separate LF-terminated line. Integers are
+unsigned decimal. The digest has no trailing LF. A receipt is usually a few
+hundred bytes. Above 64 KiB, or without a stable boot id, skip the optimization.
+A mismatch discards the hint. The returning owner must still match the endpoint
+to the new selected chain and verify the exclusive kernel reopen against the
+separately recorded WAL position. Only a recovered image already at the final
+endpoint can continue with that WAL cursor.
+
+For the physical cursor the node uses the same local prefix with the suffix
+`wal-cursor`. This second private receipt uses the same sync and replacement
+sequence. The kernel waits for the node's receipt before allowing a checkpoint.
+
+| Fields in order | Representation |
+| --- | --- |
+| Scope | The first nine LF-terminated lines above, with magic `COWWAL01` |
+| Storage id | 64 lowercase hexadecimal digits from the registered open |
+| Writer open id, last confirmed commit, database checksum | Three unsigned 64-bit big-endian words |
+| Page size and last frame number | Two unsigned 32-bit big-endian words |
+| End of WAL prefix | 16 bytes from the last frame header, both salts followed by both rolling checksums, or 16 zero bytes after full backfill |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
+
+After the scope come exactly 112 bytes, then the digest, without delimiters.
+The same 64 KiB ceiling applies. A normal cursor takes less than 1 KiB.
+The node checks the writer's position against the confirmed frames and
+database checksum. Only the same recorded commit may replace its frame
+number with zero after full backfill, before truncation. On restart the
+two receipts must agree on the original scope, commit, checksum and page
+size. A missing or mismatched pair forces replay. After exclusive reopen,
+verify the trimmed WAL again before accepting the writer's next frame.
+
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
 
 Before reusing a position or a cached image, apply any durable exclusion from section 4.1.
@@ -736,6 +1301,10 @@ checksum alone cannot prove it is current. Swapping two page images can preserve
 checksum. Before using cached checksums after recovery, verify each slot against the pages held at
 the same verified database position, or rebuild from those pages. If that image is unavailable,
 discard the cache and recover the image first.
+
+In the owner's local coverage index, a log name from section 2 takes
+69 bytes including LF. For 65,536 log entries the names and line endings
+take 4,521,984 bytes, excluding the stream line and digest.
 
 ## 8. File contents
 
@@ -770,8 +1339,39 @@ transition whenever they encounter it.
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
 - A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot or merged log is one object. The owner completes a multipart upload with `If-None-Match: *`. A replay or a competing completion cannot replace an existing object (section 12).
-- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object. Readers pin each range with `If-Match` and restart the file if the validator changes.
-- Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header's time is the wall-clock time of the file's last commit.
+- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object.
+- For each selected log or snapshot require the nonempty validator and
+  byte length from the listing that selected it. A missing value is a
+  storage error before replay. HEAD must agree with both and cannot fill
+  an omission. A different length under one validator is a storage error.
+  Pin each range to that validator with `If-Match`. For required reads,
+  each file key gets one restart per attempt. On the first validator change,
+  discard the file's staged bytes, obtain fresh evidence and read it again
+  from byte zero.
+  A second change of the same key ends the attempt with empty staging
+  and no publication. Never mix versions of a file.
+
+  During takeover, keep the names selected by the two agreeing listings.
+  On a validator change, list the exact name again for its length and
+  validator. Require HEAD to match both before restarting conditional
+  reads at byte zero. If the name is gone, end the attempt. The next
+  attempt starts with two new agreeing listings.
+
+  For an optional check of a local receipt, the first validator change
+  ends the check as a cache miss. Discard the staged bytes, leave the
+  logical receipt unchanged and grant no credit.
+
+  Keep each key's count through replay under the same answered cut, through
+  a restore lookup and within a merge pass. A later independent attempt
+  starts fresh. Ordinary traffic can reach the limit when cleanup and
+  delayed creates replace the same file twice during one attempt.
+
+  For example, let X change between ranges and again during its restarted
+  read while Y stays stable. The attempt fails with empty staging. Instead,
+  let X, Y and Z each change once during their reads and then stay stable.
+  Whether the changes occur in the order X, Y, Z or Z, Y, X, each file
+  gets its own restart and replay succeeds.
+- Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header carries the time recorded under section 4.1 for the file's last commit.
 - If the lookup after a conflict or a lost completion reply finds the exact file, that lookup establishes
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
   requests a discard of the parts for that key and upload id alone. Success or `NoSuchUpload` settles only
@@ -877,8 +1477,8 @@ Local files; the protocol and the tail log between owner and partners, which onl
 | Addition | How | Existing data |
 | --- | --- | --- |
 | Other intervals and thresholds | Configuration | Untouched |
-| More merge levels | One more level directory; reading does not look at levels | Untouched |
-| Small logs in another bucket, or an aggregation tier | Only the `log/0/` prefix goes elsewhere | Untouched |
+| More merge levels | Keep every merged log under `log1-`, including a merge of merged logs. Readers use its range and term. Older readers skip unknown prefixes. | Untouched |
+| Small logs in another bucket, or an aggregation tier | Only the `log0-` prefix goes elsewhere | Untouched |
 | Retention, restore to a point in time | Wait longer before deleting | Untouched |
 | Restoring single pages of a large database | The page index is in every file | Untouched |
 | Read replicas | Other nodes pull logs in name order | Untouched |
@@ -887,7 +1487,24 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ## 10. Deleting namespaces, retention, restore to a point in time
 
-- Emptying an object (`deleteAll`) is an ordinary write; a small snapshot remains.
+- Before `deleteAll()` clears a database, stop running descendants at once
+  and prevent any descendant from starting or being created during the
+  call. If either step is impossible, refuse the call before clearing.
+  The clear is an ordinary write under the snapshot rules in section 4.2.
+  On definite refusal of the write, reopen the subtree unchanged.
+  After the clear is confirmed, the owner creates deletion requests for
+  every stored descendant facet at every depth before completing any of
+  those deletions under section 2.1. Ancestors and siblings are untouched.
+  The call succeeds only after every `.deleted` is confirmed.
+  If a locally committed clear returns `NOT_CONFIRMED` (section 4.3),
+  the owner keeps the subtree closed while it holds that term and finishes
+  these steps when its confirmed position reaches that exact commit,
+  without a caller retry, a second clear or a change to the failed reply.
+  An uncertain deletion fails the call and leaves that number closed.
+  The owner can resume the deletions, and a retry completes them even on
+  an already empty database. If the owner loses the term or the process
+  stops after the clear but before a descendant's request is confirmed,
+  that facet can still open with its old data until the call is repeated.
 - Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
 - A partner stops accepting and acknowledging appends for a deleted namespace. Deletion is proven by
   the namespace mark or, for an id known to have been registered, a fresh read of the
@@ -947,7 +1564,14 @@ Local files; the protocol and the tail log between owner and partners, which onl
   the image used to resume. Verify the complete target image again before activation
   (bucket-format.md, section 9). An equal aggregate checksum can conceal exchanged
   page images. A mismatch or missing proof leaves the reserved target unserved.
-- Timestamp selection is inclusive. After checking the complete history, admit snapshots
+- Timestamp selection is inclusive. Use the owner's sample from section 4.1.
+  For example, SQLite publishes a single commit at 10. The owner settles it
+  at 30, or the notice is lost and recovery first verifies it at 30. In
+  either order a restore at 20 excludes the commit and one at 30 includes
+  it, given a retained one-commit log. The same holds if a sample at 10
+  was lost before flush and recovery first records 30 after proving the
+  commit stayed local. Recovery may instead discard that unconfirmed tail.
+  After checking the complete history, admit snapshots
   and logs whose last commit time is at or before the requested time. Select the
   highest eligible end by commit number and require an unbroken replay to it under
   section 3. If filtering leaves a gap on that path, fail the lookup. For three
@@ -961,6 +1585,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
   include an unconfirmed commit that the cut later excludes from the source.
   Its request never received an answer. The copy leaves the source unchanged and
   writes to a new namespace (bucket-format.md, section 9).
+- The destination's first file carries the time at which the restore writes it, not the source commit's time. Activation records that time in the database entry (bucket-format.md, section 4.1). Timestamp selection on the destination finds no point before the restore: a time request below the recorded time is refused, even when a later owner's file carries an earlier time or the first file is pruned.
 
 ## 11. Alarms
 
@@ -1010,7 +1635,25 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   that resolves dot segments, collapses empty segments or decodes the path twice fails
   storage acceptance. Check the remaining keys and upload ids through that endpoint
   after deleting a listed object or aborting an upload.
+
+  For each spelling in the acceptance check, report whether the product's
+  key builders can produce it. Every spelling they can produce must be stored
+  and read back literally. Test object creation and upload initiation separately.
+  For other spellings only, accept a repeatable refusal confined to that spelling
+  with 400 `InvalidArgument`, 400 `InvalidRequest` or 403 `SignatureDoesNotMatch`.
+  Record the code. The same operation must succeed on the ordinary controls
+  (`a/x` and `x`) before and after the refusal. Verify both inventories. A
+  refused request must create nothing and leave every neighbour intact.
+  Storing `a//x` as `a/x` fails even if the store reports success. Throttling,
+  authorization failures, transport errors and missing controls also fail.
 - A listing made after a create returned contains that object.
+- An object listing supplies each name with a nonempty validator and its
+  byte length. For storage acceptance, create a file of known length,
+  list it and compare both listed values with HEAD for that key. Require
+  the expected length and a matching validator usable for a conditional
+  range read. Reject the store if LIST omits either value, even when HEAD
+  returns both. A replacement between requests requires fresh evidence
+  under section 8 before replay.
 - Create-if-absent holds in one request up to the largest encoded small log the owner or a partner writes. The default limit is **68 MiB (71,303,168 bytes)**. At that size the first conditional write succeeds and a second under the same name fails without changing the object.
 - A ranged read with `If-Match` is refused once the object changed.
 - A listing returns names in byte order and can start after a given name. A repeated continuation token within a scan is a storage failure. Stop at the repeat, including a cycle across empty pages. For unfinished uploads compare the pair of key and upload id.
@@ -1018,18 +1661,68 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   starting at a saved continuation seeds its history with that token or pair.
   A restart without the earlier history cannot certify the preceding pages
   as part of a complete scan. Check each continuation before using its page.
-- A returned multipart marker pair gives the continuation in listing order. Treat
-  it as opaque. Storage acceptance tests both completion and abort of the named
-  upload between pages. A successful listing must enumerate every later upload
-  outstanding throughout the scan, including another id for the same key. An
-  omission fails acceptance. The store may explicitly reject continuation after
-  the named upload disappears. Record that error in the acceptance report. The
-  cleaner ends that pass and starts from the beginning on the next scheduled
-  pass, without retrying in between. Under churn, parts can remain longer.
+
+  For an object listing that keeps a continuation T across visits, report
+  a failed request using T and credit no page. Keep T if the reply was lost,
+  including a lost body after successful headers. If the store answered
+  with a failure, recheck ownership on the next visit and request the first
+  page of the same listing. If that too fails, keep T. A successful first
+  page establishes that the store rejected T, regardless of error code.
+  It ends the old pass and starts a new one with that page.
+
+  Discard the old token history and any partial object. The boundary is
+  the last name processed in the pass just replaced. Keep only that name
+  in memory and start at the beginning. Do not pause between pages until
+  the scan has passed that name or reached the end.
+
+  For alarm hints, a scheduling error cannot force a pause before that
+  boundary is passed. Repeated interruptions must not keep a later hint
+  waiting when a restart can reach it. For example, list A, B and a due C
+  on separate pages with a budget of one page per visit. The store rejects
+  the token after B. On a slow restart it rejects the token after A before
+  the scan passes B. A fast restart passes A at B and pauses. Repeat the
+  two rejections. This time the fast restart runs through C without
+  pausing at B. After the second interruption while catching up, continue
+  to the end despite the page budget or an earlier scheduling error.
+  A failed listing or loss of ownership can still stop it. Report
+  scheduling errors. Completing the pass restores the ordinary budget.
+  Check any repeated alarm wake against database zero (section 11).
+- On a truncated multipart page, pass the returned key marker and upload id
+  marker back together as an opaque cursor. Require a fresh, complete pair within the
+  prefix. Follow it even on an empty page or when it differs from the last
+  upload on the page. Use the pair only for continuation. Byte order
+  applies to the listed upload keys. The key in the next marker can move
+  backwards. For example, follow `(p/z, 1)` then `(p/a, 2)` on two empty
+  truncated pages under `p/`. With pairs P, Q, P, stop before using the
+  page that repeats P. A successful scan must include
+  every later upload outstanding throughout, including another id for the
+  same key and an upload for a later key. An omission fails acceptance.
+
+  The cleaner ends its pass on a continuation error. It starts from the
+  beginning on the next scheduled pass without retrying in between. Under
+  churn, parts can remain longer.
+
+  Storage acceptance tests completion and abort separately. For a pair
+  naming a returned upload A, confirm that continuation succeeds immediately
+  before removing A. Repeat the identical request after removal. If refused,
+  the probe must reproduce the refusal on a second attempt and record the
+  error code or its absence. Accept 400 `InvalidArgument`, 400 `InvalidRequest`
+  or any 404 only with these controls and a fresh scan showing that only A
+  disappeared. A 404 qualifies regardless of its code, including `NoSuchKey`
+  and `NoSuchBucket`. Report the continuation and fresh scan separately even
+  if the scan fails.
+
+  Refusal at a pair naming no returned upload fails acceptance. So does
+  refusal after advancing to a live upload B, even if a fresh scan
+  finds all survivors. A 401, 403, 429, 5xx, timeout or client guard failure
+  never qualifies as refusal due to disappearance.
 - Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 
-The storage check reports each of them once the acceptance additions of 0.7 are in.
+`coworkerd check storage` with `COWORKERD_CHECK_DATA_FORMAT=all` must report
+the evidence for each check (`node/storage-format-probe.c++`). Storage
+acceptance evaluates it for the bundled SeaweedFS and for RustFS
+(`tests/cluster/storage/format-probe.mjs`).
 
 ## 13. Not in 0.7
 

@@ -4,9 +4,18 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
-import { Cluster } from './cluster.mjs';
+import { cases, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
+import { ingressPlacementDefault } from './ingress-placement.mjs';
+import { heldSocketDrain } from './held-socket-drain.mjs';
+import { idleReopen } from './idle-reopen.mjs';
+import { assertReportedPosition } from './node-state-summary.mjs';
+import { outboundWorker } from './outbound-worker.mjs';
+import { Cluster, deploymentPosition } from './cluster.mjs';
+import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
+import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
+import { waitForTrialSession } from './websocket-resource-admission.mjs';
 
 const prefix = 'websocket-maximum-message-';
 const local = prefix + 'local';
@@ -17,17 +26,368 @@ const nodes = ['node-1', 'node-2', 'node-3'];
 
 beforeEach(t => { t.mock.method(console, 'log', () => {}); });
 
+test('cluster startup waits for a partner to list the owner before the first case', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'cluster-membership-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const [owner, partner, ingress] = nodes;
+  const cluster = new Cluster(directory, '', undefined, {
+    configureNode: node => node === ingress ? { durableObjects: { processes: 0 } } : {},
+  });
+  cluster.prepareImage = cluster.command = cluster.compose = cluster.refreshUrl = async () => {};
+  cluster.api = async () => ({ nodes: nodes.map(nodeId => ({ nodeId })) });
+  const members = nodes.map(nodeId => ({
+    nodeId, state: 'active', durableProcesses: nodeId === ingress ? 0 : 1,
+  }));
+  let ownerListed = false;
+  let partnerReads = 0;
+  cluster.state = async node => {
+    if (node === partner) {
+      if (++partnerReads === 1) {
+        return { membership: { members: members.filter(member => member.nodeId !== owner) } };
+      }
+      ownerListed = true;
+    }
+    return { membership: { members } };
+  };
+  await cluster.start();
+  assert.ok(ownerListed, 'API registration and the owner’s own listing are insufficient');
+});
+
+test('forwarding loops ignore only tasks that exited during enumeration', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'task-names-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cluster = new Cluster(dir);
+  cluster.state = async () => ({ server: { pid: 7 } });
+  cluster.compose = async args => {
+    assert.deepEqual(args.slice(0, 3), ['exec', '-T', 'node-1']);
+    assert.equal(args.at(-2), '/proc/7/task');
+    const result = spawnSync(args[3], [...args.slice(4, -2), dir, args.at(-1)], { encoding: 'utf8' });
+    if (result.status !== 0) throw new Error('task scan failed');
+    return result.stdout;
+  };
+  for (const [tid, name] of [[7, 'coworkerd'], [12, 'cow-ingress-0'], [14, 'cow-ingress-1']]) {
+    mkdirSync(join(dir, String(tid)));
+    writeFileSync(join(dir, String(tid), 'comm'), name + '\n');
+  }
+  // A listed name whose target is already gone at open time.
+  symlinkSync('gone', join(dir, '13'));
+  assert.equal(await cluster.forwardingLoopCount('node-1'), 2);
+  rmSync(join(dir, '12', 'comm'));
+  await assert.rejects(cluster.forwardingLoopCount('node-1'), /task scan failed/);
+  rmSync(join(dir, '12'), { recursive: true });
+  writeFileSync(join(dir, '14', 'comm'), 'cow-ingress-worker\n');
+  assert.equal(await cluster.forwardingLoopCount('node-1'), 0);
+  rmSync(join(dir, '7'), { recursive: true });
+  await assert.rejects(cluster.forwardingLoopCount('node-1'), /task scan failed/);
+});
+
+test('direct trial proposes the selected version against one exact tenant revision', async t => {
+  const revision = '9007199254740993';
+  const definitionHash = 'a'.repeat(64);
+  const contentHash = 'b'.repeat(64);
+  const tenant = { name: 'shop', path: '/v1/tenants/shop' };
+  const limits = { cpuMs: 100, memoryMiB: 128, subrequests: 0, d1Queries: 0 };
+  const app = { active: null, versions: { v1: { definitionHash } } };
+  const base = { tenantId: 'shop', revision, computation: 'a'.repeat(32), workers: { app } };
+  const cluster = {
+    urls: { threaded: 'http://threaded' },
+    async api(path) {
+      assert.equal(path, tenant.path + '/workers');
+      return { revision, workers: [{ workerId: 'shop/app', versions: [{ versionId: 'v1', definitionHash, contentHash }] }] };
+    },
+    async command(program, args) {
+      assert.deepEqual(args.slice(-2), ['shop', revision]);
+      return JSON.stringify(base);
+    },
+  };
+  t.mock.method(globalThis, 'fetch', async (url, { body, method, headers }) => {
+    assert.equal(url, 'http://threaded/__coworkerd/trial-load');
+    assert.equal(method, 'POST');
+    assert.equal(headers['content-type'], 'application/x-ndjson');
+    const active = { versionId: 'v1', definitionHash, limits };
+    assert.equal(body, `{"workerId":"shop/app","contentHash":"${contentHash}","revision":9007199254740993,"timeoutMs":5000}\n` +
+      JSON.stringify({ ...base, revision: '9007199254740994', workers: { app: { ...app, active } } }));
+    return new Response('{}');
+  });
+  const send = await directTrial(cluster, 'threaded', tenant, 'app', 'v1');
+  assert.equal((await send(limits)).status, 200);
+  app.versions.v1.definitionHash = 'c'.repeat(64);
+  await assert.rejects(directTrial(cluster, 'threaded', tenant, 'app', 'v1'), assert.AssertionError);
+});
+
+test('tenant change waits for the exact writer and the full fixture membership', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/example';
+  const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };
+  const complete = { confirmed: 3, unconfirmed: 0, complete: true, confirmedNodes: nodes.toReversed() };
+  const replies = [
+    { ...complete, complete: false },
+    { ...complete, confirmed: 2, unconfirmed: 1 },
+    { ...complete, confirmedNodes: ['node-1', 'node-2', 'other'] },
+    complete,
+  ];
+  const calls = [];
+  cluster.api = async (target, options) => {
+    calls.push([target, options]);
+    return options?.method === 'PATCH' ? { change } : replies.shift();
+  };
+  await cluster.grantPrivateNetwork({ path });
+  assert.deepEqual(calls[0], [path, { method: 'PATCH', body: { egress: { privateNetwork: true } } }]);
+  assert.deepEqual(calls.slice(1), Array(4).fill([path + '/deployment?writer=' + change.writer +
+    '&sequence=' + change.sequence, undefined]));
+  for (const bad of [null, { ...change, writer: 'wrong' }, { ...change, sequence: 1 },
+    { ...change, sequence: '0' }, { ...change, sequence: '18446744073709551616' }]) {
+    await assert.rejects(cluster.waitForChange(path, bad), { code: 'ERR_ASSERTION' });
+  }
+  assert.equal(calls.length, 5);
+});
+
+test('idle-reopen waits for the tenant creation receipt before the first trial', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/idle-reopen';
+  const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };
+  cluster.api = async (target, options) => {
+    assert.equal(options.method, 'POST');
+    if (target === '/v1/tenants') return { change };
+    assert.equal(target, path + '/credentials');
+    return { credential: 'test' };
+  };
+  const pending = new Error('creation still pending');
+  cluster.waitForChange = async (target, receipt) => {
+    assert.equal(target, path);
+    assert.deepEqual(receipt, change);
+    throw pending;
+  };
+  cluster.deploy = async () => assert.fail('deployed before creation was confirmed');
+  await assert.rejects(idleReopen(cluster), error => error === pending);
+});
+
+test('outbound and socket setup wait for each edited tenant using the PATCH receipt', async () => {
+  const cluster = new Cluster(tmpdir());
+  cluster.tenant = async name => ({ name, path: '/v1/tenants/' + name });
+  cluster.deploy = async () => {};
+  const seen = [];
+  const ready = new Error('setup finished before traffic');
+  let last;
+  cluster.api = async (path, { method }) => {
+    assert.equal(method, 'PATCH');
+    assert.equal(last, undefined, 'a second edit started before confirmation');
+    last = { writer: '0123456789abcdef', sequence: String(seen.length + 1) };
+    return { change: last };
+  };
+  cluster.waitForChange = async (path, change) => {
+    assert.ok(last, 'expected an edit before the wait');
+    assert.deepEqual(change, last);
+    last = undefined;
+    seen.push(path);
+    if (path === '/v1/tenants/outbound-second' || path === '/v1/tenants/socket-drain-normal') throw ready;
+  };
+  await assert.rejects(outboundWorker(cluster), error => error === ready);
+  await assert.rejects(heldSocketDrain(cluster, false), error => error === ready);
+  assert.deepEqual(seen, ['outbound-platform', 'outbound-platform', 'outbound-first', 'outbound-second',
+    'socket-drain-normal'].map(name => '/v1/tenants/' + name));
+});
+
+test('log delivery checks the limit receipt before the first request', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/tenant-log-delivery';
+  const change = { writer: '1234567890abcdef', sequence: '7' };
+  cluster.tenant = async name => ({ name, path });
+  cluster.deploy = async () => {};
+  const stop = new Error('stop before the first request');
+  cluster.api = async (target, options) => {
+    assert.equal(target, path + '/workers/worker');
+    assert.equal(options.method, 'PATCH');
+    assert.equal(options.body.limits.cpuMs, 100);
+    return { change };
+  };
+  cluster.waitForChange = async (target, receipt) => {
+    assert.equal(target, path);
+    assert.deepEqual(receipt, change);
+    throw stop;
+  };
+  await assert.rejects(tenantLogDelivery(cluster), error => error === stop);
+});
+
+test('a bounded change wait still requires the whole fixture', async () => {
+  const cluster = new Cluster(tmpdir());
+  cluster.api = async () => ({ complete: true, confirmed: 2, unconfirmed: 0, confirmedNodes: nodes.slice(0, 2) });
+  await assert.rejects(cluster.waitForChange('/v1/tenants/shop',
+    { writer: '1234567890abcdef', sequence: '7' }, { timeout: 0, interval: 0 }), /within 0 ms/);
+});
+
+test('the last known summary must cover this writer even above the safe integer range', () => {
+  const writer = '0123456789abcdef';
+  const sequence = '9007199254740993';
+  const check = through => assertReportedPosition({
+    nodeId: 'node-1', storage: { appliedTenantsRevision: null },
+    deployment: { progress: { coverage: 'loaded', through } },
+  }, writer, sequence);
+  check({ [writer]: sequence });
+  check({ [writer]: '9007199254740994' });
+  assert.throws(() => check({ [writer]: '9007199254740992' }), /behind/);
+  assert.throws(() => check({ fedcba9876543210: sequence }), /missing position/);
+});
+
+test('a no-wait storage deployment retains its writer position without inferring confirmation', () => {
+  assert.deepEqual(deploymentPosition('deployed beta/app v2 (active)\n  published (writer 0123456789abcdef, sequence 9007199254740993)\n'),
+    { writer: '0123456789abcdef', sequence: '9007199254740993' });
+  assert.equal(deploymentPosition('  published (writer 0123456789abcdef, sequence 0)'), undefined);
+  assert.equal(deploymentPosition('  served by 3 nodes (tenant index revision 42)'), undefined);
+});
+
+test('tenant change uses the position confirmed by cowctl deploy', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'deployment-position-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const cluster = new Cluster(directory);
+  const tenant = { name: 'example' };
+  cluster.runCowctl = async () => 'deployed example/app v1 (active)\n' +
+    '  confirmed by 1 node (writer 0123456789abcdef, sequence 42) in 0.2 s';
+  assert.deepEqual(await cluster.deploy(tenant, 'app', 'export default {}'),
+    { writer: '0123456789abcdef', sequence: '42' });
+  cluster.runCowctl = async () => '  deployment unconfirmed after 15 s (the change is made)';
+  assert.equal(await cluster.deploy(tenant, 'app', 'export default {}'), undefined);
+});
+
 // Record the real project selection and callbacks without starting any daemons.
 // A single shard excludes archive-only repetitions.
-async function projects(...args) {
+function projects(...args) {
+  return recordProjects(args.length ? args : ['--shard', '1/1']);
+}
+
+async function recordProjects(args) {
   const starts = [];
-  await main(['kernel', ...(args.length ? args : ['--shard', '1/1'])],
+  await main(['kernel', ...args],
     async (selected, kernel, signal, options, freshAfterFailure) => {
       starts.push({ selected, options, freshAfterFailure, names: selected.map(([name]) => name) });
       return 0;
     });
   return starts;
 }
+
+test('the named partition leaves the third node and the bucket available', async () => {
+  const name = 'partition-quorum';
+  assert.ok(!(await projects()).some(p => p.names.includes(name)));
+  const named = await projects(name);
+  assert.deepEqual(named.map(p => p.names), [[name]]);
+  const { options } = named[0];
+  const cluster = new Cluster('project', 'kernel', new AbortController().signal, options);
+  assert.deepEqual(cluster.nodes, nodes);
+  assert.equal(options.nodeComposeResources.cpus, 2);
+  const config = options.configureNode('node-1');
+  assert.equal(config.advertisedAddress, 'peer-link:18001');
+  assert.equal(config.durableObjects, undefined);
+  assert.equal(config.storage, undefined);
+  const args = cluster.composeArgs(['up']);
+  const files = args.flatMap((arg, i) => arg === '-f' ? [args[i + 1]] : []);
+  assert.match(files[1], /peer-link\.yml$/);
+  assert.match(files[2], /partition-bucket\.yml$/);
+  assert.equal(files[3], cluster.override);
+});
+
+test('first-smoke runs only by name in its own single-node project with observed trial and storage', async () => {
+  assert.ok(!(await projects()).some(p => p.names.includes('first-smoke')));
+  const named = await projects('first-smoke');
+  assert.deepEqual(named.map(p => p.names), [['first-smoke']]);
+  const { options } = named[0];
+  assert.equal(options.singleNode, true);
+  assert.match(options.composeOverlay, /first-smoke\.yml$/);
+  const config = options.configureNode('node-1');
+  assert.equal(config.advertisedAddress, 'smoke-relay:8934');
+  assert.equal(config.storage.endpoint, 'http://smoke-relay:8335');
+});
+
+test('the regular project checks the database release before other SQL work and kills the owner last', async () => {
+  const release = 'durable-threaded-database-release';
+  const expected = [
+    ['ingress-placement-default', ingressPlacementDefault],
+    [release, threadedDatabaseRelease],
+    ...Object.entries(cases),
+  ];
+  assert.ok(!Object.hasOwn(cases, release), 'the kernel profiler keeps its original workloads');
+  assert.equal(expected.at(-1)[0], 'durable-takeover');
+  for (const starts of [await recordProjects([]), await projects()]) {
+    const regular = starts.filter(p => p.names.includes(release) || p.names.includes('ingress-placement-default'));
+    assert.deepEqual(regular.map(p => p.selected), [expected]);
+    assert.equal(regular[0].options, undefined);
+  }
+  const named = await projects(release);
+  assert.deepEqual(named.map(p => p.selected), [[[release, threadedDatabaseRelease]]]);
+  assert.equal(named[0].options, undefined);
+});
+
+test('WebSocket resource projects trace trial sessions and disable later load checks', async () => {
+  for (const resource of ['memory', 'descriptors']) {
+    const name = 'websocket-admission-' + resource;
+    for (const starts of [await projects(), await projects(name)]) {
+      const matching = starts.filter(p => p.names.includes(name));
+      assert.deepEqual(matching.map(p => p.names), [[name]]);
+      const { options } = matching[0];
+      const config = options.configureNode(nodes[0]);
+      assert.equal(config.loadCheck, false);
+      assert.equal(config.processPool.ordinaryCopyLingerMs, 1000);
+      assert.equal(options.nodeEnvironment(nodes[0]).COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST, '1');
+    }
+  }
+});
+
+test('trial drain charges the first read and all polls to the same deadline', async t => {
+  const trace = '[native-shared-test] {"kind":"trial","session":7}';
+  const drain = '[native-shared-drain-test] notified ordinary generation=1 session=7';
+  const timeouts = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    timeouts.push(ms);
+    return new AbortController().signal;
+  });
+  let read;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const native = read();
+    return Response.json({ processes: {
+      configuration: { ordinaryCopyLingerMs: 1000 }, invocationDescriptors: { native },
+    } });
+  });
+
+  async function check(replies, expected, failure, logsAvailable = true) {
+    let time = 0;
+    let logReads = 0;
+    timeouts.length = 0;
+    read = () => {
+      const [elapsed, result] = replies.shift();
+      time += elapsed;
+      if (result instanceof Error) throw result;
+      return result;
+    };
+    const cluster = Object.create(Cluster.prototype);
+    cluster.urls = { 'node-1': 'http://node-1' };
+    cluster.compose = async (_args, options) => {
+      ++logReads;
+      assert.equal(options.timeout, 2000);
+      if (!logsAvailable) throw new Error('logs offline');
+      return ['unrelated', trace, drain].join('\n');
+    };
+    const wait = waitForTrialSession(cluster, 'node-1', { now: () => time, sleep: ms => { time += ms; } });
+    if (failure) {
+      await assert.rejects(wait, error => {
+        assert.match(error.message, failure);
+        const sessions = JSON.parse(error.message.split('session trace: ')[1]);
+        assert.deepEqual(sessions, logsAvailable ? [trace, drain] : ['session trace unavailable: logs offline']);
+        return true;
+      });
+    } else {
+      await wait;
+    }
+    assert.equal(logReads, failure ? 1 : 0);
+    assert.deepEqual(timeouts, expected);
+    assert.equal(replies.length, 0);
+  }
+
+  await check([[0, 0]], [3000]);
+  await check([[10, 1], [20, 0]], [3000, 2940]);
+  await check([[3250, 0]], [3000], /within 3000 ms.*native descriptors: 0/);
+  await check([[2900, 1], [2000, 0]], [3000, 50], /within 3000 ms.*native descriptors: 0/);
+  await check([[3000, new Error('read timeout')]], [3000], /read timeout.*native descriptors: unavailable/);
+  await check([[2900, 1], [30, 1]], [3000, 50], /within 3000 ms.*native descriptors: 1/, false);
+});
 
 test('maximum messages share only the two ingress-placement routes', async () => {
   const routes = (await projects()).filter(({ names }) => names.some(name => name.startsWith(prefix)));
@@ -43,6 +403,27 @@ test('maximum messages share only the two ingress-placement routes', async () =>
       });
     }
     assert.deepEqual(options.nodeComposeResources, { cpus: 2, mem_limit: '4g', memswap_limit: '4g' });
+  }
+});
+
+test('local placement runs first and log delivery runs last on one single-node project', async () => {
+  const pair = [['websocket-local-placement', webSocketLocalPlacement], ['tenant-log-delivery', tenantLogDelivery]];
+  const names = pair.map(([name]) => name);
+  const shared = (await projects()).filter(p => p.names.some(name => names.includes(name)));
+  assert.deepEqual(shared.map(p => p.selected), [pair]);
+  assert.equal(shared[0].freshAfterFailure, true);
+  const runs = [shared[0]];
+  for (const entry of pair) {
+    const named = await projects(entry[0]);
+    assert.deepEqual(named.map(p => p.selected), [[entry]]);
+    runs.push(named[0]);
+  }
+  for (const { options } of runs) {
+    const { configureNode, ...rest } = options;
+    assert.deepEqual(rest, { singleNode: true });
+    assert.deepEqual(configureNode('node-1'), {
+      ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+    });
   }
 });
 
@@ -262,7 +643,7 @@ test('busy project recovery preserves all outcomes and requires successful teard
 
 test('every shard count partitions whole projects by load in registration order', async () => {
   const weights = new Map([
-    ['ingress-placement-default', 6], ['native-session-working-set', 4],
+    ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9],
   ]);
   const all = (await projects()).map(p => p.names);

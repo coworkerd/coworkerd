@@ -9,10 +9,8 @@ const workerSource = `export default { fetch(request, env, ctx) {
   ctx.waitUntil((async () => {
     await scheduler.wait(75);
     console.log('delivery:' + mode + ':' + id);
-    if (mode === 'cancel') {
-      await scheduler.wait(2000);
-      for (;;) {}
-    }
+    // The CPU limit ends this invocation while its line is still queued.
+    if (mode === 'cancel') for (;;) {}
   })());
   return new Response('done', { headers: { 'x-log-invocation': id } });
 } };`;
@@ -31,15 +29,11 @@ export async function tenantLogDelivery(cluster) {
   };
 
   await cluster.deploy(tenant, 'worker', workerSource);
-  await cluster.api(`${tenant.path}/workers/worker`, {
+  const { change } = await cluster.api(`${tenant.path}/workers/worker`, {
     token: tenant.token, method: 'PATCH', body: { limits: { cpuMs: 100 } },
   });
-  await eventually('the log delivery Worker has applied its CPU limit', async () => {
-    const status = await cluster.api('/v1/status');
-    const state = await cluster.state(node);
-    assert.equal(String(state.storage.appliedTenantsRevision), String(status.storage.tenantsRevision));
-    await ready();
-  });
+  await cluster.waitForChange(tenant.path, change);
+  await eventually('the log delivery Worker is ready with its CPU limit', ready);
 
   // Intercept only this Worker's log POSTs inside the disposable test cluster.
   const proxy = cluster.project + '-log-source';
@@ -62,7 +56,7 @@ export async function tenantLogDelivery(cluster) {
     await eventually('the tenant log source proxy is ready', async () => {
       assert.match(await proxyLogs(), /^ready$/m);
     }, { timeout: 5000 });
-    for (const mode of ['delayed', 'bounded', 'cancel']) {
+    for (const mode of ['delayed', 'stalled', 'cancel']) {
       const before = await processState();
       const response = await fetchMode(mode);
       assert.equal(response.status, 200);
@@ -93,27 +87,47 @@ export async function tenantLogDelivery(cluster) {
         continue;
       }
 
-      if (mode === 'bounded') {
-        await eventually('the ordinary context remains active during the held POST', async () => {
-          assert.ok(residentWorker(await processState())?.active > 0);
-        }, { timeout: 4000, interval: 100 });
+      if (mode === 'cancel') {
+        // The node answers this post only after the CPU limit has ended the invocation.
+        await eventually('the CPU limit ends the invocation while its log POST is held', async () => {
+          const process = await processState();
+          assert.equal(process.generation, before.generation);
+          assert.equal(process.pid, before.pid);
+          assert.equal(process.cpuTerminatedRequests, before.cpuTerminatedRequests + 1);
+          assert.equal(residentWorker(process)?.active ?? 0, 0);
+        }, { timeout: 3000, interval: 100 });
+        await cluster.command('docker', ['kill', '--signal', 'SIGUSR2', proxy]);
+        await observe('forwarded', 3000);
+        await eventually('the line written before the CPU limit becomes visible to the tenant', async () => {
+          const reply = await logs();
+          const rows = reply.lines.filter(row => row.message === marker);
+          assert.equal(rows.length, 1);
+          assert.equal(rows[0].processId, before.processId);
+          assert.equal(rows[0].workerId, workerId);
+        });
+        console.log(`Tenant log ${invocationId} arrived after the CPU limit ended its invocation`);
+        continue;
       }
-      const closed = await observe('closed', mode === 'bounded' ? 36000 : 8000);
+
+      // A stalled log endpoint holds neither the invocation's context nor its process: the
+      // runtime returns the context at once and drops the line when its post times out.
+      await eventually('the context returns while the log POST is still held', async () => {
+        assert.equal(residentWorker(await processState())?.active ?? 0, 0);
+        const rows = await proxyRows();
+        assert.ok(!rows.some(row => row.event === 'closed' && row.invocationId === invocationId));
+      }, { timeout: 3000, interval: 100 });
+      const closed = await observe('closed', 8000);
       const elapsedMs = closed.atMs - held.atMs;
-      if (mode === 'bounded') {
-        assert.ok(elapsedMs >= 25_000 && elapsedMs <= 35_000, `response drain closed at ${elapsedMs} ms`);
-      } else {
-        assert.ok(elapsedMs >= 1000 && elapsedMs < 8000, `CPU cancellation closed at ${elapsedMs} ms`);
-      }
-      await eventually(`${mode} returns the context on the same process generation`, async () => {
+      assert.ok(elapsedMs >= 3000 && elapsedMs < 8000, `stalled log POST closed at ${elapsedMs} ms`);
+      await eventually('the stalled post leaves the same process generation', async () => {
         const process = await processState();
         assert.equal(process.generation, before.generation);
         assert.equal(process.pid, before.pid);
         assert.equal(residentWorker(process)?.active ?? 0, 0);
-        assert.equal(process.cpuTerminatedRequests, before.cpuTerminatedRequests + Number(mode === 'cancel'));
+        assert.equal(process.cpuTerminatedRequests, before.cpuTerminatedRequests);
       }, { timeout: 5000, interval: 100 });
       assert.ok(!(await logs()).lines.some(row => row.message === marker));
-      console.log(`${mode} tenant log ${invocationId} closed after ${elapsedMs.toFixed(0)} ms`);
+      console.log(`Stalled tenant log ${invocationId} closed after ${elapsedMs.toFixed(0)} ms`);
     }
     await ready();
   } finally {

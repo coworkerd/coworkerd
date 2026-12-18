@@ -37,7 +37,7 @@ It does not send JavaScript RPC calls.
 The disposable role defaults to four home loops, capped by the startup thread limit, and 64 roots per
 copy. Cold placement closes at 64 MiB or 3000 ms busy time in a four-second window. The per-object
 waiting mailbox defaults to 512 events/2 MiB. Reservations keep 256 descriptors for process control and charge five per
-created home, then charge 16 KiB/four descriptors per root and 4 KiB/one descriptor per event plus
+created home, then charge 16 KiB/seven descriptors per root and 4 KiB/one descriptor per event plus
 declared waiting bytes. Facets reserve their own metadata and descriptors. The capacity, queue,
 pressure and overlap measurements in PR #43 cover these reservation costs. Actual body execution
 remains subject to the copy/process memory limits.
@@ -53,6 +53,11 @@ The fixture varies the home ceiling via `durableObjects.maxHomes` and the placem
 `COWORKERD_DO_TEST_MAILBOX_BYTES`. `COWORKERD_DO_TEST_PLACEMENT_BYTES` and
 `COWORKERD_DO_TEST_BUSY_MS` control placement, and `COWORKERD_DO_TEST_FD_HEADROOM` sets the
 descriptor headroom before accounting for the home loops. These settings apply to disposable runs.
+
+The `shared-application-fenced` mode needs the kernel's ordinary test child
+(`//src/workerd/threaded:coworkerd-threaded-ordinary-test`) as the second argument: the published child ignores
+its fence gate. One receiving loop carries a held upload and a call that is then refused as fenced on the same
+session. The retry must run on another owner, and the upload must still complete.
 
 On Linux, run `node node/threaded-durable-launch.test.mjs "$NODE" "$KERNEL_DIR/coworkerd-threaded" measure 4 64`
 to fill one durable child with four copies of 64 real objects each. The tool checks the next object's admission after an idle retirement
@@ -95,12 +100,18 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { pinnedIngress } from '../tests/cluster/pinned-ingress.mjs';
+import { fencedBesideUpload, servedBeside } from './native-receipt-checks.mjs';
 
 const [nodeBinary, threaded, scenario, homeArg = '8', treeArg = '64', busyArg = '3000'] = process.argv.slice(2);
 const measure = scenario === 'measure';
 const httpLifecycle = scenario === 'http';
 const homeReservation = scenario === 'home-reservation';
 const homeResource = scenario === 'home-resource';
+// DurableStorage::TREE_DESCRIPTORS includes the writer and pinned reader
+// (main file and WAL each), shared SHM, WAL shipping and the facet index.
+const treeDescriptors = 7;
+// Leave room for the seventh tree and event, but not its five-descriptor home.
+const homeResourceBudget = 6 * (5 + treeDescriptors + 1) + treeDescriptors + 1;
 const warmCopies = scenario === 'warm-copies';
 const events = scenario === 'events';
 const rpcCpu = scenario === 'rpc-cpu-events';
@@ -168,13 +179,15 @@ const env = {
   ...(sharedApplication || coldRegistration || registrationCapacity
     ? { COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedWireBounds ? { COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST: '1' } : {}),
-  ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
+  // One receiving loop keeps every connection on one native session per route,
+  // so the fenced call shares the held upload's session.
+  ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate, COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' } : {}),
   ...(sharedRetire || plannedRotation || coldPlacement
     ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
   ...(coldPlacement ? { COWORKERD_DO_TEST_TREES_PER_COPY: '2' } : {}),
   ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
-  ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
+  ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: String(512 - homeResourceBudget) } : {}),
   ...(registrationCapacity ? { COWORKERD_DO_TEST_FD_HEADROOM: '506' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
   ...(openRefusals ? { COWORKERD_DO_TEST_LIFECYCLE_DIR: join(scratch, 'lifecycle') } : {}),
@@ -1564,14 +1577,20 @@ fixtureRun: try {
       const warmDurableSessions = role === 'durable' && sharedExitRole
         ? await durableSessionCount(port, token, processInfo) : undefined;
       let subsequentInstance = first.instance;
-      let subsequentSession = completed[0].session;
+      let subsequent = completed[0];
       let reselected;
       const abort = new AbortController();
       let finished = false;
       let heldOutcome;
-      const upload = new ReadableStream({start: stream => stream.enqueue(new Uint8Array(8192))});
+      let uploadBody;
+      let uploaded = false;
+      const upload = new ReadableStream({start: stream => {
+        uploadBody = stream;
+        stream.enqueue(new Uint8Array(8192));
+      }});
       const pending = fetch(`${url}&hold&marker=held`, {
         method: 'POST', body: upload, duplex: 'half', signal: abort.signal,
+        headers: {'x-placement-call-id': `${role}-held`},
       }).then(response => {
         heldOutcome = response.status;
         return response;
@@ -1582,8 +1601,9 @@ fixtureRun: try {
       pending.catch(() => {});
       try {
         let progressed;
-        for (let attempt = 1, until = performance.now() + 1500; performance.now() < until; ++attempt) {
-          progressed = await request(`beside-held-upload-${attempt}`);
+        let besideCalls = 0;
+        for (const until = performance.now() + 1500; performance.now() < until;) {
+          progressed = await request(`beside-held-upload-${++besideCalls}`);
           if (progressed.held > 0) break;
           await delay(10);
         }
@@ -1595,31 +1615,36 @@ fixtureRun: try {
         assert.ok(progressed.held > 0 && !finished,
           JSON.stringify({reason: 'the small call must finish during the suspended upload', progressed, finished, heldOutcome}));
         assert.equal(progressed.instance, first.instance);
-        assert.equal(receipts(role).at(-1).session, completed[0].session);
+        // The upload and the small calls reach the node in either order and may travel on
+        // different sessions: the guarantee is the owner and generation that prepare them.
+        const during = await observe(() => {
+          const seen = receipts(role).slice(start + completed.length);
+          return seen.length >= besideCalls + 1 && seen;
+        }, `${role} receipts during the held upload`);
+        servedBeside(during, completed[0], `\n${sharedDiagnostics}`);
         if (role === 'ordinary' && sharedFence) {
-          const last = receipts(role).at(-1);
+          const {owner, generation} = completed[0];
+          const held = await ordinaryEntry('ordinary-held');
+          const heldReceipt = await observe(() => receipts(role).find(open => open.invocationId === held.invocationId),
+            'held upload receipt');
           await writeFile(`${ordinaryGate}.shared-fence`, '');
           const replacement = await request('after-fenced');
           const entry = await ordinaryEntry('ordinary-after-fenced');
-          const accepted = await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
+          await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
             'replacement application receipt');
-          const attempts = forInvocation(accepted.invocationId);
-          assert.deepEqual(attempts.map(open => open.phase), ['submitted', 'fenced', 'submitted', 'prepared']);
-          const fenced = attempts[1];
-          assert.deepEqual(attempts[0], {...fenced, phase: 'submitted'});
-          assert.deepEqual(attempts[2], {...accepted, phase: 'submitted'});
-          assert.equal(fenced.generation, last.generation);
-          assert.equal(fenced.owner, last.owner);
-          assert.equal(fenced.session, last.session);
-          assert.equal(fenced.sequence, last.sequence + 1);
-          assert.equal(accepted.generation, last.generation);
-          assert.notEqual(accepted.owner, last.owner);
-          assert.notEqual(accepted.session, last.session);
-          assert.equal(accepted.sequence, 1);
           assert.equal(finished, false, 'reselection must leave the prior session’s other invocation alive');
+          uploadBody.close();
+          uploaded = true;
+          const timeout = setTimeout(() => abort.abort(), 5000);
+          const done = await pending.finally(() => clearTimeout(timeout));
+          const text = await done.text();
+          assert.equal(done.status, 200, text + diagnostics);
+          assert.deepEqual(JSON.parse(text), {marker: 'held', entries: 1, held: 0, instance: first.instance});
+          const {fenced, accepted} = fencedBesideUpload(opens(), {upload: heldReceipt, invocationId: entry.invocationId});
+          assert.deepEqual([fenced.owner, fenced.generation], [owner, generation]);
           subsequentInstance = replacement.instance;
-          subsequentSession = accepted.session;
-          reselected = {generation: last.generation, fenced, accepted, handlerEntries: replacement.entries};
+          subsequent = accepted;
+          reselected = {generation, fenced, accepted, handlerEntries: replacement.entries};
         }
         if (durableDescriptors !== undefined) {
           const active = await readAdmission(socketPath);
@@ -1629,12 +1654,14 @@ fixtureRun: try {
           assert.equal(active.reservedDescriptors, durableDescriptors + extraSessions);
         }
       } finally {
-        abort.abort();
+        if (!uploaded) abort.abort();
       }
-      await assert.rejects(pending, {name: 'AbortError'});
+      if (!uploaded) await assert.rejects(pending, {name: 'AbortError'});
+      const settled = receipts(role).length;
       const after = await request('after-cancel');
       assert.equal(after.instance, subsequentInstance);
-      assert.equal(receipts(role).at(-1).session, subsequentSession);
+      const afterCancel = await observe(() => receipts(role)[settled], `${role} receipt after the held upload`);
+      assert.deepEqual([afterCancel.owner, afterCancel.generation], [subsequent.owner, subsequent.generation]);
       let sharedTrees;
       if (role === 'durable') {
         const transports = () => {
@@ -2143,7 +2170,7 @@ fixtureRun: try {
       assert.equal(bounded.lastHomeRefusal, homeResource ? 'home-descriptors' : 'home-ceiling');
       if (homeResource) {
         assert.equal(bounded.maxHomes, empty.maxHomes);
-        assert.equal(bounded.descriptorBudget, 65);
+        assert.equal(bounded.descriptorBudget, homeResourceBudget);
       }
     } finally {
       for (const socket of keep) socket.destroy();
@@ -2571,7 +2598,7 @@ fixtureRun: try {
     assert.equal(drained.running, 0);
     const drainedSessions = await additionalSessionReservations(drained);
     assert.equal(drained.reservedBytes, quiet.reservedBytes + drainedSessions * bytesPerSession + 16 * 1024);
-    assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + drainedSessions + 4);
+    assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + drainedSessions + treeDescriptors);
     assert.equal(drained.actorResets, 0);
     assert.equal(drained.isolateResets, 0);
     const current = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
@@ -2797,7 +2824,7 @@ fixtureRun: try {
       assert.equal(reserved.trees, Math.ceil(accepted / 4));
       assert.equal(reserved.waiting, accepted);
       assert.equal(reserved.waitingBytes, accepted * 16384);
-      assert.equal(reserved.reservedDescriptors, reserved.trees * 4 + accepted);
+      assert.equal(reserved.reservedDescriptors, reserved.trees * treeDescriptors + accepted);
       assert.equal(reserved.reservedBytes, reserved.trees * 16384 + accepted * 20480);
       full = await readProcessResources(processInfo.pid);
       if (queueLimit) {
@@ -2808,7 +2835,7 @@ fixtureRun: try {
         assert.equal(maxFiles, 512);
         assert.equal(Number(hard), 512);
         const remaining = maxFiles - 256 - reserved.homeReservedDescriptors - reserved.reservedDescriptors;
-        assert.ok(remaining >= 0 && remaining < (accepted % 4 === 0 ? 5 : 1));
+        assert.ok(remaining >= 0 && remaining < (accepted % 4 === 0 ? treeDescriptors + 1 : 1));
         assert.ok(full.descriptors <= maxFiles - 256, 'fixed descriptor headroom consumed');
       } else if (queueMemory) {
         assert.ok(refused, 'memory reservation ceiling was not reached');

@@ -1,6 +1,7 @@
 #include "credentials.h"
 
 #include "json.h"
+#include "state/number-tokens.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -8,6 +9,7 @@
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <charconv>
 #include <set>
 
@@ -100,8 +102,11 @@ std::string_view joinSurrogates(std::string_view bytes, std::string& joined) {
   return joined;
 }
 
+// Section 10: each defined field occurs once, even with equal values.
+// Unknown fields are ignored, even repeated ones. Compare the version token
+// before rounding: 1.0 and 1e0 are 1, 1.00000000000000001 is not.
 template <typename T, typename Read>
-std::optional<T> decode(std::string_view bytes, Read read) {
+std::optional<T> decode(std::string_view bytes, std::initializer_list<std::string_view> defined, Read read) {
   try {
     std::string joined;
     bytes = joinSurrogates(bytes, joined);
@@ -112,11 +117,12 @@ std::optional<T> decode(std::string_view bytes, Read read) {
     auto object = root.asReader();
     std::set<std::string_view> names;
     for (auto field : object.getObject()) {
-      auto name = field.getName();
-      if (!names.emplace(name.begin(), name.size()).second) return std::nullopt;
+      std::string_view name(field.getName().begin(), field.getName().size());
+      if (std::ranges::find(defined, name) != defined.end() && !names.insert(name).second) return std::nullopt;
     }
     auto version = json::field(object, "format");
-    if (!version.isNumber() || version.getNumber() != 1) return std::nullopt;
+    if (!version.isNumber() || state::exactInteger(state::NumberTokens(bytes, object)(version)) != 1)
+      return std::nullopt;
     auto result = read(object);
     if (!tenant(result.tenantId) || !hex(result.keyId, 16)) return std::nullopt;
     return result;
@@ -168,7 +174,8 @@ std::string encodeCredential(const Credential& record) {
 }
 
 std::optional<Credential> decodeCredential(std::string_view bytes) {
-  return decode<Credential>(bytes, [](Json::Reader object) {
+  return decode<Credential>(bytes, {"format", "tenantId", "keyId", "scope", "secretHash", "description",
+      "createdUnixMs", "expiresUnixMs"}, [](Json::Reader object) {
     Credential record{text(object, "tenantId"), text(object, "keyId"), text(object, "scope"),
         text(object, "secretHash"), text(object, "description"), timestamp(object, "createdUnixMs"),
         timestamp(object, "expiresUnixMs")};
@@ -183,7 +190,7 @@ std::string encodeRevocation(const Revocation& mark) {
 }
 
 std::optional<Revocation> decodeRevocation(std::string_view bytes) {
-  return decode<Revocation>(bytes, [](Json::Reader object) {
+  return decode<Revocation>(bytes, {"format", "tenantId", "keyId", "revokedUnixMs"}, [](Json::Reader object) {
     return Revocation{text(object, "tenantId"), text(object, "keyId"), timestamp(object, "revokedUnixMs")};
   });
 }
@@ -265,15 +272,26 @@ kj::Promise<std::optional<CredentialIdentity>> authenticateCredential(Credential
   });
 }
 
-kj::Promise<void> revoke(CredentialStore& store, Revocation mark) {
+kj::Promise<std::optional<RevocationResult>> revokeWithResult(CredentialStore& store, Revocation mark) {
   KJ_REQUIRE(tenant(mark.tenantId) && hex(mark.keyId, 16), "invalid credential identity");
   CredentialKey key{mark.tenantId, mark.keyId, false};
   auto record = co_await store.read(key);
-  KJ_REQUIRE(record.has_value() && matches(*record, key), "credential not found");
+  if (!record) co_return std::nullopt;
+  requireStorage(matches(*record, key), "mismatched credential");
   key.revoked = true;
-  if (co_await store.revoked(key)) co_return;
+  if (auto previous = co_await checkedMark(store, key))
+    co_return RevocationResult{std::move(*previous), true};
+  auto proposed = mark.revokedUnixMs;
   co_await store.revokeOnce(std::move(mark));
-  requireStorage(co_await store.revoked(key), "unconfirmed credential revocation");
+  auto confirmed = co_await checkedMark(store, key);
+  requireStorage(confirmed.has_value(), "unconfirmed credential revocation");
+  bool unchanged = confirmed->revokedUnixMs != proposed;
+  co_return RevocationResult{std::move(*confirmed), unchanged};
+}
+
+kj::Promise<void> revoke(CredentialStore& store, Revocation mark) {
+  auto result = co_await revokeWithResult(store, std::move(mark));
+  KJ_REQUIRE(result.has_value(), "credential not found");
 }
 
 kj::Promise<CredentialPage> listCredentials(CredentialStore& store, std::string tenantId,

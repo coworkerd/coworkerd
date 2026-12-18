@@ -2,7 +2,6 @@
 // API and, as its internal subcommand `tool`, the deployment tool.
 #include "config.h"
 #include "control.h"
-#include "database-time-travel.h"
 #include "deployment.h"
 #include "json.h"
 #include "log-cleaning.h"
@@ -10,6 +9,20 @@
 #include "object-store.h"
 #include "object-state.h"
 #include "sql-http-cancellation.h"
+#include "state/bucket-removal.h"
+#include "state/periodic-maintenance.h"
+#include "state/control-admission.h"
+#include "state/deployment-input.h"
+#include "state/worker-requests.h"
+#include "state/worker-upload.h"
+#include "state/credential-requests.h"
+#include "state/deployment-status.h"
+#include "state/inventory-requests.h"
+#include "state/namespace-requests.h"
+#include "state/restore-requests.h"
+#include "state/tenant-patch.h"
+#include "state/usage-response.h"
+#include "state/usage-retention.h"
 #include "support.h"
 #include "shutdown-signals.h"
 
@@ -181,15 +194,13 @@ int runDrainTool(int argc, char** argv) {
 }
 
 // ---- The control plane (/v1 by tenant): `coworkerd-apiserver --config FILE` ----
-// The API of docs/control-plane-api.md section 2, in front of the deployment tool's own operations
-// (deployment-tool.c++) and the tenants, credentials and usage (tenants.c++). The configuration file names the object
+// The API of docs/control-plane-api.md section 2. The configuration file names the object
 // store with the deploy identity (storage), the administrator's credential
 // (control.adminCredential or COWORKERD_ADMIN_CREDENTIAL, required), the nodes' management token (management.token
 // or COWORKERD_MANAGEMENT_TOKEN: what this sends to the nodes' trial, state and log endpoints) and
 // control.listenAddress (default 0.0.0.0:8940). Every /v1/ request takes `Authorization: Bearer <credential>`: the
-// administrator's, or a tenant's (scope tenant:<t>, created through the API). It keeps no state of its own: the
-// desired state is the object store's (a mirror in memory), the members and the usage are read from the store and the
-// nodes, at the addresses their heartbeats advertise, when it is asked.
+// administrator's, or a tenant's (scope tenant:<t>, created through the API). Read tenant and
+// credential state on demand. The member directory caches node addresses and summaries.
 //
 //   GET    /v1/status                                        any: the cluster's nodes, versions, this instance
 //   GET    /v1/nodes, /v1/nodes/{node}                       admin: each node's stored state summary and suspects
@@ -199,12 +210,13 @@ int runDrainTool(int argc, char** argv) {
 //   PATCH  /v1/tenants/{t}, DELETE /v1/tenants/{t}           admin (the deletion cascades: section 5)
 //   POST|GET /v1/tenants/{t}/credentials                     admin; DELETE .../{keyId}: admin, t (revoke)
 //   GET    /v1/tenants/{t}/usage?from&to&by=hour             admin, t
+//   GET    /v1/tenants/{t}/deployment?writer&sequence         admin, t: progress on one change
 //   GET    /v1/tenants/{t}/workers                           t: Workers, versions, active versions, routes, limits
 //   GET|PATCH|DELETE /v1/tenants/{t}/workers/{w}             t: look, set limits {"limits":{...}}, remove
 //   PUT    .../workers/{w}/versions/{v}[?activate=true]      t: a package (tar: manifest.json, {w}/{v}/...), trial-loaded
 //                                                            and published only if it loads; activate also flips it
 //   POST   .../workers/{w}/versions/{v}:activate             t: activate (roll back)
-//   DELETE .../workers/{w}/versions/{v}                      t: an inactive version and its unshared objects
+//   DELETE .../workers/{w}/versions/{v}                      t: an inactive version, retaining its code for inspection
 //   PUT    .../workers/{w}/routes                            t: {"routes":[{"host","pathPrefix"}]}, hostnames checked
 //   GET    .../workers/{w}/secrets, PUT|GET|DELETE .../secrets/{name}   t: names and lengths, never a value
 //   GET    .../workers/{w}/logs[?since&limit&follow]         t: the Worker's lines from every node, merged by time
@@ -215,7 +227,7 @@ int runDrainTool(int argc, char** argv) {
 
 struct ControlSettings {
   std::string listenAddress, token, tokenSource, configFile;
-  // The desired state's mirror: its hints read again every pollIntervalMs; the secrets key that seals secrets' values.
+  // Periodic bucket checks and the deadline for initial control admission.
   uint32_t pollIntervalMs = 5000, startupTimeoutMs = 15000;
   std::string secretsKeyFile, secretsKeySource;
   std::string adminCredential, adminSource;
@@ -230,7 +242,7 @@ struct ControlSettings {
   std::string instance;
   // The members: the heartbeats under members/ in the bucket.
   uint32_t memberTtlSeconds = 15, memberGraceMs = 10000;
-  // The usage objects' retention (usage.retentionHours): the daily cleanup removes what is older, for the nodes that left.
+  // Report the same effective retention as an admitted node.
   uint32_t usageRetentionHours = 744;
   // A deletion's object cleanup removes only objects older than this (control.cleanupGraceMs).
   uint64_t cleanupGraceMs = 3600000;
@@ -373,18 +385,40 @@ private:
   kj::HttpService::Response& inner;
 };
 
+using ControlAdmission = coworkerd::control::ControlAdmission<coworkerd::ObjectStore>;
+using TenantWriter = coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
+
+using coworkerd::control::ControlReports;
+
 class ControlService final: public kj::HttpService {
 public:
   ControlService(const ControlSettings& settings, coworkerd::ObjectStore& storage,
-      coworkerd::ManifestStore& state, kj::Timer& timer, kj::Network& network, const kj::HttpHeaderTable& headerTable)
-      : settings(settings), storage(storage), state(state), timer(timer), network(network), headerTable(headerTable),
-        context{storage, state, timer, network, headerTable, settings.token, settings.memberTtlSeconds, settings.memberGraceMs,
-            settings.cleanupGraceMs}, timeTravel(context),
-        memberDirectory(settings.memberTtlSeconds, settings.memberGraceMs) {}
+      kj::Timer& timer, kj::Network& network, const kj::HttpHeaderTable& headerTable,
+      ControlAdmission& admission, TenantWriter& writer, const coworkerd::SecretsKey& secretsKey)
+      : settings(settings), storage(storage), timer(timer), network(network), headerTable(headerTable),
+        memberDirectory(settings.memberTtlSeconds, settings.memberGraceMs), admission(admission), writer(writer),
+        maintenance(writer, reports, timer, settings.serverTimeoutMs * kj::MILLISECONDS, settings.cleanupGraceMs),
+        credentials(writer), inventory(writer, reports, settings.cleanupGraceMs),
+        workers(writer, storage, {&secretsKey, 1}, settings.pathRouting) {}
+
+  kj::Promise<void> maintainTenants() {
+    for (;;) {
+      co_await timer.afterDelay(settings.pollIntervalMs * kj::MILLISECONDS);
+      if (!admission.active()) continue;
+      try {
+        co_await maintenance.tick();
+      } catch (const kj::Exception& error) {
+        if (writer.isStopped()) throw;
+        std::cerr << "[control] tenant maintenance interrupted: "
+                  << cleanReason(error.getDescription().cStr()) << std::endl;
+      }
+    }
+  }
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
-    // The listener starts after the initial mirror load. Check HTTP readiness without logging routine probes.
+    if (!admission.active() || writer.isStopped())
+      return sendJson(response, 503, R"({"code":"STORAGE_UNAVAILABLE","reason":"control plane not admitted"})");
     if (method == kj::HttpMethod::GET && url == "/__coworkerd/ready")
       return sendJson(response, 200, "{\"ready\":true}");
     auto recorded = kj::heap<ControlResponse>(response);
@@ -400,7 +434,7 @@ public:
           std::cout << "[control] {\"event\":\"failure\",\"reason\":\"" << jsonEscape(cleanReason(error.getDescription().cStr()))
                     << "\"}" << std::endl;
           if (tracked.status) return kj::mv(error);
-          // The object store failed where an answer needed it (and no mirror could stand in).
+          // Never convert an incomplete read into a missing resource.
           if (coworkerd::isStorageFailure(error)) return fail(tracked, 503, "STORAGE_UNAVAILABLE", error.getDescription().cStr());
           return fail(tracked, 500, "INTERNAL", error.getDescription().cStr());
         })
@@ -421,9 +455,13 @@ private:
 
   kj::Promise<void> route(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, ControlResponse& response) {
+    const auto started = wallTimeMsForTest();
     const auto segments = controlSegments(url.cStr());
+    const std::string requestTarget(url.begin(), url.size());
+    const auto separator = requestTarget.find('?');
+    const auto rawQuery = separator == requestTarget.npos ? std::string() : requestTarget.substr(separator + 1);
     const auto query = controlQuery(url.cStr());
-    if (segments.empty() || segments[0] != "v1") co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
+    if (segments.size() < 2 || segments[0] != "v1") co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
     // No credential at all: refused before dispatching to any /v1 endpoint.
     bool presented = false;
     headers.forEach([&](kj::StringPtr name, kj::StringPtr) { if (name.size() == 13 && strncasecmp(name.cStr(), "authorization", 13) == 0) presented = true; });
@@ -434,11 +472,11 @@ private:
       co_return co_await sendJson(response, 401, "{\"code\":\"UNAUTHORIZED\",\"reason\":\"this endpoint requires Authorization: Bearer <credential> "
           "(the administrator's or a tenant's)\"}", "Bearer realm=\"coworkerd\"");
     }
-    // The credential from the mirror of the credentials index: every read of /v1 is the mirror's, so reads go on while
-    // the object store cannot be reached; writes then answer STORAGE_UNAVAILABLE.
-    auto authenticated = coworkerd::authenticate(state, settings.adminCredential, headers);
+    auto authenticated = co_await credentials.authenticate(headers, settings.adminCredential, started);
+    if (!authenticated.caller && authenticated.refusal.status != 401)
+      co_return co_await send(response, authenticated.refusal);
     if (!authenticated.caller) {
-      std::string path = url.cStr();
+      std::string path = requestTarget;
       if (auto mark = path.find('?'); mark != std::string::npos) path.resize(mark);
       if (path.size() > 200) path.resize(200);
       std::cout << "[control] {\"event\":\"unauthorized\",\"method\":\"" << kj::str(method).cStr() << "\",\"path\":\""
@@ -469,177 +507,197 @@ private:
     if (n == 2 && segments[1] == "usage") {
       if (!caller.admin) co_return co_await adminOnly();
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-      co_return co_await usage(std::nullopt, query, response);
+      co_return co_await usage(caller, std::nullopt, query, response);
     }
     if (segments[1] != "tenants") co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
     if (n == 2) {
       if (!caller.admin) co_return co_await adminOnly();
       if (is(kj::HttpMethod::POST)) {
         auto text = co_await readBody(body, response);
-        if (text) co_await send(response, co_await coworkerd::createTenant(state, *text));
+        if (text) co_await send(response, co_await coworkerd::control::registerTenant(writer, caller, std::move(*text), started));
         co_return;
       }
-      if (is(kj::HttpMethod::GET)) co_return co_await send(response, coworkerd::listTenants(state));
+      if (is(kj::HttpMethod::GET)) co_return co_await send(response, co_await inventory.list(caller, rawQuery));
       co_return co_await methodNotAllowed(response, "GET, POST");
     }
     const auto tenant = segments[2];
-    if (!coworkerd::tenantName(tenant))
-      co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid tenant name ([a-z0-9][a-z0-9-]{0,62})");
+    if (!coworkerd::state::validTenantId(tenant))
+      co_return co_await fail(response, 400, "INVALID_REQUEST", "expected a lowercase DNS label as the tenant id");
     if (!caller.mayAct(tenant))
       co_return co_await fail(response, 403, "FORBIDDEN", "a credential of tenant " + caller.tenant + " cannot act on tenant " + tenant);
+    maintenance.observe(tenant);
     if (n == 3) {
-      if (is(kj::HttpMethod::GET)) co_return co_await tenantSummary(tenant, caller.admin, response);
+      if (is(kj::HttpMethod::GET)) co_return co_await send(response, co_await inventory.summary(caller, tenant, started));
       if (!caller.admin) co_return co_await adminOnly();
       if (is(kj::HttpMethod::PATCH)) {
         auto text = co_await readBody(body, response);
-        if (text) co_await send(response, co_await coworkerd::updateTenant(state, tenant, *text));
+        if (text) co_await send(response, co_await coworkerd::control::patchTenant(writer, caller, tenant, std::move(*text), started));
         co_return;
       }
-      if (is(kj::HttpMethod::DELETE)) co_return co_await send(response, co_await coworkerd::deleteTenant(context, tenant));
+      if (is(kj::HttpMethod::DELETE))
+        co_return co_await send(response, co_await removeTenant(tenant, started));
       co_return co_await methodNotAllowed(response, "GET, PATCH, DELETE");
     }
-    // Below a tenant: it exists, and only an active one is written to.
-    auto read = coworkerd::readTenant(state, tenant);
-    if (!read.tenant) co_return co_await fail(response, 404, "TENANT_NOT_FOUND", "there is no tenant " + tenant);
-    const auto record = *read.tenant;
-    if (!is(kj::HttpMethod::GET) && record.status != "active")
-      co_return co_await fail(response, 409, "CONFLICT", "tenant " + tenant + " is being deleted");
+    if (n == 4 && segments[3] == "deployment") {
+      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+      // Parse before collapsing repeated query keys. A deletion can be
+      // confirmed after the tenant's own manifest has been removed.
+      auto change = coworkerd::catalog::deploymentQuery(rawQuery);
+      if (!change || !coworkerd::state::validTenantId(tenant))
+        co_return co_await fail(response, 400, "INVALID_REQUEST", "expected a tenant id, writer and sequence");
+      try {
+        co_await memberDirectory.refresh(storage, monotonicTimeMs(), wallTimeMsForTest(), controlName);
+      } catch (const kj::Exception& e) {
+        // The first listing can fail before there is even a cached view.
+        if (!coworkerd::isStorageFailure(e) || !memberDirectory.storeUnavailableSince()) throw;
+      }
+      co_return co_await sendJson(response, 200,
+          memberDirectory.deploymentStatus(*change, tenant, monotonicTimeMs(), caller.admin));
+    }
     const auto& area = segments[3];
+    // Worker and database edits can stage objects before changing a manifest.
+    // Reject them before reading an upload or starting a restore. A SQL query
+    // uses the database itself and does not change the manifest.
+    if (tenant == coworkerd::DEFAULT_TENANT && !is(kj::HttpMethod::GET) &&
+        (area == "workers" || (area == "databases" && !(n == 6 && segments[5] == "query"))))
+      co_return co_await fail(response, 403, "FORBIDDEN", "only the internal tool can change the system tenant");
     if (area == "credentials") {
       if (n == 4) {
         if (!caller.admin) co_return co_await adminOnly();
         if (is(kj::HttpMethod::POST)) {
           auto text = co_await readBody(body, response);
-          if (text) co_await send(response, co_await coworkerd::createCredential(state, tenant, *text));
+          if (text) co_await send(response, co_await credentials.create(caller, tenant, std::move(*text), started));
           co_return;
         }
-        if (is(kj::HttpMethod::GET)) co_return co_await send(response, coworkerd::listCredentials(state, tenant));
+        if (is(kj::HttpMethod::GET)) co_return co_await send(response, co_await credentials.list(caller, tenant, rawQuery));
         co_return co_await methodNotAllowed(response, "GET, POST");
       }
       if (n == 5) {
         // A tenant revokes its own credentials; the administrator any tenant's.
         if (!is(kj::HttpMethod::DELETE)) co_return co_await methodNotAllowed(response, "DELETE");
-        co_return co_await send(response, co_await coworkerd::revokeCredential(state, tenant, segments[4]));
+        co_return co_await send(response, co_await credentials.revoke(caller, tenant, segments[4], started));
       }
     }
     if (area == "usage" && n == 4) {
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-      co_return co_await usage(tenant, query, response);
+      co_return co_await usage(caller, tenant, query, response);
     }
     if (area == "database-restores" && n == 5) {
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-      co_return co_await send(response, co_await timeTravel.progress(tenant, segments[4]));
+      co_return co_await send(response, co_await coworkerd::control::readRestoreProgress(
+          writer, caller, tenant, segments[4]));
     }
-    // The tenant's databases (the D1 shape): the record, and one SQL statement on the database's object.
-    if (area == "databases") {
+    if (area == "databases" && n == 6 && segments[5] == "query") {
+      if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+      co_return co_await sqlQuery(caller, tenant, segments[4], query, body, response);
+    }
+    if (area == "databases" && n == 7 && segments[5] == "time-travel" &&
+        (segments[6] == "info" || segments[6] == "restore")) {
+      std::optional<std::string> input;
+      if (segments[6] == "restore") {
+        if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+        input = co_await readBody(body, response);
+        if (!input) co_return;
+      } else if (!is(kj::HttpMethod::GET)) {
+        co_return co_await methodNotAllowed(response, "GET");
+      }
+      coworkerd::control::RestoreRequests<coworkerd::ObjectStore> restore(writer,
+          [this](std::string path, std::string body) { return restorePeer(std::move(path), std::move(body)); });
+      co_return co_await send(response, co_await restore.handle(caller, tenant, segments[4], rawQuery, std::move(input)));
+    }
+    if (area == "databases" && n <= 5) {
+      if (is(kj::HttpMethod::GET)) {
+        std::optional<std::string> name;
+        if (n == 5) name = segments[4];
+        auto result = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, name);
+        co_return co_await send(response, result.response);
+      }
+      if (n == 4) co_return co_await methodNotAllowed(response, "GET");
+      if (is(kj::HttpMethod::POST))
+        co_return co_await send(response, co_await coworkerd::control::createTenantDatabase(
+            writer, caller, tenant, segments[4], started));
+      if (is(kj::HttpMethod::DELETE))
+        co_return co_await send(response, co_await coworkerd::control::deleteTenantNamespace(
+            writer, caller, tenant, std::nullopt, segments[4], started));
+      co_return co_await methodNotAllowed(response, "GET, POST, DELETE");
+    }
+    if (area == "workers" && (n == 6 || n == 7) && segments[5] == "namespaces") {
+      if (n == 7 && is(kj::HttpMethod::DELETE))
+        co_return co_await send(response, co_await coworkerd::control::deleteTenantNamespace(
+            writer, caller, tenant, segments[4], segments[6], started));
+      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, n == 6 ? "GET" : "GET, DELETE");
+      std::optional<std::string> name;
+      if (n == 7) name = segments[6];
+      auto result = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, segments[4], name);
+      if (!result.activeId) co_return co_await send(response, result.response);
+      auto head = std::move(result.response.body);
+      head.pop_back();
+      co_return co_await send(response, co_await namespaceAnswer(tenant, std::move(head), *result.activeId));
+    }
+    if (area == "workers") {
       if (n == 4) {
         if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-        co_return co_await send(response, coworkerd::listDatabases(state, tenant));
+        co_return co_await send(response, co_await workers.inspect(caller, tenant, std::nullopt));
       }
-      const auto& database = segments[4];
-      if (!coworkerd::apiName(database))
-        co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid database name ([a-z0-9][a-z0-9-]{0,62})");
+      if (!coworkerd::apiName(segments[4]))
+        co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid Worker name");
+      coworkerd::control::WorkerTarget target{tenant, segments[4], started};
       if (n == 5) {
-        if (is(kj::HttpMethod::POST)) co_return co_await send(response, co_await coworkerd::createDatabase(state, tenant, database));
-        if (is(kj::HttpMethod::GET)) co_return co_await send(response, coworkerd::readDatabaseRecord(state, tenant, database));
-        if (is(kj::HttpMethod::DELETE)) co_return co_await send(response, co_await coworkerd::deleteDatabase(state, tenant, database));
-        co_return co_await methodNotAllowed(response, "POST, GET, DELETE");
-      }
-      if (n == 7 && segments[5] == "time-travel") {
-        if (segments[6] == "info") {
-          if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-          co_return co_await send(response, co_await timeTravel.info(tenant, database, query));
-        }
-        if (segments[6] == "restore") {
-          if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
-          auto text = co_await readBody(body, response, 16384, "a restore request is at most 16 KiB");
-          if (text) co_await send(response, co_await timeTravel.start(tenant, database, *text));
+        if (is(kj::HttpMethod::GET))
+          co_return co_await send(response, co_await workers.inspect(caller, tenant, target.worker));
+        if (is(kj::HttpMethod::PATCH)) {
+          auto text = co_await readBody(body, response, 8192, "Worker limits take at most 8 KiB");
+          if (text) co_await send(response, co_await workers.limits(caller, target, std::move(*text)));
           co_return;
         }
+        if (is(kj::HttpMethod::DELETE))
+          co_return co_await send(response, co_await workers.remove(caller, target));
+        co_return co_await methodNotAllowed(response, "GET, PATCH, DELETE");
       }
-      if (n == 6 && segments[5] == "query") {
-        if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
-        co_return co_await sqlQuery(tenant, database, query, body, response);
-      }
-      co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
-    }
-    if (area != "workers") co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
-    if (n == 4) {
-      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-      co_return co_await answer(response, co_await coworkerd::controlWorkers(state, tenant), "deploy");
-    }
-    const auto& worker = segments[4];
-    if (!coworkerd::apiName(worker)) co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid Worker name ([a-z0-9][a-z0-9-]{0,62})");
-    const auto id = coworkerd::workerFullId(tenant, worker);
-    if (n == 5) {
-      if (is(kj::HttpMethod::GET)) co_return co_await answer(response, co_await coworkerd::controlWorkers(state, tenant, id), "deploy");
-      if (is(kj::HttpMethod::PATCH)) co_return co_await limits(record, id, body, response);
-      if (is(kj::HttpMethod::DELETE)) co_return co_await answer(response, co_await coworkerd::controlRemove(context, id), "deploy");
-      co_return co_await methodNotAllowed(response, "GET, PATCH, DELETE");
-    }
-    const auto& part = segments[5];
-    if (part == "versions" && n == 7) {
-      std::string version = segments[6];
-      const bool activation = version.ends_with(":activate");
-      if (activation) version.resize(version.size() - 9);
-      if (!controlName(version)) co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid version name");
-      if (activation) {
-        if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+      if (n == 6 && segments[5] == "routes") {
+        if (!is(kj::HttpMethod::PUT)) co_return co_await methodNotAllowed(response, "PUT");
         auto text = co_await readBody(body, response);
-        if (!text) co_return;
-        std::optional<coworkerd::WorkerLimits> limits;
-        std::optional<std::string> invalid;
-        try {
-          if (text->find_first_not_of(" \t\r\n") != std::string::npos) {
-            capnp::MallocMessageBuilder message;
-            auto json = message.initRoot<capnp::JsonValue>();
-            capnp::JsonCodec().decodeRaw(kj::arrayPtr(text->data(), text->size()), json);
-            KJ_REQUIRE(json.isObject(), "the activation body is {\"limits\":{...}} or {} (routes: PUT .../routes)");
-            for (auto field : json.asReader().getObject()) {
-              KJ_REQUIRE(field.getName() == "limits" && !limits, "the activation takes one optional limits object");
-              limits = coworkerd::readWorkerLimits(field.getValue());
-            }
-          }
-        } catch (const kj::Exception& error) { invalid = error.getDescription().cStr(); }
-        if (invalid) co_return co_await fail(response, 400, "INVALID_REQUEST", *invalid);
-        if (limits) {
-          auto reason = coworkerd::workerLimitsRefusal(record, *limits);
-          if (!reason.empty()) co_return co_await fail(response, 422, "QUOTA_EXCEEDED", reason);
+        if (text) co_await send(response, co_await workers.routes(caller, target, std::move(*text)));
+        co_return;
+      }
+      if (n == 6 && segments[5] == "logs") {
+        if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+        co_return co_await logs(coworkerd::workerFullId(tenant, target.worker), query, response);
+      }
+      if ((n == 6 || n == 7) && segments[5] == "secrets") {
+        std::optional<std::string> name;
+        if (n == 7) name = segments[6];
+        if (is(kj::HttpMethod::GET))
+          co_return co_await send(response, co_await workers.inspect(caller, tenant, target.worker, true, name));
+        if (!name) co_return co_await methodNotAllowed(response, "GET");
+        if (is(kj::HttpMethod::PUT)) {
+          if (!coworkerd::environmentName(*name))
+            co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid secret name");
+          auto bytes = co_await readAtMost(body, coworkerd::MAX_SECRET_BYTES);
+          if (!bytes) co_return co_await fail(response, 422, "SECRET_REFUSED", "secret value exceeds 5 KiB");
+          std::string value(reinterpret_cast<const char*>(bytes->begin()), bytes->size());
+          co_return co_await send(response, co_await workers.putSecret(caller, target, *name, std::move(value)));
         }
-        co_return co_await answer(response,
-            co_await coworkerd::controlActivate(context, id, version, std::nullopt, limits), "deploy");
+        if (is(kj::HttpMethod::DELETE))
+          co_return co_await send(response, co_await workers.remove(caller, target, name));
+        co_return co_await methodNotAllowed(response, "GET, PUT, DELETE");
       }
-      if (is(kj::HttpMethod::PUT)) {
-        auto activate = query.find("activate");
-        if (activate != query.end() && activate->second != "true" && activate->second != "false")
-          co_return co_await fail(response, 400, "INVALID_REQUEST", "activate=true or activate=false");
-        co_return co_await upload(record, worker, version, activate != query.end() && activate->second == "true", body, response);
-      }
-      if (is(kj::HttpMethod::DELETE))
-        co_return co_await answer(response, co_await coworkerd::controlDeleteVersion(context, id, version), "deploy");
-      co_return co_await methodNotAllowed(response, "PUT, DELETE (and POST .../{version}:activate)");
+      if (n == 7 && segments[5] == "versions" && !segments[6].ends_with(":activate") && is(kj::HttpMethod::DELETE))
+        co_return co_await send(response, co_await workers.deleteVersion(caller, target, segments[6]));
     }
-    if (part == "routes" && n == 6) {
-      if (!is(kj::HttpMethod::PUT)) co_return co_await methodNotAllowed(response, "PUT");
-      co_return co_await routes(record, id, body, response);
+    if (area == "workers" && n == 7 && segments[5] == "versions" && segments[6].ends_with(":activate")) {
+      if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+      auto version = segments[6].substr(0, segments[6].size() - 9);
+      if (!coworkerd::control::validUploadTarget(tenant, segments[4], version))
+        co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid activation target");
+      auto text = co_await readBody(body, response);
+      if (text) co_await send(response, co_await activateStored(caller, tenant, segments[4], version, std::move(*text)));
+      co_return;
     }
-    if (part == "secrets" && (n == 6 || n == 7)) co_return co_await secrets(record, id, n == 7 ? segments[6] : std::string(), method, body, response);
-    if (part == "logs" && n == 6) {
-      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-      co_return co_await logs(id, query, response);
-    }
-    // The Worker's Durable Object namespaces: the records, one with the numbers the nodes report, and one marked
-    // deleting (the semantics of a version's deleted_classes).
-    if (part == "namespaces" && n == 6) {
-      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
-      co_return co_await send(response, coworkerd::listNamespaceRecords(state, tenant, worker));
-    }
-    if (part == "namespaces" && n == 7) {
-      const auto& className = segments[6];
-      if (is(kj::HttpMethod::GET)) co_return co_await namespaceView(tenant, worker, className, response);
-      if (is(kj::HttpMethod::DELETE))
-        co_return co_await send(response, co_await coworkerd::deleteNamespaceRecord(state, tenant, worker, className));
-      co_return co_await methodNotAllowed(response, "GET, DELETE");
+    if (area == "workers" && n == 7 && segments[5] == "versions" && is(kj::HttpMethod::PUT)) {
+      std::optional<std::string> activate;
+      if (auto it = query.find("activate"); it != query.end()) activate = it->second;
+      co_return co_await send(response, co_await upload(caller, tenant, segments[4], segments[6], activate, body));
     }
     co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
   }
@@ -662,224 +720,149 @@ private:
     co_return bytes;
   }
 
-  // Where a tenant may route: a hostname it owns, or the default host * under /<tenant>/ (unless path routing
-  // is off; /<tenant> itself is written as /<tenant>/, defaultHostPrefix). Empty when it may.
-  std::string routeRefusal(const coworkerd::TenantRecord& tenant, const coworkerd::RouteDefinition& route) const {
-    if (route.host == "*") {
-      if (!settings.pathRouting)
-        return "path routes under the default host are off on this cluster (control.pathRouting); route a hostname of tenant " + tenant.name;
-      const auto prefix = "/" + tenant.name + "/";
-      if (coworkerd::defaultHostPrefix(tenant.name, route.pathPrefix).starts_with(prefix)) return {};
-      // Routes as host and prefix together (*/acme/...): a route's prefix is not a file path, and the reason's cleaning
-      // takes only a token that starts with '/' for one.
-      return "the routes of tenant " + tenant.name + " under the default host are *" + prefix + "...: route *" + route.pathPrefix +
-          " is outside them";
+  // Only an administrator reaches this handler. A reservation can predate
+  // revision one and outlive the entire directory, even on a retry.
+  kj::Promise<ApiAnswer> removeTenant(std::string id, uint64_t started) {
+    using namespace coworkerd;
+    if (id == DEFAULT_TENANT)
+      co_return ApiAnswer::error(403, "FORBIDDEN", "only the internal tool can change the system tenant");
+    try {
+      auto registered = co_await state::readTenantRecord(storage, {id, false}, state::decodeTenantRegistration);
+      if (!registered) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "there is no tenant " + id);
+      control::BucketRemoval<ObjectStore> removal(writer);
+      co_await removal.removeTenant(id, started);
+      co_return ApiAnswer::ok(R"({"tenant":)" + json::quote(id) + R"(,"deleted":true})");
+    } catch (const kj::Exception& error) {
+      co_return control::tenantRequest::failure(error);
     }
-    if (std::find(tenant.hostnames.begin(), tenant.hostnames.end(), route.host) != tenant.hostnames.end()) return {};
-    return "hostname " + route.host + " is not one of tenant " + tenant.name + "'s hostnames";
   }
 
-  // PUT .../workers/{w}/versions/{v}: the quotas, the package, the routes' hostnames, then the tool's upload or upsert.
-  kj::Promise<void> upload(coworkerd::TenantRecord tenant, std::string worker, std::string version, bool activate,
-      kj::AsyncInputStream& body, ControlResponse& response) {
-    const auto id = coworkerd::workerFullId(tenant.name, worker);
-    const uint64_t limit = std::min<uint64_t>(settings.maxUploadBytes, tenant.quotas.packageBytes);
-    auto tooLarge = [&]() {
-      if (tenant.quotas.packageBytes < settings.maxUploadBytes)
-        return fail(response, 422, "QUOTA_EXCEEDED", "packageBytes: the package is larger than tenant " + tenant.name + "'s quota of " +
-            std::to_string(tenant.quotas.packageBytes) + " bytes");
-      return fail(response, 413, "PACKAGE_TOO_LARGE", "the package is larger than " + std::to_string(settings.maxUploadBytes) +
-          " bytes (control.maxUploadBytes)");
-    };
-    KJ_IF_SOME(length, body.tryGetLength()) {
-      if (length > limit) co_return co_await tooLarge();
-    }
-    auto read = co_await readAtMost(body, limit);
-    if (!read) co_return co_await tooLarge();
-    kj::Array<kj::byte> archive = kj::mv(*read);
-    auto pattern = (settings.temporaryDirectory / "coworkerd-control-XXXXXX").string();
-    std::vector<char> name(pattern.begin(), pattern.end());
-    name.push_back('\0');
-    if (!mkdtemp(name.data())) co_return co_await fail(response, 500, "INTERNAL", std::string("cannot make a temporary directory: ") + strerror(errno));
-    const fs::path directory(name.data());
-    auto removing = kj::defer([directory] { std::error_code ignored; fs::remove_all(directory, ignored); });
-    size_t files = 0;
-    std::optional<std::string> invalid;
-    coworkerd::DeploymentInput input;
+  // POST :activate keeps the stored routes. Bind the label to one verified
+  // definition for this request and recheck it on each winning base.
+  kj::Promise<ApiAnswer> activateStored(Caller caller, std::string tenant, std::string worker, std::string version,
+      std::string body) {
+    using namespace coworkerd;
+    using namespace coworkerd::control;
+    if (!writer.servesApi() || tenant == DEFAULT_TENANT || !caller.mayAct(tenant))
+      co_return ApiAnswer::error(403, "FORBIDDEN", "wrong tenant scope");
+    WorkerUpload request{tenant, worker, version, true, settings.pathRouting, 0, 0};
     try {
-      files = unpackPackage(archive.asPtr(), directory, worker, version);
-      input = coworkerd::readDeploymentManifest(directory / "manifest.json", tenant.name);
+      request.limits = workerLimitsBody(body);
+    } catch (const kj::Exception&) {
+      co_return ApiAnswer::error(400, "INVALID_REQUEST", "activation takes one optional limits object");
+    }
+    std::optional<ApiAnswer> rejected;
+    try {
+      state::CodeKey key{tenant, state::CodeKey::DEFINITION, {}};
+      {
+        auto current = co_await writer.read(tenant);
+        if (!current) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "no such tenant");
+        if (current->status != "active") co_return ApiAnswer::error(409, "CONFLICT", "tenant is closing");
+        auto entry = current->workers.find(worker);
+        if (entry == current->workers.end() || !entry->second.versions.contains(version))
+          co_return ApiAnswer::error(404, "VERSION_NOT_FOUND", "the version was never uploaded");
+        key.hash = entry->second.versions.at(version).definitionHash;
+      }
+      std::shared_ptr<const VersionDefinition> target;
+      {
+        auto reply = co_await storage.get(state::key(key));
+        requireStorage(reply.status == 200, "cannot read stored version");
+        try {
+          target = std::make_shared<const VersionDefinition>(state::readDefinition({key, std::move(reply.bytes)}));
+        } catch (const std::invalid_argument&) {
+          failStorage("invalid stored version");
+        }
+      }
+      const auto id = workerFullId(tenant, worker);
+      requireStorage(target->workerId == id && target->versionId == version, "wrong stored version");
+      const auto pin = versionPin(*target);
+      TrialService service{storage, timer, network, headerTable, settings.token, settings.memberTtlSeconds,
+          settings.memberGraceMs, [this] { return admission.active() && !writer.isStopped(); }};
+      bool unchanged = false;
+      ActivationBudget budget;
+      auto result = co_await writer.activate(tenant, worker, settings.pathRouting, [&](const state::Manifest& base) {
+        auto entry = base.workers.find(worker);
+        if (entry == base.workers.end() || !entry->second.versions.contains(version) ||
+            entry->second.versions.at(version).definitionHash != pin.definitionHash)
+          failConflict("stored version changed during activation");
+        Revision edit{base};
+        if (auto reason = workerNamespaces(edit, *target, true)) {
+          rejected = ApiAnswer::error(reason->status, reason->code, reason->reason);
+          failConflict("namespace edit refused");
+        }
+        if (auto reason = request.activateIn(edit.manifest, pin, writer.defaultHostname())) {
+          rejected = ApiAnswer::error(reason->status, reason->code, reason->reason);
+          failConflict("activation refused");
+        }
+        unchanged = edit.manifest.workers.at(worker) == entry->second;
+        return edit;
+      }, [&](const state::Manifest& base, const state::Manifest& proposal) -> kj::Promise<void> {
+        auto verdict = co_await budget.run(proposal, worker,
+            [&] { return tryActivation(service, base, proposal, target, {}); });
+        if (verdict.refusal) {
+          rejected = trialFailure(verdict);
+          failConflict("trial refused");
+        }
+      });
+      requireStorage(!writer.isStopped(), "control writer stopped during activation");
+      co_return ApiAnswer::ok(R"({"operation":"activate","workerId":)" + json::quote(id) +
+          R"(,"versionId":)" + json::quote(version) + R"(,"unchanged":)" + (unchanged ? "true" : "false") +
+          R"(,"revision":)" + json::quote(std::to_string(result.manifest.revision)) +
+          R"(,"change":)" + result.changeJson() + "}");
     } catch (const kj::Exception& error) {
-      invalid = error.getDescription().cStr();
+      if (rejected) co_return std::move(*rejected);
+      co_return tenantRequest::failure(error);
     }
-    if (invalid) co_return co_await fail(response, 400, "INVALID_REQUEST", *invalid);
-    archive = nullptr;
-    if (!activate && !input.limits.empty())
-      co_return co_await fail(response, 400, "INVALID_REQUEST",
-          "an upload without activation takes no limits; name them with ?activate=true or in POST .../versions/{v}:activate");
-    for (const auto& [workerId, limits] : input.limits) {
-      if (workerId != id) co_return co_await fail(response, 400, "INVALID_REQUEST",
-          "the package's limits may only name Worker " + id);
-      auto reason = coworkerd::workerLimitsRefusal(tenant, limits);
-      if (!reason.empty()) co_return co_await fail(response, 422, "QUOTA_EXCEEDED", reason);
-    }
-    // The tenant's quotas (control-plane-api.md section 3), against one read of its state.
-    auto counts = coworkerd::tenantCounts(state, tenant.name);
-    if (!counts.hasWorker(id) && counts.versions.size() >= tenant.quotas.workers)
-      co_return co_await fail(response, 422, "QUOTA_EXCEEDED", "workers: tenant " + tenant.name + " has " +
-          std::to_string(counts.versions.size()) + " Workers, its quota is " + std::to_string(tenant.quotas.workers));
-    const auto known = counts.versions.find(id);
-    const size_t versions = known == counts.versions.end() ? 0 : known->second.size();
-    if ((known == counts.versions.end() || !known->second.contains(version)) && versions >= tenant.quotas.versionsPerWorker)
-      co_return co_await fail(response, 422, "QUOTA_EXCEEDED", "versionsPerWorker: Worker " + worker + " has " + std::to_string(versions) +
-          " versions, the quota is " + std::to_string(tenant.quotas.versionsPerWorker) + "; delete an old version first");
-    // The asset quotas of the package the deployment reads: the version's packagePath (inside the package,
-    // readDeploymentManifest), else its default place.
-    auto package = directory / worker / version / "package.json";
-    if (auto uploaded = input.versions.find(id + "@" + version); uploaded != input.versions.end() && !uploaded->second->packagePath.empty())
-      package = uploaded->second->packagePath;
-    if (fs::exists(package)) {
-      std::optional<std::string> problem;
+  }
+
+  // Unpack once. Only immutable content and the requested edit survive
+  // into the trial and the conditional publication.
+  kj::Promise<ApiAnswer> upload(Caller caller, std::string tenant, std::string worker, std::string version,
+      std::optional<std::string> activate, kj::AsyncInputStream& body) {
+    using namespace coworkerd::control;
+    std::optional<WorkerUpload> request;
+    std::optional<DeploymentVersion> prepared;
+    {
+      auto received = co_await receiveUpload(writer, caller, tenant, worker, version, activate, settings.maxUploadBytes, body);
+      if (auto refusal = std::get_if<ApiAnswer>(&received)) co_return std::move(*refusal);
+      auto& archive = std::get<UploadArchive>(received);
+      auto pattern = (settings.temporaryDirectory / "coworkerd-control-XXXXXX").string();
+      if (!mkdtemp(pattern.data())) co_return ApiAnswer::error(500, "INTERNAL", "cannot make an upload directory");
+      const fs::path directory(pattern);
+      KJ_DEFER({ std::error_code ignored; fs::remove_all(directory, ignored); });
       try {
-        auto contents = coworkerd::readPackage(readFile(package));
-        if (contents.assets.size() > tenant.quotas.assetFiles)
-          problem = "assetFiles: the version has " + std::to_string(contents.assets.size()) + " static assets, the quota is " +
-              std::to_string(tenant.quotas.assetFiles);
-        else if (contents.assetBytes > tenant.quotas.assetBytes)
-          problem = "assetBytes: the version's static assets have " + std::to_string(contents.assetBytes) + " bytes, the quota is " +
-              std::to_string(tenant.quotas.assetBytes);
-      } catch (const kj::Exception&) {}  // the deployment's own checks say what is wrong with it
-      if (problem) co_return co_await fail(response, 422, "QUOTA_EXCEEDED", *problem);
+        auto size = archive.bytes.size();
+        auto files = unpackPackage(archive.bytes.asPtr(), directory, worker, version);
+        archive.bytes = nullptr;
+        auto input = coworkerd::readDeploymentManifest(directory / "manifest.json", tenant);
+        if (!input.limits.empty()) {
+          if (!archive.activate) co_return ApiAnswer::error(400, "INVALID_REQUEST",
+              "an upload without activation takes no limits");
+          const auto id = coworkerd::workerFullId(tenant, worker);
+          if (input.limits.size() != 1 || !input.limits.contains(id))
+            co_return ApiAnswer::error(400, "INVALID_REQUEST", "the package's limits may only name Worker " + id);
+        }
+        request = WorkerUpload::parse(input, tenant, worker, version, archive.activate, settings.pathRouting, size, files);
+        auto code = coworkerd::readDeploymentCode(input, directory);
+        prepared = DeploymentVersion::prepare(tenant, worker, version, *input.versions.begin()->second, code);
+      } catch (const kj::Exception&) {
+        co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid Worker package");
+      } catch (const fs::filesystem_error&) {
+        co_return ApiAnswer::error(500, "INTERNAL", "cannot unpack the Worker package");
+      }
     }
-    // An upload without activation moves no pointer and writes no route: routes come with an activation.
-    if (!activate && !input.routes.empty())
-      co_return co_await fail(response, 400, "INVALID_REQUEST", "an upload without activation takes no routes (the package's "
-          "manifest lists " + std::to_string(input.routes.size()) + "): a version's routes are written when it is activated -- "
-          "upload with ?activate=true, or after :activate set them with PUT .../workers/" + worker + "/routes");
-    if (activate) for (const auto& route : input.routes) {
-      if (auto refused = routeRefusal(tenant, route); !refused.empty())
-        co_return co_await fail(response, 403, "HOSTNAME_NOT_OWNED", refused);
-    }
-    auto result = co_await coworkerd::controlDeploy(context, directory / "manifest.json", id, version, activate);
-    co_return co_await answer(response, result, "deploy", [&](std::string record) {
-      return "{\"tenant\":\"" + tenant.name + "\",\"worker\":\"" + worker + "\",\"workerId\":\"" + id + "\",\"versionId\":\"" + version +
-          "\",\"activated\":" + (activate ? "true" : "false") + ",\"files\":" + std::to_string(files) + ",\"record\":" + record + "}";
+    TrialService service{storage, timer, network, headerTable, settings.token, settings.memberTtlSeconds,
+        settings.memberGraceMs, [this] { return admission.active() && !writer.isStopped(); }};
+    co_return co_await publishUpload(writer, std::move(caller), std::move(*request), *prepared,
+        [&](const auto& base, const auto& proposal, const auto& target) {
+      return tryActivation(service, base, proposal, std::make_shared<const coworkerd::VersionDefinition>(target), {});
     });
-  }
-
-  // PUT .../workers/{w}/routes {"routes":[{"host":"api.acme.example","pathPrefix":"/"}]}: the Worker's whole set.
-  kj::Promise<void> routes(coworkerd::TenantRecord tenant, std::string id, kj::AsyncInputStream& body, ControlResponse& response) {
-    std::vector<coworkerd::RouteDefinition> list;
-    std::optional<std::string> invalid;
-    try {
-      auto text = co_await body.readAllText(64 * 1024);
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<capnp::JsonValue>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(text.cStr(), text.size()), json);
-      KJ_REQUIRE(json.isObject(), "the body is {\"routes\":[...]}");
-      for (auto field : json.asReader().getObject()) {
-        KJ_REQUIRE(field.getName() == "routes" && field.getValue().isArray(), "the body is {\"routes\":[{\"host\",\"pathPrefix\"}]}");
-        for (auto entry : field.getValue().getArray()) {
-          KJ_REQUIRE(entry.isObject(), "a route is {\"host\",\"pathPrefix\"}");
-          list.push_back({coworkerd::json::text(entry, "host"), coworkerd::json::text(entry, "pathPrefix"), id});
-        }
-      }
-      KJ_REQUIRE(list.size() <= 64, "at most 64 routes per Worker");
-    } catch (const kj::Exception& error) {
-      invalid = error.getDescription().cStr();
-    }
-    if (invalid) co_return co_await fail(response, 400, "INVALID_REQUEST", "PUT .../routes takes {\"routes\":[{\"host\",\"pathPrefix\"}]}: " + *invalid);
-    for (const auto& route : list) {
-      if (auto refused = routeRefusal(tenant, route); !refused.empty())
-        co_return co_await fail(response, 403, "HOSTNAME_NOT_OWNED", refused);
-    }
-    co_return co_await answer(response, co_await coworkerd::controlActivate(context, id, {}, list), "deploy");
-  }
-
-  // PATCH .../workers/{w} {"limits":{"cpuMs":50,"memoryMiB":64}}: within the tenant's ceilings.
-  kj::Promise<void> limits(coworkerd::TenantRecord tenant, std::string id, kj::AsyncInputStream& body, ControlResponse& response) {
-    coworkerd::WorkerLimits value;
-    std::optional<std::string> invalid;
-    try {
-      auto text = co_await body.readAllText(8192);
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<capnp::JsonValue>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(text.cStr(), text.size()), json);
-      KJ_REQUIRE(json.isObject(), "the body is {\"limits\":{...}}");
-      bool seen = false;
-      for (auto field : json.asReader().getObject()) {
-        KJ_REQUIRE(field.getName() == "limits", "the body is {\"limits\":{\"cpuMs\",\"memoryMiB\"}}");
-        value = coworkerd::readWorkerLimits(field.getValue());
-        seen = true;
-      }
-      KJ_REQUIRE(seen, "the body is {\"limits\":{\"cpuMs\",\"memoryMiB\"}}");
-    } catch (const kj::Exception& error) {
-      invalid = error.getDescription().cStr();
-    }
-    if (invalid) co_return co_await fail(response, 400, "INVALID_REQUEST", *invalid);
-    if (auto reason = coworkerd::workerLimitsRefusal(tenant, value); !reason.empty())
-      co_return co_await fail(response, 422, "QUOTA_EXCEEDED", reason);
-    co_return co_await answer(response, co_await coworkerd::controlLimits(context, id, value), "deploy");
-  }
-
-  // .../secrets (GET: names and lengths) and .../secrets/{name} (PUT: the value is the body, never logged; GET: its
-  // name and length; DELETE).
-  kj::Promise<void> secrets(coworkerd::TenantRecord tenant, std::string id, std::string name, kj::HttpMethod method,
-      kj::AsyncInputStream& body, ControlResponse& response) {
-    if (name.empty()) {
-      if (method != kj::HttpMethod::GET) co_return co_await methodNotAllowed(response, "GET");
-      co_return co_await answer(response, co_await coworkerd::controlSecretList(context, id), "secret");
-    }
-    if (!coworkerd::environmentName(name))
-      co_return co_await fail(response, 400, "INVALID_REQUEST", "a secret name is a JavaScript identifier of ASCII letters, digits, '_' and '$'");
-    if (method == kj::HttpMethod::PUT) {
-      // One answer for a value too large, whatever its size: 422 SECRET_REFUSED naming the limit.
-      auto bytes = co_await readAtMost(body, coworkerd::MAX_SECRET_BYTES);
-      if (!bytes)
-        co_return co_await fail(response, 422, "SECRET_REFUSED", "secret value exceeds 5 KiB: a secret value is at most " +
-            std::to_string(coworkerd::MAX_SECRET_BYTES) + " bytes");
-      std::string value(reinterpret_cast<const char*>(bytes->begin()), bytes->size());
-      auto counts = coworkerd::tenantCounts(state, tenant.name);
-      const auto known = counts.secrets.find(id);
-      const bool exists = known != counts.secrets.end() && known->second.contains(name);
-      if (!exists && counts.secretTotal >= tenant.quotas.secrets)
-        co_return co_await fail(response, 422, "QUOTA_EXCEEDED", "secrets: tenant " + tenant.name + " has " +
-            std::to_string(counts.secretTotal) + " secrets, its quota is " + std::to_string(tenant.quotas.secrets));
-      // A secret of a Worker the tenant does not have yet makes the Worker: it counts against the workers quota as an
-      // upload of a new Worker does.
-      if (!counts.hasWorker(id) && counts.versions.size() >= tenant.quotas.workers)
-        co_return co_await fail(response, 422, "QUOTA_EXCEEDED", "workers: tenant " + tenant.name + " has " +
-            std::to_string(counts.versions.size()) + " Workers, its quota is " + std::to_string(tenant.quotas.workers) +
-            " (a secret of a Worker it does not have makes one)");
-      co_return co_await answer(response, co_await coworkerd::controlSecretPut(context, id, name, std::move(value)), "secret");
-    }
-    if (method == kj::HttpMethod::DELETE)
-      co_return co_await answer(response, co_await coworkerd::controlSecretDelete(context, id, name), "secret");
-    if (method == kj::HttpMethod::GET) {
-      auto listed = co_await coworkerd::controlSecretList(context, id);
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<capnp::JsonValue>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(listed.data(), listed.size()), json);
-      if (coworkerd::json::boolean(json, "ok")) {
-        auto record = coworkerd::json::field(json, "record");
-        auto list = coworkerd::json::field(record, "secrets");
-        if (list.isArray()) for (auto entry : list.getArray()) {
-          if (coworkerd::json::text(entry, "name") != name) continue;
-          co_return co_await sendJson(response, 200, "{\"workerId\":\"" + jsonEscape(id) + "\"," +
-              std::string(capnp::JsonCodec().encodeRaw(entry).cStr()).substr(1));
-        }
-      }
-      co_return co_await fail(response, 404, "SECRET_NOT_FOUND", "secret " + name + " of Worker " + id + " is not set");
-    }
-    co_return co_await methodNotAllowed(response, "PUT, GET, DELETE");
   }
 
   // The members (the live heartbeats under members/, each one's address read once per epoch) and each member's
   // ETag-cached .summary and .suspects objects.
   struct Member { std::string id, address, state, epoch; uint64_t startedAtUnixMs = 0; int64_t heartbeatAgeMs = -1; };
   coworkerd::MemberStateDirectory memberDirectory;
-  // The usage objects this process read, by ETag (a past hour's object is read once).
-  coworkerd::UsageCache usageCache;
   // The members last listed: while the object store cannot be listed they stand in for one-off node calls
   // (live logs, SQL statements, namespace inspection).
   std::optional<std::vector<Member>> listedMembers;
@@ -929,14 +912,101 @@ private:
     co_return result;
   }
 
-public:
-  // The deletions' deferred cleanups that are due (deployment-tool.c++ controlSweepCleanup): "" when none was.
-  kj::Promise<std::string> sweep() { return coworkerd::controlSweepCleanup(context); }
+  // Keep one namespace and one deadline across all pre-execution refusals.
+  // An older peer parses the extra path segment as an invalid database name.
+  kj::Promise<void> sqlQuery(Caller caller, const std::string& tenant, const std::string& database,
+      const std::map<std::string, std::string>& query, kj::AsyncInputStream& body, ControlResponse& response) {
+    const auto deadline = timer.now() + coworkerd::SQL_DEADLINE_MS * kj::MILLISECONDS;
+    auto exceeded = [&]() {
+      return fail(response, 503, "SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON);
+    };
+    auto asked = query.find("resultsFormat");
+    std::string format = asked == query.end() ? "ARRAY_OF_OBJECTS" : asked->second;
+    if (format != "ARRAY_OF_OBJECTS" && format != "ROWS_AND_COLUMNS")
+      co_return co_await fail(response, 400, "INVALID_REQUEST", "resultsFormat is ARRAY_OF_OBJECTS or ROWS_AND_COLUMNS");
+    auto target = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, database)
+        .exclusiveJoin(timer.atTime(deadline).then([] { return coworkerd::control::NamespaceAnswer{}; }));
+    if (timer.now() >= deadline) co_return co_await exceeded();
+    if (target.response.status != 200) co_return co_await send(response, std::move(target.response));
+    if (!target.activeId) co_return co_await fail(response, 409, "CONFLICT", "database is not active");
+    auto path = "/__coworkerd/databases/" + tenant + "/" + database + "/" + *target.activeId +
+        "/query?resultsFormat=" + format;
+    auto text = co_await readBody(body, response, 1 << 20, "a statement is at most 1 MiB")
+        .exclusiveJoin(timer.atTime(deadline).then([] { return std::optional<std::string>(); }));
+    if (!text) {
+      if (!response.status) co_await exceeded();
+      co_return;
+    }
+    auto list = co_await members().exclusiveJoin(timer.atTime(deadline).then([] { return std::vector<Member>(); }));
+    std::optional<Fetched> refused;
+    for (const auto& member: list) {
+      if (timer.now() >= deadline) co_return co_await exceeded();
+      if (member.state != "active") continue;
+      auto answer = co_await ask(member.address, path, *text, deadline, true);
+      if (!answer.ok) {
+        if (answer.connected)
+          co_return co_await fail(response, 503, "RESULT_UNCERTAIN", "the SQL request was sent but its response was lost");
+        continue;
+      }
+      if (answer.status >= 400 && refusedBeforeSql(answer.body)) {
+        refused = std::move(answer);
+        continue;
+      }
+      co_return co_await sendJson(response, answer.status, answer.body);
+    }
+    if (timer.now() >= deadline) co_return co_await exceeded();
+    if (refused) co_return co_await sendJson(response, refused->status, refused->body);
+    co_return co_await fail(response, 503, "STORAGE_UNAVAILABLE", "no active node answered the SQL request");
+  }
 
-private:
-  // A POST whose answer the caller reads (the SQL statements): the status and the body, or why it did not answer.
+  static bool refusedBeforeSql(const std::string& body) {
+    try {
+      capnp::MallocMessageBuilder message;
+      auto value = message.initRoot<capnp::JsonValue>();
+      capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), value);
+      auto code = coworkerd::json::text(value.asReader(), "code");
+      auto reason = coworkerd::json::text(value.asReader(), "reason");
+      return code == "PEER_UNAVAILABLE" || code == "SERVER_DRAINING" ||
+          (code == "DO_UNAVAILABLE" && !reason.empty() && reason != coworkerd::SQL_RESET_REASON) ||
+          code == "DO_OWNER_EXPIRED" || code == "DO_OWNER_DRAINING" || code == "DO_SHARD_EPOCH_MISMATCH";
+    } catch (const kj::Exception&) {
+      return false;
+    }
+  }
+
+  kj::Promise<std::optional<std::string>> restorePeer(std::string path, std::string body) {
+    // Only the destination copy has an empty body. Share the normal CLI
+    // restore budget across members, including explicit non-owner replies.
+    const bool copy = body.empty();
+    const auto deadline = timer.now() + 600 * kj::SECONDS;
+    for (const auto& member: co_await coworkerd::readStoreMembers(storage, settings.memberTtlSeconds,
+        settings.memberGraceMs, &memberDirectory.recordsCache())) {
+      if (timer.now() >= deadline || !admission.active() || writer.isStopped()) break;
+      if (member.state != "active" || !controlName(member.id)) continue;
+      auto answer = co_await ask(member.address, path, body, deadline, false);
+      if (!answer.ok) {
+        if (copy && answer.connected) break;
+        continue;
+      }
+      if (answer.status == 200) co_return std::move(answer.body);
+      if (answer.status == 409 || answer.status == 404) {
+        capnp::MallocMessageBuilder message;
+        auto root = message.initRoot<capnp::JsonValue>();
+        KJ_REQUIRE(coworkerd::state::decodeRecordJson(answer.body, root).has_value(), "invalid restore refusal");
+        auto value = coworkerd::json::field(root, "code");
+        KJ_REQUIRE(value.isString(), "missing restore response code");
+        auto code = value.getString();
+        if (copy && answer.status == 409 && code == "RESTORE_NOT_OWNER") continue;
+        if (!copy && answer.status == 404 && code == "RESTORE_POINT_NOT_FOUND") co_return std::nullopt;
+      }
+      if (copy) break;
+    }
+    coworkerd::failStorage("no storage member confirmed the restore request");
+  }
+
+  // A management POST returns the status and body or the dispatch boundary.
   kj::Promise<Fetched> ask(std::string address, std::string path, std::string body,
-      kj::TimePoint sqlDeadline) {
+      kj::TimePoint deadline, bool sql) {
     Fetched result;
     try {
       auto work = [&]() -> kj::Promise<void> {
@@ -944,7 +1014,7 @@ private:
         // no SQL was sent; a lost response after it must never replay a potentially committed write.
         auto target = co_await network.parseAddress(address.c_str());
         auto stream = co_await target->connect();
-        if (timer.now() >= sqlDeadline) co_return;
+        if (timer.now() >= deadline) co_return;
         // An abandoned SQL relay must signal a full disconnect to its peer.
         // A normal TCP FIN would let the peer continue writing its reply.
         auto reset = kj::defer([&] {
@@ -953,7 +1023,7 @@ private:
             (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &resetOnClose, sizeof(resetOnClose));
           }
         });
-        const auto remaining = (sqlDeadline - timer.now()) / kj::MILLISECONDS;
+        const auto remaining = (deadline - timer.now()) / kj::MILLISECONDS;
         result.connected = true;
         auto client = kj::newHttpClient(headerTable, *stream);
         kj::HttpHeaders headers(headerTable);
@@ -961,17 +1031,17 @@ private:
         headers.setPtr(kj::HttpHeaderId::CONNECTION, "close");
         headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
         if (!settings.token.empty()) headers.addPtr("Authorization", kj::str("Bearer ", settings.token.c_str()));
-        headers.addPtr(coworkerd::SQL_REMAINING_HEADER, kj::str(remaining));
+        if (sql) headers.addPtr(coworkerd::SQL_REMAINING_HEADER, kj::str(remaining));
         auto call = client->request(kj::HttpMethod::POST, path.c_str(), headers, body.size());
-        co_await call.body->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+        if (!body.empty()) co_await call.body->write(kj::arrayPtr(body.data(), body.size()).asBytes());
         call.body = nullptr;
         auto answer = co_await call.response;
         auto text = co_await answer.body->readAllText(8 << 20);
         result.status = answer.statusCode;
-        result.body = text.cStr();
+        result.body.assign(text.begin(), text.size());
         reset.cancel();
       };
-      co_await timer.timeoutAt(sqlDeadline + settings.sqlReplyGraceMs * kj::MILLISECONDS, work());
+      co_await timer.timeoutAt(deadline + (sql ? settings.sqlReplyGraceMs : 0) * kj::MILLISECONDS, work());
       result.ok = result.status != 0;
       if (!result.ok) result.error = "no answer";
     } catch (const kj::Exception& error) {
@@ -988,11 +1058,9 @@ private:
     // Two fields of 0.3 stay, null: /v1 only adds fields (the endpoint and the revision of a store 0.4 does not have).
     if (caller.admin) out += ",\"etcdEndpoint\":null,\"storageEndpoint\":\"" +
         jsonEscape(settings.storage.endpoint) + "\",\"pathRouting\":" + (settings.pathRouting ? "true" : "false");
-    // The desired state's revisions (the store's indexes as this control plane's mirror holds them).
     out += "},\"caller\":" + std::string(caller.admin ? "{\"admin\":true}" : "{\"admin\":false,\"tenant\":\"" + caller.tenant + "\"}") +
-        ",\"etcdRevision\":null,\"storage\":{\"tenantsRevision\":\"" + std::to_string(state.index().revision) +
-        "\",\"credentialsRevision\":\"" + std::to_string(state.credentials().revision) + "\",\"client\":" +
-        state.objects().stats().json() + "},\"nodes\":[";
+        ",\"etcdRevision\":null,\"storage\":{\"tenantsRevision\":null,\"credentialsRevision\":null,\"client\":" +
+        storage.stats().json() + "},\"nodes\":[";
     for (size_t i = 0; i < list.size(); ++i)
       out += (i ? "," : "") + coworkerd::renderNodeSummaryJson(list[i], false, !caller.admin, nowUnixMs);
     co_return out + "]}";
@@ -1009,32 +1077,6 @@ private:
     for (size_t i = 0; i < list.size(); ++i)
       out += (i ? "," : "") + coworkerd::renderNodeSummaryJson(list[i], true, false, nowUnixMs);
     co_return co_await sendJson(response, 200, only ? out : out + "]}");
-  }
-
-  // GET /v1/tenants/{t}/workers/{w}/namespaces/{class}: the namespace's record, the owner of each shard an epoch
-  // has been taken for (the store's hints), and the objects and bytes the nodes report of it. The numbers are a
-  // summary of what the nodes last said, so the answer says when it was made.
-  kj::Promise<void> namespaceView(std::string tenant, std::string worker, std::string className,
-      ControlResponse& response) {
-    auto record = coworkerd::listNamespaceRecords(state, tenant, worker);
-    if (record.status != 200) co_return co_await send(response, record);
-    const auto* manifest = state.tenant(tenant);
-    const coworkerd::ManifestNamespace* space = nullptr;
-    if (manifest != nullptr) {
-      auto found = manifest->workers.find(worker);
-      if (found != manifest->workers.end()) {
-        auto entry = found->second.namespaces.find(className);
-        if (entry != found->second.namespaces.end()) space = &entry->second;
-      }
-    }
-    if (space == nullptr)
-      co_return co_await fail(response, 404, "NOT_FOUND", "Worker " + worker + " of tenant " + tenant +
-          " has no Durable Object namespace for class " + className);
-    std::string head = std::string("{\"tenant\":\"") + jsonEscape(tenant) + "\",\"worker\":\"" + jsonEscape(worker) +
-        "\",\"className\":\"" + jsonEscape(className) + "\",\"namespaceId\":\"" + jsonEscape(space->id) +
-        "\",\"status\":\"" + jsonEscape(space->status) + "\",\"shards\":" + std::to_string(space->shards) +
-        ",\"createdRevision\":" + std::to_string(space->createdRevision);
-    co_return co_await send(response, co_await namespaceAnswer(tenant, std::move(head), space->id));
   }
 
   // The owners of a namespace's shards and the numbers the nodes report, appended to `head` (which is left open).
@@ -1113,122 +1155,14 @@ private:
     co_return coworkerd::ApiAnswer::ok(head + "}");
   }
 
-  // POST /v1/tenants/{t}/databases/{d}/query: the statement goes to a node, which sends it to the shard's owner. The
-  // body and the answer are D1's own (src/cloudflare/internal/d1-api.ts): {"sql","params"} or an array of them.
-  kj::Promise<void> sqlQuery(std::string tenant, std::string database, const std::map<std::string, std::string>& query,
-      kj::AsyncInputStream& body,
-      ControlResponse& response) {
-    const auto deadline = timer.now() + coworkerd::SQL_DEADLINE_MS * kj::MILLISECONDS;
-    auto exceeded = [&]() {
-      return fail(response, 503, "SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON);
-    };
-    const auto asked = query.find("resultsFormat");
-    const auto format = asked == query.end() ? std::string("ARRAY_OF_OBJECTS") : asked->second;
-    if (format != "ARRAY_OF_OBJECTS" && format != "ROWS_AND_COLUMNS")
-      co_return co_await fail(response, 400, "INVALID_REQUEST", "resultsFormat is ARRAY_OF_OBJECTS or ROWS_AND_COLUMNS");
-    auto record = coworkerd::readDatabaseRecord(state, tenant, database);
-    if (record.status != 200) co_return co_await send(response, record);
-    auto text = co_await readBody(body, response, 1024 * 1024, "a statement is at most 1 MiB")
-        .exclusiveJoin(timer.atTime(deadline).then([] { return std::optional<std::string>(); }));
-    if (!text) {
-      if (response.status == 0 && timer.now() >= deadline) co_await exceeded();
-      co_return;
-    }
-    auto list = co_await members();
-    if (list.empty())
-      co_return co_await fail(response, 503, "STORAGE_UNAVAILABLE", "no node is a live member of the cluster");
-    // Any node: it sends the statement on to the owner of the database's shard.
-    std::string problem;
-    std::optional<Fetched> refused;
-    for (const auto& member : list) {
-      if (timer.now() >= deadline) co_return co_await exceeded();
-      auto answer = co_await ask(member.address, "/__coworkerd/databases/" + tenant + "/" + database +
-          "/query?resultsFormat=" + format, *text, deadline);
-      if (answer.ok) {
-        std::string code, reason;
-        try {
-          capnp::MallocMessageBuilder message;
-          auto value = message.initRoot<capnp::JsonValue>();
-          capnp::JsonCodec().decodeRaw(kj::arrayPtr(answer.body.data(), answer.body.size()), value);
-          code = coworkerd::json::text(value.asReader(), "code");
-          reason = coworkerd::json::text(value.asReader(), "reason");
-        } catch (const kj::Exception&) {}
-        // Return the owner's refusal of a queued SQL request to the caller for retry.
-        const bool notExecuted = code == "PEER_UNAVAILABLE" || code == "SERVER_DRAINING" ||
-            (code == "DO_UNAVAILABLE" && reason != coworkerd::SQL_RESET_REASON) ||
-            code == "DO_OWNER_EXPIRED" || code == "DO_OWNER_DRAINING" ||
-            code == "DO_SHARD_EPOCH_MISMATCH";
-        if (!notExecuted || answer.status < 400)
-          co_return co_await sendJson(response, answer.status, answer.body);
-        refused = std::move(answer);
-        continue;
-      }
-      if (answer.connected)
-        co_return co_await fail(response, 503, "RESULT_UNCERTAIN", "the SQL request was sent but its response was lost");
-      problem = answer.error;
-    }
-    if (timer.now() >= deadline) co_return co_await exceeded();
-    if (refused) co_return co_await sendJson(response, refused->status, refused->body);
-    co_return co_await fail(response, 503, "STORAGE_UNAVAILABLE", "no node answered the statement: " + problem);
+  kj::Promise<void> usage(const Caller& caller, std::optional<std::string> tenant,
+      const std::map<std::string, std::string>& query, ControlResponse& response) {
+    std::set<std::string> nodes;
+    for (const auto& member: co_await members()) nodes.insert(member.id);
+    co_await send(response, co_await inventory.usage(caller, std::move(tenant), query, wallTimeMsForTest(),
+        std::move(nodes)));
   }
 
-  // ?from&to (Unix ms; default the last 24 hours) &by=hour (the only grouping).
-  kj::Promise<void> usage(std::optional<std::string> tenant, const std::map<std::string, std::string>& query, ControlResponse& response) {
-    uint64_t to = wallTimeMsForTest(), from = 0;
-    bool valid = true;
-    auto number = [&](const char* name, uint64_t& out) {
-      auto found = query.find(name);
-      if (found == query.end()) return false;
-      const auto& text = found->second;
-      valid = valid && !text.empty() && text.size() <= 16 && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
-      if (valid) out = std::stoull(text);
-      return true;
-    };
-    number("to", to);
-    if (!number("from", from)) from = to > 86400000 ? to - 86400000 : 0;
-    for (const auto& [key, value] : query) valid = valid && (key == "from" || key == "to" || (key == "by" && value == "hour"));
-    if (!valid) co_return co_await fail(response, 400, "INVALID_REQUEST", "usage?from=<unix ms>&to=<unix ms>&by=hour");
-    // The usage objects every node writes (nodes/<nodeId>/usage/<hour>), summed.
-    std::optional<std::string> unreachable;
-    coworkerd::ApiAnswer result;
-    try {
-      result = co_await coworkerd::usage(storage, usageCache, tenant, from, to);
-    } catch (const kj::Exception& error) {
-      unreachable = error.getDescription().cStr();
-    }
-    if (unreachable)
-      co_return co_await fail(response, 503, "STORAGE_UNAVAILABLE", "the usage objects cannot be read from the object store (" +
-          settings.storage.endpoint + "): " + *unreachable);
-    co_return co_await send(response, result);
-  }
-
-  // GET /v1/tenants/{t}: the record, what it holds, and its usage of the last 24 hours.
-  kj::Promise<void> tenantSummary(std::string tenant, bool administrator, ControlResponse& response) {
-    auto read = coworkerd::readTenant(state, tenant);
-    if (!read.tenant) co_return co_await fail(response, 404, "TENANT_NOT_FOUND", "there is no tenant " + tenant);
-    auto counts = coworkerd::tenantCounts(state, tenant);
-    uint64_t versions = 0;
-    for (const auto& [id, names] : counts.versions) versions += names.size();
-    const auto now = wallTimeMsForTest();
-    // The last day's usage from the nodes' objects; null while the store cannot be read.
-    coworkerd::ApiAnswer day;
-    day.status = 503;
-    try { day = co_await coworkerd::usage(storage, usageCache, tenant, now > 86400000 ? now - 86400000 : 0, now + 1); }
-    catch (const kj::Exception&) {}
-    std::string total = "null";
-    if (day.status == 200) {
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<capnp::JsonValue>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(day.body.data(), day.body.size()), json);
-      total = capnp::JsonCodec().encodeRaw(coworkerd::json::field(json, "total")).cStr();
-    }
-    auto record = administrator ? coworkerd::tenantRecordJson(*read.tenant) : coworkerd::tenantRecordPublicJson(*read.tenant);
-    if (read.tenant->deletion == "null") { record.pop_back(); record += ",\"deletion\":null}"; }
-    co_return co_await sendJson(response, 200, "{\"tenant\":" + record + ",\"counts\":{\"workers\":" + std::to_string(counts.versions.size()) +
-        ",\"versions\":" + std::to_string(versions) + ",\"secrets\":" + std::to_string(counts.secretTotal) + "},\"usageLast24h\":" + total + "}");
-  }
-
-  // One Worker's lines from every member, merged by time (then node, then sequence).
   struct LogLine { uint64_t atUnixMs, seq; std::string nodeId, json; };
   struct LogCursor { std::string address, epoch; uint64_t next = 0; bool started = false; };
   struct LogBatch { std::vector<LogLine> lines; std::string nodes; };
@@ -1345,73 +1279,15 @@ private:
     }
   }
 
-  // An operation's answer {"ok",...} from deployment-tool.c++, as the HTTP status and body.
-  kj::Promise<void> answer(ControlResponse& response, const std::string& result, const char* area,
-      std::function<std::string(std::string)> wrap = {}) {
-    capnp::MallocMessageBuilder message;
-    auto json = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(result.data(), result.size()), json);
-    auto record = coworkerd::json::field(json, "record");
-    std::string recordText = record.isNull() ? "null" : capnp::JsonCodec().encodeRaw(record).cStr();
-    if (coworkerd::json::boolean(json, "ok")) {
-      co_return co_await sendJson(response, 200, wrap ? wrap(recordText) : recordText);
-    }
-    const std::string reason = coworkerd::json::text(json, "reason"), kind = coworkerd::json::text(json, "kind");
-    auto has = [&](std::string_view part) { return reason.find(part) != std::string::npos; };
-    uint status = 422;
-    std::string code = std::string(area) == "secret" ? "SECRET_REFUSED" : "DEPLOYMENT_REFUSED", extra;
-    // The failure's kind first (deployment-tool.c++ controlFailure): the store's is 503 STORAGE_UNAVAILABLE -- the desired
-    // state and the packages are the object store's -- unless the write may have applied; other
-    // writers that kept winning 409 CONFLICT.
-    if (kind == "deployment-outcome-unknown") {
-      status = 503; code = "DEPLOYMENT_OUTCOME_UNKNOWN";
-    } else if (kind == "storage") {
-      status = 503; code = "STORAGE_UNAVAILABLE";
-    } else if (kind == "conflict") {
-      status = 409; code = "CONFLICT";
-    // The tenant's record as the write found it in its own transaction's read (deployment-tool.c++, requireWritable).
-    } else if (reason.starts_with("there is no tenant ")) {
-      status = 404; code = "TENANT_NOT_FOUND";
-    } else if (reason.starts_with("tenant ") && has(" is being deleted; nothing written")) {
-      status = 409; code = "CONFLICT";
-    } else if (has("trial load of ") && has(" failed on node ")) {
-      status = 422;
-      code = "LOAD_FAILED";
-      // The trial's verdict: its category and cleaned message (the node cleaned them).
-      try {
-        auto versions = coworkerd::json::field(coworkerd::json::field(record, "trial"), "versions");
-        if (versions.isArray() && versions.getArray().size()) {
-          auto verdict = coworkerd::json::field(versions.getArray()[versions.getArray().size() - 1], "verdict");
-          for (const char* name : {"category", "message", "nodeId"}) {
-            auto value = coworkerd::json::field(verdict, name);
-            if (value.isString()) extra += std::string(",\"") + name + "\":" + capnp::JsonCodec().encodeRaw(value).cStr();
-          }
-        }
-      } catch (const kj::Exception&) {}
-    } else if (reason.starts_with("durableObjectNamespaces: ") || reason.starts_with("maxWorkerCpuMs: ") ||
-        reason.starts_with("maxWorkerMemoryMiB: ")) {
-      status = 422; code = "QUOTA_EXCEEDED";
-    } else if (has("run the trial load")) {
-      status = 503; code = "TRIAL_UNAVAILABLE";
-    } else if (has("deployment label conflict")) {
-      status = 409; code = "VERSION_EXISTS";
-    } else if (has("was never uploaded")) {
-      status = 404; code = "VERSION_NOT_FOUND";
-    } else if (has(" is not deployed")) {
-      status = 404; code = "WORKER_NOT_FOUND";
-    } else if (has(" is not set")) {
-      status = 404; code = "SECRET_NOT_FOUND";
-    } else if (kind == "disconnected" || kind == "overloaded") {
-      status = 500; code = "INTERNAL";
-    }
-    response.code = code;
-    const std::string body = "{\"code\":\"" + code + "\",\"reason\":\"" + jsonEscape(cleanReason(reason)) + "\"" + extra +
-        (code == "LOAD_FAILED" ? ",\"record\":" + recordText : std::string()) + "}";
-    co_return co_await sendJson(response, status, body);
-  }
-
   kj::Promise<void> send(ControlResponse& response, const ApiAnswer& result) {
     if (result.status == 200) return sendJson(response, 200, result.body);
+    // Preserve the attempted identity on uncertainty and the node's
+    // public load diagnostic on rejection. Neither supplies a receipt.
+    if (!result.body.empty() && ((result.status == 503 && result.code == "DEPLOYMENT_OUTCOME_UNKNOWN") ||
+        (result.status == 422 && result.code == "LOAD_FAILED"))) {
+      response.code = result.code;
+      return sendJson(response, result.status, result.body);
+    }
     return fail(response, result.status, result.code.c_str(), result.reason);
   }
   kj::Promise<void> fail(ControlResponse& response, uint status, const char* code, const std::string& reason) {
@@ -1435,12 +1311,16 @@ private:
 
   const ControlSettings& settings;
   coworkerd::ObjectStore& storage;
-  coworkerd::ManifestStore& state;
   kj::Timer& timer;
   kj::Network& network;
   const kj::HttpHeaderTable& headerTable;
-  coworkerd::ControlContext context;
-  coworkerd::DatabaseTimeTravel timeTravel;
+  ControlAdmission& admission;
+  TenantWriter& writer;
+  ControlReports reports;
+  coworkerd::control::PeriodicMaintenance<coworkerd::ObjectStore, ControlReports> maintenance;
+  coworkerd::control::CredentialRequests<coworkerd::ObjectStore> credentials;
+  coworkerd::control::InventoryRequests<coworkerd::ObjectStore, ControlReports> inventory;
+  coworkerd::control::WorkerRequests<coworkerd::ObjectStore> workers;
 };
 
 // What this control plane registers as its own addresses in the object store (members/control-plane-<id>): its listen
@@ -1468,73 +1348,32 @@ std::vector<std::string> controlAddresses(const std::string& listenAddress) {
   return addresses;
 }
 
-// The mirror's poll: the indexes' hints every pollIntervalMs (writes of another control plane instance; this one's
-// own are in the mirror as it makes them). A failure leaves the mirror as it is and is counted.
-kj::Promise<void> pollForever(coworkerd::ManifestStore& state, kj::Timer& timer, uint32_t intervalMs) {
+kj::Promise<void> checkBucketForever(TenantWriter& writer, kj::Timer& timer, uint32_t intervalMs) {
   for (;;) {
     co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
-    std::string failure;
-    try { co_await state.refresh(); } catch (const kj::Exception& error) { failure = cleanReason(error.getDescription().cStr()); }
-    if (!failure.empty()) {
-      state.notePollFailure(failure);
-      if (state.counters().pollFailures == 1 || state.counters().pollFailures % 60 == 0)
-        std::cout << "[control] {\"event\":\"poll-failed\",\"failures\":" << state.counters().pollFailures << ",\"reason\":\""
-                  << jsonEscape(failure) << "\"}" << std::endl;
-    }
-  }
-}
-
-// The deletions' deferred cleanups (younger than control.cleanupGraceMs when they were deleted, or whose references could
-// not be read then), taken up once due: every minute, or every grace when that is shorter (at least a second). A failure is
-// logged; the next sweep tries again.
-kj::Promise<void> sweepForever(ControlService& service, kj::Timer& timer, uint64_t graceMs) {
-  const auto everyMs = std::clamp<uint64_t>(graceMs, 1000, 60000);
-  for (;;) {
-    co_await timer.afterDelay(everyMs * kj::MILLISECONDS);
-    std::string outcome;
     try {
-      outcome = co_await service.sweep();
-      if (outcome.empty()) continue;
-      outcome = ",\"ok\":true,\"sweep\":" + outcome;
+      co_await writer.check();
     } catch (const kj::Exception& error) {
-      outcome = ",\"ok\":false,\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"";
+      if (writer.isStopped() || !coworkerd::isStorageFailure(error)) throw;
     }
-    std::cout << "[control] {\"event\":\"cleanup-sweep\"" << outcome << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-  }
-}
-
-// The usage objects of the hours past usage.retentionHours (of every node: a node removes its own, so what is left is the
-// nodes' that left), removed at the start and then once a day. A failure is logged; the next day tries again.
-constexpr uint64_t USAGE_CLEANUP_MS = 86400000;
-kj::Promise<void> usageCleanupForever(coworkerd::ObjectStore& storage, kj::Timer& timer, uint32_t retentionHours) {
-  for (;;) {
-    std::string outcome;
-    try {
-      auto cleaned = co_await coworkerd::cleanUsage(storage, retentionHours, wallTimeMsForTest());
-      outcome = ",\"ok\":true,\"cleanup\":" + cleaned.json();
-    } catch (const kj::Exception& error) {
-      outcome = ",\"ok\":false,\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"";
-    }
-    std::cout << "[control] {\"event\":\"usage-cleanup\",\"retentionHours\":" << retentionHours << outcome
-              << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-    co_await timer.afterDelay(USAGE_CLEANUP_MS * kj::MILLISECONDS);
   }
 }
 
 // This control plane renews its own address registration in the object store (members/control-plane-<id>) every
 // CONTROL_PLANE_RENEW_MS so nodes keep its addresses in their cluster egress deny set.
 constexpr uint32_t CONTROL_PLANE_RENEW_MS = 10000;
-kj::Promise<void> renewControlPlaneForever(coworkerd::ObjectStore& storage, kj::Timer& timer, std::string key,
-    std::string body) {
+kj::Promise<void> renewControlPlaneForever(ControlAdmission& admission, kj::Timer& timer) {
+  const auto& key = admission.registrationKey();
   uint64_t failures = 0;
   for (;;) {
     co_await timer.afterDelay(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS);
     std::string failure;
     try {
-      co_await timer.timeoutAfter(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS, storage.put(key, body));
+      co_await timer.timeoutAfter(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS, admission.refresh());
       failures = 0;
       continue;
     } catch (const kj::Exception& error) {
+      if (!admission.active()) throw;
       failure = cleanReason(error.getDescription().cStr());
     }
     ++failures;
@@ -1547,22 +1386,33 @@ kj::Promise<void> renewControlPlaneForever(coworkerd::ObjectStore& storage, kj::
 // Stale control-plane address registrations left by crashed instances are removed once far past expiry (24 hours by
 // the store's clock), at startup and once an hour after.
 constexpr uint64_t CONTROL_PLANE_PRUNE_INTERVAL_MS = 3600000;
-kj::Promise<void> pruneControlPlanesForever(coworkerd::ObjectStore& storage, kj::Timer& timer, std::string ownKey) {
+kj::Promise<void> pruneControlPlanesForever(coworkerd::ObjectStore& storage, kj::Timer& timer,
+    ControlAdmission& admission, TenantWriter& writer) {
+  auto expired = [](const auto& item) {
+    return item.lastModifiedUnixMs && item.pageDateUnixMs > item.lastModifiedUnixMs &&
+        item.pageDateUnixMs - item.lastModifiedUnixMs > coworkerd::CONTROL_PLANE_PRUNE_AGE_MS;
+  };
   for (;;) {
     uint64_t pruned = 0;
     std::string failure;
     try {
+      // This is the dedicated address prefix, independent of the number
+      // of tenants. Complete the listing before removing anything.
       auto listing = co_await timer.timeoutAfter(10 * kj::SECONDS,
-          storage.list(coworkerd::CONTROL_PLANE_KEY_PREFIX));
-      for (const auto& listed : coworkerd::readControlPlaneListing(listing)) {
-        if (listed.key == ownKey || listed.pageDateUnixMs == 0 || listed.lastModifiedUnixMs == 0) continue;
-        const int64_t ageMs = static_cast<int64_t>(listed.pageDateUnixMs) -
-            static_cast<int64_t>(listed.lastModifiedUnixMs);
-        if (ageMs <= static_cast<int64_t>(coworkerd::CONTROL_PLANE_PRUNE_AGE_MS)) continue;
+          storage.list(coworkerd::state::controlPlanePrefix()));
+      for (const auto& listed: coworkerd::readControlPlaneListing(listing)) {
+        if (listed.key == admission.registrationKey() || !expired(listed)) continue;
+        // A renewal can record the same bytes and ETag with a newer time.
+        auto current = co_await timer.timeoutAfter(5 * kj::SECONDS, storage.headObject(listed.key));
+        // LIST strips the quotes. HEAD preserves them for If-Match.
+        if (!current || listed.etag.empty() || current->etag != '"' + listed.etag + '"' || !expired(*current)) continue;
+        co_await timer.timeoutAfter(5 * kj::SECONDS, writer.check());
+        KJ_REQUIRE(admission.active(), "control admission stopped");
         co_await timer.timeoutAfter(5 * kj::SECONDS, storage.remove(listed.key));
         ++pruned;
       }
     } catch (const kj::Exception& error) {
+      if (writer.isStopped() || !admission.active()) throw;
       failure = cleanReason(error.getDescription().cStr());
     }
     if (pruned > 0 || !failure.empty()) {
@@ -1604,7 +1454,7 @@ int runControlPlane(const std::vector<std::string>& args) {
   settings.storage = config.desiredState.objectStore;
   settings.memberTtlSeconds = config.membership.ttlSeconds;
   settings.memberGraceMs = config.membership.livenessGraceMs;
-  settings.usageRetentionHours = config.usage.retentionHours;
+  settings.usageRetentionHours = coworkerd::state::effectiveUsageRetentionHours(config.usage.retentionHours);
   settings.cleanupGraceMs = config.controlCleanupGraceMs;
   settings.storageCredentials = !config.storageCredentialsFile.empty() ? "file" : !settings.storage.accessKey.empty() ? "inline"
       : std::getenv("AWS_ACCESS_KEY_ID") ? "environment" : "none";
@@ -1649,33 +1499,6 @@ int runControlPlane(const std::vector<std::string>& args) {
   auto headerTable = kj::HttpHeaderTable::Builder().build();
   auto& timer = io.provider->getTimer();
   coworkerd::ObjectStore storage(settings.storage, io.provider->getNetwork(), timer);
-  coworkerd::ManifestStore state(storage, timer, std::move(secretsKey));
-  // The revisions this control plane writes name it: its host and process, and a random value of this start.
-  state.setWriterInstance(settings.instance + "/" + coworkerd::newWriterInstance());
-  // The mirror read in full before the API answers: the cluster's marker (none: not a cluster's bucket, refused at once),
-  // the tenant index, every manifest it names, the credentials index. While the store cannot be reached the start
-  // waits, up to desiredState.startupTimeoutMs.
-  {
-    const auto started = monotonicTimeMs();
-    for (uint32_t attempt = 1;; ++attempt) {
-      std::string reason;
-      try {
-        // With the repair: what a writer left half done (a hint, an index write) is completed before the API answers.
-        state.load(false, true, true).wait(io.waitScope);
-        break;
-      } catch (const kj::Exception& error) {
-        reason = error.getDescription().cStr();
-      }
-      KJ_REQUIRE(reason.find("cluster/format/1") == std::string::npos, reason.c_str());
-      KJ_REQUIRE(monotonicTimeMs() - started < settings.startupTimeoutMs, "the desired state cannot be read from the object store",
-          settings.storage.endpoint.c_str(), cleanReason(reason).c_str());
-      timer.afterDelay(250 * kj::MILLISECONDS).wait(io.waitScope);
-    }
-  }
-  ControlService service(settings, storage, state, timer, io.provider->getNetwork(), *headerTable);
-  kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
-    return kj::heap<coworkerd::SqlHttpCancellation>(service, connection);
-  });
   auto address = io.provider->getNetwork().parseAddress(settings.listenAddress.c_str()).wait(io.waitScope);
   auto listener = address->listen();
   // Port zero asks the OS to choose an unused port; report and advertise the
@@ -1683,6 +1506,43 @@ int runControlPlane(const std::vector<std::string>& args) {
   if (settings.listenAddress.ends_with(":0"))
     settings.listenAddress.replace(settings.listenAddress.rfind(':') + 1, std::string::npos,
         std::to_string(listener->getPort()));
+  std::string registrationId;
+  {
+    std::array<unsigned char, 16> random{};
+    KJ_REQUIRE(RAND_bytes(random.data(), random.size()) == 1, "cannot name this control plane's registration");
+    constexpr const char* HEX = "0123456789abcdef";
+    registrationId.reserve(32);
+    for (auto byte : random) { registrationId += HEX[byte >> 4]; registrationId += HEX[byte & 15]; }
+  }
+  const auto announced = controlAddresses(settings.listenAddress);
+  ControlAdmission admission(storage, {registrationId, {}, {}, coworkerd::state::MemberFeatures::CONTROL_PLANE},
+      {settings.instance, announced});
+  const auto& registrationKey = admission.registrationKey();
+  const auto started = monotonicTimeMs();
+  for (;;) {
+    try {
+      timer.timeoutAfter(std::min<uint32_t>(settings.startupTimeoutMs, 5000) * kj::MILLISECONDS,
+          admission.refresh()).wait(io.waitScope);
+      break;
+    } catch (const kj::Exception& error) {
+      if (admission.isStopped() || !coworkerd::isStorageFailure(error) ||
+          monotonicTimeMs() - started >= settings.startupTimeoutMs) throw;
+    }
+    timer.afterDelay(250 * kj::MILLISECONDS).wait(io.waitScope);
+  }
+  TenantWriter writer(storage, admission.bucket(), admission.member(), {"*", {}, settings.cleanupGraceMs,
+      coworkerd::state::ManifestLimits{}.encodedBytes, [&] { return admission.active(); },
+      [&](coworkerd::state::NamespaceRegistration) -> kj::Promise<void> {
+        // This process owns no local shards. Nodes observe the deletion
+        // notice independently. The control plane waits only for local stop.
+        coworkerd::requireStorage(admission.active(), "control admission expired during namespace removal");
+        co_return;
+      }});
+  writer.check().wait(io.waitScope);
+  ControlService service(settings, storage, timer, io.provider->getNetwork(), *headerTable, admission, writer, secretsKey);
+  kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
+    return kj::heap<coworkerd::SqlHttpCancellation>(service, connection);
+  });
   std::cout << "[control] {\"event\":\"configuration\",\"version\":" << versionJson() << ",\"configFile\":\""
             << jsonEscape(settings.configFile) << "\",\"listenAddress\":\"" << jsonEscape(settings.listenAddress)
             << "\",\"storage\":{\"endpoint\":\""
@@ -1695,52 +1555,24 @@ int runControlPlane(const std::vector<std::string>& args) {
             << ",\"cleanupGraceMs\":" << settings.cleanupGraceMs
             << ",\"membership\":{\"backend\":\"objectStore\",\"ttlSeconds\":"
             << settings.memberTtlSeconds << ",\"livenessGraceMs\":" << settings.memberGraceMs << "},\"usage\":{\"retentionHours\":"
-            << settings.usageRetentionHours << ",\"cleanupIntervalMs\":" << USAGE_CLEANUP_MS << "},\"clockOffsetMsForTest\":"
+            << settings.usageRetentionHours << "},\"clockOffsetMsForTest\":"
             << clockOffsetMsForTest << ",\"desiredState\":{\"pollIntervalMs\":"
             << settings.pollIntervalMs << ",\"secretsKeyFile\":\"" << jsonEscape(settings.secretsKeyFile) << "\",\"secretsKeySource\":\""
-            << settings.secretsKeySource << "\",\"secretsKey\":\"" << state.secretsKey()->fingerprint() << "\",\"state\":" << state.json()
+            << settings.secretsKeySource << "\",\"secretsKey\":\"" << secretsKey.fingerprint() << "\",\"state\":{\"clusterId\":\"" << admission.bucket().clusterId << "\"}"
             << "}}" << std::endl;
-  std::string registrationId;
-  {
-    std::array<unsigned char, 16> random{};
-    KJ_REQUIRE(RAND_bytes(random.data(), random.size()) == 1, "cannot name this control plane's registration");
-    constexpr const char* HEX = "0123456789abcdef";
-    registrationId.reserve(32);
-    for (auto byte : random) { registrationId += HEX[byte >> 4]; registrationId += HEX[byte & 15]; }
-  }
-  const auto announced = controlAddresses(settings.listenAddress);
-  const auto registrationKey = coworkerd::controlPlaneRegistrationKey(registrationId);
-  const auto registrationBody = coworkerd::controlPlaneRecordJson({settings.instance, announced});
-  {
-    const auto started = monotonicTimeMs();
-    for (;;) {
-      std::string reason;
-      try {
-        timer.timeoutAfter(std::min<uint32_t>(settings.startupTimeoutMs, 5000) * kj::MILLISECONDS,
-            storage.put(registrationKey, registrationBody)).wait(io.waitScope);
-        break;
-      } catch (const kj::Exception& error) {
-        reason = error.getDescription().cStr();
-      }
-      KJ_REQUIRE(monotonicTimeMs() - started < settings.startupTimeoutMs,
-          "the control plane's addresses cannot be registered in the object store",
-          settings.storage.endpoint.c_str(), cleanReason(reason).c_str());
-      timer.afterDelay(250 * kj::MILLISECONDS).wait(io.waitScope);
-    }
-  }
   std::cout << "[control] {\"event\":\"register\",\"key\":\"" << jsonEscape(registrationKey) << "\",\"addresses\":[";
   for (size_t i = 0; i < announced.size(); ++i) std::cout << (i ? ",\"" : "\"") << jsonEscape(announced[i]) << "\"";
   std::cout << "]}" << std::endl;
   std::cout << "[control] ready http=" << settings.listenAddress << std::endl;
   auto stop = shutdown.next(io.unixEventPort);
   server.listenHttp(*listener).exclusiveJoin(stop.ignoreResult()).exclusiveJoin(runLogClock(timer))
-      .exclusiveJoin(renewControlPlaneForever(storage, timer, registrationKey, registrationBody))
-      .exclusiveJoin(pruneControlPlanesForever(storage, timer, registrationKey))
-      .exclusiveJoin(pollForever(state, timer, settings.pollIntervalMs))
-      .exclusiveJoin(usageCleanupForever(storage, timer, settings.usageRetentionHours))
-      .exclusiveJoin(sweepForever(service, timer, settings.cleanupGraceMs)).wait(io.waitScope);
+      .exclusiveJoin(renewControlPlaneForever(admission, timer))
+      .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
+      .exclusiveJoin(service.maintainTenants())
+      .exclusiveJoin(checkBucketForever(writer, timer, settings.pollIntervalMs)).wait(io.waitScope);
+  writer.stop();
   try {
-    timer.timeoutAfter(2 * kj::SECONDS, storage.remove(registrationKey)).wait(io.waitScope);
+    timer.timeoutAfter(2 * kj::SECONDS, admission.withdraw()).wait(io.waitScope);
   } catch (const kj::Exception& error) {
     std::cerr << "[control] registration removal failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
   }

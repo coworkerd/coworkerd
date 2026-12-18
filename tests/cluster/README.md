@@ -41,6 +41,35 @@ node tests/cluster/run.mjs "$kernel" durable-takeover
 node tests/cluster/run.mjs --help
 ```
 
+### First deployment on a fresh bucket
+
+Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
+This named-only case uses one fresh project, the packaged init command and one node. It creates
+`smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
+Both clients run inside the private relay. Compose passes the archive and credential through
+the upload process environment. Upload, trial, ingress and storage share one event clock.
+The first staging attempt must follow authentication and active tenant verification. A lost
+create reply needs matching read-back or a verified absence before retrying identical bytes.
+After confirming the revision the writer must recheck each new code object, write the
+current hint and confirm the change for revision two before answering the upload.
+
+Once one node confirms the position, the case restarts only that node, keeping its directory.
+The full resident list must gain `smoke` on the first GET. Only reads completed between
+that GET and its response headers count. Definitions, packages and modules must match
+their complete content hashes. The `First smoke` JSON line records the upload digest,
+position, scoped keys, event boundaries and cold response without credentials.
+Each repetition starts a new project.
+
+One node with the runner's two CPUs makes one confirmation and one cold process sufficient.
+A stalled upload or GET fails after 30 seconds. A lagging change gets 15 seconds including
+200 ms polling intervals. Compose has 90 seconds to restart the node, then the usual
+30-second readiness wait covers the new process and watch. The small fixture records fit
+the trial client's 1 MiB inspection budget. Larger records cannot establish evidence.
+Excess polling or retries that exceed 2,048 events, or an encoded event target over 1 KiB,
+fail the trace before the runner's 4 MiB output limit.
+
+### Running shards
+
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
 setup or teardown exits nonzero. Linux pull-request CI runs seven shards on separate Ubuntu runners,
 using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
@@ -58,6 +87,16 @@ Set `COWORKERD_CLUSTER_BIN_DIR` to use daemons and a launcher from a different b
 For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally loaded release image and
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
+
+### Regular project
+
+`durable-threaded-database-release` runs just after `ingress-placement-default`, before the other
+database cases. It uses the default peer settings and checks the pinned executable and the SQL
+dispatch for its own tenant and namespace. `durable-takeover` runs last because it kills the owner.
+Selecting the release case by name still starts a fresh project for that case alone.
+
+Custom runners can request at most one shard per project. Sharing the regular project reduces
+the default maximum from 153 to 152. CI still runs seven shards.
 
 ### Node.js module guide
 
@@ -85,6 +124,21 @@ limits keep their defaults. The node derives each child memory allowance from it
 budget and process count; the test reports that allowance. A smaller node can refuse a legal-size
 message when its process auxiliary-memory reservation has insufficient headroom. The 4 GiB
 test bound is not a minimum system requirement or a promise of delivery under memory pressure.
+
+### Local WebSocket placement and tenant logs
+
+`websocket-local-placement` and `tenant-log-delivery` share a single-node project in that order.
+Placement needs fresh close counters. It rotates the sole ordinary process, waits for the WebSocket
+counts to return to zero and checks that the replacement serves requests.
+
+Log delivery uses a different tenant. For the delayed call, the test checks that the log row's
+`processId` matches the value recorded before the call. Only the bounded and cancelled calls
+check that the process generation and PID stay the same. The CPU termination count must stay
+the same for the bounded call and increase by one for the cancelled call.
+
+Log delivery runs last because its proxy replaces the node's source socket. If placement fails,
+the runner records the failure and tears down the project before starting log delivery in a
+fresh one. Selecting either case by name runs only that case.
 
 ### Busy WebSocket handoff
 
@@ -167,6 +221,75 @@ the CLI, trial-load and convergence times and the first recovered read and succe
 
 The release results include the SeaweedFS shared-key create rounds that exceeded the six-second completion target.
 They retain all HTTP responses and the window counts. [Coworkerd 0.6.0 object storage acceptance](../../docs/object-storage-acceptance.md)
+
+### Bucket fill
+
+`bucket-fill.mjs` fills one object store with the names of the 0.7 bucket format and reports where the store
+stops being usable ([#564](https://github.com/coworkerd/coworkerd/issues/564)). It needs Node.js 22.5 or newer and
+Docker or Podman; it starts the store, a client on the store's network and a helper that reads the store's disk.
+
+```sh
+node tests/cluster/bucket-fill.mjs --store seaweedfs --series databases --out build/fill
+node tests/cluster/bucket-fill.mjs --store rustfs --series tenants --out build/fill --engine podman --sizes 10000,100000
+```
+
+The `databases` series writes 100,000, 1,000,000 and 3,000,000 databases into one namespace, one per object,
+each with one snapshot, one merged log, three small logs and one cut marker of 300 bytes.
+All six files sit directly in the database directory. Their names start with `snapshot-`, `log1-`, `log0-`
+or `cut-`. At each size it times creating one more database, listing one database
+(first page), deleting one database by listing its prefix and deleting each file, and the first page of
+`objects/`. The `tenants` series writes 1,000,000 and 3,000,000 tenants with `tenant-ids/<id>`,
+`tenants/<id>/manifest/<revision>` and `tenants/<id>/current`, and a `.deleted` mark beside every tenth flat
+entry. It times a GET of a flat entry, deleting one tenant's directory by prefix, and pages of 1,000 flat
+entries. Each timed step sends one request at a time, up to `--samples` times. The page step has a limit of its
+own: it reads up to `--pages` pages, and only pages of exactly 1,000 entries are samples, so it can have more or
+fewer samples than the other steps. The report gives the median, the maximum and the number of samples, also
+when that is 0. Every sample leaves the store with the names it had: the extra database is deleted again and a
+deleted unit is written again. A unit is deleted only after its listing shows exactly its names, and the extra
+database only goes into an empty prefix; other names are never overwritten or deleted (section 1 of
+`docs/durable-data-format.md`), and the series stops there. If a refusal interrupts such a change, the names are
+written or deleted again and the report says whether that worked; a name whose own request in the change got no
+reply is reported as uncertain instead, since that request can still arrive. At each size the report also gives
+the fill rate, the store's memory, and the bytes and inodes its file system gained.
+
+A series stops when a step's median exceeds ten times its median at the first size; when the store refuses a
+request (a write refused with 429, 5xx or no reply is sent again up to five times first), and the report says
+whether a timed request or a check around it was refused; when it answers wrongly (a unit that does not list
+exactly its names before or after a timed step, a name in the prefix of the extra database before its creation,
+a name still listed after its deletion, other bytes read back, a repeated or missing continuation token, names
+out of byte order, or a complete listing of the flat prefix with another count); when the next chunk would take
+the store's file system below the run's reserve of 2 GiB and 200,000 inodes; or at `--deadline-minutes`, after
+which no fill write starts, also within a unit or as a retry, no size is measured, and no sample or page of the
+probe starts (a sample in progress ends, leaving the names it had). A size with incomplete units is not
+measured. Every reason found is reported; a refused write reports the complete units, the objects written in
+incomplete ones, and whether the store's file system was full (no room for one more unit: the runner's limit) or
+below the reserve. A name listed again after its deletion that the fill wrote with a request that got no reply
+is reported apart, as an uncertain write and not as a store failure: such a request can still arrive. After more
+than 5,000 fill writes without a reply the series stops before measuring the size, since such a name can then no
+longer be told from a store error. The fill runs in chunks of `--chunk` units (the first one of at most 1,000,
+to learn the pace and the bytes per unit)
+with `--concurrency` requests in flight. A run claims the `--out` directory by linking a complete `report.json`
+into it, and a second run given a directory that holds a report stops; `report.md` and `report.json` are
+replaced whole after every chunk, so a reader never finds them partly written and a stopped run keeps what it
+measured. SeaweedFS runs with the bundled entrypoint and server flags of
+`docker/docker-compose.yml` (without the gRPC certificates); RustFS runs as one server with one drive, with the
+image of the storage acceptance run. The store starts on an empty data directory and an empty bucket, and the
+run refuses anything else. The containers, network and volumes are removed at the end unless `--keep` is given;
+`--data` puts the store's files in an empty host directory (a path with a slash) or an existing, empty volume
+instead.
+
+The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
+workflow, one dispatch per store and series. A separate job first checks the product key builders against
+[the fill fixture](../fixtures/bucket-fill-keys.txt) at the dispatched commit. Only if both CTests pass does
+the measurement job start. It checks the JS names against the same fixture before filling the store.
+
+The measurement job removes preinstalled toolchains, gives the store an XFS file system of its own in a
+file on the runner's largest file system (XFS allocates inodes as files are created),
+stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill log and the runner's details.
+
+```sh
+gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases
+```
 
 The stateless placement-receipt and thread-rotation cases use the kernel's
 `//src/workerd/threaded:coworkerd-threaded-ordinary-test` binary. Set
@@ -672,16 +795,16 @@ node tests/cluster/database-first-access.mjs "$kernel" loss 2000 | tee loss-2000
 
 The cold probe sends one `SELECT 1` to each of 200 untouched D1 databases serially, then sends
 200 queries at once to a second untouched set. It uses one node and sends SQL to the peer endpoint
-used by the control plane. The node reports the rebuild's tail-wait lap for each database and the
-probe records the change in waiting-recovery metadata requests during each window.
+used by the control plane. The node times root writer installation from preparation to process
+registration. The probe records the distribution and samples active and queued file jobs.
 
 The loss probe seeds one confirmed row in each database on one owner. Every database has its own
 namespace and shard. The probe selects namespaces that default placement assigns to the original node
 and then evenly to the two survivors. It sends `SIGKILL`, waits for both survivors to detect the
 lost owner, and issues all reads. The 1,000- and 2,000-database workloads start 100 clients every
 20 ms. The probe retries at 250 ms after unsuccessful responses. It checks every saved value and
-rebuild on its expected successor. The probe records additional rebuilds and the durable process
-generation and exit count at each end of the run, along with watchdog details, rebuild loop delay,
+root installation on its expected successor. The probe records additional installs and the durable process
+generation and exit count at each end of the run, along with watchdog details, installation times,
 and the durable log, shard, and membership clients' object-store counters. Read times start at the kill
 request. Percentiles use nearest rank. The loss probe requires zero extra rebuilds and zero durable process
 exits. At 2,000 databases it requires the first read within 40 seconds and the last within 100 seconds of
@@ -709,7 +832,7 @@ and the pinned [ARM64 kernel archive](https://github.com/coworkerd/coworkerd/rel
 The progressive-recovery runs and the `5e8ae88` takeover baseline used the same setup with the
 [current pinned archive at that revision](https://github.com/coworkerd/coworkerd/releases/tag/kernel-v1.20261114.1-f3e7281d2642-run-45616161948-1).
 The client ran on the host through Docker's loopback port forwarding. See the per-window VM pressure
-and client load samples in the output. The [installation guide](../../docs/guide/install.md#database-recovery-after-a-node-loss)
+and client load samples in the output. The [0.6.4 installation guide](https://github.com/coworkerd/coworkerd/blob/v0.6.4/docs/guide/install.md#database-recovery-after-a-node-loss)
 lists the recovery results.
 
 ## Measured time and resources
@@ -744,6 +867,17 @@ The file records when a log source was inaccessible. Compare its timestamps with
 On the hosted kernel archive job, download `cluster-failure-<arch>-<attempt>` from the workflow run to
 get those files and the cluster runner's combined output in `cluster.log`.
 
+When that job fails after the kernel itself was built, `kernel-unverified-<arch>-<attempt>` holds the
+two kernel binaries for local development. They passed the kernel's own tests and no product check, are
+kept for three days and are never published. Restore the executable bit after the download.
+
+The same binaries can run every cluster shard of a product commit before an archive exists. Dispatch
+`cluster-count.yml` from the default branch with `source_commit`, the `kernel_run` id of that failed kernel
+build and, when it was re-run, `kernel_attempt`. Each shard job ends with a `COUNT` line: how many of its
+cases passed, failed, ended the runner or did not run. When one case ends the runner before its totals, the
+cases it did not reach run one at a time. It is a count and gates nothing. The launcher cases fail there by
+design, because the syscall tables come only with a published archive.
+
 ## Cases
 
 | Case | Product behavior whose regression fails the case |
@@ -767,14 +901,14 @@ get those files and the cluster runner's combined output in `cluster.log`.
 | `tenant-log-delivery` | A stateless Worker's last `waitUntil()` log survives a delayed POST. An unanswered POST closes within the response drain limit, and a CPU abort releases another in-flight POST on the same process generation. |
 | `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
 | `durable-takeover` | After the owner is killed during concurrent writes, another live node must take ownership in a later epoch and recover every write for which the client received a complete success response. Writes without such a response may survive or be lost. The case detects premature acknowledgements that lead to lost writes in the run. It measures neither a recovery deadline nor survival after multiple node losses. |
-| `durable-slow-holder` | A TCP relay delays the previous holder's peer replies past the recovery deadline while the holder keeps its lease. The successor reports the waiting object and holder, then reads the confirmed value after the relay releases the replies. |
+| `durable-slow-holder` | After owner loss a TCP relay holds a live partner's finish replies. The successor reports one of two answers and the missing partner, refuses reads across a full membership loss window, then opens the same candidate and reads the confirmed value when replies resume. |
 | `durable-threaded-rotation-recovery` | HTTP and RPC replies on a threaded owner wait for peer acknowledgements while another home serves a read. Rotation waits for a gated write, and clean rotation, a cut WAL socket, and rotation of a stopped child must reopen confirmed data. A due alarm survives its owner's drain and fires on a successor. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
 | `durable-threaded-database-alarm` | Two shard owners each clear a real alarm on `SqlDatabase`. After the owner's durable process rotates, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
 | `durable-threaded-database-accounting` | Public SQL on two shard owners is attributed to the same database Worker in admitted executions, dispatch logs and native metering. A non-database platform object on the threaded owner uses the same tenant's platform Worker. |
 | `durable-threaded-takeover` | The owner-loss workload runs on three threaded nodes, with positive peer acknowledgements held at the moment of owner loss. Every fully acknowledged write must survive takeover. |
 | `durable-platform-definition` | A separate node executable installs fixture definitions for two tenants. Ordinary bindings reach the shard owner's build across two builds. Copy tokens show warm reuse within a tenant and isolation across tenants. A platform object runs an alarm, reopens after idle release, and recovers every acknowledged SQL write after owner loss. |
-| `durable-threaded-fence` | A paused old owner has positive acknowledgements withheld until a live node acquires a higher shard epoch. Releasing the acknowledgements before the confirmation deadline must never return success to that old owner's write. The next owner still reads the earlier confirmed value. |
-| `durable-threaded-alarm-fence` | A nonretrying abort clears its schedule, and a constructor exception consumes retries with backoff. When both peers hold confirmations through shard takeover, the old owner's alarm clear cannot succeed or suppress the recovered alarm. The successor stops dispatching a previously confirmed clear, and replacing an inherited schedule prevents it from firing at the old time. |
+| `durable-threaded-fence` | A paused old owner has positive acknowledgements withheld until a live node acquires a higher shard epoch. Releasing the acknowledgements before the confirmation deadline must never return success to that old owner's write. The old owner drops the fenced term. The successor reads the earlier confirmed value and the second write flushed by both partners. |
+| `durable-threaded-alarm-fence` | A nonretrying abort clears its schedule, and a constructor exception consumes retries with backoff. When both partners flush an alarm clear and hold their replies through takeover, the old owner cannot return success. The successor recovers both that clear and a previously confirmed clear. An untouched schedule on the same shard fires exactly once, and a rescheduled alarm does not fire at its old time. |
 | `durable-threaded-object-sqlite-heap` | A 1 MiB fixture rolls back synchronous and asynchronous SQL transactions, including a caught refusal followed by a KV write. A single refused write preserves the object for a later write. A rollback of earlier writes or pending alarm changes fails the response and preserves confirmed storage. The fixture checks two idle trims on an open ordinary WebSocket, then opens objects one at a time to measure 256 simultaneously open connections. It checks idle and close credits and confirmation for an object with a retained cursor. |
 | `durable-threaded-object-sqlite-process-memory` | A live ArrayBuffer consumes shared process headroom. A larger SQL allocation rolls back with a retryable `OVERLOADED` exception and the original connection still serves a read. |
 | `durable-threaded-migration` | An open stream stays on its original version until the drain expires. A request still waiting for headers receives `DO_CODE_UPDATED` with an uncertain result and its confirmed write occurs once. The old RPC capability and WebSockets close, including a parked facet socket whose startup options are discarded across the definition change. The renamed class keeps its namespace, ID and confirmed storage and handles an alarm due during the drain. Class deletion removes the namespace from admission. |

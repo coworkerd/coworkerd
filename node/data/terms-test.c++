@@ -1,5 +1,7 @@
 #include "terms.h"
 
+#include "shard-state.h"
+
 #include <kj/debug.h>
 
 #include <algorithm>
@@ -31,6 +33,16 @@ void invalid(F attempt) {
   }
   throw std::runtime_error("accepted an invalid term or quorum");
 }
+
+// A node with no departure in progress.
+struct NoDeparture final: VoluntaryDepartureStore {
+  kj::Promise<std::optional<VoluntaryDepartureState>> load(std::string) override {
+    return std::optional<VoluntaryDepartureState>{};
+  }
+  kj::Promise<VoluntaryDepartureState> update(std::string, std::function<void(VoluntaryDepartureState&)>) override {
+    throw std::logic_error("unexpected departure update");
+  }
+};
 
 TermRecord proposal(Member owner, Strings partners = {}, const TermRecord* old = nullptr) {
   auto count = quorum(partners.size() + 1, partners.size()).confirmations;
@@ -94,6 +106,7 @@ void policy() {
     check(answersNeeded(q) == (n == 1 ? 0 : n - n / 2), "answer threshold");
   }
   check(answersNeeded(quorum(7, 5, 4)) == 2, "confirmation override");
+  invalid([] { answersNeeded({3, 2}, 4); });
   invalid([] { quorum(0); });
   invalid([] { quorum(4, 0); });
   invalid([] { quorum(3, 2, 3); });
@@ -103,7 +116,8 @@ void policy() {
   check(choosePartners(members, "b", {}, 2) == Strings{"c", "d"}, "after the owner");
   Strings order{"e", "a", "c", "b", "d"};
   check(successor(order, "c", members) == B && successor(order, "d", members) == E &&
-      successor(order, "a", std::vector{D, E}) == D && !successor(order, "d", std::vector{D}), "successor");
+      successor(order, "a", std::vector{D, E}) == D && successor(order, "d", std::vector{D}) == D &&
+      !successor(order, "d", std::vector<Member>{}) && !successor(order, "f", members), "successor");
 
   auto term = proposal(A, {"b", "c", "d"});
   auto decide = [&](bool pending) { return partnerChange(term, members, links, pending, 100); };
@@ -142,7 +156,7 @@ struct Bucket {
   std::map<uint64_t, TermRecord> terms;
   std::map<uint64_t, Start> starts;
   std::set<uint64_t> releases;
-  std::set<std::string> retired;
+  std::set<std::string> retired, seenRetirements;
   bool live = true;
   bool fenced = false;
   std::optional<Release> bogus;
@@ -240,9 +254,11 @@ struct Client: TermStore, OwnerDrain {
     co_return it != bucket.terms.end() && encodeTerm(it->second, FORMAT) == encodeTerm(next, FORMAT)
         ? Creation::MATCH : Creation::CONFLICT;
   }
-  kj::Promise<Start> createStart(Shard shard, uint64_t n, Start start) override {
+  kj::Promise<std::optional<Start>> createStart(
+      Shard shard, uint64_t n, Start start, CheckOpen checkOpen = {}) override {
     co_await step((start == Start::OPEN ? "open" : "void") + std::to_string(n));
     check(checks >= 2 && shard == SHARD && bucket.terms.contains(n), "unguarded start");
+    if (!bucket.starts.contains(n) && checkOpen && !checkOpen()) co_return std::nullopt;
     auto [it, created] = bucket.starts.emplace(n, start);
     if (created && start == Start::OPEN) {
       verifyOpen(n);
@@ -268,7 +284,12 @@ struct Client: TermStore, OwnerDrain {
   kj::Promise<bool> declaredLost(std::string id) override {
     co_await step("retired?" + id);
     if (stalledLookups.contains(id)) co_await kj::Promise<void>(kj::NEVER_DONE);
-    co_return bucket.retired.contains(id);
+    if (!bucket.retired.contains(id)) co_return false;
+    bucket.seenRetirements.insert(id);
+    co_return true;
+  }
+  bool retirementSeen(const std::string& id) const override {
+    return bucket.seenRetirements.contains(id);
   }
   std::optional<PartnerFence> partnerFence(const TermRecord& old) const override {
     auto it = bucket.partnerFences.find(old.number);
@@ -339,7 +360,8 @@ void acquisition(kj::WaitScope& wait) {
       "another proposal adopted a lost reply");
   bucket.retired.insert("c");
   auto resumed = takeOver(client, replies, next, {D, E}, {}).wait(wait);
-  check(resumed.status == Takeover::OPEN && resumed.received == 2 && resumed.waitingFor.empty(),
+  check(resumed.status == Takeover::OPEN && resumed.required == 1 && resumed.received == 1 &&
+      resumed.waitingFor.empty(),
       "retired partner or resume");
   bucket.releases.insert(2);
   check(takeOver(client, replies, next, {D, E}, {}).wait(wait).status != Takeover::OPEN, "reacquired release");
@@ -357,6 +379,92 @@ void acquisition(kj::WaitScope& wait) {
   Client gap(broken);
   auto error = kj::runCatchingExceptions([&] { takeOver(gap, replies, next, {D, E}, {}).wait(wait); });
   check(error != kj::none && broken.starts.empty(), "missing history looked like a new shard");
+}
+
+void freshAfterRefusal(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  while (old.number < 7) old = proposal(A, {"b"}, &old);
+  auto next = proposal(C, {}, &old);
+  Bucket bucket;
+  bucket.seed(old);
+  Client client(bucket);
+  Replies replies;
+
+  // A is still present, then a membership refresh defeats a fresh dispatch.
+  auto present = takeOver(client, replies, proposal(C, {"a"}, &old), {A, C}, {}).wait(wait);
+  bucket.currentMembers = std::vector{A, C};
+  auto stale = takeOver(client, replies, next, {C}, {}).wait(wait);
+  check(present.status == Takeover::INELIGIBLE && stale.status == Takeover::INELIGIBLE &&
+      std::ranges::count(client.trace, "membership") == 1 && !bucket.terms.contains(8),
+      "refused proposal consumed term 8");
+
+  bucket.currentMembers = std::vector{C};
+  next.nonce.front() = 'e';
+  auto pending = takeOver(client, replies, next, {C}, {}).wait(wait);
+  replies.ids = {"b"};
+  auto opened = takeOver(client, replies, next, {C}, {}).wait(wait);
+  check(pending.status == Takeover::WAITING && opened.status == Takeover::OPEN &&
+      bucket.starts.at(8) == Start::OPEN, "fresh attempt failed to acquire term 8");
+  bucket.releases.insert(8);
+  auto released = takeOver(client, replies, next, {C}, {}).wait(wait);
+  check(released.status == Takeover::SUPERSEDED, "release of 8 must supersede only its shard");
+  bucket.fenced = true;
+  auto fenced = takeOver(client, replies, next, {}, {}).wait(wait);
+
+  NoDeparture clean;
+  for (const auto& refusal : {present, stale}) {
+    // Notifications of the refusal, wait and verified OPEN may arrive in any order.
+    std::string order = "orw";
+    do {
+      ShardWaitTracker tracker("c", clean, C.nodeEpoch);
+      tracker.recoverAdmissionState().wait(wait);
+      bool sawWait = false, sawOpen = false;
+      for (char event : order) {
+        const auto& outcome = event == 'r' ? refusal : event == 'w' ? pending : opened;
+        tracker.observeTakeover(old, outcome);
+        sawWait = sawWait || event == 'w';
+        sawOpen = sawOpen || event == 'o';
+        auto request = tracker.checkRequest(SHARD);
+        if (sawOpen) {
+          check(request.action == ShardRequestAction::SERVE && request.writesAllowed,
+              "earlier refusal closed a verified OPEN of 8");
+        } else if (sawWait) {
+          check(request.action == ShardRequestAction::WAIT_ERROR && !request.writesAllowed && request.wait &&
+              request.wait->candidate == 8 && request.wait->missing == Strings{"b"},
+              "earlier refusal cleared a fresh wait for 8");
+        } else {
+          check(request.action == ShardRequestAction::NOT_HELD, "refusal granted ownership");
+        }
+      }
+      auto other = SHARD;
+      ++other.number;
+      tracker.observeFirstTerm(other, {Takeover::OPEN, 1, 0, 0, 0, {}, C.nodeEpoch});
+      tracker.observeTakeover(old, released);
+      check(tracker.checkRequest(other).writesAllowed, "release closed a sibling shard");
+      check(!tracker.checkRequest(SHARD).writesAllowed, "retry of released 8 left writes open");
+      tracker.observeTakeover(old, opened);
+      check(tracker.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD,
+          "delayed OPEN restored released 8");
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+
+  ShardWaitTracker stopped("c", clean, C.nodeEpoch);
+  stopped.recoverAdmissionState().wait(wait);
+  stopped.observeTakeover(old, opened);
+  stopped.observeTakeover(old, fenced);
+  check(!stopped.checkRequest(SHARD).writesAllowed, "local fence left 8 open");
+  stopped.observeTakeover(old, opened);
+  check(!stopped.checkRequest(SHARD).writesAllowed, "delayed OPEN survived the local fence");
+
+  ShardWaitTracker replaced("c", clean, C.nodeEpoch);
+  replaced.recoverAdmissionState().wait(wait);
+  replaced.observeTakeover(old, opened);
+  replaced.markReplaced(SHARD, 9);
+  check(replaced.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD, "replacement left 8 open");
+  replaced.observeTakeover(old, stale);
+  replaced.observeTakeover(old, opened);
+  check(replaced.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD,
+      "delayed OPEN of 8 survived replacement by 9");
 }
 
 void walk(kj::WaitScope& wait) {
@@ -409,6 +517,103 @@ void soleHolder(kj::WaitScope& wait) {
       "same id without upload proof");
   check(takeOver(client, replies, returning, {back, B}, {}, 1).wait(wait).status == Takeover::OPEN &&
       bucket.releases.empty(), "return after uploading own term");
+}
+
+// The walk after a released owner wraps once and ends at the owner. Back
+// as the only member it takes its own released term without a partner round.
+void releasedReturn(kj::WaitScope& wait) {
+  auto term = proposal(A);
+  while (term.number < 4) term = proposal(A, {}, &term);
+  Member back{"a", A.nodeEpoch + 1};
+  Strings order{"a", "b"};
+  check(successor(order, "a", std::vector{back}) == back && successor(order, "a", std::vector{back, B}) == B,
+      "successor after a release");
+  {
+    Bucket bucket;
+    bucket.seed(term);
+    bucket.releases.insert(4);
+    Client client(bucket);
+    Replies partners;
+    check(takeOver(client, partners, proposal(A, {}, &term), {A}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+        !bucket.terms.contains(5), "released term taken back at the same epoch");
+    auto result = takeOver(client, partners, proposal(back, {}, &term), {back}, {}).wait(wait);
+    check(result.status == Takeover::OPEN && result.lastOpen == 4 && bucket.starts.at(5) == Start::OPEN &&
+        partners.asked.empty(), "sole member could not take back its released term");
+  }
+  // A failed release read stops a protected return before term 5 exists
+  // (§6.4): term 4 stays the highest, open and unreleased.
+  {
+    Bucket bucket;
+    bucket.seed(term);
+    Client client(bucket);
+    client.fail = "release?4";
+    Replies partners;
+    auto error = kj::runCatchingExceptions([&] {
+      takeOver(client, partners, proposal(back, {}, &term), {back}, {}).wait(wait);
+    });
+    check(error != kj::none && !bucket.terms.contains(5) && std::ranges::count(client.trace, "term") == 0,
+        "failed release read created a term");
+  }
+  // B is term 4's partner and away. The release needs no partner round
+  // (§6.1), so A alone opens term 5 without asking B.
+  {
+    auto partnered = term;
+    partnered.partners = {"b"};
+    partnered.confirmations = proposal(A, {"b"}).confirmations;
+    Bucket bucket;
+    bucket.seed(partnered);
+    bucket.releases.insert(4);
+    Client client(bucket);
+    Replies partners;
+    auto result = takeOver(client, partners, proposal(back, {}, &partnered), {back}, {}).wait(wait);
+    check(result.status == Takeover::OPEN && bucket.starts.at(5) == Start::OPEN && partners.asked.empty(),
+        "released term waited for its partner");
+  }
+  // An epoch below the released owner's is not a return.
+  {
+    auto later = term;
+    later.owner.nodeEpoch = back.nodeEpoch + 1;
+    Bucket bucket;
+    bucket.seed(later);
+    bucket.releases.insert(4);
+    Client client(bucket);
+    Replies partners;
+    check(takeOver(client, partners, proposal(back, {}, &later), {back}, {}).wait(wait).status ==
+        Takeover::INELIGIBLE && !bucket.terms.contains(5), "released term taken back at a lower epoch");
+  }
+  Bucket bucket;
+  bucket.seed(term);
+  bucket.releases.insert(4);
+  Client client(bucket);
+  Replies partners;
+  auto refused = takeOver(client, partners, proposal(back, {"b"}, &term), {back, B}, {}).wait(wait);
+  check(refused.status == Takeover::INELIGIBLE && !bucket.terms.contains(5),
+      "released owner came before the successor");
+  Bucket alone = bucket;
+  Client returning(alone);
+  auto fresh = takeOver(returning, partners, proposal(back, {}, &term), {back}, {}).wait(wait);
+  check(fresh.status == Takeover::OPEN, "release consumed 5");
+  NoDeparture clean;
+  for (bool releaseFirst : {true, false}) {
+    ShardWaitTracker tracker("a", clean, A.nodeEpoch);
+    tracker.recoverAdmissionState().wait(wait);
+    Takeover opened{Takeover::OPEN, 4, 0, 0, 0, {}, A.nodeEpoch};
+    if (!releaseFirst) tracker.observeFirstTerm(SHARD, opened);
+    tracker.expireLocalEpoch(A.nodeEpoch);
+    tracker.beginLocalEpoch(back.nodeEpoch);
+    tracker.observeTakeover(term, refused);
+    tracker.observeFirstTerm(SHARD, opened);
+    check(!tracker.checkRequest(SHARD).writesAllowed, "old OPEN survived release of 4");
+    // Isolate the bucket fact from stale-epoch filtering.
+    opened.localEpoch = back.nodeEpoch;
+    tracker.observeFirstTerm(SHARD, opened);
+    check(!tracker.checkRequest(SHARD).writesAllowed, "release of 4 lost on refusal of 5");
+    tracker.observeTakeover(term, fresh);
+    tracker.observeTakeover(term, refused);
+    check(tracker.checkRequest(SHARD).writesAllowed, "refusal consumed fresh 5");
+  }
+  check(takeOver(client, partners, proposal(B, {"a"}, &term), {back, B}, {}).wait(wait).status == Takeover::OPEN &&
+      partners.asked.empty(), "successor could not take a released term");
 }
 
 std::string objectId(char digit) {
@@ -799,6 +1004,38 @@ void numericTokens() {
     check(decodeStart(deep, FORMAT).has_value() == (depth == 63), "JSON nesting boundary");
   }
   check(!decodeStart(R"({"format":7,"start":"open","extra":0,"extra":1})", FORMAT), "duplicate unknown");
+  // The format matches the marker's token exactly, as in bucket-format.md
+  // section 11, even where binary64 cannot tell neighbours apart.
+  auto record = proposal(A, {"b", "c"});
+  const Release release{SHARD, record.number, A};
+  constexpr uint64_t exact = uint64_t{1} << 53;
+  for (uint64_t format : {exact - 1, exact, exact + 1, UINT64_MAX}) {
+    auto start = encodeStart(Start::VOID, format);
+    auto term = encodeTerm(record, format);
+    auto released = encodeRelease(release, format);
+    auto read = decodeRelease(released, format);
+    check(decodeStart(start, format) == Start::VOID && decodeTerm(term, format) == record && read &&
+        encodeRelease(*read, format) == released, "format near or above 2^53");
+    for (uint64_t other : {format - 1, format + 1}) {
+      if (other == 0) continue;  // UINT64_MAX + 1
+      check(!decodeStart(start, other) && !decodeTerm(term, other) && !decodeRelease(released, other),
+          "format compared after rounding");
+    }
+  }
+  // Format 0 is no marker: no record is written or read with it.
+  invalid([&] { encodeStart(Start::OPEN, 0); });
+  invalid([&] { encodeTerm(record, 0); });
+  invalid([&] { encodeRelease(release, 0); });
+  auto zero = [](std::string bytes) { return replace(bytes, R"("format":7)", R"("format":0)"); };
+  auto released = encodeRelease(release, FORMAT);
+  check(!decodeStart(zero(encodeStart(Start::OPEN, FORMAT)), 0) && !decodeTerm(zero(bytes), 0) &&
+      !decodeRelease(zero(released), 0), "record with format 0");
+  // Integer fields are plain digits in every record.
+  for (auto spelled : {"7e0", "7.0", "07"}) {
+    check(!decodeRelease(replace(released, R"("format":7)", std::string(R"("format":)") + spelled), FORMAT) &&
+        !decodeStart(replace(encodeStart(Start::OPEN, FORMAT), R"("format":7)", std::string(R"("format":)") + spelled),
+            FORMAT), spelled);
+  }
   check(!decodeTerm(replace(bytes, "takeover", R"(bad\u0000reason)"), FORMAT), "NUL in reason");
 }
 
@@ -826,6 +1063,42 @@ void plans() {
   auto covered = fresh;
   covered.writesPending = false;  // the bucket covered the outstanding writes before this decision
   check(planPartners(lost, covered).change == PartnerChange::KEEP, "changed after bucket coverage");
+  // A partner whose lease expired can keep its connection to the owner.
+  // The membership drop alone excludes it.
+  auto dropped = planPartners(proposal(A, {"b"}), {{A}, {{"b", true, false, 0}}, true, 100});
+  check(dropped.change == PartnerChange::REPLACE && dropped.partners.empty() && dropped.confirmations == 0,
+      "dropped partner with a live connection kept the term");
+  // A stop and another partner's membership drop, link still up, in both
+  // orders. While C is present B's stop is dispensable, and the drop then
+  // follows the silence rule. After the drop the same stop breaks quorum
+  // at once, even when idle (§6.4).
+  for (bool stopFirst : {true, false}) {
+    for (bool pending : {false, true}) {
+      auto three = proposal(A, {"b", "c", "d"});
+      PartnerView v{{A, B, C, D}, {{"b", true, false, 200}, {"c", true, false, 200}, {"d", true, false, 200}},
+          pending, 100};
+      auto stop = [&] {
+        v.links[0].announcedStop = true;
+        v.rememberStops(three);
+      };
+      auto drop = [&] {
+        v.members = {A, B, D};
+        v.rememberStops(three);
+      };
+      if (stopFirst) {
+        stop();
+        drop();
+      } else {
+        drop();
+        stop();
+      }
+      auto plan = planPartners(three, v);
+      bool replace = pending || !stopFirst;
+      check(three.confirmations == 2 && plan.change == (replace ? PartnerChange::REPLACE : PartnerChange::KEEP) &&
+          (!replace || (plan.partners == Strings{"d"} && plan.confirmations == 1)),
+          "order of a stop and a membership drop");
+    }
+  }
   auto withNew = planPartners(lost, fresh);
   check(withNew.change == PartnerChange::REPLACE && withNew.partners == Strings{"e"} &&
       withNew.confirmations == 1, "reachable first arrival excluded");
@@ -850,9 +1123,13 @@ void plans() {
       check(plan.partners == expected, "readmission included an unstable peer");
     }
   }
+  // Decision 110: the membership drop excludes the partner before its
+  // own silence interval has passed.
   view.members = {A};
   view.links = {{"d", false, false, 100}};
-  check(planPartners(old, view).change == PartnerChange::KEEP, "membership drop reset the silence rule");
+  auto silent = planPartners(old, view);
+  check(silent.change == PartnerChange::REPLACE && silent.partners.empty(),
+      "membership drop waited for the silence rule");
   view.members = {A, B, C, D};
   for (bool pending : {false, true}) {
     for (bool notice : {false, true}) {
@@ -913,7 +1190,7 @@ void mixedNotices(kj::WaitScope& wait) {
   Client owner(bucket);
   auto next = proposal(A, {"d"}, &old);
   next.nonce[0] = 'e';
-  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::UNCHANGED &&
       !owner.stopped, "prior notice drained the old term at equality");
   view.links.back().unchangedMs++;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
@@ -1032,6 +1309,48 @@ void freshPolicy(kj::WaitScope& wait) {
   check(takeOver(retry, replies, next, {B}, {}).wait(wait).status == Takeover::OPEN, "recovery after third answer");
 }
 
+// A sole partner B under an explicit confirmation count of one leaves
+// membership while its link stays up, once before and once after a write
+// starts waiting. One condition alone keeps the term. With both, no
+// partner remains to give the confirmation, so the change is refused
+// before the old term is fenced and no partnerless term is created.
+// Without the override the change goes ahead.
+void droppedSolePartnerOverride(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  for (bool dropFirst : {true, false}) {
+    PartnerView view{{A, B}, {{"b", true, false, 200}}, false, 100, {{}, 1}};
+    auto next = proposal(A, {}, &old);
+    next.nonce[0] = 'e';
+    Bucket bucket;
+    bucket.seed(old);
+    Client owner(bucket);
+    auto untouched = [&] {
+      return !owner.stopped && !owner.fenced(old) && !owner.drained &&
+          std::ranges::count(owner.trace, "term") == 0 && bucket.terms.size() == 1;
+    };
+    auto drop = [&] {
+      view.members = {A};
+      view.rememberStops(old);
+    };
+    auto writeWaits = [&] { view.writesPending = true; };
+    if (dropFirst) drop();
+    else writeWaits();
+    check(planPartners(old, view).change == PartnerChange::KEEP &&
+        changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::UNCHANGED && untouched(),
+        "one condition changed a sole partner's term");
+    if (dropFirst) writeWaits();
+    else drop();
+    auto planned = kj::runCatchingExceptions([&] { (void)planPartners(old, view); });
+    auto changed = kj::runCatchingExceptions([&] { changePartners(owner, owner, old, next, view).wait(wait); });
+    check(planned != kj::none && changed != kj::none && untouched(),
+        "a dropped sole partner fenced the term or created a partnerless term under the override");
+    view.policy.confirmations.reset();
+    check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == next && std::ranges::count(owner.trace, "stop") == 1,
+        "the default count did not permit the partnerless term");
+  }
+}
+
 void fewerEligiblePartners(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c", "d"});
   check(quorum(4, {}, 2).confirmations == 2 && quorum(1, {}, 0).confirmations == 0, "independent count");
@@ -1142,6 +1461,152 @@ struct Pause: Client {
   }
 };
 
+void refusalDuringMembership(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  while (old.number < 7) old = proposal(A, {"b"}, &old);
+  auto next = proposal(C, {}, &old);
+  NoDeparture clean;
+  for (std::string at : {"membership", "queue"}) {
+    Bucket bucket;
+    bucket.seed(old);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause first(bucket, gate, at);
+    first.requeue = at == "queue";
+    Replies partners;
+    partners.ids = {"b"};
+    auto attempt = takeOver(first, partners, next, {C}, {});
+    check(!attempt.poll(wait) && first.paused, "missed membership pause");
+    auto upload = kj::newPromiseAndFulfiller<void>();
+    Pause owner(bucket, upload, "upload");
+    auto opened = takeOver(owner, partners, next, {C}, {}).wait(wait);
+    check(opened.status == Takeover::OPEN, "other attempt did not open 8");
+    ShardWaitTracker tracker("c", clean, C.nodeEpoch);
+    tracker.recoverAdmissionState().wait(wait);
+    tracker.observeTakeover(old, opened);
+    PartnerView growth{{C, D}, {{"d", true, false, 1, true}}, false, 100};
+    bucket.currentMembers = growth.members;
+    check(checkPartnerGrowth(owner, owner, next, growth).increase.has_value(), "D did not fence 8");
+    auto drain = changePartners(owner, owner, next, proposal(C, {"d"}, &next), growth);
+    check(!drain.poll(wait) && owner.paused && owner.fenced(next), "missed upload after growth");
+    gate.fulfiller->fulfill();
+    tracker.observeTakeover(old, attempt.wait(wait));
+    check(!tracker.checkRequest(SHARD).writesAllowed, "stale membership hid a fence on 8");
+    tracker.observeTakeover(old, opened);
+    check(!tracker.checkRequest(SHARD).writesAllowed, "late OPEN restored fenced 8");
+  }
+
+  Bucket bucket;
+  bucket.seed(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause owner(bucket, gate, "release?7");
+  PartnerView view{{A, B}, {{"b", false, false, 101}}, true, 100};
+  auto change = changePartners(owner, owner, old, proposal(A, {}, &old), view);
+  check(!change.poll(wait) && owner.paused && !owner.fenced(old), "missed pre-fence read");
+  view.writesPending = false;
+  view.members = {A};
+  bucket.currentView = view;
+  check(planPartners(old, view).change == PartnerChange::KEEP, "bucket coverage did not settle the wait");
+  gate.fulfiller->fulfill();
+  auto refused = change.wait(wait);
+  check(refused.status == Takeover::INELIGIBLE && !owner.fenced(old), "unexpected drain after coverage");
+  ShardWaitTracker tracker("a", clean, A.nodeEpoch);
+  tracker.recoverAdmissionState().wait(wait);
+  Takeover opened{Takeover::OPEN, 7, 0, 0, 0, {}, A.nodeEpoch};
+  tracker.observeFirstTerm(SHARD, opened);
+  tracker.observeTakeover(old, refused);
+  check(tracker.checkRequest(SHARD).writesAllowed, "unfenced refusal closed 7");
+  tracker.observeFirstTerm(SHARD, opened);
+  check(tracker.checkRequest(SHARD).writesAllowed, "unfenced refusal suppressed OPEN of 7");
+}
+
+void membershipEpochs(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  while (old.number < 7) old = proposal(A, {"b"}, &old);
+  Member fresh{C.nodeId, C.nodeEpoch + 1};
+  Bucket bucket;
+  bucket.seed(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause first(bucket, gate, "queue");
+  first.requeue = true;
+  Replies partners;
+  auto next = proposal(C, {}, &old);
+  auto attempt = takeOver(first, partners, next, {C}, {});
+  check(!attempt.poll(wait) && first.paused, "missing queued old proposal");
+  bucket.owner = fresh;
+  bucket.currentMembers = std::vector{fresh};
+  gate.fulfiller->fulfill();
+  auto refused = attempt.wait(wait);
+  auto stale = takeOver(first, partners, next, {C}, {}).wait(wait);
+  check(!bucket.terms.contains(8) && refused.localEpoch == C.nodeEpoch && stale.localEpoch == C.nodeEpoch,
+      "expired proposal consumed 8 or lost its identity");
+  Client owner(bucket);
+  auto renewed = proposal(fresh, {}, &old);
+  auto pending = takeOver(owner, partners, renewed, {fresh}, {}).wait(wait);
+  partners.ids = {"b"};
+  auto opened = takeOver(owner, partners, renewed, {fresh}, {}).wait(wait);
+  check(pending.status == Takeover::WAITING && opened.status == Takeover::OPEN &&
+      opened.localEpoch == fresh.nodeEpoch && pending.localEpoch == fresh.nodeEpoch, "fresh 8 failed");
+  NoDeparture clean;
+  for (auto& rejected : {refused, stale}) {
+    for (unsigned when : {0u, 1u, 2u}) {
+      ShardWaitTracker tracker("c", clean, C.nodeEpoch);
+      tracker.recoverAdmissionState().wait(wait);
+      auto other = SHARD;
+      ++other.number;
+      Takeover early{Takeover::OPEN, 1, 0, 0, 0, {}, C.nodeEpoch};
+      tracker.observeFirstTerm(other, early);
+      auto waitingOld = old;
+      waitingOld.shard.number += 2;
+      tracker.observeTakeover(waitingOld, {Takeover::WAITING, 8, 7, 1, 0, {"b"}, C.nodeEpoch});
+      check(tracker.checkRequest(other).writesAllowed && tracker.waitingFor(waitingOld.shard), "old epoch never live");
+      tracker.expireLocalEpoch(C.nodeEpoch);
+      tracker.observeFirstTerm(other, early);
+      check(!tracker.checkRequest(other).writesAllowed && !tracker.waitingFor(waitingOld.shard),
+          "expiry kept old authority");
+      tracker.beginLocalEpoch(fresh.nodeEpoch);
+      if (when == 0) {
+        tracker.observeTakeover(old, rejected);
+        tracker.observeTakeover(waitingOld, {Takeover::WAITING, 8, 7, 1, 0, {"b"}, C.nodeEpoch});
+        check(!tracker.waitingFor(waitingOld.shard), "expired wait was restored");
+      }
+      tracker.observeTakeover(old, pending);
+      if (when == 1) tracker.observeTakeover(old, rejected);
+      check(tracker.waitingFor(SHARD) && !tracker.recordPartnerAnswer(SHARD, 8, "b", true, C.nodeEpoch),
+          "expired attempt changed the fresh wait");
+      tracker.observeTakeover(old, opened);
+      if (when == 2) tracker.observeTakeover(old, rejected);
+      tracker.observeFirstTerm(other, early);
+      tracker.expireLocalEpoch(C.nodeEpoch);
+      check(tracker.checkRequest(SHARD).writesAllowed && !tracker.checkRequest(other).writesAllowed,
+          "expired attempt changed fresh authority");
+    }
+  }
+  // A stale lease cannot publish OPEN, but its verified observations
+  // still rule out earlier terms and persist through later registrations.
+  ShardWaitTracker tracker("c", clean, C.nodeEpoch);
+  tracker.recoverAdmissionState().wait(wait);
+  tracker.beginLocalEpoch(fresh.nodeEpoch);
+  tracker.observeTakeover(old, pending);
+  check(tracker.recordPartnerAnswer(SHARD, 8, "b", true, fresh.nodeEpoch) &&
+      !tracker.markOpened(SHARD, 8, C.nodeEpoch), "expired OPEN completed a fresh wait");
+  tracker.expireLocalEpoch(fresh.nodeEpoch);
+  tracker.beginLocalEpoch(fresh.nodeEpoch + 1);
+  tracker.observeTakeover(old, opened);
+  check(!tracker.checkRequest(SHARD).writesAllowed, "expired winner granted authority");
+  ShardWaitTracker later("c", clean, fresh.nodeEpoch + 1);
+  later.recoverAdmissionState().wait(wait);
+  later.observeTakeover(old, pending);
+  later.observeFirstTerm(SHARD, {Takeover::OPEN, 7, 0, 0, 0, {}, fresh.nodeEpoch + 1});
+  check(!later.checkRequest(SHARD).writesAllowed, "lost creation of 8 from a stale wait");
+  bucket.releases.insert(8);
+  auto released = takeOver(owner, partners, renewed, {fresh}, {}).wait(wait);
+  later.observeTakeover(old, released);
+  later.observeFirstTerm(SHARD, {Takeover::OPEN, 8, 0, 0, 0, {}, fresh.nodeEpoch + 1});
+  check(!later.checkRequest(SHARD).writesAllowed, "lost release from an expired attempt");
+  later.observeFirstTerm(SHARD, {Takeover::OPEN, 9, 0, 0, 0, {}, fresh.nodeEpoch + 1});
+  check(later.checkRequest(SHARD).writesAllowed, "release of 8 consumed 9");
+}
+
 void competingPartnerFences(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c"});
   auto one = proposal(A, {"d"}, &old);
@@ -1175,7 +1640,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
         "old pending count overrode growth fence");
 
     firstGate.fulfiller->fulfill();
-    check(stale.wait(wait).status == Takeover::SUPERSEDED && !first.stopped && !first.drained &&
+    check(stale.wait(wait).status == Takeover::DRAINING && !first.stopped && !first.drained &&
         !bucket.terms.contains(2) && first.partnerFence(old) == PartnerFence{},
         "older attempt invented vacancies");
     secondGate.fulfiller->fulfill();
@@ -1185,15 +1650,44 @@ void competingPartnerFences(kj::WaitScope& wait) {
 
   // A resumed change must refresh before upload even if it already
   // sees a fence. D is no longer eligible under the same membership.
+  // The old term stays fenced, so a tracker serving it closes writes
+  // until the replacement opens. Two attempts obtained OPEN for term 1;
+  // the second result is delivered only after the drain.
   {
     Bucket bucket;
     bucket.seed(old);
     Client owner(bucket);
+    NoDeparture departures;
+    ShardWaitTracker tracker(A.nodeId, departures, A.nodeEpoch);
+    tracker.recoverAdmissionState().wait(wait);
+    const Takeover openedOld{Takeover::OPEN, old.number, 0, 0, 0, {}, A.nodeEpoch};
+    tracker.observeFirstTerm(old.shard, openedOld);
+    check(tracker.checkRequest(old.shard).writesAllowed, "tracker did not serve the old term");
     check(checkPartnerGrowth(owner, owner, old, covered).increase.has_value(), "growth did not fence");
     bucket.currentView = covered;
     bucket.currentView->links.back().reachable = false;
-    check(changePartners(owner, owner, old, full, covered).wait(wait).status == Takeover::SUPERSEDED &&
-        !owner.drained && bucket.terms.size() == 1, "resumed with stale eligibility");
+    auto stale = changePartners(owner, owner, old, full, covered).wait(wait);
+    check(stale.status == Takeover::DRAINING && !owner.drained && bucket.terms.size() == 1 && owner.fenced(old),
+        "resumed with stale eligibility");
+    check(!tracker.observeTakeover(old, stale) && !tracker.checkRequest(old.shard).writesAllowed &&
+        tracker.checkRequest(old.shard).action == ShardRequestAction::NOT_HELD,
+        "fenced term kept serving writes");
+    tracker.observeFirstTerm(old.shard, openedOld);
+    check(!tracker.checkRequest(old.shard).writesAllowed &&
+        tracker.checkRequest(old.shard).action == ShardRequestAction::NOT_HELD,
+        "a delayed OPEN of the fenced term reopened writes");
+    auto plan = planPartners(old, *bucket.currentView, owner.partnerFence(old));
+    auto resumed = proposal(A, plan.partners, &old);
+    resumed.confirmations = plan.confirmations;
+    resumed.nonce[0] = '9';
+    check(plan.change == PartnerChange::RESUME && resumed.partners == old.partners, "unexpected replacement plan");
+    auto opened = changePartners(owner, owner, old, resumed, *bucket.currentView).wait(wait);
+    check(opened.status == Takeover::OPEN && bucket.terms.at(2) == resumed, "replacement did not open");
+    check(!tracker.observeTakeover(old, opened) && tracker.checkRequest(old.shard).writesAllowed,
+        "replacement did not reopen writes");
+    // A delayed result of the stale attempt cannot close the replacement.
+    check(!tracker.observeTakeover(old, stale) && tracker.checkRequest(old.shard).writesAllowed,
+        "stale attempt closed the replacement");
   }
   {
     Bucket bucket;
@@ -1226,7 +1720,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
   Client second(bucket);
   check(error != kj::none && second.partnerFence(old) == PartnerFence{{"b", "c"}},
       "lost replacement slots during failed upload");
-  check(changePartners(second, second, old, full, covered).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(second, second, old, full, covered).wait(wait).status == Takeover::DRAINING &&
       !second.drained && !bucket.terms.contains(2), "resumed with the wrong fence");
   check(changePartners(second, second, old, one, covered).wait(wait).status == Takeover::OPEN &&
       !second.stopped && bucket.terms.at(2) == one, "replacement did not survive coverage");
@@ -1263,7 +1757,7 @@ void noticeAcrossGrowth(kj::WaitScope& wait) {
   Client retry(bucket);
   auto shrink = proposal(A, {"d"}, &full);
   shrink.nonce[0] = '0';
-  check(changePartners(retry, retry, full, shrink, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(retry, retry, full, shrink, view).wait(wait).status == Takeover::UNCHANGED &&
       !retry.fenced(full) && !bucket.terms.contains(3), "brief loss after adoption drained an idle term");
   view.writesPending = true;
   view.links[1].unchangedMs = 100;
@@ -1379,7 +1873,7 @@ void protectedReturn(kj::WaitScope& wait) {
     check(takeOver(observer, partners, stale, {A, B}, {}).wait(wait).status == Takeover::INELIGIBLE,
         "restart mark authorized an old epoch");
     bucket.fenced = true;
-    check(takeOver(observer, partners, returning, {back, B}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+    check(takeOver(observer, partners, returning, {back, B}, {}).wait(wait).status == Takeover::SUPERSEDED &&
         !bucket.terms.contains(2), "restart mark authorized a fenced return");
     bucket.fenced = false;
     auto gate = kj::newPromiseAndFulfiller<void>();
@@ -1473,8 +1967,9 @@ void coverageBeforeFence(kj::WaitScope& wait) {
         check(change.wait(wait).status == Takeover::OPEN && owner.fenced(old) && bucket.terms.at(2) == next,
             "coverage consumed a necessary stop");
       } else {
-        check(change.wait(wait).status == Takeover::SUPERSEDED && !owner.fenced(old) && !owner.stopped &&
-            !owner.drained && bucket.terms.size() == 1, "coverage arrived before the fence");
+        check(change.wait(wait).status == Takeover::UNCHANGED && !owner.fenced(old) && !owner.stopped &&
+            !owner.drained && bucket.terms.size() == 1 && bucket.starts.at(1) == Start::OPEN &&
+            bucket.releases.empty(), "coverage arrived before the fence");
       }
     }
   }
@@ -1521,7 +2016,8 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
       if (winner == Start::VOID) readVoid = n;
       co_return winner;
     }
-    kj::Promise<Start> createStart(Shard shard, uint64_t n, Start intent) override {
+    kj::Promise<std::optional<Start>> createStart(
+        Shard shard, uint64_t n, Start intent, CheckOpen checkOpen = {}) override {
       if (intent == Start::OPEN) {
         auto winner = bucket.terms.at(n);
         co_await step("locator");
@@ -1530,7 +2026,7 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
         KJ_REQUIRE(bucket.live && !fenced(winner) && bucket.terms.rbegin()->second == winner,
             "lost eligibility during locator publication");
       }
-      co_return co_await Client::createStart(shard, n, intent);
+      co_return co_await Client::createStart(shard, n, intent, std::move(checkOpen));
     }
   };
   for (bool change : {false, true}) {
@@ -1604,8 +2100,16 @@ void concurrentClaims(kj::WaitScope& wait) {
     check(!task.poll(wait) && client.paused, "missing marker wait");
     bucket.currentMembers = members;
     gate.fulfiller->fulfill();
-    check(task.wait(wait).status == Takeover::INELIGIBLE && bucket.terms.empty(),
+    auto refused = task.wait(wait);
+    check(refused.status == Takeover::INELIGIBLE && bucket.terms.empty(),
         "created with membership from before marker check");
+    NoDeparture clean;
+    ShardWaitTracker tracker("a", clean, A.nodeEpoch);
+    tracker.recoverAdmissionState().wait(wait);
+    tracker.observeFirstTerm(SHARD, refused);
+    bucket.currentMembers = std::vector{A};
+    tracker.observeFirstTerm(SHARD, takeOver(client, replies, proposal(A), {A}, {}).wait(wait));
+    check(tracker.checkRequest(SHARD).writesAllowed, "refusal consumed the first term");
   }
   {
     Bucket bucket;
@@ -1636,6 +2140,60 @@ void concurrentClaims(kj::WaitScope& wait) {
     gate.fulfiller->fulfill();
     check(task.wait(wait).status == Takeover::SUPERSEDED && bucket.releases.empty(),
         "old acquisition survived stopConfirming");
+  }
+}
+
+// A decides its sole-member return on the membership it read (§6.2).
+// B joining before the create is dispatched rejects it. B joining after
+// leaves term 5 to A, also when A's reply is lost and A retries (§4.1).
+void releasedReturnMembership(kj::WaitScope& wait) {
+  auto term = proposal(A);
+  while (term.number < 4) term = proposal(A, {}, &term);
+  Member back{"a", A.nodeEpoch + 1};
+  auto solo = proposal(back, {}, &term);
+  Replies partners;
+  {
+    Bucket bucket;
+    bucket.seed(term);
+    bucket.releases.insert(4);
+    bucket.currentMembers = std::vector{back};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause client(bucket, gate, "queue");
+    client.requeue = true;
+    auto task = takeOver(client, partners, solo, {back}, {});
+    check(!task.poll(wait) && client.paused, "missing queued return");
+    bucket.currentMembers = std::vector{back, B};
+    gate.fulfiller->fulfill();
+    check(task.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(5) &&
+        std::ranges::count(client.trace, "term") == 0, "queued return dispatched after B joined");
+  }
+  for (bool lost : {false, true}) {
+    Bucket bucket;
+    bucket.seed(term);
+    bucket.releases.insert(4);
+    bucket.currentMembers = std::vector{back};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause client(bucket, gate, "term");
+    client.loseReply = lost;
+    if (lost) client.fail = "readBack";
+    auto task = takeOver(client, partners, solo, {back}, {});
+    check(!task.poll(wait) && client.paused, "missing dispatched return");
+    bucket.currentMembers = std::vector{back, B};
+    gate.fulfiller->fulfill();
+    if (lost) {
+      check(kj::runCatchingExceptions([&] { task.wait(wait); }) != kj::none && bucket.terms.at(5) == solo &&
+          !bucket.starts.contains(5), "expected a lost create reply");
+      Client successor(bucket);
+      check(takeOver(successor, partners, proposal(B, {"a"}, &term), {back, B}, {}).wait(wait).status ==
+          Takeover::SUPERSEDED, "B competed with the dispatched return");
+      Client retry(bucket);
+      check(takeOver(retry, partners, solo, {back, B}, {}).wait(wait).status == Takeover::OPEN,
+          "retry after B joined did not open the return");
+    } else {
+      check(task.wait(wait).status == Takeover::OPEN, "dispatched return was not opened after B joined");
+    }
+    check(bucket.terms.at(5) == solo && bucket.terms.size() == 2 && bucket.starts.at(5) == Start::OPEN &&
+        partners.asked.empty(), "dispatched return was not kept");
   }
 }
 
@@ -1864,26 +2422,175 @@ struct Slow: PagedTermPartners {
   }
 };
 
+// B and C confirmed W. Only C can still report its database after B retires.
+struct FinishGates: PagedTermPartners {
+  FinishGates(): PagedTermPartners(placed) {}
+  std::map<std::string, kj::PromiseFulfillerPair<void>> gates;
+  kj::Promise<std::optional<PartnerPage>> finishPage(
+      std::string id, Shard shard, Term previous, Term, std::string) override {
+    auto& gate = gates.emplace(id, kj::newPromiseAndFulfiller<void>()).first->second;
+    co_await gate.promise;
+    PartnerPage page{id, shard, previous, {}, {}};
+    if (id == "c") page.databases.push_back({{shard.namespaceId, objectId('c')}, 0});
+    co_return page;
+  }
+  void reply(const std::string& id) { gates.at(id).fulfiller->fulfill(); }
+};
+
+// Two different store handles represent attempts by one successor. Lose A
+// during finish, the last registration read or the adapter's OPEN queue.
+void concurrentRetirement(kj::WaitScope& wait) {
+  auto old = proposal(D, {"a", "b", "c"});
+  auto next = proposal(E, {}, &old);
+  for (std::string pause : {"finish", "active", "open2"}) {
+    Bucket bucket;
+    bucket.seed(old);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause first(bucket, gate, pause, pause == "active" ? 2 : 0);
+    Client second(bucket);
+    FinishGates partners;
+    Replies silent;
+    auto sink = [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; };
+    auto task = takeOver(first, partners, next, {E}, sink);
+    check(!task.poll(wait), "first attempt missed finish");
+    partners.reply("a");
+    check(!task.poll(wait), "opened on A");
+    if (pause != "finish") {
+      partners.reply("b");
+      check(!task.poll(wait) && first.paused, "missed pre-dispatch pause");
+    }
+    bucket.retired.insert("a");
+    auto retry = takeOver(second, silent, next, {E}, {}).wait(wait);
+    check(retry.status == Takeover::WAITING && retry.waitingFor == Strings{"b", "c"} &&
+        retry.retiredPartners.contains("a"), "second attempt missed A's retirement");
+    if (pause == "finish") {
+      partners.reply("b");
+      check(!task.poll(wait) && !bucket.starts.contains(2), "first attempt opened on retired A and B");
+      partners.reply("c");
+      auto result = task.wait(wait);
+      check(result.status == Takeover::OPEN && result.received == 2 && result.retiredPartners.contains("a"),
+          "first attempt did not open on B and C");
+    } else {
+      gate.fulfiller->fulfill();
+      auto result = task.wait(wait);
+      check(result.status == Takeover::WAITING && !bucket.starts.contains(2) &&
+          result.received == 1 && result.required == 2 && result.waitingFor == Strings{"c"} &&
+          result.retiredPartners.contains("a"), "stale quorum during OPEN dispatch");
+    }
+  }
+  // A is enough if the other attempt saw B and C retire while their
+  // lookups and finish calls in this attempt are still outstanding.
+  Bucket bucket;
+  bucket.seed(old);
+  Client first(bucket), second(bucket);
+  first.stalledLookups = {"b", "c"};
+  FinishGates partners;
+  Replies silent;
+  auto task = takeOver(first, partners, next, {E},
+      [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; });
+  check(!task.poll(wait), "missing silent partners");
+  bucket.retired = {"b", "c"};
+  auto retry = takeOver(second, silent, next, {E}, {}).wait(wait);
+  check(retry.status == Takeover::WAITING && retry.required == 1, "second attempt did not wait for A");
+  partners.reply("a");
+  check(task.poll(wait) && task.wait(wait).status == Takeover::OPEN,
+      "waited for partners the successor knows have retired");
+}
+
+void retirementOrders(kj::WaitScope& wait) {
+  auto old = proposal(D, {"a", "b", "c"});
+  auto next = proposal(E, {}, &old);
+  {
+    auto unanimous = old;
+    unanimous.confirmations = 3;
+    Bucket bucket;
+    bucket.seed(unanimous);
+    bucket.retired.insert("b");
+    Client client(bucket);
+    FinishGates partners;
+    auto task = takeOver(client, partners, next, {E},
+        [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; });
+    check(!task.poll(wait), "retirement alone opened a unanimous term");
+    partners.reply("a");
+    check(task.poll(wait), "did not use the recorded three confirmations");
+    auto result = task.wait(wait);
+    check(result.status == Takeover::OPEN && result.required == 1 && result.received == 1 &&
+        result.retiredPartners.contains("b"), "wrong unanimous recovery count");
+  }
+  for (bool retireA : {false, true}) {
+    for (bool answerFirst : {false, true}) {
+      Bucket bucket;
+      bucket.seed(old);
+      std::string retired = retireA ? "a" : "b";
+      bucket.retired.insert(retired);
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      Pause client(bucket, gate, "retired?" + retired);
+      FinishGates partners;
+      Strings marked;
+      auto sink = [&](Shard, Term, std::vector<Database> page) -> kj::Promise<void> {
+        for (auto& db : page) marked.push_back(db.object.objectId);
+        return kj::READY_NOW;
+      };
+      auto task = takeOver(client, partners, next, {E}, sink);
+      check(!task.poll(wait) && client.paused, "missing retirement read");
+      for (bool answer : {answerFirst, !answerFirst}) {
+        if (answer) partners.reply("a");
+        else gate.fulfiller->fulfill();
+        check(!task.poll(wait) && !bucket.starts.contains(2), "opened on A and a retirement");
+      }
+      if (retireA) {
+        partners.reply("b");
+        check(!task.poll(wait) && !bucket.starts.contains(2), "counted retired A with B");
+      }
+      partners.reply("c");
+      check(task.poll(wait), "waited for a retired partner");
+      auto result = task.wait(wait);
+      check(result.status == Takeover::OPEN && result.required == 2 && result.received == 2 &&
+          marked == Strings{objectId('c')}, "opened without C's database for W");
+    }
+  }
+
+  Bucket bucket;
+  bucket.seed(old);
+  bucket.retired = {"b", "c"};
+  Client client(bucket);
+  Replies partners;
+  auto silent = takeOver(client, partners, next, {E}, {}).wait(wait);
+  NoDeparture clean;
+  ShardWaitTracker tracker("e", clean, E.nodeEpoch);
+  tracker.recoverAdmissionState().wait(wait);
+  WaitingShard expected{SHARD, 2, 1, 1, 0, {"a"}};
+  check(silent.status == Takeover::WAITING && silent.required == 1 && silent.received == 0 &&
+      tracker.observeTakeover(old, silent) == expected && !bucket.starts.contains(2) &&
+      tracker.checkRequest(SHARD).errorJson == waitingError(expected), "wrong wait for silent A");
+  partners.ids = {"a"};
+  auto resumed = takeOver(client, partners, next, {E}, {}).wait(wait);
+  check(resumed.status == Takeover::OPEN && resumed.required == 1 && resumed.received == 1,
+      "A alone did not suffice after B and C retired");
+}
+
 void retirementRace(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c", "d"});
   auto next = proposal(E, {}, &old);
-  for (unsigned retired = 0; retired <= 2; ++retired) {
+  for (unsigned retired = 0; retired <= 3; ++retired) {
     Bucket bucket;
     bucket.seed(old);
     Client client(bucket);
     Replies partners;
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
       auto& id = old.partners[i];
       if (i < retired) bucket.retired.insert(id);
       else {
         client.stalledLookups.insert(id);
-        partners.ids.push_back(id);
+        if (partners.ids.size() < 2) partners.ids.push_back(id);
       }
     }
-    client.stalledLookups.insert("d");
-    partners.stalled = retired == 2;
+    partners.stalled = retired == 3;
     auto task = takeOver(client, partners, next, {E}, {});
-    check(task.poll(wait) && task.wait(wait).status == Takeover::OPEN, "blocked on a retirement lookup");
+    check(task.poll(wait), "blocked on a retirement lookup");
+    auto result = task.wait(wait);
+    check(result.status == Takeover::OPEN && result.required == partners.ids.size() &&
+        result.received == result.required, "wrong live answer threshold");
   }
   Bucket bucket;
   bucket.seed(old);
@@ -1892,8 +2599,8 @@ void retirementRace(kj::WaitScope& wait) {
   Replies partners;
   partners.ids = {"b"};
   auto result = takeOver(client, partners, next, {E}, {}).wait(wait);
-  check(result.status == Takeover::WAITING && result.received == 1 && result.waitingFor == Strings{"c", "d"},
-      "retirement and answer counted twice");
+  check(result.status == Takeover::WAITING && result.received == 0 && result.waitingFor == Strings{"c", "d"},
+      "counted a retired partner");
 }
 
 void partialEvidence(kj::WaitScope& wait) {
@@ -1916,7 +2623,7 @@ void partialEvidence(kj::WaitScope& wait) {
     auto task = takeOver(client, partners, next, {E}, sink);
     check(task.poll(wait), "redundant proof blocked WAITING");
     auto outcome = task.wait(wait);
-    check(outcome.status == Takeover::WAITING && outcome.received == 1 &&
+    check(outcome.status == Takeover::WAITING && outcome.received == (peerStalls ? 0u : 1u) &&
         outcome.waitingFor == Strings{"c", "d"} && !bucket.starts.contains(2), "wrong missing peers");
   }
 }
@@ -1930,7 +2637,7 @@ void retiredSuccessor(kj::WaitScope& wait) {
   bucket.seed(old);
   bucket.retired.insert("b");
   Client client(bucket);
-  check(takeOver(client, replies, next, {B}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+  check(takeOver(client, replies, next, {B}, {}).wait(wait).status == Takeover::SUPERSEDED &&
       !bucket.terms.contains(2), "retired successor created a term");
   check(takeOver(client, replies, proposal(E, {"b"}, &old), {E, B}, {}).wait(wait).status ==
       Takeover::INELIGIBLE && !bucket.terms.contains(2), "retired partner in a fresh list");
@@ -1946,7 +2653,7 @@ void retiredSuccessor(kj::WaitScope& wait) {
   auto result = task.wait(wait);
   check(result.status == Takeover::SUPERSEDED && result.received == 1 &&
       !concurrent.starts.contains(2) && late.fenced(next), "counted our own retirement");
-  check(takeOver(late, replies, next, {B}, {}).wait(wait).status == Takeover::INELIGIBLE,
+  check(takeOver(late, replies, next, {B}, {}).wait(wait).status == Takeover::SUPERSEDED,
       "retired node retried its recorded term");
 
   auto sole = proposal(A);
@@ -1988,13 +2695,17 @@ void sufficient(kj::WaitScope& wait) {
     Bucket retired;
     retired.seed(old);
     retired.retired.insert("c");
+    retired.retired.insert("d");
     Client client(retired);
     Slow partners;
-    // One retirement and one complete answer suffice even with a silent third peer.
+    // The successor is the only partner left. Its completed local upload suffices.
     partners.stalled = {"c", "d"};
     auto sink = [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; };
     auto task = takeOver(client, partners, proposal(B, {}, &old), {B}, sink);
-    check(task.poll(wait) && task.wait(wait).status == Takeover::OPEN, "retired vote did not shorten wait");
+    check(task.poll(wait), "blocked on retired partners");
+    auto result = task.wait(wait);
+    check(result.status == Takeover::OPEN && result.required == 1 && result.received == 1,
+        "local answer did not cover the only remaining partner");
   }
   auto old = proposal(A, {"d"});
   Bucket bucket;
@@ -2163,7 +2874,7 @@ void returningIncumbent(kj::WaitScope& wait) {
     check(plan.change == PartnerChange::RESUME && plan.partners == expected.partners &&
         plan.confirmations == expected.confirmations, "old id bypassed individual return timer");
     if (!stable) {
-      check(changePartners(resumed, resumed, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+      check(changePartners(resumed, resumed, old, pair, view).wait(wait).status == Takeover::DRAINING &&
           !bucket.terms.contains(2) && resumed.fenced(old), "early incumbent rejoined");
     }
     check(changePartners(resumed, resumed, old, expected, view).wait(wait).status == Takeover::OPEN &&
@@ -2214,7 +2925,16 @@ void disconnectedReturn(kj::WaitScope& wait) {
   bucket.currentMembers = view.members;
   bucket.currentView = view;
   gate.fulfiller->fulfill();
-  check(attempt.wait(wait).status == Takeover::INELIGIBLE, "stale membership dispatched");
+  auto refused = attempt.wait(wait);
+  check(refused.status == Takeover::INELIGIBLE, "stale membership dispatched");
+  NoDeparture clean;
+  ShardWaitTracker tracker("a", clean, A.nodeEpoch);
+  tracker.recoverAdmissionState().wait(wait);
+  tracker.observeFirstTerm(SHARD, {Takeover::OPEN, 1, 0, 0, 0, {}, A.nodeEpoch});
+  tracker.observeTakeover(old, refused);
+  check(!tracker.checkRequest(SHARD).writesAllowed, "refused change left drained term open");
+  tracker.observeFirstTerm(SHARD, {Takeover::OPEN, 1, 0, 0, 0, {}, A.nodeEpoch});
+  check(!tracker.checkRequest(SHARD).writesAllowed, "delayed OPEN revived a drained predecessor");
   Client retry(bucket);
   check(planPartners(old, view, retry.partnerFence(old)).partners.empty(), "premature return after maintenance");
 
@@ -2227,10 +2947,13 @@ void disconnectedReturn(kj::WaitScope& wait) {
   view.links.front().reachable = false;
   bucket.currentView = view;
   check(planPartners(old, view, retry.partnerFence(old)).partners.empty(), "silent return regained a slot");
-  check(changePartners(retry, retry, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(retry, retry, old, pair, view).wait(wait).status == Takeover::DRAINING &&
       !bucket.terms.contains(2) && retry.fenced(old), "admitted a disconnected return");
-  check(changePartners(retry, retry, old, solo, view).wait(wait).status == Takeover::OPEN &&
-      bucket.terms.at(2) == solo, "replacement stalled after second disconnect");
+  auto opened = changePartners(retry, retry, old, solo, view).wait(wait);
+  check(opened.status == Takeover::OPEN && bucket.terms.at(2) == solo, "replacement stalled after second disconnect");
+  tracker.observeTakeover(old, opened);
+  tracker.observeTakeover(old, refused);
+  check(tracker.checkRequest(SHARD).writesAllowed, "refused change consumed its replacement's number");
   for (uint64_t age : {1, 99, 100}) {
     view.links.front() = {"b", true, false, age, false, true};
     auto result = checkPartnerGrowth(retry, retry, solo, view);
@@ -2290,7 +3013,7 @@ void continuousSlots(kj::WaitScope& wait) {
   Bucket bucket;
   bucket.seed(old);
   Client owner(bucket);
-  check(changePartners(owner, owner, old, shrink, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, shrink, view).wait(wait).status == Takeover::UNCHANGED &&
       !owner.stopped && !bucket.terms.contains(2), "idle flap shrank a healthy term");
   // An actual departure, unlike a link flap, can leave a vacancy even
   // in an unrelated drain. Preserve that fact while the id is silent.
@@ -2348,7 +3071,7 @@ void retainedCount(kj::WaitScope& wait) {
   check(planPartners(old, view, PartnerFence{}).confirmations == 5, "valid retained override rejected");
   view.policy = {};
   next.confirmations = 2;
-  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::DRAINING &&
       !bucket.terms.contains(2), "recorded two confirmations for five partners");
   next.confirmations = 3;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
@@ -2445,7 +3168,7 @@ void drainIdentity(kj::WaitScope& wait) {
     auto same = proposal(A, old.partners, &old);
     same.nonce[0] = 'e';
     PartnerView keep{{A, B, C}, {}, false, 100};
-    check(changePartners(client, client, old, same, keep).wait(wait).status == Takeover::SUPERSEDED &&
+    check(changePartners(client, client, old, same, keep).wait(wait).status == Takeover::UNCHANGED &&
         !client.stopped, "made a term despite KEEP");
     keep.policy.confirmations = 2;
     same.confirmations = 2;
@@ -2454,6 +3177,23 @@ void drainIdentity(kj::WaitScope& wait) {
     auto retry = changePartners(client, client, old, same, {{A}, {}, false, 0}).wait(wait);
     check(retry.status == Takeover::OPEN && std::ranges::count(client.trace, "upload") == 1,
         "partner retry repeated the drain or recomputed policy");
+  }
+  {
+    // A count change that would also change the list: B is dropped while
+    // idle and policy asks for one confirmation. Never copy the stale list.
+    auto both = proposal(A, {"b", "c"});
+    both.confirmations = 2;
+    auto one = proposal(A, {"c"}, &both);
+    one.nonce[0] = 'e';
+    Bucket bucket;
+    bucket.seed(both);
+    Client client(bucket);
+    PartnerView idle{{A, C}, {}, false, 100};
+    idle.policy.confirmations = 1;
+    check(one.confirmations == 1 && planPartners(both, idle).change == PartnerChange::KEEP, "expected KEEP");
+    check(changePartners(client, client, both, one, idle).wait(wait).status == Takeover::UNCHANGED &&
+        !client.stopped && !client.fenced(both) && !client.draining(both) && bucket.terms.size() == 1,
+        "count change copied a stale list");
   }
   for (bool changedOwner : {false, true}) {
     Bucket bucket;
@@ -2515,6 +3255,72 @@ struct Scheduled: Client, TermPartners {
     intersection(bucket.terms.at(prior), votes);
   }
 };
+
+// A has already read the absence of a release when B sees it (§6.4).
+// Keep both creates in flight, then deliver the loser's conflict while
+// the winner is still waiting to read back its lost reply.
+void delayedReleaseRace(kj::WaitScope& wait) {
+  auto old = proposal(A);
+  while (old.number < 4) old = proposal(A, {}, &old);
+  Member back{"a", A.nodeEpoch + 1};
+  auto returning = proposal(back, {"b"}, &old);
+  auto successor = proposal(B, {"a"}, &old);
+
+  // Leave the named operation pending, or run to completion if omitted.
+  auto runTo = [&](Lane& lane, std::string_view stop = {}) {
+    while (!lane.task->poll(wait)) {
+      check(lane.ready.get() != nullptr, "unexpected wait during delayed release");
+      if (lane.op == stop) return true;
+      auto ready = kj::mv(lane.ready);
+      ready->fulfill();
+    }
+    return false;
+  };
+  for (bool aWins : {false, true}) {
+    Bucket bucket;
+    bucket.seed(old);
+    bucket.currentMembers = std::vector{back, B};
+    NoDeparture departures;
+    ShardWaitTracker aState(A.nodeId, departures, back.nodeEpoch);
+    ShardWaitTracker bState(B.nodeId, departures, B.nodeEpoch);
+    aState.recoverAdmissionState().wait(wait);
+    bState.recoverAdmissionState().wait(wait);
+    Lane a, b;
+    Scheduled holder(bucket, a), next(bucket, b);
+    a.task.emplace(takeOver(holder, holder, returning, *bucket.currentMembers, {}));
+    check(runTo(a, "release?4") && runTo(a, "marker") && !bucket.terms.contains(5),
+        "A did not pass the negative release lookup before dispatch");
+    bucket.releases.insert(4);
+    b.task.emplace(takeOver(next, next, successor, *bucket.currentMembers, {}));
+    check(runTo(b, "release?4") && runTo(b, "term") && runTo(a, "term") && !bucket.terms.contains(5),
+        "B did not race A after seeing the release");
+
+    auto& winner = aWins ? a : b;
+    auto& loser = aWins ? b : a;
+    auto& winningState = aWins ? aState : bState;
+    auto& losingState = aWins ? bState : aState;
+    auto& expected = aWins ? returning : successor;
+    (aWins ? holder : next).loseReply = true;
+    check(runTo(winner, "readBack") && bucket.terms.at(5) == expected && !bucket.starts.contains(5),
+        "winner skipped read-back after losing the term 5 reply");
+    runTo(loser);
+    auto rejected = loser.task->wait(wait);
+    losingState.observeTakeover(old, rejected);
+    check(rejected.status == Takeover::SUPERSEDED && loser.op == "readBack",
+        "loser continued with another proposal");
+    check(runTo(winner, "open5") && !bucket.starts.contains(5) &&
+        aState.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD &&
+        bState.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD,
+        "served before opening term 5");
+    runTo(winner);
+    auto opened = winner.task->wait(wait);
+    winningState.observeTakeover(old, opened);
+    check(opened.status == Takeover::OPEN && opened.candidate == 5 && opened.lastOpen == 4 &&
+        bucket.starts.at(5) == Start::OPEN && bucket.terms.at(5) == expected &&
+        winningState.checkRequest(SHARD).writesAllowed && !losingState.checkRequest(SHARD).writesAllowed,
+        "only the winning proposal may serve after OPEN");
+  }
+}
 
 struct Scenario {
   TermRecord first;
@@ -2685,8 +3491,14 @@ int main() {
     codecs();
     policy();
     acquisition(wait);
+    freshAfterRefusal(wait);
+    refusalDuringMembership(wait);
+    membershipEpochs(wait);
     walk(wait);
     soleHolder(wait);
+    releasedReturn(wait);
+    releasedReturnMembership(wait);
+    delayedReleaseRace(wait);
     restartedSoleHolder(wait);
     restartDuringReclamation(wait);
     paging(wait);
@@ -2697,6 +3509,7 @@ int main() {
     necessaryStopRetry(wait);
     membership(wait);
     freshPolicy(wait);
+    droppedSolePartnerOverride(wait);
     fewerEligiblePartners(wait);
     recoveryProof(wait);
     competingPartnerFences(wait);
@@ -2709,6 +3522,8 @@ int main() {
     membershipAtDispatch(wait);
     retryAfterChange(wait);
     delayed(wait);
+    retirementOrders(wait);
+    concurrentRetirement(wait);
     retirementRace(wait);
     partialEvidence(wait);
     retiredSuccessor(wait);

@@ -81,7 +81,8 @@ after GitHub creates the draft, inspect the draft before retrying.
 
 ## CI and local unit tests
 
-The `CI` workflow runs on every pull request and on pushes to `main`, on GitHub-hosted Ubuntu 24.04 x86_64
+The `CI` workflow runs on pushes to `main` and, for a pull request, when a run is asked for with the `run-ci` label
+([Asking for the hosted run](#asking-for-the-hosted-run)), on GitHub-hosted Ubuntu 24.04 x86_64
 and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
 the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md). The shards start when
 a build job of their own has uploaded the daemons; they do not wait for the unit tests.
@@ -92,6 +93,11 @@ A pull request that changes only modules of 0.7 that nothing calls yet (files be
 `apiserver/state/` and `node/catalog/`, with or without documents) runs the builds and the unit tests and skips the
 cluster; the required check passes on the Linux build and unit tests. A cut-over pull request of 0.7 ends this for the
 directories it wires in.
+A pull request whose base is not `main` is a part of a larger one: it runs the Linux build and the unit tests only
+(the document check, when it changes only documents) and reports them as
+**`Build and unit tests of a part (linux-x86_64)`**. That name does not satisfy the required check: when the base of
+such a pull request is changed to `main`, ask for a new run. The cluster and the macOS build run for the pull request
+of the base branch before it reaches `main`; a base branch with no pull request of its own gets neither.
 **`Build and unit tests (macos-arm64)`** reports the macOS job independently.
 Both runners build the daemons with `scripts/build.sh` and run the `check` target. The Ubuntu runner also builds the
 Linux launcher. Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
@@ -213,19 +219,23 @@ runner to check all cases, one case or a shard on Linux.
 
 ## What to test before a review
 
-Every pull request gets the full run from the hosted checks: the build, the unit and component tests and all cluster
-shards, on its merge with `main`. What an author is asked to add to that is small on purpose.
+The hosted checks are the build, the unit and component tests and all cluster shards, on the pull request's merge
+with its base branch (a part of a larger pull request: the Linux build with those tests, without the cluster). They
+run on request, not on a push: one run when the pull request is about to merge
+([Asking for the hosted run](#asking-for-the-hosted-run)). A review does not wait for them. Until then a change is
+built and tested on its author's machine, and what is asked for there is small on purpose.
 
 Asked for:
 
-- **A new cluster case** passes ten times in a row, run by its name
-  (`node tests/cluster/run.mjs "$kernel" <case>`; the runner gives each node its two-CPU quota).
-- **A change to an existing cluster case, or to the code a case is there for**: ten runs of the cases it touches.
-- **A new unit or component test** has one mutation check: break the line the test is there for, see the test fail,
-  restore the line.
+- **Before a push**: the targets the change touches build, and their unit and component tests pass.
+- **A new or changed cluster case** passes when run by its name
+  (`node tests/cluster/run.mjs "$kernel" <case>`; the runner gives each node its two-CPU quota). A case that reads
+  logs or depends on timing is run three times.
 - **New state that more than one thread reads or writes**: its tests join the ThreadSanitizer set
   (`scripts/check-routing-tsan.sh`).
-- **A test that failed once and passed on a repeat** is a finding. Name it in the pull request or open an issue; it is
+- **A test of bytes that are stored in the bucket** has one mutation check: break the line the test is there for,
+  see the test fail, restore the line. A stored format cannot be corrected after a release; everything else can.
+- **A test that failed once and passed on a repeat** is named in the pull request. The review says whether it is
   settled before the merge.
 
 The pull request says what was run and what came out, in a few lines. The output of a failing run goes into the pull
@@ -233,13 +243,32 @@ request or the issue.
 
 Not asked for:
 
-- A local run of the whole cluster suite. The hosted shards do that in parallel on every push.
-- More than ten repeats, repeats of cases the change does not touch, or a mutation check for every step of a change.
+- A local run of the whole cluster suite. The hosted shards do that in parallel in the run before the merge.
+- Repeat runs beyond the above, or a mutation check for any other test.
+- Cases for several faults at once, for every order of events or for every timing of one fault. A change brings the
+  case that shows its behavior; a wider fault set is written when its issue asks for it, usually before a release.
 - Records of the host, hashes of the source or of built files, or archives of test output.
 - Measurements, unless the issue asks for one. A reading an issue asks for is taken once, with its commands beside it.
 
 Open the pull request as a draft as soon as there is something to read. A question is settled sooner on a draft than
 after a long local run.
+
+### Asking for the hosted run
+
+Adding the `run-ci` label to a pull request starts one run on its current head, and the run takes the label off
+again:
+
+```sh
+gh pr edit <number> --add-label run-ci
+```
+
+- A maintainer adds it when a review says the pull request can merge, and merges on a green run of that head. A push
+  after that needs a new run.
+- An author adds it when the work cannot go on without the Linux or cluster result, for example when a unit of a long
+  draft is settled. Say in the pull request what the run is for. Do not ask for one after each push: all pull requests
+  share the hosted machines, and a full run takes about three hours of them.
+- For a pull request from a fork a maintainer adds the label. The run cannot take it off there, so the maintainer
+  removes it before asking again.
 
 ## Taking an issue
 

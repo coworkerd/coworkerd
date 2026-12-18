@@ -1,0 +1,22 @@
+services:
+  smoke-relay:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    depends_on:
+      storage:
+        condition: service_started
+    command: ["node", "/combined-preview-relay.mjs"]
+    volumes:
+      - ../tests/cluster/faults/first-smoke-relay.mjs:/first-smoke-relay.mjs:ro
+      - ../tests/cluster/faults/combined-preview-relay.mjs:/combined-preview-relay.mjs:ro
+      - ../tests/cluster/faults/restart-replay.mjs:/restart-replay.mjs:ro
+  init:
+    depends_on:
+      smoke-relay:
+        condition: service_started
+    environment:
+      COWORKERD_STORAGE_ENDPOINT: http://smoke-relay:8333
+  apiserver:
+    environment:
+      COWORKERD_STORAGE_ENDPOINT: http://smoke-relay:8334

@@ -1,5 +1,6 @@
 #include "reasons.h"
 #include "bundle-cache.h"
+#include "state/keys.h"
 #include "json.h"
 
 #include <kj/debug.h>
@@ -25,10 +26,12 @@ std::string readFile(const std::filesystem::path& path) {
 }
 }  // namespace
 
-BundleCache::BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer, std::string prefix)
-    : storage(storage), prefix(std::move(prefix)), settings(std::move(config)), timer(timer), tasks(*this) {
+BundleCache::BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer, const std::string& tenantId)
+    : storage(storage), prefix(state::codePrefix(tenantId, state::CodeKey::MODULE)),
+      settings(std::move(config)), timer(timer), tasks(*this) {
   KJ_REQUIRE(!settings.directory.empty() && settings.maxBytes > 0 &&
       settings.prefetchConcurrency > 0 && settings.prefetchConcurrency <= 32, "invalid bundle cache configuration");
+  settings.directory /= tenantId;
   std::filesystem::create_directories(settings.directory);
   for (const auto& file : std::filesystem::directory_iterator(settings.directory)) {
     auto hash = file.path().filename().string();

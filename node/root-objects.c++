@@ -1,10 +1,7 @@
 #include "root-objects.h"
 #include "durable-log.h"
-#include "deployment.h"
-#include "durable-shards.h"
-#include "json.h"
+#include "durable-root-format.h"
 #include "support.h"
-#include "tenant-manifest.h"
 
 #include <kj/debug.h>
 
@@ -12,7 +9,6 @@
 #include <cerrno>
 #include <cstring>
 #include <string_view>
-#include <sstream>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -93,169 +89,6 @@ bool isObjectStorageDirectory(const std::string& name) {
 
 std::string rootNamespaceUniqueKey(const std::string& namespaceId) {
   return std::string(DURABLE_ROOT_UNIQUE_KEY_PREFIX) + namespaceId;
-}
-
-std::string_view plainPlanFingerprint(std::string_view plan) {
-  constexpr std::string_view field = ",\"versionFingerprint\":\"";
-  if (const auto at = plan.rfind(field); at != std::string_view::npos) {
-    const auto begin = at + field.size();
-    return plan.substr(begin, plan.find('"', begin) - begin);
-  }
-  return {};
-}
-
-std::string plainEnvironmentRevision(const DeploymentState& catalog, const VersionDefinition& version) {
-  std::ostringstream revisions;
-  for (const auto& value : version.variables)
-    revisions << json::quote(value.name) << ':' << json::quote(value.type) << ':' << json::quote(value.value) << ',';
-  for (const auto& name : version.secrets) {
-    const auto* value = catalog.secret(version.workerId, name);
-    revisions << json::quote(name) << ':' << (value ? std::to_string(value->setAtUnixMs) : "null") << ',';
-  }
-  return sha256Hex(revisions.str());
-}
-
-RootDispatch preparePlainDispatch(const DeploymentState& catalog, const VersionDefinition& version,
-    const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib, PlainPlanCache* cache) {
-  using json::quote;
-  const PlainPlanCache::Key key{version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib};
-  const std::string* cached = nullptr;
-  if (cache) {
-    if (cache->generation != catalog.generation() || cache->revision != catalog.revision()) {
-      cache->plans.clear();
-      cache->generation = catalog.generation();
-      cache->revision = catalog.revision();
-    }
-    const auto found = cache->plans.find(key);
-    if (found != cache->plans.end()) cached = &found->second;
-  }
-  auto target = [&](const std::string& entrypoint, const std::string& props) {
-    return "{\"service\":\"runtime\",\"entrypoint\":"+quote(entrypoint)+",\"props\":"+props+'}';
-  };
-  std::ostringstream plan, services, objects;
-  if (!cached) {
-    const auto tenant = tenantOf(version.workerId);
-    const auto identity = "{\"workerId\":"+quote(version.workerId)+",\"versionId\":"+quote(version.versionId)+'}';
-    plan << "{\"kind\":\"tenant\",\"tenant\":" << quote(tenant)
-      << ",\"workerId\":" << quote(version.workerId) << ",\"versionId\":" << quote(version.versionId)
-      << ",\"compatibilityDate\":" << quote(version.compatibilityDate)
-      << ",\"compatibilityFlags\":[],\"modules\":[],\"namespaces\":[],\"structuredProps\":"
-      << (version.format == "v2" ? "true" : "false")
-      << ",\"creationRecord\":{\"present\":true,\"tenant\":" << quote(tenant)
-      << ",\"workerId\":" << quote(version.workerId) << ",\"versionId\":" << quote(version.versionId)
-      << ",\"cpuLimitMs\":" << cpuLimitMs << ",\"memoryLimitMib\":" << memoryLimitMib << '}'
-      << ",\"globalOutbound\":" << target("Egress", identity)
-      << ",\"streamingTail\":" << target("TenantLog", identity) << ",\"serviceBindings\":[";
-  }
-  bool first = true;
-  for (const auto& binding : version.bindings) {
-    if (!cached) {
-      const auto props = "{\"workerId\":"+quote(binding.assets ? version.workerId : binding.workerId)+
-          ",\"entrypoint\":"+quote(binding.entrypoint)+(binding.assets ? ",\"assets\":true}" : "}");
-      plan << (first ? "" : ",") << "{\"metadata\":{\"name\":" << quote(binding.name)
-          << "},\"target\":" << target("BoundWorker", props) << '}';
-    }
-    // Trials do not dispatch bindings and may not have acquired a call-tree lease yet.
-    auto resolved = binding.assets ? std::optional<VersionPin>(versionPin(version)) :
-        pins.contains(binding.workerId) ? std::optional<VersionPin>(pins.at(binding.workerId)) : std::nullopt;
-    if (resolved) {
-      if (services.tellp() > 0) services << ',';
-      services << quote(binding.name) << ":{\"workerId\":" << quote(resolved->workerId)
-          << ",\"versionId\":" << quote(resolved->versionId) << ",\"contentHash\":" << quote(resolved->contentHash)
-          << ",\"definitionHash\":" << quote(resolved->definitionHash) << '}';
-    }
-    first = false;
-  }
-  if (!cached) plan << "],\"durableObjects\":[";
-  first = true;
-  for (const auto& binding : version.durableObjects) {
-    if (!cached) {
-      const auto metadata = "{\"binding\":"+quote(binding.binding)+",\"className\":"+quote(binding.className)+
-          ",\"database\":"+quote(binding.database)+'}';
-      const auto props = "{\"workerId\":"+quote(version.workerId)+",\"versionId\":"+quote(version.versionId)+
-          ",\"contentHash\":"+quote(version.contentHash)+",\"definitionHash\":"+quote(version.definitionHash)+
-          ",\"className\":"+quote(binding.className)+",\"database\":"+quote(binding.database)+'}';
-      plan << (first ? "" : ",") << "{\"metadata\":" << metadata << ",\"target\":" << target("DurableNamespace", props) << '}';
-    }
-    const auto* value = binding.database.empty() ? catalog.durableNamespace(version.workerId, binding.className)
-        : catalog.database(tenantOf(version.workerId), binding.database);
-    const auto ns = value && value->status == "active" ? value->id : "";
-    const auto id = !binding.database.empty() && !ns.empty() ? durableObjectIdFromName(ns, DATABASE_OBJECT_NAME) : "";
-    objects << (first ? "" : ",") << quote(binding.binding) << ":{\"namespaceId\":" << quote(ns)
-        << ",\"objectId\":" << quote(id) << '}';
-    first = false;
-  }
-  std::string encodedPlan;
-  if (cached) encodedPlan = *cached;
-  else {
-    plan << ']';
-    plan << ",\"versionFingerprint\":" << quote(version.definitionHash+":"+
-        sha256Hex(plan.str()+plainEnvironmentRevision(catalog, version))) << '}';
-    encodedPlan = plan.str();
-    if (cache) {
-      if (cache->plans.size() == 16384) cache->plans.clear();
-      cache->plans.emplace(key, encodedPlan);
-    }
-  }
-  const auto* active = catalog.worker(version.workerId);
-  const bool current = active && active->valid && active->versionId == version.versionId && active->definitionHash == version.definitionHash;
-  return RootDispatch{std::move(encodedPlan), "{\"kind\":\"plain\",\"dispatchChecked\":true,\"catalogGeneration\":"+
-      std::to_string(catalog.generation())+",\"activePlan\":"+(current ? "true" : "false")+
-      ",\"serviceVersions\":{"+services.str()+"},\"durableObjectBindings\":{"+objects.str()+"}}"};
-}
-
-std::optional<RootDispatch> prepareRootDispatch(const DeploymentState& catalog,
-    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
-    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
-    uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
-  using json::quote;
-  const auto tenant = tenantOf(version.workerId);
-  std::ostringstream namespaceRevision;
-  bool selected = false;
-  for (const auto& name : version.declaredClasses) {
-    const auto* space = catalog.durableNamespace(version.workerId, name);
-    const auto id = space && space->status == "active" ? space->id : "";
-    selected |= !id.empty() && id == namespaceId;
-    namespaceRevision << quote(name) << ':' << quote(id) << ',';
-  }
-  if (!selected) return std::nullopt;
-
-  std::ostringstream plan;
-  plan << "{\"kind\":\"tenant\",\"durableObjects\":[";
-  bool first = true;
-  for (const auto& binding : version.durableObjects) {
-    const auto* space = binding.database.empty() ? catalog.durableNamespace(version.workerId, binding.className)
-        : catalog.database(tenant, binding.database);
-    const auto ns = space && space->status == "active" ? space->id : "";
-    const auto id = !binding.database.empty() && !ns.empty() ? durableObjectIdFromName(ns, DATABASE_OBJECT_NAME) : "";
-    plan << (first ? "" : ",") << "{\"metadata\":{\"binding\":" << quote(binding.binding)
-        << ",\"className\":" << quote(binding.className) << ",\"namespaceId\":" << quote(ns)
-        << ",\"database\":" << quote(binding.database) << ",\"objectId\":" << quote(id) << "}}";
-    first = false;
-  }
-  plan << ']';
-  // Bind the copy to local namespace and secret revisions as well as its code and limits.
-  auto fingerprint = version.definitionHash + ":" + sha256Hex(plan.str() + namespaceRevision.str() +
-      std::to_string(cpuLimitMs) + '\n' + std::to_string(memoryLimitMib) + '\n' +
-      plainEnvironmentRevision(catalog, version));
-  plan << ",\"versionFingerprint\":" << quote(fingerprint) << '}';
-  std::ostringstream selection;
-  selection << "{\"namespaceId\":" << quote(namespaceId) << ",\"objectId\":" << quote(objectId)
-      << ",\"dataEpoch\":" << quote(std::to_string(dataEpoch)) << ",\"dispatchChecked\":true";
-  if (alarmAtUnixMs) selection << ",\"alarmFacetId\":" << alarmFacetId;
-  selection << '}';
-  return {RootDispatch{plan.str(), selection.str(), std::move(fingerprint)}};
-}
-
-std::string RootDispatch::descriptor(std::string encoded) const {
-  KJ_REQUIRE(!encoded.empty() && encoded.back() == '}', "an invocation descriptor is a JSON object");
-  encoded.pop_back();
-  encoded += ",\"rootPlan\":";
-  encoded += plan;
-  encoded += ",\"rootSelection\":";
-  encoded += selection;
-  encoded += '}';
-  return encoded;
 }
 
 }  // namespace coworkerd

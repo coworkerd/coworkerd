@@ -1,0 +1,19 @@
+# The proxy sees only the node's storage requests. The independent probe
+# reads this project's test bucket directly while the node is stopped.
+services:
+  owner-relay:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    command: ["node", "/faults/owner-relay.mjs"]
+    volumes:
+      - {type: bind, source: ../tests/cluster/faults/owner-relay.mjs, target: /faults/owner-relay.mjs, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../tests/cluster/storage/s3-request.mjs, target: /storage/s3-request.mjs, read_only: true, bind: {create_host_path: false}}
+      - {type: volume, source: secrets, target: /fixture, read_only: true, volume: {subpath: nodes/node-1}}
+    depends_on:
+      storage:
+        condition: service_started
+  node-1:
+    depends_on:
+      owner-relay:
+        condition: service_started

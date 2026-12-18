@@ -393,6 +393,50 @@ void quotas() {
   check(counts.tenantEvictedLines == 40, "one count per retirement");
 }
 
+void lateConsole() {
+  Directory dir;
+  WorkerLogCounters counts;
+  WorkerLogSettings settings;
+  settings.tenantBufferBytes = 4096;
+  settings.totalBufferBytes = 16384;
+  settings.maxLineBytes = 4096;
+  TenantLogs history(counts, settings, dir.path());
+
+  // The tail channel already owns each post when a request is
+  // cancelled. Deliver it afterwards, into the same tenant window.
+  auto delayed = [&](std::string text) {
+    return [&, text = std::move(text)] {
+      history.add("p1", {"a/x", "old", "log", text}, 1000);
+    };
+  };
+  const std::string payload(2800, 'x');
+  Reply initial(history.query("!quota a 2 8192", 1000));
+  auto third = delayed("third" + payload);
+  add(history, "a/y", "first");
+  add(history, "a/x", "second" + payload);
+  Reply raised(history.query("!quota a 5 8192", 1000));
+  third();
+  auto fourth = delayed("fourth");
+  check(Reply(history.query("a/x - 0 10", 1000)).messages() ==
+      std::vector<std::string>{"second" + payload, "third" + payload}, "increase missed late line");
+  Reply reduced(history.query("!quota a 2 4096", 1000));
+  check(history.query("!quota a 7 16385", 1000).contains("invalid quota"), "oversized quota accepted");
+  fourth();
+  Reply retained(history.query("a/x - 0 10", 1000));
+  auto limits = json::field(retained.root, "limits");
+  check(json::field(limits, "linesPerSecond").getNumber() == 2 &&
+      json::field(limits, "tenantBufferBytes").getNumber() == 4096 &&
+      retained.messages() == std::vector<std::string>{"third" + payload} &&
+      retained.number("evictedLines") == 2, "decrease or oldest-first eviction lost");
+  add(history, "aa/x", "other");
+  Reply usage(history.query("!usage", 1000));
+  auto tenants = json::field(usage.root, "tenants");
+  auto a = json::field(tenants, "a");
+  check(json::field(a, "keptLines").getNumber() == 3 && json::field(a, "droppedLines").getNumber() == 1 &&
+      json::field(json::field(tenants, "aa"), "keptLines").getNumber() == 1,
+      "late quota changed usage attribution");
+}
+
 void rate() {
   Directory dir;
   WorkerLogCounters counts;
@@ -526,6 +570,86 @@ void process() {
   check(json::field(json::field(json::field(usage.root, "tenants"), "a"), "keptLines").getNumber() == 1, "usage delta");
 }
 
+// The quota sender has no descriptors. The next append gets them
+// back before the retry timer. A later update must follow that append.
+void quotaHandoff() {
+  Directory dir;
+  WorkerLogSettings settings;
+  settings.tenantBufferBytes = 8192;
+  settings.totalBufferBytes = 16384;
+  WorkerdOutput output(dir.root + "/output", settings);
+  auto io = kj::setupAsyncIo();
+  auto& provider = *io.lowLevelProvider;
+  auto& wait = io.waitScope;
+  auto update = [&](const char* id, uint64_t lines, uint64_t bytes) {
+    return WorkerdOutput::tenantQuota(provider, id, lines, bytes).eagerlyEvaluate(nullptr);
+  };
+  check(Reply(update("b", 1, 4096).wait(wait)).number("linesPerSecond") == 1, "initial rate");
+
+  rlimit previous;
+  check(getrlimit(RLIMIT_NOFILE, &previous) == 0, "read descriptor limit");
+  auto limit = previous;
+  limit.rlim_cur = std::min<rlim_t>(limit.rlim_cur, 256);
+  check(setrlimit(RLIMIT_NOFILE, &limit) == 0, "lower descriptor limit");
+  std::vector<kj::OwnFd> occupied;
+  for (;;) {
+    int extra = open("/dev/null", O_RDONLY);
+    if (extra < 0) break;
+    occupied.emplace_back(extra);
+  }
+  check(errno == EMFILE, "sender still has headroom");
+  auto old = update("a", 25, 0);
+  auto lower = update("a", 1, 4096);
+  auto higher = update("b", 12, 8192);
+  {
+    auto canceled = update("aa", 1, 4096);
+    check(!canceled.poll(wait), "unexpected handoff before cancellation");
+  }
+  auto undersized = update("b", 9, 4095);
+  check(undersized.poll(wait) && undersized.wait(wait).contains("invalid quota"), "small quota displaced pending update");
+  auto invalid = update("a", 9, 16385);
+  check(invalid.poll(wait) && invalid.wait(wait).contains("invalid quota"), "invalid update superseded quota");
+  check(!lower.poll(wait) && !higher.poll(wait), "quota bypassed descriptor pressure");
+  const auto a = tenantLineText("a/x", "old", "log", "after reduction");
+  const auto b = tenantLineText("b/x", "old", "log", "after increase");
+  const auto aa = tenantLineText("aa/x", "v1", "log", "unrelated");
+  auto pending = WorkerdOutput::appendTenantLines(provider, "p0", a);
+  check(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none, "admitted under stale limits");
+
+  occupied.clear();
+  check(setrlimit(RLIMIT_NOFILE, &previous) == 0, "restore descriptor limit");
+  // No event-loop turn between the release and these handoffs.
+  auto send = [&](const std::string& line) {
+    return WorkerdOutput::appendTenantLines(provider, "p1", line + line + line + line).eagerlyEvaluate(nullptr);
+  };
+  auto neighbor = send(aa);
+  auto first = send(a);
+  auto second = send(b);
+  auto nextA = update("a", 9, 16384);
+  auto nextB = update("b", 1, 4096);
+  for (auto* request: {&neighbor, &first, &second}) {
+    check(Reply(request->wait(wait)).number("accepted") == 4, "lost complete post");
+  }
+  check(Reply(lower.wait(wait)).number("linesPerSecond") == 1 &&
+      Reply(higher.wait(wait)).number("linesPerSecond") == 12, "wrong reply to earlier sender");
+  check(!json::boolean(Reply(old.wait(wait)).root, "ok"), "superseded quota was sent");
+  Reply raised(nextA.wait(wait));
+  check(raised.number("linesPerSecond") == 9 && raised.number("bufferBytes") == 16384 &&
+      Reply(nextB.wait(wait)).number("linesPerSecond") == 1, "wrong reply to later sender");
+  Reply usage(WorkerdOutput::tenantLines(provider).wait(wait));
+  auto tenants = json::field(usage.root, "tenants");
+  auto reduced = json::field(tenants, "a");
+  // A short batch can span a second boundary.
+  auto kept = json::field(reduced, "keptLines").getNumber();
+  check(kept >= 1 && kept <= 2 && json::field(reduced, "droppedLines").getNumber() == 4 - kept &&
+      json::field(json::field(tenants, "b"), "keptLines").getNumber() == 4 &&
+      json::field(json::field(tenants, "aa"), "keptLines").getNumber() == 4,
+      "append overtook a quota or crossed tenants");
+  Reply latest(WorkerdOutput::workerLogs(provider, "b/x", 0, 0, 10).wait(wait));
+  check(json::field(json::field(latest.root, "limits"), "linesPerSecond").getNumber() == 1,
+      "earlier quota overtook its replacement");
+}
+
 // Hold the history lock as a previous drainer finishing its last write.
 // Wait for actual descriptor refusals before releasing it. The process
 // output sink must make progress while history has made none.
@@ -651,6 +775,7 @@ void slowDisk() {
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
   if (argc == 2 && std::string_view(argv[1]) == "slow") {
+    quotaHandoff();
     slowDisk();
     return 0;
   }
@@ -668,6 +793,7 @@ int main(int argc, char** argv) {
   pressure();
   exhausted();
   quotas();
+  lateConsole();
   rate();
   orders();
 }

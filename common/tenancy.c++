@@ -1,5 +1,6 @@
 #include "tenancy.h"
 #include "deployment.h"
+#include "state/keys.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -15,14 +16,16 @@ using namespace json;
 namespace {
 bool lowerAlnum(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
 
-// A JSON integer field: absent or null gives `fallback`; otherwise a non-negative integer below 2^53.
-uint64_t number(Json::Reader object, const char* name, uint64_t fallback = 0) {
-  auto value = field(object, name);
-  if (value.isNull()) return fallback;
+uint64_t nonnegativeInteger(Json::Reader value, const char* name) {
   KJ_REQUIRE(value.isNumber() && std::isfinite(value.getNumber()) && value.getNumber() >= 0 &&
       value.getNumber() < 9007199254740992.0 && std::floor(value.getNumber()) == value.getNumber(),
       "expected a non-negative integer", name);
   return static_cast<uint64_t>(value.getNumber());
+}
+// A JSON integer field: absent or null gives `fallback`; otherwise a non-negative integer below 2^53.
+uint64_t number(Json::Reader object, const char* name, uint64_t fallback = 0) {
+  auto value = field(object, name);
+  return value.isNull() ? fallback : nonnegativeInteger(value, name);
 }
 double decimal(Json::Reader object, const char* name) {
   auto value = field(object, name);
@@ -62,7 +65,7 @@ bool apiName(const std::string& value) {
       std::all_of(value.begin(), value.end(), [](unsigned char c) { return lowerAlnum(c) || c == '-'; });
 }
 bool tenantName(const std::string& value) {
-  return apiName(value) && value != "routes" && value != "generation";
+  return state::validTenantId(value);
 }
 bool workerFullName(const std::string& value) {
   const auto slash = value.find('/');
@@ -135,28 +138,37 @@ constexpr QuotaField QUOTA_FIELDS[] = {
 };
 }  // namespace
 
-std::string tenantQuotasJson(const TenantQuotas& quotas) {
+static std::string quotasJson(const TenantQuotas& quotas, std::optional<uint64_t> secretBytes) {
   std::string out = "{";
   for (const auto& entry : QUOTA_FIELDS)
     out += std::string(out.size() > 1 ? "," : "") + "\"" + entry.name + "\":" + std::to_string(quotas.*(entry.field));
+  if (secretBytes) out += ",\"secretBytes\":" + std::to_string(*secretBytes);
   return out + '}';
 }
+std::string tenantQuotasJson(const TenantQuotas& quotas) { return quotasJson(quotas, std::nullopt); }
+void setTenantQuota(TenantQuotas& quotas, const std::string& name, uint64_t value) {
+  auto found = std::find_if(std::begin(QUOTA_FIELDS), std::end(QUOTA_FIELDS), [&](const auto& f) { return name == f.name; });
+  KJ_REQUIRE(found != std::end(QUOTA_FIELDS), "unknown quota", name.c_str());
+  KJ_REQUIRE(value > 0, "a quota is a positive integer", name.c_str());
+  if (name == "logLinesPerSecond" || name == "maxWorkerCpuMs" || name == "maxWorkerMemoryMiB") {
+    KJ_REQUIRE(value <= 4294967295ull, "quota too large", name.c_str());
+  }
+  if (name == "logBufferBytes") {
+    KJ_REQUIRE(value >= 4096, "logBufferBytes is at least 4096", name.c_str());
+  }
+  quotas.*(found->field) = value;
+}
+
 void applyTenantQuotas(TenantQuotas& quotas, Json::Reader object) {
   KJ_REQUIRE(object.isObject(), "quotas is an object");
+  auto candidate = quotas;
+  std::set<std::string> seen;
   for (auto entry : object.getObject()) {
-    const std::string name = entry.getName().cStr();
-    auto found = std::find_if(std::begin(QUOTA_FIELDS), std::end(QUOTA_FIELDS), [&](const auto& f) { return name == f.name; });
-    KJ_REQUIRE(found != std::end(QUOTA_FIELDS), "unknown quota", name.c_str());
-    const auto value = number(object, name.c_str());
-    KJ_REQUIRE(value > 0, "a quota is a positive integer", name.c_str());
-    if (name == "logLinesPerSecond" || name == "maxWorkerCpuMs" || name == "maxWorkerMemoryMiB") {
-      KJ_REQUIRE(value <= 4294967295ull, "quota too large", name.c_str());
-    }
-    if (name == "logBufferBytes") {
-      KJ_REQUIRE(value >= 4096, "logBufferBytes is at least 4096", name.c_str());
-    }
-    quotas.*(found->field) = value;
+    const std::string name(entry.getName().begin(), entry.getName().size());
+    KJ_REQUIRE(seen.insert(name).second, "duplicate quota", name.c_str());
+    setTenantQuota(candidate, name, nonnegativeInteger(entry.getValue(), name.c_str()));
   }
+  quotas = candidate;
 }
 
 bool hostnameValid(const std::string& host) {
@@ -289,20 +301,27 @@ void applyTenantEgress(TenantRecord& tenant, Json::Reader object) {
 }
 
 namespace {
-std::string tenantRecordJsonImpl(const TenantRecord& tenant, bool publicView) {
+std::string tenantRecordJsonImpl(const TenantRecord& tenant, bool publicView,
+    std::optional<uint64_t> secretBytes = {}, const std::optional<std::string>& note = {}) {
   std::string out = "{\"name\":" + quote(tenant.name) + ",\"status\":" + quote(tenant.status) +
       ",\"createdAtUnixMs\":" + std::to_string(tenant.createdAtUnixMs) + ",\"updatedAtUnixMs\":" +
       std::to_string(tenant.updatedAtUnixMs) + ",\"hostnames\":[";
   for (size_t i = 0; i < tenant.hostnames.size(); ++i) out += (i ? "," : "") + quote(tenant.hostnames[i]);
-  out += "],\"quotas\":" + tenantQuotasJson(tenant.quotas) + ",\"defaultLimits\":" + workerLimitsJson(tenant.defaultLimits);
+  out += "],\"quotas\":" + quotasJson(tenant.quotas, secretBytes) + ",\"defaultLimits\":" + workerLimitsJson(tenant.defaultLimits);
   out += ",\"outbound\":";
   if (publicView) out += tenant.outbound ? "{\"attached\":true}" : "{\"attached\":false}";
   else out += tenant.outbound ? tenantOutboundJson(*tenant.outbound) : "null";
   out += std::string(",\"egress\":{\"privateNetwork\":") + (tenant.privateNetwork ? "true}" : "false}");
+  if (secretBytes) out += ",\"id\":" + quote(tenant.name);
+  if (note) out += ",\"note\":" + quote(*note);
   if (tenant.deletion != "null" && !tenant.deletion.empty()) out += ",\"deletion\":" + tenant.deletion;
   return out + '}';
 }
 }  // namespace
+std::string tenantApiRecordJson(const TenantRecord& tenant, bool publicView,
+    const std::optional<std::string>& note, uint64_t secretBytes) {
+  return tenantRecordJsonImpl(tenant, publicView, secretBytes, note);
+}
 std::string tenantRecordJson(const TenantRecord& tenant) { return tenantRecordJsonImpl(tenant, false); }
 std::string tenantRecordPublicJson(const TenantRecord& tenant) { return tenantRecordJsonImpl(tenant, true); }
 

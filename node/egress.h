@@ -60,6 +60,9 @@ struct EgressPolicyDispatch {
 };
 
 struct EgressRoute {
+  // Select the source once. Debit after resource admission, against
+  // the same tenant and attachment used for dispatch.
+  std::function<EgressCharge(const EgressInvocation&)> charge;
   bool privateNetwork = false;
   std::shared_ptr<OutboundEgressOperation> operation;
   std::string policyWorker;
@@ -75,16 +78,15 @@ class EgressService final: public kj::HttpService {
 public:
   // `clusterEndpoints`: the cluster's own HOST[:PORT]s this node knows (members, the object store, its own
   // listeners), asked at every refresh. `source`: the process holding an egress token, if any.
-  // `charge`: the caller's lease debit, checked before DNS or upstream I/O. `metered`: each part of
+  // `route`: selects the caller's debit and policy before DNS or upstream I/O. `metered`: each part of
   // either body as it passes, for the tenant's usage (TenantUsage::egress).
   EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
-      std::function<EgressCharge(const EgressInvocation&)> charge,
+      std::function<EgressRoute(const EgressInvocation&)> route,
       std::function<void(const std::string& tenant, uint64_t bytes)> metered = {},
       std::shared_ptr<NativeExecutionByteBudget> memory = {},
-      std::shared_ptr<InvocationSocketBudget> sockets = {},
-      std::function<EgressRoute(const EgressInvocation&)> route = {});
+      std::shared_ptr<InvocationSocketBudget> sockets = {});
   ~EgressService() noexcept(false);
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,

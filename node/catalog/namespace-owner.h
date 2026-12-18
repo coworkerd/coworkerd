@@ -72,6 +72,11 @@ public:
   kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, std::function<bool()> eligible);
   void release(const data::Shard&, data::Term);
 
+  // A periodic catalog recheck installs a new view of an unchanged
+  // revision. After a wait, move a selected owner to the resident view
+  // only if its binding is identical. False for any other change.
+  kj::Promise<bool> current(NamespaceOwner&);
+
   // Call in the same turn as resolve(), at final admission. On any wait
   // resolve again and retain the original request's pin for comparison.
   bool alarm(const NamespaceOwner&, const data::Shard&, data::Term, const data::Object&,

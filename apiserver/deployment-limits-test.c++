@@ -44,35 +44,38 @@ void manifestLimits() {
 }
 
 void activationLimits() {
-  TenantManifest manifest;
-  manifest.tenant = "tenant";
-  manifest.record = TenantRecord{};
-  manifest.record->name = "tenant";
-  manifest.record->defaultLimits = WorkerLimits{100, 128};
+  state::Manifest manifest{};
+  manifest.tenantId = "tenant";
+  manifest.workers["app"] = {};
+  manifest.defaultLimits = WorkerLimits{100, 128};
+  auto activate = [&](const VersionPin& pin, std::optional<WorkerLimits> requested) {
+    auto reason = activateWorker(manifest, pin, requested);
+    KJ_REQUIRE(reason.empty(), reason.c_str());
+  };
   VersionPin first{"tenant/app", "v1", std::string(64, 'a'), std::string(64, 'b')};
-  activateWorker(manifest, first.workerId, first, WorkerLimits{2000, 256});
+  activate(first, WorkerLimits{2000, 256});
   auto& active = manifest.workers.at("app").active;
   KJ_REQUIRE(active->versionId == "v1" && active->limits == (WorkerLimits{2000, 256}));
   KJ_REQUIRE(activationTrialLimits(manifest, first.workerId) == active->limits);
   auto next = first; next.versionId = "v2"; next.definitionHash = std::string(64, 'c');
-  activateWorker(manifest, first.workerId, next, std::nullopt);
+  activate(next, std::nullopt);
   KJ_REQUIRE(active->versionId == "v2" && active->limits == (WorkerLimits{2000, 256}));
-  activateWorker(manifest, first.workerId, first, std::nullopt);
+  activate(first, std::nullopt);
   KJ_REQUIRE(active->versionId == "v1" && active->limits == (WorkerLimits{2000, 256}), "rollback keeps limits");
-  activateWorker(manifest, first.workerId, first, WorkerLimits{500, 0});
+  activate(first, WorkerLimits{500, 0});
   KJ_REQUIRE(active->limits == (WorkerLimits{500, 0}), "same-version activation replaces both limits");
   KJ_REQUIRE(activationTrialLimits(manifest, first.workerId) == (WorkerLimits{500, 128}));
   // The tenant ceiling was lowered since the earlier check/trial. No part of this write may apply.
-  KJ_REQUIRE(workerLimitsRefusal(*manifest.record, WorkerLimits{500, 0}).empty());
-  manifest.record->quotas.maxWorkerCpuMs = 400;
-  const auto lowered = tenantManifestJson(manifest);
-  refuses([&] { activateWorker(manifest, first.workerId, next, WorkerLimits{500, 0}); }, "maxWorkerCpuMs:");
-  KJ_REQUIRE(tenantManifestJson(manifest) == lowered);
-  refuses([&] { activateWorker(manifest, first.workerId, next, WorkerLimits{0, 513}); }, "maxWorkerMemoryMiB:");
-  KJ_REQUIRE(tenantManifestJson(manifest) == lowered);
-  activateWorker(manifest, first.workerId, next, std::nullopt);
+  activate(first, WorkerLimits{500, 0});
+  manifest.quotas.maxWorkerCpuMs = 400;
+  const auto lowered = manifest;
+  refuses([&] { activate(next, WorkerLimits{500, 0}); }, "maxWorkerCpuMs:");
+  KJ_REQUIRE(manifest == lowered);
+  refuses([&] { activate(next, WorkerLimits{0, 513}); }, "maxWorkerMemoryMiB:");
+  KJ_REQUIRE(manifest == lowered);
+  activate(next, std::nullopt);
   KJ_REQUIRE(active->limits == (WorkerLimits{500, 0}), "omission preserves an existing limit above a lowered ceiling");
-  activateWorker(manifest, first.workerId, next, WorkerLimits{});
+  activate(next, WorkerLimits{});
   KJ_REQUIRE(active->limits.empty() && activationTrialLimits(manifest, first.workerId) == (WorkerLimits{100, 128}));
 }
 }  // namespace

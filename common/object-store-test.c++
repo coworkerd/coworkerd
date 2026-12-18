@@ -4,6 +4,7 @@
 #include "object-store.h"
 #include "object-store-test-support.h"
 #include "state/keys.h"
+#include "state/deployment-status.h"
 
 #include <kj/debug.h>
 
@@ -481,10 +482,10 @@ void retryRules() {
   KJ_REQUIRE(fake.seen[fake.seen.size() - 3].connection == warm, "the first create went on the kept connection");
 }
 
-// Exercise each public operation against the same sequence, with the last 503 using a different S3 error code.
+// Exercise the operations with retries. The last 503 uses a different S3 error code.
 void backoff() {
   using Act = FakeStore::Act;
-  for (const auto& method : {"get", "list", "put", "create"}) {
+  for (const auto& method : {"get", "list", "create"}) {
     for (uint32_t failures : {1, 3, 4}) {
       auto io = kj::setupAsyncIo();
       FakeStore fake(io);
@@ -494,7 +495,7 @@ void backoff() {
       ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
       const std::string_view operation(method);
       const std::string bytes = "test writer";
-      const std::string key = operation == "put" ? "modules/" + objectSha256(bytes) : "do/retry";
+      const std::string key = "do/retry";
       uint32_t attempts = 0;
       fake.decide = [&](const Seen& request) {
         if (operation == "create" && request.method == "GET") return Act::NOT_FOUND;
@@ -512,8 +513,6 @@ void backoff() {
           }
         } else if (operation == "list") {
           KJ_REQUIRE(within(io, store.list("do/")).pages == 1);
-        } else if (operation == "put") {
-          KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200);
         } else {
           const auto result = within(io, store.create(key, bytes));
           KJ_REQUIRE(result.created && result.readBack && result.retries == failures);
@@ -553,13 +552,13 @@ void backoffSafety() {
   auto config = fake.config();
   config.retryInitialBackoffMs = config.retryMaxBackoffMs = 4;
   ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
-  for (const auto& key : {"members/a/heartbeat", "cluster/tenants/current", "alarm-wake/by-owner/a/marker"}) {
+  for (const auto& key : {"members/a/heartbeat", "tenants/app/current", "alarm-wake/by-owner/a/marker"}) {
     fake.decide = [](const Seen&) { return Act::UNAVAILABLE; };
     const auto before = fake.seen.size();
     KJ_REQUIRE(fails(io, store.put(key, "mutable")));
     KJ_REQUIRE(fake.seen.size() == before + 1, key);
   }
-  const auto wrongHash = "modules/" + objectSha256("different bytes");
+  const auto wrongHash = state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256("different bytes")});
   const auto writes = fake.count("PUT");
   KJ_REQUIRE(fails(io, store.put(wrongHash, "mutable")));
   KJ_REQUIRE(fake.count("PUT") == writes + 1);
@@ -568,8 +567,8 @@ void backoffSafety() {
   KJ_REQUIRE(store.stats().retries == 0);
 
   const std::string content = "code bytes";
-  const auto contentKey = "modules/" + objectSha256(content);
-  for (auto act : {Act::BARE_503, Act::OTHER_503, Act::BAD_GATEWAY}) {
+  const auto contentKey = state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256(content)});
+  for (auto act : {Act::SLOW_DOWN, Act::UNAVAILABLE, Act::BARE_503, Act::OTHER_503, Act::BAD_GATEWAY}) {
     fake.decide = [act](const Seen&) { return act; };
     const auto before = fake.seen.size();
     KJ_REQUIRE(fails(io, store.put(contentKey, content)));
@@ -1012,6 +1011,58 @@ void individualOperations() {
       "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
       "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
   KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  // An empty EncodingType names no encoding; any encoding would change the keys read.
+  for (auto encoding : {"<EncodingType></EncodingType>", "<EncodingType/>", "<EncodingType>url</EncodingType>"}) {
+    fake.reply = {200, std::string("<ListMultipartUploadsResult>") + encoding + "<Upload><Key>do/test/next</Key>"
+        "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
+        "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
+    if (std::string(encoding).contains("url")) KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, {}, {}, 1)));
+    else KJ_REQUIRE(within(io, store.listMultipartPage(prefix, {}, {}, 1)).uploads.size() == 1);
+  }
+  KJ_REQUIRE(fake.seen.back().target.contains("max-uploads=1"));
+  fake.reply = {200, "<ListMultipartUploadsResult><Upload><Key>do/test/a</Key><UploadId>1</UploadId>"
+      "<Initiated>2026-03-01T12:35:00Z</Initiated></Upload><Upload><Key>do/test/b</Key><UploadId>2</UploadId>"
+      "<Initiated>2026-03-01T12:35:00Z</Initiated></Upload><IsTruncated>false</IsTruncated>"
+      "</ListMultipartUploadsResult>"};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, {}, {}, 1)));  // more uploads than the page asked for
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 2);
+  KJ_REQUIRE(!fake.seen.back().target.contains("max-uploads"));
+  // A page of no uploads, or of more than S3's 1,000, is the caller's error, refused before any request.
+  const auto sent = fake.seen.size();
+  for (uint32_t size : {0u, 1001u}) {
+    bool refused = false;
+    try {
+      within(io, store.listMultipartPage(prefix, {}, {}, size));
+    } catch (const kj::Exception& error) {
+      refused = !isStorageFailure(error);
+    }
+    KJ_REQUIRE(refused, size);
+  }
+  KJ_REQUIRE(fake.seen.size() == sent);
+  // An initiation's id read as the client reads its own: every XML reference decoded as such, the key echoed.
+  const std::string initiated = "<InitiateMultipartUploadResult><Bucket>coworkerd</Bucket><Key>do/test/a</Key>"
+      "<UploadId>a&#47;b&amp;c</UploadId></InitiateMultipartUploadResult>";
+  KJ_REQUIRE(multipartInitiationId({200, initiated}, "coworkerd", "do/test/a") == "a/b&c");
+  bool otherKey = false;
+  try {
+    multipartInitiationId({200, initiated}, "coworkerd", "do/test/b");
+  } catch (const kj::Exception&) {
+    otherKey = true;
+  }
+  KJ_REQUIRE(otherKey);
+  // Keys in byte order; the ids of one key in the store's own order, never twice.
+  auto two = [](const char* first, const char* second, const char* firstId, const char* secondId) {
+    return std::string("<ListMultipartUploadsResult><Upload><Key>do/test/") + first + "</Key><UploadId>" + firstId +
+        "</UploadId><Initiated>2026-03-01T12:35:00.200Z</Initiated></Upload><Upload><Key>do/test/" + second +
+        "</Key><UploadId>" + secondId + "</UploadId><Initiated>2026-03-01T12:35:00.100Z</Initiated></Upload>"
+        "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>";
+  };
+  fake.reply = {200, two("a", "a", "1", "2")};
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 2);
+  fake.reply = {200, two("a", "a", "1", "1")};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  fake.reply = {200, two("b", "a", "1", "2")};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
 
   fake.reply = {200, "  <Error><Code>InternalError</Code></Error>"};
   unknown([&] { within(io, store.completeMultipart(name, id, {tag})); });
@@ -1202,25 +1253,17 @@ void errorAnswers() {
   const std::string bytes = "test writer", digest = objectSha256(bytes);
   const auto module = state::key(state::CodeKey{"app", state::CodeKey::MODULE, digest});
   KJ_REQUIRE(module == "tenants/app/modules/" + digest);
-  // The existing replay policy applies only to the legacy top-level
-  // digest path. A tenant PUT returns the decoded failure to its caller.
-  for (const auto& key : {"modules/" + digest, module}) {
-    for (auto [encoded, decoded] : {std::pair{"SlowDo&#119;n", "SlowDown"},
-             std::pair{"ServiceUnavaila&#x62;le", "ServiceUnavailable"}, std::pair{"SlowDown&#0;", ""}}) {
-      fake.reply = {503, "<Error><Code>" + std::string(encoded) + "</Code></Error>"};
-      auto before = fake.seen.size();
-      fake.decide = [&](const Seen&) { return fake.seen.size() == before + 1 ? Act::SCRIPTED : Act::ANSWER; };
-      if (key == module || !*decoded) {
-        auto error = kj::runCatchingExceptions([&] { within(io, store.put(key, bytes)); });
-        auto failure = describeObjectCreateFailure(KJ_REQUIRE_NONNULL(error));
-        KJ_REQUIRE(failure.status == 503 && failure.code == decoded && fake.seen.size() == before + 1);
-      } else {
-        KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200 && fake.seen.size() == before + 2);
-      }
-      for (auto i = before; i < fake.seen.size(); ++i) {
-        KJ_REQUIRE(fake.seen[i].method == "PUT" && fake.seen[i].target == "/coworkerd/" + key);
-      }
-    }
+  for (auto prefix : {"bundles/", "modules/", "definitions/", "packages/"}) {
+    KJ_REQUIRE(!ObjectStore::safeKey(prefix + digest), "shared code key accepted", prefix);
+  }
+  for (auto [encoded, decoded] : {std::pair{"SlowDo&#119;n", "SlowDown"},
+           std::pair{"ServiceUnavaila&#x62;le", "ServiceUnavailable"}, std::pair{"SlowDown&#0;", ""}}) {
+    fake.reply = {503, "<Error><Code>" + std::string(encoded) + "</Code></Error>"};
+    auto before = fake.seen.size();
+    auto error = kj::runCatchingExceptions([&] { within(io, store.put(module, bytes)); });
+    auto failure = describeObjectCreateFailure(KJ_REQUIRE_NONNULL(error));
+    KJ_REQUIRE(failure.status == 503 && failure.code == decoded && fake.seen.size() == before + 1);
+    KJ_REQUIRE(fake.seen.back().method == "PUT" && fake.seen.back().target == "/coworkerd/" + module);
   }
 }
 
@@ -1291,6 +1334,59 @@ void listingAnswers() {
   fake.reply = {200, open + "<CommonPrefixes ><Prefix>do/test/sub/</Prefix></CommonPrefixes>" + close};
   page = within(io, store.listPage(prefix, 1, "", "/"));
   KJ_REQUIRE(page.commonPrefixes.size() == 1 && page.commonPrefixes[0] == "do/test/sub/");
+}
+
+void memberListingOrder() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  ObjectStore store(fake.config(), io.provider->getNetwork(), io.provider->getTimer());
+  const auto first = memberHeartbeatKey("n1", 1), registration = memberRegistrationKey("n1", 1);
+  const auto second = memberHeartbeatKey("n1-b", 1), dotted = memberHeartbeatKey("n1.b", 1);
+  auto page = [](std::vector<std::string> keys, bool more = false) {
+    std::string xml = "<ListBucketResult>";
+    for (const auto& key : keys) {
+      xml += "<Contents><Key>" + key + "</Key><LastModified>2026-03-01T12:34:00Z</LastModified></Contents>";
+    }
+    xml += more ? "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
+                : "<IsTruncated>false</IsTruncated>";
+    return xml + "</ListBucketResult>";
+  };
+  std::string start, rest;
+  fake.decide = [&](const Seen& request) {
+    bool next = request.target.find("continuation-token=next") != std::string::npos;
+    fake.reply = {200, next ? rest : start, next ? "Date: Sun, 01 Mar 2026 12:34:02 GMT\r\n"
+                                                : "Date: Sun, 01 Mar 2026 12:34:01 GMT\r\n"};
+    return FakeStore::Act::SCRIPTED;
+  };
+
+  // The bundled store walks directories. The inversion can also straddle a page.
+  for (bool split : {false, true}) {
+    start = split ? page({first, registration}, true) : page({first, registration, second, dotted});
+    rest = page({second, dotted});
+    auto listing = within(io, store.list(MEMBERS_PREFIX));
+    auto nodes = readMemberListing(listing);
+    KJ_REQUIRE(listing.pages == (split ? 2 : 1) && listing.objects.size() == 4 &&
+        listing.objects[0].key == second && listing.objects[1].key == dotted &&
+        listing.objects[2].key == first && listing.objects[3].key == registration);
+    KJ_REQUIRE(nodes.size() == 3 && nodes.at("n1").epochs.at(1).registered &&
+        nodes.at("n1").epochs.at(1).pageDateUnixMs == listing.dateUnixMs && listing.dateUnixMs > 0 &&
+        nodes.at("n1-b").epochs.at(1).pageDateUnixMs == listing.dateUnixMs + (split ? 1000 : 0) &&
+        liveMembers(nodes, 15, 10000).size() == 3);
+  }
+  start = page({second, dotted, first, registration});
+  KJ_REQUIRE(within(io, store.list(MEMBERS_PREFIX)).objects.size() == 4);
+  for (auto keys : {page({registration, first}), page({first, first}), page({first, second, first}),
+           page({first, "nodes/foreign"})}) {
+    start = keys;
+    KJ_REQUIRE(fails(io, store.list(MEMBERS_PREFIX)));
+  }
+  start = page({first, registration}, true);
+  rest = page({registration});
+  KJ_REQUIRE(fails(io, store.list(MEMBERS_PREFIX)));
+  start = page({first, second});
+  KJ_REQUIRE(fails(io, store.listPage(MEMBERS_PREFIX)));
+  start = page({"nodes/n1/file", "nodes/n1-b/file"});
+  KJ_REQUIRE(fails(io, store.list("nodes/")));
 }
 
 void listingBucket() {
@@ -1403,11 +1499,13 @@ void listingProgress() {
   parts.advance("key", "a");
   failure([&] { parts.advance("key", "z"); });
   failure([&] { parts.advance("", ""); });
-  ListingProgress ordered;
-  ordered.advance("a", "bc");
-  ordered.advance("ab", "c");
-  ordered.advance("b", "c");
-  failure([&] { ordered.advance("a", "d"); });
+  // Pairs are opaque: any order, only a repeat (P, Q, P) stops the scan.
+  ListingProgress opaque;
+  opaque.advance("a", "bc");
+  opaque.advance("ab", "c");
+  opaque.advance("b", "c");
+  opaque.advance("a", "d");
+  failure([&] { opaque.advance("b", "c"); });
   ListingProgress incomplete;
   failure([&] { incomplete.advance("a", ""); });
   ListingProgress ended;
@@ -1502,6 +1600,18 @@ void transferPages() {
     KJ_REQUIRE(fake.seen.back().target == requested && stored == untouched);
     fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
   }
+  // The storage check sends listed names the same way in a directory of its own below check/, and nowhere else.
+  fake.reply = {204};
+  KJ_REQUIRE(within(io, store.probe(kj::HttpMethod::DELETE, "check/run/literal/", {{"uploadId", "u"}}, {},
+      "check/run/literal/a//../%2E/x")).status == 204);
+  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/check/run/literal/a//%2E%2E/%252E/x?uploadId=u");
+  {
+    const auto sent = fake.seen.size();
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      within(io, store.probe(kj::HttpMethod::DELETE, "members/node/", {}, {}, "members/node/a/../x"));
+    }) != kj::none);
+    KJ_REQUIRE(fake.seen.size() == sent);
+  }
   page(entry("outside/../x", "part") + end);
   KJ_REQUIRE(fails(io, store.listMultipartPage(prefix + "chosen/")));
   const auto calls = fake.seen.size();
@@ -1516,13 +1626,48 @@ void transferPages() {
     invalid(store.abortMultipart("members/" + std::string(part) + "key", "part"));
   }
   KJ_REQUIRE(fake.seen.size() == calls);
-  for (auto body : {entry("a", "1") + end, entry("a", "1") + more("a", "1"), entry("b", "2") + more("b", "2"),
+  for (auto body : {entry("b", "2") + more("b", "2"),
            entry("c", "3") + more("c", ""), entry("c", "3") + "<IsTruncated>true</IsTruncated>",
            entry("c", "3") + entry("b", "4") + end, entry("c", "3") + entry("c", "3") + end,
            "<Upload><Key>" + prefix + "c</Key></Upload>" + end, "<Upload/>" + end,
-           entry("c", "3") + more("c", "4"), "<Upload><Key>" + prefix + "file</Key>" + end}) {
+           "<Upload><Key>" + prefix + "file</Key>" + end, more("b", "2"),
+           std::string("<IsTruncated>true</IsTruncated><NextKeyMarker>do/elsewhere/c</NextKeyMarker>"
+           "<NextUploadIdMarker>4</NextUploadIdMarker>")}) {
     page(body);
     KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, prefix + "b", "2")));
+  }
+  // The returned pair is an opaque cursor: it need not name the page's last upload, and it may end an empty page.
+  page(entry("c", "3") + more("c", "4"));
+  auto opaque = within(io, store.listMultipartPage(prefix, prefix + "b", "2"));
+  KJ_REQUIRE(opaque.uploads.size() == 1 && opaque.uploads[0].uploadId == "3" && opaque.nextKey == prefix + "c" &&
+      opaque.nextUploadId == "4");
+  page(more("d", "synthetic"));
+  auto empty = within(io, store.listMultipartPage(prefix, prefix + "c", "4"));
+  KJ_REQUIRE(empty.uploads.empty() && empty.nextKey == prefix + "d" && empty.nextUploadId == "synthetic");
+  checkMultipartQuery(fake.seen.back(), "key-marker=do%2F" + ns + "%2Fc&prefix=do%2F" + ns +
+      "%2F&upload-id-marker=4&uploads=");
+  // Nor need pairs follow each other in byte order: two empty pages, the second pair before the first, then the uploads,
+  // in byte order within their page. The client and the scan's guard follow each pair as it came.
+  {
+    ListingProgress progress;
+    std::vector<std::string> bodies = {more("b", "2"), more("a", "9"), entry("a", "1") + entry("c", "3") + end};
+    std::string key, id;
+    std::vector<std::string> listed;
+    for (size_t i = 0; i < bodies.size(); ++i) {
+      page(bodies[i]);
+      auto next = within(io, store.listMultipartPage(prefix, key, id));
+      progress.advance(next.nextKey, next.nextUploadId);
+      for (auto& upload : next.uploads) listed.push_back(upload.key.substr(prefix.size()) + "@" + upload.uploadId);
+      key = next.nextKey;
+      id = next.nextUploadId;
+      KJ_REQUIRE(key.empty() == (i + 1 == bodies.size()));
+    }
+    KJ_REQUIRE(listed == std::vector<std::string>({"a@1", "c@3"}));
+    checkMultipartQuery(fake.seen.back(), "key-marker=do%2F" + ns + "%2Fa&prefix=do%2F" + ns +
+        "%2F&upload-id-marker=9&uploads=");
+    // An entry is judged by its page alone, never by its place relative to the pair sent.
+    page(entry("a", "1") + entry("b", "2") + end);
+    KJ_REQUIRE(within(io, store.listMultipartPage(prefix, prefix + "b", "2")).uploads.size() == 2);
   }
   for (auto body : {"<CommonPrefixes><Prefix>" + prefix + "a/</Prefix></CommonPrefixes>"
            "<CommonPrefixes><Prefix>" + prefix + "b/</Prefix></CommonPrefixes>" + end,
@@ -2016,8 +2161,169 @@ void controlPlaneAddresses() {
   }
 }
 
+void deploymentEvidence(kj::WaitScope& wait) {
+  const std::string a(16, 'a'), b(16, 'b');
+  const state::ChangeKey at{a, 9007199254740993ull};
+  auto make = [&](const std::string& id) {
+    catalog::ProgressSummary progress{{{a, at.sequence}, {b, 100}}, {"waiting"}, false, false, 2,
+        catalog::LoadedStats{3, std::string(64, 'c')}};
+    return "{\"nodeId\":\"" + id + "\",\"instance\":\"boot\",\"epoch\":\"7\",\"version\":{},"
+        "\"storage\":{\"appliedTenantsRevision\":null},\"server\":{},\"drain\":{\"draining\":false},"
+        "\"processes\":[],\"deployment\":{\"watchConnected\":true,\"progress\":" + progress.json() + "}}";
+  };
+  const auto original = make("east");
+  auto change = [&](const std::string& from, const std::string& to) {
+    auto result = original;
+    const auto offset = result.find(from);
+    KJ_REQUIRE(offset != result.npos);
+    return result.replace(offset, from.size(), to);
+  };
+  const auto heartbeat = memberRecordJson(MemberRecord{"east", "east:80", "active", "boot", 7});
+  KJ_REQUIRE(!parseMemberRecord(heartbeat.substr(0, heartbeat.size() - 1) + R"(,"instance":"boot"})"));
+  auto damaged = heartbeat;
+  damaged.replace(damaged.find("boot"), 4, R"(boot\u0000x)");
+  KJ_REQUIRE(!parseMemberRecord(damaged));
+  KJ_REQUIRE(validateNodeSummaryJson(original, "east", 7));
+  auto reject = [&](std::string from, std::string to) {
+    KJ_REQUIRE(!validateNodeSummaryJson(change(from, to), "east", 7), from.c_str(), to.c_str());
+  };
+  reject("\"boot\"", "\"boot\",\"instance\":\"other\"");
+  reject("boot", "boot\\u0000x");
+  reject("\"draining\":false", "\"draining\":false,\"draining\":true");
+  reject("\"draining\":false", "\"draining\":0");
+  reject("\"loaded\"", "\"global\"");
+  reject("null", "\"400\"");
+  reject("pendingCut", "missing");
+  reject("writersCut", "missing");
+  reject("\"pendingCut\":false", "\"pendingCut\":\"false\"");
+  reject("\"pendingCut\":false", "\"pendingCut\":false,\"pendingCut\":true");
+  reject("\"waiting\"", "\"waiting\",\"waiting\"");
+  reject("waiting", "bad-id-");
+  reject("waiting", "waiting\\u0000x");
+  reject("\"tenants\":2", "\"tenants\":0");
+  reject("\"workers\":3", "\"workers\":-1");
+  reject("digest", "other");
+  reject(std::string(64, 'c'), "xyz");
+  reject(a, "123");
+  reject(a, b);
+  reject("\"9007199254740993\"", "9007199254740993");
+  reject("9007199254740993", "09007199254740993");
+  reject("9007199254740993", "18446744073709551616");
+  reject("through", "missing");
+  reject("pending\"", "missing\"");
+
+  MemberStateDirectory directory(1, 500);
+  ObjectListing listing;
+  listing.objects = {{memberHeartbeatKey("east", 7), 9900, "h", 100, 10000},
+                     {memberSummaryKey("east", 7), 9900, "s", 400, 10400}};
+  auto summary = change("\"coverage\":", "\"private\":\"hidden\",\"coverage\":");
+  bool unavailable = false;
+  uint64_t reads = 0;
+  auto fetch = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+    if (key == memberHeartbeatKey("east", 7)) return ObjectFetchResult{true, false,
+        memberRecordJson(MemberRecord{"east", "east:80", "active", "boot", 7}), {}};
+    if (key == memberSummaryKey("east", 7)) {
+      ++reads;
+      if (unavailable) return ObjectFetchResult{false, false, {}, "unavailable"};
+      return ObjectFetchResult{true, false, summary, {}};
+    }
+    return ObjectFetchResult{false, true, {}, "gone"};
+  };
+  auto result = [&](std::string id, double now, bool admin = false) {
+    return directory.deploymentStatus(at, id, now, admin);
+  };
+  const std::string empty = R"({"confirmed":0,"unconfirmed":0,"complete":false})";
+  const std::string yes = R"({"confirmed":1,"unconfirmed":0,"complete":true})";
+  const std::string no = R"({"confirmed":0,"unconfirmed":1,"complete":false})";
+  KJ_REQUIRE(result("cold", 20) == empty);
+  directory.apply({}, 30, 10000, fetch).wait(wait);
+  KJ_REQUIRE(result("cold", 30) == empty);
+  auto first = directory.apply(listing, 100, 10000, fetch).wait(wait);
+  KJ_REQUIRE(first.size() == 1 && first.front().reachable && reads == 1);
+  auto tenant = renderNodeSummaryJson(first.front(), false, true);
+  auto admin = renderNodeSummaryJson(first.front(), true, false);
+  KJ_REQUIRE(!tenant.contains("waiting") && !tenant.contains("progress") && !tenant.contains(a));
+  KJ_REQUIRE(admin.contains("\"pending\":[\"waiting\"]") && admin.contains("\"9007199254740993\"") &&
+      admin.contains("\"appliedTenantsRevision\":null") && !admin.contains("hidden"));
+  KJ_REQUIRE(result("cold", 1100) == yes && result("waiting", 100) == no &&
+      result("cold", 1101) == no && result("cold", 99) == no);
+  KJ_REQUIRE(directory.deploymentStatus({a, at.sequence + 1}, "cold", 100, false) == no &&
+      directory.deploymentStatus({b, 100}, "cold", 100, false) == yes &&
+      directory.deploymentStatus({std::string(16, 'c'), 1}, "cold", 100, false) == no);
+  auto apply = [&] { return directory.apply(listing, 1200, 11000, fetch).wait(wait); };
+  listing.objects[1].pageDateUnixMs = 11401;
+  apply();
+  KJ_REQUIRE(reads == 1 && result("cold", 1200) == no);
+  listing.objects[1].pageDateUnixMs = 0;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects[1].pageDateUnixMs = 10400;
+  listing.objects[0].pageDateUnixMs = 0;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects[0].pageDateUnixMs = 11400;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes && result("cold", 1201) == no);
+  listing.objects[0].pageDateUnixMs = 10000;
+  for (auto& object: listing.objects) {
+    object.lastModifiedUnixMs = 10999;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == yes);
+    object.lastModifiedUnixMs = 11000;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == no);
+    object.lastModifiedUnixMs = 9900;
+  }
+  listing.objects.push_back({memberDrainKey("east", 7), 9900, "d", 100, 10000});
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.pop_back();
+  for (auto invalid: {change("boot", "other"), change("\"draining\":false", "\"draining\":true"),
+                      change("\"pendingCut\":false", "\"pendingCut\":true")}) {
+    listing.objects[1].etag += "x";
+    summary = invalid;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == no);
+  }
+  summary = change("\"writersCut\":false", "\"writersCut\":true");
+  listing.objects[1].etag += "x";
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+  unavailable = true;
+  listing.objects[1].etag += "x";
+  auto cached = apply();
+  KJ_REQUIRE(cached.front().summaryJson.has_value() && result("cold", 1200) == no);
+  unavailable = false;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+  // An older GET can finish after a newer membership scan failed.
+  listing.objects[1].etag += "x";
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto delay = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+    co_await gate.promise;
+    co_return co_await fetch(std::move(key));
+  };
+  auto previous = directory.apply(listing, 1200, 11000, delay);
+  KJ_REQUIRE(!previous.poll(wait));
+  directory.noteListingFailure(1200, 11000, "outage");
+  gate.fulfiller->fulfill();
+  previous.wait(wait);
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.push_back({memberHeartbeatKey("west", 7), 9900, "h", 100, 10000});
+  auto visible = apply();
+  KJ_REQUIRE(visible.size() == 1);
+  KJ_REQUIRE(result("cold", 1200) == R"({"confirmed":1,"unconfirmed":1,"complete":false})");
+  KJ_REQUIRE(result("cold", 1200, true) == R"({"confirmed":1,"unconfirmed":1,"complete":false,"confirmedNodes":["east"],"unconfirmedNodes":["west"]})");
+  directory.apply(listing, 1200, 11000, fetch, [](auto id) { return id == "east"; }).wait(wait);
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.pop_back();
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+}
+
 void nodeSummary() {
   auto io = kj::setupAsyncIo();
+  deploymentEvidence(io.waitScope);
 
   // Key parsing and listing separation: .summary is parsed on its epoch and never bumps ignoredKeys.
   {
@@ -2669,6 +2975,7 @@ int main(int argc, char** argv) {
       transferPages();
       transferOrders();
       listingAnswers();
+      memberListingOrder();
       listingBucket();
       errorAnswers();
       transferTimeout();

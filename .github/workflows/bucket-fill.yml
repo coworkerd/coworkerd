@@ -1,0 +1,132 @@
+name: Bucket fill
+run-name: Bucket fill (${{ inputs.store }}, ${{ inputs.series }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      store:
+        description: Object store to fill
+        type: choice
+        options: [seaweedfs, rustfs]
+        default: seaweedfs
+      series:
+        description: Databases (100,000, 1,000,000 and 3,000,000) or tenants (1,000,000 and 3,000,000)
+        type: choice
+        options: [databases, tenants]
+        default: databases
+      sizes:
+        description: Comma-separated sizes in place of the series' own, for a short check of the workflow
+        type: string
+        default: ''
+      concurrency:
+        description: Fill requests in flight
+        type: string
+        default: '64'
+
+permissions:
+  contents: read
+
+jobs:
+  check-keys:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+      - name: Check the product builders against the fill fixture
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCOWORKERD_TEST_WORKERD=
+          cmake --build build --target coworkerd-data-keys-test coworkerd-state-keys-test
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^data-keys$'
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^state-keys$'
+
+  fill:
+    needs: check-keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - *checkout
+      - name: Free the runner's disk and record the runner
+        shell: bash
+        run: |
+          mkdir -p build/bucket-fill
+          removed=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium
+            /opt/az /opt/microsoft /opt/google /usr/lib/jvm /usr/share/miniconda)
+          {
+            echo '## Disk before removing preinstalled toolchains'
+            df -h / /mnt 2>/dev/null || df -h /
+            sudo rm -rf "${removed[@]}"
+            docker image prune -af >/dev/null
+            echo "## Removed ${removed[*]} and every Docker image"
+          } >build/bucket-fill/runner.txt 2>&1
+          # The store's data gets its own XFS file system, in a file on the runner's file system with the most free
+          # space. XFS allocates inodes as files are created, so the fixed inode table of the runner's ext4 does not
+          # stop the fill before its space does, and df measures the store alone.
+          base=/home/runner
+          if mountpoint -q /mnt && test "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)"; then
+            base=/mnt
+          fi
+          command -v mkfs.xfs >/dev/null ||
+            { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xfsprogs; } >/dev/null
+          sudo fallocate -l "$(( $(df --output=avail -B1 "$base" | tail -1) - 4 * 1024 ** 3 ))" "$base/bucket-fill.img"
+          sudo mkfs.xfs -q "$base/bucket-fill.img"
+          data=/bucket-fill-data
+          sudo install -d "$data"
+          sudo mount -o loop "$base/bucket-fill.img" "$data"
+          printf 'FILL_DATA=%s\n' "$data" >>"$GITHUB_ENV"
+          {
+            echo "## Runner image ${ImageVersion:-unknown}"
+            uname -srmo
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core)'
+            free -m
+            lsblk -d -o NAME,ROTA,SIZE,MODEL
+            echo "## Store data in $data, an XFS file in $base"
+            df -T -h "$base" "$data"
+            df -i "$data"
+            docker version --format 'Docker {{.Server.Version}}'
+          } >>build/bucket-fill/runner.txt 2>&1
+          cat build/bucket-fill/runner.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check the names and the report
+        run: node --test tests/cluster/bucket-fill.test.mjs
+      - name: Fill the store
+        shell: bash
+        env:
+          STORE: ${{ inputs.store }}
+          SERIES: ${{ inputs.series }}
+          SIZES: ${{ inputs.sizes }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+        run: |
+          # The fill stops at 300 minutes so that the last size is measured and the report kept within the job.
+          args=(--store "$STORE" --series "$SERIES" --out build/bucket-fill --data "$FILL_DATA"
+            --concurrency "$CONCURRENCY" --deadline-minutes 300)
+          if test -n "$SIZES"; then args+=(--sizes "$SIZES"); fi
+          node tests/cluster/bucket-fill.mjs "${args[@]}" 2>&1 | tee build/bucket-fill/fill.log
+      - name: Summarise
+        if: always()
+        run: |
+          if test -s build/bucket-fill/report.md; then cat build/bucket-fill/report.md; else echo 'No report.'; fi \
+            >>"$GITHUB_STEP_SUMMARY"
+      - name: Preserve the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bucket-fill-${{ inputs.store }}-${{ inputs.series }}-${{ github.run_attempt }}
+          path: build/bucket-fill/
+          if-no-files-found: error

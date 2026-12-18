@@ -1912,6 +1912,9 @@ void firstClaimDuringFallback(kj::WaitScope& wait) {
         if (step != VERIFYING) {
           b.reset();
           check(!red->isWaiting(), "cancelled observer retained the ownership read");
+          // B's charge stands (§7.2). Checked before A rechecks, so a refund to B
+          // cannot hide a second charge to A.
+          check(f.catalog.missRetryAfterMs() == 2500, "cancelled observer refunded its reservation");
         }
         s.now = 1;
         blue->fulfill();
@@ -2078,6 +2081,207 @@ void newerClaimDuringFallback(kj::WaitScope& wait) {
   blue->fulfill();
   expect(a.wait(wait), "red");
   check(s.calls["claim:site.test"] == 4, "did not recheck the superseded slot exactly once");
+}
+
+// A first claim seen by an ID load discards a finished request's cached miss
+// at once, before the claimant's manifest confirms the pair (§5).
+void firstClaimAfterFinishedMiss(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("blue", "*", "/blue");
+  s.route("red", "site.test", "/");
+  f.start();
+  expect(f.route("site.test", "/blue"), "blue");
+  // Finishing the fallback keeps the miss: a repeat reads nothing.
+  auto cached = s.total;
+  expect(f.route("site.test", "/blue"), "blue");
+  check(s.total == cached && s.calls["claim:site.test"] == 1, "finished fallback discarded the miss");
+  s.put("red").hostnames["site.test"] = {"new", 1};
+  s.claim("red", "site.test");
+  auto claim = s.delay("claim:site.test");
+  auto owner = f.catalog.byId("red");
+  check(!owner.poll(wait) && s.calls["claim:site.test"] == 2, "by-id claim did not stall");
+  auto confirmation = s.delay("read:red");
+  claim->fulfill();
+  check(!owner.poll(wait) && s.calls["read:red"] == 2, "by-id confirmation did not stall");
+  auto fresh = f.catalog.route("site.test", "/blue");
+  check(!fresh.poll(wait) && s.calls["claim:site.test"] == 3, "fresh request used the discarded miss");
+  confirmation->fulfill();
+  expect(owner.wait(wait), "red");
+  expect(fresh.wait(wait), "red");
+  check(s.calls["read:blue"] == 1 && s.calls["read:red"] == 3, "wrong reads after the first claim");
+}
+
+// A losing tenant's lookup can see the first claim inside latest()
+// (winningClaimDuringRecheck), between the empty reply and run()'s check
+// (firstClaimBeforeEmptyCheck) or, as here, once the miss is cached. Then
+// the pending fallback must read the hostname again and verify the
+// claimant (§§5, 7.2).
+void firstClaimSeenByLoser(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("blue", "*", "/blue");
+  s.route("red", "site.test", "/");
+  s.put("loser").hostnames["site.test"] = {"lost", 1};
+  f.start();
+  auto blue = s.delay("list:blue");
+  auto a = f.catalog.route("site.test", "/blue");
+  check(!a.poll(wait) && s.calls["claim:site.test"] == 1 && s.calls["list:blue"] == 1,
+      "empty hostname read did not reach blue");
+  s.put("red").hostnames["site.test"] = {"new", 1};
+  s.claim("red", "site.test");
+  check(expect(f.get("loser"), "loser")->verified.empty() && s.calls["claim:site.test"] == 2,
+      "losing tenant did not observe the first claim");
+  blue->fulfill();
+  check(expect(a.wait(wait), "red")->verified.size() == 1, "red was not verified");
+  check(s.calls["claim:site.test"] == 3 && s.calls["read:red"] == 1 && s.calls["read:blue"] == 1,
+      "did not read the hostname again exactly once");
+}
+
+// KJ starts each turn from the front of its queue. A reply released
+// between turns runs before an event queued in an earlier turn, so the
+// loser can observe the first claim after readOwner() returns the empty
+// reply and before run() checks the observed slot. run() must not cache
+// that reply as having checked the claim (§5 rule 3, §7.2).
+void firstClaimBeforeEmptyCheck(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("blue", "*", "/blue");
+  s.route("red", "site.test", "/");
+  s.put("loser").hostnames["site.test"] = {"lost", 1};
+  f.start();
+  auto empty = s.delay("claim:site.test");
+  auto a = f.catalog.route("site.test", "/blue");
+  check(!a.poll(wait) && s.calls["claim:site.test"] == 1, "empty hostname read did not stall");
+  s.put("red").hostnames["site.test"] = {"new", 1};
+  s.claim("red", "site.test");
+  auto observed = s.delay("claim:site.test");
+  auto loser = f.catalog.byId("loser");
+  check(!loser.poll(wait) && s.calls["claim:site.test"] == 2, "losing tenant did not read the first claim");
+  empty->fulfill();
+  // Resume step(), latest() and readOwner(); the join stays queued.
+  wait.poll(3);
+  observed->fulfill();
+  check(expect(loser.wait(wait), "loser")->verified.empty(), "loser verified the hostname");
+  check(expect(a.wait(wait), "red")->verified.size() == 1, "red was not verified");
+  check(s.calls["claim:site.test"] == 3 && s.calls["read:red"] == 1 && s.calls["read:blue"] == 0,
+      "cached the empty reply as having checked the first claim");
+}
+
+// A follower that joined both the hostname read and another request's load
+// paid for neither. After a first claim it has no reservation for the
+// recheck, while the request that paid keeps its own (§7.2).
+void firstClaimFreeFollower(kj::WaitScope& wait) {
+  Fixture f(wait, {4, 0, 0, 3, 2500, 200});
+  auto& s = f.store;
+  s.route("blue", "*", "/blue");
+  s.route("green", "*", "/green");
+  s.route("red", "site.test", "/");
+  f.start();
+  auto first = s.delay("claim:site.test");
+  auto blue = s.delay("list:blue");
+  auto green = s.delay("list:green");
+  auto a = f.catalog.route("site.test", "/blue");
+  auto follower = f.catalog.route("site.test", "/green");
+  auto third = f.catalog.byId("green");
+  check(!a.poll(wait) && !follower.poll(wait) && !third.poll(wait) && s.calls["claim:site.test"] == 1 &&
+      s.calls["list:green"] == 1, "reads were not shared");
+  first->fulfill();
+  check(!a.poll(wait) && !follower.poll(wait) && s.calls["list:blue"] == 1 && s.calls["list:green"] == 1,
+      "follower did not join green");
+  s.put("red").hostnames["site.test"] = {"new", 1};
+  s.claim("red", "site.test");
+  auto gate = s.delay("read:red");
+  {
+    auto b = f.catalog.route("site.test", "/blue");
+    check(!b.poll(wait) && s.calls["claim:site.test"] == 2 && s.calls["read:red"] == 1,
+        "observer did not reach red");
+  }
+  check(!gate->isWaiting(), "observer was not cancelled");
+  check(f.catalog.missRetryAfterMs() == 2500, "the three reads did not exhaust the window");
+  auto before = s.total;
+  green->fulfill();
+  error(follower.wait(wait), LookupError::MISS_LIMIT);
+  check(s.calls["claim:site.test"] == 2, "free follower read the hostname again");
+  expect(third.wait(wait), "green");
+  // The refusal itself reads nothing: only green's manifest and code.
+  check(s.total == before + 2 && s.calls["read:green"] == 1 && s.calls["code:green"] == 1,
+      "refusal read the store");
+  blue->fulfill();
+  expect(a.wait(wait), "red");
+  check(s.calls["claim:site.test"] == 3 && s.calls["read:red"] == 2, "paid request did not recheck the hostname");
+}
+
+// The same requests with blue finished first: the paid request's hostname
+// recheck is pending when green finishes, so the free follower joins it
+// and spends no miss allowance (§7.2).
+void firstClaimFollowerJoinsRecheck(kj::WaitScope& wait) {
+  Fixture f(wait, {4, 0, 0, 3, 2500, 200});
+  auto& s = f.store;
+  s.route("blue", "*", "/blue");
+  s.route("green", "*", "/green");
+  s.route("red", "site.test", "/");
+  f.start();
+  auto first = s.delay("claim:site.test");
+  auto blue = s.delay("list:blue");
+  auto green = s.delay("list:green");
+  auto a = f.catalog.route("site.test", "/blue");
+  auto follower = f.catalog.route("site.test", "/green");
+  auto third = f.catalog.byId("green");
+  check(!a.poll(wait) && !follower.poll(wait) && !third.poll(wait) && s.calls["claim:site.test"] == 1 &&
+      s.calls["list:green"] == 1, "reads were not shared");
+  first->fulfill();
+  check(!a.poll(wait) && !follower.poll(wait) && s.calls["list:blue"] == 1 && s.calls["list:green"] == 1,
+      "follower did not join green");
+  s.put("red").hostnames["site.test"] = {"new", 1};
+  s.claim("red", "site.test");
+  auto gate = s.delay("read:red");
+  {
+    auto b = f.catalog.route("site.test", "/blue");
+    check(!b.poll(wait) && s.calls["claim:site.test"] == 2 && s.calls["read:red"] == 1,
+        "observer did not reach red");
+  }
+  check(!gate->isWaiting(), "observer was not cancelled");
+  check(f.catalog.missRetryAfterMs() == 2500, "the three reads did not exhaust the window");
+  auto recheck = s.delay("claim:site.test");
+  blue->fulfill();
+  check(!a.poll(wait) && s.calls["claim:site.test"] == 3, "paid request did not recheck the hostname");
+  green->fulfill();
+  expect(third.wait(wait), "green");
+  check(!follower.poll(wait) && s.calls["claim:site.test"] == 3, "free follower did not join the recheck");
+  recheck->fulfill();
+  expect(a.wait(wait), "red");
+  expect(follower.wait(wait), "red");
+  check(s.calls["claim:site.test"] == 3 && s.calls["read:red"] == 2, "wrong reads after the recheck");
+}
+
+// Without a cached miss the request keeps the slot its own hostname read
+// checked. Seeing that same immutable slot again is not a new claim.
+void sameSlotWithoutNegativeCache(kj::WaitScope& wait) {
+  Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+  auto& s = f.store;
+  s.route("blue", "*", "/blue");
+  s.put("former");
+  s.claim("former", "site.test", "past");
+  s.put("loser").hostnames["site.test"] = {"lost", 1};
+  f.start();
+  auto first = s.delay("claim:site.test");
+  auto blue = s.delay("list:blue");
+  auto a = f.catalog.route("site.test", "/blue");
+  check(!a.poll(wait) && s.calls["claim:site.test"] == 1, "hostname read did not stall");
+  // A second hostname read by the request would stop here.
+  auto reread = s.delay("claim:site.test");
+  first->fulfill();
+  check(!a.poll(wait) && s.calls["claim:site.test"] == 1 && s.calls["read:former"] == 1 &&
+      s.calls["list:blue"] == 1, "request did not keep the slot its hostname read checked");
+  reread->fulfill();
+  expect(f.get("loser"), "loser");
+  check(s.calls["claim:site.test"] == 2, "losing tenant did not observe slot 1");
+  auto last = s.delay("claim:site.test");
+  blue->fulfill();
+  check(a.poll(wait) && s.calls["claim:site.test"] == 2, "same slot restarted the hostname read");
+  expect(a.wait(wait), "blue");
+  check(last->isWaiting() && s.calls["read:former"] == 1, "read the former claimant again");
 }
 
 void ownershipBeforeOtherClaims(kj::WaitScope& wait) {
@@ -2593,6 +2797,12 @@ int main() {
   firstClaimById(wait);
   firstClaimFollower(wait);
   newerClaimDuringFallback(wait);
+  firstClaimAfterFinishedMiss(wait);
+  firstClaimSeenByLoser(wait);
+  firstClaimBeforeEmptyCheck(wait);
+  firstClaimFreeFollower(wait);
+  firstClaimFollowerJoinsRecheck(wait);
+  sameSlotWithoutNegativeCache(wait);
   ownershipBeforeOtherClaims(wait);
   joinedRevision(wait);
   releaseAfterProbe(wait);

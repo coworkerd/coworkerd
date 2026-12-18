@@ -52,6 +52,15 @@ TermRecord makeTerm(Shard shard, uint64_t number, Member owner,
   return r;
 }
 
+// A record that passes the term file's own checks (§6.1): a 32-digit hex
+// nonce, and the owner of the predecessor when there is one.
+TermRecord validTerm(TermRecord t, Member previousOwner) {
+  t.nonce = std::string(32, static_cast<char>('0' + t.number % 10));
+  if (t.previousTerm != 0) t.previousOwner = std::move(previousOwner);
+  (void)encodeTerm(t, 1);  // throws on an invalid record
+  return t;
+}
+
 template <typename Fn>
 bool throwsAny(Fn&& fn) {
   try {
@@ -82,7 +91,7 @@ struct SharedBucket {
   std::map<std::tuple<std::string, uint32_t, uint64_t>, Start> starts;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> releases;
   std::map<std::string, uint64_t> restartDeadlines;
-  std::set<std::string> retiredNodes;
+  std::set<std::string> retiredNodes, seenRetirements;
   std::set<std::string> deletedNamespaces;
   std::set<std::string> uploadedCommits;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> publishedHints;
@@ -190,6 +199,10 @@ public:
   bool failNextRelease = false;
   bool loseNextReleaseReplyAfterPersist = false;
   bool loseNextReleasePreviousReplyAfterPersist = false;
+  bool holdNotifyReply = false;
+  bool holdPartnerUpload = false;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldNotifyReplies;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldPartnerUploads;
   bool holdRetireBeforePersist = false;
   bool holdRetireReply = false;
   bool loseRetireReplyAfterPersist = false;
@@ -445,6 +458,12 @@ public:
       notifiedLeaving.push_back(owner.nodeId);
       timeline.push_back("notify_leaving:" + owner.nodeId);
     }
+    if (holdNotifyReply) {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      heldNotifyReplies.push_back(kj::mv(paf.fulfiller));
+      co_await kj::mv(paf.promise);
+      timeline.push_back("notify_reply:" + owner.nodeId);
+    }
     co_return;
   }
 
@@ -548,6 +567,11 @@ public:
         "leaving.c++ must filter deleted namespaces before uploadPartnerTermRecords");
     timeline.push_back("partner_upload_depart:" + t.shard.namespaceId.substr(0, 4) + "#" +
         std::to_string(t.shard.number) + "@" + std::to_string(t.number));
+    if (holdPartnerUpload) {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      heldPartnerUploads.push_back(kj::mv(paf.fulfiller));
+      co_await kj::mv(paf.promise);
+    }
     if (failNextPartnerUpload) {
       failNextPartnerUpload = false;
       throw std::runtime_error("injected uploadPartnerTermRecords failure");
@@ -685,6 +709,7 @@ public:
   uint64_t uploadCalls = 0;
   uint64_t uploadPartnerCalls = 0;
   uint64_t retireCalls = 0;
+  uint64_t stopCalls = 0;
   bool admissionClosedFlag = false;
   bool ownershipExcludedFlag = false;
 
@@ -697,7 +722,7 @@ public:
   kj::Promise<bool> namespaceActive(std::string) override { co_return true; }
   kj::Promise<void> reclaimDeletedNamespace(std::string) override { co_return; }
   kj::Promise<void> publishHintsBeforeUpload(TermRecord) override { co_return; }
-  void stopConfirming(const TermRecord&) override {}
+  void stopConfirming(const TermRecord&) override { ++stopCalls; }
   kj::Promise<void> uploadAll(TermRecord) override { ++uploadCalls; co_return; }
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { co_return; }
   kj::Promise<void> markRestart(Member, uint64_t) override { co_return; }
@@ -794,11 +819,17 @@ public:
     }
   }
 
-  std::optional<PartnerFence> partnerFence(const TermRecord&) const override {
-    return std::nullopt;
+  std::map<std::tuple<std::string, uint32_t, uint64_t>, PartnerFence> fences;
+
+  std::optional<PartnerFence> partnerFence(const TermRecord& t) const override {
+    auto it = fences.find({t.shard.namespaceId, t.shard.number, t.number});
+    if (it == fences.end()) return std::nullopt;
+    return it->second;
   }
 
-  void beginPartnerDrain(const TermRecord& t, PartnerFence) override {
+  void beginPartnerDrain(const TermRecord& t, PartnerFence fence) override {
+    KJ_REQUIRE(fences.emplace(std::tuple{t.shard.namespaceId, t.shard.number, t.number}, std::move(fence)).second,
+        "replaced an existing partner fence");
     stopConfirming(t);
   }
 
@@ -840,12 +871,19 @@ public:
   uint64_t activeCalls = 0;
   uint64_t releasedCalls = 0;
   uint64_t latestCalls = 0;
+  bool requeueCreate = false;
+  std::function<kj::Promise<void>()> beforeAcceptance;
+  std::function<kj::Promise<bool>(std::span<const Member>)> readMembership;
   bool holdCheckMarker = false;
   bool holdCreateStart = false;
   std::optional<uint64_t> holdReleasedOnCallNumber;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldMarkers;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldCreateStarts;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldReleasedReads;
+  // When set, the release read with this call number returns the reply
+  // the test fulfills through heldReleaseReplies.
+  std::optional<uint64_t> replyReleasedOnCallNumber;
+  std::deque<kj::Own<kj::PromiseFulfiller<std::optional<Release>>>> heldReleaseReplies;
   std::optional<uint64_t> failActiveOnCallNumber;
   std::function<void()> onAfterActive;
   std::function<void()> onAfterCreateTerm;
@@ -897,17 +935,21 @@ public:
     co_return bound->second;
   }
 
-  kj::Promise<bool> membershipCurrent(Shard, std::span<const Member>) override {
-    co_return true;
+  kj::Promise<bool> membershipCurrent(Shard, std::span<const Member> expected) override {
+    if (readMembership) return readMembership(expected);
+    return true;
   }
 
   kj::Promise<Creation> createTerm(TermRecord t, std::optional<std::span<const Member>> expected,
       CheckPartners checkPartners) override {
+    // An immediate dispatch relies on the caller's check. Only requeueing
+    // repeats the membership read and partner check in the store (§4.1).
+    if (requeueCreate && expected) {
+      if (!co_await membershipCurrent(t.shard, *expected)) co_return Creation::STALE_MEMBERSHIP;
+      if (checkPartners && !checkPartners()) co_return Creation::STALE_PARTNERS;
+    }
     ++createTermCalls;
     timeline.push_back("createTerm:" + std::to_string(t.number));
-    if (checkPartners && !checkPartners()) {
-      co_return Creation::STALE_PARTNERS;
-    }
     if (!expected) {
       const auto it = bucket.terms.find({t.shard.namespaceId, t.shard.number});
       if (it != bucket.terms.end()) {
@@ -917,18 +959,23 @@ public:
       }
       co_return Creation::CONFLICT;
     }
+    if (beforeAcceptance) co_await beforeAcceptance();
     const bool inserted = bucket.createTermOnce(t);
     if (onAfterCreateTerm) onAfterCreateTerm();
     co_return inserted ? Creation::MATCH : Creation::CONFLICT;
   }
 
-  kj::Promise<Start> createStart(Shard s, uint64_t term, Start desired) override {
+  kj::Promise<std::optional<Start>> createStart(
+      Shard s, uint64_t term, Start desired, CheckOpen checkOpen = {}) override {
     ++createStartCalls;
     timeline.push_back("createStart:" + std::to_string(term));
     if (holdCreateStart) {
       auto paf = kj::newPromiseAndFulfiller<void>();
       heldCreateStarts.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
+    }
+    if (!bucket.starts.contains({s.namespaceId, s.number, term}) && checkOpen && !checkOpen()) {
+      co_return std::nullopt;
     }
     const Start winner = bucket.createStartOnce(s, term, desired);
     if (onAfterCreateStart) onAfterCreateStart();
@@ -941,8 +988,20 @@ public:
     co_return it->second;
   }
 
+  // A held reply is the promise itself, so the caller's await resolves
+  // when the test fulfills it, with no step in between.
   kj::Promise<std::optional<Release>> release(Shard s, uint64_t term) override {
     ++releasedCalls;
+    if (replyReleasedOnCallNumber && releasedCalls == *replyReleasedOnCallNumber) {
+      replyReleasedOnCallNumber.reset();
+      auto paf = kj::newPromiseAndFulfiller<std::optional<Release>>();
+      heldReleaseReplies.push_back(kj::mv(paf.fulfiller));
+      return kj::mv(paf.promise);
+    }
+    return readRelease(s, term);
+  }
+
+  kj::Promise<std::optional<Release>> readRelease(Shard s, uint64_t term) {
     // Observe bucket state BEFORE delaying the reply (Item 5 & Item 6!).
     const bool wasReleased = bucket.isReleased(s, term);
     if (holdReleasedOnCallNumber && releasedCalls == *holdReleasedOnCallNumber) {
@@ -961,12 +1020,21 @@ public:
     co_return Release{s, term, std::move(owner)};
   }
 
-  bool fenced(const TermRecord&) const override {
-    return false;
+  // When set, fenced() reports the drain's stopped terms, as TermStore
+  // requires after OwnerDrain::stopConfirming().
+  const SwitchDrainFake* sharedFence = nullptr;
+
+  bool fenced(const TermRecord& t) const override {
+    return sharedFence && sharedFence->fencedTerms.contains({t.shard.namespaceId, t.shard.number, t.number});
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
-    co_return bucket.retiredNodes.contains(nodeId);
+    if (!bucket.retiredNodes.contains(nodeId)) co_return false;
+    bucket.seenRetirements.insert(nodeId);
+    co_return true;
+  }
+  bool retirementSeen(const std::string& nodeId) const override {
+    return bucket.seenRetirements.contains(nodeId);
   }
 };
 
@@ -1601,7 +1669,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   //    (b2b) Item 30 exact scenario: A confirms an alarm through partner B and crashes!
   //          B performs permanent departure: leaving.c++ MUST publish partner due-now hints
   //          BEFORE uploading partner logs (and fail retirement if partner hint publish fails!),
-  //          then retire -> successor C sees retired B (empty answer), opens term 2 without
+  //          then retire -> successor C sees retired B (no partners left), opens term 2 without
   //          writing a takeover hint, and STILL finds B's partner due-now hint to wake the cold object!
   {
     SharedBucket bucket;
@@ -1632,7 +1700,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     KJ_REQUIRE(bucket.publishedPartnerHints.contains({NS_A, 1, 1, "cold-alarm-obj"}),
         "retired partner B must have published partner due-now hint before uploading/retiring (§11)");
 
-    // Successor C takes over: sees B retired (empty answer), opens term 2 with NO successor hint,
+    // Successor C takes over: sees B retired (no partners left), opens term 2 with NO successor hint,
     // and wakes cold-alarm-obj strictly from B's partner due-now hint in bucket.publishedPartnerHints!
     const auto term2OfC = makeTerm(SHARD_1, 2, NODE_C, {}, 0, "nonce-c2", 1);
     KJ_REQUIRE(bucket.createTermOnce(term2OfC));
@@ -1928,6 +1996,344 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   }
 }
 
+// A delayed notice reply must not hold up the partner drain, which may
+// first read a missing predecessor page size (§§6.3, 6.4). Retirement
+// still waits for both.
+void testDepartureDrainStartsBeforeNoticeReply(kj::WaitScope& wait) {
+  for (const bool replyFirst : {true, false}) {
+    SharedBucket bucket;
+    DurableNodeDisk diskB{NODE_B};
+    std::vector<std::string> timeline;
+    FakeNodeProcess procB(bucket, diskB, timeline);
+    KJ_REQUIRE(procB.tryAdmitPartnerAppend("commit-from-A-1"));
+    procB.holdNotifyReply = true;
+    procB.holdPartnerUpload = true;
+
+    StopPlan plan{NODE_B, StopReason::PERMANENT, std::nullopt, {}, {NODE_A}};
+    auto dep = leavePermanently(procB, plan);
+    KJ_REQUIRE(!dep.poll(wait));
+    KJ_REQUIRE(procB.heldNotifyReplies.size() == 1 && procB.heldPartnerUploads.size() == 1,
+        "the partner drain must start while the notice reply is pending");
+    if (replyFirst) {
+      // Release the reply while the upload is still held.
+      procB.heldNotifyReplies.front()->fulfill();
+      KJ_REQUIRE(!dep.poll(wait) && !bucket.retiredNodes.contains("node-b"));
+      procB.heldPartnerUploads.front()->fulfill();
+    } else {
+      procB.heldPartnerUploads.front()->fulfill();
+      KJ_REQUIRE(!dep.poll(wait) && bucket.uploadedCommits.contains("commit-from-A-1"));
+      KJ_REQUIRE(!bucket.retiredNodes.contains("node-b"), "retirement must wait for every notice");
+      procB.heldNotifyReplies.front()->fulfill();
+    }
+    dep.wait(wait);
+    KJ_REQUIRE(bucket.uploadedCommits.contains("commit-from-A-1"));
+    KJ_REQUIRE(bucket.retiredNodes.contains("node-b"));
+    auto reply = std::find(timeline.begin(), timeline.end(), "notify_reply:node-a");
+    auto retire = std::find(timeline.begin(), timeline.end(), "retire_start:node-b");
+    KJ_REQUIRE(reply != timeline.end() && reply < retire);
+  }
+}
+
+void testPartnerStopOrder() {
+  const auto term = makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c", "node-d"}, 2);
+  capnp::MallocMessageBuilder msg;
+  const auto notice = msg.initRoot<rpc::Stopping>().asReader();
+  for (bool stopFirst : {false, true}) {
+    PartnerTracker tracker(0);
+    PartnerView view{{NODE_A, NODE_B, NODE_C, NODE_D},
+        {{"node-b", true, false, 0}, {"node-c", true, false, 0}, {"node-d", true, false, 0}},
+        false, 100};
+    tracker.onMembership(term, view.members);
+    for (const auto& id : term.partners) tracker.onReachability(id, true, 0, 1);
+
+    // C's link stays up. Neither event needs to run evaluate() before the other.
+    auto drop = [&] {
+      view.members = {NODE_A, NODE_B, NODE_D};
+      tracker.onMembership(term, view.members);
+      view.rememberStops(term);
+    };
+    auto stop = [&] {
+      tracker.onStoppingNotice("node-b", notice, 1, 1);
+      view.links.front().announcedStop = true;
+      view.rememberStops(term);
+    };
+    if (stopFirst) {
+      stop();
+      drop();
+    } else {
+      drop();
+      stop();
+    }
+    for (bool pending : {false, true}) {
+      view.writesPending = pending;
+      const auto plan = planPartners(term, view);
+      const bool replace = pending || !stopFirst;
+      KJ_REQUIRE(plan.change == (replace ? PartnerChange::REPLACE : PartnerChange::KEEP));
+      if (replace) {
+        KJ_REQUIRE(plan.partners == std::vector<std::string>{"node-d"} && plan.confirmations == 1);
+      }
+      KJ_REQUIRE(tracker.evaluate(term, view.members, pending, 2, 100) == plan.change,
+          "stop and membership drop in the wrong order", stopFirst, pending);
+      PartnerView observed{view.members, tracker.snapshot(2), pending, 100};
+      const auto actual = planPartners(term, observed);
+      const auto expected = stopFirst ? Connection::Notice::DISPENSABLE : Connection::Notice::REQUIRED;
+      KJ_REQUIRE(observed.links.front().nodeId == "node-b" && observed.links.front().notice == expected,
+          "the snapshot lost the stop classification", stopFirst, pending);
+      KJ_REQUIRE(actual.change == plan.change && actual.partners == plan.partners &&
+          actual.confirmations == plan.confirmations, "wrong plan from the snapshot", stopFirst, pending);
+    }
+
+    // Recovery between evaluations ends even a decisive stop.
+    tracker.pruneDepartedPeers(std::vector<Member>{NODE_A, NODE_B, NODE_C, NODE_D}, term.partners);
+    tracker.pruneDepartedPeers(view.members, term.partners);
+    tracker.onStoppingNotice("node-b", notice, 3, 1);
+    KJ_REQUIRE(tracker.evaluate(term, view.members, false, 3, 100) == PartnerChange::KEEP,
+        "membership recovery or a duplicate revived a stop");
+    KJ_REQUIRE(tracker.trackedPeerCount() == 3, "dropped C is still pinned by the open term");
+    tracker.pruneDepartedPeers(view.members);
+    KJ_REQUIRE(tracker.trackedPeerCount() == 2 && tracker.stopHistorySize() <= 2,
+        "unpinning C retained its history");
+  }
+}
+
+void testPartnerStopRetry(kj::WaitScope& wait) {
+  const auto term = validTerm(makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c", "node-d"}, 2), NODE_A);
+  const auto next = validTerm(makeTerm(SHARD_1, 2, NODE_A, {"node-d"}, 1, {}, 1), NODE_A);
+  const std::vector<Member> all{NODE_A, NODE_B, NODE_C, NODE_D};
+  capnp::MallocMessageBuilder msg;
+  const auto notice = msg.initRoot<rpc::Stopping>().asReader();
+  enum class Event { NEW_EPOCH, SENDER_BACK, EMPTY_VIEW, RECOVER_DURING_READ, MEMBERSHIP_FIRST, LINK_FIRST };
+  for (auto event : {Event::NEW_EPOCH, Event::SENDER_BACK, Event::EMPTY_VIEW,
+           Event::RECOVER_DURING_READ, Event::MEMBERSHIP_FIRST, Event::LINK_FIRST}) {
+    PartnerTracker tracker(0);
+    tracker.onMembership(term, all);
+    for (const auto& id : term.partners) tracker.onReachability(id, true, 0, 1);
+    std::vector<Member> members{NODE_A, NODE_B, NODE_D};
+    auto check = [&](PartnerChange expected, uint64_t now, bool pending = false) {
+      KJ_REQUIRE(tracker.evaluate(term, members, pending, now, 100) == expected,
+          "wrong tracker decision on retry", static_cast<int>(event), now, pending);
+      auto plan = planPartners(term, {members, tracker.snapshot(now), pending, 100});
+      KJ_REQUIRE(plan.change == expected, "wrong snapshot on retry", static_cast<int>(event), now, pending);
+    };
+    check(PartnerChange::KEEP, 1);  // First sight of C's drop is in evaluate().
+    tracker.onStoppingNotice("node-b", notice, 2, 1);
+    check(PartnerChange::REPLACE, 2);
+
+    SharedBucket bucket;
+    bucket.seedTerm(term, Start::OPEN);
+    std::vector<std::string> timeline;
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    store.sharedFence = &drain;
+    store.replyReleasedOnCallNumber = 1;
+    auto attempt = changePartners(store, drain, term, next, {members, tracker.snapshot(2), false, 100});
+    KJ_REQUIRE(!attempt.poll(wait) && store.heldReleaseReplies.size() == 1);
+    if (event == Event::RECOVER_DURING_READ) {
+      tracker.onMembership(term, all);
+      tracker.onMembership(term, members);
+    }
+    store.heldReleaseReplies.front()->reject(KJ_EXCEPTION(FAILED, "release read failed"));
+    KJ_REQUIRE(throwsAny([&] { (void)attempt.wait(wait); }) && !drain.partnerFence(term));
+    switch (event) {
+      case Event::NEW_EPOCH:
+        members = {NODE_A, NODE_B, Member{"node-c", 2}, NODE_D};
+        tracker.onMembership(term, members);
+        check(PartnerChange::REPLACE, 3);  // C's epoch-1 link cannot confirm.
+        KJ_REQUIRE(!tracker.snapshot(3)[1].reachable, "stale link in snapshot");
+        tracker.onReachability("node-c", false, 4, 2);
+        check(PartnerChange::REPLACE, 4);
+        tracker.onReachability("node-c", true, 5, 2);
+        check(PartnerChange::KEEP, 5);
+        break;
+      case Event::SENDER_BACK:
+        tracker.onReachability("node-d", false, 3, 1);
+        tracker.onReachability("node-b", true, 4, 2);
+        check(PartnerChange::KEEP, 4);
+        members[1].nodeEpoch = 2;
+        tracker.onMembership(term, members);
+        check(PartnerChange::KEEP, 5);
+        check(PartnerChange::KEEP, 103, true);
+        check(PartnerChange::REPLACE, 104, true);
+        break;
+      case Event::MEMBERSHIP_FIRST:
+      case Event::LINK_FIRST: {
+        // A new epoch retires B's announcement. Only a real return or
+        // restored quorum ends the decision before fencing (§6.4).
+        tracker.onReachability("node-b", false, 3, 1);
+        members[1].nodeEpoch = 2;
+        if (event == Event::MEMBERSHIP_FIRST) tracker.onMembership(term, members);
+        tracker.onReachability("node-b", false, 4, 2);
+        if (event == Event::LINK_FIRST) tracker.onMembership(term, members);
+        check(PartnerChange::REPLACE, 5);
+        check(PartnerChange::REPLACE, 5, true);
+        PartnerView retry{members, tracker.snapshot(5), false, 100};
+        const auto& sender = retry.links.front();
+        KJ_REQUIRE(sender.nodeId == "node-b" && !sender.reachable && !sender.announcedStop &&
+            sender.notice == Connection::Notice::REQUIRED && sender.unchangedMs == 2);
+        retry.rememberStops(term);
+        const auto plan = planPartners(term, retry);
+        KJ_REQUIRE(sender.notice == Connection::Notice::REQUIRED && plan.change == PartnerChange::REPLACE &&
+            plan.partners == next.partners && plan.confirmations == next.confirmations,
+            "refresh lost B's decision before it returned");
+        // If membership advances again first, the same return is stale.
+        auto delayed = tracker;
+        auto advanced = members;
+        advanced[1].nodeEpoch = 3;
+        delayed.onMembership(term, advanced);
+        delayed.onReachability("node-b", true, 6, 2);
+        KJ_REQUIRE(delayed.evaluate(term, advanced, false, 6, 100) == PartnerChange::REPLACE,
+            "a late epoch-2 link ended B's decision in epoch 3");
+        PartnerView stale{advanced, delayed.snapshot(6), false, 100};
+        KJ_REQUIRE(planPartners(term, stale).change == PartnerChange::REPLACE &&
+            stale.links.front().notice == Connection::Notice::REQUIRED &&
+            !stale.links.front().reachable && stale.links.front().unchangedMs == 3);
+        delayed.onReachability("node-b", true, 7, 3);
+        KJ_REQUIRE(delayed.evaluate(term, advanced, false, 7, 100) == PartnerChange::KEEP);
+
+        tracker.onReachability("node-b", true, 6, 2);
+        check(PartnerChange::KEEP, 6);
+        break;
+      }
+      case Event::EMPTY_VIEW:
+        (void)tracker.evaluate(term, {}, false, 3, 100);
+        check(PartnerChange::REPLACE, 4);
+        break;
+      case Event::RECOVER_DURING_READ:
+        check(PartnerChange::KEEP, 3);
+        break;
+    }
+  }
+}
+
+void testPartnerEpochSilence() {
+  const auto term = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1);
+  const std::vector<Member> members{NODE_A, Member{"node-b", 2}};
+  PartnerTracker tracker(0);
+  tracker.onReachability("node-b", true, 0, 1);
+  // The prior link's age cannot count as silence. Once observed, the
+  // missing link's timer survives the first explicit unreachable report.
+  KJ_REQUIRE(tracker.evaluate(term, members, true, 500, 100) == PartnerChange::KEEP);
+  KJ_REQUIRE(tracker.evaluate(term, members, true, 600, 100) == PartnerChange::KEEP);
+  const auto links = tracker.snapshot(600);
+  KJ_REQUIRE(!links.front().reachable && links.front().unchangedMs == 100);
+  tracker.onReachability("node-b", false, 600, 2);
+  KJ_REQUIRE(tracker.evaluate(term, members, true, 601, 100) == PartnerChange::REPLACE,
+      "new epoch reset the silence interval");
+}
+
+void testPartnerStopAdoption(kj::WaitScope& wait) {
+  using Notice = Connection::Notice;
+  capnp::MallocMessageBuilder msg;
+  const auto notice = msg.initRoot<rpc::Stopping>().asReader();
+  const std::vector<Member> members{NODE_A, NODE_B, NODE_C, NODE_D, NODE_E};
+  const auto old = validTerm(makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c", "node-d"}, 2), NODE_A);
+  const auto next = validTerm(makeTerm(SHARD_1, 2, NODE_A, old.partners, 3, {}, 1), NODE_A);
+  PartnerTracker tracker(0);
+  tracker.onMembership(old, members);
+  for (auto id : {"node-b", "node-c", "node-d", "node-e"}) tracker.onReachability(id, true, 0, 1);
+
+  // B stops after dispatch but before adoption. Its notice stays dispensable
+  // under the old count. The next write needs all three confirmations.
+  SharedBucket bucket;
+  bucket.seedTerm(old, Start::OPEN);
+  std::vector<std::string> timeline;
+  SwitchDrainFake drain(timeline);
+  SwitchTermStoreFake store(bucket, timeline);
+  store.sharedFence = &drain;
+  store.holdCreateStart = true;
+  PartnerView view{members, tracker.snapshot(101), false, 100, {{}, 3}};
+  auto change = changePartners(store, drain, old, next, view);
+  KJ_REQUIRE(!change.poll(wait) && store.heldCreateStarts.size() == 1 && store.createTermCalls == 1);
+  tracker.onStoppingNotice("node-b", notice, 102, 1);
+  KJ_REQUIRE(tracker.snapshot(102).front().notice == Notice::DISPENSABLE);
+  SwitchTermStoreFake::releaseAll(store.heldCreateStarts);
+  KJ_REQUIRE(change.wait(wait).status == Takeover::OPEN);
+  tracker.onMembership(next, members);
+  for (bool pending : {false, true}) {
+    view.writesPending = pending;
+    view.links = tracker.snapshot(103);
+    const auto plan = planPartners(next, view);
+    KJ_REQUIRE(view.links.front().notice == Notice::DISPENSABLE);
+    KJ_REQUIRE(plan.change == (pending ? PartnerChange::REPLACE : PartnerChange::KEEP));
+    if (pending) {
+      const std::vector<std::string> expected{"node-c", "node-d", "node-e"};
+      KJ_REQUIRE(plan.partners == expected && plan.confirmations == 3);
+    }
+    KJ_REQUIRE(tracker.evaluate(next, members, pending, 103, 100) == plan.change,
+        "adoption ignored the recorded confirmation count", pending);
+  }
+
+  // A newly selected partner can see OPEN before the owner adopts it.
+  PartnerTracker joining(0);
+  const auto solo = makeTerm(SHARD_1, 1, NODE_A, {}, 0);
+  const auto pair = makeTerm(SHARD_1, 2, NODE_A, {"node-b"}, 1);
+  const std::vector<Member> both{NODE_A, NODE_B};
+  joining.onMembership(solo, both);
+  joining.onStoppingNotice("node-b", notice, 1, 1);
+  KJ_REQUIRE(joining.snapshot(1).front().notice == Notice::FRESH);
+  joining.onMembership(pair, both);
+  KJ_REQUIRE(joining.snapshot(2).front().notice == Notice::REQUIRED);
+  KJ_REQUIRE(joining.evaluate(pair, both, false, 2, 100) == PartnerChange::REPLACE);
+}
+
+void testBoundedPartnerStops(kj::WaitScope& wait) {
+  const auto term = validTerm(makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c"}, 1), NODE_A);
+  const std::vector<Member> members{NODE_A, NODE_B, NODE_C};
+  capnp::MallocMessageBuilder msg;
+  const auto notice = msg.initRoot<rpc::Stopping>().asReader();
+  PartnerTracker tracker(0);
+  tracker.onMembership(term, members);
+  tracker.onReachability("node-b", true, 0, 1);
+  tracker.onReachability("node-c", true, 0, 1);
+  tracker.onStoppingNotice("node-b", notice, 1, 1);
+  uint64_t now = 1;
+  for (int i = 0; i < 10000; ++i) {
+    tracker.onReachability("node-c", false, ++now, 1);
+    tracker.onReachability("node-c", true, ++now, 1);
+  }
+  tracker.onReachability("node-c", false, ++now, 1);
+  KJ_REQUIRE(tracker.stopHistorySize() <= term.partners.size(),
+      "stop history grew with link cycles", tracker.stopHistorySize());
+  KJ_REQUIRE(tracker.evaluate(term, members, false, now, 100) == PartnerChange::KEEP,
+      "link cycles revived the dispensable stop");
+  tracker.onStoppingNotice("node-b", notice, now, 1);
+  KJ_REQUIRE(tracker.stopHistorySize() <= term.partners.size() && tracker.trackedPeerCount() == 2,
+      "duplicate notice grew the history", tracker.stopHistorySize());
+  KJ_REQUIRE(tracker.evaluate(term, members, true, now + 100, 100) == PartnerChange::KEEP,
+      "duplicate notice waived the silence interval");
+  KJ_REQUIRE(tracker.evaluate(term, members, false, now + 101, 100) == PartnerChange::KEEP);
+  KJ_REQUIRE(tracker.evaluate(term, members, true, now + 101, 100) == PartnerChange::REPLACE);
+
+  // Reverse the order with a new stop. Fail the release read before fencing
+  // and retry from the same tracker without another notice or a pending write.
+  now += 102;
+  tracker.onReachability("node-b", true, now, 2);
+  auto returned = members;
+  returned[1].nodeEpoch = 2;
+  tracker.onMembership(term, returned);
+  tracker.onStoppingNotice("node-b", notice, ++now, 2);
+  KJ_REQUIRE(tracker.evaluate(term, returned, false, now, 100) == PartnerChange::REPLACE,
+      "fresh stop after C went silent did not break quorum");
+  SharedBucket bucket;
+  bucket.seedTerm(term, Start::OPEN);
+  std::vector<std::string> timeline;
+  SwitchDrainFake drain(timeline);
+  SwitchTermStoreFake store(bucket, timeline);
+  store.sharedFence = &drain;
+  store.replyReleasedOnCallNumber = 1;
+  const auto next = validTerm(makeTerm(SHARD_1, 2, NODE_A, {}, 0, "next", 1), NODE_A);
+  auto attempt = [&] {
+    return changePartners(store, drain, term, next, {returned, tracker.snapshot(now), false, 100});
+  };
+  auto first = attempt();
+  KJ_REQUIRE(!first.poll(wait) && store.heldReleaseReplies.size() == 1);
+  store.heldReleaseReplies.front()->reject(KJ_EXCEPTION(FAILED, "release read failed"));
+  KJ_REQUIRE(throwsAny([&] { (void)first.wait(wait); }) && !drain.partnerFence(term));
+  KJ_REQUIRE(tracker.evaluate(term, returned, false, ++now, 100) == PartnerChange::REPLACE,
+      "failed attempt consumed the decisive stop");
+  KJ_REQUIRE(attempt().wait(wait).status == Takeover::OPEN && drain.stopCalls == 1);
+}
+
 void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
   constexpr uint64_t LOSS_MS = 10000;
   capnp::MallocMessageBuilder msg;
@@ -1956,17 +2362,31 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     constexpr uint64_t LONG_AFTER_BOOT = 1'000'000;
     PartnerTracker tracker(LONG_AFTER_BOOT);
     const auto term = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1);
-    const std::vector<Member> withoutB = {NODE_A, NODE_C};
+    const std::vector<Member> withB = {NODE_A, NODE_B, NODE_C};
 
     // Immediate evaluation long after boot -> MUST wait (KEEP), NOT replace!
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT, LOSS_MS) == PartnerChange::KEEP,
+    KJ_REQUIRE(tracker.evaluate(term, withB, true, LONG_AFTER_BOOT, LOSS_MS) == PartnerChange::KEEP,
         "constructing tracker long after boot must not replace before observing silence interval");
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT + LOSS_MS, LOSS_MS) == PartnerChange::KEEP,
+    KJ_REQUIRE(tracker.evaluate(term, withB, true, LONG_AFTER_BOOT + LOSS_MS, LOSS_MS) == PartnerChange::KEEP,
         "at exact loss boundary must still wait (strict >)");
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
+    KJ_REQUIRE(tracker.evaluate(term, withB, true, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
         PartnerChange::REPLACE, "past full silence interval must trigger REPLACE");
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, false, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
+    KJ_REQUIRE(tracker.evaluate(term, withB, false, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
         PartnerChange::KEEP, "without pending writes stays KEEP");
+
+    // A partner the membership dropped is excluded at once, as in
+    // planPartners(), even while its connection is still up (§6.4).
+    PartnerTracker dropped(0);
+    dropped.onReachability("node-b", true, 0, 1);
+    const std::vector<Member> withoutB = {NODE_A, NODE_C};
+    KJ_REQUIRE(dropped.evaluate(term, withB, true, 10, LOSS_MS) == PartnerChange::KEEP,
+        "reachable member B must keep the term");
+    KJ_REQUIRE(dropped.evaluate(term, withoutB, true, 10, LOSS_MS) == PartnerChange::REPLACE,
+        "dropped partner with a live connection kept the term");
+    KJ_REQUIRE(dropped.evaluate(term, withoutB, false, 10, LOSS_MS) == PartnerChange::KEEP,
+        "membership drop changed an idle term");
+    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT, LOSS_MS) == PartnerChange::REPLACE,
+        "dropped, unseen partner waited for the silence interval");
 
     // Even on a tracker constructed at boot (t=0), first encountering an unseen partner
     // long after boot (t=500,000) must ALSO observe a full silence interval from t=500,000!
@@ -2001,10 +2421,10 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
 
     // B stays reachable for a full stability interval (> LOSS_MS), then announces restart!
     const uint64_t tStop = LOSS_MS + 500;
-    tracker.onStoppingNotice("node-b", stopNotice.asReader(), tStop, /*memberEpoch=*/1);
-
     const auto termWithB = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1);
     const std::vector<Member> mEpoch1 = {NODE_A, NODE_B, NODE_C};
+    tracker.onMembership(termWithB, mEpoch1);
+    tracker.onStoppingNotice("node-b", stopNotice.asReader(), tStop, /*memberEpoch=*/1);
     KJ_REQUIRE(tracker.evaluate(termWithB, mEpoch1, false, tStop, LOSS_MS) == PartnerChange::REPLACE);
 
     // Owner switches to term with only C (vacant slot in 3-node cluster).
@@ -2102,6 +2522,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     - Fresh stopping notice on C breaking confirmations acts immediately even when idle!
     {
       PartnerTracker r35(0);
+      r35.onMembership(t3, m4);
       r35.onReachability("node-b", true, 0, 1);
       r35.onReachability("node-c", true, 0, 1);
       r35.onReachability("node-d", true, 0, 1);
@@ -2123,6 +2544,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     and retries keep returning REPLACE while the decisive stop & shortage persist!
     {
       PartnerTracker item25(0);
+      item25.onMembership(t3, m4);
       item25.onReachability("node-b", true, 0, 1);
       item25.onReachability("node-c", true, 0, 1);
       item25.onReachability("node-d", true, 0, 1);
@@ -2150,6 +2572,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     A NEVER regained 2 partners, so retrying while idle MUST still return REPLACE!
     for (const bool evalBeforeChurn : {true, false}) {
       PartnerTracker churn(0);
+      churn.onMembership(t3, m4);
       churn.onReachability("node-b", true, 0, 1);
       churn.onReachability("node-c", true, 0, 1);
       churn.onReachability("node-d", true, 0, 1);
@@ -2168,6 +2591,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     so a pending write immediately gets REPLACE (not KEEP)!
     {
       PartnerTracker item31(0);
+      item31.onMembership(t1, m2);
       item31.onReachability("node-b", true, 0, 1);
       item31.onStoppingNotice("node-b", stopNotice.asReader(), 100, 1);  // Announces restart on epoch 1!
       item31.onReachability("node-b", false, 200, 1);                  // Disconnects at t=200!
@@ -2188,6 +2612,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
       // Without Item 31's fix, B's silence timer resets to 0, leaving only C long-silent
       // (3 - 1 = 2 >= confirmations), wrongly returning KEEP on a pending write!
       PartnerTracker item31Disp(0);
+      item31Disp.onMembership(t3, m4);
       item31Disp.onReachability("node-b", true, 0, 1);
       item31Disp.onReachability("node-c", true, 0, 1);
       item31Disp.onReachability("node-d", true, 0, 1);
@@ -2220,7 +2645,8 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
 
 void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitScope& wait) {
   auto makeGuards = [](SharedBucket& bucket, bool& leaseAlive, bool& localRel,
-      std::function<bool(const TermRecord&)> reval = nullptr) -> PartnerSwitchGuards {
+      std::function<bool(const TermRecord&)> reval = nullptr,
+      std::function<bool(const TermRecord&)> needed = nullptr) -> PartnerSwitchGuards {
     return PartnerSwitchGuards{
       .leaseValid = [&]() { return leaseAlive; },
       .locallyReleased = [&]() { return localRel; },
@@ -2230,6 +2656,11 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       .revalidateProposal = [reval = std::move(reval)](const TermRecord& next) -> kj::Promise<bool> {
         co_return reval ? reval(next) : true;
       },
+      .proposalNeeded = [needed = std::move(needed)](const TermRecord& next) {
+        return needed ? needed(next) : true;
+      },
+      .expectedMembers = {NODE_A, NODE_B, NODE_C, NODE_D, NODE_E},
+      .checkPartners = [] { return true; },
     };
   };
 
@@ -2311,6 +2742,15 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingLocalGuard).wait(wait).status ==
         PartnerSwitchResult::SUPERSEDED, "missing locallyReleased guard must be refused");
     KJ_REQUIRE(drain.stopCalls == 0 && store.createTermCalls == 0);
+    auto missingNeeded = makeGuards(bucket, leaseAlive, localRel);
+    missingNeeded.proposalNeeded = {};
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingNeeded).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED, "missing proposalNeeded guard must be refused");
+    auto missingCheck = makeGuards(bucket, leaseAlive, localRel);
+    missingCheck.checkPartners = {};
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingCheck).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED, "missing dispatch guard must be refused");
+    KJ_REQUIRE(drain.stopCalls == 0 && store.createTermCalls == 0 && !drain.partnerFence(t5));
   }
   for (const bool stepDownLocally : {true, false}) {
     SharedBucket bucket;
@@ -2367,8 +2807,8 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
   }
 
   // 4. Item 6 exact scenario: hold the post-upload store.released(oldTerm) read, let B leave
-  //    and C become eligible during that wait -> revalidateProposal runs LAST (after that
-  //    release read!) and rejects the stale proposal naming B with ZERO createTerm calls!
+  //    and C become eligible during that wait. Revalidation after the release read
+  //    rejects the stale proposal naming B before the membership check.
   {
     SharedBucket bucket;
     std::vector<std::string> timeline;
@@ -2394,7 +2834,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
         }));
     KJ_REQUIRE(!p.poll(wait));
     KJ_REQUIRE(store.releasedCalls == 2 && store.heldReleasedReads.size() == 1);
-    KJ_REQUIRE(revalCalls == 0, "revalidateProposal must run AFTER the post-upload release read");
+    KJ_REQUIRE(revalCalls == 0, "the dispatch check ran before the post-upload release read");
 
     // During that release read wait, B leaves and C joins!
     liveMembers.erase("node-b");
@@ -2404,6 +2844,171 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     KJ_REQUIRE(p.wait(wait).status == PartnerSwitchResult::SUPERSEDED,
         "revalidation after release read must reject departed partner B");
     KJ_REQUIRE(revalCalls == 1 && store.createTermCalls == 0);
+  }
+
+  // A stale plan still names B when the bucket drops it during upload.
+  // An absent snapshot cannot substitute for the membership comparison.
+  for (bool empty : {true, false}) {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
+    const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-b"}, 1, {}, 5), NODE_A);
+    bucket.seedTerm(old, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false;
+    const std::vector<Member> planned{NODE_A, NODE_B};
+    auto current = planned;
+    auto eligible = [&](const TermRecord& proposal) {
+      PartnerView view{planned, {{"node-b", true, false, 100}}, false, 100};
+      auto plan = planPartners(old, view, drain.partnerFence(old));
+      return plan.partners == proposal.partners && plan.confirmations == proposal.confirmations;
+    };
+    auto guards = makeGuards(bucket, leaseAlive, localRel, eligible, eligible);
+    guards.checkPartners = [&] { return eligible(next); };
+    guards.expectedMembers = empty ? std::vector<Member>{} : planned;
+    unsigned reads = 0;
+    store.readMembership = [&](std::span<const Member> expected) -> kj::Promise<bool> {
+      ++reads;
+      co_return std::ranges::equal(expected, current);
+    };
+    drain.holdUpload = true;
+    auto task = switchPartnersWithoutRelease(store, drain, old, next, guards);
+    if (!task.poll(wait)) {
+      KJ_REQUIRE(!drain.heldUploads.empty());
+      current.pop_back();
+      KJ_REQUIRE(eligible(next), "connection and plan must still agree");
+      drain.releaseUploads();
+    }
+    KJ_REQUIRE(task.wait(wait).status == PartnerSwitchResult::SUPERSEDED && store.createTermCalls == 0 &&
+        store.createStartCalls == 0, "sent without a matching complete membership", empty);
+    if (empty) {
+      KJ_REQUIRE(!drain.stopCalls, "missing snapshot started a fresh drain");
+    } else {
+      KJ_REQUIRE(reads == 1 && drain.partnerFence(old) && !drain.canConfirmWrite(old));
+    }
+  }
+
+  // Hold the last membership read at immediate dispatch or on requeue.
+  enum class DuringRead { DISCONNECT, RECONNECT, EXPIRE, EXPIRE_IN_PLAN, EPOCH, FAILED, STEP_DOWN, FENCE, COUNT };
+  for (bool requeue : {false, true}) {
+    for (auto event : {DuringRead::DISCONNECT, DuringRead::RECONNECT, DuringRead::EXPIRE,
+             DuringRead::EXPIRE_IN_PLAN, DuringRead::EPOCH, DuringRead::FAILED,
+             DuringRead::STEP_DOWN, DuringRead::FENCE, DuringRead::COUNT}) {
+      SharedBucket bucket;
+      std::vector<std::string> timeline;
+      const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
+      const bool count = event == DuringRead::COUNT;
+      std::vector<std::string> partners{"node-b"};
+      if (count) partners.push_back("node-c");
+      const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, partners, 1, {}, 5), NODE_A);
+      bucket.seedTerm(old, Start::OPEN);
+      SwitchDrainFake drain(timeline);
+      SwitchTermStoreFake store(bucket, timeline);
+      store.sharedFence = &drain;
+      std::vector<Member> members{NODE_A, NODE_B};
+      if (count) members.push_back(NODE_C);
+      auto current = members;
+      uint32_t confirmations = 1;
+      PartnerTracker tracker(0);
+      tracker.onReachability("node-b", true, 0, 1);
+      if (count) tracker.onReachability("node-c", true, 0, 1);
+      uint64_t now = 100;
+      auto eligible = [&](const TermRecord& proposal) {
+        PartnerView view{members, tracker.snapshot(now), false, 100};
+        if (count) view.policy.confirmations = confirmations;
+        auto plan = planPartners(old, view, drain.partnerFence(old));
+        return plan.partners == proposal.partners && plan.confirmations == proposal.confirmations;
+      };
+      bool leaseAlive = true, localRel = false;
+      auto guards = makeGuards(bucket, leaseAlive, localRel, eligible, eligible);
+      guards.expectedMembers = members;
+      bool expireDuringPlan = false;
+      guards.checkPartners = [&] {
+        bool same = eligible(next);
+        if (expireDuringPlan) leaseAlive = false;
+        return same;
+      };
+      auto read = kj::newPromiseAndFulfiller<void>();
+      unsigned reads = 0;
+      store.requeueCreate = requeue;
+      store.readMembership = [&](std::span<const Member> expected) -> kj::Promise<bool> {
+        if (++reads == (requeue ? 2u : 1u)) {
+          co_await kj::mv(read.promise);
+          KJ_REQUIRE(event != DuringRead::FAILED, "injected uncertain membership");
+        }
+        co_return std::ranges::equal(expected, current);
+      };
+
+      auto attempt = switchPartnersWithoutRelease(store, drain, old, next, guards);
+      KJ_REQUIRE(!attempt.poll(wait) && read.fulfiller->isWaiting() && eligible(next));
+      switch (event) {
+        case DuringRead::EXPIRE: leaseAlive = false; break;
+        case DuringRead::EXPIRE_IN_PLAN: expireDuringPlan = true; break;
+        case DuringRead::EPOCH: ++current[1].nodeEpoch; break;
+        case DuringRead::FAILED: break;
+        case DuringRead::STEP_DOWN: localRel = true; break;
+        case DuringRead::FENCE: drain.stopConfirming(next); break;
+        case DuringRead::COUNT: confirmations = 2; break;
+        case DuringRead::DISCONNECT:
+        case DuringRead::RECONNECT:
+          tracker.onReachability("node-b", false, ++now, 1);
+          if (event == DuringRead::RECONNECT) tracker.onReachability("node-b", true, ++now, 1);
+          break;
+      }
+      read.fulfiller->fulfill();
+      if (event == DuringRead::FAILED) {
+        KJ_REQUIRE(throwsAny([&] { attempt.wait(wait); }), "uncertain membership was ignored");
+      } else {
+        KJ_REQUIRE(attempt.wait(wait).status == PartnerSwitchResult::SUPERSEDED);
+      }
+      KJ_REQUIRE(store.createTermCalls == 0 && store.createStartCalls == 0 && bucket.latestOf(SHARD_1) == old,
+          "sent a stale partner proposal after membership read", requeue, static_cast<int>(event));
+      KJ_REQUIRE(drain.partnerFence(old).has_value() && !drain.canConfirmWrite(old) && !bucket.isReleased(SHARD_1, 5),
+          "stale proposal must keep the old term fenced for replanning");
+      if (event != DuringRead::DISCONNECT && event != DuringRead::RECONNECT) continue;
+
+      // Resume the same drain after a full stable interval. Losing B once
+      // the create has gone out cannot change the winner, even on retry.
+      if (event == DuringRead::DISCONNECT) tracker.onReachability("node-b", true, ++now, 1);
+      now += 100;
+      guards.proposalNeeded = [](const TermRecord&) { return false; };  // Already fenced.
+      store.onAfterCreateTerm = [&] { tracker.onReachability("node-b", false, ++now, 1); };
+      KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, old, next, guards).wait(wait).status ==
+          PartnerSwitchResult::OPEN, "post-dispatch disconnect invalidated the winner");
+      KJ_REQUIRE(!eligible(next) && bucket.latestOf(SHARD_1) == next);
+      KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, old, next, guards).wait(wait).status ==
+          PartnerSwitchResult::OPEN, "exact retry must not revalidate dispatched partners");
+      KJ_REQUIRE(drain.stopCalls == 1 && store.createTermCalls == 1 && !bucket.isReleased(SHARD_1, 5));
+    }
+  }
+
+  // Drop B between dispatch and acceptance. A lost reply must be
+  // reconciled against the winning bytes even without a new plan check.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
+    const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-b"}, 1, {}, 5), NODE_A);
+    bucket.seedTerm(old, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false, connected = true;
+    auto guards = makeGuards(bucket, leaseAlive, localRel);
+    guards.expectedMembers = {NODE_A, NODE_B};
+    guards.checkPartners = [&] { return connected; };
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.beforeAcceptance = [&] { return kj::mv(gate.promise); };
+    store.onAfterCreateTerm = [] { KJ_FAIL_REQUIRE("lost create reply"); };
+    auto attempt = switchPartnersWithoutRelease(store, drain, old, next, guards);
+    KJ_REQUIRE(!attempt.poll(wait) && store.createTermCalls == 1 && bucket.latestOf(SHARD_1) == old);
+    connected = false;
+    gate.fulfiller->fulfill();
+    KJ_REQUIRE(throwsAny([&] { attempt.wait(wait); }) && bucket.latestOf(SHARD_1) == next);
+    guards.checkPartners = {};
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, old, next, guards).wait(wait).status ==
+        PartnerSwitchResult::OPEN && store.createTermCalls == 1 && bucket.isOpen(SHARD_1, 6),
+        "exact winner required a fresh dispatch guard");
   }
 
   // 5. Item 7 exact scenario: SEPARATE fixtures, NEVER overwriting VOID with OPEN,
@@ -2585,6 +3190,136 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
         makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
     KJ_REQUIRE(drain.stopCalls == 0 && drain.uploadCalls == 0);
   }
+
+  // A switch that stops confirming and then fails leaves the decision
+  // behind: a later partner change on this term resumes the drain instead
+  // of finding a stopped term without a fence.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b", "node-c"}, 1, "nonce-5");
+    const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
+    bucket.seedTerm(t5, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false;
+    int checks = 0;
+    auto refuseAtDispatch = [&](const TermRecord&) { ++checks; return false; };
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6,
+        makeGuards(bucket, leaseAlive, localRel, refuseAtDispatch)).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED && checks == 1);
+    KJ_REQUIRE(drain.partnerFence(t5) == PartnerFence{{"node-b"}} && !drain.canConfirmWrite(t5) &&
+        store.createTermCalls == 0, "stopped the old term without recording the partner fence");
+    // The retry keeps the recorded decision and opens the next term.
+    const auto res = switchPartnersWithoutRelease(store, drain, t5, t6,
+        makeGuards(bucket, leaseAlive, localRel)).wait(wait);
+    KJ_REQUIRE(res.status == PartnerSwitchResult::OPEN && drain.stopCalls == 1 &&
+        drain.partnerFence(t5) == PartnerFence{{"node-b"}}, "retry replaced the partner fence");
+  }
+
+  // Sole partner B silent past the interval with one pending write. The
+  // first release read of the old term is the last wait before the fence.
+  // The bucket confirms that write while the read is held, or after the
+  // reply the switch awaits has resolved with the write still pending and
+  // before the switch resumes. The pending write is
+  // sampled after that wait, so B is neither recorded as vacated nor
+  // fenced (§6.4). Coverage queued behind the reply comes after a sample
+  // and fence that have no wait between them and the reply, so B is
+  // fenced and the switch completes.
+  enum class Coverage { DURING_READ, AFTER_REPLY, BEHIND_SWITCH };
+  for (const auto coverage : {Coverage::DURING_READ, Coverage::AFTER_REPLY, Coverage::BEHIND_SWITCH}) {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto t5 = validTerm(makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, {}, 4), NODE_C);
+    const auto t6 = validTerm(makeTerm(SHARD_1, 6, NODE_A, {}, 0, {}, 5), NODE_A);
+    bucket.seedTerm(t5, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    store.replyReleasedOnCallNumber = 1;
+    bool leaseAlive = true, localRel = false, writePending = true;
+    int samples = 0;
+    auto p = switchPartnersWithoutRelease(store, drain, t5, t6, makeGuards(bucket, leaseAlive, localRel,
+        nullptr, [&](const TermRecord&) { ++samples; return writePending; }));
+    KJ_REQUIRE(!p.poll(wait) && store.heldReleaseReplies.size() == 1 && samples == 0,
+        "first release read was not held");
+    auto reply = kj::mv(store.heldReleaseReplies.front());
+    store.heldReleaseReplies.pop_front();
+    if (coverage == Coverage::DURING_READ) writePending = false;
+    reply->fulfill(std::optional<Release>{});
+    if (coverage == Coverage::AFTER_REPLY) writePending = false;
+    // Queued after the reply: the switch resumes ahead of it, and a wait
+    // in the switch would let it run first.
+    bool fencedBeforeCoverage = false;
+    auto behind = (coverage == Coverage::BEHIND_SWITCH ? kj::evalLater([&] {
+      fencedBeforeCoverage = drain.partnerFence(t5).has_value();
+      writePending = false;
+    }) : kj::Promise<void>(kj::READY_NOW)).eagerlyEvaluate(nullptr);
+    const auto res = p.wait(wait);
+    behind.wait(wait);
+    KJ_REQUIRE(samples == 1, "pending writes were not sampled once", static_cast<int>(coverage));
+    if (coverage == Coverage::BEHIND_SWITCH) {
+      KJ_REQUIRE(res.status == PartnerSwitchResult::OPEN && fencedBeforeCoverage &&
+          drain.partnerFence(t5) == PartnerFence{{"node-b"}} && drain.stopCalls == 1 &&
+          store.createTermCalls == 1, "the check before the fence waited after the last read");
+    } else {
+      KJ_REQUIRE(res.status == PartnerSwitchResult::SUPERSEDED && !drain.partnerFence(t5) &&
+          drain.stopCalls == 0 && drain.uploadCalls == 0 && drain.canConfirmWrite(t5) &&
+          store.createTermCalls == 0, "coverage before the fence still fenced B", static_cast<int>(coverage));
+    }
+  }
+
+  // Departure IO without shared drain state refuses a switch before it
+  // stops confirming: the decision would otherwise be lost.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto t5 = validTerm(makeTerm(SHARD_1, 5, NODE_A, {"node-b", "node-c"}, 1, {}, 4), NODE_D);
+    const auto t6 = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, {}, 5), NODE_A);
+    bucket.seedTerm(t5, Start::OPEN);
+    PartialHooksLeavingIO io;
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false;
+    auto error = kj::runCatchingExceptions([&] {
+      (void)switchPartnersWithoutRelease(store, io, t5, t6, makeGuards(bucket, leaseAlive, localRel)).wait(wait);
+    });
+    KJ_IF_SOME(e, error) {
+      KJ_REQUIRE(std::string_view(e.getDescription().cStr()).find("partner drains must be implemented") !=
+          std::string_view::npos, "the refusal did not come from the inherited drain hook", e);
+    } else {
+      KJ_FAIL_REQUIRE("inherited hooks did not refuse the switch");
+    }
+    KJ_REQUIRE(io.stopCalls == 0 && io.uploadCalls == 0 && !io.partnerFence(t5) &&
+        store.createTermCalls == 0, "inherited hooks stopped confirming without keeping the decision");
+  }
+
+  // A switch whose upload fails hands its drain to changePartners(). Both
+  // share the fence: the retry keeps the decision, does not stop again and
+  // opens the next term.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    auto t1 = makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c"}, 1, std::string(32, '1'));
+    auto t2 = makeTerm(SHARD_1, 2, NODE_A, {"node-c"}, 1, std::string(32, '2'), 1);
+    t2.previousOwner = NODE_A;
+    bucket.seedTerm(t1, Start::OPEN);
+    SwitchDrainFake drain(timeline, &bucket);
+    SwitchTermStoreFake store(bucket, timeline);
+    store.sharedFence = &drain;
+    drain.failNextUpload = true;
+    bool leaseAlive = true, localRel = false;
+    auto error = kj::runCatchingExceptions([&] {
+      (void)switchPartnersWithoutRelease(store, drain, t1, t2, makeGuards(bucket, leaseAlive, localRel)).wait(wait);
+    });
+    KJ_REQUIRE(error != kj::none && drain.stopCalls == 1 && store.fenced(t1) &&
+        drain.partnerFence(t1) == PartnerFence{{"node-b"}} && store.createTermCalls == 0,
+        "failed switch did not leave its decision");
+    // B is gone from the membership; C alone remains.
+    PartnerView view{{NODE_A, NODE_C}, {}, false, 100};
+    auto res = changePartners(store, drain, t1, t2, view).wait(wait);
+    KJ_REQUIRE(res.status == Takeover::OPEN && drain.stopCalls == 1 && drain.uploadCalls == 2 &&
+        drain.partnerFence(t1) == PartnerFence{{"node-b"}} && bucket.isOpen(SHARD_1, 2) &&
+        bucket.latestOf(SHARD_1) == t2, "changePartners did not resume the switch's drain");
+  }
 }
 
 // Item 21: Restored regression cases — temporary maintenance (reusable ID),
@@ -2711,6 +3446,9 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A, NODE_C},
+      .checkPartners = [] { return true; },
     };
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, guards).wait(wait).status ==
         PartnerSwitchResult::SUPERSEDED,
@@ -3009,6 +3747,9 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     // Start A's switch: reads latest==1 and pauses inside uploadAll(1)!
@@ -3055,6 +3796,9 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
@@ -3099,6 +3843,9 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     // Term 2 does NOT exist yet; A legitimately switches and obtains PartnerSwitchResult::OPEN!
@@ -3147,6 +3894,9 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
@@ -3179,6 +3929,12 @@ int main() {
   coworkerd::data::testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(wait);
   coworkerd::data::testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(wait);
   coworkerd::data::testPermanentDepartureHooksExclusionStalePlanCrashAndScale(wait);
+  coworkerd::data::testDepartureDrainStartsBeforeNoticeReply(wait);
+  coworkerd::data::testPartnerStopOrder();
+  coworkerd::data::testPartnerStopRetry(wait);
+  coworkerd::data::testPartnerEpochSilence();
+  coworkerd::data::testPartnerStopAdoption(wait);
+  coworkerd::data::testBoundedPartnerStops(wait);
   coworkerd::data::testPartnerTrackerSilenceEpochReadmissionCapAndRuling35();
   coworkerd::data::testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(wait);
   coworkerd::data::testMaintenanceLostReleasePartnerFailureAndPostOpenCases(wait);

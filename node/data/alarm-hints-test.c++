@@ -2011,7 +2011,7 @@ public:
 class CyclingHintStore final: public HintStore {
 public:
   uint64_t listCalls = 0;
-  size_t cycleLength = 2;  // 2 => A -> B -> A; > 1024 tests Brent's cycle detector
+  size_t cycleLength = 2;  // 2 => A -> B -> A
 
   kj::Promise<void> createOnce(AlarmHint) override { co_return; }
   kj::Promise<ObjectListingPage> list(Shard, std::string continuation) override {
@@ -2159,7 +2159,7 @@ void testSparseScanResumptionAndCycleDetection(kj::WaitScope& wait) {
   }
 
   // 4. Short cycle (A->B->A) in wakeDue, resumed wakeDuePage(maxPages=1), reconcileHints,
-  //    discoverLostOwnerLocators, AND long cycle (length 5000 > 4096) via Brent's detector!
+  //    and discoverLostOwnerLocators. Long empty runs must also stop on the first repeat.
   {
     FakeAlarmSource source;
     source.ownedTerm = t1;
@@ -2186,19 +2186,30 @@ void testSparseScanResumptionAndCycleDetection(kj::WaitScope& wait) {
     }
     {
       CyclingHintStore longCyclic;
-      longCyclic.cycleLength = 5000;  // Exceeds 4096 sliding window; caught by Brent in O(1) memory!
+      longCyclic.cycleLength = 5000;
       KJ_REQUIRE(throwsStorageFailure([&] {
         wakeDue(longCyclic, source, SHARD_A, t1, 1000, SHARD_COUNT).wait(wait);
       }));
+      KJ_REQUIRE(longCyclic.listCalls == longCyclic.cycleLength + 1, longCyclic.listCalls);
     }
     {
+      // A saved token supplied without a history still belongs to this scan (§12).
       CyclingHintStore cyclic;
-      cyclic.cycleLength = 2;
+      WakeScanCursor saved;
+      saved.continuation = "tok-1";
+      KJ_REQUIRE(throwsStorageFailure([&] {
+        wakeDuePage(cyclic, source, SHARD_A, t1, 1000, SHARD_COUNT, std::move(saved), 2).wait(wait);
+      }), "ignored the starting token");
+      KJ_REQUIRE(cyclic.listCalls == 2);
+    }
+    for (size_t length: {2u, 65537u}) {
+      CyclingHintStore cyclic;
+      cyclic.cycleLength = length;
       KJ_REQUIRE(throwsStorageFailure([&] {
         reconcileHints(cyclic, source, SHARD_A, Object{NS_A, OBJ_1}, t1,
             AlarmState{1, std::nullopt, false}, SHARD_COUNT).wait(wait);
       }));
-      KJ_REQUIRE(cyclic.listCalls == 3);
+      KJ_REQUIRE(cyclic.listCalls == length + 1, cyclic.listCalls);
     }
     {
       CyclingLocatorStore cyclic;
@@ -2666,6 +2677,9 @@ public:
   uint64_t putCalls = 0;
   uint64_t headCalls = 0;
   uint64_t listCalls = 0;
+  std::function<bool(const std::string&)> rejectList;
+  unsigned listFailureStatus = 400;
+  std::function<std::string(size_t)> nextListToken;
   uint64_t deleteCalls = 0;
   size_t pageSize = 2;
 
@@ -2808,6 +2822,16 @@ private:
       const auto delimiter = queryParam(query, "delimiter");
       const auto startAfter = queryParam(query, "start-after");
       const auto token = queryParam(query, "continuation-token");
+      if (rejectList && rejectList(token)) {
+        if (listFailureStatus == 0) co_return;  // Lost before headers.
+        if (listFailureStatus == 200) {
+          constexpr char partial[] = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n<";
+          co_await stream->write(kj::arrayPtr(partial, sizeof(partial) - 1).asBytes());
+        } else {
+          co_await sendHttp(*stream, listFailureStatus, "Rejected", "");
+        }
+        co_return;
+      }
       const auto maxKeysStr = queryParam(query, "max-keys");
       const uint32_t maxKeys = maxKeysStr.empty() ? 1000 : static_cast<uint32_t>(std::stoul(maxKeysStr));
 
@@ -2884,7 +2908,8 @@ private:
       if (!token.empty()) xml += "<ContinuationToken>" + token + "</ContinuationToken>";
       if (!startAfter.empty()) xml += "<StartAfter>" + startAfter + "</StartAfter>";
       if (end < entries.size()) {
-        xml += "<NextContinuationToken>" + std::to_string(end) + "</NextContinuationToken>";
+        const auto next = nextListToken ? nextListToken(end) : std::to_string(end);
+        xml += "<NextContinuationToken>" + next + "</NextContinuationToken>";
       }
       for (size_t i = start; i < end; ++i) {
         if (entries[i].first) {
@@ -2977,6 +3002,313 @@ private:
   kj::Own<kj::ConnectionReceiver> listener;
   kj::TaskSet tasks;
 };
+
+ObjectStoreConfig alarmListConfig(uint16_t port) {
+  ObjectStoreConfig cfg;
+  cfg.backend = "s3";
+  cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+  cfg.bucket = "coworkerd";
+  cfg.accessKey = cfg.secretKey = "test-only";
+  return cfg;
+}
+
+// One page per visit. Use the real LIST client so a failed HTTP reply
+// is distinguishable from losing the connection without an answer.
+void testRejectedContinuation(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& network = io.provider->getNetwork();
+  RawLoopbackS3Server s3(network.parseAddress("127.0.0.1", 0).wait(wait)->listen());
+  s3.pageSize = 1;
+  ObjectStore objects(alarmListConfig(s3.port()), network, io.provider->getTimer());
+  FakeAlarmSource source;
+  source.revocations = std::make_shared<NamespaceRevocations>();
+  auto hints = makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, source.revocations);
+  auto name = [&](const std::string& id, uint64_t due) {
+    return key(AlarmHint{SHARD_A, id, source.ownedTerm, 2, due});
+  };
+  s3.objects[name(OBJ_1, 5)] = FORMAT_BODY;
+  s3.objects[name(OBJ_2, 10)] = FORMAT_BODY;
+  s3.objects[name(OBJ_3, 0)] = FORMAT_BODY;
+  s3.objects[name(OBJ_COLD, 90)] = FORMAT_BODY;
+  WakeScanCursor cursor;
+  std::vector<std::pair<std::string, uint64_t>> wakes;
+  std::vector<std::string> requests;
+  bool refuse = false;
+  bool wantsOwnershipLoss = false;
+  s3.rejectList = [&](const auto& token) {
+    requests.push_back(token);
+    if (wantsOwnershipLoss) source.owner = false;
+    return std::exchange(refuse, false);
+  };
+  auto visit = [&](bool fail = false) {
+    requests.clear();
+    refuse = fail;
+    auto error = scheduleHintPage(*hints, source, SHARD_A, source.ownedTerm, SHARD_COUNT,
+        cursor, 1, [&](const Object& object, uint64_t due) { wakes.emplace_back(object.objectId, due); })
+        .wait(wait);
+    KJ_REQUIRE((error != kj::none) == fail, "lost LIST result");
+    if (fail) {
+      KJ_REQUIRE(!cursor.done && requests.size() == 1, "credited a rejected page");
+    }
+  };
+  visit();
+  visit(true);
+  KJ_REQUIRE(requests.front() == "1" && wakes.empty(), "wrong rejected page");
+  visit(true);
+  KJ_REQUIRE(requests.front().empty(), "did not check first page");
+  KJ_REQUIRE(cursor.pendingObjectId == OBJ_1 && cursor.pendingMinDueUnixMs == 5,
+      "failed probe discarded pending minimum");
+  visit();
+  KJ_REQUIRE(requests.size() == 1 && requests.front() == "1" && wakes.size() == 1, "lost token after failed first page");
+
+  // Neither failure may reset cycle detection or let an invalid page dispatch B.
+  visit(true);
+  visit(true);
+  KJ_REQUIRE(cursor.pendingObjectId == OBJ_2 && cursor.pendingMinDueUnixMs == 10,
+      "lost pending B after second rejection");
+  s3.nextListToken = [](size_t) { return "1"; };
+  bool cycle = false;
+  try {
+    visit();
+  } catch (const kj::Exception& error) {
+    cycle = std::string(error.getDescription().cStr()).find("repeated continuation") != std::string::npos;
+  }
+  KJ_REQUIRE(cycle && wakes.size() == 1, "processed a cycle after failed probe");
+  s3.nextListToken = {};
+
+  // Each restart must pass the previous name, even with a one-page
+  // budget. A changed first page must replace the old split object.
+  cursor = {};
+  wakes.clear();
+  const auto initialLists = s3.listCalls;
+  visit();
+  for (size_t pass = 1; pass <= 3; ++pass) {
+    visit(true);
+    KJ_REQUIRE(requests.front() == std::to_string(pass), "wrong continuation");
+    if (pass == 1) {
+      s3.objects.erase(name(OBJ_1, 5));
+      s3.objects[key(AlarmHint{SHARD_A, OBJ_1, source.ownedTerm, 1, 6})] = FORMAT_BODY;
+    }
+    wakes.clear();
+    visit();
+    KJ_REQUIRE(requests.size() == pass + 1 && requests.front().empty(), "restart made no progress");
+    KJ_REQUIRE(!wakes.empty() && wakes.front().first == OBJ_1 && wakes.front().second == 6,
+        "used discarded split hint");
+  }
+  // Four successful visits, 1+2+3+4 LISTs, plus three rejected saved tokens.
+  KJ_REQUIRE(s3.listCalls - initialLists == 13, "unexpected restart cost");
+  KJ_REQUIRE(cursor.done && wakes.size() == 4 && wakes[2].first == OBJ_3 && wakes[2].second == 0,
+      "starved due alarm");
+  cursor = {};
+  visit();
+  visit(true);
+  source.owner = false;
+  visit();
+  KJ_REQUIRE(cursor.done && requests.empty(), "probed after losing owner");
+  source.owner = true;
+  cursor = {};
+  visit();
+  visit(true);
+  wantsOwnershipLoss = true;
+  wakes.clear();
+  visit();
+  KJ_REQUIRE(cursor.done && requests.size() == 1 && wakes.empty(), "continued after probe lost ownership");
+}
+
+void testAlarmRestartProgress(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& network = io.provider->getNetwork();
+  RawLoopbackS3Server s3(network.parseAddress("127.0.0.1", 0).wait(wait)->listen());
+  s3.pageSize = 1;
+  auto cfg = alarmListConfig(s3.port());
+  cfg.max503Retries = 1;
+  ObjectStore objects(cfg, network, io.provider->getTimer());
+  FakeAlarmSource source;
+  source.revocations = std::make_shared<NamespaceRevocations>();
+  auto hints = makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, source.revocations);
+  auto name = [&](const std::string& id, uint64_t due) {
+    return key(AlarmHint{SHARD_A, id, source.ownedTerm, 2, due});
+  };
+  s3.objects[name(OBJ_1, 5)] = FORMAT_BODY;
+  s3.objects[name(OBJ_2, 10)] = FORMAT_BODY;
+  s3.objects[name(OBJ_3, 0)] = FORMAT_BODY;
+  s3.objects[name(OBJ_COLD, 90)] = FORMAT_BODY;
+  WakeScanCursor cursor;
+  std::vector<std::pair<std::string, uint64_t>> wakes;
+  std::vector<std::string> requests;
+  auto schedule = [&](bool rejectA = false) {
+    return scheduleHintPage(*hints, source, SHARD_A, source.ownedTerm, SHARD_COUNT,
+        cursor, 1, [&](const Object& object, uint64_t due) {
+      if (rejectA && object.objectId == OBJ_1) failStorage("scheduler rejected A");
+      wakes.emplace_back(object.objectId, due);
+    }).wait(wait);
+  };
+  std::string rejected;
+  s3.rejectList = [&](const auto& token) {
+    requests.push_back(token);
+    return !token.empty() && token == rejected;
+  };
+
+  // A fails when B completes it. On a restart, stopping at B again would starve C.
+  s3.objects.erase(name(OBJ_COLD, 90));
+  KJ_REQUIRE(schedule(true) == kj::none);
+  KJ_REQUIRE(schedule(true) != kj::none && cursor.continuation == "2");
+  rejected = "2";
+  KJ_REQUIRE(schedule(true) != kj::none && cursor.probeFirst);
+  rejected.clear();
+  auto error = schedule(true);
+  KJ_REQUIRE(cursor.done && wakes.size() == 2 && wakes.back().first == OBJ_3 &&
+      wakes.back().second == 0, "scheduler failure starved C");
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("scheduler rejected A"),
+      "lost scheduling failure during catch-up");
+
+  // A slow first page loses its continuation during catch-up. The next
+  // probe is fast but, if it pauses at B, its saved token expires again.
+  cursor = {};
+  wakes.clear();
+  KJ_REQUIRE(schedule() == kj::none);
+  KJ_REQUIRE(schedule() == kj::none && cursor.continuation == "2");
+  for (int round = 0; round < 2; ++round) {
+    rejected = "2";
+    KJ_REQUIRE(schedule() != kj::none && cursor.probeFirst);
+    rejected = "1";
+    KJ_REQUIRE(schedule() != kj::none && cursor.probeFirst);
+    rejected.clear();
+    requests.clear();
+    KJ_REQUIRE(schedule() == kj::none);
+    if (cursor.done) break;
+    KJ_REQUIRE(cursor.continuation == "2", "unexpected stopping point on fast restart");
+  }
+  KJ_REQUIRE(cursor.done && requests.size() == 3 && !wakes.empty() && wakes.back().first == OBJ_3 &&
+      wakes.back().second == 0, "alternating delays starved C");
+
+  // A second rejection before reaching the previous pass's D must remember A alone.
+  s3.objects[name(OBJ_FACET_ONLY, 20)] = FORMAT_BODY;
+  s3.objects[name(OBJ_COLD, 90)] = FORMAT_BODY;
+  cursor = {};
+  for (int i = 0; i < 4; ++i) KJ_REQUIRE(schedule() == kj::none);
+  rejected = "4";
+  KJ_REQUIRE(schedule() != kj::none);
+  rejected = "1";
+  KJ_REQUIRE(schedule() != kj::none && cursor.continuation == "1");
+  rejected.clear();
+  requests.clear();
+  KJ_REQUIRE(schedule() == kj::none && requests.size() == 2 && cursor.continuation == "2",
+      "kept an older pass's high water mark");
+
+  // Successful headers without a complete body are not a rejection. Also lose both
+  // attempts before headers. In either case the successful probe already replaced T.
+  unsigned generation = 0;
+  s3.nextListToken = [&](size_t offset) {
+    if (offset == 1) ++generation;
+    return std::to_string(offset) + "-" + std::to_string(generation);
+  };
+  for (unsigned status: {0u, 200u}) {
+    cursor = {};
+    KJ_REQUIRE(schedule() == kj::none);
+    rejected = cursor.continuation;
+    KJ_REQUIRE(schedule() != kj::none && cursor.probeFirst);
+    s3.objects.erase(name(OBJ_1, 5));
+    s3.objects[name(OBJ_1, 4)] = FORMAT_BODY;
+    rejected = "1-" + std::to_string(generation + 1);
+    s3.listFailureStatus = status;
+    requests.clear();
+    auto lost = schedule();
+    KJ_REQUIRE(describeObjectCreateFailure(KJ_ASSERT_NONNULL(lost)).status == status &&
+        requests.size() == 3 && requests[0].empty() && requests[1] == rejected &&
+        requests[2] == rejected, "missing transport attempts");
+    KJ_REQUIRE(cursor.continuation == rejected && cursor.pendingObjectId == OBJ_1 &&
+        cursor.pendingMinDueUnixMs == 4 && !cursor.probeFirst, "lost fresh continuation", status);
+    const auto retry = std::exchange(rejected, {});
+    wakes.clear();
+    requests.clear();
+    KJ_REQUIRE(schedule() == kj::none && requests.size() == 1 && requests.front() == retry &&
+        wakes.size() == 1 && wakes.front().second == 4, "did not retry U");
+    s3.listFailureStatus = 400;
+    s3.objects.erase(name(OBJ_1, 4));
+    s3.objects[name(OBJ_1, 5)] = FORMAT_BODY;
+  }
+  s3.nextListToken = {};
+
+  for (unsigned status: {403u, 404u, 503u}) {
+    cursor = {};
+    KJ_REQUIRE(schedule() == kj::none);
+    rejected = "1";
+    s3.listFailureStatus = status;
+    requests.clear();
+    auto failure = schedule();
+    KJ_REQUIRE(describeObjectCreateFailure(KJ_ASSERT_NONNULL(failure)).status == status &&
+        requests.size() == (status == 503 ? 2 : 1) && cursor.probeFirst, "wrong LIST rejection", status);
+    rejected.clear();
+    s3.injectEmptyFirstPageForPrefix = alarmsPrefix(SHARD_A);
+    s3.objects.erase(name(OBJ_1, 5));
+    requests.clear();
+    KJ_REQUIRE(schedule() == kj::none && requests.size() == 2 && requests.front().empty() &&
+        requests.back() == "after-empty" && cursor.pendingObjectId == OBJ_2,
+        "paused before passing a deleted name");
+    s3.objects[name(OBJ_1, 5)] = FORMAT_BODY;
+    s3.injectEmptyFirstPageForPrefix.reset();
+  }
+
+  s3.pageSize = 2;
+  s3.listFailureStatus = 403;
+  source.nowUnixMs = 50;
+  // Each fired alarm leaves an unuploaded local commit. Its durable hint
+  // remains in the listing until that commit is confirmed.
+  source.dbs[OBJ_2] = AuthoritativeDb::synced(2, 10, true);
+  source.dbs[OBJ_3] = AuthoritativeDb::synced(2, 0, true);
+  source.dbs[OBJ_FACET_ONLY] = AuthoritativeDb::synced(2, 20, true);
+  auto& db = source.dbs[OBJ_1];
+  db = AuthoritativeDb::synced(2, 5, true);
+  db.failOpen = true;
+  cursor = {};
+  auto wake = [&](size_t budget = 2) {
+    return wakeDuePage(*hints, source, SHARD_A, source.ownedTerm, source.nowUnixMs, SHARD_COUNT,
+        cursor, budget);
+  };
+  rejected = "2";
+  requests.clear();
+  auto failedRead = wake().wait(wait);
+  KJ_REQUIRE(requests.size() == 1 && KJ_ASSERT_NONNULL(failedRead.firstError).getDescription()
+      .contains("database open failure"), "read failure masked a later LIST");
+  cursor = std::move(failedRead.cursor);
+  auto denied = wake().wait(wait);
+  KJ_REQUIRE(describeObjectCreateFailure(KJ_ASSERT_NONNULL(denied.firstError)).status == 403 &&
+      denied.cursor.probeFirst, "missing denied LIST");
+  cursor = std::move(denied.cursor);
+  // While catching up both failures can occur in the same visit.
+  auto both = wake().wait(wait);
+  auto& listError = KJ_ASSERT_NONNULL(both.firstError);
+  KJ_REQUIRE(describeObjectCreateFailure(listError).status == 403 &&
+      KJ_ASSERT_NONNULL(listError.getContext()).description.contains("database open failure"),
+      "lost one of two failures during catch-up");
+  // Now start a clean pass. A fires once before the rejected continuation.
+  db = AuthoritativeDb::synced(2, 5, true);
+  cursor = {};
+  auto fired = wake(1).wait(wait);
+  KJ_REQUIRE(fired.firstError == kj::none && db.firedCount == 1);
+  cursor = std::move(fired.cursor);
+  auto retry = wake(1).wait(wait);
+  KJ_REQUIRE(retry.firstError != kj::none && retry.cursor.probeFirst);
+  cursor = std::move(retry.cursor);
+  rejected.clear();
+  source.holdReadAlarm = true;
+  {
+    auto started = kj::newPromiseAndFulfiller<void>();
+    source.onReadAlarm = [&](const auto&) { started.fulfiller->fulfill(); };
+    auto cancelled = wake().eagerlyEvaluate(nullptr);
+    io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, kj::mv(started.promise)).wait(wait);
+    source.onReadAlarm = {};
+  }
+  source.holdReadAlarm = false;
+  source.releaseAllReads();
+  db.setLocally(99);
+  requests.clear();
+  auto resumed = wake().wait(wait);
+  KJ_REQUIRE(resumed.firstError == kj::none && requests.size() == 2 && requests[0].empty() &&
+      requests[1] == "2" && db.opens == 3 && db.firedCount == 1 && db.scheduledWakeUnixMs == 99,
+      "did not recheck database zero after cancellation", requests.size(), db.opens, db.firedCount);
+}
 
 // Items 3, 4, 12, 14, 18, 20: Full real-HTTP coverage of BOTH makeHintStore(ObjectStore&, ...)
 // (via ObjectStore::createOnce from #581) AND makeLocatorStore(ObjectStore&, ...) over
@@ -3518,6 +3850,8 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 int main() {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  coworkerd::data::testRejectedContinuation(io);
+  coworkerd::data::testAlarmRestartProgress(io);
   coworkerd::data::testHintFormattingGenerationLeaseAndPlacement(wait);
   coworkerd::data::testEarliestDueAcrossPagesSplitObjectsAndColdObjects(wait);
   coworkerd::data::testMarkDueTakeoverBoundedCountsLeaseExpiryAndFacets(wait);

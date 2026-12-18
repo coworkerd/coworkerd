@@ -62,9 +62,9 @@ struct Hint {
   std::string nodeId;
   bool released = false;
 };
-std::string hintJson(const ShardEpoch& record, bool released) {
-  return "{\"epoch\":" + quote(std::to_string(record.epoch)) + ",\"nodeId\":" + quote(record.nodeId) + ",\"nodeEpoch\":" +
-      quote(std::to_string(record.nodeEpoch)) + ",\"released\":" + (released ? "true" : "false") + ",\"writtenAtUnixMs\":" +
+std::string hintJson(uint64_t epoch, const data::Member& owner, bool released) {
+  return "{\"epoch\":" + quote(std::to_string(epoch)) + ",\"nodeId\":" + quote(owner.nodeId) + ",\"nodeEpoch\":" +
+      quote(std::to_string(owner.nodeEpoch)) + ",\"released\":" + (released ? "true" : "false") + ",\"writtenAtUnixMs\":" +
       std::to_string(realClockUnixMs()) + "}";
 }
 std::optional<Hint> parseShardHint(const std::string& bytes) {
@@ -113,7 +113,7 @@ std::string shardReleasedKey(const std::string& namespaceId, uint32_t shard, uin
   return shardEpochKey(namespaceId, shard, epoch) + ".released";
 }
 std::string shardOwnerKey(const std::string& namespaceId, uint32_t shard) {
-  return "do/" + namespaceId + "/shards/" + std::to_string(shard) + "/owner";
+  return data::key(data::OwnerHint{{namespaceId, shard}});
 }
 
 std::string shardEpochJson(const ShardEpoch& record) {
@@ -315,13 +315,56 @@ ShardRoute DurableShards::forwardTo(const ShardEpoch& record, const std::string&
   return route;
 }
 
+std::string DurableShards::termNonce() { return randomHex(16); }
+
+kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<uint64_t> incoming) {
+  const auto mismatch = [] {
+    return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected shard is no longer held");
+  };
+  try {
+    if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
+    auto current = routes->current(key);
+    if (incoming && *incoming && *incoming != current) co_return mismatch();
+    if (current) {
+      ShardRoute local;
+      local.kind = ShardRoute::Kind::LOCAL;
+      local.nodeId = settings.nodeId;
+      local.nodeEpoch = ownEpoch();
+      local.epoch = local.dataEpoch = current;
+      local.source = "held";
+      co_return local;
+    }
+    if (!eligible()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "shard service unavailable");
+
+    // Local requests, designated forwards and idle takeover share one
+    // proposal. A cancelled first waiter must not erase a later waiter.
+    auto route = co_await routes->resolve(key);
+    if (route.kind == ShardRoute::Kind::LOCAL) {
+      if (!route.epoch || route.nodeEpoch != ownEpoch() || route.epoch != routes->current(key))
+        co_return mismatch();
+    } else if ((incoming || !eligible()) && route.kind == ShardRoute::Kind::FORWARD) {
+      co_return mismatch();
+    }
+    co_return route;
+  } catch (const kj::Exception& e) {
+    ++acquireFailures;
+    co_return ShardRoute::refuse(503, isStorageFailure(e) ? "STORAGE_UNAVAILABLE" : "DO_UNAVAILABLE",
+        "could not verify shard ownership");
+  }
+}
+
 kj::Promise<ShardRoute> DurableShards::route(std::string namespaceId, uint32_t shard, bool retry, std::string failedNode,
     bool designated) {
+  if (routes) co_return co_await registeredRoute({namespaceId, shard}, {});
   const Key key{namespaceId, shard};
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     if (membership.selfExpired || membership.identityTaken)
       co_return ShardRoute::refuse(503, "DO_OWNER_EXPIRED", "this node's membership expired: it holds no shard until it registers again");
+    if (!settings.processes) {
+      KJ_REQUIRE(bool(readOnly), "no read-only shard resolver");
+      co_return co_await readOnly(data::Shard{namespaceId, shard});
+    }
     if (auto found = held.find(key); found != held.end()) {
       if (draining()) co_return ShardRoute::refuse(503, "DO_OWNER_DRAINING", "this node, the shard's owner, is draining");
       ShardRoute route;
@@ -382,6 +425,8 @@ kj::Promise<ShardRoute> DurableShards::route(std::string namespaceId, uint32_t s
 }
 
 kj::Promise<ShardRoute> DurableShards::background(std::string namespaceId, uint32_t shard, uint32_t waitedMs) {
+  if (routes) co_return co_await registeredRoute({namespaceId, shard}, {});
+  if (!settings.processes) co_return co_await route(std::move(namespaceId), shard);
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     if (membership.selfExpired || membership.identityTaken)
@@ -403,6 +448,7 @@ uint32_t DurableShards::backgroundRank(const std::string& ns, uint32_t shard, co
 }
 
 kj::Promise<ShardRoute> DurableShards::accept(std::string namespaceId, uint32_t shard, uint64_t expectedEpoch, std::string fromNode) {
+  if (routes) co_return co_await registeredRoute({namespaceId, shard}, expectedEpoch);
   const Key key{namespaceId, shard};
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
@@ -446,6 +492,9 @@ kj::Promise<ShardRoute> DurableShards::accept(std::string namespaceId, uint32_t 
 }
 
 kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespaceId, uint32_t shard, bool viaHint, bool repairHint) {
+  // Bare hosting fixtures exercise the old channel without binding
+  // registered routes. Never let a forwarding-only node enter it.
+  KJ_REQUIRE(settings.processes && !routes, "legacy lookup outside an unbound host");
   Latest latest;
   std::optional<Hint> hint;
   if (viaHint) {
@@ -467,7 +516,7 @@ kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespa
         // A hint that names another owner than the epoch does: the epoch is the truth, and the hint is written again.
         if (hint->nodeId != record->nodeId || hint->nodeEpoch != record->nodeEpoch) {
           ++hintsRepaired;
-          writeHint(namespaceId, shard, *record, hint->released);
+          writeHint({namespaceId, shard}, record->epoch, {record->nodeId, record->nodeEpoch}, hint->released);
         }
         latest.record = std::move(record);
         latest.released = hint->released;
@@ -503,7 +552,7 @@ kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespa
   // The hint follows what the listing found when it was missing, unreadable or named another epoch.
   if (repairHint && (!hint || hint->epoch != newest || hint->nodeId != record->nodeId || hint->released != latest.released)) {
     if (viaHint) ++hintsRepaired;
-    writeHint(namespaceId, shard, *record, latest.released);
+    writeHint({namespaceId, shard}, record->epoch, {record->nodeId, record->nodeEpoch}, latest.released);
   }
   latest.record = std::move(record);
   // The recovery reader uses the original GET's store timestamp and applies
@@ -690,7 +739,7 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
              << ",\"attempts\":" << attempt << ",\"answerReadBack\":" << (created.readBack ? "true" : "false")
              << ",\"elapsedMs\":" << elapsed;
       log("acquired", namespaceId, shard, fields.str());
-      writeHint(namespaceId, shard, record, false);
+      writeHint({namespaceId, shard}, record.epoch, {record.nodeId, record.nodeEpoch}, false);
       if (shardTaken) shardTaken(namespaceId, shard, record.epoch, reason);
       ShardRoute route;
       route.kind = ShardRoute::Kind::LOCAL;
@@ -716,7 +765,7 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
       std::to_string(MAX_ACQUIRE_ATTEMPTS) + ")");
 }
 
-void DurableShards::writeHint(const std::string& namespaceId, uint32_t shard, const ShardEpoch& record, bool released) {
+void DurableShards::writeHint(const data::Shard& shard, uint64_t epoch, const data::Member& owner, bool released) {
   if (!store) return;
   tasks.add([](DurableShards& self, std::string key, std::string bytes) -> kj::Promise<void> {
     try {
@@ -726,7 +775,7 @@ void DurableShards::writeHint(const std::string& namespaceId, uint32_t shard, co
       ++self.hintFailures;
       std::cerr << "[do-shard] hint write failed node=" << self.settings.nodeId << " error=" << error.getDescription().cStr() << std::endl;
     }
-  }(*this, shardOwnerKey(namespaceId, shard), hintJson(record, released)));
+  }(*this, data::key(data::OwnerHint{shard}), hintJson(epoch, owner, released)));
 }
 
 void DurableShards::confirmed(const std::string& namespaceId, uint32_t shard, uint64_t epoch) {
@@ -740,6 +789,7 @@ void DurableShards::refusedBy(const std::string& namespaceId, uint32_t shard, co
 
 void DurableShards::restartForwardAccepted(const std::string& namespaceId, uint32_t shard,
     const std::string& nodeId, uint64_t nodeEpoch) {
+  if (routes || !settings.processes) return;
   if (!refreshingRestarts.insert({namespaceId, shard}).second) return;
   tasks.add(refreshRestartForward(namespaceId, shard, nodeId, nodeEpoch).catch_([](kj::Exception&&) {}));
 }
@@ -777,6 +827,7 @@ uint64_t DurableShards::knownShardEpoch(const std::string& namespaceId, uint32_t
   const Key key{namespaceId, shard};
   uint64_t epoch = 0;
   if (auto fence = ownerFenceThrough.find(key); fence != ownerFenceThrough.end()) epoch = fence->second + 1;
+  if (routes) return std::max(epoch, routes->current(key));
   auto own = held.find(key);
   if (own != held.end()) epoch = std::max(epoch, own->second.epoch);
   auto known = cache.find(key);
@@ -788,6 +839,7 @@ void DurableShards::fenceOwner(const std::string& namespaceId, uint32_t shard, u
   const Key key{namespaceId, shard};
   auto& fence = ownerFenceThrough[key];fence = std::max(fence, through);
   uint64_t gone = 0;
+  if (routes) routes->fence(key, through);
   if (auto own = held.find(key); own != held.end() && own->second.epoch <= fence) {
     gone = own->second.epoch;
     held.erase(own);
@@ -805,6 +857,7 @@ void DurableShards::onShardTaken(
 
 uint32_t DurableShards::dropAll(const std::string& reason) {
   const auto count = static_cast<uint32_t>(held.size());
+  if (routes) routes->drop();
   if (shardGone) {
     for (const auto& [key, entry] : held) shardGone(key.first, key.second, entry.epoch, reason);
   }
@@ -846,6 +899,26 @@ kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMo
     lastRelease = result.json();
     co_return result;
   }
+  if (routes) {
+    result.shards = static_cast<uint32_t>(held.size());
+    auto remaining = deadlineMonotonicMs - monotonicTimeMs();
+    if (remaining > 0) {
+      try {
+        co_await timer.timeoutAfter(int64_t(remaining * 1000) * kj::MICROSECONDS,
+            routes->maintain(deadlineMonotonicMs, result));
+      } catch (const kj::Exception& e) {
+        KJ_LOG(WARNING, "registered shard departure incomplete", e);
+      }
+    }
+    result.failed = result.shards - result.written;
+    releases += result.written;
+    releaseFailures += result.failed;
+    dropAll("maintenance");
+    result.elapsedMs = monotonicMs(timer) - started;
+    result.atUnixMs = realClockUnixMs();
+    lastRelease = result.json();
+    co_return result;
+  }
   std::vector<std::pair<Key, Held>> items(held.begin(), held.end());
   result.shards = static_cast<uint32_t>(items.size());
   auto one = [](DurableShards& self, Key key, Held entry) -> kj::Promise<bool> {
@@ -858,9 +931,8 @@ kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMo
           ",\"shard\":" + std::to_string(key.second) + ",\"epoch\":" + quote(std::to_string(entry.epoch)) + ",\"nodeId\":" +
           quote(self.settings.nodeId) + ",\"nodeEpoch\":" + quote(std::to_string(entry.nodeEpoch)) + ",\"releasedAtUnixMs\":" +
           std::to_string(at) + ",\"reason\":\"drain\"}");
-      ShardEpoch record;
-      record.epoch = entry.epoch; record.nodeId = self.settings.nodeId; record.nodeEpoch = entry.nodeEpoch;
-      co_await self.store->put(shardOwnerKey(key.first, key.second), hintJson(record, true));
+      co_await self.store->put(shardOwnerKey(key.first, key.second),
+          hintJson(entry.epoch, {self.settings.nodeId, entry.nodeEpoch}, true));
       ++self.hintsWritten;
     } catch (const kj::Exception& exception) {
       ok = false;

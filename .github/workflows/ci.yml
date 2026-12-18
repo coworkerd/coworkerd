@@ -1,7 +1,11 @@
 name: CI
 
+# A pull request is checked on request, not on a push: adding the `run-ci` label starts one run on the current head,
+# and the run takes the label off again. CONTRIBUTING.md says when to ask for one. `main` is checked after a merge;
+# when several merges land while one run is under way, the next run checks the newest of them.
 on:
   pull_request:
+    types: [labeled]
   push:
     branches: [main]
 
@@ -9,23 +13,44 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Any other label starts a run in which every job is skipped. It gets a group of its own, so that it neither cancels
+  # a requested run of the same pull request nor waits behind one. The last job says why such a run must not carry
+  # the name of the required check.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && format('-other-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   WRANGLER_SEND_METRICS: 'false'
 
 jobs:
-  changes:
-    # A pull request that changes only documents skips the builds and the cluster and runs the document check.
-    # A pull request that changes only modules of 0.7 that nothing calls yet (and documents) runs the builds and the
-    # unit tests and skips the cluster: its own tests decide. Each cut-over pull request of 0.7 removes the
-    # directories it wires in from the "modules" case below, so that from then on they run the cluster again.
-    name: Changed paths
+  request-taken:
+    # Adding the label asks for one run. Taking it off here makes the next request the same act.
+    name: Take the request label off
+    if: github.event_name == 'pull_request' && github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      pull-requests: read
+      pull-requests: write
+    steps:
+      - name: Remove the label
+        # The token of a pull request from a fork cannot write. A maintainer takes the label off there.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/run-ci"
+
+  changes:
+    # A pull request that changes only documents skips the builds and the cluster and runs the document check.
+    # A part of a larger pull request (its base is that pull request's branch, not main) runs the Linux build and the
+    # unit tests only. The cluster and the macOS build run for the pull request it belongs to, before that reaches main.
+    # The result of a part is reported under a name of its own (see the last job), so it cannot count for main.
+    name: Changed paths
+    # Every other job needs this one, so a run that another label started does nothing.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       code: ${{ steps.files.outputs.code }}
     steps:
@@ -34,10 +59,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          # The same expression decides the macOS job and the name of the last job.
+          PART: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' }}
+          REQUESTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          # Every job of the run checks out one commit: the merge of the requested head into its base as the base was
+          # at the request. The files are read from that commit, against its first parent, and from nothing that can
+          # change afterwards, so a later push or another base cannot give the run the list of another revision.
+          # Anything unexpected runs every check.
           code=true
+          commit="repos/${{ github.repository }}/commits/${{ github.sha }}"
           if [[ "${{ github.event_name }}" == pull_request ]] &&
-             files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[] | [.filename, (.previous_filename // .filename)] | @tsv') &&
+             [[ $(gh api "$commit" --jq '"\(.parents | length) \(.parents[1].sha)"') == "2 $REQUESTED_HEAD" ]] &&
+             files=$(gh api "$commit" --paginate --jq '.files[] | [.filename, (.previous_filename // .filename)] | @tsv') &&
              [[ -n "$files" && $(wc -l <<< "$files") -eq "$CHANGED_FILES" ]]; then
             code=false
             # A renamed file counts under both of its names.
@@ -47,11 +81,13 @@ jobs:
                   # A cluster case compares this page with the product.
                   docs/guide/compat.md) code=true; break 2 ;;
                   docs/*|*.md) ;;
-                  node/data/*|common/state/*|apiserver/state/*|node/catalog/*) code=modules ;;
                   *) code=true; break 2 ;;
                 esac
               done
             done <<< "$files"
+          fi
+          if [[ "$PART" == true && "$code" == true ]]; then
+            code=modules
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
@@ -60,7 +96,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    # The unit and component tests take 27 to 41 minutes and the routing check
+    # another 13; at 55 a slow runner was cut off inside the last step.
+    timeout-minutes: 80
     env:
       CC: clang-19
       CXX: clang++-19
@@ -88,7 +126,7 @@ jobs:
       - name: Test syscall trace parsing and cluster diagnostics
         run: |
           python3 scripts/test-syscall-trace.py
-          node --test tests/cluster/seccomp-audit.test.mjs tests/cluster/cowctl-deploy-diagnostics.test.mjs tests/cluster/image-cleanup.test.mjs tests/cluster/storage-restart.test.mjs
+          node --test tests/cluster/seccomp-audit.test.mjs tests/cluster/cowctl-deploy-diagnostics.test.mjs tests/cluster/image-cleanup.test.mjs tests/cluster/storage-restart.test.mjs tests/cluster/bucket-fill.test.mjs tests/cluster/storage/format-probe.test.mjs
       - name: Test kernel archive verification
         run: python3 scripts/test-kernel-artifacts.py
       - name: Verify workerd commit and tree against the fork
@@ -252,7 +290,7 @@ jobs:
   macos-build-and-unit-tests:
     name: Build and unit tests (macos-arm64)
     needs: changes
-    if: needs.changes.outputs.code != 'false'
+    if: needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || github.base_ref == 'main')
     runs-on: macos-26
     timeout-minutes: 55
     env:
@@ -318,10 +356,17 @@ jobs:
           if-no-files-found: error
 
   linux-required:
-    # This name is the required status check in the main ruleset.
-    name: Build and unit tests (linux-x86_64)
+    # `Build and unit tests (linux-x86_64)` is the required status check in the main ruleset, and a ruleset reads a
+    # skipped check as a pass. A run that another label started skips this job too, so there it has another name:
+    # otherwise any label added after a failed run, or on a head that was never checked, would satisfy the ruleset.
+    # GitHub does not evaluate the name of a skipped job, so the list of checks shows the expression itself there.
+    # A part of a larger pull request has a third name. The ruleset reads the checks of the head commit, whatever base
+    # they ran against: under the required name, a part that passed without the cluster could have its base changed to
+    # main and merge there with no further run. With its own name the required check is missing at that head until a
+    # run is asked for against main.
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Not a requested run' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'Build and unit tests of a part (linux-x86_64)' || 'Build and unit tests (linux-x86_64)' }}
     needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -347,7 +392,7 @@ jobs:
         run: |
           printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
           test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
-      - name: Require a successful Linux build with unit tests for modules nothing calls yet
+      - name: Require a successful Linux build with unit tests where the cluster does not run
         if: needs.changes.outputs.code == 'modules'
         env:
           UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.7.0 (2026-12-18)
+
+0.7.0 has one purpose: the data model. The layout of the bucket is fixed with this release. Durable Object data
+moves to LTX files per database with shard ownership in terms, and tenant state moves to one directory per
+tenant that a node loads on demand. 0.7.0 starts on a fresh bucket and does not read or convert a 0.6 bucket.
+See the [0.7.0 release notes](docs/releases/0.7.0.md).
+
 - The Compose `storage` entrypoint now passes `-master.peers=none` to SeaweedFS,
   enabling single-master fast resume so restarting the bundled object store
   reopens S3 in a couple of seconds instead of waiting a 10–20 s Raft election

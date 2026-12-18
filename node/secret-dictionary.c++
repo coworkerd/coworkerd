@@ -2,6 +2,7 @@
 #include "log-cleaning.h"
 #include "support.h"
 
+#include <kj/debug.h>
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -25,7 +26,15 @@ std::string kib(size_t bytes) { return std::to_string((bytes + 1023) / 1024) + "
 
 SecretDictionary::SecretDictionary(Limits limits, Sink sink): limits(limits), sink(std::move(sink)) {}
 
-void SecretDictionary::setCurrent(std::map<std::string, std::set<std::string>> values) {
+void SecretDictionary::useCatalog(const Current& values) {
+  KJ_REQUIRE(!catalog && holders.empty(), "late secret catalog");
+  current.clear();
+  catalog = &values;
+  ++revision;
+}
+
+void SecretDictionary::setCurrent(Current values) {
+  KJ_REQUIRE(!catalog, "file secrets cannot replace a tenant catalog");
   if (values == current) return;
   current = std::move(values);
   ++revision;
@@ -38,10 +47,10 @@ bool SecretDictionary::holds(const std::string& value) const {
 }
 
 size_t SecretDictionary::earlierBytes(const std::string& tenant) const {
-  const auto now = current.find(tenant);
+  const auto now = currentView().find(tenant);
   size_t bytes = 0;
   for (auto at = held.lower_bound({tenant, std::string()}); at != held.end() && at->first.first == tenant; ++at)
-    if (now == current.end() || !now->second.contains(at->first.second)) bytes += at->second.bytes;
+    if (now == currentView().end() || !now->second.contains(at->first.second)) bytes += at->second.bytes;
   return bytes;
 }
 
@@ -55,8 +64,8 @@ size_t SecretDictionary::tenantBytes(const std::string& tenant) const {
 std::vector<std::string> SecretDictionary::earlierValues() const {
   std::vector<std::string> values;
   for (const auto& [pair, entry] : held) {
-    const auto now = current.find(pair.first);
-    if (now == current.end() || !now->second.contains(pair.second)) values.push_back(pair.second);
+    const auto now = currentView().find(pair.first);
+    if (now == currentView().end() || !now->second.contains(pair.second)) values.push_back(pair.second);
   }
   return values;
 }
@@ -95,20 +104,25 @@ bool SecretDictionary::hold(Holder& holder, const std::set<std::string>& values,
     return false;
   }
   holder.values.insert(added.begin(), added.end());
-  const auto now = current.find(holder.tenant);
+  const auto now = currentView().find(holder.tenant);
   if (std::any_of(added.begin(), added.end(), [&](const auto& value) {
-        return now == current.end() || !now->second.contains(value);
+        return now == currentView().end() || !now->second.contains(value);
       })) ++revision;
   return true;
 }
 
-// An admitted call is sent with the values current when its descriptor is
-// built: a reserved value that left the view is never sent, and goes at once.
-bool SecretDictionary::pruneReservation(Holder& holder) {
-  const auto now = current.find(holder.tenant);
+// File descriptors read current values at dispatch. A catalog request
+// already owns its values and can dispatch after replacement or eviction.
+// Keep each reservation through its last deadline and the output grace.
+// Sent descriptors have separate process-generation holds.
+bool SecretDictionary::pruneReservation(Holder& holder, double nowMs) {
+  const auto now = currentView().find(holder.tenant);
   bool pruned = false;
   for (auto value = holder.values.begin(); value != holder.values.end();) {
-    if (now != current.end() && now->second.contains(*value)) { ++value; continue; }
+    bool keep = catalog ?
+        nowMs < held.at({holder.tenant, *value}).reservedUntilMs + limits.graceMs :
+        now != currentView().end() && now->second.contains(*value);
+    if (keep) { ++value; continue; }
     unhold(holder.tenant, *value);
     value = holder.values.erase(value);
     pruned = true;
@@ -195,12 +209,12 @@ std::optional<std::string> SecretDictionary::capacityRefusal(const std::string& 
 // more calls: an isolate is evicted idleEvictMs after its last call, then the
 // grace passes. A process that names no isolates keeps them until it is replaced.
 std::string SecretDictionary::recovery(const std::string& tenant, double nowMs) const {
-  const auto now = current.find(tenant);
+  const auto now = currentView().find(tenant);
   double latest = nowMs;
   for (const auto& [key, holder] : holders) {
     if (holder.tenant != tenant) continue;
     const bool earlier = std::any_of(holder.values.begin(), holder.values.end(), [&](const auto& value) {
-      return now == current.end() || !now->second.contains(value);
+      return now == currentView().end() || !now->second.contains(value);
     });
     if (!earlier) continue;
     if (!holder.processId.empty() && (!holder.native || limits.idleEvictMs <= 0))
@@ -242,10 +256,17 @@ std::optional<std::string> SecretDictionary::admit(const std::string& tenant, co
   };
   auto& holder = holders[Key{tenant, std::string(), 0, std::string()}];
   holder.tenant = tenant;
-  if (pruneReservation(holder)) ++revision;
+  if (pruneReservation(holder, nowMs)) ++revision;
   if (!hold(holder, values, nowMs)) {
     if (holder.values.empty()) holders.erase(Key{tenant, std::string(), 0, std::string()});
     return full();
+  }
+  if (catalog) {
+    for (const auto& value : values) {
+      if (value.empty()) continue;
+      auto& deadline = held.at({tenant, value}).reservedUntilMs;
+      deadline = std::max(deadline, untilMs);
+    }
   }
   holder.untilMs = std::max(holder.untilMs, untilMs);
   holder.lastMs = nowMs;
@@ -285,7 +306,7 @@ void SecretDictionary::collect(double nowMs, const std::vector<Residents>& resid
   bool changed = false;
   for (auto at = holders.begin(); at != holders.end();) {
     auto& holder = at->second;
-    if (holder.processId.empty()) changed |= pruneReservation(holder);
+    if (holder.processId.empty()) changed |= pruneReservation(holder, nowMs);
     bool holding = nowMs < holder.untilMs && !holder.values.empty();
     if (!holder.processId.empty()) {
       // A generation that is gone holds nothing any more, whatever its calls' deadlines; its output still queued
@@ -328,9 +349,9 @@ void SecretDictionary::rotatePinned(double nowMs, const std::vector<Residents>& 
     std::map<std::string, std::set<std::string>> pinned;
     for (const auto& [key, holder] : holders) {
       if (holder.processId != generation.processId || holder.generation != generation.generation) continue;
-      const auto now = current.find(holder.tenant);
+      const auto now = currentView().find(holder.tenant);
       for (const auto& value : holder.values)
-        if (now == current.end() || !now->second.contains(value)) pinned[holder.tenant].insert(value);
+        if (now == currentView().end() || !now->second.contains(value)) pinned[holder.tenant].insert(value);
     }
     bool requested = !sink.rotate || rotated.contains({generation.processId, generation.generation});
     const auto last = lastRotationMs.find(generation.processId);
@@ -368,8 +389,8 @@ std::string SecretDictionary::json(double nowMs) const {
     row.tenant = pair.first;
     const auto bytes = entry.bytes;
     row.bytes += bytes;
-    const auto now = current.find(pair.first);
-    if (now == current.end() || !now->second.contains(pair.second)) row.earlier += bytes;
+    const auto now = currentView().find(pair.first);
+    if (now == currentView().end() || !now->second.contains(pair.second)) row.earlier += bytes;
   }
   for (const auto& [tenant, counts] : refusedByTenant) {
     auto& row = rows[tenant];

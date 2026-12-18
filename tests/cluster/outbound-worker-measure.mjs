@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
-import {eventually, request} from './cluster.mjs';
+import {request} from './cluster.mjs';
 
 const body = 'x'.repeat(256);
 export const outboundMeasureOptions = {
@@ -29,12 +29,10 @@ export async function outboundWorkerMeasure(cluster) {
   const platform = await cluster.tenant('outbound-measure-policy');
   const customer = await cluster.tenant('outbound-measure-source');
   const patch = async (tenant, value) => {
-    await cluster.api(tenant.path, {method: 'PATCH', body: value});
-    const revision = BigInt((await cluster.api('/v1/status')).storage.tenantsRevision);
-    await eventually('measurement attachment revision', async () => {
-      assert.ok(BigInt((await cluster.state(node)).storage.appliedTenantsRevision) >= revision);
-    });
-    return String(revision);
+    const {revision, change} = await cluster.api(tenant.path, {method: 'PATCH', body: value});
+    // Consecutive measurement windows can intentionally select the same policy.
+    if (change !== null) await cluster.waitForChange(tenant.path, change);
+    return revision;
   };
   await patch(platform, {egress: {privateNetwork: true}});
   await patch(customer, {egress: {privateNetwork: true}});

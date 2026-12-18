@@ -1,6 +1,7 @@
 #pragma once
 
 #include "membership.h"
+#include "data/data-hooks.h"
 #include "object-store.h"
 
 #include <kj/async-io.h>
@@ -92,6 +93,19 @@ public:
       const MembershipView& membership, std::function<bool()> draining);
   ~DurableShards() noexcept(false);
 
+  // A node without durable children can only ask a hosting node to
+  // serve the current OPEN or to complete an acquisition.
+  void useReadOnlyRoutes(uint64_t format);
+
+  // Resolve on CONTROL before opening a term store. The grant and its
+  // pending operations belong to this shard service and end before it.
+  kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard);
+  void monitorRestored(std::unique_ptr<data::NodeGrant>, const data::TermRecord&);
+
+  // On CONTROL. Only a definite non-owner result before copying is empty.
+  kj::Promise<std::optional<int64_t>> restoreDatabase(catalog::CatalogSource&, data::RestoreWorkers&,
+      std::string tenant, std::string database, std::string destination, std::string operation);
+
   // Where a request to an object of shard `shard` goes, decided at the node where its caller runs. `retry`: the first
   // attempt went to `failedNode` and was refused, or could not be sent -- the shard is read from the store again (its
   // epochs listed) and its owner's liveness checked against the store. `designated`: the first attempt asked
@@ -128,6 +142,7 @@ public:
     std::string json() const;
   };
   kj::Promise<Released> releaseAll(double deadlineMonotonicMs);
+  bool registeredOwners() const { return bool(routes); }
 
   // What this node knows of a shard's current epoch -- from what it holds, its cache or the hint it last read, never
   // a read of its own; 0 when it knows nothing.
@@ -154,17 +169,42 @@ public:
   // Whether this node may hold shards ("" when it may): processes, the store's create-if-absent, the membership.
   std::string unavailable() const;
   uint64_t heldShardEpoch(const std::string& ns, uint32_t shard) const {
+    if (routes) return routes->current({ns, shard});
     auto it = held.find({ns, shard});return it == held.end() ? 0 : it->second.epoch;
   }
   size_t heldCount() const { return held.size(); }
-  bool holds(const std::string& namespaceId, uint32_t shard) const { return held.contains({namespaceId, shard}); }
+  bool holds(const std::string& namespaceId, uint32_t shard) const { return heldShardEpoch(namespaceId, shard) != 0; }
   // The state endpoint's section: the shards held, by namespace, the takeovers by reason, the releases, the refusals
   // by code, the forwarding, the cache and the store's work.
   std::string json() const;
 
 private:
+  friend class DurableLogPort;
+  friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
+  std::weak_ptr<data::NodeControl> dataControl;
   DurableRootGuard* rootGuard = nullptr;
   using Key = std::pair<std::string, uint32_t>;
+  // The data cutover installs this service once. Standalone placement
+  // targets do not link the node's log or storage implementations.
+  struct Routes {
+    virtual ~Routes() noexcept(false) = default;
+    virtual kj::Promise<ShardRoute> resolve(Key) = 0;
+    virtual kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant>) = 0;
+    virtual uint64_t current(const Key&) const = 0;
+    virtual void fence(const Key&, uint64_t through) = 0;
+    virtual void drop() = 0;
+    virtual kj::Promise<void> maintain(double deadline, Released&) = 0;
+    virtual void membersChanged() = 0;
+    virtual void monitor(const Key&, std::unique_ptr<data::NodeGrant>, const data::TermRecord&) = 0;
+    virtual void pendingWrite(const data::Shard&, uint64_t term) = 0;
+  };
+  struct Registered;
+  std::unique_ptr<Routes> routes;
+  std::function<kj::Promise<ShardRoute>(data::Shard)> readOnly;
+  std::set<std::string> restoring;
+  static std::string termNonce();
+  void useDataRoutes();
+  kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming);
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
     std::string reason;
@@ -206,7 +246,7 @@ private:
   kj::Promise<ShardRoute> acquireNow(std::string namespaceId, uint32_t shard, Latest latest, std::string reason, bool repairHint = true);
   kj::Promise<ShardRoute> waitForAtomic();
   void remember(const Key& key, const Latest& latest);
-  void writeHint(const std::string& namespaceId, uint32_t shard, const ShardEpoch& record, bool released);
+  void writeHint(const data::Shard& shard, uint64_t epoch, const data::Member& owner, bool released);
   ShardRoute forwardTo(const ShardEpoch& record, const std::string& source);
   kj::Promise<void> refreshRestartForward(std::string namespaceId, uint32_t shard, std::string nodeId, uint64_t nodeEpoch);
   void log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields);

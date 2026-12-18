@@ -1,4 +1,5 @@
 #include "tenant-store.h"
+#include "tenant-identity.h"
 
 #include "support.h"
 
@@ -79,14 +80,14 @@ const std::string host = "app.example";
 const RestorePosition sourcePoint{databaseRootId(std::string(64, 'd')), 0, 10, 16908839861277043643ull,
     "95aeb9a3b5838e489bc6203b4c4d5e71a00a105230144250f58acfdfc9ddfb1e"};
 CodeObject makeDefinition(const CodeObject& directory, std::string label = "v", bool assets = false,
-    std::string main = "entry") {
+    std::string main = "entry", std::string worker = "worker") {
   VersionDefinition version;
   version.compatibilityDate = "2025-01-01";
   version.versionId = label;
   version.mainModule = main;
   version.contentHash = directory.key.hash;
   version.assets = assets;
-  return definition(directory.key.tenantId, "worker", version);
+  return definition(directory.key.tenantId, worker, version);
 }
 
 const auto script = module("a", "test");
@@ -168,6 +169,8 @@ struct Storage final: TenantStorage {
   explicit Storage(Trace& io): io(io) {}
   std::function<void()> afterCreate, afterReadBytes;
   bool bareFalse = false, bothFlags = false;
+  bool useManifestCodec = false;
+  mutable unsigned manifestEncodes = 0;
   bool compatible = true, conditional = true, singleWriter = false;
   kj::Promise<void> checkWriter() override {
     co_await io.visit("writer check");
@@ -183,6 +186,7 @@ struct Storage final: TenantStorage {
   }
   // Object metadata lets the fake check the budget before decoding.
   uint64_t readLimit = 8 * 1024 * 1024;
+  uint64_t manifestReadBudget() const override { return readLimit; }
   std::map<std::string, uint64_t> lengths;
   void checkBudget(const ManifestKey& object) const {
     auto it = lengths.find(key(object));
@@ -204,13 +208,15 @@ struct Storage final: TenantStorage {
     auto it = history.find(k.revision.value());
     if (it == history.end()) co_return std::nullopt;
     checkBudget(k);
-    auto bytes = bytesOf(it->second);
+    auto bytes = useManifestCodec ? encodeManifest(it->second, {}) : bytesOf(it->second);
     StoredManifest stored{it->second, bytes, sha256Hex(bytes)};
     if (afterReadBytes && *k.revision == 2) afterReadBytes();
     co_return stored;
   }
   std::vector<uint64_t> starts;
   size_t pageSize = 100;
+  bool includeUnrelatedKeys = true;
+  size_t lastPageSize = 0;
   std::optional<uint64_t> cycleAfter;
   unsigned cyclePages = 0;
   kj::Promise<ObjectListingPage> listRevisions(std::string id, uint64_t after, std::string cursor) override {
@@ -232,8 +238,11 @@ struct Storage final: TenantStorage {
       if (it != history.end()) page.nextToken = std::to_string(n);
       else page.nextToken.clear();
     }
-    page.objects.push_back({key(ManifestKey{"other", 1000})});
-    page.objects.push_back({key(ManifestKey{id, {}})});
+    if (includeUnrelatedKeys) {
+      page.objects.push_back({key(ManifestKey{"other", 1000})});
+      page.objects.push_back({key(ManifestKey{id, {}})});
+    }
+    lastPageSize = page.objects.size();
     co_return page;
   }
   kj::Promise<TenantPage> list(std::string cursor, uint32_t limit) override {
@@ -298,6 +307,10 @@ struct Storage final: TenantStorage {
     return bytes;
   }
   std::string encode(const Manifest& m, ManifestLimits limits) const override {
+    if (useManifestCodec) {
+      ++manifestEncodes;
+      return TenantStorage::encode(m, limits);
+    }
     size_t total = 0;
     for (auto& [name, worker]: m.workers) {
       total += worker.versions.size();
@@ -310,7 +323,8 @@ struct Storage final: TenantStorage {
   std::vector<std::string> creates;
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {
     creates.push_back(bytes);
-    auto m = encoded.at(bytes);
+    auto m = useManifestCodec ? decodeManifest(bytes, k.tenantId, k.revision.value(), readLimit)
+                              : encoded.at(bytes);
     check(k.tenantId == m.tenantId && k.revision == m.revision, "wrong revision key");
     io.deliverLate = [&b = io.bucket, m] { b.history[m.tenantId].emplace(m.revision, m); };
     co_await io.visit(key(ManifestKey{m.tenantId, m.revision}), true);
@@ -326,7 +340,7 @@ struct Storage final: TenantStorage {
   }
 };
 
-struct Names final: NamespaceStore {
+struct Names: NamespaceStore {
   Trace& io;
   explicit Names(Trace& io): io(io) {}
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
@@ -470,8 +484,8 @@ struct Client {
     KJ_REQUIRE(std::holds_alternative<Manifest>(result), "late revision");
     co_return std::get<Manifest>(std::move(result));
   }
-  explicit Client(BucketFacts& bucket, std::string writer = writerId)
-      : io{bucket}, store(storage, namespaces, claims, changes, {writer, 1}, {8192, 2, 3}, graph) {}
+  explicit Client(BucketFacts& bucket, std::string writer = writerId, uint64_t writeLimit = 8192)
+      : io{bucket}, store(storage, namespaces, claims, changes, {writer, 1}, {writeLimit, 2, 3}, graph) {}
 };
 
 void reads(kj::WaitScope& wait) {
@@ -1182,6 +1196,7 @@ void receiptTransitions(kj::WaitScope& wait) {
     auto& db = r.manifest.databases.at("target");
     db.status = "active";
     db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+    db.restoredAtUnixMs = 100;
     return r;
   };
   // Neither activation nor a later edit may drop or replace the proof.
@@ -1198,8 +1213,14 @@ void receiptTransitions(kj::WaitScope& wait) {
     if (!activated) c.commit("a", activate).wait(wait);
   }
   auto next = c.commit("a", append("note")).wait(wait);
-  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent,
-      "lost the receipt on an unrelated edit");
+  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent &&
+      next.databases.at("target").restoredAtUnixMs == 100u, "lost the receipt on an unrelated edit");
+  // Nor may a later edit move the restore time recorded with it (decision 136).
+  fails(c.commit("a", [](const Manifest& base) {
+    auto r = append("note")(base);
+    r.manifest.databases.at("target").restoredAtUnixMs = 99;
+    return r;
+  }), wait);
   // The first draw is already the seeded destination. A registration
   // collision must not mask acceptance of a fabricated receipt.
   b.ids = 1;
@@ -1220,6 +1241,7 @@ void receiptTransitions(kj::WaitScope& wait) {
     auto& db = r.manifest.databases.at("target");
     db.status = "deleting";
     db.restoreReceipt.reset();
+    db.restoredAtUnixMs.reset();
     return r;
   }).wait(wait);
   check(deleted.revision == 4 && !deleted.databases.at("target").restoreReceipt,
@@ -1331,6 +1353,18 @@ void tenantDeletion(kj::WaitScope& wait) {
   b.seed(m);
   Client c(b);
   c.commit("a", erase).wait(wait);
+  // The tenant mark covers step 1 only. Step 5 still needs evidence
+  // for the exact registration, even while the entry reads active.
+  std::optional<Publication> premature;
+  auto record = b.namespaces.at(nsId);
+  fails(c.store.removeAfterPurge(record, premature), wait);
+  auto other = b;
+  other.deletedNamespaces.insert(nsId);
+  Client mismatch(other);
+  ++record.createdUnixMs;
+  fails(mismatch.store.removeAfterPurge(record, premature), wait);
+  check(!premature && b.history.at("a").size() == 2 && other.history.at("a").size() == 2,
+      "tenant mark bypassed namespace evidence");
   auto marked = c.commit("a", [](auto& base) {
     Revision r{base};
     r.manifest.databases.at("old").status = "deleting";
@@ -1770,6 +1804,468 @@ void restoreAfterCommit(kj::WaitScope& wait) {
   check(b.content.size() == 3, "post-commit check missed a staged module");
 }
 
+// Use the wire sizes of a GCM nonce and tag. This fake never decrypts.
+SealedSecret sealed(std::string bytes) {
+  return {std::string(12, 'a'), {json::base64(std::string(12, 'n')), json::base64(bytes + std::string(16, 't')), 1}};
+}
+
+Edit addSecret(std::string name) {
+  return [name](const Manifest& m) {
+    Revision r{m};
+    r.manifest.workers["w"].secrets[name] = sealed("α");
+    return r;
+  };
+}
+
+void checkRefusal(const kj::Exception& error, unsigned status, const std::string& reason) {
+  auto refusal = tenantRefusal(error);
+  check(refusal && refusal->status == status && refusal->reason == reason &&
+      refusal->code == (status == 422 ? "QUOTA_EXCEEDED" : "MANIFEST_TOO_LARGE"), "expected " + reason +
+      ", got " + (refusal ? refusal->reason : error.getDescription().cStr()));
+}
+
+void budgets(kj::WaitScope& wait) {
+  auto m = initial("a", 9);
+  check(m.quotas.secretBytes == 2 * 1024 * 1024 && m.quotas.secrets == 1000 &&
+      ManifestLimits{}.encodedBytes == 8 * 1024 * 1024, "tenant defaults");
+  m.quotas.secrets = 2;
+  m.quotas.secretBytes = 59;
+  m.workers["old"].secrets["OLD"] = sealed("a");
+  m = addSecret("NEW")(m).manifest;
+  check(sealedBytes(m.workers.at("w").secrets.at("NEW")) == 30, "charge UTF-8 and seal overhead");
+  auto accepted = encodeTenantWrite(m, {});
+  BucketFacts backing;
+  Client tool(backing);
+  check(tool.storage.TenantStorage::encode(m, {}) == accepted, "storage and tool encoded different revisions");
+  auto refused = [](const Manifest& m, ManifestLimits limits, unsigned status, std::string reason) {
+    try {
+      encodeTenantWrite(m, limits);
+      throw std::runtime_error("accepted over-limit tool write");
+    } catch (const kj::Exception& e) {
+      checkRefusal(e, status, reason);
+    }
+  };
+  --m.quotas.secrets;
+  refused(m, {}, 422, "secrets: attempted 2, limit 1");
+  ++m.quotas.secrets;
+  --m.quotas.secretBytes;
+  refused(m, {}, 422, "secretBytes: attempted 59, limit 58");
+  ++m.quotas.secretBytes;
+  check(encodeTenantWrite(m, {}) == accepted, "lost exact fit");
+  m.note = std::string(5000, '"');
+  auto size = encodeManifest(m, {}).size();
+  auto mark = m;
+  markTenantDeleting(mark);
+  ++mark.revision;
+  auto required = encodeManifest(mark, {}).size();
+  check(required == size + 3, "deletion status and revision width");
+  check(encodeTenantWrite(m, {required}).size() == size &&
+      encodeTenantWrite(mark, {required}).size() == required, "rejected exact deletion fit");
+  refused(m, {required - 1}, 413, "deleting manifest bytes: attempted " + std::to_string(required) +
+      ", limit " + std::to_string(required - 1));
+  auto claimed = m;
+  claimed.hostnames[host] = {"request", 1};
+  auto claimedSize = encodeManifest(claimed, {}).size();
+  check(encodeTenantWrite(claimed, {claimedSize}).size() == claimedSize,
+      "reserved released hostnames in the deletion revision");
+  auto system = initial("default", 9);
+  auto systemSize = encodeManifest(system, {}).size();
+  check(encodeTenantWrite(system, {systemSize}).size() == systemSize,
+      "reserved a deletion for the permanent system tenant");
+  markTenantDeleting(system);
+  try {
+    encodeTenantWrite(system, {});
+    throw std::runtime_error("tool accepted deletion of the system tenant");
+  } catch (const kj::Exception&) {}
+  auto last = initial("a", UINT64_MAX);
+  try {
+    encodeTenantWrite(last, {});
+    throw std::runtime_error("deletion revision wrapped around");
+  } catch (const kj::Exception&) {}
+  markTenantDeleting(last);
+  check(encodeTenantWrite(last, {}) == encodeManifest(last, {}), "reserved a second deletion");
+  auto first = initial("a");
+  first.deletion = R"({"steps":[]})";
+  auto initialSize = encodeManifest(first, {}).size();
+  refused(first, {initialSize}, 413, "deleting manifest bytes: attempted " + std::to_string(initialSize + 2) +
+      ", limit " + std::to_string(initialSize));
+  ++m.revision;
+  refused(m, {size}, 413, "manifest bytes: attempted " + std::to_string(size + 1) +
+      ", limit " + std::to_string(size));
+
+  BucketFacts b;
+  m.note.reset();
+  b.seed(m);
+  Client c(b);
+  auto replace = [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers["w"].secrets["NEW"] = sealed("xy");
+    return r;
+  };
+  auto previous = c.commit("a", replace).wait(wait);
+  auto larger = [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers["w"].secrets["NEW"] = sealed("xyz");
+    return r;
+  };
+  checkRefusal(fails(c.commit("a", larger), wait), 422, "secretBytes: attempted 60, limit 59");
+  check(c.store.read("a").wait(wait) == previous, "refusal changed previous revision");
+  c.commit("a", [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers.at("old").secrets.clear();
+    return r;
+  }).wait(wait);
+  check(c.commit("a", larger).wait(wait).revision == previous.revision + 2, "removal did not credit bytes");
+}
+
+// Exercise both deletion drivers and the real conditional writer. There
+// is no room for another status change after marking the tenant.
+void purgeAtReadBudget(kj::WaitScope& wait) {
+  struct Purge final: Names {
+    TenantStore& store;
+    std::string steps;
+    bool interrupt;
+    Purge(Client& c, TenantStore& store, bool interrupt): Names(c.io), store(store), interrupt(interrupt) {}
+
+    kj::Promise<bool> permanentlyDeleted(std::string id) override { co_return io.bucket.deleted.contains(id); }
+    kj::Promise<void> markDeleting(NamespaceRegistration r) override {
+      std::optional<Publication> attempt;
+      auto result = co_await store.commit(r.tenantId, [r](const Manifest& m) -> std::optional<Revision> {
+        const ManifestNamespace& entry = r.kind == NamespaceRegistration::DATABASE
+            ? m.databases.at("name")
+            : m.workers.at("w").namespaces.at("name");
+        KJ_REQUIRE(entry.id == r.namespaceId && entry.shards == r.shards && entry.status == "active");
+        KJ_REQUIRE(m.status == "deleting");
+        return std::nullopt;  // The tenant already covered §9 step 1.
+      }, attempt);
+      KJ_REQUIRE(std::get<Manifest>(result).revision == 10);
+      steps += "check ";
+    }
+    kj::Promise<void> markDeletedOnce(NamespaceDeletion mark) override {
+      io.bucket.deletedNamespaces.insert(mark.namespaceId);
+      steps += "mark ";
+      co_return;
+    }
+    kj::Promise<void> announceDeletion(NamespaceRegistration) override { steps += "announce "; co_return; }
+    kj::Promise<void> stopServing(NamespaceRegistration) override { steps += "stop "; co_return; }
+    kj::Promise<void> abortUploads(std::string) override { steps += "abort "; co_return; }
+    kj::Promise<void> purgeData(std::string) override {
+      KJ_REQUIRE(!std::exchange(interrupt, false), "interrupted purge");
+      steps += "purge ";
+      co_return;
+    }
+    kj::Promise<void> removeFromManifest(NamespaceRegistration r) override {
+      std::optional<Publication> attempt;
+      auto result = co_await store.removeAfterPurge(r, attempt);
+      KJ_REQUIRE(std::get<Manifest>(result).revision == 11);
+      steps += "release ";
+    }
+  };
+
+  struct Registry final: TenantRegistry {
+    Purge& purge;
+    explicit Registry(Purge& purge): purge(purge) {}
+    kj::Promise<std::optional<TenantRegistration>> registration(std::string id) override {
+      co_return TenantRegistration{id, 1};
+    }
+    kj::Promise<std::optional<TenantDeletion>> deletion(std::string id) override {
+      if (!purge.io.bucket.deleted.contains(id)) co_return std::nullopt;
+      co_return TenantDeletion{id, 20};
+    }
+    kj::Promise<unsigned> successors(std::string id, uint64_t after) override {
+      co_return purge.io.bucket.history.at(id).rbegin()->first > after ? 1u : 0u;
+    }
+    kj::Promise<void> markDeleting(std::string id) override {
+      std::optional<Publication> attempt;
+      auto result = co_await purge.store.commit(id, [](const Manifest& base) -> std::optional<Revision> {
+        if (base.status == "deleting") return std::nullopt;
+        Revision edit{base};
+        markTenantDeleting(edit.manifest);
+        return edit;
+      }, attempt);
+      KJ_REQUIRE(std::get<Manifest>(result).status == "deleting");
+    }
+    kj::Promise<void> deleteNamespaces(std::string) override {
+      co_await deleteNamespace(purge, purge.io.bucket.namespaces.at(nsId), 20);
+    }
+    kj::Promise<void> removeCredentials(std::string) override { purge.steps += "credentials "; co_return; }
+    kj::Promise<void> markDeletedOnce(TenantDeletion mark) override {
+      purge.io.bucket.deleted.insert(mark.tenantId);
+      purge.steps += "permanent ";
+      co_return;
+    }
+    kj::Promise<void> removeDirectory(std::string) override { purge.steps += "directory"; co_return; }
+    kj::Promise<bool> registerOnce(TenantRegistration) override { KJ_UNREACHABLE; }
+    kj::Promise<bool> initialManifest(std::string, InitialState) override { KJ_UNREACHABLE; }
+    kj::Promise<std::optional<bool>> readInitialManifest(std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<void> publish(ManifestKey) override { KJ_UNREACHABLE; }
+    kj::Promise<DeletedTenantPage> listDeleted(std::string, uint32_t) override { KJ_UNREACHABLE; }
+    kj::Promise<TenantNamespacePage> listNamespaces(std::string, uint32_t) override { KJ_UNREACHABLE; }
+    kj::Promise<void> revisitNamespace(NamespaceRegistration) override { KJ_UNREACHABLE; }
+  };
+
+  for (bool database: {true, false}) {
+    for (bool lower: {false, true}) {
+      BucketFacts b;
+      auto base = initial("a", 9);
+      auto kind = database ? NamespaceRegistration::DATABASE : NamespaceRegistration::CLASS;
+      b.namespaces[nsId] = {nsId, "a", kind, 1024, 8};
+      if (database) {
+        base.databases["name"] = {{nsId, 1, "active", 1024}, {}};
+      } else {
+        base.workers["w"].namespaces["name"] = {nsId, 1, "active", 1024};
+        base.workers["w"].routes = {{"*", "/a"}, {"*", "/b"}};
+      }
+      base.note = "";
+      base.note->assign(8189 - encodeManifest(base, {}).size(), 'x');
+      check(encodeTenantWrite(base, {8192}).size() == 8189, "missing deletion reservation");
+      b.seed(base);
+      Client c(b);
+      c.storage.useManifestCodec = true;
+      c.storage.readLimit = 8192;
+      auto limits = lower ? ManifestLimits{4096, 1, 1} : ManifestLimits{8192};
+      TenantStore store(c.storage, c.namespaces, c.claims, c.changes, {writerId, 1}, limits, c.graph);
+      Purge purge(c, store, lower);
+      Registry registry(purge);
+      if (lower) {
+        fails(deleteTenant(registry, "a", 20), wait);
+        check(purge.steps == "check mark announce stop abort " && b.deleted.empty() &&
+            c.storage.creates.size() == 1, "interruption lost the mapping or credentials");
+        purge.steps.clear();
+      }
+      deleteTenant(registry, "a", 20).wait(wait);
+      check(c.storage.creates.size() == 2 && c.storage.creates.front().size() == 8192,
+          "purge required another manifest write");
+      auto extra = decodeManifest(c.storage.creates.front(), "a", 10, 8192);
+      ++extra.revision;
+      if (database) extra.databases.at("name").status = "deleting";
+      else extra.workers.at("w").namespaces.at("name").status = "deleting";
+      check(encodedManifestSize(extra) == 8194, "individual mapping mark unexpectedly fit");
+
+      auto released = decodeManifest(c.storage.creates.back(), "a", 11, 8192);
+      auto expected = base;
+      markTenantDeleting(expected);
+      expected.revision = 11;
+      expected.writer = released.writer;
+      expected.computation = released.computation;
+      if (database) expected.databases.clear();
+      else expected.workers.at("w").namespaces.clear();
+      std::string prefix = lower ? "" : "check mark ";
+      check(released == expected && b.deleted.contains("a") &&
+          purge.steps == prefix + "announce stop abort purge release credentials permanent directory",
+          "tenant deletion changed retained fields or skipped a purge step");
+    }
+  }
+}
+
+void loweredDeletionBudget(kj::WaitScope& wait) {
+  auto base = initial("a", 9);
+  base.updatedAtUnixMs = 1;
+  base.deletion = R"({"steps":[]})";
+  base.workers["w"].secrets["VALUE"] = sealed("abc");
+  base.note = "";
+  base.note->assign(8189 - encodeManifest(base, {}).size(), 'x');
+  check(encodeTenantWrite(base, {8192}).size() == 8189, "previous write did not reserve the mark");
+  auto mark = [](const Manifest& m) {
+    Revision edit{m};
+    markTenantDeleting(edit.manifest);
+    return edit;
+  };
+  BucketFacts b;
+  b.seed(base);
+  Client c(b, writerId, 4096);
+  c.storage.useManifestCodec = true;
+  c.storage.readLimit = 8192;
+  checkRefusal(fails(c.commit("a", [](const Manifest& m) { return Revision{m}; }), wait),
+      413, "manifest bytes: attempted 8190, limit 4096");
+  // A timestamp change is allowed by the transition rules, but is not
+  // the exact first mark reserved on the original write.
+  checkRefusal(fails(c.commit("a", [&](const Manifest& m) {
+    auto r = mark(m);
+    ++r.manifest.updatedAtUnixMs;
+    return r;
+  }), wait), 413, "manifest bytes: attempted 8192, limit 4096");
+  check(c.storage.creates.empty() && c.store.read("a").wait(wait) == base, "ordinary limit bypass");
+
+  auto result = c.commit("a", mark).wait(wait);
+  auto expected = mark(base).manifest;
+  ++expected.revision;
+  expected.writer = result.writer;
+  expected.computation = result.computation;
+  check(result == expected && c.storage.creates.size() == 1 && c.storage.creates[0].size() == 8192 &&
+      b.hints.at("a") == 10 && b.changes.size() == 1, "mark compacted or not published");
+  Client restarted(b, secondId, 4096);
+  restarted.storage.useManifestCodec = true;
+  restarted.storage.readLimit = 8192;
+  check(decodeManifest(c.storage.creates[0], "a", 10, 8192) == expected &&
+      restarted.store.read("a").wait(wait) == expected, "unreadable deletion mark after restart");
+  checkRefusal(fails(restarted.commit("a", mark), wait), 413, "manifest bytes: attempted 8192, limit 4096");
+  check(restarted.storage.creates.empty(), "later edit used first mark budget");
+
+  // The higher allowance belongs to one proposal, not to the writer.
+  auto other = base;
+  other.tenantId = "b";
+  b.seed(other);
+  checkRefusal(fails(c.commit("b", [](const Manifest& m) { return Revision{m}; }), wait),
+      413, "manifest bytes: attempted 8190, limit 4096");
+  check(c.storage.creates.size() == 1 && c.store.read("b").wait(wait) == other, "leaked read allowance");
+
+  // Lose the first PUT to a new active revision. Recompute the exact
+  // mark from the winner, including its note and the wider revision.
+  BucketFacts race;
+  auto earlier = base;
+  earlier.revision = 8;
+  earlier.note->front() = 'y';
+  race.seed(earlier);
+  Client retry(race, writerId, 4096);
+  retry.storage.useManifestCodec = true;
+  retry.storage.readLimit = 8192;
+  retry.io.before = [&](const Step& step) {
+    if (step.write && step.name == key(ManifestKey{"a", 9})) race.seed(base);
+  };
+  auto won = retry.commit("a", mark).wait(wait);
+  check(won.revision == 10 && won.note == base.note && won.status == "deleting" &&
+      retry.storage.creates.size() == 2 && retry.storage.creates[0].size() == 8191 &&
+      retry.storage.creates[1].size() == 8192, "lost deletion budget on conflict");
+
+  // A nonconforming historical writer filled the entire read budget.
+  BucketFacts bad;
+  base.note->append("xxx");
+  bad.seed(base);
+  Client limited(bad, writerId, 4096);
+  limited.storage.useManifestCodec = true;
+  limited.storage.readLimit = 8192;
+  checkRefusal(fails(limited.commit("a", mark), wait), 413,
+      "deleting manifest bytes (read budget): attempted 8195, limit 8192");
+  check(limited.storage.creates.empty() && limited.store.read("a").wait(wait) == base,
+      "mark above the read budget displaced a readable revision");
+}
+
+void versionAndRouteLimits(kj::WaitScope& wait) {
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client c(b);
+  c.storage.useManifestCodec = true;
+  auto previous = c.commit("a", [](const Manifest& base) {
+    auto r = addVersion(base);
+    auto second = makeDefinition(directory, "second");
+    r.manifest.workers.at("worker").versions["second"] = {second.key.hash, base.revision + 1};
+    r.content.push_back(second);
+    r.manifest.workers.at("worker").routes = {{"*", "/a"}, {"*", "/b"}};
+    r.manifest.workers["other"].routes = {{"*", "/c"}};
+    return r;
+  }).wait(wait);
+  auto refused = [&](Edit edit, const char* reason) {
+    checkRefusal(fails(c.commit("a", edit), wait), 422, reason);
+    check(c.store.read("a").wait(wait) == previous && c.storage.creates.size() == 1,
+        "count refusal changed retained versions or routes");
+    auto candidate = edit(previous).manifest;
+    ++candidate.revision;
+    try {
+      encodeTenantWrite(candidate, {8192, 2, 3});
+      throw std::runtime_error("tool accepted excessive version or route count");
+    } catch (const kj::Exception& e) {
+      checkRefusal(e, 422, reason);
+    }
+  };
+  refused([](const Manifest& base) {
+    Revision r{base};
+    r.manifest.quotas.versionsPerWorker = 1;
+    return r;
+  }, "versionsPerWorker: attempted 2, limit 1");
+  refused([](const Manifest& base) {
+    Revision r{base};
+    auto extra = makeDefinition(directory, "third", false, "entry", "other");
+    r.manifest.workers.at("other").versions["third"] = {extra.key.hash, base.revision + 1};
+    r.content.push_back(extra);
+    return r;
+  }, "versions: attempted 3, limit 2");
+  refused([](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers.at("other").routes.push_back({"*", "/d"});
+    r.manifest.workers["z"].routes.push_back({"*", "/e"});
+    return r;
+  }, "routes: attempted 5, limit 3");
+
+  // Lower each aggregate limit independently. Retaining the existing
+  // entries on the exact deletion mark is mandatory. No edit inherits it.
+  for (bool versions: {true, false}) {
+    auto retained = b;
+    Client lower(retained, secondId);
+    lower.storage.useManifestCodec = true;
+    auto limits = versions ? ManifestLimits{8192, 1, 3} : ManifestLimits{8192, 2, 2};
+    TenantStore store(lower.storage, lower.namespaces, lower.claims, lower.changes, {secondId, 1}, limits, lower.graph);
+    auto reason = versions ? "versions: attempted 2, limit 1" : "routes: attempted 3, limit 2";
+    auto mark = [](const Manifest& m) {
+      Revision r{m};
+      markTenantDeleting(r.manifest);
+      return r;
+    };
+    std::optional<Publication> attempt;
+    checkRefusal(fails(store.commit("a", [&](const Manifest& m) {
+      auto r = mark(m);
+      ++r.manifest.updatedAtUnixMs;
+      return r;
+    }, attempt), wait), 422, reason);
+    check(!attempt && lower.storage.creates.empty(), "ordinary edit bypassed reduced count limit");
+    auto result = std::get<Manifest>(store.commit("a", mark, attempt).wait(wait));
+    check(result.status == "deleting" && result.workers == previous.workers &&
+        decodeManifest(lower.storage.creates.at(0), "a", result.revision, 8192) == result,
+        "deletion after count reduction changed the retained inventory");
+    attempt.reset();
+    checkRefusal(fails(store.commit("a", mark, attempt), wait), 422, reason);
+    check(lower.storage.creates.size() == 1, "count exception leaked to a later edit");
+  }
+}
+
+void encodedRetry(kj::WaitScope& wait, bool successorOnly) {
+  // At revision 8 the first mark fits exactly. After a conflict the
+  // candidate still fits at 9, but its deletion would need revision 10.
+  // Also exercise the original candidate check against a legacy winner.
+  const uint64_t contested = successorOnly ? 8 : 9;
+  auto base = initial("a", contested - 1);
+  base.workers["w"].secrets["NEW"] = sealed("α");
+  base.note = "";
+  const size_t firstSize = successorOnly ? 8190 : 8189;
+  base.note->assign(firstSize - encodeManifest(base, {}).size(), 'x');
+  BucketFacts b;
+  b.seed(base);
+  Client c(b);
+  c.storage.useManifestCodec = true;
+  auto winner = base;
+  winner.revision = contested;
+  if (!successorOnly) winner.note->append("xxx");
+  auto winnerBytes = encodeManifest(winner, {});
+  check(winnerBytes.size() == (successorOnly ? 8190 : 8192), "unexpected winner size");
+  ManifestKey slot{"a", contested};
+  c.io.before = [&](const Step& step) {
+    if (step.write && step.name == key(slot)) b.history["a"].emplace(contested, winner);
+  };
+  unsigned edits = 0;
+  auto error = fails(c.commit("a", [&](const Manifest& m) {
+    ++edits;
+    return Revision{m};
+  }), wait);
+  const auto reason = successorOnly ? "deleting manifest bytes: attempted 8193, limit 8192"
+                                    : "manifest bytes: attempted 8193, limit 8192";
+  checkRefusal(error, 413, reason);
+  check(edits == 2 && c.storage.creates.size() == 1 && c.store.read("a").wait(wait) == winner,
+      "encoded limit retry changed the winner");
+  check(c.storage.manifestEncodes == 1, "over-budget retry escaped staging");
+  auto stored = c.storage.read(slot).wait(wait);
+  check(stored && stored->bytes == winnerBytes && c.storage.creates.front().size() == firstSize &&
+      decodeManifest(c.storage.creates.front(), "a", contested).workers == base.workers, "wrong conflict bytes");
+  // Staging rejects the retry first. Independently check the storage
+  // encoder with the same candidate and caller-supplied write limit.
+  ++winner.revision;
+  try {
+    c.storage.encode(winner, {8192});
+    throw std::runtime_error("storage encoder ignored write limit");
+  } catch (const kj::Exception& error) {
+    checkRefusal(error, 413, reason);
+  }
+}
+
 void conflicts(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
@@ -1785,10 +2281,10 @@ void conflicts(kj::WaitScope& wait) {
     }
   };
   unsigned calls = 0;
-  fails(c.commit("a", [&](auto& m) {
+  checkRefusal(fails(c.commit("a", [&](auto& m) {
     ++calls;
     return addVersion(m);
-  }), wait);
+  }), wait), 422, "versionsPerWorker: attempted 2, limit 1");
   check(calls == 2 && b.history["a"].size() == 2 && b.changes.empty(), "quota not checked after conflict");
 
   for (bool ours: {true, false}) {
@@ -1876,6 +2372,49 @@ void delayedClaims(kj::WaitScope& wait) {
       b.claims[host].at(1).number == "request", "retargeted delayed claim");
 }
 
+void deleteWithPendingClaim(kj::WaitScope& wait) {
+  for (bool occupied: {false, true}) {
+    BucketFacts b;
+    auto m = initial("red", 9);
+    m.hostnames[host] = {"pending", 1};
+    m.note = "";
+    m.note->assign(8192 - encodeManifest(m, {}).size(), 'x');
+    check(encodeTenantWrite(m, {8192}).size() == 8192, "active revision not at limit");
+    auto replacement = m;
+    replacement.hostnames[host] = {"another", 2};
+    ++replacement.revision;
+    check(encodedManifestSize(replacement) == 8193, "repair still fits");
+    b.seed(m);
+    b.seed(initial("blue"));
+    if (occupied) b.claims[host][1] = {host, "blue", "other", 1};
+    Client c(b, writerId, 4096);
+    c.storage.readLimit = 8192;
+    c.storage.useManifestCodec = true;
+    c.io.before = [&](const Step& step) {
+      // Repair cannot replace the losing pair at this limit. Even with
+      // a vacant slot, deletion must not acquire the name first.
+      check(!step.write || (step.name != manifestsPrefix("red") && step.name != hostnamePrefix(host)),
+          "deletion attempted a hostname repair");
+      if (!occupied || !step.write || step.name != key(ManifestKey{"red", 10})) return;
+      auto winner = m;
+      ++winner.revision;
+      winner.note->pop_back();
+      winner.hostnames[host].number = "changed";
+      b.seed(winner);
+    };
+    auto removed = c.commit("red", [](const Manifest& base) {
+      Revision edit{base};
+      markTenantDeleting(edit.manifest);
+      return edit;
+    }).wait(wait);
+    check(removed.status == "deleting" && removed.hostnames.empty() && removed.revision == (occupied ? 11 : 10) &&
+        removed.note == b.history.at("red").at(removed.revision - 1).note &&
+        b.claims[host].size() == (occupied ? 1 : 0) && (!occupied || b.claims[host].at(1).tenantId == "blue") &&
+        b.changes.size() == 1 && b.changes.begin()->second.claimedHostnames.empty(),
+        "deletion failed to withdraw only the current manifest's pending pairs");
+  }
+}
+
 void claimSlots(kj::WaitScope& wait) {
   for (bool occupied: {false, true}) {
     BucketFacts b;
@@ -1886,18 +2425,18 @@ void claimSlots(kj::WaitScope& wait) {
     b.claims[host][4] = {host, "b", "former", 4};
     if (occupied) b.claims[host][5] = {host, "b", "released", 5};
     Client c(b);
-    unsigned edits = 0;
-    auto result = c.commit("a", [&](const Manifest& base) {
-      if (++edits == 1) {
-        auto other = base;
-        ++other.revision;
-        other.note = "other";
-        b.seed(other);
-      }
-      return append(" edit")(base);
-    }).wait(wait);
+    // Race the first ordinary PUT after repair, independently of when
+    // the store computes the edit on the pending pair.
+    c.io.before = [&](const Step& step) {
+      if (!step.write || step.name != key(ManifestKey{"a", occupied ? 3u : 2u})) return;
+      auto other = b.history.at("a").rbegin()->second;
+      ++other.revision;
+      other.note = "other";
+      b.seed(other);
+    };
+    auto result = c.commit("a", append(" edit")).wait(wait);
     auto pair = result.hostnames.at(host);
-    check(edits == 2 && result.note == "other edit" && pair.sequence == (occupied ? 6 : 5) &&
+    check(c.storage.creates.size() == 2 && result.note == "other edit" && pair.sequence == (occupied ? 6 : 5) &&
         (pair.number != "pending") == occupied && ownsHostname(b.claims.at(host).at(pair.sequence), result) &&
         c.io.count(key(HostnameKey{host, 5})) > 0, "lost the intended claim slot across repair or recomputation");
     if (occupied) {
@@ -2102,7 +2641,7 @@ void claimRaces(kj::WaitScope& wait) {
 // pending steps commute, sleeping the first until a conflicting step of
 // the second avoids replaying equivalent permutations of independent I/O.
 // Every prefix is reconstructed with fresh clients, including their edits.
-enum class Race { SAME, DIFFERENT, DELETE_TENANT };
+enum class Race { SAME, DIFFERENT, DELETE_TENANT, LAST_BYTES };
 
 kj::Promise<Manifest> erase(Client& c) {
   auto m = co_await c.commit("a", [](auto& base) {
@@ -2118,17 +2657,62 @@ kj::Promise<Manifest> erase(Client& c) {
   co_return m;
 }
 
-size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "", bool sleeping = false) {
+// The winning revision and its successor both disappear. The delayed
+// conditional create really succeeds at the old number, so no successor
+// count or collision can substitute for the final permanent mark read.
+void createAfterPurge(kj::WaitScope& wait, bool extraKeys) {
   BucketFacts b;
   b.seed(initial("a"));
+  Client slow(b), other(b, secondId);
+  slow.io.paused = true;
+  std::optional<Publication> attempt;
+  auto add = slow.store.commit("a", [](const Manifest& base) {
+    Revision edit{base};
+    edit.manifest.hostnames[host] = {"late", 0};
+    edit.claims.push_back({host, "a", "late", 0});
+    return edit;
+  }, attempt);
+  for (;;) {
+    check(!add.poll(wait), "add finished before manifest dispatch");
+    auto& step = slow.io.steps.back();
+    if (step.write && step.name == key(ManifestKey{"a", 2})) break;
+    slow.io.resume();
+  }
+  check(other.commit("a", append("winner")).wait(wait).revision == 2 &&
+      erase(other).wait(wait).revision == 3 && b.deleted.contains("a") &&
+      !b.history.contains("a") && !b.hints.contains("a"), "missing competing commit or purge");
+  auto changes = b.changes.size();
+  // Exercise both a truly empty final page and one with no successors
+  // after the unrelated keys are filtered out.
+  slow.storage.includeUnrelatedKeys = extraKeys;
+  slow.io.paused = false;
+  slow.io.resume();
+  auto error = fails(kj::mv(add), wait);
+  auto& history = b.history.at("a");
+  check(history.size() == 1 && history.at(2).hostnames.at(host) == HostnamePair{"late", 1} &&
+      slow.storage.starts == std::vector<uint64_t>{1, 2} &&
+      slow.storage.lastPageSize == (extraKeys ? 2u : 0u) &&
+      slow.io.steps.back().name == key(TenantIdKey{"a", true}) &&
+      attempt && !attempt->confirmed && !isWriteOutcomeUnknown(error),
+      "late create did not fail at the mark after the empty listing");
+  check(b.claims[host].empty() && slow.claims.published.empty() && !b.hints.contains("a") &&
+      b.changes.size() == changes && !other.store.read("a").wait(wait), "published after tenant deletion");
+}
+
+size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "", bool sleeping = false) {
+  BucketFacts b;
+  auto initialA = initial("a");
+  if (race == Race::LAST_BYTES) initialA.quotas.secretBytes = 30;
+  b.seed(initialA);
   b.seed(initial("b"));
   Client x(b, writerId), y(b, secondId);
   x.io.paused = y.io.paused = true;
-  auto first = x.commit("a", [](const Manifest& base) {
+  auto first = race == Race::LAST_BYTES ? x.commit("a", addSecret("X")) : x.commit("a", [](const Manifest& base) {
     KJ_REQUIRE(base.status == "active", "tenant deleting");
     return append("x")(base);
   });
-  auto second = race == Race::DELETE_TENANT ? erase(y)
+  auto second = race == Race::LAST_BYTES ? y.commit("a", addSecret("Y"))
+      : race == Race::DELETE_TENANT ? erase(y)
       : y.commit(race == Race::SAME ? "a" : "b", append("y"));
   auto ready = [&] { first.poll(wait); second.poll(wait); };
   ready();
@@ -2147,6 +2731,25 @@ size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "",
     return count;
   }
   x.io.paused = y.io.paused = false;
+  if (race == Race::LAST_BYTES) {
+    auto current = x.store.read("a").wait(wait).value();
+    const auto& secrets = current.workers.at("w").secrets;
+    check(current.revision == 2 && secrets.size() == 1 && b.changes.size() == 1, "one last-byte winner");
+    bool won = secrets.contains("X");
+    check((won ? first : second).wait(wait) == current, "winner mismatch");
+    const std::string reason = "secretBytes: attempted 60, limit 30";
+    checkRefusal(fails(kj::mv(won ? second : first), wait), 422, reason);
+    // Reapply both edits as fresh commits. Only the winner can replace itself.
+    for (bool retryX: {true, false}) {
+      auto& client = retryX ? x : y;
+      auto retry = client.commit("a", addSecret(retryX ? "X" : "Y"));
+      if (retryX == won) current = retry.wait(wait);
+      else checkRefusal(fails(kj::mv(retry), wait), 422, reason);
+      check(client.store.read("a").wait(wait) == current && current.workers.at("w").secrets.size() == 1,
+          "late retry replaced committed state");
+    }
+    return 1;
+  }
   auto other = second.wait(wait);
   if (race == Race::DELETE_TENANT) {
     bool committed = false;
@@ -2975,17 +3578,25 @@ int main() {
   interruptedRegistration(wait);
   registrationFactsAfterCommit(wait);
   retiredRegistration(wait);
+  budgets(wait);
+  loweredDeletionBudget(wait);
+  purgeAtReadBudget(wait);
+  versionAndRouteLimits(wait);
+  encodedRetry(wait, false);
+  encodedRetry(wait, true);
   conflicts(wait);
   concurrentSameTenantClaim(wait);
   forgedDeletion(wait);
   claimRaces(wait);
   delayedClaims(wait);
   delayedLoser(wait);
+  deleteWithPendingClaim(wait);
   claimSlots(wait);
   stopAtEveryOperation(wait);
   retries(wait);
   retryAfterSuccessor(wait);
   lateCreates(wait);
+  for (bool extraKeys: {false, true}) createAfterPurge(wait, extraKeys);
   confirmationRaces(wait);
   readBackPosition(wait);
   uncertainConflict(wait);
@@ -2993,6 +3604,7 @@ int main() {
   ambiguousHistories(wait);
   interruptedPreparation(wait);
   identicalEdits(wait);
+  check(schedules(wait, Race::LAST_BYTES) > 1, "last-byte schedules");
   check(schedules(wait, Race::SAME) > 1, "same tenant schedules");
   check(schedules(wait, Race::DIFFERENT) == 1, "independent tenant schedules");
   check(schedules(wait, Race::DELETE_TENANT) > 1, "delete schedules");

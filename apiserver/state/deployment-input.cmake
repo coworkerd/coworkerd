@@ -1,0 +1,5 @@
+target_sources(coworkerd-control PRIVATE apiserver/state/deployment-input.c++)
+add_executable(coworkerd-deployment-input-test EXCLUDE_FROM_ALL apiserver/state/deployment-input-test.c++)
+target_link_libraries(coworkerd-deployment-input-test PRIVATE coworkerd-control)
+add_test(NAME state-deployment-input COMMAND coworkerd-deployment-input-test)
+add_dependencies(check coworkerd-deployment-input-test)

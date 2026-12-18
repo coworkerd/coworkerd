@@ -1,0 +1,516 @@
+#include "departure-store.h"
+#include "bucket-terms.h"
+#include "state/fresh-bucket.h"
+
+#include <kj/compat/http.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
+#include <sys/file.h>
+#include <unistd.h>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::data;
+
+constexpr auto FORMAT = state::integration::FORMAT;
+const Shard shard{std::string(64, 'a'), 0};
+const Database db{{shard.namespaceId, std::string(64, 'b')}, 0};
+const Member self{"departing", 2};
+const state::NodeRegistration registration{self.nodeId, "current", self.nodeEpoch};
+const TermRecord open{shard, 1, self, registration.instance, std::string(32, 'a'), "initial", 1, {}, 0, {}, 0};
+const auto termKey = key(EpochKey{shard, open.number, EpochKey::TERM});
+const auto releaseKey = key(EpochKey{shard, open.number, EpochKey::RELEASED});
+const auto retirementKey = state::key(state::RetiredNodeKey{self.nodeId});
+const auto logKey = key(FileKey{db, {File::SMALL_LOG, 1, 1, {WRITE_GENERATION, open.number}}});
+const auto hintKey = key(AlarmHint{shard, db.object.objectId, {WRITE_GENERATION, open.number}, 1, 0});
+
+struct Scratch {
+  std::string location = (std::filesystem::temp_directory_path() / "node-departure-XXXXXX").string();
+  kj::AutoCloseFd lock;
+  Scratch() {
+    KJ_REQUIRE(mkdtemp(location.data()) != nullptr);
+    lock = KJ_SYSCALL_FD(::open(location.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    KJ_SYSCALL(::flock(lock, LOCK_EX | LOCK_NB));
+    kj::newDiskDirectory(duplicate())->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE)
+        ->writeAll(kj::str(std::string(32, 'a').c_str()));
+  }
+  ~Scratch() { std::filesystem::remove_all(location); }
+  kj::AutoCloseFd duplicate() { return KJ_SYSCALL_FD(fcntl(lock, F_DUPFD_CLOEXEC, 0)); }
+  std::unique_ptr<VoluntaryDepartureStore> load() {
+    return makeDepartureStore(duplicate(), {FORMAT, std::string(32, 'a')}, self.nodeId, [] { return true; });
+  }
+};
+
+// The normal object store client still issues conditional creates, lists
+// and exact GETs. Control the arrival of single records without a clock.
+struct Bucket final: kj::HttpService {
+  kj::HttpHeaderTable headers;
+  std::map<std::string, std::string> files{
+    {termKey, encodeTerm(open, FORMAT)},
+    {key(EpochKey{shard, open.number, EpochKey::START}), encodeStart(Start::OPEN, FORMAT)}
+  };
+  std::vector<std::string> puts;
+  bool loseRelease = false, hideReleaseRead = false;
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& in,
+      kj::AsyncInputStream& input, Response& response) override {
+    std::string_view path(url.begin(), url.size());
+    kj::HttpHeaders out(headers);
+    out.addPtr("Date", kj::str("Tue, 01 Dec 2026 12:00:00 GMT"));
+    auto send = [&](uint code, kj::StringPtr label, std::string body) -> kj::Promise<void> {
+      auto stream = response.send(code, label, out, body.size());
+      if (!body.empty()) co_await stream->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+    };
+    if (path.find("list-type=2") != path.npos) {
+      KJ_REQUIRE(method == kj::HttpMethod::GET);
+      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId) : epochsPrefix(shard);
+      std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+      for (const auto& [name, bytes]: files) {
+        if (!name.starts_with(prefix)) continue;
+        xml += "<Contents><Key>" + name + "</Key><LastModified>2026-12-01T12:00:00Z</LastModified>"
+            "<Size>" + std::to_string(bytes.size()) + "</Size><ETag>v1</ETag></Contents>";
+      }
+      xml += "</ListBucketResult>";
+      co_await send(200, "OK", std::move(xml));
+      co_return;
+    }
+    path = path.substr(0, path.find('?'));
+    KJ_REQUIRE(path.starts_with("/unit/"));
+    auto name = std::string(path.substr(6));
+    if (method == kj::HttpMethod::PUT) {
+      bool conditional = false;
+      in.forEach([&](kj::StringPtr header, kj::StringPtr value) {
+        if (!strcasecmp(header.cStr(), "if-none-match")) conditional = value == "*";
+      });
+      KJ_REQUIRE(conditional);
+      auto bytes = co_await input.readAllText();
+      puts.push_back(name);
+      if (!files.emplace(name, std::string(bytes.begin(), bytes.size())).second) {
+        co_await send(412, "Precondition Failed", "<Error><Code>PreconditionFailed</Code></Error>");
+      } else if (name == releaseKey && std::exchange(loseRelease, false)) {
+        hideReleaseRead = true;
+        kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "lost release reply"));
+      } else {
+        co_await send(200, "OK", {});
+      }
+    } else if (method == kj::HttpMethod::DELETE) {
+      files.erase(name);
+      co_await send(204, "No Content", {});
+    } else {
+      KJ_REQUIRE(method == kj::HttpMethod::GET);
+      auto file = files.find(name);
+      if (file == files.end() || (name == releaseKey && std::exchange(hideReleaseRead, false)))
+        co_await send(404, "Not Found", "<Error><Code>NoSuchKey</Code></Error>");
+      else co_await send(200, "OK", file->second);
+    }
+  }
+};
+
+struct Directory final: state::NodeDirectory {
+  state::NodeRegistration newestRegistration = registration;
+  std::optional<std::string> boundNodeId() const override { return self.nodeId; }
+  bool recorded(const state::NodeRegistration& value) const override { return value == registration; }
+  kj::Promise<std::optional<state::NodeRegistration>> newest(std::string id) override {
+    KJ_REQUIRE(id == self.nodeId);
+    return std::optional{newestRegistration};
+  }
+  kj::Promise<bool> retired(std::string) override { return false; }
+  kj::Promise<bool> bindAndFlush(state::NodeRegistration) override { KJ_UNREACHABLE; }
+  bool activateIfCurrent(const state::NodeRegistration&) override { KJ_UNREACHABLE; }
+};
+
+ObjectStoreConfig config(uint port) {
+  ObjectStoreConfig result;
+  result.endpoint = "http://127.0.0.1:" + std::to_string(port);
+  result.bucket = result.accessKey = result.secretKey = "unit";
+  result.max503Retries = 0;
+  return result;
+}
+
+struct Fixture {
+  kj::AsyncIoContext io = kj::setupAsyncIo();
+  Scratch scratch;
+  Bucket bucket;
+  kj::Own<kj::ConnectionReceiver> listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0)
+      .wait(io.waitScope)->listen();
+  kj::HttpServer server{io.provider->getTimer(), bucket.headers, bucket};
+  kj::Promise<void> serving = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  ObjectStore objects{config(listener->getPort()), io.provider->getNetwork(), io.provider->getTimer()};
+  std::unique_ptr<RetirementStore> retirement = makeRetirementStore(objects, FORMAT);
+  Directory directory;
+  RetirementView view;
+  unsigned stops = 0;
+  DepartureAuthority authority{directory, *retirement, registration, view, [] { return true; }, [this] { ++stops; }};
+  bool ownersStopped = false, partnerClosed = false, partnerSettled = false, inventoryTaken = false;
+  bool partnerDrained = false, confirmedStopped = false;
+  bool includeOwned = true, includeRetained = false, publish = true;
+  kj::Promise<void> publicationGate{kj::READY_NOW};
+  kj::Own<kj::PromiseFulfiller<void>> entered;
+  std::function<kj::Promise<void>(TermRecord)> writerGrant;
+  bool publicationStarted = false;
+
+  DepartureWork work(bool permanent = true) {
+    return {
+      .stopOwners = [this] { ownersStopped = true; },
+      .stopConfirming = [this](const TermRecord& term) {
+        KJ_REQUIRE(ownersStopped && term == open);
+        confirmedStopped = true;
+      },
+      .settleAndFreeze = [this, permanent]() -> kj::Promise<DepartureWork::Inventory> {
+        KJ_REQUIRE(ownersStopped && partnerClosed == permanent && partnerSettled == permanent);
+        inventoryTaken = true;
+        DepartureWork::Inventory state;
+        if (includeOwned) state.owned.push_back(open);
+        if (includeRetained) {
+          state.retained.streams.push_back({{db, {WRITE_GENERATION, open.number}, true, 1}, shard.number, {512}});
+        }
+        co_return state;
+      },
+      .closePartner = [this]() -> kj::Promise<void> { partnerClosed = true; return kj::READY_NOW; },
+      .settlePartner = [this]() -> kj::Promise<void> {
+        KJ_REQUIRE(partnerClosed);
+        partnerSettled = true;
+        return kj::READY_NOW;
+      },
+      .drainPartner = [this]() -> kj::Promise<void> {
+        KJ_REQUIRE(inventoryTaken && partnerSettled);
+        partnerDrained = true;
+        return kj::READY_NOW;
+      },
+      .active = [](std::string) -> kj::Promise<bool> { return true; },
+      .reclaim = [](std::string) -> kj::Promise<void> { KJ_UNREACHABLE; },
+      .handover = [this, permanent](TermRecord term) -> kj::Promise<Handover> {
+        KJ_REQUIRE(term == open && partnerDrained == permanent && confirmedStopped);
+        return Handover{1, [](TermRecord term, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+          KJ_REQUIRE(term == open && offset == 0);
+          return std::optional{Handover::Page{1, {{db, {WRITE_GENERATION, open.number}, 1}}}};
+        }, [this](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
+          auto reply = co_await objects.get(logKey);
+          co_return OwnerEvidence{std::move(database), epoch, true, 1, uint64_t(reply.status == 200)};
+        }, [](std::string) -> kj::Promise<bool> { KJ_UNREACHABLE; }};
+      },
+      .hints = [this](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send send) {
+        return send([this]() -> kj::Promise<void> { (void)co_await objects.createOnce(hintKey, "hint"); });
+      },
+      .publish = [this](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send send)
+          -> kj::Promise<void> {
+        publicationStarted = true;
+        if (entered && entered->isWaiting()) entered->fulfill();
+        co_await kj::mv(publicationGate);
+        if (publish) {
+          if (writerGrant) co_await writerGrant(open);
+          co_await send([this]() -> kj::Promise<void> { (void)co_await objects.createOnce(logKey, "log"); });
+        }
+      },
+      .notify = [](Member, std::optional<uint64_t>) -> kj::Promise<void> { KJ_UNREACHABLE; },
+      .terms = [this](const Shard& scope) -> std::unique_ptr<TermStore> {
+        TermChecks checks{};
+        checks.live = [this] { return authority.live(); };
+        checks.marker = [] { return kj::Promise<void>(kj::READY_NOW); };
+        checks.active = [] { return kj::Promise<bool>(true); };
+        return std::make_unique<BucketTerms<ObjectStore, TermCodecs>>(objects, TermCodecs{FORMAT}, scope, self,
+            std::move(checks));
+      },
+      .clock = [] { return 1; },
+    };
+  }
+
+  void wait(kj::Promise<void> operation) {
+    io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, kj::mv(operation)).wait(io.waitScope);
+  }
+
+  void rejection(kj::Promise<void> operation, std::string_view reason) {
+    try {
+      wait(kj::mv(operation));
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find(reason) != std::string_view::npos, error);
+      return;
+    }
+    KJ_FAIL_REQUIRE("unsafe departure succeeded");
+  }
+};
+
+StopPlan plan() { return {self, StopReason::PERMANENT, {}, {}, {}}; }
+
+void publication() {
+  Fixture f;
+  {
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+    f.publish = false;
+    f.rejection(io.run(plan()), "unpublished owner stream");
+    KJ_REQUIRE(f.publicationStarted && f.bucket.files.contains(hintKey) && !f.bucket.files.contains(releaseKey) &&
+        !f.bucket.files.contains(retirementKey), "release escaped publication proof");
+  }
+  // The writer is gone after restart. The synced term obligation is still
+  // discoverable even though the new CONTROL inventory has no live owner.
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  KJ_REQUIRE(!local.mayAcceptPartnerAppend() && !local.mayOpenOrOwnShard() && !local.mayConfirmLocalWrite() &&
+      local.state().pendingLiveUploads.size() == 1, "lost departure fence or term after restart");
+  f.includeOwned = false;
+  f.publish = true;
+  f.publicationGate = kj::READY_NOW;
+  f.bucket.loseRelease = true;
+  NodeDeparture resumed(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+  f.rejection(resumed.run(plan()), "unconfirmed departure release");
+  KJ_REQUIRE(local.state().pendingLiveUploads.size() == 1 && !local.state().retirementDispatched &&
+      f.bucket.files.contains(releaseKey), "uncertain release lost its durable obligation");
+  f.wait(resumed.run(plan()));
+  auto& puts = f.bucket.puts;
+  auto log = std::ranges::find(puts, logKey);
+  auto release = std::ranges::find(puts, releaseKey);
+  auto retired = std::ranges::find(puts, retirementKey);
+  KJ_REQUIRE(log < release && release < retired && retired != puts.end() &&
+      std::ranges::count(puts, releaseKey) == 1 && local.state().retirementDispatched &&
+      local.state().pendingLiveUploads.empty() && f.stops == 1 && !f.authority.live(),
+      "wrong publication, confirmed release or retirement order");
+}
+
+TermRecord successor() {
+  auto next = open;
+  ++next.number;
+  next.previousOwner = open.owner;
+  next.previousTerm = open.number;
+  next.owner = {"successor", 1};
+  next.instance = "successor";
+  next.nonce = std::string(32, 'b');
+  return next;
+}
+
+void retainedInventory() {
+  Fixture f;
+  f.includeOwned = false;
+  f.includeRetained = true;
+  auto next = successor();
+  f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+  f.wait(io.run(plan()));
+  auto& puts = f.bucket.puts;
+  auto log = std::ranges::find(puts, logKey);
+  auto release = std::ranges::find(puts, releaseKey);
+  auto retired = std::ranges::find(puts, retirementKey);
+  KJ_REQUIRE(log < release && release < retired && retired != puts.end() &&
+      !f.bucket.files.contains(key(EpochKey{shard, next.number, EpochKey::RELEASED})),
+      "retained suffix missed or released the successor");
+}
+
+enum class Fence { TERM, EPOCH, RELEASE };
+
+void writerFence(Fence fence) {
+  Fixture f;
+  auto publish = kj::newPromiseAndFulfiller<void>();
+  f.publicationGate = kj::mv(publish.promise);
+  auto started = kj::newPromiseAndFulfiller<void>();
+  f.entered = kj::mv(started.fulfiller);
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureSession io(f.objects, FORMAT, local, *f.retirement);
+  f.writerGrant = [&](TermRecord term) { return io.authorizePublication(std::move(term)); };
+  auto pending = io.run(plan(), f.authority, f.work()).eagerlyEvaluate(nullptr);
+  f.wait(kj::mv(started.promise));
+  KJ_REQUIRE(f.inventoryTaken && f.bucket.files.contains(hintKey) && !f.bucket.files.contains(logKey),
+      "writer did not pause after freezing the inventory");
+  f.wait(io.authorizePublication(open));
+  std::string_view failure;
+  if (fence == Fence::TERM) {
+    auto next = successor();
+    f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+    f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::START}), encodeStart(Start::OPEN, FORMAT));
+    failure = "departure writer replaced";
+  } else if (fence == Fence::EPOCH) {
+    ++f.directory.newestRegistration.epoch;
+    failure = "departure registration replaced";
+  } else {
+    f.bucket.files.emplace(releaseKey, encodeRelease({shard, open.number, self}, FORMAT));
+    failure = "closed departure publication";
+  }
+  publish.fulfiller->fulfill();
+  auto result = kj::runCatchingExceptions([&] { f.wait(kj::mv(pending)); });
+  KJ_REQUIRE(!f.bucket.files.contains(logKey) && !f.bucket.files.contains(retirementKey) &&
+      local.state().pendingLiveUploads.size() == 1, "frozen inventory authorized a fenced writer");
+  KJ_IF_SOME(error, result) {
+    KJ_REQUIRE(std::string_view(error.getDescription().cStr()).contains(failure), error);
+  } else {
+    KJ_FAIL_REQUIRE("departure writer did not reject fenced publication");
+  }
+  if (fence == Fence::TERM) {
+    // CONTROL still has the old OPEN. A retry must reclassify it without
+    // asking the writer to publish under a term it no longer owns.
+    f.writerGrant = {};
+    f.publicationGate = kj::READY_NOW;
+    f.wait(io.run(plan(), f.authority, f.work()));
+    KJ_REQUIRE(f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
+        !f.bucket.files.contains(key(EpochKey{shard, successor().number, EpochKey::RELEASED})) &&
+        local.state().pendingLiveUploads.empty() && f.bucket.files.contains(retirementKey),
+        "superseded OPEN lost its retained upload or release");
+  }
+}
+
+void maintenance() {
+  Fixture f;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  f.writerGrant = [&](TermRecord term) { return session.authorizePublication(std::move(term)); };
+  auto work = f.work(false);
+  bool released = false;
+  work.released = [&](const TermRecord& term) {
+    KJ_REQUIRE(term == open && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey));
+    released = true;
+  };
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
+  KJ_REQUIRE(released && local.mayOpenOrOwnShard() && local.mayAcceptPartnerAppend() &&
+      !f.bucket.files.contains(retirementKey), "ordinary drain retired the member");
+}
+
+void maintenanceReplacement() {
+  Fixture f;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  auto work = f.work(false);
+  auto next = successor();
+  unsigned scans = 0;
+  f.includeRetained = true;
+  auto inventory = work.settleAndFreeze;
+  work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+    KJ_REQUIRE(f.ownersStopped);
+    if (++scans == 1) {
+      KJ_REQUIRE(!session.superseded(open));
+      f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+      // A successor waiting for our release has no START yet.
+      co_await session.authorizePublication(open);
+      KJ_FAIL_REQUIRE("displaced live writer authorized");
+    }
+    KJ_REQUIRE(scans == 2 && session.superseded(open) && !f.bucket.files.contains(logKey) &&
+        !f.bucket.files.contains(releaseKey), "maintenance reused stale writer or inventory");
+    co_return co_await inventory();
+  };
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
+  KJ_REQUIRE(scans == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
+      !f.bucket.files.contains(key(EpochKey{shard, next.number, EpochKey::RELEASED})) &&
+      !f.bucket.files.contains(retirementKey), "maintenance lost the old sole holder");
+}
+
+void changePlan() {
+  Fixture f;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureAuthority current(f.directory, *f.retirement, registration, f.view,
+      [] { return true; }, [&] { ++f.stops; });
+  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  auto restart = f.work();
+  restart.settleAndFreeze = [&]() -> kj::Promise<DepartureWork::Inventory> {
+    KJ_REQUIRE(f.ownersStopped && !f.partnerClosed);
+    return DepartureWork::Inventory{};
+  };
+  f.wait(session.run({self, StopReason::RESTART, 1234, {}, {}}, f.authority, std::move(restart)));
+  auto mark = state::key(state::MemberKey{self.nodeId, self.nodeEpoch, state::MemberKey::RESTARTING, 1234});
+  KJ_REQUIRE(f.bucket.files.contains(mark) && local.mayOpenOrOwnShard() && !f.inventoryTaken);
+  f.wait(session.run(plan(), current, f.work()));
+  KJ_REQUIRE(f.inventoryTaken && f.partnerDrained && local.state().retirementDispatched &&
+      f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
+      f.bucket.files.contains(retirementKey) && std::ranges::count(f.bucket.puts, mark) == 1,
+      "permanent departure reused the restart inventory or deadline");
+}
+
+void selfRetirement() {
+  Fixture f;
+  auto promise = kj::newPromiseAndFulfiller<void>();
+  f.publicationGate = kj::mv(promise.promise);
+  auto started = kj::newPromiseAndFulfiller<void>();
+  f.entered = kj::mv(started.fulfiller);
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+  auto work = io.run(plan()).eagerlyEvaluate(nullptr);
+  f.wait(kj::mv(started.promise));
+  f.bucket.files.emplace(retirementKey, encodeRetirement({self.nodeId, "operator", "operator", 1}, FORMAT));
+  // A normal membership observation shares the sticky retirement view.
+  KJ_REQUIRE(f.view.observe(self.nodeId, true), "retirement not installed");
+  promise.fulfiller->fulfill();
+  f.rejection(kj::mv(work), "departure lease lost");
+  f.bucket.files.erase(retirementKey);  // a later stale absence cannot reopen this process
+  KJ_REQUIRE(!f.authority.live() && f.authority.observe(false) && f.stops == 1 &&
+      !f.bucket.files.contains(logKey) && !f.bucket.files.contains(releaseKey), "self-retirement did not stop node");
+  auto writes = f.bucket.puts.size();
+  f.wait(io.run(plan()));
+  KJ_REQUIRE(f.bucket.puts.size() == writes && f.stops == 1, "retired node wrote again");
+}
+
+void inventory() {
+  DepartureTerms::Index index;
+  for (uint64_t i = 1; i <= 2 * OWNED_DRAIN_BATCH_SIZE + 1; ++i) {
+    auto term = open;
+    term.number = i;
+    index.emplace(OwnedPosition{term.shard, i}, term);
+  }
+  uint64_t expected = 1;
+  std::optional<OwnedPosition> after;
+  unsigned pages = 0;
+  for (;;) {
+    auto batch = DepartureTerms::read(index, after, OWNED_DRAIN_BATCH_SIZE);
+    ++pages;
+    KJ_REQUIRE(batch.terms.size() == (batch.more ? OWNED_DRAIN_BATCH_SIZE : 1u));
+    for (const auto& term: batch.terms) KJ_REQUIRE(term.shard == shard && term.number == expected++);
+    if (!batch.more) break;
+    after = OwnedPosition{batch.terms.back().shard, batch.terms.back().number};
+  }
+  KJ_REQUIRE(pages == 3 && expected == index.size() + 1, "departure pages lost an entry");
+}
+
+void roster() {
+  Scratch scratch;
+  auto directory = kj::newDiskDirectory(scratch.duplicate());
+  auto name = termKey;
+  std::ranges::replace(name, '/', '-');
+  name += ".holder";
+  auto bytes = "0" + encodeTerm(open, FORMAT);
+  directory->openFile(kj::Path({name.c_str()}), kj::WriteMode::CREATE)->writeAll(kj::str(bytes.c_str()));
+  KJ_REQUIRE(readDepartureRosters(*directory, FORMAT) == std::vector<TermRecord>{open});
+  directory->remove(kj::Path({name.c_str()}));
+  directory->openFile(kj::Path({"unrelated.holder"}), kj::WriteMode::CREATE)->writeAll(kj::str(bytes.c_str()));
+  auto result = kj::runCatchingExceptions([&] { (void)readDepartureRosters(*directory, FORMAT); });
+  KJ_REQUIRE(result != kj::none, "accepted roster at a different term path");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) try {
+  KJ_REQUIRE(argc == 2);
+  std::string_view selected = argv[1];
+  if (selected == "publication") publication();
+  else if (selected == "maintenance") maintenance();
+  else if (selected == "maintenance-replacement") maintenanceReplacement();
+  else if (selected == "change-plan") changePlan();
+  else if (selected == "retained-inventory") retainedInventory();
+  else if (selected == "self-retirement") selfRetirement();
+  else if (selected == "writer-replaced") writerFence(Fence::TERM);
+  else if (selected == "writer-epoch") writerFence(Fence::EPOCH);
+  else if (selected == "writer-released") writerFence(Fence::RELEASE);
+  else if (selected == "inventory") inventory();
+  else if (selected == "roster") roster();
+  else KJ_FAIL_REQUIRE("unknown departure test");
+  return 0;
+} catch (const kj::Exception& error) {
+  KJ_LOG(ERROR, error);
+  return 1;
+} catch (const std::exception& error) {
+  KJ_LOG(ERROR, error.what());
+  return 1;
+}

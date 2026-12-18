@@ -123,12 +123,24 @@ function workerResponses() {
     add(status, code, code === uncertain ? 'Result uncertain' : 'Not executed');
   }
 
-  const [, assetCode] = evidence(assets, /\\"code\\":\\"([A-Z_]+)\\"/);
-  for (const reason of ['manifest', 'read']) {
-    const [, status] = evidence(assets,
-      new RegExp(`sendText\\(response, (\\d{3}), "[^"]+",\\s*unavailableJson\\(${reason}\\.reason`));
-    add(status, assetCode);
-  }
+  // Both asset failures prepare the same reply before the accepting loop sends it.
+  const prepare = section(assets, 'prepare(const VersionDefinition&', 'static std::optional<std::string> requestHeader');
+  evidence(prepare, /if \(!index\) \{\s*\+\+counters\.unavailable;\s*co_return unavailable\(manifest\.reason, deadline\);/);
+  evidence(prepare, /if \(!read\.reason\.empty\(\)\) \{\s*\+\+counters\.unavailable;\s*co_return unavailable\(read\.reason, deadline\);/);
+  const assetFailure = section(assets, 'kj::Own<PreparedHttpReply> unavailable(', 'static std::string unavailableJson(');
+  evidence(assetFailure, /headers\.setPtr\(kj::HttpHeaderId::CONTENT_TYPE, "application\/json"\);/);
+  const [, assetStatus] = evidence(assetFailure,
+    /return kj::heap<PreparedHttpReply>\((\d{3}), "[^"]+", headers, unavailableJson\(reason, deadline\)\);/);
+  const assetJson = section(assets, 'static std::string unavailableJson(', 'kj::Duration remaining(');
+  evidence(assetJson, /\\"error\\":\\"execution rejected before start\\",\\"reason\\":\\"" << jsonEscape\(reason\)/);
+  const [, assetCode] = evidence(assetJson, /\\"code\\":\\"([A-Z_]+)\\",\\"observedAtUnixMs\\":" << wallTimeMsForTest\(\)/);
+  evidence(assetJson, /\\"expiresAtMonotonicMs\\":" << deadline/);
+  const reply = section(assets, 'class PreparedHttpReply final', '\n};');
+  evidence(reply, /: status\(status\),/);
+  evidence(reply, /bytes\(std::move\(bytes\)\)/);
+  evidence(reply, /auto output = response\.send\(status, text, headers, length\);/);
+  evidence(reply, /output->write\(kj::arrayPtr\(bytes\.data\(\), bytes\.size\(\)\)\.asBytes\(\)\)/);
+  add(assetStatus, assetCode);
 
   if (node.includes('std::optional<std::string> confirmPreparation')) {
   const [, loadCode, prepareStatus, loadStatus] = evidence(generic,

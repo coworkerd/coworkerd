@@ -64,22 +64,97 @@ A node calls another over one Cap'n Proto session per peer, opened by an HTTP CO
 - Clocks of all nodes have to agree within the window (NTP).
 - Without a key file, peer connections are not authenticated and the node warns at startup.
 
-The same listener also serves `POST /__coworkerd/trial-load`, `GET /__coworkerd/logs` and `GET /__coworkerd/state` over plain HTTP, because the control plane reaches every node at its advertised address for trial loads, logs and state. Those requests are not signed: the management token protects them (section 7).
+The peer listener also accepts HTTP requests from the control plane for activation
+trials, database operations, logs and state. The [management token](#7-the-management-token-and-v1-credentials)
+authenticates these requests. Keep the listener on the private network. The peer session
+signature does not cover these HTTP calls.
 
 Signing keeps the peer session closed to anything that can reach the port but does not hold the key, tenant code included. It is not mTLS: every node holds the same key, so a node that has it can act as any node.
 
+### 4.1. Activation trials
+
+Both the peer and ingress listeners accept the same management token for
+`POST /__coworkerd/trial-load`. File deployments take a JSON object up to
+8,192 bytes naming the Worker, version and definition. A node using bucket
+storage takes `application/x-ndjson`. Only the first record ends in LF.
+
+| Record | Required fields | Maximum size |
+| --- | --- | --- |
+| Request | `workerId` (full tenant/Worker name), `contentHash` (stored package SHA-256), `revision` (base tenant revision), `timeoutMs` (1 through 60,000). Both numbers are exact integers. | 8,192 bytes including LF |
+| Proposal | The exact [tenant manifest encoding](bucket-format.md) for revision `revision + 1` with the base computation id and sealed secrets | One manifest read budget, 8 MiB by default |
+
+The node verifies the base and package. It resolves every pointer, route,
+limit and binding from the private proposal, including bindings to other
+unpublished Workers. It checks the base again after waiting for a policy
+provider. It never publishes the proposal. A malformed request, wrong base
+identity or package mismatch gets 400. Exceeding either size gets 413.
+
+One deployment sends a request at a time. Two simultaneous deployments
+can occupy the node's two trial slots across both listeners. A third
+request gets 503 before the node reads its body and can try another node.
+Body reads have a 60-second deadline. Completion or cancellation releases
+the slot. Long version histories can bring each proposal close to the
+manifest budget. At the default, the two encoded requests together can
+reach 16 MiB plus 16 KiB. Decoded views, verified code and runtime memory
+are additional.
+
+### 4.2. Database requests in 0.7
+
+The control plane authenticates the caller and checks the tenant before it contacts a node.
+It sends the management token to the node and keeps the caller's credential out of the request.
+Each internal POST starts with
+`/__coworkerd/databases/{tenant}/{database}/{namespaceId}/`. The registered namespace id
+distinguishes a database from a later database with the same name.
+
+| Suffix | Binding and result |
+| --- | --- |
+| `query` | Send one statement to the selected database. A lost answer after dispatch yields `RESULT_UNCERTAIN`. Do not automatically replay the statement. |
+| `restore-point` | Select a retained file end for the source. The bookmark and source time come from the same verified image. An incomplete read cannot establish absence. |
+| `restore/{operationId}` | Name the reserved destination. Only its owner may copy the fixed point under a live grant. An explicit `RESTORE_NOT_OWNER` refusal permits trying another member. |
+
+The tenant writer activates the copy only after verifying the response for the same
+destination and operation. The destination's first file sets its own time. After an
+uncertain response, check the [live receipt](bucket-format.md#9-namespaces) before
+reporting completion. See [database time travel](control-plane-api.md#database-time-travel)
+for the public requests.
+
 ## 5. Object storage: an identity for every node
 
-The object store holds desired state, code and uploaded durable history; the latest confirmed tail may still be on nodes. Its credentials are the cluster's root: whoever holds the identity the control plane uses can change everything the cluster runs. Every request is signed with AWS Signature Version 4, over plain HTTP, and each component holds only the identity its role needs:
+The object store holds desired state, code and uploaded durable history. Nodes can still
+hold the most recent confirmed writes. Requests use AWS Signature Version 4 over HTTP.
+Keep the control plane's storage identity private. Anyone with that identity can change
+what the cluster runs.
 
-- **`deploy`**, the control plane's and its operations tool's, has the store's `Admin`, `Read`, `Write` and `List` actions on the whole store: it creates the bucket and reads, writes and lists all of it.
-- **`node-<nodeId>`**, one for every node, reads the cluster marker, tenant index and manifests, definitions, code, members, `do/` and `nodes/`; lists `members/`, `cluster/tenants/`, `tenants/`, `do/` and `nodes/`; reads, writes and lists its own `members/<nodeId>/` and `nodes/<nodeId>/`; and writes `do/*/shards/*` and `do/*/objects/*`; it also lists and writes `alarm-wake/by-owner/*` across owners to publish empty alarm locators and remove a predecessor's locator. No Read permission is needed for this marker prefix. These new permissions let any eligible node acquire shards, discover alarms, read another owner's log segments, and publish manifests and snapshots after takeover. It cannot read the credentials index or write another node's membership / usage, desired state or code. Durable Object ownership is enforced by conditional epochs and publication fences, not by assigning a storage identity to one shard. A compromised node identity can alter shared object history. Each own-node prefix ends with `/` so `node-1` does not cover `node-10`. [Cluster state](cluster-state.md), section 2, gives the layout.
+- **`deploy`** belongs to the control plane and its operations tool. Compose gives it the
+  store's `Admin`, `Read`, `Write` and `List` actions to create the bucket and manage its contents.
+- **`node-<nodeId>`** belongs to one node. In 0.7 the node reads `cluster/bucket`,
+  checks both legacy markers, follows features and writer changes, and reads registrations,
+  claims and the selected tenants' manifests and code. It has no access to `credentials/`,
+  including revocations. Follow the [prefix grants](guide/install.md#tenant-storage-permissions-in-07)
+  for read and list access.
+
+Nodes read and list `members/` and `nodes/` across the cluster. Writes there stay under
+`members/<nodeId>/` and `nodes/<nodeId>/`. Keep the final slash so `node-1` cannot write for
+`node-10`. Nodes also need shared write access to shard and object history under `do/`
+and list and write access to `alarm-wake/by-owner/` for alarm locators. They need no read
+permission for locator bodies. The [ownership and publication rules](durable-data-format.md)
+restrict which node may write. A compromised node identity can alter shared object history.
 
 Compose's `secrets` step generates `deploy` and every node's identity, writes the store's identity file `s3.json`, and gives each service only its own: the control plane and `tool` hold `deploy`, every node its own. `secrets add-node <id>` adds a node's identity while the store runs: the store's container applies it within seconds through `weed shell`'s `s3.configure`, without a restart ([installing and running](guide/install.md), section 2). On bare metal the identities and their policies are the operator's to configure.
 
-`coworkerd check storage` checks a store before use: it creates the bucket, writes a probe object with the deploy identity, reads it back with a node's identity, expects unsigned requests to be refused, checks the contract the cluster relies on, and -- given the node's id in `COWORKERD_READ_NODE_ID` -- reports that identity's policy: its writes below another node's `members/` and `nodes/` and below `cluster/`, and its read of the credentials index, must be refused with `AccessDenied`, while its own prefixes take a write and a removal. The policy is reported, not required: a store that lets a node's identity do more still passes, and the report says so.
+Run `coworkerd check storage` on a disposable target with the intended grants.
+Set `COWORKERD_READ_NODE_ID` to check the node identity. Inspect the individual results
+even if the command succeeds. Writes under another node's prefixes or under `cluster/`
+and reads of a credential or revocation must return `AccessDenied`. Check that the node
+can write and remove its own probe objects, read the bucket marker, check the legacy
+markers and list members. The [installation guide](guide/install.md#tenant-storage-permissions-in-07)
+lists additional checks for the tenant prefixes.
 
-What keeps code intact is its hash rather than the identities: every code object a node reads -- a definition, a package, a module, a bundle -- is checked against its hash, so a changed one is refused, never run; the manifests and indexes that name those hashes carry none, and only the identities (the deploy identity alone writes them) keep them intact. Reads are presigned in the query, valid for 60 seconds, signing only the host with an unsigned payload; such a URL names the access key's identifier, though never the secret. In compose only SeaweedFS's S3 gateway listens on the store container's network; its master, volume and filer servers listen on the container's loopback, and the gateway's own gRPC interface trusts a dedicated client certificate authority whose key is discarded and which signs no client certificate. A separate temporary authority signs the gateway's server certificate; its private key remains under `storage/` in the secrets volume, and both authority keys are discarded. The filer serves an identity service of its own without authentication -- on that loopback, so closed: do not publish the filer's ports. `weed shell`'s `s3.configure` prints every identity with its secret, and SeaweedFS writes a full unknown access key into its warnings, so `docker logs` of the store is to be treated as a credential.
+Nodes verify the hashes of the selected tenant's definitions, packages, modules and
+assets before use. Keep write access to the manifests that name these hashes restricted
+to the deploy identity.
+
+Reads are presigned in the query, valid for 60 seconds, signing only the host with an unsigned payload; such a URL names the access key's identifier, though never the secret. In compose only SeaweedFS's S3 gateway listens on the store container's network; its master, volume and filer servers listen on the container's loopback, and the gateway's own gRPC interface trusts a dedicated client certificate authority whose key is discarded and which signs no client certificate. A separate temporary authority signs the gateway's server certificate; its private key remains under `storage/` in the secrets volume, and both authority keys are discarded. The filer serves an identity service of its own without authentication -- on that loopback, so closed: do not publish the filer's ports. `weed shell`'s `s3.configure` prints every identity with its secret, and SeaweedFS writes a full unknown access key into its warnings, so `docker logs` of the store is to be treated as a credential.
 
 ## 6. The secrets key
 
@@ -87,8 +162,18 @@ Secrets' values are sealed before they are stored: AES-256-GCM under the cluster
 
 ## 7. The management token and `/v1` credentials
 
-- **The management token** protects everything under `/__coworkerd/` on both listeners of a node except `ready` and `probe`: state, deployment, placement, drain, rotation, trial loads, logs. The control plane sends it to read state and logs and for trial loads, and the operations tool for trial loads, drains and rotations; nodes do not use it among themselves, their sessions are signed. A request without it gets 401 and a `[management]` line that never contains the token; without a configured token the node refuses startup by default. Only explicit `management.allowWithoutToken: true` opens these endpoints without a token and prints a warning.
-- **`/v1` credentials**: the admin credential, configured for the control plane, can do everything; tenant credentials are issued through `/v1`, shown once, stored only as hashes, can expire and be revoked, and act only on their own tenant ([control plane API](control-plane-api.md), section 3). A refused request gets 401 or 403 and a `[control]` line, without the credential.
+- **The management token** protects the node's `/__coworkerd/` endpoints on both listeners,
+  except `ready` and `probe`. The control plane sends it for state, logs, trials and database
+  requests. The operations tool uses it for trials, drains and rotations. Nodes sign their
+  peer sessions separately. A request missing the required token gets 401 and a
+  `[management]` log entry that omits the token. By default the node refuses to start without
+  a configured token. Setting `management.allowWithoutToken: true` explicitly opens these
+  endpoints and prints a warning.
+- **`/v1` credentials** authorize the administrator or a single tenant.
+  The control plane shows each tenant credential once. It stores the hash and metadata in
+  a tenant-scoped record and checks the corresponding revocation and expiry at authentication.
+  A refused request gets 401 or 403 and a `[control]` log entry that omits the credential.
+  See [control plane API](control-plane-api.md), section 3.
 - **Ingress traffic is not authenticated**: tenants' users reach Workers through the platform's own gateway in front of the nodes.
 
 ## 8. Not done yet
@@ -142,11 +227,11 @@ It never receives `worker`, `entrypoint` or `params`. This is an authorization-s
 projection, not the stored record or an accepted write shape. Credentials still belong in the
 outbound Worker's own secret bindings, rather than its administrator-readable parameters.
 
-The fields live in `TenantRecord` inside the existing tenant manifest. The conditional manifest
-write and tenant-index revision publish them together. Nodes obtain them through `TenantView`;
-there is no new per-node configuration file or independently updated policy cache. A missing or
-malformed attached policy must not decode as an absent policy. The legacy file backend, which
-has no tenant records, uses the node's default policy and cannot attach an outbound Worker.
+The attachment and network grant are fields of the calling tenant's manifest. One
+conditional create publishes the new revision. The node loads the caller and its
+policy provider together and keeps the selected revisions for the request. A missing
+or malformed required policy blocks dispatch. File deployments have no tenant records
+and use the node's default policy.
 
 The API validates the reference's shape but does not require an active version at write time.
 If an active version exists, it also checks parameter names against that version's variables,
@@ -168,11 +253,9 @@ never an attachment, source identity, or instruction to skip a policy.
 After that validation:
 
 1. `egress.mode: off` refuses the request without invoking a policy.
-2. For a normal invocation with an attachment, the node snapshots the current tenant record,
-   resolves the outbound Worker's active version and dispatches its fetch entrypoint on this
-   admitting node, never on a peer. It does
-   not resolve or connect to the requested destination first: the policy may return a response
-   without making a network request.
+2. For a normal invocation with an attachment, the node uses the policy Worker
+   selected for the caller. It dispatches the policy locally before resolving or
+   connecting to the requested destination. The policy may return its own response.
 3. For an invocation admitted specifically as an outbound Worker, its own global `fetch()` goes
    directly to the node's destination checker. The exemption belongs to that invocation, not
    to the Worker's name or tenant. Calling the same Worker through an ordinary route does not
@@ -322,11 +405,12 @@ node checker directly. Service Bindings, Durable Object calls and D1 keep their 
 
 ### Failures and policy changes
 
-A configured policy never falls back to a direct connection. Proposed stable caller messages are:
+A configured policy never falls back to a direct connection. The result depends on when the failure occurs.
 
 | Condition | Caller result |
 | --- | --- |
-| No active target, deleted target, missing entrypoint or load failure | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
+| The node cannot prepare the required outbound entry before starting the caller, for example because a policy binding conflicts with an attachment parameter | The request returns HTTP 503 `WORKER_INVALID` with `dispatched: false`. Neither the caller nor the policy runs. |
+| A running caller's `fetch()` finds no active target, a deleted target or a missing entrypoint | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
 | Handler throws or cannot produce a response | `fetch()` rejects with `EGRESS_FAILED: outbound-error` |
 | Policy response headers do not arrive before the egress deadline | `fetch()` rejects with `EGRESS_FAILED: timeout` |
 | Local node has no capacity for the policy, or policy execution is refused or ends at a CPU/memory/resource limit | `fetch()` rejects with `EGRESS_FAILED: outbound-limit`; no second placement candidate |
@@ -338,15 +422,15 @@ Detailed target diagnostics stay in the platform/operator logs, not the customer
 The customer-facing failure names neither private addresses nor policy credentials. An `[egress]`
 record links the calling source, attachment revision, selected policy version and result without
 logging parameter contents. It distinguishes a policy response from a dispatch failure.
-The attachment revision is the tenant index revision at which that node observed this configuration;
-it may differ between nodes or after a restart for an otherwise identical attachment.
+The attachment revision identifies the calling tenant's manifest. A separate policy
+tenant can activate a new version without changing that revision.
 
-Each outgoing request selects the latest policy revision and active target visible to its node.
-Already admitted requests keep their selected version through body completion, including WebSockets;
-activation does not replay or terminate them. After every node has observed a new revision, subsequent
-outgoing requests select it without a node restart or a caller redeployment. This is the existing
-manifest/activation propagation boundary, not an instantaneous cluster-wide transaction. Tests wait
-for the observed revision on every node before asserting the new decision.
+Requests already admitted keep their selected revisions through body completion,
+including WebSockets. When the provider changes, nodes refresh affected resident
+callers. If a required provider is withdrawn, a new request must wait for a verified
+replacement or fail. To check propagation, keep the writer and sequence from each
+edit and [check the deployment](guide/install.md#checking-a-tenant-deployment-in-07)
+on the tenant that changed.
 
 ### Cloudflare compatibility and migration
 
@@ -376,19 +460,11 @@ to customer tenants. A host-name allowlist in policy code is not a
 replacement for DNS-pinned address classification at the node. The old per-tenant rate overrides
 have no direct replacement in this change; retain the cluster limits or implement application policy.
 
-An old node ignores the new tenant-record fields. An old control plane also decodes them leniently
-and drops them when it next rewrites the record. Migration therefore upgrades **all control-plane
-writers first**, with tenant mutations paused during their replacement; no old writer may remain
-or be brought back after the new fields are used. During a maintenance window, withdraw the old
-serving nodes, translate their configuration and remove the `egress.tenants` key. Start the new
-nodes, deploy the policies, set grants/attachments and verify every node's observed revision
-before returning customer traffic. The new node rejects any remaining `egress.tenants` key,
-including an empty list; it cannot be started with the old lists as a transitional fallback.
-
-A rollback pauses tenant mutations, removes the new fields through the new control plane, restores
-the old node rules, and only then returns old control-plane writers and old nodes to service. A
-mixed old/new serving fleet cannot enforce attachments safely. The release procedure describes this
-breaking transition, rather than claiming rolling compatibility from tolerant record decoding.
+For the 0.7 transition, keep the old bucket separate. Start with a fresh bucket and
+new node directories as described in [the release instructions](releases/0.7.0.md#before-switching-clusters).
+Remove `egress.tenants` from the node configuration, including an empty list. Deploy the
+policies, apply grants and attachments and verify their deployment before returning
+customer traffic. Never point an older writer or serving node at the new bucket.
 
 ### Integration and acceptance
 

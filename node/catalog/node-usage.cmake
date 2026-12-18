@@ -1,0 +1,10 @@
+add_executable(coworkerd-node-usage-test EXCLUDE_FROM_ALL node/catalog/node-usage-test.c++)
+target_link_libraries(coworkerd-node-usage-test PRIVATE common)
+add_test(NAME catalog-node-usage COMMAND coworkerd-node-usage-test)
+add_dependencies(check coworkerd-node-usage-test)
+
+target_sources(common PRIVATE node/catalog/usage-fence.c++)
+add_executable(coworkerd-usage-fence-test EXCLUDE_FROM_ALL node/catalog/usage-fence-test.c++)
+target_link_libraries(coworkerd-usage-fence-test PRIVATE common)
+add_test(NAME catalog-usage-fence COMMAND coworkerd-usage-fence-test)
+add_dependencies(check coworkerd-usage-fence-test)

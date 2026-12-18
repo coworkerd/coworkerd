@@ -303,6 +303,7 @@ private:
   std::shared_ptr<State> st;
 
   friend class VoluntaryDepartureStore;
+  friend class ShardWaitTracker;
   friend kj::Promise<Retirement> retireVoluntaryNode(
       RetirementStore&, VoluntaryDepartureStore&, Retirement);
 };
@@ -385,7 +386,13 @@ struct ShardRequestDecision {
 // record can never open a partnerless shard before checking local departure state.
 class ShardWaitTracker {
 public:
-  ShardWaitTracker(std::string localNodeId, VoluntaryDepartureStore&);
+  ShardWaitTracker(std::string localNodeId, VoluntaryDepartureStore&, uint64_t localEpoch);
+  // Share the admission decision already recovered for this node at startup.
+  ShardWaitTracker(const VoluntaryDepartureController&, uint64_t localEpoch);
+  // Fence synchronously at local lease expiry. A higher registration
+  // starts with no authority, preserving verified bucket observations.
+  void expireLocalEpoch(uint64_t epoch);
+  void beginLocalEpoch(uint64_t epoch);
   bool selfRetired() const;
   bool admissionRecovered() const;
   bool departureInProgress() const;
@@ -400,8 +407,12 @@ public:
   // Record a takeover outcome. Supports first-term OPEN (previous.number == 0,
   // lastOpen == 0, candidate >= 1) as well as subsequent terms. NAMESPACE_GONE
   // immediately cancels all shards of that namespace regardless of term number.
-  // All other statuses require a positive candidate term number and recovered
-  // admission state.
+  // UNCHANGED leaves the shard as it was. DRAINING closes writes on an
+  // opened term below the candidate until that candidate opens.
+  // INELIGIBLE consumes no number. A refused change names a predecessor
+  // only after fencing. Apply verified bucket facts even for stale epochs.
+  // All outcomes except NAMESPACE_GONE require a positive candidate
+  // term number and recovered admission state.
   std::optional<WaitingShard> observeTakeover(const TermRecord& previous, const Takeover&);
   // Observe a first-term outcome without a previous open term (e.g. candidate 1, lastOpen 0).
   void observeFirstTerm(const Shard&, const Takeover&);
@@ -409,18 +420,17 @@ public:
   void observeNamespaceDeleted(std::string_view namespaceId);
 
   bool recordPartnerAnswer(const Shard&, uint64_t candidateTerm,
-      const std::string& partnerNodeId, bool uploadComplete);
+      const std::string& partnerNodeId, bool uploadComplete, uint64_t epoch);
   bool recordSoleHolderRelease(const Shard&, uint64_t candidateTerm,
-      const std::string& holderNodeId);
+      const std::string& holderNodeId, uint64_t epoch);
   // Timeouts and membership expiries alone never waive an answer.
   void notePeerTimeoutOrLeaseExpiry(const Shard&, const std::string& nodeId);
-  // Verifies store.retired(nodeId) before counting nodeId once (naming no
-  // databases) only on waiting shards that await it. Stops the tracker if
-  // localNodeId itself is confirmed retired.
+  // Verify retirement before removing a partner and its answer or resolving
+  // a sole-holder wait. Stop the tracker on local retirement.
   kj::Promise<bool> applyVerifiedRetirement(RetirementStore&, std::string nodeId);
 
   bool readyToOpen(const Shard&, uint64_t candidateTerm) const;
-  bool markOpened(const Shard&, uint64_t candidateTerm);
+  bool markOpened(const Shard&, uint64_t candidateTerm, uint64_t epoch);
   // Requires a positive supersedingTerm; ignores stale replacements with
   // supersedingTerm strictly below the shard's current waiting, opened or
   // highest known term (§6.3).
@@ -449,17 +459,22 @@ private:
     WaitingShard snapshot() const;
     bool isHolder(std::string_view nodeId) const;
     bool countOnce(const std::string& nodeId);
+    void retire(const std::string& nodeId);
   };
   std::string localId;
   VoluntaryDepartureStore& departureStore;
+  uint64_t localEpoch;
+  bool expired = false;
   bool recovered = false;
   bool retiredSelf = false;
   bool departing = false;
   std::set<std::string> deletedNamespaces;
+  void observeRetirement(const std::string& nodeId);
   std::map<Shard, Entry, ShardLess> pending;
   std::map<Shard, uint64_t, ShardLess> opened;
   std::map<Shard, uint64_t, ShardLess> highestTerm;
   std::map<Shard, uint64_t, ShardLess> clearedThrough;
+  std::map<Shard, uint64_t, ShardLess> localFences;
 };
 
 }  // namespace coworkerd::data

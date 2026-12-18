@@ -137,7 +137,6 @@ private:
   Scope scope = Scope::BULK;
   enum Mode { START, OBJECTS, MULTIPART, CLOSED };
   Mode mode = START;
-  std::string lastKey;
   std::set<std::array<unsigned char, 32>> seen;
   void remember(std::string_view value);
 };
@@ -200,8 +199,7 @@ ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error);
 
 // Credentials are never included in diagnostics. This client deliberately uses
 // only path addressing and signed, single-chunk payloads, without an AWS SDK.
-// Keys: content by hash under bundles/, definitions/, modules/ and packages/ (lower-case hexadecimal paths), and
-// the cluster's state under members/, cluster/, tenants/, tenant-ids/, hostnames/, credentials/,
+// Keys: tenant code and cluster state under members/, cluster/, tenants/, tenant-ids/, hostnames/, credentials/,
 // namespaces/, nodes/, do/ and alarm-wake/by-owner/
 // (and check/, `coworkerd check`'s probes): '/'-separated segments of letters,
 // digits, '.', '_' and '-', none of them "." or "..". Only the S3 backend keeps state: create, list and remove
@@ -238,11 +236,11 @@ public:
   kj::Promise<void> completeMultipart(std::string key, std::string uploadId, std::vector<std::string> etags);
   // false for NoSuchUpload (a competing completion may have won).
   kj::Promise<bool> abortMultipart(std::string key, std::string uploadId);
+  // At most maxUploads uploads per page (max-uploads, sent only below the store's default of 1000).
   kj::Promise<MultipartPage> listMultipartPage(std::string prefix,
-      std::string keyMarker = {}, std::string uploadIdMarker = {});
+      std::string keyMarker = {}, std::string uploadIdMarker = {}, uint32_t maxUploads = 1000);
 
-  // An overwrite, on the lane's connections. Only a PUT whose code-object key is the SHA-256 of its bytes can be
-  // resent after a 503.
+  // A single overwrite on the lane's connections. A failed PUT is never replayed here.
   kj::Promise<ObjectResponse> put(std::string key, std::string bytes, ObjectStoreLane lane = ObjectStoreLane::SHARED);
   kj::Promise<ObjectResponse> get(std::string key);
   // A conditional GET uses one previously observed strong entity tag.
@@ -273,10 +271,21 @@ public:
   // unsigned requests). Normal callers use the operations above.
   kj::Promise<ObjectResponse> request(kj::HttpMethod method, std::string key,
       std::string bytes = {}, bool sign = true);
+  // Storage acceptance (`coworkerd check storage`) only: one signed request with query parameters (a bucket's
+  // sub-resource or a multipart upload's) and, with contentMd5, the body's Content-MD5. With a data directory
+  // (do/<namespace>/) or a directory below check/ as `key`, `listedKey` below it is sent the way removeListed() and
+  // abortMultipart() send a listed name, so that names outside the key alphabet can be created and read back.
+  kj::Promise<ObjectResponse> probe(kj::HttpMethod method, std::string key,
+      std::vector<std::pair<std::string, std::string>> query = {}, std::string bytes = {}, std::string listedKey = {},
+      bool contentMd5 = false);
   const ObjectStoreConfig& config() const { return settings; }
   const ObjectStoreStats& stats() const { return statistics; }
 
 private:
+  enum class PageOrder { KEY, CHECK_IN_MEMBER_SCAN };
+  kj::Promise<ObjectListingPage> readListPage(std::string prefix, uint32_t maxKeys,
+      std::string token, std::string delimiter, std::string startAfter, PageOrder order);
+
   // One request. Reads (GET, HEAD, a listing) are signed in the query and writes in the Authorization header:
   // SeaweedFS 3.97 wants Write during a header signature's verification even for reads (node/storage-probe.c++).
   struct Call {
@@ -296,6 +305,7 @@ private:
     std::string ifMatchTag;
     uint64_t rangeStart = 0, rangeEnd = 0;
     std::string encodedSuffix;  // listed DELETE or abort
+    bool contentMd5 = false;
   };
   // A kept-alive connection: only its stream. Each request makes an HTTP client on it and destroys it after the whole
   // answer, so that no client reads the connection while it is idle (bytes the store sends unasked stay in the socket,
@@ -324,6 +334,7 @@ private:
   kj::HttpHeaderId ifMatchHeader;
   kj::HttpHeaderId etagHeader;
   kj::HttpHeaderId lastModifiedHeader;
+  kj::HttpHeaderId contentMd5Header;
   // After `table`: the kept clients read their answers' headers with it.
   Lane lanes[2];
   kj::TimePoint recoveryDeadline(bool create = false) const;
@@ -345,6 +356,9 @@ private:
 };
 
 std::string objectSha256(const std::string& bytes);
+// The upload id of an InitiateMultipartUpload answer for `key` in `bucket`, read as beginMultipart() reads its own
+// (storage acceptance sends some initiations itself).
+std::string multipartInitiationId(const ObjectResponse& response, const std::string& bucket, const std::string& key);
 // The code of an error answer's body (<Error><Code>AccessDenied</Code>...), "" when it has none; never the rest of it (a
 // signature mismatch echoes the canonical request, with the access key's identifier).
 std::string objectErrorCode(const std::string& body);

@@ -69,12 +69,12 @@ std::string objectPrefix(const Object& object) {
   return objectsPrefix(object.namespaceId) + id(object.objectId) + '/';
 }
 
-View directory(File::Kind kind) {
+View kindPrefix(File::Kind kind) {
   switch (kind) {
-    case File::SNAPSHOT: return "snapshot/";
-    case File::MERGED_LOG: return "log/1/";
-    case File::SMALL_LOG: return "log/0/";
-    case File::CUT: return "cut/";
+    case File::SNAPSHOT: return "snapshot-";
+    case File::MERGED_LOG: return "log1-";
+    case File::SMALL_LOG: return "log0-";
+    case File::CUT: return "cut-";
   }
   throw std::invalid_argument("unknown durable file kind");
 }
@@ -120,7 +120,7 @@ std::string databasePrefix(const Database& db) {
   return objectPrefix(db.object) + std::format("{:08x}/", db.number);
 }
 std::string filePrefix(const Database& db, File::Kind kind) {
-  return databasePrefix(db) + std::string(directory(kind));
+  return databasePrefix(db) + std::string(kindPrefix(kind));
 }
 
 std::string key(const EpochKey& epoch) {
@@ -167,7 +167,7 @@ std::string key(const FileKey& entry) { return databasePrefix(entry.database) + 
 
 std::string fileName(const File& file) {
   require(valid(file));
-  std::string name(directory(file.kind));
+  std::string name(kindPrefix(file.kind));
   if (file.kind == File::MERGED_LOG || file.kind == File::SMALL_LOG)
     name += std::format("{:016x}-", file.start);
   name += std::format("{:016x}-{:08x}-{:016x}", file.end, file.term.generation, file.term.number);
@@ -183,7 +183,7 @@ std::string fileName(const File& file) {
 std::optional<File> parseFileName(View name) {
   File file{};
   for (auto kind : {File::SNAPSHOT, File::MERGED_LOG, File::SMALL_LOG, File::CUT}) {
-    if (!consume(name, directory(kind))) continue;
+    if (!consume(name, kindPrefix(kind))) continue;
     file.kind = kind;
     if (kind != File::CUT && !strip(name, ".ltx")) return std::nullopt;
     if ((kind == File::MERGED_LOG || kind == File::SMALL_LOG) && !readHex(take(name, '-'), file.start))
@@ -203,6 +203,15 @@ std::optional<File> parseFileName(View name) {
   return std::nullopt;
 }
 
+std::optional<Shard> parseShardPrefix(View prefix) {
+  if (!consume(prefix, DATA_PREFIX)) return std::nullopt;
+  auto ns = take(prefix);
+  uint32_t number;
+  if (!lowerHex(ns, 64) || !consume(prefix, "shards/") ||
+      !readDecimal(take(prefix), number) || !prefix.empty()) return std::nullopt;
+  return Shard{std::string(ns), number};
+}
+
 std::optional<Key> parseKey(View name) {
   if (consume(name, alarmWakePrefix())) {
     AlarmLocator locator{};
@@ -216,7 +225,7 @@ std::optional<Key> parseKey(View name) {
     locator.presence = name;
     return locator;
   }
-  if (!consume(name, "do/")) return std::nullopt;
+  if (!consume(name, DATA_PREFIX)) return std::nullopt;
   auto ns = take(name);
   if (!lowerHex(ns, 64)) return std::nullopt;
   if (consume(name, "shards/")) {

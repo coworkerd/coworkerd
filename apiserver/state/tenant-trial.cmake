@@ -1,0 +1,5 @@
+add_executable(coworkerd-tenant-trial-test EXCLUDE_FROM_ALL apiserver/state/tenant-trial-test.c++)
+target_link_libraries(coworkerd-tenant-trial-test PRIVATE coworkerd-control)
+add_test(NAME state-tenant-trial COMMAND coworkerd-tenant-trial-test)
+set_tests_properties(state-tenant-trial PROPERTIES TIMEOUT 25)
+add_dependencies(check coworkerd-tenant-trial-test)

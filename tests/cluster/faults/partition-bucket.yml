@@ -1,0 +1,13 @@
+services:
+  partition-bucket:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    depends_on:
+      secrets: {condition: service_completed_successfully}
+    command: ["sleep", "infinity"]
+    volumes:
+      - {type: volume, source: secrets, target: /store-secrets, read_only: true, volume: {subpath: apiserver}}
+      - {type: bind, source: ../tests/cluster/faults/partition-bucket.mjs, target: /partition-bucket.mjs, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../tests/cluster/storage/s3-request.mjs, target: /s3-request.mjs, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../tests/cluster/storage/bucket-fill-client.mjs, target: /bucket-fill-client.mjs, read_only: true, bind: {create_host_path: false}}

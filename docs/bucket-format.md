@@ -24,6 +24,8 @@ overwrite, a conditional delete, an append or versioning. On a store whose creat
 cluster has one writer of desired state, as today. What object data needs in addition is in
 durable-data-format.md.
 
+A listing made after a create returned contains that object.
+
 ## 3. Principles
 
 1. No object grows with the number of tenants. One object holds one tenant, one hostname, one namespace or one
@@ -64,7 +66,12 @@ credentials/<tenant id>/<key id>.revoked      its revocation, created once
 namespaces/<namespace id>                     a namespace's registration, created once
 namespaces/<namespace id>.deleted             the mark of a deleted namespace, created once
 
+members/control-plane-<id>                   control plane address and capabilities
+members/tool-<id>                            reserved for a participating tool
+
 members/...   nodes/<node id>/...             written by nodes (section 12)
+nodes/<node id>/durable-usage                 latest local Durable Object bytes by tenant (section 12)
+nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   absolute counts for one node, tenant and UTC hour
 nodes/<node id>/usage-retention/<first retained hour>   create-only usage cutoff, ordered by UTC hour (section 12)
 do/<namespace id>/...                         object data and ownership (durable-data-format.md)
 ```
@@ -72,6 +79,8 @@ do/<namespace id>/...                         object data and ownership (durable
 A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
 order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
+Node epoch registrations, control plane and tool member records, state summaries and durable usage estimates have no
+`format` field (section 12).
 The objects under `tenants/<tenant id>/modules/` are raw module or asset bytes, without a wrapper.
 Definitions and package directories are JSON. Verify the digest of the bytes as stored, then
 validate their fields. Equivalent JSON escapes can give different hashes. A reader need not
@@ -83,6 +92,11 @@ matters. Compare a numeric `format` by its exact decimal value before rounding.
 A record that specifies an integer token requires that spelling (sections 6.3, 9 and 11).
 A byte count, quota, sequence or other integer field must be exact. Reject a value that
 would round before checking a limit.
+
+Only a name with no further slash after `members/` can identify a control plane or tool.
+For example, `members/tool-a` is reserved even though tools publish no such record in 0.7.0.
+It supplies neither a control plane address nor a node for placement.
+An epoch under `members/tool-a/epochs/` belongs to the node `tool-a`.
 
 The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
@@ -101,9 +115,22 @@ Four kinds of objects are not below a tenant's directory:
 - Credentials: nodes never read them, and a directory of their own lets the store's access policy say so.
 - Tenant-id registrations: they outlive the tenant, which is what keeps the id from being used again.
 
-All names are built and parsed in one module (`common/state/keys`). Until the format number of 0.7.0 is stamped
-they may still change there, for example if the fill test shows that a flat directory with millions of entries
-needs a fan-out level.
+Product reads and writes build and parse names in one module (`common/state/keys`).
+The names in this document and the [database layout](durable-data-format.md#2-layout)
+are fixed for bucket format 1. Section 11 governs later additions.
+
+The isolated fill benchmark may build names itself. For each pull request
+that changes code, the [requested CI run](../CONTRIBUTING.md#asking-for-the-hosted-run)
+must compare the benchmark's names with the product builders' output for
+the same inputs on the trial merge of the submitted head with its base.
+An intermediate push does not trigger a run. A later head needs its own
+check before merge.
+
+Check [all six database keys](durable-data-format.md#database-keys-for-the-fill-test),
+complete tenant paths and the deletion marks at indices 9 and 19. Before
+any fill, including a manual one, run the comparison on the commit being
+measured. A change to a product prefix alone must stop the fill before
+the first write.
 
 ### 4.1 Tenant manifests and content
 
@@ -120,13 +147,13 @@ Each defined field occurs once.
 
 | Record | Fields |
 | --- | --- |
-| Manifest | `format`, `tenantId`, `revision`, `writer` (16 lowercase hex digits), `computation` (32 lowercase hex digits), `generation`, `createdAtUnixMs`, `updatedAtUnixMs`, `status`, optional `note`, `quotas`, `defaultLimits`, optional `outbound`, `privateNetwork`, optional `deletion` progress object, `hostnames`, `workers`, `databases` |
+| Manifest | `format`, `tenantId`, `revision`, `writer` (16 lowercase hex digits), `computation` (32 lowercase hex digits), `createdAtUnixMs`, `updatedAtUnixMs`, `status`, optional `note`, `quotas`, `defaultLimits`, optional `outbound`, `privateNetwork`, optional `deletion` progress object, `hostnames`, `workers`, `databases` |
 | Quotas (64-bit) | `workers`, `versionsPerWorker`, `packageBytes`, `assetFiles`, `assetBytes`, `secrets`, `secretBytes`, `hostnames`, `logLinesPerSecond`, `logBufferBytes`, `maxWorkerCpuMs`, `maxWorkerMemoryMiB`, `durableObjectNamespaces`, `durableObjectBytes` |
 | Limits (32-bit) and outbound | Limits have `cpuMs`, `memoryMiB`, `subrequests`, `d1Queries`. Outbound has `worker`, `entrypoint`, `params` (an object) |
 | Hostname by name | `number` (nonempty string without NUL), `sequence` (positive 64-bit), including pending attempts |
 | Worker by name | Optional `active` (`versionId`, `definitionHash`, `limits`), `versions` by label (`definitionHash`, `uploadedRevision`), `routes` (list of `host`, `pathPrefix`), `secrets` by name, `namespaces` by class |
 | Sealed secret | `keyFingerprint` (first 12 hex digits of SHA-256 of `coworkerd-secrets-key` followed by the key), `nonce`, `ciphertext`, `setAtUnixMs`. AES-256-GCM authenticates `tenantId/worker/name`. The 12-byte nonce and the ciphertext with its 16-byte tag are base64 strings |
-| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore` and `restoreReceipt`, each a Restore object or `null` |
+| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore` and `restoreReceipt`, each a Restore object or `null`, and `restoredAtUnixMs`, a decimal string or `null` |
 | Restore | `operationId` (string), `sourceNamespaceId`, `requested` (signed 64-bit Unix milliseconds as a decimal string or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum`, `imageSha256` (64 lowercase hexadecimal digits) |
 | Definition | `format`, `workerId` (tenant id and Worker name joined by a slash), `versionId`, `compatibilityDate`, `compatibilityFlags`, `mainModule`, `package` (directory hash), `bindings`, `variables`, `assets`, `assetsNotFoundHandling`, `assetsRunWorkerFirst`, `assetsRunWorkerFirstRules`, `secrets` (names), `durableObjects`, `declaredClasses`, `deletedClasses`, `renamedClasses`, optional 32-bit `subrequestLimit` |
 | Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
@@ -161,17 +188,22 @@ values the application supplies and the platform stores without interpreting,
 such as `outbound.params`).
 Using the field in another record requires a new format number.
 
-Both fields below are required on every database entry.
+The three fields below are required on every database entry.
 
-| Database entry | `restore` | `restoreReceipt` |
-| --- | --- | --- |
-| Restoring | Restore object | `null` |
-| Active after restore | `null` | Restore object |
-| Ordinary or deleting | `null` | `null` |
+| Database entry | `restore` | `restoreReceipt` | `restoredAtUnixMs` |
+| --- | --- | --- | --- |
+| Restoring | Restore object | `null` | `null` |
+| Active after restore | `null` | Restore object | Time of the destination's first file |
+| Ordinary or deleting | `null` | `null` | `null` |
 
 Activation moves the object unchanged into the receipt in the same revision
-that sets the entry active. Readers and writers reject every other combination,
-including two non-null fields. Both forms count in full against the manifest budget.
+that sets the entry active. It records the header time of the destination's
+first file, in Unix milliseconds above zero, in `restoredAtUnixMs`, and later
+edits keep it unchanged while the receipt remains. Readers and writers reject
+every other combination, including two non-null Restore fields. Both forms count
+in full against the manifest budget. A time request below `restoredAtUnixMs`
+for that database is refused before timestamp selection, whatever later owners'
+clocks say and whichever files are pruned (durable-data-format.md, section 10).
 After a restart, match a retry against the receipt in the current active
 entry, even if the restoring revision has been pruned (section 9).
 
@@ -181,14 +213,34 @@ with the same definition hash. A definition belongs to a single Worker and label
 secret names in a definition are distinct across all three groups, including Durable Object bindings.
 Variable, secret and Durable Object binding names match `[A-Za-z_$][A-Za-z_$0-9]*`.
 
+Tenant details report the number of names in `workers` as `counts.workers`,
+the same set the Worker quota counts ([control plane API](control-plane-api.md),
+section 5). With only W named and its entry empty, the count is 1. Add a
+secret, remove it while keeping W, then remove W itself. The successive
+counts are 1, 1 and 0.
+
 Writers use compact UTF-8 JSON. The complete manifest allows 72 nested objects or arrays including
 the root, leaving 71 for `deletion` and 70 for `outbound.params`. Both objects reject duplicate member
 names and NUL in names. A reader hashes the original definition and directory bytes, so equivalent JSON
 escapes can have different hashes. All fields of these objects must be understood. Directory strings
-exclude NUL. Modules and static files are raw bytes. Upload limits apply when creating a package.
-Lowering an asset limit leaves retained packages readable. Directory counts must round-trip through the
+exclude NUL. Modules and static files are raw bytes. Retained packages stay readable after a limit falls.
+Every upload, including an identical upload to repair missing content, must meet all
+current limits. Count versions after the upload. An identical upload adds no version
+but still fails if the count exceeds the new limit. Directory counts must round-trip through the
 JSON reader's binary64 numbers exactly. The reader rejects a count that would round to a different integer
 and an asset total that would overflow 64 bits.
+
+The key of a `current` hint supplies the tenant or hostname. The API, tool and catalog use one codec.
+
+| Hint | Fields |
+| --- | --- |
+| `tenants/<tenant id>/current` | Numeric `format` 1, `revision` as a positive decimal string without padding, below 2^64 |
+| `hostnames/<hostname>/current` | Numeric `format` 1, `sequence` as a positive decimal string without padding, below 2^64 |
+
+Compare the version by exact decimal value. Both `1.0` and `1e0` equal 1. Readers ignore unknown
+fields even when repeated. A repeated known field, an unknown version or the old numeric `rev`
+shape makes the hint unusable. As with a missing or oversized hint, list the whole directory
+for that tenant or hostname under section 5. An unknown hint version never stops that read.
 
 The sealed byte quota counts nonce, ciphertext and tag before base64. Each decoded text field holds
 at most 536,870,910 bytes. The base64 encoder has a signed 32-bit length. Its output must also fit one
@@ -203,8 +255,9 @@ including creation, retries and tool writes, encode the candidate and
 measure its first `deleting` successor as well. For that measurement,
 use the next revision number, including any extra digit, set the status
 to `deleting`, clear the hostnames and keep the other fields, including
-any existing `deletion` object. Each encoding must fit the write limit.
-An exact fit succeeds. If either exceeds the limit, refuse the edit
+any existing `deletion` object. Apply the write limit to both encodings
+except for the removal after purge below, which uses the read budget.
+An exact fit succeeds. If either exceeds the applicable limit, refuse the edit
 before publication with `413 MANIFEST_TOO_LARGE`. Report the required
 size and the limit. The previous revision stays usable.
 
@@ -217,6 +270,23 @@ Readers need a byte budget large enough for every retained revision,
 even after the write limit falls. Both budgets default to 8 MiB.
 Deletion must remain possible without operator intervention even for
 an existing manifest at the limit or after a limit reduction.
+
+Publish the first `deleting` successor described above when it fits the
+read budget, even if a lowered write limit would refuse it. Preserve the
+note and all other retained fields. After purge, section 9 step 5 uses
+the read budget even in an active tenant. Remove the entry for the verified
+namespace id and update the revision identity. Preserve every other field.
+This shrinks the manifest and leaves room within the read budget for an
+active tenant's first `deleting` successor. Version and route counts on the
+tenant mark and these removals stay unchanged and may exceed reduced limits.
+Step 1 in an active tenant and all other ordinary edits still use the
+current write and count limits. Never lower a reader's budget below any
+past write limit.
+
+If a mark would exceed the read budget, return `413 MANIFEST_TOO_LARGE`
+with its encoded size and the read budget. Keep the previous revision
+usable. A revision written under the rules above cannot cause this
+refusal with a correctly configured read budget.
 
 ## 5. Reading
 
@@ -260,6 +330,10 @@ an existing manifest at the limit or after a limit reduction.
    directory when that hint is absent or names a sequence that does not exist, and never by reading one sequence
    after another from the first. Claims are never removed (section 6.2), so a claim that was read is the one
    created under its sequence. The name `current` is not a sequence.
+   Apply the manifest read budget separately to each hostname hint. A valid
+   hint exactly at the limit fits. One byte over means list from the start.
+   If reading the latest claim fails, report a storage failure. That failure
+   cannot establish that the hostname has no owner.
    Observing a new claim also invalidates a cached miss for that hostname
    immediately, even when the claim turns up while loading a tenant by id.
    For example, a request for H is waiting for the path tenant. A load of
@@ -269,8 +343,10 @@ an existing manifest at the limit or after a limit reduction.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
-6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
-   know, stops (section 11). A change-list entry has its own version and follows section 7.1.
+6. A reader that encounters a registered must-understand feature it does
+   not know stops (section 11), even when reading a `current` hint.
+   An unknown `format` number also stops the reader, except on a `current`
+   hint (section 4.1). A change-list entry has its own version and follows section 7.1.
    Read-only clients ignore unknown fields, even when repeated. A second
    occurrence of a known field is invalid. For example, repeating an unknown
    extension in a manifest's restore position leaves the decoded position
@@ -278,6 +354,12 @@ an existing manifest at the limit or after a limit reduction.
    The reserved field `operationId` is an exception to the unknown-field
    rule and is rejected outside Restore in defined manifest records (4.1).
    The stricter rule for hash-addressed objects still applies (4.1).
+
+   For example, commit revision 8, then let a delayed writer set `current`
+   to `{"format":1,"revision":"7"}`. Listing after 7 finds 8. If the hint
+   instead has an unknown version, list from the start and still find 8.
+   The same applies to hostname claims with `"sequence":"7"`. If revision
+   or claim 8 itself has an unknown format, stop. Never fall back to 7.
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
@@ -374,12 +456,32 @@ must-understand feature for every writer (section 11). Deleting a tenant still r
 Before marking an orphan registration of a live tenant, the sweep observes the registration, reads the
 tenant's current revision and waits for a later revision. This settles the slot in which the id could first
 appear. Without that evidence the sweep defers removal, so a quiet tenant can retain empty registrations.
+
+Measure the advance from the revision read after observing the registration. The check that admitted
+the page (section 7.2) came too early. For example, a page starts at revision 7. A writer reads revision 8,
+registers X and sends revision 9. The write stalls. The sweep first sees X, then reads 8. It must wait
+even if X is old and empty. Revision 9 can still introduce X. If another writer wins 9 without X, the
+sweep can proceed to the checks below once it sees 9.
+
+On a page already admitted, a `deleting` revision counts as the later revision because it also settles
+the slot. A new ordinary page stops if its admission check sees `deleting` (section 7.2).
+
 For a deleted tenant, its permanent deletion mark substitutes for the later revision, even if no manifest remains.
 In both cases the sweep checks, in order, that the registration is older than the sweep age by the store's
-clock, that its data prefix is empty and that no retained revision refers to it. If too much time passes on
-its monotonic clock it repeats the checks. It sends the mark once and follows section 9. The sweep reports
+clock, that its data prefix is empty and that no retained revision refers to it.
+Measure the window on the sweep's monotonic clock from before the age check
+through the final writer check, immediately before dispatch. If the elapsed
+time exceeds the window, recheck the registration and repeat the checks.
+For example, a writer check that waits 150 ms in a 100 ms window invalidates
+the earlier observations. If data appeared or the registration disappeared
+during that wait, send no mark. Otherwise, once the checks pass within the
+window, send the mark once and follow section 9. The sweep reports
 references to missing, mismatched or marked registrations and to missing content. Nodes name affected
 versions and do not run them.
+
+Count `restore` as a source reference and `restoreReceipt` only as the
+identity of a completed operation (section 9), valid on retry without
+reading the source even after the sweep marks or removes its registration.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
@@ -418,6 +520,8 @@ The hostname and sequence come from the key. The claim body has these JSON field
    claim won, remove the pair in a new revision only while both sequence and number still match, and answer
    that the hostname is taken. Recheck that condition on each recomputation.
 4. To give a hostname up, commit a revision that no longer lists it. Nothing is deleted.
+   A tenant deletion mark withdraws all its hostname pairs directly, including pending pairs.
+   Do not repair or acquire them first. On a conflict, withdraw the pairs on the latest revision.
 5. A helper reads the claim at the sequence in the manifest. If absent it retries the same create. If the
    claim matches, it keeps the pair. Only a different claim there permits a new attempt. The helper repeats
    step 1 and, before step 3, replaces the pending pair in a new revision with a fresh random number and the
@@ -430,6 +534,14 @@ The hostname and sequence come from the key. The claim body has these JSON field
    extra announcement even if the previous add finished both writes. A new
    publication takes a new position under section 7.1. A retry of an outstanding
    publication keeps its position.
+
+   A PATCH that supplies the same set of hostnames repeats the add for
+   each name in the set. For example, let the claim for H succeed, then
+   stop before writing its hint or after writing it but before announcing H.
+   On the identical PATCH, verify the pair and finish publication in either
+   case. An unchanged manifest alone cannot establish success. A PATCH that
+   omits the hostname field makes no such request.
+
    The default hostname itself cannot be claimed.
 
 Ownership follows section 5, rule 3. A delayed claim whose pair has been removed grants no ownership.
@@ -457,8 +569,10 @@ the record, so they need not be in commit order and never decide which writer wo
   a manifest nor a deletion mark, the caller may complete the interrupted create. Require a confirmed
   registration before attempting revision 1. A conflict with a create still in flight is insufficient. Whoever
   creates revision 1 is the creator.
-- To delete a tenant, a revision marks it as deleting and it stops serving. For a registration without a
-  manifest, deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
+- To delete a tenant, a revision marks it as deleting and it stops serving.
+  Every reader treats every mapping of a deleting tenant as deleting, regardless
+  of the state recorded on the entry. For a registration without a manifest,
+  deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
   wins, deletion marks the latest revision instead. The control plane deletes each namespace (section 9)
   and then removes the tenant's credentials.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
@@ -499,7 +613,10 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   gone.
 - On detecting a gap, including a previously seen unread tail that has shrunk
   or disappeared, capture the positions to recover through and drop cached
-  hostname misses immediately. While recovery is pending, a hostname binding
+  hostname misses immediately, before waiting for any other writer's
+  refresh. If A's refresh is held when B's gap is detected, the next
+  lookup cannot use a miss cached before the gap, even if A later fails.
+  While recovery is pending, a hostname binding
   verified before the gap can serve only until its own next scheduled recheck.
   Contrary evidence ends it at once. A failed read never extends that deadline.
   From the deadline until a successful check, new requests for the hostname
@@ -518,6 +635,19 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   the read. The writer can remain visible for one extra scan.
   Carrying forward an unchanged cursor supplies no such evidence. This rule needs
   no ordering field in the bucket. Discovery alone never acknowledges an entry.
+  For example, the catalog has processed W through 7. A complete discovery
+  finds no writers. After a successful full recheck, retire W's cursor and
+  retry records. If the recheck fails, keep it pending until it succeeds.
+  After two consecutive complete discoveries without W, the reader may
+  discard W's cursor and retry records even while that recheck is pending.
+  A skipped, failed or partial listing cannot supply the second discovery.
+  If both rechecks fail and W reappears at 8 after its records were dropped,
+  read W again from its first retained entry. Finding 8 alone cannot advance
+  the cursor or discharge the full recheck.
+
+  If the delivery that omits W also processes entry 8 by exact read, keep 8
+  in either order, even on the second absence. A later complete discovery
+  can retire it. A late completion cannot restore a retired cursor.
 - A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
   makes the node read its latest revision again when the load ends, so a change made during the load is not
   missed.
@@ -535,9 +665,18 @@ Thus once a node sees a later position, it can recover any gap before it from cu
 - A node reports the position processed for each writer and any pending tenant
   refreshes. Deployment confirmation uses both.
 
-When a change hint has an unknown entry version, discard its body and recover the position
-as a gap. Other writers and periodic rechecks continue. A failed store read is an error and gives
-no evidence of absence. The bucket marker and must-understand features still follow section 11.
+Compare the hint's version exactly before rounding. `1`, `1.0` and `1e0` all mean version 1.
+For an unknown version or one that is not an exact positive integer, discard the body
+and recover the position as a gap. Advance that writer's cursor after recovery from
+current facts. Other writers and periodic rechecks continue. For a version that is not
+an exact positive integer, such as `0`, `2.5` or `1.00000000000000001`, also log the
+damaged entry and increment a counter.
+
+For example, if A's second entry uses version 1 and B's second entry uses version
+`18446744073709551616`, deliver A's entry and recover B's position. The hint's version
+can exceed the range of the bucket marker. Skip the unknown version's fields without
+decoding them. A failed store read remains an error. It establishes neither
+a gap nor absence. The bucket marker and must-understand features still follow section 11.
 
 Pruning uses the age of each listed entry on its own page's store clock and stops at the first retained
 entry or uncertain age for that writer. Once the position has expired, an identical late create gives
@@ -570,6 +709,10 @@ The lock selects the definition. Fetch it under the section 4 key
 Do not install the missing Worker in the manifest. Refuse an incomplete
 lock table, a conflicting label or an unavailable required secret before
 dispatch.
+
+For a locked Worker the node needs the definition, the package directory
+and the modules before dispatch. Asset bytes are fetched at their first
+request, as for any other Worker ([cluster state §6](cluster-state.md#6-code-distribution)).
 
 For a locked Worker missing from the receiving manifest, use the receiving
 tenant's CPU and memory limits, falling back to the node for each unset
@@ -620,7 +763,9 @@ Only the internal tool changes the system tenant's manifest.
   however many shards it owns.
   Keep pending alarms and withhold event delivery while paused. On resume,
   recheck the active class, namespace and term before dispatch. Never
-  acquire a shard of a deleting namespace or a restoring database.
+  acquire a shard of a deleting namespace. While a database is restoring,
+  only the eligible destination owner may acquire its shard, solely for
+  the reserved restore under section 9.
 - Cache hits and callers joining an existing load spend no miss allowance.
   Check tenant capacity only when a new slot is known to be needed.
   If a lookup starts with a tenant id that needs a slot and none is
@@ -802,6 +947,8 @@ Both records are JSON objects. All fields listed for a record are required.
 Deleting a class, a database or a tenant uses one flow:
 
 1. A manifest revision marks it as being deleted. From this revision on it takes no request.
+   The tenant's deletion revision covers every mapping it contains, so each namespace
+   proceeds directly to step 2. In an active tenant each namespace needs its own mark.
 2. `namespaces/<namespace id>.deleted` is created, and a change-list entry names it.
 3. Nodes that see the mark stop serving and let their shards go. A candidate checks the registration and mark
    before and after creating a term. A delayed `open` can land after the mark. The record alone grants no
@@ -848,8 +995,25 @@ operation id, destination id and resolved position.
 A retry of the same operation and request resumes with the same destination.
 While a reservation or receipt exists, reject use of that operation id for another
 name or request in the tenant. Refuse another intent under the reserved name.
-Nodes never serve an entry marked as restoring. Activation
-removes that mark after verification. Abandonment follows the deletion flow above.
+
+The destination shard's owner may acquire the shard for this operation
+alone under a live reservation and a matching local grant (section 7.2).
+The usual term, lease and cut rules apply. Record the owner's epoch in
+its local restore head.
+Only that owner may publish the first snapshot through the uploader,
+with its term in the file name. Before publication require the recorded
+epoch to match the owner's current epoch. A retry that finds the first
+file verifies it without copying it again.
+
+The restore head, grant and staged pages exist only on the owner's
+machine and are lost with it, so the next owner copies again from the
+reserved bookmark and fails the copy if that history is gone.
+
+Until activation the term admits no other write and serves no request.
+A lookup of the restoring database returns `NOT_FOUND`. If the reservation
+or grant is lost while restoring, release the term and publish nothing.
+Activation after verification removes the restoring mark and the term
+becomes an ordinary one. Abandonment follows the deletion flow above.
 
 A bookmark request and the resolved position in the reservation must agree on the source
 namespace, object, database number, commit, checksum and `imageSha256`. The last
@@ -931,7 +1095,10 @@ times, so offering it later changes no object.
   mistaken. Verification reads only that key and its revocation mark under `credentials/`.
   It never lists credentials. It then requires a registered, active tenant using section 5,
   including the listing of that tenant's manifest names and the final deletion check.
-  Incomplete evidence grants no access.
+  Incomplete evidence grants no access. For either credential lookup, only an
+  answer that identifies the requested key as missing proves absence. On S3,
+  a 404 with `NoSuchKey` does so. A 404 with `NoSuchBucket` or without a
+  conclusive error code is a store failure.
 - Revoking creates `<key id>.revoked`; the key's object is not changed.
   An administrative listing must not report a key already revoked before the listing
   as live if tenant cleanup removes its mark during the read. Fail the listing if needed.
@@ -983,15 +1150,30 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   copy. It comes back with the directory it had, or under a new id after the old one was retired. The check does
   not see a copy made since the node last started, a directory that lost single files, or two directories made
   from one. So a data directory is moved, and never copied or put back from a copy.
+  A verified winner settles the local request but blocks a delayed conditional
+  create only while the key is occupied. Pruning keeps the newest two
+  registrations. After epoch 4 replaces 3 as the newest, a late create can
+  restore the pruned key for 2. The highest epoch identifies the current
+  registration. For peer liveness use the newest epoch with a live heartbeat
+  ([cluster state](cluster-state.md)). A registration alone neither makes its epoch live nor
+  hides a live peer. While 4 awaits its first heartbeat and 3 is still within
+  grace, the peer is 3. If 4 beats first, the peer becomes 4. If 3 expires
+  first, there is no peer until 4 beats. The late registration of 2 changes
+  neither result. The next registration cleans up the old key. After
+  retirement readers ignore the id even if a key returns (section 12).
 - Every program checks the marker at start and periodically while it runs, and stops when the marker is absent,
   changed, of a format it does not know, or when one of the markers of 0.6 (`cluster/format/1`,
   `cluster/format/do-root-1`) appears. In the same rounds it reads the registered features and stops on a
   must-understand feature it does not know. For a valid marker compare the format number and cluster id.
   Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
-  must-understand. Members list the features they know in their membership records. Registration requires
-  a complete membership check including the control plane and every participating internal tool,
-  even before the first node joins. Every member must support the new feature. Identify the issuing
+  must-understand. Members list the features they know in their membership records.
+  No command registers a feature in 0.7.0. The first command to do so must
+  publish the issuing tool's record at `members/tool-<id>` (section 4)
+  before the final membership check. A reserved name alone supplies no record.
+  Registration requires a complete membership check including the control
+  plane and every participating internal tool, even before the first node
+  joins. Every member must support the new feature. Identify the issuing
   tool by its cluster id, tool role and member id, regardless of list order. Exactly one record must
   identify it. Membership publication uses the same three fields. A node and a tool
   with equal member ids occupy separate entries. The issuer's advertised capabilities
@@ -1009,6 +1191,8 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   this observation even on the same clock. Losing the evidence starts the wait again
   from a fresh complete check. Recheck the marker and registration before writing.
 - A successful check requires the marker and the complete feature listing from the same bucket.
+  An object under `cluster/features/` whose name does not fit section 4 fails the check,
+  as an unknown must-understand feature does. It is neither skipped nor deleted.
   A stalled poll supplies no such evidence and does not extend another writer’s interval. A feature
   requiring all members to have observed the registration states that condition in its definition.
   For such a feature the writer must also obtain this evidence. Otherwise the timed check
@@ -1017,7 +1201,10 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. The marker and every feature use the same format number.
+Both objects are JSON. Coworkerd 0.7.0 uses **format 1** for the shared marker
+and every feature. The old key `cluster/format/1` belongs to a different layout.
+Discard provisional buckets (format `1879048193`) and their setup files and node
+directories before creating a fresh cluster. Never edit the marker in place.
 
 | Object | Field | Value |
 | --- | --- | --- |
@@ -1027,11 +1214,30 @@ Both objects are JSON. The marker and every feature use the same format number.
 | `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
 
 For example, format 41 requires `41`. Reject `41.0`, `41e0` and `"41"`.
+The marker can represent zero. An initializer must reject a proposed format
+of zero before sending the create, even when another initializer is racing
+to create the marker. If a marker already contains zero, refuse it and leave
+it in place. Never replace or delete it. Before enabling object data, require
+a supported positive format. Reject zero in every term, start and release
+record (durable data section 6.1).
+
 Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
 and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
 reaches this bound when a future extension nests 127 containers inside one of these otherwise flat records.
 Every setup draws exactly 16 bytes. The format number changes only by a format decision, so traffic cannot
 exhaust it.
+
+The node's data directory has a local file with one field.
+
+| File | Field | Value |
+| --- | --- | --- |
+| `cluster-id` | Cluster id | The 32 lowercase hexadecimal bytes of `clusterId`, without quotes or a newline |
+
+On first join, verify the marker and features before creating the file exclusively.
+At every start, check any existing file against the verified cluster id and flush
+the file and its directory before reading change heads or serving requests.
+A truncated file, extra bytes or another id stops startup. Never overwrite the
+binding. The separate membership registration check still applies.
 
 Setup needs a fresh bucket reserved for setup writers. Before checking for an empty prefix, exclude other
 writers (including old programs) and drain any writes already sent. Keep them excluded until outstanding
@@ -1054,7 +1260,158 @@ a reader that lacks it. Readers keep reading earlier files (durable-data-format.
 in a hash-addressed object requires a must-understand registration even if the writer knows an optional
 feature by that name. An unrelated optional registration does not prevent reading an unchanged object.
 
+### Node registration
+
+For peer admission read the create-only registration at
+`members/<node id>/epochs/<epoch>` (section 12). The key uses the existing
+20-digit epoch. The following fields belong to the same JSON object as the
+[ordinary membership fields](cluster-state.md#3-membership).
+
+| Field | Value |
+| --- | --- |
+| `nodeId` | Node id from the key |
+| `epoch` | The same positive unsigned 64-bit epoch as a decimal string without leading zeros |
+| `instance` | The nonempty process instance string for this epoch |
+| `role` | The string `node` |
+| `clusterId` | The 32 lowercase hexadecimal digits from the admitted bucket |
+| `knownFeatures` | Array of distinct feature names in the form of section 4, possibly empty |
+
+Each field above occurs once. Ignore unknown fields. Older records stay
+readable under section 12, but a missing field supplies no peer identity.
+Match the node id, epoch and instance to the live member before comparing
+cluster ids. A confirmed mismatch stops the node. Never infer these fields
+from a heartbeat, a recovery address or a message from a peer. Removing
+a member invalidates outstanding checks even if it returns with the same
+identity. A new registration is required to change capabilities.
+
+The node holds the local `cluster-id` file under an exclusive lock while
+running. Its sibling `node-registration` contains the following lines in
+order. Every line ends in LF. Replace the file atomically, flushing the
+replacement before renaming it and the directory afterwards, before
+sending a registration. A local lock alone cannot exclude other writers
+to the bucket or settle an earlier process's outstanding request.
+
+| Line | Value |
+| --- | --- |
+| Cluster | The 32 lowercase hexadecimal digits from `cluster-id` |
+| Node | The node id for this directory |
+| Previous registration, if present | Most recent verified epoch, one space and its process instance |
+| Proposed registration | Proposed epoch, one space and its process instance |
+
+Epochs are positive unsigned 64-bit decimal numbers without leading
+zeros, in increasing order. The node generates its local instances as
+32 lowercase hexadecimal digits. Ordinary re-registration needs both
+rows so that a crash before the new publication leaves proof of the
+previous winner. Before replacing this file, keep a hard link to the
+snapshot containing the verified winner as `node-registration.<epoch>`,
+using its unpadded decimal epoch. Flush the directory before replacement.
+Never overwrite a link or use it as authority to serve. This keeps one
+small snapshot per confirmed epoch, independent of tenant count. A sole
+holder can restart repeatedly before returning to an old term and still
+prove the original identity by exact lookup. One restart per day adds
+at most 365 such entries in an ordinary year without other epoch changes.
+
+Two more local files protect one outstanding conditional create. They
+add no bucket keys.
+
+| File | Contents |
+| --- | --- |
+| `node-registration.request` | Exact bytes of the proposed registration object, including the fields of the process that prepared it |
+| `node-registration.pending` | Exclusive hard link to the flushed `node-registration` snapshot whose last row names the request |
+
+Before sending, flush the request file and its directory, create the link
+without replacing an existing entry and flush the directory again. The
+link commits the reservation. Never replace its snapshot or request while
+the link exists. A request without a link is ignored. A pending link to
+another file, an unreadable or malformed request, or a request that does
+not match the snapshot's cluster, node, instance and epoch stops startup.
+The request must fit the object client's 64 MiB read limit. Only one is
+kept per node. An ordinary record with an address and a few feature names
+uses hundreds of bytes.
+
+A successful create settles the request. After a lost reply, only a
+successful read of the exact key or a successful create settles it.
+If the gate finds the winner while checking directory continuity, settle
+immediately without sending another create. A different winner does
+not prove this directory's identity. Remove the link and flush the
+directory before removing the request file. A crash, cancellation,
+timeout or negative read cannot settle the request.
+
+A winner blocks a late conditional create only while the key is occupied.
+Pruning keeps the newest two registrations, so epoch 2 can be removed
+only after epoch 4 has registered. A late create can then restore the key
+for 2 without reopening the local request or granting service under 2.
+
+At the ordinary registration retry interval, run the complete gate again
+under this process's ownership and exclusion. Check directory continuity,
+replacement, departure, retirement and current bucket admission. The only
+permitted write while pending is the same conditional create at the same
+key with the stored bytes. Never regenerate them from the new address,
+clock, capabilities or feature set. After a conditional refusal read the
+key to establish its winner. A replay sends no heartbeat and grants no
+service under that epoch. List again and propose a fresh epoch with the
+live process's instance, retaining the verified winner as the previous
+registration.
+
+When a create already succeeded and only the read-back failed, the same
+process may verify the original candidate again through the complete gate.
+Require byte equality and current authority before activation. Do not
+resend that confirmed create or adopt it just because its instance matches.
+
+The newest registration check reads all pages under this node's
+`epochs/` prefix, keeping one page and the continuation history.
+With full 1,000-key pages the incremental listing guard would need
+over 131 million unpruned registrations to run out of continuations.
+An incomplete listing blocks registration.
+
 ## 12. What nodes write about themselves
+
+### Planned restarts
+
+Before withdrawing its heartbeat for a planned restart, a node
+conditionally creates an empty marker. The full key is
+`members/<node id>/<epoch>.restarting-<backByUnixMs>`. For example,
+`members/node.2/00000000000000000003.restarting-00000001800000000000`
+protects epoch 3 of node.2 until Unix millisecond 1800000000000.
+
+| Key component | Value |
+| --- | --- |
+| `node id` | The member's node id |
+| `epoch` | Its nonzero membership epoch |
+| `backByUnixMs` | The first Unix millisecond without restart protection |
+
+Both numbers are unsigned 64-bit integers written as 20 decimal digits
+with leading zeros. Fix the deadline before sending and retry the same
+key. After an uncertain create the writer must confirm that key exists.
+
+Use the same complete membership listing for selection and cleanup.
+The names supply all three fields even after the heartbeat disappears.
+Read no bodies. A malformed restart name or missing listing clock
+blocks the decision. Keep the registration for every epoch with any
+mark whose deadline exceeds the first page's date, even across later
+restarts. Remove each expired mark by its own key before collecting
+the registration. A mark keeps the member in the shard election and
+gives it no authority to serve requests. See
+[durable data §6.4](durable-data-format.md).
+
+### Durable Object usage estimates
+
+Each node overwrites `nodes/<node id>/durable-usage` with a JSON object
+without a `format` field. Each publication replaces the entire estimate.
+
+| Field | Value |
+| --- | --- |
+| `nodeId` | Publishing node's id as a string, as in the key |
+| `atUnixMs` | Publication time in milliseconds since the Unix epoch, a JSON integer |
+| `tenants` | Object mapping tenant ids to positive unsigned 64-bit byte counts written as unpadded decimal strings. Omit zero counts. An empty estimate uses `{}`. |
+
+A node adds its current local counts to the last estimates read for
+other nodes, identified by the key. A failed read can leave an old
+estimate in use. The timestamp does not expire it. The resulting
+`durableObjectBytes` quota check can lag writes and deletions. Hourly
+usage rows are accounted for separately.
+
+### Usage
 
 The node samples each tenant's count of accepted Worker console lines
 since the log drainer started. Charge each increase once to the UTC hour
@@ -1071,11 +1428,14 @@ leaving. If the node stops without draining, accepted lines it has not
 yet sampled go uncounted, even if they reached disk. The history stays
 on the node. Recovering it after restart adds no usage.
 
-In 0.7.0 the maximum retention period for both forms of hourly usage is
+In 0.7.0 the maximum retention period for hourly usage is
 744 hours (31 days). The node treats zero and any value above 744 as
 744 hours and reports the effective period at startup. The configuration reference
 and release notes must explain that zero no longer means unlimited retention.
 Operators who need older data must export it within 31 days.
+Export usage before deleting a tenant because once the permanent mark
+exists, `GET /v1/tenants/{id}/usage` returns 404 and no API guarantees
+access to that tenant's retained hours.
 
 Compute the configured cutoff by subtracting the retention period from the
 current time and rounding down to the start of the UTC hour. At 12:30 UTC
@@ -1091,12 +1451,12 @@ node has sealed no hour. An incomplete listing proves neither a bound nor
 its absence. Defer cleanup if the check fails.
 
 Before cleanup, use the later of the recorded bound and the configured
-cutoff for both forms across all pages of a sweep. If there is no marker,
+cutoff across all pages of a sweep. If there is no marker,
 use the configured cutoff.
 Keep the cutoff hour. An hour expires when its end is at or before the
 effective cutoff. Publish and verify the new marker before issuing the
 first deletion it permits. History excludes the expired hour as
-soon as its final check sees that bound, even if both forms still exist.
+soon as its final check sees that bound, even if some rows still exist.
 Prune only markers strictly older than a confirmed successor. A delayed
 older create cannot lower the bound. The greatest marker stays readable
 even after retirement. Reading the bound costs one prefix listing per node.
@@ -1109,74 +1469,86 @@ is outside retention. Neither write the charge nor move it to another hour.
 The configuration reference must explain that after an increase in retention,
 history starts at the existing bound and grows from there.
 
-Before seeding a replacement, exclude earlier writers of that node's hour and
-settle every outstanding write or fence it so it cannot land. A timeout, a restart
-or a quiet interval alone proves nothing. Read the legacy hour again after the
-fence. For each tenant prove that the final baseline includes every acknowledged
-charge exactly once, even after restart. An earlier write can land last after
-a later one succeeded. Waiting for both replies and reading the key again
-does not prove completeness. One way to establish it is to publish complete
-totals in order, ensuring that no older write can land after the final total.
-Without proof report that tenant's baseline as incomplete and do not seed it.
-The first absolute row includes the proven baseline and replaces only that
-tenant's share.
+Each node writes its counts for one tenant and UTC hour as a create-only
+JSON row at `nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>`.
+This node, tenant and hour form one share. The hour has the form
+`2026-01-02T03`. The first row has revision 1 and contains the node's own
+counts for that share. To find the prior revision, list only that share's
+revisions. The key uses 20 decimal digits for the revision, starting at
+`00000000000000000001`. Each row gives absolute counts. Never add
+revisions together.
 
-History also needs independent evidence for every legacy count it delivers.
-Verify that the writer published complete totals in order, or verify the count
-against a durable record of acknowledged totals for that same node, UTC hour
-and tenant. Keep this evidence readable for the retained hour independently
-of membership. A final read of 5 after an older write overwrote an acknowledged
-7 cannot prove the count. Some hours of a departed node on an older installation
-may therefore be incomplete.
+| JSON field | Value |
+| --- | --- |
+| `format` | The number 1 |
+| `nodeId`, `tenantId`, `hour` | Strings equal to their key components |
+| `revision` | The positive revision from the key, as an unpadded unsigned decimal string |
+| `requests`, `logLines`, `egressBytes` | Unsigned 64-bit counts as unpadded decimal strings, including `"0"` |
+| `cpuMs`, `isolateMs` | Finite nonnegative JSON numbers in milliseconds |
 
-Before delivering any count for a node and hour, the inventory source
-reconciles all its pages in this order.
+Require every listed field exactly once. Apply section 5 rule 6 to the
+version and unknown fields.
 
-1. Select the highest replacement revision for each tenant regardless of
-   page order. A proven replacement covers only that tenant. Count identical legacy
-   observations at the same `updatedAtUnixMs` once. If counts disagree at the
-   latest timestamp and no replacement resolves that tenant, read the
-   authoritative hour again. Collect the proof for all remaining legacy counts.
-2. Start listing the node's retention markers only after the last relevant
-   page and any rereads. Waiting until then for an earlier listing to finish can
-   miss a marker published between pages. Check the current bound as above,
-   even if the node has left. Suppress this node's counts for hours before
-   its bound. Keep the hour at the bound. If the check fails, report an
-   incomplete result and deliver no counts for that node and hour.
-3. For a retained hour, an unresolved tie or a legacy count without proof
-   makes the result incomplete. Deliver no counts for that node and hour,
-   even as unverified values. Seed no replacement from uncertain evidence.
-   Otherwise deliver each tenant's selected count exactly once.
+Serialize writes under the node writer fence. Exclude earlier writers
+and settle their outstanding creates and deletes or fence them so they
+cannot land. A timeout, restart or quiet interval alone proves nothing.
+Advance by one from the greatest revision. An identical retry of the latest
+row succeeds. Reject a stale revision, a gap or different counts at the same
+revision. After a lost reply confirm the same key and counts before advancing.
+Only after confirming revision r + 1 does the writer delete revision r.
+If the delete fails or a delayed create restores r, readers still select
+r + 1. Retention cleanup removes all revisions of each expired share.
+With one flush per minute, a tenant active for 744 complete hours normally
+leaves 744 rows per node, plus the current hour.
 
-For example, a legacy hour contains 5 for X and a proven 4 for Y. Later revisions
-replace X with 6 and then 7. While the hour remains in retention, the summing
-visitor receives 7 for X and 4 for Y in every page order. If a scan sees 6
-and a sweep expires the hour and deletes 7 before the next page, the final
-bound check suppresses both X and Y. A check before paging could return 6.
+A failed or timed-out store read fails the entire history request with
+the store-unavailable error. This includes a page, a row, a node listing
+or a retention check. Return no hours or total, even if some rows were
+read successfully. Discard the partial result.
 
-For a tenant's hourly total, each node contributes as observed during the
-query. The sum can mix observation times. It need not match the total at
-any single instant. Apply the proof, expiry, deduplication and completeness
-rules above separately for each node and UTC hour.
+Reconcile each node's rows in this order.
 
-In a query spanning several hours, return the proven hours in UTC order.
-If a retained contribution still lacks proof after reconciliation, mark
-that hour unavailable. Return no count for it, including zero. Keep the
-other hours. An unavailable hour is distinct from an omitted hour and
-from a delivered total marked incomplete because of expiry.
+1. For a single tenant, list only that tenant's row prefix on the node.
+   Across all pages select the highest revision of each share regardless
+   of page order. Read the selected row. Never fall back to an earlier
+   revision, even if a fresh listing shows only older rows.
+2. If the highest listed row is confirmed absent, list that share's
+   revisions afresh and read the highest. If that row too is confirmed
+   absent, repeat once. The limit is **two fresh listings per share per
+   request** after the original listing. The share is unresolved if a
+   fresh listing shows no revision at least as high as the missing one
+   or if the row is still missing after the second fresh listing.
+3. Start listing the node's retention markers only after its last relevant
+   page and any rereads. Finishing an earlier listing now can miss a marker
+   published between pages. Check the current bound even if the node has
+   left. Suppress every share before the bound, including unresolved ones.
+   Keep the hour at the bound.
+4. If any retained share remains unresolved, fail the whole request with
+   the store-unavailable error and return no hours or total. Otherwise
+   count each retained share once.
 
-For example, suppose H has a proven count of 5 and H+1 has only a legacy
-count of 7 without proof. In either page order return 5 for H and mark
-H+1 unavailable. A proven replacement of 8 for H+1 gives 5 then 8.
-If instead both hours expire, omit both.
+For example, the last page lists a row for 6 requests. The writer confirms
+7 and prunes 6 before the read. The first fresh listing finds 7. The
+writer confirms 8 and prunes 7 before that read. The second fresh listing
+finds 8. If the reader gets 8 and the hour is retained, count 8. If 9
+replaces 8 and the read finds 8 gone, make no third listing. A retained
+hour then fails the request. If the final bound shows the hour expired,
+suppress this share and deliver the others.
 
-For each hourly total, count every node whose `usage-retention/` prefix the query
-lists as a node read in the query. Include live, offline and
-retired nodes, with or without usage rows. If a retired node's only object
-is its marker, that marker still supplies its bound. Cleanup may remove a
-row only after the corresponding node's marker permits it.
+A busy share normally changes once a minute during its hour and once
+more just afterwards. Each fresh listing is followed immediately by its
+read. For both retries to miss, a flush must fall between each listing
+and read. This can happen when reads take about a flush interval.
 
-The incomplete mark warns that a delivered total may be smaller than the
+Return hours in UTC order. For a tenant's hourly total, each node
+contributes as observed during the query. The sum can mix observation
+times and need not match the total at any single instant.
+
+For each hour consider every node whose retention prefix the query lists.
+Include live, offline and retired nodes, even those without rows. A retired
+node's sole remaining marker still supplies its bound.
+
+The incomplete mark on an hourly total warns that it may be smaller than the
 amount recorded. It applies only when the query delivers at least one count
 for the tenant and hour. Mark that total incomplete if the query suppresses
 an expired contribution or the hour precedes any such node's first retained
@@ -1198,6 +1570,30 @@ In ordinary use this affects hours at the retention boundary while cleanup
 has advanced further on some nodes than others. An older marker on a retired
 node leaves hours at or after its bound unaffected.
 
+For the `total` in a `usage` reply, sum each delivered hourly count once.
+In tenant details, `usageLast24h` is the `total` for that tenant over the
+last 24 hours. Given the same observations for that range, return the same
+counters and flags in both replies. Preserve integer counts exactly.
+
+If any required integer sum exceeds 2^64 − 1, fail the request and return
+no total. Apply this to an hour across nodes, a range across hours and
+tenant details alike. Never wrap, round, saturate or change a flag
+to hide overflow. In either order, adding zero to 18446744073709551615
+returns that exact count and adding one fails. Ordinary usage stays well
+below this limit. Even 1 TiB of egress per node per hour on 1,000 nodes
+for 24 hours totals 24,000 TiB.
+
+| Hours returned after a successful read | Total |
+| --- | --- |
+| All complete, at least one returned | `complete: true` with counters |
+| At least one incomplete hour | `complete: false` with the sum of the delivered counts |
+| No hours | `complete: true`, no usage counters |
+
+A recorded zero is a numeric count. Omitted hours add neither counts nor
+marks. For example, if H delivers 5 marked incomplete and H+1 delivers
+8 complete, the total is 13 marked incomplete in either page order. If
+H is omitted because every share has expired, the total is 8 and complete.
+
 The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic
 reaches that bound.
@@ -1207,6 +1603,15 @@ by nodes and kept for a limited time. A node's membership record is written by t
 a later registration of the same node replaces it or its id is retired (rule 2 below; section 11). They are not
 part of the fixed format; when their form changes, readers accept both forms for the retention time (at most 31
 days, for usage). Keep the greatest usage retention marker readable indefinitely.
+
+The membership registration at `members/<node id>/epochs/<epoch>` and the
+state summary at `members/<node id>/<epoch>.summary` have no `format` field.
+This is an exception to section 4. Use their required fields,
+registered features and the overlap rule above. Never infer a peer
+identity from a registration missing a required field (section 11).
+Records that specify a `format` field keep it, including the permanent
+retirement record below.
+
 Alarm locators are another exception. Keep reading each locator
 until it can be retired under durable-data-format.md section 11, even after that
 compatibility window. Three rules hold:
@@ -1250,6 +1655,43 @@ otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 
 (more pages if the store returns shorter pages), ordinary traffic reaches a second page when a long-lived node
 accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
 after tens of millions of uncleaned epochs.
+
+### Control plane and tool membership
+
+The control plane advertises its address and capabilities together at
+`members/control-plane-<id>`. The name `members/tool-<id>` is reserved
+for a participating internal tool. No 0.7.0 command registers a feature,
+so tools do not publish this record in 0.7.0. Neither name has a slash
+after `members/`. An epoch under `members/tool-a/` belongs to the node
+`tool-a`. A tool record never supplies a control-plane address or a node
+for placement.
+
+| Field | Value |
+| --- | --- |
+| `clusterId` | The admitted bucket's 32 lowercase hexadecimal digits |
+| `role` | `control-plane` or `tool`, matching the prefix |
+| `memberId` | The exact `<id>` in the key |
+| `knownFeatures` | Array of distinct feature names in the form of section 4, possibly empty |
+| `instance` | Control plane only. The existing process instance string |
+| `addresses` | Control plane only. The existing array of host addresses |
+
+Each applicable field occurs once in the JSON object. An older address
+record alone supplies no evidence of feature support. Identify a member
+by cluster id, role and member id together. A node, a tool and a control
+plane may all use the same id.
+
+Both flat names use the existing control-plane id limit of 128 bytes.
+An id consists of one or more ASCII letters, digits, dots, hyphens or
+underscores, excluding `.` and `..`. A generated control-plane id uses
+32 lowercase hexadecimal digits. Ordinary starts stay below the limit.
+A descriptive id made from a long host and process name can reach it.
+
+The control plane keeps the address reader's limits of 16 KiB for the
+complete record, 128 bytes for the instance and 64 addresses of up to
+255 bytes each. A host with many network interfaces can fill the address
+list. A long host name followed by the process id can fill the instance
+field. Numeric IP addresses and an empty feature list normally leave
+most of the record budget free.
 
 ## 13. What is policy
 

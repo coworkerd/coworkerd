@@ -86,6 +86,19 @@ kj::Promise<TrialInputs> TenantInventory::trial(InventoryAccess access, std::str
   co_return inputs;
 }
 
+kj::Promise<std::string> TenantInventory::visitPage(InventoryAdmin, std::string cursor,
+    uint32_t limit, Visitor sink) {
+  KJ_REQUIRE(limit > 0 && limit <= 1000, "invalid tenant page limit");
+  auto page = co_await source.list(cursor, limit);
+  KJ_REQUIRE(page.tenantIds.size() <= limit, "oversized tenant page");
+  KJ_REQUIRE(page.continuation.empty() || page.continuation != cursor, "repeated tenant cursor");
+  for (const auto& id: page.tenantIds) {
+    auto view = co_await current(id);
+    if (view) co_await sink(*view);
+  }
+  co_return std::move(page.continuation);
+}
+
 kj::Promise<void> TenantInventory::visit(InventoryAccess access, std::optional<std::string> filter,
     Visitor sink) {
   authorize(access, filter);

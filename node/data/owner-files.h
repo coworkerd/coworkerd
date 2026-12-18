@@ -1,0 +1,120 @@
+#pragma once
+
+#include "journal-entry.h"
+#include "owner-recovery.h"
+
+#include <array>
+#include <filesystem>
+
+namespace coworkerd::data {
+
+// All calls, including inspection after cancellation, use the same
+// serialized file worker. A failed operation must not authorize deletion.
+class OwnerFiles {
+public:
+  OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uint32_t shard);
+
+  static kj::Path roster(const Shard&, uint64_t number);
+  void prepare(const state::NamespaceRegistration&, const File& answered, const VerifiedHistory&);
+  void append(const Commit&);
+  std::optional<Commit> read(uint64_t number) const;
+  void published(const FileKey&, uint64_t previous);
+  // Only after the stream stopped, fully published and the exact
+  // permanent facet mark was confirmed. Never releases an upload charge.
+  void settlePublishedFacet(const FacetKey& mark);
+  std::optional<uint64_t> inspect(const FlushCheck&) const;
+  OwnerEvidence evidence() const { return journal.read(); }
+
+private:
+  const kj::Directory& directory;
+  Database db;
+  Term epoch;
+  uint32_t shard;
+  RecoveryJournal journal;
+  kj::Path path(uint64_t number) const;
+};
+
+struct OwnerCoverage {
+  FileKey accepted;
+  uint64_t previous;
+};
+
+// The log worker verifies the records one at a time. Only the stream
+// identity, image boundaries and charges pass to CONTROL at startup. A
+// possible exposure is not a confirmation or permission to publish.
+struct OwnerInventory {
+  struct Retained {
+    OwnerEvidence evidence;
+    std::optional<uint32_t> shard;
+    std::vector<uint64_t> bytes;  // contiguous from published + 1
+    // Same order as bytes, including intermediate sizes before a
+    // shrink. Size accounting must also include the verified base.
+    struct Image {
+      uint32_t pageSize, pageCount;
+      uint64_t checksum;
+      static Image from(const Commit&);
+      bool operator==(const Image&) const = default;
+    };
+    std::vector<Image> images = {};
+
+    // CONTROL alone advances this cursor on the shared startup inventory.
+    // A cancelled file job may already have removed part of its range.
+    // Keep the exact request until the worker acknowledges the final sync.
+    mutable std::optional<OwnerCoverage> pendingTrim = {};
+    mutable uint64_t trimmed = 0;
+  };
+  std::vector<Retained> streams;
+  std::vector<FileKey> credits;
+  // A private range index can return individual credits. The physical
+  // suffix is still required and only contiguous coverage permits trim.
+  using LoadRanges = std::function<std::vector<FileKey>(const kj::Directory&, const OwnerEvidence&)>;
+  static OwnerInventory load(const std::filesystem::path& stack, const LoadRanges& ranges = {});
+  // Read the current suffix without restoring charges or trimming files.
+  static OwnerInventory departing(const std::filesystem::path& stack);
+  static void reclaimNamespace(const std::filesystem::path& stack, const std::string& id, DeletionBasis);
+  void restore(NodeUploadBudget&) const;
+};
+
+class ReplayResult;
+struct OwnerBase {
+  File cut;
+  std::shared_ptr<const ReplayResult> result;
+};
+// Only the returning publisher can ask to expose the next record.
+// The worker reads the same immutable bytes again before persisting.
+struct RetainedCommit {
+  uint64_t number;
+  bool expose;
+};
+using OwnerAction = std::variant<OwnerBase, Commit, OwnerCoverage, FlushCheck, RetainedCommit, FacetKey>;
+struct OwnerFileReply {
+  OwnerEvidence evidence;
+  FlushCheck checked = {};
+  std::optional<uint64_t> bytes = {};
+  std::optional<Commit> retained = {};
+};
+using SubmitOwnerFile = std::function<kj::Promise<std::shared_ptr<const OwnerFileReply>>(OwnerAction)>;
+using WriteOwnerFile = std::function<kj::Promise<void>(OwnerAction)>;
+
+// Only immutable data crosses the loop boundary. A cancelled caller
+// cannot reclaim bytes while the worker is still writing them.
+struct OwnerFileJob {
+  Member owner;
+  std::weak_ptr<const Member> registration;
+  state::NamespaceRegistration space;
+  Database db;
+  Term term;
+  uint32_t shard;
+  OwnerAction action;
+
+  OwnerFileReply run(const std::filesystem::path& stack) const;
+  void verify(const OwnerFileReply&) const;
+};
+
+// The caller must use the original interrupted() ticket throughout,
+// including after cancellation or an inconclusive disk response. The
+// retirement proof is independent of the local observation.
+kj::Promise<void> reconcileOwnerFlush(std::shared_ptr<NodeUploadBudget> budget,
+    FlushCheck check, SuffixRecovery& retirement, SubmitOwnerFile submit, std::function<bool()> stopped);
+
+}  // namespace coworkerd::data

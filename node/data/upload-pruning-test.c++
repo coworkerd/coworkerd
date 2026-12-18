@@ -327,10 +327,13 @@ void covers(kj::WaitScope& wait) {
   check({File::SNAPSHOT, 1, 2, t1}, true);
   check({File::SMALL_LOG, 2, 3, t1}, true);
   auto foreign = key(FileKey{{db.object, 3}, first});
-  auto unknown = databasePrefix(db) + "log/2/unknown";
+  auto unknown = databasePrefix(db) + "log2-unknown";
+  // The same small log was prunable directly under the database. Its nested copy is opaque.
+  const auto archived = databasePrefix(db) + "archive/" + fileName(first);
+  objects[archived] = "archived";
   f.events.clear();
-  f.prune({f.item(unknown), f.item(foreign)}, carry).wait(wait);
-  KJ_REQUIRE(f.events.empty());
+  f.prune({f.item(unknown), f.item(foreign), f.item(archived)}, carry).wait(wait);
+  KJ_REQUIRE(f.events.empty() && objects.at(archived) == "archived");
 }
 
 void retentionAndOrder(kj::WaitScope& wait) {

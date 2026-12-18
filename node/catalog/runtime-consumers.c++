@@ -11,14 +11,6 @@
 
 namespace coworkerd::catalog {
 
-std::string runtimeHostname(std::string authority) {
-  const auto colon = authority.find(':');
-  if (colon != std::string::npos && colon + 1 < authority.size() &&
-      authority.find_first_not_of("0123456789", colon + 1) == std::string::npos)
-    authority.resize(colon);
-  return requestHost(authority);
-}
-
 kj::Promise<RuntimeSelection> selectRuntimeRoute(std::string authority, std::string path,
     std::string defaultHost, std::optional<Lookup> checked, RouteLookup lookup) {
   Lookup result;

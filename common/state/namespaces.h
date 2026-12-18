@@ -71,8 +71,9 @@ class NamespaceStore: public NamespaceReader {
 public:
   virtual std::string randomId() = 0;
   virtual kj::Promise<bool> registerOnce(NamespaceRegistration) = 0;
-  // Commit deleting for this exact id, retaining its name and quota.
-  // Refuse an absent mapping. Orphans and permanently deleted tenants
+  // Check this exact mapping and retain its name and quota. A deleting
+  // tenant already covers it (§9 step 1). Only an active tenant needs
+  // an individual mark. Orphans and permanently deleted tenants
   // have separate paths that do not require a mapping.
   virtual kj::Promise<void> markDeleting(NamespaceRegistration) = 0;
   // One conditional request. The sweep must repeat its checks before
@@ -156,6 +157,7 @@ public:
 class OrphanSweep {
 public:
   explicit OrphanSweep(std::string namespaceId): id(std::move(namespaceId)) {}
+  const std::string& namespaceId() const { return id; }
   kj::Promise<bool> run(NamespaceStore&, OrphanChecks&, uint64_t sweepAgeMs, uint64_t windowMs);
 
 private:

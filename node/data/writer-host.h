@@ -1,0 +1,146 @@
+#pragma once
+
+#include "control-peers.h"
+#include "state/namespaces.h"
+#include <atomic>
+#include "process-writers.h"
+#include "../durable-log.h"
+
+namespace coworkerd::data {
+
+class NamespaceRevocations;
+struct NodeControl;
+class DataAccounting;
+struct FacetHandle;
+
+kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
+    uint64_t nodeEpoch, bool requireWriter);
+kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
+    uint64_t nodeEpoch, std::string processId, uint64_t generation);
+
+kj::Promise<void> waitForRoot(const NodeControl&, const DurableLog::ObjectIdentity&);
+
+// Supplied by the process registration, never decoded from the child.
+struct WriterDispatch {
+  std::string processId;
+  uint64_t generation;
+  uint64_t dataEpoch;
+  UploadPolicy policy;
+  // Only the registry owner supplies the association between the durable
+  // database number and this process's local SQLite slot.
+  std::shared_ptr<const FacetHandle> facet = {};
+  WriterRoute route(const Database&, Term) const;
+  std::optional<uint32_t> socketFacet(const std::string& process, uint64_t gen, uint32_t slot) const;
+};
+
+// The selected image owns an immutable fd. No LocalDatabase, NodeImage,
+// event-loop callbacks or storage clients accompany this message. CONTROL
+// alone owns the two lifetime tokens and sets the final admission flag.
+struct WriterOpening {
+  SessionStart start;
+  state::NamespaceRegistration space;
+  TermRecord winner;
+  File cut;
+  std::shared_ptr<const ReplayResult> image;
+  std::vector<ListedObject> listing;
+  WriterDispatch process;
+  // Both registries synchronize their own data. Per-record holds,
+  // callbacks and pending promises stay on the loop that created them.
+  std::shared_ptr<NamespaceRevocations> revocations;
+  std::shared_ptr<NodeUploadBudget> uploads;
+  std::weak_ptr<const uint8_t> owner, admission;
+  std::shared_ptr<const std::atomic<bool>> served;
+  std::shared_ptr<const std::atomic<uint64_t>> tenantQuota;
+  // LOG has observed either process exit or a confirmed database
+  // close, and every hold has returned. The stream still needs draining.
+  std::shared_ptr<std::atomic<bool>> detached = std::make_shared<std::atomic<bool>>(false);
+
+  std::shared_ptr<std::atomic<bool>> pending = std::make_shared<std::atomic<bool>>(false);
+
+  const Database& db() const { return image->history.database(); }
+  Term term() const { return {WRITE_GENERATION, winner.number}; }
+  bool owns() const;
+  WriterRoute route() const;
+  void installImage(const std::filesystem::path& stack, const std::weak_ptr<const IdleClose>& idle,
+      const std::function<bool()>& held) const;
+};
+
+// All borrows into the account, the size history, O5 and its uploader
+// stay on LOG. EOF releases only the channel. Losing an answer to a
+// drain must never cause a second ledger to be installed.
+class WriterHost {
+public:
+  using Opening = std::shared_ptr<const WriterOpening>;
+  using Latest = std::function<kj::Promise<bool>(Opening)>;
+  using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
+  using Reinstall = std::function<kj::Promise<bool>(Opening)>;
+  using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
+  using StopFacet = std::function<kj::Promise<void>(Opening)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet, Reinstall,
+      OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)>);
+  ~WriterHost() noexcept;
+  KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
+
+  kj::Promise<void> install(Opening);
+  kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
+  kj::Promise<void> reaped(std::string channel);
+  std::optional<uint32_t> cutForTest(const std::string& channel);
+  kj::Promise<void> rotate(const std::string& channel);
+  kj::Maybe<kj::Promise<void>> pendingClose(const DurableLog::ObjectIdentity&,
+      const std::string& processId, uint64_t generation);
+  DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
+      uint64_t generation, std::string definition, bool& needsRoot);
+  void release(uint64_t hold, bool sent);
+  Pending unconfirmed(DataAccounting&) const;
+  kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
+  std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
+      const DurableLog::ObjectIdentity&, uint64_t generation, uint64_t openId);
+  std::vector<std::string> closeNamespaces(const std::vector<std::string>&);
+  kj::Promise<void> attached(Opening);
+  kj::Promise<uint64_t> drain(Opening);
+  void forget(Opening);
+  kj::Promise<void> settleFenced(SessionStart, std::shared_ptr<const TermRecord>, std::function<bool()> current);
+
+private:
+  struct Writer;
+  struct Process;
+  Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);
+  // An idle CLOSE ends a SQLite binding, not the requests already
+  // dispatched to its process. Their releases can race the new install.
+  struct Holds {
+    size_t count = 0;
+    bool dispatched = false;
+  };
+  kj::Promise<bool> reopen(std::shared_ptr<Writer> writer);
+  struct Reopening {
+    std::string namespaceId;
+    kj::ForkedPromise<void> done;
+    bool closing = false;
+  };
+  std::map<std::string, Reopening> reopening;
+  struct Request {
+    std::shared_ptr<Holds> holds;
+    std::shared_ptr<Process> child;
+    std::string key;
+  };
+  DurableLog& log;
+  kj::Timer& timer;
+  std::shared_ptr<NodeUploadBudget> budget;
+  Latest latest;
+  Measure measure;
+  OpenFacet openFacet;
+  StopFacet stopFacet;
+  Reinstall reinstall;
+  OwnerDelivery::Lookup lookup;
+  OwnerDelivery::Submit submit;
+  std::function<void(Opening)> reconsider;
+  GrowthAccount& growth;
+  std::map<std::string, std::shared_ptr<Writer>> streams;
+  // One high-water mark per process pool slot. An exit or drain from
+  // any older generation must never reach a replacement.
+  std::map<std::string, uint64_t> generations;
+  std::map<std::string, std::shared_ptr<Process>> children;
+  std::map<uint64_t, Request> requests;
+};
+
+}  // namespace coworkerd::data

@@ -130,7 +130,9 @@ kj::Promise<Error> readRound(MarkerStore& store, uint64_t supportedFormat,
   auto bucket = co_await store.read();
   if (co_await legacy(store)) co_return BucketError::LEGACY_MARKER;
   if (!bucket) co_return BucketError::MISSING;
-  if (bucket->format != supportedFormat || !validId(bucket->clusterId)) co_return BucketError::FORMAT;
+  // Section 11: the marker can represent zero, but object data never starts on it.
+  if (bucket->format == 0 || bucket->format != supportedFormat || !validId(bucket->clusterId))
+    co_return BucketError::FORMAT;
   if (previous && *previous != *bucket) co_return BucketError::CHANGED;
   if (!local.clusterId.empty() && !sameCluster(*bucket, local)) co_return BucketError::WRONG_CLUSTER;
 
@@ -266,7 +268,9 @@ kj::Promise<bool> registrationActive(NodeDirectory& directory, NodeRegistration 
 }
 
 kj::Promise<Error> initialize(MarkerStore& store, Bucket proposal) {
-  if (!validId(proposal.clusterId)) co_return BucketError::FORMAT;
+  // No release admits a zero marker (section 11), and the create cannot be
+  // undone, so a zero proposal is refused before anything is sent.
+  if (proposal.format == 0 || !validId(proposal.clusterId)) co_return BucketError::FORMAT;
   if (!(co_await store.clusterEmpty())) co_return BucketError::NONEMPTY;
   // A lost reply may still have created the object. Never retry a PUT here.
   std::optional<kj::Exception> lost;

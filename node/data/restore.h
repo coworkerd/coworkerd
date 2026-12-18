@@ -73,7 +73,8 @@ private:
 
 // One source database per lookup. List the whole prefix without a delimiter.
 // Read and validate the LTX metadata against the file name with ranges pinned
-// to the listed ETag. A changed validator or missing file fails the lookup.
+// to the listed ETag. Check the listed byte length against HEAD on both
+// inspection and replay. HEAD cannot supply missing LIST evidence.
 class RestoreSource {
 public:
   virtual ~RestoreSource() = default;
@@ -82,11 +83,12 @@ public:
     int64_t unixMs;
     uint64_t preChecksum, postChecksum;
   };
-  virtual kj::Promise<End> inspect(FileKey, std::string etag) = 0;
+  virtual kj::Promise<End> inspect(FileKey, std::string etag, uint64_t listedBytes) = 0;
 
   struct Part {
     File file;
     std::string etag;
+    uint64_t listedBytes;
     End end;
   };
   // Replay only these files, in order, with the same strong validators
@@ -310,25 +312,31 @@ kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, 
   }
 }
 
+// One client call (bucket-format.md §§4.1, 9). Its operation id, name,
+// source root and original time or bookmark bind every retry.
+struct RestoreCall {
+  std::string tenantId, name, operationId;
+  Database source;
+  std::variant<int64_t, Bookmark> requested;
+  bool operator==(const RestoreCall&) const = default;
+};
+
 // Fake a lost answer at every step. Require source and target in the
 // same tenant. Register a random target and commit the restoring entry
 // before writing any data. A retry recovers its id and resolved position
-// for the same source and request. Reject a different intent
-// and recheck the reservation before activation. Never serve an entry marked as
-// restoring. Only after replay and verification reach the bookmark may
-// activate remove that mark in a later revision. Abandon via normal deletion.
+// for the same source and request, also after activation. Reject a
+// different intent. Return only a committed binding, never a proposal.
+// Never serve an entry marked as restoring. The copy and activation
+// adapters and restore() are in restore-copy.h. Abandon via normal deletion.
 class RestoreIO {
 public:
   virtual ~RestoreIO() = default;
   struct Reservation {
     Database target;
     Bookmark resolved;
+    bool operator==(const Reservation&) const = default;
   };
-  virtual kj::Promise<Reservation> reserve(std::string tenantId, std::string name, RestoreRequest) = 0;
-  virtual kj::Promise<void> copy(Bookmark, Database target) = 0;
-  virtual kj::Promise<void> activate(Database target) = 0;
+  virtual kj::Promise<Reservation> reserve(RestoreCall) = 0;
 };
-
-kj::Promise<Database> restore(RestoreIO&, std::string tenantId, std::string name, RestoreRequest);
 
 }  // namespace coworkerd::data

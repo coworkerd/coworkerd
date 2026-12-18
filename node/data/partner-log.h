@@ -37,6 +37,12 @@ struct PartnerRecovery {
   // Size at uploadedThrough when known from a local boundary record.
   // A checksum or a prefix proof alone supplies no page size.
   std::optional<uint32_t> uploadedPageSize = std::nullopt;
+  // Durable §§4.1, 6.1, for a permanently deleted facet. closeDeleted()
+  // sets the closure bound, an upper bound on admitted records; the stream
+  // stays closed from then on. settleDeleted() sets the durable settlement
+  // position, which must reach the closure bound and durable.through.
+  std::optional<uint64_t> closedThrough = std::nullopt;
+  std::optional<uint64_t> settledThrough = std::nullopt;
 };
 using PartnerScope = std::pair<Shard, Term>;
 struct PartnerLimits {
@@ -79,6 +85,8 @@ struct PartnerLimits {
 struct PartnerActivity {
   uint64_t liveStreams, pendingFences, settlementVisits;
   uint64_t retainedAppends, retainedBytes, pendingScopes;
+  // Lifetime queue insertions and transfers of a slot to a waiting publisher.
+  uint64_t queuedUploads = 0, slotHandoffs = 0;
 };
 struct RecoveryPage {
   std::vector<PartnerRecovery> positions;
@@ -101,6 +109,21 @@ struct PartnerNamespace {
   uint32_t shardCount = 0;  // required for REGISTERED
 };
 
+// The bucket's verified image ending at one position.
+struct PartnerImage {
+  uint64_t through;
+  uint64_t checksum;  // post-apply checksum at through
+  uint32_t pageSize;
+};
+struct PartnerListedFile {
+  std::string name, etag;  // relative name and the validator returned by LIST
+  uint64_t size = 0;
+};
+struct PartnerListingPage {
+  std::vector<PartnerListedFile> files;  // in key order, including unknown names
+  std::string next;  // empty at end
+};
+
 class PartnerIO {
 public:
   virtual ~PartnerIO() = default;
@@ -121,6 +144,27 @@ public:
   // a stream with no row in recovery. Success prevents a later write
   // from recreating it. Cancelling an append wait alone cannot do so.
   virtual kj::Promise<void> discardDeleted(PartnerPosition) = 0;
+  // Durable §§2.1, 4.1, 6.1. Read the permanent deletion mark of this exact
+  // facet, object and number (never database zero), in the bucket. Resolve true only for
+  // a confirmed mark and false only for its confirmed absence. Propagate a
+  // failed or uncertain read, never report it as absence. Called right
+  // before each create of a facet's small log, with no other bucket request
+  // in between, and before each finish page that names the facet.
+  virtual kj::Promise<bool> facetDeleted(Database) = 0;
+  // Only for a facet whose mark facetDeleted() confirmed in a live
+  // namespace, before any other settlement step. Durably record through
+  // as the closure bound of this exact stream, never lowering an earlier
+  // one, creating the row if there is none. From then on lookup() and
+  // recover() report closedThrough. Idempotent. Never touch the bucket.
+  virtual kj::Promise<void> closeDeleted(PartnerPosition) = 0;
+  // Only after closeDeleted(), with through at least the closure bound.
+  // Settle or fence all admitted disk work of this exact stream, even
+  // worker-owned copies, then persist settledThrough: through or the
+  // journal's last admitted position, whichever is higher. Reclaim the
+  // frames. Keep the row with both bounds and its entry in uploadedFor()
+  // as evidence of possible exposure. Never admit to the stream again.
+  // Idempotent across restart. Never touch the bucket.
+  virtual kj::Promise<void> settleDeleted(PartnerPosition) = 0;
   // Charge totalBytes of WAL plus framing and metadata against the configured
   // record limit, with overflow checked. Use the owner's accounting rules,
   // independently injectable without linking the owner or commit guard.
@@ -132,7 +176,8 @@ public:
   virtual bool membershipValid() const = 0;
   // Commit owns the assembled WAL bytes and metadata. The caller keeps it
   // alive through the flush. On cancellation release the borrow immediately.
-  // Only confirmed namespace deletion or shutdown can cancel the disk wait.
+  // Only confirmed namespace deletion, a closed facet (closeDeleted()) or
+  // shutdown can cancel the disk wait.
   // Preserve the database and any certified
   // uploaded prefix with the record so restart cannot invent a hole.
   // Record the first outstanding receipt, without postponing it on later
@@ -167,13 +212,33 @@ public:
   // The flag proves coverage through n-1 for this database and term. It is
   // not an owner notice and alone neither adds nor retires a held database.
   // Index by scope when supplied. Enumerate streams still holding frames,
-  // including covered ones. Also surface metadata-only streams of deleted
-  // namespaces for reclamation. Resolve uncertain registrations before
+  // including covered ones, and every closed facet stream (closedThrough)
+  // while its row exists, metadata-only or not. Also surface metadata-only
+  // streams of deleted namespaces for reclamation. Resolve uncertain registrations before
   // declaring such cleanup complete. Read one exact commit by position
   // without walking its predecessors. Missing or unreadable frames fail.
   virtual RecoveryPage recover(const std::optional<PartnerScope>& scope,
       std::string cursor, uint32_t limit) const = 0;
   virtual Commit readCommit(const PartnerPosition&) const = 0;
+  // Durable §§3, 6.3, outstanding uploads. Before a create whose
+  // predecessor has no page size known locally, for example after a
+  // notice or a prefix proof alone, the caller reads the database as a
+  // non-owner. It lists the directory until two successive complete
+  // listings show the same names. One page of one listing, following the
+  // cursor; propagate failures.
+  virtual kj::Promise<PartnerListingPage> listDatabase(Database, std::string cursor) = 0;
+  // Two successive complete listings agreed on the names. Preserve the
+  // second scan's metadata. HEAD must match the selected length and ETag.
+  // Verify the eligible chain among exactly these names through this
+  // position, including checksums. Return the verified image ending there.
+  // If none ends there but a file of the same term on the selected chain
+  // covers the next position, return that file's end instead: the bucket
+  // already holds those records. Return nothing if neither exists. Fail on
+  // a failed read, a gap or a conflict. The caller compares checksums with
+  // its records. Until a retry succeeds, a failure or an empty result
+  // blocks the create and so the first page of a finish answer.
+  virtual kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition,
+      std::vector<PartnerListedFile> files) = 0;
   // For both bucket operations recheck namespaceState at actual send
   // if queued. Never issue another write after observing deletion.
   // Before each self-upload of database zero create a due-now hint under
@@ -267,6 +332,10 @@ public:
   // cancel its forced upload. A successor request alone is no
   // evidence of OPEN. Support restart and a new successor.
   kj::Promise<PartnerPage> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
+  // CONTROL first closes admission, then sends notices while LOG settles
+  // admitted writes. Neither result proves the journal has been uploaded.
+  kj::Promise<void> closeForDeparture();
+  kj::Promise<void> settleForDeparture();
   // Permanent departure only. Immediately stop admitting all appends,
   // persist that decision, settle admitted writes and upload every held
   // range. Retry after failure or restart. The caller handles retirement.

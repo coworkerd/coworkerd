@@ -620,7 +620,7 @@ void seedDrainedVoluntaryState(FakeVoluntaryDepartureStore& depStore, const std:
 
 ShardWaitTracker makeRecoveredTracker(
     const std::string& nodeId, VoluntaryDepartureStore& depStore, kj::WaitScope& ws) {
-  ShardWaitTracker tracker(nodeId, depStore);
+  ShardWaitTracker tracker(nodeId, depStore, 1);
   tracker.recoverAdmissionState().wait(ws);
   return tracker;
 }
@@ -656,19 +656,20 @@ void testWaitingAndFormatting() {
   const Shard shard{NS1, 42};
   const auto prev3 = makeTerm(shard, 7, "node-a", 1, {"node-b", "node-c"}, 1);  // P=2, C=1 -> req=2
 
-  for (auto st : {Takeover::OPEN, Takeover::SUPERSEDED, Takeover::INELIGIBLE, Takeover::NAMESPACE_GONE}) {
-    Takeover t{st, 8, 7, 2, 2, {}};
+  for (auto st : {Takeover::OPEN, Takeover::SUPERSEDED, Takeover::INELIGIBLE, Takeover::NAMESPACE_GONE,
+           Takeover::UNCHANGED}) {
+    Takeover t{st, 8, 7, 2, 2, {}, 1};
     check(!waiting(prev3, t).has_value(), "non-WAITING status must return nullopt");
   }
 
-  Takeover waitOne{Takeover::WAITING, 8, 7, 2, 1, {"node-c"}};
+  Takeover waitOne{Takeover::WAITING, 8, 7, 2, 1, {"node-c"}, 1};
   auto w1 = waiting(prev3, waitOne);
   check(w1.has_value(), "expected waiting shard");
   check(w1->shard == shard && w1->candidate == 8 && w1->lastOpen == 7 &&
       w1->required == 2 && w1->received == 1 && w1->missing == std::vector<std::string>{"node-c"},
       "waiting shard fields mismatch");
 
-  Takeover withUnrelated{Takeover::WAITING, 8, 7, 2, 1, {"node-c", "node-b", "unrelated-9"}};
+  Takeover withUnrelated{Takeover::WAITING, 8, 7, 2, 1, {"node-c", "node-b", "unrelated-9"}, 1};
   auto wUnrel = waiting(prev3, withUnrelated);
   check(wUnrel.has_value(), "expected waiting shard with unrelated stripped");
   check(wUnrel->received == 0, "unrelated partner answer must not be counted");
@@ -676,26 +677,26 @@ void testWaitingAndFormatting() {
       "missing list must preserve recorded partner order and drop unrelated ids");
 
   expectInvalidArg([&] {
-    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 7, 2, 0, {"node-c"}});
+    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 7, 2, 0, {"node-c"}, 1});
   }, "inconsistent waitingFor omitting unanswered partner");
   expectInvalidArg([&] {
-    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 7, 2, 2, {"unrelated-9"}});
+    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 7, 2, 2, {"unrelated-9"}, 1});
   }, "WAITING with zero recorded partners missing");
   expectInvalidArg([&] {
-    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 6, 2, 1, {"node-c"}});
+    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 6, 2, 1, {"node-c"}, 1});
   }, "mismatched lastOpen");
   expectInvalidArg([&] {
-    (void)waiting(prev3, Takeover{Takeover::WAITING, 7, 7, 2, 1, {"node-c"}});
+    (void)waiting(prev3, Takeover{Takeover::WAITING, 7, 7, 2, 1, {"node-c"}, 1});
   }, "candidate <= lastOpen");
   expectInvalidArg([&] {
-    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 7, 1, 0, {"node-b", "node-c"}});
+    (void)waiting(prev3, Takeover{Takeover::WAITING, 8, 7, 1, 0, {"node-b", "node-c"}, 1});
   }, "required count disagreeing with previous term");
 
   const auto solePrev = makeTerm(shard, 10, "sole-owner", 3, {}, 0);
-  auto wSole1 = waiting(solePrev, Takeover{Takeover::WAITING, 11, 10, 1, 0, {"sole-owner"}});
+  auto wSole1 = waiting(solePrev, Takeover{Takeover::WAITING, 11, 10, 1, 0, {"sole-owner"}, 1});
   check(wSole1.has_value() && wSole1->required == 1 && wSole1->received == 0 &&
       wSole1->missing == std::vector<std::string>{"sole-owner"}, "sole holder explicit waitingFor");
-  auto wSole2 = waiting(solePrev, Takeover{Takeover::WAITING, 11, 10, 1, 0, {}});
+  auto wSole2 = waiting(solePrev, Takeover{Takeover::WAITING, 11, 10, 1, 0, {}, 1});
   check(wSole2.has_value() && wSole2->required == 1 && wSole2->received == 0 &&
       wSole2->missing == std::vector<std::string>{"sole-owner"}, "sole holder empty waitingFor still names owner");
 
@@ -844,7 +845,7 @@ void testNoBypassOnPublicRetireNode(kj::WaitScope& ws) {
   FakeVoluntaryDepartureStore depStore;
 
   auto successor = makeRecoveredTracker("node-c", depStore, ws);
-  successor.observeTakeover(prev, Takeover{Takeover::WAITING, 4, 3, 1, 0, {"node-b"}});
+  successor.observeTakeover(prev, Takeover{Takeover::WAITING, 4, 3, 1, 0, {"node-b"}, 1});
 
   const Retirement req{"node-b", "premature", "ops", 500};
   expectKjFailure([&] {
@@ -1043,10 +1044,10 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     exclusion.views["node-2"] = MembershipView{1000, {MembershipLease{1, 900}}, false};
 
     auto successor = makeRecoveredTracker("node-3", depStore, ws);
-    successor.observeTakeover(prev, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"node-2", "node-3"}});
+    successor.observeTakeover(prev, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"node-2", "node-3"}, 1});
     auto ownTracker = makeRecoveredTracker("node-2", depStore, ws);
     const Shard ownedByTwo{NS2, 8};
-    ownTracker.observeFirstTerm(ownedByTwo, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+    ownTracker.observeFirstTerm(ownedByTwo, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
 
     // Step 1: Dispatch retirement FIRST with createOnce suspended in flight.
     auto createGate = kj::newPromiseAndFulfiller<void>();
@@ -1105,12 +1106,12 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(successor.applyVerifiedRetirement(store, "node-2").wait(ws),
         "successor now verifies the delayed durable retirement record");
     auto waitAfterPersist = successor.waitingFor(shard);
-    check(waitAfterPersist.has_value() && waitAfterPersist->received == 1 &&
+    check(waitAfterPersist.has_value() && waitAfterPersist->required == 1 && waitAfterPersist->received == 0 &&
         waitAfterPersist->missing == std::vector<std::string>{"node-3"} &&
         !successor.readyToOpen(shard, 2) &&
         successor.checkRequest(shard).action == ShardRequestAction::WAIT_ERROR &&
         !successor.checkRequest(shard).writesAllowed,
-        "after persistence successor counts node-2 once and STILL refuses writes until node-3 answers");
+        "after persistence successor excludes node-2 and STILL refuses writes until node-3 answers");
     check(ownTracker.applyVerifiedRetirement(store, "node-2").wait(ws) &&
         ownTracker.selfRetired() &&
         ownTracker.checkRequest(ownedByTwo).action == ShardRequestAction::NOT_HELD &&
@@ -1131,15 +1132,15 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(successor.applyVerifiedRetirement(store, "node-2").wait(ws),
         "re-polling verified retirement after retry succeeds idempotently");
     auto waitAfterRetry = successor.waitingFor(shard);
-    check(waitAfterRetry.has_value() && waitAfterRetry->received == 1 &&
+    check(waitAfterRetry.has_value() && waitAfterRetry->required == 1 && waitAfterRetry->received == 0 &&
         waitAfterRetry->missing == std::vector<std::string>{"node-3"} &&
         !successor.readyToOpen(shard, 2) &&
         successor.checkRequest(shard).action == ShardRequestAction::WAIT_ERROR &&
         !successor.checkRequest(shard).writesAllowed,
         "after retry successor STILL refuses writes until node-3 answers");
     // Only once node-3 answers does the shard become ready and open!
-    check(successor.recordPartnerAnswer(shard, 2, "node-3", true) &&
-        successor.readyToOpen(shard, 2) && successor.markOpened(shard, 2) &&
+    check(successor.recordPartnerAnswer(shard, 2, "node-3", true, 1) &&
+        successor.readyToOpen(shard, 2) && successor.markOpened(shard, 2, 1) &&
         successor.checkRequest(shard).action == ShardRequestAction::SERVE &&
         successor.checkRequest(shard).writesAllowed,
         "successor opens shard only after both retired node-2 and answering node-3");
@@ -1376,7 +1377,7 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         "new epoch must not publish or serve during exclusion even before retirement lands");
 
     auto tracker = makeRecoveredTracker("node-3", depStore, ws);
-    tracker.observeTakeover(prev, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"node-2", "node-3"}});
+    tracker.observeTakeover(prev, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"node-2", "node-3"}, 1});
     check(!tracker.applyVerifiedRetirement(store, "node-2").wait(ws) && tracker.waitingFor(shard).has_value(),
         "successor keeps waiting without durable record");
   }
@@ -1507,7 +1508,7 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
 
       auto tracker2 = makeRecoveredTracker("node-5", depStore, ws);
       check(tracker2.departureInProgress(), "restarted tracker loads persisted departure intent");
-      tracker2.observeFirstTerm(Shard{NS2, 1}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+      tracker2.observeFirstTerm(Shard{NS2, 1}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
       check(tracker2.checkRequest(Shard{NS2, 1}).action == ShardRequestAction::NOT_HELD &&
           !tracker2.checkRequest(Shard{NS2, 1}).writesAllowed,
           "restarted departing node cannot open new shards");
@@ -1598,9 +1599,9 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
     // Process #2 (CRASH & RESTART against ABSENT bucket record):
     {
       // 1. Fresh ShardWaitTracker BEFORE calling recoverAdmissionState() MUST refuse OPEN!
-      ShardWaitTracker freshTracker("node-a", depStore);
+      ShardWaitTracker freshTracker("node-a", depStore, 1);
       check(!freshTracker.admissionRecovered(), "fresh tracker starts unrecovered");
-      freshTracker.observeFirstTerm(partnerlessShard, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+      freshTracker.observeFirstTerm(partnerlessShard, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
       check(freshTracker.checkRequest(partnerlessShard).action == ShardRequestAction::NOT_HELD &&
           !freshTracker.checkRequest(partnerlessShard).writesAllowed &&
           freshTracker.retainedShardHistoryCount() == 0,
@@ -1610,11 +1611,11 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
       freshTracker.recoverAdmissionState().wait(ws);
       check(freshTracker.admissionRecovered() && freshTracker.departureInProgress(),
           "recovered tracker loaded persisted departure intent");
-      freshTracker.observeFirstTerm(partnerlessShard, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+      freshTracker.observeFirstTerm(partnerlessShard, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
       auto solePrev = makeTerm(partnerlessShard, 1, "node-a", 1, {}, 0);
       auto waitAttempt = freshTracker.observeTakeover(solePrev,
-          Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-a"}});
-      freshTracker.observeTakeover(solePrev, Takeover{Takeover::OPEN, 2, 1, 0, 0, {}});
+          Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-a"}, 1});
+      freshTracker.observeTakeover(solePrev, Takeover{Takeover::OPEN, 2, 1, 0, 0, {}, 1});
       check(!waitAttempt.has_value() && freshTracker.allWaiting().empty() &&
           freshTracker.retainedShardHistoryCount() == 0 &&
           freshTracker.checkRequest(partnerlessShard).action == ShardRequestAction::NOT_HELD &&
@@ -1638,10 +1639,10 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
 
     auto successorB = makeRecoveredTracker("node-b", depStore, ws);
     auto prevSoleA = makeTerm(partnerlessShard, 1, "node-a", 1, {}, 0);
-    successorB.observeTakeover(prevSoleA, Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-a"}});
+    successorB.observeTakeover(prevSoleA, Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-a"}, 1});
     check(successorB.applyVerifiedRetirement(store, "node-a").wait(ws) &&
         successorB.readyToOpen(partnerlessShard, 2) &&
-        successorB.markOpened(partnerlessShard, 2),
+        successorB.markOpened(partnerlessShard, 2, 1),
         "successor B safely opens after retired sole holder A without lost writes");
   }
 
@@ -2044,17 +2045,71 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     TermRecord noPrev{};
     noPrev.shard = firstShard;
     noPrev.number = 0;
-    auto w = t.observeTakeover(noPrev, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+    auto w = t.observeTakeover(noPrev, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
     check(!w.has_value(), "first-term OPEN has no wait");
     auto dec = t.checkRequest(firstShard);
     check(dec.action == ShardRequestAction::SERVE && dec.writesAllowed,
         "first-term OPEN (candidate 1, lastOpen 0) serves shard via observeTakeover");
 
     const Shard firstShard2{NS1, 1};
-    t.observeFirstTerm(firstShard2, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+    t.observeFirstTerm(firstShard2, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
     check(t.checkRequest(firstShard2).action == ShardRequestAction::SERVE &&
         t.checkRequest(firstShard2).writesAllowed,
         "first-term OPEN serves shard via observeFirstTerm");
+  }
+
+  // Partner changes that wrote nothing (terms.h, changePartners).
+  {
+    // A delayed result of an older attempt keeps a newer wait and its answers.
+    const Shard waiting{NS1, 11};
+    auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
+    const auto term7 = makeTerm(waiting, 7, "node-1", 1, {"node-2", "node-3"}, 1);
+    auto term8 = makeTerm(waiting, 8, "node-1", 1, {"node-2", "node-3"}, 1);
+    term8.previousOwner = term7.owner;
+    (void)tracker.observeTakeover(term8, Takeover{Takeover::WAITING, 9, 8, 2, 0, {"node-2", "node-3"}, 1});
+    check(tracker.recordPartnerAnswer(waiting, 9, "node-2", true, 1), "first answer for candidate 9");
+    for (auto status : {Takeover::UNCHANGED, Takeover::DRAINING}) {
+      auto wait = tracker.observeTakeover(term7, Takeover{status, 8, 7, 0, 0, {}, 1});
+      check(wait && wait->candidate == 9 && wait->received == 1 &&
+          wait->missing == std::vector<std::string>{"node-3"} &&
+          tracker.checkRequest(waiting).action == ShardRequestAction::WAIT_ERROR,
+          "delayed partner change result dropped a newer wait");
+    }
+
+    // DRAINING closes writes on the opened term until the same candidate
+    // opens. A result delayed past that opening changes nothing.
+    const Shard draining{NS1, 12};
+    const auto term1 = makeTerm(draining, 1, "node-1", 1, {"node-2"}, 1);
+    tracker.observeFirstTerm(draining, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
+    check(tracker.checkRequest(draining).writesAllowed, "first term did not open");
+    check(!tracker.observeTakeover(term1, Takeover{Takeover::DRAINING, 2, 1, 0, 0, {}, 1}) &&
+        tracker.checkRequest(draining).action == ShardRequestAction::NOT_HELD &&
+        !tracker.checkRequest(draining).writesAllowed, "fenced term kept serving writes");
+    // A second attempt's OPEN of term 1, delayed past the drain.
+    tracker.observeFirstTerm(draining, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
+    check(tracker.checkRequest(draining).action == ShardRequestAction::NOT_HELD &&
+        !tracker.checkRequest(draining).writesAllowed, "a delayed OPEN reopened the fenced term");
+    check(!tracker.observeTakeover(term1, Takeover{Takeover::OPEN, 2, 1, 0, 0, {}, 1}) &&
+        tracker.checkRequest(draining).writesAllowed, "replacement at the same candidate did not open");
+    check(!tracker.observeTakeover(term1, Takeover{Takeover::DRAINING, 2, 1, 0, 0, {}, 1}) &&
+        tracker.checkRequest(draining).action == ShardRequestAction::SERVE, "delayed DRAINING closed term 2");
+
+    // The wait for term 4 is still recorded when the drain of term 4
+    // arrives, because both OPEN results for it are delayed. The drain
+    // clears that wait, and the delayed OPEN cannot serve term 4.
+    const Shard missed{NS1, 13};
+    const auto term3 = makeTerm(missed, 3, "node-1", 1, {"node-2", "node-3"}, 1);
+    auto term4 = makeTerm(missed, 4, "node-1", 1, {"node-2", "node-3"}, 1);
+    term4.previousOwner = term3.owner;
+    check(tracker.observeTakeover(term3, Takeover{Takeover::WAITING, 4, 3, 2, 0, {"node-2", "node-3"}, 1}) &&
+        tracker.checkRequest(missed).action == ShardRequestAction::WAIT_ERROR, "no wait for term 4");
+    check(!tracker.observeTakeover(term4, Takeover{Takeover::DRAINING, 5, 4, 0, 0, {}, 1}) &&
+        tracker.checkRequest(missed).action == ShardRequestAction::NOT_HELD, "the drain kept the wait for term 4");
+    check(!tracker.observeTakeover(term3, Takeover{Takeover::OPEN, 4, 3, 0, 0, {}, 1}) &&
+        tracker.checkRequest(missed).action == ShardRequestAction::NOT_HELD &&
+        !tracker.checkRequest(missed).writesAllowed, "a delayed OPEN served the drained term");
+    check(!tracker.observeTakeover(term4, Takeover{Takeover::OPEN, 5, 4, 0, 0, {}, 1}) &&
+        tracker.checkRequest(missed).writesAllowed, "the replacement of term 4 did not open");
   }
 
   // Items 5, 16, 22
@@ -2063,84 +2118,92 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     const auto prev4 = makeTerm(shard4, 4, "node-1", 1, {"node-2", "node-3", "node-4"}, 2);
     auto tracker = makeRecoveredTracker("node-3", cleanDep, ws);
 
-    auto w = tracker.observeTakeover(prev4, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-2", "node-3", "node-4"}});
+    auto w = tracker.observeTakeover(prev4, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-2", "node-3", "node-4"}, 1});
     check(w.has_value() && w->required == 2 && w->received == 0 && w->missing.size() == 3,
         "4-node P=3 C=2 initial wait requires 2 answers");
 
-    check(!tracker.recordPartnerAnswer(shard4, 5, "node-9", true), "unrelated partner ignored");
+    check(!tracker.recordPartnerAnswer(shard4, 5, "node-9", true, 1), "unrelated partner ignored");
     check(tracker.waitingFor(shard4)->received == 0, "unrelated partner did not increment received");
 
-    check(!tracker.recordPartnerAnswer(shard4, 5, "node-3", false), "local partner before upload ignored");
-    check(tracker.recordPartnerAnswer(shard4, 5, "node-3", true), "local partner after upload counted");
-    check(!tracker.recordPartnerAnswer(shard4, 5, "node-3", true), "local partner duplicate ignored");
+    check(!tracker.recordPartnerAnswer(shard4, 5, "node-3", false, 1), "local partner before upload ignored");
+    check(tracker.recordPartnerAnswer(shard4, 5, "node-3", true, 1), "local partner after upload counted");
+    check(!tracker.recordPartnerAnswer(shard4, 5, "node-3", true, 1), "local partner duplicate ignored");
     check(tracker.waitingFor(shard4)->received == 1 && !tracker.readyToOpen(shard4, 5),
         "1 of 2 answers still waiting");
 
     auto wMonotonic = tracker.observeTakeover(prev4,
-        Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-2", "node-3", "node-4"}});
+        Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-2", "node-3", "node-4"}, 1});
     check(wMonotonic.has_value() && wMonotonic->received == 1 &&
         (wMonotonic->missing == std::vector<std::string>{"node-2", "node-4"}),
         "repeated WAITING update preserves already-recorded local answer");
 
     tracker.notePeerTimeoutOrLeaseExpiry(shard4, "node-2");
-    check(!tracker.readyToOpen(shard4, 5) && !tracker.markOpened(shard4, 5),
+    check(!tracker.readyToOpen(shard4, 5) && !tracker.markOpened(shard4, 5, 1),
         "timeout/expiry must not waive missing partner");
 
-    check(tracker.recordPartnerAnswer(shard4, 5, "node-2", true), "second partner answer counted");
+    check(tracker.recordPartnerAnswer(shard4, 5, "node-2", true, 1), "second partner answer counted");
     check(tracker.readyToOpen(shard4, 5) && !tracker.checkRequest(shard4).writesAllowed,
         "readyToOpen with 2/3 partners, writes still closed before markOpened");
-    check(tracker.markOpened(shard4, 5) && tracker.checkRequest(shard4).writesAllowed,
+    check(tracker.markOpened(shard4, 5, 1) && tracker.checkRequest(shard4).writesAllowed,
         "shard4 opens after 2 of 3 partners answer");
 
     const Shard s7{NS1, 7};
     const auto prev6 = makeTerm(s7, 6, "node-1", 1, {"node-2", "node-3"}, 1);
-    tracker.observeTakeover(prev6, Takeover{Takeover::WAITING, 7, 6, 2, 0, {"node-2", "node-3"}});
+    tracker.observeTakeover(prev6, Takeover{Takeover::WAITING, 7, 6, 2, 0, {"node-2", "node-3"}, 1});
     expectInvalidArg([&] { tracker.markReplaced(s7, 0); },
         "unnumbered markReplaced(0) must be rejected on waiting term 7");
     expectInvalidArg([&] {
-      (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 0, 6, 0, 0, {}});
+      (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 0, 6, 0, 0, {}, 1});
     }, "unnumbered SUPERSEDED(0) must be rejected on waiting term 7");
     tracker.markReplaced(s7, 6);
-    (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 6, 6, 0, 0, {}});
+    (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 6, 6, 0, 0, {}, 1});
     check(tracker.checkRequest(s7).action == ShardRequestAction::WAIT_ERROR &&
         tracker.waitingFor(s7).has_value() && tracker.waitingFor(s7)->candidate == 7,
         "unnumbered and delayed lower-term replacements must not clear waiting term 7");
 
-    auto wUp = tracker.observeTakeover(prev6, Takeover{Takeover::WAITING, 7, 6, 2, 1, {"node-3"}});
+    auto wUp = tracker.observeTakeover(prev6, Takeover{Takeover::WAITING, 7, 6, 2, 1, {"node-3"}, 1});
     check(wUp.has_value() && wUp->received == 1, "valid update for term 7 still accepted");
-    check(tracker.recordPartnerAnswer(s7, 7, "node-3", true) && tracker.markOpened(s7, 7),
+    check(tracker.recordPartnerAnswer(s7, 7, "node-3", true, 1) && tracker.markOpened(s7, 7, 1),
         "term 7 opens cleanly after delayed replacements");
     expectInvalidArg([&] { tracker.markReplaced(s7, 0); },
         "unnumbered markReplaced(0) must be rejected on opened term 7");
     expectInvalidArg([&] {
-      (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 0, 6, 0, 0, {}});
+      (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 0, 6, 0, 0, {}, 1});
     }, "unnumbered SUPERSEDED(0) must be rejected on opened term 7");
     tracker.markReplaced(s7, 6);
-    (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 6, 6, 0, 0, {}});
+    (void)tracker.observeTakeover(prev6, Takeover{Takeover::SUPERSEDED, 6, 6, 0, 0, {}, 1});
     check(tracker.checkRequest(s7).action == ShardRequestAction::SERVE &&
         tracker.checkRequest(s7).writesAllowed,
         "unnumbered and delayed lower-term replacements must not close opened term 7");
+    // A partner change that is no longer needed keeps term 7 serving.
+    const auto term7 = makeTerm(s7, 7, "node-1", 1, {"node-2", "node-3"}, 1);
+    check(!tracker.observeTakeover(term7, Takeover{Takeover::UNCHANGED, 8, 7, 0, 0, {}, 1}) &&
+        tracker.checkRequest(s7).action == ShardRequestAction::SERVE && tracker.checkRequest(s7).writesAllowed,
+        "an unneeded partner change closed opened term 7");
+    // Term 7 itself kept serving, not the uncreated term 8: replacing 7 closes it.
+    tracker.markReplaced(s7, 7);
+    check(tracker.checkRequest(s7).action == ShardRequestAction::NOT_HELD, "UNCHANGED served as term 8");
 
     const Shard sRep{NS1, 9};
     const auto prev8 = makeTerm(sRep, 8, "node-1", 1, {"node-2", "node-3"}, 1);
-    tracker.observeTakeover(prev8, Takeover{Takeover::WAITING, 9, 8, 2, 0, {"node-2", "node-3"}});
+    tracker.observeTakeover(prev8, Takeover{Takeover::WAITING, 9, 8, 2, 0, {"node-2", "node-3"}, 1});
     tracker.markReplaced(sRep, 9);
-    check(!tracker.recordPartnerAnswer(sRep, 9, "node-2", true) &&
+    check(!tracker.recordPartnerAnswer(sRep, 9, "node-2", true, 1) &&
         tracker.checkRequest(sRep).action == ShardRequestAction::NOT_HELD,
         "late answer for replaced candidate is ignored");
 
     const Shard soleShard1{NS2, 1};
     const auto solePrev1 = makeTerm(soleShard1, 2, "solo-1", 1, {}, 0);
-    tracker.observeTakeover(solePrev1, Takeover{Takeover::WAITING, 3, 2, 1, 0, {"solo-1"}});
-    check(!tracker.recordPartnerAnswer(soleShard1, 3, "solo-1", true),
+    tracker.observeTakeover(solePrev1, Takeover{Takeover::WAITING, 3, 2, 1, 0, {"solo-1"}, 1});
+    check(!tracker.recordPartnerAnswer(soleShard1, 3, "solo-1", true, 1),
         "partner answer API does not apply to sole-holder term");
-    check(!tracker.recordSoleHolderRelease(soleShard1, 3, "other"), "wrong sole holder ignored");
-    check(tracker.recordSoleHolderRelease(soleShard1, 3, "solo-1") && tracker.markOpened(soleShard1, 3),
+    check(!tracker.recordSoleHolderRelease(soleShard1, 3, "other", 1), "wrong sole holder ignored");
+    check(tracker.recordSoleHolderRelease(soleShard1, 3, "solo-1", 1) && tracker.markOpened(soleShard1, 3, 1),
         "sole holder release opens shard");
 
     const Shard soleShard2{NS2, 2};
     const auto solePrev2 = makeTerm(soleShard2, 2, "solo-2", 1, {}, 0);
-    tracker.observeTakeover(solePrev2, Takeover{Takeover::WAITING, 3, 2, 1, 0, {"solo-2"}});
+    tracker.observeTakeover(solePrev2, Takeover{Takeover::WAITING, 3, 2, 1, 0, {"solo-2"}, 1});
     FakeRetirementStore soleStore;
     soleStore.seedNode("solo-2", 1);
     FakeExclusion soleExcl;
@@ -2149,12 +2212,12 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     (void)retireNode(soleStore, Retirement{"solo-2", "lost sole holder", "ops", 500},
         UnreachableProof{&soleExcl, OperatorConfirmation{true, true}}).wait(ws);
     check(tracker.applyVerifiedRetirement(soleStore, "solo-2").wait(ws) &&
-        tracker.readyToOpen(soleShard2, 3) && tracker.markOpened(soleShard2, 3),
+        tracker.readyToOpen(soleShard2, 3) && tracker.markOpened(soleShard2, 3, 1),
         "sole-holder retirement unblocks and opens waiting shard");
 
     const Shard pendingWaitBeforeSelfRetire{NS2, 9};
     const auto prevPending = makeTerm(pendingWaitBeforeSelfRetire, 1, "node-1", 1, {"node-2"}, 1);
-    tracker.observeTakeover(prevPending, Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-2"}});
+    tracker.observeTakeover(prevPending, Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-2"}, 1});
     check(tracker.allWaiting().size() == 1 &&
         tracker.waitingFor(pendingWaitBeforeSelfRetire).has_value() &&
         tracker.checkRequest(pendingWaitBeforeSelfRetire).action == ShardRequestAction::WAIT_ERROR &&
@@ -2177,8 +2240,8 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         !tracker.checkRequest(soleShard1).writesAllowed,
         "self-retired node stops and clears both active pending waits and opened shards");
 
-    tracker.observeTakeover(prevPending, Takeover{Takeover::WAITING, 3, 1, 1, 0, {"node-2"}});
-    tracker.observeFirstTerm(Shard{NS2, 10}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+    tracker.observeTakeover(prevPending, Takeover{Takeover::WAITING, 3, 1, 1, 0, {"node-2"}, 1});
+    tracker.observeFirstTerm(Shard{NS2, 10}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
     check(tracker.allWaiting().empty() &&
         tracker.checkRequest(Shard{NS2, 10}).action == ShardRequestAction::NOT_HELD,
         "self-retired node refuses future waits and opens");
@@ -2192,17 +2255,17 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
 
     tracker.observeTakeover(makeTerm(shardA, 4, "n0", 1, {"n2"}, 1),
-        Takeover{Takeover::OPEN, 5, 4, 1, 1, {}});
+        Takeover{Takeover::OPEN, 5, 4, 1, 1, {}, 1});
     tracker.observeTakeover(makeTerm(shardB, 3, "n0", 1, {"n2"}, 1),
-        Takeover{Takeover::WAITING, 4, 3, 1, 0, {"n2"}});
-    tracker.observeFirstTerm(otherNsShard, Takeover{Takeover::OPEN, 2, 0, 0, 0, {}});
+        Takeover{Takeover::WAITING, 4, 3, 1, 0, {"n2"}, 1});
+    tracker.observeFirstTerm(otherNsShard, Takeover{Takeover::OPEN, 2, 0, 0, 0, {}, 1});
     check(tracker.checkRequest(shardA).writesAllowed && tracker.checkRequest(otherNsShard).writesAllowed,
         "shardA and NS2 initially serving");
 
     TermRecord lowPrev{};
     lowPrev.shard = shardB;
     lowPrev.number = 0;
-    tracker.observeTakeover(lowPrev, Takeover{Takeover::NAMESPACE_GONE, 1, 0, 0, 0, {}});
+    tracker.observeTakeover(lowPrev, Takeover{Takeover::NAMESPACE_GONE, 1, 0, 0, 0, {}, 1});
     check(tracker.checkRequest(shardA).action == ShardRequestAction::NOT_HELD &&
         !tracker.checkRequest(shardA).writesAllowed,
         "NAMESPACE_GONE on shard B immediately closes already-open shard A");
@@ -2211,7 +2274,7 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         "NAMESPACE_GONE cancels shard B wait");
 
     tracker.observeTakeover(makeTerm(shardB, 9, "n0", 1, {"n2"}, 1),
-        Takeover{Takeover::OPEN, 10, 9, 1, 1, {}});
+        Takeover{Takeover::OPEN, 10, 9, 1, 1, {}, 1});
     check(tracker.checkRequest(shardA).action == ShardRequestAction::NOT_HELD &&
         !tracker.checkRequest(shardA).writesAllowed &&
         tracker.checkRequest(shardB).action == ShardRequestAction::NOT_HELD &&
@@ -2227,7 +2290,7 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
     const auto bigNs = hexNamespace(9999);
     for (uint32_t s = 0; s < 1024; ++s) {
-      tracker.observeFirstTerm(Shard{bigNs, s}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+      tracker.observeFirstTerm(Shard{bigNs, s}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
     }
     check(tracker.retainedShardHistoryCount() == 1024, "1024 active shard watermarks tracked");
     tracker.observeNamespaceDeleted(bigNs);
@@ -2241,9 +2304,9 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
       auto ns = hexNamespace(n);
       Shard s0{ns, 0};
       Shard s1{ns, 1};
-      tracker.observeFirstTerm(s0, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+      tracker.observeFirstTerm(s0, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}, 1});
       tracker.observeTakeover(makeTerm(s1, 1, "n0", 1, {"n2"}, 1),
-          Takeover{Takeover::WAITING, 2, 1, 1, 0, {"n2"}});
+          Takeover{Takeover::WAITING, 2, 1, 1, 0, {"n2"}, 1});
       tracker.markReplaced(s1, 3);
       tracker.reclaimShard(s1);
       tracker.observeNamespaceDeleted(ns);
@@ -2253,7 +2316,7 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         "1024 successive deleted namespaces leave zero retained memory");
 
     Shard liveShard{NS2, 77};
-    tracker.observeFirstTerm(liveShard, Takeover{Takeover::OPEN, 4, 0, 0, 0, {}});
+    tracker.observeFirstTerm(liveShard, Takeover{Takeover::OPEN, 4, 0, 0, 0, {}, 1});
     tracker.reclaimShard(liveShard);
     check(tracker.checkRequest(liveShard).writesAllowed && tracker.retainedShardHistoryCount() == 1,
         "reclaimShard preserves active shard state");
@@ -2286,6 +2349,90 @@ void verifyTrackerStatusMatches(const ShardWaitTracker& tracker,
       check(std::string(missingArr[static_cast<unsigned>(j)].getString().cStr()) == exp.missing[j],
           "statusJson missingPartners element");
     }
+  }
+}
+
+void testRetiredPartnerWait(kj::WaitScope& ws) {
+  const Shard shard{NS1, 7};
+  auto old = makeTerm(shard, 1, "lost", 1, {"a", "b", "c"}, 2);
+  FakeVoluntaryDepartureStore cleanDep;
+  FakeRetirementStore store;
+  for (std::string id : {"a", "b", "c"}) {
+    store.retiredRecords.emplace(id, Retirement{id, "lost", "ops", 500});
+  }
+  Takeover initial{Takeover::WAITING, 2, 1, 2, 0, {"a", "b", "c"}, 1};
+  Takeover retired{Takeover::WAITING, 2, 1, 1, 0, {"a"}, 1, 0, {"b", "c"}};
+  expectInvalidArg([&] {
+    (void)waiting(old, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"a", "b", "c"}, 1, 0, {"other"}});
+  }, "unrelated retirement cannot change the previous term");
+  {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    const Shard other{NS1, 8};
+    auto y = makeTerm(other, 1, "lost", 1, {"a", "b", "c"}, 2);
+    tracker.observeTakeover(old, initial);
+    tracker.observeTakeover(y, initial);
+    check(tracker.recordPartnerAnswer(other, 2, "a", true, 1), "missing answer on Y");
+    tracker.observeTakeover(old, {Takeover::WAITING, 2, 1, 2, 0, {"b", "c"}, 1, 0, {"a"}});
+    check(tracker.waitingFor(other) == WaitingShard{other, 2, 1, 2, 0, {"b", "c"}},
+        "retired A still counted on Y");
+    tracker.observeTakeover(y, initial);
+    check(!tracker.recordPartnerAnswer(other, 2, "a", true, 1) &&
+        tracker.recordPartnerAnswer(other, 2, "b", true, 1) && !tracker.readyToOpen(other, 2),
+        "B opened Y without C");
+    verifyTrackerStatusMatches(tracker, {{shard, 2, 1, 2, 0, {"b", "c"}}, {other, 2, 1, 2, 1, {"c"}}});
+  }
+  {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    tracker.observeTakeover(old, initial);
+    check(tracker.recordPartnerAnswer(shard, 2, "a", true, 1) &&
+        tracker.recordPartnerAnswer(shard, 2, "b", true, 1) && tracker.readyToOpen(shard, 2),
+        "A and B should reach quorum");
+    check(tracker.applyVerifiedRetirement(store, "a").wait(ws) && !tracker.readyToOpen(shard, 2) &&
+        !tracker.recordPartnerAnswer(shard, 2, "a", true, 1) && !tracker.markOpened(shard, 2, 1),
+        "retiring A failed to revoke readiness");
+    verifyTrackerStatusMatches(tracker, {{shard, 2, 1, 2, 1, {"c"}}});
+    check(tracker.recordPartnerAnswer(shard, 2, "c", true, 1) && tracker.readyToOpen(shard, 2),
+        "C did not restore readiness");
+  }
+  {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    tracker.observeTakeover(old, {Takeover::WAITING, 2, 1, 0, 0, {}, 1, 0, {"a", "b", "c"}});
+    auto held = tracker.checkRequest(shard);
+    check(tracker.readyToOpen(shard, 2) && held.httpStatus == 503 && !held.writesAllowed &&
+        held.wait == WaitingShard{shard, 2, 1, 0, 0, {}}, "zero-of-zero wait bypassed OPEN");
+  }
+  for (bool fromRecovery : {false, true}) {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    tracker.observeTakeover(old, initial);
+    check(tracker.recordPartnerAnswer(shard, 2, "b", true, 1), "B answered before retirement");
+    if (fromRecovery) {
+      tracker.observeTakeover(old, retired);
+    } else {
+      for (auto id : {"b", "c", "b"}) {
+        check(tracker.applyVerifiedRetirement(store, id).wait(ws), "missing retirement");
+      }
+    }
+    tracker.observeTakeover(old, initial);
+    tracker.notePeerTimeoutOrLeaseExpiry(shard, "a");
+    check(!tracker.recordPartnerAnswer(shard, 2, "c", true, 1) && !tracker.readyToOpen(shard, 2),
+        "timeout or late answer replaced A");
+    WaitingShard expected{shard, 2, 1, 1, 0, {"a"}};
+    verifyTrackerStatusMatches(tracker, {expected});
+    auto decision = tracker.checkRequest(shard);
+    check(decision.action == ShardRequestAction::WAIT_ERROR && decision.httpStatus == 503 &&
+        !decision.writesAllowed && decision.wait == expected, "A must still be required");
+    capnp::MallocMessageBuilder message;
+    auto error = parseJson(message, decision.errorJson);
+    auto missing = json::field(error, "missingPartners").getArray();
+    check(json::field(error, "requiredAnswers").getNumber() == 1 &&
+        json::field(error, "receivedAnswers").getNumber() == 0 && missing.size() == 1 &&
+        std::string(missing[0].getString().cStr()) == "a",
+        "request must report only A missing, zero of one received");
+
+    check(tracker.applyVerifiedRetirement(store, "a").wait(ws) && tracker.readyToOpen(shard, 2) &&
+        !tracker.checkRequest(shard).writesAllowed, "last retirement bypassed OPEN");
+    verifyTrackerStatusMatches(tracker, {{shard, 2, 1, 0, 0, {}}});
+    check(tracker.markOpened(shard, 2, 1), "all retired still waiting");
   }
 }
 
@@ -2324,8 +2471,8 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
       exclusion.dynamicNowMs = 500;
 
       auto tracker = makeRecoveredTracker("node-5", cleanDep, ws);
-      tracker.observeTakeover(prevA, Takeover{Takeover::WAITING, 3, 2, 2, 0, {"node-2", "node-3"}});
-      tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}});
+      tracker.observeTakeover(prevA, Takeover{Takeover::WAITING, 3, 2, 2, 0, {"node-2", "node-3"}, 1});
+      tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}, 1});
 
       bool n2Returned = false;
       bool n3RetiredDurable = false;
@@ -2416,13 +2563,13 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
             break;
           }
           case 5:
-            check(tracker.recordPartnerAnswer(shardA, 3, "node-2", true), "n2 answer accepted");
+            check(tracker.recordPartnerAnswer(shardA, 3, "node-2", true, 1), "n2 answer accepted");
             n2Returned = true;
             break;
           case 6:
             tracker.markReplaced(shardB, 6);
             shardBReplaced = true;
-            tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}});
+            tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}, 1});
             break;
           case 7:
             store.membershipKeys["node-3"].insert(
@@ -2444,7 +2591,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           check(tracker.readyToOpen(shardA, 3) == expectedReadyA,
               "readyToOpen(shardA) must match independent model (n2Returned && n3RetiredDurable)");
           if (expectedReadyA) {
-            check(tracker.markOpened(shardA, 3), "shardA must open once independent model is ready");
+            check(tracker.markOpened(shardA, 3, 1), "shardA must open once independent model is ready");
             shardAOpened = true;
           }
         }
@@ -2457,7 +2604,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           std::vector<std::string> missA;
           if (!n2Returned) missA.push_back("node-2");
           if (!n3RetiredDurable) missA.push_back("node-3");
-          WaitingShard expA{shardA, 3, 2, 2, (n2Returned ? 1u : 0u) + (n3RetiredDurable ? 1u : 0u), missA};
+          WaitingShard expA{shardA, 3, 2, n3RetiredDurable ? 1u : 2u, n2Returned ? 1u : 0u, missA};
           check(decA.action == ShardRequestAction::WAIT_ERROR && decA.httpStatus == 503 &&
               !decA.writesAllowed && decA.wait == expA, "shardA exact wait request decision");
           expectedWaits.push_back(expA);
@@ -2470,7 +2617,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           std::vector<std::string> missB;
           if (!n3RetiredDurable) missB.push_back("node-3");
           missB.push_back("node-4");
-          WaitingShard expB{shardB, 5, 4, 2, n3RetiredDurable ? 1u : 0u, missB};
+          WaitingShard expB{shardB, 5, 4, n3RetiredDurable ? 1u : 2u, 0, missB};
           check(decB.action == ShardRequestAction::WAIT_ERROR && decB.httpStatus == 503 &&
               !decB.writesAllowed && decB.wait == expB, "shardB exact wait request decision");
           check(!tracker.readyToOpen(shardB, 5), "retiring n3 never waives n4");
@@ -2573,8 +2720,8 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
       exclusion.epochExpiryMs[1] = 400;
       exclusion.dynamicNowMs = 500;
       auto tracker = makeRecoveredTracker("node-5", cleanDep, ws);
-      tracker.observeTakeover(prevA, Takeover{Takeover::WAITING, 3, 2, 2, 0, {"node-2", "node-3"}});
-      tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}});
+      tracker.observeTakeover(prevA, Takeover{Takeover::WAITING, 3, 2, 2, 0, {"node-2", "node-3"}, 1});
+      tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}, 1});
 
       bool n2Returned = false;
       bool n3Durable = false;
@@ -2626,12 +2773,12 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           (void)KJ_ASSERT_NONNULL(retryTask).wait(ws);
           retryTask = kj::none;
         } else if (ev == 5) {
-          check(tracker.recordPartnerAnswer(shardA, 3, "node-2", true), "n2 answer accepted");
+          check(tracker.recordPartnerAnswer(shardA, 3, "node-2", true, 1), "n2 answer accepted");
           n2Returned = true;
         } else if (ev == 6) {
           tracker.notePeerTimeoutOrLeaseExpiry(shardB, "node-4");
         } else if (ev == 7) {
-          check(!tracker.recordPartnerAnswer(shardB, 5, "unrelated-9", true), "unrelated ignored");
+          check(!tracker.recordPartnerAnswer(shardB, 5, "unrelated-9", true, 1), "unrelated ignored");
         }
 
         check(tracker.applyVerifiedRetirement(store, "node-3").wait(ws) == n3Durable,
@@ -2642,7 +2789,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           check(tracker.readyToOpen(shardA, 3) == expectedReadyA,
               "sweep-2 readyToOpen(shardA) must match independent model");
           if (expectedReadyA) {
-            check(tracker.markOpened(shardA, 3), "sweep-2 shardA opens once ready");
+            check(tracker.markOpened(shardA, 3, 1), "sweep-2 shardA opens once ready");
             shardAOpened = true;
           }
         }
@@ -2656,7 +2803,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           std::vector<std::string> missA;
           if (!n2Returned) missA.push_back("node-2");
           if (!n3Durable) missA.push_back("node-3");
-          WaitingShard expA{shardA, 3, 2, 2, (n2Returned ? 1u : 0u) + (n3Durable ? 1u : 0u), missA};
+          WaitingShard expA{shardA, 3, 2, n3Durable ? 1u : 2u, n2Returned ? 1u : 0u, missA};
           check(decA.action == ShardRequestAction::WAIT_ERROR && decA.httpStatus == 503 &&
               !decA.writesAllowed && decA.wait == expA,
               "sweep-2 shardA exact wait request decision");
@@ -2666,7 +2813,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
         std::vector<std::string> missB;
         if (!n3Durable) missB.push_back("node-3");
         missB.push_back("node-4");
-        WaitingShard expB{shardB, 5, 4, 2, n3Durable ? 1u : 0u, missB};
+        WaitingShard expB{shardB, 5, 4, n3Durable ? 1u : 2u, 0, missB};
         expectedWaits.push_back(expB);
         verifyTrackerStatusMatches(tracker, expectedWaits);
         auto decB = tracker.checkRequest(shardB);
@@ -3046,7 +3193,7 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
     const Shard badShard{NS1, 11};
     auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
     tracker.observeTakeover(makeTerm(badShard, 1, "n0", 1, {badNode}, 1),
-        Takeover{Takeover::WAITING, 2, 1, 1, 0, {badNode}});
+        Takeover{Takeover::WAITING, 2, 1, 1, 0, {badNode}, 1});
 
     s3.objects[badKey] = encodeRetirement(Retirement{"wrong-node", "lost", "ops", 1}, 7);
     expectStorageFailure([&] { (void)mayRegister(*retStore, badNode).wait(ws); },
@@ -3119,6 +3266,12 @@ int main() {
   auto io = kj::setupAsyncIo();
   auto& ws = io.waitScope;
 
+  // The object store counts its connection timeout from this loop's clock,
+  // which stands still while a test computes without waiting. Run the one
+  // test that opens connections before the CPU-only schedules, so their
+  // seconds are not charged to its first connection.
+  testObjectStoreIntegration(io);
+
   testPlacement();
   testWaitingAndFormatting();
   testRetirementCodec();
@@ -3127,8 +3280,8 @@ int main() {
   testDelayedRetirementFencedPublicationAndActivation(ws);
   testVoluntaryRetirementRestartAndDeletedSettlement(ws);
   testTrackerRulesAndLifecycle(ws);
+  testRetiredPartnerWait(ws);
   testExhaustiveSchedules(ws);
-  testObjectStoreIntegration(io);
 
   std::cout << "shard-state tests passed\n";
   return 0;

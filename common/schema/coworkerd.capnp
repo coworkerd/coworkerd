@@ -859,7 +859,7 @@ struct ServerConfig {
     temporaryDirectory @1 :Text;
     # The largest upload accepted (a package: code, static assets and their framing).
     maxUploadBytes @2 :UInt64 = 167772160;
-    # How long the control plane waits for each Server's state or logs.
+    # Time budget for each Server's state or logs and each tenant maintenance step.
     serverTimeoutMs @3 :UInt32 = 2000;
     # The administrator's credential of /v1; COWORKERD_ADMIN_CREDENTIAL overrides it. 16 to 4096
     # printable characters without spaces. Tenant credentials are created through the API.
@@ -867,11 +867,11 @@ struct ServerConfig {
     # Path routes under the cluster's default host: a tenant may route `*` with a prefix /<tenant> or
     # /<tenant>/...; false: only hostnames the tenant owns.
     pathRouting @5 :Bool = true;
-    # How often the control plane reads the desired state's hints again (the writes of another control plane on the same
-    # bucket); its own writes are in its mirror as it makes them.
+    # The bucket check interval. A separate timer at this interval also
+    # admits one maintenance step for a tenant named by an authorized request.
     pollIntervalMs @6 :UInt32 = 5000;
-    # The object cleanup of a version's or a tenant's deletion removes only objects last modified longer ago than this
-    # (an upload may be about to use an object it found there); younger ones are removed by a later sweep.
+    # Minimum age by the store clock for reporting unreferenced code.
+    # Only permanent tenant deletion purges that tenant's code directory.
     cleanupGraceMs @7 :UInt64 = 3600000;
   }
 

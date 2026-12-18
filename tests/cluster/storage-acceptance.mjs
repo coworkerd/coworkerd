@@ -1,25 +1,32 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cases, durableGatedCases, waitForDurableMembership } from './cases.mjs';
-import { assertStatus, Cluster, eventually, json, request } from './cluster.mjs';
+import { assertReportedPosition } from './node-state-summary.mjs';
+import { assertStatus, Cluster, deploymentPosition, eventually, json, request } from './cluster.mjs';
 import { storageCorrectness, summarizeBenchmark } from './storage/benchmark.mjs';
+import { FORMAT_CHECKS, contractFailures, formatFailures, judgeFormatChecks, readFormatChecks } from './storage/format-probe.mjs';
 import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe, summarizeProbeLogs }
   from './storage/native-probe.mjs';
 import { nativeProbeEndpoint, productGateways, rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
 
-const [packagePath, backend, outputPath, mode] = process.argv.slice(2);
-if (!packagePath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || (mode && mode !== '--measure')) {
-  throw new Error('usage: node tests/cluster/storage-acceptance.mjs PACKAGE rustfs|seaweedfs OUTPUT.json [--measure]');
+// BUILD holds the commit's binaries (coworkerd, coworkerd-apiserver, coworkerd-launcher) and the kernel it pins
+// (workerd, coworkerd-threaded, allowlist/), as the cluster tests take them.
+const [buildPath, backend, outputPath, mode] = process.argv.slice(2);
+if (!buildPath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || (mode && mode !== '--measure')) {
+  throw new Error('usage: node tests/cluster/storage-acceptance.mjs BUILD rustfs|seaweedfs OUTPUT.json [--measure]');
 }
 
 const measure = mode === '--measure';
 if (measure && !(process.platform === 'linux' && process.env.GITHUB_ACTIONS === 'true')) {
   throw new Error('Run the paired measurement workflow on a dedicated hosted Linux runner.');
 }
-const productRoot = resolve(packagePath);
+const productRoot = fileURLToPath(new URL('../..', import.meta.url));
+const build = resolve(buildPath);
 const evidence = {
   backend, mode: measure ? 'hosted-measurement' : 'acceptance', source: null, image: null,
   storeImage: backend === 'rustfs' ? rustfsImage : seaweedImage,
@@ -29,13 +36,13 @@ const failures = [];
 const signal = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => signal.abort());
 
-async function fixture(test, { holdPeerAcks = false, probeMode = 'relay', probeKey = 'packagedStorageCheck' } = {}) {
+async function fixture(test, { holdPeerAcks = false, probeMode = 'relay', probeKey = 'relayStorageCheck' } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-'));
   let cluster;
   try {
     const composeOverlay = await writeOverlay(directory, backend, measure, probeMode);
-    cluster = new Cluster(directory, null, signal.signal, {
-      productRoot, holdPeerAcks, composeOverlay, useComposeNodeConfig: true,
+    cluster = new Cluster(directory, build, signal.signal, {
+      productRoot, binariesDirectory: build, holdPeerAcks, composeOverlay, useComposeNodeConfig: true,
     });
     try {
       await cluster.start();
@@ -101,18 +108,10 @@ async function serve(cluster, path, expected) {
   }, { timeout: 35000 });
 }
 
-async function commonRevision(cluster, previous = 0n) {
-  return eventually('three active nodes serve the control plane tenant-index revision', async () => {
-    const { nodes, storage } = await cluster.api('/v1/status');
-    const revision = BigInt(storage.tenantsRevision);
-    assert.ok(revision > previous);
-    assert.deepEqual(nodes.map(node => node.nodeId).sort(), cluster.nodes);
-    for (const node of nodes) {
-      assert.equal(node.reachable, true);
-      assert.equal(BigInt(node.deployment.revision), revision);
-    }
-    return revision;
-  });
+async function confirmed(cluster, tenant, output) {
+  const change = deploymentPosition(output);
+  await cluster.waitForChange('/v1/tenants/' + tenant, change);
+  return change;
 }
 
 async function quickstart(cluster) {
@@ -134,31 +133,30 @@ async function quickstart(cluster) {
   const secret = join(cluster.directory, 'worker-secret');
   await writeFile(secret, randomBytes(8).toString('hex').slice(0, 15), { mode: 0o600 });
   await cli(['secret', 'put', 'API_KEY', '--from-file', secret]);
-  await cli(['deploy', '--secret', 'API_KEY']);
+  const acme = await confirmed(cluster, 'acme', await cli(['deploy', '--secret', 'API_KEY']));
   await serve(cluster, hello + '/secret', 'API_KEY has 15 characters');
   await cli(['usage']);
-  const beforeBeta = await commonRevision(cluster);
 
   const betaToken = await cliTenant(cluster, 'beta');
   const beta = await cliProject(cluster, 'hello-world', 'beta', betaToken);
-  await beta.cli(['deploy']);
+  let betaChange = await confirmed(cluster, 'beta', await beta.cli(['deploy']));
   await serve(cluster, '/beta/hello-world', 'Hello from Coworkerd!');
   await serve(cluster, hello, 'Hello again!');
   await serve(cluster, hello + '/secret', 'API_KEY has 15 characters');
   await assert.rejects(cli(['versions', '--tenant', 'beta']), /FORBIDDEN/i);
   const tenants = await cluster.api('/v1/tenants');
-  assert.deepEqual(tenants.tenants.map(tenant => tenant.name).sort(), ['acme', 'beta']);
-  const revision = await commonRevision(cluster, beforeBeta);
-  await recordProductGateways(cluster, revision, initialControlRequests);
+  assert.equal(tenants.cursor, '', 'the three fixture tenants fit on one page');
+  assert.deepEqual(tenants.tenants.map(tenant => tenant.id).sort(), ['acme', 'beta', 'default']);
+  await recordProductGateways(cluster, { acme, beta: betaChange }, initialControlRequests);
   if (measure) {
-    await measureDeployments(cluster, beta);
-    await beta.cli(['rollback', 'v1']);
+    await measureDeployments(cluster, beta, betaChange);
+    betaChange = await confirmed(cluster, 'beta', await beta.cli(['rollback', 'v1']));
     await serve(cluster, '/beta/hello-world', 'Hello from Coworkerd!');
   }
 
   const counter = await cliProject(cluster, 'durable-counter', 'acme', token);
   await counter.cli(['d1', 'create', 'counterdb']);
-  await counter.cli(['deploy']);
+  const counterChange = await confirmed(cluster, 'acme', await counter.cli(['deploy']));
   const path = '/acme/durable-counter';
   await eventually('packaged counter and D1 are ready', async () => {
     assert.deepEqual(json(await request(cluster.urls['node-1'], path + '/rpc'), 200, 'initial RPC/D1'),
@@ -169,47 +167,52 @@ async function quickstart(cluster) {
   assert.match(await counter.cli(['do', 'list']), /Counter/);
   assert.match(await counter.cli(['do', 'inspect', 'Counter']), /Counter/);
   const owner = await eventually('the counter has an owner', () => currentOwner(cluster, token));
-  const { from, to, beforeEpoch, afterEpoch } = await stopAndRecover(cluster, path, token, owner, 1);
+  const { from, to, beforeEpoch, afterEpoch } = await stopAndRecover(cluster, path, token, owner, 1, counterChange);
   evidence.gracefulRecovery = { from, to, beforeEpoch, afterEpoch, confirmedCount: 1 };
   if (measure) {
     for (let count = 2; count <= 6; count++) {
       assert.deepEqual(json(await request(cluster.urls['node-1'], path, { method: 'POST', timeout: 20000 }), 200,
         'one counter increment before takeover'), { count });
       const prior = await currentOwner(cluster, token);
-      evidence.takeovers.push(await stopAndRecover(cluster, path, token, prior, count));
+      evidence.takeovers.push(await stopAndRecover(cluster, path, token, prior, count, counterChange));
     }
   }
-  const beforeRestart = await commonRevision(cluster);
   await cluster.compose(['restart', 'apiserver']);
   await cluster.refreshUrl('apiserver');
-  await commonRevision(cluster, beforeRestart - 1n);
+  // The new control plane has its own writer. Recheck the original positions.
+  await cluster.waitForChange('/v1/tenants/acme', counterChange);
+  await cluster.waitForChange('/v1/tenants/beta', betaChange);
   assert.equal((await cluster.api('/v1/status', { token })).caller.tenant, 'acme');
   assert.equal((await cluster.api('/v1/status', { token: betaToken })).caller.tenant, 'beta');
   await serve(cluster, hello + '/secret', 'API_KEY has 15 characters');
   await serve(cluster, '/beta/hello-world', 'Hello from Coworkerd!');
 }
 
-async function recordProductGateways(cluster, revision, initialControlRequests) {
+async function recordProductGateways(cluster, positions, initialControlRequests) {
   const status = await cluster.api('/v1/status');
   const clients = { apiserver: { endpoint: status.apiserver.storageEndpoint,
-    revision: status.storage.tenantsRevision, requestsDuringQuickstart: status.storage.client.requests - initialControlRequests } };
-  for (const node of cluster.nodes) {
-    const { storage } = await cluster.state(node);
-    clients[node] = { endpoint: storage.endpoint, revision: storage.appliedTenantsRevision,
-      conditionalPutAtomic: storage.conditionalPutAtomic };
+    positions, requestsDuringQuickstart: status.storage.client.requests - initialControlRequests } };
+  assert.deepEqual(status.nodes.map(n => n.nodeId).sort(), cluster.nodes);
+  for (const node of status.nodes) {
+    assert.equal(node.reachable, true);
+    const { storage } = await cluster.state(node.nodeId);
+    const through = {};
+    for (const { writer, sequence } of Object.values(positions)) {
+      assertReportedPosition(node, writer, sequence);
+      through[writer] = node.deployment.progress.through[writer];
+    }
+    clients[node.nodeId] = { endpoint: storage.endpoint, through, conditionalPutAtomic: storage.conditionalPutAtomic };
   }
   evidence.productGateways = clients;
   for (const [service, state] of Object.entries(clients)) {
     const host = backend === 'rustfs' ? productGateways[service] : 'storage';
     assert.equal(state.endpoint, `http://${host}:8333`, service);
-    assert.equal(BigInt(state.revision), revision, service);
     if (service !== 'apiserver') assert.equal(state.conditionalPutAtomic, true, service);
   }
   assert.ok(clients.apiserver.requestsDuringQuickstart > 0, 'the control plane used its storage client during quickstart');
 }
 
-async function measureDeployments(cluster, { cli, cwd }) {
-  let previous = await commonRevision(cluster);
+async function measureDeployments(cluster, { cli, cwd }, previous) {
   for (let round = 1; round <= 5; round++) {
     const expected = `Storage acceptance deployment ${round}`;
     await writeFile(join(cwd, 'src/index.js'),
@@ -221,10 +224,12 @@ async function measureDeployments(cluster, { cli, cwd }) {
     const trial = output.match(/trial load: .*?, (\d+) ms/);
     assert.ok(packageFacts && trial, 'packaged CLI reported build, upload and trial-load timings');
     await serve(cluster, '/beta/hello-world', expected);
-    previous = await commonRevision(cluster, previous);
+    const change = await confirmed(cluster, 'beta', output);
+    if (previous.writer === change.writer) assert.ok(BigInt(change.sequence) > BigInt(previous.sequence));
+    previous = change;
     evidence.deployments.push({ round, files: Number(packageFacts[1]), bytes: Number(packageFacts[2]),
       buildMsRounded: Number(packageFacts[3]) * 1000, deployMsRounded: Number(packageFacts[4]) * 1000,
-      trialMsRounded: Number(trial[1]), cliMs, allIngressesAndRevisionMs: performance.now() - started });
+      trialMsRounded: Number(trial[1]), cliMs, change, allIngressesAndConfirmationMs: performance.now() - started });
   }
 }
 
@@ -237,7 +242,7 @@ async function currentOwner(cluster, token) {
   return owner;
 }
 
-async function stopAndRecover(cluster, path, token, owner, count) {
+async function stopAndRecover(cluster, path, token, owner, count, change) {
   const survivor = cluster.nodes.find(node => node !== owner.nodeId);
   const started = performance.now();
   await cluster.compose(['stop', '--timeout', '45', owner.nodeId], { timeout: 70000 });
@@ -262,7 +267,7 @@ async function stopAndRecover(cluster, path, token, owner, count) {
   const reOwnedMs = performance.now() - started;
   await cluster.compose(['up', '-d', '--no-deps', owner.nodeId]);
   await cluster.refreshUrl(owner.nodeId);
-  await commonRevision(cluster);
+  await cluster.waitForChange('/v1/tenants/acme', change);
   await waitForDurableMembership(cluster);
   return { from: owner.nodeId, to: successor.nodeId, beforeEpoch: owner.epoch, afterEpoch: successor.epoch,
     stoppedMs, firstRecoveredReadMs, reOwnedMs };
@@ -326,21 +331,61 @@ async function s3(cluster) {
   assert.deepEqual(storageCorrectness(evidence.s3).failures, [], 'direct storage checks failed');
 }
 
+// The checks of the 0.7 data format, by the node binary and its S3 client, with the deploy identity: all of them
+// through the first endpoint, the literal-key check through every other endpoint the product is configured with.
+const FORMAT_CHECK_SCRIPT = `
+set -euo pipefail
+credential() { local text; text=$(<"$1"); [[ $text =~ \\"$2\\":\\"([0-9a-f]+)\\" ]]; printf '%s' "\${BASH_REMATCH[1]}"; }
+secrets=/var/lib/coworkerd-secrets
+reader=$(ls "$secrets/nodes" | head -n 1)
+status=0
+AWS_ACCESS_KEY_ID=$(credential "$secrets/apiserver/deploy.json" accessKey) \\
+AWS_SECRET_ACCESS_KEY=$(credential "$secrets/apiserver/deploy.json" secretKey) \\
+COWORKERD_READ_ACCESS_KEY=$(credential "$secrets/nodes/$reader/server.json" accessKey) \\
+COWORKERD_READ_SECRET_KEY=$(credential "$secrets/nodes/$reader/server.json" secretKey) \\
+COWORKERD_READ_NODE_ID=$reader \\
+  coworkerd check storage "$1" coworkerd 2>/dev/null || status=$?
+printf '{"exit":%d}\\n' "$status"
+`;
+
+async function dataFormat(cluster) {
+  const endpoints = (backend === 'rustfs' ? storeHosts : ['storage']).map(host => `http://${host}:8333`);
+  evidence.dataFormat = {};
+  const failed = [];
+  for (const [index, endpoint] of endpoints.entries()) {
+    const expected = index === 0 ? FORMAT_CHECKS : ['literalKeys'];
+    const output = await cluster.compose(['run', '--rm', '--no-deps', '-T',
+      '-e', `COWORKERD_CHECK_DATA_FORMAT=${index === 0 ? 'all' : 'literalKeys'}`,
+      '--entrypoint', '/bin/bash', 'init', '-c', FORMAT_CHECK_SCRIPT, 'format-check', endpoint],
+    { timeout: 2700000, maxBuffer: 16 * 1024 * 1024 });
+    const read = readFormatChecks(output);
+    const judged = judgeFormatChecks(read, expected);
+    const exit = Number(output.match(/^\{"exit":(\d+)\}$/m)?.[1] ?? -1);
+    const contract = contractFailures(read, exit, expected);
+    evidence.dataFormat[endpoint] = { exit, contract, ...judged, facts: read.checks };
+    for (const [name, { ok }] of Object.entries(judged.results)) console.log(`${ok ? 'HOLDS' : 'FAILS'} ${backend} ${endpoint} ${name}`);
+    failed.push(...[...contract, ...formatFailures(backend, judged)].map(failure => `${endpoint} ${failure}`));
+  }
+  assert.deepEqual(failed, [], 'storage checks of the data format');
+}
+
 function s3SamplingValidity() {
   evidence.benchmark = summarizeBenchmark(evidence.s3);
   assert.deepEqual(evidence.benchmark.sampling.failures, [], 'the paired sampling schedule or record was invalid');
 }
 
 try {
-  process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.3';
-  process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
-  evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
-  assert.ok(evidence.source);
+  // The commit under test, built by the caller: no release image, the checkout's command-line tool.
+  delete process.env.COWORKERD_CLUSTER_RELEASE_IMAGE;
+  delete process.env.COWORKERD_CLUSTER_COWCTL;
+  evidence.source = execFileSync('git', ['-C', productRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.match(evidence.source, /^[0-9a-f]{40}$/);
   await fixture(async (cluster, probe) => {
     evidence.image = await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', cluster.image]);
     evidence.containers = await storeFacts(cluster);
-    await check('packaged-storage-contract', () => checkNativeProbe(probe));
-    await check('packaged-quickstart-and-graceful-takeover', () => quickstart(cluster));
+    await check('storage-contract', () => checkNativeProbe(probe));
+    if (!measure) await check('data-format-storage', () => dataFormat(cluster));
+    await check('quickstart-and-graceful-takeover', () => quickstart(cluster));
     await check('s3-consistency-and-identities', () => s3(cluster));
     if (measure && evidence.s3) await check('s3-sampling-validity', s3SamplingValidity);
     await check('sql-atomicity', () => cases['sql-atomicity'](cluster));

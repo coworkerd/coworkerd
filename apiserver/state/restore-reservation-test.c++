@@ -1,5 +1,6 @@
 #include "restore-reservation.h"
 #include "support.h"
+#include "tenant-identity.h"
 
 #include <kj/debug.h>
 
@@ -112,6 +113,7 @@ struct Names final: NamespaceStore {
 // Only the encoded revisions survive a client restart. Every read decodes
 // the actual bytes. No shadow map of proposals can supply a missing digest.
 struct Bucket final: TenantStorage {
+  uint64_t manifestReadBudget() const override { return ManifestLimits{}.encodedBytes; }
   Names names;
   std::map<uint64_t, std::string> revisions;
   bool removed = false, loseReply = false, offline = false;
@@ -152,6 +154,7 @@ struct Bucket final: TenantStorage {
       auto& db = m.databases.at(name);
       check(db.status == "restoring" && db.id == id, "activated a different binding");
       db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+      db.restoredAtUnixMs = 1000;
       db.status = "active";
     });
   }
@@ -171,6 +174,7 @@ struct Bucket final: TenantStorage {
       db.status = "deleting";
       db.restore.reset();
       db.restoreReceipt.reset();
+      db.restoredAtUnixMs.reset();
     });
   }
   void purge(const std::string& name) {
@@ -518,23 +522,44 @@ void namesAndExpiry(kj::WaitScope& wait) {
 }
 
 void exactWinner(kj::WaitScope& wait) {
-  for (auto mode: {"exact", "releaseOnRead", "releaseOnWrite"}) {
+  for (auto mode: {"exact", "short", "releaseOnRead", "releaseOnWrite"}) {
     Bucket b;
-    while (b.latest().revision < 8) b.edit([](Manifest&) {});
+    while (b.latest().revision < 7) b.edit([](Manifest&) {});
     auto winner = b.latest();
-    winner.revision = 9;
+    winner.revision = 8;
     auto id = std::string(64, 'e');
     RestorePosition p{source.object.objectId, 0, first.through, first.checksum, first.imageSha256};
-    winner.databases["copy"] = {{id, 9, "restoring", 1024}, RestoreIntent{request.operationId, sourceId, int64_t{30}, p}};
+    winner.databases["copy"] = {{id, 8, "restoring", 1024}, RestoreIntent{request.operationId, sourceId, int64_t{30}, p}};
     auto bytes = encodeManifest(winner, {});
-    winner.revision = 10;
-    check(encodeManifest(winner, {}).size() == bytes.size() + 1, "wrong manifest boundary");
+    // The winner at 8 fits exactly with its deletion mark at 9. Writing
+    // another revision instead of accepting the winner would need room for 10.
+    auto mark = winner;
+    markTenantDeleting(mark);
+    ++mark.revision;
+    auto limit = encodeManifest(mark, {}).size();
+    ++mark.revision;
+    check(encodeManifest(mark, {}).size() == limit + 1, "wrong deletion boundary");
     std::string_view race(mode);
-    Client c{b, race == "exact" ? ManifestLimits{bytes.size()} : ManifestLimits{}};
+    if (race == "short") {
+      Client c{b, ManifestLimits{limit - 1}};
+      try {
+        c.reserve().wait(wait);
+        throw std::runtime_error("reserved without deletion space");
+      } catch (const kj::Exception& error) {
+        auto refusal = tenantRefusal(error);
+        check(refusal && refusal->status == 413 && refusal->code == "MANIFEST_TOO_LARGE" &&
+            refusal->reason == "deleting manifest bytes: attempted " + std::to_string(limit) +
+            ", limit " + std::to_string(limit - 1), "wrong restore size refusal");
+      }
+      check(b.puts.empty() && b.latest().revision == 7 && b.names.entries.size() == 1,
+          "oversized reservation published a revision or namespace");
+      continue;
+    }
+    Client c{b, race == "exact" ? ManifestLimits{limit} : ManifestLimits{}};
     auto release = [&] { b.abandon("copy"); b.purge("copy"); };
     b.beforeCreate = [&] {
       b.names.entries[id] = {id, "org", NamespaceRegistration::DATABASE, 1024, 2};
-      b.revisions.emplace(9, bytes);
+      b.revisions.emplace(8, bytes);
       if (race == "releaseOnRead") b.names.onRead = release;
       if (race == "releaseOnWrite") b.beforeCreate = release;
     };
@@ -543,7 +568,7 @@ void exactWinner(kj::WaitScope& wait) {
       check(!b.latest().databases.contains("copy"), "release did not race verification");
     } else {
       auto result = c.reserve().wait(wait);
-      check(result.reservation.target.object.namespaceId == id && b.latest().revision == 9,
+      check(result.reservation.target.object.namespaceId == id && b.latest().revision == 8,
           "published over the winning revision");
     }
     check(b.computations == 1 && b.puts.size() == 1 && b.names.draws.size() == 1,
@@ -902,14 +927,15 @@ struct History final: RestoreSource {
     check(prefix == databasePrefix(source) && token.empty(), "unexpected restore listing");
     ObjectListingPage page;
     page.dateUnixMs = now;
-    page.objects.push_back({key(FileKey{source, original}), 1, "v1"});
+    page.objects.push_back({key(FileKey{source, original}), 1, "v1", 1700});
     if (now == 21) page.objects.push_back({key(FileKey{source, cut}), 10, "v1"});
-    if (now >= 21) page.objects.push_back({key(FileKey{source, replacement}), 20, "v1"});
+    if (now >= 21) page.objects.push_back({key(FileKey{source, replacement}), 20, "v1", 1701});
     std::ranges::sort(page.objects, {}, &ListedObject::key);
     co_return page;
   }
-  kj::Promise<End> inspect(FileKey k, std::string tag) override {
+  kj::Promise<End> inspect(FileKey k, std::string tag, uint64_t listedBytes) override {
     check(k.database == source && tag == "\"v1\"", "wrong snapshot inspection");
+    check(listedBytes == (k.file == original ? 1700 : 1701), "wrong snapshot length");
     if (onInspect) onInspect();
     if (k.file == cut) co_return End{20, 1, 2};
     co_return End{30, 0, first.checksum};
@@ -983,6 +1009,57 @@ void exchangePages(kj::WaitScope& wait) {
 }
 }  // namespace images
 
+// Decision 136 with the order of review item 14 on the restore copy: the
+// source was itself restored through 3 at 100, a later owner committed 4
+// with its clock at 90, and a snapshot through 4 carries 90. Asked for 95
+// or 99 it has no point, before and after its first file is pruned, and
+// no selection runs. At 100, and for a bookmark, it has.
+void restoreTime(kj::WaitScope& wait) {
+  for (bool pruned: {false, true}) {
+    Bucket b;
+    b.edit([](Manifest& m) {
+      auto& db = m.databases.at("original");
+      auto earlier = std::string(64, 'd');
+      RestorePosition p{databaseRootId(earlier), 0, 3, uint64_t{1} << 63, std::string(64, 'b')};
+      db.restoreReceipt = RestoreIntent{"Restore-00000009", earlier, int64_t{20}, p};
+      db.restoredAtUnixMs = 100;
+    });
+    const data::Bookmark snapshot{source, 4, (uint64_t{1} << 63) | 4, std::string(64, 'c')};
+    std::vector<std::pair<data::Bookmark, int64_t>> files{{first, 100}, {snapshot, 90}};
+    if (pruned) files.erase(files.begin());
+    // Timestamp selection over the listed files, as in restore.c++.
+    SelectRestore select = [&](data::Database db, RestorePoint requested)
+        -> kj::Promise<std::optional<data::RestoreRequest>> {
+      ++b.selections;
+      std::optional<data::Bookmark> found;
+      if (auto exact = std::get_if<data::Bookmark>(&requested)) found = *exact;
+      for (const auto& [file, at]: files) {
+        auto time = std::get_if<int64_t>(&requested);
+        if (time && at <= *time && (!found || file.through > found->through)) found = file;
+      }
+      if (!found) co_return std::nullopt;
+      co_return data::RestoreRequest{db.object.namespaceId, requested, *found};
+    };
+    Client c{b};
+    for (int64_t asked: {int64_t{95}, int64_t{99}}) {
+      auto op = request;
+      op.requested = asked;
+      refuses(c.reservations.reserve(op, select), wait, "a time before the restore found a point");
+    }
+    check(b.selections == 0 && !b.latest().databases.contains("copy"), "selected or reserved before the restore");
+    auto op = request;
+    op.requested = int64_t{100};
+    check(c.reservations.reserve(op, select).wait(wait).reservation.resolved == snapshot,
+        "at the restore time the latest eligible point");
+    auto exact = request;
+    exact.name = "exact";
+    exact.operationId = "Restore-00000002";
+    exact.requested = snapshot;
+    check(c.reservations.reserve(exact, select).wait(wait).reservation.resolved == snapshot,
+        "a bookmark is not a time request");
+  }
+}
+
 void restart(kj::WaitScope& wait) {
   Bucket b;
   b.loseReply = true;
@@ -1022,6 +1099,7 @@ int main() {
     exactWinner(wait);
     namesAndExpiry(wait);
     restart(wait);
+    restoreTime(wait);
     receipts(wait);
     rebase(wait);
     competingWriter(wait);

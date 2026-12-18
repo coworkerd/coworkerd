@@ -5,10 +5,10 @@
 
 #include <kj/async.h>
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -29,6 +29,7 @@
 namespace coworkerd::data {
 
 class NamespaceRevocations;
+class AlarmSource;
 
 // Fakes delay one create or delete across a term change. Each name is
 // immutable. Its body carries only the format number. A create that finds
@@ -42,6 +43,10 @@ public:
   // Revokes the namespace on `.deleted`, and revokes `term` on the shared registry
   // whenever a higher term exists OR the acquired term is absent from the bucket (§10).
   virtual kj::Promise<bool> latest(Shard, Term) = 0;
+  // A cold firing also owns a catalog pin. Notify its source in the same
+  // turn as discovery, before cancellation can discard the negative reply.
+  // Adapters without synchronous notification cannot authorize a firing.
+  virtual kj::Promise<bool> latestForWake(Shard, Term, AlarmSource&);
   // Candidate-term probe before a term's create has landed (§6.1): revokes on
   // `.deleted` or a strictly higher term, but returns false WITHOUT revoking
   // `term` when `term` itself is not yet present. Default delegates to latest().
@@ -58,6 +63,9 @@ public:
   // ObjectStore adapter; operations enforce that AlarmSource shares the exact
   // same NamespaceRevocations instance across adapters and dispatch (§10).
   virtual std::shared_ptr<NamespaceRevocations> sharedRevocations() const;
+
+protected:
+  void loseAuthority(const Shard&, Term, bool deleted, AlarmSource* observer);
 };
 
 // Shared namespace-deletion and lost-term authority revocation state shared
@@ -128,24 +136,28 @@ inline constexpr size_t MARK_DUE_MAX_IN_FLIGHT = 16;
 // resumption without hitting a hard scan limit (§§11, 12).
 inline constexpr size_t DEFAULT_WAKE_SCAN_PAGE_BUDGET = 1000;
 
-// Bounded-memory continuation cycle tracker carried inside WakeScanCursor so
-// resumed wakeDuePage calls detect repeating tokens across pass boundaries
-// without capping the number of unique sparse pages (§12).
-struct ContinuationCycleState {
-  std::deque<std::string> recentQueue;
-  std::unordered_set<std::string> recentSet;
-  bool hasTortoise = false;
-  std::string tortoise;
-  uint64_t power = 1;
-  uint64_t steps = 0;
-};
+// §12 requires stopping on the first repeat, even across empty pages and
+// ticks. Keep one SHA-256 digest per nonfinal page until this pass ends.
+// A collision fails the pass conservatively, as in ListingProgress.
+using ContinuationHistory = std::set<std::array<unsigned char, 32>>;
 
 struct WakeScanCursor {
   std::string continuation;
   std::optional<std::string> pendingObjectId;
   uint64_t pendingMinDueUnixMs = 0;
   bool done = false;
-  ContinuationCycleState cycleState;
+  ContinuationHistory history;
+  // Until a first-page probe succeeds, retain the token, partial object,
+  // and token history. Only lastName crosses into a new pass, as its
+  // temporary stopping boundary. An empty boundary requires a first name.
+  std::string lastName;
+  bool probeFirst = false;
+  std::optional<std::string> resumePast;
+  // A single interrupted catch-up can still pause on the next pass.
+  // On a second interruption, alternating slow and fast probes could
+  // otherwise keep pausing at the same name forever.
+  enum class RetryBudget { NORMAL, INTERRUPTED_ONCE, FINISH_PASS };
+  RetryBudget retryBudget = RetryBudget::NORMAL;
 };
 
 // Result of one bounded-page wakeDuePage pass. Returns BOTH the updated
@@ -205,24 +217,37 @@ kj::Promise<void> markDue(HintStore&, Shard, Term successor, std::vector<Databas
     uint32_t shardCount, std::function<bool()> leaseValid,
     size_t maxInFlight = MARK_DUE_MAX_IN_FLIGHT);
 
-// Resumable bounded-page scan over `alarms/` for one shard (§§11, 12).
-// Processes up to `maxPages` pages per call, returning both the resumable
-// cursor and any saved per-object open/reconcile error so callers can advance
-// past failing objects on the next pass without losing pending objects.
+// Both resumable scans (§§11–12) retain progress even on a failed
+// continuation LIST. Keep the cursor for the next visit. maxPages
+// normally bounds each visit. After a successful probe, do not pause until
+// passing the old pass's last name or reaching the end, even on an object
+// error. After two interrupted catch-ups, scan to the end unless a
+// request fails or authority is lost. A completed pass resets the budget.
+// With a one-page budget and every saved token rejected, N pages
+// can take N(N+1)/2 successful LISTs and N-1 rejected requests.
 kj::Promise<WakePageResult> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
     uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor = {},
     size_t maxPages = DEFAULT_WAKE_SCAN_PAGE_BUDGET);
 
+// The scheduling pass visits each object at its earliest hint, including
+// future wakes. It shares the split-object cursor with wakeDuePage but
+// never opens a database or reconciles hints. Report the first scheduler
+// failure at the next permitted pause or as context on a failed LIST.
+using ScheduleHint = std::function<void(const Object&, uint64_t)>;
+// Give the scan exclusive access to the cursor until completion or
+// cancellation. Each fully scheduled page advances it in place.
+kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore&, AlarmSource&, Shard, Term,
+    uint32_t shardCount, WakeScanCursor&, size_t maxPages, ScheduleHint);
+
 // Ignore unknown names. Across pages wake on the earliest due time among
 // all hints of an object, independently of the ordering of their positions.
-// Resumes across arbitrarily many nonfinal pages while detecting repeating
-// continuation tokens with bounded memory.
+// The scan retains token digests across visits without imposing a page cap.
 kj::Promise<void> wakeDue(HintStore&, AlarmSource&, Shard, Term, uint64_t nowUnixMs,
     uint32_t shardCount);
 
 // Only after the cut for database zero is answered, and only when no local
 // commits wait for upload beyond `state.commit` (`!state.unuploadedLocalCommits`).
-// Streams per-object pages in bounded memory: ensures the exact hint if set,
+// Streams one page at a time, retaining token digests. Ensures the exact hint if set,
 // confirms latest in the bucket (revoking authority via `noteAuthorityLost` if
 // false), then deletes only OTHER hints at or below that position.
 kj::Promise<void> reconcileHints(HintStore&, AlarmSource&, Shard, Object, Term, AlarmState,

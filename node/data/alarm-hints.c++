@@ -3,23 +3,16 @@
 
 #include <kj/array.h>
 #include <kj/debug.h>
+#include <openssl/sha.h>
 
 #include <algorithm>
-#include <deque>
 #include <set>
 #include <stdexcept>
 #include <tuple>
-#include <unordered_set>
 #include <utility>
 
 namespace coworkerd::data {
 namespace {
-
-// Exact-repeat sliding window for ContinuationGuard; cycles longer than this
-// window are still detected in O(1) memory via Brent's cycle detector so
-// legitimate sparse listings of arbitrarily many pages never hit a hard cap.
-constexpr size_t CONTINUATION_EXACT_WINDOW = 4096;
-constexpr size_t LATEST_CONTINUATION_EXACT_WINDOW = 65536;
 
 void validateReadTerm(Term term) {
   if (term.generation == 0 || term.number == 0) {
@@ -79,58 +72,17 @@ bool atOrBelowPosition(const AlarmHint& hint, Term ownerTerm, uint64_t ownerComm
   return std::tie(hint.term, hint.commit) <= std::tie(ownerTerm, ownerCommit);
 }
 
-// Bounded-memory continuation token cycle detector operating on a
-// ContinuationCycleState (either local or stored inside WakeScanCursor):
-// - Detects any repeat within `exactWindow` (e.g., A->A, A->B->A across empty
-//   pages) on the exact first repeat.
-// - Detects arbitrarily long cycles (> exactWindow) via Brent's algorithm in
-//   O(1) memory, allowing legitimate listings of 100,001+ unique pages to
-//   complete without a hard scan limit (§12).
-void observeContinuation(ContinuationCycleState& state, const char* context,
-    const std::string& nextToken, size_t exactWindow = CONTINUATION_EXACT_WINDOW) {
-  if (nextToken.empty()) return;
-  const size_t window = std::max<size_t>(2, exactWindow);
-  if (state.recentSet.contains(nextToken)) {
+// A page with a repeated token must have no effects. Leave the previous
+// history intact so a cancelled or failed visit can retry the same LIST.
+void observeContinuation(ContinuationHistory& history, const char* context, const std::string& token) {
+  if (token.empty()) return;
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+  KJ_REQUIRE(SHA256(reinterpret_cast<const unsigned char*>(token.data()), token.size(),
+      digest.data()) == digest.data(), "SHA-256 failed");
+  if (!history.insert(digest).second) {
     failStorage(std::string(context) + ": repeated continuation token");
   }
-  if (state.hasTortoise && nextToken == state.tortoise) {
-    failStorage(std::string(context) + ": repeated continuation token");
-  }
-  if (!state.hasTortoise) {
-    state.tortoise = nextToken;
-    state.hasTortoise = true;
-    state.power = 1;
-    state.steps = 0;
-  } else {
-    ++state.steps;
-    if (state.steps == state.power) {
-      state.tortoise = nextToken;
-      state.power *= 2;
-      state.steps = 0;
-    }
-  }
-  if (state.recentQueue.size() >= window) {
-    state.recentSet.erase(state.recentQueue.front());
-    state.recentQueue.pop_front();
-  }
-  state.recentQueue.push_back(nextToken);
-  state.recentSet.insert(nextToken);
 }
-
-class ContinuationGuard {
-public:
-  explicit ContinuationGuard(const char* context, size_t exactWindow = CONTINUATION_EXACT_WINDOW)
-      : context(context), exactWindow(std::max<size_t>(2, exactWindow)) {}
-
-  void observe(const std::string& nextToken) {
-    observeContinuation(state, context, nextToken, exactWindow);
-  }
-
-private:
-  const char* context;
-  size_t exactWindow;
-  ContinuationCycleState state;
-};
 
 kj::Promise<void> createWorker(HintStore& store, const std::vector<AlarmHint>& hints,
     size_t& nextIndex, bool& failed, const std::function<bool()>& leaseValid) {
@@ -220,11 +172,16 @@ public:
     co_return co_await checkLatest(std::move(shard), term, /*revokeIfOwnTermAbsent=*/false);
   }
 
-  kj::Promise<bool> checkLatest(Shard shard, Term term, bool revokeIfOwnTermAbsent) {
+  kj::Promise<bool> latestForWake(Shard shard, Term term, AlarmSource& observer) override {
+    return checkLatest(std::move(shard), term, true, &observer);
+  }
+
+  kj::Promise<bool> checkLatest(Shard shard, Term term, bool revokeIfOwnTermAbsent,
+      AlarmSource* observer = nullptr) {
     validateShard(shard);
     validateReadTerm(term);
     if (co_await store.exists(state::key(state::NamespaceKey{shard.namespaceId, true}))) {
-      revocations->revokeNamespaceDeleted(shard.namespaceId);
+      loseAuthority(shard, term, true, observer);
       co_return false;
     }
     const auto ownKey = key(EpochKey{shard, term.number, EpochKey::TERM});
@@ -234,7 +191,7 @@ public:
       // on the shared registry so paused dispatches stop. Candidate probes
       // (`probeCandidateLatest()`) return false without revoking the uncreated term.
       if (revokeIfOwnTermAbsent) {
-        revocations->revokeTerm(shard, term);
+        loseAuthority(shard, term, false, observer);
       }
       co_return false;
     }
@@ -242,18 +199,18 @@ public:
     const auto prefix = epochsPrefix(shard);
     std::string token;
     std::string startAfter = ownKey;
-    ContinuationGuard guard("shard epoch listing", LATEST_CONTINUATION_EXACT_WINDOW);
+    ContinuationHistory guard;
     while (true) {
       auto page = co_await store.listPage(prefix, 1000, token, "", startAfter);
       // Validate continuation progress BEFORE returning false on a higher epoch
       // on this page so a repeating-token storage fault is never masked (§12).
-      guard.observe(page.nextToken);
+      observeContinuation(guard, "shard epoch listing", page.nextToken);
       for (const auto& entry : page.objects) {
         const auto parsed = parseKey(entry.key);
         if (!parsed) continue;
         if (const auto* epoch = std::get_if<EpochKey>(&*parsed)) {
           if (epoch->shard == shard && epoch->number > term.number) {
-            revocations->revokeTerm(shard, term);
+            loseAuthority(shard, term, false, observer);
             co_return false;
           }
         }
@@ -360,10 +317,10 @@ private:
   // falsely report a persisted locator as absent (§12).
   kj::Promise<bool> exactListed(std::string exactKey) {
     std::string token;
-    ContinuationGuard guard("alarm locator exact listing");
+    ContinuationHistory guard;
     while (true) {
       auto page = co_await store.listPage(exactKey, 1, token);
-      guard.observe(page.nextToken);
+      observeContinuation(guard, "alarm locator exact listing", page.nextToken);
       for (const auto& entry : page.objects) {
         if (entry.key == exactKey) co_return true;
       }
@@ -404,7 +361,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
   bool exactEnsured = false;
   bool latestConfirmed = false;
   std::string continuation;
-  ContinuationGuard guard("alarm hint object listing");
+  ContinuationHistory guard;
   std::vector<AlarmHint> pageDeletes;
 
   while (true) {
@@ -414,7 +371,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
     if (!source.cutAnswered(object, term)) co_return true;
 
     auto page = co_await store.listObject(shard, object.objectId, continuation);
-    guard.observe(page.nextToken);
+    observeContinuation(guard, "alarm hint object listing", page.nextToken);
     if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
       co_return false;
     }
@@ -503,8 +460,24 @@ struct WakeDueContext {
   Term term;
   uint64_t nowUnixMs;
   uint32_t shardCount;
+  const ScheduleHint* schedule;
   bool stopShard = false;
   kj::Maybe<kj::Exception> firstError;
+
+  // Scheduling is synchronous. Never suspend with the cycle history
+  // advanced but the token or split object still on the preceding page.
+  void scheduleNow(std::string objectId, uint64_t minDue) {
+    if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
+      stopShard = true;
+      return;
+    }
+    try {
+      (*schedule)(Object{shard.namespaceId, std::move(objectId)}, minDue);
+    } catch (...) {
+      if (firstError == kj::none) firstError = kj::getCaughtExceptionAsKj();
+      stopShard = store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term);
+    }
+  }
 };
 
 kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, uint64_t minDue) {
@@ -552,9 +525,9 @@ kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, ui
   }
 }
 
-kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard shard,
-    Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages,
-    kj::Maybe<kj::Exception>& sharedError) {
+kj::Promise<void> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard shard,
+    Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor& cursor, size_t maxPages,
+    kj::Maybe<kj::Exception>& sharedError, const ScheduleHint* schedule, bool resumable) {
   validateShard(shard);
   validateWriteTerm(term);
   validateShardCount(shardCount);
@@ -562,16 +535,14 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
   if (maxPages == 0) {
     throw std::invalid_argument("wakeDuePage maxPages must be positive");
   }
-  if (cursor.done) co_return cursor;
-  if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
-    co_return WakeScanCursor{{}, std::nullopt, 0, true, {}};
+  if (cursor.done) co_return;
+  WakeDueContext ctx{store, source, shard, term, nowUnixMs, shardCount, schedule};
+  auto& currentObject = cursor.pendingObjectId;
+  auto& currentMinDue = cursor.pendingMinDueUnixMs;
+  auto& continuation = cursor.continuation;
+  if (cursor.history.empty() && !continuation.empty()) {
+    observeContinuation(cursor.history, "alarm hint listing", continuation);
   }
-
-  WakeDueContext ctx{store, source, shard, term, nowUnixMs, shardCount};
-  std::optional<std::string> currentObject = std::move(cursor.pendingObjectId);
-  uint64_t currentMinDue = cursor.pendingMinDueUnixMs;
-  std::string continuation = std::move(cursor.continuation);
-  ContinuationCycleState cycleState = std::move(cursor.cycleState);
   size_t pagesScanned = 0;
 
   while (!ctx.stopShard) {
@@ -579,8 +550,36 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
       ctx.stopShard = true;
       break;
     }
-    auto page = co_await store.list(shard, continuation);
-    observeContinuation(cycleState, "alarm hint listing", page.nextToken);
+    ObjectListingPage page;
+    try {
+      page = co_await store.list(shard, cursor.probeFirst ? std::string{} : continuation);
+    } catch (const kj::Exception& error) {
+      if (!resumable || continuation.empty()) throw;
+      // A failed probe goes back to the saved token. Lost replies (even
+      // after 2xx headers) must retry the current token, which may already
+      // belong to a new pass started during this visit.
+      const auto status = describeObjectCreateFailure(error).status;
+      cursor.probeFirst = !cursor.probeFirst && status != 0 && (status < 200 || status >= 300);
+      auto failure = kj::getCaughtExceptionAsKj();
+      KJ_IF_SOME(prior, ctx.firstError) {
+        failure.wrapContext(__FILE__, __LINE__, kj::str("earlier alarm failure: ", prior.getDescription()));
+      }
+      sharedError = kj::mv(failure);
+      co_return;
+    }
+    if (cursor.probeFirst) {
+      cursor.probeFirst = false;
+      if (cursor.resumePast) {
+        using Budget = WakeScanCursor::RetryBudget;
+        cursor.retryBudget = cursor.retryBudget == Budget::NORMAL
+            ? Budget::INTERRUPTED_ONCE : Budget::FINISH_PASS;
+      }
+      cursor.resumePast = std::exchange(cursor.lastName, {});
+      currentObject.reset();
+      currentMinDue = 0;
+      cursor.history.clear();
+    }
+    observeContinuation(cursor.history, "alarm hint listing", page.nextToken);
     ++pagesScanned;
     if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
       ctx.stopShard = true;
@@ -604,7 +603,8 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
         const uint64_t finishedDue = currentMinDue;
         currentObject = hint->objectId;
         currentMinDue = hint->dueUnixMs;
-        co_await processDueObject(ctx, std::move(finishedObj), finishedDue);
+        if (schedule) ctx.scheduleNow(std::move(finishedObj), finishedDue);
+        else co_await processDueObject(ctx, std::move(finishedObj), finishedDue);
         if (ctx.stopShard) break;
       }
     }
@@ -615,26 +615,32 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
       break;
     }
     continuation = std::move(page.nextToken);
-    if (pagesScanned >= maxPages) {
-      // Budget exhausted for this pass: return a resumable cursor carrying any
-      // in-progress split object and bounded cycle state instead of failing on
-      // sparse listings (§12).
+    if (!page.objects.empty()) {
+      cursor.lastName = page.objects.back().key;
+      if (cursor.resumePast && cursor.lastName > *cursor.resumePast) cursor.resumePast.reset();
+    }
+    // Outside catch-up, report an object failure before another LIST.
+    // During catch-up, even a persistently failing object cannot stop
+    // every restart on the same page.
+    if (!cursor.resumePast && cursor.retryBudget != WakeScanCursor::RetryBudget::FINISH_PASS &&
+        (pagesScanned >= maxPages || (resumable && ctx.firstError != kj::none))) {
       KJ_IF_SOME(err, ctx.firstError) {
         if (sharedError == kj::none) sharedError = kj::mv(err);
       }
-      co_return WakeScanCursor{std::move(continuation), std::move(currentObject),
-          currentMinDue, /*done=*/false, std::move(cycleState)};
+      co_return;
     }
   }
 
   if (!ctx.stopShard && currentObject) {
-    co_await processDueObject(ctx, std::move(*currentObject), currentMinDue);
+    if (schedule) ctx.scheduleNow(std::move(*currentObject), currentMinDue);
+    else co_await processDueObject(ctx, std::move(*currentObject), currentMinDue);
   }
 
   KJ_IF_SOME(err, ctx.firstError) {
     if (sharedError == kj::none) sharedError = kj::mv(err);
   }
-  co_return WakeScanCursor{{}, std::nullopt, 0, /*done=*/true, {}};
+  cursor = {};
+  cursor.done = true;
 }
 
 }  // namespace
@@ -658,6 +664,20 @@ bool NamespaceRevocations::isRevoked(const Shard& shard, Term term) const {
   std::lock_guard lock(mutex);
   return deletedNamespaces.contains(shard.namespaceId) ||
       revokedTerms.contains(std::make_tuple(shard.namespaceId, shard.number, term.generation, term.number));
+}
+
+kj::Promise<bool> HintStore::latestForWake(Shard, Term, AlarmSource&) {
+  KJ_FAIL_REQUIRE("missing cold wake authority observer");
+}
+
+void HintStore::loseAuthority(const Shard& shard, Term term, bool deleted, AlarmSource* observer) {
+  auto registry = sharedRevocations();
+  KJ_REQUIRE(registry != nullptr, "missing hint revocation registry");
+  if (deleted) registry->revokeNamespaceDeleted(shard.namespaceId);
+  else registry->revokeTerm(shard, term);
+  // The registry lock is released. Deletion can now synchronously call
+  // NamespaceDispatch::noticeDeletion, which also updates this registry.
+  if (observer) observer->noteAuthorityLost(shard, term, deleted);
 }
 
 kj::Promise<bool> HintStore::probeCandidateLatest(Shard shard, Term term) {
@@ -801,9 +821,18 @@ kj::Promise<void> markDue(HintStore& store, Shard shard, Term successor,
 kj::Promise<WakePageResult> wakeDuePage(HintStore& store, AlarmSource& source, Shard shard,
     Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages) {
   kj::Maybe<kj::Exception> error;
-  auto nextCursor = co_await wakeDuePageImpl(store, source, std::move(shard), term, nowUnixMs,
-      shardCount, std::move(cursor), maxPages, error);
-  co_return WakePageResult{std::move(nextCursor), kj::mv(error)};
+  co_await wakeDuePageImpl(store, source, std::move(shard), term, nowUnixMs,
+      shardCount, cursor, maxPages, error, nullptr, true);
+  co_return WakePageResult{std::move(cursor), kj::mv(error)};
+}
+
+kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore& store, AlarmSource& source, Shard shard,
+    Term term, uint32_t shardCount, WakeScanCursor& cursor, size_t maxPages, ScheduleHint schedule) {
+  KJ_REQUIRE(schedule != nullptr, "missing cold alarm scheduler");
+  kj::Maybe<kj::Exception> error;
+  co_await wakeDuePageImpl(store, source, std::move(shard), term, 0,
+      shardCount, cursor, maxPages, error, &schedule, true);
+  co_return kj::mv(error);
 }
 
 kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Term term,
@@ -811,8 +840,8 @@ kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Te
   kj::Maybe<kj::Exception> firstError;
   WakeScanCursor cursor{};
   while (!cursor.done) {
-    cursor = co_await wakeDuePageImpl(store, source, shard, term, nowUnixMs, shardCount,
-        std::move(cursor), DEFAULT_WAKE_SCAN_PAGE_BUDGET, firstError);
+    co_await wakeDuePageImpl(store, source, shard, term, nowUnixMs, shardCount,
+        cursor, DEFAULT_WAKE_SCAN_PAGE_BUDGET, firstError, nullptr, false);
   }
   // Always propagate a saved storage error even if ownership later changed.
   KJ_IF_SOME(error, firstError) {
@@ -884,7 +913,7 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
   }
   const std::string root = alarmWakePrefix();
   std::string rootToken;
-  ContinuationGuard rootGuard("alarm locator owner listing");
+  ContinuationHistory rootGuard;
   kj::Maybe<kj::Exception> firstError;
 
   auto dispatchCandidate = [&](const AlarmLocator& locator) {
@@ -900,7 +929,7 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
 
   while (true) {
     auto rootPage = co_await store.listLocators(root, rootToken, "/");
-    rootGuard.observe(rootPage.nextToken);
+    observeContinuation(rootGuard, "alarm locator owner listing", rootPage.nextToken);
 
     // Handle any direct objects if a fake ignores delimiter and returns flat keys.
     for (const auto& entry : rootPage.objects) {
@@ -920,10 +949,10 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
 
       try {
         std::string epochToken;
-        ContinuationGuard epochGuard("alarm locator epoch listing");
+        ContinuationHistory epochGuard;
         while (true) {
           auto epochPage = co_await store.listLocators(ownerPrefix, epochToken, "/");
-          epochGuard.observe(epochPage.nextToken);
+          observeContinuation(epochGuard, "alarm locator epoch listing", epochPage.nextToken);
 
           for (const auto& entry : epochPage.objects) {
             const auto parsed = parseKey(entry.key);
@@ -952,10 +981,10 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
             // independently BEFORE fetching the next page.
             try {
               std::string locToken;
-              ContinuationGuard locGuard("alarm locator scan");
+              ContinuationHistory locGuard;
               while (true) {
                 auto locPage = co_await store.listLocators(epochPrefix, locToken, "");
-                locGuard.observe(locPage.nextToken);
+                observeContinuation(locGuard, "alarm locator scan", locPage.nextToken);
                 for (const auto& entry : locPage.objects) {
                   const auto parsed = parseKey(entry.key);
                   if (!parsed) continue;

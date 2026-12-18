@@ -1,6 +1,10 @@
 # Installing and running Coworkerd
 
-> For release 0.6.4.
+> For release 0.7.0. A 0.7.0 cluster starts on a fresh bucket: it cannot read or convert a 0.6 bucket (section 9).
+> Keep the two versions' buckets and node directories separate.
+> Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
+> [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
+> and [deployment checks](#checking-a-tenant-deployment-in-07).
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -9,18 +13,18 @@
 Coworkerd is a Workers infrastructure layer for platforms, based on Cloudflare `workerd`: one cluster runs all the Workers of one platform, the platform is the only administrator,
 the platform's users are **tenants**, and Workers belong to tenants (full name `tenant/Worker`). Each **node** is one `coworkerd` process (the node daemon) and the
 `workerd` processes it manages. Membership, desired state, suspects, usage, code and uploaded durable history are in one bucket of an S3-compatible object store; the latest confirmed object tail may still be on nodes;
-nodes keep recovered SQLite files and an append log, while the control plane mirrors desired state. The bucket address, marker and credentials identify the cluster a node joins. A request enters through any node's ingress
+nodes keep recovered SQLite files and an append log. The bucket address, marker and credentials identify the cluster a node joins. A request enters through any node's ingress
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.6.4](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.4).
+Download the files for your architecture from [release v0.7.0](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.0).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.6.4-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.4-linux-<arch>/` (the next table) |
-| `coworkerd-0.6.4-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.4`, for `docker load` |
-| `coworkerd-0.6.4-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
+| `coworkerd-0.7.0-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.0-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.0-linux-<arch>-image.tar.gz` | The image `coworkerd:0.7.0`, for `docker load` |
+| `coworkerd-0.7.0-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
 In the release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
@@ -72,9 +76,9 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify, unpack, load the image (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the other architecture's lines when you downloaded only one; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.6.4-linux-amd64.tar.gz
-docker load -i coworkerd-0.6.4-linux-amd64-image.tar.gz
-cd coworkerd-0.6.4-linux-amd64/docker
+tar -xzf coworkerd-0.7.0-linux-amd64.tar.gz
+docker load -i coworkerd-0.7.0-linux-amd64-image.tar.gz
+cd coworkerd-0.7.0-linux-amd64/docker
 
 # 2. Start the cluster: the object store, initialization, one node and the control plane; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
@@ -105,7 +109,7 @@ The check requires the store to refuse unsigned requests, preserve the first seq
 and return `Date` and `LastModified` on listings. This machine's clock must be within 2 s of the store's. `init` retries failed checks for up to two minutes
 while the store starts and logs the check's result as one line,
 `[init] {"contract":{...}}`, which also reports `conditionalPutAtomic` (whether create-if-absent holds under concurrency) and `policy` (whether the first node's identity is held to its own prefixes).
-Then `coworkerd-apiserver tool init` writes the cluster's marker `cluster/format/1` and empty tenant and credentials indexes into the bucket when they are not there (`[init] {"operation":"init",...,"format":"created",...}`, and `"present"` on a later start);
+Then `coworkerd-apiserver tool init` writes the cluster's marker `cluster/bucket` and makes sure the system tenant `default` is active, keeping its setup file in the `secrets` volume (`[init] {"operation":"init",...,"format":"created",...}`, and `"present"` on a later start, which only verifies; see [fresh setup](#fresh-setup-for-07));
 nodes and the control plane refuse to start on a bucket without the marker. Every later `up` runs `secrets` and `init` again and leaves existing credentials and state untouched.
 
 On a fresh start, SeaweedFS can log `InvalidAccessKeyId` (`attempted key … not found`) if `init` reaches it before
@@ -126,7 +130,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm coworkerd:0.6.4 version` |
+| Show the version | `docker run --rm coworkerd:0.7.0 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -136,7 +140,7 @@ To change ports, tokens or the project directory, copy `.env.example` to `.env` 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.6.4` | The tag of the image the services start |
+| `COWORKERD_VERSION` | `0.7.0` | The tag of the image the services start |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -158,7 +162,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: coworkerd:${COWORKERD_VERSION:-0.6.4}
+    image: coworkerd:${COWORKERD_VERSION:-0.7.0}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -197,7 +201,7 @@ Measured on a three-node cluster: `node-4` was ready about 4 seconds after `add-
 Pass both files to every later compose command for this cluster (or write `COMPOSE_FILE=docker-compose.yml:docker-compose.node-4.yml` into `.env`), for example to stop and delete it:
 `docker compose -f docker-compose.yml -f docker-compose.node-4.yml --profile cluster down -v`.
 
-Adding the id to `COWORKERD_NODE_IDS` of the `secrets` service and running `up` again goes the same way. Restarting the store (`docker compose restart storage`) applies every hotload file again, with a period of storage unavailability: the nodes keep serving what they have, and the control plane answers reads from its copy -- except the usage, and a first read of Workers whose definitions it has not fetched, which answer `503 STORAGE_UNAVAILABLE` too -- and changes can answer `503 STORAGE_UNAVAILABLE`. A failed answer can follow a committed write; inspect the resulting state before retrying a mutation.
+Adding the id to `COWORKERD_NODE_IDS` of the `secrets` service and running `up` again goes the same way. Restarting the store (`docker compose restart storage`) applies every hotload file again, with a period of storage unavailability: the nodes keep serving the tenants they already hold (see [checking a tenant deployment](#checking-a-tenant-deployment-in-07)), and the control plane reads the store for every request, so its reads and changes can answer `503 STORAGE_UNAVAILABLE`. A failed answer can follow a committed write; inspect the resulting state before retrying a mutation.
 Do not edit `s3.json` or the hotload files by hand: `secrets` writes them again from the volume's identities at every start, a hotload file for every `nodes/<id>/` directory.
 
 **Removing a node** for good: stop it, then `docker compose run --rm secrets remove-node node-4` removes its directory `nodes/node-4/` and its `storage/hotload/node-4.weed`, and writes `storage/hotload/node-4.remove.weed`, which the store's container applies within about 2 seconds with `s3.configure`'s deletion: the identity leaves the store's filer, and requests signed with it are refused from then on, without a restart of the store.
@@ -218,8 +222,11 @@ for port in 18080 18081 18082; do curl -s http://127.0.0.1:$port/acme/hello-worl
 docker compose --profile cluster down -v      # stops all three nodes and deletes the data
 ```
 
-The three nodes find each other in the object store: each registers an epoch below `members/<nodeId>/` (`nodeId` being `node-1..3`), writes its heartbeat there every 5 seconds and lists `members/` every 10 seconds,
-and they connect to each other by their alias on the internal network (`node-N-peer:8934`). One deployment takes effect on all three nodes within about 5 seconds: each node reads the desired state that often, and `cowctl deploy` waits up to 15 seconds for non-draining nodes to report the new revision, then warns and returns successfully if some remain behind; `--no-wait` skips that wait.
+Each node registers an epoch below `members/<nodeId>/`, writes its heartbeat every 5 seconds and lists
+`members/` every 10 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
+By default each node checks for changes every 5 seconds. After activation, `cowctl deploy` waits up to
+15 seconds for confirmation of the tenant's writer and sequence. A warning means publication succeeded
+but confirmation is incomplete. `--no-wait` prints the published position and skips the confirmation check.
 A node that stops is dropped by the others at their next listing, one that crashed about half a minute after its last heartbeat; a fourth node joins as "Adding a node" in section 2 describes.
 
 **The sandbox under compose**: the nodes' `sandbox.mode` defaults to `auto` -- each workerd starts through `coworkerd-launcher` in a least-privilege environment (see "Sandbox" in section 4),
@@ -244,6 +251,13 @@ Bare-metal Linux requires **glibc ≥ 2.38**: Debian 13 or Ubuntu 24.04 and late
 
 For running the nodes and the control plane directly on Linux hosts, with your own object storage.
 
+**Which object store.** The SeaweedFS store of the compose file serves only the containers of that compose project:
+its port 8333 is on the compose file's `backend` network, which is internal (no route to or from the host), and
+each node's storage identity exists only in the `secrets` volume, with no command that hands it out. The supported
+combinations are therefore: the compose install with its bundled store, every node on the one machine (sections 2
+and 3); or nodes on several machines, installed as this section describes, with your own S3-compatible store and an
+identity you create for each node. Do not point nodes on other machines at the bundled store.
+
 **Preparation**
 
 - S3-compatible object storage and a bucket. The compose files pin **SeaweedFS 4.48**, whose concurrent create-if-absent behavior was verified. In the tested 3.97 version, concurrent creates of one key can all succeed, which more than one writer of the desired state at a time cannot work with (the nodes' membership reads its registrations back and does not rely on it: a node only warns), and
@@ -267,8 +281,9 @@ For running the nodes and the control plane directly on Linux hosts, with your o
   The separate `conditionalPutAtomic` flag records whether exactly one writer won per key. The node identity's `policy` and the presence of the
   cluster's marker are also reported.
 - The cluster's **secrets key**, one file for the control plane and every node: `printf '{"key":"%s"}\n' "$(openssl rand -hex 32)" > secrets-key.json`, then copy it to each of them as `/etc/coworkerd/secrets-key.json`, owned by coworkerd, mode 0600.
+- The **cluster key** (section 12), one file for every node: `printf '{"keys":[{"id":"k1","secret":"%s"}]}\n' "$(openssl rand -hex 32)" > cluster-key.json`, then copy it to each node as `/etc/coworkerd/cluster-key.json`, owned by coworkerd, mode 0600.
 - An ordinary user, for example `useradd --system --home-dir /var/lib/coworkerd coworkerd`; the programs go into `/opt/coworkerd` (the unpacked `bin/`).
-- **The sandbox's prerequisites** (see "Sandbox" below): Linux allows unprivileged user namespaces; `kernel.yama.ptrace_scope` is 1 (Ubuntu's default) or stricter.
+- **The sandbox's prerequisites** (see "Sandbox" below): Linux allows unprivileged user namespaces; `kernel.yama.ptrace_scope` is 1 (Ubuntu's default) or stricter. On Ubuntu 24.04 this means loading the AppArmor profile of "AppArmor restrictions" below before the first start.
 - Clocks within 2 seconds of the store's (NTP): a node refuses to start beyond that.
 
 **Sandbox**: the node starts each workerd process through `bin/coworkerd-launcher`; the process runs in a read-only root directory holding only the few files it needs (a new mount namespace), without a usable network
@@ -285,8 +300,8 @@ cat /proc/sys/kernel/yama/ptrace_scope                  # 1 or greater; when 0: 
 sudo -u coworkerd /opt/coworkerd/bin/coworkerd-launcher --user --net --ipc --uts --root /tmp --drop-caps --no-new-privs --check && echo ok
 ```
 
-**AppArmor restrictions:** the tested Ubuntu 24.04 machine had `kernel.apparmor_restrict_unprivileged_userns=1` (the AppArmor profile below has not been run; lifting the restriction for the whole machine let the launcher's check pass on an Ubuntu 24.04 machine, with compose's `docker-compose.sandbox.yml`): a user namespace created by a process without an AppArmor permission has no capabilities in it,
-and the check above fails (the `[coworkerd-launcher]` line it prints says where it stopped). Pick one:
+**AppArmor restrictions:** the tested Ubuntu 24.04 machines had `kernel.apparmor_restrict_unprivileged_userns=1` (in a bare-metal install on Ubuntu 24.04, loading the profile below let the launcher start; lifting the restriction for the whole machine let the launcher's check pass on an Ubuntu 24.04 machine, with compose's `docker-compose.sandbox.yml`): a user namespace created by a process without an AppArmor permission has no capabilities in it,
+and the check above fails at the step `id-maps`: the `[coworkerd-launcher]` line it prints has `"step":"id-maps"` and `"error":"cannot open /proc/self/setgroups"`, and a node in `auto` mode logs a `[sandbox]` warning whose reason starts with the same step and error. The message does not name AppArmor. Pick one:
 
 - Permit only the launcher (recommended): `/etc/apparmor.d/coworkerd-launcher`
 
@@ -397,21 +412,25 @@ To see what a machine has: `grep -o -w -e pku -e ospke /proc/cpuinfo | sort -u` 
 
 An arm64 host needs a kernel with 48-bit virtual addresses (`CONFIG_ARM64_VA_BITS_48` or more; check with `grep VA_BITS /boot/config-$(uname -r)`, or see whether `[stack]` in `/proc/self/maps` starts with `ffff`): with 39 bits the address space (512 GiB) holds about one isolate per process. The node starts all the same, and when the limit is below 50 prints `[server] {"event":"warning","subject":"v8-sandbox",...}` with the reason; the state endpoint's `processes.configuration.v8Sandbox.warning` has it too.
 
-**Object storage identities**: only the deploy identity -- the control plane's and the operations tool's -- can write the desired state, and each node writes its own `members/<nodeId>/` and `nodes/<nodeId>/` prefixes plus shared `do/*/shards/*`, `do/*/objects/*` and `alarm-wake/by-owner/*`; the store's own policies enforce this, not a convention.
+**Object storage identities**. Only the deploy identity used by the control plane and the operations tool
+can write the desired state. The store enforces each node's grants below. What each grant is for is in
+[tenant storage permissions](#tenant-storage-permissions-in-07).
 
 | Identity | Actions | For |
 | --- | --- | --- |
 | `deploy` | Create the bucket (the self-check's first request), and read, write and list it -- compose gives it SeaweedFS's `Admin`, `Read`, `Write` and `List` | The control plane and the operations tool |
-| `node-<nodeId>` | Read `cluster/format/`, `cluster/tenants/`, `tenants/`, `definitions/`, `packages/`, `modules/`, `bundles/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/tenants/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (the Durable Object shards' epochs, release markers and owner hints: any node may take a shard over) and `do/*/objects/*` (an object's manifests and snapshots, written by whichever node owns its shard). List and write `alarm-wake/by-owner/` across owners (empty alarm locators, including predecessor cleanup); no Read action is needed there. Reading and listing every node's `nodes/` prefix is what lets a node rebuild an object from the segments of the node that owned its shard before (`nodes/<id>/wal/`) | That node |
+| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (the Durable Object shards' epochs, release markers and owner hints: any node may take a shard over) and `do/*/objects/*` (an object's manifests and snapshots, written by whichever node owns its shard). List and write `alarm-wake/by-owner/` across owners (empty alarm locators, including predecessor cleanup); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
 
-Every prefix ends with `/`, so that `node-1`'s policy does not cover `node-10`; a node's identity cannot read the credentials index `cluster/credentials/`, and cannot write another node's `members/` or `nodes/` entries, `cluster/`, `tenants/` or the code.
+Every prefix ends with `/`, so that `node-1`'s policy does not cover `node-10`; a node's identity cannot read the credentials under `credentials/`, and cannot write another node's `members/` or `nodes/` entries, `cluster/` or `tenants/`.
 In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in its identities (`s3.json`, or the filer's, which `s3.configure` writes); for the bucket `coworkerd` and the node `node-1`:
 
 ```json
 {"name": "node-node-1", "credentials": [{"accessKey": "...", "secretKey": "..."}],
- "actions": ["Read:coworkerd/cluster/format/*", "Read:coworkerd/cluster/tenants/*", "Read:coworkerd/tenants/*", "Read:coworkerd/definitions/*",
-   "Read:coworkerd/packages/*", "Read:coworkerd/modules/*", "Read:coworkerd/bundles/*", "Read:coworkerd/members/*",
-   "Read:coworkerd/do/*", "Read:coworkerd/nodes/*", "List:coworkerd/members/*", "List:coworkerd/cluster/tenants/*",
+ "actions": ["Read:coworkerd/cluster/bucket*", "Read:coworkerd/cluster/format/1*", "Read:coworkerd/cluster/format/do-root-1*",
+   "Read:coworkerd/cluster/features/*", "Read:coworkerd/cluster/changes/*", "Read:coworkerd/cluster/retired-nodes/*",
+   "Read:coworkerd/tenant-ids/*", "Read:coworkerd/namespaces/*", "Read:coworkerd/hostnames/*", "Read:coworkerd/tenants/*",
+   "Read:coworkerd/members/*", "Read:coworkerd/do/*", "Read:coworkerd/nodes/*", "List:coworkerd/members/*",
+   "List:coworkerd/cluster/features/*", "List:coworkerd/cluster/changes/*", "List:coworkerd/hostnames/*",
    "List:coworkerd/tenants/*", "List:coworkerd/do/*", "List:coworkerd/nodes/*", "Read:coworkerd/members/node-1/*",
    "Write:coworkerd/members/node-1/*", "List:coworkerd/members/node-1/*", "Read:coworkerd/nodes/node-1/*",
    "Write:coworkerd/nodes/node-1/*", "List:coworkerd/nodes/node-1/*", "Write:coworkerd/do/*/shards/*",
@@ -421,7 +440,57 @@ In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in it
 
 A running SeaweedFS takes a new identity at once with `weed shell`'s `s3.configure -user=... -access_key=... -secret_key=... -actions=... -apply` (what compose's `secrets` hands its store for every node), kept in its filer, and withdraws one the same way with `-delete`; it reads `s3.json` again only when it starts, and an identity read from it stays in force until then -- so compose keeps only the deploy identity there.
 `coworkerd check storage` with `COWORKERD_READ_NODE_ID` reports whether a node's identity is held to the policy: the `policy` part of its last line, where writes below another node's `members/` and `nodes/` and below `cluster/`,
-and a read of `cluster/credentials/current`, must be refused with `AccessDenied`, while the node's own prefixes take a write and a removal, and a read of `cluster/format/1` and a listing of `members/` succeed. It also writes and removes an empty marker under its own `alarm-wake/by-owner/<nodeId>/` prefix and lists that prefix. These three policy items are reported, not required for the storage contract. The items try no write below `tenants/` or the code's prefixes, so an identity that may write those still reports `policy.ok: true`.
+and reads of a credential and a revocation below `credentials/`, must be refused with `AccessDenied`, while the node's own prefixes take a write and a removal, and reads of `cluster/bucket` and both 0.6 markers and a listing of `members/` succeed. It also writes and removes an empty marker under its own `alarm-wake/by-owner/<nodeId>/` prefix and lists that prefix. These three policy items are reported, not required for the storage contract. The items try no write below `tenants/` or the code's prefixes, so an identity that may write those still reports `policy.ok: true`.
+
+#### Tenant storage permissions in 0.7
+
+Use separate credentials for the deploy identity and each node. Keep all object store credentials
+out of tenant projects. The control plane and operations tool use the deploy identity. It needs
+to list `cluster/` and `do/` during setup and to read, list and write the desired state. Only
+the control plane manages API credentials under `credentials/`. A tenant calls the control plane
+with a tenant token and never needs bucket access.
+
+The following table covers ordinary node operation. Read includes checking object metadata.
+List applies to the indicated directory and the required subdirectories.
+
+| Object or prefix | Node access | Purpose |
+| --- | --- | --- |
+| `cluster/bucket` | Read | Check the format and cluster id. |
+| `cluster/format/1`, `cluster/format/do-root-1` | Read | Detect either incompatible marker, including on later checks. |
+| `cluster/features/` | Read and list | Check every feature. |
+| `cluster/changes/` | Read and list | Discover writers and follow their sequences. |
+| `cluster/retired-nodes/` | Read | Check retired ids. |
+| `tenant-ids/`, `namespaces/` | Read | Resolve registrations and permanent deletion marks. |
+| `hostnames/` | Read and list | Verify claims under a hostname. |
+| `tenants/` | Read and list | Read a tenant's hint and content and list its manifest revisions. |
+| `credentials/` | None | Deny reads, listings and writes, including revocations. |
+
+**Permanent retirement** has one narrow exception. A departing node uses its own identity to
+create `cluster/retired-nodes/<its own id>` once. It first closes admission, settles outstanding
+work, releases its live shards and persists the decision locally. Grant no overwrite, delete or
+prefix-wide write. For a lost node, the operator must prevent the id from running again and
+wait for all its leases to expire before retiring it. Keep that exclusion through an uncertain
+outcome. In both cases, verify the retirement record's exact key, format and node id before
+cleanup. See [restart and leaving](../durable-data-format.md#64-restart-and-leaving).
+
+Preserve the separate membership and data grants.
+Read and list `members/` and `nodes/` across nodes. Restrict writes there to `members/<nodeId>/`
+and `nodes/<nodeId>/`, including deletion of the node's own expired usage. Keep the final slash
+so `node-1` cannot write for `node-10`. The flat control-plane advertisement
+`members/control-plane-<id>` is outside those write grants. The name `members/tool-<id>` is
+reserved. Tools publish no such record in 0.7.0.
+
+**Check the effective policy before admitting nodes.** Use a disposable target with the same
+policies. Run `coworkerd check storage` with the deploy and node identities and
+`COWORKERD_READ_NODE_ID` as above. Inspect the individual results.
+The released examples and probe do not cover the full 0.7 table. In particular, the RustFS
+example alone does not establish the multipart permissions needed for snapshot recovery.
+
+- Verify a node can read the marker, follow a change, list a tenant's revisions and read its
+  module. The signed content probe uses the system tenant's module prefix.
+- Verify it gets `403 AccessDenied` for credential reads and listings, for writes to desired
+  state and for writes to another node's prefixes. Check its own write and removal separately.
+  A missing test object alone cannot establish denial.
 
 #### Object store retries
 
@@ -481,7 +550,7 @@ it reads a conditional create back before sending it again. A request whose retr
 deployment can answer 503 although its version took effect, so read the Worker's versions before
 deploying again. [#344](https://github.com/coworkerd/coworkerd/issues/344)
 
-For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
+For an evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
 [deploy policy](../../tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
 [node policy template](../../tests/cluster/storage/rustfs-node-policy.json) for each node.
 Replace `coworkerd` in the bucket ARNs with your bucket name and `NODE_ID` with the literal node ID. Keep the slash
@@ -500,9 +569,17 @@ credential at a time. Require `contract.ok`, `conditionalPutAtomic` and `policy.
 count in `concurrency.statuses.error` to be zero or absent. A nonzero count is a failed check even
 when each key had one winner. `concurrency.errors` lists each failure with its HTTP status and S3 code
 when the store gave them.
+With `COWORKERD_CHECK_DATA_FORMAT=all` the same check also tests what the durable data format needs from the store
+([section 12](../durable-data-format.md#12-what-the-store-must-do)): one JSON line per check and its result in
+`contract.dataFormat`. These checks take minutes and write an object of 68 MiB, so `init` leaves them out. The deploy
+policy above grants the multipart listing and abort they need. To see whether the store takes a rule that expires
+unfinished uploads, name a bucket reserved for this check in `COWORKERD_CHECK_LIFECYCLE_BUCKET`: while that
+bucket has no rules, the check sets the rule there, reads it back and removes the bucket's rules again. It never creates
+or deletes a bucket and never reads or changes the configured bucket's rules; without a reserved bucket this fact stays
+unknown.
 After the check passes, initialize the bucket with the operations tool as described below.
 
-**The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):
+**The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store, the secrets key and the cluster key; the rest in section 5):
 
 ```json
 {
@@ -512,33 +589,112 @@ After the check passes, initialize the bucket with the operations tool as descri
     "endpoint": "http://10.0.0.6:8333",
     "credentialsFile": "/etc/coworkerd/storage.json"
   },
-  "secrets": {"keyFile": "/etc/coworkerd/secrets-key.json"}
+  "secrets": {"keyFile": "/etc/coworkerd/secrets-key.json"},
+  "peerAuth": {"keyFile": "/etc/coworkerd/cluster-key.json"}
 }
 ```
 
-`/etc/coworkerd/storage.json` (owned by coworkerd, mode 0600): `{"accessKey": "...", "secretKey": "..."}` (this node's own identity). The secrets key file must be readable by its owner only, otherwise the node refuses to start.
+`/etc/coworkerd/storage.json` (owned by coworkerd, mode 0600): `{"accessKey": "...", "secretKey": "..."}` (this node's own identity). The secrets key file and the cluster key file must be readable by their owner only, otherwise the node refuses to start.
+Without `peerAuth.keyFile` a node starts, but its peer connections are not authenticated: it prints `[server] {"event":"peer-auth","enabled":false,...}`, and a node that has the cluster key refuses its connections (`[peer-auth]` reason `missing`, section 10). Give every node the same file.
 A node needs a management token and refuses to start without one: it goes into the environment file `/etc/coworkerd/env` (mode 0600): `COWORKERD_MANAGEMENT_TOKEN=...` (16 to 4096 visible characters, no spaces; the same for every node and the control plane); do not put it on the command line. Only a development node may start without one, with `"management": {"allowWithoutToken": true}` in its configuration: its management endpoints are then open to whoever reaches it (section 8).
 `nodeId` is this node's name in the cluster and the name of its prefixes `members/<nodeId>/` and `nodes/<nodeId>/`: do not change it once set (a changed one is a new node, which needs its identity first).
 `advertisedAddress` is what the other nodes dial; without it, the host's name and the peer port.
 
 A node id must run in one place at a time. Before moving it to another machine, confirm that the old machine's node processes have stopped; an expired or missing heartbeat alone does not establish this.
 
-**The control plane** `coworkerd-apiserver --config /etc/coworkerd/control.json` reads the same kind of configuration file; it uses `storage` (the **deploy** identity), `secrets.keyFile`, like the nodes `management.token`, `usage.retentionHours` (its daily removal of every node's old usage objects), `membership.ttlSeconds` and `membership.livenessGraceMs`
+**The control plane** `coworkerd-apiserver --config /etc/coworkerd/control.json` reads the same kind of configuration file; it uses `storage` (the **deploy** identity), `secrets.keyFile`, like the nodes `management.token`, `usage.retentionHours`, `membership.ttlSeconds` and `membership.livenessGraceMs`
 (which members are live) and `desiredState.startupTimeoutMs`, and the `control` section: `control.listenAddress` (default `0.0.0.0:8940`), `control.adminCredential` (the admin credential, 16-4096 visible characters; better put into the environment file as
 `COWORKERD_ADMIN_CREDENTIAL`), `control.pathRouting` (default `true`: tenants may route `/<tenant>/...` under the cluster's default host; with `false` only the hostnames registered to them),
-`control.maxUploadBytes`, `control.serverTimeoutMs` (default 2000: how long it waits for each node's state or logs), `control.pollIntervalMs` (default 5000: how often it reads what another control plane on the same bucket wrote, and completes what a writer left half done),
-`control.cleanupGraceMs` (default 3600000, at most 604800000: how old by the store's clock an object must be before a deletion's cleanup removes it, an upload having perhaps just found it; a younger one is listed below `cluster/cleanup/`, and the control plane's sweep, every `cleanupGraceMs` but at least every minute and at most every second, removes it once it is old enough and nothing references it)
+`control.maxUploadBytes`, `control.serverTimeoutMs` (default 2000: how long it waits for each node's state or logs), `control.pollIntervalMs` (default 5000: the interval of its bucket checks and of tenant maintenance, below),
+`control.cleanupGraceMs` (default 3600000, at most 604800000: see tenant maintenance below)
 and `control.temporaryDirectory` (default `$TMPDIR`, else `/tmp`: where an upload is unpacked; it must exist). It also needs `COWORKERD_MANAGEMENT_TOKEN` (to call the nodes' trial load and read their state and logs). It refuses to start without the admin credential or the secrets key. The admin credential is the platform's own;
 tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes. More than one writer of the desired state -- several control planes, or the operations tool beside one -- may use the same bucket only when the store's create-if-absent holds under concurrency (`conditionalPutAtomic: true`).
 
-**A new cluster's bucket** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed. Write it once with the operations tool:
+**Tenant maintenance in 0.7** runs alongside the control plane's bucket checks.
+Both timers use `control.pollIntervalMs` (default 5000). A maintenance step gets
+`control.serverTimeoutMs` (default 2000). The store clock determines when unreferenced
+content is older than `control.cleanupGraceMs` (default 3600000) and can be reported.
+
+Each control plane keeps up to 256 tenant ids from authorized requests to
+`/v1/tenants/{id}` and its subpaths. A deployment service managing more than 256 distinct
+tenants can fill the rotation. A new id replaces the earliest entry. The next request for
+an evicted id can add it again. Restart clears the rotation. No startup scan fills it.
+
+Each interval allows one step for one id. A visit can take several intervals. It repairs
+the current hint, prunes old revisions while keeping at least the latest two, reports
+unreferenced content and resumes interrupted deletion. The rotation revisits permanent
+marks to remove late tenant objects and credentials. Reporting never deletes code.
+The timer never lists a prefix shared by all tenants.
+
+**A new cluster's bucket** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed.
+Set the bucket up as [Fresh setup for 0.7](#fresh-setup-for-07), right below, describes: `coworkerd-apiserver tool init` writes the marker `cluster/bucket`.
+A 0.7 node or control plane refuses a bucket holding a 0.6 marker (`cluster/format/1` or `cluster/format/do-root-1`), so a 0.6 bucket cannot be reused.
+From then on, tenants, credentials and deployments go through the control plane (`cowctl`).
+
+### Fresh setup for 0.7
+
+**Reserve a new bucket before running this command.** Choose the endpoint and bucket explicitly.
+Drain outstanding writes and make sure nothing else points at that bucket. Only
+`coworkerd-apiserver tool init` can initialize it. The operator keeps the bucket exclusive to this invocation.
+There is no bucket lock. Keep nodes, the control plane and all other tools stopped until
+`init` reports a definite result and all setup requests have settled. Start services only on success.
+
+Set `COWORKERD_STORAGE_ENDPOINT` and `COWORKERD_STORAGE_BUCKET` to the reserved target.
+Supply the deploy identity through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+Choose an unused `SETUP_FILE` path in a private, persistent directory outside the bucket.
+Let the tool create the file. Discard any provisional bucket, its setup file and
+its node directories together. Never reuse them with the final format.
 
 ```bash
-COWORKERD_STORAGE_ENDPOINT=http://10.0.0.6:8333 AWS_ACCESS_KEY_ID=<deploy> AWS_SECRET_ACCESS_KEY=<deploy> /opt/coworkerd/bin/coworkerd-apiserver tool init
+coworkerd-apiserver tool init --storage-endpoint "$COWORKERD_STORAGE_ENDPOINT" \
+  --storage-bucket "$COWORKERD_STORAGE_BUCKET" --setup-file "$SETUP_FILE"
 ```
 
-It writes `cluster/format/1` and empty tenant and credentials indexes, prints `{"operation":"init",...,"format":"created",...}` (`"present"` when the marker was there) and can run again (this is the step compose's `init` performs).
-From then on, tenants, credentials and deployments go through the control plane (`cowctl`).
+The tool saves the proposed bucket format (`1`) and random cluster id. It syncs the file and its directory
+before dispatch. It checks that both `do/` and `cluster/` are empty before creating
+`cluster/bucket`. The lock on the setup file protects only that file.
+This single marker covers tenant state and object data. Within the same reservation, `init` ensures
+that the system tenant `default` is active. It finishes a bare registration and leaves an active
+revision untouched. Compose uses a file in its persistent init directory and starts nodes and the
+control plane only after successful initialization. A later start with the same file and an active
+`default` only verifies the existing state.
+
+**If setup stops or loses its reply**, keep the bucket reserved. Run the same command with the
+same file against the same bucket. Never copy an id from the bucket into the proposal.
+
+| Saved state | What a retry can do |
+| --- | --- |
+| The original file still has its complete `pending` line | Try first use again with the original id. |
+| Only the proposal line remains, even if the process stopped just before sending | Check the marker against the saved format and id. Never send another marker PUT. A match permits the remaining compatibility and system tenant checks. |
+| Dispatch is uncertain and the marker is missing, unreadable or different | Keep the reservation. A missing marker cannot rule out a late write. |
+
+If the first invocation omitted `--setup-file`, save only the single proposal line printed to
+standard error before dispatch, verbatim including its final newline. Use a private regular
+file with a single link. Run the same `tool init` against the same reserved target with
+`--setup-file FILE` pointing to that copy. The line alone counts as dispatched. Never append
+anything, recreate a lost file from the bucket or replace an invalid file with an empty one.
+
+If the outcome remains unknown, **finish the same setup or discard the bucket and the file
+together**. Never reuse the file with a different bucket.
+
+Nodes, the control plane and other tool commands require an existing compatible marker.
+Stop and verify the endpoint, bucket and node directory if either 0.6 marker is present, the
+cluster id changes or a required feature is unknown. A provisional marker, an absent
+marker or a different format also blocks startup. `coworkerd check storage` can probe
+before setup when both `cluster/` and `do/` are empty. On an initialized bucket it
+checks the marker and feature registry before writing probe objects and again before
+reporting success.
+
+No command registers features in 0.7.0. For a future upgrade, first install readers
+on every member, then register the feature. Each writer must observe the registration
+in a complete check, wait **longer than one full check interval** on its monotonic
+clock and recheck the marker and registration before its first incompatible write.
+See the [first-write rule](../bucket-format.md#11-the-marker-the-cluster-id-features).
+
+Move a node's directory with its id only after stopping that node. Never clone or roll back
+the directory or reuse a retired id. See the [marker and node identity rules](../bucket-format.md#11-the-marker-the-cluster-id-features).
+
+### Starting the service
 
 **The systemd unit** `/etc/systemd/system/coworkerd.service`:
 
@@ -571,8 +727,18 @@ curl http://127.0.0.1:8930/__coworkerd/ready        # ready
 ```
 
 At startup the node prints one line with the effective configuration (`[server] {"event":"configuration",...}`; credentials and tokens show only whether they are set); without a token it does not start, unless `management.allowWithoutToken` is `true`, and then it prints a warning (`[server] {"event":"management",...}`).
-`coworkerd check --config /etc/coworkerd/config.json` checks a node without starting it -- the configuration, the management token (a node without one would not start), egress, the peer key, the object store with this node's identity, the desired state (the secrets key opens, the bucket holds the marker),
-the membership (a listing of `members/`, this machine's clock against the store's `Date`, a write and a removal below `members/<nodeId>/`) and the sandbox's prerequisites --, one `[check]` line each, then the result; it exits 0 when the node would start. With `sandbox.mode` `auto` its `sandbox` line is ok even when the prerequisites are not met; the `[sandbox]` line it prints says whether the sandbox would be in effect.
+`coworkerd check --config /etc/coworkerd/config.json` checks the configuration, management token,
+egress, peer key, secrets key and sandbox prerequisites without starting the node. It prints one
+`[check]` line per check and exits with status 1 if any check fails. With `sandbox.mode` set to
+`auto`, read the `[sandbox]` line to see whether the sandbox would be active.
+
+Run this check only after setup has settled. With the node's storage identity it checks
+`cluster/bucket`, both legacy markers and the feature registry. It compares any existing
+`cluster-id` in the data directory without creating or replacing it. It checks read access to
+the system tenant's modules, lists `members/` and compares the store's `Date` with the local
+clock. It also conditionally creates a temporary key under `members/<nodeId>/probe/` and
+removes it after confirming creation. A lost reply or a change of cluster can leave a probe
+behind. The check never registers the node or writes a heartbeat.
 
 ## 5. Configuration reference
 
@@ -580,7 +746,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `nodeId` | required | This node's name in the cluster (letters, digits, `-_.`, at most 255 characters, not `.` or `..`); also the segment of its objects `members/<nodeId>/` and `nodes/<nodeId>/`, which no other node's identity writes (the control plane's deploy identity, which may write the whole bucket, also removes expired usage objects there) |
+| `nodeId` | required | This node's name in the cluster (letters, digits, `-_.`, at most 255 characters, not `.` or `..`); also the segment of its objects `members/<nodeId>/` and `nodes/<nodeId>/`, which no other node's identity writes |
 | `storage.endpoint` | required | The object storage's S3 endpoint (`http://`); desired state, code and uploaded durable history are there |
 | `storage.bucket` / `storage.region` | `coworkerd` / `us-east-1` | The bucket and the region |
 | `storage.credentialsFile` | none: the environment variables `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | The node's own identity `{"accessKey","secretKey"}` (the control plane: the deploy identity) |
@@ -626,7 +792,9 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `logs.tenantBufferBytes` / `logs.linesPerSecond` | `1048576` / `100` | How much log each tenant keeps on this node and how many lines per second are recorded; `logBufferBytes` and `logLinesPerSecond` of the tenant's quota take precedence |
 | `logs.totalBufferBytes` | `67108864` | Node-wide disk budget for attributed Worker history in `logs/workerd.log.history/`. The drainer keeps the index and one staged record in memory. The existing `COWORKERD_WORKER_LOG_TOTAL_BYTES` override now sets this disk budget. Ordinary traffic reaches this bound when many tenants fill their combined allocation. See [log retention and recovery](../process-isolation.md#10-logs) for accounting, scratch space and full-disk behavior. |
 | `logs.maxLineBytes` | `4096` | Maximum bytes of a message's escaped JSON text, cut at a character boundary |
-| `usage.flushIntervalMs` / `usage.retentionHours` / `usage.sampleIntervalMs` | `60000` / `744` / `1000` | Per-tenant usage: how often the hours whose counts changed are written to the object store (the interval is a scheduling delay, not a hard bound on lost usage; a startup read failure defers that hour's writes until its existing counts can be read), how long the hourly objects are kept (by their node, and by the control plane for every node; `0`: never deleted), the sampling interval of isolate time |
+| `usage.flushIntervalMs` | `60000` | Delay between writes of changed hours to storage. Failed reads or writes can extend the interval and increase the counts at risk on a crash. |
+| `usage.retentionHours` | `744` | In 0.7, `0` and values above `744` mean 744 hours. Export within 31 days or sooner for a shorter period. See [usage retention and export](#usage-retention-and-export-in-07). |
+| `usage.sampleIntervalMs` | `1000` | Sampling interval for resident isolate time. |
 | `egress.mode` | `on` | Outgoing requests of tenant code (section 11): `on` goes through this node's egress service; `off` refuses every outgoing request at the policy point (`EGRESS_DENIED: egress-off`). The environment variable `COWORKERD_EGRESS_MODE` overrides it |
 | `egress.defaultPolicy` / `egress.publicPorts` | `public` / `[80, 443]` | Direct egress without a private-network grant: `public` permits public addresses on these ports; `deny` permits none. The environment variable `COWORKERD_EGRESS_DEFAULT_POLICY` overrides the policy. An attached outbound Worker's physical fetch uses its own tenant's grant |
 | `egress.clusterAddresses` | none | Cluster addresses the node cannot see itself (load balancers, the nodes' other networks): `HOST[:PORT]`, an address or a CIDR; like object storage, the members and the control planes registered in object storage, tenants may not reach them |
@@ -636,7 +804,8 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `10000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 1,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
 | `membership.backend` / `desiredState.backend` | `objectStore` with the `storage` block | Where the members and the desired state are kept: a node started with `--config` requires `objectStore` for both, and `file` is only the command line's test form (a 0.3 `etcd` backend is refused, section 9) |
-| `desiredState.pollIntervalMs` | `5000` | How often the node reads the tenant index's hint, and what changed (50 to 3600000) |
+| `desiredState.pollIntervalMs` | `5000` | Poll interval in milliseconds (50 to 3600000). The node follows changes per writer. |
+| `control.pathRouting` | `true` | Controls submission of ordinary tenants' default-host routes. Turning it off leaves stored routes in service. See [tenant routes](#tenant-state-and-routes-in-07). |
 | `placement.subcalls` | `local` | Stateless Service Binding fetch / method placement: `local` tries the caller's node first and falls back to the normal warm/home policy on refusal. Select `home` to use that policy directly for memory-first deployments or large caller fan-out. Object calls follow their shard owner |
 | `initialPlacementHops` | `3` | Maximum number of distinct nodes a dynamically placed stateless call can try. A larger value can help in a large cluster where overload is usually confined to a few nodes and extra attempts fit the latency budget. |
 | `placement.*`, `membership.*`, `desiredState.*` | see the schema | Detailed parameters of placement, membership and the desired state; `storage` is the shorthand of `desiredState.objectStore` (they cannot both be given) and puts the desired state and the membership on the object store, which a node requires. Entries in `placements` use `nodeId`, and Workers their full name `tenant/Worker` |
@@ -694,9 +863,82 @@ Names ending in `_FOR_TEST` are for tests only.
 `COWORKERD_PROCESS_COUNT`, `COWORKERD_STACK_DIR`, and `COWORKERD_CONTROL_ADDRESS` (the control plane's address, written into `egress.clusterAddresses`, default `apiserver:8940`);
 with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give the same configuration. The secrets directory is `COWORKERD_SECRETS_DIR` (default `/var/lib/coworkerd-secrets`); either way the management token, `COWORKERD_MANAGEMENT_TOKEN` or else the secrets directory's `management-token`, reaches the node through its environment, so it takes precedence over a file's `management.token`.
 
+### Usage retention and export in 0.7
+
+Set `usage.retentionHours` to the number of hours to keep. The default and maximum are
+**744 hours (31 days)** for both the older node totals and the per-tenant rows. Zero no longer
+means unlimited retention. The 0.7 contract calls for the effective period in the startup log.
+If a build lacks that diagnostic, use the table below to plan exports.
+
+| Configured hours | Effective hours |
+| --- | --- |
+| 0 | 744 |
+| 24 | 24 |
+| 744 | 744 |
+| 745 | 744 |
+
+Under `nodes/<node id>/`, `usage/<hour>` holds older totals, `usage-proof/<tenant id>/<hour>`
+records evidence for them and `usage-rows/<tenant id>/<hour>/<revision>` holds replacements.
+Each replacement is an absolute count. Use the API to reconcile them. Adding revisions together
+or adding a replacement to that tenant's earlier total will double-count usage.
+
+Each node subtracts the effective period from the current time and rounds down to the UTC hour.
+At 12:30 UTC on 1 June with 744 hours, the configured cutoff is 12:00 UTC on 1 May.
+The cutoff hour and the current partial hour both count, for a span of up to 745 UTC hours.
+An hour expires when its end is at or before the cutoff.
+
+The later of that cutoff and the node's greatest confirmed
+`nodes/<node id>/usage-retention/<first retained hour>` marker wins. Once confirmed, the marker
+excludes older hours from history even if cleanup has yet to remove their objects. Keep the latest
+marker even for offline and retired nodes. Restarting, rolling back the clock or raising retention
+cannot reopen a sealed hour. After an increase, history starts at the existing bound and grows
+from there. A late charge for an expired hour is logged and discarded.
+
+For example, shorten retention to 24 hours, then restart with 48 hours the next day.
+Each row follows a successful sweep on the same node. Times are UTC.
+
+| Sweep time | Configured hours | First retained hour |
+| --- | --- | --- |
+| 2026-05-04 12:30 | 48 | 2026-05-02 12:00 |
+| 2026-05-04 13:30 | 24 | 2026-05-03 13:00 |
+| 2026-05-05 01:30 | 48 | 2026-05-03 13:00 |
+| 2026-05-05 14:30 | 48 | 2026-05-03 14:00 |
+
+**Export within 31 days** or within the shorter period you set. Allow time for retries. For example,
+with the default period, export yesterday's completed UTC hours daily and revisit recent hours for
+late writes. Keep the results outside the cluster. Use aligned Unix millisecond boundaries with an
+exclusive `to`. This request selects 1 May 2026 UTC.
+
+```http
+GET /v1/tenants/acme/usage?from=1777593600000&to=1777680000000&by=hour
+```
+
+Use that tenant's credential or an administrator credential. Save the hour, tenant, exact counters
+and flags. Never sum overlapping replies. Keep a complete observation if a later read at the
+retention boundary supplies only a subtotal.
+Check both `rows` and `total` against the [usage reply rules](../control-plane-api.md#07-usage-replies).
+
+- `complete: false` with counters gives only the proven subtotal. With `unavailable: true` there
+  are no proven counters. Recheck before expiry and preserve any gap in the export.
+- An empty range can have `complete: true` with no counters. Only a numeric zero proves zero.
+- If a store read fails, retry the whole range after recovery. The usage endpoint returns
+  `503 STORAGE_UNAVAILABLE`. A tenant record can still be read with `usageLast24h: null` if
+  only the usage lookup failed. For `422 USAGE_TENANT_REQUIRED` on the administrator's
+  `GET /v1/usage`, request each live tenant separately.
+
+**Export before deleting a tenant.** If 65,537 tenants use one node in an hour, the default
+all-tenant limit can force the individual queries above. After deletion the tenant's own
+usage endpoint can return 404 even while its hourly objects are still within retention.
+
+The same counters and flags apply to `usageLast24h` on `GET /v1/tenants/{id}` for the same
+24 hours and observations. Preserve the integer counts (`requests`, `logLines` and `egressBytes`)
+exactly. The 0.7 contract requires the whole request to fail with no total if any required sum
+exceeds 18,446,744,073,709,551,615. This applies to a sum across nodes or hours, including the
+tenant detail request. A successful response with a null field cannot signal integer overflow.
+
 ### Forwarding loops
 
-In 0.6.4, a node runs one forwarding loop per available logical CPU by default, up to 16 loops.
+A node runs one forwarding loop per available logical CPU by default, up to 16 loops.
 Each loop has its own thread. On Linux the node counts the CPUs in its affinity mask at
 startup and applies the tightest visible cgroup v2 `cpu.max` quota on its cgroup or any parent
 cgroup. It rounds a fractional CPU up and always runs at least one loop. With eight CPUs in the mask
@@ -840,6 +1082,44 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 
 ## 6. Tenants and deployments
 
+### Durable Object storage in 0.7
+
+Use a fresh bucket and a separate writable stack directory per node. Follow the
+[0.7 permissions](#tenant-storage-permissions-in-07). Nodes also need access to
+shared shard records, alarms, facet registrations and database files under `do/`.
+Support conditional creation, complete listings with validators, conditional range
+reads, multipart upload including listing and abort, and cleanup. Keep list and write
+access to `alarm-wake/by-owner/` across owners. See the
+[store requirements](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md#12-what-the-store-must-do).
+
+**Size the disks for unuploaded writes.** Keep the original directory with its node ID.
+Leave space for SQLite databases, WAL files, owner and partner logs, and temporary files
+for recovery and publication. A cache eviction target cannot cap the space needed by
+active databases or an upload backlog. Disk exhaustion can prevent a first open or
+a write. Deleting a log can destroy the only confirmed copy.
+
+**Check the term before diagnosing a delay.** Inspect `durableLog.data` on the
+owner and successor with the [shard inspection tool](durable-objects.md#inspect-a-shard-without-opening-its-databases).
+With three nodes and the default two partners, one partner answer suffices for a write.
+After loss of the owner, both partners must finish the old term unless a release or
+permanent retirement changes the obligation. Each persists its refusal of further
+appends and completes the required uploads before answering. The successor must do
+this too if it was a partner. A timeout cannot substitute for a missing holder.
+A `503 DO_SHARD_WAITING` refusal means the request did not execute. A lost reply
+after a write can leave the outcome unknown. Use [an operation ID for safe retries](durable-objects.md#what-can-be-retried).
+
+**Plan bulk writes and recovery.** A commit must fit a single owner record
+(67,104,768 bytes by default) and an encoded small log (68 MiB including LTX overhead).
+Split a bulk import into smaller transactions when one transaction changes too many pages.
+CPU, memory, object and tenant limits also apply. The default owner upload interval is
+30 seconds. A partner missing coverage notices can upload after three intervals.
+Checkpoints and LTX snapshots run independently. See
+[storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
+
+A restarted process may reuse an image only at a verified position after discarding
+later changes. A machine restart requires rebuilding the image. Preserve the logs in
+either case.
+
 ### Durable Objects and local storage
 
 `durableObjects.processes` defaults to `1` (`d0`), accepts `0`–`64`, and is independent of `processPool.count`. At `0` a node still receives and forwards object / database calls but acquires no shards. Its membership advertises that count. Durable slots run the threaded server on Linux with object-store membership. The same server runs Worker object calls and [HTTP SQL and D1](databases.md#threaded-database-capacity) on the shard owner. The durable settings below belong in the JSON configuration (`COWORKERD_CONFIG` uses that file directly).
@@ -848,19 +1128,19 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 | --- | --- | --- |
 | `processes` | `1` | Number of durable workerd slots, not per tenant |
 | `maxHomes` | `0` (derived) | Safety ceiling for home threads in each threaded durable process. At 0, request one home per MiB of process memory, from 512 to 16,384. An explicit ceiling accepts 1–16,384. Host task limits may lower either ceiling. |
-| `peers` | `2` | Reachable peers that hold committed frames in memory; at most 8; fewer reachable peers reduce K; an empty selected list uses a local flush, but an entirely unreachable nonempty list waits / times out |
+| `peers` | `2` | Accepted (at most 8) and shown in the state endpoint; the number of partners comes from the number of members (two with three nodes, three from four nodes), not from this key |
 | `confirmTimeoutMs` | `5000` | Confirmation deadline; range 100–29000 ms |
-| `recoverTimeoutMs` | `30000` | How long an object request waits for recovery; at least 1000 ms |
-| `segmentIntervalMs` / `segmentBytes` | `30000` / `16777216` | Seal the node's log every 30 s or 16 MiB; minima 100 ms and 64 KiB |
-| `snapshotBytes` / `snapshotIntervalMs` | `67108864` / `86400000` | Snapshot after 64 MiB of history or one day |
-| `snapshotPartBytes` | `16777216` | 16 MiB parts; range 64 KiB–256 MiB |
+| `recoverTimeoutMs` | `30000` | Accepted (at least 1000 ms) and shown in the state endpoint; no effect in this release |
+| `segmentIntervalMs` / `segmentBytes` | `30000` / `16777216` | `segmentIntervalMs` is the interval of a partner's log pass (at least 100 ms); `segmentBytes` is accepted (at least 64 KiB) and has no effect in this release |
+| `snapshotBytes` / `snapshotIntervalMs` | `67108864` / `86400000` | Accepted; no effect in this release |
+| `snapshotPartBytes` | `16777216` | Accepted (64 KiB–256 MiB); no effect in this release |
 | `diskBytes` | `0` | `0` chooses half the capacity of the stack's filesystem at startup; not half its free space |
-| `peerBufferBytes` | `268435456` | 256 MiB total memory for other owners' tails; refusal beyond it |
+| `peerBufferBytes` | `268435456` | Enters only the single-record limit below |
 | `objectBytes` | `10737418240` | 10 GiB per object including its facet databases, based on reported checkpoint / open / close sizes |
-| `checkpointBytes` / `idleCheckpointMs` | `4194304` / `10000` | Checkpoint threshold 4 MiB and idle delay 10 s |
+| `checkpointBytes` / `idleCheckpointMs` | `4194304` / `10000` | Checkpoint threshold 4 MiB; `idleCheckpointMs` is accepted and has no effect in this release |
 | `sqlDatabaseSpillBytes` | `1073741824` | Uncommitted WAL plus live SQLite temporary files for one threaded platform database. Range 64 KiB–1 TiB |
 | `sqlProcessSpillBytes` | `0` | Combined spill in one persistent durable process. `0` uses four times the per-database limit (4 GiB with defaults). Explicit range 64 KiB–4 TiB |
-| `uploadRetryMs` / `uploadRetryMaxMs` | `500` / `30000` | Upload retry backoff, doubling to 30 s |
+| `uploadRetryMs` / `uploadRetryMaxMs` | `500` / `30000` | Accepted; no effect in this release |
 | `recoverParallelism` | `4` | Downloads in flight per recovery; range 1–16 |
 | `rebuildConcurrency` | `4` | Concurrent rebuilds doing work per node, range 1–64. Foreground and alarm recoveries share the slots. Collecting evidence or waiting for a holder releases the rebuild slot |
 | `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200 |
@@ -893,52 +1173,7 @@ For threaded platform database tests, allow `durableObjects.processes ×` the ef
 committed WAL, database images, logs, and recovery. Each threaded platform database opens its
 SQLite temporary files under the durable storage directory in either launch mode.
 
-A takeover starts each object's `membership.ttlSeconds * 1000 + membership.livenessGraceMs` deadline (25 s by default)
-when its preparation begins. A complete owner answer ends collection early. Otherwise the node checks the silent
-holder and sends a final tail round at or after the deadline. An object keeps waiting while the holder appears live or
-its heartbeat status is unknown. The takeover publishes a full snapshot cut before serving after a bounded tail
-round. `recoverTimeoutMs` limits the request's wait while recovery continues. See `durableLog.recovery.scheduler`
-for phases, holders, queue delays and budgets. `[do-log] tail-recovery-bounded` names unanswered possible holders.
-Investigate `confirmed-tail-unaccounted` and preserve the old segments.
-See [cluster state, section 12](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#12-durable-object-durability) for the recovery boundary.
-
-<a id="database-recovery-after-a-node-loss"></a>
-
-**Database recovery after a node loss.** A query to a database whose shard is in its first
-ownership epoch uses a rebuild slot for its initial epoch read and local tail collection.
-On takeover, the new owner can reuse the predecessor epoch it verified while acquiring the shard.
-Shared member discovery and owner checks can proceed while other databases queue their epoch reads.
-Each database becomes readable after its own evidence checks, replay, and publication. The missing-owner
-wait remains 25 s by default.
-
-In a three-node test with default recovery settings, one node held all databases and each database
-held one confirmed SQLite row on its own shard. After `SIGKILL`, both survivors detected the
-failure and took half the shards each. The probe sent all reads after detection and retried until
-it verified every row. Times are measured from the kill request, in seconds.
-
-| Databases on the lost node | Failure detected | First read | Median read | Last read | Last read after detection |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 33.54 | 58.97 | 59.41 | 59.86 | 26.32 |
-| 500 | 34.74 | 60.59 | 62.30 | 64.25 | 29.51 |
-| 1,000 | 34.69 | 60.83 | 64.57 | 73.42 | 38.73 |
-| 2,000 | 22.24 | 47.88 | 61.11 | 105.79 | 83.54 |
-
-Each survivor allows 16 waiting-recovery metadata requests per second, with a burst of four, at most
-two in flight, and a 16 MiB rebuild metadata budget that reserves 4 MiB for foreground requests.
-Earlier runs saw a wave of cold database opens overwhelm the durable process's health probes. The
-watchdog killed processes whose probes went unanswered for 3 seconds, forcing some databases to rebuild
-again. Survivors start at most 64 publications per second for recoveries that waited for evidence, with
-a burst of four. At 2,000 databases, this reduced peak first rebuild completions in one second from 236
-to 68 and the longest observed probe from 2.58 s to 1.41 s. The first and median reads came 25.64 s
-and 38.87 s after detection. Both durable processes stayed up and all databases rebuilt once. The
-survivors issued 1,334 and 1,333 waiting-recovery metadata requests, with a peak of two in flight on each.
-Failure detection, the number of surviving nodes, object-store latency, and the size of snapshots and
-tails also affect recovery time.
-[Measurement commands and conditions](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/README.md#database-first-access-and-node-loss)
-
 The stack directory holds `cache/` for verified code and assets, `do/` for object databases and facet indexes, and `do/log/` for append logs and local recovery metadata, alongside `run/` and `logs/`. Each namespace stores object files by their hashed storage ids under `do/coworkerd-do-root-v1-<namespace>/`; facet zero is the root database. Keep the volume writable and leave room for SQLite WAL, logs and snapshot staging. `diskBytes` is an eviction target, not a limit on all disk use. Active, incomplete and power-loss-crossed logs can exceed it after every eligible cache has been evicted; filesystem capacity is the ultimate limit, and a full disk refuses writes. Complete, released predecessor logs can be replaced by small `.closed` summaries after their recovery state is carried forward. Do not manually remove a cache or log that may hold the only surviving tail.
-
-Every daemon restart discards local Durable Object database, WAL, SHM, facet-index and staging files; no object reuses its database files, even within the same Linux boot. Each object is rebuilt from stored history and surviving logs at its first request. While the object store is unreachable, objects of a restarted node answer `503`. Startup first synchronizes `clean:false`; failure gates all DO/D1 service without changing object files. A trusted startup retains position files, while an untrusted startup removes them too. The boot identity still determines whether predecessor logs can prove that no records are missing; it never authorizes database reuse. Original log prefixes and persistent exclusions survive an untrusted startup; epochs crossed by power loss never become absence proofs on a later same-boot restart. Each handoff also needs a writable open marker, so disk exhaustion can refuse a first read. A durable process failure invalidates its open objects. Rebuilding an object with a live request or connection, including a hibernating WebSocket, first resets the node's durable processes and closes their connections. See [cluster state](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md), section 12.
 
 **Tenants** are the platform's users: the administrator (the platform) creates a tenant with the admin credential, registers hostnames for it, sets its quota, and then issues it a tenant credential; the tenant deploys its own Workers with its own credential.
 `cowctl tenant create|list|get|update|delete` and `cowctl credential create|list|revoke` are the administrator's subcommands (see sections 2 and 11 of the [quickstart](quickstart.md));
@@ -948,15 +1183,16 @@ the API is `/v1/tenants/...` (the control plane, compose's `apiserver` service, 
 | --- | --- | --- |
 | `workers`, `versionsPerWorker` | 100, 50 | In the control plane when a new version is uploaded, and `workers` also when a secret is set for a Worker the tenant does not have yet. When full, delete an inactive version with `cowctl versions delete <version>`, or stop serving a Worker and delete its versions with `cowctl remove --versions`; both ask for confirmation unless `--yes` is given. To free its `workers` quota place, also delete each remaining secret with `cowctl secret delete <NAME>`. A Worker with a Durable Object namespace keeps its place even after the namespace is marked deleting; ask the administrator for a higher `workers` quota. Versions are not cleaned up automatically. |
 | `packageBytes`, `assetFiles`, `assetBytes` | 160 MiB, 20000, 100 MiB | In the control plane on upload |
+| `secretBytes` (0.7) | 2 MiB | Total sealed bytes across Workers, including nonce and tag. Allow space inside the separate [8 MiB manifest bound](../control-plane-api.md#5-quotas-and-limits) for versions and routes |
 | `secrets`, `hostnames` | 1000, 100 | In the control plane when a secret is set or a hostname registered |
 | `logLinesPerSecond`, `logBufferBytes` | 100, 1 MiB | On each node, per tenant (lines over the limit are counted in `[dropped]`; requests are not affected) |
 | `maxWorkerCpuMs`, `maxWorkerMemoryMiB` | 30000, 512 | In the control plane when Worker-level limits are set (the limits themselves: see the end of section 5) |
 
-`durableObjectNamespaces` defaults to 16, counting class namespaces, databases and retained deleting namespaces. `durableObjectBytes` defaults to 10 GiB (10,737,418,240 bytes), enforced at durable confirmation using lagging node summaries; it can overshoot. Deleting namespaces / databases stop counting bytes, but 0.5 retains their history and names. Over the object cap a write gets `413 DO_OBJECT_TOO_LARGE`; over the tenant byte estimate it gets `422 QUOTA_EXCEEDED`. Reads continue; a refused transaction can remain locally visible until reopen repairs it. [Durable Objects](durable-objects.md) and [databases](databases.md) give the usage model.
+`durableObjectNamespaces` defaults to 16, counting class namespaces, databases and retained deleting namespaces. `durableObjectBytes` defaults to 10 GiB (10,737,418,240 bytes), enforced at durable confirmation using lagging node summaries; it can overshoot. Deleting namespaces / databases stop counting bytes. Over the object cap a write gets `413 DO_OBJECT_TOO_LARGE`; over the tenant byte estimate it gets `422 QUOTA_EXCEEDED`. Reads continue; a refused transaction can remain locally visible until reopen repairs it. [Durable Objects](durable-objects.md) and [databases](databases.md) give the usage model.
 
 Over a quota gives `422 QUOTA_EXCEEDED`, with a `reason` that starts with the quota's name (`defaultLimits` when a tenant's default limits exceed its ceilings; [error codes](errors.md)). A package may be as large as the smaller of `packageBytes` and the control plane's `control.maxUploadBytes`: a larger one gets `422 QUOTA_EXCEEDED` while `packageBytes` is the smaller, otherwise -- as with the defaults, both 160 MiB -- `413 PACKAGE_TOO_LARGE`. **Hostnames**: a hostname belongs to one tenant only (`cowctl tenant update T --hostname H` sets the tenant's whole list: repeat `--hostname` for every one it keeps);
 a tenant's routes may use only the hostnames registered to it, or paths starting with `/<tenant>/` under the cluster's default host `*` (not the latter when `control.pathRouting` is `false`), otherwise `403 HOSTNAME_NOT_OWNED`. A request whose hostname is registered to a tenant is matched against that tenant's routes only, and a path prefix matches whole path segments (`/acme` does not take `/acme-corp/...`).
-**Deleting a tenant** (`cowctl tenant delete T`, which asks for confirmation, or without a terminal needs `--yes`): it is first marked `deleting` -- every node stops serving it within a few seconds, and requests get `503 TENANT_UNAVAILABLE` --, then eligible code / asset objects are cleaned up, credentials removed, and finally the tenant record with its routes, active pointers and secrets. Young code objects remain deferred by the cleanup grace, and Durable Object / D1 history is retained in this release. A step that cannot finish -- an object the store does not remove, for example -- leaves the tenant `deleting` with `503 DELETION_INCOMPLETE`, and `cowctl tenant delete T` again resumes that deletion workflow;
+**Deleting a tenant** (`cowctl tenant delete T`, which asks for confirmation, or without a terminal needs `--yes`): the tenant stops serving, its namespaces and credentials are removed, and the permanent deletion mark keeps its id from being used again. Export its usage first ([usage retention and export](#usage-retention-and-export-in-07)). An interrupted deletion is finished by running `cowctl tenant delete T` again;
 [control plane API](https://github.com/coworkerd/coworkerd/blob/main/docs/control-plane-api.md), section 6, describes each step and what a failure answers.
 
 **Deploying with `cowctl`**: in the directory of a wrangler project, `cowctl init --tenant T` and `cowctl deploy`, then `logs`, `versions`, `rollback`, `secret put` and `usage` --
@@ -966,7 +1202,61 @@ see the [quickstart](quickstart.md). It talks only to the control plane and need
 writes the object store directly with the deploy identity, which it takes from the environment variables `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (it has no option for them; the image's entry point sets them from `deploy.json`). Under compose it is `docker compose run --rm tool upsert --manifest /work/manifest.json`: it reads a
 manifest (`docker/examples/hello/manifest.json`) and the code directory `<workerId>/<versionId>/<main module>`; `contentHash` is the main module's SHA-256.
 Without `--tenant` it acts on the **`default` tenant** (the Worker names in the manifest are names within the tenant, and the full name is `default/<name>`); the platform's tenants go through `cowctl`.
-It writes the same desired state as the control plane (the same write protocol: each tenant's manifest) and likewise asks a node for a trial load before deploying; it creates the cluster's marker when the bucket has none.
+It writes each tenant's manifest with the same protocol as the control plane and likewise asks a node
+for a trial load before deploying. A batch publishes one tenant revision after all required
+trials succeed. `upsert` replaces the routes of the Workers it activates. `apply` also takes
+unlisted Workers offline and retains their versions, secrets and namespace registrations.
+
+For an ordinary tenant's `*` routes, set `COWORKERD_CONFIG` to the API server configuration
+when running the tool directly. The endpoint and bucket must match the tool's target.
+The image uses the same configuration defaults for both commands. If you supply a custom
+configuration, mount it and set `COWORKERD_CONFIG` for both services. Without a configuration
+file the binary cannot authorize an ordinary tenant's `*` routes. Held hostnames and the
+system tenant do not need this path permission.
+
+Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
+
+### Tenant state and routes in 0.7
+
+Check a tenant in this order, even when `tenants/acme/current` names a revision.
+
+1. Verify the registration `tenant-ids/acme` and check for `tenant-ids/acme.deleted`.
+2. Read the candidate revision under `tenants/acme/manifest/`, then list later names to the end.
+   Follow any higher revision and repeat. Without a usable hint, list the whole manifest directory.
+3. Check `tenant-ids/acme.deleted` again after the final listing. The mark overrides every
+   revision, including a delayed write that appeared after deletion. A `deleting` revision
+   already stops service before the permanent mark exists.
+
+Definitions, package directories and module or asset bytes live under
+`tenants/acme/definitions/`, `tenants/acme/packages/` and
+`tenants/acme/modules/` respectively. Even a single-file Worker uses tenant storage. Never fall
+back to a shared hash directory or another tenant's copy.
+
+For quota checks, use `counts.workers` in tenant details. The 0.7 contract counts every name
+in the manifest, even one with no active version. Removing the last secret leaves the count
+unchanged if the name remains. A node's list of active versions answers a different question.
+
+- A credential belongs to its tenant and key id together. The control plane reads
+  `credentials/acme/<key id>` and its `.revoked` mark by name and verifies the active tenant.
+  A key with the same suffix for another tenant is independent. Invalid or revoked credentials
+  give 401, insufficient scope gives 403 and inability to verify storage gives 503.
+- Resume interrupted deletion through the control plane. The registration and mark survive
+  directory cleanup. Never reuse the id. An unreferenced content report alone gives no authority
+  to delete a hash.
+- Only the internal tool changes the manifest of `default`. Administrators can read its record
+  and usage. It cannot be deleted or issued tenant credentials.
+
+**Choosing the host.** The default host `*` is a routing convention. It cannot be registered
+as a hostname. If `shop.example` belongs to `acme`, only `acme` can match there. A route miss
+is final. For an unclaimed hostname the node considers only the tenant in the first path
+segment and `default`. Check both exact host and `*` routes. A prefix of `/acme` matches
+`/acme/orders` but misses `/acme-corp`. The longest matching prefix wins, then an exact host
+over `*`, then `default` for an equal match. For instance, on an unclaimed `public.example`,
+the system route `public.example/acme` beats the tenant's `*/acme`.
+
+With `control.pathRouting` set to `false` the writers reject an ordinary tenant's default-host
+path in a route change or activation, even when submitted unchanged. Nodes keep serving stored
+routes across eviction and restart. To withdraw a route, remove it explicitly.
 
 ## 7. Ports and networks
 
@@ -991,7 +1281,7 @@ these ports either (section 11).
 | --- | --- | --- |
 | `GET /__coworkerd/ready` | Readiness (503 while draining, and while an ordinary process slot is not ready -- the quarantine shards, where trial loads and suspect tenants run, do not count, and `state` shows them under `readiness`; load balancers take the node out on it) | Not needed |
 | `GET /__coworkerd/probe` | Liveness (200 as long as the process is there) | Not needed |
-| `GET /__coworkerd/state` | State: `nodeId`, members (`membership`), the object store (`storage`: its create-if-absent measurement, the clock check and `appliedTenantsRevision`, the tenant index revision it serves), tenants (`tenants`), per-tenant usage (`usage`), processes (including the quarantine shards, per-tenant suspects and durable admission counts), deployment, version (`version`), effective configuration (`configuration`), the Durable Object shards it holds, its takeovers, releases and refusals and its owner cache (`durableShards`), the objects' log -- the confirmation latency, what is not confirmed and not sealed, the segments and uploads, the peers, the rebuilds, this machine's files, the alarms it has to fire, the namespaces it holds objects of and what each tenant's objects hold (`durableLog`) --, counters; on both the ingress and the peer port | Needed |
+| `GET /__coworkerd/state` | State: `nodeId`, members (`membership`), the object store (`storage`: its create-if-absent measurement, the clock check and `appliedTenantsRevision`, which is null: follow a deployment as "Checking a tenant deployment in 0.7" below describes), tenants (`tenants`), per-tenant usage (`usage`), processes (including the quarantine shards, per-tenant suspects and durable admission counts), deployment, version (`version`), effective configuration (`configuration`), the Durable Object shards it holds, its takeovers, releases and refusals and its owner cache (`durableShards`), the objects' log -- the confirmation latency, what is not confirmed and not sealed, the segments and uploads, the peers, the rebuilds, this machine's files, the alarms it has to fire, the namespaces it holds objects of and what each tenant's objects hold (`durableLog`) --, counters; on both the ingress and the peer port | Needed |
 | `state.host` | First-touch diagnostics: whether enabled/available, completed and skipped rounds, total MiB, counts of chunks at least 20/100 ms, the maximum chunk's wall and system CPU, last stall time, last result/error and balloon features | Needed |
 | `state.memory.daemon` | Daemon RSS/PSS/anonymous/swap and `anonHugeBytes` (Linux smaps; macOS RSS), glibc allocator in-use/free/mmap bytes, and retained container entries/payload bytes (including the log drainer's index counts); unavailable measurements are `null` | Needed |
 | `state.peerConnections`, `state.forwardingPeerConnections` | Outbound peer sessions per peer: the control loop's session state and counters (`peerConnections`), and the forwarding loops' per-peer totals (`forwardingPeerConnections`: counts of `connected` and `connecting` loops, `connectAttempts`, `successfulConnections` and `disconnects`, published by each loop without blocking it) | Needed |
@@ -1009,48 +1299,93 @@ A development node whose configuration says `management.allowWithoutToken: true`
 
 Changing the token: edit `.env` (or the environment file), then start the nodes and the control plane again one by one with the new value -- each daemon reads the token from its environment only when it starts; the internal tool uses the new token. While a node's token differs from the control plane's, the control plane's trial loads, state and log reads to that node are refused with 401 -- a trial load then moves on to another node, and a deployment fails, with `503 TRIAL_UNAVAILABLE` naming `HTTP 401: the node requires the management token`, only when no node takes it --, so do not leave them apart for long. Changing the admin credential likewise: edit it and restart the control plane; tenant credentials are replaced through `cowctl credential` (issue a new one, revoke the old one), without restarts.
 
+### Checking a tenant deployment in 0.7
+
+**Check publication first.** Keep the tenant revision and both strings in the returned `change`.
+For example, a successful write for `acme` might return these fields.
+
+```json
+{"revision":"42","change":{"writer":"0123456789abcdef","sequence":"9007199254740993"}}
+```
+
+Ask the control plane about that exact writer and sequence. Preserve the digits even when a
+value exceeds the range of exactly representable JavaScript integers.
+
+```http
+GET /v1/tenants/acme/deployment?writer=0123456789abcdef&sequence=9007199254740993
+```
+
+A tenant sees `confirmed` and `unconfirmed` counts. Only an administrator also sees
+`confirmedNodes` and `unconfirmedNodes`. Wait for `complete: true`. If membership is unknown,
+even two zero counts cannot establish completion. A cold node can confirm without loading
+`acme`. A wait timeout leaves the published change in place. The 0.7 `cowctl` wait budget
+is 15 seconds unless skipped with `--no-wait`. For example, if a refresh stalls for 20 seconds
+after publication, the wait can time out with one node unconfirmed. Query the same position
+again once the node has caught up.
+
+For `503 DEPLOYMENT_OUTCOME_UNKNOWN`, the write may have committed. Read the tenant's current
+state before deciding whether to retry. When the reply includes `tenantId` and `attemptedRevision`,
+another writer may have won that revision.
+There is no confirmed `change` to wait for. Never replay the edit automatically.
+
+**If a node stays unconfirmed**, check its current epoch and heartbeat, drain state and summary
+age. A draining node cannot confirm. During a membership outage all last known nodes count as
+unconfirmed. The epoch registration and `members/<nodeId>/<epoch>.summary` carry no `format`
+field. Check the required identity fields. In the summary, `storage.appliedTenantsRevision`
+is null. Read `deployment.progress` in the [member summary](../cluster-state.md#3-membership).
+
+On a bucket-backed node, `GET /__coworkerd/drain` reports null for both `deployment.revisionAtStart`
+and `deployment.revisionNow`. The two generation fields track local changes to the installed catalog.
+Use the tenant's writer and sequence to check publication across nodes.
+
+- `coverage: "loaded"` limits the counts to this node. Neither `digest` nor the tenant revision
+  establishes progress. `through` must include the writer at or beyond the requested sequence.
+  `writersCut` still permits using a position that is present.
+- A pending first read or refresh for this tenant blocks confirmation. With `pendingCut: true`
+  the 256 KiB summary omitted part of the list, so that node cannot confirm any tenant.
+  A missing or stale summary also leaves the node unconfirmed. For example, if all 256 default
+  catalog slots wait for refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
+  summary bytes. One more byte cuts the list.
+
+**Inspect one node** with the management token. `GET /__coworkerd/deployment` reports poll
+health under `deployment` through `watchConnected`, `watchLastError` and `pollFailures`.
+For a tenant, use `GET /__coworkerd/state` instead. In its `deployment` object check
+`residentTenants` and `failedRefreshes` together. A failed refresh can leave the last verified
+view serving. The full view lists up to 256 active Workers under `activeVersions` and
+`activeVersionDetails`. Three resident tenants with 100, 100 and 57 active Workers reach
+257 within the default quotas. With `activeVersionsTruncated` true, the last Worker is
+absent from those maps even though it is active.
+
+Nodes start with `default` resident and load ordinary tenants on demand. If storage fails,
+a verified resident can still serve while a cold tenant, hostname or required policy lookup
+gets `503 STORAGE_UNAVAILABLE` before dispatch. For `MISS_LIMIT` respect `Retry-After`.
+For `CACHE_FULL` wait for capacity or try another node. See
+[tenant admission errors](errors.md#1a-tenant-catalog-admission-in-07) and
+[deployment confirmation](../control-plane-api.md#deployment-confirmation-in-07).
+
 ## 9. Upgrades and draining
 
-**From 0.6.3 to 0.6.4, upgrade the cluster as a whole.** Drain and stop all old nodes before starting
-any 0.6.4 node. The durable log now uses its own peer sessions. A node that logs
+**From 0.6.4 to 0.7.0.** Export any usage you need from the existing cluster first. There is no
+in-place upgrade or conversion of a 0.6 bucket: a 0.7.0 node or control plane refuses a bucket that
+holds a 0.6 marker. Keep the 0.6.4 cluster's bucket and node directories as they are, and start 0.7.0
+by [fresh setup](#fresh-setup-for-07) on a new bucket with new node directories. Tenants, credentials,
+secrets and deployments are created again through the new control plane. Discard provisional
+integration buckets before switching to the final format.
+
+**Within 0.7.0** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
-to expire. Leave the membership records in the bucket. On a running node, check
-`membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint.
-See [inter-node compatibility](../cluster-state.md#3-membership).
-
-**From 0.6.2 to 0.6.3.** 0.6.3 reads and writes the same bucket format markers as 0.6.2. Remove the retired
-`memoryWatermarkEnabled`, `placement.loadBandForTest` and `COWORKERD_MEMORY_WATERMARK_ENABLED` settings
-(section 5) before starting 0.6.3: a node or control plane that still has one of them does not start, and names
-it. Upgrade the nodes before the control plane (next paragraph). Starting 0.6.3 on the bucket and data
-directories of a 0.6.2 cluster has not been tested, and neither has a cluster that runs 0.6.2 and 0.6.3 nodes
-together. A new installation with new data directories and a new bucket is the tested path. A restarted node
-rebuilds each Durable Object from the object store at its first request ([recovery limits](#recovery-limits)).
-
-**Worker limits on activation in 0.6.3.** Upgrade the nodes before the control plane. The new control plane sends
-prospective limits with every trial, including an activation or rollback that names no new limits. A 0.6.2 node
-rejects this field; if no upgraded node is available to run the trial, the activation returns `503 TRIAL_UNAVAILABLE`.
-An old control plane can use upgraded nodes while the nodes are being replaced.
-
-**From 0.6.1 to 0.6.2.** 0.6.2 changes the execution kernel. It reads and writes the same bucket format markers as
-0.6.1 and takes the same configuration. Starting 0.6.2 on the bucket and data directories of a 0.6.1 cluster has not
-been tested, and neither has a cluster that runs 0.6.1 and 0.6.2 nodes together. A new installation with new data
-directories and a new bucket is the tested path. A restarted node rebuilds each Durable Object from the object
-store at its first request ([recovery limits](#recovery-limits)).
-
-**From 0.6.0 to 0.6.1.** 0.6.1 reads and writes the same bucket format markers as 0.6.0 (`cluster/format/1` and
-`cluster/format/do-root-1`). Starting 0.6.1 on the bucket and data directories of a 0.6.0 cluster has not been
-tested, and neither has a cluster that runs 0.6.0 and 0.6.1 nodes together. A new installation with new data
-directories and a new bucket is the tested path. Before a 0.6.1 node starts, remove the configuration fields it
-refuses, which the [changelog](../../CHANGELOG.md) lists.
-
-Coworkerd does not carry forward 0.5 data or configuration, including for clusters that run only stateless
-Workers. The rolling procedure below applies to compatible releases of an existing cluster. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
+to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
+show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
 Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless placement can try a different node on the same revision. A Durable Object whose shard owner has the other revision is unavailable from that node until the upgrade restores compatible peers.
 
-- **One node exits**: `SIGTERM` (`docker compose stop`, `systemctl stop`) or `coworkerd-apiserver tool drain --server http://<ingress> --wait`
-  (with the token). The node first announces its exit (readiness turns 503, its drain marker appears in the object store, and the other nodes stop placing new calls on it at their next listing), waits for the in-flight calls to complete (at most `drainTimeoutMs`), closes workerd,
-  writes out the current hour's usage, removes its heartbeat and drain marker, then exits. A second SIGTERM exits immediately. compose allows 45 seconds (`stop_grace_period`).
-- **Upgrading nodes**: one at a time: load the new image, `docker compose up -d node-1` (recreates that one), wait until it is ready, then the next. Keep at least two nodes in the membership table and have the clients' front load balancer take a node out when its readiness turns 503. Clients must still handle refusals and connection failures: a request that still reaches the leaving node gets `503 SERVER_DRAINING`, to be sent to another node, and its port refuses connections once it has exited.
+- **One node exits** when it receives `SIGTERM` (including `docker compose stop` and `systemctl stop`), `SIGINT`, or an authenticated drain request such as `coworkerd-apiserver tool drain --server http://<ingress> --wait`.
+  Each starts maintenance. Readiness turns 503 and the node announces its exit. Other nodes stop placing calls on it at their next membership listing.
+  Within `drainTimeoutMs` it waits for calls to finish, closes workerd and publishes outstanding Durable Object writes. A successor can take over each released shard immediately.
+  If the lease or time runs out, successors use the normal recovery procedure for unreleased shards. The node writes usage, removes its heartbeat and drain marker, and exits. Its node ID remains reusable.
+  A second SIGTERM exits immediately. Compose allows 45 seconds (`stop_grace_period`).
+- **Upgrading nodes** uses the same maintenance procedure. Load the new image, run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
+  Shards can move during the upgrade. This release offers no operator command for protected restart or permanent retirement.
+  Keep at least two nodes in membership. Have the front load balancer remove a node when readiness turns 503. Clients should retry `503 SERVER_DRAINING` and connection failures on another node.
 - To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.
   `coworkerd-apiserver tool rotate --server ... --all` rotates by hand as well.
 - **Replacing workerd** (only workerd, not the whole package): first put in an allowlist covering both the old and the new bytes, then replace the binary, finally switch to the allowlist covering only the new bytes -- the order and the reasons are in "System call allowlist" in section 4.
@@ -1061,17 +1396,8 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
 
 ### Recovery limits
 
-1. **A short or damaged log or sidecar tail**, such as after a short write on a full disk or a power loss, can leave earlier log files on disk indefinitely. At the first open of an affected object, recovery waits for surviving peer tails (25 seconds by default). A live predecessor or unreadable membership data can extend that wait. If recovery cuts history, it publishes a full snapshot.
-2. **A continuously written large object** can repeatedly abandon periodic snapshots. Abandoned attempts can leave unreferenced snapshot parts in storage.
-3. **A silently lost machine and many simultaneous recoveries.** Objects can wait for the takeover deadline concurrently. Snapshot and replay work, tail transfers, and the time to detect the lost member affect total recovery time. Each node allows 16 waiting-recovery metadata requests per second (burst 4, two in flight) and 16 MiB of rebuild metadata, including 4 MiB reserved for foreground requests. A node answers `503 DO_RECOVERING` when its metadata budget is full or a request reaches `durableObjects.recoverTimeoutMs`. Retry the request.
-4. **A fenced former owner** makes up to five direct attempts per manifest revision to verify its acknowledged tail against the new owner's segments. A new manifest revision or a daemon restart resets the direct attempt count. During multipart sealing, the node polls fenced objects. A failed proof lookup is logged and retried after at least `durableObjects.segmentIntervalMs`. Unverified records and their old segments are retained, and the node can still publish other objects while the global trim waits.
-5. **Retained recovery state can accumulate.** The node can keep adopted peer tails in memory after an object changes owners. Recovery sidecars grow with new records until the earlier epoch can be retired.
-6. **A takeover interrupted after replacing the local files but before publishing them** may need the peers' tails again. A daemon restart discards the rebuilt files. If the peers that held an unuploaded tail also restart before recovery can collect and publish it, that tail can be lost.
-7. **Rebuilding an object that a durable process still holds** requires closing it before replacing its files. The node first asks the threaded process to close that object. If the node cannot confirm closure, it restarts the local durable processes and waits for their old generations to exit. That fallback can interrupt other objects and close their WebSocket connections.
-
-Synchronous recovery metadata writes and reads of snapshot parts can block on a slow disk. This can delay heartbeats and watchdog probes.
-
-**After a restart** every Durable Object is rebuilt from the object store and the node's log at its first request. That request takes as long as reading the object's snapshot and segments, and while the object store is unreachable the objects of a restarted node answer `503`.
+What a takeover waits for, what a restarted node may reuse and what it rebuilds are in
+[Durable Object storage in 0.7](#durable-object-storage-in-07).
 
 ## 10. Troubleshooting
 
@@ -1090,17 +1416,16 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 
 | Symptom | Cause and remedy |
 | --- | --- |
-| `up --wait` reports `init` failed | `docker compose logs init`: object storage did not pass the self-check within two minutes (for example a full disk, or this machine's clock against the store's `Date`), or the cluster's marker could not be written; `down -v` and start again |
+| `up --wait` reports `init` failed | `docker compose logs init`: object storage did not pass the self-check within two minutes (for example a full disk, or this machine's clock against the store's `Date`), or the cluster's marker could not be written. Preserve the volumes while investigating. For 0.7 follow [setup recovery](#fresh-setup-for-07) |
 | The control plane refuses to start with `set control.adminCredential or COWORKERD_ADMIN_CREDENTIAL` | No admin credential: compose's `secrets` step generates it; on bare metal see "The control plane" in section 4 |
 | `cowctl` reports `UNAUTHORIZED` / `FORBIDDEN` | The credential is wrong, revoked or expired / its scope is not enough (a tenant credential acts only on its own tenant; `tenant` (except reading its own record), `credential create` and `credential list`, `node` and `usage --all` need the admin credential), see [error codes](errors.md) |
-| A node or the control plane refuses to start: `the bucket ... holds no cluster/format/1` | The bucket is not a cluster's yet, or it is the wrong bucket: compose's `init` writes the marker; on bare metal `coworkerd-apiserver tool init` ("A new cluster's bucket" in section 4) |
-| A node refuses to start: `no compatible cluster/format/do-root-1` | Run `coworkerd-apiserver tool init` with the deployment identity. It adds the root format marker only when `do/` is empty; a bucket with old Durable Object data requires a new bucket. |
+| A node or the control plane refuses to start on its bucket | The bucket has no `cluster/bucket` yet, holds a 0.6 marker, or belongs to another cluster: compose's `init` writes the marker; on bare metal follow [fresh setup](#fresh-setup-for-07). A 0.6 bucket needs a new bucket |
 | A running node drains with `durable-root-changed` and exits with code 3 | Two full reads confirmed a change to a recognized Durable Object format after startup. This check also applies to nodes using store-backed deployment with Durable Objects disabled. Restart with a node release that supports the bucket's current format. Nodes recheck on the membership heartbeat interval and before taking ownership or publishing recovery history. If the marker cannot be read, those operations can be retried after the store recovers. |
 | A node refuses to start: `old-format Durable Object files without a format marker` | Use a new local data directory. An empty `<stack>/do/` is initialized automatically; existing unmarked files are never migrated or removed. |
 | `init`'s contract line or `check storage` reports `"conditionalPutAtomic":false` | The store's create-if-absent does not hold under concurrency (observed on SeaweedFS 3.97). Use a verified store, such as the pinned 4.48. Until then run one desired-state writer only; Durable Objects are unavailable |
 | The storage check fails at `concurrency` | Inspect `concurrency.errors` for the create or read-back phase and its HTTP status, S3 code or request category. Even a round with one winner per key can have failed requests |
 | A node refuses to start: `membership refuses to start: clock skew` | This machine's clock is more than `membership.clockSkewToleranceMs` (2 s) from the store's `Date`; the reason says by how much and which store. Install NTP |
-| `DO_OWNER_EXPIRED` while readiness is green | The node lost its storage-backed membership lease. Restore storage readability and writes (including free space); nodes re-register automatically. Fixed nodes collect surviving acknowledged tails and publish recovery history before serving the object. An unavailable owner can add 25 s plus snapshot time. A bounded recovery reports unanswered holders and cannot promise their missing tail. Check `durableLog.recovery`; use the restart and recovery checks in section 9 |
+| `DO_OWNER_EXPIRED` while readiness is green | The node lost its storage-backed membership lease. Restore storage readability and writes (including free space); nodes re-register automatically. If the owner lost its lease, the successor opens the shard only after the partners of the last term have finished it (or a release or permanent retirement removes that need); until then requests get `503 DO_SHARD_WAITING` and the node's state endpoint names the missing partners. See [Durable Object storage in 0.7](#durable-object-storage-in-07) |
 | A node refuses to start: `membership.livenessGraceMs must be greater than membership.heartbeatIntervalMs + 1150 ms` | Since 0.6 a node's grace must exceed its heartbeat interval by more than 1,150 ms; the message names the values and the smallest grace for that interval (a grace equal to the interval, such as 5000 / 5000, is refused). The defaults (15 s, 5 s, 10 s) are fine. Before upgrading, raise the grace (or shorten the interval) on every node and on the control plane to the same values -- all nodes and the control plane use one TTL, interval and grace -- then upgrade. The control plane is not refused (it holds no lease). The value is never changed for you |
 | A node refuses to start: `membership nodeId conflict` | Another process holds this `nodeId`: its heartbeat was written again while this one waited. Stop one of them; a node that finds its id taken while it runs exits with 3 |
 | A node refuses to start: `no management token: ...` | Set `COWORKERD_MANAGEMENT_TOKEN` (or `management.token`); compose's `secrets` step generates one. Only a development node may run without, with `management.allowWithoutToken: true` (section 8) |
@@ -1113,6 +1438,7 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 | Startup reports `another Server runs in this stack` | Another node already runs in the same stack directory |
 | The log has `[sandbox] {"event":"warning",...}` | `sandbox.mode` is `auto` and the launcher's startup check failed, so workerd runs without the sandbox; `reason` says which step, as `<step>: <error>: <errno text>` (for example `unshare: unshare(0x5c020000): Operation not permitted`). The same prefix with `sandbox.syscalls.mode is ...` (or `sandbox.syscalls.steady.mode is ...`) means only that system call table could not be installed, every other layer in effect, and `cannot resolve the workerd executable's libraries` that a start kept the previous list; see "Sandbox" in section 4 |
 | Startup reports `sandbox.mode is launcher, and the launcher cannot set up ...` | As above, refused in `launcher` mode |
+| The launcher's line has `"step":"id-maps"` and `"error":"cannot open /proc/self/setgroups"`, or the `[sandbox]` reason starts with `id-maps: cannot open /proc/self/setgroups` | The user namespace was created without capabilities in it. On Ubuntu 24.04 (`sysctl kernel.apparmor_restrict_unprivileged_userns` is 1) load the launcher's AppArmor profile or lift the restriction, see "AppArmor restrictions" in section 4, then run the launcher's check there again |
 | A process's `lastExitCategory` in the state endpoint is `launch-failed` | The launcher failed before handing over to workerd (`lastLaunchFailure.reason`, with the matching `[coworkerd-launcher]` line in `workerd.log`); retried with the usual backoff |
 | The log has `[syscall-observed] {...}` | In observe mode a call is outside the allowlist; see "What to do about an observation" in section 4; the process's behaviour is not affected |
 | A process's `lastExitCategory` in the state endpoint is `syscall-denied` | In enforce mode the process made a call outside the allowlist and the filter killed it (`processes.sandbox.syscalls.recentDenials` has the record, and the kernel log a seccomp audit record with `sig=31`); the slot restarts with the usual backoff. With the published tables, restore startup `observe` and steady-state `off`. For locally generated tables, see the observation and allowlist checks in section 4 |
@@ -1120,7 +1446,8 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 | `fetch` throws `EGRESS_DENIED: <rule>` / `EGRESS_FAILED: <category>` | The outgoing request was refused by policy or could not connect, see section 11 and section 4 of the [error codes](errors.md); the node log's `[egress]` lines have the destination and the reason |
 | The log has `[peer-auth] {...,"event":"refused",...}` and cross-node calls get `PEER_UNAVAILABLE` | The peer connection is unsigned or its signature is not accepted: `reason` `unknown-key` (the two key files differ; a rotation is not finished), `expired` (the two clocks differ by more than 30 seconds: install NTP), `missing` (the other side has no cluster key configured), `bad-signature` (the same key id with another secret: the two files differ in a secret), `wrong-target`, `malformed`, `replayed` or `replay-cache-full`. See section 12 |
 | The object store answers `403 AccessDenied` to a node | The node's identity is not allowed what it did -- its policy ("Object storage identities" in section 4); a node writing another node's objects is refused by design |
-| `cowctl` or `/v1` answers `503 STORAGE_UNAVAILABLE` | The control plane cannot reach the object store: a write can fail before or after committing its manifest revision (inspect state before repeating a non-idempotent operation); reads are answered from its mirror and the members from its last listing, except the usage, which is read from the store, and a first read of Workers whose definitions it has not fetched yet; the nodes keep serving |
+| A 0.7 tenant change stays unconfirmed | Check the writer position and pending tenants in the [member summary](#checking-a-tenant-deployment-in-07). A wait timeout alone is no reason to repeat a write. |
+| `cowctl` or `/v1` answers `503 STORAGE_UNAVAILABLE` | The control plane cannot reach the object store: a write can fail before or after committing its manifest revision (inspect state before repeating a non-idempotent operation); reads need the store as well; the nodes keep serving the tenants they already hold ([checking a tenant deployment](#checking-a-tenant-deployment-in-07)) |
 
 ## 11. Egress: tenant code reaching the network
 

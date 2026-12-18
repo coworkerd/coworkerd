@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { eventually, json, request } from './cluster.mjs';
+import { eventually, getDefaultHost, json, request } from './cluster.mjs';
 
 const tenantName = 'cp-addresses';
 
@@ -52,7 +52,7 @@ export async function controlPlaneAddresses(cluster) {
 
   const probeAll = async label => {
     for (const node of cluster.nodes) {
-      const answer = json(await request(cluster.urls[node], `/${tenant.name}/probe`, { timeout: 10000 }), 200,
+      const answer = json(await getDefaultHost(cluster.urls[node], `/${tenant.name}/probe`, AbortSignal.timeout(10000)), 200,
         `${node} ${label}`);
       assert.deepEqual(answer, { nodeId: node, error: 'EGRESS_DENIED: cluster' }, `${node} ${label}`);
     }

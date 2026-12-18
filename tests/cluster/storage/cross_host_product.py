@@ -215,8 +215,8 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
         held=doc.get("durableShards",{}).get("held",{}).get("namespaces",{})
         positions=[(namespace,row.get("shard"),row.get("epoch")) for namespace,state in held.items()
             for row in state.get("shards",[])]
-        return {"storage":{k:doc.get("storage",{}).get(k) for k in ("conditionalPutAtomic","appliedTenantsRevision")},
-                "held":positions}
+        active = doc.get("deployment", {}).get("activeVersions", {})
+        return {"held": positions, "activeVersion": active.get("cow318/durable-counter", {}).get("versionId")}
     def snapshot(label):
         with concurrent.futures.ThreadPoolExecutor() as pool:
             samples=list(pool.map(inspect,ingress))
@@ -228,7 +228,7 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
             "claims":claims} for (ns,shard),claims in owners.items() if len(claims)>1]
         print(json.dumps({"stage":"product-shard-snapshot","label":label,"holdersSeen":len(owners),
             "readableNodes":sum("held" in s for s in samples),"overlaps":overlaps,
-            "revisions":[x.get("storage",{}).get("appliedTenantsRevision") for x in samples]}),flush=True)
+            "activeVersions":[x.get("activeVersion") for x in samples]}),flush=True)
         if not owners or not all("held" in sample for sample in samples):
             raise RuntimeError("the ownership snapshot is incomplete")
         return overlaps

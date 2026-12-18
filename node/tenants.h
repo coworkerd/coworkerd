@@ -14,13 +14,10 @@
 
 namespace coworkerd {
 
-// The tenants as this node sees them: each tenant's record from its manifest on the object store, as the desired state
-// applies them (DesiredState::onTenants: the same poll, the same index revision). The node takes four things from the
-// records: which tenant a hostname belongs to (its requests are routed among that tenant's routes only), whether a
-// tenant is served (new roots of its Workers are refused before anything runs while it is being deleted, and once its
-// record is gone -- the operations tool's default tenant, which has no record, excepted), its log quota (handed to the
-// log drainer through `onQuota`), and its Workers' default limits (reported beside each Worker's own). A node with the
-// file backend has no records: no hostname belongs to a tenant, and every tenant is served with the node's defaults.
+// A file deployment uses node defaults and has no tenant records. The
+// routing publication can also pair a selection with an immutable view
+// of host ownership and admission. Store deployments resolve each tenant
+// through the catalog and hold the selected revision for the request.
 class TenantView final {
 public:
   using HostOwners = std::map<std::string, std::string>;

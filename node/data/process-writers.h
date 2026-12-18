@@ -1,0 +1,124 @@
+#pragma once
+
+#include "node-opening.h"
+#include "writer-frames.h"
+#include "writer-admission.h"
+
+namespace coworkerd::data {
+
+// Only a registered dispatch can supply a route and an owner account.
+// The socket, registrations and accounting must live on the log loop.
+// Keep the original account alive beyond disconnect for reconciliation.
+struct WriterRoute {
+  std::string objectName, uniqueKey, storageId;
+  uint32_t facet = 0, parent = 0;
+  std::string name = {};
+  bool operator==(const WriterRoute&) const = default;
+};
+
+// Only an ordered CLOSE of a root with no proposals permits a new
+// installation on a served stream. The selecting task owns this proof.
+struct IdleClose {
+  std::shared_ptr<const ReplayResult> image;
+};
+
+// After process exit, the one skipped reply can settle its original
+// ticket without opening the files. Other uncertain writes stay charged.
+kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
+
+class ProcessWriters {
+public:
+  ProcessWriters(uint32_t pid, uint64_t generation);
+  ~ProcessWriters() noexcept;
+  KJ_DISALLOW_COPY_AND_MOVE(ProcessWriters);
+  // The child reports state for an attached root. The registered
+  // opening supplies the tenant and both epochs to the control loop.
+  // A single operation captured by the verified parent. False returns
+  // a definitely unused hold. True waits for every permanent mark.
+  using FinishClear = std::function<kj::Promise<void>(bool)>;
+  struct Reports {
+    std::function<void(uint64_t)> alarm;
+    std::function<void(std::string_view)> reset;
+    // Only after actual exit and the last captured command. A started
+    // socket write has an unknown outcome even on a transport error.
+    std::function<void(WriteCheck)> skippedGrant;
+    // The selected parent, never the child, supplies the durable identity.
+    std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
+    std::function<void()> beginMaintenance;
+    std::function<kj::Promise<void>(std::string)> deleteFacet;
+    std::function<kj::Promise<FinishClear>()> beginClear;
+    // A clear whose reply already went out unconfirmed. The promise
+    // finishes it once the owner's confirmed position reaches its commit
+    // (durable section 10). Keep it with the stream for the term.
+    std::function<void(kj::Promise<void>)> lateClear;
+    // Child I/O measurements only. Neither report establishes a recoverable position.
+    std::function<void(uint64_t elapsedNs)> opened;
+    std::function<void(uint64_t elapsedNs, uint64_t walBytes)> checkpointed;
+    // Count confirmed commits when LOG prepares success. Socket delivery can still fail.
+    std::function<void(uint64_t commits, double elapsedMs)> confirmed;
+    std::function<void()> confirmationFailed;
+    // A shipped batch exceeded the bytes reserved for this open.
+    std::function<void()> recordLimitRefused;
+    // The local gate decides this before any grant leaves LOG.
+    std::function<void()> quotaRefused;
+    // An idle CLOSE can race an already reserved root dispatch. Only
+    // its owner can authorize another verification of the same image.
+    std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
+    // A changed prefix requires a full drain and a new registration.
+    std::function<kj::Promise<bool>()> reinstall;
+  };
+  void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
+      SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
+      std::function<void()> beforeProposal = {},
+      kj::Own<kj::PromiseFulfiller<void>> attached = {}, Reports reports = {});
+  void discardUnused(const WriterRoute& route);
+
+  // Bodies exclude the length prefix. Do not wait for peer votes or the
+  // file worker on the socket's read loop. Calls for each individual
+  // writer remain in wire order. Retain this table through cancellation.
+  kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
+  kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
+  bool failed() const;
+  std::optional<uint32_t> cutForTest();
+  bool available(const WriterRoute&) const;
+  // An actor reset or an accepted socket park starts retirement. Only the
+  // ordered CLOSE can end it.
+  kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
+  // Release only the exact binding whose ordered MSG_CLOSED reached
+  // the end of its delivery lane. Other opens stay on the channel.
+  bool detachClosed(const WriterRoute&);
+  // Only a fenced owner can retire a timed-out binding. The caller
+  // still has to settle its ledger and publish the unconfirmed tail.
+  kj::Promise<void> retire(WriterRoute);
+  kj::Promise<void> detachFacet(WriterRoute);
+  bool unconfirmed(const WriterRoute&) const;
+  bool attached(const WriterRoute&, uint64_t openId) const;
+  // Ask just this root to close. A broken channel needs process exit.
+  // The code update notice can follow an ordinary close request on
+  // the same open when its version drain deadline expires.
+  bool close(const WriterRoute&, bool codeUpdated = false);
+  bool ready() const { return negotiated && !stopped; }
+  void disconnect() noexcept;
+  // Rotation refuses new selections and asks attached roots to close.
+  // A failed connection cannot prove close. Its process must exit.
+  void drain(std::function<void()> closed);
+  // Called after reaping and an evalLast turn. Consume only the bytes
+  // already in the socket and finish their outstanding file work.
+  void reaped();
+  void reportExit();
+  uint64_t pendingBytes() const;
+  size_t active() const { return bindings.size(); }
+
+private:
+  struct Slot;
+  struct Channel;
+  kj::Promise<std::shared_ptr<bool>> reopenIdle(const std::string& key, uint64_t binding);
+  Channel* running = nullptr;
+  uint32_t pid;
+  uint64_t generation;
+  bool negotiated = false, stopped = false, exited = false, readComplete = false;
+  std::map<std::string, std::unique_ptr<Slot>, std::less<>> routes;
+  std::map<uint64_t, Slot*> bindings, opens;
+};
+
+}  // namespace coworkerd::data

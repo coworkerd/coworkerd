@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <set>
@@ -46,6 +47,46 @@ ReadPlan read(const std::vector<File>& files) {
   return std::get<ReadPlan>(scan(files));
 }
 
+void databaseListing() {
+  // Start in byte order, with the snapshot last, then try all six-file listing orders.
+  const std::array files{cut(1, t1), small(165, 165), small(166, 166), small(167, 167),
+      merge(101, 164), image(100)};
+  std::array order{0, 1, 2, 3, 4, 5};
+  do {
+    std::vector<File> listing;
+    for (auto i : order) listing.push_back(files[i]);
+    auto fill = read(listing);
+    check(fill.cutChain == std::vector{cut(1, t1)} && fill.snapshot == image(100) && fill.through == 167 &&
+        fill.logs == std::vector{merge(101, 164), small(165, 165), small(166, 166), small(167, 167)},
+        "mixed database listing did not replay through commit 167");
+  } while (std::next_permutation(order.begin(), order.end()));
+
+  // A new merge level must still write log1-. Neither invented name can fill the gap before 65.
+  const auto next = fileName(small(65, 65));
+  const auto merged = fileName(merge(1, 64));
+  const auto range = merged.substr(merged.find('-') + 1);
+  auto walk = [](std::initializer_list<std::string_view> names) {
+    auto planner = newPlanner();
+    planner->add({names.begin(), names.size()});
+    return planner->finish();
+  };
+  for (auto unknown : {"log/2/" + range, "log2-" + range}) {
+    // Two independent complete listings stop at the same gap in either order.
+    auto first = std::get<ReadFailure>(walk({unknown, next}));
+    auto second = std::get<ReadFailure>(walk({next, unknown}));
+    for (auto gap : {first, second})
+      check(gap.reason == ReadFailure::GAP && gap.through == 0 && gap.file == small(65, 65),
+          "unknown merge level closed a gap");
+
+    // A retry can instead find the missing merge, with the unknown entry still present.
+    for (const auto& result : {walk({unknown, next, merged}), walk({merged, next, unknown})}) {
+      auto& retry = std::get<ReadPlan>(result);
+      check(retry.through == 65 && retry.logs == std::vector{merge(1, 64), small(65, 65)},
+          "fresh scan missed the newly arrived merge");
+    }
+  }
+}
+
 void choices() {
   check(read({}).through == 0, "empty directory");
   auto base = image(3, t2);
@@ -65,7 +106,7 @@ void choices() {
   auto plan = read({image(2), small(3, 5), merge(1, 5), image(2, t2), merge(3, 5, t2), small(3, 5, t2)});
   check(plan.snapshot == image(2, t2) && plan.logs == std::vector{merge(3, 5, t2)}, "equal histories");
   check(fileName(plan.logs.front()) ==
-      "log/1/0000000000000003-0000000000000005-00000001-0000000000000002.ltx", "exact merge name");
+      "log1-0000000000000003-0000000000000005-00000001-0000000000000002.ltx", "exact merge name");
   check(read({merge(1, 2), small(1, 4)}).logs == std::vector{small(1, 4)}, "level before greater end");
   // Match the start across levels, even when the overlap is a merge.
   for (auto overlap : {small(1, 5), merge(1, 5)}) {
@@ -99,7 +140,7 @@ void choices() {
   check(read({image(UINT64_MAX, t2), image(UINT64_MAX)}).excluded.empty(), "snapshot line overflow");
 
   auto planner = newPlanner();
-  std::string_view unknown[]{"log/2/later", "snapshot/not-ltx", "cut/invalid", ""};
+  std::string_view unknown[]{"log2-later", "snapshot-not-ltx", "cut-invalid", ""};
   planner->add(unknown);
   auto empty = std::get<ReadPlan>(planner->finish());
   check(!empty.snapshot && empty.logs.empty() && empty.cutChain.empty() && empty.excluded.empty(),
@@ -595,7 +636,7 @@ struct Model {
       for (bool logs : {false, true}) {
         if (logs) repeated->beginLogs();
         for (const auto& [name, body] : bucket) {
-          if (name.starts_with("log/") != logs) continue;
+          if ((name.starts_with("log0-") || name.starts_with("log1-")) != logs) continue;
           const std::string_view page[]{name, "future"};
           repeated->add(page);
         }
@@ -1683,6 +1724,7 @@ void writers() {
 int main() try {
   delayedSnapshotCut();
   singlePublication();
+  databaseListing();
   choices();
   lines();
   checksums();

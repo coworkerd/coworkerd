@@ -1,6 +1,6 @@
 # Coworkerd quickstart
 
-> For release 0.6.4.
+> For release 0.7.0.
 > From a wrangler project to the first request: start the cluster -> the administrator creates a tenant and a credential -> `cowctl init --tenant` -> `cowctl deploy` -> `curl` ->
 > `cowctl logs` -> a new version -> `cowctl rollback` -> `cowctl secret put` -> `cowctl usage`.
 > Installation details, bare-metal deployment and configuration are in [installing and running](install.md); which wrangler features work is in the [compatibility scope](compat.md); errors are in [error codes](errors.md).
@@ -13,7 +13,7 @@ a Worker's full name is `tenant/Worker`, so two tenants can each have a Worker c
 - **Docker Engine 28 or newer** and the Docker Compose plugin (Docker Desktop on the Mac has both; on Linux take a Compose that supports volume `subpath` and the healthcheck's `start_interval`, which the compose file uses; this page was run with Docker 29.2 and Compose 5.1);
 - **Node.js 22.5 or newer** (`node --version`): the wrangler that `cowctl deploy` runs requires Node.js 22, and `cowctl`'s adapter uses `path.matchesGlob`, which Node.js has since 22.5;
 - `curl`;
-- your architecture's two files from [release v0.6.4](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.4) and the checksums: `coworkerd-0.6.4-linux-<arch>.tar.gz`, `coworkerd-0.6.4-linux-<arch>-image.tar.gz`,
+- your architecture's two files from [release v0.7.0](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.0) and the checksums: `coworkerd-0.7.0-linux-<arch>.tar.gz`, `coworkerd-0.7.0-linux-<arch>-image.tar.gz`,
   `SHA256SUMS`. A Mac (Apple silicon) uses `arm64`; most Linux servers use `amd64`.
 
 ## 1. Start the cluster (well under a minute)
@@ -22,9 +22,9 @@ The commands below use the ARM64 package. For AMD64, replace `arm64` with `amd64
 
 ```bash
 shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.6.4-linux-arm64.tar.gz
-docker load -i coworkerd-0.6.4-linux-arm64-image.tar.gz
-cd coworkerd-0.6.4-linux-arm64
+tar -xzf coworkerd-0.7.0-linux-arm64.tar.gz
+docker load -i coworkerd-0.7.0-linux-arm64-image.tar.gz
+cd coworkerd-0.7.0-linux-arm64
 export COWORKERD_PACKAGE="$PWD" PATH="$PWD/bin:$PATH"
 (cd docker && docker compose up -d --wait)
 ```
@@ -52,7 +52,38 @@ the default path, give its path to `cowctl init --token-file FILE`.
 The cluster generated an **admin credential** on its first start (for the platform itself: it can create tenants, issue credentials, and see all nodes and all usage). `cowctl credential create` issues the tenant `acme`
 a **tenant credential**: it can act only within tenant `acme` (its Workers, its usage and record, and revoking its credentials) and, like every credential, read the cluster's status (`cowctl status`), its value appears only in this one output, and the control plane stores only its hash -- if you lose it, issue a new one and revoke the old one.
 `cowctl` reads the credential only from the environment variable `COWCTL_TOKEN` or from the file `cowctl.json` points to (default `~/.cowctl/token`), never from a command line argument.
-Tenant names and Worker names are lowercase letters, digits and `-`, start with a letter or a digit, and have at most 63 characters; `routes` and `generation` are not tenant names.
+In 0.7, use the assigned tenant id in `cowctl.json` (the `tenant` field), `--tenant`, credentials,
+usage and the default path `/<id>/`. The id takes 1–63 lowercase letters, digits and interior
+hyphens. The system reserves `default`. Worker and database names belong to that tenant.
+
+With the admin credential set in `COWCTL_TOKEN`, choose an id or request a generated one.
+
+```sh
+cowctl tenant create east-2
+cowctl tenant create --note East --json
+```
+
+The first command prints `east-2` and suggests `cowctl credential create --tenant east-2`.
+Save `tenant.id` from the second command. Repeating it can allocate another tenant.
+The note is optional and can be shared by unrelated tenants. Tenant tokens have the form
+`cwk_<tenant id>_<keyId>_<secret>` and are shown once. See [creation retries](../control-plane-api.md#tenant-ids-and-pages-in-07).
+
+```sh
+cowctl tenant list
+cowctl tenant list --limit 1 --json
+cowctl tenant list --limit 1 --cursor "$cursor" --json
+cowctl tenant update east-2 --quota secrets=1000 --quota secretBytes=2097152
+```
+
+Human output lists ids and follows pages by default. JSON or either page option requests
+one page. Copy the previous page's nonempty `cursor` into `$cursor` for the next call.
+An explicit human page prints `next cursor` when more entries may follow.
+With the admin credential, use `cowctl tenant get default` and `cowctl usage --tenant default`
+to inspect the system tenant and its hourly usage. Tenant credentials cannot read either.
+
+A `422 QUOTA_EXCEEDED` reason names the count or sealed-byte budget. For
+`413 MANIFEST_TOO_LARGE`, remove unused versions, routes or secrets to fit the encoded
+revision and its deletion successor. See [quotas and limits](../control-plane-api.md#5-quotas-and-limits).
 
 ## 3. Deploy the first Worker
 
@@ -75,12 +106,20 @@ deployed acme/hello-world v1 (active)
   package: 3 files, 4608 bytes; built in 2.2 s, deployed in 2.2 s
   trial load: node-1 (its quarantine process), 17 ms
   route */acme/hello-world  ->  http://127.0.0.1:18080/acme/hello-world
-  served by 1 node (tenant index revision 3) in 1.9 s
+  confirmed by 1 node (writer 0123456789abcdef, sequence 3) in 1.9 s
 ```
 
-The nodes read the cluster's desired state from the object store every 5 seconds, so a deployment reaches them within about 5 seconds; until then a node answers with what it had before --
-here `404 ROUTE_NOT_FOUND`, after a new version the previous one. So `cowctl deploy` waits until every node that is not draining reports that it has read the change (the last line), at most 15 seconds:
-past that it names the nodes that have not yet and succeeds all the same, since the change is made. `cowctl rollback` and `cowctl secret put` wait the same way, and `--no-wait` returns at once.
+The last line confirms that each node has processed the change from that writer.
+A node can confirm a change for a cold tenant and load the Worker on the first request.
+Until the node processes the change it may still serve the previous version or return
+`404 ROUTE_NOT_FOUND` for a new route.
+
+After a successful activation, `cowctl deploy` waits up to 15 seconds for
+[confirmation](../control-plane-api.md#deployment-confirmation-in-07).
+If the wait expires, the command reports that confirmation is pending and keeps
+the successful exit status. `cowctl rollback` and `cowctl secret put` wait the same way.
+With `cowctl deploy --no-wait`, the last line says `published` and gives the writer and
+sequence so you can check confirmation separately.
 
 ```text
 $ curl http://127.0.0.1:18080/acme/hello-world
@@ -162,6 +201,12 @@ cowctl usage
 Each node records, per hour and per tenant: requests, CPU milliseconds, egress bytes, log lines, isolate time; it writes them once a minute (so a request you just sent takes a little while to appear).
 `--since 7d` shows earlier ones; the administrator sees all tenants with `cowctl usage --all`.
 
+With the [0.7 usage reply](../control-plane-api.md#9-usage), `cowctl usage` and
+`cowctl tenant get` mark partial counts as `(incomplete)`. `unavailable` means
+the server could verify no count. `no recorded hours` means the range was empty.
+A measured zero prints as a number. If `--all` returns `USAGE_TENANT_REQUIRED`,
+repeat the query with `--tenant <id>` for each tenant.
+
 ## 8. A second tenant
 
 ```bash
@@ -234,7 +279,7 @@ each example's own `README.md` gives these commands for it.
 
 ## 11. Cleaning up
 
-Check the control plane, desired-state revisions and nodes with `cowctl status`. The Compose command then stops the cluster and deletes all its data.
+Check the control plane and nodes with `cowctl status`. The Compose command then stops the cluster and deletes all its data.
 
 ```bash
 cowctl status
@@ -243,12 +288,17 @@ cowctl status
 
 ```text
 $ cowctl status
-control plane http://127.0.0.1:18090: coworkerd-apiserver 0.6.4 (source <package source>), tenants revision 11, credentials revision 3; tenant acme
-node-1  active  coworkerd 0.6.4
+control plane http://127.0.0.1:18090: coworkerd-apiserver 0.7.0 (source <package source>); tenant acme
+node-1  active  coworkerd 0.7.0 (summary 2.0 s old)
 ```
 
-`cowctl status` names the control plane -- its `source` is the commit its binaries were built from, an example above --, the revisions of the tenant index and the credentials index it holds (each change of the desired state is a new revision in the object store), and the nodes;
-with the admin credential it also shows each node's processes and the revision of the deployment state the node serves. To stop without deleting: `down` without `-v`; at the next `up`, the tenants, credentials, deployments and secrets are all still there.
+`source` identifies the commit used to build the control plane. The summary age shows
+how recently the node reported its state. With an admin credential, `cowctl status`
+also shows each node's processes, how many tenants it tracks and, when the summary
+has room, how many Worker entries its loaded manifests contain.
+
+To stop the cluster and keep the data, run `docker compose --profile cluster down` in the same
+directory without `-v`. The next `up` uses the existing tenants, credentials, deployments and secrets.
 
 ## 12. Commands
 
@@ -260,7 +310,7 @@ with the admin credential it also shows each node's processes and the revision o
 | `cowctl rollback <version> [--no-wait]` | Make a version the active one |
 | `cowctl remove [--yes]` | Stop serving this Worker (its versions are kept; `deploy` again restores it) |
 | `cowctl secret put <NAME> [--from-file FILE] [--no-wait]`, `secret list`, `secret delete <NAME>` | Secrets |
-| `cowctl status` | The control plane, the desired state's revisions, the cluster's nodes and their versions (with the admin credential also their processes and the deployment revision they serve) |
+| `cowctl status` | Show the control plane, nodes and versions. Administrators also see processes and local catalog counts. |
 | `cowctl logs [--follow] [--since 10m] [--limit N] [--json]` | This Worker's logs |
 | `cowctl usage [--since 24h] [--until TIME] [--all]` | Hourly usage |
 | `cowctl tenant create\|list\|get\|update\|delete` (administrator) | Tenants: hostnames (`--hostname`), quotas (`--quota name=value`), default limits |
@@ -279,7 +329,7 @@ with the admin credential it also shows each node's processes and the revision o
 | `cannot reach the control plane at http://127.0.0.1:18090` | The cluster is not up, or the control plane's port differs: `docker compose ps`; after changing `COWORKERD_CONTROL_PORT` in `.env`, `cowctl init --tenant T --url http://127.0.0.1:<port> --force` (it writes the whole `cowctl.json` again), or set `COWCTL_CONTROL_PLANE` |
 | `no credential` / `refused the credential` | Check that `cowctl.json` points to the correct tenant credential file (see step 2), or set `COWCTL_TOKEN` for the command |
 | `FORBIDDEN` | A tenant credential acts only on its own tenant; `tenant` (except reading its own record), `credential create` and `credential list`, `node` and `usage --all` need the admin credential |
-| `TENANT_NOT_FOUND` | The tenant has not been created yet (`cowctl tenant create`), or the name is misspelled |
+| `TENANT_NOT_FOUND` | The tenant has not been created yet (`cowctl tenant create`), or the id is misspelled |
 | `the project does not convert: Unsupported Wrangler configuration: ...` | The listed settings are not supported by this platform, see the [compatibility scope](compat.md) |
 | `deploy refused: version vN does not load (SYNTAX_ERROR ...)` | The new version cannot be loaded and the active version did not change; reasons and categories are in [error codes](errors.md) |
 | `deploy refused: Worker ... would be invalid after upsert: missing secret: NAME` | `cowctl secret put NAME` first |

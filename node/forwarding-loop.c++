@@ -1,4 +1,5 @@
 #include "asset-layer.h"
+#include "catalog/resident-assets.h"
 #include "forwarding-loop.h"
 #include "log-cleaning.h"
 #include <iostream>
@@ -296,7 +297,10 @@ class SelectedRequestService final: public kj::HttpService {
 public:
   SelectedRequestService(SelectedIngressOwner& owner,
       std::shared_ptr<const SelectedIngressRequest> selected)
-      : owner(owner), selected(std::move(selected)) {}
+      : owner(owner), selected(std::move(selected)) {
+    // Neither a direct take nor an empty preparation may bypass admission.
+    KJ_REQUIRE(!owner.selectsIngressOnControl(), "missing catalog admission result");
+  }
   SelectedRequestService(SelectedIngressOwner& owner,
       std::shared_ptr<const SelectedIngressRequest> selected, kj::Own<kj::HttpService> prepared)
       : owner(owner), selected(std::move(selected)), prepared(kj::mv(prepared)) {}
@@ -2218,7 +2222,8 @@ private:
       auto fallback = kj::mv(worker);
       KJ_DEFER(current->releaseRequest());
       const auto source = selection.assetsOnly ? AssetLayer::Source::ASSETS_BINDING : AssetLayer::Source::BINDING;
-      if (co_await assets.serve(*selection.version, source, method, requestPath(url), headers, response,
+      auto selected = assets.withReader(selection.reader.get());
+      if (co_await selected.serve(*selection.version, source, method, requestPath(url), headers, response,
           selection.deadline)) co_return;
       KJ_ASSERT(!selection.assetsOnly, "the ASSETS Binding never reaches a Worker");
       auto dispatched = co_await fallback.getHttpServiceRequest().send();
@@ -3071,20 +3076,23 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
 class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks, public kj::HttpServerErrorHandler {
 public:
   ForwardingService(v1::rpc::SelectedIngress::Client gateway, capnp::HttpOverCapnpFactory& factory,
-      const IngressRoutingPublication& routing, std::shared_ptr<SelectedIngressMailbox> mailbox,
+      const IngressRoutingPublication* routing, std::shared_ptr<SelectedIngressMailbox> mailbox,
       std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
       const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, std::optional<kj::HttpHeaderId> loopHeader, unsigned loop,
       bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background,
       const kj::HttpHeaderTable& errorHeaders, PeerSessionPool* peerSessions,
       std::atomic<uint64_t>* peerSent, std::atomic<uint64_t>* peerReceived,
-      AcceptingWebSocketReports& socketReports, AssetLayer* assets, kj::ForkedPromise<void> assetCutoff)
-      : gateway(kj::mv(gateway)), factory(factory), reader(routing), mailbox(std::move(mailbox)),
+      AcceptingWebSocketReports& socketReports, AssetLayer* assets, kj::ForkedPromise<void> assetCutoff,
+      const catalog::ResidentAssets* residentAssets)
+      : gateway(kj::mv(gateway)), factory(factory), mailbox(std::move(mailbox)),
         sockets(std::move(sockets)), memory(std::move(memory)),
         owner(factory.capnpToKj(this->gateway.controlRequest().send().getHttp())),
         draining(draining), refusals(refusals), loopHeader(loopHeader), loopId(kj::str(loop)),
         preparesNative(preparesNative), native(native), timer(timer), background(background),
         errorHeaders(errorHeaders), peerSessions(peerSessions), peerSent(peerSent), peerReceived(peerReceived),
-        socketReports(socketReports), assets(assets), assetCutoff(kj::mv(assetCutoff)) {}
+        socketReports(socketReports), assets(assets), assetCutoff(kj::mv(assetCutoff)), residentAssets(residentAssets) {
+    if (routing) reader.emplace(*routing);
+  }
 
   bool shouldClose() override { return draining.load(std::memory_order_acquire); }
   kj::Promise<void> handleApplicationError(kj::Exception error,
@@ -3112,7 +3120,7 @@ public:
     auto receiver = preparesNative && policyMemory != nullptr && !descriptors ? ExecutionGrantHandoff::reserve(memory)
                                                  : std::optional<ExecutionGrantHandoff::Receiver>{};
     auto selected = descriptors || (preparesNative && (!receiver || policyMemory == nullptr)) ? nullptr
-        : selectIngressRequest(reader, memory, method, url, headers,
+        : captureIngressRequest(reader ? &*reader : nullptr, memory, method, url, headers,
             receiver ? std::optional{receiver->sender()} : std::nullopt, std::move(wait));
     auto refuse = [&](bool descriptors) -> kj::Promise<void> {
       auto refused = headers.cloneShallow();
@@ -3133,10 +3141,24 @@ public:
       co_return co_await refuse(descriptors);
     }
     auto& controlWait = selected->http->wait;
-    if (assets != nullptr && selected->mayServeAssets && controlWait.startAsset()) {
+    std::optional<catalog::ResidentAssets::Selection> resident;
+    std::string path;
+    if (residentAssets && !draining.load(std::memory_order_acquire)) {
+      std::string authority = "localhost";
+      KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { authority = value.cStr(); }
+      path = requestPath(url);
+      resident = residentAssets->select(catalog::runtimeHostname(std::move(authority)), path,
+          (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS);
+      // A Worker route needs full CONTROL preparation. Leave its counters
+      // and its selection untouched until then.
+      if (resident && !resident->reader->answers(*resident->version, path,
+          AssetLayer::requestHeader(headers, "sec-fetch-mode") == "navigate")) resident.reset();
+    }
+    if (assets != nullptr && (selected->mayServeAssets || resident) && controlWait.startAsset()) {
       const auto deadline = assets->deadline();
-      auto result = co_await assets->serve(*selected->selection.version, AssetLayer::Source::INGRESS, method,
-          selected->path, headers, traced, deadline)
+      auto layer = assets->withReader(resident ? resident->reader.get() : nullptr);
+      auto result = co_await layer.serve(resident ? *resident->version : *selected->selection.version,
+          AssetLayer::Source::INGRESS, method, resident ? path : selected->path, headers, traced, deadline)
           .then([](bool served) { return std::optional(served); })
           .exclusiveJoin(assetCutoff.addBranch().then([] { return std::optional<bool>(); }));
       if (!result) {
@@ -3153,6 +3175,7 @@ public:
         co_return;
       }
       if (*result) co_return;
+      KJ_REQUIRE(!resident, "resident asset route changed after selection");
       controlWait.handoffAsset();
       if (controlWait.overBudget()) co_return co_await refuse(true);
       selected->assetRouteDeadline = deadline;
@@ -3326,7 +3349,7 @@ private:
 
   v1::rpc::SelectedIngress::Client gateway;
   capnp::HttpOverCapnpFactory& factory;
-  IngressRoutingPublication::Reader reader;
+  std::optional<IngressRoutingPublication::Reader> reader;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   std::shared_ptr<InvocationSocketBudget> sockets;
   std::shared_ptr<NativeExecutionByteBudget> memory;
@@ -3346,6 +3369,7 @@ private:
   AcceptingWebSocketReports& socketReports;
   AssetLayer* assets;
   kj::ForkedPromise<void> assetCutoff;
+  const catalog::ResidentAssets* residentAssets;
 };
 
 struct LoopPeerRuntime {
@@ -3639,7 +3663,7 @@ public:
 
   Loop(std::vector<kj::OwnFd> listeners, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
-      std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication& routing,
+      std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication* routing,
       std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount, bool traceOwnerForTest,
       std::string bindingAddress, std::optional<PeerInit> peerInit, std::optional<ForwardingAssetConfig> assetConfig,
       std::shared_ptr<DurableSocketFrameBudget> socketFrames) {
@@ -3651,7 +3675,7 @@ public:
         std::move(listeners), kj::mv(channel), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
     thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress),
-        id, keepalive, preparesNative, loopCount, traceOwnerForTest, assetConfig, &draining, &routing, sockets = std::move(sockets),
+        id, keepalive, preparesNative, loopCount, traceOwnerForTest, assetConfig, &draining, routing, sockets = std::move(sockets),
         memory = std::move(memory), mailbox = std::move(mailbox), socketFrames = std::move(socketFrames)] {
       ForwardingLogCallback logCallback(diagnostics);
       bool startedServing = false;
@@ -3733,7 +3757,8 @@ public:
         ForwardingService service(kj::mv(selectedGateway), factory,
             routing, mailbox, sockets, memory, draining, refusals, loopHeader, id,
             preparesNative, native, timer, background, *headers,
-            peerSessions.get(), &peerSent, &peerReceived, socketReports, assetLayer, assetCutoff.promise.fork());
+            peerSessions.get(), &peerSent, &peerReceived, socketReports, assetLayer, assetCutoff.promise.fork(),
+            assetConfig ? assetConfig->resident : nullptr);
         kj::HttpServer server(timer, *headers, service,
             {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
 
@@ -3832,6 +3857,9 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
       owner(newSelectedIngressGateway(gateway, factory, mailbox, memory, bindingOwner,
           peerConfig ? std::move(peerConfig->createPeerControl) : std::function<v1::rpc::PeerControl::Client()>{})),
       listenPlan(std::move(plan)) {
+  const bool preparesNative = gateway.usesNativeIngressPreparation();
+  const auto* published = gateway.selectsIngressOnControl() ? nullptr : &routing;
+  KJ_REQUIRE(published || preparesNative, "catalog ingress requires control preparation");
   KJ_REQUIRE(bindingAddresses.empty() || (bindingOwner != nullptr && bindingAddresses.size() == count),
       "each forwarding owner requires one Binding address and a CONTROL preparation owner");
   auto listeners = listenSockets(listenPlan->ingressAddresses, count, listenPlan->reservations);
@@ -3861,7 +3889,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     }
     loops.push_back(std::make_unique<Loop>(
         kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory,
-        routing, mailbox, gateway.usesNativeIngressPreparation(), count, traceOwnerForTest,
+        published, mailbox, preparesNative, count, traceOwnerForTest,
         bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i]), std::move(init), assetConfig, socketFrames));
   }
 }

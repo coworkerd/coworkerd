@@ -80,8 +80,12 @@ public:
 
   SecretDictionary(Limits limits, Sink sink);
 
-  // The current view's secret values, by tenant.
-  void setCurrent(std::map<std::string, std::set<std::string>> values);
+  using Current = std::map<std::string, std::set<std::string>>;
+  // File deployments replace their entire view. A catalog updates the
+  // resident sets in place on CONTROL and outlives this dictionary.
+  void setCurrent(Current values);
+  void useCatalog(const Current& values);
+  void useCatalog(Current&&) = delete;
   // Before a call of `tenant` that carries `values` starts here: nullopt (the
   // values are held until `untilMs`), or why it is refused on this node.
   // `durable`: a Durable Object call (its process names no isolates).
@@ -124,7 +128,8 @@ private:
   // Adds `values` to the holder; false (and nothing added) when they cannot be published.
   bool hold(Holder& holder, const std::set<std::string>& values, double nowMs);
   void unhold(const std::string& tenant, const std::string& value);
-  bool pruneReservation(Holder& holder);
+  bool pruneReservation(Holder& holder, double nowMs);
+  const Current& currentView() const { return catalog ? *catalog : current; }
   bool publish(const std::vector<std::string>& needles, double nowMs);
   bool compact(double nowMs);
   std::string recovery(const std::string& tenant, double nowMs) const;
@@ -135,11 +140,14 @@ private:
 
   Limits limits;
   Sink sink;
-  std::map<std::string, std::set<std::string>> current;
+  Current current;
+  const Current* catalog = nullptr;
   std::map<Key, Holder> holders;
   struct Held {
     uint32_t holders = 0;
     size_t bytes = 0;  // its needles' size in the shared dictionary
+    // A later reservation of a different value cannot extend this one.
+    double reservedUntilMs = 0;
   };
   std::map<std::pair<std::string, std::string>, Held> held;  // (tenant, value)
   std::map<std::string, uint32_t> needleRefs;                     // needle -> held pairs needing it

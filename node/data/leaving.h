@@ -10,7 +10,6 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -44,7 +43,9 @@ struct OwnedTermPage {
 class LeavingIO: public OwnerDrain {
 public:
   // OwnerDrain partner-change hooks (terms.h): departure IO implementations
-  // that only use stopConfirming()/uploadAll() inherit safe defaults unless overridden.
+  // that only use stopConfirming()/uploadAll() inherit safe defaults unless
+  // overridden. The default beginPartnerDrain() throws before stopping: a
+  // partner change needs the decision kept with the term's fence.
   std::optional<PartnerFence> partnerFence(const TermRecord&) const override;
   void beginPartnerDrain(const TermRecord&, PartnerFence) override;
   PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const override;
@@ -98,6 +99,9 @@ public:
   virtual kj::Promise<OwnedTermPage> partnerTermsPage(std::string cursor, size_t maxTerms);
   virtual kj::Promise<void> publishPartnerHintsBeforeUpload(TermRecord term);
   virtual kj::Promise<void> uploadPartnerTermRecords(TermRecord term);
+  // A node with a PartnerLog can reuse its durable, paged global drain.
+  virtual kj::Promise<void> drainPartnersForDeparture(const Member&);
+  virtual kj::Promise<void> ownerTermDrained(TermRecord);
 };
 
 // On return as the sole holder, upload the retained log under its original
@@ -165,6 +169,11 @@ class PartnerTracker {
 public:
   explicit PartnerTracker(uint64_t startMonotonicMs);
 
+  // Use one tracker per shard. On adoption, before delivering notices,
+  // and on each membership change, record which open partners still count.
+  // A drop can precede a stop even when no decision ran between the two.
+  // An empty view supplies no update to the last known membership.
+  void onMembership(const TermRecord& open, std::span<const Member> bucketMembers);
   // Records peer reachability and its required positive membership epoch
   // (`memberEpoch > 0`). Observing a new membership epoch clears any stopping
   // notice from an earlier epoch and starts a fresh reachability stability
@@ -181,9 +190,12 @@ public:
   void pruneDepartedPeers(std::span<const Member> bucketMembers,
       std::span<const std::string> pinnedPartners = {});
   size_t trackedPeerCount() const;
+  // Additional partner records beyond the notice stored inline in each peer.
+  size_t stopHistorySize() const;
 
   std::vector<Connection> snapshot(uint64_t nowMonotonicMs) const;
-  // Evaluates partner action. Healthy partners in `currentTerm.partners` are
+  // Also records the supplied membership if first observed here.
+  // Healthy partners in `currentTerm.partners` are
   // never displaced when new nodes join (§13); readmission occurs only into
   // vacant partner slots (`currentTerm.partners.size() < targetPartners`).
   // Pass `draining = true` when confirmations for `currentTerm` were already
@@ -192,36 +204,39 @@ public:
       std::span<const Member> bucketMembersInShardOrder,
       bool writesPending, uint64_t nowMonotonicMs, uint64_t membershipLossMs,
       std::optional<uint32_t> configuredPartners = std::nullopt,
-      bool draining = false) const;
+      bool draining = false);
 
 private:
   struct PeerState {
     bool reachable = false;
     bool announcedStop = false;
     uint64_t memberEpoch = 0;
-    uint64_t stopEpoch = 0;
+    Connection::Notice notice = Connection::Notice::FRESH;
     uint64_t unchangedSinceMs = 0;
+    // The bucket may advance before we see the new epoch's connection.
+    std::optional<uint64_t> missingSinceMs;
   };
-  struct StopTransition {
-    std::string nodeId;
-    bool becameAvailable = false;
-    bool isFreshStop = false;
+  struct PartnerSlot {
+    bool present = true;
+    uint64_t epoch = 0;
+    bool matches(const PeerState& peer) const {
+      return epoch == 0 || peer.memberEpoch == epoch;
+    }
   };
-  void recordAvailabilityTransition(const std::string& nodeId, bool becameAvailable, bool isFreshStop);
-  void maybeCompactStopHistory();
+  void updateMembership(std::span<const Member> bucketMembers);
+  void rememberStops();
 
   uint64_t trackingStartMs = 0;
   std::map<std::string, PeerState> peers;
-  // Chronological availability transitions starting from the first active
-  // stopping notice so a decisive stop is preserved across subsequent
-  // disconnects/recoveries until confirmations actually recover (§6.4, ruling 35).
-  std::set<std::string> baseAvailableAtFirstStop;
-  std::vector<StopTransition> stopHistory;
+  // One membership epoch per open partner. Each peer holds its own notice
+  // decision, so connection changes never append to the history (§6.4).
+  std::map<std::string, PartnerSlot> openPartners;
+  uint32_t confirmations = 0;
   // First-observation monotonic timestamp for partners with no connection
   // record yet, so evaluating long after boot still observes a full silence
   // interval before requesting replacement (§6.3) and an explicit unreachable
   // observation preserves uninterrupted silence.
-  mutable std::map<std::string, uint64_t> unobservedSinceMs;
+  std::map<std::string, uint64_t> unobservedSinceMs;
 };
 
 // Authority, OPEN-predecessor, and proposal-revalidation guards required before
@@ -234,14 +249,20 @@ struct PartnerSwitchGuards {
   std::function<bool()> locallyReleased;
   // Read-only bucket check confirming `termNumber` holds an OPEN start record (§6.1).
   std::function<kj::Promise<bool>(Shard, uint64_t termNumber)> isTermOpen;
-  // Revalidates `nextTerm.partners` and `nextTerm.confirmations` against fresh
-  // bucket membership and reachability immediately before dispatching a new
-  // `createTerm(nextTerm)` after `uploadAll(oldTerm)` completes (§§4.1, 6.3).
+  // Revalidate the proposal after upload, before the final membership read.
   std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
-  // Optional expected membership snapshot and synchronous partner recheck
-  // forwarded to TermStore::createTerm() when guarded creates are used.
+  // Samples pending writes and partner eligibility without waiting and
+  // returns true only while the plan still asks for `nextTerm`. Called after
+  // the last wait, right before a fresh fence: coverage that settles the last
+  // waiting write during an earlier wait then skips the drain (§6.4).
+  std::function<bool(const TermRecord& nextTerm)> proposalNeeded;
+  // Complete ordered membership used to plan a fresh proposal. An empty
+  // snapshot cannot authorize a drain. Compare after upload and on requeue.
   std::vector<Member> expectedMembers = {};
-  TermStore::CheckPartners checkPartners = {};
+  // Required only for fresh dispatch and each requeue (§§4.1, 6.2). Recompute the
+  // fenced plan synchronously using current reachability and stable return
+  // intervals. Reject uncertainty or a change to the list or confirmation count.
+  TermStore::CheckPartners checkPartners;
 };
 
 // Keep ownership continuously across a partner change (§6.1): confirm `oldTerm`

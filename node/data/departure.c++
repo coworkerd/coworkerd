@@ -1,0 +1,568 @@
+#include "departure-store.h"
+#include "restart-marks.h"
+
+#include <algorithm>
+#include <exception>
+
+namespace coworkerd::data {
+namespace {
+
+OwnedPosition position(const TermRecord& term) { return {term.shard, term.number}; }
+
+constexpr std::string_view OBLIGATION = "departure-term/";
+
+std::string obligation(const OwnedPosition& position) {
+  return std::string(OBLIGATION) + key(EpochKey{position.shard, position.number, EpochKey::TERM});
+}
+
+OwnedPosition decodePosition(std::string_view name) {
+  KJ_REQUIRE(name.starts_with(OBLIGATION), "not a departure term");
+  auto parsed = parseKey(name.substr(OBLIGATION.size()));
+  auto epoch = parsed ? std::get_if<EpochKey>(&*parsed) : nullptr;
+  KJ_REQUIRE(epoch && epoch->kind == EpochKey::TERM && epoch->number, "invalid departure term position");
+  OwnedPosition result{epoch->shard, epoch->number};
+  KJ_REQUIRE(name == obligation(result), "noncanonical departure term position");
+  return result;
+}
+
+OwnedTermPage page(const DepartureTerms::Index& source, const std::string& cursor, size_t limit) {
+  KJ_REQUIRE(limit && limit <= OWNED_DRAIN_BATCH_SIZE, "invalid departure page limit");
+  auto batch = DepartureTerms::read(source,
+      cursor.empty() ? std::nullopt : std::optional{decodePosition(cursor)}, limit);
+  auto next = batch.more ? obligation(position(batch.terms.back())) : std::string{};
+  return {std::move(batch.terms), std::move(next)};
+}
+
+kj::Promise<TermRecord> exactTerm(TermStore& store, const OwnedPosition& wanted, const TermRecord& latest) {
+  KJ_REQUIRE(latest.shard == wanted.shard && latest.number >= wanted.number, "missing departure term");
+  if (latest.number == wanted.number) co_return latest;
+  auto old = co_await store.previous(wanted.shard, wanted.number + 1);
+  KJ_REQUIRE(old.has_value() && position(*old) == wanted, "missing exact departure term");
+  co_return std::move(*old);
+}
+
+bool sameRelease(const Release& release, const TermRecord& term) {
+  return release.shard == term.shard && release.number == term.number && release.owner == term.owner;
+}
+
+void insert(std::map<OwnedPosition, TermRecord>& rows, const TermRecord& term) {
+  auto [entry, fresh] = rows.emplace(position(term), term);
+  KJ_REQUIRE(fresh || entry->second == term, "conflicting local departure identities");
+}
+
+// The on-disk controller clears only after the caller has verified the
+// exact term or confirmed namespace deletion. There is no second write.
+class CompletedTerm final: public VoluntaryDepartureIO {
+public:
+  explicit CompletedTerm(std::string id): id(std::move(id)) {}
+  kj::Promise<void> uploadLiveRecord(std::string key) override {
+    KJ_REQUIRE(key == id, "unrelated completed departure term");
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> reclaimDeletedDatabase(std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<void> releaseOwnedShard(Shard) override { KJ_UNREACHABLE; }
+private:
+  std::string id;
+};
+
+}  // namespace
+
+DepartureAuthority::DepartureAuthority(state::NodeDirectory& directory, RetirementStore& retirement,
+    state::NodeRegistration registration, RetirementView view, std::function<bool()> leased,
+    std::function<void()> stopForGood)
+    : directory(directory), retirement(retirement), registration(std::move(registration)),
+      view(std::move(view)), leased(std::move(leased)), stopForGood(std::move(stopForGood)) {
+  KJ_REQUIRE(!this->registration.nodeId.empty() && this->registration.epoch &&
+      !this->registration.instance.empty() && this->leased && this->stopForGood,
+      "incomplete departure authority");
+}
+
+bool DepartureAuthority::observe(bool verified) const {
+  if (view.observe(registration.nodeId, verified) && !std::exchange(stopped, true)) stopForGood();
+  return stopped;
+}
+
+bool DepartureAuthority::live() const {
+  return !observe(false) && leased() && directory.boundNodeId() == registration.nodeId &&
+      directory.recorded(registration);
+}
+
+bool DepartureAuthority::recorded(const TermRecord& term) const {
+  return term.owner.nodeId == registration.nodeId && term.owner.nodeEpoch <= registration.epoch &&
+      directory.recorded({term.owner.nodeId, term.instance, term.owner.nodeEpoch});
+}
+
+kj::Promise<bool> DepartureAuthority::retired() const {
+  if (observe(false) || observe(co_await directory.retired(registration.nodeId))) co_return true;
+  co_return observe(co_await retirement.retired(registration.nodeId));
+}
+
+kj::Promise<void> DepartureAuthority::check() const {
+  KJ_REQUIRE(live(), "departure lease lost");
+  KJ_REQUIRE(co_await directory.newest(registration.nodeId) == registration, "departure registration replaced");
+  KJ_REQUIRE(!(co_await retired()) && live(), "departure no longer authorized");
+}
+
+NodeDeparture::NodeDeparture(ObjectStore& objects, uint64_t format, VoluntaryDepartureController& local,
+    RetirementStore& retirement, DepartureAuthority& authority, DepartureWork work)
+    : objects(objects), format(format), local(local), retirement(retirement), authority(authority), work(std::move(work)) {
+  auto& io = this->work;
+  KJ_REQUIRE(format && io.stopOwners && io.stopConfirming && io.settleAndFreeze && io.closePartner &&
+      io.settlePartner && io.drainPartner && io.active && io.reclaim && io.handover && io.publish && io.notify &&
+      io.terms && io.clock, "incomplete departure operations");
+}
+
+kj::Promise<void> NodeDeparture::run(StopPlan plan) {
+  KJ_REQUIRE(!running && local.recovered() && plan.member == authority.member(), "unrelated departure attempt");
+  KJ_REQUIRE(!reason || *reason == plan.reason, "cannot change a departure already in progress");
+  reason = plan.reason;
+  running = true;
+  KJ_DEFER(running = false);
+  if (authority.observe(false)) co_return;
+  if (plan.reason == StopReason::PERMANENT) {
+    closeOwners();
+    // beginDeparture closes both admission gates before its first wait.
+    co_await local.beginDeparture();
+  }
+  if (co_await authority.retired()) co_return;
+  if (plan.reason == StopReason::PERMANENT && local.state().retirementDispatched) {
+    co_await completeRetirement();
+    co_return;
+  }
+  if (plan.reason == StopReason::RESTART) {
+    KJ_REQUIRE(!local.state().departureActive(), "permanent departure already started");
+    if (!restartBy) {
+      auto now = work.clock();
+      KJ_REQUIRE(plan.backByUnixMs.has_value() || now, "missing restart clock");
+      restartBy = plan.backByUnixMs.value_or(now + std::min(DEFAULT_RESTART_WINDOW_MS, UINT64_MAX - now));
+    }
+    plan.backByUnixMs = restartBy;
+  }
+  if (plan.reason != StopReason::PERMANENT) {
+    KJ_REQUIRE(!local.state().departureActive(), "permanent departure already started");
+  }
+  inventory.reset();
+  owned.clear();
+  retained.clear();
+  published.clear();
+  reclaimed.clear();
+  publication.reset();
+  partnersSettled = false;
+  co_await leave(*this, std::move(plan));
+}
+
+kj::Promise<void> DepartureSession::run(StopPlan plan, DepartureAuthority& current, DepartureWork work) {
+  KJ_REQUIRE(!running && plan.member == current.member(), "unrelated or concurrent departure");
+  running = true;
+  KJ_DEFER({
+    running = false;
+    grants.cancel("departure attempt ended");
+  });
+  if (!attempt || (attempt->restarting() && plan.reason == StopReason::PERMANENT)) {
+    attempt.emplace(objects, format, local, retirement, current, std::move(work));
+    bound = &current;
+  }
+  KJ_REQUIRE(bound == &current, "departure authority changed during retry");
+  for (;;) {
+    auto before = attempt->superseded.size();
+    try {
+      co_await attempt->run(plan);
+      co_return;
+    } catch (const kj::Exception&) {
+      // Retry only on evidence of another displaced sole holder. The
+      // existing drain deadline and registration still bound this session.
+      if (plan.reason != StopReason::MAINTENANCE || attempt->superseded.size() == before ||
+          !current.live()) throw;
+      grants.cancel("superseded maintenance writer");
+    }
+  }
+}
+
+bool DepartureSession::superseded(const TermRecord& term) const {
+  KJ_REQUIRE(running && attempt, "no active departure");
+  auto found = attempt->superseded.find(position(term));
+  if (found == attempt->superseded.end()) return false;
+  KJ_REQUIRE(found->second == term, "unrelated displaced writer");
+  return true;
+}
+
+kj::Promise<void> DepartureSession::authorizePublication(TermRecord term) {
+  KJ_REQUIRE(running && attempt, "no active departure");
+  return grants.wrap(attempt->authorizePublication(std::move(term)));
+}
+
+void NodeDeparture::closeOwners() {
+  if (ownersStopped) return;
+  work.stopOwners();
+  ownersStopped = true;
+}
+
+std::optional<Member> NodeDeparture::selfMember() const { return authority.member(); }
+bool NodeDeparture::leaseValid() const { return authority.live(); }
+uint64_t NodeDeparture::currentUnixMs() const { return work.clock(); }
+
+kj::Promise<bool> NodeDeparture::isRetired(std::string id) {
+  KJ_REQUIRE(id == authority.member().nodeId, "unrelated departure retirement read");
+  return authority.retired();
+}
+
+kj::Promise<void> NodeDeparture::notify(Member owner, rpc::Stopping::Reader notice) {
+  std::optional<uint64_t> deadline;
+  if (notice.isRestarting()) deadline = notice.getRestarting();
+  co_await authority.check();
+  co_await work.notify(std::move(owner), deadline);
+}
+
+kj::Promise<void> NodeDeparture::markRestart(Member self, uint64_t deadline) {
+  co_await authority.check();
+  co_await writeRestartMark(objects, self, deadline, [this](const Member& member) {
+    return member == authority.member() && authority.live();
+  });
+  closeOwners();
+}
+
+kj::Promise<bool> NodeDeparture::namespaceActive(std::string id) {
+  auto active = co_await work.active(std::move(id));
+  KJ_REQUIRE(authority.live(), "expired namespace check");
+  co_return active;
+}
+
+kj::Promise<void> NodeDeparture::reclaimDeletedNamespace(std::string id) {
+  co_await authority.check();
+  KJ_REQUIRE(!(co_await namespaceActive(id)), "unproved namespace deletion");
+  co_await work.reclaim(id);
+  KJ_REQUIRE(authority.live(), "expired namespace reclamation");
+  reclaimed.insert(std::move(id));
+}
+
+kj::Promise<void> NodeDeparture::closePartnerAdmissionDurably() {
+  KJ_REQUIRE(ownershipExcludedDurably() && local.state().partnerAppendsClosed,
+      "missing durable partner admission fence");
+  co_await authority.check();
+  co_await work.closePartner();
+  partnersClosed = true;
+}
+
+bool NodeDeparture::partnerAdmissionClosed() const {
+  return partnersClosed && local.state().departureIntentPersisted && local.state().partnerAppendsClosed;
+}
+
+bool NodeDeparture::ownershipExcludedDurably() const {
+  return local.state().departureIntentPersisted && local.state().ownerAdmissionClosed;
+}
+
+kj::Promise<void> NodeDeparture::settleAdmittedAppends() {
+  KJ_REQUIRE(partnerAdmissionClosed(), "partner admission is open");
+  co_await work.settlePartner();
+  KJ_REQUIRE(authority.live() && local.state().unsettledAdmittedAppends.empty(), "unsettled partner admission");
+  partnersSettled = true;
+}
+
+kj::Promise<void> NodeDeparture::drainPartnersForDeparture(const Member& self) {
+  KJ_REQUIRE(self == authority.member() && partnersSettled && partnerAdmissionClosed() && ownershipExcludedDurably(),
+      "partner drain before durable exclusion");
+  co_await uploadPartnerRecords();
+}
+
+kj::Promise<void> NodeDeparture::uploadPartnerRecords() {
+  co_await authority.check();
+  co_await work.drainPartner();
+  co_await authority.check();
+}
+
+kj::Promise<void> NodeDeparture::excludeNewOwnershipAndSettleChanges() {
+  closeOwners();
+  return freeze(false);
+}
+
+kj::Promise<void> NodeDeparture::excludeNewOwnershipDurablyAndSettleChanges() {
+  KJ_REQUIRE(ownershipExcludedDurably(), "missing durable ownership fence");
+  if (co_await authority.retired()) co_return;
+  co_await freeze(true);
+}
+
+kj::Promise<void> NodeDeparture::freeze(bool durable) {
+  co_await authority.check();
+  auto captured = co_await work.settleAndFreeze();
+  KJ_REQUIRE(authority.live(), "expired departure inventory");
+  for (const auto& term: captured.owned) {
+    KJ_REQUIRE(authority.recorded(term), "foreign owned term at departure");
+    insert(owned, term);
+  }
+  if (reason == StopReason::RESTART) {
+    inventory.emplace(std::move(captured));
+    co_return;
+  }
+  std::map<OwnedPosition, TermRecord> rosters;
+  for (const auto& term: captured.rosters) {
+    KJ_REQUIRE(authority.recorded(term), "foreign departure roster");
+    insert(rosters, term);
+  }
+  // The file worker verifies the exact shard on every surviving suffix.
+  // Fully settled rows with no bytes are evidence, not pending uploads.
+  std::set<OwnedPosition> debt;
+  for (const auto& stream: captured.retained.streams) {
+    if (stream.bytes.empty()) continue;
+    KJ_REQUIRE(stream.shard.has_value() && stream.evidence.term.generation == WRITE_GENERATION &&
+        stream.evidence.term.number, "unidentified retained owner suffix");
+    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term.number});
+  }
+  auto worklist = debt;
+  for (const auto& [where, _]: rosters) worklist.insert(where);
+  // CONTROL can still hold the fenced OPEN after a successor won the
+  // term. Keep its exact publication and release obligation even when
+  // the last upload has already emptied the journal.
+  for (const auto& [where, _]: owned) worklist.insert(where);
+  if (durable) {
+    for (const auto& id: local.state().pendingLiveUploads) {
+      if (id.starts_with(OBLIGATION)) worklist.insert(decodePosition(id));
+    }
+    std::set<std::string> obligations;
+    for (const auto& where: worklist) obligations.insert(obligation(where));
+    if (!obligations.empty()) co_await local.beginDeparture({}, std::move(obligations));
+  }
+  for (const auto& where: worklist) {
+    if (!(co_await namespaceActive(where.shard.namespaceId))) {
+      co_await reclaimDeletedNamespace(where.shard.namespaceId);
+      owned.erase(where);
+      if (durable) co_await clear(where);
+      continue;
+    }
+    auto store = work.terms(where.shard);
+    KJ_REQUIRE(store != nullptr, "missing retained term reader");
+    co_await store->checkMarker();
+    auto highest = co_await store->latest(where.shard);
+    KJ_REQUIRE(highest.has_value(), "retained owner term has no bucket history");
+    auto term = co_await exactTerm(*store, where, *highest);
+    KJ_REQUIRE(authority.recorded(term), "foreign retained owner term");
+    if (auto roster = rosters.find(where); roster != rosters.end()) {
+      KJ_REQUIRE(roster->second == term, "local roster differs from term");
+    }
+    if (co_await store->start(where.shard, where.number) != Start::OPEN) {
+      KJ_REQUIRE(!owned.contains(where) && rosters.contains(where) && !debt.contains(where),
+          "unopened retained owner term");
+      if (durable) co_await clear(where);
+      continue;
+    }
+    if (auto it = owned.find(where); it != owned.end()) {
+      KJ_REQUIRE(it->second == term, "departure OPEN identity changed");
+      if (*highest == term) {
+        KJ_REQUIRE(!superseded.contains(where), "departure successor disappeared");
+        continue;
+      }
+      // Only the independent journal reader can publish from here.
+      // authorizePublication() still requires the writer's highest term.
+      owned.erase(it);
+    }
+    insert(retained, term);
+  }
+  KJ_REQUIRE(authority.live(), "expired departure snapshot");
+  inventory.emplace(std::move(captured));
+}
+
+kj::Promise<OwnedTermPage> NodeDeparture::ownedTermsPage(std::string cursor, size_t limit) {
+  if (!inventory && reason == StopReason::RESTART) co_await freeze(false);
+  KJ_REQUIRE(inventory.has_value() && authority.live(), "unavailable owned term inventory");
+  co_return page(owned, cursor, limit);
+}
+
+kj::Promise<OwnedTermPage> NodeDeparture::retainedOwnerLogsPage(std::string cursor, size_t limit) {
+  KJ_REQUIRE(inventory.has_value() && authority.live(), "unavailable retained term inventory");
+  co_return page(retained, cursor, limit);
+}
+
+void NodeDeparture::stopConfirming(const TermRecord& term) {
+  KJ_REQUIRE(authority.live() && authority.recorded(term), "foreign departure confirmation fence");
+  work.stopConfirming(term);
+}
+
+kj::Promise<void> NodeDeparture::authorizeUpload(const TermRecord& term, bool requireHighest) {
+  co_await authority.check();
+  KJ_REQUIRE(authority.recorded(term), "unrecorded departure owner");
+  auto store = work.terms(term.shard);
+  KJ_REQUIRE(store != nullptr, "missing departure publication authority");
+  co_await store->checkMarker();
+  KJ_REQUIRE(co_await store->active(term.shard), "inactive departure shard");
+  KJ_REQUIRE(co_await store->start(term.shard, term.number) == Start::OPEN &&
+      !(co_await store->release(term.shard, term.number)) && authority.live(), "closed departure publication");
+  auto latest = co_await store->latest(term.shard);
+  KJ_REQUIRE(latest.has_value() && co_await exactTerm(*store, position(term), *latest) == term,
+      "replaced departure term identity");
+  if (requireHighest && *latest != term) {
+    if (term.partners.empty() && !term.confirmations) insert(superseded, term);
+    KJ_FAIL_REQUIRE("departure writer replaced");
+  }
+  KJ_REQUIRE(!requireHighest || !superseded.contains(position(term)), "departure writer fenced");
+  KJ_REQUIRE(authority.live() && !local.state().retirementDispatched, "expired departure publication grant");
+}
+
+kj::Promise<void> NodeDeparture::authorizePublication(TermRecord term) {
+  KJ_REQUIRE(running && ownersStopped && !local.state().retirementDispatched &&
+      (reason == StopReason::MAINTENANCE || ownershipExcludedDurably()),
+      "departure publication outside drain");
+  co_await authorizeUpload(term, true);
+}
+
+DepartureWork::Send NodeDeparture::sender(const TermRecord& term, std::weak_ptr<const bool> stage) {
+  return [this, term, stage = std::move(stage)](std::function<kj::Promise<void>()> send) {
+    KJ_REQUIRE(!stage.expired(), "finished departure publication stage");
+    return sendOwned(term, stage, std::move(send));
+  };
+}
+
+kj::Promise<void> NodeDeparture::sendOwned(TermRecord term, std::weak_ptr<const bool> stage,
+    std::function<kj::Promise<void>()> send) {
+  // Only independently recovered predecessor records may publish after a
+  // successor appears. A writer draining its current OPEN loses that grant.
+  co_await authorizeUpload(term, !retained.contains(position(term)));
+  KJ_REQUIRE(!stage.expired() && authority.live() && !local.state().retirementDispatched,
+      "finished departure publication stage");
+  co_await send();
+  KJ_REQUIRE(authority.live(), "expired departure publication");
+}
+
+kj::Promise<void> NodeDeparture::publishHintsBeforeUpload(TermRecord term) {
+  KJ_REQUIRE(inventory.has_value() && authority.recorded(term), "missing departure publication inventory");
+  auto store = work.terms(term.shard);
+  KJ_REQUIRE(store != nullptr, "missing departure term reader");
+  if (auto released = co_await store->release(term.shard, term.number)) {
+    KJ_REQUIRE(sameRelease(*released, term) && authority.live(), "unrelated recorded departure release");
+    publication.reset();
+    co_return;
+  }
+  co_await authorizeUpload(term, !retained.contains(position(term)));
+  publication.emplace(Publication{term, co_await work.handover(term)});
+  if (work.hints) {
+    auto stage = std::make_shared<const bool>();
+    co_await work.hints(term, publication->handover, inventory->retained, sender(term, stage));
+  }
+}
+
+kj::Promise<void> NodeDeparture::uploadAll(TermRecord term) {
+  if (!publication) {
+    auto store = work.terms(term.shard);
+    KJ_REQUIRE(store != nullptr, "missing released term reader");
+    auto released = co_await store->release(term.shard, term.number);
+    KJ_REQUIRE(released.has_value() && sameRelease(*released, term) && authority.live(), "missing departure upload and release");
+    co_return;
+  }
+  KJ_REQUIRE(publication->term == term, "unrelated departure publication");
+  {
+    auto stage = std::make_shared<const bool>();
+    co_await work.publish(term, publication->handover, inventory->retained, sender(term, stage));
+  }
+  co_await publication->handover.verify(term);
+  KJ_REQUIRE(authority.live(), "expired departure proof");
+  publication->verified = true;
+  published.insert(position(term));
+}
+
+kj::Promise<std::optional<TermRecord>> NodeDeparture::latest(Shard shard) {
+  auto store = work.terms(shard);
+  KJ_REQUIRE(store != nullptr, "missing latest departure term reader");
+  co_await store->checkMarker();
+  auto result = co_await store->latest(shard);
+  KJ_REQUIRE(result.has_value() && authority.live(), "missing departure shard history");
+  co_return result;
+}
+
+kj::Promise<bool> NodeDeparture::releaseVerified(Release release, bool previous) {
+  co_await authority.check();
+  auto store = work.terms(release.shard);
+  KJ_REQUIRE(store != nullptr, "missing departure release authority");
+  co_await store->checkMarker();
+  KJ_REQUIRE(co_await store->active(release.shard), "inactive release shard");
+  if (auto existing = co_await store->release(release.shard, release.number)) {
+    KJ_REQUIRE(existing->owner == release.owner && authority.live(), "unrelated recorded release");
+    co_return true;
+  }
+  KJ_REQUIRE(publication.has_value() && publication->verified && sameRelease(release, publication->term),
+      "release before publication proof");
+  const auto& term = publication->term;
+  co_await publication->handover.verify(term);
+  co_await authority.check();
+  KJ_REQUIRE(co_await store->active(release.shard), "release namespace changed during publication proof");
+  KJ_REQUIRE(co_await store->start(release.shard, release.number) == Start::OPEN, "release of unopened term");
+  auto highest = co_await store->latest(release.shard);
+  KJ_REQUIRE(highest.has_value() && co_await exactTerm(*store, position(term), *highest) == term && authority.recorded(term),
+      "unrelated release term");
+  if (!previous && highest->number != release.number) co_return false;
+  KJ_REQUIRE(!previous || (term.partners.empty() && !term.confirmations && highest->number > term.number),
+      "old release requires a successor and a sole holder");
+  KJ_REQUIRE(authority.live(), "departure release lost lease");
+  auto name = key(EpochKey{release.shard, release.number, EpochKey::RELEASED});
+  auto body = encodeRelease(release, format);
+  try {
+    auto result = co_await objects.createOnce(name, body);
+    requireStorage(result.created || result.status == 409 || result.status == 412, "departure release rejected");
+  } catch (const kj::Exception& error) {
+    if (!isWriteOutcomeUnknown(error)) throw;
+  }
+  auto response = co_await objects.get(name);
+  requireStorage(response.status == 200 && response.bytes == body, "unconfirmed departure release");
+  KJ_REQUIRE(authority.live(), "expired departure release reply");
+  if (work.released) work.released(term);
+  co_return true;
+}
+
+kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
+  return releaseVerified(std::move(release), false);
+}
+
+kj::Promise<void> NodeDeparture::releasePrevious(Release release) {
+  KJ_REQUIRE(co_await releaseVerified(std::move(release), true), "unresolved old release");
+}
+
+kj::Promise<void> NodeDeparture::clear(const OwnedPosition& where) {
+  auto id = obligation(where);
+  CompletedTerm check(id);
+  co_await local.uploadPendingLiveRecord(check, std::move(id));
+}
+
+kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
+  KJ_REQUIRE(authority.live() && authority.recorded(term), "expired departure completion");
+  auto where = position(term);
+  if (!reclaimed.contains(where.shard.namespaceId)) {
+    auto store = work.terms(where.shard);
+    KJ_REQUIRE(store != nullptr, "missing departure completion reader");
+    co_await store->checkMarker();
+    if (auto release = co_await store->release(where.shard, where.number)) {
+      KJ_REQUIRE(sameRelease(*release, term), "unrelated departure completion release");
+    } else {
+      auto highest = co_await store->latest(where.shard);
+      KJ_REQUIRE(highest.has_value() && highest->number > where.number && published.contains(where) &&
+          (!term.partners.empty() || highest->owner.nodeId == term.owner.nodeId),
+          "departure completion lacks a release or settled predecessor");
+    }
+  }
+  KJ_REQUIRE(authority.live(), "expired departure receipt");
+  published.erase(where);
+  if (reason == StopReason::PERMANENT && local.state().pendingLiveUploads.contains(obligation(where)))
+    co_await clear(where);
+}
+
+kj::Promise<void> NodeDeparture::retire(Member self) {
+  KJ_REQUIRE(self == authority.member() && inventory && partnersSettled && partnerAdmissionClosed() &&
+      ownershipExcludedDurably() && local.state().readyForRetirement(), "unfinished departure");
+  co_await completeRetirement();
+}
+
+kj::Promise<void> NodeDeparture::completeRetirement() {
+  co_await authority.check();
+  if (!retirementRequest) {
+    auto id = authority.member().nodeId;
+    retirementRequest.emplace(Retirement{id, "voluntary departure", id, work.clock()});
+  }
+  std::exception_ptr failed;
+  try {
+    auto saved = co_await local.retire(retirement, *retirementRequest);
+    KJ_REQUIRE(saved.nodeId == retirementRequest->nodeId, "unrelated retirement receipt");
+  } catch (const kj::Exception&) {
+    failed = std::current_exception();
+  }
+  // An immutable marker can be visible even if cleanup or its reply failed.
+  if (failed && !(co_await authority.retired())) std::rethrow_exception(failed);
+  authority.observe(true);
+}
+
+}  // namespace coworkerd::data

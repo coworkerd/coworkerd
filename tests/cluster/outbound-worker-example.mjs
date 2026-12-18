@@ -41,13 +41,9 @@ export async function outboundWorkerExample(cluster) {
       cwd: cluster.directory, token: cluster.admin,
       env: {COWCTL_CONTROL_PLANE: cluster.urls.apiserver},
     });
-    const observed = async () => {
-      const revision = BigInt((await cluster.api('/v1/status')).storage.tenantsRevision);
-      await eventually('every node observed the example configuration', async () => {
-        for (const node of cluster.nodes) {
-          assert.ok(BigInt((await cluster.state(node)).storage.appliedTenantsRevision) >= revision);
-        }
-      });
+    const update = async (tenant, ...args) => {
+      const {change} = JSON.parse(await cli(['tenant', 'update', tenant.name, ...args, '--json']));
+      await cluster.waitForChange(tenant.path, change);
     };
 
     await cli(['tenant', 'create', 'example-platform']);
@@ -74,11 +70,10 @@ export async function outboundWorkerExample(cluster) {
     }};`;
     await cluster.deploy(customer, 'caller', caller);
     await cluster.deploy(direct, 'caller', caller);
-    await cli(['tenant', 'update', platform.name, '--private-network']);
+    await update(platform, '--private-network');
     await writeFile(join(cluster.directory, 'example-params.json'), JSON.stringify({ALLOWED_ORIGINS: [origin]}));
-    await cli(['tenant', 'update', customer.name, '--outbound-worker', `${platform.name}/${wrangler.name}`,
-      '--outbound-params-file', 'example-params.json']);
-    await observed();
+    await update(customer, '--outbound-worker', `${platform.name}/${wrangler.name}`,
+      '--outbound-params-file', 'example-params.json');
     const record = JSON.parse(await cli(['tenant', 'get', customer.name, '--json']));
     assert.equal(record.tenant.outbound.worker, `${platform.name}/${wrangler.name}`);
     assert.deepEqual(record.tenant.outbound.params, {ALLOWED_ORIGINS: [origin]});
@@ -100,21 +95,19 @@ export async function outboundWorkerExample(cluster) {
       assert.equal(Number(await control('/count')), received, 'denied requests and redirect hops never reach the origin');
     }
 
-    await cli(['tenant', 'update', platform.name, '--no-private-network']);
-    await observed();
+    await update(platform, '--no-private-network');
     assert.equal((await call(cluster.nodes[0], customer, `${origin}/echo`)).error, 'EGRESS_FAILED: outbound-error',
       'the example does not catch its denied physical fetch, so the caller sees the policy failure');
     assert.equal(Number(await control('/count')), received, 'revoking the policy grant takes effect');
-    await cli(['tenant', 'update', platform.name, '--private-network']);
-    await cluster.deploy(platform, wrangler.name,
+    await update(platform, '--private-network');
+    const activated = await cluster.deploy(platform, wrangler.name,
       `export default {fetch() {return new Response('Policy updated', {status: 403});}};`, {version: 'v2'});
-    await observed();
+    await cluster.waitForChange(platform.path, activated);
     for (const node of cluster.nodes) {
       assert.deepEqual(await call(node, customer, `${origin}/echo`), {status: 403, body: 'Policy updated'});
     }
     assert.equal(Number(await control('/count')), received, 'the activated policy version refuses before network access');
-    await cli(['tenant', 'update', customer.name, '--no-outbound']);
-    await observed();
+    await update(customer, '--no-outbound');
     assert.match((await call(cluster.nodes[0], customer, `${origin}/echo`)).error, /^EGRESS_DENIED:/);
     assert.equal(Number(await control('/count')), received, 'clearing the attachment restores the direct node policy');
   } finally {

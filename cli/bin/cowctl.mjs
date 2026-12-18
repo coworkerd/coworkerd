@@ -26,7 +26,13 @@ const ADAPTER = new URL("../adapter.mjs", import.meta.url);
 const CONFIG_FILE = "cowctl.json";
 const DEFAULTS = { controlPlane: "http://127.0.0.1:18090", ingress: "http://127.0.0.1:18080", tokenFile: "~/.cowctl/token" };
 const WRANGLER_CONFIGS = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
-// A tenant's and a Worker's name in the API; a version keeps the deployment names.
+// Worker and database names retain their own grammar.
+const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+function checkTenantId(id, { allowSystem = false } = {}) {
+  if (typeof id !== "string" || !TENANT_ID.test(id) || (id === "default" && !allowSystem))
+    throw usage("tenant id must be 1–63 lowercase letters, digits or interior hyphens (default is reserved)");
+  return id;
+}
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION_NAME = /^[A-Za-z0-9._-]{1,255}$/;
 const SECRET_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -72,22 +78,22 @@ usage: cowctl <command> [options]              (in the project's directory)
                               one file and its ledger row in one transaction (--json for structured results)
 
   administrator (the administrator's credential):
-  tenant create <name> [--hostname HOST]... [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
+  tenant create [id] [--note TEXT] [--hostname HOST]... [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
                        [--default-subrequests N] [--default-d1-queries N]
-  tenant list | get <name> | delete <name> [--yes]
-  tenant update <name> [--hostname HOST]... [--no-hostnames] [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
+  tenant list [--limit N] [--cursor C] [--json] | get <id> | delete <id> [--yes]
+  tenant update <id> [--hostname HOST]... [--no-hostnames] [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
                        [--default-subrequests N] [--default-d1-queries N]
      create/update also take --outbound-worker TENANT/WORKER [--outbound-entrypoint NAME]
                        [--outbound-params-file FILE], or --no-outbound;
                        --private-network or --no-private-network changes the tenant's network grant
   credential create [--description TEXT] [--expires-in 30d]
                               a credential of the tenant (printed once; give it to the tenant)
-  credential list | revoke <keyId>   (a tenant revokes its own credentials too)
+  credential list [--limit N] [--cursor C] [--json] | revoke <keyId>   (a tenant revokes its own credentials too)
   node list                   every node's state, processes, sandbox, suspects
   usage [--all] [--since 24h] [--until <time>] [--json]
                               hourly usage: requests, CPU ms, egress bytes, log lines, isolate time
 
-  --tenant T selects the tenant (default: cowctl.json's tenant); --worker NAME the Worker (default: cowctl.json, else
+  --tenant T selects the tenant id (default: cowctl.json's tenant); --worker NAME the Worker (default: cowctl.json, else
   the Wrangler configuration's name). Names are [a-z0-9][a-z0-9-]{0,62}.
   The credential: COWCTL_TOKEN, else the file named by cowctl.json's tokenFile (default ~/.cowctl/token).
   COWCTL_CONTROL_PLANE overrides cowctl.json's controlPlane.`;
@@ -212,11 +218,10 @@ function workerOf(options, config) {
   if (!NAME.test(worker)) throw new Failure(`not a Worker name: ${worker} (lowercase letters, digits and '-', at most 63; set another with --worker)`);
   return worker;
 }
-function tenantOf(options, config) {
+function tenantOf(options, config, policy) {
   const tenant = options.tenant ?? config.tenant;
   if (!tenant) throw new Failure("no tenant: pass --tenant T, or name it in cowctl.json (cowctl init --tenant T)");
-  if (!NAME.test(tenant)) throw new Failure(`not a tenant name: ${tenant} (lowercase letters, digits and '-', at most 63)`);
-  return tenant;
+  return checkTenantId(tenant, policy);
 }
 const tenantPath = (tenant) => `/v1/tenants/${tenant}`;
 const workerPath = (tenant, worker) => `${tenantPath(tenant)}/workers/${worker}`;
@@ -230,7 +235,7 @@ function failedBeforeSend(error) {
   return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(error?.code);
 }
 
-async function call(config, method, path, { body, headers = {}, expect = [200], signal, deploymentWrite = false } = {}) {
+async function call(config, method, path, { body, headers = {}, expect = [200], signal, deploymentWrite = false, reviver } = {}) {
   const token = tokenOf(config);
   let response;
   try {
@@ -257,7 +262,7 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
     throw failure;
   }
   let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch {}
+  try { json = text ? JSON.parse(text, reviver) : null; } catch {}
   if (expect.includes(response.status)) return { status: response.status, json, text };
   const reason = json?.reason ?? (text.slice(0, 400) || `HTTP ${response.status}`);
   // A gateway can lose the upstream reply after applying a write. A structured API
@@ -273,32 +278,59 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
   throw failure;
 }
 
-// After a change the control plane answered: until every node that is not draining reports that it has applied the tenant
-// index's revision naming the change (its state's storage.appliedTenantsRevision, which /v1/status shows), at most 15 s.
-// A node that has not by then is named: the change is made, and it serves the change at its next read of the index.
+// Only the writer's own position can identify an acknowledged change. The
+// tenant revision, another writer's progress and local generations cannot.
 const WAIT_MS = 15000;
-async function waitForNodes(config, revision, { quiet = false } = {}) {
-  const say = quiet ? () => {} : console.log;
-  if (!(revision > 0)) return;
-  const started = performance.now();
-  let pending = [], nodes = [];
-  for (;;) {
-    try {
-      nodes = ((await call(config, "GET", "/v1/status")).json?.nodes ?? []).filter(n => n.state !== "draining");
-      pending = nodes.filter(n => !(Number(n.storage?.appliedTenantsRevision ?? 0) >= revision));
-    } catch (error) {
-      pending = [{ nodeId: `(the control plane: ${error.message})` }];
-    }
-    if (!pending.length) break;
-    if (performance.now() - started >= WAIT_MS) {
-      say(`  not served yet by ${pending.map(n => n.nodeId).join(", ")} after ${WAIT_MS / 1000} s (the change is made; ` +
-        "a node serves it once it reads the tenant index again)");
-      return;
-    }
-    await new Promise(done => setTimeout(done, 250));
+async function waitForNodes(config, tenant, change, { quiet = false, noWait = false } = {}) {
+  if (change === null) return; // An unchanged operation published nothing.
+  const report = quiet ? console.error : console.log;
+  const { writer, sequence } = change ?? {};
+  if (typeof writer !== "string" || !/^[0-9a-f]{16}$/.test(writer) ||
+      typeof sequence !== "string" || !/^[1-9][0-9]{0,19}$/.test(sequence) ||
+      BigInt(sequence) > 18446744073709551615n) {
+    report("  deployment unconfirmed (the change is made but has no usable writer position)");
+    return;
   }
-  if (nodes.length) say(`  served by ${nodes.length} node${nodes.length === 1 ? "" : "s"} (tenant index revision ${revision}) ` +
-    `in ${((performance.now() - started) / 1000).toFixed(1)} s`);
+
+  if (noWait) {
+    report(`  published (writer ${writer}, sequence ${sequence})`);
+    return;
+  }
+  const path = tenantPath(tenant) + "/deployment?writer=" + writer + "&sequence=" + sequence;
+  const started = performance.now();
+  const deadline = started + WAIT_MS;
+  const signal = AbortSignal.timeout(WAIT_MS);
+  let seen;
+  while (performance.now() < deadline) {
+    try {
+      const { json } = await call(config, "GET", path, { signal });
+      if (performance.now() >= deadline) break;
+      const { confirmed, unconfirmed, complete, unconfirmedNodes } = json ?? {};
+      if (Number.isSafeInteger(confirmed) && confirmed >= 0 &&
+          Number.isSafeInteger(unconfirmed) && unconfirmed >= 0) {
+        if (complete === true && confirmed > 0 && unconfirmed === 0) {
+          if (!quiet) console.log("  confirmed by " + confirmed + (confirmed === 1 ? " node" : " nodes") +
+            " (writer " + writer + ", sequence " + sequence + ") in " +
+            ((performance.now() - started) / 1000).toFixed(1) + " s");
+          return;
+        }
+        if (complete === false) {
+          seen = unconfirmed ? unconfirmed + (unconfirmed === 1 ? " node" : " nodes") + " unconfirmed" :
+            "membership unconfirmed";
+          if (unconfirmed && Array.isArray(unconfirmedNodes) && unconfirmedNodes.length === unconfirmed)
+            seen += " (" + unconfirmedNodes.map(id => JSON.stringify(id)).join(", ") + ")";
+        }
+      }
+    } catch {
+      // Only retry the observation. Even an interrupted reply cannot
+      // reverse a successful write or authorize another one.
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0 || signal.aborted) break;
+    await new Promise(done => setTimeout(done, Math.min(250, remaining)));
+  }
+  report("  deployment unconfirmed after " + WAIT_MS / 1000 + " s (the change is made)" +
+    (seen ? ". Last report showed " + seen : ". No current membership report"));
 }
 
 // The Worker as the control plane has it (versions, active version, routes, secrets), or null when it has none.
@@ -394,7 +426,7 @@ async function init(args) {
   const file = resolve(CONFIG_FILE);
   if (existsSync(file) && !options.force) throw new Failure(`${file} exists (--force replaces it)`);
   if (!options.tenant) throw usage("init takes the tenant: cowctl init --tenant T");
-  if (!NAME.test(options.tenant)) throw new Failure(`not a tenant name: ${options.tenant} (lowercase letters, digits and '-', at most 63)`);
+  checkTenantId(options.tenant);
   const name = options.worker ?? wranglerName(wranglerConfig());
   if (name !== null && name !== undefined && !NAME.test(name))
     throw new Failure(`not a Worker name: ${name} (lowercase letters, digits and '-', at most 63; pass --worker NAME)`);
@@ -479,9 +511,9 @@ async function deploy(args) {
           { body, headers: { "content-type": "application/x-tar" }, deploymentWrite: true });
         report(config, `${tenant}/${worker}`, version, manifest, answer.json, { files, bytes: body.length, builtMs, totalMs: performance.now() - started,
           activated: !options["no-activate"], secrets: converted.record.secrets?.names ?? [] });
-        if (!options["no-activate"] && !options["no-wait"]) {
-          progress("wait-for-nodes");
-          await waitForNodes(config, Number(answer.json?.record?.revision ?? 0));
+        if (!options["no-activate"]) {
+          if (!options["no-wait"]) progress("wait-for-nodes");
+          await waitForNodes(config, tenant, answer.json?.change, { noWait: options["no-wait"] });
         }
         return;
       } catch (error) {
@@ -491,7 +523,7 @@ async function deploy(args) {
           throw new Failure(`deploy outcome unknown: version ${version} may have been applied.\n` +
             `Cause: ${error.outcomeCause ?? error.message}\n` +
             `It is safe to repeat the same package and options with cowctl deploy --version ${version} --tenant ${tenant} --worker ${worker}.\n` +
-            `Keep the same version; cowctl versions reads a mirror, so an absent entry does not prove the write failed.`,
+            `Keep the same version. Check cowctl versions. A write can finish late, so an absent entry does not prove the write failed.`,
           { code: 3, detail: error.detail });
         }
         if (error.code === "QUOTA_EXCEEDED") throw new Failure(`deploy refused: tenant ${tenant}'s quota: ${error.message.replace(/^QUOTA_EXCEEDED: /, "")}`);
@@ -594,17 +626,20 @@ async function rollback(args) {
   const before = await workerState(config, tenant, worker);
   try {
     const answer = (await call(config, "POST", `${workerPath(tenant, worker)}/versions/${version}:activate`, { deploymentWrite: true })).json;
-    if (answer.unchanged) { console.log(`${worker}: ${version} is already the active version`); return; }
-    console.log(`${worker}: ${version} is active (was ${before?.activeVersion ?? "none"})`);
-    // An activation keeps the Worker's routes: one that never had any answers only through Service Bindings.
-    if (!(before?.routes ?? []).length) console.log("  it has no route: cowctl deploy --route ... (or PUT .../routes) gives it one");
-    if (!options["no-wait"]) await waitForNodes(config, Number(answer.revision ?? 0));
+    if (answer.unchanged) {
+      console.log(`${worker}: ${version} is already the active version`);
+    } else {
+      console.log(`${worker}: ${version} is active (was ${before?.activeVersion ?? "none"})`);
+      // An activation keeps the Worker's routes: one that never had any answers only through Service Bindings.
+      if (!(before?.routes ?? []).length) console.log("  it has no route: cowctl deploy --route ... (or PUT .../routes) gives it one");
+    }
+    if (!options["no-wait"]) await waitForNodes(config, tenant, answer.change);
   } catch (error) {
     if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
       throw new Failure(`rollback outcome unknown: version ${version} may be active.\n` +
         `Cause: ${error.outcomeCause ?? error.message}\n` +
         `It is safe to repeat cowctl rollback ${version} --tenant ${tenant} --worker ${worker}.\n` +
-        `cowctl versions reads a mirror, so an absent entry does not prove the activation failed.`,
+        `Check cowctl versions. A write can finish late, so an absent entry does not prove the activation failed.`,
       { code: 3, detail: error.detail });
     }
     if (error.code === "LOAD_FAILED") throw new Failure(`rollback refused: ${version} does not load: ${error.detail?.message ?? error.message}`);
@@ -701,7 +736,7 @@ async function secret(args) {
   if (!answer.declaredByActiveVersion)
     console.log(`  no active version declares ${name} yet: list it in .dev.vars.example (or deploy --secret ${name}), then cowctl deploy`);
   else console.log("  isolates loaded from now on read the new value (loaded ones keep theirs until they are recycled)");
-  if (!options["no-wait"]) await waitForNodes(config, Number(answer.revision ?? 0));
+  if (!options["no-wait"]) await waitForNodes(config, tenant, answer.change);
 }
 
 // cowctl do list | do inspect <class>: the Worker's Durable Object namespaces, and one namespace's numbers (the
@@ -793,15 +828,22 @@ async function d1TimeTravel(args) {
   console.error(`operation id: ${saved.operationId}`);
   const started = Date.now(), limit = Number(options["timeout-ms"] ?? 600000);
   if (!Number.isSafeInteger(limit) || limit < 1) throw usage("--timeout-ms must be a positive integer");
-  const submit = async () => (await call(config, "POST", `${path}/restore`, { body: JSON.stringify({ name: options.to, bookmark: saved.point.bookmark, operationId: saved.operationId }), headers: { "content-type": "application/json" } })).json;
-  let answer = await submit();
-  while (answer.phase !== "completed") {
+  let answer = (await call(config, "POST", `${path}/restore`, { body: JSON.stringify({ name: options.to, bookmark: saved.point.bookmark, operationId: saved.operationId }), headers: { "content-type": "application/json" } })).json;
+  const destination = answer.namespaceId;
+  for (;;) {
     if (answer.phase === "failed") throw new Failure(`restore failed: ${answer.node?.errorCode ?? "RESTORE_FAILED"}: ${answer.node?.error ?? "unknown reason"}`);
+    // A released operation id can belong to a different destination now.
+    if (answer.known !== true || answer.operationId !== saved.operationId || answer.database !== options.to ||
+        !/^[0-9a-f]{64}$/.test(destination) || answer.namespaceId !== destination ||
+        answer.point?.bookmark !== saved.point.bookmark || answer.point?.revision !== saved.point.revision)
+      throw new Failure("restore no longer matches the requested database and bookmark");
+    if (answer.phase === "completed") break;
     if (Date.now() - started >= limit) throw new Failure(`restore is still pending; rerun this command (operation ${saved.operationId})`);
     await new Promise(done => setTimeout(done, 200));
     answer = (await call(config, "GET", `${tenantPath(tenant)}/database-restores/${saved.operationId}`)).json;
-    if (answer.known === false) answer = await submit();
   }
+  // Only the source preview carries the source file's time.
+  answer.point = saved.point;
   answer.elapsedSeconds = Number(((Date.now() - started) / 1000).toFixed(3));
   if (options.json) show(answer);
   else console.log(`database ${tenant}/${answer.database}: restored revision ${answer.point.revision}, ${new Date(Number(answer.point.writtenAtUnixMs)).toISOString()}, ${answer.elapsedSeconds}s`);
@@ -838,7 +880,7 @@ async function d1(args) {
       console.log(`database ${tenant}/${name}: namespace ${answer.database.namespaceId.slice(0, 12)}, ${answer.database.status}`);
     // Wait for the catalog to reach the nodes, then check that the database can serve a query.
     if (!options["no-wait"]) {
-      await waitForNodes(config, Number(answer.tenantIndexRevision ?? 0), { quiet: options.json });
+      await waitForNodes(config, tenant, answer.change, { quiet: options.json });
       const until = Date.now() + 15000;
       for (;;) {
         let served = false;
@@ -864,7 +906,7 @@ async function d1(args) {
       if (!/^y(es)?$/i.test(reply.trim())) throw new Failure("not deleted", { code: 1 });
     }
     const answer = (await call(config, "DELETE", `${tenantPath(tenant)}/databases/${name}`)).json;
-    if (!options["no-wait"]) await waitForNodes(config, Number(answer.tenantIndexRevision ?? 0), { quiet: options.json });
+    if (!options["no-wait"]) await waitForNodes(config, tenant, answer.change, { quiet: options.json });
     if (options.json) return show(answer);
     console.log(`database ${tenant}/${name}: ${answer.database.status}`);
     return;
@@ -980,6 +1022,15 @@ function formatAge(ms) {
   return remM ? `${hours}h ${remM}m` : `${hours}h`;
 }
 
+// An administrator can see this node's catalog, including first reads in
+// progress. Worker statistics may be omitted to fit the member summary.
+function catalogStatus(progress) {
+  if (progress?.coverage !== "loaded") return "";
+  const { tenants, workers } = progress;
+  const tracked = `  ${tenants} ${tenants === 1 ? "tenant" : "tenants"} tracked`;
+  return workers === undefined ? tracked : tracked + `, ${workers} Worker ${workers === 1 ? "entry" : "entries"}`;
+}
+
 async function status(args) {
   const { options, positional } = parse(args, { json: "flag" });
   if (positional.length) throw usage("status takes no arguments");
@@ -987,28 +1038,25 @@ async function status(args) {
   const answer = (await call(config, "GET", "/v1/status")).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   const control = answer.apiserver?.version ?? {};
-  console.log(`control plane ${config.controlPlane}: coworkerd-apiserver ${control.server ?? "?"} (source ${control.source ?? "?"}), tenants revision ${answer.storage?.tenantsRevision ?? "?"}, credentials revision ${answer.storage?.credentialsRevision ?? "?"}` +
+  console.log(`control plane ${config.controlPlane}: coworkerd-apiserver ${control.server ?? "?"} (source ${control.source ?? "?"})` +
     (answer.caller?.admin ? "" : `; tenant ${answer.caller?.tenant}`));
   if (!answer.nodes.length) console.log("no node has registered");
   for (const m of answer.nodes) {
     const age = formatAge(m.summaryAgeMs);
     const ageText = age ? ` (summary ${age} old)` : "";
+    const catalog = catalogStatus(m.deployment?.progress);
     if (!m.reachable) {
       console.log(`${m.nodeId}  ${m.state}  unreachable${m.address ? ` at ${m.address}` : ""}${m.problem ? `: ${m.problem}` : ""}`);
       if (!m.version && !m.processes) continue;
       if (!m.processes) { console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}`); continue; }
       const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
-      const deployment = m.deployment ?? {};
-      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}${m.drain?.draining ? " (draining)" : ""}  ` +
-        `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}`);
+      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}${m.drain?.draining ? " (draining)" : ""}${catalog}`);
       console.log(`  processes: ${processes.join(", ") || "none"}`);
       continue;
     }
     if (!m.processes) { console.log(`${m.nodeId}  ${m.state}  coworkerd ${m.version?.server ?? "?"}${ageText}`); continue; }
     const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
-    const deployment = m.deployment ?? {};
-    console.log(`${m.nodeId}  ${m.state}${m.drain?.draining ? " (draining)" : ""}  coworkerd ${m.version?.server ?? "?"}  ` +
-      `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}${ageText}`);
+    console.log(`${m.nodeId}  ${m.state}${m.drain?.draining ? " (draining)" : ""}  coworkerd ${m.version?.server ?? "?"}${catalog}${ageText}`);
     console.log(`  processes: ${processes.join(", ") || "none"}`);
   }
 }
@@ -1082,7 +1130,11 @@ function quotaFields(list = []) {
   for (const item of list) {
     const match = /^([A-Za-z]+)=([0-9]+)$/.exec(item);
     if (!match) throw usage(`--quota takes NAME=N (for example workers=10): ${item}`);
-    quotas[match[1]] = Number(match[2]);
+    const digits = match[2].replace(/^0+/, "");
+    if (!digits || digits.length > 20 || BigInt(digits) > 0xffffffffffffffffn)
+      throw usage("quota must be a positive unsigned 64-bit integer");
+    if (Object.hasOwn(quotas, match[1])) throw usage("duplicate quota " + match[1]);
+    quotas[match[1]] = JSON.rawJSON(digits);
   }
   return quotas;
 }
@@ -1124,10 +1176,22 @@ function tenantBody(options, creating) {
     throw usage("tenant update takes hostname, quota, default limit, outbound Worker or network grant options");
   return body;
 }
+// Keep integers beyond binary64's safe range as their original JSON tokens.
+// This also preserves large quotas in the pretty-printed --json response.
+function tenantCall(config, method, path, options) {
+  return call(config, method, path, { ...options, reviver(key, value, context) {
+    return typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)
+      ? JSON.rawJSON(context.source) : value;
+  } });
+}
+function numberToken(value) {
+  return JSON.isRawJSON(value) ? value.rawJSON : value;
+}
 function printTenant(tenant, extra = {}) {
-  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${v}`).join(" ");
-  console.log(`${tenant.name}  ${tenant.status}  created ${new Date(tenant.createdAtUnixMs).toISOString()}`);
-  console.log(`  hostnames: ${(tenant.hostnames ?? []).join(", ") || "none (path routes under * /" + tenant.name + "/ only)"}`);
+  const id = tenant.id ?? tenant.name;
+  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${numberToken(v)}`).join(" ");
+  console.log(`${id}  ${tenant.status}  created ${new Date(tenant.createdAtUnixMs).toISOString()}`);
+  console.log(`  hostnames: ${(tenant.hostnames ?? []).join(", ") || "none (path routes under * /" + id + "/ only)"}`);
   console.log(`  quotas: ${quotas}`);
   const limits = Object.entries(tenant.defaultLimits ?? {}).map(([k, v]) => `${k} ${v}`).join(", ");
   console.log(`  default limits: ${limits || "the nodes' own"}`);
@@ -1141,6 +1205,42 @@ function printTenant(tenant, extra = {}) {
   if (extra.usageLast24h) console.log(`  last 24 h: ${usageText(extra.usageLast24h)}`);
   if (tenant.deletion) console.log(`  deletion: ${JSON.stringify(tenant.deletion)}`);
 }
+// Plain output walks pages. JSON and explicitly paged commands return
+// one page, including its continuation. Validate before printing any row.
+async function listInventory(config, options, tenant) {
+  const kind = tenant ? "credential" : "tenant";
+  const path = tenant ? `${tenantPath(tenant)}/credentials` : "/v1/tenants";
+  const explicit = options.limit !== undefined || options.cursor !== undefined;
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) {
+    if (!/^[0-9]+$/.test(options.limit) || Number(options.limit) < 1 || Number(options.limit) > 1000)
+      throw usage("--limit takes an integer from 1 to 1000");
+    query.set("limit", options.limit);
+  }
+  const seen = new Set();
+  let cursor = options.cursor ?? "", printed = false;
+  do {
+    if (cursor) {
+      seen.add(cursor);
+      query.set("cursor", cursor);
+    }
+    const answer = (await tenantCall(config, "GET", path + (query.size ? "?" + query : ""))).json;
+    cursor = answer?.cursor;
+    if (typeof cursor !== "string" || seen.has(cursor)) throw new Failure(`invalid ${kind} list cursor`);
+    const rows = tenant ? answer.credentials : answer.tenants;
+    if (!Array.isArray(rows) || (tenant && (answer.tenant !== tenant || rows.some(c => c?.scope !== "tenant:" + tenant))))
+      throw new Failure(`invalid ${kind} list page`);
+    if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
+    for (const t of rows) {
+      if (tenant) printCredential(t);
+      else console.log(`${(t.id ?? t.name).padEnd(20)} ${t.status.padEnd(9)} ${(t.hostnames ?? []).join(",")}`);
+      printed = true;
+    }
+    if (explicit && cursor) console.log("next cursor: " + cursor);
+  } while (cursor && !explicit);
+  if (!printed && !cursor) console.log(tenant ? `tenant ${tenant}: no credentials` : "no tenants");
+}
+
 async function tenant(args) {
   const [operation, ...rest] = args;
   const spec = { hostname: "list", quota: "list", "default-cpu-ms": "value", "default-memory-mib": "value",
@@ -1148,47 +1248,51 @@ async function tenant(args) {
     "outbound-worker": "value", "outbound-entrypoint": "value", "outbound-params-file": "value", "no-outbound": "flag",
     "private-network": "flag", "no-private-network": "flag" };
   if (!["create", "list", "get", "update", "delete"].includes(operation)) throw usage("tenant create|list|get|update|delete");
+  if (operation === "create") spec.note = "value";
+  if (operation === "list") Object.assign(spec, { limit: "value", cursor: "value" });
   const { options, positional } = parse(rest, spec);
   const config = loadConfig();
   if (operation === "list") {
     if (positional.length) throw usage("tenant list takes no arguments");
-    const answer = (await call(config, "GET", "/v1/tenants")).json;
-    if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
-    if (!answer.tenants.length) console.log("no tenants");
-    for (const t of answer.tenants) console.log(`${t.name.padEnd(20)} ${t.status.padEnd(9)} ${(t.hostnames ?? []).join(",")}`);
-    return;
+    return listInventory(config, options);
   }
-  if (positional.length !== 1 || !NAME.test(positional[0])) throw usage(`tenant ${operation} takes the tenant's name ([a-z0-9][a-z0-9-]{0,62})`);
-  const [name] = positional;
   if (operation === "create") {
-    const answer = (await call(config, "POST", "/v1/tenants", { body: JSON.stringify({ name, ...tenantBody(options, true) }),
-      headers: { "content-type": "application/json" } })).json;
+    if (positional.length > 1) throw usage("tenant create takes at most one id");
+    const id = positional.length ? checkTenantId(positional[0]) : undefined;
+    // A plain supplied id still works with a pre-cutover /v1 server.
+    const identity = options.note === undefined ? { name: id } : { id, note: options.note };
+    const answer = (await tenantCall(config, "POST", "/v1/tenants", {
+      body: JSON.stringify({ ...identity, ...tenantBody(options, true) }),
+      headers: { "content-type": "application/json" }, expect: [200, 201] })).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
+    const assigned = checkTenantId(answer.tenant.id ?? answer.tenant.name);
     printTenant(answer.tenant);
-    console.log(`  next: cowctl credential create --tenant ${name} (its credential, printed once)`);
+    console.log(`  next: cowctl credential create --tenant ${assigned} (its credential, printed once)`);
     return;
   }
+  if (positional.length !== 1) throw usage(`tenant ${operation} takes one tenant id`);
+  const id = checkTenantId(positional[0], { allowSystem: operation === "get" });
   if (operation === "get") {
-    const answer = (await call(config, "GET", tenantPath(name))).json;
+    const answer = (await tenantCall(config, "GET", tenantPath(id))).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
     printTenant(answer.tenant, answer);
     return;
   }
   if (operation === "update") {
-    const answer = (await call(config, "PATCH", tenantPath(name), { body: JSON.stringify(tenantBody(options, false)),
+    const answer = (await tenantCall(config, "PATCH", tenantPath(id), { body: JSON.stringify(tenantBody(options, false)),
       headers: { "content-type": "application/json" } })).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
     printTenant(answer.tenant);
     return;
   }
   if (!options.yes) {
-    if (!process.stdin.isTTY) throw new Failure(`tenant delete removes tenant ${name} with every Worker, version, secret and credential: pass --yes to confirm`);
-    const typed = await prompt(`delete tenant ${name} and everything of it? type its name to confirm: `);
-    if (typed.trim() !== name) throw new Failure("not deleted");
+    if (!process.stdin.isTTY) throw new Failure(`tenant delete removes tenant ${id} with every Worker, version, secret and credential: pass --yes to confirm`);
+    const typed = await prompt(`delete tenant ${id} and everything of it? type its id to confirm: `);
+    if (typed.trim() !== id) throw new Failure("not deleted");
   }
-  const answer = (await call(config, "DELETE", tenantPath(name))).json;
+  const answer = (await tenantCall(config, "DELETE", tenantPath(id))).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
-  console.log(`tenant ${name} deleted`);
+  console.log(`tenant ${id} deleted`);
   for (const step of answer.steps ?? []) console.log(`  ${step.step}: ${JSON.stringify(step.result)}`);
 }
 function durationMs(text) {
@@ -1196,10 +1300,24 @@ function durationMs(text) {
   if (!match) throw usage(`--expires-in takes 30d, 12h, 90m or 600s: ${text}`);
   return Number(match[1]) * { s: 1e3, m: 6e4, h: 3.6e6, d: 8.64e7 }[match[2]];
 }
+function credentialTime(timestamp) {
+  const value = numberToken(timestamp);
+  const date = new Date(Number(value));
+  return Number.isNaN(date.getTime()) ? `${value} ms since the Unix epoch` : date.toISOString();
+}
+
+function printCredential(c) {
+  const state = c.revokedAtUnixMs ? `revoked ${credentialTime(c.revokedAtUnixMs)}`
+    : c.expiresAtUnixMs ? `expires ${credentialTime(c.expiresAtUnixMs)}` : "no expiry";
+  console.log(`${c.keyId}  ${c.scope}  created ${credentialTime(c.createdAtUnixMs)}  ${state}${c.description ? `  ${c.description}` : ""}`);
+}
+
 async function credential(args) {
   const [operation, ...rest] = args;
   if (!["create", "list", "revoke"].includes(operation)) throw usage("credential create|list|revoke <keyId>");
-  const { options, positional } = parse(rest, { tenant: "value", description: "value", "expires-in": "value", json: "flag" });
+  const spec = { tenant: "value", description: "value", "expires-in": "value", json: "flag" };
+  if (operation === "list") Object.assign(spec, { limit: "value", cursor: "value" });
+  const { options, positional } = parse(rest, spec);
   const config = loadConfig(), tenant = tenantOf(options, config);
   if (operation === "create") {
     if (positional.length) throw usage("credential create takes no arguments");
@@ -1216,15 +1334,7 @@ async function credential(args) {
   }
   if (operation === "list") {
     if (positional.length) throw usage("credential list takes no arguments");
-    const answer = (await call(config, "GET", `${tenantPath(tenant)}/credentials`)).json;
-    if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
-    if (!answer.credentials.length) console.log(`tenant ${tenant}: no credentials`);
-    for (const c of answer.credentials) {
-      const state = c.revokedAtUnixMs ? `revoked ${new Date(c.revokedAtUnixMs).toISOString()}`
-        : c.expiresAtUnixMs ? `expires ${new Date(c.expiresAtUnixMs).toISOString()}` : "no expiry";
-      console.log(`${c.keyId}  ${c.scope}  created ${new Date(c.createdAtUnixMs).toISOString()}  ${state}${c.description ? `  ${c.description}` : ""}`);
-    }
-    return;
+    return listInventory(config, options, tenant);
   }
   if (positional.length !== 1 || !/^[0-9a-f]{16}$/.test(positional[0])) throw usage("credential revoke takes the key id (16 hex characters)");
   const answer = (await call(config, "DELETE", `${tenantPath(tenant)}/credentials/${positional[0]}`)).json;
@@ -1263,8 +1373,12 @@ async function node(args) {
   }
 }
 function usageText(row) {
-  return `${row.requests} requests, ${Number(row.cpuMs).toFixed(1)} CPU ms, ${row.egressBytes} egress bytes, ${row.logLines} log lines, ` +
-    `${(Number(row.isolateMs) / 1000).toFixed(1)} isolate-seconds`;
+  if (row.unavailable === true) return "unavailable";
+  if (row.complete === true && row.requests == null) return "no recorded hours";
+  return `${numberToken(row.requests)} requests, ${Number(numberToken(row.cpuMs)).toFixed(1)} CPU ms, ` +
+    `${numberToken(row.egressBytes)} egress bytes, ${numberToken(row.logLines)} log lines, ` +
+    `${(Number(numberToken(row.isolateMs)) / 1000).toFixed(1)} isolate-seconds` +
+    (row.complete === false ? " (incomplete)" : "");
 }
 async function usage_(args) {
   const { options, positional } = parse(args, { tenant: "value", all: "flag", since: "value", until: "value", json: "flag" });
@@ -1272,8 +1386,15 @@ async function usage_(args) {
   const config = loadConfig();
   const to = options.until ? sinceOf(options.until) : Date.now(), from = sinceOf(options.since ?? "24h");
   const query = `from=${Math.floor(from)}&to=${Math.ceil(to)}&by=hour`;
-  const all = options.all, tenant = all ? null : tenantOf(options, config);
-  const answer = (await call(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
+  const all = options.all, tenant = all ? null : tenantOf(options, config, { allowSystem: true });
+  let answer;
+  try {
+    answer = (await tenantCall(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
+  } catch (error) {
+    if (all && error.status === 422 && error.code === "USAGE_TENANT_REQUIRED")
+      throw new Failure(`${error.message}\nUse cowctl usage --tenant <id> for each tenant.`);
+    throw error;
+  }
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   console.log(`${all ? "every tenant" : `tenant ${tenant}`}, ${new Date(answer.from).toISOString()} to ${new Date(answer.to).toISOString()} ` +
     `(${answer.nodes.length} node${answer.nodes.length === 1 ? "" : "s"})`);
@@ -1326,7 +1447,8 @@ async function main(argv) {
   await run(args);
   return 0;
 }
-main(process.argv.slice(2)).then(code => process.exit(code), error => {
+// Let Node drain pending pipe writes before a successful exit.
+main(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => {
   if (error instanceof Failure) {
     console.error(`cowctl ${process.argv[2] ?? ""}: ${error.message}`.replace(/^cowctl\s+: /, "cowctl: "));
     process.exit(error.exitCode);

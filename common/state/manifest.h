@@ -65,6 +65,9 @@ std::string databaseRootId(std::string_view namespaceId);
 struct DatabaseEntry: ManifestNamespace {
   std::optional<RestoreIntent> restore;  // required exactly while restoring
   std::optional<RestoreIntent> restoreReceipt;  // retained while the restored destination is active
+  // Exactly with restoreReceipt: the header time of the destination's first
+  // file. A time request below it for this database is refused (§4.1).
+  std::optional<uint64_t> restoredAtUnixMs;
   bool operator==(const DatabaseEntry&) const = default;
 };
 struct ManifestQuotas: TenantQuotas {
@@ -82,7 +85,7 @@ struct HostnamePair {
 struct Manifest {
   std::string tenantId, status;
   std::optional<std::string> note;
-  uint64_t revision, generation, createdAtUnixMs, updatedAtUnixMs;
+  uint64_t revision, createdAtUnixMs, updatedAtUnixMs;
   std::string writer;  // same 16 lowercase hex digits as ChangeKey::writer (§7.1)
   ComputationId computation;  // fresh per computation, stable across retries of its bytes
   ManifestQuotas quotas;
@@ -112,7 +115,10 @@ enum class ManifestError { TOO_LARGE, SECRETS, SECRET_BYTES, VERSIONS, ROUTES, I
 // Use validateContent below to do the verification with a byte reader.
 std::optional<ManifestError> validate(const Manifest&, ManifestLimits,
     const std::function<bool(const CodeKey&)>& existsBelowTenant);
+std::variant<std::string, ManifestError> tryEncodeManifest(const Manifest&, ManifestLimits);
 std::string encodeManifest(const Manifest&, ManifestLimits);
+// For reporting an encoded-size refusal. Does not authorize a write.
+uint64_t encodedManifestSize(const Manifest&);
 Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision);
 // The default read budget is 8 MiB. Keep it large enough for retained
 // history, even when the admission limit for new revisions is lowered.

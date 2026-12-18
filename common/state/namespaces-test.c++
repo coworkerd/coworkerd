@@ -726,13 +726,24 @@ void lateArrivals(kj::WaitScope& wait) {
   auto pending = delayed(true);
   auto completing = delayed(false);
   check(!pending.poll(wait) && !completing.poll(wait), "early upload delivery");
+  auto write = logKey(id, 3);
   b.hook = [&](auto event) {
     if (event == "list uploads") b.uploads.emplace(name, "finishing");
+    if (event == "list objects") {
+      // The sole page is already sampled. Deliver a small PUT before
+      // the sweeper can retire the registration.
+      check(b.objects.empty() && b.records.contains(registrationKey) && b.records.contains(markKey),
+          "missed the final listing before retirement");
+      b.objects.insert(write);
+    }
   };
   b.now = retireAt;
   sweepNamespace(store, deletion, retireAt, keep).wait(wait);
   b.hook = nullptr;
   check(b.records.empty() && b.uploads.contains({name, "finishing"}), "lost pending completion");
+  check(b.objects.contains(write) && !recurring(store, wait, id, write, retireAt, retireAt + 50) &&
+      recurring(store, wait, id, write, retireAt, retireAt + 51) && b.objects.empty(),
+      "late PUT missed recurring cleanup after retirement");
   completion.fulfiller->fulfill();
   completing.wait(wait);
   for (bool uploadOnly: {false, true}) {
@@ -1156,12 +1167,26 @@ struct Creator {
   }
 };
 
-void schedules(kj::WaitScope& wait) {
-  std::string order = "AAABBBDDDD";
-  unsigned total = 0, lateTerms = 0;
+// In the second family a remote candidate gets no local deletion notice.
+// Its second check must discover deletion from the store. A small PUT
+// and completion of an existing upload can arrive in either order.
+void schedules(kj::WaitScope& wait, bool writes) {
+  std::string order = writes ? "AAACDDDDW" : "AAABBBDDDD";
+  unsigned total = 0, lateTerms = 0, lateWrites = 0, afterAbort = 0;
   do {
     State s;
-    Store store(s);
+    Store store(s), remote(s);
+    Upload upload{logKey(id, 3), "waiting"};
+    if (writes) {
+      s.bucket.uploads.insert(upload);
+      s.bucket.uploads.emplace(logKey(id, 4), "unfinished");
+      s.bucket.objects.insert(logKey(other));
+      s.bucket.hook = [&](auto event) {
+        if (event == "release" || event == "retire registration") {
+          check(s.empty() && s.bucket.uploads.empty(), "released name or retired before purge");
+        }
+      };
+    }
     Creator a, b;
     Registration replacement{fresh, "tenant", original.kind, 1024, 101};
     auto mark = kj::newPromiseAndFulfiller<void>();
@@ -1171,7 +1196,14 @@ void schedules(kj::WaitScope& wait) {
     unsigned phase = 0;
     std::optional<kj::Promise<void>> deleting;
     for (char action: order) {
-      if (action == 'A') a.step(store, wait);
+      if (action == 'A') a.step(writes ? remote : store, wait);
+      if (action == 'W') s.bucket.objects.insert(logKey(id));
+      if (action == 'C') {
+        bool completed = s.bucket.uploads.erase(upload);
+        check(completed == (phase < 3), "completion after abort or premature abort");
+        if (completed) s.bucket.objects.insert(upload.first);
+        else ++afterAbort;
+      }
       if (action == 'B') b.step(store, wait);
       if (action != 'D') continue;
       switch (++phase) {
@@ -1188,14 +1220,18 @@ void schedules(kj::WaitScope& wait) {
           deleting->wait(wait);
           store.beforePurge = nullptr;
           check(s.mapping.empty() && s.empty(), "purge and release");
-          check(store.registerOnce(replacement).wait(wait), "replacement registration lost");
+          // Force a collision with the retained id before the fresh draw.
+          store.draws.push_back(id);
+          check(createNamespace(store, "tenant", original.kind, 1024, 101).wait(wait) == replacement,
+              "reused a deleted namespace id");
           s.mapping = fresh;  // same display name, new registered id
           check(createNamespaceTerm(store, fresh, "tenant", [&]() -> kj::Promise<bool> {
             co_return s.bucket.objects.insert(termKey(fresh)).second;
           }).wait(wait), "unregistered replacement term");
           break;
         case 4:
-          late(s);
+          if (writes) s.bucket.now = retireAt;
+          else late(s);
           sweepNamespace(store, deletion, retireAt, keep).wait(wait);
           check(s.empty() && s.bucket.uploads.empty(), "missed late writes");
           break;
@@ -1210,11 +1246,25 @@ void schedules(kj::WaitScope& wait) {
       check(!recurring(store, wait, id, termKey(id), 63000, 63050) &&
           recurring(store, wait, id, termKey(id), 63000, 63051), "late term handoff failed");
     }
-    check(s.empty(), "uncollected late term");
+    if (writes) {
+      check(s.bucket.objects.contains(logKey(other)), "purged adjacent namespace");
+      if (s.bucket.objects.contains(logKey(id))) {
+        ++lateWrites;
+        check(recurring(store, wait, id, logKey(id), 63000, 63051), "late log handoff failed");
+      }
+    }
+    check(s.empty(), "uncollected late term or log");
     ++total;
   } while (std::next_permutation(order.begin(), order.end()));
-  check(total == 4200 && lateTerms == 444, "incomplete order enumeration");
-  std::cout << total << " schedules, " << lateTerms << " late terms swept\n";
+  if (writes) {
+    check(total == 2520 && lateTerms == 144 && lateWrites == 504 && afterAbort == 1008,
+        "incomplete late write orders");
+  } else {
+    check(total == 4200 && lateTerms == 444, "incomplete order enumeration");
+  }
+  std::cout << total << " schedules, " << lateTerms << " late terms swept";
+  if (writes) std::cout << ", " << lateWrites << " late logs swept, " << afterAbort << " completions after abort";
+  std::cout << '\n';
 }
 
 void orphanRules(kj::WaitScope& wait) {
@@ -1336,7 +1386,8 @@ int main() try {
   rejectedContinuation(wait);
   repeatedCursors(wait);
   deletionOrder(wait);
-  schedules(wait);
+  schedules(wait, false);
+  schedules(wait, true);
   return 0;
 } catch (const kj::Exception& e) {
   std::cerr << e.getDescription().cStr() << '\n';

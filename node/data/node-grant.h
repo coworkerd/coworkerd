@@ -1,0 +1,242 @@
+#pragma once
+
+#include "alarm-hints.h"
+#include "bucket-members.h"
+#include "partner-links.h"
+#include "data-hooks.h"
+#include "restore-grant.h"
+#include "../catalog/namespace-owner.h"
+
+namespace coworkerd::data {
+
+struct Handover;
+class OwnerRestart;
+struct NodeFinish;
+struct NodeOpen;
+struct OpenedDatabase;
+struct NodeImage;
+struct FacetHandle;
+struct ObjectSizeHooks;
+class LocalDatabase;
+
+// Use the node-wide registry shared with NamespaceDispatch. The caller
+// supplies its process fence. Only the node can prove a candidate's
+// locator. Isolated tests may delay that proof or the conditional PUT.
+struct NodeClaim {
+  std::shared_ptr<NamespaceRevocations> revocations;
+  std::function<bool(const TermRecord&)> fenced;
+  std::function<kj::Promise<void>()> waitToDispatch = {};
+  std::function<kj::Promise<void>(const TermRecord&)> afterCreate = {};
+  std::function<kj::Promise<void>(const AlarmLocator&)> beforeLocator = {};
+
+  std::function<void(const TermRecord&, bool)> sending = {};
+  // A route's successor and partners must use the same complete view.
+  // The term module repeats that read immediately before a fresh PUT.
+  std::optional<std::vector<Member>> selection = {};
+  TermChecks checks() const;
+};
+
+// A single acquisition, including retries of its original proposal. Resolve
+// through the node's dispatch before choosing a tenant. The shared reader
+// observes deletion even during a conditional create or before the first pin.
+class NodeGrant {
+public:
+  static kj::Promise<std::unique_ptr<NodeGrant>> resolve(std::shared_ptr<NodeControl> node, Shard shard,
+      Member local, ObjectStore& objects, std::function<bool()> eligible) {
+    KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible(), "inactive shard registration");
+    auto result = co_await node->dispatch.resolve(shard.namespaceId);
+    auto owner = std::get_if<catalog::NamespaceOwner>(&result);
+    bool current = owner && owner->owns(shard) && co_await node->dispatch.current(*owner);
+    KJ_REQUIRE(current && !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
+        "no current tenant for this shard");
+    co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
+        std::move(local), objects, std::move(eligible), std::move(owner->registration)));
+  }
+  static std::unique_ptr<NodeGrant> forRestore(std::shared_ptr<NodeControl> node, Member local,
+      ObjectStore& objects, std::function<bool()> eligible, std::shared_ptr<RestoreGrant> restore) {
+    KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible() &&
+        !node->retirements.seen(local.nodeId) && restore && restore->current(), "expired restore registration");
+    auto result = std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), restore->shard(),
+        std::move(local), objects, std::move(eligible), restore->record));
+    result->restore = std::move(restore);
+    return result;
+  }
+
+  KJ_DISALLOW_COPY_AND_MOVE(NodeGrant);
+
+  std::shared_ptr<NodeUploadBudget> uploadBudget() const { return node->uploads; }
+  std::shared_ptr<const OwnerInventory> retainedOwners() const { return node->retained; }
+  // The immutable startup inventory cannot tell the size binding
+  // which databases still need a local history after handover.
+  bool needsLocalSize(const Database& db) const {
+    return !node->retained || node->pendingSizes.contains(databasePrefix(db));
+  }
+  state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
+  const state::NamespaceRegistration& registration() const { return record; }
+  bool restoring() const { return bool(restore); }
+  bool live() const {
+    return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible() &&
+        (!restore || restore->current());
+  }
+
+  BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
+    checks.retirements = node->retirements;
+    if (!checks.retired) {
+      checks.retired = [this](std::string id) -> kj::Promise<bool> {
+        co_return (co_await readRetirement(objects, std::move(id), node->peers.bucket().format)).has_value();
+      };
+    }
+    checks.live = [this, operation = std::move(checks.live)] {
+      return live() && (!operation || operation());
+    };
+    checks.fenced = [this, external = std::move(checks.fenced)](const TermRecord& claim) {
+      return stopped(claim) || !external || external(claim);
+    };
+    checks.marker = [this] { return node->peers.check(local); };
+    checks.active = [this]() -> kj::Promise<bool> {
+      if (restore) co_return co_await restore->confirm() && live();
+      if (!co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId)) co_return false;
+      auto result = co_await node->dispatch.resolve(shard.namespaceId);
+      auto owner = std::get_if<catalog::NamespaceOwner>(&result);
+      co_return owner && owner->registration == record && owner->owns(shard) &&
+          co_await node->dispatch.current(*owner) && live();
+    };
+    checks.grant = [this](TermChecks::Attempt attempt) {
+      if (restore) return restore->create(std::move(attempt));
+      return node->dispatch.createTerm(shard, record.tenantId, std::move(attempt));
+    };
+    return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
+  }
+
+  // Only after stopping the old stream and settling outstanding I/O.
+  // A snapshot proves what was held. It grants no right to publish.
+  kj::Promise<Handover> handover(TermRecord previous) const;
+  kj::Promise<void> settlePreviousWriters(TermRecord previous) const;
+
+  // Keep the paged partner round and the due-hint sink on CONTROL.
+  kj::Promise<Takeover> acquire(BucketMembers&, NodeClaim, NodeFinish, TermRecord, PartnerPolicy = {});
+
+  // The same proposal (including its original nonce) survives retries.
+  // The term module decides whether it may be created or only read back.
+  // Do not expose OPEN to the caller before the namespace pin succeeds.
+  kj::Promise<Takeover> acquire(BucketMembers& members, NodeClaim claim, TermPartners& partners,
+      TermRecord proposal, DatabaseSink markDue, PartnerPolicy policy = {}) {
+    return attempt(members, std::move(claim), partners, std::move(proposal), std::move(markDue), {}, policy);
+  }
+
+private:
+  friend class OwnerRestart;
+  // Only OwnerRestart can supply a prior position. Keep that evidence
+  // private across both the transport and the term round.
+  kj::Promise<Takeover> attempt(BucketMembers&, NodeClaim, NodeFinish, TermRecord,
+      std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy);
+  kj::Promise<Takeover> attempt(BucketMembers& members, NodeClaim claim, TermPartners& partners,
+      TermRecord proposal, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy policy) {
+    KJ_REQUIRE(proposal.shard == shard && proposal.owner == local && live(), "unrelated term candidate");
+    auto checks = claim.checks();
+    // Only the partner-change path may advance an uninterrupted OPEN.
+    checks.live = [this, &proposal, check = std::move(checks.live)] {
+      return canAcquire(proposal) && (!check || check());
+    };
+    KJ_REQUIRE(canAcquire(proposal), "shard already held");
+    bindLocator(checks, claim, proposal);
+    auto store = terms(members.bind(shard, std::move(checks)));
+    std::vector<Member> view;
+    if (claim.selection) view = std::move(*claim.selection);
+    else view = co_await members.read(shard);
+    node->beginTakeover(local);
+    auto result = co_await takeOver(store, partners, proposal, std::move(view),
+        std::move(markDue), uploadedSoleTerm, policy);
+    if (result.status == Takeover::OPEN) {
+      auto current = [&] { return !store.fenced(proposal); };
+      if (!co_await adopt({WRITE_GENERATION, proposal.number}, current,
+          [&] { rememberOpen(proposal, uploadedSoleTerm); })) result.status = Takeover::SUPERSEDED;
+    }
+    if (node->waits) {
+      if (result.lastOpen) node->waits->observeTakeover(store.lastOpen(result.lastOpen), result);
+      else node->waits->observeFirstTerm(shard, result);
+    }
+    co_return result;
+  }
+
+public:
+  void follow(PartnerLinks& links, std::vector<Member> complete) const {
+    KJ_REQUIRE(live());
+    links.follow(node->peers, std::move(complete));
+  }
+
+  // Only for a verified OPEN. Recheck the same registration and local
+  // authority synchronously at the pin and again before giving it out.
+  kj::Promise<bool> adopt(Term term, std::function<bool()> open, std::function<void()> install = {}) {
+    KJ_REQUIRE(bool(open));
+    auto allowed = [&] { return live() && open(); };
+    if (restore) {
+      // This grant pins only the pending copy. Ordinary admission obtains
+      // the normal dispatch pin after observing the exact activation.
+      if (!install || !(co_await restore->confirm()) || !allowed() ||
+          node->revocations->isRevoked(shard, term)) co_return false;
+      install();
+      co_return true;
+    }
+    auto result = co_await node->dispatch.adopt(shard, term, allowed);
+    auto owner = std::get_if<catalog::NamespaceOwner>(&result);
+    if (!owner) co_return false;
+    if (owner->registration != record || !node->tenants.isCurrent(owner->tenant) || !allowed()) {
+      release(term);
+      co_return false;
+    }
+    // No turn between the last eligibility check and publication to
+    // CONTROL. A cancelled waiter cannot leave a pin with the old holder.
+    if (install) install();
+    co_return true;
+  }
+
+  kj::Promise<int64_t> copyRestore(RestoreWorkers&, Term);
+  kj::Promise<void> scanAlarmHints(Term term);
+  kj::Promise<void> openDatabase(NodeOpen request);
+  // Historical evidence of an answered ATTACH, never a fresh route
+  // grant or proof that the child has returned any SQL result.
+  kj::Promise<void> writerAttached(Database db, Term term);
+  kj::Promise<uint64_t> drainWriter(Database db, Term term,
+      std::shared_ptr<const WriterOpening> expected = {});
+  // A cold sibling uses the same slot and cut but has no prepare callback.
+  kj::Promise<OpenedDatabase> measureDatabase(NodeOpen request);
+  // Keep the local inventory, reservations and cold ledger on CONTROL.
+  // The caller supplies its unique local slot and serializes binding
+  // changes and settlements with ObjectSize.
+  using LocalSlot = std::function<std::shared_ptr<LocalDatabase>(const Database&)>;
+  ObjectSizeHooks sizeHooks(const NodeImage&, ObjectSizeHooks, LocalSlot, uint32_t emptyPageSize) const;
+  kj::Promise<DatabaseSize> measureSibling(std::shared_ptr<const WriterOpening>, Database);
+  kj::Promise<void> openFacet(std::shared_ptr<const WriterOpening> parent,
+      std::shared_ptr<const FacetHandle> handle);
+  void release(Term term);
+
+private:
+  kj::Promise<DatabaseSize> measureSize(Database, Term, LocalSlot, uint32_t emptyPageSize,
+      std::function<bool()> allowed);
+  friend class NodeFinishReceiver;
+  friend struct RetainedPublisher;
+  friend class NodePartners;
+  void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
+      std::function<void()> displaced = {}) const;
+  bool canAcquire(const TermRecord&) const;
+  bool stopped(const TermRecord&) const;
+  void rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom);
+  kj::Promise<OpenedDatabase> joinOpening(NodeOpen request);
+  kj::Promise<OpenedDatabase> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);
+
+  NodeGrant(std::shared_ptr<NodeControl> node, Shard shard, Member local, ObjectStore& objects,
+      std::function<bool()> eligible, state::NamespaceRegistration record)
+      : node(std::move(node)), shard(std::move(shard)), local(std::move(local)), objects(objects),
+        eligible(std::move(eligible)), record(std::move(record)) {}
+
+  std::shared_ptr<NodeControl> node;
+  Shard shard;
+  Member local;
+  ObjectStore& objects;
+  std::function<bool()> eligible;
+  state::NamespaceRegistration record;
+  std::shared_ptr<RestoreGrant> restore;
+};
+
+}  // namespace coworkerd::data

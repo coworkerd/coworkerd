@@ -271,9 +271,10 @@ export async function websocketAcceptingCpuLimit(cluster) {
     });
     return new Response(null, {status: 101, webSocket: client});
   } };`);
-  await cluster.api(`${tenant.path}/workers/worker`, {
+  const { change } = await cluster.api(`${tenant.path}/workers/worker`, {
     token: tenant.token, method: 'PATCH', body: {limits: {cpuMs: 1000}},
   });
+  await cluster.waitForChange(tenant.path, change);
   const workerId = `${tenant.name}/worker`;
   const path = `/${workerId}`;
   await eventually('the socket Worker and its CPU limit are ready', async () => {

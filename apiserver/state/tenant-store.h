@@ -98,6 +98,9 @@ public:
   static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
 
   virtual ~TenantStorage() = default;
+  // The same per-object bound used by read(). The tenant mark and
+  // subsequent purge releases must fit it even if the write limit fell.
+  virtual uint64_t manifestReadBudget() const = 0;
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
   virtual kj::Promise<void> checkWriter() = 0;
@@ -124,7 +127,11 @@ public:
   virtual kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey) = 0;
   // Validate quotas and return the complete deterministic encoding, writer
   // identity included. Check the actual stored bytes after an ambiguous PUT.
-  virtual std::string encode(const state::Manifest&, state::ManifestLimits) const = 0;
+  // The default uses the same complete manifest and typed quota errors as the tool.
+  virtual std::string encode(const state::Manifest&, state::ManifestLimits) const;
+  // A storage failure without isWriteOutcomeUnknown means this call
+  // could not commit. Mark ambiguous dispatches, including a lost reply.
+  // Such a failure on a retry cannot settle an earlier dispatch.
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
 };
@@ -206,21 +213,40 @@ public:
   // permits neither removal nor success. After verification, finish the
   // claims, update current and append the change entry before reporting
   // success.
-  // Across restart the next write repairs claims and nodes recheck state.
+  // Compute edits without side effects. The input may contain pending
+  // hostname pairs. Tenant deletion withdraws them directly. Otherwise
+  // repair them and recompute the edit from a fresh read.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, ConditionalEdit, std::optional<Publication>& attempt);
   // For NamespaceStore::removeFromManifest only after §9 step 4 has
   // purged data and aborted unfinished uploads. The caller owns that
   // proof. A deletion mark alone is insufficient. Release just this id
-  // while still deleting. Keep attempt for retries of this release only.
+  // while the entry or its tenant is deleting. Keep attempt for retries
+  // of this release only.
   kj::Promise<CommitResult> removeAfterPurge(state::NamespaceRegistration completed,
       std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
 
 private:
+  // A live restore receipt can outlast the writer that committed it.
+  // Publish it through this writer's sequence without another edit.
+  friend class BucketRestore;
+  template <typename> friend class BucketNamespaces;
+  kj::Promise<void> publishReceipt(const state::Manifest&, state::Change&, state::ChangeKey&);
+  // §6.2 is also called from the ordinary writer's repair pass. Only
+  // its exact pair operation may bypass that pass, never a general Edit.
+  template <typename> friend class BucketClaims;
+  struct PairChange {
+    std::optional<state::Claim> before, after;
+  };
+  kj::Promise<std::variant<bool, LateRevision>> changePair(
+      const PairChange&, std::optional<Publication>& attempt);
+  state::ChangeStore& claimLog(TenantStorage&, state::ClaimStore&) const;
   struct State;
   std::unique_ptr<State> state;
 };
+
+class RevisionPrune;
 
 // Implemented in tenant-maintenance.c++ (T8M) with its own private state.
 // Neither module needs to link the other in order to test its operations.
@@ -234,6 +260,8 @@ public:
   // Confirm the preceding one is gone before the next delete. No unordered
   // batch and no writer-side cleanup after failed confirmation.
   kj::Promise<void> prune(std::string tenantId, uint64_t keep);
+  // One listing page and at most limit removals. True ends the pass.
+  kj::Promise<bool> prunePage(RevisionPrune&, uint32_t limit);
   // Administrative pages only. Filter deleted registrations. Restore hints
   // from facts. Return the next continuation, empty at the end.
   kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
@@ -246,7 +274,23 @@ public:
   // empty data prefix and no retained reference, in order.
   // Measure from the start of the age check using monotonicMs. If outside
   // sweepWindowMs restart this candidate. Send the mark once and follow §9.
-  kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit);
+  // A driver can isolate the publication stream for each candidate while
+  // keeping the observations of other registrations in this job.
+  using OrphanRunner = std::function<kj::Promise<bool>(std::string, state::OrphanSweep&,
+      state::OrphanChecks&, uint64_t ageMs, uint64_t windowMs)>;
+  kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit,
+      OrphanRunner run = {});
+  // Release the pass graph and guard independently of orphan evidence.
+  void endSweep(const std::string& tenantId);
+  size_t openSweeps() const;
+  // A driver can admit one registration from the same listing at a
+  // time, keeping a slow page from consuming the whole step budget.
+  kj::Promise<void> sweepRegistration(std::string tenantId, std::string namespaceId, OrphanRunner);
+  // Reconciliation never owns more ids than the observation table.
+  // Retry one exact read per step. False means another read is due.
+  bool noteInterruption(const std::string& namespaceId);
+  std::vector<std::string> interruptedOrphans() const;
+  kj::Promise<bool> reconcileOrphan(std::string namespaceId);
 
 private:
   struct State;

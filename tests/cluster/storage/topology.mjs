@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 export const rustfsImage = 'rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c';
 export const seaweedImage = 'chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d';
-const clientImage = 'node:22-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6';
+export const clientImage = 'node:22-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6';
 const assets = fileURLToPath(new URL('.', import.meta.url));
 export const storeHosts = ['storage', 'rustfs-2', 'rustfs-3', 'rustfs-4'];
 export const productGateways = {

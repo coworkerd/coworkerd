@@ -6,13 +6,16 @@
       "Effect": "Allow",
       "Action": ["s3:GetObject"],
       "Resource": [
-        "arn:aws:s3:::coworkerd/cluster/format/*",
-        "arn:aws:s3:::coworkerd/cluster/tenants/*",
+        "arn:aws:s3:::coworkerd/cluster/bucket",
+        "arn:aws:s3:::coworkerd/cluster/format/1",
+        "arn:aws:s3:::coworkerd/cluster/format/do-root-1",
+        "arn:aws:s3:::coworkerd/cluster/features/*",
+        "arn:aws:s3:::coworkerd/cluster/changes/*",
+        "arn:aws:s3:::coworkerd/cluster/retired-nodes/*",
+        "arn:aws:s3:::coworkerd/tenant-ids/*",
+        "arn:aws:s3:::coworkerd/namespaces/*",
+        "arn:aws:s3:::coworkerd/hostnames/*",
         "arn:aws:s3:::coworkerd/tenants/*",
-        "arn:aws:s3:::coworkerd/definitions/*",
-        "arn:aws:s3:::coworkerd/packages/*",
-        "arn:aws:s3:::coworkerd/modules/*",
-        "arn:aws:s3:::coworkerd/bundles/*",
         "arn:aws:s3:::coworkerd/members/*",
         "arn:aws:s3:::coworkerd/do/*",
         "arn:aws:s3:::coworkerd/nodes/*"
@@ -25,7 +28,7 @@
       "Resource": ["arn:aws:s3:::coworkerd"],
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["members/*", "cluster/tenants/*", "tenants/*", "do/*", "nodes/*", "alarm-wake/by-owner/*"]
+          "s3:prefix": ["members/*", "cluster/features/*", "cluster/changes/*", "hostnames/*", "tenants/*", "do/*", "nodes/*", "alarm-wake/by-owner/*"]
         }
       }
     },

@@ -2,6 +2,7 @@
 #include "state/keys.h"
 
 #include <kj/debug.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 #include <sys/socket.h>
@@ -69,13 +70,6 @@ std::string encode(const std::string& value) {
   }
   return result;
 }
-bool contentKey(const std::string& key) {
-  return (key.starts_with("bundles/") || key.starts_with("definitions/") ||
-      key.starts_with("modules/") || key.starts_with("packages/")) &&
-      key.find("..") == std::string::npos && std::all_of(key.begin(), key.end(), [](unsigned char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/';
-      });
-}
 bool stateSegment(std::string_view segment) {
   return !segment.empty() && segment != "." && segment != ".." &&
       std::all_of(segment.begin(), segment.end(), [](unsigned char c) {
@@ -133,7 +127,7 @@ bool ObjectStore::stateKey(const std::string& key, bool prefix) {
   }
 }
 bool ObjectStore::safeKey(const std::string& key) {
-  return key.empty() || contentKey(key) || stateKey(key, false);
+  return key.empty() || stateKey(key, false);
 }
 
 namespace {
@@ -230,6 +224,8 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
       tag.remove_prefix(1);
       requireStorage(!path.empty() && tag == path.back(), "mismatched result element");
       path.pop_back();
+      // Keys are read as sent only: SeaweedFS 4.48 answers an empty EncodingType, which names no encoding.
+      requireStorage(tag != "EncodingType" || trimXml(text).empty(), "unexpected encoded names");
       if (path.empty()) {
         requireStorage(trimXml(text).empty(), "unexpected result text");
         done = true;
@@ -258,7 +254,6 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
       if (name == "Upload" || name == "Contents" || name == "CommonPrefixes" || name == "IsTruncated" ||
           name == "NextContinuationToken" || name == "NextKeyMarker" || name == "NextUploadIdMarker")
         requireStorage(path.size() == 1, "nested listing entry");
-      requireStorage(name != "EncodingType", "unexpected encoded names");
       if (empty) visit(path.size(), path.back(), name, std::string_view{});
       else path.push_back(name);
     }
@@ -393,12 +388,6 @@ bool transientStoreStatus(unsigned status) {
   }
 }
 
-bool retryableWrite503(const ObjectResponse& response) {
-  if (response.status != 503) return false;
-  const auto code = errorCode(response.bytes);
-  return code == "SlowDown" || code == "ServiceUnavailable";
-}
-
 kj::Exception operationTimeout() {
   auto error = storageFailure(kj::Exception::Type::OVERLOADED, kj::str("object store request timeout (operation)"));
   error.setDetail(S3_REQUEST_DETAIL, kj::heapArray(kj::StringPtr("timed-out").asBytes()));
@@ -452,6 +441,10 @@ void failConflict(const std::string& description) {
 }
 bool isWriteConflict(const kj::Exception& error) { return error.getDetail(WRITE_CONFLICT_DETAIL) != kj::none; }
 
+std::string multipartInitiationId(const ObjectResponse& response, const std::string& bucket, const std::string& key) {
+  return uploadResult(response, "InitiateMultipartUploadResult", bucket, key, "UploadId");
+}
+
 std::string objectSha256(const std::string& bytes) {
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
@@ -484,11 +477,8 @@ void ListingProgress::advance(std::string_view nextKeyMarker, std::string_view n
   requireStorage((prior == START || prior == MULTIPART) && nextKeyMarker.empty() == nextUploadIdMarker.empty(),
       "invalid multipart listing progress");
   if (nextKeyMarker.empty()) return;
-  requireStorage(nextKeyMarker >= lastKey, "multipart listing key moved backwards");
-  // IDs within one key follow initiation time. Their byte order is immaterial.
-  if (nextKeyMarker != lastKey) {
-    lastKey = nextKeyMarker;
-  }
+  // The pair is an opaque cursor (durable-data-format.md section 12): only a pair seen before stops the scan, whatever
+  // order the pairs come in.
   auto marker = std::to_string(nextKeyMarker.size()) + ":" + std::string(nextKeyMarker);
   marker += nextUploadIdMarker;
   remember(marker);
@@ -586,6 +576,7 @@ ObjectStore::ObjectStore(ObjectStoreConfig config, kj::Network& network, kj::Tim
   ifMatchHeader = builder.add("If-Match");
   etagHeader = builder.add("ETag");
   lastModifiedHeader = builder.add("Last-Modified");
+  contentMd5Header = builder.add("Content-MD5");
   table = builder.build();
   KJ_REQUIRE(settings.timeoutMs > 0 && settings.connectTimeoutMs > 0 && settings.readTimeoutMs > 0 && settings.createTimeoutMs > 0,
       "object store timeouts must be positive");
@@ -695,17 +686,9 @@ kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint
       ++statistics.retries;
       continue;
     }
-    // A DELETE may already have taken effect after any failure, including a lost reply. A replay could remove
-    // a new value at the same key, for example a republished alarm marker or code object.
-    const bool retryable = read ? transientStoreStatus(response.status) : retryableWrite503(response);
-    if (call.method == kj::HttpMethod::DELETE || !retryable) co_return response;
-    if (!read && transientRetries == 0) {
-      // A delayed mutable overwrite could replace a newer value. Replay only when the key commits to these bytes.
-      const auto slash = call.key.find('/');
-      if (call.method != kj::HttpMethod::PUT || !call.sign || call.lane != ObjectStoreLane::SHARED ||
-          !contentKey(call.key) || call.key.size() - slash - 1 != 64 ||
-          std::string_view(call.key).substr(slash + 1) != objectSha256(call.bytes)) co_return response;
-    }
+    // Only reads can be replayed here. Conditional creates reconcile their
+    // own outcome, and the writer decides whether to issue a new write.
+    if (!read || !transientStoreStatus(response.status)) co_return response;
     if (deadline == kj::none) deadline = recoveryDeadline();
     if (!(co_await waitToRetryTransient(transientRetries, KJ_ASSERT_NONNULL(deadline)))) co_return response;
     if (response.status == 503) ++statistics.retries503;
@@ -807,6 +790,16 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
   headers.setPtr(kj::HttpHeaderId::HOST, host.c_str());
   if (call.ifNoneMatch) headers.setPtr(ifNoneMatchHeader, "*");
   if (!call.ifNoneMatchTag.empty()) headers.setPtr(ifNoneMatchHeader, call.ifNoneMatchTag.c_str());
+  std::string md5;
+  if (call.contentMd5) {
+    unsigned char digest[16];
+    unsigned int size = 0;
+    KJ_REQUIRE(EVP_Digest(bytes.data(), bytes.size(), digest, &size, EVP_md5(), nullptr) == 1 && size == 16,
+        "Content-MD5 failed");
+    md5.resize(4 * ((sizeof(digest) + 2) / 3));
+    EVP_EncodeBlock(reinterpret_cast<unsigned char*>(md5.data()), digest, sizeof(digest));
+    headers.setPtr(contentMd5Header, md5.c_str());
+  }
   std::string range;
   if (!call.ifMatchTag.empty()) {
     range = "bytes=" + std::to_string(call.rangeStart) + "-" + std::to_string(call.rangeEnd);
@@ -1161,11 +1154,13 @@ kj::Promise<bool> ObjectStore::abortMultipart(std::string key, std::string uploa
 }
 
 kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
-    std::string prefix, std::string keyMarker, std::string uploadIdMarker) {
+    std::string prefix, std::string keyMarker, std::string uploadIdMarker, uint32_t maxUploads) {
   KJ_REQUIRE(settings.backend == "s3" && stateKey(prefix, true), "expected S3 state prefix");
   KJ_REQUIRE(keyMarker.empty() == uploadIdMarker.empty() && (keyMarker.empty() || keyMarker.starts_with(prefix)),
       "multipart listing requires both markers within the prefix");
+  KJ_REQUIRE(maxUploads >= 1 && maxUploads <= 1000, "a multipart page holds 1 to 1000 uploads");
   Call call{kj::HttpMethod::GET, "", "", true, {{"uploads", ""}, {"prefix", prefix}}};
+  if (maxUploads != 1000) call.query.emplace_back("max-uploads", std::to_string(maxUploads));
   if (!keyMarker.empty()) {
     call.query.emplace_back("key-marker", keyMarker);
     call.query.emplace_back("upload-id-marker", uploadIdMarker);
@@ -1195,13 +1190,14 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
       if (name == "NextUploadIdMarker" && !text.empty()) takeField(page.nextUploadId, text);
       if (name != "Upload") return;
       item.initiatedUnixMs = isoTimeUnixMs(initiated);
-      requireStorage(page.uploads.size() < 1000 && item.key.starts_with(prefix) && item.key >= keyMarker &&
-          !item.uploadId.empty() && item.initiatedUnixMs &&
-          (item.key != keyMarker || item.uploadId != uploadIdMarker), "invalid multipart entry");
+      // The marker pair sent is opaque too: an entry is judged by the page alone, never by its place after the pair.
+      requireStorage(page.uploads.size() < maxUploads && item.key.starts_with(prefix) && !item.uploadId.empty() &&
+          item.initiatedUnixMs, "invalid multipart entry");
       if (!page.uploads.empty()) {
         const auto& last = page.uploads.back();
-        requireStorage(last.key < item.key ||
-            (last.key == item.key && last.initiatedUnixMs <= item.initiatedUnixMs), "unordered multipart entry");
+        // Keys in byte order. The ids of one key come in the store's own order (RustFS 1.0.7 sorts them by id, not
+        // by initiation time); the marker pair continues in that order and is opaque.
+        requireStorage(last.key <= item.key, "unordered multipart entry");
         if (last.key != item.key) ids.clear();
       }
       requireStorage(ids.insert(item.uploadId).second, "duplicate multipart upload");
@@ -1212,15 +1208,33 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
   });
   requireStorage(truncated == "true" || truncated == "false", "incomplete multipart listing");
   if (truncated == "true") {
+    // The returned pair is an opaque cursor (decision 41): a complete pair within the prefix, other than the one sent,
+    // passed back as it came. It may end an empty page, need not name the page's last upload and may sort before the
+    // pair sent; the caller's guard refuses a pair seen before, and nothing acts on the upload a pair names.
     requireStorage(page.nextKey.starts_with(prefix) && !page.nextUploadId.empty() &&
-        page.nextKey >= keyMarker && (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker) &&
-        !page.uploads.empty() && page.nextKey == page.uploads.back().key &&
-        page.nextUploadId == page.uploads.back().uploadId, "invalid multipart continuation");
+        (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker), "invalid multipart continuation");
   } else {
     page.nextKey.clear();
     page.nextUploadId.clear();
   }
   co_return page;
+}
+
+kj::Promise<ObjectResponse> ObjectStore::probe(kj::HttpMethod method, std::string key,
+    std::vector<std::pair<std::string, std::string>> query, std::string bytes, std::string listedKey, bool contentMd5) {
+  KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
+  Call call{method, std::move(key), std::move(bytes), true, std::move(query)};
+  call.contentMd5 = contentMd5;
+  if (!listedKey.empty()) {
+    KJ_REQUIRE(call.key.ends_with('/') && stateKey(call.key, true) && listedKey.starts_with(call.key) &&
+        listedKey.size() > call.key.size(), "expected a listed key in a data or check directory");
+    // The check also sends literal names in a directory of its own below check/, which no sweep of unregistered data
+    // directories reaches.
+    if (!call.key.starts_with("check/")) listedNamespace(call.key);
+    call.encodedSuffix = listedSuffix(std::string_view(listedKey).substr(call.key.size()));
+    call.key.pop_back();
+  }
+  co_return co_await send(std::move(call));
 }
 
 kj::Promise<ObjectResponse> ObjectStore::put(std::string key, std::string bytes, ObjectStoreLane lane) {
@@ -1351,21 +1365,46 @@ kj::Promise<bool> ObjectStore::hasAny(std::string prefix) {
 }
 
 kj::Promise<ObjectListing> ObjectStore::list(std::string prefix, uint32_t maxKeys) {
+  // SeaweedFS walks members/n1/ before members/n1-b/. In byte order '-' precedes '/'.
+  // Accept either strict order for the whole scan, including page boundaries. A directory
+  // is ordered by its first component below members/, then by key within that component.
+  const bool members = prefix == state::membersPrefix();
+  auto directoryKey = [&](std::string_view key) {
+    return std::pair(key.substr(0, key.find('/', prefix.size())), key);
+  };
+  bool byKey = true, byDirectory = true;
   ObjectListing listing;
   ListingProgress progress;
   std::string token;
   do {
-    auto page = co_await listPage(prefix, maxKeys, token);
+    auto page = co_await readListPage(prefix, maxKeys, std::move(token), {}, {},
+        members ? PageOrder::CHECK_IN_MEMBER_SCAN : PageOrder::KEY);
     progress.advance(page.nextToken);
     if (++listing.pages == 1) listing.dateUnixMs = page.dateUnixMs;
-    for (auto& object : page.objects) listing.objects.push_back(std::move(object));
+    for (auto& object : page.objects) {
+      if (members && !listing.objects.empty()) {
+        const auto& previous = listing.objects.back().key;
+        byKey = byKey && previous < object.key;
+        byDirectory = byDirectory && directoryKey(previous) < directoryKey(object.key);
+        requireStorage(byKey || byDirectory, "invalid or unordered object page entry");
+      }
+      listing.objects.push_back(std::move(object));
+    }
     token = std::move(page.nextToken);
   } while (!token.empty());
+  // Keep each heartbeat's own page date with it when restoring ObjectListing's key order.
+  if (!byKey) std::ranges::sort(listing.objects, {}, &ListedObject::key);
   co_return listing;
 }
 
 kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_t maxKeys,
     std::string token, std::string delimiter, std::string startAfter) {
+  return readListPage(std::move(prefix), maxKeys, std::move(token), std::move(delimiter),
+      std::move(startAfter), PageOrder::KEY);
+}
+
+kj::Promise<ObjectListingPage> ObjectStore::readListPage(std::string prefix, uint32_t maxKeys,
+    std::string token, std::string delimiter, std::string startAfter, PageOrder order) {
   KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
   KJ_REQUIRE(!prefix.empty() && stateKey(prefix, true), "a page needs an explicit valid prefix");
   KJ_REQUIRE(maxKeys >= 1 && maxKeys <= 1000, "a listing page holds 1 to 1000 keys");
@@ -1419,7 +1458,8 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
         if (item.etag.size() >= 2 && item.etag.front() == '"' && item.etag.back() == '"')
           item.etag = item.etag.substr(1, item.etag.size() - 2);
         requireStorage(trimXml(text).empty() && item.key.starts_with(prefix) && item.key > startAfter &&
-            item.lastModifiedUnixMs && (page.objects.empty() || page.objects.back().key < item.key),
+            item.lastModifiedUnixMs && (order == PageOrder::CHECK_IN_MEMBER_SCAN ||
+                page.objects.empty() || page.objects.back().key < item.key),
             "invalid or unordered object page entry");
         page.objects.push_back(std::move(item));
         item = {};

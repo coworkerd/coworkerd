@@ -56,7 +56,13 @@ void admit(const Manifest& m, const RestoreOperation& op) {
   for (const auto& [name, worker]: m.workers) count += worker.namespaces.size();
   KJ_REQUIRE(!m.readOnly && count < m.quotas.durableObjectNamespaces, "cannot add restore namespace");
   for (const auto& [name, db]: m.databases) {
-    if (db.id == op.source.object.namespaceId && db.status == "active") return;
+    if (db.id != op.source.object.namespaceId || db.status != "active") continue;
+    // Decision 136: a restored database has no point before its first
+    // file, whatever later owners' clocks say and whichever files remain.
+    auto time = std::get_if<int64_t>(&op.requested);
+    KJ_REQUIRE(!time || !db.restoredAtUnixMs || (*time >= 0 && uint64_t(*time) >= *db.restoredAtUnixMs),
+        "restore point unavailable");
+    return;
   }
   KJ_FAIL_REQUIRE("restore source is not active");
 }

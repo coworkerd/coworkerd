@@ -57,6 +57,7 @@ RefreshTicket DeploymentProgress::begin(const std::string& tenant) {
   entry.pending = true;
   entry.checks = {};
   entry.ticket = ++lastTicket;
+  entry.latest = entry.ticket;
   return {tenant, entry.ticket};
 }
 
@@ -215,6 +216,61 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
   entry.installed = revision;
   entry.pending = false;
   return true;
+}
+
+bool DeploymentProgress::pending(const RefreshTicket& ticket) const {
+  auto it = loaded.find(ticket.tenant);
+  return ticket.serial && it != loaded.end() && it->second.ticket == ticket.serial;
+}
+
+bool DeploymentProgress::resident(const std::string& id) const {
+  return lastResidentRead(id).has_value();
+}
+
+std::optional<RefreshTicket> DeploymentProgress::lastResidentRead(const std::string& id) const {
+  auto it = loaded.find(id);
+  if (it == loaded.end() || !it->second.installed) return std::nullopt;
+  return RefreshTicket{id, it->second.latest};
+}
+
+void DeploymentProgress::observe(const state::Claim& winner) {
+  for (auto& [id, entry] : loaded) {
+    entry.checks.observe(winner, id);
+    auto previous = entry.serving;
+    forgetClaims(entry.serving, [&](const state::Claim& old) {
+      return old.hostname == winner.hostname && old.sequence < winner.sequence;
+    });
+    if (entry.serving != previous) localChange();
+  }
+}
+
+void DeploymentProgress::observe(const state::Manifest& manifest) {
+  auto it = loaded.find(manifest.tenantId);
+  if (it == loaded.end() || manifest.revision < it->second.installed) return;
+  auto& serving = it->second.serving;
+  auto previous = serving;
+  forgetClaims(serving, [&](const state::Claim& claim) {
+    return !state::ownsHostname(claim, manifest);
+  });
+  if (serving != previous) localChange();
+}
+
+void DeploymentProgress::forgotten(const std::string& host) {
+  for (auto& [id, entry]: loaded) {
+    auto previous = entry.serving;
+    forgetClaims(entry.serving, [&](const state::Claim& proof) { return proof.hostname == host; });
+    if (entry.serving != previous) localChange();
+    if (auto found = entry.checks.hosts.find(host); found != entry.checks.hosts.end())
+      found->second.stale = true;
+  }
+}
+
+void DeploymentProgress::withdraw(const std::string& id) {
+  auto it = loaded.find(id);
+  if (it == loaded.end() || !it->second.serving) return;
+  it->second.serving.reset();
+  it->second.pending = true;
+  localChange();
 }
 
 void DeploymentProgress::evict(const std::string& tenant) {

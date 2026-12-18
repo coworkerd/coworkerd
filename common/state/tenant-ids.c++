@@ -273,6 +273,15 @@ kj::Promise<void> purge(TenantRegistry& store, const std::string& id) {
 }
 }  // namespace
 
+void markTenantRevisionUnknown(kj::Exception& error, ManifestKey attempted) {
+  if (!validTenantId(attempted.tenantId) || !attempted.revision.value_or(0)) {
+    // Incomplete context must not turn uncertainty into a definite failure.
+    markWriteOutcomeUnknown(error);
+    return;
+  }
+  uncertainWrite(error, attempted);
+}
+
 std::optional<TenantWriteAttempt> tenantWriteAttempt(const kj::Exception& error) {
   KJ_IF_SOME(bytes, error.getDetail(TENANT_ATTEMPT_DETAIL)) {
     auto name = bytes.asChars();
@@ -332,6 +341,10 @@ kj::Promise<bool> publishTenantRevision(TenantRegistry& store, ManifestKey key) 
   co_return true;
 }
 
+kj::Promise<Creation> TenantRegistry::createActive(std::string id) {
+  co_return co_await createFirst(*this, id, InitialState::ACTIVE);
+}
+
 kj::Promise<CreatedTenant> createTenant(TenantRegistry& store, std::optional<std::string> requestedId,
     uint64_t nowUnixMs) {
   // Ordinary traffic reaches this bound if the random source repeats
@@ -344,7 +357,7 @@ kj::Promise<CreatedTenant> createTenant(TenantRegistry& store, std::optional<std
     // A generated collision must not adopt another caller's unfinished
     // reservation. An explicit request can finish it.
     if (!reserved && !requestedId) continue;
-    auto result = co_await createFirst(store, id, InitialState::ACTIVE);
+    auto result = co_await store.createActive(id);
     if (!requestedId && result == Creation::ALREADY_EXISTS) continue;
     co_return CreatedTenant{id, result};
   }

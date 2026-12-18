@@ -1,6 +1,9 @@
 #include "keys.h"
 #include "object-store.h"
+#include "object-state.h"
+#include "support.h"
 
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -18,6 +21,29 @@ void roundTrip(const Key& value, const std::string& expected) {
   check(!parseKey(expected + "/"), "accepted extra slash");
 }
 
+void checkFillKeys(const char* path) {
+  std::ifstream input(path);
+  check(input.is_open(), "cannot open bucket fill key fixture");
+  // The data-keys test checks the six database keys before the blank line.
+  std::string expected;
+  do {
+    check(bool(std::getline(input, expected)), "missing tenant section");
+  } while (!expected.empty());
+
+  auto compare = [&](const Key& value) {
+    check(bool(std::getline(input, expected)), "missing tenant key");
+    roundTrip(value, expected);
+  };
+  for (int index : {7, 9, 19}) {
+    const auto id = "t" + coworkerd::sha256Hex("tenant/" + std::to_string(index)).substr(0, 16);
+    compare(TenantIdKey{id, false});
+    compare(ManifestKey{id, 1});
+    compare(ManifestKey{id, std::nullopt});
+    if (index == 9 || index == 19) compare(TenantIdKey{id, true});
+  }
+  check(!std::getline(input, expected) && input.eof(), "unexpected extra tenant key");
+}
+
 void prefix(const std::string& actual, const std::string& expected) {
   check(actual == expected, "wrong prefix for " + expected);
   check(ObjectStore::stateKey(actual, true), "store rejected prefix " + actual);
@@ -33,7 +59,10 @@ void invalid(const Key& value) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  check(argc == 2, "expected the bucket fill key fixture");
+  checkFillKeys(argv[1]);
+
   const std::string digest(64, 'a'), id(16, 'b');
   roundTrip(Marker::BUCKET, "cluster/bucket");
   roundTrip(Marker::LEGACY_CLUSTER, "cluster/format/1");
@@ -52,13 +81,58 @@ int main() {
   roundTrip(MemberKey{node, 3, MemberKey::DRAINING}, "members/node.2/" + epoch + ".draining");
   roundTrip(MemberKey{node, 3, MemberKey::SUSPECTS}, "members/node.2/" + epoch + ".suspects");
   roundTrip(MemberKey{node, 3, MemberKey::SUMMARY}, "members/node.2/" + epoch + ".summary");
+  auto restart = "members/node.2/" + epoch + ".restarting-";
+  roundTrip(MemberKey{node, 3, MemberKey::RESTARTING, 42}, restart + "00000000000000000042");
+  invalid(MemberKey{node, 3, MemberKey::RESTARTING});
+  invalid(MemberKey{node, 3, MemberKey::DRAINING, 42});
+  for (auto bad: {"", "42", "00000000000000000000", "18446744073709551616", "0000000000000000003a"})
+    check(!parseKey(restart + bad), "invalid restart deadline");
+  check(!parseKey("members/node.2/3.restarting-" + epoch), "unpadded restart epoch");
+  check(!parseKey("members/node.2/epochs/" + epoch + ".restarting-" + epoch), "restart inside registrations");
   roundTrip(MemberKey{"control-plane-a", 3, MemberKey::HEARTBEAT}, "members/control-plane-a/" + epoch);
   roundTrip(ControlPlaneKey{"a_1"}, "members/control-plane-a_1");
+  roundTrip(ToolKey{"a_1"}, "members/tool-a_1");
+  roundTrip(ToolKey{"control-plane-a"}, "members/tool-control-plane-a");
+  roundTrip(ControlPlaneKey{"tool-a"}, "members/control-plane-tool-a");
+  roundTrip(MemberKey{"tool-a", 3, MemberKey::HEARTBEAT}, "members/tool-a/" + epoch);
+  const std::string toolId(128, 'a');
+  roundTrip(ToolKey{toolId}, "members/tool-" + toolId);
+  for (const auto& bad: {std::string(), std::string("."), std::string(".."), std::string("a?"), toolId + "a"}) {
+    invalid(ToolKey{bad});
+    check(!parseKey("members/tool-" + bad), "invalid tool id");
+  }
+  coworkerd::ObjectListing mixed{{{"members/tool-a"}, {"members/control-plane-a"},
+      {"members/a/" + epoch}, {"members/tool-a/" + epoch}, {"members/tool-.."}}};
+  uint64_t ignored = 0;
+  auto members = coworkerd::readMemberListing(mixed, &ignored);
+  auto planes = coworkerd::readControlPlaneListing(mixed);
+  check(ignored == 1 && members.size() == 2 && members.at("a").epochs.at(3).heartbeat &&
+      members.at("tool-a").epochs.at(3).heartbeat, "mixed membership roles");
+  check(planes.size() == 1 && planes.front().id == "a", "tool entered address discovery");
   roundTrip(ProbeKey{node, ProbeKey::MEMBER, "abcd01234567-0"}, "members/node.2/probe/abcd01234567-0");
   roundTrip(ProbeKey{node, ProbeKey::MEMBER, "check-910-7"}, "members/node.2/probe/check-910-7");
   roundTrip(ProbeKey{node, ProbeKey::NODE, "check-910-7"}, "nodes/node.2/check-910-7");
   roundTrip(DurableUsageKey{node}, "nodes/node.2/durable-usage");
   roundTrip(HourlyUsageKey{node, "2024-02-29T23"}, "nodes/node.2/usage/2024-02-29T23");
+  const std::string hour = "2024-02-29T23", rows = "nodes/node.2/usage-rows/", proof = "nodes/node.2/usage-proof/";
+  const auto revisions = rows + "x-1/" + hour + "/";
+  roundTrip(UsageRowKey{node, "x-1", hour, 1}, revisions + "00000000000000000001");
+  roundTrip(UsageRowKey{node, "x-1", hour, UINT64_MAX}, revisions + "18446744073709551615");
+  roundTrip(UsageProofKey{node, "x-1", hour}, proof + "x-1/" + hour);
+  prefix(usageRowsPrefix(node), rows);
+  prefix(usageRowsPrefix(node, "x-1"), rows + "x-1/");
+  prefix(usageRevisionsPrefix(node, "x-1", hour), revisions);
+  prefix(usageProofPrefix(node), proof);
+  check(key(UsageRowKey{node, "x", hour, 9}) < key(UsageRowKey{node, "x", hour, 10}), "usage revision order");
+  invalid(UsageRowKey{node, "x", hour, 0});
+  for (auto bad: {"", "1", "00000000000000000000", "0000000000000000000a", "18446744073709551616", "1/2"})
+    check(!parseKey(revisions + bad), "bad usage revision");
+  for (auto bad: {"", "2024-02-30T00", "2024-01-01T24", "2024-01-01T00/extra"}) {
+    invalid(UsageRowKey{node, "x", bad, 3});
+    invalid(UsageProofKey{node, "x", bad});
+    check(!parseKey(rows + "x/" + bad + "/" + epoch) && !parseKey(proof + "x/" + bad), "bad usage hour");
+  }
+  roundTrip(UsageRetentionKey{node, "2024-02-29T23"}, "nodes/node.2/usage-retention/2024-02-29T23");
   check(!parseKey("nodes/node.2/wal/" + epoch + "/00000000000000000009"), "obsolete segment");
   check(!parseKey("nodes/node.2/usage"), "hourly usage is separate");
   roundTrip(TenantIdKey{"app-2", false}, "tenant-ids/app-2");
@@ -86,9 +160,16 @@ int main() {
   prefix(memberEpochsPrefix(node), "members/node.2/epochs/");
   prefix(memberProbePrefix(node), "members/node.2/probe/");
   prefix(controlPlanePrefix(), "members/control-plane-");
+  prefix(toolPrefix(), "members/tool-");
   prefix(nodesPrefix(), "nodes/");
   prefix(nodePrefix(node), "nodes/node.2/");
+  for (const auto& id: {node, std::string("A_0-z"), std::string(255, 'a')})
+    check(parseNodePrefix(nodePrefix(id)) == id, "node prefix");
+  for (auto bad: {"nodes/", "nodes//", "members/a/", "nodes/../", "nodes/./", "nodes/n", "nodes/a/b/"})
+    check(!parseNodePrefix(bad), "bad node prefix");
+  check(!parseNodePrefix(nodesPrefix() + std::string(256, 'a') + "/"), "overlong node prefix");
   prefix(usagePrefix(node), "nodes/node.2/usage/");
+  prefix(usageRetentionPrefix(node), "nodes/node.2/usage-retention/");
   prefix(tenantIdsPrefix(), "tenant-ids/");
   prefix(hostnamePrefix("app.example"), "hostnames/app.example/");
   prefix(tenantsPrefix(), "tenants/");
@@ -116,6 +197,10 @@ int main() {
   for (auto bad : {"", "App", "-a", "a-", "a.b", "../a", "a/b", "a_b"}) {
     check(!validTenantId(bad), "invalid tenant id");
     invalid(TenantIdKey{bad, true});
+    invalid(UsageRowKey{node, bad, hour, 3});
+    invalid(UsageProofKey{node, bad, hour});
+    check(!parseKey(rows + bad + "/" + hour + "/" + epoch) &&
+        !parseKey(proof + bad + "/" + hour), "bad usage tenant");
     check(!parseKey("tenants/" + std::string(bad) + "/current"), "malformed tenant");
   }
   for (auto bad : {"cluster/bucket/1", "cluster/features/..", "cluster/retired-nodes/.",
@@ -138,6 +223,9 @@ int main() {
   }
   for (auto bad : {longNode + "x", std::string(""), std::string("n?")}) {
     invalid(DurableUsageKey{bad});
+    invalid(UsageRowKey{bad, "x", hour, 3});
+    invalid(UsageProofKey{bad, "x", hour});
+    invalid(UsageRetentionKey{bad, "2024-02-29T23"});
     check(!parseKey("members/" + bad + "/" + epoch), "invalid member");
     check(!parseKey("cluster/retired-nodes/" + bad), "invalid retirement");
   }
@@ -146,7 +234,9 @@ int main() {
            "cluster/cleanup/00000000000000000013-aaaaaaaaaaaz", "members/a/epochs/00000000000000000000",
            "members/a/00000000000000000003.unknown", "members/a/epochs/00000000000000000003.summary",
            "members/control-plane-..", "members/a/probe/unknown", "nodes/a/check-1-x",
-           "nodes/a/usage/2025-02-29T23", "nodes/a/usage/2024-03-01T24", "nodes/a/wal/1/2"})
+           "nodes/a/usage/2025-02-29T23", "nodes/a/usage/2024-03-01T24", "nodes/a/wal/1/2",
+           "nodes/a/usage-retention/", "nodes/a/usage-retention/2024-02-30T01",
+           "nodes/a/usage-retention/2024-03-01T24", "nodes/a/usage-retention/2024-03-01T01/extra"})
     check(!parseKey(bad), bad);
   const auto badDigest = digest.substr(1) + "G";
   check(!parseKey("namespaces/" + badDigest), "namespace character");
@@ -161,6 +251,7 @@ int main() {
   invalid(FeatureKey{"test.feature"});
   invalid(MemberKey{node, 0, MemberKey::REGISTRATION});
   invalid(HourlyUsageKey{node, "2024-02-30T00"});
+  invalid(UsageRetentionKey{node, "2024-02-30T00"});
   invalid(ProbeKey{node, ProbeKey::NODE, "unknown"});
   invalid(ManifestKey{"app", 0});
   invalid(HostnameKey{"app.example", 0});
