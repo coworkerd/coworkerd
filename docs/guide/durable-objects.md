@@ -428,6 +428,19 @@ record the corresponding stock change. Check each outcome before retrying. Put c
 that must succeed together in one transaction in one database. Deleting and recreating
 a facet under the same name gives it a new database number.
 
+`await this.ctx.storage.deleteAll()` clears the current database and deletes every stored
+facet below it, at any depth. On the root this includes all facets. On a facet it leaves
+siblings and ancestors alone. After a confirmed clear, reusing a descendant name starts
+with empty storage, even after a restart or a change of owner.
+
+**A failed call can leave some or all descendants deleted.** The owner can complete their
+deletions even if the parent write is refused and the parent keeps its data. If the reply
+was lost, the parent may already be empty.
+
+To finish the deletion, repeat `deleteAll()` on the same object or facet, even if its
+database is empty. Wait for success before writing new data or recreating facets.
+A retry also removes new data and facets added between attempts.
+
 ### What recovery reads
 
 The owner uploads per-database LTX logs, normally every 30 seconds. A partner that misses
