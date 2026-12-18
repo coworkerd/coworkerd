@@ -2216,7 +2216,7 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   routes->departure = intent;
   unsigned markers = 0;
   bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
-      dispatch, catalog, recovery, {}, registry, routes});
+      dispatch, catalog, recovery, {}, routes});
   port.start(1).wait(wait);
   refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
   intent->beginDeparture().wait(wait);
@@ -2301,7 +2301,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
       KJ_REQUIRE(++markers == 1 || allow, "unknown bucket marker");
       co_return;
-    }, dispatch, catalog, recovery, {}, registry});
+    }, dispatch, catalog, recovery, {}});
     port.start(1).wait(io.waitScope);
     auto exercise = [&]() -> kj::Promise<void> {
       auto step = [&] { return timer.afterDelay(10 * kj::MILLISECONDS); };
@@ -2638,7 +2638,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
       unsigned admissions = 0;
       DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, sessions);
       bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
-          [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }, registry});
+          [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }});
       port.start(holder.nodeEpoch, std::move(router)).wait(wait);
       port.setMembers(peers);
       selectFixtureGeneration(port);
@@ -2662,8 +2662,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
   DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {&auth});
   bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
-      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
-      registry});
+      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; }});
   port.start(holder.nodeEpoch).wait(wait);
   port.setMembers(peers);
   Holder service(auth, port, shards, objects, bucket, registry, phase, peers);
@@ -2817,7 +2816,7 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
   auto remote = id == "a" ? state::NodeRegistration{"b", "instance-b", 9} :
       state::NodeRegistration{"a", "instance-a", 7};
   bindDataHooks(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
-      {*io.lowLevelProvider, fixture->scratch}, admittedPeer(bucket, remote), fixture->registry});
+      {*io.lowLevelProvider, fixture->scratch}, admittedPeer(bucket, remote)});
   return kj::mv(fixture);
 }
 
@@ -2952,7 +2951,6 @@ void nodePortTest(std::string_view mode) {
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   RouteProbe routeProbe;
   if (mode == "data-port-log") {
-    hooks.revocations = registry;
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
@@ -2996,7 +2994,8 @@ void nodePortTest(std::string_view mode) {
         co_return result;
       }
     } retry(namespaces, delayed.promise);
-    catalog::NamespaceDispatch observed(retry, catalog, *registry);
+    auto idleRegistry = std::make_shared<NamespaceRevocations>();
+    catalog::NamespaceDispatch observed(retry, catalog, *idleRegistry);
     {
       auto fs = kj::newDiskFilesystem();
       auto path = fs->getCurrentPath().evalNative(root.c_str()).eval("partner-records");
@@ -3011,7 +3010,7 @@ void nodePortTest(std::string_view mode) {
       DurableLogPort idle(settings, config, timer, membership, lease);
       bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
         KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
-      }, observed, catalog, recovery, {}, registry});
+      }, observed, catalog, recovery, {}});
       idle.start(1).wait(wait);
       timer.timeoutAfter(10 * kj::SECONDS, awaitIdleLogs(objects, timer, expected.format)).wait(wait);
       KJ_REQUIRE(retry.live >= 2 && retry.checked && retry.waiting == 1 && delayed.fulfiller->isWaiting(),
@@ -3086,7 +3085,7 @@ void nodePortTest(std::string_view mode) {
   auto& port = *instance;
   std::optional<ProcessPool::DurableChannel> channel;
   if (mode == "data-port-log") {
-    channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, registry, *hooks.routes);
+    channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, *hooks.routes);
   } else {
     bindDataHooks(shards, port, alarms, hooks);
   }
@@ -3235,7 +3234,7 @@ void nodePortTest(std::string_view mode) {
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
         DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {&auth});
-        DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry};
+        DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}};
         std::function<bool(NodeGrant&)> route;
         if (mode == "data-port-resume") {
           membership.instance = "two";

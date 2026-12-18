@@ -420,8 +420,8 @@ struct WriterHost::Writer final: OwnerIO {
   }
 
   kj::Promise<void> ensureHint(AlarmHint hint) {
-    auto store = makeHintStore(objects(), state::formatOnlyBody(opening->start.expected.format),
-        [this] { return leased(); }, opening->space.shards, opening->revocations);
+    auto store = opening->revocations->makeHintStore(objects(), state::formatOnlyBody(opening->start.expected.format),
+        [this] { return leased(); }, opening->space.shards);
     co_await store->createOnce(std::move(hint));
   }
   // Eviction carries the current byte charge into the next opening.

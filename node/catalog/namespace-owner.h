@@ -62,7 +62,8 @@ public:
   kj::Promise<OwnerLookup> resolve(std::string namespaceId);
   std::optional<std::string> loadedTenant(const std::string& namespaceId) const override;
   kj::Promise<std::optional<data::ResolvedNamespace>> resolveRegistration(std::string namespaceId) override;
-  void noticeDeletion(const std::string& namespaceId) { reader.revoke(namespaceId); }
+  void noticeDeletion(const std::string& namespaceId) { revocations.revokeNamespaceDeleted(namespaceId); }
+  std::shared_ptr<data::NamespaceRevocations> alarmRegistry() const { return revocations.shared_from_this(); }
   state::NamespaceReader& checkedReader() { return reader; }
 
   // Supply only the conditional term create. After OPEN (including on
@@ -98,7 +99,7 @@ private:
         : dispatch(dispatch), source(source) {}
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override;
     kj::Promise<bool> deleted(std::string id) override;
-    void revoke(const std::string& id);
+    void withdraw(const std::string& id);
     NamespaceDispatch& dispatch;
 
   private:

@@ -115,9 +115,6 @@ public:
     }
     validateLeaseCallback(this->leaseValid);
     validateShardCount(this->shardCount);
-    if (!this->revocations) {
-      throw std::invalid_argument("makeHintStore requires a non-null shared NamespaceRevocations");
-    }
   }
 
   kj::Promise<void> createOnce(AlarmHint hint) override {
@@ -646,8 +643,12 @@ kj::Promise<void> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard s
 }  // namespace
 
 void NamespaceRevocations::revokeNamespaceDeleted(const std::string& namespaceId) {
-  std::lock_guard lock(mutex);
-  deletedNamespaces.insert(namespaceId);
+  KJ_REQUIRE(std::this_thread::get_id() == control, "namespace deletion must run on CONTROL");
+  {
+    std::lock_guard lock(mutex);
+    deletedNamespaces.insert(namespaceId);
+  }
+  if (deleted) deleted(namespaceId);
 }
 
 void NamespaceRevocations::revokeTerm(const Shard& shard, Term term) {
@@ -675,8 +676,6 @@ void HintStore::loseAuthority(const Shard& shard, Term term, bool deleted, Alarm
   KJ_REQUIRE(registry != nullptr, "missing hint revocation registry");
   if (deleted) registry->revokeNamespaceDeleted(shard.namespaceId);
   else registry->revokeTerm(shard, term);
-  // The registry lock is released. Deletion can now synchronously call
-  // NamespaceDispatch::noticeDeletion, which also updates this registry.
   if (observer) observer->noteAuthorityLost(shard, term, deleted);
 }
 
@@ -704,11 +703,10 @@ bool objectOnShard(const Object& object, const Shard& shard, uint32_t shardCount
   }
 }
 
-std::unique_ptr<HintStore> makeHintStore(ObjectStore& store, std::string formatBody,
-    std::function<bool()> leaseValid, uint32_t shardCount,
-    std::shared_ptr<NamespaceRevocations> revocations) {
+std::unique_ptr<HintStore> NamespaceRevocations::makeHintStore(ObjectStore& store, std::string formatBody,
+    std::function<bool()> leaseValid, uint32_t shardCount) {
   return std::make_unique<ObjectHintStore>(store, std::move(formatBody), std::move(leaseValid),
-      shardCount, std::move(revocations));
+      shardCount, shared_from_this());
 }
 
 kj::Promise<void> publishHint(HintStore& store, AlarmHint hint, uint32_t shardCount,

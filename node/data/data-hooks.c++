@@ -22,7 +22,8 @@ NodeFinishReceiver::NodeFinishReceiver(DurableLogPort& port, DurableShards& shar
   const auto& local = binding.local;
   auto peer = remote();
   const auto& table = port.registrations;
-  KJ_REQUIRE(bool(port.dataControl) && this->registry && port.dataControl->peers.bucket() == binding.expected &&
+  KJ_REQUIRE(bool(port.dataControl) && this->registry == port.dataControl->revocations &&
+      port.dataControl->peers.bucket() == binding.expected &&
       port.dataPeer(peer.nodeId) == binding.remote &&
       table.matches(local.nodeId, local.nodeEpoch, instance, binding.generations.local) &&
       table.matches(peer.nodeId, peer.nodeEpoch, binding.instance, binding.generations.peer),
@@ -177,7 +178,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   port.dataControl.reset(new NodeControl{
     {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held)},
     hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
-    shards, std::move(hooks.revocations), std::move(hooks.routes)
+    shards, hooks.dispatch.alarmRegistry(), std::move(hooks.routes)
   });
   port.dataControl->quotas = std::make_shared<WriterQuotas>(hooks.tenants);
   shards.dataControl = port.dataControl;

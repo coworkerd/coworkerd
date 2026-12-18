@@ -182,7 +182,7 @@ kj::Promise<std::optional<Registration>> NamespaceDispatch::CheckedReader::regis
     if (!dispatch.revocations.isNamespaceDeleted(id)) throw;
   }
   if (dispatch.revocations.isNamespaceDeleted(id) || (known && !record)) {
-    revoke(id);
+    dispatch.noticeDeletion(id);
     co_return std::nullopt;
   }
   if (record && validRegistration(*record, id)) {
@@ -202,22 +202,25 @@ kj::Promise<bool> NamespaceDispatch::CheckedReader::deleted(std::string id) {
       if (!dispatch.revocations.isNamespaceDeleted(id)) throw;
     }
   }
-  revoke(id);
+  dispatch.noticeDeletion(id);
   co_return true;
 }
 
 NamespaceDispatch::NamespaceDispatch(state::NamespaceReader& reader, TenantAccess& tenants,
     data::NamespaceRevocations& revocations)
-    : reader(*this, reader), tenants(tenants), revocations(revocations) {}
+    : reader(*this, reader), tenants(tenants), revocations(revocations) {
+  KJ_REQUIRE(!revocations.deleted, "alarm registry already bound to a namespace holder");
+  revocations.deleted = [this](const std::string& id) { this->reader.withdraw(id); };
+}
 
 NamespaceDispatch::~NamespaceDispatch() {
+  revocations.deleted = {};
   for (auto& [id, entry] : entries) {
     if (!entry.terms.empty()) tenants.unpin(entry.registration.tenantId);
   }
 }
 
-void NamespaceDispatch::CheckedReader::revoke(const std::string& id) {
-  dispatch.revocations.revokeNamespaceDeleted(id);
+void NamespaceDispatch::CheckedReader::withdraw(const std::string& id) {
   state::NamespaceReader::noticeDeletion(id);  // cancel pending checks on this reader
   auto it = dispatch.entries.find(id);
   if (it == dispatch.entries.end()) return;

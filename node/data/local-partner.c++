@@ -229,8 +229,8 @@ kj::Own<void> LocalPartner::hold(const PartnerAuthority& auth) {
   ++scope.users;
   if (inserted) {
     scope.authority = auth;
-    scope.hints = makeHintStore(marks.objects, state::formatOnlyBody(auth.start.expected.format),
-        [this, auth] { return current(auth); }, auth.registration.shards, auth.revocations);
+    scope.hints = auth.revocations->makeHintStore(marks.objects, state::formatOnlyBody(auth.start.expected.format),
+        [this, auth] { return current(auth); }, auth.registration.shards);
   }
   KJ_REQUIRE(scope.authority.registration == auth.registration, "changed partner namespace");
   return kj::heap(kj::mv(release));
