@@ -5277,7 +5277,7 @@ private:
 class WebSocketRelay final: public WebSocketRegistry::Relay {
 public:
   using ManagedSocket = coworkerd::ParkedWebSocket;
-  struct FacetStarts {
+  struct ParkedTree {
     // One shared snapshot per park, including when only the root has sockets.
     std::optional<std::string> rootName;
     capnp::MallocMessageBuilder message;
@@ -5734,11 +5734,11 @@ public:
   }
   uint32_t facetId() const { return managedFacet; }
   uint32_t facetDatabase() const { return managedDatabase; }
-  const FacetStarts* parkedFacetStarts() const { return facetStarts.get(); }
-  void park(uint64_t generation, ManagedSocket::Snapshot snapshot, std::shared_ptr<FacetStarts> starts) {
+  const ParkedTree* parkedTree() const { return parkedState.get(); }
+  void park(uint64_t generation, ManagedSocket::Snapshot snapshot, std::shared_ptr<ParkedTree> starts) {
     managed->parkOpen(managedOwner, generation, std::move(snapshot));
     notifyHandoffProgress();
-    facetStarts = std::move(starts);
+    parkedState = std::move(starts);
     if (objectHold.get() != nullptr) {
       objectHold = nullptr;
       processId.clear();
@@ -5821,7 +5821,7 @@ public:
     if (ordinaryTransport) { ordinaryTransport->goAway(why); return; }
     if (handedOff) return;
     if (managed) managed->fence(managedOwner);
-    facetStarts.reset();
+    parkedState.reset();
     if (closing) return;
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
@@ -6276,7 +6276,7 @@ private:
   Writer outerWriter;
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
-  std::shared_ptr<FacetStarts> facetStarts;
+  std::shared_ptr<ParkedTree> parkedState;
   uint32_t managedFacet = 0, managedDatabase = 0;
   ManagedSocket::Owner managedOwner{};
   DurableSocketDispatch dispatchManaged;
@@ -10559,9 +10559,9 @@ public:
           "WebSocket facet startup options exceed the park limit");
       startWords += size.wordCount;
     }
-    std::shared_ptr<WebSocketRelay::FacetStarts> starts;
+    std::shared_ptr<WebSocketRelay::ParkedTree> starts;
     if (facets.size() != 0 || params.hasRootName()) {
-      starts = std::make_shared<WebSocketRelay::FacetStarts>();
+      starts = std::make_shared<WebSocketRelay::ParkedTree>();
       if (params.hasRootName()) starts->rootName = coworkerd::checkedDurableObjectName(
           current->object.namespaceId, current->object.objectId, params.getRootName());
       starts->message.setRoot(facets);
@@ -10602,9 +10602,9 @@ public:
     }
     if (!eligible) co_return;
     current->authority.transitions->parkedOpen.store(open.getWalOpenId(), std::memory_order_release);
+    // A root socket can be the only survivor. All relays share the same tree.
     for (auto& entry : prepared) {
-      entry.relay->park(open.getGeneration(), std::move(entry.snapshot),
-          entry.relay->facetId() == 0 ? nullptr : starts);
+      entry.relay->park(open.getGeneration(), std::move(entry.snapshot), starts);
     }
     park = {attempt, true};
     if (test != nullptr) co_await waitForSocketTestGate(server.clock(), fs::path(test) / "hold-socket-park-reply");
@@ -10656,11 +10656,13 @@ public:
     const WebSocketRelay::ManagedSocket::Home home{invocation.cStr(), open.getGeneration()};
     std::vector<std::pair<WebSocketRelay*, const WebSocketRelay::ManagedSocket::Snapshot*>> selected;
     std::map<uint32_t, rpc::ThreadedSocketFacet::Reader> facets;
+    const std::string* rootName = nullptr;
     for (auto* candidate : server.webSockets().managedObject(current->object.namespaceId, current->object.objectId)) {
       auto* relay = static_cast<WebSocketRelay*>(candidate);
       if (const auto* snapshot = relay->adoptable(current->object, home)) {
         selected.emplace_back(relay, snapshot);
-        const auto* starts = relay->parkedFacetStarts();
+        const auto* starts = relay->parkedTree();
+        if (starts && starts->rootName) rootName = &*starts->rootName;
         for (auto facetId = relay->facetId(); facetId != 0;) {
           KJ_ASSERT(starts != nullptr);
           const auto facet = starts->byId.at(facetId);
@@ -10673,13 +10675,7 @@ public:
         relay->goAway("home-closed");
       }
     }
-    if (!selected.empty()) {
-      const auto* starts = selected.front().first->parkedFacetStarts();
-      if (starts && starts->rootName) {
-        const auto& name = *starts->rootName;
-        context.getResults().setRootName(kj::StringPtr(name.c_str(), name.size()));
-      }
-    }
+    if (rootName) context.getResults().setRootName(kj::StringPtr(rootName->c_str(), rootName->size()));
     auto result = context.getResults().initSockets(selected.size());
     for (size_t i = 0; i < selected.size(); ++i) {
       const auto [relay, snapshot] = selected[i];
