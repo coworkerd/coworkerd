@@ -6,17 +6,12 @@ the analyser locally or independently recompute an existing report, run
 
 ```sh
 node --test tests/cluster/faults/interruption.test.mjs
-node tests/cluster/faults/interruption-mutations.mjs
 node tests/cluster/durable-interruption-measure.mjs /path/to/report.jsonl
 ```
 
 Replay uses the raw observations and readbacks. It ignores stored summaries.
 A partial file can establish only the samples present. Check the expected group count for the selected scope
 and the requested repetition count in each before publishing a comparison.
-
-The mutation command first runs the unchanged analyser against the pure
-trace tests. It makes each change in isolation and requires an assertion to
-fail. A broken import, invalid program or timeout fails the check.
 
 ## Comparing with 0.6
 

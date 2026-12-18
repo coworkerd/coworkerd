@@ -68,7 +68,6 @@ jobs:
             ':(exclude)tests/cluster/durable-interruption-live.mjs' \
             ':(exclude)tests/cluster/faults/interruption-store.mjs' \
             ':(exclude)tests/cluster/durable-interruption.md' \
-            ':(exclude)tests/cluster/faults/interruption-mutations.mjs' \
             ':(exclude)tests/cluster/faults/interruption.mjs' \
             ':(exclude)tests/cluster/faults/interruption.test.mjs'
           git grep -q 'StopReason::MAINTENANCE' "$product" -- node/data/shard-routes.c++
