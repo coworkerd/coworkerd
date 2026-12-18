@@ -215,8 +215,11 @@ public:
   // connections, header table and statistics.
   KJ_DISALLOW_COPY_AND_MOVE(ObjectStore);
   ~ObjectStore() noexcept(false);
-  // All three S3 HEAD lookups confirm a 404 by listing the exact prefix
+  // On S3, exists(), headSize() and headObject() require permission to list
+  // the key's prefix. They confirm a HEAD 404 by listing that exact prefix
   // through the first name or the end. A failed or conflicting listing is a store error.
+  // If the identity can read the key but cannot list its prefix, use get()
+  // and treat only HTTP 404 with NoSuchKey as absence.
   kj::Promise<bool> exists(std::string key);
   // S3 object length, or nullopt for a confirmed missing key.
   kj::Promise<std::optional<uint64_t>> headSize(std::string key);
