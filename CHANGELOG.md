@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A node that loses its membership lease and registers a new epoch in the same process now
+  serves its Durable Object shards again without a restart. Before, after an object store
+  outage longer than the lease, every shard of a multi-node cluster answered
+  `503 DO_SHARD_WAITING` ("owner recovery is pending") until its owner's process was
+  restarted. The new epoch now first ends the earlier epoch's writers and rebuilds the owner
+  inventory from the local journals, as a process start does.
+  [#904](https://github.com/coworkerd/coworkerd/issues/904)
+
 ## 0.7.0 (2026-12-18)
 
 0.7.0 has one purpose: the data model. The layout of the bucket is fixed with this release. Durable Object data

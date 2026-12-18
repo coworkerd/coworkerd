@@ -1944,6 +1944,25 @@ void supersededReceipt(kj::WaitScope& wait) {
   retry.wait(wait);
 }
 
+// Two registrations of the daemon that end their writers one after the
+// other can both wait for the same receipt.
+void overlappingDrains(kj::WaitScope& wait) {
+  Receipts f;
+  auto pair = f.bind();
+  pair.recorded(f.wal(2), f.point(2));
+  pair.published({two, 1}, f.evidence(2));
+  f.listing.fulfiller->fulfill();
+  wait.poll();
+  expect(f.jobs.size() == 1 && f.jobs.front()->current(), "missing active receipt");
+  auto first = pair.drain();
+  auto second = pair.drain();
+  expect(!first.poll(wait) && !second.poll(wait), "drained before the pending receipt");
+  f.replies.front()->fulfill();
+  first.wait(wait);
+  second.wait(wait);
+  pair.drain().wait(wait);
+}
+
 void obsoleteLookup(kj::WaitScope& wait) {
   for (auto change: {0, 1, 2, 3}) {
     Receipts f;
@@ -2383,6 +2402,7 @@ int main() {
   rangeCapacity();
   afterReplay(wait);
   supersededReceipt(wait);
+  overlappingDrains(wait);
   obsoleteLookup(wait);
   reopen();
   survivingCut();

@@ -14566,7 +14566,8 @@ private:
 // start again, empty -- every facet closed --, before another node can take a shard over (a TTL plus the grace after this
 // node's last heartbeat by the store's clock). Stateless calls go on as before.
 // `leaseDropped`: shards already given up synchronously when the lease ended at a confirmation or a heartbeat;
-// their objects' facets are closed here the same way.
+// their objects' facets are closed here the same way. Every lost lease closes them, also with no shard held at that
+// moment: the next registration of this process waits until no durable process or WebSocket of the earlier one is left.
 kj::Promise<void> watchShardOwnership(ServerCore& server, coworkerd::ProcessPool& runtime, coworkerd::DurableShards& shards,
     coworkerd::Membership& membership, kj::Timer& timer, uint32_t& leaseDropped) {
   bool expired = false;
@@ -14576,14 +14577,15 @@ kj::Promise<void> watchShardOwnership(ServerCore& server, coworkerd::ProcessPool
     const bool now = view.selfExpired || view.identityTaken;
     const auto started = monotonicTimeMs();
     uint32_t held = 0;
+    bool lost = false;
     if (!now) {
       expired = false;
     } else if (!expired) {
-      expired = true;
+      expired = lost = true;
       held = shards.dropAll(view.identityTaken ? "identity-taken" : "membership-expired");
     }
     held += std::exchange(leaseDropped, 0);
-    if (held == 0) continue;
+    if (held == 0 && !lost) continue;
     const auto told = server.webSockets().goAwayDurable("owner-expired");
     const auto inFlight = runtime.durableInFlight();
     const auto until = monotonicTimeMs() + 1000;

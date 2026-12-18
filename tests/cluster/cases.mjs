@@ -16,6 +16,7 @@ import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 import { nodeModuleGuide } from './node-module-guide.mjs';
 import { uploadArchive } from './upload-archive.mjs';
 import { pinnedIngress } from './pinned-ingress.mjs';
+import { shortLeaseMembership, storePauseLeaseReturn } from './lease-return.mjs';
 
 export { waitForDurableMembership };
 
@@ -6674,6 +6675,29 @@ export const durableGatedCases = {
   },
   // The acknowledgement test stalls writes through the shared peer gate.
   'durable-peer-ack': { test: durablePeerAck },
+  // The object store pause ends every node's lease; the nodes return in place.
+  'durable-store-pause-lease-return': {
+    test: cluster => storePauseLeaseReturn(cluster), nodes: ['node-1', 'node-2', 'node-3'], holdPeerAcks: false,
+  },
+  'durable-store-pause-lease-return-short': {
+    test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership), nodes: ['node-1', 'node-2', 'node-3'],
+    holdPeerAcks: false, membership: shortLeaseMembership,
+  },
+  // A single node: the owner's term has no partners.
+  'durable-store-pause-lease-return-single-node': {
+    test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership), nodes: ['node-1'], singleNode: true,
+    holdPeerAcks: false, membership: shortLeaseMembership,
+  },
+  // A client holds a hibernating WebSocket to the object across the pause.
+  'durable-store-pause-lease-return-websocket': {
+    test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership, { webSocket: true }),
+    nodes: ['node-1', 'node-2', 'node-3'], holdPeerAcks: false, membership: shortLeaseMembership,
+  },
+  // Only the owner node loses its lease; a successor takes the shard over first.
+  'durable-owner-pause-lease-return-short': {
+    test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership, { pause: 'owner' }),
+    nodes: ['node-1', 'node-2', 'node-3'], holdPeerAcks: false, membership: shortLeaseMembership,
+  },
   // The slow holder needs a recovery relay between the nodes.
   'durable-slow-holder': {
     test: durableSlowHolder, delayRecoveryPeers: true,

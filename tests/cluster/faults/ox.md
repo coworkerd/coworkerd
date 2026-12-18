@@ -875,9 +875,10 @@ They do not describe the daemon transport.
    after the term PUT. Temporarily withdraw the old receipt again. Require
    no OPEN, then restore it and issue two calls together. Both must select
    the original winning term, including its nonce in the actual locator.
-   Re-register once more after the write with the same log loop and no
-   new settlement proof. The startup scan alone must never authorize
-   term 3. The port has to recover the original bucket endpoint
+   Re-register once more after the write with the same log loop. While a
+   writer of the earlier registration is still in use, the new one must
+   not be installed and term 3 must not be written. Once they have ended
+   it is installed with an owner account rebuilt from the journals. The port has to recover the original bucket endpoint
    through the same-boot receipt and the selected chain. The new control
    socket first carries the node's saved open id, commit, page size, frame
    number, database checksum and 16-byte WAL boundary. The writer

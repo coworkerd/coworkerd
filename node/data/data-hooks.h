@@ -75,15 +75,14 @@ struct NodeControl {
   DurableShards& shards;
   std::shared_ptr<NamespaceRevocations> revocations;
   std::shared_ptr<const RouteInputs> routes;
-  // One node account across grants, databases and membership rotations.
+  // One node account across the grants and databases of a registration.
   std::shared_ptr<NodeUploadBudget> uploads = {};
   std::shared_ptr<const OwnerInventory> retained = {};
-  // A new registration on this daemon retains the budget but must not
-  // use the previous startup scan to certify that its writers are gone.
+  // The registration whose start built `retained` and `uploads`: at the
+  // daemon start, and again at each later registration of this daemon
+  // after every writer of the earlier one has ended. Expired while a new
+  // registration is still rebuilding them.
   std::weak_ptr<const Member> restoredAt = {};
-  // A released process-backed shard can return in this daemon only
-  // after LOG has accounted for every writer of this exact old term.
-  std::map<std::pair<std::string, uint32_t>, std::shared_ptr<const TermRecord>> priorWriters = {};
   // A cold sibling lookup never walks another object's inventory.
   std::map<std::string, std::vector<size_t>> pendingSizes = {};  // indices in retained->streams
   RetirementView retirements = {};
