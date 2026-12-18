@@ -193,6 +193,7 @@ public:
   virtual kj::Promise<void> persist(DeletedStream, DeletionProof) = 0;
 };
 
+struct OwnerEvidence;
 class NodeUploadBudget {
 public:
   virtual ~NodeUploadBudget() = default;
@@ -250,6 +251,9 @@ public:
   // durable deletion settlement. There may be no debt left. This only
   // restores the fence. Retry settleDeleted() to verify the decision.
   virtual void recoverDeletion(const DeletedStream&) = 0;
+  // Only after durable cut settlement and reclamation, including at
+  // startup. Close the stream without manufacturing bucket coverage.
+  virtual void recoverSuperseded(const OwnerEvidence&) = 0;
   // Terminal accounting after verified deletion (§§2, 10). This grants
   // no upload, confirmation, withdrawal or reuse of a number. The budget
   // and recovery adapter must outlive the operation.

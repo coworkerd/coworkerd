@@ -1282,7 +1282,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     for (auto index: pending) {
       auto& stream = inventory->streams.at(index);
       KJ_REQUIRE(stream.shard == shard.number, "different startup shard");
-      co_await settleReplayedOwner(stream, term, staged->history, replay, *node->uploads,
+      co_await settleReplayedOwner(stream, term, *cut, staged->history, replay, *node->uploads,
           [&, prior = stream.evidence.term](OwnerAction action) {
         return node->port.ownerFiles(std::make_shared<const OwnerFileJob>(OwnerFileJob{
             local, node->peers.ticket(local), record, db, prior, shard.number, std::move(action)}));

@@ -129,6 +129,14 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     auto saved = identify(*directory, stem);
     if (!select(saved)) continue;
     group.trimThrough = saved.published;
+    // A selected cut closes the exact suffix, including a possible
+    // final install before exposure. Never turn it into an exposure.
+    if (saved.deletion == DeletionBasis::SUPERSEDED) {
+      for (auto n: group.numbers) KJ_REQUIRE(n <= saved.settled, "record beyond selected settlement");
+      group.trimThrough = saved.settled;
+      visit(*directory, OwnerInventory::Retained{saved, {}, {}}, saved.settled);
+      continue;
+    }
     // Returning from a durable deletion restores the fence even if
     // cleanup already removed all local records.
     if (saved.settled) {
@@ -342,6 +350,10 @@ OwnerIndexReply OwnerIndexReply::run(const std::filesystem::path& stack, const O
 void OwnerInventory::restore(NodeUploadBudget& budget) const {
   for (auto& stream: streams) {
     auto& saved = stream.evidence;
+    if (saved.deletion == DeletionBasis::SUPERSEDED) {
+      budget.recoverSuperseded(saved);
+      continue;
+    }
     if (saved.settled) {
       budget.recoverDeletion({saved.database, saved.term, saved.settled});
       continue;

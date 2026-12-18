@@ -17,7 +17,7 @@ class VerifiedHistory;
 
 // Local evidence for one immutable (database, term) stream. Coverage is
 // independent of confirmation, possible exposure and terminal settlement.
-enum class DeletionBasis { NONE, FACET, NAMESPACE, REGISTRATION_GONE };
+enum class DeletionBasis { NONE, FACET, NAMESPACE, REGISTRATION_GONE, SUPERSEDED };
 struct OwnerEvidence {
   Database database;
   Term term;
@@ -28,6 +28,19 @@ struct OwnerEvidence {
   uint64_t exposed = 0, published = 0, settled = 0;
   DeletionBasis deletion = DeletionBasis::NONE;
   bool operator==(const OwnerEvidence&) const = default;
+};
+
+// Only a completed section 3 replay under an open successor can create
+// this request. Carry the exact expected receipt across the worker queue.
+class SelectedOwnerCut {
+public:
+  static SelectedOwnerCut verify(const VerifiedHistory&, Term serving, const File& answered,
+      OwnerEvidence prefix, uint64_t last);
+  const OwnerEvidence& receipt() const { return expected; }
+
+private:
+  explicit SelectedOwnerCut(OwnerEvidence expected): expected(std::move(expected)) {}
+  OwnerEvidence expected;
 };
 
 // Serialize operations on the log file worker. The directory is private to
@@ -50,6 +63,7 @@ public:
   // or have been replaced by a covering snapshot.
   void reopen(const state::NamespaceRegistration&, const FileKey& answered, const VerifiedHistory&);
   void settle(uint64_t through, DeletionBasis);
+  void settle(const SelectedOwnerCut&);
   // Startup has independently read the last installed record of a
   // closed stream. Keep its bound before reclaiming the only copy.
   void preserveAdmission(uint64_t number);
