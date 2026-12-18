@@ -106,6 +106,34 @@ export function targetOrder([owner, ingress, ...others], hot) {
   return hot ? [ingress, ...others, owner] : [owner, ingress];
 }
 
+async function directoryIdentity(cluster, node) {
+  const id = await cluster.compose(['exec', '-T', node, 'sh', '-ec',
+    'cat /proc/sys/kernel/random/boot_id; stat -c "%d/%i" /var/lib/coworkerd']);
+  assert.match(id, /^[a-f0-9-]{36}\n[0-9]+\/[0-9]+$/);
+  return id;
+}
+
+// Same volume and boot, new daemon. SIGKILL publishes no restart mark.
+// A takeover by another member cannot qualify as a same-owner return.
+async function startAgain(cluster, before, observe, kernelHash) {
+  const nodeId = before.nodeId;
+  observe({ type: 'launch', nodeId });
+  await cluster.compose(['start', nodeId]);
+  await cluster.refreshUrl(nodeId);
+  const { epoch, instance } = await eventually('returning durable process', async () => {
+    const { processes, membership } = await cluster.state(nodeId);
+    const children = processes.entries.filter(p => p.processClass === 'durable');
+    assert.equal(children.length, 1);
+    assert.equal(children[0].state, 'ready');
+    assert.equal(children[0].binarySha256, kernelHash);
+    assert.notEqual(membership.instance, before.instance);
+    return membership;
+  }, { timeout: 60000 });
+  observe({ type: 'process-ready', nodeId, nodeEpoch: epoch, instance });
+  observe({ type: 'directory', nodeId, identity: await directoryIdentity(cluster, nodeId) });
+  return epoch;
+}
+
 async function createFixture(kernel, { nodes, payloadBytes, temperature, mode }, signal, report) {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-interruption-'));
   const composeOverlay = join(directory, 'observer.yml');
@@ -192,7 +220,10 @@ ${nodes === 2 ? `  node-3:
     assert.equal(hashes.size, 1);
     const before = current(target, owner);
     assert.ok(before.partners.length, 'no partner before stop');
+    const returning = mode === 'return';
+    const identity = returning ? await directoryIdentity(cluster, owner) : undefined;
     const survivors = cluster.nodes.filter(n => n !== owner);
+    const monitoring = returning ? cluster.nodes : survivors;
     const initial = await views(cluster, cluster.nodes);
     checkHolder(initial, before);
     checkHolder(initial, current(control, ingress));
@@ -205,26 +236,31 @@ ${nodes === 2 ? `  node-3:
       async interrupt(mode, observe, signal, deadline) {
         if (mode === 'departure') await stopNode(cluster, owner);
         else {
-          assert.equal(mode, 'takeover');
+          assert.ok(returning || mode === 'takeover');
           await cluster.compose(['kill', '-s', 'SIGKILL', owner]);
         }
-        observe({ type: 'exit', nodeId: owner, epoch: before.epoch });
-        let lost = false;
+        observe({ type: 'exit', nodeId: owner, epoch: before.epoch, identity });
+        const newEpoch = returning ? await startAgain(cluster, before, observe, [...hashes][0]) : null;
+        let detected = false;
         while (performance.now() < deadline) {
-          const states = await Promise.all(survivors.map(node => cluster.state(node)));
+          const states = await Promise.all(monitoring.map(node => cluster.state(node)));
           if (performance.now() >= deadline) break;
-          if (!lost && states.every(s => !s.membership.members.some(m => m.nodeId === owner))) {
-            observe({ type: 'membership-lost', nodeId: owner, epoch: before.epoch });
-            lost = true;
+          if (!detected && states.every(s => {
+            const member = s.membership.members.find(m => m.nodeId === owner);
+            return returning ? member?.epoch === newEpoch && member.state === 'active' : !member;
+          })) {
+            observe({ type: returning ? 'membership-returned' : 'membership-lost',
+              nodeId: owner, epoch: before.epoch, nodeEpoch: newEpoch });
+            detected = true;
           }
           for (const [index, state] of states.entries()) {
             for (const w of state.durableLog.data.waiting) {
               if (w.namespaceId === target.namespaceId && w.shard === target.shard) {
-                observe({ type: 'waiting', nodeId: survivors[index], ...w });
+                observe({ type: 'waiting', nodeId: monitoring[index], ...w });
               }
             }
           }
-          if (lost && history(rows(), target).some(e => e.type === 'open' && e.at > before.at)) break;
+          if (detected && history(rows(), target).some(e => e.type === 'open' && e.at > before.at)) break;
           await delay(200, undefined, { signal });
         }
       },
@@ -237,12 +273,12 @@ ${nodes === 2 ? `  node-3:
         const targetHistory = history(observed, target);
         assert.equal(targetHistory.findLast(e => e.type === 'open' && e.at < stop).epoch, before.epoch);
         events.push(...targetHistory.filter(e => e.at >= stop));
-        const final = await views(cluster, survivors);
+        const final = await views(cluster, monitoring);
         const controlHistory = history(observed, control);
         checkHolder(final, controlHistory.findLast(e => e.type === 'open'));
         const successor = events.find(e => e.type === 'open');
         if (successor) {
-          assert.equal(successor.nodeId, ingress, 'unexpected successor history');
+          assert.equal(successor.nodeId, returning ? owner : ingress, 'unexpected successor history');
           checkHolder(final, targetHistory.findLast(e => e.type === 'open'));
         }
         const traffic = observed.filter(e => e.key.startsWith(scope) && e.at >= stop);
@@ -254,7 +290,7 @@ ${nodes === 2 ? `  node-3:
           controlBytes: controlSeed.databaseBytes };
       },
       async prepareAudit(events) {
-        if (!events.some(e => e.type === 'open')) await cluster.compose(['start', owner]);
+        if (!returning && !events.some(e => e.type === 'open')) await cluster.compose(['start', owner]);
         for (const [endpoint, value] of [[urls.target, seed.value], [urls.control, controlSeed.value]]) {
           await readSeed(endpoint, value);
         }
@@ -273,7 +309,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   assert.equal(process.platform, 'linux');
   assert.ok(!process.env.COWORKERD_CLUSTER_RELEASE_IMAGE && !process.env.COWORKERD_CLUSTER_BIN_DIR);
   const [, , directory, report, productCommit, scope = 'interruption-smoke'] = process.argv;
-  assert.ok(['interruption-smoke', 'interruption', 'interruption-four', 'interruption-check'].includes(scope));
+  const returning = scope === 'interruption-return';
+  assert.ok(returning || ['interruption-smoke', 'interruption', 'interruption-four', 'interruption-check'].includes(scope));
   const full = scope === 'interruption' || scope === 'interruption-four';
   assert.match(productCommit, /^[a-f0-9]{40}$/);
   const kernel = resolve(directory);
@@ -281,8 +318,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort());
   await measure({
     kernel, report, productCommit, signal: controller.signal, repetitions: full ? 3 : 1,
+    modes: returning ? ['return'] : ['departure', 'takeover'],
     select: s => {
-      if (full) return s.mode !== 'restart' && (scope !== 'interruption-four' || s.nodes === 4);
+      if (returning) return s.nodes === 2 && s.temperature === 'cold' && s.payloadBytes === 4096;
+      if (full) return scope !== 'interruption-four' || s.nodes === 4;
       if (scope === 'interruption-check') {
         return s.nodes === 2 && s.temperature === 'hot' && s.payloadBytes === 4096 && s.mode === 'takeover' ||
           s.nodes === 4 && s.temperature === 'cold' && s.payloadBytes === 8388608 && s.mode === 'departure';

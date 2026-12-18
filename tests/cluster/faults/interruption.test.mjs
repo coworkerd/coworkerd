@@ -130,6 +130,37 @@ test('departure requires the old term release and restart needs a new instance o
   assert.throws(() => transition({ ...restart, events: [...events, old('release', 13), returned] }), /released/);
 });
 
+test('prompt unannounced return verifies the directory, daemon and winning member separately', () => {
+  const stopped = { ...old('exit', 11), identity: 'boot/directory' };
+  const launch = { type: 'launch', nodeId: 'a', at: 12 };
+  const process = { type: 'process-ready', nodeId: 'a', instance: 'new', nodeEpoch: '6', at: 24 };
+  const directory = { type: 'directory', nodeId: 'a', identity: stopped.identity, at: 26 };
+  const member = { ...old('membership-returned', 35), nodeEpoch: '6' };
+  const returned = { ...winner, nodeId: 'a', nodeEpoch: '6', instance: 'new', partners: ['b'], reason: 'restart' };
+  const events = [stopped, launch, process, directory, member, returned];
+  const run = { ...trace, mode: 'return', before: { ...before, nodeEpoch: '5' }, events };
+  const report = transition(run);
+  assert.equal(report.startupMs, 12);
+  assert.equal(report.membershipReturnMs, 23);
+  assert.equal(report.ready, 30);
+  assert.equal(report.releaseMs, null);
+  const waiting = transition({ ...run, events: events.slice(0, 4) });
+  assert.equal(waiting.waitingMs, 50);
+  assert.equal(waiting.membershipReturnMs, null);
+  for (const [index, changes] of [[3, { identity: 'other' }], [2, { nodeId: 'b' }], [5, { reason: 'timeout' }],
+    [5, { nodeId: 'c' }], [5, { instance: 'third' }], [5, { nodeEpoch: '7' }]]) {
+    assert.throws(() => transition({ ...run, events: events.with(index, { ...events[index], ...changes }) }));
+  }
+  for (const edit of [{ nodeEpoch: '5' }, { instance: 'old' }]) {
+    assert.throws(() => transition({ ...run, events: events.with(2, { ...process, ...edit })
+      .with(5, { ...returned, ...edit }) }));
+  }
+  for (const type of ['release', 'restarting']) {
+    assert.throws(() => transition({ ...run, events: [...events, old(type, 11)] }));
+  }
+  assert.throws(() => transition({ ...run, mode: 'restart' }), /missing restart/);
+});
+
 test('reuse needs verified local evidence, includes overlapping reads, excludes unrelated attempts', () => {
   assert.deepEqual(firstUse([...open, { ...open[1], attempt: 2 }].reverse(), 30), {
     source: 'local', bytes: 86, imageBytes: 4096, reuseProved: true, demandMs: 1, openMs: 6, transferMs: 3,

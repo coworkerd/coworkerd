@@ -146,7 +146,7 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
   for (const n of [cadenceMs, warmupMs, durationMs, timeoutMs]) {
     assert.ok(Number.isSafeInteger(n) && n > 0 && n <= 2147483647);
   }
-  assert.ok(['restart', 'departure', 'takeover'].includes(mode));
+  assert.ok(['restart', 'departure', 'takeover', 'return'].includes(mode));
   const { target, control } = fixture;
   assert.notEqual(target.url, control.url);
   assert.notEqual(target.owner.nodeId, control.owner.nodeId);
@@ -211,14 +211,15 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
 
 // The integrated fixture owns the cluster and its OX hooks. Allocate and
 // close it on every repetition, including when the case or audit fails.
-export async function measure({ kernel, report, repetitions, createFixture, signal, productCommit, select = () => true, ...timing }) {
+export async function measure({ kernel, report, repetitions, createFixture, signal, productCommit,
+  modes = ['restart', 'departure', 'takeover'], select = () => true, ...timing }) {
   assert.ok(Number.isSafeInteger(repetitions) && repetitions > 0);
   const source = await provenance(kernel);
   const record = row => appendFile(report, JSON.stringify(row) + '\n');
   await writeFile(report, '', { flag: 'wx' });
   await record({ source, productCommit, repetitions, timing });
   for (const nodes of [2, 4]) for (const payloadBytes of [4096, 8 * 1024 * 1024]) {
-    for (const temperature of ['hot', 'cold']) for (const mode of ['restart', 'departure', 'takeover']) {
+    for (const temperature of ['hot', 'cold']) for (const mode of modes) {
       const scenario = { nodes, payloadBytes, temperature, mode };
       if (!select(scenario)) continue;
       const results = [];

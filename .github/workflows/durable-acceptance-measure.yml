@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke, interruption-check, interruption, interruption-four]
+        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke, interruption-check, interruption, interruption-four, interruption-return]
 
 permissions:
   contents: read

@@ -87,7 +87,7 @@ function owner(term) {
 export function transition({ mode, before, stop, until, events }) {
   owner(before);
   interval(time(stop), time(until));
-  assert.ok(['restart', 'departure', 'takeover'].includes(mode));
+  assert.ok(['restart', 'departure', 'takeover', 'return'].includes(mode));
   const ordered = events.toSorted((a, b) => a.at - b.at);
   for (const event of ordered) {
     assert.ok(time(event.at) >= stop && event.at <= until, 'event outside observation');
@@ -102,7 +102,26 @@ export function transition({ mode, before, stop, until, events }) {
   const opened = ordered.filter(e => e.type === 'open' && epoch(e.epoch) > epoch(before.epoch));
   const winner = opened[0];
   const ready = winner?.at ?? null;
-  if (winner) {
+  if (mode === 'return') {
+    const stopped = find('exit');
+    const process = find('process-ready');
+    const directory = find('directory');
+    assert.ok(exit != null && launch != null && process && directory, 'incomplete process return');
+    assert.ok(release == null && !find('restarting'), 'unexpected release or restart mark');
+    assert.ok(stopped.identity && stopped.identity === directory.identity, 'changed directory or boot');
+    for (const record of [process, directory, find('launch')]) assert.equal(record.nodeId, before.nodeId);
+    assert.equal(epoch(process.nodeEpoch), epoch(before.nodeEpoch) + 1n);
+    assert.ok(process.instance && process.instance !== before.instance, 'old daemon');
+    interval(exit, launch);
+    interval(launch, process.at);
+    if (winner) {
+      assert.equal(winner.nodeId, process.nodeId, 'different returning owner');
+      assert.equal(winner.nodeEpoch, process.nodeEpoch);
+      assert.equal(winner.instance, process.instance);
+      assert.equal(winner.reason, 'restart');
+      interval(launch, ready);
+    }
+  } else if (winner) {
     if (mode === 'restart') {
       assert.equal(winner.nodeId, before.nodeId, 'lost protected owner');
       assert.notEqual(winner.instance, before.instance, 'process did not restart');
@@ -149,6 +168,7 @@ export function transition({ mode, before, stop, until, events }) {
   return {
     ready, waitingMs: winner ? null : until - stop,
     startupMs: interval(launch, find('process-ready')?.at),
+    ...(mode === 'return' && { membershipReturnMs: interval(launch, previous('membership-returned')) }),
     detectionMs: interval(exit, lost), releaseMs: interval(stop, release),
     answersMs: interval(find('finish-request')?.at, find('answers-ready')?.at),
     uploads: ordered.filter(e => e.type === 'partner-upload').length,
@@ -212,7 +232,7 @@ export function liveOpening({ events, probes, before, stop, mode }, ready) {
   if (!winner) return null;
   const create = events.find(e => e.type === 'term' && e.epoch === winner.epoch);
   assert.ok(create && create.nodeId === winner.nodeId && create.instance === winner.instance);
-  assert.equal(winner.reason, mode === 'departure' ? 'released' : 'timeout');
+  assert.equal(winner.reason, mode === 'return' ? 'restart' : mode === 'departure' ? 'released' : 'timeout');
   assert.deepEqual(create.previous, { epoch: before.epoch, nodeId: before.nodeId, nodeEpoch: before.nodeEpoch });
   const waiting = events.filter(e => e.type === 'waiting' && e.candidateTerm === winner.epoch);
   const result = {

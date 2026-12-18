@@ -91,6 +91,26 @@ on the last owner, once its full partner set is back. The next node in
 the order is then the first one again.
 Cold means the successor has never owned this shard in the fresh project.
 
+### Checking a prompt return without notice
+
+```sh
+gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-return
+```
+
+This separate two-node, 4 KiB check uses SIGKILL and immediately starts
+the same container again. It does not request a protected restart. The
+`return` row checks the same boot and directory device/inode, a different
+daemon instance, the next membership epoch and a matching OPEN with
+reason `restart`. Neither a release nor a different successor qualifies.
+The cold history here means the ingress has never owned this shard. The
+returning owner retains its volume. The first-use measurements determine
+what it read from storage, independently of that history.
+
+`startupMs` runs from the start command to the first observed ready durable
+child in the new daemon. `membershipReturnMs` runs from that command to
+the first sample in which every node sees the new active epoch. Both
+include observation latency and can overlap OPEN and first use.
+
 ## Reading a sample
 
 One client uses `performance.now()` for requests, operation boundaries,
