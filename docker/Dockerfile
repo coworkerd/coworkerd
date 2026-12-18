@@ -9,6 +9,7 @@ FROM ${BASE}
 ARG COWORKERD_VERSION=0.0.0-dev
 LABEL org.opencontainers.image.title="coworkerd" \
       org.opencontainers.image.description="Coworkerd: the node daemon, the control plane (with the deployment tool), the execution kernel" \
+      org.opencontainers.image.source="https://github.com/coworkerd/coworkerd" \
       org.opencontainers.image.version="${COWORKERD_VERSION}"
 # The system's root certificates: the node's egress service makes tenants' HTTPS connections itself and verifies
 # the destinations against them (egress.caFile adds more).

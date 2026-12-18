@@ -31,6 +31,11 @@ In the release record, `image.id` is the digest of the image configuration in th
 image store (the default on new Docker Engine 29 installations) can show an image manifest or index digest as the
 loaded image ID. Verify the downloaded image archive against `SHA256SUMS`.
 
+The multi-architecture container image (`linux/amd64`, `linux/arm64`) is also published to GitHub Container Registry
+as `ghcr.io/coworkerd/coworkerd:0.7.0` (and `ghcr.io/coworkerd/coworkerd:latest` for the latest release), assembled
+from the same verified release image archives. Pull `ghcr.io/coworkerd/coworkerd:0.7.0` directly when the host can
+reach GHCR, or use the `*-image.tar.gz` archive with `docker load` for offline installations.
+
 The package:
 
 | Entry | Contents |
@@ -84,6 +89,14 @@ cd coworkerd-0.7.0-linux-amd64/docker
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
+```
+
+To pull the image from GitHub Container Registry instead of downloading and loading `*-image.tar.gz`, pull and tag it
+for the bundled Compose file (which references `coworkerd:0.7.0`):
+
+```bash
+docker pull ghcr.io/coworkerd/coworkerd:0.7.0
+docker tag ghcr.io/coworkerd/coworkerd:0.7.0 coworkerd:0.7.0
 ```
 
 The services: `secrets` and `init` run at every start and exit, `storage` is the object store (SeaweedFS 4.48), `node-1` the node and `apiserver` the control plane (the API `cowctl` connects to);
