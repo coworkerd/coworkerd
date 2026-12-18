@@ -74,7 +74,7 @@ jobs:
           node -e "const runs = require('./$out/replayed.json')
             const scope = process.env.SCOPE
             const full = scope === 'interruption' || scope === 'interruption-four'
-            const groups = scope === 'interruption-four' ? 8 : full ? 16 : scope === 'interruption-check' ? 2 : 1
+            const groups = scope === 'interruption-four' ? 12 : full ? 24 : scope === 'interruption-check' ? 2 : 1
             if (runs.length !== groups || runs.some(r => r.results.length !== (full ? 3 : 1))) process.exit(1)"
       - name: Measure threaded wake and hibernation
         if: inputs.scope == 'all' || inputs.scope == 'wake'

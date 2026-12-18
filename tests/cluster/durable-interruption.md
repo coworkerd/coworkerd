@@ -72,24 +72,25 @@ gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-curren
 The first command checks a cold two-node 4 KiB maintenance stop. The second
 checks a hot two-node 4 KiB loss and a cold four-node 8 MiB maintenance stop.
 Both are fixture checks. The last command records three repetitions of each of
-16 cases in `live.jsonl`. Use `scope=interruption-four` to collect only
-the eight four-node cases when the two-node groups are already complete.
-Each run starts a new cluster. The first line gives
-the product revision, observer commit, kernel pin, hashes of both kernel
+24 cases in `live.jsonl`, covering maintenance, abrupt loss and an
+unannounced return in separate fresh clusters. Use `scope=interruption-four`
+to collect only the twelve four-node cases when the two-node groups are
+already complete. The first line gives the product revision, observer
+commit, kernel pin, hashes of both kernel
 binaries and of the daemons, and host details for every row in that file.
 Keep the store image digest, timers, payload and actual database sizes with
 the samples. Repeat affected cases when the product paths change.
 
-SIGTERM requests maintenance. SIGKILL leaves the owner down. Neither
+SIGTERM requests maintenance. Abrupt loss leaves the owner down after SIGKILL. Neither
 operation selects [protected restart](../../docs/durable-data-format.md#64-restart-and-leaving)
-in 0.7.0. For a hot setup the intended successor owns the shard first.
+in 0.7.0. For a hot setup the surviving ingress owns the shard first.
 On four nodes a single handoff would leave two more nodes ahead of it.
 Walk the shard order through all four owners, reading the seed after each
 maintenance release. Restart each departing node with its volume intact
 and wait for membership before the next handoff. The measured stop is
 on the last owner, once its full partner set is back. The next node in
 the order is then the first one again.
-Cold means the successor has never owned this shard in the fresh project.
+Cold means the surviving ingress has never owned this shard in the fresh project.
 
 ### Checking a prompt return without notice
 
@@ -97,14 +98,16 @@ Cold means the successor has never owned this shard in the fresh project.
 gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-return
 ```
 
-This separate two-node, 4 KiB check uses SIGKILL and immediately starts
-the same container again. It does not request a protected restart. The
+This command selects a single two-node, 4 KiB check. The full measurement
+also runs this operation for both sizes, histories and node counts.
+It uses SIGKILL and immediately starts the same container again.
+This stop has no protected restart mark. The
 `return` row checks the same boot and directory device/inode, a different
 daemon instance, the next membership epoch and a matching OPEN with
 reason `restart`. Neither a release nor a different successor qualifies.
-The cold history here means the ingress has never owned this shard. The
-returning owner retains its volume. The first-use measurements determine
-what it read from storage, independently of that history.
+In both histories the returning owner retains its volume. Hot and cold
+describe prior ownership by the ingress. First-use measurements show
+what the returning owner read from storage, independently of that history.
 
 `startupMs` runs from the start command to the first observed ready durable
 child in the new daemon. `membershipReturnMs` runs from that command to

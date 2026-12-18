@@ -473,3 +473,30 @@ test('the hot successor has actually held the shard, including the four-node wra
     }
   }
 });
+
+test('manual scopes cover the live operations and never select protected restart', async () => {
+  const { liveCases } = await import('../durable-interruption-live.mjs');
+  const selected = scope => {
+    const { modes, select, repetitions } = liveCases(scope);
+    const samples = [];
+    for (const nodes of [2, 4]) for (const payloadBytes of [4096, 8388608]) {
+      for (const temperature of ['hot', 'cold']) for (const mode of modes) {
+        if (select({ nodes, payloadBytes, temperature, mode })) {
+          samples.push([nodes, payloadBytes, temperature, mode, repetitions]);
+        }
+      }
+    }
+    return samples;
+  };
+  const all = selected('interruption');
+  assert.equal(new Set(all.map(row => JSON.stringify(row))).size, 24);
+  assert.deepEqual(new Set(all.map(row => row[3])), new Set(['departure', 'takeover', 'return']));
+  assert.ok(all.every(row => row[4] === 3));
+  assert.deepEqual(selected('interruption-four'), all.filter(row => row[0] === 4));
+  assert.deepEqual(selected('interruption-smoke'), [[2, 4096, 'cold', 'departure', 1]]);
+  assert.deepEqual(selected('interruption-return'), [[2, 4096, 'cold', 'return', 1]]);
+  assert.deepEqual(selected('interruption-check'), [
+    [2, 4096, 'hot', 'takeover', 1], [4, 8388608, 'cold', 'departure', 1],
+  ]);
+  assert.throws(() => liveCases('all'));
+});

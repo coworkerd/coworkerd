@@ -305,29 +305,33 @@ ${nodes === 2 ? `  node-3:
   }
 }
 
+// A return below is an unannounced stop with an immediate start. Keep
+// it distinct from the protected restart trace in the analyser.
+export function liveCases(scope) {
+  const modes = ['departure', 'takeover', 'return'];
+  if (scope === 'interruption' || scope === 'interruption-four') {
+    return { modes, repetitions: 3, select: s => scope === 'interruption' || s.nodes === 4 };
+  }
+  if (scope === 'interruption-check') {
+    return { modes, repetitions: 1, select: s =>
+      s.nodes === 2 && s.temperature === 'hot' && s.payloadBytes === 4096 && s.mode === 'takeover' ||
+      s.nodes === 4 && s.temperature === 'cold' && s.payloadBytes === 8388608 && s.mode === 'departure' };
+  }
+  assert.ok(scope === 'interruption-smoke' || scope === 'interruption-return');
+  return { modes: [scope === 'interruption-return' ? 'return' : 'departure'], repetitions: 1,
+    select: s => s.nodes === 2 && s.temperature === 'cold' && s.payloadBytes === 4096 };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   assert.equal(process.platform, 'linux');
   assert.ok(!process.env.COWORKERD_CLUSTER_RELEASE_IMAGE && !process.env.COWORKERD_CLUSTER_BIN_DIR);
   const [, , directory, report, productCommit, scope = 'interruption-smoke'] = process.argv;
-  const returning = scope === 'interruption-return';
-  assert.ok(returning || ['interruption-smoke', 'interruption', 'interruption-four', 'interruption-check'].includes(scope));
-  const full = scope === 'interruption' || scope === 'interruption-four';
   assert.match(productCommit, /^[a-f0-9]{40}$/);
   const kernel = resolve(directory);
   const controller = new AbortController();
   for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort());
   await measure({
-    kernel, report, productCommit, signal: controller.signal, repetitions: full ? 3 : 1,
-    modes: returning ? ['return'] : ['departure', 'takeover'],
-    select: s => {
-      if (returning) return s.nodes === 2 && s.temperature === 'cold' && s.payloadBytes === 4096;
-      if (full) return scope !== 'interruption-four' || s.nodes === 4;
-      if (scope === 'interruption-check') {
-        return s.nodes === 2 && s.temperature === 'hot' && s.payloadBytes === 4096 && s.mode === 'takeover' ||
-          s.nodes === 4 && s.temperature === 'cold' && s.payloadBytes === 8388608 && s.mode === 'departure';
-      }
-      return s.nodes === 2 && s.temperature === 'cold' && s.payloadBytes === 4096 && s.mode === 'departure';
-    },
+    kernel, report, productCommit, signal: controller.signal, ...liveCases(scope),
     cadenceMs: 100, warmupMs: 5000, durationMs: 90000, timeoutMs: 5000,
     createFixture: (scenario, signal) => createFixture(kernel, scenario, signal, report),
   });
