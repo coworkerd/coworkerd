@@ -113,6 +113,8 @@ std::string alarmsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard, std::string_view objectId);
 std::string alarmWakePrefix();
 std::string alarmWakePrefix(const std::string& nodeId);
+std::optional<std::string> parseAlarmOwnerPrefix(std::string_view);
+std::optional<uint64_t> parseAlarmEpochPrefix(std::string_view, const std::string& nodeId);
 std::string alarmWakePrefix(const std::string& nodeId, uint64_t memberEpoch, const Shard&, uint64_t shardEpoch);
 std::string objectsPrefix(std::string_view namespaceId);
 std::string facetsPrefix(const Object& object);

@@ -943,9 +943,8 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
     // Isolate each owner prefix scan so a failing live or broken owner's epoch
     // listing never blocks discovery of other owners on the same root page (§§6.2, 11).
     for (const auto& ownerPrefix : rootPage.commonPrefixes) {
-      if (!ownerPrefix.starts_with(root) || !ownerPrefix.ends_with('/')) continue;
-      const std::string nodeId = ownerPrefix.substr(root.size(), ownerPrefix.size() - root.size() - 1);
-      if (nodeId.empty()) continue;
+      auto nodeId = parseAlarmOwnerPrefix(ownerPrefix);
+      if (!nodeId) continue;
 
       try {
         std::string epochToken;
@@ -963,19 +962,8 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
           }
 
           for (const auto& epochPrefix : epochPage.commonPrefixes) {
-            if (!epochPrefix.starts_with(ownerPrefix) || !epochPrefix.ends_with('/')) continue;
-            const std::string epochStr = epochPrefix.substr(
-                ownerPrefix.size(), epochPrefix.size() - ownerPrefix.size() - 1);
-            uint64_t memberEpoch = 0;
-            try {
-              if (epochStr.size() != 20) continue;
-              size_t pos = 0;
-              memberEpoch = std::stoull(epochStr, &pos, 10);
-              if (pos != epochStr.size() || memberEpoch == 0) continue;
-            } catch (...) {
-              continue;
-            }
-            if (!shouldScanOwner(nodeId, memberEpoch)) continue;
+            auto epoch = parseAlarmEpochPrefix(epochPrefix, *nodeId);
+            if (!epoch || !shouldScanOwner(*nodeId, *epoch)) continue;
 
             // Isolate each epoch's locator listing and schedule every candidate
             // independently BEFORE fetching the next page.
