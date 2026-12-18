@@ -4,6 +4,7 @@
 #include <kj/compat/http.h>
 #include <kj/thread.h>
 
+#include <algorithm>
 #include <csignal>
 #include <map>
 #include <random>
@@ -580,10 +581,60 @@ void recover(kj::AsyncIoContext& io, Case which) {
   }
 }
 
+// Construct the complete listing in memory. No network or prior owner
+// publisher participates in a later grant's replay.
+const Term serving{WRITE_GENERATION, 8};
+
+VerifiedHistory selected(std::vector<File> files, std::vector<ReplayedFile>& replay) {
+  std::vector<ListedObject> listing;
+  for (auto& file: files) listing.push_back({key(FileKey{db, file}), 0, "\"v1\"", 1});
+  std::ranges::sort(listing, {}, &ListedObject::key);
+  uint64_t before = 0;
+  auto history = VerifiedHistory::resolve(db, listing, [&](const FileKey& id, const ListedObject&) {
+    auto after = sumOf(std::string(512, char('a' + id.file.end)));
+    replay.push_back({id.file, {512, 1, after}});
+    return AppliedFile{{true, std::exchange(before, after), after, after}, 512, 1, 1};
+  });
+  return std::get<VerifiedHistory>(std::move(history));
+}
+
+void selectedReplay(kj::WaitScope& wait) {
+  std::vector<ReplayedFile> replay;
+  auto history = selected({cut.file, first.file, {File::SMALL_LOG, 2, 2, term},
+      {File::CUT, 3, 3, serving, term}}, replay);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
+  journal.expose(2);
+  OwnerInventory inventory;
+  auto& stream = inventory.streams.emplace_back(OwnerInventory::Retained{
+      journal.read(), 0, {100, 100}, {replay.at(0).second, replay.at(1).second}});
+  auto budget = makeNodeUploadBudget(200);
+  inventory.restore(*budget);
+  auto settle = [&] {
+    settleReplayedOwner(stream, serving, history, replay, *budget,
+        [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+      journal.published(std::get<OwnerCoverage>(action).accepted);
+      return std::make_shared<const OwnerFileReply>(OwnerFileReply{journal.read()});
+    }, [] { return true; }).wait(wait);
+  };
+  stream.images.back().checksum ^= 1;
+  KJ_REQUIRE(kj::runCatchingExceptions(settle) != kj::none && !journal.read().published &&
+      !stream.pendingTrim && !stream.trimmed && !budget->reserve(db, serving, 1));
+  stream.images.back().checksum ^= 1;
+  settle();
+  KJ_REQUIRE(journal.read().published == 2 && stream.trimmed == 2 && budget->reserve(db, serving, 200));
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
+  if (argc == 2 && std::string_view(argv[1]) == "selected-replay") {
+    selectedReplay(io.waitScope);
+    return 0;
+  }
+  KJ_REQUIRE(argc == 1);
   recover(io, Case::BOUNDED);
   boundedReplay(io);
   movingListing(io);
