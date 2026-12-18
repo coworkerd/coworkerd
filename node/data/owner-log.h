@@ -334,6 +334,10 @@ public:
   // loss. The observer must be synchronous and must not reenter the log.
   [[nodiscard]] std::shared_ptr<const ConfirmationWatch> observeConfirmed(
       const Database&, Term, std::function<void(uint64_t)>);
+  // Resolve once the confirmed position reaches this commit, on the same
+  // advance that the observer sees. Never resolves while confirmation is
+  // held back. Destroying the log first rejects the promise.
+  kj::Promise<void> reached(const Database&, Term, uint64_t through);
   // Before changing partners (§6.1), fence replies and admission, then
   // finish registration and upload the tail while still leased. An empty
   // upload page alone is insufficient while a local flush is in flight.

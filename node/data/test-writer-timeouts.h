@@ -69,11 +69,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{WRITE_GENERATION, 1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
-    auto budget = makeNodeUploadBudget((order == LATE_PARTNER ? 3 : 2) * bytes);
+    bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
+    auto budget = makeNodeUploadBudget((peered ? 3 : 2) * bytes);
     Root a, b;
     std::unique_ptr<GuardedWrite> replacement;
     std::function<kj::Promise<bool>()> reinstall;
@@ -104,7 +105,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       if (kind != 6 && kind != 7 && kind != 13) read(le(9, 1) + cmd + le(status, 1), kind == 1 ? 176 : 0);
     };
     auto selection = kj::newPromiseAndFulfiller<void>();
-    unsigned started = 0, cancelled = 0;
+    unsigned started = 0, cancelled = 0, cleared = 0;
+    std::optional<kj::Promise<void>> late;
     uint64_t confirmations = 0, failures = 0, refusals = 0;
     auto sealing = kj::newPromiseAndFulfiller<void>();
     auto sealed = kj::newPromiseAndFulfiller<void>();
@@ -118,7 +120,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       FileKey cut{base, {File::CUT, 1, 1, term}};
       auto& winner = root.winner;
       winner = {{obj.namespaceId, 3}, 1, {"owner", 1}, "one", std::string(32, 'd'), "first", 1, {}, 0, {}, 0};
-      if (order == LATE_PARTNER) {
+      if (peered) {
         root.disk.peer = true;
         winner.partners = {"p"};
         winner.confirmations = 1;
@@ -172,10 +174,16 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
               ++cancelled;
               co_return;
             }
+            ++cleared;
+            if (order == LATE_CLEAR) co_return;
             KJ_REQUIRE(a.guard->history.current().through == 1 && !a.guard->history.writesPending());
             sealing.fulfiller->fulfill();
             co_await kj::mv(sealed.promise);
           });
+        },
+        .lateClear = [&](kj::Promise<void> finishing) {
+          KJ_REQUIRE(!late, "a second late clear");
+          late = finishing.eagerlyEvaluate(nullptr);
         },
         .confirmed = [&](uint64_t count, double elapsed) {
           KJ_REQUIRE(count && elapsed >= 0);
@@ -268,7 +276,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(channel.attached(r, b.id) && started == 2 && !running.poll(wait));
       continue;
     }
-    if (order != LATE_PARTNER) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
+    if (!peered) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
     auto attempt = [&](Root& r, uint64_t n) { return le(r.id, 8) + le(n, 8); };
     auto offer = le(512, 4) + le(0, 4) + le(1, 4) + le(1, 4) + le(1, 4);
     if (exiting) {
@@ -447,6 +455,40 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       sealed.fulfiller->fulfill();
       ack(31, 0);
       KJ_REQUIRE(confirmations == 1 && !failures && !refusals);
+      pipe.ends[0]->shutdownWrite();
+      kj::mv(running).wait(wait);
+      continue;
+    }
+    if (order == LATE_CLEAR) {
+      // Commit 1 is ordinary, commit 2 clears the root. The batch reply
+      // times out. The clear finishes only when the confirmed position
+      // reaches commit 2, with no new request and no change to the reply.
+      action(a, 5, attempt(a, 1) + le(512, 4) + le(0, 4) + le(2, 4) + le(1, 4) + le(2, 4) + le(0, 1));
+      action(a, 6, attempt(a, 1));
+      auto ticket = le(++index, 8);
+      action(a, 11, ticket);
+      action(a, 12, attempt(a, 2) + le(512, 4) + le(2, 4) + le(1, 4) + le(3, 4) + le(1, 4) + le(0, 1) + ticket);
+      action(a, 6, attempt(a, 2));
+      ship(a, 31, 2, frame(1, 0, 0x3f45aca0, 0xa81a1bf8) + frame(2, 2, 0x492b2756, 0x7c99352a) +
+          frame(1, 1, 0x2b966bf9, 0x1b17ab1d));
+      a.disk.now = 1000;
+      a.disk.expired.fulfiller->fulfill();
+      ack(31, 255);
+      KJ_REQUIRE(late.has_value() && !cleared && !cancelled && failures == 1 && channel.unconfirmed(a.route),
+          "an unconfirmed clear was dropped, cancelled or finished early");
+      auto& log = a.stream->owner();
+      auto answer = [&](uint64_t through) {
+        capnp::MallocMessageBuilder message;
+        auto p = message.initRoot<rpc::Position>();
+        writeDataPosition(p, db, 3, term, through);
+        log.confirm("p", p.asReader());
+      };
+      answer(1);
+      KJ_REQUIRE(!late->poll(wait) && !cleared, "a clear finished before its own commit was confirmed");
+      answer(2);
+      kj::mv(*late).wait(wait);
+      KJ_REQUIRE(cleared == 1 && !cancelled && !confirmations && failures == 1 && channel.unconfirmed(a.route),
+          "the late confirmation did not finish the clear exactly once");
       pipe.ends[0]->shutdownWrite();
       kj::mv(running).wait(wait);
       continue;

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -19,6 +21,11 @@ const data::Object object{id, std::string(64, 'e')};
 const data::Shard shard{id, data::shardOf(object.objectId, 1024)};
 const data::Term term{1, 3};
 bool yes() { return true; }
+
+kj::Promise<OwnerLookup> adopt(NamespaceDispatch& dispatch, data::Shard shard, data::Term term,
+    std::function<bool()> eligible) {
+  return dispatch.adopt(shard, term, dispatch.beginGrant(shard, term), std::move(eligible));
+}
 
 void check(bool condition, const char* failure) {
   if (!condition) throw std::runtime_error(failure);
@@ -136,6 +143,7 @@ struct Fixture {
   Reader reader;
   Catalog catalog;
   data::NamespaceRevocations revoked;
+  data::NamespaceRevocations::Proof observation = revoked.watch(id);
   NamespaceDispatch dispatch{reader, catalog, revoked};
 };
 
@@ -243,7 +251,7 @@ void admissions(kj::WaitScope& wait) {
   auto& d = f.dispatch;
   auto current = owner(d.resolve(id).wait(wait));
   check(!d.alarm(current, shard, term, object, "blue"), "no dispatch before OPEN");
-  auto adopted = owner(d.adopt(shard, term, yes).wait(wait));
+  auto adopted = owner(adopt(d, shard, term, yes).wait(wait));
   auto pin = *adopted.version;
   auto target = adopted.deployment();
   check(f.catalog.pins == 1 && target.active() && target.tenant == "blue" && target.className == "Count" &&
@@ -274,7 +282,7 @@ void admissions(kj::WaitScope& wait) {
   check(data::resolveAlarmTenant(d, id).wait(wait) == "blue" &&
       d.alarm(owner(d.resolve(id).wait(wait)), shard, term, object, "blue") && f.reader.records.calls == reads,
       "pinned ownership continues during bucket outage");
-  check(error(d.adopt(shard, {2, 1}, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE),
+  check(error(adopt(d, shard, {2, 1}, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE),
       "a pin cannot authorize a new term during outage");
   f.reader.unavailable = false;
   auto wrongTenant = view();
@@ -312,30 +320,98 @@ void ownership(kj::WaitScope& wait) {
   {
     NamespaceDispatch d(reader, catalog, revoked);
     catalog.evictAtPin = true;
-    check(error(d.adopt(shard, term, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE) && !catalog.pins,
+    check(error(adopt(d, shard, term, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE) && !catalog.pins,
         "eviction before pin");
     catalog.evictAtPin = false;
     auto wrong = data::Shard{id, (shard.number + 1) % 1024};
-    auto first = owner(d.adopt(shard, term, yes).wait(wait));
-    owner(d.adopt(shard, term, yes).wait(wait));
+    auto first = owner(adopt(d, shard, term, yes).wait(wait));
+    owner(adopt(d, shard, term, yes).wait(wait));
     check(catalog.pins == 1, "repeat OPEN does not double pin");
-    owner(d.adopt(wrong, term, yes).wait(wait));
+    owner(adopt(d, wrong, term, yes).wait(wait));
     check(catalog.pins == 1 && !d.alarm(first, wrong, term, object, "blue"), "wrong but also held shard");
     check(!first.owns({id, 1024}) && !first.owns({other, 0}), "invalid shard");
     data::Term replacement{2, 1};
-    owner(d.adopt(shard, replacement, yes).wait(wait));
-    check(error(d.adopt(shard, term, yes).wait(wait), LookupError::NOT_FOUND), "late earlier grant");
+    owner(adopt(d, shard, replacement, yes).wait(wait));
+    check(error(adopt(d, shard, term, yes).wait(wait), LookupError::NOT_FOUND), "late earlier grant");
     d.release(shard, term);
     check(catalog.pins == 1 && d.alarm(first, shard, replacement, object, "blue"), "late release of old term");
+    auto delayed = d.beginGrant(wrong, term);
     d.release(wrong, term);
     d.release(wrong, term);
-    check(catalog.pins == 1 && error(d.adopt(wrong, term, yes).wait(wait), LookupError::NOT_FOUND),
+    check(catalog.pins == 1 && error(d.adopt(wrong, term, delayed, yes).wait(wait), LookupError::NOT_FOUND),
         "released grant cannot return");
     revoked.revokeTerm(shard, replacement);
     check(!d.alarm(first, shard, replacement, object, "blue") &&
         !d.socket(first, shard, replacement, object, "blue", *first.version), "lost authority before delivery");
   }
   check(!catalog.pins, "unpin remaining shard on shutdown");
+}
+
+void grantLifetime(kj::WaitScope& wait) {
+  Reader reader;
+  Catalog catalog;
+  data::NamespaceRevocations registry, foreign;
+  NamespaceDispatch dispatch(reader, catalog, registry);
+  check(kj::runCatchingExceptions([&] { NamespaceDispatch duplicate(reader, catalog, registry); }) != kj::none,
+      "second holder replaced the observer");
+  for (auto proof: {NamespaceDispatch::Proof{}, foreign.begin(shard, term), registry.begin(shard, {1, 4}),
+           registry.begin({other, shard.number}, term)}) {
+    check(error(dispatch.adopt(shard, term, proof, yes).wait(wait), LookupError::NOT_FOUND) && !catalog.pins,
+        "missing or unrelated proof granted ownership");
+  }
+
+  auto late = dispatch.beginGrant(shard, term);
+  owner(adopt(dispatch, shard, term, yes).wait(wait));
+  reader.records.pauseAt = reader.records.calls + 1;
+  auto pending = dispatch.adopt(shard, term, late, yes);
+  check(!pending.poll(wait), "grant did not pause");
+  dispatch.release(shard, term);
+  check(!catalog.pins && !registry.isRevoked(shard, term) && !registry.valid(late, shard, term),
+      "release must cancel the proof independently of the term index");
+  for (uint64_t i = 1; i <= 1024; ++i) {
+    auto name = std::to_string(i);
+    data::Shard next{name, 0};
+    auto temporary = registry.begin(next, {1, i});
+    registry.revokeTerm(next, {1, i});
+    auto released = registry.begin(shard, {2, i});
+    registry.revokeTerm(shard, {2, i});
+    dispatch.noticeDeletion(name);
+    check(!registry.valid(temporary, next, {1, i}) && !registry.valid(released, shard, {2, i}) &&
+        registry.tracked() == 2, "unbounded registry");
+  }
+  auto fresh = dispatch.beginGrant(shard, term);
+  reader.records.resume();
+  check(error(pending.wait(wait), LookupError::NOT_FOUND) &&
+      error(dispatch.adopt(shard, term, late, yes).wait(wait), LookupError::NOT_FOUND) &&
+      registry.valid(fresh, shard, term) && !catalog.pins, "retired grant returned on an unconditional callback");
+  late.reset();
+  check(registry.valid(fresh, shard, term), "old proof erased the new generation");
+  dispatch.noticeDeletion(id);
+  check(!registry.valid(fresh, shard, term), "deletion left a candidate eligible");
+  fresh.reset();
+  check(!registry.tracked(), "last cancelled proof left history");
+}
+
+void logObservation() {
+  data::NamespaceRevocations registry;
+  auto proof = registry.hold(shard, term);
+  std::atomic<bool> ready = false, done = false;
+  bool observed = false;
+  std::thread log([&] {
+    auto lease = registry.watch(id);
+    ready = true;
+    do {
+      auto concurrent = registry.watch(id);
+      (void)registry.isRevoked(shard, term);
+    } while (!done);
+    observed = registry.isNamespaceDeleted(id) && !registry.valid(proof, shard, term);
+  });
+  while (!ready) std::this_thread::yield();
+  registry.revokeNamespaceDeleted(id);
+  done = true;
+  log.join();
+  proof.reset();
+  check(observed && !registry.tracked(), "LOG lost the deletion or retained the observation");
 }
 
 void paused(kj::WaitScope& wait) {
@@ -345,7 +421,7 @@ void paused(kj::WaitScope& wait) {
     auto paused = view("Count", 1, id, "Different");
     if (!active) paused->manifest.workers.at("work").active.reset();
     f.catalog.current = paused;
-    auto result = f.dispatch.adopt(shard, term, yes).wait(wait);
+    auto result = adopt(f.dispatch, shard, term, yes).wait(wait);
     auto ns = alarmNamespace(result);
     auto p = owner(result);
     check(ns.status == Status::PAUSED && ns.tenant == "blue" && !p.active() && !p.deployment().active(),
@@ -372,8 +448,8 @@ void database(kj::WaitScope& wait) {
   auto key = data::Object{id, durableObjectIdFromName(id, DATABASE_OBJECT_NAME)};
   auto dbShard = data::Shard{id, data::shardOf(key.objectId, 1024)};
   auto wrong = data::Shard{id, (dbShard.number + 1) % 1024};
-  check(error(d.adopt(wrong, term, yes).wait(wait), LookupError::NOT_FOUND), "wrong database shard");
-  auto root = owner(d.adopt(dbShard, term, yes).wait(wait));
+  check(error(adopt(d, wrong, term, yes).wait(wait), LookupError::NOT_FOUND), "wrong database shard");
+  auto root = owner(adopt(d, dbShard, term, yes).wait(wait));
   auto target = root.deployment();
   check(root.database() && root.active() && root.classOrDatabase == "items" && target.database == "items" &&
       target.tenant == "blue" && target.workerId == "blue/__databases" && target.className == DATABASE_CLASS_NAME &&
@@ -394,7 +470,7 @@ void database(kj::WaitScope& wait) {
   check(!f.catalog.pins, "last release unpins the namespace");
   db.status = "restoring";
   db.restore.emplace();
-  check(error(d.adopt(dbShard, {1, 4}, yes).wait(wait), LookupError::NOT_FOUND) && !f.catalog.pins,
+  check(error(adopt(d, dbShard, {1, 4}, yes).wait(wait), LookupError::NOT_FOUND) && !f.catalog.pins,
       "inactive restore cannot take over");
   db.status = "active";
   check(error(d.resolve(id).wait(wait), LookupError::NOT_FOUND), "pending restore intent cannot execute");
@@ -436,7 +512,7 @@ void acquisition(kj::WaitScope& wait) {
     co_return true;
   }).wait(wait), "mark during create prevents OPEN");
   check(!d.createTerm(shard, "blue", create).wait(wait) && attempts == 1, "no term after deletion");
-  check(std::holds_alternative<NamespaceDeleted>(d.adopt(shard, term, yes).wait(wait)) && !f.catalog.pins,
+  check(std::holds_alternative<NamespaceDeleted>(adopt(d, shard, term, yes).wait(wait)) && !f.catalog.pins,
       "delayed OPEN is not a grant");
 
   Fixture g;
@@ -445,11 +521,11 @@ void acquisition(kj::WaitScope& wait) {
       !g.catalog.loads.calls && attempts == 1, "mark before create prevents tenant load");
   Fixture local;
   auto& grant = local.dispatch;
-  check(error(grant.adopt(shard, term, [] { return false; }).wait(wait), LookupError::NOT_FOUND),
+  check(error(adopt(grant, shard, term, [] { return false; }).wait(wait), LookupError::NOT_FOUND),
       "lease expired at local grant");
-  check(error(grant.adopt(shard, {0, 3}, yes).wait(wait), LookupError::NOT_FOUND) &&
-      error(grant.adopt(shard, {1, 0}, yes).wait(wait), LookupError::NOT_FOUND), "invalid term");
-  grant.adopt(shard, term, [&] {
+  check(error(adopt(grant, shard, {0, 3}, yes).wait(wait), LookupError::NOT_FOUND) &&
+      error(adopt(grant, shard, {1, 0}, yes).wait(wait), LookupError::NOT_FOUND), "invalid term");
+  adopt(grant, shard, term, [&] {
     grant.noticeDeletion(id);
     return true;
   }).wait(wait);
@@ -459,7 +535,7 @@ void acquisition(kj::WaitScope& wait) {
 void markDuringTerm(kj::WaitScope& wait) {
   Fixture f;
   auto& d = f.dispatch;
-  auto a = owner(d.adopt(shard, term, yes).wait(wait));
+  auto a = owner(adopt(d, shard, term, yes).wait(wait));
   data::Shard b{id, (shard.number + 1) % 1024};
   check(!d.createTerm(b, "blue", [&]() -> kj::Promise<bool> {
     f.reader.marked = true;  // no change-list notification
@@ -475,10 +551,10 @@ void routedDeletion(kj::WaitScope& wait) {
   for (bool notice : {false, true}) {
     Fixture f;
     auto& d = f.dispatch;
-    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    auto a = owner(adopt(d, shard, term, yes).wait(wait));
     data::Shard b{id, (shard.number + 1) % 1024};
     f.catalog.loads.pauseAt = f.catalog.loads.calls + 2;
-    auto pending = d.adopt(b, term, yes);
+    auto pending = adopt(d, b, term, yes);
     check(!pending.poll(wait), "pause a dispatch check during its final load");
     if (notice) {
       d.noticeDeletion(id);
@@ -508,11 +584,11 @@ void registrationRetirement(kj::WaitScope& wait) {
   for (bool fail : {false, true}) {
     Fixture f;
     auto& d = f.dispatch;
-    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    auto a = owner(adopt(d, shard, term, yes).wait(wait));
     data::Shard b{id, (shard.number + 1) % 1024};
     // Suspend B's last exact GET after it captured a positive record.
     f.reader.records.pauseAt = 2 * f.reader.records.calls;
-    auto grant = d.adopt(b, term, yes);
+    auto grant = adopt(d, b, term, yes);
     check(!grant.poll(wait), "suspend the final registration reply");
 
     f.reader.unavailable = true;
@@ -543,7 +619,7 @@ void registrationRetirement(kj::WaitScope& wait) {
 
   Fixture cold;
   cold.catalog.loads.pauseAt = 1;
-  auto first = cold.dispatch.adopt(shard, term, yes);
+  auto first = adopt(cold.dispatch, shard, term, yes);
   check(!first.poll(wait), "pause after confirming a cold registration");
   cold.reader.record.reset();
   cold.reader.markUnavailable = true;
@@ -565,7 +641,7 @@ void registrationRetirement(kj::WaitScope& wait) {
   auto absent = unknown.dispatch.checkedReader().registration(id);
   check(!absent.poll(wait), "delay a first miss before registration");
   unknown.reader.record = registration;
-  auto live = owner(unknown.dispatch.adopt(shard, term, yes).wait(wait));
+  auto live = owner(adopt(unknown.dispatch, shard, term, yes).wait(wait));
   unknown.reader.records.resume();
   check(!absent.wait(wait) && !unknown.revoked.isNamespaceDeleted(id) && unknown.catalog.pins == 1 &&
       unknown.dispatch.alarm(live, shard, term, object, "blue"), "a miss begun before registration proves nothing");
@@ -575,14 +651,14 @@ void firstMark(kj::WaitScope& wait) {
   for (bool afterLoad : {false, true}) for (bool fail : {false, true}) {
     Fixture f;
     auto& d = f.dispatch;
-    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    auto a = owner(adopt(d, shard, term, yes).wait(wait));
     data::Shard b{id, (shard.number + 1) % 1024};
     auto positive = f.reader.marks.calls + (afterLoad ? 2 : 1);
     if (fail) f.reader.failMark = positive + 1;
     else f.reader.marks.pauseAt = positive + 1;
     if (afterLoad) f.catalog.loads.pauseAt = f.catalog.loads.calls + 1;
     else f.reader.marked = true;
-    auto pending = d.adopt(b, term, yes);
+    auto pending = adopt(d, b, term, yes);
     if (afterLoad) {
       check(!pending.poll(wait), "pause between registration checks");
       f.reader.marked = true;
@@ -644,7 +720,7 @@ void staleDispatchMiss(kj::WaitScope& wait) {
   auto absent = d.resolve(id);
   check(!absent.poll(wait), "hold an unknown-id response");
   f.reader.record = registration;
-  auto live = owner(d.adopt(shard, term, yes).wait(wait));
+  auto live = owner(adopt(d, shard, term, yes).wait(wait));
   f.catalog.loads.pauseAt = f.catalog.loads.calls + 1;
   auto event = d.resolve(id);
   check(!event.poll(wait), "hold an event admitted after registration");
@@ -678,7 +754,7 @@ void sharedMarkDuringRead(kj::WaitScope& wait) {
   for (bool fail : {false, true}) {
     Fixture f;
     auto& d = f.dispatch;
-    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    auto a = owner(adopt(d, shard, term, yes).wait(wait));
     f.reader.marks.pauseAt = f.reader.marks.calls + 1;
     f.reader.records.pauseAt = f.reader.records.calls + 1;
     auto negative = d.checkedReader().deleted(id);
@@ -773,11 +849,11 @@ void catalogResidency(kj::WaitScope& wait) {
 
 void refreshDuringGrant(kj::WaitScope& wait) {
   Fixture sample;
-  owner(sample.dispatch.adopt(shard, term, yes).wait(wait));
+  owner(adopt(sample.dispatch, shard, term, yes).wait(wait));
   for (bool deleting : {true, false}) {
     Fixture f;
     f.reader.records.pauseAt = sample.reader.records.calls;
-    auto grant = f.dispatch.adopt(shard, term, yes);
+    auto grant = adopt(f.dispatch, shard, term, yes);
     check(!grant.poll(wait), "pause the grant's final registration read");
     auto next = view("New", 2);
     if (deleting) next->manifest.workers.at("work").namespaces.at("New").status = "deleting";
@@ -786,13 +862,13 @@ void refreshDuringGrant(kj::WaitScope& wait) {
     check(!std::holds_alternative<NamespaceOwner>(grant.wait(wait)) && !f.catalog.pins,
         "a grant must check the installed view after its last wait");
     if (!deleting)
-      check(owner(f.dispatch.adopt(shard, term, yes).wait(wait)).classOrDatabase == "New",
+      check(owner(adopt(f.dispatch, shard, term, yes).wait(wait)).classOrDatabase == "New",
           "a fresh grant can use the renamed class");
   }
   Fixture held;
-  auto a = owner(held.dispatch.adopt(shard, term, yes).wait(wait));
+  auto a = owner(adopt(held.dispatch, shard, term, yes).wait(wait));
   data::Shard b{id, (shard.number + 1) % 1024};
-  auto another = held.dispatch.adopt(b, term, [&] {
+  auto another = adopt(held.dispatch, b, term, [&] {
     held.catalog.current = view("New", 2);
     return true;
   }).wait(wait);
@@ -828,11 +904,49 @@ void refreshDuringTerm(kj::WaitScope& wait) {
   }
 }
 
+// A periodic recheck installs a new view of the same revision. Taking a
+// first term across that replacement is not a namespace change.
+void unchangedRecheck(kj::WaitScope& wait) {
+  Fixture sample;
+  owner(adopt(sample.dispatch, shard, term, yes).wait(wait));
+  Fixture f;
+  f.reader.records.pauseAt = sample.reader.records.calls;
+  auto grant = adopt(f.dispatch, shard, term, yes);
+  check(!grant.poll(wait), "pause the grant's final registration read");
+  auto selected = f.catalog.current;
+  f.catalog.current = std::make_shared<LoadedTenant>(*selected);
+  f.reader.records.resume();
+  auto granted = owner(grant.wait(wait));
+  check(granted.tenant == f.catalog.current && f.catalog.pins == 1, "an unchanged recheck refused a grant");
+  check(f.dispatch.alarm(granted, shard, term, object, "blue"), "the grant must hold the resident view");
+  f.dispatch.release(shard, term);
+
+  Fixture measured;
+  unsigned beforeCreate = 0;
+  check(measured.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
+    beforeCreate = measured.reader.records.calls;
+    co_return true;
+  }).wait(wait), "measure the reads around a term creation");
+  for (bool before : {true, false}) {
+    Fixture t;
+    t.reader.records.pauseAt = before ? beforeCreate : measured.reader.records.calls;
+    bool created = false;
+    auto acquire = t.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
+      created = true;
+      co_return true;
+    });
+    check(!acquire.poll(wait), "hold a registration reply on either side of create");
+    t.catalog.current = std::make_shared<LoadedTenant>(*t.catalog.current);
+    t.reader.records.resume();
+    check(acquire.wait(wait) && created, "an unchanged recheck refused a term creation");
+  }
+}
+
 void firstGrant(kj::WaitScope& wait) {
   for (bool deleting : {true, false}) {
     Fixture f;
     f.catalog.loads.pauseAt = 2;
-    auto first = f.dispatch.adopt(shard, term, yes);
+    auto first = adopt(f.dispatch, shard, term, yes);
     check(!first.poll(wait), "suspend the last answer before the first grant");
     auto next = view("New", 2);
     if (deleting) next->manifest.workers.at("work").namespaces.at("New").status = "deleting";
@@ -844,7 +958,7 @@ void firstGrant(kj::WaitScope& wait) {
     check(!std::holds_alternative<NamespaceOwner>(first.wait(wait)) && !f.catalog.pins,
         "first grant cannot install a superseded revision");
     if (!deleting) {
-      check(owner(f.dispatch.adopt(shard, term, yes).wait(wait)).classOrDatabase == "New" && f.catalog.pins == 1,
+      check(owner(adopt(f.dispatch, shard, term, yes).wait(wait)).classOrDatabase == "New" && f.catalog.pins == 1,
           "a fresh first grant can still pin");
     }
   }
@@ -865,13 +979,13 @@ void finalCatalogNotice(kj::WaitScope& wait) {
 void residentOutage(kj::WaitScope& wait) {
   Fixture f;
   auto& d = f.dispatch;
-  auto a = owner(d.adopt(shard, term, yes).wait(wait));
+  auto a = owner(adopt(d, shard, term, yes).wait(wait));
   f.catalog.loads.pauseAt = f.catalog.loads.calls + 1;
   auto event = d.resolve(id);
   check(!event.poll(wait), "suspend a held event");
   f.reader.unavailable = true;
   data::Shard b{id, (shard.number + 1) % 1024};
-  check(error(d.adopt(b, term, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE),
+  check(error(adopt(d, b, term, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE),
       "registration outage prevents new adoption");
   check(d.loadedTenant(id) == "blue" && data::resolveAlarmTenant(d, id).wait(wait) == "blue" &&
       d.alarm(a, shard, term, object, "blue"), "failed adoption must not evict a verified resident");
@@ -883,7 +997,7 @@ void residentOutage(kj::WaitScope& wait) {
 void assetsOnly(kj::WaitScope& wait) {
   Fixture f;
   f.catalog.current = view("Count", 1, id, "Count", "work", true);
-  auto result = f.dispatch.adopt(shard, term, yes).wait(wait);
+  auto result = adopt(f.dispatch, shard, term, yes).wait(wait);
   auto a = owner(result);
   check(!a.version && alarmNamespace(result).status == AlarmNamespace::Status::PAUSED &&
       !f.dispatch.alarm(a, shard, term, object, "blue"), "assets-only class must wait");
@@ -901,7 +1015,7 @@ void delayed(kj::WaitScope& wait) {
     for (unsigned i = 1; i <= gate(sample).calls; ++i) {
       Fixture f;
       gate(f).pauseAt = i;
-      auto grant = f.dispatch.adopt(shard, term, yes);
+      auto grant = adopt(f.dispatch, shard, term, yes);
       check(!grant.poll(wait), "expected suspended OPEN");
       f.dispatch.noticeDeletion(id);
       gate(f).resume();
@@ -934,7 +1048,7 @@ void delayed(kj::WaitScope& wait) {
   check(!std::holds_alternative<NamespaceOwner>(before.wait(wait)), "reader notice cancels pending check");
 
   Fixture race;
-  owner(race.dispatch.adopt(shard, term, yes).wait(wait));
+  owner(adopt(race.dispatch, shard, term, yes).wait(wait));
   race.catalog.loads.pauseAt = race.catalog.loads.calls + 1;
   auto original = race.dispatch.resolve(id);
   check(!original.poll(wait), "delayed catalog answer");
@@ -945,7 +1059,7 @@ void delayed(kj::WaitScope& wait) {
       race.dispatch.alarm(latest, shard, term, object, "blue"), "older answer cannot displace a newer selection");
 
   Fixture l;
-  auto adopted = owner(l.dispatch.adopt(shard, term, yes).wait(wait));
+  auto adopted = owner(adopt(l.dispatch, shard, term, yes).wait(wait));
   l.catalog.loads.pauseAt = l.catalog.loads.calls + 1;
   auto delivery = l.dispatch.resolve(id);
   check(!delivery.poll(wait), "delayed event");
@@ -975,7 +1089,7 @@ void orders(kj::WaitScope& wait) {
         case READ:
           if (!deleted) {
             f.reader.records.pauseAt = f.reader.records.calls + 1;
-            request.emplace(d.adopt(shard, term, yes));
+            request.emplace(adopt(d, shard, term, yes));
             check(!request->poll(wait), "pause first registration");
           }
           break;
@@ -988,7 +1102,7 @@ void orders(kj::WaitScope& wait) {
           break;
         case ADOPT:
           if (request && f.catalog.loads.pending.get()) f.catalog.loads.resume();
-          if (!request) request.emplace(d.adopt(shard, term, yes));
+          if (!request) request.emplace(adopt(d, shard, term, yes));
           if (deleted) {
             check(std::holds_alternative<NamespaceDeleted>(request->wait(wait)), "late adoption won over deletion");
           } else {
@@ -1040,6 +1154,8 @@ int main() {
     unavailable(wait);
     admissions(wait);
     ownership(wait);
+    grantLifetime(wait);
+    logObservation();
     paused(wait);
     database(wait);
     markDuringTerm(wait);
@@ -1055,6 +1171,7 @@ int main() {
     catalogResidency(wait);
     refreshDuringGrant(wait);
     refreshDuringTerm(wait);
+    unchangedRecheck(wait);
     firstGrant(wait);
     finalCatalogNotice(wait);
     residentOutage(wait);

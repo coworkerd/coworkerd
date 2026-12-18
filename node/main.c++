@@ -15893,7 +15893,7 @@ int run(Launch launch) {
     auto finishTimeout = server.placementConfig().durableLog.confirmTimeoutMs * kj::MILLISECONDS;
     durableChannel = coworkerd::data::bindWriterChannels(shards, logPort, alarmSchedule,
         binding->checked(), deployment->catalog(), {*io.lowLevelProvider, *scratch},
-        revocations, {finishTimeout, {}, {}, admission->directory, departure,
+        {finishTimeout, {}, {}, admission->directory, departure,
             [&membership] { return membership->refreshMembers(); }});
   }
   if (!runtime.durableProcesses() && membership->view().backend == "objectStore")

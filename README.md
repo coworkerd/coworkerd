@@ -19,11 +19,11 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 - **a declarative control plane** -- the `/v1` API of `coworkerd-apiserver` (tenants, credentials, quotas, versions,
   routes, secrets, logs, usage), and `cowctl`, a thin command line that deploys wrangler projects;
 - **Durable Objects and D1** -- SQLite classes with shard ownership, peer confirmation, uploaded history and recovery, plus hibernation, alarms and method calls;
-- **one bucket for desired state and durable history** -- membership, code, tenant manifests, ownership, log segments and snapshots. A confirmed tail can remain on the owner and its peers before upload; nodes also keep recovered files, logs and recent usage locally.
+- **one bucket for desired state and durable history** -- membership, code, tenant manifests, ownership, logs and snapshots. A confirmed tail can remain on the owner and its peers before upload; nodes also keep recovered files, logs and recent usage locally.
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.6.4
+## Status: 0.7.0
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
 `coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. Each architecture also has
@@ -35,6 +35,10 @@ In 0.6.3 a Worker's memory limit and CPU limit also end optimized loops, the mem
 grow in place, and a call that a limit has ended runs no more of the Worker's code. See the [0.6.3 release notes](docs/releases/0.6.3.md).
 In 0.6.4 a node spreads requests, Worker calls and WebSocket traffic across its CPU cores, with one forwarding
 loop for each CPU it may use. See the [0.6.4 release notes](docs/releases/0.6.4.md).
+0.7.0 settles the layout of the bucket, so that later releases need no migration: Durable Object data becomes
+LTX files per database with shard ownership in terms, and tenant state becomes one directory per tenant that a
+node loads on demand. It starts on a fresh bucket and does not read a 0.6 bucket. See the
+[0.7.0 release notes](docs/releases/0.7.0.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 
@@ -56,18 +60,20 @@ Boundaries to know about:
 - **The object store must hold its promises.** For more than one writer of the desired state at a time, create-if-absent
   has to hold under concurrency: the compose files pin SeaweedFS 4.48, whose concurrent create-if-absent behavior was verified; `coworkerd check storage`
   measures it. Durable Object ownership also requires atomic create-if-absent on a single-node cluster; otherwise requests fail with `DO_UNSUPPORTED_STORE`.
+  The bundled store is supported with every node on one machine; nodes on several machines need an S3-compatible
+  store of your own with one identity per node.
 - **The execution kernel** comes from a commit of [coworkerd/workerd](https://github.com/coworkerd/workerd).
   See the [kernel pin and contribution workflow](docs/kernel.md).
 
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.6.4 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.0 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.6.4-linux-arm64.tar.gz
-docker load -i coworkerd-0.6.4-linux-arm64-image.tar.gz
-cd coworkerd-0.6.4-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.0-linux-arm64.tar.gz
+docker load -i coworkerd-0.7.0-linux-arm64-image.tar.gz
+cd coworkerd-0.7.0-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 

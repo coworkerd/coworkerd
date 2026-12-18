@@ -47,6 +47,10 @@ public:
     std::function<void()> beginMaintenance;
     std::function<kj::Promise<void>(std::string)> deleteFacet;
     std::function<kj::Promise<FinishClear>()> beginClear;
+    // A clear whose reply already went out unconfirmed. The promise
+    // finishes it once the owner's confirmed position reaches its commit
+    // (durable section 10). Keep it with the stream for the term.
+    std::function<void(kj::Promise<void>)> lateClear;
     // Child I/O measurements only. Neither report establishes a recoverable position.
     std::function<void(uint64_t elapsedNs)> opened;
     std::function<void(uint64_t elapsedNs, uint64_t walBytes)> checkpointed;

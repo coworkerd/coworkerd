@@ -14,6 +14,9 @@
 namespace coworkerd::data {
 
 bool WriterOpening::owns() const {
+  // During a partner change drainOwners() resets the pin's owner.
+  // Its expiry keeps this writer fenced after the prior term leaves
+  // the registry and isRevoked() starts returning false again.
   return start.current() && !owner.expired() && !revocations->isRevoked(winner.shard, term());
 }
 
@@ -154,6 +157,8 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<DurableLog::SocketTransitions> sockets;
   bool installing = true, draining = false;
   std::optional<uint64_t> retired;
+  // Declared last: destroyed before the stream, tree and sizes it uses.
+  std::optional<kj::Promise<void>> lateClear;
 
   Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
     auto& first = *opening;
@@ -418,8 +423,8 @@ struct WriterHost::Writer final: OwnerIO {
   }
 
   kj::Promise<void> ensureHint(AlarmHint hint) {
-    auto store = makeHintStore(objects(), state::formatOnlyBody(opening->start.expected.format),
-        [this] { return leased(); }, opening->space.shards, opening->revocations);
+    auto store = opening->revocations->makeHintStore(objects(), opening->space.namespaceId,
+        state::formatOnlyBody(opening->start.expected.format), [this] { return leased(); }, opening->space.shards);
     co_await store->createOnce(std::move(hint));
   }
   // Eviction carries the current byte charge into the next opening.
@@ -505,6 +510,13 @@ struct WriterHost::Writer final: OwnerIO {
         PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
         [this](uint64_t bytes) { return stream->recordBytes(bytes); },
         base.through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE);
+  }
+
+  // Only the owner's confirmed position can settle a clear that is
+  // still waiting (process-writers). A replacement would have to drain
+  // this root first, fence its admission and leave the clear unfinished.
+  bool awaitingClear() const {
+    return tree && tree->clearing();
   }
 
   bool canReopen() const {
@@ -602,6 +614,11 @@ kj::Promise<void> WriterHost::install(Opening input) {
         },
         .deleteFacet = [&writer](std::string name) { return writer.removeFacet(std::move(name)); },
         .beginClear = [&writer] { return writer.beginClear(); },
+        .lateClear = [this, &writer](kj::Promise<void> late) {
+          late = late.eagerlyEvaluate([this](kj::Exception&& e) { log.taskFailed(kj::mv(e)); });
+          if (writer.lateClear) late = kj::joinPromises(kj::arr(kj::mv(*writer.lateClear), kj::mv(late)));
+          writer.lateClear = kj::mv(late);
+        },
         .opened = [this](uint64_t ns) {
           ++log.threadedHomeOpenSamples;
           log.threadedHomeOpenMaxNs = std::max(log.threadedHomeOpenMaxNs, ns);
@@ -761,7 +778,9 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
     auto& previous = *it->second;
     // EOF alone cannot retire a generation. The process table and
     // every outstanding request own a reference until reaped/released.
-    if (previous.child.expired() && !previous.installing && !previous.closing &&
+    if (previous.awaitingClear()) {
+      refusal.reason = "a database clear is waiting for its confirmation";
+    } else if (previous.child.expired() && !previous.installing && !previous.closing &&
         !previous.holds->count && previous.relays.use_count() == 1 && previous.matches(object) &&
         previous.leased() && previous.opening->served->load(std::memory_order_acquire)) {
       previous.opening->detached->store(true, std::memory_order_release);
