@@ -6,6 +6,7 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -103,13 +104,14 @@ kj::Promise<void> createWorker(HintStore& store, const std::vector<AlarmHint>& h
 
 class ObjectHintStore final: public HintStore {
 public:
-  ObjectHintStore(ObjectStore& store, std::string formatBody, std::function<bool()> leaseValid,
+  ObjectHintStore(ObjectStore& store, const std::string& namespaceId, std::string formatBody, std::function<bool()> leaseValid,
       uint32_t shardCount, std::shared_ptr<NamespaceRevocations> revocations)
       : store(store),
         formatBody(std::move(formatBody)),
         leaseValid(std::move(leaseValid)),
         shardCount(shardCount),
-        revocations(std::move(revocations)) {
+        revocations(std::move(revocations)), namespaceId(namespaceId),
+        observation(this->revocations->watch(namespaceId)) {
     if (this->formatBody.empty()) {
       throw std::invalid_argument("alarm hint format body must not be empty");
     }
@@ -118,6 +120,7 @@ public:
   }
 
   kj::Promise<void> createOnce(AlarmHint hint) override {
+    requireNamespace(hint.shard);
     validateWriteHint(hint, shardCount);
     const auto hintKey = key(hint);
     requireLease("create alarm hint");
@@ -152,11 +155,13 @@ public:
   }
 
   kj::Promise<ObjectListingPage> list(Shard shard, std::string continuation) override {
+    requireNamespace(shard);
     co_return co_await store.listPage(alarmsPrefix(shard), 1000, std::move(continuation));
   }
 
   kj::Promise<ObjectListingPage> listObject(Shard shard, std::string objectId,
       std::string continuation) override {
+    requireNamespace(shard);
     validateObjectOnShard(shard, Object{shard.namespaceId, objectId}, shardCount);
     co_return co_await store.listPage(alarmsPrefix(shard, objectId), 1000, std::move(continuation));
   }
@@ -175,6 +180,7 @@ public:
 
   kj::Promise<bool> checkLatest(Shard shard, Term term, bool revokeIfOwnTermAbsent,
       AlarmSource* observer = nullptr) {
+    requireNamespace(shard);
     validateShard(shard);
     validateReadTerm(term);
     if (co_await store.exists(state::key(state::NamespaceKey{shard.namespaceId, true}))) {
@@ -220,6 +226,7 @@ public:
   }
 
   kj::Promise<void> remove(AlarmHint hint) override {
+    requireNamespace(hint.shard);
     validateReadTerm(hint.term);
     validateObjectOnShard(hint.shard, Object{hint.shard.namespaceId, hint.objectId}, shardCount);
     const auto hintKey = key(hint);
@@ -250,6 +257,11 @@ private:
   std::function<bool()> leaseValid;
   uint32_t shardCount;
   std::shared_ptr<NamespaceRevocations> revocations;
+  std::string namespaceId;
+  NamespaceRevocations::Proof observation;
+  void requireNamespace(const Shard& shard) const {
+    if (namespaceId != shard.namespaceId) throw std::invalid_argument("foreign hint namespace");
+  }
 };
 
 class ObjectLocatorStore final: public LocatorStore {
@@ -642,29 +654,111 @@ kj::Promise<void> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard s
 
 }  // namespace
 
-void NamespaceRevocations::revokeNamespaceDeleted(const std::string& namespaceId) {
-  KJ_REQUIRE(std::this_thread::get_id() == control, "namespace deletion must run on CONTROL");
-  {
+// One entry per observed namespace and exact term, including registrations
+// in transit between CONTROL and LOG. Only tickets retain entries. A missing
+// entry never proves authority.
+struct NamespaceRevocations::Records {
+  struct Entry {
+    size_t users = 0, holders = 0;
+    bool revoked = false;
+  };
+  using Key = std::tuple<std::string, uint32_t, Term>;
+  std::map<Key, std::shared_ptr<Entry>> live;
+  std::mutex mutex;
+
+  void cancel(const Key& key) {
     std::lock_guard lock(mutex);
-    deletedNamespaces.insert(namespaceId);
+    auto it = live.find(key);
+    if (it == live.end()) return;
+    it->second->revoked = true;
+    // Late completions carry the cancelled entry themselves. A fresh
+    // acquisition can never turn that proof back into a valid one.
+    if (!it->second->holders) live.erase(it);
   }
-  if (deleted) deleted(namespaceId);
+
+  bool revoked(const Key& key) const {
+    auto it = live.find(key);
+    return it != live.end() && it->second->revoked;
+  }
+};
+
+class NamespaceRevocations::Ticket {
+public:
+  Ticket(std::shared_ptr<Records> records, Records::Key key, Proof parent, bool holder)
+      : records(std::move(records)), key(std::move(key)), parent(std::move(parent)), holder(holder) {
+    std::lock_guard lock(this->records->mutex);
+    auto& live = this->records->live;
+    auto it = live.find(this->key);
+    if (it == live.end()) it = live.emplace(this->key, std::make_shared<Records::Entry>()).first;
+    entry = it->second;
+    ++entry->users;
+    if (holder) ++entry->holders;
+  }
+  ~Ticket() {
+    std::lock_guard lock(records->mutex);
+    if (holder) --entry->holders;
+    if (!--entry->users || (entry->revoked && !entry->holders)) {
+      auto it = records->live.find(key);
+      if (it != records->live.end() && it->second == entry) records->live.erase(it);
+    }
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(Ticket);
+  const std::shared_ptr<Records> records;
+  const Records::Key key;
+  const Proof parent;
+  const bool holder;
+  std::shared_ptr<Records::Entry> entry;
+};
+
+NamespaceRevocations::NamespaceRevocations(): records(std::make_shared<Records>()) {}
+
+NamespaceRevocations::Proof NamespaceRevocations::watch(const std::string& id) {
+  return std::make_shared<Ticket>(records, Records::Key{id, 0, Term{}}, nullptr, true);
+}
+
+NamespaceRevocations::Proof NamespaceRevocations::begin(const Shard& shard, Term term) {
+  if (!term.number || !term.generation) return {};
+  return std::make_shared<Ticket>(records, Records::Key{shard.namespaceId, shard.number, term},
+      watch(shard.namespaceId), false);
+}
+
+NamespaceRevocations::Proof NamespaceRevocations::hold(const Shard& shard, Term term) {
+  validateReadTerm(term);
+  return std::make_shared<Ticket>(records, Records::Key{shard.namespaceId, shard.number, term},
+      watch(shard.namespaceId), true);
+}
+
+bool NamespaceRevocations::valid(const Proof& proof, const Shard& shard, Term term) const {
+  std::lock_guard lock(records->mutex);
+  return proof && proof->records == records && proof->parent &&
+      proof->key == Records::Key{shard.namespaceId, shard.number, term} &&
+      !proof->entry->revoked && !proof->parent->entry->revoked;
+}
+
+size_t NamespaceRevocations::tracked() const {
+  std::lock_guard lock(records->mutex);
+  return records->live.size();
+}
+
+void NamespaceRevocations::revokeNamespaceDeleted(const std::string& id) {
+  KJ_REQUIRE(std::this_thread::get_id() == control, "namespace deletion must run on CONTROL");
+  records->cancel({id, 0, Term{}});
+  if (deleted) deleted(id);
 }
 
 void NamespaceRevocations::revokeTerm(const Shard& shard, Term term) {
-  std::lock_guard lock(mutex);
-  revokedTerms.emplace(shard.namespaceId, shard.number, term.generation, term.number);
+  records->cancel({shard.namespaceId, shard.number, term});
 }
 
-bool NamespaceRevocations::isNamespaceDeleted(const std::string& namespaceId) const {
-  std::lock_guard lock(mutex);
-  return deletedNamespaces.contains(namespaceId);
+bool NamespaceRevocations::isNamespaceDeleted(const std::string& id) const {
+  std::lock_guard lock(records->mutex);
+  return records->revoked({id, 0, Term{}});
 }
 
 bool NamespaceRevocations::isRevoked(const Shard& shard, Term term) const {
-  std::lock_guard lock(mutex);
-  return deletedNamespaces.contains(shard.namespaceId) ||
-      revokedTerms.contains(std::make_tuple(shard.namespaceId, shard.number, term.generation, term.number));
+  std::lock_guard lock(records->mutex);
+  return records->revoked({shard.namespaceId, 0, Term{}}) ||
+      records->revoked({shard.namespaceId, shard.number, term});
 }
 
 kj::Promise<bool> HintStore::latestForWake(Shard, Term, AlarmSource&) {
@@ -703,9 +797,10 @@ bool objectOnShard(const Object& object, const Shard& shard, uint32_t shardCount
   }
 }
 
-std::unique_ptr<HintStore> NamespaceRevocations::makeHintStore(ObjectStore& store, std::string formatBody,
+std::unique_ptr<HintStore> NamespaceRevocations::makeHintStore(ObjectStore& store,
+    const std::string& namespaceId, std::string formatBody,
     std::function<bool()> leaseValid, uint32_t shardCount) {
-  return std::make_unique<ObjectHintStore>(store, std::move(formatBody), std::move(leaseValid),
+  return std::make_unique<ObjectHintStore>(store, namespaceId, std::move(formatBody), std::move(leaseValid),
       shardCount, shared_from_this());
 }
 

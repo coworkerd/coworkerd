@@ -390,6 +390,7 @@ kj::Promise<data::PartnerRegistration> DurableLogPort::LogSide::partnerRegistrat
           !control.retirements.seen(start.local.nodeId);
     };
     KJ_REQUIRE(current() && control.revocations, "inactive partner inventory");
+    auto watch = control.revocations->watch(id);
     co_await control.peers.check(start.local);
     KJ_REQUIRE(current());
     auto& reader = control.dispatch.checkedReader();
@@ -404,7 +405,7 @@ kj::Promise<data::PartnerRegistration> DurableLogPort::LogSide::partnerRegistrat
     // Only a previously admitted append or coverage notice can
     // leave this durable row. An inconclusive exact GET throws.
     if (!found) control.dispatch.noticeDeletion(id);
-    co_return data::PartnerRegistration{control.revocations, std::move(found)};
+    co_return data::PartnerRegistration{control.revocations, std::move(found), std::move(watch)};
   }, std::move(start), std::move(id));
 }
 

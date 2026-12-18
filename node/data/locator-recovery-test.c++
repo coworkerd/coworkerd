@@ -566,7 +566,7 @@ void cancelledDeletion(kj::WaitScope& wait, Check check) {
   Shard adjacent{shard.namespaceId, 4};
   Object object{shard.namespaceId, "0000000000000004" + std::string(48, 'b')};
   for (auto scope: {shard, adjacent}) {
-    auto adopted = dispatch.adopt(scope, acquired, [] { return true; }).wait(wait);
+    auto adopted = dispatch.adopt(scope, acquired, dispatch.beginGrant(scope, acquired), [] { return true; }).wait(wait);
     expect(std::holds_alternative<catalog::NamespaceOwner>(adopted), "blue failed to adopt shard");
   }
   auto full = tenants.byId("red").wait(wait);

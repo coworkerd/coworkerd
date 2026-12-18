@@ -107,12 +107,14 @@ struct HintAuthority final: AlarmSource {
 };
 }  // namespace
 
-TermChecks NodeClaim::checks() const {
+TermChecks NodeClaim::checks(NamespaceRevocations::Proof held) const {
   KJ_REQUIRE(bool(revocations) && fenced, "missing node authority");
   TermChecks result;
-  result.fenced = [registry = revocations, stopped = fenced](const TermRecord& proposal) {
-    return stopped(proposal) ||
-        registry->isRevoked(proposal.shard, {WRITE_GENERATION, proposal.number});
+  result.fenced = [registry = revocations, stopped = fenced, candidate = candidate,
+      held = std::move(held)](const TermRecord& proposal) {
+    Term term{WRITE_GENERATION, proposal.number};
+    return stopped(proposal) || (!registry->valid(candidate, proposal.shard, term) &&
+        !registry->valid(held, proposal.shard, term));
   };
   result.waitToDispatch = waitToDispatch;
   result.afterCreate = afterCreate;
@@ -128,6 +130,7 @@ kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim
 kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim, NodeFinish transport,
     TermRecord proposal, std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy policy) {
   KJ_REQUIRE(claim.revocations == node->revocations, "foreign alarm registry");
+  claim.begin(proposal);
   auto current = [this, &proposal, fenced = claim.checks().fenced] {
     return live() && canAcquire(proposal) && !stopped(proposal) && !fenced(proposal);
   };
@@ -151,7 +154,7 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
     return node->port.finishPage(std::move(request));
   });
   PartnerRound round(proposal, bucket, record.shards, transport.timer, transport.timeout, std::move(hooks));
-  auto hints = node->revocations->makeHintStore(objects, state::formatOnlyBody(bucket.format), current,
+  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId, state::formatOnlyBody(bucket.format), current,
       record.shards);
   auto due = [&](Shard scope, Term successor, std::vector<Database> page) -> kj::Promise<void> {
     KJ_REQUIRE(scope == shard && (successor == Term{WRITE_GENERATION, proposal.number}) && current(),
@@ -177,7 +180,7 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     auto format = node->peers.bucket().format;
     HintAuthority source(proposal, registry, current, displaced);
     auto locators = makeLocatorStore(objects, current);
-    auto hints = registry->makeHintStore(objects, state::formatOnlyBody(format), current, record.shards);
+    auto hints = registry->makeHintStore(objects, shard.namespaceId, state::formatOnlyBody(format), current, record.shards);
     auto winner = [&](Shard scope, Term term) -> kj::Promise<std::optional<TermOwner>> {
       KJ_REQUIRE(source.stillOwner(scope, term), "expired locator owner");
       auto value = co_await objects.get(key(EpochKey{scope, term.number, EpochKey::TERM}));
@@ -233,6 +236,7 @@ struct OpenedShard {
   state::NamespaceRegistration registration;
   std::map<OpeningKey, std::weak_ptr<RootRoute>> routing;
   Term term;
+  NamespaceRevocations::Proof proof;
   ShardOpenings cuts;
   std::weak_ptr<NodePartners> partners;
   std::shared_ptr<RestoreGrant> restore;
@@ -494,7 +498,7 @@ static kj::Promise<DurableLog::ObjectReady> checkRootSelection(std::shared_ptr<N
     // the active namespace and the same OPEN, even before the first write.
     auto registered = co_await node->shards.dataGrant(shard);
     if (!live() || registered->registration() != pending->registration) co_return stale;
-    auto serving = co_await node->dispatch.adopt(shard, pending->term, live);
+    auto serving = co_await node->dispatch.adopt(shard, pending->term, pending->proof, live);
     auto owner = std::get_if<catalog::NamespaceOwner>(&serving);
     if (!owner || !grant->activated(*owner) || !live()) co_return stale;
     node->shards.monitorRestored(std::move(registered), pending->winner);
@@ -848,7 +852,7 @@ bool NodePartners::active() const {
 }
 
 BucketTerms<ObjectStore, TermCodecs> NodePartners::store() {
-  auto bound = members.bind(original.shard, transition.bind(claim.checks()));
+  auto bound = members.bind(original.shard, transition.bind(claim.checks(held->proof)));
   bound.live = [this, check = std::move(bound.live)] {
     return active() && (!check || check());
   };
@@ -874,6 +878,7 @@ std::optional<TermRecord> NodePartners::propose(std::string nonce, uint64_t now)
   KJ_REQUIRE(active(), "obsolete partner proposal");
   if (!pending) pending = transition.propose(std::move(nonce), now);
   if (!pending) return {};
+  claim.begin(pending->next);
   return pending->next;
 }
 
@@ -929,13 +934,14 @@ kj::Promise<Takeover> NodePartners::change() {
     held->returningFrom.reset();
     held->winner = std::move(next);
     held->term = term;
+    held->proof = grant->node->revocations->hold(original.shard, term);
     held->draining = false;
     held->partners.reset();
     grant->node->dispatch.release(original.shard, prior);
     links.adopted(held->winner);
     grant->node->port.refreshDataPeers();
   };
-  if (!authorized() || !co_await grant->adopt(term, authorized, install))
+  if (!authorized() || !co_await grant->adopt(term, claim.candidate, authorized, install))
     result.status = Takeover::SUPERSEDED;
   if (grant->node->waits) grant->node->waits->observeTakeover(original, result);
   co_return result;
@@ -948,6 +954,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
     return;
   }
   held = std::make_shared<OpenedShard>(proposal, record);
+  held->proof = node->revocations->hold(shard, held->term);
   held->restore = restore;
   held->returningFrom = returningFrom;
   node->priorWriters.erase({shard.namespaceId, shard.number});
@@ -963,7 +970,7 @@ kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
   };
   if (!current()) co_return;
   HintAuthority authority(held->winner, node->revocations, current, {});
-  auto hints = node->revocations->makeHintStore(objects, state::formatOnlyBody(node->peers.bucket().format),
+  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId, state::formatOnlyBody(node->peers.bucket().format),
       current, record.shards);
   if (!co_await hints->latestForWake(shard, term, authority)) co_return;
   ColdAlarms scan(*hints, record, shard, term);

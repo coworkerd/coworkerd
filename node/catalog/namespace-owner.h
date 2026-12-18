@@ -70,7 +70,9 @@ public:
   // retry), adopt rechecks the namespace and synchronously checks the
   // local lease, exact term and release state at the point of pinning.
   kj::Promise<bool> createTerm(data::Shard, std::string tenantId, std::function<kj::Promise<bool>()> create);
-  kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, std::function<bool()> eligible);
+  using Proof = data::NamespaceRevocations::Proof;
+  Proof beginGrant(const data::Shard& shard, data::Term term) { return revocations.begin(shard, term); }
+  kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, Proof, std::function<bool()> eligible);
   void release(const data::Shard&, data::Term);
 
   // A periodic catalog recheck installs a new view of an unchanged
@@ -119,7 +121,8 @@ private:
     state::ComputationId computation{};
     bool available = false;
     uint64_t invalidatedThrough = 0;
-    std::map<uint32_t, data::Term> terms;
+    struct Held { data::Term term; Proof proof; };
+    std::map<uint32_t, Held> terms;
   };
   std::map<std::string, Entry> entries;
   uint64_t issued = 0;

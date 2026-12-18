@@ -78,7 +78,7 @@ void settlementRestoreTest(kj::WaitScope& wait, ObjectStore& objects, const stat
   OwnerFiles files(*journal, db, term, 0);
   files.prepare(space, cut.file, history);
   Disk disk(files);
-  auto hints = std::make_shared<NamespaceRevocations>()->makeHintStore(objects, marker, [] { return true; }, 1);
+  auto hints = std::make_shared<NamespaceRevocations>()->makeHintStore(objects, ns, marker, [] { return true; }, 1);
   PublicationHooks hooks;
   hooks.hint = [&](AlarmHint hint) { return hints->createOnce(std::move(hint)); };
   hooks.latest = [&](Term epoch) -> kj::Promise<bool> { return epoch == term; };

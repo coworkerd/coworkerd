@@ -195,7 +195,7 @@ void databaseReadmission(kj::WaitScope& wait) {
   Object root{scope.namespaceId, state::databaseRootId(scope.namespaceId)};
   Shard shard{root.namespaceId, shardOf(root.objectId, 1024)};
   Term term{WRITE_GENERATION, 1};
-  auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term, [] { return true; }).wait(wait));
+  auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term, dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
   auto target = owner.deployment();
   auto allowed = [&] { return dispatch.forwarded(owner, shard, term, root, target, nullptr); };
   auto retry = [&] { return refreshedOpening(tenants, dispatch, owner, shard, term, root).wait(wait); };
@@ -2205,6 +2205,7 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   auto intent = std::make_shared<VoluntaryDepartureController>(self.nodeId, *disk);
   intent->recover().wait(wait);
   auto registry = std::make_shared<NamespaceRevocations>();
+  auto observation = registry->watch(scope.namespaceId);
   Reader names;
   names.marked = true;
   Catalog catalog;
@@ -2334,7 +2335,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
   KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.size() == 2 && !catalog.pins);
   for (char id: {'a', 'b', 'c', 'd', 'e'}) {
     bool keep = id == 'b' || id == 'e';
-    KJ_REQUIRE(registry->isNamespaceDeleted(std::string(64, id)) == !keep);
+    KJ_REQUIRE(!registry->isNamespaceDeleted(std::string(64, id)), "partner observation outlived LOG");
     auto row = disk.lookup(position(id, 1));
     KJ_REQUIRE(row.has_value() == keep && (!row || (row->firstRetained == 1 && !row->uploadedThrough)));
   }
@@ -2891,6 +2892,7 @@ void nodePortTest(std::string_view mode) {
   Reader namespaces;
   Catalog catalog;
   auto registry = std::make_shared<NamespaceRevocations>();
+  auto observation = registry->watch(scope.namespaceId);
   catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
   if (mode == "data-port-holder") {
     std::getline(std::cin, expected.clusterId);
@@ -3114,8 +3116,17 @@ void nodePortTest(std::string_view mode) {
   auto withdrawn = grant->terms(std::move(denied));
   refused(withdrawn.checkMarker(), wait);
   Term term{WRITE_GENERATION, 1};
-  KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
+  KJ_REQUIRE(!grant->adopt(term, registry->begin(scope, term), [] { return false; }).wait(wait) && !catalog.pins);
   if (!bucket) {
+    NodeClaim claim{registry, [](const TermRecord&) { return false; }};
+    KJ_REQUIRE(claim.checks().fenced(emptyTerm), "unproven candidate");
+    claim.begin(emptyTerm);
+    auto checks = claim.checks();
+    KJ_REQUIRE(!checks.fenced(emptyTerm));
+    grant->release(term);
+    KJ_REQUIRE(checks.fenced(emptyTerm) && !registry->isRevoked(scope, term) &&
+        !grant->adopt(term, claim.candidate, [] { return true; }).wait(wait) && !catalog.pins,
+        "late candidate reacquired after retirement");
     auto inventory = port.departureInventory(self).wait(wait);
     KJ_REQUIRE(inventory.rosters == std::vector<TermRecord>{emptyTerm} && inventory.retained.streams.empty(),
         "departure lost an idle sole holder or charged a settled stream");
@@ -3194,8 +3205,9 @@ void nodePortTest(std::string_view mode) {
       routeWriter(wait, objects, shards, *grant, routeProbe, membership, expected.format);
       KJ_REQUIRE(catalog.pins == 1);
       logWriter(wait, timer, port, *grant, *channel, namespaces, catalog, shards, expected, root);
+      auto delayed = registry->begin(scope, term);
       shards.fenceOwner(scope.namespaceId, scope.number, 1);
-      KJ_REQUIRE(!catalog.pins && registry->isRevoked(scope, term) && !shards.heldCount() &&
+      KJ_REQUIRE(!catalog.pins && !registry->valid(delayed, scope, term) && !shards.heldCount() &&
           !shards.heldShardEpoch(scope.namespaceId, scope.number) &&
           shards.accept(scope.namespaceId, scope.number, 1, "caller").wait(wait).status == 409 &&
           shards.route(scope.namespaceId, scope.number).wait(wait).kind == ShardRoute::Kind::REFUSE);
@@ -3382,7 +3394,7 @@ void nodePortTest(std::string_view mode) {
       return;
     }
   }
-  KJ_REQUIRE(grant->adopt(term, [] { return true; }).wait(wait) && catalog.pins == 1);
+  KJ_REQUIRE(grant->adopt(term, registry->begin(scope, term), [] { return true; }).wait(wait) && catalog.pins == 1);
   grant->release(term);
   KJ_REQUIRE(!catalog.pins);
   if (!bucket) {

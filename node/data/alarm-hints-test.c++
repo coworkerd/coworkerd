@@ -1206,6 +1206,7 @@ void testReconcileOrderingLocalVsUploadedNamespaceDeletionAndErrors(kj::WaitScop
   //    and fires ZERO alarms!
   {
     auto sharedRevocations = std::make_shared<NamespaceRevocations>();
+    auto sibling = sharedRevocations->hold(SHARD_A2, t1);
     FakeHintStore store;
     store.setLatest(SHARD_A, 1);
     store.setLatest(SHARD_A2, 1);
@@ -3022,7 +3023,7 @@ void testRejectedContinuation(kj::AsyncIoContext& io) {
   ObjectStore objects(alarmListConfig(s3.port()), network, io.provider->getTimer());
   FakeAlarmSource source;
   source.revocations = std::make_shared<NamespaceRevocations>();
-  auto hints = source.revocations->makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT);
+  auto hints = source.revocations->makeHintStore(objects, NS_A, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT);
   auto name = [&](const std::string& id, uint64_t due) {
     return key(AlarmHint{SHARD_A, id, source.ownedTerm, 2, due});
   };
@@ -3125,7 +3126,7 @@ void testAlarmRestartProgress(kj::AsyncIoContext& io) {
   ObjectStore objects(cfg, network, io.provider->getTimer());
   FakeAlarmSource source;
   source.revocations = std::make_shared<NamespaceRevocations>();
-  auto hints = source.revocations->makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT);
+  auto hints = source.revocations->makeHintStore(objects, NS_A, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT);
   auto name = [&](const std::string& id, uint64_t due) {
     return key(AlarmHint{SHARD_A, id, source.ownedTerm, 2, due});
   };
@@ -3349,14 +3350,17 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 
   // Items 3, 4 & 15: Empty leaseValid, empty formatBody, shardCount == 0, rejected!
   auto mainRevocations = std::make_shared<NamespaceRevocations>();
+  auto second = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 2});
+  auto third = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 3});
+  auto fourth = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 4});
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)mainRevocations->makeHintStore(objectStore, "", alwaysValidLease(), SHARD_COUNT);
+    (void)mainRevocations->makeHintStore(objectStore, NS_A, "", alwaysValidLease(), SHARD_COUNT);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)mainRevocations->makeHintStore(objectStore, FORMAT_BODY, {}, SHARD_COUNT);
+    (void)mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, {}, SHARD_COUNT);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)mainRevocations->makeHintStore(objectStore, FORMAT_BODY, alwaysValidLease(), 0);
+    (void)mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, alwaysValidLease(), 0);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
     (void)makeLocatorStore(objectStore, {});
@@ -3365,7 +3369,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
   // 1. Real ObjectHintStore over ObjectStore::createOnce (#581, Items 3, 4, 12, 14, 15, 20, 23, 26, 27).
   {
     bool leaseAlive = true;
-    auto hintStore = mainRevocations->makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseAlive; },
+    auto hintStore = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseAlive; },
         SHARD_COUNT);
     const Term t2{WRITE_GENERATION, 2};
     const AlarmHint h1{SHARD_A, OBJ_1, t2, 1, 1000};
@@ -3541,7 +3545,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     // paused dispatch for that acquired term!
     {
       const Term t4{WRITE_GENERATION, 4};
-      auto store26 = mainRevocations->makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseAlive; }, SHARD_COUNT);
+      auto store26 = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseAlive; }, SHARD_COUNT);
       const std::string t4TermKey = key(EpochKey{SHARD_A, 4, EpochKey::TERM});
       const std::string nsDelKey = state::key(state::NamespaceKey{NS_A, true});
       s3.objects[t4TermKey] = FORMAT_BODY;
@@ -3633,9 +3637,9 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       s3.objects.clear();
       bool leaseA = true;
       bool leaseB = true;
-      auto adapterA = mainRevocations->makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseA; },
+      auto adapterA = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseA; },
           SHARD_COUNT);
-      auto adapterB = mainRevocations->makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseB; },
+      auto adapterB = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseB; },
           SHARD_COUNT);
       const Term t1{WRITE_GENERATION, 1};
       s3.objects[key(EpochKey{SHARD_A, 1, EpochKey::TERM})] = FORMAT_BODY;

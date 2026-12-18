@@ -18,7 +18,6 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
-#include <unordered_set>
 #include <vector>
 
 // docs/durable-data-format.md §§2, 4.1, 6.3 steps 5–6, 11. The database decides
@@ -76,10 +75,26 @@ protected:
 // AlarmSource / dispatch path, §§6.5, 10, 11).
 class NamespaceRevocations: public std::enable_shared_from_this<NamespaceRevocations> {
 public:
+  NamespaceRevocations();
+  KJ_DISALLOW_COPY_AND_MOVE(NamespaceRevocations);
+
   // The node creates its adapters here. The store outlives the adapter.
   // Supply state::formatOnlyBody and a lease check for every mutation.
-  std::unique_ptr<HintStore> makeHintStore(ObjectStore&, std::string formatBody,
+  std::unique_ptr<HintStore> makeHintStore(ObjectStore&, const std::string& namespaceId, std::string formatBody,
       std::function<bool()> leaseValid, uint32_t shardCount);
+
+  // Acquire before the first wait. Copies share one registration through
+  // grant, use and release. A proof from another node or term never matches.
+  class Ticket;
+  using Proof = std::shared_ptr<const Ticket>;
+  // A watch keeps deletion visible across I/O or a loop handoff.
+  // begin() registers a candidate. hold() retains the exact revocation
+  // for an already admitted owner until its last consumer stops.
+  Proof watch(const std::string& namespaceId);
+  Proof begin(const Shard&, Term);
+  Proof hold(const Shard&, Term);
+  bool valid(const Proof&, const Shard&, Term) const;
+  size_t tracked() const;
 
   void revokeNamespaceDeleted(const std::string& namespaceId);
   void revokeTerm(const Shard& shard, Term term);
@@ -92,9 +107,8 @@ private:
   // reads the synchronized state and publishes hints.
   const std::thread::id control = std::this_thread::get_id();
   std::function<void(const std::string&)> deleted;
-  mutable std::mutex mutex;
-  std::unordered_set<std::string> deletedNamespaces;
-  std::set<std::tuple<std::string, uint32_t, uint32_t, uint64_t>> revokedTerms;
+  struct Records;
+  std::shared_ptr<Records> records;
 };
 
 struct AlarmState {

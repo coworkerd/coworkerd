@@ -26,6 +26,7 @@ OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim c
   KJ_REQUIRE(bool(this->work.stop) && this->work.settle &&
       bool(this->work.hints) == bool(this->work.upload) &&
       this->claim.fenced && this->claim.revocations == grant.node->revocations, "incomplete owner return");
+  if (next) this->claim.begin(*next);
 }
 
 std::optional<Member> OwnerRestart::selfMember() const { return grant.local; }
