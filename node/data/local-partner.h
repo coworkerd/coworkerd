@@ -14,13 +14,14 @@ class DurableLog;
 namespace data {
 
 // The epoch has a single strong owner on CONTROL. The shared deletion
-// registry is synchronized and contains no callbacks or loop objects.
+// registry only exposes synchronized reads to LOG.
 struct PartnerAuthority {
   SessionStart start;
   state::NamespaceRegistration registration;
   std::shared_ptr<NamespaceRevocations> revocations;
   // Only the initial check is on behalf of a remote requester.
   std::optional<PeerIdentity> requester = {};
+  NamespaceRevocations::Proof watch = revocations ? revocations->watch(registration.namespaceId) : nullptr;
 };
 
 struct LocalFinish {
@@ -51,6 +52,7 @@ struct LocalFinish {
 struct PartnerRegistration {
   std::shared_ptr<NamespaceRevocations> revocations;
   std::optional<state::NamespaceRegistration> record;
+  NamespaceRevocations::Proof watch;
 };
 
 // One per LOG loop. All candidates use the same fence decisions, worker,

@@ -62,14 +62,17 @@ public:
   kj::Promise<OwnerLookup> resolve(std::string namespaceId);
   std::optional<std::string> loadedTenant(const std::string& namespaceId) const override;
   kj::Promise<std::optional<data::ResolvedNamespace>> resolveRegistration(std::string namespaceId) override;
-  void noticeDeletion(const std::string& namespaceId) { reader.revoke(namespaceId); }
+  void noticeDeletion(const std::string& namespaceId) { revocations.revokeNamespaceDeleted(namespaceId); }
+  std::shared_ptr<data::NamespaceRevocations> alarmRegistry() const { return revocations.shared_from_this(); }
   state::NamespaceReader& checkedReader() { return reader; }
 
   // Supply only the conditional term create. After OPEN (including on
   // retry), adopt rechecks the namespace and synchronously checks the
   // local lease, exact term and release state at the point of pinning.
   kj::Promise<bool> createTerm(data::Shard, std::string tenantId, std::function<kj::Promise<bool>()> create);
-  kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, std::function<bool()> eligible);
+  using Proof = data::NamespaceRevocations::Proof;
+  Proof beginGrant(const data::Shard& shard, data::Term term) { return revocations.begin(shard, term); }
+  kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, Proof, std::function<bool()> eligible);
   void release(const data::Shard&, data::Term);
 
   // A periodic catalog recheck installs a new view of an unchanged
@@ -98,7 +101,7 @@ private:
         : dispatch(dispatch), source(source) {}
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override;
     kj::Promise<bool> deleted(std::string id) override;
-    void revoke(const std::string& id);
+    void withdraw(const std::string& id);
     NamespaceDispatch& dispatch;
 
   private:
@@ -118,7 +121,8 @@ private:
     state::ComputationId computation{};
     bool available = false;
     uint64_t invalidatedThrough = 0;
-    std::map<uint32_t, data::Term> terms;
+    struct Held { data::Term term; Proof proof; };
+    std::map<uint32_t, Held> terms;
   };
   std::map<std::string, Entry> entries;
   uint64_t issued = 0;
