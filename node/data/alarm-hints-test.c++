@@ -1206,6 +1206,7 @@ void testReconcileOrderingLocalVsUploadedNamespaceDeletionAndErrors(kj::WaitScop
   //    and fires ZERO alarms!
   {
     auto sharedRevocations = std::make_shared<NamespaceRevocations>();
+    auto sibling = sharedRevocations->hold(SHARD_A2, t1);
     FakeHintStore store;
     store.setLatest(SHARD_A, 1);
     store.setLatest(SHARD_A2, 1);
@@ -3042,7 +3043,7 @@ void testRejectedContinuation(kj::AsyncIoContext& io) {
   ObjectStore objects(alarmListConfig(s3.port()), network, io.provider->getTimer());
   FakeAlarmSource source;
   source.revocations = std::make_shared<NamespaceRevocations>();
-  auto hints = makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, source.revocations);
+  auto hints = source.revocations->makeHintStore(objects, NS_A, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT);
   auto name = [&](const std::string& id, uint64_t due) {
     return key(AlarmHint{SHARD_A, id, source.ownedTerm, 2, due});
   };
@@ -3145,7 +3146,7 @@ void testAlarmRestartProgress(kj::AsyncIoContext& io) {
   ObjectStore objects(cfg, network, io.provider->getTimer());
   FakeAlarmSource source;
   source.revocations = std::make_shared<NamespaceRevocations>();
-  auto hints = makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, source.revocations);
+  auto hints = source.revocations->makeHintStore(objects, NS_A, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT);
   auto name = [&](const std::string& id, uint64_t due) {
     return key(AlarmHint{SHARD_A, id, source.ownedTerm, 2, due});
   };
@@ -3367,20 +3368,20 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
         "promise-returning callback must be rejected at compile time");
   }
 
-  // Items 3, 4 & 15: Empty leaseValid, empty formatBody, shardCount == 0, and null revocations rejected!
-  auto factoryRev = std::make_shared<NamespaceRevocations>();
+  // Items 3, 4 & 15: Empty leaseValid, empty formatBody, shardCount == 0, rejected!
+  auto mainRevocations = std::make_shared<NamespaceRevocations>();
+  auto second = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 2});
+  auto third = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 3});
+  auto fourth = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 4});
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)makeHintStore(objectStore, "", alwaysValidLease(), SHARD_COUNT, factoryRev);
+    (void)mainRevocations->makeHintStore(objectStore, NS_A, "", alwaysValidLease(), SHARD_COUNT);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)makeHintStore(objectStore, FORMAT_BODY, {}, SHARD_COUNT, factoryRev);
+    (void)mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, {}, SHARD_COUNT);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)makeHintStore(objectStore, FORMAT_BODY, alwaysValidLease(), 0, factoryRev);
+    (void)mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, alwaysValidLease(), 0);
   }));
-  KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)makeHintStore(objectStore, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, nullptr);
-  }), "makeHintStore must require a non-null shared NamespaceRevocations");
   KJ_REQUIRE(throwsInvalidArgument([&] {
     (void)makeLocatorStore(objectStore, {});
   }));
@@ -3388,9 +3389,8 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
   // 1. Real ObjectHintStore over ObjectStore::createOnce (#581, Items 3, 4, 12, 14, 15, 20, 23, 26, 27).
   {
     bool leaseAlive = true;
-    auto mainRevocations = std::make_shared<NamespaceRevocations>();
-    auto hintStore = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseAlive; },
-        SHARD_COUNT, mainRevocations);
+    auto hintStore = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseAlive; },
+        SHARD_COUNT);
     const Term t2{WRITE_GENERATION, 2};
     const AlarmHint h1{SHARD_A, OBJ_1, t2, 1, 1000};
     const AlarmHint h2{SHARD_A, OBJ_1, t2, 2, 2000};
@@ -3587,8 +3587,8 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     // paused dispatch for that acquired term!
     {
       const Term t4{WRITE_GENERATION, 4};
-      auto rev26 = std::make_shared<NamespaceRevocations>();
-      auto store26 = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseAlive; }, SHARD_COUNT, rev26);
+      auto store26 = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY,
+          [&]() { return leaseAlive; }, SHARD_COUNT);
       const std::string t4TermKey = key(EpochKey{SHARD_A, 4, EpochKey::TERM});
       const std::string nsDelKey = state::key(state::NamespaceKey{NS_A, true});
       s3.objects[t4TermKey] = FORMAT_BODY;
@@ -3598,7 +3598,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       FakeAlarmSource src26;
       src26.shard = SHARD_A;
       src26.ownedTerm = t4;
-      src26.revocations = rev26;
+      src26.revocations = mainRevocations;
       src26.nowUnixMs = 1500;
       src26.holdReadAlarm = true;
       src26.dbs[OBJ_1] = AuthoritativeDb::synced(1, 100, true, true);
@@ -3641,7 +3641,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       s3.onBeforeHead = nullptr;
       s3.onBeforeGet = nullptr;
       KJ_REQUIRE(sawDeletedGet && deletedAndRemovedTerm);
-      KJ_REQUIRE(rev26->isRevoked(SHARD_A, t4),
+      KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t4),
           "direct latest() finding acquired term absent must revoke term on shared registry (§10)");
 
       // Resume paused dispatch -> MUST NOT fire because shared registry revoked term 4!
@@ -3682,17 +3682,20 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       s3.objects.clear();
       bool leaseA = true;
       bool leaseB = true;
-      auto nodeRevocations = std::make_shared<NamespaceRevocations>();
-      auto adapterA = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseA; },
-          SHARD_COUNT, nodeRevocations);
-      auto adapterB = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseB; },
-          SHARD_COUNT, nodeRevocations);
+      auto adapterA = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseA; },
+          SHARD_COUNT);
+      auto adapterB = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseB; },
+          SHARD_COUNT);
       const Term t1{WRITE_GENERATION, 1};
       s3.objects[key(EpochKey{SHARD_A, 1, EpochKey::TERM})] = FORMAT_BODY;
       s3.objects[key(EpochKey{SHARD_A2, 1, EpochKey::TERM})] = FORMAT_BODY;
       adapterA->createOnce(AlarmHint{SHARD_A, OBJ_1, t1, 0, 0}).wait(wait);
       adapterA->createOnce(AlarmHint{SHARD_A, OBJ_2, t1, 0, 0}).wait(wait);
       adapterB->createOnce(AlarmHint{SHARD_A2, OBJ_SHARD_A2, t1, 0, 0}).wait(wait);
+
+      KJ_REQUIRE(throwsInvalidArgument([&] {
+        adapterB->latest(SHARD_B, t1).wait(wait);
+      }), "adapter accepted a namespace outside its deletion watch");
 
       // Mismatched or missing NamespaceRevocations between adapter and AlarmSource MUST fail!
       {
@@ -3712,7 +3715,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       FakeAlarmSource srcA;
       srcA.shard = SHARD_A;
       srcA.ownedTerm = t1;
-      srcA.revocations = nodeRevocations;
+      srcA.revocations = mainRevocations;
       srcA.respectAuthorityLoss = false;
       srcA.nowUnixMs = 1000;
       srcA.dbs[OBJ_1] = AuthoritativeDb::synced(1, 5000);
@@ -3721,7 +3724,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       FakeAlarmSource srcB;
       srcB.shard = SHARD_A2;
       srcB.ownedTerm = t1;
-      srcB.revocations = nodeRevocations;
+      srcB.revocations = mainRevocations;
       srcB.nowUnixMs = 2000;
       srcB.holdReadAlarm = true;
       srcB.dbs[OBJ_SHARD_A2] = AuthoritativeDb::synced(1, 1000, true, true);
@@ -3750,7 +3753,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       s3.objects[state::key(state::NamespaceKey{NS_A, true})] = FORMAT_BODY;
       KJ_REQUIRE(!adapterA->latest(SHARD_A, t1).wait(wait));
       KJ_REQUIRE(adapterA->namespaceDeleted(NS_A) && adapterB->namespaceDeleted(NS_A) &&
-          nodeRevocations->isNamespaceDeleted(NS_A));
+          mainRevocations->isNamespaceDeleted(NS_A));
 
       // Resume paused sibling shard B on adapterB -> MUST NOT dispatch!
       srcB.releaseAllReads();

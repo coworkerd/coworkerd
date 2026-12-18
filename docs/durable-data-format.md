@@ -836,7 +836,8 @@ credit.
 A shard without enough answers does not write. Its existing data is unaffected.
 The node's state shows which shard waits for whom, and requests get an error
 of their own. An operator can declare a node lost for good under section 6.4.
-This can lose confirmed commits held only on retired nodes. The record is
+This can lose confirmed commits held only on retired nodes, or past the
+selected cut on a returning owner. The record is
 `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A retired
 node that still runs stops for good when it reads its own record.
 
@@ -1063,7 +1064,25 @@ Numbers are unsigned decimal with no leading zeros except for zero itself.
 | 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
 | 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
 | 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
-| 6 | Deletion evidence | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read. |
+| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for a selected higher-term cut. |
+
+For reason four, the successor has completed the term change and opened the shard
+(6.3–6.5). After verifying the database history, credit only the matching
+contiguous prefix. A higher-term cut on the selected chain must start at or
+before the first excluded record (6.3). Reject a cut that contradicts a credited
+publication. Neither local watermark proves exclusion. Keep the old stream closed.
+Never serve, send, upload or count the excluded records as published.
+
+If an operator declared partners lost (6.4), the successor can open with
+fewer answers. The excluded suffix on a returning owner can then contain
+commits already confirmed to clients. Reason four removes them because
+they conflict with the selected history. The declaration accepts that loss.
+
+Persist the terminal position and reason before removing the excluded suffix
+and the stream's coverage index.
+On startup finish any remaining removals through that same position, even
+when the last installed record had not yet advanced possible exposure.
+Sync the directory after removal. A 0.7.0 reader rejects reason four.
 
 The owner syncs the file and the containing directory before returning charged bytes.
 A retry verifies the same stream and boundary. Settlement preserves confirmation history
@@ -1490,21 +1509,20 @@ Local files; the protocol and the tail log between owner and partners, which onl
 - Before `deleteAll()` clears a database, stop running descendants at once
   and prevent any descendant from starting or being created during the
   call. If either step is impossible, refuse the call before clearing.
-  The clear is an ordinary write under the snapshot rules in section 4.2.
-  On definite refusal of the write, reopen the subtree unchanged.
-  After the clear is confirmed, the owner creates deletion requests for
-  every stored descendant facet at every depth before completing any of
-  those deletions under section 2.1. Ancestors and siblings are untouched.
-  The call succeeds only after every `.deleted` is confirmed.
-  If a locally committed clear returns `NOT_CONFIRMED` (section 4.3),
-  the owner keeps the subtree closed while it holds that term and finishes
-  these steps when its confirmed position reaches that exact commit,
-  without a caller retry, a second clear or a change to the failed reply.
-  An uncertain deletion fails the call and leaves that number closed.
-  The owner can resume the deletions, and a retry completes them even on
-  an already empty database. If the owner loses the term or the process
-  stops after the clear but before a descendant's request is confirmed,
-  that facet can still open with its old data until the call is repeated.
+  Before proposing the clear, the owner confirms the deletion requests
+  for every stored descendant at every depth, then completes the deletions
+  under section 2.1, children before parents. Ancestors and siblings are
+  untouched. An uncertain deletion fails the call before the parent write
+  and leaves that number closed. A successor resolves outstanding requests
+  under section 2.1 before serving the affected numbers.
+  The clear itself is an ordinary write under section 4.2. A definite
+  refusal leaves the selected database intact. It cannot undo descendant
+  deletions. Success requires both the permanent marks and the confirmed
+  parent write. If a locally committed clear returns `NOT_CONFIRMED`
+  (section 4.3), the owner keeps the subtree closed while it holds that
+  term until its confirmed position reaches that exact commit. This does
+  not change the failed reply. A repeated call completes outstanding
+  deletions even on an already empty database.
 - Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
 - A partner stops accepting and acknowledging appends for a deleted namespace. Deletion is proven by
   the namespace mark or, for an id known to have been registered, a fresh read of the

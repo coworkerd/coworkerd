@@ -78,6 +78,7 @@ cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwardin
   coworkerd-durable-channel-test coworkerd-peer-sessions-test coworkerd-worker-history-test \
   coworkerd-websocket-transport-test coworkerd-native-grant-test coworkerd-ingress-control-test \
   coworkerd-data-owner-publication-test coworkerd-data-node-restore-test coworkerd-data-node-sessions-test \
+  coworkerd-namespace-owner-test \
   coworkerd-data-partner-files-test coworkerd-data-partner-log-test coworkerd-data-append-transfer-test
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
   '^node-(worker-history-slow|websocket-transport-(relay-coalesced-observation|peer-transfer)|websocket-binding-refill|managed-websocket-(input|grant)|invocation-lease-lifecycle)$'
@@ -86,8 +87,10 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingres
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-partner-files$'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-partner-log$'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-append-transfer$'
+# Close either end while the other loop is waking it to deliver a message.
+ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^node-loop-mailbox-in-flight$'
 # The durable log on its thread, with the control loop's end of it.
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
+ctest --test-dir "$build" --no-tests=error --output-on-failure -E '^node-loop-mailbox-in-flight$' -R \
   '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|object-(news|boundary)|peer-(sessions(-end)?|inbox)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
 
 # Registered data sessions share the listener and log loop lifetimes above.
@@ -95,7 +98,7 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-se
 
 # Cover registered restore authority and the node port's restore admission.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-restore$'
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-port$'
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(data-node-port|namespace-owner)$'
 
 # A stalled scratch write must leave another owner's flush free to complete.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-owner-publication$'

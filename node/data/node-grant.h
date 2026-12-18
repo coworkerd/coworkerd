@@ -33,7 +33,12 @@ struct NodeClaim {
   // A route's successor and partners must use the same complete view.
   // The term module repeats that read immediately before a fresh PUT.
   std::optional<std::vector<Member>> selection = {};
-  TermChecks checks() const;
+  NamespaceRevocations::Proof candidate = {};
+  void begin(const TermRecord& proposal) {
+    KJ_REQUIRE(bool(revocations), "missing candidate registry");
+    if (!candidate) candidate = revocations->begin(proposal.shard, {WRITE_GENERATION, proposal.number});
+  }
+  TermChecks checks(NamespaceRevocations::Proof held = {}) const;
 };
 
 // A single acquisition, including retries of its original proposal. Resolve
@@ -44,10 +49,12 @@ public:
   static kj::Promise<std::unique_ptr<NodeGrant>> resolve(std::shared_ptr<NodeControl> node, Shard shard,
       Member local, ObjectStore& objects, std::function<bool()> eligible) {
     KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible(), "inactive shard registration");
+    auto watch = node->revocations->watch(shard.namespaceId);
     auto result = co_await node->dispatch.resolve(shard.namespaceId);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     bool current = owner && owner->owns(shard) && co_await node->dispatch.current(*owner);
-    KJ_REQUIRE(current && !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
+    KJ_REQUIRE(current && !node->revocations->isNamespaceDeleted(shard.namespaceId) &&
+        !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
         "no current tenant for this shard");
     co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
         std::move(local), objects, std::move(eligible), std::move(owner->registration)));
@@ -133,6 +140,8 @@ private:
   kj::Promise<Takeover> attempt(BucketMembers& members, NodeClaim claim, TermPartners& partners,
       TermRecord proposal, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy policy) {
     KJ_REQUIRE(proposal.shard == shard && proposal.owner == local && live(), "unrelated term candidate");
+    KJ_REQUIRE(claim.revocations == node->revocations, "foreign alarm registry");
+    claim.begin(proposal);
     auto checks = claim.checks();
     // Only the partner-change path may advance an uninterrupted OPEN.
     checks.live = [this, &proposal, check = std::move(checks.live)] {
@@ -149,7 +158,7 @@ private:
         std::move(markDue), uploadedSoleTerm, policy);
     if (result.status == Takeover::OPEN) {
       auto current = [&] { return !store.fenced(proposal); };
-      if (!co_await adopt({WRITE_GENERATION, proposal.number}, current,
+      if (!co_await adopt({WRITE_GENERATION, proposal.number}, claim.candidate, current,
           [&] { rememberOpen(proposal, uploadedSoleTerm); })) result.status = Takeover::SUPERSEDED;
     }
     if (node->waits) {
@@ -167,18 +176,18 @@ public:
 
   // Only for a verified OPEN. Recheck the same registration and local
   // authority synchronously at the pin and again before giving it out.
-  kj::Promise<bool> adopt(Term term, std::function<bool()> open, std::function<void()> install = {}) {
+  kj::Promise<bool> adopt(Term term, NamespaceRevocations::Proof proof,
+      std::function<bool()> open, std::function<void()> install = {}) {
     KJ_REQUIRE(bool(open));
-    auto allowed = [&] { return live() && open(); };
+    auto allowed = [&] { return live() && open() && node->revocations->valid(proof, shard, term); };
     if (restore) {
       // This grant pins only the pending copy. Ordinary admission obtains
       // the normal dispatch pin after observing the exact activation.
-      if (!install || !(co_await restore->confirm()) || !allowed() ||
-          node->revocations->isRevoked(shard, term)) co_return false;
+      if (!install || !(co_await restore->confirm()) || !allowed()) co_return false;
       install();
       co_return true;
     }
-    auto result = co_await node->dispatch.adopt(shard, term, allowed);
+    auto result = co_await node->dispatch.adopt(shard, term, proof, allowed);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     if (!owner) co_return false;
     if (owner->registration != record || !node->tenants.isCurrent(owner->tenant) || !allowed()) {
@@ -236,6 +245,7 @@ private:
   ObjectStore& objects;
   std::function<bool()> eligible;
   state::NamespaceRegistration record;
+  NamespaceRevocations::Proof observation = node->revocations->watch(shard.namespaceId);
   std::shared_ptr<RestoreGrant> restore;
 };
 

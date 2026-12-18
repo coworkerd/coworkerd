@@ -11,13 +11,15 @@ OwnerFiles::OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uin
   KJ_REQUIRE(epoch.generation == WRITE_GENERATION && epoch.number);
 }
 
-kj::Path OwnerFiles::path(uint64_t number) const {
-  KJ_REQUIRE(number, "missing owner position");
+static std::string ownerStem(const Database& db, Term epoch) {
   auto name = databasePrefix(db);
   std::replace(name.begin(), name.end(), '/', '-');
-  name += std::to_string(epoch.generation) + "-" + std::to_string(epoch.number) +
-      "-" + std::to_string(number) + ".commit";
-  return kj::Path::parse(name.c_str());
+  return name + std::to_string(epoch.generation) + "-" + std::to_string(epoch.number);
+}
+
+kj::Path OwnerFiles::path(uint64_t number) const {
+  KJ_REQUIRE(number, "missing owner position");
+  return kj::Path::parse(kj::str(ownerStem(db, epoch).c_str(), "-", number, ".commit"));
 }
 
 kj::Path OwnerFiles::roster(const Shard& scope, uint64_t number) {
@@ -84,6 +86,20 @@ void OwnerFiles::published(const FileKey& accepted, uint64_t previous) {
   directory.sync();
 }
 
+void OwnerFiles::reclaim(const SelectedOwnerCut& proof) {
+  const auto& expected = proof.receipt();
+  expected.requireStream(db, epoch);
+  auto last = expected.settled;
+  KJ_REQUIRE(last == UINT64_MAX || !directory.exists(path(last + 1)), "later owner admission");
+  if (!journal.read().settled) {
+    KJ_REQUIRE(read(last).has_value(), "missing final owner record");
+  }
+  journal.settle(proof);
+  for (auto n = last; n > expected.published; --n) directory.tryRemove(path(n));
+  directory.tryRemove(kj::Path::parse(kj::str(ownerStem(db, epoch).c_str(), ".ranges")));
+  directory.sync();
+}
+
 void OwnerFiles::settlePublishedFacet(const FacetKey& mark) {
   KJ_REQUIRE(mark.deleted && mark.database == db && db.number, "foreign facet mark");
   auto saved = journal.read();
@@ -131,6 +147,8 @@ OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack) const {
     records.append(*record);
   } else if (auto proof = std::get_if<OwnerCoverage>(&action)) {
     records.published(proof->accepted, proof->previous);
+  } else if (auto cut = std::get_if<SelectedOwnerCut>(&action)) {
+    records.reclaim(*cut);
   } else if (auto mark = std::get_if<FacetKey>(&action)) {
     records.settlePublishedFacet(*mark);
   } else if (auto get = std::get_if<RetainedCommit>(&action)) {
@@ -172,6 +190,11 @@ void OwnerFileJob::verify(const OwnerFileReply& answer) const {
   }
   auto& receipt = answer.evidence;
   receipt.requireStream(db, term);
+  if (auto cut = std::get_if<SelectedOwnerCut>(&action)) {
+    KJ_REQUIRE(receipt == cut->receipt() && !answer.checked && !answer.bytes && !answer.retained,
+        "different selected owner settlement");
+    return;
+  }
   if (auto mark = std::get_if<FacetKey>(&action)) {
     KJ_REQUIRE(mark->deleted && mark->database == db && db.number &&
         !answer.checked && !answer.bytes && !answer.retained &&

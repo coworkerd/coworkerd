@@ -152,8 +152,8 @@ public:
     return erase(std::move(parent), std::move(name), {});
   }
 
-  // A confirmed ordinary write, including an already empty database,
-  // must still finish every stored descendant. No synthetic snapshot.
+  // Even an empty database can have stored descendants. Settle them
+  // before proposing the ordinary write, outside its confirmation budget.
   kj::Promise<void> clear(FacetRef selected, Clear write) {
     KJ_REQUIRE(bool(write));
     return erase(std::move(selected), {}, std::move(write));
@@ -180,8 +180,8 @@ public:
     KJ_REQUIRE(!busy && live() && attempt && clearing() == attempt, "stale clear outcome");
     busy = true;
     KJ_DEFER(busy = false);
-    auto batch = holder.pendingFacets(object, term);
-    if (accept(batch, outcome)) co_await finish(std::move(batch));
+    resolveClear(holder.pendingFacets(object, term), outcome);
+    co_return;
   }
 
   // Also available to the owner after eviction or a change of partners.
@@ -224,7 +224,7 @@ private:
     }
     batch->sealed = db;
     holder.holdFacets(batch, term);
-    accept(batch, ClearResult::CONFIRMED);
+    startDeletion(batch);
     co_await finish(std::move(batch));
   }
 
@@ -276,26 +276,41 @@ private:
     co_await stop(victims);
     check();
     holder.holdFacets(closing, term);
-    if (!name && !write) co_return;  // Split preflight. Only reconcile can release it.
-    auto result = ClearResult::CONFIRMED;
-    if (write) result = co_await write();
+    startDeletion(closing);
+    if (name) {
+      co_await finish(closing);
+      co_return;
+    }
+
+    // Complete the requests and marks while the tree is closed. This
+    // also lets the writer recheck the surviving inventory before WAL
+    // admission. Refusing the parent write cannot undo these deletions.
+    co_await settle(closing);
     check();
-    KJ_REQUIRE(accept(closing, result), "database clear refused");
-    co_await finish(closing);
+    closing->awaitingClear = true;
+    if (!write) co_return;  // Only reconciliation can release this ticket.
+    auto result = co_await write();
+    check();
+    resolveClear(closing, result);
+    KJ_REQUIRE(result == ClearResult::CONFIRMED, "database clear refused");
   }
 
-  bool accept(const std::shared_ptr<FacetBatch>& batch, ClearResult result) {
-    if (result == ClearResult::REFUSED) {
-      holder.completed(batch, term);
-      return false;
-    }
-    KJ_REQUIRE(result == ClearResult::CONFIRMED, "database clear needs reconciliation");
+  void resolveClear(const std::shared_ptr<FacetBatch>& batch, ClearResult result) {
+    KJ_REQUIRE(result != ClearResult::UNKNOWN, "database clear needs reconciliation");
+    holder.completed(batch, term);
+  }
+
+  void startDeletion(const std::shared_ptr<FacetBatch>& batch) {
     holder.deleting(batch, term);
     for (auto& db: batch->remaining) sizes.deleting(db);
-    return true;
   }
 
   kj::Promise<void> finish(std::shared_ptr<FacetBatch> batch) {
+    co_await settle(batch);
+    holder.completed(batch, term);
+  }
+
+  kj::Promise<void> settle(std::shared_ptr<FacetBatch> batch) {
     KJ_REQUIRE(!batch->awaitingClear, "database clear needs reconciliation");
     if (batch->sealed && !batch->discovered) {
       // Keep this exact batch closed if verification has to finish
@@ -337,7 +352,6 @@ private:
       sizes.deleted(db, true, true);
       batch->remaining.pop_back();
     }
-    holder.completed(batch, term);
   }
 };
 

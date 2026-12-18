@@ -173,6 +173,7 @@ kj::Promise<std::optional<Registration>> NamespaceDispatch::CheckedReader::regis
   // An exact miss proves retirement only if this read started after
   // registration was known (durable-data-format §10). A delayed first
   // miss could predate creation.
+  auto watch = dispatch.revocations.watch(id);
   auto before = dispatch.entries.find(id);
   bool known = before != dispatch.entries.end() && before->second.registered;
   std::optional<Registration> record;
@@ -182,7 +183,7 @@ kj::Promise<std::optional<Registration>> NamespaceDispatch::CheckedReader::regis
     if (!dispatch.revocations.isNamespaceDeleted(id)) throw;
   }
   if (dispatch.revocations.isNamespaceDeleted(id) || (known && !record)) {
-    revoke(id);
+    dispatch.noticeDeletion(id);
     co_return std::nullopt;
   }
   if (record && validRegistration(*record, id)) {
@@ -193,6 +194,7 @@ kj::Promise<std::optional<Registration>> NamespaceDispatch::CheckedReader::regis
 }
 
 kj::Promise<bool> NamespaceDispatch::CheckedReader::deleted(std::string id) {
+  auto watch = dispatch.revocations.watch(id);
   // A mark already seen by another adapter is just as conclusive.
   if (!dispatch.revocations.isNamespaceDeleted(id)) {
     try {
@@ -202,22 +204,25 @@ kj::Promise<bool> NamespaceDispatch::CheckedReader::deleted(std::string id) {
       if (!dispatch.revocations.isNamespaceDeleted(id)) throw;
     }
   }
-  revoke(id);
+  dispatch.noticeDeletion(id);
   co_return true;
 }
 
 NamespaceDispatch::NamespaceDispatch(state::NamespaceReader& reader, TenantAccess& tenants,
     data::NamespaceRevocations& revocations)
-    : reader(*this, reader), tenants(tenants), revocations(revocations) {}
+    : reader(*this, reader), tenants(tenants), revocations(revocations) {
+  KJ_REQUIRE(!revocations.deleted, "alarm registry already bound to a namespace holder");
+  revocations.deleted = [this](const std::string& id) { this->reader.withdraw(id); };
+}
 
 NamespaceDispatch::~NamespaceDispatch() {
+  revocations.deleted = {};
   for (auto& [id, entry] : entries) {
     if (!entry.terms.empty()) tenants.unpin(entry.registration.tenantId);
   }
 }
 
-void NamespaceDispatch::CheckedReader::revoke(const std::string& id) {
-  dispatch.revocations.revokeNamespaceDeleted(id);
+void NamespaceDispatch::CheckedReader::withdraw(const std::string& id) {
   state::NamespaceReader::noticeDeletion(id);  // cancel pending checks on this reader
   auto it = dispatch.entries.find(id);
   if (it == dispatch.entries.end()) return;
@@ -234,6 +239,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::resolve(std::string id) {
 }
 
 kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRegistration) {
+  auto watch = revocations.watch(id);
   auto request = ++issued;
   auto& entry = entries[id];
   ++entry.pending;
@@ -302,6 +308,7 @@ kj::Promise<std::optional<data::ResolvedNamespace>> NamespaceDispatch::resolveRe
 
 kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string tenantId,
     std::function<kj::Promise<bool>()> create) {
+  auto watch = revocations.watch(shard.namespaceId);
   // The post-create check may be the first reader to see retirement.
   auto& entry = entries[shard.namespaceId];
   ++entry.pending;
@@ -325,7 +332,8 @@ kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string t
 }
 
 kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term term,
-    std::function<bool()> eligible) {
+    Proof proof, std::function<bool()> eligible) {
+  if (!proof) co_return LookupError::NOT_FOUND;
   auto& entry = entries[shard.namespaceId];
   ++entry.pending;
   KJ_DEFER(if (--entry.pending == 0 && entry.terms.empty()) entries.erase(shard.namespaceId));
@@ -338,7 +346,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
   if (!entry.available || entry.revision != owner->tenant->manifest.revision ||
       entry.computation != owner->tenant->manifest.computation) co_return LookupError::STORAGE_UNAVAILABLE;
   if (!term.generation || !term.number || !owner->owns(shard) || !eligible || !eligible() ||
-      revocations.isRevoked(shard, term)) co_return LookupError::NOT_FOUND;
+      !revocations.valid(proof, shard, term)) co_return LookupError::NOT_FOUND;
   // No turn has passed since current(). Pin exactly the resident view.
   if (!tenants.isCurrent(owner->tenant)) co_return LookupError::STORAGE_UNAVAILABLE;
   if (entry.terms.empty()) {
@@ -350,8 +358,8 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
   }
   auto& slots = entry.terms;
   auto slot = slots.find(shard.number);
-  if (slot != slots.end() && slot->second > term) co_return LookupError::NOT_FOUND;
-  slots.insert_or_assign(shard.number, term);
+  if (slot != slots.end() && slot->second.term > term) co_return LookupError::NOT_FOUND;
+  slots.insert_or_assign(shard.number, Entry::Held{term, revocations.hold(shard, term)});
   co_return result;
 }
 
@@ -382,7 +390,7 @@ void NamespaceDispatch::release(const data::Shard& shard, data::Term term) {
   if (it == entries.end()) return;
   auto& slots = it->second.terms;
   auto slot = slots.find(shard.number);
-  if (slot == slots.end() || slot->second != term) return;
+  if (slot == slots.end() || slot->second.term != term) return;
   slots.erase(slot);
   if (slots.empty()) {
     tenants.unpin(it->second.registration.tenantId);
@@ -400,7 +408,7 @@ bool NamespaceDispatch::alarm(const NamespaceOwner& owner, const data::Shard& sh
       entry.revision != owner.tenant->manifest.revision || entry.computation != owner.tenant->manifest.computation)
     return false;
   auto slot = entry.terms.find(shard.number);
-  return slot != entry.terms.end() && slot->second == term && !revocations.isRevoked(shard, term) &&
+  return slot != entry.terms.end() && slot->second.term == term && !revocations.isRevoked(shard, term) &&
       tenants.isCurrent(owner.tenant);
 }
 

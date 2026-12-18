@@ -545,6 +545,12 @@ Requests that need an unavailable object store can return `503 STORAGE_UNAVAILAB
 
 Class namespaces are created by deploying migrations, not by a separate create endpoint. `GET /v1/tenants/{t}/workers/{w}/namespaces` lists them; `GET .../namespaces/{class}` reports the namespace, shard owners and approximate live object / byte totals from the nodes; `DELETE .../namespaces/{class}` marks it deleting. `cowctl do list` and `cowctl do inspect <class>` use these endpoints.
 
+Each entry in `owners` includes `epochUpdatedAtUnixMs`, the acquisition time of
+the reported `epoch` in Unix milliseconds. It comes from the acquiring node's
+clock and is for display. The entries reflect owner hints, which can lag behind
+the bucket's term records. The time is `null` when the matching term's time
+cannot be read.
+
 `POST /v1/tenants/{t}/databases/{d}` creates a tenant-scoped database (an already active database is returned unchanged). `GET` of that path reads its record, `GET .../databases` lists records, and `DELETE` marks it deleting. `POST .../databases/{d}/query` uses D1 request and response bodies. The default `resultsFormat` is `ARRAY_OF_OBJECTS`. Set it to `ROWS_AND_COLUMNS` for ordered columns and row arrays. Other formats return 400. There is no public `/execute` route. See the [database guide](guide/databases.md). The namespace quota includes databases and deleting namespaces. In 0.7 deletion begins the purge immediately. Wait for it to complete before reusing the database name.
 
 Database creation and deletion return the tenant manifest `revision` as a decimal string

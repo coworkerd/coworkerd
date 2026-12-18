@@ -137,6 +137,13 @@ void alarmNames(const Shard& shard, const std::string& object, const std::string
   const std::string presence(32, 'e');
   check(alarmWakePrefix() == "alarm-wake/by-owner/", "wake root");
   check(alarmWakePrefix("node-a") == owner, "wake owner");
+  check(parseAlarmOwnerPrefix(owner) == "node-a" && !parseAlarmOwnerPrefix(owner + "extra/") &&
+      !parseAlarmOwnerPrefix(alarmWakePrefix() + "../"), "wake owner prefix");
+  check(parseAlarmEpochPrefix(owner + "00000000000000000002/", "node-a") == 2 &&
+      !parseAlarmEpochPrefix(owner + "00000000000000000002/", "node-b"), "wake epoch prefix");
+  for (auto bad: {"2/", "00000000000000000000/", "+0000000000000000002/", "18446744073709551616/",
+           "00000000000000000002", "00000000000000000002/extra/"})
+    check(!parseAlarmEpochPrefix(owner + bad, "node-a"), "accepted wake epoch " + owner + bad);
   check(alarmWakePrefix("node-a", 2, shard, 175) == locator, "wake shard");
   roundTrip(AlarmLocator{"node-a", 2, shard, 175, presence}, locator + presence);
   for (auto bad : {locator, locator + presence + "0", locator + std::string(32, 'G'),

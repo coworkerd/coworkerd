@@ -41,7 +41,7 @@ struct FacetBatch {
   Database parent;
   std::optional<std::string> name;  // explicit delete, otherwise deleteAll
   std::vector<Database> remaining;
-  bool awaitingClear = true;
+  bool awaitingClear = false;
   std::shared_ptr<void> pin = {};
   std::optional<Database> sealed = {};  // first-open deletion, recheck its mark on resume
   bool discovered = false;
@@ -100,7 +100,7 @@ public:
   }
   void completed(const std::shared_ptr<FacetBatch>& batch, Term term) {
     auto& object = batch->parent.object;
-    KJ_REQUIRE(pendingFacets(object, term) == batch && (batch->awaitingClear || batch->remaining.empty()));
+    KJ_REQUIRE(pendingFacets(object, term) == batch && batch->remaining.empty());
     batch->pin.reset();
     batches.erase(object.objectId);
   }

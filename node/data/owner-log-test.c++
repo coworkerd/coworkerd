@@ -1191,6 +1191,7 @@ struct PausingBudget final : NodeUploadBudget {
     return inner->discardSuffix(std::move(suffix), disk);
   }
   void recoverDeletion(const DeletedStream& target) override { inner->recoverDeletion(target); }
+  void recoverSuperseded(const OwnerEvidence& saved) override { inner->recoverSuperseded(saved); }
   kj::Promise<bool> settleDeleted(Database db, Term term, DeletionRecovery& recovery) override {
     return inner->settleDeleted(std::move(db), term, recovery);
   }

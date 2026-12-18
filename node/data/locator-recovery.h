@@ -117,6 +117,7 @@ public:
         !this->registration.tenantId.empty() && this->shard.number < this->registration.shards &&
         term.generation == WRITE_GENERATION && term.number != 0, "invalid cold alarm binding");
     (void)alarmsPrefix(this->shard);
+    if (auto registry = store.sharedRevocations()) proof = registry->hold(this->shard, term);
   }
   ColdAlarms(const ColdAlarms&) = delete;
   ColdAlarms& operator=(const ColdAlarms&) = delete;
@@ -159,6 +160,7 @@ private:
   state::NamespaceRegistration registration;
   Shard shard;
   Term term;
+  NamespaceRevocations::Proof proof;
   WakeScanCursor cursor;
   bool scanning = false;
 
@@ -188,7 +190,7 @@ private:
     KJ_REQUIRE(revoked != nullptr && revoked == source.sharedRevocations(),
         "cold alarms require a shared revocation registry");
     return !store.namespaceDeleted(shard.namespaceId) &&
-        !revoked->isRevoked(shard, term) && source.stillOwner(shard, term);
+        revoked->valid(proof, shard, term) && source.stillOwner(shard, term);
   }
 };
 

@@ -19,6 +19,7 @@
 #include "state/deployment-status.h"
 #include "state/inventory-requests.h"
 #include "state/namespace-requests.h"
+#include "state/record-json.h"
 #include "state/restore-requests.h"
 #include "state/tenant-patch.h"
 #include "state/usage-response.h"
@@ -48,6 +49,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <format>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -1079,6 +1081,41 @@ private:
     co_return co_await sendJson(response, 200, only ? out : out + "]}");
   }
 
+  // The hint can be rewritten later. Read the acquisition time from the term
+  // named by this particular hint, even when a newer term exists.
+  kj::Promise<std::optional<uint64_t>> shardAcquiredAt(const std::string& namespaceId, const std::string& shard,
+      const std::string& epoch, const std::string& nodeId, const std::string& nodeEpoch) {
+    uint64_t term;
+    auto end = epoch.data() + epoch.size();
+    auto parsed = std::from_chars(epoch.data(), end, term);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || epoch.front() == '0' || nodeEpoch.empty())
+      co_return std::nullopt;
+    try {
+      auto answer = co_await storage.get(std::format("do/{}/shards/{}/epochs/{:016x}", namespaceId, shard, term));
+      if (answer.status != 200) co_return std::nullopt;
+      capnp::MallocMessageBuilder message;
+      auto value = message.initRoot<capnp::JsonValue>();
+      auto tokens = coworkerd::state::decodeRecordJson(answer.bytes, value);
+      if (!tokens) co_return std::nullopt;
+      auto reader = value.asReader();
+      auto shardNumber = coworkerd::json::field(reader, "shard");
+      if (coworkerd::json::text(reader, "namespaceId") != namespaceId ||
+          !shardNumber.isNumber() || (*tokens)(shardNumber) != shard ||
+          coworkerd::json::text(reader, "epoch") != epoch || coworkerd::json::text(reader, "nodeId") != nodeId ||
+          coworkerd::json::text(reader, "nodeEpoch") != nodeEpoch)
+        co_return std::nullopt;
+      auto time = coworkerd::json::field(reader, "acquiredAtUnixMs");
+      if (!time.isNumber()) co_return std::nullopt;
+      auto stamp = (*tokens)(time);
+      uint64_t unixMs;
+      auto stampEnd = stamp.data() + stamp.size();
+      auto decoded = std::from_chars(stamp.data(), stampEnd, unixMs);
+      if (decoded.ec == std::errc{} && decoded.ptr == stampEnd && unixMs < (uint64_t{1} << 53))
+        co_return unixMs;
+    } catch (const kj::Exception&) {}
+    co_return std::nullopt;
+  }
+
   // The owners of a namespace's shards and the numbers the nodes report, appended to `head` (which is left open).
   kj::Promise<coworkerd::ApiAnswer> namespaceAnswer(const std::string& tenant, std::string head,
       const std::string& namespaceId) {
@@ -1096,7 +1133,7 @@ private:
         const auto shard = rest.substr(0, slash);
         auto answer = co_await storage.get(listed.key);
         if (answer.status != 200) continue;
-        std::string nodeId, epoch;
+        std::string nodeId, epoch, nodeEpoch;
         bool released = false;
         try {
           capnp::MallocMessageBuilder message;
@@ -1105,13 +1142,17 @@ private:
           auto reader = value.asReader();
           nodeId = coworkerd::json::text(reader, "nodeId");
           epoch = coworkerd::json::text(reader, "epoch");
+          auto membership = coworkerd::json::field(reader, "nodeEpoch");
+          if (membership.isString()) nodeEpoch = membership.getString().cStr();
           released = coworkerd::json::boolean(reader, "released");
         } catch (const kj::Exception&) {
           continue;
         }
+        auto acquiredAt = co_await shardAcquiredAt(namespaceId, shard, epoch, nodeId, nodeEpoch);
         owners += std::string(taken++ ? "," : "") + "{\"shard\":" + shard + ",\"nodeId\":\"" +
             jsonEscape(nodeId) + "\",\"epoch\":\"" + jsonEscape(epoch) + "\",\"released\":" +
-            (released ? "true" : "false") + "}";
+            (released ? "true" : "false") + ",\"epochUpdatedAtUnixMs\":" +
+            (acquiredAt ? std::to_string(*acquiredAt) : "null") + "}";
       }
     } catch (const kj::Exception& error) {
       problem = cleanReason(error.getDescription().cStr());
