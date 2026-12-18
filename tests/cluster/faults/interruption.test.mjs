@@ -362,3 +362,19 @@ test('baseline fixture scopes service records and follows a real held row instea
   }
   assert.deepEqual(commands.map(args => args[0]), ['stop', 'stop', 'start', 'kill']);
 });
+
+test('store observation joins a winning term, OPEN and release on the measured shard', async () => {
+  const { history } = await import('../durable-interruption-live.mjs');
+  const shard = { namespaceId: 'ns', shard: 2 };
+  const record = { ...shard, epoch: '1', nodeId: 'a', nodeEpoch: '7' };
+  const put = (suffix, body) => ({ method: 'PUT', node: 'a', status: 200,
+    key: 'do/ns/shards/2/epochs/0000000000000001' + suffix, body: JSON.stringify(body) });
+  const won = put('', record), start = put('.start', { start: 'open' });
+  const release = put('.released', record);
+  const rows = [{ ...won, status: 412 }, won, start, release];
+  assert.deepEqual(history(rows, shard).map(e => e.type), ['term', 'open', 'release']);
+  assert.deepEqual(history(rows, { ...shard, shard: 1 }), []);
+  assert.deepEqual(history([won], shard).map(e => e.type), ['term']);
+  assert.throws(() => history([won, { ...start, node: 'b' }], shard), /Expected/);
+  assert.throws(() => history([won, start, put('.released', { ...record, nodeEpoch: '8' })], shard), /Expected/);
+});

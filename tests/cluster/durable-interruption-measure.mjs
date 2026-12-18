@@ -184,7 +184,7 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
   if (failure) throw failure;
   run.until = performance.now();
   run.controlAfter = await fixture.controlOwner();
-  if (fixture.evidence) run.evidence = await fixture.evidence(run.events);
+  if (fixture.evidence) run.evidence = await fixture.evidence(run.events, run.stop);
   // Once observation ends, even a waiting shard may need its original
   // owner back to audit writes. No recovery during cleanup counts.
   const urls = await fixture.prepareAudit(run.events);
@@ -199,7 +199,7 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
 
 // The integrated fixture owns the cluster and its OX hooks. Allocate and
 // close it on every repetition, including when the case or audit fails.
-export async function measure({ kernel, report, repetitions, createFixture, signal, productCommit, ...timing }) {
+export async function measure({ kernel, report, repetitions, createFixture, signal, productCommit, select = () => true, ...timing }) {
   assert.ok(Number.isSafeInteger(repetitions) && repetitions > 0);
   const source = await provenance(kernel);
   const record = row => appendFile(report, JSON.stringify(row) + '\n');
@@ -208,6 +208,7 @@ export async function measure({ kernel, report, repetitions, createFixture, sign
   for (const nodes of [2, 4]) for (const payloadBytes of [4096, 8 * 1024 * 1024]) {
     for (const temperature of ['hot', 'cold']) for (const mode of ['restart', 'departure', 'takeover']) {
       const scenario = { nodes, payloadBytes, temperature, mode };
+      if (!select(scenario)) continue;
       const results = [];
       for (let repetition = 1; repetition <= repetitions; ++repetition) {
         signal?.throwIfAborted();

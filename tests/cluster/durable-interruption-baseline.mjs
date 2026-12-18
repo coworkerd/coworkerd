@@ -135,7 +135,7 @@ export function records(log, before, next, objectId) {
 }
 
 // Defaults in common/schema/coworkerd.capnp. No timing overrides in this fixture.
-const timers = {
+export const timers = {
   ttlSeconds: 15, heartbeatIntervalMs: 5000, listIntervalMs: 10000, livenessGraceMs: 10000,
   clockSkewToleranceMs: 2000, createSettleMs: 1000, confirmTimeoutMs: 5000,
   recoverTimeoutMs: 30000, segmentIntervalMs: 30000, drainTimeoutMs: 30000,

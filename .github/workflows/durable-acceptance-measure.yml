@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-baseline]
+        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke]
 
 permissions:
   contents: read
@@ -17,9 +17,8 @@ jobs:
   wake:
     name: Durable acceptance gates on Linux x86-64
     runs-on: ubuntu-24.04
-    # The interruption comparison runs 72 fresh clusters serially.
     # Two phases of call-thread turnover take about 35 minutes on top of the build.
-    timeout-minutes: ${{ inputs.scope == 'interruption-baseline' && 330 || inputs.scope == 'threads' && 90 || 50 }}
+    timeout-minutes: ${{ inputs.scope == 'threads' && 90 || 50 }}
     env:
       CC: clang-19
       CXX: clang++-19
@@ -29,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ inputs.scope == 'interruption-baseline' && '0' || '1' }}
+          fetch-depth: ${{ inputs.scope == 'interruption-smoke' && '0' || '1' }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -49,8 +48,8 @@ jobs:
           printf 'KERNEL_DIR=%s\n' "$kernel" >> "$GITHUB_ENV"
           mkdir -p build/durable-acceptance
           clang-19 --version > build/durable-acceptance/compiler.txt
-      - name: Measure request interruption before the ownership cutover
-        if: inputs.scope == 'interruption-baseline'
+      - name: Observe a two-node maintenance release
+        if: inputs.scope == 'interruption-smoke'
         shell: bash
         run: |
           test -z "$(docker ps -q)"
@@ -59,17 +58,19 @@ jobs:
             ':(exclude).github/workflows/durable-acceptance-measure.yml' \
             ':(exclude)tests/cluster/durable-interruption-baseline.mjs' \
             ':(exclude)tests/cluster/durable-interruption-measure.mjs' \
+            ':(exclude)tests/cluster/durable-interruption-live.mjs' \
+            ':(exclude)tests/cluster/faults/interruption-store.mjs' \
             ':(exclude)tests/cluster/durable-interruption.md' \
             ':(exclude)tests/cluster/faults/interruption-mutations.mjs' \
             ':(exclude)tests/cluster/faults/interruption.mjs' \
             ':(exclude)tests/cluster/faults/interruption.test.mjs'
-          git grep -q 'Promise<void> releaseShards()' "$product" -- node/main.c++
+          git grep -q 'StopReason::MAINTENANCE' "$product" -- node/data/shard-routes.c++
           out=build/durable-acceptance
           df -h . > "$out/disk.txt"
-          node tests/cluster/durable-interruption-baseline.mjs "$KERNEL_DIR" "$out/baseline.jsonl" "$product"
-          node tests/cluster/durable-interruption-measure.mjs "$out/baseline.jsonl" > "$out/replayed.json"
+          node tests/cluster/durable-interruption-live.mjs "$KERNEL_DIR" "$out/live.jsonl" "$product"
+          node tests/cluster/durable-interruption-measure.mjs "$out/live.jsonl" > "$out/replayed.json"
           node -e "const runs = require('./$out/replayed.json')
-            if (runs.length !== 24 || runs.some(r => r.results.length !== 3)) process.exit(1)"
+            if (runs.length !== 1 || runs[0].results.length !== 1) process.exit(1)"
       - name: Measure threaded wake and hibernation
         if: inputs.scope == 'all' || inputs.scope == 'wake'
         run: |

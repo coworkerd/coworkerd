@@ -1,0 +1,191 @@
+// Manual Linux measurement of the registered shard routes.
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Cluster, eventually, json, request } from './cluster.mjs';
+import { selectObject, timers } from './durable-interruption-baseline.mjs';
+import { measure, populate, worker } from './durable-interruption-measure.mjs';
+
+async function listen(cluster, controller) {
+  const address = await cluster.compose(['port', 'observer', '8765']);
+  assert.match(address, /^127\.0\.0\.1:\d+$/);
+  const response = await fetch('http://' + address, { signal: controller.signal });
+  assert.ok(response.ok);
+  const rows = [], pending = new Map();
+  let failure;
+  async function read() {
+    for await (const line of createInterface({ input: Readable.fromWeb(response.body) })) {
+      const row = JSON.parse(line);
+      if (row.method) pending.set(row.id, { ...row, start: performance.now() });
+      else {
+        assert.ok(pending.has(row.id));
+        rows.push({ ...pending.get(row.id), ...row, at: performance.now() });
+        pending.delete(row.id);
+      }
+    }
+    throw new Error('store observer disconnected');
+  }
+  read().catch(error => { failure = error; });
+  return () => {
+    if (failure) throw failure;
+    return rows;
+  };
+}
+
+// A create alone is insufficient. Join the conditional winner to its
+// matching start record, retaining the actual predecessor and partner set.
+export function history(rows, { namespaceId, shard }) {
+  const prefix = 'do/' + namespaceId + '/shards/' + shard + '/epochs/';
+  const terms = new Map(), events = [];
+  let previous;
+  for (const row of rows) {
+    if (row.method !== 'PUT' || row.status !== 200 || !row.key.startsWith(prefix)) continue;
+    const [number, suffix] = row.key.slice(prefix.length).split('.');
+    const epoch = BigInt('0x' + number).toString();
+    const record = JSON.parse(row.body);
+    const at = row.at;
+    const term = terms.get(epoch);
+    if (!suffix) {
+      assert.ok(!term && record.nodeId === row.node && record.epoch === epoch);
+      assert.equal(record.namespaceId, namespaceId);
+      assert.equal(record.shard, shard);
+      assert.deepEqual(record.previous, previous);
+      previous = { epoch, nodeId: row.node, nodeEpoch: record.nodeEpoch };
+      terms.set(epoch, record);
+      events.push({ ...record, type: 'term', at });
+    } else if (suffix === 'start') {
+      assert.equal(row.node, term.nodeId);
+      assert.ok(['open', 'void'].includes(record.start));
+      events.push({ ...term, ...record, type: record.start, at });
+    } else {
+      assert.equal(suffix, 'released');
+      for (const k of ['epoch', 'nodeId', 'nodeEpoch', 'namespaceId', 'shard']) assert.equal(record[k], term[k]);
+      assert.equal(row.node, term.nodeId);
+      events.push({ ...record, type: 'release', at });
+    }
+  }
+  return events;
+}
+
+async function createFixture(kernel, { nodes, payloadBytes, temperature, mode }, signal, report) {
+  const directory = await mkdtemp(join(tmpdir(), 'coworkerd-interruption-'));
+  const composeOverlay = join(directory, 'observer.yml');
+  const relay = fileURLToPath(new URL('./faults/interruption-store.mjs', import.meta.url));
+  const cluster = new Cluster(directory, kernel, signal, { fourNodes: nodes === 4, composeOverlay,
+    configureNode: node => ({ storage: {
+      endpoint: 'http://observer:' + (8334 + Number(node.at(-1))),
+      credentialsFile: '/var/lib/coworkerd-secrets/server.json',
+    } }),
+  });
+  cluster.nodes = cluster.nodes.slice(0, nodes);
+  const controller = new AbortController();
+  const close = async () => { controller.abort(); await cluster.close(); };
+  let rows;
+  try {
+    await writeFile(composeOverlay, `services:
+  observer:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [frontend, backend]
+    ports: ["127.0.0.1:0:8765"]
+    command: ["node", "/observer.mjs"]
+    volumes: [${JSON.stringify(relay + ':/observer.mjs:ro')}]
+${nodes === 2 ? `  node-3:
+    profiles: !override [unused]
+  secrets:
+    environment:
+      COWORKERD_NODE_IDS: node-1,node-2` : ''}
+`);
+    await cluster.start();
+    rows = await listen(cluster, controller);
+    const images = await cluster.compose(['config', '--images']);
+    const storeVersion = images.split('\n').find(name => name.includes('seaweedfs:'));
+    assert.ok(storeVersion?.includes('@sha256:'));
+    const [owner, ingress] = cluster.nodes;
+    const tenant = await cluster.tenant('interruption');
+    const change = await cluster.deploy(tenant, 'measure', worker, { wrangler: {
+      durable_objects: { bindings: [{ name: 'RECORDS', class_name: 'Record' }] },
+      migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
+    } });
+    await cluster.waitForChange(tenant.path, change);
+    const path = '/' + tenant.name + '/measure/';
+    const url = (node, object) => cluster.urls[node] + path + object.name;
+    const space = await cluster.api(tenant.path + '/workers/measure/namespaces/Record', { token: tenant.token });
+    const target = selectObject(space, cluster.nodes, [owner, ingress]);
+    const control = selectObject(space, cluster.nodes, [ingress], target.shard);
+    const urls = { target: url(ingress, target), control: url(ingress, control) };
+    const current = (object, node) => {
+      const open = history(rows(), object).findLast(e => e.type === 'open');
+      assert.equal(open?.nodeId, node, 'unexpected OPEN for ' + object.name);
+      return open;
+    };
+    const seed = await populate(urls.target, payloadBytes, signal);
+    const controlSeed = await populate(urls.control, payloadBytes, signal);
+    const hashes = new Set();
+    for (const node of cluster.nodes) {
+      const { processes } = await cluster.state(node);
+      const children = processes.entries.filter(p => p.processClass === 'durable' && p.state === 'ready');
+      assert.equal(children.length, 1);
+      hashes.add(children[0].binarySha256);
+    }
+    assert.equal(hashes.size, 1);
+    const before = current(target, owner);
+    const scope = 'do/' + space.namespaceId + '/objects/' + seed.objectId + '/00000000/';
+    return {
+      protocol: '0.7', nodes: cluster.nodes, timers, storeVersion, kernelHash: [...hashes][0],
+      databaseBytes: seed.databaseBytes,
+      target: { url: urls.target, owner: before, seed },
+      control: { url: urls.control, owner: current(control, ingress), seed: controlSeed },
+      async interrupt(mode, observe, signal, deadline) {
+        assert.equal(mode, 'departure');
+        await cluster.compose(['stop', '--timeout', '60', owner], { timeout: 90000 });
+        observe({ type: 'exit', nodeId: owner, epoch: before.epoch });
+      },
+      controlOwner: async () => current(control, ingress),
+      async evidence(events, stop) {
+        await writeFile(report + '.store.json', JSON.stringify(rows()));
+        const targetHistory = history(rows(), target);
+        events.push(...targetHistory.filter(e => e.at >= stop));
+        const traffic = rows().filter(e => e.key.startsWith(scope) && e.at >= stop);
+        events.push(...traffic.filter(e => e.method === 'GET').map(e => ({ ...e, type: 'read' })));
+        return { targetHistory, controlHistory: history(rows(), control), traffic,
+          controlBytes: controlSeed.databaseBytes };
+      },
+      async prepareAudit(events) {
+        if (!events.some(e => e.type === 'open')) await cluster.compose(['start', owner]);
+        for (const [endpoint, value] of [[urls.target, seed.value], [urls.control, controlSeed.value]]) {
+          await eventually('read seed', async () => {
+            const reply = await request(endpoint, '', { method: 'POST', body: { id: 'check', key: 'seed' } });
+            assert.equal(json(reply, 200, 'seed').value, value);
+          }, { timeout: 90000 });
+        }
+        return urls;
+      },
+      close,
+    };
+  } catch (error) {
+    if (rows) await writeFile(report + '.store.json', JSON.stringify(rows()));
+    await close();
+    throw error;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  assert.equal(process.platform, 'linux');
+  assert.ok(!process.env.COWORKERD_CLUSTER_RELEASE_IMAGE && !process.env.COWORKERD_CLUSTER_BIN_DIR);
+  const [, , directory, report, productCommit] = process.argv;
+  assert.match(productCommit, /^[a-f0-9]{40}$/);
+  const kernel = resolve(directory);
+  const controller = new AbortController();
+  for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort());
+  await measure({
+    kernel, report, productCommit, signal: controller.signal, repetitions: 1,
+    select: s => s.nodes === 2 && s.temperature === 'cold' && s.payloadBytes === 4096 && s.mode === 'departure',
+    cadenceMs: 100, warmupMs: 5000, durationMs: 90000, timeoutMs: 5000,
+    createFixture: (scenario, signal) => createFixture(kernel, scenario, signal, report),
+  });
+}
