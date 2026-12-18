@@ -6683,6 +6683,11 @@ export const durableGatedCases = {
     test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership), nodes: ['node-1', 'node-2', 'node-3'],
     holdPeerAcks: false, membership: shortLeaseMembership,
   },
+  // A single node: the owner's term has no partners.
+  'durable-store-pause-lease-return-single-node': {
+    test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership), nodes: ['node-1'], singleNode: true,
+    holdPeerAcks: false, membership: shortLeaseMembership,
+  },
   // Only the owner node loses its lease; a successor takes the shard over first.
   'durable-owner-pause-lease-return-short': {
     test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership, { pause: 'owner' }),

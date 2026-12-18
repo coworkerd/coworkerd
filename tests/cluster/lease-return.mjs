@@ -4,6 +4,7 @@
 // then serve again through every node, without a restart, with the value
 // written before the outage. With `pause: 'owner'` only the owner node is
 // paused: it alone returns in place, after a successor took the shard over.
+// On a single node the owner's term has no partners.
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 
@@ -79,7 +80,7 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
     await readAll(`read round ${round}`, before);
   }
   const after = `after-${Date.now()}`;
-  json(await request(cluster.urls[cluster.nodes[1]], `${path}/put?v=${after}`, { timeout: 8000 }), 200, 'write after');
+  json(await request(cluster.urls[cluster.nodes.at(-1)], `${path}/put?v=${after}`, { timeout: 8000 }), 200, 'write after');
   await readAll('read the new write', after);
   const view = await cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token });
   console.log(`  owner before ${JSON.stringify(owners[0])}, after ${JSON.stringify(view.owners)}`);
