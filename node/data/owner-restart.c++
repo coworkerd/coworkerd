@@ -46,7 +46,12 @@ kj::Promise<bool> OwnerRestart::namespaceActive(std::string id) {
 void OwnerRestart::stopConfirming(const TermRecord& term) {
   KJ_REQUIRE(term == old && leaseValid(), "lost returning owner");
   if (!stopped) {
+    // Settlement on LOG requires positive evidence of the previous
+    // writer's fence even on a new process with no surviving opening.
+    Term prior{WRITE_GENERATION, old.number};
+    previousWriter = claim.revocations->hold(old.shard, prior);
     work.stop(old);
+    claim.revocations->revokeTerm(old.shard, prior);
     stopped = true;
   }
 }

@@ -195,7 +195,8 @@ void databaseReadmission(kj::WaitScope& wait) {
   Object root{scope.namespaceId, state::databaseRootId(scope.namespaceId)};
   Shard shard{root.namespaceId, shardOf(root.objectId, 1024)};
   Term term{WRITE_GENERATION, 1};
-  auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term, dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
+  auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term,
+      dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
   auto target = owner.deployment();
   auto allowed = [&] { return dispatch.forwarded(owner, shard, term, root, target, nullptr); };
   auto retry = [&] { return refreshedOpening(tenants, dispatch, owner, shard, term, root).wait(wait); };

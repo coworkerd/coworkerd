@@ -89,7 +89,8 @@ kj::Promise<void> RetainedPublisher::publishRoot(Handover::Stream stream,
     co_return reply->prior;
   };
   auto formatBody = state::formatOnlyBody(grant.node->peers.bucket().format);
-  auto hints = grant.node->revocations->makeHintStore(grant.objects, old.shard.namespaceId, formatBody, live, grant.record.shards);
+  auto hints = grant.node->revocations->makeHintStore(grant.objects, old.shard.namespaceId,
+      formatBody, live, grant.record.shards);
   auto uploads = makeUploadStore(grant.objects, formatBody);
   auto hint = [&](AlarmHint value) -> kj::Promise<void> {
     co_await send([&] {

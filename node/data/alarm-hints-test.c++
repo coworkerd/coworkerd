@@ -3545,7 +3545,8 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     // paused dispatch for that acquired term!
     {
       const Term t4{WRITE_GENERATION, 4};
-      auto store26 = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseAlive; }, SHARD_COUNT);
+      auto store26 = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY,
+          [&]() { return leaseAlive; }, SHARD_COUNT);
       const std::string t4TermKey = key(EpochKey{SHARD_A, 4, EpochKey::TERM});
       const std::string nsDelKey = state::key(state::NamespaceKey{NS_A, true});
       s3.objects[t4TermKey] = FORMAT_BODY;
@@ -3647,6 +3648,10 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       adapterA->createOnce(AlarmHint{SHARD_A, OBJ_1, t1, 0, 0}).wait(wait);
       adapterA->createOnce(AlarmHint{SHARD_A, OBJ_2, t1, 0, 0}).wait(wait);
       adapterB->createOnce(AlarmHint{SHARD_A2, OBJ_SHARD_A2, t1, 0, 0}).wait(wait);
+
+      KJ_REQUIRE(throwsInvalidArgument([&] {
+        adapterB->latest(SHARD_B, t1).wait(wait);
+      }), "adapter accepted a namespace outside its deletion watch");
 
       // Mismatched or missing NamespaceRevocations between adapter and AlarmSource MUST fail!
       {

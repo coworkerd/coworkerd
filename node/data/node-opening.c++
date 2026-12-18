@@ -154,8 +154,8 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
     return node->port.finishPage(std::move(request));
   });
   PartnerRound round(proposal, bucket, record.shards, transport.timer, transport.timeout, std::move(hooks));
-  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId, state::formatOnlyBody(bucket.format), current,
-      record.shards);
+  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
+      state::formatOnlyBody(bucket.format), current, record.shards);
   auto due = [&](Shard scope, Term successor, std::vector<Database> page) -> kj::Promise<void> {
     KJ_REQUIRE(scope == shard && (successor == Term{WRITE_GENERATION, proposal.number}) && current(),
         "obsolete partner hint page");
@@ -180,7 +180,8 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     auto format = node->peers.bucket().format;
     HintAuthority source(proposal, registry, current, displaced);
     auto locators = makeLocatorStore(objects, current);
-    auto hints = registry->makeHintStore(objects, shard.namespaceId, state::formatOnlyBody(format), current, record.shards);
+    auto hints = registry->makeHintStore(objects, shard.namespaceId,
+        state::formatOnlyBody(format), current, record.shards);
     auto winner = [&](Shard scope, Term term) -> kj::Promise<std::optional<TermOwner>> {
       KJ_REQUIRE(source.stillOwner(scope, term), "expired locator owner");
       auto value = co_await objects.get(key(EpochKey{scope, term.number, EpochKey::TERM}));
@@ -785,7 +786,8 @@ std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers
     NodeClaim claim, PartnerLinks& links, LeavingIO* worker,
     std::function<void(const PartnerLinks::Refresh::Visit&)> streams) {
   auto it = grant.node->openings.find({grant.shard.namespaceId, grant.shard.number});
-  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations == grant.node->revocations && claim.fenced && (!worker || streams),
+  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations == grant.node->revocations &&
+      claim.fenced && (!worker || streams),
       "incomplete partner binding");
   auto held = it->second;
   auto refresh = links.bind(grant.record.shards,
@@ -970,8 +972,8 @@ kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
   };
   if (!current()) co_return;
   HintAuthority authority(held->winner, node->revocations, current, {});
-  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId, state::formatOnlyBody(node->peers.bucket().format),
-      current, record.shards);
+  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
+      state::formatOnlyBody(node->peers.bucket().format), current, record.shards);
   if (!co_await hints->latestForWake(shard, term, authority)) co_return;
   ColdAlarms scan(*hints, record, shard, term);
   auto schedule = [&](const std::string& ns, const std::string& id, uint32_t number,

@@ -104,8 +104,8 @@ kj::Promise<void> createWorker(HintStore& store, const std::vector<AlarmHint>& h
 
 class ObjectHintStore final: public HintStore {
 public:
-  ObjectHintStore(ObjectStore& store, const std::string& namespaceId, std::string formatBody, std::function<bool()> leaseValid,
-      uint32_t shardCount, std::shared_ptr<NamespaceRevocations> revocations)
+  ObjectHintStore(ObjectStore& store, const std::string& namespaceId, std::string formatBody,
+      std::function<bool()> leaseValid, uint32_t shardCount, std::shared_ptr<NamespaceRevocations> revocations)
       : store(store),
         formatBody(std::move(formatBody)),
         leaseValid(std::move(leaseValid)),

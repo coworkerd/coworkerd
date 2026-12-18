@@ -633,10 +633,9 @@ private:
       // During a live epoch change the old budget and writers survive.
       // Settle the original LOG slots before freezing the file inventory.
       data::OwnerRestart::Work work;
-      work.stop = [control, live, key](const data::TermRecord& prior) {
+      work.stop = [control, live, key](const data::TermRecord&) {
         KJ_REQUIRE(live() && !control->openings.contains(key),
             "previous writer is still active");
-        control->revocations->revokeTerm(prior.shard, {data::WRITE_GENERATION, prior.number});
       };
       work.settle = [owner = grant.get()](data::TermRecord prior) {
         return owner->settlePreviousWriters(std::move(prior));
@@ -736,7 +735,8 @@ private:
           directory->recorded(current) && live() && grant->live(), "unverified partnered return");
     }
     claim.selection = std::move(ordered);
-    claim.sending = [this, key, originalOwner, proof = claim.candidate](const data::TermRecord& proposal, bool sending) {
+    claim.sending = [this, key, originalOwner, proof = claim.candidate](
+        const data::TermRecord& proposal, bool sending) {
       if (sending) {
         auto [it, fresh] = unresolved.emplace(key, Dispatched{proposal, originalOwner, proof});
         KJ_REQUIRE(fresh || (returning.contains(key) && it->second.proposal == proposal),
@@ -768,6 +768,7 @@ kj::Promise<std::optional<int64_t>> DurableShards::restoreDatabase(catalog::Cata
   KJ_REQUIRE(bool(control) && routes && eligible() && restoring.insert(destination).second,
       "restore unavailable or in progress");
   KJ_DEFER(restoring.erase(destination));
+  auto watch = control->revocations->watch(destination);
   auto grant = co_await data::RestoreGrant::bind(control->dispatch.checkedReader(), control->tenants,
       source, std::move(tenant), std::move(database), destination, std::move(operation));
   auto shard = grant->shard();

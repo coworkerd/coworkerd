@@ -450,7 +450,8 @@ void namespacePins(kj::WaitScope& wait) {
   for (auto shard: {first, second}) {
     check(dispatch.createTerm(shard, "a", [] { return kj::Promise<bool>(true); }).wait(wait),
         "paused namespace cannot recover");
-    auto owner = std::get<NamespaceOwner>(dispatch.adopt(shard, term, dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
+    auto owner = std::get<NamespaceOwner>(dispatch.adopt(shard, term,
+        dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
     check(owner.worker == "a/site" && !owner.active(), "paused namespace admitted");
   }
   dispatch.release(first, term);
@@ -1227,7 +1228,8 @@ void deletingTenant(kj::WaitScope& wait) {
   auto watching = n.revoked.watch(cls);
   data::Shard held{cls, 2}, pending{cls, 3};
   data::Term term{1, 3};
-  auto owner = std::get<NamespaceOwner>(dispatch.adopt(held, term, dispatch.beginGrant(held, term), [] { return true; }).wait(wait));
+  auto owner = std::get<NamespaceOwner>(dispatch.adopt(held, term,
+      dispatch.beginGrant(held, term), [] { return true; }).wait(wait));
   check(dispatch.loadedTenant(cls) == "b" && std::get<NamespaceOwner>(dispatch.resolve(db).wait(wait)).active(),
       "missing initial class pin or database");
   auto reply = kj::newPromiseAndFulfiller<bool>();
