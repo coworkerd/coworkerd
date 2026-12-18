@@ -4,15 +4,21 @@
 // then serve again through every node, without a restart, with the value
 // written before the outage. With `pause: 'owner'` only the owner node is
 // paused: it alone returns in place, after a successor took the shard over.
-// On a single node the owner's term has no partners.
+// On a single node the owner's term has no partners. With `webSocket` a
+// client holds a hibernating WebSocket to the object across the pause.
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+
+const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 
 export const shortLeaseMembership = { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 };
 // Node defaults: docs/guide/install.md.
 const defaultMembership = { ttlSeconds: 15, livenessGraceMs: 10000 };
 
-export async function storePauseLeaseReturn(cluster, membership = defaultMembership, { pause = 'storage' } = {}) {
+export async function storePauseLeaseReturn(cluster, membership = defaultMembership,
+  { pause = 'storage', webSocket = false } = {}) {
   // Twice the time after which a member is removed: every lease has run out.
   const pauseMs = 2 * (membership.ttlSeconds * 1000 + membership.livenessGraceMs);
   await waitForDurableMembership(cluster);
@@ -21,9 +27,17 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
     import { DurableObject } from 'cloudflare:workers';
     export class Keeper extends DurableObject {
       async fetch(request) {
+        if (request.headers.get('upgrade') === 'websocket') {
+          const [client, socket] = Object.values(new WebSocketPair());
+          this.ctx.acceptWebSocket(socket);
+          return new Response(null, { status: 101, webSocket: client });
+        }
         const url = new URL(request.url);
         if (url.pathname.endsWith('/put')) await this.ctx.storage.put('v', url.searchParams.get('v'));
         return Response.json({ v: await this.ctx.storage.get('v') ?? null });
+      }
+      async webSocketMessage(socket, data) {
+        socket.send(JSON.stringify({ echo: data, v: await this.ctx.storage.get('v') ?? null }));
       }
     }
     export default {
@@ -46,6 +60,30 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
   await readAll('read before the outage', before);
   const owners = (await cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token })).owners;
   if (owners?.length !== 1) throw new Error(`expected one shard owner, got ${JSON.stringify(owners)}`);
+  const echo = async (label, expected) => {
+    const url = new URL(path, cluster.urls[cluster.nodes[0]]);
+    url.protocol = 'ws:';
+    const ws = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+    ws.on('error', () => {});
+    const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]);
+    await once(ws, 'open', { signal });
+    const reply = once(ws, 'message', { signal });
+    ws.send(label);
+    const body = JSON.parse((await reply)[0].toString());
+    if (body.echo !== label || body.v !== expected) throw new Error(`${label}: ${JSON.stringify(body)}`);
+    return ws;
+  };
+  let held;
+  let closed;
+  if (webSocket) {
+    held = await echo('before the outage', before);
+    closed = once(held, 'close').then(([code]) => code);
+    // The object hibernates; the node keeps the client's connection parked.
+    await eventually('the WebSocket hibernates', async () => {
+      const { webSockets } = await cluster.state(owners[0].nodeId);
+      if (!(webSockets.parked >= 1)) throw new Error(`parked ${webSockets.parked}`);
+    }, { timeout: 60000, interval: 1000 });
+  }
 
   const target = pause === 'owner' ? owners[0].nodeId : 'storage';
   const since = new Date().toISOString();
@@ -74,6 +112,17 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
   }, { timeout: 60000, interval: 2000 }).catch(error => {
     throw new Error(`${error.message}; last answer: ${last}`);
   });
+  // No node still waits for writers of an earlier registration.
+  for (const node of cluster.nodes) {
+    const { durableLog } = await cluster.state(node);
+    if (durableLog.writersEnding !== null) throw new Error(`${node} still ends writers: ${JSON.stringify(durableLog.writersEnding)}`);
+  }
+  if (webSocket) {
+    const code = await Promise.race([closed, delay(1000).then(() => 'open')]);
+    console.log(`  the WebSocket held across the outage: ${code}`);
+    if (held.readyState === WebSocket.OPEN) held.close();
+    (await echo('after the outage', before)).close();
+  }
   // Stays served, and accepts and replicates a new write.
   for (let round = 0; round < 3; ++round) {
     await delay(2000);

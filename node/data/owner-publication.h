@@ -41,6 +41,7 @@ public:
   void recorded(WalCursor, PublicationPoint);
   // Stop both producers first. Losing the drain waiter does not abandon
   // the worker. A retry joins it, and destruction revokes its attempt.
+  // Calls that overlap share one wait.
   kj::Promise<void> drain();
 
 private:
@@ -56,6 +57,10 @@ private:
   uint32_t pages = 0;
   bool closing = false, running = false;
   kj::TaskSet tasks{*this};
+  // TaskSet::onEmpty() takes one waiter at a time. Declared after the
+  // tasks: destroyed before them.
+  std::shared_ptr<bool> emptiedDone;
+  std::optional<kj::ForkedPromise<void>> emptied;
   std::shared_ptr<const Database> attempt;
 
   void changed();

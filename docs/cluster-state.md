@@ -404,7 +404,10 @@ ended and the node has rebuilt its owner inventory and upload account from its l
 journals, as a process start does. A shard whose last open term is the node's own term
 from the earlier epoch then returns through the same `restart` term and partner answers
 as after a process restart. This holds when every node lost its lease and also when only
-this one did.
+this one did. A lost lease resets the node's durable processes and tells their WebSockets
+to go away, so the earlier writers end without a client's help. While the node waits for
+them, its `durableLog.writersEnding` shows what is still in use, and after five seconds the
+node logs `writers-ending` with the same counts every 30 seconds.
 
 Until the new term can open, `503 DO_SHARD_WAITING` means the request did not execute.
 Inspect [the shard on the successor and the owner](guide/durable-objects.md#inspect-a-shard-without-opening-its-databases).

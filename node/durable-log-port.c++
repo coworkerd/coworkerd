@@ -597,6 +597,9 @@ kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
       section.back() = ',';
       section += "\"peerSessions\":" + side.peers->json() + "}";
     }
+    // The writers of an earlier registration this node still waits for.
+    section.back() = ',';
+    section += "\"writersEnding\":" + (side.writers ? side.writers->endingJson() : std::string("null")) + "}";
     if (state) {
       section.back() = ',';
       section += "\"data\":" + data::dataStateJson(state->open, state->waiting, accounting) + "}";

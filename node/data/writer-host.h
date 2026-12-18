@@ -103,6 +103,9 @@ public:
   // Before a later registration of this daemon scans the journals. False
   // when `current` turned false first: a still newer registration ends them.
   kj::Promise<bool> endRegistration(std::function<bool()> current);
+  // What an earlier registration's writers still hold while a later one
+  // waits for them, for the state endpoint; null when nothing waits.
+  std::string endingJson() const;
 
 private:
   struct Writer;
@@ -121,6 +124,8 @@ private:
     bool closing = false;
   };
   std::map<std::string, Reopening> reopening;
+  std::optional<kj::TimePoint> ending;
+  std::string inUse() const;
   struct Request {
     std::shared_ptr<Holds> holds;
     std::shared_ptr<Process> child;

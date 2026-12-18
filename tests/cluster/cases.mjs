@@ -6688,6 +6688,11 @@ export const durableGatedCases = {
     test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership), nodes: ['node-1'], singleNode: true,
     holdPeerAcks: false, membership: shortLeaseMembership,
   },
+  // A client holds a hibernating WebSocket to the object across the pause.
+  'durable-store-pause-lease-return-websocket': {
+    test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership, { webSocket: true }),
+    nodes: ['node-1', 'node-2', 'node-3'], holdPeerAcks: false, membership: shortLeaseMembership,
+  },
   // Only the owner node loses its lease; a successor takes the shard over first.
   'durable-owner-pause-lease-return-short': {
     test: cluster => storePauseLeaseReturn(cluster, shortLeaseMembership, { pause: 'owner' }),

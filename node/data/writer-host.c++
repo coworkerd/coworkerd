@@ -1035,6 +1035,28 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
   }
 }
 
+// The fields of the writers that keep a later registration waiting.
+std::string WriterHost::inUse() const {
+  size_t processes = 0, requests = 0, relays = 0, installing = 0, draining = 0, checkpoints = 0;
+  for (auto& [_, slot]: streams) {
+    processes += !slot->child.expired();
+    requests += slot->holds->count;
+    relays += slot->relays.use_count() - 1;
+    installing += slot->installing;
+    draining += slot->draining;
+    checkpoints += slot->checkpoint->saving;
+  }
+  return "\"writers\":" + std::to_string(streams.size()) + ",\"processes\":" + std::to_string(processes) +
+      ",\"requests\":" + std::to_string(requests) + ",\"relays\":" + std::to_string(relays) +
+      ",\"installing\":" + std::to_string(installing) + ",\"draining\":" + std::to_string(draining) +
+      ",\"checkpoints\":" + std::to_string(checkpoints) + ",\"reopening\":" + std::to_string(reopening.size());
+}
+
+std::string WriterHost::endingJson() const {
+  if (!ending) return "null";
+  return "{\"waitedMs\":" + std::to_string((timer.now() - *ending) / kj::MILLISECONDS) + "," + inUse() + "}";
+}
+
 // Every writer here belongs to an earlier registration: the lost one
 // released all of its openings and the next one installs none before its
 // owner scan. End each writer as a daemon exit would: stop it, wait until
@@ -1043,11 +1065,9 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
 // account. Its journal stays on disk for the scan that follows, queued
 // behind its last file job. Records it confirmed are recovered from there,
 // as after a daemon start; nothing settled in memory is carried over.
+// The lost lease reset the durable processes and closed their WebSockets
+// (watchShardOwnership in main.c++); this waits for that to take effect.
 kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
-  for (auto& [_, slot]: streams) {
-    KJ_REQUIRE(!slot->opening->start.current(), "writer of the current registration");
-    if (slot->stream) slot->stream->stop();
-  }
   auto idle = [](const Writer& writer) {
     return writer.child.expired() && !writer.installing && !writer.draining && !writer.holds->count &&
         writer.relays.use_count() == 1 && !writer.checkpoint->saving;
@@ -1056,18 +1076,42 @@ kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
     return reopening.empty() &&
         std::all_of(streams.begin(), streams.end(), [&](auto& row) { return idle(*row.second); });
   };
-  while (!settled()) {
+  // A newer call takes the report over. Joins below may overlap with an
+  // older call that is still in them; each join can be awaited by both.
+  const auto since = timer.now();
+  ending = since;
+  KJ_DEFER(if (ending == since) ending.reset());
+  auto report = since + 5 * kj::SECONDS;
+  // Writers removed during a join (a finished drain or a facet stop that
+  // forgets its writer) are simply gone; any still here is ended below.
+  std::set<const Writer*> joined;
+  std::vector<std::shared_ptr<Writer>> kept;
+  while (true) {
+    for (auto& [_, slot]: streams) {
+      KJ_REQUIRE(!slot->opening->start.current(), "writer of the current registration");
+      if (slot->stream && !joined.contains(slot.get())) slot->stream->stop();
+    }
+    while (!settled()) {
+      if (!current()) co_return false;
+      if (timer.now() >= report) {
+        log.log("writers-ending", "\"waitedMs\":" + std::to_string((timer.now() - since) / kj::MILLISECONDS) +
+            "," + inUse());
+        report = timer.now() + 30 * kj::SECONDS;
+      }
+      co_await timer.afterDelay(100 * kj::MILLISECONDS);
+    }
+    std::vector<std::shared_ptr<Writer>> next;
+    for (auto& [_, slot]: streams) if (!joined.contains(slot.get())) next.push_back(slot);
+    if (next.empty()) break;
+    for (auto& slot: next) {
+      joined.insert(slot.get());
+      kept.push_back(slot);
+      if (slot->stream) co_await slot->stream->joinMaintenance();
+      if (slot->receipts) co_await slot->receipts->drain();
+    }
     if (!current()) co_return false;
-    co_await timer.afterDelay(100 * kj::MILLISECONDS);
   }
-  auto ending = streams;
-  for (auto& [_, slot]: ending) {
-    if (slot->stream) co_await slot->stream->joinMaintenance();
-    if (slot->receipts) co_await slot->receipts->drain();
-  }
-  if (!current()) co_return false;
-  KJ_REQUIRE(streams == ending && settled(), "writer changed while its registration ended");
-  for (auto& [_, slot]: ending) {
+  for (auto& [_, slot]: streams) {
     if (!slot->retired) growth.evictDatabase(slot->opening->db());
   }
   streams.clear();

@@ -166,7 +166,11 @@ void PublicationReceipts::taskFailed(kj::Exception&&) {
 
 kj::Promise<void> PublicationReceipts::drain() {
   closing = true;
-  return tasks.onEmpty();
+  if (!emptied || *emptiedDone) {
+    auto done = emptiedDone = std::make_shared<bool>(false);
+    emptied.emplace(tasks.onEmpty().then([done] { *done = true; }).fork());
+  }
+  return emptied->addBranch();
 }
 
 PublicationRanges::PublicationRanges(const kj::Directory& ownerRecords, Database database, Term epoch)
