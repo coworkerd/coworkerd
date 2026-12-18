@@ -1389,7 +1389,8 @@ integration buckets before switching to the final format.
 procedure below. A node directory in which 0.7.1 has recorded settlement reason 4 in the local owner recovery
 journal ([durable data format, section 7](../durable-data-format.md#7-local-files)) cannot be started by 0.7.0
 again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && registered <= 1 && basis <= 3 &&
-bool(settled) == bool(basis)`. Start such a directory with 0.7.1 or later.
+bool(settled) == bool(basis)`. Start such a directory with 0.7.1 or later. The inter-node generation is unchanged
+and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
 **Within 0.7** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
