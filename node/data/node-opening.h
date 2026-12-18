@@ -3,10 +3,40 @@
 #include "owner-stream.h"
 #include "replay-job.h"
 
+#include <algorithm>
+#include <map>
+
 namespace coworkerd::data {
 
 inline constexpr uint64_t D1_RETENTION_MS = 7ull * 24 * 60 * 60 * 1000;
 UploadPolicy writerPolicy(const state::NamespaceRegistration&);
+
+// CONTROL only, scoped to a single held term. Allow one immediate
+// repair (for example after an interrupted WAL is reconciled), then
+// at most one fresh replay per second for a failing root.
+class RootInstallFailures {
+public:
+  bool blocked(const std::string& object, kj::TimePoint now) const {
+    auto it = retry.find(object);
+    return it != retry.end() && now < it->second;
+  }
+  void failed(const std::string& object, kj::TimePoint now) {
+    if (auto it = retry.find(object); it != retry.end()) {
+      it->second = now + kj::SECONDS;
+      return;
+    }
+    // Do not retain an unbounded list of failed first calls.
+    if (retry.size() == 64) {
+      retry.erase(std::min_element(retry.begin(), retry.end(),
+          [](const auto& a, const auto& b) { return a.second < b.second; }));
+    }
+    retry.emplace(object, now);
+  }
+  void succeeded(const std::string& object) { retry.erase(object); }
+
+private:
+  std::map<std::string, kj::TimePoint> retry;
+};
 
 // The uploader and writer keep this same holder alive after the first
 // request finishes. Release or epoch rotation revokes its cuts in place.

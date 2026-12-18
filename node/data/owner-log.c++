@@ -1,4 +1,5 @@
 #include "owner-log.h"
+#include "owner-recovery.h"
 
 #include <kj/debug.h>
 
@@ -150,7 +151,7 @@ class UploadBudget final : public NodeUploadBudget {
     FlushCheck check = nullptr;
   };
   enum class Check { NONE, SUFFIX, DELETION };
-  enum class Deletion { NONE, PERSISTING, SETTLED };
+  enum class Deletion { NONE, PERSISTING, SETTLED, SUPERSEDED };
   struct Account {
     std::map<uint64_t, Debit> charges;
     uint64_t confirmed = 0, highWater = 0;
@@ -160,6 +161,7 @@ class UploadBudget final : public NodeUploadBudget {
     bool sealed = false, fencePending = false;
 
     bool deleted() const { return deletion != Deletion::NONE; }
+    bool settled() const { return deletion == Deletion::SETTLED || deletion == Deletion::SUPERSEDED; }
     bool checking() const { return check != Check::NONE; }
     bool deleting() const { return check == Check::DELETION || fencePending; }
     bool retired(uint64_t n) const { return deleted() || (frozenFrom && n >= frozenFrom); }
@@ -271,7 +273,7 @@ public:
     if (!dataRange(f)) return;
     std::lock_guard lock(mutex);
     auto it = accounts.find(stream(key.database, f.term));
-    if (it == accounts.end() || it->second.deletion == Deletion::SETTLED) return;
+    if (it == accounts.end() || it->second.settled()) return;
     auto& charges = it->second.charges;
     for (auto pos = charges.lower_bound(f.start); pos != charges.end() && pos->first <= f.end; ++pos) {
       // The answer contradicts any evidence that the record never left.
@@ -290,7 +292,7 @@ public:
     // The deletion fence may have finished while its durable decision
     // still awaits a reply. A partner's independent publication settles
     // these exact positions even during that wait or a persistence retry.
-    if (account.deletion == Deletion::SETTLED) return;
+    if (account.settled()) return;
     auto& bytes = account.charges;
     for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
       if (account.fencePending) {
@@ -429,11 +431,32 @@ public:
     return discard(std::move(suffix), disk, nullptr);
   }
 
+  void recoverSuperseded(const OwnerEvidence& saved) override {
+    KJ_REQUIRE(saved.registered && saved.deletion == DeletionBasis::SUPERSEDED &&
+        saved.settled > saved.published && saved.settled >= saved.exposed &&
+        saved.settled - std::max(saved.published, saved.exposed) <= 1, "missing cut settlement");
+    std::lock_guard lock(mutex);
+    auto& account = accounts[stream(saved.database, saved.term)];
+    if (account.deletion == Deletion::SUPERSEDED && account.highWater == saved.settled &&
+        account.frozenFrom == saved.published + 1) return;
+    KJ_REQUIRE(!account.closed() && !account.reservations && account.confirmed <= saved.published &&
+        (!account.highWater || account.highWater == saved.settled), "conflicting recovered owner");
+    for (auto& [number, debit]: account.charges) {
+      KJ_REQUIRE(number > saved.published && number <= saved.settled && debit.recovered &&
+          !debit.interrupted && !debit.check, "unrelated owner charge");
+    }
+    account.highWater = saved.settled;
+    account.frozenFrom = saved.published + 1;
+    account.deletion = Deletion::SUPERSEDED;
+    for (auto& [number, debit]: account.charges) used -= debit.bytes;
+    account.charges.clear();
+  }
+
   void recoverDeletion(const DeletedStream& target) override {
     if (!target.through) throw std::invalid_argument("missing deletion endpoint");
     std::lock_guard lock(mutex);
     auto& account = accounts[stream(target.database, target.term)];
-    if (account.deleted() && account.highWater == target.through) return;
+    if (account.deleted() && account.deletion != Deletion::SUPERSEDED && account.highWater == target.through) return;
     if (account.closed() || account.reservations || account.highWater > target.through ||
         std::any_of(account.charges.begin(), account.charges.end(),
             [](auto& entry) { return !entry.second.recovered; })) {

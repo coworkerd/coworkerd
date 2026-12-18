@@ -236,6 +236,7 @@ struct OpenedShard {
   TermRecord winner;
   state::NamespaceRegistration registration;
   std::map<OpeningKey, std::weak_ptr<RootRoute>> routing;
+  RootInstallFailures failures;
   Term term;
   NamespaceRevocations::Proof proof;
   ShardOpenings cuts;
@@ -579,6 +580,7 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     return active.processId == processId && active.generation == generation && active.dataEpoch == target.dataEpoch;
   };
   DurableLog::ObjectReady busy{false, 503, "DO_RECOVERING", "another writer owns the opening"};
+  DurableLog::ObjectReady failed{false, 503, "STORAGE_UNAVAILABLE", "cannot install the selected database"};
   busy.notReady = true;
   if (route) {
     if (!matches(*route->target)) co_return busy;
@@ -591,11 +593,21 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
       }
       previous = pin->second;
     }
+    if (held->failures.blocked(target.objectId, kj::systemPreciseMonotonicClock().now())) co_return failed;
     auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{
         processId, generation, target.dataEpoch, writerPolicy(held->registration)});
     Database db{{target.namespaceId, target.objectId}, 0};
-    route = std::make_shared<RootRoute>(RootRoute{spec,
-        installRoot(node, held, db, held->term, spec, std::move(previous)).fork()});
+    // Record once per install, before the fork fans out to requests and alarms.
+    auto work = installRoot(node, held, db, held->term, spec, std::move(previous)).catch_(
+        [held, db, term = held->term, node, tenant = selected.tenant](kj::Exception&& error) {
+      KJ_LOG(ERROR, "database installation failed", held->winner.shard.number, term.number,
+          db.object.objectId.c_str(), error);
+      // An unchanged binding can be reselected immediately after a catalog refresh.
+      if (held->term == term && node->tenants.isCurrent(tenant))
+        held->failures.failed(db.object.objectId, kj::systemPreciseMonotonicClock().now());
+      return kj::Promise<void>(kj::mv(error));
+    });
+    route = std::make_shared<RootRoute>(RootRoute{spec, work.fork()});
     weak = route;
   }
   KJ_DEFER({
@@ -606,11 +618,11 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   auto installed = co_await route->opening.addBranch().then(
       [] { return true; }, [](kj::Exception&&) { return false; });
   if (!installed) {
-    DurableLog::ObjectReady failed{false, 503, "STORAGE_UNAVAILABLE", "cannot install the selected database"};
     failed.notReady = co_await refreshedOpening(node->tenants, node->dispatch, selected,
         held->winner.shard, held->term, {target.namespaceId, target.objectId});
     co_return failed;
   }
+  if (held->term.number == target.shardEpoch) held->failures.succeeded(target.objectId);
   co_return co_await checkRoot(node, target, epoch, true);
 }
 
@@ -932,6 +944,7 @@ kj::Promise<Takeover> NodePartners::change() {
     held->cuts.partnersChanged(prior, term);
     held->pending.clear();
     held->routing.clear();
+    held->failures = {};
     held->owners.clear();
     held->returningFrom.reset();
     held->winner = std::move(next);
@@ -1282,7 +1295,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     for (auto index: pending) {
       auto& stream = inventory->streams.at(index);
       KJ_REQUIRE(stream.shard == shard.number, "different startup shard");
-      co_await settleReplayedOwner(stream, term, staged->history, replay, *node->uploads,
+      co_await settleReplayedOwner(stream, term, *cut, staged->history, replay, *node->uploads,
           [&, prior = stream.evidence.term](OwnerAction action) {
         return node->port.ownerFiles(std::make_shared<const OwnerFileJob>(OwnerFileJob{
             local, node->peers.ticket(local), record, db, prior, shard.number, std::move(action)}));

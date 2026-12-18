@@ -8,7 +8,11 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, wake, cpu, idle, capacity, takeover, threads]
+        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke, interruption-check, interruption, interruption-four, interruption-return, interruption-hot-return, interruption-returns]
+      skip_groups:
+        description: Completed groups to skip at the start of the full interruption measurement
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -18,7 +22,7 @@ jobs:
     name: Durable acceptance gates on Linux x86-64
     runs-on: ubuntu-24.04
     # Two phases of call-thread turnover take about 35 minutes on top of the build.
-    timeout-minutes: ${{ inputs.scope == 'threads' && 90 || 50 }}
+    timeout-minutes: ${{ (inputs.scope == 'interruption' || inputs.scope == 'interruption-four' || inputs.scope == 'interruption-returns') && 330 || inputs.scope == 'threads' && 90 || 50 }}
     env:
       CC: clang-19
       CXX: clang++-19
@@ -28,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ startsWith(inputs.scope, 'interruption') && '0' || '1' }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -47,6 +52,39 @@ jobs:
           printf 'KERNEL_DIR=%s\n' "$kernel" >> "$GITHUB_ENV"
           mkdir -p build/durable-acceptance
           clang-19 --version > build/durable-acceptance/compiler.txt
+      - name: Observe request interruption on registered shard routes
+        if: startsWith(inputs.scope, 'interruption')
+        shell: bash
+        env:
+          SCOPE: ${{ inputs.scope }}
+          SKIP_GROUPS: ${{ inputs.skip_groups }}
+        run: |
+          test -z "$(docker ps -q)"
+          product=$(git merge-base origin/main HEAD)
+          git diff --exit-code "$product" HEAD -- . \
+            ':(exclude).github/workflows/durable-acceptance-measure.yml' \
+            ':(exclude)tests/cluster/durable-interruption-baseline.mjs' \
+            ':(exclude)tests/cluster/durable-interruption-measure.mjs' \
+            ':(exclude)tests/cluster/durable-interruption-live.mjs' \
+            ':(exclude)tests/cluster/faults/interruption-store.mjs' \
+            ':(exclude)tests/cluster/durable-interruption.md' \
+            ':(exclude)tests/cluster/faults/interruption.mjs' \
+            ':(exclude)tests/cluster/faults/interruption.test.mjs'
+          git grep -q 'StopReason::MAINTENANCE' "$product" -- node/data/shard-routes.c++
+          out=build/durable-acceptance
+          df -h . > "$out/disk.txt"
+          node tests/cluster/durable-interruption-live.mjs "$KERNEL_DIR" "$out/live.jsonl" "$product" "$SCOPE"
+          node tests/cluster/durable-interruption-measure.mjs "$out/live.jsonl" > "$out/replayed.json"
+          node --input-type=module - "$out/replayed.json" <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { liveCases } from './tests/cluster/durable-interruption-live.mjs';
+          import { scenarios } from './tests/cluster/durable-interruption-measure.mjs';
+          const plan = liveCases(process.env.SCOPE, Number(process.env.SKIP_GROUPS));
+          const runs = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          assert.deepEqual(runs.map(r => r.scenario), scenarios(plan));
+          for (const run of runs) assert.equal(run.results.length, plan.repetitions);
+          JS
       - name: Measure threaded wake and hibernation
         if: inputs.scope == 'all' || inputs.scope == 'wake'
         run: |

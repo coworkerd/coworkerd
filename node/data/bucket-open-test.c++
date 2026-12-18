@@ -937,8 +937,8 @@ void clearSubtree(kj::WaitScope& wait) {
   auto gate = kj::newPromiseAndFulfiller<void>();
   f.onStop = [&] { return kj::mv(gate.promise); };
   auto clearing = f.tree.clear(parent, [&]() -> kj::Promise<ClearResult> {
-    expect(store.sends.empty() && f.stopped == std::vector<uint32_t>{3, 4} &&
-        f.growth.localTenantBytes("tenant") == 3 * 4096, "marked before confirmed clear");
+    expect(f.marked(child) && f.marked(grandchild) && f.stopped == std::vector<uint32_t>{3, 4} &&
+        f.growth.localTenantBytes("tenant") == 4096, "parent write overtook descendant settlement");
     return ClearResult::CONFIRMED;
   });
   expect(!clearing.poll(wait) && !f.tree.current(child) && f.tree.current(sibling) && f.tree.current(parent),
@@ -958,6 +958,59 @@ void clearSubtree(kj::WaitScope& wait) {
       !f.stored(next) && !f.stored(deep), "fresh names inherited storage");
 }
 
+// Rebuild the next owner's view from each durable prefix of a split
+// clear. Carry over only bucket contents, never handles, cuts or holds.
+void clearPrefixes(kj::WaitScope& wait) {
+  constexpr Term prior{1, 7};
+  TreeObjects store;
+  ShardOpenings holder(shard, 4, prior);
+  TreeFixture first(store, holder, prior);
+  auto root = first.tree.root();
+  auto child = first.start(wait, root, 1, "child");
+  auto leaf = first.start(wait, child, 2, "leaf");
+  for (auto ref: {root, child, leaf}) first.put(ref);
+  TreeObjects initial = store;
+  store.sends.clear();
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.delay = key(FacetIntentKey{leaf->database, prior});
+  store.blocked = &gate.promise;
+  auto pending = first.tree.beginClear(root);
+  expect(!pending.poll(wait) && !first.marked(child) && !first.marked(leaf),
+      "preflight passed an unanswered request");
+  reject(first.tree.bind(root, 3, "new", FacetAccess::CREATE), wait);
+  gate.fulfiller->fulfill();
+  auto ticket = pending.wait(wait);
+  reject(first.tree.bind(root, 3, "new", FacetAccess::CREATE), wait);
+  expect(store.sends == std::vector{key(FacetIntentKey{child->database, prior}),
+      key(FacetIntentKey{leaf->database, prior}), key(FacetKey{leaf->database, true}),
+      key(FacetKey{child->database, true})}, "clear ticket preceded durable descendant deletion");
+  store.images.erase(0);  // The ordinary parent write commits.
+  first.tree.reconcile(ticket, ClearResult::CONFIRMED).wait(wait);
+
+  for (size_t step = 0; step <= store.sends.size() + 1; ++step) {
+    auto snapshot = initial;
+    for (size_t i = 0; i < std::min(step, store.sends.size()); ++i) {
+      auto& path = store.sends[i];
+      snapshot.objects.emplace(path, store.objects.at(path));
+    }
+    if (step > store.sends.size()) snapshot.images.erase(0);
+    ShardOpenings next(shard, 4, term);
+    TreeFixture second(snapshot, next);
+    auto parent = second.tree.root();
+    if (step && !second.marked(child)) {
+      reject(second.tree.bind(parent, 1, "child", FacetAccess::CREATE), wait);
+      expect(second.marked(child) && second.marked(leaf), "successor missed a requested subtree");
+    }
+    auto reopened = second.start(wait, parent, 1, "child");
+    auto deep = second.start(wait, reopened, 2, "leaf");
+    expect(second.stored(parent) == (step <= store.sends.size()), "recovery changed the parent");
+    expect(second.stored(reopened) == (step == 0) && second.stored(deep) == (step == 0),
+        "reopened old data after a deletion request");
+    if (step) expect(reopened->database.number > leaf->database.number &&
+        deep->database.number > reopened->database.number, "successor reused a deleted number");
+  }
+}
+
 void refusedClear(kj::WaitScope& wait) {
   TreeObjects store;
   ShardOpenings holder(shard, 4, term);
@@ -973,18 +1026,19 @@ void refusedClear(kj::WaitScope& wait) {
   expect(!writes && f.tree.current(child), "cleared before stopping a busy child");
   f.busy = false;
   reject(f.tree.clear(root, refuse), wait);
-  expect(writes == 1 && store.sends.empty() && f.growth.localTenantBytes("tenant") == 4096,
-      "refusal created an obligation or released quota");
-  auto original = f.start(wait, root, 3, "child");
-  expect(original->database == child->database && f.stored(original), "refused clear lost the subtree");
+  expect(writes == 1 && f.marked(child) && !f.stored(child) && !f.growth.localTenantBytes("tenant"),
+      "refused write undid an irreversible deletion");
+  auto fresh = f.start(wait, root, 3, "child");
+  expect(fresh->database.number > child->database.number && !f.stored(fresh), "refusal revived a child");
   // The selected database is already empty, the only data is cold.
-  f.tree.evict(original);
-  f.growth.evictDatabase(original->database);
+  f.put(fresh);
+  f.tree.evict(fresh);
+  f.growth.evictDatabase(fresh->database);
   auto held = f.tree.beginClear(root).wait(wait);
-  expect(held && held == f.tree.clearing() && store.sends.empty(), "preflight marked before a write");
+  expect(held && held == f.tree.clearing() && f.marked(fresh), "preflight skipped a cold child");
   reject(f.tree.bind(root, 3, "child", FacetAccess::CREATE), wait);
   f.tree.reconcile(held, ClearResult::CONFIRMED).wait(wait);
-  expect(f.marked(child) && !f.stored(child), "empty root skipped a stored descendant");
+  expect(!f.stored(fresh) && !f.tree.clearing(), "empty root skipped a stored descendant");
 }
 
 void interruptedClear(kj::WaitScope& wait) {
@@ -995,7 +1049,8 @@ void interruptedClear(kj::WaitScope& wait) {
     auto root = f.tree.root();
     auto child = f.start(wait, root, 1, "child");
     f.put(child);
-    auto clear = []() -> kj::Promise<ClearResult> { return ClearResult::CONFIRMED; };
+    unsigned writes = 0;
+    auto clear = [&]() -> kj::Promise<ClearResult> { ++writes; return ClearResult::CONFIRMED; };
     store.sends.clear();
     if (failure == 0) store.uncertain = key(FacetIntentKey{child->database, term});
     if (failure == 1) {
@@ -1005,7 +1060,7 @@ void interruptedClear(kj::WaitScope& wait) {
     if (failure == 2) f.failSettlement = true;
     if (failure == 3) f.latest = false;
     reject(f.tree.clear(root, clear), wait);
-    expect(!f.tree.current(child) && !holder.answeredCut(child->database) &&
+    expect(!writes && !f.tree.current(child) && !holder.answeredCut(child->database) &&
         holder.pendingFacets(object, term) && f.growth.localTenantBytes("tenant") == 4096 &&
         f.marked(child) == (failure == 1 || failure == 2), "uncertain deletion reopened or released credit");
     reject(f.tree.bind(root, 1, "child", FacetAccess::CREATE), wait);
@@ -1013,7 +1068,7 @@ void interruptedClear(kj::WaitScope& wait) {
     f.failSettlement = false;
     f.latest = true;
     f.tree.clear(root, clear).wait(wait);
-    expect(f.marked(child) && !holder.pendingFacets(object, term) && !f.growth.localTenantBytes("tenant") &&
+    expect(writes == 1 && f.marked(child) && !holder.pendingFacets(object, term) && !f.growth.localTenantBytes("tenant") &&
         f.settled == std::vector<uint32_t>{1}, "retry did not finish exact deletion once");
   }
 }
@@ -1060,19 +1115,16 @@ void lostClear(kj::WaitScope& wait) {
     expect(!pending.poll(wait) && old, "did not retain the original clear");
   }
   reject(f.tree.resume(), wait);
-  Local cold;
-  BucketOpenStore reopen(store, cold, child->database, term, expected,
-      [](Term) -> kj::Promise<bool> { return true; }, holder);
-  expect(holder.cutAnswered(child->database, term) && !reopen.leaseValid(term),
-      "reused an answered cut during an uncertain clear");
+  expect(!holder.cutAnswered(child->database, term) && f.marked(child) && !f.stored(child),
+      "kept a reusable cut while the parent write was uncertain");
   reject(f.tree.bind(root, 2, "other", FacetAccess::CREATE), wait);
-  expect(store.sends.empty() && f.stored(child), "cancellation decided the write");
   f.tree.reconcile(old, ClearResult::REFUSED).wait(wait);
   auto same = f.start(wait, root, 1, "child");
-  expect(same->database == child->database && f.stored(same), "lost refused data");
+  expect(same->database != child->database && !f.stored(same), "lost reply revived the old child");
+  f.put(same);
   reject(f.tree.clear(root, []() -> kj::Promise<ClearResult> { return ClearResult::UNKNOWN; }), wait);
   reject(f.tree.reconcile(old, ClearResult::CONFIRMED), wait);
-  expect(!f.marked(same) && f.tree.clearing(), "stale answer settled a new transaction");
+  expect(f.marked(same) && f.tree.clearing(), "stale answer settled a new transaction");
   f.tree.reconcile(f.tree.clearing(), ClearResult::CONFIRMED).wait(wait);
   expect(f.marked(same) && !f.growth.localTenantBytes("tenant"), "confirmed clear still fenced");
 }
@@ -1337,6 +1389,7 @@ int main() {
   kj::WaitScope wait(loop);
   receiptEviction();
   liveHandles(wait);
+  clearPrefixes(wait);
   clearSubtree(wait);
   refusedClear(wait);
   interruptedClear(wait);

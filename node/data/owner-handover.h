@@ -13,9 +13,10 @@ struct PriorHistory;
 
 // A later owner may replay files that a partner published while this
 // node was away. Only selected, verified endpoints in the original
-// term can retire its startup charges.
+// term can prove publication. A selected successor cut can separately
+// settle the excluded suffix after the old stream has been fenced.
 using ReplayedFile = std::pair<File, OwnerInventory::Retained::Image>;
-kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained&, Term serving,
+kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained&, Term serving, const File& answered,
     const VerifiedHistory&, std::span<const ReplayedFile>, NodeUploadBudget&,
     SubmitOwnerFile, std::function<bool()> live);
 

@@ -35,10 +35,15 @@ OwnerEvidence RecoveryJournal::read() const {
     rest.remove_prefix(name.size() + 1);
     auto registered = field(rest), exposed = field(rest), published = field(rest);
     auto settled = field(rest), basis = field(rest);
-    KJ_REQUIRE(rest.empty() && registered <= 1 && basis <= 3 && bool(settled) == bool(basis));
+    KJ_REQUIRE(rest.empty() && registered <= 1 && basis <= unsigned(DeletionBasis::SUPERSEDED) &&
+        bool(settled) == bool(basis));
     KJ_REQUIRE(!settled || (settled >= exposed && settled >= published));
     KJ_REQUIRE(basis != 1 || database.number);
     KJ_REQUIRE(basis != 3 || registered);
+    if (basis == unsigned(DeletionBasis::SUPERSEDED)) {
+      KJ_REQUIRE(registered && settled > published && settled - std::max(exposed, published) <= 1,
+          "invalid superseded owner boundary");
+    }
     return {database, term, bool(registered), exposed, published, settled, static_cast<DeletionBasis>(basis)};
   }
   return {database, term};
@@ -78,6 +83,8 @@ void RecoveryJournal::published(const FileKey& accepted) {
   // or its reply is outstanding. It can only prove prior positions. Keep
   // the fence and the exposure history, including after a lost reply.
   KJ_REQUIRE(!evidence.settled || file.end <= evidence.settled, "publication past deletion fence");
+  KJ_REQUIRE(evidence.deletion != DeletionBasis::SUPERSEDED || file.end <= evidence.published,
+      "publication of a superseded record");
   KJ_REQUIRE(file.start - 1 <= evidence.published, "unproved publication prefix");
   evidence.published = std::max(evidence.published, file.end);
   save(evidence);
@@ -125,10 +132,44 @@ void RecoveryJournal::reopen(const state::NamespaceRegistration& registration,
   save(saved);
 }
 
+SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term serving,
+    const File& answered, OwnerEvidence prefix, uint64_t last) {
+  const auto& plan = history.plan();
+  KJ_REQUIRE(history.database() == prefix.database && prefix.registered && !prefix.settled &&
+      prefix.deletion == DeletionBasis::NONE && last > prefix.published && last >= prefix.exposed &&
+      last - std::max(prefix.published, prefix.exposed) <= 1, "different retained owner suffix");
+  auto current = [&](const File& file) { return file.term <= serving; };
+  KJ_REQUIRE(!plan.cutChain.empty() && plan.cutChain.front() == answered && answered.term == serving &&
+      answered.start && answered.start - 1 <= plan.through && prefix.term < serving &&
+      plan.through >= prefix.published && (!plan.snapshot || current(*plan.snapshot)) &&
+      std::ranges::all_of(plan.logs, current), "missing selected opening cut");
+  // The first higher-term line must meet the verified prefix. An
+  // earlier line would contradict a publication we already credited.
+  auto line = std::find_if(plan.cutChain.rbegin(), plan.cutChain.rend(),
+      [&](const File& cut) { return cut.term > prefix.term; });
+  KJ_REQUIRE(line != plan.cutChain.rend() && line->kind == File::CUT &&
+      line->start == prefix.published + 1, "unproved owner exclusion");
+  prefix.settled = last;
+  prefix.deletion = DeletionBasis::SUPERSEDED;
+  return SelectedOwnerCut(std::move(prefix));
+}
+
+void RecoveryJournal::settle(const SelectedOwnerCut& proof) {
+  auto& expected = proof.receipt();
+  expected.requireStream(database, term);
+  auto before = expected;
+  before.settled = 0;
+  before.deletion = DeletionBasis::NONE;
+  auto saved = read();
+  KJ_REQUIRE(saved == before || saved == expected, "changed owner settlement");
+  save(expected);  // Repeat both syncs even when a prior rename is visible.
+}
+
 void RecoveryJournal::preserveAdmission(uint64_t number) {
   auto saved = read();
-  KJ_REQUIRE(number && saved.registered && saved.settled == number &&
-      std::max(saved.published, saved.exposed) == number - 1, "unexpected terminal admission");
+  KJ_REQUIRE(saved.deletion != DeletionBasis::SUPERSEDED && number && saved.registered &&
+      saved.settled == number && std::max(saved.published, saved.exposed) == number - 1,
+      "unexpected terminal admission");
   // Conservative possible exposure, never a confirmation or publication.
   saved.exposed = number;
   save(saved);
