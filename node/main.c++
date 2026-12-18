@@ -494,6 +494,7 @@ struct DurableTarget {
   std::optional<SocketEvent> socket;
   std::optional<coworkerd::PlatformClassRef> platformClass;
   std::optional<double> sqlDeadline;
+  std::optional<std::string> actorName;
   bool isDatabase() const { return !database.empty(); }
   std::string key() const { return namespaceId + "/" + objectId; }
 };
@@ -4755,6 +4756,7 @@ private:
       auto target = descriptor.initDurableObject();
       target.setNamespaceId(durable->namespaceId.c_str());
       target.setObjectId(durable->objectId.c_str());
+      if (const auto& name = durable->actorName) target.setActorName(kj::StringPtr(name->c_str(), name->size()));
       const auto& className = durable->platformClass ? durable->platformClass->name : durable->className;
       target.setDatabase(durable->database.c_str());
       holdSecrets(root != nullptr ? root->plan : std::string());
@@ -5275,7 +5277,9 @@ private:
 class WebSocketRelay final: public WebSocketRegistry::Relay {
 public:
   using ManagedSocket = coworkerd::ParkedWebSocket;
-  struct FacetStarts {
+  struct ParkedTree {
+    // One shared snapshot per park, including when only the root has sockets.
+    std::optional<std::string> rootName;
     capnp::MallocMessageBuilder message;
     std::map<uint32_t, rpc::ThreadedSocketFacet::Reader> byId;
   };
@@ -5730,11 +5734,11 @@ public:
   }
   uint32_t facetId() const { return managedFacet; }
   uint32_t facetDatabase() const { return managedDatabase; }
-  const FacetStarts* parkedFacetStarts() const { return facetStarts.get(); }
-  void park(uint64_t generation, ManagedSocket::Snapshot snapshot, std::shared_ptr<FacetStarts> starts) {
+  const ParkedTree* parkedTree() const { return parkedState.get(); }
+  void park(uint64_t generation, ManagedSocket::Snapshot snapshot, std::shared_ptr<ParkedTree> starts) {
     managed->parkOpen(managedOwner, generation, std::move(snapshot));
     notifyHandoffProgress();
-    facetStarts = std::move(starts);
+    parkedState = std::move(starts);
     if (objectHold.get() != nullptr) {
       objectHold = nullptr;
       processId.clear();
@@ -5817,7 +5821,7 @@ public:
     if (ordinaryTransport) { ordinaryTransport->goAway(why); return; }
     if (handedOff) return;
     if (managed) managed->fence(managedOwner);
-    facetStarts.reset();
+    parkedState.reset();
     if (closing) return;
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
@@ -6272,7 +6276,7 @@ private:
   Writer outerWriter;
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
-  std::shared_ptr<FacetStarts> facetStarts;
+  std::shared_ptr<ParkedTree> parkedState;
   uint32_t managedFacet = 0, managedDatabase = 0;
   ManagedSocket::Owner managedOwner{};
   DurableSocketDispatch dispatchManaged;
@@ -7776,6 +7780,7 @@ public:
     remote.setNamespaceId(target.namespaceId.c_str());
     remote.setClassName(target.className.c_str());
     remote.setObjectId(target.objectId.c_str());
+    if (const auto& name = target.actorName) remote.setActorName(kj::StringPtr(name->c_str(), name->size()));
     remote.setShard(target.shard);
     remote.setShardEpoch(invocation.expectedEpoch);
     remote.setHops(target.hops);
@@ -10385,6 +10390,8 @@ kj::Promise<DurableDispatch::Received> receivePeerObject(ServerCore& server, Dur
   KJ_REQUIRE(coworkerd::workerFullName(request.workerId), "invalid remote Durable Object call: workerId");
   KJ_REQUIRE(validSha256(request.target.namespaceId) && validSha256(request.target.objectId) &&
       coworkerd::environmentName(request.target.className), "invalid remote Durable Object call: namespace, object id or class");
+  if (remote.hasActorName()) request.target.actorName = coworkerd::checkedDurableObjectName(
+      request.target.namespaceId, request.target.objectId, remote.getActorName());
   KJ_REQUIRE(safeName(origin), "invalid remote originServerId");
   server.observePeerOrigin(origin);
   // The epoch the sender addressed: this process must have held it (a node that started again holds only its new one).
@@ -10552,9 +10559,11 @@ public:
           "WebSocket facet startup options exceed the park limit");
       startWords += size.wordCount;
     }
-    std::shared_ptr<WebSocketRelay::FacetStarts> starts;
-    if (facets.size() != 0) {
-      starts = std::make_shared<WebSocketRelay::FacetStarts>();
+    std::shared_ptr<WebSocketRelay::ParkedTree> starts;
+    if (facets.size() != 0 || params.hasRootName()) {
+      starts = std::make_shared<WebSocketRelay::ParkedTree>();
+      if (params.hasRootName()) starts->rootName = coworkerd::checkedDurableObjectName(
+          current->object.namespaceId, current->object.objectId, params.getRootName());
       starts->message.setRoot(facets);
       for (auto facet : starts->message.getRoot<capnp::List<rpc::ThreadedSocketFacet>>().asReader()) {
         const auto id = facet.getId();
@@ -10593,9 +10602,9 @@ public:
     }
     if (!eligible) co_return;
     current->authority.transitions->parkedOpen.store(open.getWalOpenId(), std::memory_order_release);
+    // A root socket can be the only survivor. All relays share the same tree.
     for (auto& entry : prepared) {
-      entry.relay->park(open.getGeneration(), std::move(entry.snapshot),
-          entry.relay->facetId() == 0 ? nullptr : starts);
+      entry.relay->park(open.getGeneration(), std::move(entry.snapshot), starts);
     }
     park = {attempt, true};
     if (test != nullptr) co_await waitForSocketTestGate(server.clock(), fs::path(test) / "hold-socket-park-reply");
@@ -10647,11 +10656,13 @@ public:
     const WebSocketRelay::ManagedSocket::Home home{invocation.cStr(), open.getGeneration()};
     std::vector<std::pair<WebSocketRelay*, const WebSocketRelay::ManagedSocket::Snapshot*>> selected;
     std::map<uint32_t, rpc::ThreadedSocketFacet::Reader> facets;
+    const std::string* rootName = nullptr;
     for (auto* candidate : server.webSockets().managedObject(current->object.namespaceId, current->object.objectId)) {
       auto* relay = static_cast<WebSocketRelay*>(candidate);
       if (const auto* snapshot = relay->adoptable(current->object, home)) {
         selected.emplace_back(relay, snapshot);
-        const auto* starts = relay->parkedFacetStarts();
+        const auto* starts = relay->parkedTree();
+        if (starts && starts->rootName) rootName = &*starts->rootName;
         for (auto facetId = relay->facetId(); facetId != 0;) {
           KJ_ASSERT(starts != nullptr);
           const auto facet = starts->byId.at(facetId);
@@ -10664,6 +10675,7 @@ public:
         relay->goAway("home-closed");
       }
     }
+    if (rootName) context.getResults().setRootName(kj::StringPtr(rootName->c_str(), rootName->size()));
     auto result = context.getResults().initSockets(selected.size());
     for (size_t i = 0; i < selected.size(); ++i) {
       const auto [relay, snapshot] = selected[i];
@@ -11060,7 +11072,7 @@ public:
                 std::move(invocation.callerNamespaceId), std::move(invocation.callerObjectId),
                 object.platformClass && !object.isDatabase() ? object.platformClass->definition : std::string(),
                 object.platformClass && !object.isDatabase() ? object.platformClass->name : std::string(),
-                object.shard, invocation.expectedEpoch, object.hops, object.sqlDeadline},
+                object.shard, invocation.expectedEpoch, object.hops, object.sqlDeadline, object.actorName},
         };
         if (allocation) {
           attempt.treeId = allocation->treeId;
@@ -11172,6 +11184,8 @@ public:
           "invalid Durable Object call: the calling version");
       KJ_REQUIRE(validSha256(request.target.namespaceId) && validSha256(request.target.objectId) &&
           coworkerd::environmentName(request.target.className), "invalid Durable Object call: namespace, object id or class");
+      if (call.hasActorName()) request.target.actorName = coworkerd::checkedDurableObjectName(
+          request.target.namespaceId, request.target.objectId, call.getActorName());
       KJ_REQUIRE(!assetsCall && entrypoint.empty(), "a Durable Object call names no entrypoint");
       try {
         if (!callerObject.empty()) {

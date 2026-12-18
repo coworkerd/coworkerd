@@ -141,10 +141,10 @@ interface ThreadedSocketControl @0xdc432f018090bcc4 {
   send @0 (authority :ThreadedSocketAuthority, frame :ThreadedSocketFrame) -> () $Cxx.allowCancellation;
   setAutoResponse @1 (authority :ThreadedSocketAuthority, enabled :Bool, request :Text, response :Text) -> (accepted :Bool);
   park @2 (open :ThreadedSocketOpen, sockets :List(ThreadedSocketSnapshot), attempt :UInt64,
-      facets :List(ThreadedSocketFacet))
+      facets :List(ThreadedSocketFacet), rootName :Text)
       -> (accepted :Bool) $Cxx.allowCancellation;
   adopt @3 (open :ThreadedSocketOpen, attempt :UInt64, resolveOnly :Bool)
-      -> (sockets :List(ThreadedSocketSnapshot), accepted :Bool, facets :List(ThreadedSocketFacet))
+      -> (sockets :List(ThreadedSocketSnapshot), accepted :Bool, facets :List(ThreadedSocketFacet), rootName :Text)
       $Cxx.allowCancellation;
   resolvePark @4 (open :ThreadedSocketOpen, attempt :UInt64) -> (accepted :Bool);
   closeAborted @5 (open :ThreadedSocketOpen, socketIds :List(Text)) -> () $Cxx.allowCancellation;
@@ -536,6 +536,8 @@ struct ObjectInvocation {
   socketHandoffNonce @27 :Text;
   socketHandoff @28 :PeerSocketHandoff;
   callerLeaseState @29 :CallerLeaseState;
+  # Optional. An empty name has a non-null pointer. Never used for placement.
+  actorName @30 :Text;
 }
 
 # A receipt from the home over the authenticated Binding's own peer session.
@@ -1337,6 +1339,7 @@ struct InvocationDescriptor {
     unused9 @9 :Void;
     unused10 @10 :Void;
     unused11 @11 :Void;
+    actorName @12 :Text;
   }
 }
 
@@ -1373,6 +1376,7 @@ struct BindingDescriptor {
     # A d1_databases Binding's call: the tenant's database it names. The class is then the platform's own SQL Worker
     # class, which no version declares.
     database @5 :Text;
+    actorName @6 :Text;
   }
 }
 

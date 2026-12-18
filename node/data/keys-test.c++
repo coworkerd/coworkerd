@@ -1,6 +1,10 @@
 #include "keys.h"
 #include "../durable-shards.h"
 #include "support.h"
+#include "coworkerd.capnp.h"
+
+#include <capnp/compat/json.h>
+#include <capnp/message.h>
 
 #include <algorithm>
 #include <array>
@@ -81,6 +85,44 @@ void logOrders() {
     }
     check(files[best] == files.back(), "listing order changed the winner");
   } while (std::next_permutation(order.begin(), order.end()));
+}
+
+void objectNames() {
+  namespace rpc = coworkerd::v1::rpc;
+  const std::string ns(64, '0');
+  const std::string room = "739de326ac22d7ed407e2db23c17d672632422e43a59b4a4be74b8b6a62937c4";
+  check(coworkerd::checkedDurableObjectName(ns, room, "room") == "room", "named ID differs from kernel");
+  for (const auto& name : {std::string(), std::string("a\0b", 3), std::string(1024, 'x'), std::string(1025, 'x')}) {
+    const auto id = coworkerd::durableObjectIdFromName(ns, name);
+    capnp::MallocMessageBuilder binding, peer, descriptor;
+    auto call = binding.initRoot<rpc::BindingDescriptor>().initDurableObject();
+    auto remote = peer.initRoot<rpc::ObjectInvocation>();
+    auto target = descriptor.initRoot<rpc::InvocationDescriptor>().initDurableObject();
+    check(!call.hasActorName() && !remote.hasActorName() && !target.hasActorName(), "unnamed call acquired a name");
+    call.setActorName(kj::StringPtr(name.c_str(), name.size()));
+    remote.setActorName(call.getActorName());
+    check(call.hasActorName() && remote.hasActorName(), "lost supplied name");
+    auto value = coworkerd::checkedDurableObjectName(ns, id, remote.getActorName());
+    if (name.size() > 1024) {
+      check(!value, "kept an oversized name");
+      continue;
+    }
+    check(value == name, "changed supplied name");
+    target.setActorName(kj::StringPtr(value->c_str(), value->size()));
+    capnp::JsonCodec codec;
+    auto encoded = codec.encode(target.asReader());
+    capnp::MallocMessageBuilder decoded;
+    auto copy = decoded.initRoot<rpc::InvocationDescriptor::DurableObjectTarget>();
+    codec.decode(encoded, copy);
+    check(copy.hasActorName() && copy.getActorName() == kj::StringPtr(name.c_str(), name.size()),
+        "owner descriptor lost the name");
+  }
+  try {
+    coworkerd::checkedDurableObjectName(ns, room, "other");
+  } catch (const kj::Exception&) {
+    return;
+  }
+  throw std::runtime_error("accepted a name for another object");
 }
 
 void placement() {
@@ -170,6 +212,7 @@ int main(int argc, char** argv) {
   checkFillKeys(argv[1]);
   logOrders();
   placement();
+  objectNames();
   const std::string ns(64, 'a'), object = "fffffffffffffc11" + std::string(48, 'b');
   static_assert(WRITE_GENERATION == 1);
   check(shardOf(object, 1024) == 17, "alarm placement");

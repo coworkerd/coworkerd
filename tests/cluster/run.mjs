@@ -49,6 +49,7 @@ import { admissionCopyLingerMs, durableWebSocketAdmission, forwardedWebSocketAdm
 import { parkedWebSocketDefaultPlacement, forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
 import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade, acceptingBindingTreeLease } from './accepting-binding.mjs';
+import { durableObjectName } from './durable-object-name.mjs';
 import { idleReopen } from './idle-reopen.mjs';
 import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
@@ -817,6 +818,11 @@ function defaultSuites() {
     { selected: [['forwarding-loop-websocket', forwardingLoopWebSocket]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
       nodeEnvironment: () => affinityEnvironment(2),
+    } },
+    // Keep the caller on its ingress node and serve all objects on a different node.
+    { selected: [['durable-object-name', durableObjectName]], options: {
+      configureNode: node => ({ ingressPlacement: false,
+        durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
     } },
   ];
 }
