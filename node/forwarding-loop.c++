@@ -1850,6 +1850,7 @@ public:
           writeCommon(remote);
           remote.setNamespaceId(object->namespaceId.c_str());
           remote.setObjectId(object->objectId.c_str());
+          if (const auto& name = object->actorName) remote.setActorName(kj::StringPtr(name->c_str(), name->size()));
           remote.setClassName(object->className.c_str());
           remote.setDatabase(object->database.c_str());
           remote.setShard(object->shard);

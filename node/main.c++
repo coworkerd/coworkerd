@@ -494,6 +494,7 @@ struct DurableTarget {
   std::optional<SocketEvent> socket;
   std::optional<coworkerd::PlatformClassRef> platformClass;
   std::optional<double> sqlDeadline;
+  std::optional<std::string> actorName;
   bool isDatabase() const { return !database.empty(); }
   std::string key() const { return namespaceId + "/" + objectId; }
 };
@@ -4755,6 +4756,7 @@ private:
       auto target = descriptor.initDurableObject();
       target.setNamespaceId(durable->namespaceId.c_str());
       target.setObjectId(durable->objectId.c_str());
+      if (const auto& name = durable->actorName) target.setActorName(kj::StringPtr(name->c_str(), name->size()));
       const auto& className = durable->platformClass ? durable->platformClass->name : durable->className;
       target.setDatabase(durable->database.c_str());
       holdSecrets(root != nullptr ? root->plan : std::string());
@@ -5276,6 +5278,8 @@ class WebSocketRelay final: public WebSocketRegistry::Relay {
 public:
   using ManagedSocket = coworkerd::ParkedWebSocket;
   struct FacetStarts {
+    // One shared snapshot per park, including when only the root has sockets.
+    std::optional<std::string> rootName;
     capnp::MallocMessageBuilder message;
     std::map<uint32_t, rpc::ThreadedSocketFacet::Reader> byId;
   };
@@ -7776,6 +7780,7 @@ public:
     remote.setNamespaceId(target.namespaceId.c_str());
     remote.setClassName(target.className.c_str());
     remote.setObjectId(target.objectId.c_str());
+    if (const auto& name = target.actorName) remote.setActorName(kj::StringPtr(name->c_str(), name->size()));
     remote.setShard(target.shard);
     remote.setShardEpoch(invocation.expectedEpoch);
     remote.setHops(target.hops);
@@ -10385,6 +10390,8 @@ kj::Promise<DurableDispatch::Received> receivePeerObject(ServerCore& server, Dur
   KJ_REQUIRE(coworkerd::workerFullName(request.workerId), "invalid remote Durable Object call: workerId");
   KJ_REQUIRE(validSha256(request.target.namespaceId) && validSha256(request.target.objectId) &&
       coworkerd::environmentName(request.target.className), "invalid remote Durable Object call: namespace, object id or class");
+  if (remote.hasActorName()) request.target.actorName = coworkerd::checkedDurableObjectName(
+      request.target.namespaceId, request.target.objectId, remote.getActorName());
   KJ_REQUIRE(safeName(origin), "invalid remote originServerId");
   server.observePeerOrigin(origin);
   // The epoch the sender addressed: this process must have held it (a node that started again holds only its new one).
@@ -10553,8 +10560,10 @@ public:
       startWords += size.wordCount;
     }
     std::shared_ptr<WebSocketRelay::FacetStarts> starts;
-    if (facets.size() != 0) {
+    if (facets.size() != 0 || params.hasRootName()) {
       starts = std::make_shared<WebSocketRelay::FacetStarts>();
+      if (params.hasRootName()) starts->rootName = coworkerd::checkedDurableObjectName(
+          current->object.namespaceId, current->object.objectId, params.getRootName());
       starts->message.setRoot(facets);
       for (auto facet : starts->message.getRoot<capnp::List<rpc::ThreadedSocketFacet>>().asReader()) {
         const auto id = facet.getId();
@@ -10662,6 +10671,13 @@ public:
         // This root is a successor. A connection left attached without
         // parking lost its previous actor and cannot be adopted.
         relay->goAway("home-closed");
+      }
+    }
+    if (!selected.empty()) {
+      const auto* starts = selected.front().first->parkedFacetStarts();
+      if (starts && starts->rootName) {
+        const auto& name = *starts->rootName;
+        context.getResults().setRootName(kj::StringPtr(name.c_str(), name.size()));
       }
     }
     auto result = context.getResults().initSockets(selected.size());
@@ -11060,7 +11076,7 @@ public:
                 std::move(invocation.callerNamespaceId), std::move(invocation.callerObjectId),
                 object.platformClass && !object.isDatabase() ? object.platformClass->definition : std::string(),
                 object.platformClass && !object.isDatabase() ? object.platformClass->name : std::string(),
-                object.shard, invocation.expectedEpoch, object.hops, object.sqlDeadline},
+                object.shard, invocation.expectedEpoch, object.hops, object.sqlDeadline, object.actorName},
         };
         if (allocation) {
           attempt.treeId = allocation->treeId;
@@ -11172,6 +11188,8 @@ public:
           "invalid Durable Object call: the calling version");
       KJ_REQUIRE(validSha256(request.target.namespaceId) && validSha256(request.target.objectId) &&
           coworkerd::environmentName(request.target.className), "invalid Durable Object call: namespace, object id or class");
+      if (call.hasActorName()) request.target.actorName = coworkerd::checkedDurableObjectName(
+          request.target.namespaceId, request.target.objectId, call.getActorName());
       KJ_REQUIRE(!assetsCall && entrypoint.empty(), "a Durable Object call names no entrypoint");
       try {
         if (!callerObject.empty()) {

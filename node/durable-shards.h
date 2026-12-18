@@ -32,6 +32,9 @@ uint32_t durableShardOf(const std::string& objectId, uint32_t shards);
 // The object id a namespace's idFromName(name) gives: the SHA-256 of the
 // namespace id's 32 bytes followed by "name" and the name, as 64 hexadecimal digits.
 std::string durableObjectIdFromName(const std::string& namespaceId, const std::string& name);
+// Only for a supplied name. The existing namespace and routed ID are authoritative.
+std::optional<std::string> checkedDurableObjectName(
+    const std::string& namespaceId, const std::string& objectId, kj::StringPtr name);
 
 // ---- The shards' objects ----
 //   do/<ns>/shards/<s>/epochs/<n>            the shard's n-th ownership, created only if absent (n 20 digits wide)

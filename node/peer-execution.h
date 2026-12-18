@@ -76,6 +76,7 @@ struct RemotePeerObject {
   uint64_t shardEpoch;
   uint16_t hops;
   std::optional<double> sqlDeadline;
+  std::optional<std::string> actorName;
   std::shared_ptr<RemoteSocketOffer> socketOffer;
 };
 

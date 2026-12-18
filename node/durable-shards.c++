@@ -96,6 +96,15 @@ std::string durableObjectIdFromName(const std::string& namespaceId, const std::s
   return sha256Hex(bytes);
 }
 
+std::optional<std::string> checkedDurableObjectName(
+    const std::string& namespaceId, const std::string& objectId, kj::StringPtr name) {
+  if (name.size() > 1024) return std::nullopt;
+  std::string value(name.begin(), name.size());
+  const bool matches = durableObjectIdFromName(namespaceId, value) == objectId;
+  KJ_REQUIRE(matches, "Durable Object name does not match its routed ID");
+  return value;
+}
+
 uint32_t durableShardOf(const std::string& objectId, uint32_t shards) {
   KJ_REQUIRE(shards > 0 && objectId.size() >= 16, "an object id has 64 hexadecimal digits and a namespace at least one shard");
   uint64_t value = 0;
