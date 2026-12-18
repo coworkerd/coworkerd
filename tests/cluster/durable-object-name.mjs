@@ -12,9 +12,10 @@ export async function durableObjectName(cluster) {
       constructor(ctx, env) {
         super(ctx, env);
         this.initial = ctx.id.name;
+        this.calls = 0;
       }
       inspectName() {
-        return { initial: this.initial, current: this.ctx.id.name };
+        return { call: ++this.calls, initial: this.initial, current: this.ctx.id.name };
       }
       fetch() {
         return Response.json(this.inspectName());
@@ -23,16 +24,19 @@ export async function durableObjectName(cluster) {
     export default {
       async fetch(request, env) {
         const ns = env.PROBE;
-        const named = ns.idFromName('é'.repeat(512));
+        const byString = name => ns.get(ns.idFromString(ns.idFromName(name).toString()));
         const response = await ns.getByName('room').fetch(request);
         if (!response.ok) return response;
-        // Each control opens a different object, including the ID reconstructed from a name.
-        const fromString = ns.idFromString(ns.idFromName('other').toString());
+        const firstNamed = await response.json();
+        const thenString = await byString('room').inspectName();
+        const firstString = await byString('other').inspectName();
+        const thenNamed = await ns.getByName('other').inspectName();
+        const boundary = ns.idFromName('é'.repeat(512));
         return Response.json({
           caller: request.cf.nodeId,
-          fetch: await response.json(),
-          rpc: await ns.get(named).inspectName(),
-          string: await ns.get(fromString).inspectName(),
+          firstNamed, thenString, firstString, thenNamed,
+          empty: await ns.getByName('').inspectName(),
+          rpc: await ns.get(boundary).inspectName(),
           unique: await ns.get(ns.newUniqueId()).inspectName(),
           oversized: await ns.getByName('é'.repeat(512) + 'a').inspectName(),
         });
@@ -46,12 +50,17 @@ export async function durableObjectName(cluster) {
   const before = (await cluster.state(owner)).peerInbound.nativeGrants;
   const result = json(await request(cluster.urls[caller], '/object-name/probe/'), 200, 'read object names');
   assert.equal(result.caller, caller);
-  assert.equal((await cluster.state(owner)).peerInbound.nativeGrants - before, 5);
-  // JSON omits undefined properties. A null or empty name would still have a key.
-  assert.deepEqual(result.string, {});
-  assert.deepEqual(result.unique, {});
-  assert.deepEqual(result.oversized, {});
-  assert.deepEqual(result.fetch, { initial: 'room', current: 'room' });
+  assert.equal((await cluster.state(owner)).peerInbound.nativeGrants - before, 8);
+
+  // The in-memory call count distinguishes a warm visit from a fresh constructor.
+  // JSON omits undefined names, but must preserve the empty string.
+  assert.deepEqual(result.firstNamed, { call: 1, initial: 'room', current: 'room' });
+  assert.deepEqual(result.thenString, { call: 2, initial: 'room', current: 'room' });
+  assert.deepEqual(result.firstString, { call: 1 });
+  assert.deepEqual(result.thenNamed, { call: 2 });
+  assert.deepEqual(result.empty, { call: 1, initial: '', current: '' });
+  assert.deepEqual(result.unique, { call: 1 });
+  assert.deepEqual(result.oversized, { call: 1 });
   const boundary = 'é'.repeat(512);
-  assert.deepEqual(result.rpc, { initial: boundary, current: boundary });
+  assert.deepEqual(result.rpc, { call: 1, initial: boundary, current: boundary });
 }
