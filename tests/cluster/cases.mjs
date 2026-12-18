@@ -66,6 +66,24 @@ async function deployment(cluster) {
         Object.fromEntries(cluster.nodes.map(node => [node, { status: 200, text: expected }])));
     });
   }
+
+  // A static import must load without an email binding or a bundler alias.
+  await cluster.deploy(tenant, 'email', `
+    import { EmailMessage } from 'cloudflare:email';
+    export default {
+      async fetch() {
+        const { from, to, raw } = new EmailMessage('from@example.com', 'to@example.com', 'hello');
+        return Response.json({ from, to, raw: await new Response(raw).text() });
+      }
+    };
+  `, { wrangler: { no_bundle: true } });
+  for (const node of cluster.nodes) {
+    const message = await eventually(`email serves on ${node}`, async () =>
+      json(await request(cluster.urls[node], `/${tenant.name}/email`), 200, node));
+    assert.deepEqual(message, {
+      from: 'from@example.com', to: 'to@example.com', raw: 'hello',
+    });
+  }
 }
 
 // The module registry a Worker loads on follows its compatibility date and flags, as in upstream workerd: the
