@@ -19,6 +19,7 @@ public:
   void append(const Commit&);
   std::optional<Commit> read(uint64_t number) const;
   void published(const FileKey&, uint64_t previous);
+  void reclaim(const SelectedOwnerCut&);
   // Only after the stream stopped, fully published and the exact
   // permanent facet mark was confirmed. Never releases an upload charge.
   void settlePublishedFacet(const FacetKey& mark);
@@ -86,7 +87,8 @@ struct RetainedCommit {
   uint64_t number;
   bool expose;
 };
-using OwnerAction = std::variant<OwnerBase, Commit, OwnerCoverage, FlushCheck, RetainedCommit, FacetKey>;
+using OwnerAction = std::variant<OwnerBase, Commit, OwnerCoverage, FlushCheck, RetainedCommit, FacetKey,
+    SelectedOwnerCut>;
 struct OwnerFileReply {
   OwnerEvidence evidence;
   FlushCheck checked = {};

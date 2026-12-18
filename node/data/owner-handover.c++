@@ -254,17 +254,48 @@ private:
 
 }  // namespace
 
-kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, Term serving,
+kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, Term serving, const File& answered,
     const VerifiedHistory& history, std::span<const ReplayedFile> replay, NodeUploadBudget& budget,
     SubmitOwnerFile local, std::function<bool()> live) {
   auto& saved = startup.evidence;
   auto& plan = history.plan();
   auto& db = history.database();
   KJ_REQUIRE(saved.database == db && saved.term < serving && saved.registered && !saved.settled &&
-      saved.exposed > saved.published && saved.exposed - saved.published == startup.bytes.size() &&
-      startup.images.size() == startup.bytes.size() && plan.through >= saved.exposed &&
+      !startup.bytes.empty() && startup.bytes.size() <= UINT64_MAX - saved.published &&
+      startup.images.size() == startup.bytes.size() &&
       replay.size() == plan.logs.size() + plan.snapshot.has_value(), "unresolved earlier owner");
+  const auto last = saved.published + startup.bytes.size();
   auto through = std::max(saved.published, startup.trimmed);
+  KJ_REQUIRE(last >= saved.exposed && through <= last && through <= plan.through &&
+      (through == saved.published || through <= saved.exposed), "invalid earlier owner prefix");
+  // Check the complete selection before the first durable trim. An
+  // inconsistent later endpoint must leave even the first charge intact.
+  auto verified = through;
+  const size_t snapshots = plan.snapshot.has_value();
+  for (size_t i = 0; i < replay.size(); ++i) {
+    auto& [file, image] = replay[i];
+    const auto& selected = i < snapshots ? *plan.snapshot : plan.logs.at(i - snapshots);
+    KJ_REQUIRE(file == selected, "different replay selection");
+    if (file.term != saved.term || file.end <= through) continue;
+    KJ_REQUIRE(file.start && file.start - 1 <= verified && file.end <= saved.exposed &&
+        image == startup.images.at(file.end - saved.published - 1), "different earlier owner image");
+    verified = file.end;
+  }
+  std::optional<SelectedOwnerCut> excluded;
+  if (verified < last) {
+    auto prefix = saved;
+    prefix.published = verified;
+    excluded = SelectedOwnerCut::verify(history, serving, answered, std::move(prefix), last);
+  } else {
+    KJ_REQUIRE(verified == saved.exposed && plan.through >= saved.exposed, "missing earlier owner coverage");
+  }
+  KJ_REQUIRE(live(), "expired earlier owner replay");
+  if (startup.pendingTrim) {
+    const auto& pending = startup.pendingTrim->accepted.file;
+    KJ_REQUIRE(pending.end > through && pending.end <= verified &&
+        std::ranges::any_of(replay, [&](auto& item) { return item.first == pending; }),
+        "different interrupted owner trim");
+  }
   auto trim = [&](OwnerCoverage proof) -> kj::Promise<void> {
     auto& file = proof.accepted.file;
     KJ_REQUIRE(live() && proof.accepted.database == db && file.term == saved.term &&
@@ -284,18 +315,18 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   // The first attempt may have persisted the journal but lost the
   // directory sync. Repeat exactly its trim before advancing.
   if (startup.pendingTrim) co_await trim(*startup.pendingTrim);
-  const size_t snapshots = plan.snapshot.has_value();
-  for (size_t i = 0; i < replay.size(); ++i) {
-    auto& [file, image] = replay[i];
-    const auto& selected = i < snapshots ? *plan.snapshot : plan.logs.at(i - snapshots);
-    KJ_REQUIRE(file == selected, "different replay selection");
-    if (file.term != saved.term || file.end <= through) continue;
-    KJ_REQUIRE(file.end <= saved.exposed && image == startup.images.at(file.end - saved.published - 1),
-        "different earlier owner image");
-    OwnerCoverage proof{{db, file}, through};
-    co_await trim(proof);
+  for (auto& [file, image]: replay) {
+    if (file.term == saved.term && file.end > through) {
+      OwnerCoverage proof{{db, file}, through};
+      co_await trim(proof);
+    }
   }
-  KJ_REQUIRE(through == saved.exposed && live(), "missing earlier owner coverage");
+  KJ_REQUIRE(through == verified && live(), "missing earlier owner coverage");
+  if (excluded) {
+    auto reply = co_await local(*excluded);
+    KJ_REQUIRE(live() && reply && reply->evidence == excluded->receipt(), "unconfirmed owner settlement");
+    budget.recoverSuperseded(reply->evidence);
+  }
 }
 
 kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,

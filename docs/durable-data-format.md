@@ -836,7 +836,8 @@ credit.
 A shard without enough answers does not write. Its existing data is unaffected.
 The node's state shows which shard waits for whom, and requests get an error
 of their own. An operator can declare a node lost for good under section 6.4.
-This can lose confirmed commits held only on retired nodes. The record is
+This can lose confirmed commits held only on retired nodes, or past the
+selected cut on a returning owner. The record is
 `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A retired
 node that still runs stops for good when it reads its own record.
 
@@ -1063,7 +1064,25 @@ Numbers are unsigned decimal with no leading zeros except for zero itself.
 | 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
 | 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
 | 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
-| 6 | Deletion evidence | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read. |
+| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for a selected higher-term cut. |
+
+For reason four, the successor has completed the term change and opened the shard
+(6.3–6.5). After verifying the database history, credit only the matching
+contiguous prefix. A higher-term cut on the selected chain must start at or
+before the first excluded record (6.3). Reject a cut that contradicts a credited
+publication. Neither local watermark proves exclusion. Keep the old stream closed.
+Never serve, send, upload or count the excluded records as published.
+
+If an operator declared partners lost (6.4), the successor can open with
+fewer answers. The excluded suffix on a returning owner can then contain
+commits already confirmed to clients. Reason four removes them because
+they conflict with the selected history. The declaration accepts that loss.
+
+Persist the terminal position and reason before removing the excluded suffix
+and the stream's coverage index.
+On startup finish any remaining removals through that same position, even
+when the last installed record had not yet advanced possible exposure.
+Sync the directory after removal. A 0.7.0 reader rejects reason four.
 
 The owner syncs the file and the containing directory before returning charged bytes.
 A retry verifies the same stream and boundary. Settlement preserves confirmation history

@@ -20,4 +20,5 @@ add_executable(coworkerd-data-owner-handover-test EXCLUDE_FROM_ALL
   node/data/upload-pruning.c++ node/data/lazy-open.c++ "${GENERATED_DIR}/peer-messages.capnp.h")
 target_link_libraries(coworkerd-data-owner-handover-test PRIVATE coworkerd-data-bucket-history-tests coworkerd-ltx)
 add_test(NAME data-owner-handover COMMAND coworkerd-data-owner-handover-test)
+add_test(NAME data-owner-selected-replay COMMAND coworkerd-data-owner-handover-test selected-replay)
 add_dependencies(check coworkerd-data-owner-handover-test)

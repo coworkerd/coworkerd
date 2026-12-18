@@ -102,6 +102,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
   struct Group {
     bool journal = false;
+    bool removeRanges = false;
     uint64_t trimThrough = 0;
     std::vector<uint64_t> numbers;
   };
@@ -129,6 +130,15 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     auto saved = identify(*directory, stem);
     if (!select(saved)) continue;
     group.trimThrough = saved.published;
+    // A selected cut closes the exact suffix, including a possible
+    // final install before exposure. Never turn it into an exposure.
+    if (saved.deletion == DeletionBasis::SUPERSEDED) {
+      for (auto n: group.numbers) KJ_REQUIRE(n <= saved.settled, "record beyond selected settlement");
+      group.trimThrough = saved.settled;
+      group.removeRanges = true;
+      visit(*directory, OwnerInventory::Retained{saved, {}, {}}, saved.settled);
+      continue;
+    }
     // Returning from a durable deletion restores the fence even if
     // cleanup already removed all local records.
     if (saved.settled) {
@@ -188,6 +198,10 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
           directory->remove(kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit")));
           removed = true;
         }
+      }
+      // The index may be the only removal left after a restart.
+      if (group.removeRanges && directory->tryRemove(kj::Path::parse(kj::str(stem.c_str(), ".ranges")))) {
+        removed = true;
       }
     }
     if (removed) directory->sync();
@@ -342,6 +356,10 @@ OwnerIndexReply OwnerIndexReply::run(const std::filesystem::path& stack, const O
 void OwnerInventory::restore(NodeUploadBudget& budget) const {
   for (auto& stream: streams) {
     auto& saved = stream.evidence;
+    if (saved.deletion == DeletionBasis::SUPERSEDED) {
+      budget.recoverSuperseded(saved);
+      continue;
+    }
     if (saved.settled) {
       budget.recoverDeletion({saved.database, saved.term, saved.settled});
       continue;
