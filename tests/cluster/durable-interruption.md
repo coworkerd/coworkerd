@@ -72,7 +72,9 @@ gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-curren
 The first command checks a cold two-node 4 KiB maintenance stop. The second
 checks a hot two-node 4 KiB loss and a cold four-node 8 MiB maintenance stop.
 Both are fixture checks. The last command records three repetitions of each of
-16 cases in `live.jsonl`. Each run starts a new cluster. The first line gives
+16 cases in `live.jsonl`. Use `scope=interruption-four` to collect only
+the eight four-node cases when the two-node groups are already complete.
+Each run starts a new cluster. The first line gives
 the product revision, observer commit, kernel pin, hashes of both kernel
 binaries and of the daemons, and host details for every row in that file.
 Keep the store image digest, timers, payload and actual database sizes with
@@ -80,8 +82,13 @@ the samples. Repeat affected cases when the product paths change.
 
 SIGTERM requests maintenance. SIGKILL leaves the owner down. Neither
 operation selects [protected restart](../../docs/durable-data-format.md#64-restart-and-leaving)
-in 0.7.0. The hot setup uses the same ownership history as 0.6. It keeps
-the returning node's volume and waits for a partnered term before testing.
+in 0.7.0. For a hot setup the intended successor owns the shard first.
+On four nodes a single handoff would leave two more nodes ahead of it.
+Walk the shard order through all four owners, reading the seed after each
+maintenance release. Restart each departing node with its volume intact
+and wait for membership before the next handoff. The measured stop is
+on the last owner, once its full partner set is back. The next node in
+the order is then the first one again.
 Cold means the successor has never owned this shard in the fresh project.
 
 ## Reading a sample

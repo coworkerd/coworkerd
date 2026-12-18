@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke, interruption-check, interruption]
+        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke, interruption-check, interruption, interruption-four]
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
     name: Durable acceptance gates on Linux x86-64
     runs-on: ubuntu-24.04
     # Two phases of call-thread turnover take about 35 minutes on top of the build.
-    timeout-minutes: ${{ inputs.scope == 'interruption' && 330 || inputs.scope == 'threads' && 90 || 50 }}
+    timeout-minutes: ${{ (inputs.scope == 'interruption' || inputs.scope == 'interruption-four') && 330 || inputs.scope == 'threads' && 90 || 50 }}
     env:
       CC: clang-19
       CXX: clang++-19
@@ -73,8 +73,8 @@ jobs:
           node tests/cluster/durable-interruption-measure.mjs "$out/live.jsonl" > "$out/replayed.json"
           node -e "const runs = require('./$out/replayed.json')
             const scope = process.env.SCOPE
-            const full = scope === 'interruption'
-            const groups = full ? 16 : scope === 'interruption-check' ? 2 : 1
+            const full = scope === 'interruption' || scope === 'interruption-four'
+            const groups = scope === 'interruption-four' ? 8 : full ? 16 : scope === 'interruption-check' ? 2 : 1
             if (runs.length !== groups || runs.some(r => r.results.length !== (full ? 3 : 1))) process.exit(1)"
       - name: Measure threaded wake and hibernation
         if: inputs.scope == 'all' || inputs.scope == 'wake'

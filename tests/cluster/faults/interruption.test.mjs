@@ -416,3 +416,29 @@ test('the sole installed holder agrees with the stored owner and its process', a
   for (const views of [[], [one, ['b', state]], [['b', state]]]) assert.throws(() => checkHolder(views, term));
   assert.throws(() => checkHolder([one], { ...term, instance: 'other' }));
 });
+
+test('the hot successor has actually held the shard, including the four-node wrap', async () => {
+  const { targetOrder } = await import('../durable-interruption-live.mjs');
+  const { selectObject } = await import('../durable-interruption-baseline.mjs');
+  const { createHash } = await import('node:crypto');
+  const space = { namespaceId: 'ab'.repeat(32), shards: 1024 };
+  for (const nodes of [['a', 'b'], ['a', 'b', 'c', 'd']]) {
+    for (const hot of [true, false]) {
+      const order = targetOrder(nodes, hot);
+      const { shard } = selectObject(space, nodes, order);
+      const score = node => createHash('sha256').update(space.namespaceId + '/' + shard + '\0' + node).digest('hex');
+      const ring = nodes.toSorted((a, b) => score(b).localeCompare(score(a)));
+      const next = node => ring[(ring.indexOf(node) + 1) % ring.length];
+      let holder = ring[0];
+      const prior = [];
+      if (hot) for (const from of order.slice(0, -1)) {
+        assert.equal(holder, from);
+        prior.push(holder);
+        holder = next(holder);
+      }
+      assert.equal(holder, 'a');
+      assert.equal(next(holder), 'b');
+      assert.equal(prior.includes(next(holder)), hot);
+    }
+  }
+});

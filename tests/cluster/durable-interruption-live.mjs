@@ -99,6 +99,13 @@ async function readSeed(endpoint, value) {
 
 const stopNode = (cluster, node) => cluster.compose(['stop', '--timeout', '60', node], { timeout: 90000 });
 
+// The next member after a released owner wins, wrapping at the end of
+// the shard order. To return to the first node on the measured stop,
+// walk every other member before measuring the last one.
+export function targetOrder([owner, ingress, ...others], hot) {
+  return hot ? [ingress, ...others, owner] : [owner, ingress];
+}
+
 async function createFixture(kernel, { nodes, payloadBytes, temperature, mode }, signal, report) {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-interruption-'));
   const composeOverlay = join(directory, 'observer.yml');
@@ -144,7 +151,8 @@ ${nodes === 2 ? `  node-3:
     const url = (node, object) => cluster.urls[node] + path + object.name;
     const space = await cluster.api(tenant.path + '/workers/measure/namespaces/Record', { token: tenant.token });
     const hot = temperature === 'hot';
-    const target = selectObject(space, cluster.nodes, hot ? [ingress, owner] : [owner, ingress]);
+    const order = targetOrder(cluster.nodes, hot);
+    const target = selectObject(space, cluster.nodes, order);
     const control = selectObject(space, cluster.nodes, [ingress], target.shard);
     const urls = { target: url(ingress, target), control: url(ingress, control) };
     const current = (object, node) => {
@@ -154,21 +162,23 @@ ${nodes === 2 ? `  node-3:
     };
     const seed = await populate(urls.target, payloadBytes, signal);
     if (hot) {
-      // Establish real ownership history before disturbing the measured
-      // owner. The successor keeps its volume, even if it must rebuild.
-      const prior = current(target, ingress);
-      await stopNode(cluster, ingress);
-      await readSeed(url(owner, target), seed.value);
-      assert.ok(history(rows(), target).some(e => e.type === 'release' && e.epoch === prior.epoch));
-      current(target, owner);
-      await cluster.compose(['start', ingress]);
-      await cluster.refreshUrl(ingress);
-      await waitForDurableMembership(cluster);
+      for (const [index, from] of order.slice(0, -1).entries()) {
+        const to = order[index + 1];
+        const prior = current(target, from);
+        await stopNode(cluster, from);
+        await readSeed(url(to, target), seed.value);
+        const next = current(target, to);
+        assert.ok(history(rows(), target).some(e => e.type === 'release' &&
+          e.nodeId === from && e.epoch === prior.epoch && e.at < next.at));
+        await cluster.compose(['start', from]);
+        await cluster.refreshUrl(from);
+        await waitForDurableMembership(cluster);
+      }
       urls.target = url(ingress, target);
       urls.control = url(ingress, control);
       await readSeed(urls.target, seed.value);
-      await eventually('owner again has a partner', () => {
-        assert.ok(current(target, owner).partners.length);
+      await eventually('owner again has all partners', () => {
+        assert.equal(current(target, owner).partners.length, nodes - 1);
       }, { timeout: 90000 });
     }
     const controlSeed = await populate(urls.control, payloadBytes, signal);
@@ -221,6 +231,9 @@ ${nodes === 2 ? `  node-3:
       controlOwner: async () => current(control, ingress),
       async evidence(events, stop, until) {
         const observed = rows().filter(e => e.at <= until);
+        // Keep the relay evidence even if verification stops this run
+        // before the analyser can append the sample.
+        await writeFile(report + '.store.json', JSON.stringify(observed));
         const targetHistory = history(observed, target);
         assert.equal(targetHistory.findLast(e => e.type === 'open' && e.at < stop).epoch, before.epoch);
         events.push(...targetHistory.filter(e => e.at >= stop));
@@ -260,8 +273,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   assert.equal(process.platform, 'linux');
   assert.ok(!process.env.COWORKERD_CLUSTER_RELEASE_IMAGE && !process.env.COWORKERD_CLUSTER_BIN_DIR);
   const [, , directory, report, productCommit, scope = 'interruption-smoke'] = process.argv;
-  assert.ok(['interruption-smoke', 'interruption', 'interruption-check'].includes(scope));
-  const full = scope === 'interruption';
+  assert.ok(['interruption-smoke', 'interruption', 'interruption-four', 'interruption-check'].includes(scope));
+  const full = scope === 'interruption' || scope === 'interruption-four';
   assert.match(productCommit, /^[a-f0-9]{40}$/);
   const kernel = resolve(directory);
   const controller = new AbortController();
@@ -269,7 +282,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   await measure({
     kernel, report, productCommit, signal: controller.signal, repetitions: full ? 3 : 1,
     select: s => {
-      if (full) return s.mode !== 'restart';
+      if (full) return s.mode !== 'restart' && (scope !== 'interruption-four' || s.nodes === 4);
       if (scope === 'interruption-check') {
         return s.nodes === 2 && s.temperature === 'hot' && s.payloadBytes === 4096 && s.mode === 'takeover' ||
           s.nodes === 4 && s.temperature === 'cold' && s.payloadBytes === 8388608 && s.mode === 'departure';
