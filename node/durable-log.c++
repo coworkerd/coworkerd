@@ -234,6 +234,13 @@ public:
     });
   }
 
+  auto rescanOwners(std::filesystem::path stack) {
+    KJ_REQUIRE(bool(partnerView), "owner rescan before startup");
+    return submit([stack = std::move(stack)]() {
+      return std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
+    });
+  }
+
   data::PartnerQueue partnerQueue() {
     KJ_REQUIRE(bool(partnerView), "partner journal before startup");
     (void)partnerView->admissionClosed();  // Require a complete, recovered view.
@@ -694,6 +701,11 @@ data::PartnerQueue DurableLog::partnerQueue() {
 kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::restoreJournals() {
   KJ_REQUIRE(!stopped && logWorker, "journal recovery before log startup");
   return logWorker->restoreJournals(settings.stackDirectory);
+}
+
+kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::rescanOwners() {
+  KJ_REQUIRE(!stopped && logWorker, "owner rescan outside log lifetime");
+  return logWorker->rescanOwners(settings.stackDirectory);
 }
 
 // The same serialized file worker orders a stream's flushes, coverage

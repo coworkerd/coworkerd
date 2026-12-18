@@ -3306,8 +3306,9 @@ void nodePortTest(std::string_view mode) {
             KJ_REQUIRE(!nextPort.authorizeSocketOpen(writer.root, 12, 1).wait(wait));
           }
           Database emptyDb{{shard.namespaceId, writer.root.objectId}, 0};
+          auto account = prior;
           auto freeBudget = [&] {
-            return bool(prior->reserve(emptyDb, {WRITE_GENERATION, writer.root.shardEpoch}, 4ull << 30));
+            return bool(account->reserve(emptyDb, {WRITE_GENERATION, writer.root.shardEpoch}, 4ull << 30));
           };
           KJ_REQUIRE(freeBudget());
           if (!exitAfterRotation) {
@@ -3319,29 +3320,26 @@ void nodePortTest(std::string_view mode) {
             channel->ended("empty-12").wait(wait);
             KJ_REQUIRE(!freeBudget(), "skipped grant lost before re-registration");
           }
-          // Re-register without replacing LOG. The old startup scan is
-          // no proof of settlement for work admitted by this daemon.
+          // Re-register without replacing LOG. The new registration is
+          // installed only after every writer of the earlier one has ended,
+          // with an account and inventory rebuilt from the journals.
           auto rotated = kj::newPromiseAndFulfiller<void>();
           nextPort.listen({.epochWritten = [&](uint64_t n) {
             if (n == 3) rotated.fulfiller->fulfill();
           }});
+          auto written = rotated.promise.fork();
           auto again = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 3, 3, 3, 1, 0, 2});
           KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 3), again).wait(wait).created);
           KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 3), again).wait(wait).created);
           registerNode(3);
           nextPort.setNodeEpoch(3);
-          timer.timeoutAfter(5 * kj::SECONDS, kj::mv(rotated.promise)).wait(wait);
-          auto pending = replacement.route(scope.namespaceId, scope.number).wait(wait);
-          KJ_REQUIRE(pending.kind == ShardRoute::Kind::REFUSE && pending.code == "DO_SHARD_WAITING" &&
-              !objects.exists(key(EpochKey{scope, 3, EpochKey::TERM})).wait(wait),
-              "previous startup scan authorized a later registration", pending.reason.c_str());
-          nextPort.listen({});
           auto blocked = [&] {
-            auto result = acquire();
-            KJ_REQUIRE(result.kind == ShardRoute::Kind::REFUSE &&
-                !replacement.heldShardEpoch(shard.namespaceId, shard.number) &&
+            auto installed = written.addBranch().then([] { return true; })
+                .exclusiveJoin(timer.afterDelay(300 * kj::MILLISECONDS).then([] { return false; })).wait(wait);
+            KJ_REQUIRE(!installed && !replacement.heldShardEpoch(shard.namespaceId, shard.number) &&
+                !objects.exists(key(EpochKey{scope, 3, EpochKey::TERM})).wait(wait) &&
                 !objects.exists(key(EpochKey{shard, 2, EpochKey::TERM})).wait(wait),
-                "unsettled process allowed a successor");
+                "a registration was installed while a writer of the earlier one was in use");
           };
           KJ_REQUIRE(!owner->live() && !catalog.pins);
           if (exitAfterRotation) {
@@ -3353,13 +3351,18 @@ void nodePortTest(std::string_view mode) {
             blocked();  // The independent connection hold still owns the slot.
             relay = nullptr;
           }
+          timer.timeoutAfter(5 * kj::SECONDS, written.addBranch()).wait(wait);
+          nextPort.listen({});
           auto won = acquire();
           KJ_REQUIRE(won.kind == ShardRoute::Kind::LOCAL && won.epoch == 2 && won.dataEpoch == 2 &&
               won.nodeEpoch == 3, won.code.c_str(), won.reason.c_str());
           auto current = replacement.dataGrant(shard).wait(wait);
           auto terms = current->terms({});
           auto winner = terms.latest(shard).wait(wait).value();
-          KJ_REQUIRE(current->uploadBudget() == prior && winner.reason == "restart" &&
+          // The earlier account went with its writers. The rebuilt one
+          // holds no charge for the grant the ended generation skipped.
+          account = current->uploadBudget();
+          KJ_REQUIRE(account != prior && winner.reason == "restart" &&
               winner.previousOwner == old.owner && winner.owner.nodeEpoch == 3 &&
               terms.start(shard, 2).wait(wait) == Start::OPEN);
           KJ_REQUIRE(freeBudget(), "old registration retained the skipped grant");
@@ -3425,6 +3428,8 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(secondGrant->terms({}).declaredLost("retired").wait(wait) && terms.retirementSeen("retired"),
         "separate node grants did not share retirement");
   }
+  auto earlierBudget = grant->uploadBudget();
+  auto earlierInventory = grant->retainedOwners();
   registerNode(2);
   port.setNodeEpoch(2);
   KJ_REQUIRE(!grant->live());
@@ -3435,8 +3440,13 @@ void nodePortTest(std::string_view mode) {
   if (!bucket) {
     KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
   }
-  KJ_REQUIRE(bool(fresh->uploadBudget()) && fresh->uploadBudget() == grant->uploadBudget() &&
-      fresh->retainedOwners() == grant->retainedOwners(), "registration reset the node owner account");
+  // A later registration of the daemon rebuilds both from the journals,
+  // as a daemon start does, instead of carrying the earlier ones over.
+  KJ_REQUIRE(bool(earlierBudget) && bool(earlierInventory) &&
+      bool(fresh->uploadBudget()) && fresh->uploadBudget() != earlierBudget &&
+      bool(fresh->retainedOwners()) && fresh->retainedOwners() != earlierInventory &&
+      fresh->retainedOwners()->streams.size() == earlierInventory->streams.size(),
+      "registration kept the earlier node owner account");
   if (proof) {
     refused(port.departureInventory(self), wait);
     refused(proof->verify(previous), wait);

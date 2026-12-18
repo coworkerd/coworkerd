@@ -696,8 +696,7 @@ private:
           }
           if (*active != self.nodeEpoch || previous.nodeEpoch >= self.nodeEpoch ||
               start != data::Start::OPEN || !inputs.directory || !inputs.departure ||
-              (control->restoredAt.expired() && (!control->priorWriters.contains(key) ||
-                  *control->priorWriters.at(key) != *latest)))
+              control->restoredAt.expired())
             co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "owner recovery is pending");
           restart = true;
           if (!latest->partners.empty())

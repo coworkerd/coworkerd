@@ -397,6 +397,15 @@ leaving the live member list does not change that term's confirmation count.
   that holder back to settle and release the term. A timeout or a stopped process cannot
   replace a permanent retirement record. Retirement can discard the only surviving copy.
 
+An owner can lose its lease without its process ending, for example while the object
+store is unreachable for longer than the lease, and then register a new epoch in the same
+process. The new epoch is installed only once every owner writer of the earlier epoch has
+ended and the node has rebuilt its owner inventory and upload account from its local
+journals, as a process start does. A shard whose last open term is the node's own term
+from the earlier epoch then returns through the same `restart` term and partner answers
+as after a process restart. This holds when every node lost its lease and also when only
+this one did.
+
 Until the new term can open, `503 DO_SHARD_WAITING` means the request did not execute.
 Inspect [the shard on the successor and the owner](guide/durable-objects.md#inspect-a-shard-without-opening-its-databases).
 The node's `durableLog.data.waiting` identifies missing answers. `shortfalls` compares

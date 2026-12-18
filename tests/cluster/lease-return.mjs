@@ -1,0 +1,86 @@
+// The object store is unreachable for longer than the membership lease. Every
+// node loses its lease and registers a new epoch in the same process. A shard
+// whose latest term is its owner's own unreleased term from the old epoch must
+// then serve again through every node, without a restart, with the value
+// written before the outage. With `pause: 'owner'` only the owner node is
+// paused: it alone returns in place, after a successor took the shard over.
+import { setTimeout as delay } from 'node:timers/promises';
+import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+
+export const shortLeaseMembership = { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 };
+// Node defaults: docs/guide/install.md.
+const defaultMembership = { ttlSeconds: 15, livenessGraceMs: 10000 };
+
+export async function storePauseLeaseReturn(cluster, membership = defaultMembership, { pause = 'storage' } = {}) {
+  // Twice the time after which a member is removed: every lease has run out.
+  const pauseMs = 2 * (membership.ttlSeconds * 1000 + membership.livenessGraceMs);
+  await waitForDurableMembership(cluster);
+  const tenant = await cluster.tenant('store-pause-lease-return');
+  await cluster.deploy(tenant, 'keeper', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Keeper extends DurableObject {
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/put')) await this.ctx.storage.put('v', url.searchParams.get('v'));
+        return Response.json({ v: await this.ctx.storage.get('v') ?? null });
+      }
+    }
+    export default {
+      fetch(request, env) { return env.KEEPER.getByName('one').fetch(request); }
+    };
+  `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Keeper'] }],
+    durable_objects: { bindings: [{ name: 'KEEPER', class_name: 'Keeper' }] } } });
+  const path = `/${tenant.name}/keeper`;
+  const readAll = async (label, expected) => {
+    for (const node of cluster.nodes) {
+      const body = json(await request(cluster.urls[node], path, { timeout: 8000 }), 200, `${label} via ${node}`);
+      if (body.v !== expected) throw new Error(`${label} via ${node}: ${JSON.stringify(body)}, expected ${expected}`);
+    }
+  };
+
+  const before = `before-${Date.now()}`;
+  await eventually('the object accepts a write', async () => {
+    json(await request(cluster.urls[cluster.nodes[0]], `${path}/put?v=${before}`), 200, 'write before');
+  }, { timeout: 60000 });
+  await readAll('read before the outage', before);
+  const owners = (await cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token })).owners;
+  if (owners?.length !== 1) throw new Error(`expected one shard owner, got ${JSON.stringify(owners)}`);
+
+  const target = pause === 'owner' ? owners[0].nodeId : 'storage';
+  const since = new Date().toISOString();
+  await cluster.compose(['pause', target]);
+  try {
+    await delay(pauseMs);
+  } finally {
+    await cluster.compose(['unpause', target]);
+  }
+  // The case only means something if the paused nodes lost their leases in place.
+  for (const node of pause === 'owner' ? [target] : cluster.nodes) {
+    await eventually(`${node} registers a new epoch in the same process`, async () => {
+      const logs = await cluster.compose(['logs', '--no-color', '--since', since, node]);
+      if (!logs.includes('"event":"re-registered"')) throw new Error('no re-registration yet');
+    }, { timeout: 90000, interval: 1000 });
+  }
+
+  let last = '';
+  await eventually('every node serves the object again', async () => {
+    try {
+      await readAll('read after the outage', before);
+    } catch (error) {
+      last = error.message;
+      throw error;
+    }
+  }, { timeout: 60000, interval: 2000 }).catch(error => {
+    throw new Error(`${error.message}; last answer: ${last}`);
+  });
+  // Stays served, and accepts and replicates a new write.
+  for (let round = 0; round < 3; ++round) {
+    await delay(2000);
+    await readAll(`read round ${round}`, before);
+  }
+  const after = `after-${Date.now()}`;
+  json(await request(cluster.urls[cluster.nodes[1]], `${path}/put?v=${after}`, { timeout: 8000 }), 200, 'write after');
+  await readAll('read the new write', after);
+  const view = await cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token });
+  console.log(`  owner before ${JSON.stringify(owners[0])}, after ${JSON.stringify(view.owners)}`);
+}

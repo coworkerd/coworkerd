@@ -188,6 +188,11 @@ kj::Promise<void> LogSide::rotate(uint64_t epoch, bool checked) {
         [](DurableLogPort& port, uint64_t epoch) { return port.dataControl->peers.prepare(epoch); }, epoch);
     if (!start || !start->current() || requestedEpoch != epoch) co_return;
     co_await log.setNodeEpoch(epoch);
+    if (!start->current() || requestedEpoch != epoch) co_return;
+    // A registration that follows another one in this daemon starts from
+    // the state a daemon start gives it. Nothing at this epoch can open
+    // a shard before bindSessions installs the registration.
+    if (dataBound && !co_await restoreOwners(*start, true)) co_return;
     if (start->current() && requestedEpoch == epoch) bindSessions(std::move(*start));
   } else {
     co_await log.setNodeEpoch(epoch);
@@ -201,7 +206,7 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   co_await log.setNodeEpoch(nodeEpoch);
   co_await log.start();
   if (data) {
-    co_await restoreOwners(*data);
+    KJ_REQUIRE(co_await restoreOwners(*data, false), "expired startup inventory");
     bindSessions(std::move(*data));
     if (log.enabled()) commands.add(partnerClock());
   }

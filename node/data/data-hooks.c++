@@ -476,14 +476,31 @@ kj::Promise<data::PartnerPage> DurableLogPort::finishLocal(data::LocalFinish job
   co_return page;
 }
 
-kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart start) {
-  auto inventory = co_await log.restoreJournals();
-  KJ_REQUIRE(start.current() && requestedEpoch == start.local.nodeEpoch, "expired startup inventory");
-  co_await end.ask<void>(shared.toControl, [](DurableLogPort& port, data::SessionStart start,
-      std::shared_ptr<const data::OwnerInventory> inventory) {
+// The owner inventory, the node upload account and the registration they
+// belong to are built here only, from the journals on disk, with no writer
+// of an earlier registration left in this daemon. A later registration of
+// the same daemon first ends every such writer (WriterHost::endRegistration)
+// and discards the previous account, so it reaches exactly the state a
+// daemon start gives it, and every retained charge is counted once.
+kj::Promise<bool> DurableLogPort::LogSide::restoreOwners(data::SessionStart start, bool again) {
+  auto current = [this, start] { return start.current() && requestedEpoch == start.local.nodeEpoch; };
+  std::shared_ptr<const data::OwnerInventory> inventory;
+  if (!again) {
+    inventory = co_await log.restoreJournals();
+  } else {
+    if (!co_await endWriters(current)) co_return false;
+    if (!current()) co_return false;
+    inventory = co_await log.rescanOwners();
+  }
+  if (!current()) co_return false;
+  co_return co_await end.ask<bool>(shared.toControl, [](DurableLogPort& port, data::SessionStart start,
+      std::shared_ptr<const data::OwnerInventory> inventory, bool again) {
     auto& control = port.dataControl;
-    KJ_REQUIRE(bool(control) && start.current() && inventory && !control->uploads,
-        "obsolete owner recovery");
+    if (again && !start.current()) return false;
+    // A lost registration released every opening, and none can open
+    // again before this registration is installed.
+    KJ_REQUIRE(bool(control) && start.current() && inventory &&
+        (again ? control->openings.empty() : !control->uploads), "obsolete owner recovery");
     auto budget = data::makeNodeUploadBudget();
     inventory->restore(*budget);
     decltype(control->pendingSizes) pending;
@@ -495,7 +512,8 @@ kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart star
     control->retained = std::move(inventory);
     control->restoredAt = start.epoch;
     control->uploads = std::move(budget);
-  }, start, std::move(inventory));
+    return true;
+  }, start, std::move(inventory), again);
 }
 
 kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLogPort::ownerFiles(

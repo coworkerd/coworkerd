@@ -1035,6 +1035,46 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
   }
 }
 
+// Every writer here belongs to an earlier registration: the lost one
+// released all of its openings and the next one installs none before its
+// owner scan. End each writer as a daemon exit would: stop it, wait until
+// its process has gone and no request, relay or installation refers to
+// it, join its publication work, then drop it together with the old node
+// account. Its journal stays on disk for the scan that follows, queued
+// behind its last file job. Records it confirmed are recovered from there,
+// as after a daemon start; nothing settled in memory is carried over.
+kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
+  for (auto& [_, slot]: streams) {
+    KJ_REQUIRE(!slot->opening->start.current(), "writer of the current registration");
+    if (slot->stream) slot->stream->stop();
+  }
+  auto idle = [](const Writer& writer) {
+    return writer.child.expired() && !writer.installing && !writer.draining && !writer.holds->count &&
+        writer.relays.use_count() == 1 && !writer.checkpoint->saving;
+  };
+  auto settled = [&] {
+    return reopening.empty() &&
+        std::all_of(streams.begin(), streams.end(), [&](auto& row) { return idle(*row.second); });
+  };
+  while (!settled()) {
+    if (!current()) co_return false;
+    co_await timer.afterDelay(100 * kj::MILLISECONDS);
+  }
+  auto ending = streams;
+  for (auto& [_, slot]: ending) {
+    if (slot->stream) co_await slot->stream->joinMaintenance();
+    if (slot->receipts) co_await slot->receipts->drain();
+  }
+  if (!current()) co_return false;
+  KJ_REQUIRE(streams == ending && settled(), "writer changed while its registration ended");
+  for (auto& [_, slot]: ending) {
+    if (!slot->retired) growth.evictDatabase(slot->opening->db());
+  }
+  streams.clear();
+  budget.reset();
+  co_return true;
+}
+
 // Receiving the drain result and dropping an unserved selection are
 // separate events from channel EOF. Only the exact opening may remove
 // its entry. An unanswered drain can be asked again.
@@ -1069,15 +1109,11 @@ kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) co
         !node->openings.contains(key) && node->revocations &&
         node->revocations->isRevoked(shard, {WRITE_GENERATION, previous.number});
   };
-  KJ_REQUIRE(current() && node->retained && node->uploads, "missing exclusive owner inventory");
-  if (!node->restoredAt.expired()) co_return;
-  auto prior = node->priorWriters.at(key);
-  KJ_REQUIRE(*prior == previous, "different previous writer term");
-  auto& port = node->port;
-  SessionStart start{node->peers.bucket(), local, node->peers.ticket(local)};
-  co_await port.settleFencedWriters(start, prior);
-  KJ_REQUIRE(current() && start.current() && node->priorWriters.at(key) == prior,
-      "obsolete owner settlement");
+  // The inventory of this registration was built after every writer of
+  // the earlier ones had ended (LogSide::restoreOwners).
+  KJ_REQUIRE(current() && node->retained && node->uploads && !node->restoredAt.expired() &&
+      node->restoredAt.lock() == node->peers.ticket(local).lock(), "missing exclusive owner inventory");
+  co_return;
 }
 
 kj::Promise<void> DurableLogPort::settleFencedWriters(data::SessionStart start,
@@ -1092,6 +1128,11 @@ kj::Promise<void> DurableLogPort::settleFencedWriters(data::SessionStart start,
     KJ_REQUIRE(current(), "expired owner settlement");
     return side.writers->settleFenced(start, std::move(previous), std::move(current));
   }, start, std::move(previous));
+}
+
+kj::Promise<bool> DurableLogPort::LogSide::endWriters(std::function<bool()> current) {
+  if (!writers) co_return true;
+  co_return co_await writers->endRegistration(std::move(current));
 }
 
 template <> inline constexpr bool crossesLoops<data::PeerIdentity> = plainStruct<data::PeerIdentity>;
