@@ -77,10 +77,6 @@ struct Source final: InventorySource {
     if (marks.contains(id) || !views.contains(id)) co_return std::nullopt;
     co_return views.at(id);
   }
-  kj::Promise<void> repairSystemHint(uint64_t revision) override {
-    trace.push_back("system hint " + std::to_string(revision));
-    co_return;
-  }
   kj::Promise<TenantPage> list(std::string token, uint32_t limit) override {
     trace.push_back("list " + token + "/" + std::to_string(limit));
     KJ_REQUIRE(pages.contains(token), "interrupted listing");
@@ -98,9 +94,9 @@ struct Source final: InventorySource {
     KJ_REQUIRE(hours.contains(token), "incomplete usage");
     co_return hours.at(token);
   }
-  kj::Promise<std::string> maintain(InventoryJob job, std::string id, std::string token,
+  kj::Promise<std::string> maintain(std::string id, std::string token,
       uint32_t limit) override {
-    trace.push_back((job == InventoryJob::REPAIR ? "repair " : "sweep ") + id + "/" +
+    trace.push_back("sweep " + id + "/" +
         token + "/" + std::to_string(limit));
     KJ_REQUIRE(!failJob, "failed maintenance page");
     if (duringJob) duringJob();
@@ -170,8 +166,7 @@ void filtered(kj::WaitScope& wait) {
   }), wait);
   fails(inventory.visit(a, "default", collect(rows)), wait);
   fails(inventory.visit(TenantScope{"default"}, "default", collect(rows)), wait);
-  fails(inventory.maintain(a, InventoryJob::REPAIR), wait);
-  fails(inventory.maintain(tool, InventoryJob::SWEEP), wait);
+  fails(inventory.maintain(tool), wait);
   check(s.trace.empty() && rows.empty(), "unauthorized read");
   inventory.visit(a, "a", collect(rows)).wait(wait);
   check(rows == Rows{{"a", 1}}, "filtered show");
@@ -469,28 +464,17 @@ void history(kj::WaitScope& wait) {
 }
 
 void recheckPages(kj::WaitScope& wait) {
-  for (auto job : {InventoryJob::REPAIR, InventoryJob::SWEEP}) {
+  {
     Source s;
     TenantInventory inventory(s, 1);
     s.pages[""] = {{"a"}, ""};
     s.views["a"] = manifest("a");
     s.duringJob = [&] { s.views["a"] = deletingRevision(s.views.at("a")); };
-    inventory.maintain(admin, job).wait(wait);
+    inventory.maintain(admin).wait(wait);
     check(s.trace == std::vector<std::string>{"list /1", "read a",
-        job == InventoryJob::REPAIR ? "repair a//1" : "sweep a//1", "read a"},
+        "sweep a//1", "read a"},
         "ordinary work continued after deleting revision");
   }
-  Source s;
-  TenantInventory inventory(s, 1);
-  s.views["default"] = manifest("default", 9);
-  s.pages[""] = {{"default"}, ""};
-  inventory.maintain(admin, InventoryJob::REPAIR).wait(wait);
-  check(s.trace == std::vector<std::string>{"list /1", "read default", "system hint 9"},
-      "system repair must only refresh the verified hint");
-  s.trace.clear();
-  s.views["default"] = deletingRevision(s.views.at("default"));
-  inventory.maintain(admin, InventoryJob::REPAIR).wait(wait);
-  check(s.trace == std::vector<std::string>{"list /1", "read default"}, "repaired deleting system tenant");
 }
 
 void maintenance(kj::WaitScope& wait) {
@@ -500,30 +484,30 @@ void maintenance(kj::WaitScope& wait) {
   s.views["b"] = manifest("b");
   s.pages[""] = {{"a"}, "2"};
   s.pages["2"] = {{"b"}, ""};
-  inventory.maintain(admin, InventoryJob::REPAIR).wait(wait);
-  check(s.trace == std::vector<std::string>{"list /1", "read a", "repair a//1", "read a", "repair a/more/1",
-      "list 2/1", "read b", "repair b//1", "read b", "repair b/more/1"}, "nested repair continuation");
+  inventory.maintain(admin).wait(wait);
+  check(s.trace == std::vector<std::string>{"list /1", "read a", "sweep a//1", "read a", "sweep a/more/1",
+      "list 2/1", "read b", "sweep b//1", "read b", "sweep b/more/1"}, "nested sweep continuation");
   s.trace.clear();
   s.views["b"].status = "deleting";
   s.duringJob = [&] { s.marks.insert("a"); };
-  inventory.maintain(admin, InventoryJob::SWEEP).wait(wait);
+  inventory.maintain(admin).wait(wait);
   check(s.trace == std::vector<std::string>{"list /1", "read a", "sweep a//1", "read a", "list 2/1", "read b"},
       "swept deleted or deleting tenant");
   s.duringJob = {};
   s.marks.clear();
   s.trace.clear();
   s.duringJob = [&] { s.failDeleted = true; };
-  fails(inventory.maintain(admin, InventoryJob::SWEEP), wait);
+  fails(inventory.maintain(admin), wait);
   check(s.trace == std::vector<std::string>{"list /1", "read a", "sweep a//1", "read a"},
       "ignored final deletion read failure");
   s.duringJob = {};
   s.failDeleted = false;
   s.failJob = true;
-  fails(inventory.maintain(admin, InventoryJob::SWEEP), wait);
+  fails(inventory.maintain(admin), wait);
   check(s.trace.back() == "sweep a//1", "ignored failed maintenance");
   s.failJob = false;
   s.cycle = true;
-  fails(inventory.maintain(admin, InventoryJob::SWEEP), wait);
+  fails(inventory.maintain(admin), wait);
 }
 
 const CodeKey moduleA{"a", CodeKey::MODULE, std::string(64, 'e')};
@@ -810,7 +794,7 @@ void purge(kj::WaitScope& wait) {
     Rows rows;
     inventory.visit(admin, std::nullopt, collect(rows)).wait(wait);
     inventory.report(admin, "a", moduleA, 11, 10).wait(wait);
-    inventory.maintain(admin, InventoryJob::SWEEP).wait(wait);
+    inventory.maintain(admin).wait(wait);
     check(rows == Rows{{"b", 1}} && s.reports.empty() && r.bytes.size() == 2, "resurrected or purged");
     check(createTenant(r, "a", 4).wait(wait).result == Creation::DELETED, "reused deleted id");
     deleteTenant(r, "a", 5).wait(wait);

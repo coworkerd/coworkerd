@@ -31,11 +31,11 @@ export function databaseKeys(index) {
 export const tenantId = index => 't' + sha256(`tenant/${index}`).slice(0, 16);
 export const tenantPrefix = index => `tenants/${tenantId(index)}/`;
 
-// One object under the flat prefix shared by all tenants, two under the tenant's own directory, and a
+// One object under the flat prefix shared by all tenants, one under the tenant's own directory, and a
 // deletion mark beside every tenth flat entry.
 export function tenantKeys(index) {
   const id = tenantId(index);
-  const keys = [`tenant-ids/${id}`, `tenants/${id}/manifest/${'1'.padStart(20, '0')}`, `tenants/${id}/current`];
+  const keys = [`tenant-ids/${id}`, `tenants/${id}/manifest/${'1'.padStart(10, '0')}`];
   if (index % 10 === 9) keys.push(`tenant-ids/${id}.deleted`);
   return keys;
 }
@@ -436,7 +436,7 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
           times.get.push(getMs);
           if (!response.body.equals(bodyOf(key))) wrong.push(`${key} read back ${response.body.length} other bytes`);
           const deleted = next();
-          if (!await removeUnit(`tenant ${deleted}`, tenantPrefix(deleted), tenantKeys(deleted).slice(1, 3))) {
+          if (!await removeUnit(`tenant ${deleted}`, tenantPrefix(deleted), tenantKeys(deleted).slice(1, 2))) {
             return done();
           }
         }

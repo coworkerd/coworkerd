@@ -9,7 +9,7 @@ import { requestShape } from './s3-request.mjs';
 const [tenant, revision] = process.argv.slice(2);
 assert.match(tenant, /^[a-z0-9-]+$/);
 assert.match(revision, /^[1-9][0-9]*$/);
-const key = `tenants/${tenant}/manifest/${revision.padStart(20, '0')}`;
+const key = `tenants/${tenant}/manifest/${revision.padStart(10, '0')}`;
 const credential = JSON.parse(await readFile('/var/lib/coworkerd-secrets/deploy.json', 'utf8'));
 const shape = requestShape('storage', 'GET', key, { credential });
 const response = await new Promise((resolve, reject) => {

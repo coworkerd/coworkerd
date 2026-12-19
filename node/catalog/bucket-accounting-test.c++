@@ -14,7 +14,7 @@ void check(bool ok, const char* why) {
   if (!ok) throw std::runtime_error(why);
 }
 
-const HourlyUsageKey old{"online", "2026-01-01T05"};
+const UsageRowKey old{"online", "x", "2026-01-01T05", 1};
 const std::string next = "2026-01-01T06";
 
 template <typename Objects>
@@ -25,7 +25,6 @@ struct Source final: BucketAccounting<Objects> {
     check(after.empty(), "unexpected row continuation");
     co_return rows;
   }
-  bool confirmsLegacy(const UsageId&, const UsageCounts&) const override { return true; }
   kj::Promise<bool> replace(HourlyRow) override { failStorage("unexpected replace"); }
   std::string sealedBefore(const std::string&) const override { return {}; }
   kj::Promise<std::optional<std::string>> sealBefore(std::string, std::string) override {
@@ -93,36 +92,13 @@ void transport(kj::AsyncIoContext& io) {
   config.accessKey = config.secretKey = config.bucket;
   ObjectStore objects(config, network, timer);
   Source<ObjectStore> source(objects);
-  NodeUsageHour hour{old.nodeId, old.hour, 7, {{"x", {5}}, {"y", {4}}}};
-  auto tied = hour;
-  tied.tenants.at("x").requests = 6;
-  source.rows.legacy = {tied, hour};
-  source.rows.rows = {{{old.nodeId, next, "x"}, 1, {8}}};
+  source.rows.rows = {{{old.nodeId, old.hour, "x"}, 1, {5}}, {{old.nodeId, next, "x"}, 1, {8}}};
   auto read = [&] { return historicalUsage(source, {"x", old.hour, next}).wait(wait); };
-  store.bytes = nodeUsageHourJson(hour);
   auto history = read();
-  check(history && history->size() == 2 && store.lists == 4 && store.gets == 1 &&
+  check(history && history->size() == 2 && store.lists == 4 && store.gets == 0 &&
       history->front().counts && history->front().counts->requests == 5 && !history->front().complete &&
       history->back().counts && history->back().counts->requests == 8 && history->back().complete,
-      "missed the marker-only node, resolved tie or cutoff hour");
-  store.bytes = nodeUsageHourJson({"other", old.hour, 7, hour.tenants});
-  check(!read(), "accepted a different node");
-  store.bytes = nodeUsageHourJson({old.nodeId, next, 7, hour.tenants});
-  check(!read(), "accepted a different hour");
-  store.bytes = "{";
-  check(!read(), "accepted a broken hour");
-  store.status = 404;
-  store.bytes = "<Error><Code>NoSuchBucket</Code></Error>";
-  check(!read(), "missing bucket became an unproven hour");
-  store.bytes.clear();
-  check(!read(), "ambiguous 404 became an unproven hour");
-  store.status = 403;
-  store.bytes = "<Error><Code>NoSuchKey</Code></Error>";
-  check(!read() && store.gets == 7 && store.lists == 4, "kept reading or reused a prior read after failure");
-  store.status = 404;
-  history = read();
-  check(history && history->size() == 2 && !history->front().counts && !history->front().complete &&
-      history->back().counts && history->back().counts->requests == 8, "a confirmed miss lost the proven hour");
+      "missed the marker-only node or cutoff hour");
   store.expired = true;
   history = read();
   check(history && history->size() == 1 && history->front().hour == next && history->front().complete,
@@ -156,7 +132,6 @@ void discovery(kj::WaitScope& wait) {
     store.bounds.clear();
     return historicalUsage(source, {"x", old.hour, next}).wait(wait);
   };
-  check(!source.rereadLegacy(old).wait(wait), "failed GET became a completed read");
   store.pages = {{{}, {nodePrefix("a")}, "A"}, {{}, {}, "B"}, {{}, {nodePrefix("b")}, "A"}};
   const std::vector<std::string> expected{"", "A", "B"};
   bool failed = false;

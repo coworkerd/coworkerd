@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-// Claims and change publication are isolated here. Content fixtures and
+// Claims are isolated here. Content fixtures and
 // validation use the same manifest codec as the control library.
 namespace coworkerd::state {
 bool ownsHostname(const Claim& claim, const Manifest& m) {
@@ -44,14 +44,6 @@ kj::Promise<ClaimResult> repairHostname(ClaimStore& store, std::string id, std::
   co_return ClaimResult::CLAIMED;
 }
 
-kj::Promise<void> appendChange(ChangeStore& store, ChangeKey k, Change change) {
-  if (!(co_await store.createOnce(k, change))) {
-    auto previous = co_await store.read(k);
-    KJ_REQUIRE(previous.has_value() && previous->revisions == change.revisions &&
-        previous->claimedHostnames == change.claimedHostnames && previous->deletedNamespaces == change.deletedNamespaces,
-        "change position reused");
-  }
-}
 }  // namespace coworkerd::state
 
 namespace {
@@ -107,7 +99,7 @@ Manifest initial(std::string id, uint64_t revision = 1) {
 
 struct BucketFacts {
   std::map<std::string, std::map<uint64_t, Manifest>> history;
-  std::map<std::string, uint64_t> hints;
+
   std::set<std::string> registrations, deleted;
   std::map<std::string, std::string> content;
   std::map<std::string, uint64_t> ages;
@@ -122,7 +114,7 @@ struct BucketFacts {
 
   void seed(Manifest m) {
     registrations.insert(m.tenantId);
-    hints[m.tenantId] = m.revision;
+
     history[m.tenantId].emplace(m.revision, m);
   }
 };
@@ -195,22 +187,15 @@ struct Storage final: TenantStorage {
     error.setDetail(OVERSIZED_CANDIDATE_DETAIL, kj::heapArray<kj::byte>(0));
     kj::throwFatalException(kj::mv(error));
   }
-  kj::Promise<std::optional<uint64_t>> current(std::string id) override {
-    co_await io.visit(key(ManifestKey{id, {}}));
-    checkBudget(ManifestKey{id, {}});
-    auto it = io.bucket.hints.find(id);
-    if (it == io.bucket.hints.end()) co_return std::nullopt;
-    co_return it->second;
-  }
   kj::Promise<std::optional<StoredManifest>> read(ManifestKey k) override {
     co_await io.visit(key(k));
     auto& history = io.bucket.history[k.tenantId];
-    auto it = history.find(k.revision.value());
+    auto it = history.find(k.revision);
     if (it == history.end()) co_return std::nullopt;
     checkBudget(k);
     auto bytes = useManifestCodec ? encodeManifest(it->second, {}) : bytesOf(it->second);
     StoredManifest stored{it->second, bytes, sha256Hex(bytes)};
-    if (afterReadBytes && *k.revision == 2) afterReadBytes();
+    if (afterReadBytes && k.revision == 2) afterReadBytes();
     co_return stored;
   }
   std::vector<uint64_t> starts;
@@ -240,7 +225,7 @@ struct Storage final: TenantStorage {
     }
     if (includeUnrelatedKeys) {
       page.objects.push_back({key(ManifestKey{"other", 1000})});
-      page.objects.push_back({key(ManifestKey{id, {}})});
+      page.objects.push_back({tenantPrefix(id) + "current"});
     }
     lastPageSize = page.objects.size();
     co_return page;
@@ -323,7 +308,7 @@ struct Storage final: TenantStorage {
   std::vector<std::string> creates;
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {
     creates.push_back(bytes);
-    auto m = useManifestCodec ? decodeManifest(bytes, k.tenantId, k.revision.value(), readLimit)
+    auto m = useManifestCodec ? decodeManifest(bytes, k.tenantId, k.revision, readLimit)
                               : encoded.at(bytes);
     check(k.tenantId == m.tenantId && k.revision == m.revision, "wrong revision key");
     io.deliverLate = [&b = io.bucket, m] { b.history[m.tenantId].emplace(m.revision, m); };
@@ -332,11 +317,6 @@ struct Storage final: TenantStorage {
     if (afterCreate) afterCreate();
     if (std::exchange(bareFalse, false)) co_return CreatedRevision{false, {}};
     co_return CreatedRevision{created, created ? sha256Hex(bytes) : "", !created || std::exchange(bothFlags, false)};
-  }
-  kj::Promise<void> publishCurrent(ManifestKey k) override {
-    io.deliverLate = [&b = io.bucket, k] { b.hints[k.tenantId] = k.revision.value(); };
-    co_await io.visit(key(ManifestKey{k.tenantId, {}}), true);
-    io.bucket.hints[k.tenantId] = k.revision.value();
   }
 };
 
@@ -493,24 +473,19 @@ void reads(kj::WaitScope& wait) {
   for (unsigned i = 1; i <= 5; ++i) b.seed(initial("a", i));
   b.seed(initial("b"));
   Client client(b);
-  b.hints["a"] = 1;
+
   b.history["a"].erase(2);
   b.history["a"].erase(3);
-  check(client.store.read("a").wait(wait)->revision == 5, "trusted stale hint or stopped at gap");
+  check(client.store.read("a").wait(wait)->revision == 5, "stopped at a gap");
   check(client.io.count(key(ManifestKey{"a", 2})) == 0 && client.io.count(key(ManifestKey{"a", 4})) == 0,
       "probed through manifest revisions");
-  check(client.storage.starts == std::vector<uint64_t>{1, 5}, "did not confirm the selected revision");
+  check(client.storage.starts == std::vector<uint64_t>{0, 5}, "did not confirm the selected revision");
   client.storage.starts.clear();
-  b.hints.clear();
+
   client.storage.pageSize = 1;
-  check(client.store.read("a").wait(wait)->revision == 5, "missing hint with pruned history");
+  check(client.store.read("a").wait(wait)->revision == 5, "pruned history");
   check(client.storage.starts == std::vector<uint64_t>{0, 0, 0, 5}, "did not read all listing pages");
   client.storage.pageSize = 100;
-  b.hints["a"] = 8;
-  check(client.store.read("a").wait(wait)->revision == 5, "hint ahead of facts");
-  b.hints["a"] = 3;
-  check(client.store.read("a").wait(wait)->revision == 5, "hint pointing into gap");
-  b.hints.clear();
   b.history["a"].erase(1);
   check(client.store.read("a").wait(wait)->revision == 5, "prefix pruned");
   client.io.before = [](const Step& op) {
@@ -518,7 +493,7 @@ void reads(kj::WaitScope& wait) {
   };
   fails(client.store.read("a"), wait);
   client.io.before = nullptr;
-  b.hints["a"] = 5;
+
   b.history["a"][5].tenantId = "b";
   fails(client.store.read("a"), wait);
   b.history["a"][5].tenantId = "a";
@@ -537,7 +512,7 @@ void replacementDuringRead(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
   b.seed(initial("a", 2));
-  b.hints["a"] = 1;
+
   Client client(b);
   client.io.before = [&](const Step& op) {
     if (op.name == key(ManifestKey{"a", 2})) {
@@ -548,17 +523,17 @@ void replacementDuringRead(kj::WaitScope& wait) {
     }
   };
   auto m = client.store.read("a").wait(wait);
-  check(m->revision == 4 && !m->note && client.storage.starts == std::vector<uint64_t>{1, 2, 4},
+  check(m->revision == 4 && !m->note && client.storage.starts == std::vector<uint64_t>{0, 2, 4},
       "accepted bytes read after a listing without confirming them");
 }
 
-void hintedReadAndDeletion(kj::WaitScope& wait) {
+void listedReadAndDeletion(kj::WaitScope& wait) {
   for (bool deleted: {true, false}) {
     BucketFacts b;
     b.seed(initial("a", 2));
     Client c(b);
     c.storage.afterReadBytes = [&] {
-      check(c.storage.starts.empty(), "listed the hint before the GET");
+      check(c.storage.starts == std::vector<uint64_t>{0}, "did not list before GET");
       if (!deleted) {
         b.seed(initial("a", 3));
         b.seed(initial("a", 4));
@@ -572,8 +547,8 @@ void hintedReadAndDeletion(kj::WaitScope& wait) {
     };
     auto m = c.store.read("a").wait(wait);
     if (deleted) check(!m && b.deleted.contains("a"), "missed a mark after the last list");
-    else check(m && m->revision == 4 && !m->note && c.storage.starts == std::vector<uint64_t>{2, 4},
-        "a pruned and reused hint hid the latest revision");
+    else check(m && m->revision == 4 && !m->note && c.storage.starts == std::vector<uint64_t>{0, 2, 4},
+        "a pruned and reused revision hid the latest revision");
   }
 }
 
@@ -582,45 +557,43 @@ void independentBudgets(kj::WaitScope& wait) {
     BucketFacts b;
     b.seed(initial("a", 2));
     if (successor) b.seed(initial("a", 4));
-    b.hints["a"] = 2;
+
     Client c(b);
     constexpr uint64_t limit = 128;
     c.storage.readLimit = limit;
-    c.storage.lengths[key(ManifestKey{"a", {}})] = limit;
+
     c.storage.lengths[key(ManifestKey{"a", 2})] = limit;
     if (successor) c.storage.lengths[key(ManifestKey{"a", 4})] = limit;
     auto head = c.store.read("a").wait(wait);
-    auto expected = successor ? std::vector<uint64_t>{2, 4} : std::vector<uint64_t>{2};
-    check(head && head->revision == expected.back() && c.storage.starts == expected &&
-        c.io.count(key(ManifestKey{"a", {}})) == 1 && c.io.count(key(ManifestKey{"a", 2})) == 1,
-        "the hint and each revision need their full, independent byte allowance");
+    auto expected = successor ? 4u : 2u;
+    check(head && head->revision == expected && c.storage.starts == std::vector<uint64_t>{0, expected} &&
+        c.io.count(key(ManifestKey{"a", expected})) == 1, "did not read the exact-fit latest revision");
   }
 }
 
 void oversizedCandidates(kj::WaitScope& wait) {
-  for (bool badHint: {false, true}) {
+  {
     BucketFacts b;
     b.seed(initial("a", 2));
     Client c(b);
     b.seed(initial("a", 3));
     b.seed(initial("a", 4));
-    b.hints["a"] = 2;
+
     b.history.at("a").erase(2);
     b.history.at("a").emplace(2, initial("a", 2)).first->second.note = "oversized late create";
     c.storage.readLimit = 128;
     c.storage.lengths[key(ManifestKey{"a", 2})] = 129;
-    if (badHint) c.storage.lengths[key(ManifestKey{"a", {}})] = 129;
+
     c.storage.pageSize = 1;
     auto head = c.store.read("a").wait(wait);
-    auto expected = badHint ? std::vector<uint64_t>{0, 0, 0, 4} : std::vector<uint64_t>{2, 2, 4};
-    check(head && head->revision == 4 && c.storage.starts == expected &&
-        c.io.count(key(ManifestKey{"a", 2})) == (badHint ? 0 : 1), "oversized hint or revision hid a newer head");
+    check(head && head->revision == 4 && c.storage.starts == std::vector<uint64_t>{0, 0, 0, 4} &&
+        !c.io.count(key(ManifestKey{"a", 2})), "oversized old revision hid a newer head");
   }
   for (bool deleted: {false, true}) {
     BucketFacts b;
     b.seed(initial("a", 1));
     b.seed(initial("a", 2));
-    b.hints["a"] = 1;
+
     Client c(b);
     c.storage.readLimit = 128;
     c.storage.lengths[key(ManifestKey{"a", 2})] = 129;
@@ -636,20 +609,20 @@ void oversizedCandidates(kj::WaitScope& wait) {
       check(error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) != kj::none,
           "oversized live head was not a size failure");
     }
-    check(c.storage.starts == std::vector<uint64_t>{1, 2} &&
+    check(c.storage.starts == std::vector<uint64_t>{0, 2} &&
         c.io.steps.back().name == key(TenantIdKey{"a", true}), "failed to confirm oversized head");
   }
-  for (auto name: {key(ManifestKey{"a", {}}), key(ManifestKey{"a", 1})}) {
+  for (auto name: {manifestsPrefix("a"), key(ManifestKey{"a", 2})}) {
     BucketFacts b;
     b.seed(initial("a"));
     b.seed(initial("a", 2));
-    b.hints["a"] = 1;
+
     Client c(b);
     c.io.before = [&](const Step& op) {
       if (op.name == name) failStorage("unavailable");
     };
     auto error = fails(c.store.read("a"), wait);
-    check(isStorageFailure(error) && c.storage.starts.empty(), "ignored an ordinary read error");
+    check(isStorageFailure(error) && c.io.steps.back().name == name, "ignored an ordinary read error");
   }
 }
 
@@ -670,7 +643,7 @@ void listingCycles(kj::WaitScope& wait) {
     } catch (const kj::Exception& ex) {
       failed = isStorageFailure(ex);
     }
-    check(failed && c.storage.cyclePages == 3 && b.changes.empty() && b.hints.at("a") == 1,
+    check(failed && c.storage.cyclePages == 3 && b.changes.empty(),
         "repeated token was consumed or was not a bounded storage failure");
     c.storage.cycleAfter.reset();
     if (duringConfirmation) {
@@ -734,10 +707,10 @@ void prepares(kj::WaitScope& wait) {
       check(b.claims[host].empty(), "claimed before manifest");
     }
     if (op.name == hostnamePrefix(host) && op.write) {
-      check(b.history.at("a").contains(2) && b.hints.at("a") == 1, "claim order");
+      check(b.history.at("a").contains(2), "claim order");
     }
     if (op.name == change) {
-      check(b.hints.at("a") == 2 && b.claims.at(host).at(1).number == "request", "announced too early");
+      check(b.claims.at(host).at(1).number == "request", "announced too early");
     }
   };
   auto result = c.commit("a", deploy).wait(wait);
@@ -835,10 +808,10 @@ void firstRevision(kj::WaitScope& wait) {
       return Revision{initial("a")};
     }, context).wait(wait);
     if (late) {
-      check(std::get<LateRevision>(result).key == ManifestKey{"a", 1} && b.hints.at("a") == 6 &&
-          b.changes.empty() && b.history["a"].contains(1), "published or deleted a late first revision");
+      check(std::get<LateRevision>(result).key == ManifestKey{"a", 1} && b.changes.empty() &&
+          b.history["a"].contains(1), "published or deleted a late first revision");
     } else {
-      check(std::get<Manifest>(result).revision == 1 && b.hints.at("a") == 1 && b.changes.size() == 1,
+      check(std::get<Manifest>(result).revision == 1 && b.changes.size() == 1,
           "incomplete creation was not completed");
     }
   }
@@ -1346,8 +1319,18 @@ void tenantDeletion(kj::WaitScope& wait) {
   fails(admin.commit("default", erase), wait);
   check(system.history.at("default").size() == 1, "deleted the system tenant");
 
+  BucketFacts nearLimit;
+  nearLimit.seed(initial("a", MAX_COUNTER - 2));
+  Client last(nearLimit);
+  check(last.commit("a", append("last")).wait(wait).revision == MAX_COUNTER - 1,
+      "stopped before deletion reserve");
+  fails(last.commit("a", append("overflow")), wait);
+  check(last.storage.exhaustedCounter == "tenant manifest revision exhausted" &&
+      nearLimit.history.at("a").size() == 2, "missing exhaustion or consumed deletion reserve");
+  check(last.commit("a", erase).wait(wait).revision == MAX_COUNTER, "no room for deletion");
+
   BucketFacts b;
-  auto m = initial("a");
+  auto m = initial("a", MAX_COUNTER - 3);
   m.databases["old"] = {{nsId, 1, "active", 1024}, {}};
   b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 8};
   b.seed(m);
@@ -1370,7 +1353,7 @@ void tenantDeletion(kj::WaitScope& wait) {
     r.manifest.databases.at("old").status = "deleting";
     return r;
   }).wait(wait);
-  check(marked.revision == 3 && marked.status == "deleting" &&
+  check(marked.revision == MAX_COUNTER - 1 && marked.status == "deleting" &&
       marked.databases.at("old").status == "deleting", "blocked tenant cleanup");
   // The purge owner has finished its scan. No new work may slip in.
   for (bool database: {false, true}) {
@@ -1391,7 +1374,8 @@ void tenantDeletion(kj::WaitScope& wait) {
   b.deletedNamespaces.insert(nsId);
   std::optional<Publication> attempt;
   auto released = std::get<Manifest>(c.store.removeAfterPurge(b.namespaces.at(nsId), attempt).wait(wait));
-  check(released.status == "deleting" && released.databases.empty(), "blocked release during tenant deletion");
+  check(released.revision == MAX_COUNTER && released.status == "deleting" && released.databases.empty(),
+      "blocked release during tenant deletion");
 }
 
 void refreshRegistrations(kj::WaitScope& wait) {
@@ -1718,8 +1702,8 @@ void deletionDuringRepair(kj::WaitScope& wait) {
 }
 
 void interruptedNamespaceRepair(kj::WaitScope& wait) {
-  enum Cut { OUTSTANDING, DELIVERED, CURRENT, CHANGE, PRUNED };
-  for (auto cut: {OUTSTANDING, DELIVERED, CURRENT, CHANGE, PRUNED}) {
+  enum Cut { OUTSTANDING, DELIVERED, CHANGE, PRUNED };
+  for (auto cut: {OUTSTANDING, DELIVERED, CHANGE, PRUNED}) {
     BucketFacts b;
     b.seed(initial("a"));
     Client c(b);
@@ -1729,9 +1713,9 @@ void interruptedNamespaceRepair(kj::WaitScope& wait) {
     c.storage.afterCreate = [&] { b.deletedNamespaces.insert(nsId); };
     c.io.before = [&](const Step& op) {
       if (!op.write) return;
-      if (cut == CURRENT && op.name == key(ManifestKey{"a", {}})) KJ_FAIL_REQUIRE("current interrupted");
+
       if (cut == CHANGE && op.name == position) KJ_FAIL_REQUIRE("change interrupted");
-      if (cut != CURRENT && cut != CHANGE && op.name == slot) {
+      if (cut != CHANGE && op.name == slot) {
         auto error = storageFailure(kj::Exception::Type::DISCONNECTED, kj::str("correction outstanding"));
         markWriteOutcomeUnknown(error);
         kj::throwFatalException(kj::mv(error));
@@ -1748,9 +1732,9 @@ void interruptedNamespaceRepair(kj::WaitScope& wait) {
     auto late = std::move(c.io.deliverLate);
     check(attempt && attempt->confirmed && history.at(2).workers.at("w").namespaces.size() == 1 &&
         c.storage.creates.size() == 2 && b.changes.empty(), "wrong correction boundary");
-    if (cut == CURRENT || cut == CHANGE) {
-      check(history.contains(3) && b.hints.at("a") == (cut == CURRENT ? 1 : 3), "wrong publication boundary");
-      if (cut == CHANGE) late();  // Slot exists when the retry tries to publish the entry.
+    if (cut == CHANGE) {
+      check(history.contains(3), "wrong publication boundary");
+      late();  // Slot exists when the retry tries to publish the entry.
     } else {
       check(isWriteOutcomeUnknown(error) && !history.contains(3), "repair was not outstanding");
       if (cut != OUTSTANDING) late();
@@ -1778,7 +1762,7 @@ void interruptedNamespaceRepair(kj::WaitScope& wait) {
         b.computations == 2 && c.storage.creates.size() == (cut == OUTSTANDING ? 3 : 2) &&
         c.storage.creates.at(1) == c.storage.creates.back() &&
         history.rbegin()->first == 3 && history.at(3).workers.at("w").namespaces.empty() &&
-        b.hints.at("a") == 3 && b.changes.size() == 1 && b.changes.at(position).revisions.at("a") == 3,
+        b.changes.size() == 1 && b.changes.at(position).revisions.at("a") == 3,
         "changed correction bytes, lost publication, or reported the edit as successful");
   }
 }
@@ -1877,7 +1861,7 @@ void budgets(kj::WaitScope& wait) {
     encodeTenantWrite(system, {});
     throw std::runtime_error("tool accepted deletion of the system tenant");
   } catch (const kj::Exception&) {}
-  auto last = initial("a", UINT64_MAX);
+  auto last = initial("a", MAX_COUNTER);
   try {
     encodeTenantWrite(last, {});
     throw std::runtime_error("deletion revision wrapped around");
@@ -2093,7 +2077,7 @@ void loweredDeletionBudget(kj::WaitScope& wait) {
   expected.writer = result.writer;
   expected.computation = result.computation;
   check(result == expected && c.storage.creates.size() == 1 && c.storage.creates[0].size() == 8192 &&
-      b.hints.at("a") == 10 && b.changes.size() == 1, "mark compacted or not published");
+      b.changes.size() == 1, "mark compacted or not published");
   Client restarted(b, secondId, 4096);
   restarted.storage.useManifestCodec = true;
   restarted.storage.readLimit = 8192;
@@ -2304,7 +2288,7 @@ void conflicts(kj::WaitScope& wait) {
     }).wait(wait);
     check(calls == (ours ? 1 : 2) && m.revision == calls + 1 &&
         m.note == (ours ? "x" : "winnerx"), "lost response confused with conflict");
-    check(facts.hints.at("a") == m.revision && facts.changes.size() == 1, "unfinished publication");
+    check(facts.changes.size() == 1, "unfinished publication");
   }
   BucketFacts uncertain;
   uncertain.seed(initial("a"));
@@ -2318,7 +2302,7 @@ void conflicts(kj::WaitScope& wait) {
     return append("x")(base);
   }), wait);
   check(isWriteOutcomeUnknown(error) && calls == 1 && uncertain.changes.empty() &&
-      writer.storage.starts == std::vector<uint64_t>{1, 2}, "unresolved create was replayed or misclassified");
+      writer.storage.starts == std::vector<uint64_t>{0, 1, 2}, "unresolved create was replayed or misclassified");
 }
 
 void delayedClaims(kj::WaitScope& wait) {
@@ -2348,7 +2332,7 @@ void delayedClaims(kj::WaitScope& wait) {
           "rejected the same pair completed by a peer");
     } else {
       fails(kj::mv(request), wait);
-      check(b.hints.at("a") == 4 && b.history.at("a").at(4).hostnames.at(host) == HostnamePair{"new", 2} &&
+      check(b.history.at("a").at(4).hostnames.at(host) == HostnamePair{"new", 2} &&
           c.io.count(key(HostnameKey{host, {}})) == 0 && b.changes.at(key(ChangeKey{writerId, 1})).claimedHostnames.empty(),
           "historical success replaced or announced as current");
     }
@@ -2604,8 +2588,8 @@ void claimRaces(kj::WaitScope& wait) {
     auto& latest = b.history["a"].rbegin()->second;
     check(latest.hostnames.empty() && b.claims[host].size() == 1, "retained a losing pair");
     if (winBeforeRead) check(latest.revision == 1 && b.content.empty(), "did not preflight owner");
-    else check(latest.revision == 4 && latest.note == "later" && b.hints["a"] == 4 &&
-        b.changes.size() == 1 && b.changes.begin()->second.claimedHostnames.empty(), "rollback overwrote unrelated changes");
+    else check(latest.revision == 4 && latest.note == "later" && b.changes.size() == 1 &&
+        b.changes.begin()->second.claimedHostnames.empty(), "rollback overwrote unrelated changes");
   }
   {
     BucketFacts b;
@@ -2653,7 +2637,7 @@ kj::Promise<Manifest> erase(Client& c) {
   c.io.bucket.deleted.insert("a");
   co_await c.io.visit(tenantPrefix("a"), true);
   c.io.bucket.history.erase("a");
-  c.io.bucket.hints.erase("a");
+
   co_return m;
 }
 
@@ -2680,7 +2664,7 @@ void createAfterPurge(kj::WaitScope& wait, bool extraKeys) {
   }
   check(other.commit("a", append("winner")).wait(wait).revision == 2 &&
       erase(other).wait(wait).revision == 3 && b.deleted.contains("a") &&
-      !b.history.contains("a") && !b.hints.contains("a"), "missing competing commit or purge");
+      !b.history.contains("a"), "missing competing commit or purge");
   auto changes = b.changes.size();
   // Exercise both a truly empty final page and one with no successors
   // after the unrelated keys are filtered out.
@@ -2690,13 +2674,13 @@ void createAfterPurge(kj::WaitScope& wait, bool extraKeys) {
   auto error = fails(kj::mv(add), wait);
   auto& history = b.history.at("a");
   check(history.size() == 1 && history.at(2).hostnames.at(host) == HostnamePair{"late", 1} &&
-      slow.storage.starts == std::vector<uint64_t>{1, 2} &&
+      slow.storage.starts == std::vector<uint64_t>{0, 1, 2} &&
       slow.storage.lastPageSize == (extraKeys ? 2u : 0u) &&
       slow.io.steps.back().name == key(TenantIdKey{"a", true}) &&
       attempt && !attempt->confirmed && !isWriteOutcomeUnknown(error),
       "late create did not fail at the mark after the empty listing");
-  check(b.claims[host].empty() && slow.claims.published.empty() && !b.hints.contains("a") &&
-      b.changes.size() == changes && !other.store.read("a").wait(wait), "published after tenant deletion");
+  check(b.claims[host].empty() && slow.claims.published.empty() && b.changes.size() == changes &&
+      !other.store.read("a").wait(wait), "published after tenant deletion");
 }
 
 size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "", bool sleeping = false) {
@@ -2788,7 +2772,7 @@ size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "",
 // let the original PUT reach the bucket. Neither missing bytes nor an
 // already occupied key can by themselves decide whether to rerun Edit.
 void retries(kj::WaitScope& wait) {
-  for (auto target: {key(ManifestKey{"a", 2}), hostnamePrefix(host), key(ManifestKey{"a", {}}),
+  for (auto target: {key(ManifestKey{"a", 2}), hostnamePrefix(host),
            key(ChangeKey{writerId, 1})}) {
     for (size_t delay = 0;; ++delay) {
       BucketFacts b;
@@ -2825,7 +2809,7 @@ void retries(kj::WaitScope& wait) {
       check(attempt->confirmed && b.computations == 1 && attempt->bytes == bytes &&
           Storage::bytesOf(b.history.at("a").at(2)) == bytes, "retried with different bytes");
       check(calls == 1 && done.writer == writer && done.revision == 2 && b.history.at("a").size() == 2 &&
-          b.hints.at("a") == 2 && b.changes.size() == 1 && b.claims.at(host).size() == 1 &&
+          b.changes.size() == 1 && b.claims.at(host).size() == 1 &&
           b.changes.at(key(ChangeKey{writerId, 1})).claimedHostnames == std::vector<std::string>{host},
           "retry changed committed identity or repeated mutation");
       if (delay >= steps) break;
@@ -3006,16 +2990,16 @@ void lateCreates(kj::WaitScope& wait) {
       return deploy(m);
     }, attempt).wait(wait);
     if (order == SUCCESSOR) {
-      check(std::get<Manifest>(outcome).revision == 2 && history.contains(2) && b.hints.at("a") == 3 &&
-          b.changes.size() == 1, "rejected one successor after pruning the predecessor");
+      check(std::get<Manifest>(outcome).revision == 2 && history.contains(2) && b.changes.size() == 1,
+          "rejected one successor after pruning the predecessor");
       continue;
     }
     check(std::get<LateRevision>(outcome).key == ManifestKey{"a", 2} &&
-        c.storage.starts == std::vector<uint64_t>{1, 2, 2}, "did not check the second successor page");
-    check(calls == 1 && history.contains(2) && b.claims[host].empty() && b.changes.empty() &&
-        b.hints.at("a") == 4, "published or deleted after failed confirmation");
+        c.storage.starts == std::vector<uint64_t>{0, 1, 2, 2}, "did not check the second successor page");
+    check(calls == 1 && history.contains(2) && b.claims[host].empty() && b.changes.empty(),
+        "published or deleted after failed confirmation");
     if (order == REPLACED_CHILD) check(history.at(2).note == "replacement", "deleted a replacement");
-    check(c.store.read("a").wait(wait)->revision == b.hints.at("a"), "late create became current");
+    check(c.store.read("a").wait(wait)->revision == 4, "late create became current");
   }
 }
 
@@ -3030,9 +3014,9 @@ void confirmationRaces(kj::WaitScope& wait) {
         b.seed(initial("a", 2));
         b.deleted.insert("a");
         b.history.erase("a");
-        b.hints.erase("a");
+
       }
-      if (markAfterListing && op.name == key(TenantIdKey{"a", true}) && c.storage.starts.size() == 2) {
+      if (markAfterListing && op.name == key(TenantIdKey{"a", true}) && c.storage.starts.size() == 3) {
         b.deleted.insert("a");
       }
     };
@@ -3048,9 +3032,8 @@ void confirmationRaces(kj::WaitScope& wait) {
       c.storage.afterCreate = nullptr;
     }
     fails(c.store.commit("a", deploy, attempt), wait);
-    check(b.deleted.contains("a") && c.storage.starts == std::vector<uint64_t>{1, 2} &&
-        !attempt->confirmed && b.claims[host].empty() && b.changes.empty() &&
-        b.hints["a"] < 2, "published a late create despite permanent deletion");
+    check(b.deleted.contains("a") && c.storage.starts == std::vector<uint64_t>{0, 1, 2} &&
+        !attempt->confirmed && b.claims[host].empty() && b.changes.empty(), "published a late create despite permanent deletion");
   }
   BucketFacts b;
   b.seed(initial("a"));
@@ -3069,8 +3052,8 @@ void confirmationRaces(kj::WaitScope& wait) {
     check(++calls == 1, "recomputed after reading different bytes below retained history");
     return append("x")(base);
   }, attempt).wait(wait);
-  check(std::holds_alternative<LateRevision>(result) && c.storage.starts == std::vector<uint64_t>{1, 2, 2} &&
-      b.hints.at("a") == 4 && b.changes.empty(), "missed a second page after reading back other bytes");
+  check(std::holds_alternative<LateRevision>(result) && c.storage.starts == std::vector<uint64_t>{0, 1, 2, 2} &&
+      b.changes.empty(), "missed a second page after reading back other bytes");
 }
 
 void oversizedFailures(kj::WaitScope& wait) {
@@ -3080,14 +3063,14 @@ void oversizedFailures(kj::WaitScope& wait) {
     if (!mark) {
       b.seed(initial("a", 3));
       b.seed(initial("a", 4));
-      b.hints["a"] = 2;
+
     }
     Client c(b);
     c.storage.lengths[key(ManifestKey{"a", 2})] = c.storage.readLimit + 1;
     c.storage.pageSize = 1;
     auto target = mark ? key(TenantIdKey{"a", true}) : manifestsPrefix("a");
     c.io.before = [&](const Step& op) {
-      if (op.name == target && c.storage.starts.size() == 1) failStorage("confirmation unavailable");
+      if (op.name == target && c.storage.starts.size() == (mark ? 2 : 1)) failStorage("confirmation unavailable");
     };
     auto error = fails(c.store.read("a"), wait);
     check(isStorageFailure(error) && error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) == kj::none &&
@@ -3111,14 +3094,14 @@ void oversizedFailures(kj::WaitScope& wait) {
   for (unsigned retry = 0; retry < 2; ++retry) {
     auto error = fails(c.store.commit("a", edit, attempt), wait);
     check(isWriteOutcomeUnknown(error) && attempt && !attempt->confirmed && edits == 1 &&
-        b.history.at("a").size() == 2 && b.changes.empty() && b.hints.at("a") == 1,
+        b.history.at("a").size() == 2 && b.changes.empty(),
         "an oversized read-back settled an unanswered create");
   }
   c.storage.lengths.clear();
-  c.storage.lengths[key(ManifestKey{"a", {}})] = c.storage.readLimit + 1;
+
   auto result = c.store.commit("a", edit, attempt).wait(wait);
-  check(edits == 1 && std::get<Manifest>(result).note == "x" && b.changes.size() == 1 &&
-      b.hints.at("a") == 2, "could not finish publication with an oversized hint");
+  check(edits == 1 && std::get<Manifest>(result).note == "x" && b.changes.size() == 1,
+      "could not finish publication after read budget recovery");
 }
 
 void uncertainConflict(kj::WaitScope& wait) {
@@ -3144,8 +3127,7 @@ void uncertainConflict(kj::WaitScope& wait) {
       return append("x")(base);
     }, attempt), wait);
     check(isWriteOutcomeUnknown(error) && boundary && edits == 1 && attempt && !attempt->confirmed &&
-        b.changes.empty() && b.hints.at("a") == 1 &&
-        std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
+        b.changes.empty() && std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
         "uncertain position or mark was treated as a conflict");
   }
 }
@@ -3178,7 +3160,7 @@ void delayedBetweenReads(kj::WaitScope& wait) {
       if (delivery == PURGED) {
         b.deleted.insert("a");
         b.history.erase("a");
-        b.hints.erase("a");
+
       }
       if (delivery == UNAVAILABLE) failStorage("second read-back unavailable");
     };
@@ -3270,8 +3252,8 @@ void bareCreateResult(kj::WaitScope& wait) {
         check(boundary && ops.size() == boundary + 4 && ops[boundary].name == slot &&
             ops[boundary + 1].name == manifestsPrefix("a") && ops[boundary + 2].name == manifestsPrefix("a") &&
             ops[boundary + 3].name == mark && edits == 1 && attempt && attempt->confirmed == correction &&
-            history.contains(revision) == (reply != MISSING) && b.hints.at("a") == revision + 2 &&
-            b.computations == revision - 1 && b.changes.empty() && b.claims[host].empty(),
+            history.contains(revision) == (reply != MISSING) && b.computations == revision - 1 &&
+                b.changes.empty() && b.claims[host].empty(),
             "uncertain create bypassed read-back, position, or deletion");
       }
     }
@@ -3286,7 +3268,7 @@ void contradictoryCreate(kj::WaitScope& wait) {
   std::optional<Publication> attempt;
   auto error = fails(c.store.commit("a", append("x"), attempt), wait);
   check(isStorageFailure(error) && isWriteOutcomeUnknown(error) && attempt && !attempt->confirmed &&
-      b.changes.empty() && b.hints.at("a") == 1, "trusted conflicting create results");
+      b.changes.empty(), "trusted conflicting create results");
   c.storage.bothFlags = false;
   auto result = c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt).wait(wait);
   check(std::get<Manifest>(result).note == "x" && b.computations == 1, "lost the ambiguous proposal");
@@ -3371,8 +3353,7 @@ void rejectedCreates(kj::WaitScope& wait) {
               ops[boundary + 3].name == mark, "rejected retry skipped read-back, a successor page or deletion");
         }
         if (retry || marked) {
-          check(edits == 1 && b.changes.empty() && b.hints.at("a") == 4 &&
-              std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
+          check(edits == 1 && b.changes.empty() && std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
               "recomputed or published after an uncertain or deleted create");
         }
       }
@@ -3406,7 +3387,7 @@ void conflictingSignals(kj::WaitScope& wait) {
     }, attempt).wait(wait);
     if (pruned) {
       check(std::get<LateRevision>(result).key == ManifestKey{"a", 2} &&
-          c.storage.starts == std::vector<uint64_t>{1, 2, 2} && b.changes.empty() && b.hints.at("a") == 4,
+          c.storage.starts == std::vector<uint64_t>{0, 1, 2, 2} && b.changes.empty(),
           "missing read-back skipped position check");
       check(c.store.read("a").wait(wait)->revision == 4, "could not reread current state");
     } else {
@@ -3456,8 +3437,8 @@ void readBackPosition(kj::WaitScope& wait) {
       }, attempt).wait(wait);
       if (successors == 2) {
         check(std::holds_alternative<LateRevision>(result) && edits == 1 &&
-            c.storage.starts == std::vector<uint64_t>{1, 2, 2} && b.changes.empty() && b.hints.at("a") == 4 &&
-            std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
+            c.storage.starts == std::vector<uint64_t>{0, 1, 2, 2} && b.changes.empty() &&
+                std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
             "read-back below retained history caused another write");
       } else {
         auto& m = std::get<Manifest>(result);
@@ -3480,7 +3461,7 @@ void retryAfterSuccessor(kj::WaitScope& wait) {
     return append("x")(m);
   };
   writer.io.before = [&](auto& op) {
-    if (op.write && op.name == key(ManifestKey{"a", {}})) KJ_FAIL_REQUIRE("interrupted publication");
+    if (op.write && op.name == key(ChangeKey{writerId, 1})) KJ_FAIL_REQUIRE("interrupted publication");
   };
   fails(writer.store.commit("a", edit, attempt), wait);
   check(b.history.at("a").at(2).note == "x" && b.changes.empty(), "wrong interruption point");
@@ -3488,8 +3469,7 @@ void retryAfterSuccessor(kj::WaitScope& wait) {
   other.commit("a", append("y")).wait(wait);
   b.history.at("a").erase(1);
   auto restored = std::get<Manifest>(writer.store.commit("a", edit, attempt).wait(wait));
-  check(edits == 1 && restored.revision == 2 && b.hints.at("a") == 3 &&
-      b.history.at("a").size() == 2 && b.history.at("a").at(3).note == "xy" &&
+  check(edits == 1 && restored.revision == 2 && b.history.at("a").size() == 2 && b.history.at("a").at(3).note == "xy" &&
       b.changes.at(key(ChangeKey{writerId, 1})).revisions.at("a") == 2, "retry rewound a successor");
 }
 
@@ -3523,8 +3503,7 @@ void stopAtEveryOperation(kj::WaitScope& wait) {
           b.namespaces.contains(nsId) && b.content.size() == 3, "torn revision");
     }
     if (!at.write || !writer.io.deliverLate) continue;
-    if (at.name == key(ManifestKey{"a", 2}) || at.name == hostnamePrefix(host) ||
-        at.name == key(ManifestKey{"a", {}})) {
+    if (at.name == key(ManifestKey{"a", 2}) || at.name == hostnamePrefix(host)) {
       delayed.insert(at.name);
       auto winner = restarted.commit("a", append("later")).wait(wait);
       writer.io.deliverLate();
@@ -3535,7 +3514,7 @@ void stopAtEveryOperation(kj::WaitScope& wait) {
       }
     }
   }
-  check(delayed.size() == 3, "missed a late request");
+  check(delayed.size() == 2, "missed a late request");
 }
 }  // namespace
 
@@ -3548,7 +3527,7 @@ int main() {
   rejectedCreates(wait);
   reads(wait);
   replacementDuringRead(wait);
-  hintedReadAndDeletion(wait);
+  listedReadAndDeletion(wait);
   pages(wait);
   independentBudgets(wait);
   oversizedCandidates(wait);

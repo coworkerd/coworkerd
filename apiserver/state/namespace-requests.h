@@ -44,7 +44,7 @@ kj::Promise<ApiAnswer> createTenantDatabase(BucketWriter<Objects>& writer, Calle
             std::to_string(count) + ", limit " + std::to_string(base.quotas.durableObjectNamespaces));
         failConflict("database quota exceeded");
       }
-      KJ_REQUIRE(base.revision < UINT64_MAX, "no next tenant revision");
+      KJ_REQUIRE(base.revision < state::MAX_COUNTER, "tenant manifest revision exhausted");
       auto& db = edit.manifest.databases[name];
       db.id = state::randomNamespaceId();
       db.createdRevision = base.revision + 1;

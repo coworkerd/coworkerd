@@ -58,13 +58,12 @@ std::string text(Json::Reader object, const char* name) {
   return {string.begin(), string.size()};
 }
 
-uint64_t timestamp(Json::Reader object, const char* name) {
-  auto digits = text(object, name);
-  uint64_t value;
-  auto end = digits.data() + digits.size();
-  auto result = std::from_chars(digits.data(), end, value);
-  KJ_REQUIRE(result.ec == std::errc{} && result.ptr == end, "invalid credential time");
-  return value;
+uint64_t timestamp(Json::Reader object, const state::NumberTokens& tokens, const char* name) {
+  auto value = json::field(object, name);
+  KJ_REQUIRE(value.isNumber(), "missing credential time");
+  auto time = state::exactInteger(tokens(value));
+  KJ_REQUIRE(time.has_value(), "invalid credential time");
+  return *time;
 }
 
 std::string identity(const std::string& tenantId, const std::string& keyId) {
@@ -121,9 +120,10 @@ std::optional<T> decode(std::string_view bytes, std::initializer_list<std::strin
       if (std::ranges::find(defined, name) != defined.end() && !names.insert(name).second) return std::nullopt;
     }
     auto version = json::field(object, "format");
-    if (!version.isNumber() || state::exactInteger(state::NumberTokens(bytes, object)(version)) != 1)
+    state::NumberTokens tokens(bytes, object);
+    if (!version.isNumber() || state::exactInteger(tokens(version)) != 1)
       return std::nullopt;
-    auto result = read(object);
+    auto result = read(object, tokens);
     if (!tenant(result.tenantId) || !hex(result.keyId, 16)) return std::nullopt;
     return result;
   } catch (const kj::Exception&) {
@@ -158,8 +158,8 @@ std::string encodeCredential(const Credential& record) {
   KJ_REQUIRE(valid(record), "invalid credential");
   auto bytes = identity(record.tenantId, record.keyId) +
       ",\"scope\":\"" + record.scope + "\",\"secretHash\":\"" + record.secretHash + "\",\"description\":\"";
-  auto tail = "\",\"createdUnixMs\":\"" + std::to_string(record.createdUnixMs) +
-      "\",\"expiresUnixMs\":\"" + std::to_string(record.expiresUnixMs) + "\"}";
+  auto tail = "\",\"createdAtUnixMs\":" + std::to_string(record.createdUnixMs) +
+      ",\"expiresAtUnixMs\":" + std::to_string(record.expiresUnixMs) + "}";
   // Check the actual escaped representation before the conditional create.
   // Append in chunks to bound temporary space on a rejected request.
   std::string_view remaining = record.description;
@@ -175,10 +175,10 @@ std::string encodeCredential(const Credential& record) {
 
 std::optional<Credential> decodeCredential(std::string_view bytes) {
   return decode<Credential>(bytes, {"format", "tenantId", "keyId", "scope", "secretHash", "description",
-      "createdUnixMs", "expiresUnixMs"}, [](Json::Reader object) {
+      "createdAtUnixMs", "expiresAtUnixMs"}, [](Json::Reader object, const state::NumberTokens& tokens) {
     Credential record{text(object, "tenantId"), text(object, "keyId"), text(object, "scope"),
-        text(object, "secretHash"), text(object, "description"), timestamp(object, "createdUnixMs"),
-        timestamp(object, "expiresUnixMs")};
+        text(object, "secretHash"), text(object, "description"), timestamp(object, tokens, "createdAtUnixMs"),
+        timestamp(object, tokens, "expiresAtUnixMs")};
     KJ_REQUIRE(valid(record), "invalid credential");
     return record;
   });
@@ -186,12 +186,13 @@ std::optional<Credential> decodeCredential(std::string_view bytes) {
 
 std::string encodeRevocation(const Revocation& mark) {
   return identity(mark.tenantId, mark.keyId) +
-      ",\"revokedUnixMs\":\"" + std::to_string(mark.revokedUnixMs) + "\"}";
+      ",\"revokedAtUnixMs\":" + std::to_string(mark.revokedUnixMs) + "}";
 }
 
 std::optional<Revocation> decodeRevocation(std::string_view bytes) {
-  return decode<Revocation>(bytes, {"format", "tenantId", "keyId", "revokedUnixMs"}, [](Json::Reader object) {
-    return Revocation{text(object, "tenantId"), text(object, "keyId"), timestamp(object, "revokedUnixMs")};
+  return decode<Revocation>(bytes, {"format", "tenantId", "keyId", "revokedAtUnixMs"},
+      [](Json::Reader object, const state::NumberTokens& tokens) {
+    return Revocation{text(object, "tenantId"), text(object, "keyId"), timestamp(object, tokens, "revokedAtUnixMs")};
   });
 }
 

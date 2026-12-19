@@ -31,7 +31,7 @@ kj::Exception failed(kj::WaitScope& wait, kj::Promise<T> request,
 const std::string db(64, 'a'), cls(64, 'b'), other(64, 'c');
 const auto reg = key(NamespaceKey{db, false}), mark = key(NamespaceKey{db, true});
 const auto prefix = dataPrefix(db);
-const auto directory = key(ManifestKey{"a", {}});
+const std::string obsoleteHint = "tenants/a/current";
 const auto dead = key(TenantIdKey{"a", true});
 const std::string writer(16, 'd'), notices(16, 'e');
 const Record database{db, "a", Record::DATABASE, 1024, 5};
@@ -52,7 +52,7 @@ struct Objects final: MarkerStore, ChangeStore {
   std::function<void(std::string)> beforeCreate, afterPut;
   bool failReadBack = false, fenceAfterMark = false;
   bool lostFirst = false, ambiguousFirst = false, holdRegistration = false, cycle = false;
-  uint64_t date = 5000, failHint = 0;
+  uint64_t date = 5000, failPublication = 0;
   bool loseRevision = false;
   kj::Promise<void>* publishing = nullptr;
   kj::Promise<void>* checkingFeatures = nullptr;
@@ -78,6 +78,7 @@ struct Objects final: MarkerStore, ChangeStore {
   }
 
   kj::Promise<bool> createOnce(ChangeKey k, Change change) override {
+    checkPublication(change);
     if (!change.claimedHostnames.empty()) events.push_back("change " + key(k));
     auto inserted = changes.emplace(key(k), change).second;
     if (!change.revisions.empty()) {
@@ -210,6 +211,7 @@ struct Objects final: MarkerStore, ChangeStore {
     events.push_back("write " + k);
     if (ambiguousFirst && k == key(ManifestKey{"a", 1})) co_return CreateResult{false, 409};
     if (beforeCreate) beforeCreate(k);
+    if (failPublication && k.starts_with(changesPrefix())) checkPublication(decodeChange(bytes).value());
     bool inserted = data.emplace(k, bytes).second;
     if (afterCreate) afterCreate(k);
     if (publishing && k.starts_with(changesPrefix())) co_await *std::exchange(publishing, nullptr);
@@ -220,9 +222,11 @@ struct Objects final: MarkerStore, ChangeStore {
     }
     co_return CreateResult{inserted, inserted ? 200u : 412u};
   }
-  kj::Promise<ObjectResponse> put(std::string k, std::string bytes) {
-    if (failHint && k == directory && decodeCurrentHint(CurrentHint::TENANT, bytes) == failHint)
+  void checkPublication(const Change& change) {
+    if (failPublication && change.revisions == Cursor{{"a", failPublication}})
       failStorage("interrupted publication");
+  }
+  kj::Promise<ObjectResponse> put(std::string k, std::string bytes) {
     data[k] = std::move(bytes);
     if (afterPut) afterPut(k);
     co_return ObjectResponse{200, {}};

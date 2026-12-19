@@ -155,8 +155,8 @@ test('outbound tenant records persist, validate and expose only authorized confi
   await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
     '--tenant', 'default', '--manifest', manifest, '--no-trial'],
     { env: { ...env, COWORKERD_CONFIG: config }, timeout: 5000, killSignal: 'SIGKILL' });
-  objects.set(`members/fixture/${'1'.padStart(20, '0')}`, Buffer.from(JSON.stringify({
-    nodeId: 'fixture', epoch: '1', instance: 'fixture-instance', state: 'active',
+  objects.set(`members/fixture/${'1'.padStart(10, '0')}`, Buffer.from(JSON.stringify({
+    nodeId: 'fixture', epoch: 1, instance: 'fixture-instance', state: 'active',
     address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(),
     durableProcesses: 0, peerCapabilities: '0', interNodeGeneration: 0,
   })));
@@ -277,7 +277,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
     '--tenant', 'default', '--worker', 'helper'], { env, timeout: 5000, killSignal: 'SIGKILL' });
   port = await start();
   assert.equal(ok(await request('tenants/default/workers/helper')).activeVersion, null);
-  const revision = JSON.parse(removal.stdout).revision.padStart(20, '0');
+  const revision = JSON.parse(removal.stdout).revision.padStart(10, '0');
   const removed = JSON.parse(objects.get('tenants/default/manifest/' + revision));
   assert.ok(Number(removed.updatedAtUnixMs) >= before.tenant.updatedAtUnixMs);
   assert.deepEqual(ok(await request('tenants/default')).tenant,

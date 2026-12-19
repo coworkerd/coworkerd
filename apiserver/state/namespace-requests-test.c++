@@ -34,7 +34,6 @@ struct Request {
   ChangeKey receipt(const ApiAnswer& answer, uint64_t revision) {
     check(answer.status == 200 && answer.body.contains(R"("revision":")" + std::to_string(revision) + '"') &&
         !answer.body.contains("tenantIndexRevision"), "missing namespace release revision");
-    check(decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == revision, "missing release hint");
     for (auto& [k, v]: o.data) {
       if (!k.starts_with(changesPrefix())) continue;
       auto entry = decodeChange(v);
@@ -216,11 +215,10 @@ void interrupted(kj::WaitScope& wait) {
     r.receipt(r.remove(), 3);
     check(o.uploads.empty() && !o.data.contains(prefix + "data"), "incomplete purge retry");
   }
-  for (bool hint: {false, true}) {
+  {
     Request r(wait);
     auto release = key(ManifestKey{"a", 3});
-    if (hint) r.o.failHint = 3;
-    else r.o.beforeCreate = [&](auto k) {
+    r.o.beforeCreate = [&](auto k) {
       if (k.starts_with(changesPrefix()) && r.o.data.contains(release)) failStorage("unpublished release");
     };
     auto answer = r.remove();
@@ -235,7 +233,7 @@ void reuse(kj::WaitScope& wait) {
   auto& o = r.o;
   // Another writer finishes the purge and releases the name while this
   // request is waiting for the original id's registration. Its subsequent
-  // create has lost the hint and change. Repair that verified winner.
+  // create has lost the change notification. Repair that verified winner.
   bool replaced = false;
   o.beforeRead = [&](auto k) {
     if (k != reg || std::exchange(replaced, true)) return;

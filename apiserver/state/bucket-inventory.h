@@ -18,22 +18,9 @@
 
 namespace coworkerd::control {
 
-// Keep the evidence independently of node membership through retention.
-// Only a verified guarantee covering every acknowledged write allows the
-// ordered case. Otherwise supply the durable acknowledged total.
-struct LegacyUsageProof {
-  struct OrderedPublication {};
-  state::HourlyUsageKey key;
-  std::string tenant;
-  std::variant<std::monostate, OrderedPublication, UsageCounts> evidence;
-};
-
 // One source per inventory operation. Discard it on failure. The reader
 // supplies §5 reads and each maintenance job owns its inner scans. Bind
 // TenantStorage, TenantMaintenanceStorage and hourly usage to the same bucket.
-// Keep unprovenUsage marks and visitor sums in the same request-local
-// result. Discard both on any failed page. A mark without a sum means
-// unavailable. A mark with a sum means the proven total is incomplete.
 template <typename Storage, typename Reader = TenantStore, typename Jobs = TenantMaintenance>
 class BucketInventory final: public InventorySource {
 public:
@@ -45,7 +32,7 @@ public:
   // After selection, one node can span batches. Its provisional output
   // needs one slot per tenant-hour in range on that node (24 per tenant
   // for 24 hours of continuous use). Keep one node page, one key page
-  // or reread, one proof and the listing histories. Release the raw
+  // or reread and the listing histories. Release the raw
   // scan before listing retention markers.
   BucketInventory(Storage& storage, Reader& reader, Jobs& jobs, size_t usageSlots = 65536)
       : storage(storage), reader(reader), jobs(jobs), usageSlots(usageSlots) {}
@@ -151,42 +138,10 @@ private:
     nextBatch = batch.deferred;
     progress.advance(nextBatch);
 
-    // One exact reread can resolve several tenants. Preserve unresolved
-    // conflicts until we know which hours survived the last reread.
-    for (auto& [name, hour]: batch.selected) {
-      if (std::none_of(hour.tenants.begin(), hour.tenants.end(), [](const auto& entry) {
-        return entry.second.conflict && !entry.second.revision;
-      })) continue;
-      auto exact = co_await state::readLegacyHour(storage.usageObjects(), hour.key);
-      if (!exact) continue;
-      for (auto& [tenant, best]: hour.tenants) {
-        if (!best.conflict || best.revision) continue;
-        auto found = exact->tenants.find(tenant);
-        if (found != exact->tenants.end()) {
-          best.counts = found->second;
-          best.time = exact->updatedAtUnixMs;
-          best.conflict = false;
-        }
-      }
-    }
-
-    // Proof lookups can themselves cross a sweep. Collect them before
-    // checking retention. Missing proof matters only for a retained hour.
-    for (auto& [name, hour]: batch.selected) {
-      for (auto& [tenant, best]: hour.tenants) {
-        if (best.revision || best.conflict) continue;
-        auto proof = co_await storage.legacyProof(hour.key, tenant);
-        if (!proof || proof->key != hour.key || proof->tenant != tenant) continue;
-        auto total = std::get_if<UsageCounts>(&proof->evidence);
-        best.proven = std::holds_alternative<LegacyUsageProof::OrderedPublication>(proof->evidence) ||
-            (total && UsageBatch::same(*total, best.counts));
-      }
-    }
-
     // In key order only the last node can continue into the next
     // batch. Carry its observations, including unresolved shares. They
     // already spent their read budgets, so merge only after all rereads.
-    if (!pending.empty() && nextBatch.starts_with(state::usagePrefix(pending.begin()->second.key.nodeId))) {
+    if (!pending.empty() && nextBatch.starts_with(state::usageRetentionPrefix(pending.begin()->second.key.nodeId))) {
       // A middle batch on the same node. Move just the new hours.
       pending.merge(batch.selected);
       requireStorage(batch.selected.empty(), "repeated usage selection");
@@ -196,7 +151,7 @@ private:
     requireStorage(pending.empty(), "repeated usage selection");
     if (!nextBatch.empty()) {
       const auto& last = batch.selected.rbegin()->second.key;
-      auto prefix = state::usagePrefix(last.nodeId);
+      auto prefix = state::usageRetentionPrefix(last.nodeId);
       if (nextBatch.starts_with(prefix)) {
         for (auto it = batch.selected.lower_bound(prefix); it != batch.selected.end();)
           pending.insert(batch.selected.extract(it++));
@@ -210,20 +165,13 @@ private:
         cutoff = co_await retention.read(node);
         if (answer) answer->bound(node, cutoff);
       }
-      hour.expired = hour.key.hour < cutoff;
+      hour.expired = hour.key.firstHour < cutoff;
     }
-    // No unproven marks escape a page whose last retention read failed.
     for (const auto& [name, hour]: batch.selected) {
       if (hour.expired) continue;
-      NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
+      NodeUsageHour resolved{hour.key.nodeId, hour.key.firstHour, 0, {}};
       for (const auto& [tenant, best]: hour.tenants) {
-        requireStorage(!best.revision || !best.conflict, "missing or conflicting usage revision");
-        if (!best.revision && !best.proven) {
-          if (answer) answer->unproven(hour.key.hour, tenant);
-          else storage.unprovenUsage(hour.key, tenant);
-          continue;
-        }
-        resolved.updatedAtUnixMs = std::max(resolved.updatedAtUnixMs, best.time);
+        requireStorage(!best.conflict, "missing or conflicting usage revision");
         resolved.tenants.emplace(tenant, best.counts);
       }
       if (!resolved.tenants.empty()) ready.push_back(std::move(resolved));
@@ -231,28 +179,18 @@ private:
   }
 
 public:
-  kj::Promise<void> repairSystemHint(uint64_t revision) override {
-    KJ_REQUIRE(revision, "unverified system hint");
-    // The admitted view can be overtaken while we wait. Repair rereads
-    // the authoritative head and corrects a stale publication.
-    auto token = co_await jobs.repair(DEFAULT_TENANT, {}, 1000);
-    requireStorage(token.empty(), "unfinished system hint repair");
-  }
-
   // Run one administrative pass with the same maintenance instance. The
   // live inventory deliberately hides permanent marks, so walk those
   // separately even when there are no live tenants left.
   template <typename Registry>
   kj::Promise<void> sweepAll(InventoryAccess access, Registry& registry, uint32_t limit) {
     TenantInventory live(*this, limit);
-    co_await live.maintain(std::move(access), InventoryJob::SWEEP);
+    co_await live.maintain(std::move(access));
     co_await registry.sweepDeletedOrphans(jobs, limit);
   }
 
-  kj::Promise<std::string> maintain(InventoryJob job, std::string id,
+  kj::Promise<std::string> maintain(std::string id,
       std::string continuation, uint32_t limit) override {
-    if (job == InventoryJob::REPAIR)
-      co_return co_await jobs.repair(std::move(id), std::move(continuation), limit);
     if (continuation.empty()) {
       // §6.1 keeps the latest two revisions. Prune once per live visit,
       // then renew the §5 check before starting the first sweep page.
@@ -287,7 +225,9 @@ private:
   UsageResponse* answer = nullptr;
   std::optional<ListingProgress> tenants, hours;
 
-  static std::string usageName(const state::HourlyUsageKey& key) {
+  // Use the retention key's node/hour ordering as an in-memory cursor.
+  // Its existence in the bucket is independent of the observed rows.
+  static std::string usageName(const state::UsageRetentionKey& key) {
     try {
       return state::key(key);
     } catch (const std::invalid_argument&) {
@@ -296,12 +236,12 @@ private:
   }
 
   struct Observation {
-    uint64_t revision, time;
+    uint64_t revision;
     UsageCounts counts;
-    bool conflict = false, proven = false;
+    bool conflict = false;
   };
   struct Hour {
-    state::HourlyUsageKey key;
+    state::UsageRetentionKey key;
     std::map<std::string, Observation> tenants;
     bool expired = false;
   };
@@ -323,8 +263,8 @@ private:
     std::map<std::string, Hour> selected{};
     std::string deferred{};
 
-    void observe(state::HourlyUsageKey key, const std::string& tenant,
-        uint64_t revision, uint64_t time, std::optional<UsageCounts> counts) {
+    void observe(state::UsageRetentionKey key, const std::string& tenant,
+        uint64_t revision, std::optional<UsageCounts> counts) {
       if (filter && *filter != tenant) return;
       requireStorage(state::validTenantId(tenant), "invalid usage tenant");
       auto name = usageName(key);
@@ -332,13 +272,13 @@ private:
       auto& hour = selected.try_emplace(name, Hour{std::move(key), {}}).first->second;
       // A listed row keeps its position until its share is resolved.
       // An earlier count cannot fill a gap at the highest revision.
-      Observation candidate{revision, time, counts.value_or(UsageCounts{}), !counts};
+      Observation candidate{revision, counts.value_or(UsageCounts{}), !counts};
       auto [it, inserted] = hour.tenants.try_emplace(tenant, candidate);
       auto& best = it->second;
       if (!inserted) {
-        if (std::tie(revision, time) > std::tie(best.revision, best.time)) {
+        if (revision > best.revision) {
           best = candidate;
-        } else if (revision == best.revision && time == best.time && (!counts || !same(*counts, best.counts))) {
+        } else if (revision == best.revision && (!counts || !same(*counts, best.counts))) {
           best.conflict = true;
         }
         return;
@@ -371,7 +311,7 @@ private:
       // A deferred hour gets its own budget when its batch is selected.
       for (auto& [name, hour]: batch.selected) {
         for (auto& [tenant, best]: hour.tenants) {
-          state::UsageRowKey id{hour.key.nodeId, tenant, hour.key.hour, best.revision};
+          state::UsageRowKey id{hour.key.nodeId, tenant, hour.key.firstHour, best.revision};
           if (auto counts = co_await storage.readHighest(std::move(id), limit)) {
             best.counts = *counts;
             best.conflict = false;
@@ -384,23 +324,14 @@ private:
       ListingProgress raw;
       std::string token;
       do {
-        // Stream both forms (catalog::UsagePage) including departed nodes.
-        // The reader decodes at most one multi-tenant legacy object per
-        // page. Other objects each carry one fixed set of counters.
         auto page = co_await storage.usage(filter, std::move(token), limit);
-        requireStorage(page && page->legacy.size() <= 1 && page->legacy.size() + page->rows.size() <= limit,
+        requireStorage(page && page->rows.size() <= limit,
             "incomplete or oversized usage page");
         raw.advance(page->next);
-        for (auto& hour: page->legacy) {
-          if (answer && !answer->includes(hour.hour)) continue;
-          for (auto& [id, counts]: hour.tenants) {
-            batch.observe({hour.nodeId, hour.hour}, id, 0, hour.updatedAtUnixMs, counts);
-          }
-        }
         for (auto& row: page->rows) {
           if (answer && !answer->includes(row.id.hour)) continue;
           requireStorage(row.revision != 0, "invalid usage revision");
-          batch.observe({row.id.node, row.id.hour}, row.id.tenant, row.revision, 0, row.counts);
+          batch.observe({row.id.node, row.id.hour}, row.id.tenant, row.revision, row.counts);
         }
         token = std::move(page->next);
       } while (!token.empty());

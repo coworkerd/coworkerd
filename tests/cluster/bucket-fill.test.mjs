@@ -61,8 +61,7 @@ test('a tenant has a flat entry and two objects of its own; exactly every tenth 
   for (let index = 0; index < 1000; index++) {
     const id = 't' + sha(`tenant/${index}`).slice(0, 16);
     assert.equal(tenantPrefix(index), `tenants/${id}/`);
-    assert.deepEqual(tenantKeys(index), [`tenant-ids/${id}`, `tenants/${id}/manifest/00000000000000000001`,
-      `tenants/${id}/current`, ...index % 10 === 9 ? [`tenant-ids/${id}.deleted`] : []]);
+    assert.deepEqual(tenantKeys(index), [`tenant-ids/${id}`, `tenants/${id}/manifest/0000000001`, ...index % 10 === 9 ? [`tenant-ids/${id}.deleted`] : []]);
   }
 });
 
@@ -318,9 +317,9 @@ test('the probe starts no sample or page at or after the deadline, and ends the 
   result = await client.probe({ series: 'tenants', size: 1000, samples: 3, pages: 5,
     stopAt: tenants.requests.length + 1 });
   assert.deepEqual([result.timeUp, result.times.get.n, result.times.page.n], [true, 1, 0]);
-  // A sample is seven requests; the deadline passes at the first of the two pages of the flat prefix.
+  // A sample is five requests; the deadline passes at the first of the two pages of the flat prefix.
   result = await client.probe({ series: 'tenants', size: 1000, samples: 1, pages: 5,
-    stopAt: tenants.requests.length + 8 });
+    stopAt: tenants.requests.length + 6 });
   assert.deepEqual([result.timeUp, result.times.get.n, result.times.page.n, result.wrong], [true, 1, 1, []]);
   result = await client.probe({ series: 'tenants', size: 1000, samples: 1, pages: 5 });
   assert.equal(result.timeUp, undefined);
@@ -566,16 +565,16 @@ test('the database probe reports a listing with a name twice and one missing', a
 });
 
 test('the tenant probe decodes listed names, checks the bytes read and reports a repeated token', async () => {
-  // Listings write `current` with a hexadecimal reference.
+  // Listings write `manifest` with a hexadecimal reference.
   const escaped = memoryStore({ hook: async (request, pass) => {
     const response = await pass();
     return request.key ? response : { status: 200, body: Buffer.from(response.body.toString()
-      .replaceAll('/current</Key>', '/&#x63;urrent</Key>')) };
+      .replaceAll('/manifest/', '/&#x6d;anifest/')) };
   } });
   let client = clientOf(escaped);
   await client.fill({ series: 'tenants', from: 0, to: 1000, concurrency: 8 });
   const before = snapshot(escaped);
-  assert.equal(before.length, 3100);
+  assert.equal(before.length, 2100);
   // 1,100 flat names: one page does not end the listing, so nothing is claimed missing; five pages end it.
   let result = await client.probe({ series: 'tenants', size: 1000, samples: 5, pages: 1 });
   assert.deepEqual([result.wrong, result.times.page.n, result.times.get.n, result.times.delete.n], [[], 1, 5, 5]);

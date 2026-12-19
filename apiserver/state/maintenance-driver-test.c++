@@ -150,9 +150,7 @@ void periodic(kj::WaitScope& wait) {
   jobs.observe("a");
   jobs.observe("b");
   jobs.tick().wait(wait);
-  check(!w.o.data.contains(directory) && w.o.data.contains(late), "poll ran more than one step");
-  jobs.tick().wait(wait);
-  check(decodeCurrentHint(CurrentHint::TENANT, w.o.data.at(directory)) == 1, "missed repair");
+  check(w.o.data.contains(late), "poll ran more than one step");
   jobs.tick().wait(wait);
   jobs.tick().wait(wait);
   check(w.reports.unused.size() == 1 && w.o.data.contains(key(unused.key)) && w.o.data.contains(late),
@@ -206,9 +204,7 @@ void prune(kj::WaitScope& wait) {
   for (uint64_t n = 1; n <= 5; ++n) w.seed("default", n);
   auto name = [](uint64_t n) { return key(ManifestKey{"default", n}); };
   w.driver.startTenant("default");
-  check(!w.step() && !w.step() &&
-      decodeCurrentHint(CurrentHint::TENANT, w.o.data.at(key(ManifestKey{"default", {}}))) == 5,
-      "missed system hint");
+  check(!w.step(), "stopped before pruning");
   check(!w.step() && !w.o.data.contains(name(1)) && w.o.data.contains(name(2)), "prune exceeded its budget");
   w.seed("default", 6);  // The running prune still keeps revisions 4 and 5.
   w.o.removeReply = ObjectResponse{204, {}};
@@ -245,7 +241,7 @@ void replay(kj::WaitScope& wait) {
     return ObjectListingPage{{{key(unused)}}, {}, "A"};
   };
   w.driver.startTenant("a");
-  for (unsigned n = 0; n < 5; ++n) check(!w.step(), "lost empty sweep page");
+  for (unsigned n = 0; n < 4; ++n) check(!w.step(), "lost empty sweep page");
   failed(wait, w.driver.step());
   check(attempts == 1 && w.reports.unused.empty(), "missing store clock authorized a report");
   w.o.date = 101000;
@@ -300,7 +296,7 @@ void unconfirmed(kj::WaitScope& wait) {
   for (uint64_t n = 1; n <= 5; ++n) w.seed("a", n);
   const auto first = key(ManifestKey{"a", 1}), second = key(ManifestKey{"a", 2});
   w.driver.startTenant("a");
-  check(!w.step() && !w.step(), "missing prune stage");
+  check(!w.step(), "missing prune stage");
   w.o.beforeDelete = [&](auto k) {
     check(k == first, "wrong first removal");
     w.o.data.erase(k);
@@ -328,7 +324,7 @@ void confirmDelete(kj::WaitScope& wait) {
     if (name == first) w.o.confirming = &gate.promise;
   };
   w.driver.startTenant("a");
-  check(!w.step() && !w.step(), "missed prune");
+  check(!w.step(), "missed prune");
   auto pending = w.driver.step();
   check(!pending.poll(wait) && !w.o.confirming && !w.o.data.contains(first), "did not pause at confirmation");
   w.driver.cancel();
@@ -539,7 +535,6 @@ void inventory(kj::WaitScope& wait) {
   w.finish();
   check(w.o.count("list " + ids) == 2 && w.recovery.tenants == std::vector<std::string>{"b", "gone"} &&
       w.recovery.namespaces == std::vector<std::string>{cls, db}, "missed deleting or permanently marked id");
-  check(!w.o.data.contains(key(ManifestKey{"b", {}})), "repaired deleting tenant");
 }
 
 void cycles(kj::WaitScope& wait) {
@@ -892,7 +887,7 @@ void exhausted(kj::WaitScope& wait) {
     }
     if (p != tenantPrefix("a")) return {};
     ++pages;
-    auto name = pages == 1 ? directory : pages == 2 ? key(ManifestKey{"a", 1}) : p + "z/" + std::to_string(1000000 + pages);
+    auto name = pages == 1 ? obsoleteHint : pages == 2 ? key(ManifestKey{"a", 1}) : p + "z/" + std::to_string(1000000 + pages);
     return ObjectListingPage{{{name}}, {}, pages == count ? "" : std::to_string(pages)};
   };
   d.startInventory();
@@ -927,7 +922,7 @@ void exhausted(kj::WaitScope& wait) {
   check(d.finished() && pages == count, "failed exact visit at guard capacity");
   d.reset();
   w.o.data.erase(key(ManifestKey{"a", 1}));
-  w.o.data.erase(directory);
+  w.o.data.erase(obsoleteHint);
   w.permanent("a");
   w.o.listing = [](auto p, auto, auto token) -> std::optional<ObjectListingPage> {
     if (p == tenantIdsPrefix()) {

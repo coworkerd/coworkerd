@@ -193,10 +193,9 @@ struct Bucket final: TenantStorage {
   }
   kj::Promise<bool> registered(std::string id) override { co_return id == "org"; }
   kj::Promise<bool> deleted(std::string) override { co_return removed; }
-  kj::Promise<std::optional<uint64_t>> current(std::string) override { co_return revisions.rbegin()->first; }
   kj::Promise<std::optional<StoredManifest>> read(ManifestKey k) override {
     KJ_REQUIRE(!offline, "client stopped after create");
-    auto it = revisions.find(*k.revision);
+    auto it = revisions.find(k.revision);
     if (it == revisions.end()) co_return std::nullopt;
     co_return StoredManifest{decodeManifest(it->second, k.tenantId, it->first), it->second, sha256Hex(it->second)};
   }
@@ -217,7 +216,7 @@ struct Bucket final: TenantStorage {
   std::string encode(const Manifest& m, ManifestLimits limits) const override { return encodeManifest(m, limits); }
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {
     if (beforeCreate) std::exchange(beforeCreate, {})();
-    auto create = [this, rev = *k.revision, bytes] { return revisions.emplace(rev, bytes).second; };
+    auto create = [this, rev = k.revision, bytes] { return revisions.emplace(rev, bytes).second; };
     puts.push_back(bytes);
     if (std::exchange(delayCreate, false)) {
       deliver = create;
@@ -232,7 +231,6 @@ struct Bucket final: TenantStorage {
     }
     co_return CreatedRevision{won, sha256Hex(bytes), !won};
   }
-  kj::Promise<void> publishCurrent(ManifestKey) override { return kj::READY_NOW; }
 };
 
 struct Client {

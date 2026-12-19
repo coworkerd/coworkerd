@@ -158,12 +158,12 @@ void manifestWriteOutcomes(kj::WaitScope& wait) {
       return kj::READY_NOW;
     });
   };
-  o.failHint = 2;
+  o.failPublication = 2;
   auto error = failed(wait, submit());
   auto attempt = tenantWriteAttempt(error);
   check(attempt && attempt->revision == 2 && s.trials == 1 && !o.data.contains(key(ManifestKey{"a", 3})),
       "retried ambiguous publication");
-  o.failHint = 0;
+  o.failPublication = 0;
   auto saved = o.revision(2);
   auto retried = submit().wait(wait);
   check(retried.change && retried.manifest == saved && saved.workers == proposal.manifest.workers &&

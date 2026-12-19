@@ -5,8 +5,8 @@ import { request } from 'node:http';
 import { requestShape } from './s3-request.mjs';
 const credential = JSON.parse(await readFile('/var/lib/coworkerd-secrets/deploy.json', 'utf8'));
 const [action, prefix] = process.argv.slice(2);
-const key = 'members/legacy-generation/00000000000000000001';
-const record = {nodeId:'legacy-generation', epoch:'1', address:'legacy-generation:8934',
+const key = 'members/legacy-generation/0000000001';
+const record = {nodeId:'legacy-generation', epoch: 1, address:'legacy-generation:8934',
   instance:'generation-fixture', state:'active', startedAtUnixMs:Date.now(), writtenAtUnixMs:Date.now()};
 // Deliberately omit interNodeGeneration: this is a real legacy membership value.
 const method = action === 'seed' ? 'PUT' : 'GET';

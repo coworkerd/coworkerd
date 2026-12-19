@@ -122,7 +122,7 @@ struct Bucket final: ChangeBucket {
       emptySeek = false;
     }
     if ((reuseAfterSkip || repeatAfterSkip) && prefix == changesPrefix()) {
-      if (after == key(ChangeKey{a, UINT64_MAX})) {
+      if (after == key(ChangeKey{a, MAX_COUNTER})) {
         resumed = true;
         if (!repeatAfterSkip) page.objects.push_back({key(ChangeKey{b, 1}), 1, {}, 0, now});
         page.nextToken = key(ChangeKey{a, 1});
@@ -212,10 +212,18 @@ struct Catalog {
 };
 
 void codec() {
-  Change original{{{"z", 1}, {"a", UINT64_MAX}}, {ns}, {"a.example", "b.example"}};
+  ChangeKey next{a, MAX_COUNTER};
+  auto last = takeChangePosition(next);
+  check(last.writer == a && last.sequence == MAX_COUNTER && next.writer != a &&
+      next.sequence == 1, "change writer did not rotate");
+  auto first = takeChangePosition(next);
+  check(first.writer == next.writer && first.sequence == 1 && next.sequence == 2,
+      "rotated writer skipped its first position");
+
+  Change original{{{"z", 1}, {"a", MAX_COUNTER}}, {ns}, {"a.example", "b.example"}};
   auto bytes = encodeChange(original);
   check(decodeChange(bytes) == original, "change codec lost data");
-  check(bytes.starts_with(R"({"format":1,"revisions":{"a":"18446744073709551615","z":"1"})"),
+  check(bytes.starts_with(R"({"format":1,"revisions":{"a":"9999999999","z":"1"})"),
       "noncanonical change");
   check(decodeChange(bytes.substr(0, bytes.size() - 1) + R"(,"future":false,"future":true})") == original,
       "unknown field rejected");
@@ -317,6 +325,21 @@ void overlappingRetries(kj::WaitScope& wait) {
   survivor.wait(wait);
   check(bucket.creates.size() == 3 && store.read({a, 2}).wait(wait) == edit(2),
       "cancelling first waiter lost a sibling or duplicated a create");
+
+  // Simulate the allocator reaching the end while a reply is missing.
+  // The dispatch log still has a contiguous prefix for each writer.
+  const ChangeKey pending{a, 3};
+  bucket.delay = true;
+  rejects([&] { appendChange(store, pending, edit(3)).wait(wait); }, "confirmed delayed position");
+  auto sent = bucket.creates.back();
+  bucket.delay = false;
+  ChangeKey cursor{a, MAX_COUNTER};
+  takeChangePosition(cursor);
+  auto fresh = takeChangePosition(cursor);
+  appendChange(store, fresh, edit(4)).wait(wait);
+  appendChange(store, pending, edit(3)).wait(wait);
+  check(bucket.creates.back() == sent && store.read(fresh).wait(wait) == edit(4) &&
+      store.read(pending).wait(wait) == edit(3), "retry crossed writer rotation");
 }
 
 void dispatchOutcomes(kj::WaitScope& wait) {
@@ -757,7 +780,7 @@ void movingTail(kj::WaitScope& wait) {
 void sparseScan(kj::WaitScope& wait) {
   Bucket bucket;
   for (uint64_t n = 1; n <= 8; ++n) bucket.put({a, n}, edit(n));
-  bucket.put({a, UINT64_MAX}, edit(9));
+  bucket.put({a, MAX_COUNTER}, edit(9));
   bucket.put({b, 1}, edit(1), 1);
   PagedChangeStore store(bucket, 1, 1);
   bucket.cycleInSeek = true;
@@ -771,7 +794,7 @@ void sparseScan(kj::WaitScope& wait) {
   check(failed && bucket.pages == 11, "tail probe accepted a repeated empty page");
   bucket.cycleInSeek = false;
   auto window = store.discover().wait(wait);
-  check(window.first == Cursor{{a, 1}, {b, 1}} && window.heads == Cursor{{a, UINT64_MAX}, {b, 1}},
+  check(window.first == Cursor{{a, 1}, {b, 1}} && window.heads == Cursor{{a, MAX_COUNTER}, {b, 1}},
       "sparse writer tail search skipped an entry");
   bucket.pages = 0;
   bucket.repeatAfterSkip = true;
@@ -780,7 +803,7 @@ void sparseScan(kj::WaitScope& wait) {
       "deleted an expired key from a repeated page");
   bucket.repeatAfterSkip = false;
   store.prune(0).wait(wait);
-  check(bucket.objects.size() == 1 && bucket.objects.contains(key(ChangeKey{a, UINT64_MAX})),
+  check(bucket.objects.size() == 1 && bucket.objects.contains(key(ChangeKey{a, MAX_COUNTER})),
       "bounded prune did not advance to a sibling");
   store.prune(0).wait(wait);
   check(bucket.objects.empty(), "next prune did not resume expired prefix");
@@ -802,9 +825,9 @@ void independentRanges(kj::WaitScope& wait) {
   bucket.reuseAfterSkip = false;
 
   // Corrupt the last digit of a real key. This sorts beyond every
-  // valid sequence and is returned even for a seek near UINT64_MAX.
-  auto overflow = key(ChangeKey{a, UINT64_MAX});
-  overflow.back() = '6';
+  // valid sequence and is returned even for a seek near MAX_COUNTER.
+  auto overflow = key(ChangeKey{a, MAX_COUNTER});
+  overflow.push_back('0');
   bucket.objects[overflow] = {"", 1};
   check(startAtHeads(store).wait(wait) == Cursor{{a, 8}, {b, 2}},
       "unknown tail name blocked another writer");
@@ -949,8 +972,8 @@ void pages(kj::WaitScope& wait) {
       late.through.at(b) == 7 && late.recheckLoaded,
       "late writer skipped first kept entry");
   bucket.objects.clear();
-  bucket.put({a, UINT64_MAX}, edit(10));
-  check(advance(store, {{a, UINT64_MAX}}, 1).wait(wait).entries.empty(), "cursor wrapped");
+  bucket.put({a, MAX_COUNTER}, edit(10));
+  check(advance(store, {{a, MAX_COUNTER}}, 1).wait(wait).entries.empty(), "cursor wrapped");
 }
 
 void futureHint(kj::WaitScope& wait) {
@@ -1041,7 +1064,7 @@ void versionTokens(kj::WaitScope& wait) {
     auto hint = lookup(one);
     check(hint.change == decodeChange(bytes) && !hint.unsupported && !hint.damaged, "version 1 in another spelling");
   }
-  for (auto later : {"2.0", "2e0", "0.5e1", "18446744073709551615", "18446744073709551616", "1e400"}) {
+  for (auto later : {"2.0", "2e0", "0.5e1", "9999999999", "18446744073709551616", "1e400"}) {
     auto hint = lookup(later);
     check(hint.unsupported && !hint.change && !hint.damaged, "later version not recovered as a gap");
   }

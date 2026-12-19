@@ -22,7 +22,6 @@ struct UsagePage {
   std::vector<NodeUsageHour> hours;
   std::string continuation;
 };
-enum class InventoryJob { REPAIR, SWEEP };
 
 // Incomplete reads reject their promise. No partial page or guessed absence.
 // All continuation strings are opaque. Only an empty continuation ends a pass.
@@ -32,14 +31,11 @@ public:
   // TenantStore::read and list. Read includes the final deletion check (§5).
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string id) = 0;
   virtual kj::Promise<TenantPage> list(std::string continuation, uint32_t limit) = 0;
-  // Repair only the derived current hint for default from a verified read.
-  // No new manifest, claims or deployment work.
-  virtual kj::Promise<void> repairSystemHint(uint64_t revision) = 0;
   // Include retained accounting from departed nodes and deleted tenants.
   virtual kj::Promise<UsagePage> usage(std::optional<std::string> filter,
       std::string continuation, uint32_t limit) = 0;
-  // TenantMaintenance::repair/sweep, scoped to one tenant. Never purge code.
-  virtual kj::Promise<std::string> maintain(InventoryJob, std::string id,
+  // TenantMaintenance::sweep, scoped to one tenant. Never purge code.
+  virtual kj::Promise<std::string> maintain(std::string id,
       std::string continuation, uint32_t limit) = 0;
   // Check the verified definition -> package -> module/asset graph (§6.1).
   virtual kj::Promise<bool> references(const state::Manifest&, const state::CodeKey&) = 0;
@@ -74,7 +70,7 @@ public:
   kj::Promise<std::string> visitPage(InventoryAdmin, std::string cursor, uint32_t limit, Visitor);
   kj::Promise<void> visit(InventoryAccess, std::optional<std::string> filter, Visitor);
   kj::Promise<void> history(InventoryAccess, std::optional<std::string> filter, UsageVisitor);
-  kj::Promise<void> maintain(InventoryAccess, InventoryJob);
+  kj::Promise<void> maintain(InventoryAccess);
   // Immediate and deferred candidates carry their original tenant and kind.
   kj::Promise<void> report(InventoryAccess, std::string id, state::CodeKey,
       uint64_t ageMs, uint64_t sweepAgeMs);

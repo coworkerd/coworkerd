@@ -36,7 +36,7 @@ kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint6
       auto parsed = parseKey(object.key);
       if (!parsed) continue;
       auto key = std::get_if<ManifestKey>(&*parsed);
-      if (key && key->tenantId == id && key->revision && *key->revision > after && !visit(*key->revision)) {
+      if (key && key->tenantId == id && key->revision > after && !visit(key->revision)) {
         co_return;
       }
     }
@@ -48,24 +48,14 @@ bool oversized(const kj::Exception& error) {
   return error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) != kj::none;
 }
 
-kj::Promise<std::optional<uint64_t>> readHint(TenantStorage& storage, const std::string& id) {
-  try {
-    co_return co_await storage.current(id);
-  } catch (const kj::Exception& error) {
-    if (!oversized(error)) throw;
-    co_return std::nullopt;
-  }
-}
-
 struct Head {
   bool deleted;
   std::optional<StoredManifest> revision;
 };
 
-// §5 rule 1 as the request path reads it: the hinted revision, then the
-// names after it until a listing finds none, then the permanent mark.
-kj::Promise<Head> latest(TenantStorage& storage, const std::string& id, std::optional<uint64_t> hint) {
-  uint64_t after = hint.value_or(0);
+// §5 rule 1. Check for successors after reading the largest listed revision.
+kj::Promise<Head> latest(TenantStorage& storage, const std::string& id) {
+  uint64_t after = 0;
   for (;;) {
     std::optional<StoredManifest> head;
     std::optional<kj::Exception> sizeError;
@@ -77,12 +67,8 @@ kj::Promise<Head> latest(TenantStorage& storage, const std::string& id, std::opt
         sizeError.emplace(error.clone());
       }
       if (!head && !sizeError) {
-        if (after != hint) {
-          if (co_await storage.deleted(id)) co_return Head{true};
-          KJ_FAIL_REQUIRE("listed manifest disappeared");
-        }
-        after = 0;
-        hint.reset();
+        if (co_await storage.deleted(id)) co_return Head{true};
+        KJ_FAIL_REQUIRE("listed manifest disappeared");
       }
     }
     uint64_t largest = after;
@@ -105,7 +91,6 @@ struct Tenant {
   enum Status { ABSENT, LIVE, DELETING, DELETED };
   Status status = ABSENT;
   std::optional<Manifest> latest;  // a live registration may have none yet
-  std::optional<uint64_t> hint;    // usable hint as read, before the listing
 };
 
 kj::Promise<Tenant> check(TenantStorage& storage, const std::string& id) {
@@ -115,8 +100,7 @@ kj::Promise<Tenant> check(TenantStorage& storage, const std::string& id) {
     co_return tenant;
   }
   if (!(co_await storage.registered(id))) co_return tenant;
-  tenant.hint = co_await readHint(storage, id);
-  auto head = co_await latest(storage, id, tenant.hint);
+  auto head = co_await latest(storage, id);
   if (head.deleted) {
     tenant.status = Tenant::DELETED;
     co_return tenant;
@@ -483,7 +467,7 @@ kj::Promise<bool> TenantMaintenance::prunePage(RevisionPrune& cursor, uint32_t l
     if (!parsed) continue;
     auto key = std::get_if<ManifestKey>(&*parsed);
     if (!key || key->tenantId != id || !key->revision) continue;
-    auto n = *key->revision;
+    auto n = key->revision;
     if (n >= cursor.keepFrom) co_return true;
     requireStorage(n > cursor.removed, "revision listing out of order");
     if (!limit) co_return false;
@@ -501,28 +485,6 @@ kj::Promise<bool> TenantMaintenance::prunePage(RevisionPrune& cursor, uint32_t l
   cursor.token = std::move(page.nextToken);
   cursor.page.reset();
   co_return cursor.token.empty();
-}
-
-kj::Promise<std::string> TenantMaintenance::repair(std::string id, std::string continuation, uint32_t limit) {
-  KJ_REQUIRE(state::validTenantId(id) && limit > 0, "invalid repair page");
-  // The §5 read already pages the manifest directory, so a repair has one page.
-  KJ_REQUIRE(continuation.empty(), "repair has no further page");
-  auto& s = *state;
-  auto tenant = co_await check(s.storage, id);
-  if (tenant.status != Tenant::LIVE || !tenant.latest || tenant.hint == tenant.latest->revision) {
-    co_return std::string();
-  }
-  co_await s.storage.checkWriter();
-  auto target = tenant.latest->revision;
-  for (unsigned round = 0; round < MAINTENANCE_HINT_ROUNDS; ++round) {
-    // Only the hint is written, from a verified fact. Never a manifest.
-    co_await s.storage.publishCurrent(ManifestKey{id, target});
-    // A concurrent publication may have written a later hint first.
-    auto after = co_await check(s.storage, id);
-    if (after.status != Tenant::LIVE || !after.latest || after.latest->revision <= target) break;
-    target = after.latest->revision;
-  }
-  co_return std::string();
 }
 
 kj::Promise<std::string> TenantMaintenance::sweep(std::string id, std::string continuation, uint32_t limit,

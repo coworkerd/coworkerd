@@ -24,12 +24,11 @@ void fails(F f) {
 }
 
 const UsageRowKey first{"n", "x", "2026-01-02T03", 1}, second{"n", "x", first.hour, 2};
-const UsageProofKey proof{"n", "x", first.hour};
 
 void codec() {
   const UsageCounts counts{UINT64_MAX, 0, 9007199254740993ull, 0.125, 1.0000000000000002};
   auto row = first;
-  row.revision = UINT64_MAX;
+  row.revision = MAX_COUNTER;
   auto verify = [&](const auto& id, std::string bytes) {
     auto decoded = decodeUsageRecord(id, bytes);
     check(decoded.requests == counts.requests && decoded.logLines == counts.logLines &&
@@ -37,38 +36,35 @@ void codec() {
         decoded.isolateMs == counts.isolateMs, "usage counts did not round trip");
   };
   auto body = encodeUsageRecord(row, counts);
-  auto evidence = encodeUsageRecord(proof, counts);
-  check(body.find(R"("revision":"18446744073709551615")") != body.npos &&
-      evidence.find("revision") == evidence.npos, "wrong revision field");
+  check(body.find(R"("revision":9999999999)") != body.npos, "wrong revision field");
   verify(row, body);
-  verify(proof, evidence);
   verify(row, R"({"extra":{"format":2},"extra":null,)" + body.substr(1));
-  fails([&] { decodeUsageRecord(row, evidence); });
-  fails([&] { decodeUsageRecord(proof, body); });
   fails([&] { decodeUsageRecord(first, body); });
-  for (auto other: {UsageProofKey{"m", "x", proof.hour}, UsageProofKey{"n", "y", proof.hour},
-           UsageProofKey{"n", "x", "2026-01-02T04"}})
-    fails([&] { decodeUsageRecord(other, evidence); });
+  for (auto other: {UsageRowKey{"m", "x", row.hour, MAX_COUNTER}, UsageRowKey{"n", "y", row.hour, MAX_COUNTER},
+           UsageRowKey{"n", "x", "2026-01-02T04", MAX_COUNTER}})
+    fails([&] { decodeUsageRecord(other, body); });
   for (auto bad: {"", "[]", "{", "null"}) fails([&] { decodeUsageRecord(row, bad); });
   auto edit = [&](std::string field, std::string value) {
     auto start = body.find("\"" + field + "\":") + field.size() + 3;
     return std::string(body).replace(start, body.find_first_of(",}", start) - start, value);
   };
   verify(row, edit("format", "10e-1"));
-  verify(proof, R"({"more":[1e400,{"format":2}],"more":"\n\"1.",)" + evidence.substr(1));
-  fails([&] { decodeUsageRecord(proof, R"({"extra":[0.],)" + evidence.substr(1)); });
+  for (auto value: {R"("9999999999")", "9999999999.00000001", "10000000000"})
+    fails([&] { decodeUsageRecord(row, edit("revision", value)); });
+  verify(row, R"({"more":[1e400,{"format":2}],"more":"\n\"1.",)" + body.substr(1));
+  fails([&] { decodeUsageRecord(row, R"({"extra":[0.],)" + body.substr(1)); });
   fails([&] { decodeUsageRecord(row, "{\"extra\":\"\n\"," + body.substr(1)); });
-  fails([&] { decodeUsageRecord(proof, evidence + '\0'); });
+  fails([&] { decodeUsageRecord(row, body + '\0'); });
   fails([&] { decodeUsageRecord(row, R"({"extra":[1],)" + edit("format", "1.00000000000000001").substr(1)); });
   // Read the version first even when the time tokens precede it.
   auto reordered = [&](std::string cpu, std::string isolate) {
     return R"({"cpuMs":)" + cpu + R"(,"isolateMs":)" + isolate + "," +
-        evidence.substr(1, evidence.find(R"(,"cpuMs")") - 1) + "}";
+        body.substr(1, body.find(R"(,"cpuMs")") - 1) + "}";
   };
-  auto zero = decodeUsageRecord(proof, reordered("-0.00e-400", "0"));
+  auto zero = decodeUsageRecord(row, reordered("-0.00e-400", "0"));
   check(zero.cpuMs == 0 && zero.isolateMs == 0, "rejected exact negative zero");
-  fails([&] { decodeUsageRecord(proof, reordered("-1e-400", "0")); });
-  fails([&] { decodeUsageRecord(proof, reordered("0", "-1e-400")); });
+  fails([&] { decodeUsageRecord(row, reordered("-1e-400", "0")); });
+  fails([&] { decodeUsageRecord(row, reordered("0", "-1e-400")); });
   for (auto name: {"cpuMs", "isolateMs"}) {
     fails([&] { decodeUsageRecord(row, edit(name, "-1e-400")); });
   }
@@ -86,7 +82,7 @@ void codec() {
   for (auto bad: {"-0.1", "1e9999", "\"0\""})
     fails([&] { decodeUsageRecord(row, edit("cpuMs", bad)); });
   for (auto bad: {-0.1, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
-    fails([&] { encodeUsageRecord(proof, {0, 0, 0, bad, 1}); });
+    fails([&] { encodeUsageRecord(row, {0, 0, 0, bad, 1}); });
     fails([&] { encodeUsageRecord(row, {0, 0, 0, 1, bad}); });
   }
 }
@@ -95,14 +91,8 @@ struct Store {
   std::map<std::string, std::string> data;
   std::vector<std::string> puts, gets, removes, pages;
   bool lose = false, drop = false, deny = false, failRemove = false, failGet = false;
-  bool active = true, loseFence = false, loseOnProof = false, cycle = false, reverse = false;
-  std::optional<UsageCounts> total;
+  bool active = true, loseFence = false, cycle = false, reverse = false;
   bool held(const std::string& node) { return active && node == "n"; }
-  auto acknowledged(const UsageProofKey& id) {
-    check(id == proof, "wrong proof request");
-    if (loseOnProof) active = false;
-    return total;
-  }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) {
     check(limit == 1000, "wrong usage page size");
     ObjectListingPage page;
@@ -199,18 +189,7 @@ void writes(kj::WaitScope& wait) {
   s.cycle = true;
   fails([&] { writer.replace(first, {}, s).wait(wait); });
   check(s.pages == std::vector<std::string>{"", "A", "B"} && s.puts.empty(), "incomplete scan allowed create");
-  s.cycle = false;
-  auto prove = [&] { return writer.prove(proof, s).wait(wait); };
-  check(!prove() && s.puts.empty() && s.gets.empty(), "derived proof from a final read");
-  s.total = UsageCounts{7};
-  s.loseOnProof = true;
-  check(!prove() && s.puts.empty(), "published proof without ownership");
-  s.loseOnProof = false;
-  s.active = true;
-  check(prove() && prove(), "could not confirm acknowledged counts");
-  s.total = UsageCounts{5};
-  check(!prove() && decodeUsageRecord(proof, s.data.at(key(proof))).requests == 7,
-      "overwrote acknowledged proof");
+
 }
 }  // namespace
 

@@ -5,12 +5,12 @@ import { fileURLToPath } from 'node:url';
 
 // The relay is mounted as a single file. Keep the fixture's bucket names
 // together here, corresponding to common/state/keys.c++.
-const number = value => value.padStart(20, '0');
+const number = value => value.padStart(10, '0');
 export const keys = {
   marker: 'cluster/bucket', system: 'tenant-ids/default', registration: 'tenant-ids/smoke',
   deleted: 'tenant-ids/smoke.deleted', changes: 'cluster/changes/',
   credential: id => 'credentials/smoke/' + id,
-  manifests: 'tenants/smoke/manifest/', current: 'tenants/smoke/current',
+  manifests: 'tenants/smoke/manifest/',
   manifest: (revision, tenant = 'smoke') => 'tenants/' + tenant + '/manifest/' + number(revision),
   position: (writer, sequence) => keys.changes + writer + '/' + number(sequence),
   definitions: 'tenants/smoke/definitions/', packages: 'tenants/smoke/packages/', modules: 'tenants/smoke/modules/',
@@ -84,15 +84,15 @@ function observeWrite(stream, event) {
     });
     return;
   }
-  if (event.key !== keys.current && !event.key.startsWith(keys.changes)) return;
+  if (!event.key.startsWith(keys.changes)) return;
   inspect(stream, bytes => {
     const value = decoded(bytes);
     if (value?.format !== 1) return;
     // A single path-routed Worker claims no hostname and deletes no namespace.
-    if (event.key !== keys.current && (!Array.isArray(value.deletedNamespaces) || value.deletedNamespaces.length ||
+    if (!Array.isArray(value.deletedNamespaces) || value.deletedNamespaces.length ||
         !Array.isArray(value.claimedHostnames) || value.claimedHostnames.length ||
-        Object.keys(value.revisions ?? {}).length !== 1)) return;
-    const revision = event.key === keys.current ? value.revision : value.revisions.smoke;
+        Object.keys(value.revisions ?? {}).length !== 1) return;
+    const revision = value.revisions.smoke;
     if (typeof revision === 'string' && /^[1-9][0-9]{0,19}$/.test(revision)) event.revision = revision;
   });
 }
