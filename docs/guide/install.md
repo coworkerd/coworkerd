@@ -2,6 +2,8 @@
 
 > For release 0.7.1. A 0.7 cluster starts on a fresh bucket: it cannot read or convert a 0.6 bucket (section 9).
 > Keep the two versions' buckets and node directories separate.
+> The layout of the bucket changes once more in a later 0.7 release, which starts on a fresh bucket and does not
+> read a bucket created by 0.7.0 or 0.7.1. Use 0.7.1 for trials; data kept in it does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
 > and [deployment checks](#checking-a-tenant-deployment-in-07).
