@@ -138,11 +138,18 @@ test('prompt unannounced return verifies the directory, daemon and winning membe
   const directory = { type: 'directory', nodeId: 'a', identity: stopped.identity, at: 26 };
   const member = { ...old('membership-returned', 35), nodeEpoch: '6' };
   const returned = { ...winner, nodeId: 'a', nodeEpoch: '6', instance: 'new', partners: ['b'], priorEnd: 'taken' };
-  const events = [stopped, launch, process, directory, member, returned];
+  const end = { ...old('end', 28), nodeEpoch: '6', kind: 'taken' };
+  const events = [stopped, launch, process, directory, member, returned, end];
   const run = { ...trace, mode: 'return', before: { ...before, nodeEpoch: '5' }, events };
   const report = transition(run);
   assert.equal(report.startupMs, 12);
   assert.equal(report.membershipReturnMs, 23);
+  assert.equal(liveOpening({ ...run, probes: [] }, 30).endToTermMs, 2);
+  for (const change of [{ nodeId: 'b' }, { nodeEpoch: '7' }]) {
+    const other = { ...run, probes: [], events: events.with(6, { ...end, ...change }) };
+    assert.throws(() => transition(other), /another node|different returning epoch/);
+    assert.throws(() => liveOpening(other, 30), /another node|different returning epoch/);
+  }
   assert.equal(report.ready, 30);
   assert.equal(report.releaseMs, null);
   const waiting = transition({ ...run, events: events.slice(0, 4) });

@@ -19,17 +19,8 @@ for (const notice of ['before retry', 'during retry']) {
     await withBarriers('takeover', async b => {
       const held = new Set(['a', 'b', 'c', 'd', 'e', 'f']);
       const hints = [];
-      // Snapshot synchronously at the store effect. A later hint cannot
-      // repair an OPEN that was already visible to another successor.
-      const atOpen = new Map();
-      class Starts extends Map {
-        set(candidate, state) {
-          assert.ok(!this.has(candidate), 'start already decided');
-          if (state === 'open') atOpen.set(candidate, structuredClone(hints));
-          return super.set(candidate, state);
-        }
-      }
-      const starts = new Starts([[1, 'open']]);
+      const atCreate = new Map();
+      const terms = new Map([[1, 'old']]);
       const first = b.hold(b.step('x', 'hint', 'd', 1));
       const boundary = b.hold(b.step('y', 'hint', 'b', 1));
       const final = b.hold(b.step('y', 'hint', 'f', 1));
@@ -42,7 +33,7 @@ for (const notice of ['before retry', 'during retry']) {
         do {
           const remaining = [...held].filter(object => object > cursor);
           const { names, nextAfter } = await b.listPage(
-            b.step('partner', 'finish', candidate, pages.length + 1), remaining, 2);
+            b.step(node, 'finish', candidate, pages.length + 1), remaining, 2);
           const databases = names.map(object => ({ object, number: 0 }));
           pages.push({ cursor, next: nextAfter ?? '', databases });
           for (const object of names) {
@@ -54,7 +45,9 @@ for (const notice of ['before retry', 'during retry']) {
           }
           cursor = nextAfter;
         } while (cursor);
-        starts.set(candidate, 'open');
+        assert.ok(!terms.has(candidate));
+        terms.set(candidate, node);
+        atCreate.set(candidate, structuredClone(hints));
         return pages;
       }
 
@@ -64,10 +57,10 @@ for (const notice of ['before retry', 'during retry']) {
       first.release();
       const partial = await interrupted;
       assert.equal(partial.length, 2);
-      assert.ok(!starts.has(2));
-      starts.set(2, 'void');
+      assert.ok(!terms.has(2));
+      // No create was sent. The next proposer still competes for slot 2.
       if (notice === 'before retry') held.delete('a');
-      const retry = finish('y', 3);
+      const retry = finish('y', 2);
       await boundary.reached;
       if (notice === 'during retry') {
         assert.ok(held.has('a'));
@@ -76,29 +69,29 @@ for (const notice of ['before retry', 'during retry']) {
       assert.deepEqual([...held], required);
       boundary.release();
       await final.reached;
-      assert.ok(!starts.has(3), 'opened during final hint create');
+      assert.ok(!terms.has(2), 'opened during final hint create');
       final.release();
-      assert.deepEqual(await write.reached, { candidate: 3 });
+      assert.deepEqual(await write.reached, { candidate: 2 });
       await write.stop();
-      assert.ok(paused && !starts.has(3), 'opened before the final hint reached storage');
-      assert.ok(!hints.some(h => h.term === 3 && h.object === 'f'));
+      assert.ok(paused && !terms.has(2), 'opened before the final hint reached storage');
+      assert.ok(!hints.some(h => h.term === 2 && h.object === 'f'));
       await write.restore();
       write.release();
       const pages = await retry;
-      assert.equal(starts.get(3), 'open');
+      assert.equal(terms.get(2), 'y');
       assert.deepEqual(pages[0].databases.map(db => db.object),
         notice === 'before retry' ? ['b', 'c'] : ['a', 'b']);
-      checkPages(pages, required, 3, atOpen.get(3));
+      checkPages(pages, required, 2, atCreate.get(2));
 
       const wrongCursor = pages.map((page, i) => i === 1 ? { ...page, cursor: 'stale' } : page);
-      assert.throws(() => checkPages(wrongCursor, required, 3, hints), /skipped finish page/);
+      assert.throws(() => checkPages(wrongCursor, required, 2, hints), /skipped finish page/);
       const missing = pages.map(page => ({ ...page, databases: page.databases.filter(db => db.object !== 'd') }));
-      assert.throws(() => checkPages(missing, required, 3, hints), /omitted root d/);
+      assert.throws(() => checkPages(missing, required, 2, hints), /omitted root d/);
       for (const object of required) {
         // Neither an earlier term's hint nor a normal upload hint suffices.
-        const incomplete = hints.filter(h => h.term !== 3 || h.object !== object);
-        incomplete.push({ object, term: 3, commit: 1, due: 0 }, { object, term: 3, commit: 0, due: 42 });
-        assert.throws(() => checkPages(pages, required, 3, incomplete), /OPEN before hint/);
+        const incomplete = hints.filter(h => h.term !== 2 || h.object !== object);
+        incomplete.push({ object, term: 2, commit: 1, due: 0 }, { object, term: 2, commit: 0, due: 42 });
+        assert.throws(() => checkPages(pages, required, 2, incomplete), /OPEN before hint/);
       }
     }, { processes });
     assert.equal(stopped, false);
