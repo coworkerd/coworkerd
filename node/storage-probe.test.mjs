@@ -211,7 +211,7 @@ const endpoint = `http://127.0.0.1:${store.address().port}`;
 try {
   if (scenario === 'bucket') {
     const marker = 'cluster/bucket';
-    const format = 1;
+    const format = 2;
     const current = JSON.stringify({ format, clusterId: 'a'.repeat(32) });
     const probe = () => run(binary, ['check', 'storage', endpoint, 'coworkerd'], { env });
     for (const entries of [
@@ -219,6 +219,7 @@ try {
       [['do/old', 'existing']],
       [[marker, current], ['cluster/format/1', '']],
       [[marker, current], ['cluster/format/do-root-1', '']],
+      [[marker, JSON.stringify({ format: 1, clusterId: 'a'.repeat(32) })]],
       [[marker, JSON.stringify({ format: format + 1, clusterId: 'a'.repeat(32) })]],
       [[marker, current], ['cluster/features/future', JSON.stringify({ format, name: 'future', kind: 'must-understand' })]],
     ]) {
@@ -300,7 +301,7 @@ try {
         assert.equal(objects.has('cluster/bucket'), true);
         assert.equal(objects.has('cluster/format/1'), false);
         assert.equal(objects.has('cluster/format/do-root-1'), false);
-        assert.equal(JSON.parse(objects.get('cluster/bucket')).format, 1);
+        assert.equal(JSON.parse(objects.get('cluster/bucket')).format, 2);
         assert.equal(httpFailures, 1);
         assert.deepEqual([...busyPuts.values()], [2]);
         const line = stdout.split('\n').find(line => line.startsWith('[init] {"contract":'));
