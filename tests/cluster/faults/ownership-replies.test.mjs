@@ -74,3 +74,36 @@ test('I3: omit one end from LIST only and restore the original page', async t =>
   const { events } = await (await fetch(control)).json();
   assert.deepEqual(events.map(e => e.omitted), [end, undefined, undefined]);
 });
+
+for (const fault of ['absent', 'landed']) {
+  test('R1: prevent read-back until restart with the first create ' + fault, async t => {
+    const host = '127.0.0.1';
+    const key = 'do/' + 'b'.repeat(64) + '/shards/3/terms/00000001';
+    let value;
+    const port = await serve(t, async (req, res) => {
+      if (req.method === 'PUT') value = await text(req);
+      res.writeHead(value ? 200 : 404).end(value);
+    });
+    const relay = ownershipRelay({ host, port });
+    const control = 'http://' + host + ':' + await serve(t, relay.control);
+    const arm = fault => fetch(control + '/?' + new URLSearchParams({ key, fault }), { method: 'POST' });
+    const endpoint = 'http://' + host + ':' + await serve(t, relay.listener('b')) + '/coworkerd/' + key;
+    assert.equal((await arm(fault)).status, 204);
+    t.after(() => arm('resume').catch(() => {}));
+    const seen = async field => {
+      for (let n = 0; n < 100; ++n) {
+        const trace = await (await fetch(control)).json();
+        if (trace.events.some(e => e[field])) return;
+      }
+      assert.fail('R1: no ' + field);
+    };
+    const held = assert.rejects(fetch(endpoint, { method: 'PUT', body: 'old' }), /fetch failed/);
+    await seen('held');
+    const read = assert.rejects(fetch(endpoint), /fetch failed/);
+    await seen('blocked');
+    assert.equal(value, fault === 'landed' ? 'old' : undefined);
+    assert.equal((await arm('resume')).status, 204);
+    await Promise.all([held, read]);
+    assert.equal((await fetch(endpoint)).status, fault === 'landed' ? 200 : 404);
+  });
+}

@@ -22,6 +22,7 @@ function omitEnd(xml, key) {
 // still reach the store while the first create is waiting for a retry.
 export function ownershipRelay(storage) {
   const plans = new Map();
+  const blocked = new Map();
   let hidden;
   const events = [];
   let seq = 0, overflow = false;
@@ -31,9 +32,13 @@ export function ownershipRelay(storage) {
       const key = searchParams.get('key'), fault = searchParams.get('fault');
       if (!/^do\/[0-9a-f]{64}\/shards\/\d+\/terms\/[0-9a-f]{8}(\.end)?$/.test(key) ||
           plans.has(key)) return res.writeHead(400).end();
-      if (fault === 'omit' && key.endsWith('.end') && !hidden) hidden = key;
+      if (fault === 'resume' && blocked.has(key)) {
+        for (const response of blocked.get(key)) response.destroy();
+        blocked.delete(key);
+      } else if (blocked.has(key)) return res.writeHead(400).end();
+      else if (fault === 'omit' && key.endsWith('.end') && !hidden) hidden = key;
       else if (fault === 'restore' && key === hidden) hidden = undefined;
-      else if (['lost', 'late'].includes(fault)) plans.set(key, { fault });
+      else if (['lost', 'late', 'landed', 'absent'].includes(fault)) plans.set(key, { fault });
       else return res.writeHead(400).end();
       return res.writeHead(204).end();
     }
@@ -77,7 +82,8 @@ export function ownershipRelay(storage) {
             reply.on('error', reject);
             reply.on('end', () => {
               event.end = ++seq;
-              if (drop && !event.lost) {
+              if (drop === 'hold') event.held = ++seq;
+              else if (drop && !event.lost) {
                 event.lost = ++seq;
                 outgoing.destroy();
               }
@@ -96,6 +102,14 @@ export function ownershipRelay(storage) {
       }
 
       try {
+        // R1: until the fixture has stopped the old daemon, no reply,
+        // including one to a timeout retry, may resolve its receipt.
+        if (blocked.has(key)) {
+          incoming.resume();
+          blocked.get(key).push(outgoing);
+          event.blocked = true;
+          return;
+        }
         const plan = method === 'PUT' && plans.get(key);
         if (keep && method === 'PUT') event.conditional = headers['if-none-match'] === '*';
         if (!plan) {
@@ -104,9 +118,15 @@ export function ownershipRelay(storage) {
           return;
         }
         plans.delete(key);
+        const stop = plan.fault === 'landed' || plan.fault === 'absent';
+        if (stop) blocked.set(key, [outgoing]);
         const bytes = await buffer(incoming);
         event.digest = createHash('sha256').update(bytes).digest('hex');
-        if (plan.pending) {
+        if (stop) {
+          event.fault = plan.fault;
+          if (plan.fault === 'landed') await forward(bytes, 'hold');
+          else event.held = ++seq;
+        } else if (plan.pending) {
           await plan.pending(); // Land the first create before dispatching its retry.
           await forward(bytes);
         } else {

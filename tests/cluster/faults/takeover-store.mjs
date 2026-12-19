@@ -27,7 +27,10 @@ async function snapshot() {
   console.log(JSON.stringify({ entries, traffic }));
 }
 
-if (process.argv[2] === 'snapshot') await snapshot();
+if (process.argv[2] === 'trace') {
+  const response = await fetch('http://127.0.0.1:8765');
+  console.log(await response.text());
+} else if (process.argv[2] === 'snapshot') await snapshot();
 else if (process.argv[2] === 'seed') {
   // Seed only a fresh ownership key in this isolated backend. The relay
   // records product traffic separately from these fixture writes.
