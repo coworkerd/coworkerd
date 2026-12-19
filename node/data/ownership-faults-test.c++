@@ -190,6 +190,22 @@ void endReplies(kj::WaitScope& wait) {
   }
 }
 
+// The continued writer has already published under E1. Even so, if the
+// competing taken mark wins, that fact alone cannot replace a T1(b) answer.
+struct LastAnswer final: TermPartners {
+  kj::Promise<void>& gate;
+  explicit LastAnswer(kj::Promise<void>& gate): gate(gate) {}
+  bool asked = false;
+
+  kj::Promise<void> finish(TermRecord old, TermRecord proposed, DatabaseSink, Answer answer) override {
+    KJ_REQUIRE(old == first && proposed.number == 2 && proposed.owner == b);
+    asked = true;
+    answer(c.nodeId, true);
+    co_await gate;
+    answer(b.nodeId, true);
+  }
+};
+
 void race(kj::WaitScope& wait) {
   for (bool ownerFirst: {true, false}) {
     Bucket bucket;
@@ -197,6 +213,7 @@ void race(kj::WaitScope& wait) {
     Site home(bucket), peer(bucket, {b, c});
     auto owner = home.store(a);
     auto successor = peer.store(b);
+    KJ_REQUIRE(owner.confirm(first).wait(wait), "E1: no initial confirmation authority");
     auto gate = kj::newPromiseAndFulfiller<void>();
     bucket.pause = [&] { return kj::mv(gate.promise); };
     bucket.lose = true;
@@ -213,6 +230,26 @@ void race(kj::WaitScope& wait) {
         bucket.puts.front().second != bucket.puts.back().second, "E1/E2: expected one immutable end");
     KJ_REQUIRE(!owner.confirm(first).wait(wait), "E5: confirmed after end");
     bucket.chain({one, end});
+
+    auto last = kj::newPromiseAndFulfiller<void>();
+    LastAnswer partners(last.promise);
+    auto proposal = next;
+    proposal.partners = {c.nodeId};
+    proposal.confirmations = 1;
+    auto acquire = takeOver(successor, partners, proposal, peer.members,
+        [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; })
+        .eagerlyEvaluate(nullptr);
+    if (!ownerFirst) {
+      KJ_REQUIRE(!acquire.poll(wait) && partners.asked && bucket.puts.size() == 2,
+          "T1(b): raced ahead of the last answer");
+      last.fulfiller->fulfill();
+    } else {
+      KJ_REQUIRE(acquire.poll(wait) && !partners.asked, "T1(a): waited despite continued");
+    }
+    auto result = acquire.wait(wait);
+    KJ_REQUIRE(result.status == Takeover::OPEN && result.received == (ownerFirst ? 0 : 2) &&
+        successor.tip(shard).wait(wait).term == proposal, "T1: wrong handover after end race");
+    bucket.chain({one, end, two});
   }
 }
 
