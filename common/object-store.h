@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -15,6 +17,45 @@
 #include <vector>
 
 namespace coworkerd {
+
+// The store's time as the lease clock sees it (docs/cluster-state.md, section 3). A machine that its hypervisor paused
+// counts the pause on none of its clocks; the store's clock does, and the other nodes judge this node's heartbeat by it.
+// Every answer of the store carries the store's time (its Date header, whole seconds); this gauge puts the lease clock
+// forward by the time the local clock did not count, so that the lease clock never runs slower than the store's.
+//
+// For an answer received at raw lease-clock reading r with Date d, d - r is at most what the store's clock is ahead of
+// the raw lease clock at r (C): the store dated the answer before r, and a Date names the start of its second, so d - r
+// lies within a second (and the answer's way back) below C. C grows only by time the local clock did not count. The
+// gauge keeps H, the highest d - r seen; a later d - r above H is time the local clock did not count, and the lease
+// clock goes forward by exactly that much. So the lease clock lags the store's by at most the second a Date hides; the
+// first answers may put it forward once by less than that second, as their d - r climbs to C. The estimate is a bound
+// on one answer, never a sum over answers. A slow answer lowers its own d - r and changes nothing; a store clock that
+// steps back lowers later ones and changes nothing; a difference between the store's own clocks counts once (H keeps
+// the highest), and the membership's grace is the margin for it. H sinks by DECAY of the raw clock's progress, so that a
+// local clock running faster than the store's cannot hide a later pause; the lease clock may run that much faster than
+// the store's, never slower. An answer without a usable Date changes nothing (the node behaves as without the gauge;
+// the first such answer is logged).
+class StoreTimeGauge {
+public:
+  static constexpr double DECAY = 0.001;
+  // How far the lease clock is ahead of leaseClockMs(): it only grows.
+  double aheadMs() const;
+  // One answer of the store: the raw lease-clock reading (leaseClockMs()) when it came back and its Date (0: none
+  // usable). Called before the answer goes to its caller, so whatever the caller judges afterwards counts it.
+  void answered(double receivedRawMs, uint64_t dateUnixMs);
+  struct Summary {
+    double aheadMs = 0;
+    uint64_t answers = 0, undated = 0, steps = 0;
+    double lastStepMs = 0;
+  };
+  Summary summary() const;
+
+private:
+  mutable std::mutex mutex;
+  bool started = false, warned = false;
+  double ahead = 0, high = 0, lastRawMs = 0;
+  Summary counts;
+};
 
 struct ObjectStoreConfig {
   std::string backend = "s3";
@@ -46,6 +87,9 @@ struct ObjectStoreConfig {
   uint32_t max503Retries = 3;  // Retry budget for transient HTTP responses.
   uint32_t retryInitialBackoffMs = 100;
   uint32_t retryMaxBackoffMs = 400;
+  // The node's lease clock (StoreTimeGauge): every answer of a store made from this configuration is shown to it.
+  // Not read from a configuration file; none in tools and tests.
+  std::shared_ptr<StoreTimeGauge> storeTime;
 
   void validateRetries() const;
 };

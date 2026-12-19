@@ -117,7 +117,7 @@ public:
         startedAtUnixMs(nowUnixMs()), lastHeartbeatOk(timer.now()), lastHeartbeatOkDue(timer.now()), lastListOk(timer.now()),
         startupDeadline(timer.now()),
         nodeLease(std::make_shared<NodeLease>(double(uint64_t(this->config.ttlSeconds) * 1000),
-            double(this->config.heartbeatIntervalMs))) {
+            double(this->config.heartbeatIntervalMs), leaseClockMs, storeConfig.storeTime)) {
     std::array<unsigned char, 16> random;
     KJ_REQUIRE(RAND_bytes(random.data(), random.size()) == 1, "cannot name this membership's instance");
     for (auto byte : random) { instance += "0123456789abcdef"[byte >> 4]; instance += "0123456789abcdef"[byte & 15]; }
@@ -1159,6 +1159,11 @@ private:
     state.leaseFenceReason = summary.closed && epoch ? summary.reason : "";
     state.leaseFences = summary.closings;
     state.lateHeartbeats = summary.lateSuccesses;
+    const auto clock = nodeLease->storeTimeSummary();
+    state.leaseClockAheadMs = clock.aheadMs;
+    state.leaseClockSteps = clock.steps;
+    state.leaseClockLastStepMs = clock.lastStepMs;
+    state.leaseClockUndatedAnswers = clock.undated;
   }
 
   // The current epoch's lease is fenced: marked once (the others drop this node once its heartbeat is TTL + grace old).
@@ -1212,21 +1217,22 @@ constexpr double SLOT_ROUNDING_MS = 0.001;
 void LeaseTracker::begin(uint64_t epoch) {
   current = epoch;
   currentFenced = held = false;
-  okSentMs = okSlotMs = 0;
-  lastSentSlotMs = -1;
+  okSentMs = okSlotMs = okAheadMs = 0;
+  lastSentBaseMs = -std::numeric_limits<double>::infinity();
   reason = "";
 }
 
-uint64_t LeaseTracker::sent(uint64_t epoch, double nowMs, double slotMs) {
+uint64_t LeaseTracker::sent(uint64_t epoch, double nowMs, double slotMs, double aheadMs) {
   if (!epoch || epoch != current || currentFenced || !(nowMs >= 0)) return 0;
-  // The slot as computed: the last slot within the TTL counts as sent even if a reading put it a hair after now.
-  lastSentSlotMs = std::max(lastSentSlotMs, slotMs);
+  // The slot as computed: the last slot within the TTL counts as sent even if a reading put it a hair after now. Kept
+  // without what the lease clock was put forward by, so that it compares on the cadence (cadencePosition).
+  lastSentBaseMs = std::max(lastSentBaseMs, slotMs - aheadMs);
   slotMs = std::min(slotMs, nowMs);
-  pending[++nextId] = {epoch, nowMs, slotMs, slotMs + intervalMs};
+  pending[++nextId] = {epoch, nowMs, slotMs, slotMs + intervalMs, aheadMs};
   return nextId;
 }
 
-bool LeaseTracker::settled(uint64_t id, bool ok, double nowMs) {
+bool LeaseTracker::settled(uint64_t id, bool ok, double nowMs, double aheadMs) {
   auto found = pending.find(id);
   if (found == pending.end()) return false;
   const auto beat = found->second;
@@ -1239,11 +1245,12 @@ bool LeaseTracker::settled(uint64_t id, bool ok, double nowMs) {
   // or its end passed), the epoch is fenced now and this answer changes nothing.
   const auto before = judge(current, nowMs);
   pending.erase(id);
-  if (before.verdict == Verdict::EXPIRED || currentFenced || !(nowMs < beat.endMs)) {
+  if (before.verdict == Verdict::EXPIRED || currentFenced || !(nowMs < beat.endMs + std::max(0., aheadMs - beat.aheadMs))) {
     ++lateSuccesses;
     return false;
   }
   okSentMs = held ? std::max(okSentMs, beat.sentMs) : beat.sentMs;
+  if (!held || beat.slotMs >= okSlotMs) okAheadMs = beat.aheadMs;
   okSlotMs = held ? std::max(okSlotMs, beat.slotMs) : beat.slotMs;
   held = true;
   return true;
@@ -1269,17 +1276,25 @@ LeaseTracker::Judgment LeaseTracker::judge(uint64_t epoch, double nowMs) {
   }
   lastNowMs = nowMs;
   if (held && nowMs < okSentMs + ttlMs) return {Verdict::HELD, okSentMs + ttlMs, ""};
+  // Which slot a heartbeat is on is decided on the cadence (cadencePosition: what the store's answers put the lease
+  // clock forward by since the renewal does not move it); how long one is waited for, by the lease clock, and never past
+  // the renewing slot plus TTL plus one interval -- a pause past that renews nothing.
+  const auto last = okSlotMs + ttlMs + intervalMs;
   double until = 0;
   for (const auto& [id, beat] : pending) {
-    if (beat.epoch != current || !(nowMs < beat.endMs) || (held && beat.slotMs > okSlotMs + ttlMs + SLOT_ROUNDING_MS)) continue;
-    until = until == 0 ? beat.endMs : std::min(until, beat.endMs);
+    const auto end = held ? std::min(beat.endMs, last) : beat.endMs;
+    if (beat.epoch != current || !(nowMs < end) ||
+        (held && cadencePosition(beat.slotMs, beat.aheadMs) > okSlotMs + ttlMs + SLOT_ROUNDING_MS))
+      continue;
+    until = until == 0 ? end : std::min(until, end);
   }
   if (held) {
     // The last slot within the TTL has come (now >= S + T >= its slot) but its heartbeat has not gone out yet: it may
     // still go out and settle before that slot's end.
     const auto boundary = okSlotMs + std::floor(ttlMs / intervalMs) * intervalMs;
-    if (lastSentSlotMs < boundary - SLOT_ROUNDING_MS && nowMs < boundary + intervalMs)
-      until = until == 0 ? boundary + intervalMs : std::min(until, boundary + intervalMs);
+    const auto end = std::min(boundary + intervalMs, last);
+    if (lastSentBaseMs + okAheadMs < boundary - SLOT_ROUNDING_MS && nowMs < end)
+      until = until == 0 ? end : std::min(until, end);
   }
   if (until != 0) return {Verdict::WAIT, until, "a heartbeat in flight decides"};
   if (!held) return {Verdict::NOT_HELD, 0, "no heartbeat of the epoch has renewed its lease yet"};
@@ -1287,9 +1302,16 @@ LeaseTracker::Judgment LeaseTracker::judge(uint64_t epoch, double nowMs) {
   return {Verdict::EXPIRED, 0, reason};
 }
 
+double NodeLease::read(double& aheadMs) const {
+  const auto local = clock();
+  aheadMs = storeTime ? storeTime->aheadMs() : 0;
+  return local >= 0 ? local + aheadMs : local;
+}
+
 NodeLease::Judgment NodeLease::judge(uint64_t epoch) {
   std::lock_guard lock(mutex);
-  const auto now = clock();
+  double ahead = 0;
+  const auto now = read(ahead);
   return {tracker.judge(epoch, now), now};
 }
 
@@ -1305,13 +1327,16 @@ void NodeLease::begin(uint64_t epoch) {
 
 uint64_t NodeLease::sent(uint64_t epoch, bool onCadence, double lateMs, double sinceRenewedSlotMs) {
   std::lock_guard lock(mutex);
-  const auto now = clock();
-  return tracker.sent(epoch, now, tracker.slotFor(onCadence, now, lateMs, sinceRenewedSlotMs));
+  double ahead = 0;
+  const auto now = read(ahead);
+  return tracker.sent(epoch, now, tracker.slotFor(onCadence, now, lateMs, sinceRenewedSlotMs, ahead), ahead);
 }
 
 bool NodeLease::settled(uint64_t id, bool ok) {
   std::lock_guard lock(mutex);
-  return tracker.settled(id, ok, clock());
+  double ahead = 0;
+  const auto now = read(ahead);
+  return tracker.settled(id, ok, now, ahead);
 }
 
 void NodeLease::forget(uint64_t id) {
@@ -1355,6 +1380,9 @@ std::string MembershipView::json() const {
            << ",\"addressReads\":" << addressReads << ",\"ignoredKeys\":" << ignoredKeys
            << ",\"selfExpired\":" << (selfExpired ? "true" : "false") << ",\"selfExpiries\":" << selfExpiries
            << ",\"selfExpiredAtUnixMs\":" << selfExpiredAtUnixMs << ",\"leaseClock\":" << quote(leaseClock)
+           << ",\"leaseClockAheadMs\":" << uint64_t(leaseClockAheadMs) << ",\"leaseClockSteps\":" << leaseClockSteps
+           << ",\"leaseClockLastStepMs\":" << uint64_t(leaseClockLastStepMs)
+           << ",\"leaseClockUndatedAnswers\":" << leaseClockUndatedAnswers
            << ",\"leaseFenceReason\":" << quote(leaseFenceReason) << ",\"leaseFences\":" << leaseFences
            << ",\"lateHeartbeats\":" << lateHeartbeats
            << ",\"heartbeatPut\":{\"puts\":" << heartbeatPuts << ",\"lastMs\":" << heartbeatPutLastMs

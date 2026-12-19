@@ -274,7 +274,7 @@ A disconnect after dispatch leaves the winning term's list and count intact.
   the fence succeeds and the last borrower releases the bytes. Apply later
   coverage as it arrives. Neither waits for the deletion lookup. Keep the stream closed
   and retain every uncovered charge until its own obligation is resolved.
-- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. It does so only once its own contiguous flush through that commit has landed; a failed flush leaves that commit not confirmed. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
+- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. The answer is judged with its own time: the store's `Date` on it goes into the owner's lease clock before the commit is counted, so an answer the store gave after the lease's end, by the store's time, counts nothing, whatever the owner's own clocks say (cluster-state.md, section 3). A file found after a lost answer is judged by the answer that found it (a `HEAD` or a listing), which the store gave after it took the file. It does so only once its own contiguous flush through that commit has landed; a failed flush leaves that commit not confirmed. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads the records it still owes (section 6.3) in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
   A notice that the prefix is in the bucket gives no page size. Whenever
@@ -990,7 +990,7 @@ Not letting go on restart means that the node's databases are unavailable for th
 
 ### 6.5 An owner that stalls and wakes
 
-An owner can stall as a whole (a frozen virtual machine) and wake without knowing that it was replaced, with uploads, merges or deletions half done. Three rules keep this safe:
+An owner can stall as a whole (a virtual machine its hypervisor paused) and wake without knowing that it was replaced, with uploads, merges or deletions half done. A paused machine's clocks do not count the pause, so its lease clock counts the store's time as well: every answer of the store puts it forward by the time this machine's clocks did not count, before anything acts on the answer, and the first answer after the pause ends the lease (cluster-state.md, section 3). Three rules keep this safe:
 
 - One number has one content (4.3). Accepting `finish` immediately closes
   append admission for that shard and term. A failed flush leaves admission
@@ -1005,7 +1005,22 @@ An owner can stall as a whole (a frozen virtual machine) and wake without knowin
   the term file fixes the list. An owner confirms a write, and a partner
   acknowledges a record, only while its own membership epoch has not expired
   by its lease clock (cluster-state.md, section 3). The owner makes the same
-  check before every write to and delete from the bucket.
+  check before every write to and delete from the bucket, and again when it
+  acts on the store's answer to one, with that answer's time in its lease
+  clock. Why that is enough: the others drop a node once its heartbeat is the
+  TTL plus the grace old by the store's clock. The lease clock lags the store's
+  by at most the second a `Date` names, so an answer judged within the lease
+  was given within the TTL and that second of the renewing heartbeat by the
+  store's clock: before any node could drop the owner, so before any later term
+  record and any cut. The successor's history contains the file. The grace is
+  the margin for that second, for the second the others' reading of the
+  heartbeat's time names, for the expiry check and for differences between the
+  store's own clocks: in the worst case 2 s while the lease is held and the
+  interval plus 2 s while the heartbeat on the TTL is waited for. The
+  configuration check asks for more than the interval plus 1,150 ms, which
+  does not count the second of the `Date` yet; the defaults leave 5 s. A partner's acknowledgement is judged by the partner's
+  lease clock as it stands; a partner that was paused learns of it with its own
+  first answer of the store after the pause.
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.
 - On reading, the higher term decides (section 3, rule 4). A late file of the old owner or of a partner either has the content of the new owner's history (a harmless duplicate) or reaches beyond the new term's line (does not count). A cut draws a line only if it belongs to the chain selected by rule 4.
 

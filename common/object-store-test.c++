@@ -1336,6 +1336,31 @@ void listingAnswers() {
   KJ_REQUIRE(page.commonPrefixes.size() == 1 && page.commonPrefixes[0] == "do/test/sub/");
 }
 
+// Every answer shows its Date to the node's lease clock before its caller has it: an answer dated 40 s after the one
+// before, with this machine's clock almost still, puts the lease clock forward by about that much; an answer without
+// a Date changes nothing.
+void storeTime() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  auto config = fake.config();
+  auto gauge = config.storeTime = std::make_shared<StoreTimeGauge>();
+  ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+  fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
+  fake.reply = {200, "", "Date: Sun, 01 Mar 2026 12:34:01 GMT\r\n"};
+  within(io, store.put("do/test/a", "x"));
+  fake.reply = {200, "", "Date: Sun, 01 Mar 2026 12:34:01 GMT\r\n"};
+  within(io, store.get("do/test/a"));
+  KJ_REQUIRE(gauge->summary().answers == 2 && gauge->aheadMs() == 0);
+  fake.reply = {200, "", "Date: Sun, 01 Mar 2026 12:34:41 GMT\r\n"};
+  within(io, store.put("do/test/b", "x"));
+  const auto ahead = gauge->aheadMs();
+  KJ_REQUIRE(ahead > 38000 && ahead <= 40000, ahead);
+  fake.reply = {200};
+  within(io, store.put("do/test/c", "x"));
+  const auto after = gauge->summary();
+  KJ_REQUIRE(after.answers == 4 && after.undated == 1 && after.steps == 1 && after.aheadMs == ahead);
+}
+
 void memberListingOrder() {
   auto io = kj::setupAsyncIo();
   FakeStore fake(io);
@@ -3048,6 +3073,7 @@ int main(int argc, char** argv) {
     }
     else if (label == "limits") limits();
     else if (label == "heartbeat") heartbeat();
+    else if (label == "store-time") storeTime();
     else if (label == "extra-answer") extraAnswer();
     else if (label == "control-plane-addresses") controlPlaneAddresses();
     else if (label == "node-summary") nodeSummary();

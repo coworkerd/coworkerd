@@ -1,5 +1,6 @@
 #include "object-store.h"
 #include "state/keys.h"
+#include "support.h"
 
 #include <kj/debug.h>
 #include <openssl/evp.h>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iostream>
 #include <random>
 #include <set>
 #include <sstream>
@@ -485,6 +487,63 @@ void ListingProgress::advance(std::string_view nextKeyMarker, std::string_view n
   mode = MULTIPART;
 }
 
+double StoreTimeGauge::aheadMs() const {
+  std::lock_guard lock(mutex);
+  return ahead;
+}
+
+void StoreTimeGauge::answered(double receivedRawMs, uint64_t dateUnixMs) {
+  // What to log is decided under the lock and written after it: the lease is judged under this lock (NodeLease::read),
+  // and a blocked standard output must not hold that up.
+  bool warn = false;
+  double step = 0, aheadNow = 0;
+  {
+    std::lock_guard lock(mutex);
+    ++counts.answers;
+    if (!dateUnixMs || !(receivedRawMs >= 0)) {
+      ++counts.undated;
+      warn = !std::exchange(warned, true);
+    } else {
+      const double lower = double(dateUnixMs) - receivedRawMs;
+      if (!started) {
+        started = true;
+        high = lower;
+        lastRawMs = receivedRawMs;
+      } else {
+        if (receivedRawMs > lastRawMs) {
+          high -= DECAY * (receivedRawMs - lastRawMs);
+          lastRawMs = receivedRawMs;
+        }
+        if (lower > high) {
+          step = lower - high;
+          high = lower;
+          ahead += step;
+          ++counts.steps;
+          counts.lastStepMs = step;
+          aheadNow = ahead;
+        }
+      }
+    }
+  }
+  if (warn) {
+    std::cout << "[lease-clock] {\"event\":\"lease-clock\",\"warning\":\"an answer of the object store carries no "
+                 "usable Date header: the lease clock is not checked against the store's time for such answers (the "
+                 "local clock alone judges the lease)\"}" << std::endl;
+  }
+  if (step >= 1000) {
+    std::cout << "[lease-clock] {\"event\":\"lease-clock-forward\",\"stepMs\":" << uint64_t(step) << ",\"aheadMs\":"
+              << uint64_t(aheadNow) << ",\"reason\":\"the store's clock advanced by that much more than this machine's "
+                 "clocks since the earlier answers\"}" << std::endl;
+  }
+}
+
+StoreTimeGauge::Summary StoreTimeGauge::summary() const {
+  std::lock_guard lock(mutex);
+  auto copy = counts;
+  copy.aheadMs = ahead;
+  return copy;
+}
+
 uint64_t httpDateUnixMs(std::string_view text) {
   if (text.size() < 29) return 0;
   const std::string date(text.substr(0, 29));
@@ -937,6 +996,8 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
     KJ_IF_SOME(value, response.headers->get(kj::HttpHeaderId::DATE)) {
       date = httpDateUnixMs(std::string_view(value.begin(), value.size()));
     }
+    // Before anything else sees the answer: a lease judged after it judges it with this answer's time.
+    if (settings.storeTime) settings.storeTime->answered(leaseClockMs(), date);
     KJ_IF_SOME(value, response.headers->get(lastModifiedHeader)) {
       lastModified = httpDateUnixMs(std::string_view(value.begin(), value.size()));
     }
