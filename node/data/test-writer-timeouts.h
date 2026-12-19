@@ -119,7 +119,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       route = {durableHostName(obj.namespaceId, obj.objectId, 1), ref.uniqueKey, ref.storageId};
       FileKey cut{base, {File::CUT, 1, 1, term}};
       auto& winner = root.winner;
-      winner = {{obj.namespaceId, 3}, 1, {"owner", 1}, "one", std::string(32, 'd'), "first", 1, {}, 0, {}, 0};
+      winner = {{obj.namespaceId, 3}, 1, {"owner", 1}, "one", std::string(32, 'd'), {}, 0};
       if (peered) {
         root.disk.peer = true;
         winner.partners = {"p"};

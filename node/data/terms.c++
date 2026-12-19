@@ -19,8 +19,6 @@ using Json = json::Json::Reader;
 using json::quote;
 using Ids = std::set<std::string>;
 
-// JsonValue represents numbers as doubles. Epochs use decimal strings.
-constexpr uint64_t MAX_EXACT = (uint64_t{1} << 53) - 1;
 
 void require(bool ok) {
   if (!ok) throw std::invalid_argument("invalid shard term record");
@@ -35,13 +33,10 @@ void validate(const Member& member) {
 }
 
 void validate(const TermRecord& term) {
-  key(EpochKey{term.shard, term.number, EpochKey::TERM});
+  key(TermKey{term.shard, term.number, TermKey::TERM});
   validate(term.owner);
-  require(!term.instance.empty() && term.instance.find('\0') == std::string::npos &&
-      term.reason.find('\0') == std::string::npos && term.acquiredAtUnixMs <= MAX_EXACT);
+  require(!term.instance.empty() && term.instance.find('\0') == std::string::npos);
   require(term.nonce.size() == 32 && term.nonce.find_first_not_of("0123456789abcdef") == std::string::npos);
-  require(term.previousTerm == term.number - 1 && term.previousOwner.has_value() == (term.previousTerm != 0));
-  if (term.previousOwner) validate(*term.previousOwner);
   require(term.partners.size() <= UINT32_MAX);
   validate(Quorum{static_cast<uint32_t>(term.partners.size()), term.confirmations});
   Ids seen{term.owner.nodeId};
@@ -54,7 +49,7 @@ std::string header(uint64_t format) {
 }
 
 std::string identity(uint64_t number, const Member& owner) {
-  return "\"epoch\":\"" + std::to_string(number) + "\",\"nodeId\":" + quote(owner.nodeId) +
+  return "\"term\":" + std::to_string(number) + ",\"nodeId\":" + quote(owner.nodeId) +
       ",\"nodeEpoch\":\"" + std::to_string(owner.nodeEpoch) + "\"";
 }
 
@@ -165,9 +160,8 @@ std::string encodeEnd(const EndMark& mark, uint64_t format) {
     case EndMark::TAKEN: kind = "taken"; break;
     default: throw std::invalid_argument("invalid end kind");
   }
-  return header(format) + location(mark.shard) + "\"term\":" + std::to_string(mark.number) +
-      ",\"nodeId\":" + quote(mark.writer.nodeId) + ",\"nodeEpoch\":\"" +
-      std::to_string(mark.writer.nodeEpoch) + "\",\"kind\":" + quote(kind) + "}";
+  return header(format) + location(mark.shard) + identity(mark.number, mark.writer) +
+      ",\"kind\":" + quote(kind) + "}";
 }
 
 std::optional<EndMark> decodeEnd(std::string_view bytes, uint64_t format) {
@@ -197,9 +191,7 @@ EndProof endProof(const TermRecord& term, const EndMark& mark) {
 
 std::string encodeTerm(const TermRecord& term, uint64_t format) {
   validate(term);
-  auto out = header(format) + location(term.shard) + identity(term.number, term.owner) +
-      ",\"acquiredAtUnixMs\":" + std::to_string(term.acquiredAtUnixMs) + ",\"reason\":" + quote(term.reason);
-  if (term.previousOwner) out += ",\"previous\":{" + identity(term.previousTerm, *term.previousOwner) + "}";
+  auto out = header(format) + location(term.shard) + identity(term.number, term.owner);
   out += ",\"instance\":" + quote(term.instance) + ",\"nonce\":" + quote(term.nonce) + ",\"partners\":[";
   for (auto& id : term.partners) {
     if (out.back() != '[') out += ',';
@@ -220,19 +212,10 @@ std::string encodeRelease(const Release& release, uint64_t format) {
 }
 
 std::optional<TermRecord> decodeTerm(std::string_view bytes, uint64_t format) {
-  return decode<TermRecord>(bytes, format, {"format", "shard", "confirmations", "acquiredAtUnixMs"}, [](Json obj) {
-    TermRecord record{shardOfRecord(obj), epoch(obj, "epoch"), member(obj),
+  return decode<TermRecord>(bytes, format, {"format", "shard", "term", "confirmations"}, [](Json obj) {
+    TermRecord record{shardOfRecord(obj), number(obj, "term", UINT32_MAX), member(obj),
         stringValue(json::field(obj, "instance")), stringValue(json::field(obj, "nonce")),
-        stringValue(json::field(obj, "reason")), number(obj, "acquiredAtUnixMs", MAX_EXACT),
-        {}, 0, {}, static_cast<uint32_t>(number(obj, "confirmations", UINT32_MAX))};
-    auto previous = json::field(obj, "previous");
-    if (previous.isNull()) {
-      for (auto field : obj.getObject()) require(field.getName() != "previous");
-    } else {
-      checkObject(previous);
-      record.previousTerm = epoch(previous, "epoch");
-      record.previousOwner = member(previous);
-    }
+        {}, static_cast<uint32_t>(number(obj, "confirmations", UINT32_MAX))};
     auto partners = json::field(obj, "partners");
     require(partners.isArray());
     for (auto id : partners.getArray()) record.partners.push_back(stringValue(id));
@@ -251,7 +234,7 @@ std::optional<Start> decodeStart(std::string_view bytes, uint64_t format) {
 
 std::optional<Release> decodeRelease(std::string_view bytes, uint64_t format) {
   return decode<Release>(bytes, format, {"format", "shard"}, [](Json obj) {
-    Release result{shardOfRecord(obj), epoch(obj, "epoch"), member(obj)};
+    Release result{shardOfRecord(obj), number(obj, "term", UINT32_MAX), member(obj)};
     key(EpochKey{result.shard, result.number, EpochKey::RELEASED});
     validate(result.owner);
     return result;
@@ -529,81 +512,8 @@ kj::Promise<void> PagedTermPartners::finish(TermRecord old, TermRecord successor
 }
 
 namespace {
-bool follows(const TermRecord& next, const TermRecord& old) {
-  return next.shard == old.shard && next.previousTerm == old.number && next.previousOwner == old.owner;
-}
-
-// Only bucket evidence closes a number across membership epochs. Seeing
-// term N rules out service through N-1, even if this attempt is refused.
-kj::Promise<std::optional<TermRecord>> readLatest(TermStore& store, Shard shard, Takeover& result) {
-  auto latest = co_await store.latest(shard);
-  if (latest) {
-    KJ_REQUIRE(latest->number > 0, "invalid latest term");
-    result.closedThrough = std::max(result.closedThrough, latest->number - 1);
-  }
-  co_return latest;
-}
-
-kj::Promise<bool> released(TermStore& store, const TermRecord& term, Takeover& result) {
-  auto record = co_await store.release(term.shard, term.number);
-  if (!record) co_return false;
-  KJ_REQUIRE(record->shard == term.shard && record->number == term.number && record->owner == term.owner,
-      "release does not match its term");
-  result.closedThrough = std::max(result.closedThrough, term.number);
-  co_return true;
-}
-
-kj::Promise<std::optional<Takeover::Status>> claim(TermStore& store, const TermRecord& next, Takeover& result,
-    std::span<const Member> members, bool retry, TermStore::CheckPartners checkPartners = {}) {
-  co_await store.checkMarker();
-  if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
-  // The earlier eligibility check may predate a slow marker check or
-  // drain. No intervening await between the fresh snapshot and dispatch.
-  const bool current = retry || (co_await store.membershipCurrent(next.shard, members));
-  if (store.fenced(next)) co_return Takeover::SUPERSEDED;
-  if (!current) co_return Takeover::INELIGIBLE;
-  if (checkPartners && !checkPartners()) co_return Takeover::INELIGIBLE;
-  auto created = co_await store.createTerm(next, retry ? std::nullopt : std::optional(members),
-      std::move(checkPartners));
-  if (created == TermStore::Creation::MATCH) result.closedThrough = next.number - 1;
-  if (store.fenced(next)) co_return Takeover::SUPERSEDED;
-  if (created == TermStore::Creation::STALE_MEMBERSHIP ||
-      created == TermStore::Creation::STALE_PARTNERS) co_return Takeover::INELIGIBLE;
-  if (created != TermStore::Creation::MATCH) co_return Takeover::SUPERSEDED;
-  if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
-  co_return std::nullopt;
-}
-
-// Term files never disappear while the namespace is live. A gap or a
-// different predecessor is therefore a failed read, never a fresh shard.
-kj::Promise<std::optional<TermRecord>> lastOpened(TermStore& store, TermRecord cursor) {
-  while (cursor.previousTerm) {
-    auto old = co_await store.previous(cursor.shard, cursor.number);
-    KJ_REQUIRE(old.has_value() && follows(cursor, *old), "missing or inconsistent shard term");
-    validate(*old);
-    auto winner = co_await store.createStart(cursor.shard, old->number, Start::VOID);
-    KJ_REQUIRE(winner.has_value(), "undecided VOID");
-    if (winner == Start::OPEN) co_return old;
-    cursor = std::move(*old);
-  }
-  co_return std::nullopt;
-}
-
 kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRecord& next,
-    const TermRecord& old, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm,
-    Takeover& result) {
-  result.lastOpen = old.number;
-  if (co_await released(store, old, result)) co_return;
-  if (old.partners.empty()) {
-    if (uploadedSoleTerm == old.number && follows(next, old) &&
-        old.owner.nodeId == next.owner.nodeId && old.owner.nodeEpoch < next.owner.nodeEpoch) co_return;
-    result.required = 1;
-    if (!(co_await store.declaredLost(old.owner.nodeId))) result.waitingFor.push_back(old.owner.nodeId);
-    else if (next.owner.nodeId == old.owner.nodeId) result.status = Takeover::SUPERSEDED;
-    else ++result.received;
-    co_return;
-  }
-
+    const TermRecord& old, DatabaseSink markDue, Takeover& result) {
   const Quorum original{static_cast<uint32_t>(old.partners.size()), old.confirmations};
   result.required = answersNeeded(original);
   // A completed finish or a verified retirement resolves a pending id.
@@ -659,13 +569,11 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   for (auto& id : old.partners) if (pending.contains(id)) result.waitingFor.push_back(id);
 }
 
-// A delayed OPEN can land after deletion. It conveys no authority unless
-// this is still the live, unreleased highest term. A local drain can race
-// even the last store read, so the synchronous fence is checked last.
-kj::Promise<Takeover> finishClaim(TermStore& store, const TermRecord& next, Takeover result,
-    std::optional<Start> existing, const TermRecord* previous = nullptr) {
-  // The final active read and the adapter's locator check can each yield
-  // to another attempt. Filter the original answers again before dispatch.
+// Recount the same answers after the last asynchronous dispatch guard.
+// A simultaneous retirement both invalidates a vote and changes R.
+kj::Promise<Takeover> claim(TermStore& store, const TermRecord& next, Takeover result,
+    std::span<const Member> members, const TermRecord* previous, bool retry,
+    TermStore::CheckPartners eligible = {}) {
   auto refreshAnswers = [&] {
     if (previous && !previous->partners.empty() && result.required) {
       for (const auto& id : previous->partners) {
@@ -678,28 +586,30 @@ kj::Promise<Takeover> finishClaim(TermStore& store, const TermRecord& next, Take
       result.received = count - retired - static_cast<uint32_t>(result.waitingFor.size());
     }
   };
-  auto checkOpen = [&] {
+  auto ready = [&] {
     refreshAnswers();
-    return result.received >= result.required && !store.fenced(next);
+    return result.received >= result.required && !store.fenced(next) && (!eligible || eligible());
   };
-  if (!existing && checkOpen()) {
-    existing = co_await store.createStart(next.shard, next.number, Start::OPEN, checkOpen);
+  if (!retry && !ready()) {
+    result.status = result.received < result.required ? Takeover::WAITING : Takeover::INELIGIBLE;
+    co_return result;
   }
-  // A simultaneous attempt can finish the same proposal during our wait.
-  if (!existing && result.received < result.required) existing = co_await store.start(next.shard, next.number);
-  if (existing == Start::VOID) result.closedThrough = next.number;
-  if (existing == Start::VOID || (co_await readLatest(store, next.shard, result)) != next ||
-      (co_await released(store, next, result))) {
-    result.status = Takeover::SUPERSEDED;
-  } else if (!(co_await store.active(next.shard))) {
+  if (!co_await store.active(next.shard)) {
     result.status = Takeover::NAMESPACE_GONE;
-  } else if (store.fenced(next)) {
-    result.status = Takeover::SUPERSEDED;
-  } else {
-    result.status = existing == Start::OPEN ? Takeover::OPEN : Takeover::WAITING;
+    co_return result;
   }
-  if (result.status == Takeover::WAITING) refreshAnswers();
-  else result.waitingFor.clear();
+  co_await store.checkMarker();
+  auto created = co_await store.createTerm(next, retry ? std::nullopt : std::optional(members), ready);
+  if (created == TermStore::Creation::STALE_MEMBERSHIP || created == TermStore::Creation::STALE_PARTNERS) {
+    result.status = result.received < result.required ? Takeover::WAITING : Takeover::INELIGIBLE;
+    co_return result;
+  }
+  result.status = Takeover::SUPERSEDED;
+  if (created != TermStore::Creation::MATCH || store.fenced(next)) co_return result;
+  result.closedThrough = next.number - 1;
+  if (!co_await store.active(next.shard)) result.status = Takeover::NAMESPACE_GONE;
+  else if (co_await store.confirm(next) && !store.fenced(next)) result.status = Takeover::OPEN;
+  result.waitingFor.clear();
   co_return result;
 }
 }  // namespace
@@ -707,66 +617,56 @@ kj::Promise<Takeover> finishClaim(TermStore& store, const TermRecord& next, Take
 kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRecord next,
     std::vector<Member> members, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm,
     PartnerPolicy policy) {
-  validate(next);
   Takeover result{Takeover::INELIGIBLE, next.number, 0, 0, 0, {}, next.owner.nodeEpoch};
-  // A local fence already revokes authority, just as it does in claim().
+  if (next.number > UINT32_MAX) co_return result;
+  validate(next);
   if (store.fenced(next)) {
     result.status = Takeover::SUPERSEDED;
     co_return result;
   }
-  if (!eligible(next, members)) co_return result;
-  auto latest = co_await readLatest(store, next.shard, result);
-  bool retry = latest == next;
-  if (retry) {
-    if (co_await released(store, next, result)) {
-      result.status = Takeover::SUPERSEDED;
-      co_return result;
-    }
-  } else {
-    if (latest ? !follows(next, *latest) : next.previousTerm != 0) {
-      result.status = Takeover::SUPERSEDED;
-      co_return result;
-    }
-    if (latest) {
-      if (next.owner.nodeId == latest->owner.nodeId) {
-        // The release is read before the member count, so a failed read
-        // stops a protected return before any term exists (§6.4). A
-        // released owner back at a higher epoch is its own successor
-        // only when no other member comes before it (§6.2). eligible()
-        // has checked that the owner is a member and ids are distinct.
-        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch) co_return result;
-        if ((co_await released(store, *latest, result)) && members.size() > 1) co_return result;
-      } else if (present(members, latest->owner.nodeId) && !(co_await released(store, *latest, result))) {
-        co_return result;
-      }
-    }
-    // Only a fresh create uses today's policy and membership. A retry
-    // must preserve the original proposal even after a membership change.
-    auto q = quorum(members.size(), policy.partners, policy.confirmations);
-    if (next.confirmations != q.confirmations ||
-        next.partners != choosePartners(members, next.owner.nodeId, {}, q.partners)) co_return result;
-  }
-
-  if (auto failure = co_await claim(store, next, result, members, retry)) {
-    result.status = *failure;
+  if (!co_await store.active(next.shard)) {
+    result.status = Takeover::NAMESPACE_GONE;
     co_return result;
   }
-  // Another attempt can open the identical term between latest() and
-  // our conditional create, even on an apparent first attempt.
-  if (auto start = co_await store.start(next.shard, next.number)) {
-    co_return co_await finishClaim(store, next, std::move(result), start);
+  auto tip = co_await store.tip(next.shard);
+  if (tip.damaged) co_return result;
+  if (tip.term) result.closedThrough = tip.term->number - !tip.end;
+  if (store.dispatched(next)) {
+    co_return co_await claim(store, next, std::move(result), members, nullptr, true);
   }
-  auto old = co_await lastOpened(store, next);
-  if (old) {
-    co_await recover(store, partners, next, *old, std::move(markDue), uploadedSoleTerm, result);
+  if (!eligible(next, members)) co_return result;
+  if (tip.term ? next.number != tip.term->number + 1 : next.number != 1) {
+    result.status = Takeover::SUPERSEDED;
+    co_return result;
+  }
+  auto q = quorum(members.size(), policy.partners, policy.confirmations);
+  if (next.confirmations != q.confirmations ||
+      next.partners != choosePartners(members, next.owner.nodeId, {}, q.partners)) co_return result;
+
+  auto old = tip.term;
+  if (!old) co_return co_await claim(store, next, std::move(result), members, nullptr, false);
+  result.lastOpen = old->number;
+  if (!tip.end) {
+    bool same = old->owner.nodeId == next.owner.nodeId;
+    if (same && next.owner.nodeEpoch <= old->owner.nodeEpoch) co_return result;
+    bool sole = old->partners.empty();
+    bool published = same && sole && uploadedSoleTerm == old->number;
+    if (sole && !published && (same || !co_await store.declaredLost(old->owner.nodeId))) {
+      result.status = Takeover::WAITING;
+      result.required = 1;
+      result.waitingFor.push_back(old->owner.nodeId);
+      co_return result;
+    }
+    if (!same && present(members, old->owner.nodeId)) co_return result;
+    tip = co_await store.end(*old, published ? EndMark::CONTINUED : EndMark::TAKEN, published);
+    if (tip.damaged || tip.term != old || !tip.end || tip.end->writer != next.owner) co_return result;
+  }
+  result.closedThrough = old->number;
+  if (tip.end->kind == EndMark::TAKEN && !old->partners.empty()) {
+    co_await recover(store, partners, next, *old, std::move(markDue), result);
     if (result.status == Takeover::SUPERSEDED) co_return result;
   }
-  if (next.previousTerm && !(co_await store.active(next.shard))) {
-    result.status = Takeover::NAMESPACE_GONE;
-    result.waitingFor.clear();
-    co_return result;
-  }
-  co_return co_await finishClaim(store, next, std::move(result), {}, old ? &*old : nullptr);
+  co_return co_await claim(store, next, std::move(result), members, &*old, false);
 }
 
 kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRecord old, TermRecord next,
@@ -774,17 +674,16 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
   validate(old);
   validate(next);
   Takeover result{Takeover::SUPERSEDED, next.number, old.number, 0, 0, {}, next.owner.nodeEpoch};
-  if (!follows(next, old) || next.owner != old.owner || next.instance != old.instance ||
+  if (next.shard != old.shard || next.number != old.number + 1 || next.owner != old.owner || next.instance != old.instance ||
       !eligible(next, view.members) || store.fenced(next)) co_return result;
-  auto latest = co_await readLatest(store, old.shard, result);
-  if (latest != old && latest != next) co_return result;
-  if ((co_await store.start(old.shard, old.number)) != Start::OPEN || (co_await released(store, old, result))) {
-    co_return result;
-  }
-
-  bool retry = latest == next;
-  if (retry) {
-    if (co_await released(store, next, result)) co_return result;
+  auto tip = co_await store.tip(old.shard);
+  if (tip.damaged || (tip.term != old && tip.term != next)) co_return result;
+  bool retry = store.dispatched(next);
+  const EndMark continued{old.shard, old.number, old.owner, EndMark::CONTINUED};
+  if (tip.term == next) {
+    if (!retry || tip.end || !owner.partnerFence(old)) co_return result;
+  } else if (tip.end) {
+    if (tip.end != continued || !owner.partnerFence(old)) co_return result;
   } else {
     // Coverage or another attempt's fence may have won during the reads.
     auto current = owner.refreshPartners(old, view);
@@ -817,7 +716,8 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     if (!fence) fencePartners(store, owner, old, expected);
     KJ_REQUIRE(store.fenced(old), "old term must remain fenced");
     co_await owner.uploadAll(old);
-    if ((co_await readLatest(store, old.shard, result)) != old || (co_await released(store, old, result))) co_return result;
+    tip = co_await store.end(old, EndMark::CONTINUED, true);
+    if (tip.damaged || tip.term != old || tip.end != continued) co_return result;
   }
   TermStore::CheckPartners check;
   if (!retry) {
@@ -830,12 +730,8 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
       return plan.partners == next.partners && plan.confirmations == next.confirmations;
     };
   }
-  if (auto failure = co_await claim(store, next, result, view.members, retry, std::move(check))) {
-    result.status = *failure;
-    co_return result;
-  }
-  auto start = co_await store.start(next.shard, next.number);
-  co_return co_await finishClaim(store, next, std::move(result), start);
+  result.closedThrough = old.number;
+  co_return co_await claim(store, next, std::move(result), view.members, nullptr, retry, std::move(check));
 }
 
 }  // namespace coworkerd::data

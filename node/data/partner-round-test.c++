@@ -23,8 +23,7 @@ void expect(bool condition, const char* message) {
 }
 
 TermRecord candidate() {
-  return {shard, 7, {"self", 42}, "instance", std::string(32, 'a'), "timeout",
-      50, Member{"prior", 12}, 6, {"new"}, 1};
+  return {shard, 7, {"self", 42}, "instance", std::string(32, 'a'), {"new"}, 1};
 }
 
 enum class Fault {

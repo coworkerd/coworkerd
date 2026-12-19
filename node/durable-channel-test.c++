@@ -2091,8 +2091,7 @@ struct DurableLogChannelTest {
     auto put = [&](EpochKey keyName, std::string bytes) {
       store.objects.emplace(key(keyName), std::move(bytes));
     };
-    data::TermRecord record{scope, 10, self, "one", std::string(32, 'a'), "released", 1,
-        data::Member{"other", 1}, 9, {}, 0};
+    data::TermRecord record{scope, 10, self, "one", std::string(32, 'a'), {}, 0};
     put({scope, 10, EpochKey::TERM}, encodeTerm(record, format));
     auto pending = lookup();
     KJ_REQUIRE(pending.kind == Kind::FORWARD && pending.nodeId == "owner" && !pending.epoch);

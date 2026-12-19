@@ -16,6 +16,30 @@
 namespace coworkerd {
 
 namespace {
+// S1-S3. Presence prevents a takeover even if the owner cannot
+// receive a request. An ended term can only select an able node.
+std::optional<data::Member> selectOwner(const data::TermTip& tip, const data::BucketMembers::Snapshot& view) {
+  if (tip.damaged || tip.exhausted() || view.able.empty()) return {};
+  if (!tip.term) return view.able.front();
+  auto& prior = tip.term->owner;
+  if (!tip.end) {
+    if (auto epoch = data::memberEpoch(view.present, prior.nodeId)) {
+      data::Member owner{prior.nodeId, *epoch};
+      if (*epoch >= prior.nodeEpoch && data::includesOwner(view.able, owner)) return owner;
+      return {};
+    }
+  } else if (tip.end->kind != data::EndMark::RELEASED) {
+    auto& id = tip.end->writer.nodeId;
+    if (auto epoch = data::memberEpoch(view.able, id)) return data::Member{id, *epoch};
+  }
+  std::vector<std::string> ids;
+  for (auto& member: view.able) ids.push_back(member.nodeId);
+  if (!data::memberEpoch(view.able, prior.nodeId)) ids.push_back(prior.nodeId);
+  auto& shard = tip.term->shard;
+  auto order = rendezvousOrder(shard.namespaceId + "/" + std::to_string(shard.number), ids);
+  return data::successor(order, prior.nodeId, view.able);
+}
+
 ShardRoute forward(const MembershipView& view, const data::Member& selected, uint64_t term) {
   auto& table = view.members;
   auto entry = table.find(selected.nodeId);
@@ -42,43 +66,27 @@ void DurableShards::useReadOnlyRoutes(uint64_t format) {
     checks.live = [this, epoch = self.nodeEpoch] {
       return epoch && ownEpoch() == epoch && !membership.selfExpired && !membership.identityTaken;
     };
-    // Always read the winning record, including on a refused forward.
-    // Never repair a hint or grant a term on the caller's behalf.
+    // A zero-process node never dispatches. Its forwarding decision is
+    // advisory. The receiving node rechecks the namespace and membership.
+    checks.active = []() -> kj::Promise<bool> { return true; };
+    checks.retired = [this, format](std::string id) -> kj::Promise<bool> {
+      co_return (co_await data::readRetirement(*store, std::move(id), format)).has_value();
+    };
     data::BucketTerms<ObjectStore, data::TermCodecs> terms(*store, {format}, shard, self, std::move(checks));
-    auto latest = co_await terms.latest(shard);
-    bool released = false;
-    std::optional<data::Start> start;
-    if (latest) {
-      released = (co_await terms.release(shard, latest->number)).has_value();
-      start = co_await terms.start(shard, latest->number);
+    auto tip = co_await terms.tip(shard);
+    data::BucketMembers::Snapshot snapshot;
+    for (auto& [id, member]: membership.members) {
+      auto epoch = std::strtoull(member.epoch.c_str(), nullptr, 10);
+      KJ_REQUIRE(epoch && std::to_string(epoch) == member.epoch, "invalid member epoch");
+      snapshot.present.push_back({id, epoch});
+      if (member.state == "active" && !member.address.empty() && member.durableProcesses)
+        snapshot.able.push_back({id, epoch});
     }
-
-    // The receiving host checks the authoritative membership and term.
-    // A newer registration or an undecided start must get a designation
-    // (epoch zero), never an assertion that it already holds the OPEN.
-    auto order = candidates(shard.namespaceId, shard.number, {});
-    if (order.empty())
-      co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "no member that runs durable processes can own the shard");
-    std::vector<data::Member> members;
-    for (auto& id: order) {
-      const auto& text = membership.members.at(id).epoch;
-      auto epoch = std::strtoull(text.c_str(), nullptr, 10);
-      KJ_REQUIRE(epoch && std::to_string(epoch) == text, "invalid member epoch");
-      members.push_back({id, epoch});
-    }
-    if (!latest) co_return forward(membership, members.front(), 0);
-    auto& previous = latest->owner;
-    auto active = data::memberEpoch(members, previous.nodeId);
-    if (active && !released) {
-      KJ_REQUIRE(*active >= previous.nodeEpoch, "obsolete owner registration");
-      auto term = *active == previous.nodeEpoch && start == data::Start::OPEN ? latest->number : 0;
-      co_return forward(membership, {previous.nodeId, *active}, term);
-    }
-    if (!active) {
-      order.push_back(previous.nodeId);
-      order = rendezvousOrder(shard.namespaceId + "/" + std::to_string(shard.number), order);
-    }
-    co_return forward(membership, data::successor(order, previous.nodeId, members).value(), 0);
+    snapshot.able = data::BucketMembers::ordered(shard, snapshot.able);
+    auto selected = selectOwner(tip, snapshot);
+    if (!selected) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "no able shard owner");
+    auto number = tip.term && !tip.end && tip.term->owner == *selected ? tip.term->number : 0;
+    co_return forward(membership, *selected, number);
   };
 }
 
@@ -313,7 +321,7 @@ private:
             [this](auto prior, data::Takeover answer, uint64_t epoch) {
               if (answer.status != data::Takeover::OPEN) return;
               const auto& next = binding->winner();
-              KJ_REQUIRE(prior.has_value() && next.previousTerm == prior->number && next.number == answer.candidate &&
+              KJ_REQUIRE(prior.has_value() && next.number == prior->number + 1 && next.number == answer.candidate &&
                   next.owner.nodeEpoch == epoch && routes.current(key) == next.number,
                   "obsolete partner change");
               routes.opened(key, next, answer.status);
@@ -340,7 +348,7 @@ private:
     }
     void adopt(const data::TermRecord& open) {
       servingProof = claim.revocations->begin(open.shard, {data::WRITE_GENERATION, open.number});
-      claim.candidate = open.number == UINT64_MAX ? nullptr :
+      claim.candidate = open.number >= UINT32_MAX ? nullptr :
           claim.revocations->begin(open.shard, {data::WRITE_GENERATION, open.number + 1});
       binding = data::NodePartners::bind(*grant, *members, claim, links);
       schedule.adopt(open, links, binding);
@@ -403,11 +411,7 @@ private:
     return std::make_unique<data::BucketMembers>(
         *service.store, control.peers.bucket().format, self, ttl, grace,
         [this] { return anchor(); },
-        [observe = inputs.observeListing](const ObjectListing& listing)
-            -> kj::Promise<std::vector<data::RestartMark>> {
-      if (observe) co_await observe(listing);
-      co_return data::readRestartMarks(listing);
-    }, view.instance, control.retirements);
+        inputs.observeListing, view.instance, control.retirements);
   }
 
   kj::Promise<void> scanHints(data::Shard shard, uint64_t epoch) {
@@ -444,11 +448,12 @@ private:
     auto grant = co_await service.dataGrant(shard);
     auto terms = grant->terms({});
     co_await terms.checkMarker();
-    auto latest = co_await terms.latest(shard);
-    if (!latest || !grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
+    auto tip = co_await terms.tip(shard);
+    auto& latest = tip.term;
+    if (tip.damaged || tip.exhausted() || !latest || !grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
     auto owner = observed.find(latest->owner.nodeId);
     if (owner != observed.end() && owner->second == std::to_string(latest->owner.nodeEpoch) &&
-        !(co_await terms.release(shard, latest->number))) co_return;
+        !tip.end) co_return;
     // The ordinary route rereads the bucket membership, checks the
     // successor's rank and joins any concurrent foreground acquisition.
     if (!grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
@@ -521,11 +526,8 @@ private:
       return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected term could not open");
     unresolved.erase(key);
     auto& self = proposal.owner;
-    auto& reason = proposal.reason;
-    service.held[key] = {proposal.number, proposal.number, self.nodeEpoch, proposal.acquiredAtUnixMs, reason};
-    // The namespace API displays this hint. Route selection still reads
-    // the winning term, its start and release, never the hint.
-    service.writeHint(proposal.shard, proposal.number, self, false);
+    const std::string reason = proposal.number == 1 ? "first" : "takeover";
+    service.held[key] = {proposal.number, proposal.number, self.nodeEpoch, realClockUnixMs(), reason};
     ++service.takeovers[reason];
     if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, reason);
     ShardRoute route;
@@ -593,29 +595,43 @@ private:
       return !live() || candidate.instance != instance || candidate.owner != self ||
           (fence != service.ownerFenceThrough.end() && candidate.number <= fence->second);
     }};
-    auto terms = grant->terms(claim.checks());
-    auto latest = co_await terms.latest(shard);
-    KJ_REQUIRE(live());
-    auto pendingPut = unresolved.find(key);
-    if (pendingPut != unresolved.end()) {
-      auto& sent = pendingPut->second.proposal;
-      KJ_REQUIRE(latest.has_value() && latest->number >= sent.number, "unanswered term create");
-      if (latest->number > sent.number || latest->owner != self || latest->instance != instance) {
-        unresolved.erase(pendingPut);
-      } else {
-        KJ_REQUIRE(*latest == sent, "different local proposal");
+    claim.dispatched = [this, key](const data::TermRecord& term) {
+      auto sent = unresolved.find(key);
+      return sent != unresolved.end() && sent->second.proposal == term;
+    };
+    auto terms = grant->terms(members->bind(shard, claim.checks()));
+    // R1. Never select fresh bytes while a sole-holder PUT may land.
+    for (auto& receipt: co_await grant->proposals()) {
+      auto proof = control->revocations->begin(shard, {data::WRITE_GENERATION, receipt.number});
+      auto replay = grant->terms(claim.checks(proof));
+      auto outcome = co_await replay.propose(receipt, {});
+      if (outcome == data::TermStore::Creation::MATCH && receipt.owner == self) {
+        unresolved.try_emplace(key, Dispatched{receipt, {}, proof});
       }
     }
-
-    bool released = false;
-    std::optional<data::Start> start;
-    if (latest) {
-      auto marker = co_await terms.release(shard, latest->number);
-      released = marker.has_value();
-      if (released) { KJ_REQUIRE(marker->owner == latest->owner, "foreign term release"); }
-      start = co_await terms.start(shard, latest->number);
+    auto tip = co_await terms.tip(shard);
+    KJ_REQUIRE(live());
+    if (tip.damaged || tip.exhausted()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE",
+        tip.damaged ? "damaged shard" : "exhausted shard");
+    auto latest = tip.term;
+    auto pendingPut = unresolved.find(key);
+    if (pendingPut != unresolved.end()) {
+      auto sent = pendingPut->second.proposal;
+      if (sent.owner != self || sent.instance != instance || (latest && (latest->number > sent.number ||
+          (latest->number == sent.number && (tip.end || *latest != sent))))) {
+        unresolved.erase(pendingPut);
+      } else if (!latest || latest->number < sent.number) {
+        auto replay = grant->terms(claim.checks(pendingPut->second.proof));
+        if (co_await replay.propose(sent, {}) != data::TermStore::Creation::MATCH) {
+          unresolved.erase(key);
+          co_return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "lost proposal");
+        }
+        tip = co_await terms.tip(shard);
+        latest = tip.term;
+      }
     }
-    auto ordered = co_await members->read(shard);
+    auto snapshot = co_await members->readView(shard);
+    auto& ordered = snapshot.participants;
     KJ_REQUIRE(live() && !ordered.empty() && ordered.size() <= UINT32_MAX);
     // Placement uses the complete bucket view. If an address or peer
     // registration lags it, refresh through the normal membership reader
@@ -644,80 +660,43 @@ private:
       work.policy = data::writerPolicy(grant->registration());
       return work;
     };
-    if (latest && !start && latest->owner != self && inputs.directory && inputs.departure) {
-      // The successor cannot get past a sole OPEN until its holder
-      // returns. Follow only decided VOID links. Never decide a start
-      // on behalf of the successor or use a locator as an upload grant.
-      auto cursor = *latest;
-      while (cursor.previousTerm) {
-        auto prior = co_await terms.previous(shard, cursor.number);
-        KJ_REQUIRE(prior.has_value() && prior->shard == shard && prior->number == cursor.previousTerm &&
-            prior->owner == cursor.previousOwner, "inconsistent predecessor");
-        auto opened = co_await terms.start(shard, prior->number);
-        if (opened == data::Start::VOID) {
-          cursor = std::move(*prior);
-          continue;
-        }
-        if (opened == data::Start::OPEN && prior->owner.nodeId == self.nodeId &&
-            prior->owner.nodeEpoch < self.nodeEpoch && prior->partners.empty() &&
-            !(co_await terms.release(shard, prior->number))) {
-          KJ_REQUIRE(live() && grant->live());
-          data::OwnerRestart holder(*grant, *members, claim, finish, *inputs.directory,
-              {self.nodeId, instance, self.nodeEpoch}, *inputs.departure, *prior,
-              std::nullopt, returnWork(), inputs.policy);
-          auto answer = co_await holder.run();
-          KJ_REQUIRE(!answer && live() && grant->live(), "obsolete sole-holder return");
-        }
-        break;
-      }
+    auto selected = selectOwner(tip, snapshot);
+    if (!selected) co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "no able shard owner");
+    if (*selected != self) {
+      auto number = latest && !tip.end && latest->owner == *selected ? latest->number : 0;
+      co_return forward(view, *selected, number);
     }
-    bool retry = latest && !released && latest->owner == self;
-    bool restart = false;
+    bool restart = latest && !tip.end && latest->owner.nodeId == self.nodeId && latest->owner != self;
     std::optional<state::NodeRegistration> originalOwner;
     data::TermRecord proposal;
-    if (retry) {
-      // Re-read the actual winning bytes, including the original nonce
-      // and partner policy. Neither a join nor a retry changes them.
-      auto found = unresolved.find(key);
-      KJ_REQUIRE(found != unresolved.end() && found->second.proposal == *latest &&
-          latest->instance == instance && start != data::Start::VOID, "unrelated or closed local term");
-      originalOwner = found->second.original;
-      claim.candidate = found->second.proof;
-      KJ_REQUIRE(latest->reason != "restart" || originalOwner, "missing returning holder");
+    auto pending = unresolved.find(key);
+    if (latest && !tip.end && latest->owner == self && pending != unresolved.end()) {
+      KJ_REQUIRE(pending->second.proposal == *latest && latest->instance == instance,
+          "unrelated local term");
+      originalOwner = pending->second.original;
+      claim.candidate = pending->second.proof;
       proposal = *latest;
     } else {
-      auto selected = ordered.front();
-      if (latest) {
-        auto previous = latest->owner;
-        auto active = data::memberEpoch(ordered, previous.nodeId);
-        if (active && !released) {
-          if (previous.nodeId != self.nodeId) {
-            auto destination = *active == previous.nodeEpoch && start == data::Start::OPEN ? latest->number : 0;
-            co_return forward(view, {previous.nodeId, *active}, destination);
-          }
-          if (*active != self.nodeEpoch || previous.nodeEpoch >= self.nodeEpoch ||
-              start != data::Start::OPEN || !inputs.directory || !inputs.departure ||
-              control->restoredAt.expired())
-            co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "owner recovery is pending");
-          restart = true;
-          if (!latest->partners.empty())
-            originalOwner = state::NodeRegistration{previous.nodeId, latest->instance, previous.nodeEpoch};
-          selected = self;
-        } else {
-          std::vector<std::string> ids;
-          for (auto& member: ordered) ids.push_back(member.nodeId);
-          if (!active) ids.push_back(previous.nodeId);
-          auto order = rendezvousOrder(key.first + "/" + std::to_string(key.second), ids);
-          selected = data::successor(order, previous.nodeId, ordered).value();
-        }
+      if (latest && !tip.end && latest->owner == self) {
+        // O4. A dropped term in this process must not reopen from memory.
+        KJ_REQUIRE(!control->openings.contains(key), "old handles still open");
+        co_await grant->settlePreviousWriters(*latest);
+        auto proof = co_await grant->handover(*latest);
+        co_await proof.verify(*latest);
+        tip = co_await terms.end(*latest, data::EndMark::CONTINUED, true);
+        if (tip.damaged || !tip.end || tip.end->writer != self || tip.term != latest)
+          co_return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "term ended elsewhere");
       }
-      if (selected != self) co_return forward(view, selected, 0);
+      if (restart) {
+        if (!inputs.directory || !inputs.departure || control->restoredAt.expired())
+          co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "owner recovery is pending");
+        if (!latest->partners.empty()) originalOwner = state::NodeRegistration{
+            latest->owner.nodeId, latest->instance, latest->owner.nodeEpoch};
+      }
       auto previous = latest ? latest->number : 0;
-      KJ_REQUIRE(previous < UINT64_MAX);
+      if (previous >= UINT32_MAX) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "exhausted shard");
       auto policy = data::quorum(ordered.size(), inputs.policy.partners, inputs.policy.confirmations);
       proposal = {shard, previous + 1, self, instance, termNonce(),
-          !latest ? "first" : released ? "released" : restart ? "restart" : "timeout", realClockUnixMs(),
-          latest ? std::optional(latest->owner) : std::nullopt, previous,
           data::choosePartners(ordered, self.nodeId, {}, policy.partners), policy.confirmations};
     }
     claim.begin(proposal);
@@ -739,7 +718,7 @@ private:
         const data::TermRecord& proposal, bool sending) {
       if (sending) {
         auto [it, fresh] = unresolved.emplace(key, Dispatched{proposal, originalOwner, proof});
-        KJ_REQUIRE(fresh || (returning.contains(key) && it->second.proposal == proposal),
+        KJ_REQUIRE(fresh || it->second.proposal == proposal,
             "concurrent term create");
       } else if (auto it = unresolved.find(key); it != unresolved.end() && it->second.proposal == proposal) {
         unresolved.erase(it);

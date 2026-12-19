@@ -84,6 +84,8 @@ struct TermChecks {
   std::function<void(const TermRecord&, bool)> sending = {};
   RetirementView retirements = {};
   std::function<void(const TermTip&)> observed = {};
+  std::function<bool(const TermRecord&)> dispatched = {};
+  EndDispatch* ending = nullptr;
   // Includes present but ineligible owners, unlike the proposal snapshot.
   std::function<kj::Promise<bool>(std::string)> present = {};
   // true syncs the exact proposal, false removes it and syncs the directory.
@@ -132,59 +134,11 @@ public:
     auto& [old, next, dispatch, lost] = *change;
     if (!dispatch.unresolved) co_return;
     KJ_REQUIRE(dispatch.sent && *dispatch.unresolved == codecs.encodeTerm(next) &&
-        next.shard == shard && next.previousTerm == old.number &&
-        next.number == old.number + 1 && next.owner == old.owner && next.instance == old.instance,
-        "changed unresolved partner proposal");
-    checkLive();
-    auto probe = co_await highestNumber();
-    if (probe >= next.number) co_return;
-    KJ_REQUIRE(probe == old.number, "missing fenced partner term");
-    KJ_REQUIRE(fenced(old) && !fenced(next), "missing partner fence");
-    co_await handover();
-    co_await checkMarker();
-    KJ_REQUIRE(bool(checks.grant), "missing namespace grant");
-    auto send = [&]() -> kj::Promise<bool> {
-      if (checks.waitToDispatch) co_await checks.waitToDispatch();
-      if (!(co_await active(shard))) {
-        lost();
-        co_return false;
-      }
-      if ((co_await start(shard, old.number)) != Start::OPEN ||
-          (co_await release(shard, old.number))) co_return false;
-      if ((co_await readTerm(old.number)) != old) {
-        lost();
-        co_return false;
-      }
-      auto highest = co_await highestNumber();
-      if (highest >= next.number) co_return true;
-      KJ_REQUIRE(highest == old.number && fenced(old) && !fenced(next),
-          "lost authority for partner replay");
-      EpochKey target{shard, next.number, EpochKey::TERM};
-      auto prior = co_await objects.get(key(target));
-      checkLive();
-      if (prior.status == 200) {
-        if (prior.bytes != *dispatch.unresolved) {
-          lost();
-          co_return false;
-        }
-        dispatch.unresolved.reset();
-        co_return true;
-      }
-      requireStorage(prior.status == 404 && objectErrorCode(prior.bytes) == "NoSuchKey",
-          "cannot establish partner replay slot");
-      KJ_REQUIRE(fenced(old) && !fenced(next), "partner replay fenced before send");
-      // A definite failure of this PUT cannot resolve the first one.
-      auto winner = co_await create(target, *dispatch.unresolved, &next, true);
-      if (winner != *dispatch.unresolved) {
-        lost();
-        co_return false;
-      }
-      dispatch.unresolved.reset();
-      if (checks.afterCreate) co_await checks.afterCreate(next);
-      co_return true;
-    };
-    KJ_REQUIRE(co_await checks.grant(std::ref(send)), "partner replay withdrawn or displaced");
-    KJ_REQUIRE(!fenced(next), "partner replay fenced");
+        next.shard == shard && next.number == old.number + 1 && next.owner == old.owner &&
+        next.instance == old.instance && fenced(old) && !fenced(next), "unrelated partner replay");
+    // An unresolved dispatch already passed handover. It may only
+    // resend its own bytes, even if today's partner plan differs.
+    if (co_await propose(next, {}) != Creation::MATCH) lost();
   }
 
   kj::Promise<bool> active(Shard scope) override {
@@ -202,7 +156,7 @@ public:
 
   // I3 and E4. Read only the tip's end mark. A failed GET cannot
   // establish damage. Recheck the namespace before publishing a result.
-  kj::Promise<TermTip> tip(Shard scope) {
+  kj::Promise<TermTip> tip(Shard scope) override {
     requireScope(scope);
     KJ_REQUIRE(co_await active(scope), "inactive shard");
     auto chain = co_await listTerms<Objects, Progress>(objects, scope);
@@ -222,6 +176,13 @@ public:
       }
     }
     KJ_REQUIRE(co_await active(scope), "namespace withdrawn during listing");
+    if (result.term && !result.damaged) {
+      if (!preceding || preceding->number < result.term->number) {
+        if (seen) preceding = seen;
+        seen = result.term;
+      }
+      if (result.end) preceding = result.term;
+    }
     if (checks.observed) checks.observed(result);
     co_return result;
   }
@@ -235,7 +196,7 @@ public:
   }
 
   // P2 and O1: any bytes fence N, even when they cannot justify handover.
-  kj::Promise<bool> ended(Shard scope, uint64_t number) {
+  kj::Promise<bool> ended(Shard scope, uint64_t number) override {
     requireScope(scope);
     auto response = co_await objects.get(key(TermKey{scope, number, TermKey::END}));
     checkLive();
@@ -301,36 +262,38 @@ public:
     co_return co_await tip(shard);
   }
 
+  bool dispatched(const TermRecord& proposal) const override {
+    if (change && change->dispatch.sent && proposal == change->next) return true;
+    return checks.dispatched && checks.dispatched(proposal);
+  }
+
+  kj::Promise<TermTip> end(TermRecord old, EndMark::Kind kind, bool published) override {
+    return endTerm(std::move(old), kind, checks.ending ? *checks.ending : localEnd, published);
+  }
+
   kj::Promise<std::optional<TermRecord>> latest(Shard scope) override {
-    requireScope(scope);
-    auto highest = co_await highestNumber();
-    // Never use the fresh selection path for a sent term. Only the
-    // exact replay below may send while the old OPEN is still latest.
-    if (change) {
-      auto minimum = change->dispatch.sent ? change->next.number : change->open.number;
-      KJ_REQUIRE(highest >= minimum, "missing current or unresolved partner term");
-    }
-    if (!highest) co_return std::nullopt;
-    auto latest = co_await readTerm(highest);
-    if (change) {
-      if (latest == change->next) {
-        change->dispatch.sent = true;
-        change->dispatch.unresolved.reset();
-      } else if (latest != change->open) change->lost();
-    }
-    co_return latest;
+    auto current = co_await tip(scope);
+    KJ_REQUIRE(!current.damaged, "damaged shard history");
+    co_return current.term;
   }
 
   kj::Promise<std::optional<TermRecord>> previous(Shard scope, uint64_t before) override {
-    requireScope(scope);
     if (before <= 1) co_return std::nullopt;
-    // A gap is an error. Do not walk around it to a lower term.
-    preceding = co_await readTerm(before - 1);
-    co_return preceding;
+    co_return co_await record(scope, before - 1);
   }
 
-  // lastOpened walks backwards through VOID terms. Only its last read
-  // can describe the partner set that the returned outcome counted.
+  kj::Promise<bool> confirm(TermRecord candidate) override {
+    auto current = co_await tip(shard);
+    if (current.damaged || current.end || current.term != candidate || fenced(candidate)) co_return false;
+    KJ_REQUIRE(bool(checks.confirmLocator), "missing locator publisher");
+    auto expected = termLocator(candidate);
+    auto locator = co_await checks.confirmLocator(expected);
+    KJ_REQUIRE(locator == expected, "unrelated alarm locator");
+    auto final = co_await listTerms<Objects, Progress>(objects, shard, candidate.number);
+    co_return currentTerm(final, candidate.number, current.validator) && !fenced(candidate) &&
+        co_await active(shard);
+  }
+
   const TermRecord& lastOpen(uint64_t number) const {
     KJ_REQUIRE(number && preceding && preceding->number == number, "missing takeover predecessor");
     return *preceding;
@@ -399,6 +362,10 @@ public:
       }
       checkLive();
       KJ_REQUIRE(previousEpoch || !fenced(proposal), "fenced before term dispatch");
+      if (first && change) {
+        KJ_REQUIRE(change->next == proposal && !change->dispatch.sent, "changed partner attempt");
+        change->dispatch = {true, bytes};
+      }
       if (first && checks.sending) checks.sending(proposal, true);
       sent = true;
       bool created = false;
@@ -441,6 +408,10 @@ public:
         std::rethrow_exception(failure);
       }
     }
+    if (change && change->dispatch.sent) {
+      change->dispatch.unresolved.reset();
+      if (*result != Creation::MATCH) change->lost();
+    }
     if (*result != Creation::MATCH) {
       if (sole) co_await checks.receipt(proposal, false);
       if (sent && checks.sending) checks.sending(proposal, false);
@@ -451,61 +422,8 @@ public:
 
   kj::Promise<Creation> createTerm(TermRecord proposal,
       std::optional<std::span<const Member>> expected, typename Store::CheckPartners checkPartners) override {
-    requireScope(proposal.shard);
-    KJ_REQUIRE(!fenced(proposal), "fenced term proposal");
-    auto bytes = codecs.encodeTerm(proposal);
-    EpochKey target{shard, proposal.number, EpochKey::TERM};
-    std::string winner;
-    if (expected) {
-      // The dispatch can suspend during registration checks. Compare
-      // membership and partner eligibility inside its callback so both
-      // still describe the instant of dispatch.
-      std::vector<Member> snapshot(expected->begin(), expected->end());
-      Creation result = Creation::CONFLICT;
-      KJ_REQUIRE(bool(checks.grant), "missing namespace grant");
-      auto send = [&]() -> kj::Promise<bool> {
-        if (!(co_await compareMembers(std::move(snapshot), true))) {
-          result = Creation::STALE_MEMBERSHIP;
-          co_return false;
-        }
-        if (checkPartners && !checkPartners()) {
-          result = Creation::STALE_PARTNERS;
-          co_return false;
-        }
-        KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
-        if (!change && checks.sending) checks.sending(proposal, true);
-        winner = co_await create(target, bytes, &proposal);
-        if (change) change->dispatch.unresolved.reset();
-        if (checks.sending && winner != bytes) checks.sending(proposal, false);
-        if (change && winner != bytes) change->lost();
-        if (winner == bytes && checks.afterCreate) {
-          co_await checks.afterCreate(proposal);
-          checkLive();
-        }
-        co_return winner == bytes;
-      };
-      // Keep the coroutine closure here even when a synchronous grant
-      // drops its std::function as soon as the attempt returns a promise.
-      bool granted = co_await checks.grant(std::ref(send));
-      if (!granted) {
-        KJ_REQUIRE(result != Creation::CONFLICT || (!winner.empty() && winner != bytes),
-            "namespace withdrawn during creation");
-        co_return result;
-      }
-    } else {
-      // An exact retry only probes the original key. Never recreate a
-      // missing term after cleanup, even with an identical nonce.
-      winner = co_await read(key(target));
-    }
-    // Later joins do not invalidate the dispatched winner. Compare the
-    // complete original bytes, including the nonce and unknown fields.
-    KJ_REQUIRE(!fenced(proposal), "term fenced during creation");
-    if (winner != bytes) {
-      if (change) change->lost();
-      co_return Creation::CONFLICT;
-    }
-    matched = std::move(proposal);
-    co_return Creation::MATCH;
+    KJ_REQUIRE(expected.has_value() || dispatched(proposal), "unbound term replay");
+    return propose(std::move(proposal), expected, std::move(checkPartners));
   }
 
   kj::Promise<std::optional<Start>> createStart(Shard scope, uint64_t number, Start intent,
@@ -594,7 +512,8 @@ private:
   Shard shard;
   Member member;
   TermChecks checks;
-  std::optional<TermRecord> matched, preceding;
+  EndDispatch localEnd;
+  std::optional<TermRecord> seen, preceding, matched;
   std::optional<Change> change;
 
   kj::Promise<uint64_t> highestNumber() {

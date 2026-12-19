@@ -119,6 +119,7 @@ TermChecks NodeClaim::checks(NamespaceRevocations::Proof held) const {
   result.waitToDispatch = waitToDispatch;
   result.afterCreate = afterCreate;
   result.sending = sending;
+  result.dispatched = dispatched;
   return result;
 }
 
@@ -1269,10 +1270,10 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   }
   auto handoff = Handoff::SAME_PROCESS;
   if (held->returningFrom && !held->cuts.answeredCut(db) && !needsLocalSize(db)) {
-    auto& prior = held->winner.previousOwner;
-    KJ_REQUIRE(prior.has_value() && prior->nodeId == local.nodeId && prior->nodeEpoch < local.nodeEpoch &&
-        *held->returningFrom == held->winner.previousTerm);
-    co_await privateImage.restore({node->peers.bucket(), *prior, {WRITE_GENERATION, *held->returningFrom}});
+    auto prior = co_await termsStore.record(shard, *held->returningFrom);
+    KJ_REQUIRE(prior.owner.nodeId == local.nodeId && prior.owner.nodeEpoch < local.nodeEpoch &&
+        prior.number + 1 == held->winner.number);
+    co_await privateImage.restore({node->peers.bucket(), prior.owner, {WRITE_GENERATION, prior.number}});
     handoff = Handoff::PROCESS_RESTART;
   }
   auto position = co_await data::openDatabase(store, privateImage, db, term, handoff,

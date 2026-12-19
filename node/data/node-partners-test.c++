@@ -17,9 +17,8 @@ void check(bool ok, const char* why) {
 
 const Shard shard{std::string(64, 'a'), 3};
 const Member local{"owner", 23}, peer{"peer", 41};
-const TermRecord old{shard, 1, peer, "old", std::string(32, 'a'), "first", 1, {}, 0, {}, 0};
-const TermRecord owned{shard, 2, local, "left", std::string(32, 'b'), "timeout", 2,
-    peer, 1, {}, 0};
+const TermRecord old{shard, 1, peer, "old", std::string(32, 'a'), {}, 0};
+const TermRecord owned{shard, 2, local, "left", std::string(32, 'b'), {}, 0};
 
 Takeover outcome(Takeover::Status status, uint64_t n) {
   Takeover result{};
@@ -46,8 +45,7 @@ struct Binding {
     ++plans;
     if (selecting) selecting();
     if (!send) return {};
-    if (!pending) pending = TermRecord{shard, 3, local, "left", std::move(nonce), "partners",
-        now, local, 2, {"peer"}, 1};
+    if (!pending) pending = TermRecord{shard, 3, local, "left", std::move(nonce), {"peer"}, 1};
     return pending;
   }
   kj::Promise<Takeover> change() {

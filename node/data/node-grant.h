@@ -30,6 +30,7 @@ struct NodeClaim {
   std::function<kj::Promise<void>(const AlarmLocator&)> beforeLocator = {};
 
   std::function<void(const TermRecord&, bool)> sending = {};
+  std::function<bool(const TermRecord&)> dispatched = {};
   // A route's successor and partners must use the same complete view.
   // The term module repeats that read immediately before a fresh PUT.
   std::optional<std::vector<Member>> selection = {};
@@ -91,6 +92,7 @@ public:
       return receipt(term, install);
     };
     checks.retirements = node->retirements;
+    checks.ending = &node->ending[{shard.namespaceId, shard.number}];
     checks.observed = [this](const TermTip& tip) {
       using Chain = ShardWaitTracker::Chain;
       if (node->waits) node->waits->observeChain(shard, tip.damaged ? Chain::DAMAGED :

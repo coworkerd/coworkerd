@@ -374,7 +374,7 @@ BucketMembers registerOwner(kj::WaitScope& wait, ObjectStore& objects, uint64_t 
 void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, NodeGrant& grant, uint64_t format,
     std::shared_ptr<NamespaceRevocations> registry, Receipts* receipts) {
   auto members = registerOwner(wait, objects, format);
-  TermRecord next{scope, 1, self, "one", std::string(32, 'b'), "first", 1, {}, 0, {}, 0};
+  TermRecord next{scope, 1, self, "one", std::string(32, 'b'), {}, 0};
   NodeClaim claim{registry, [&](const TermRecord& record) { return record != next; }};
   if (receipts) {
     claim.waitToDispatch = [&]() -> kj::Promise<void> {
@@ -3044,8 +3044,8 @@ void nodePortTest(std::string_view mode) {
     }
     checkIdleLogs(root);
   }
-  TermRecord previous{scope, 7, self, "one", std::string(32, 'e'), "restart", 1, {}, 0, {}, 0};
-  TermRecord emptyTerm{scope, 1, self, "one", std::string(32, 'a'), "initial", 1, {}, 0, {}, 0};
+  TermRecord previous{scope, 7, self, "one", std::string(32, 'e'), {}, 0};
+  TermRecord emptyTerm{scope, 1, self, "one", std::string(32, 'a'), {}, 0};
   Database published{{scope.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
   Database removedFacet{published.object, 9};
   std::optional<Handover> proof;
@@ -3171,7 +3171,7 @@ void nodePortTest(std::string_view mode) {
     peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
     peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
     port.setMembers(peers);
-    TermRecord proposal{scope, 2, self, "wrong", std::string(32, 'd'), "timeout", 2, Member{"prior", 1}, 1, {}, 0};
+    TermRecord proposal{scope, 2, self, "wrong", std::string(32, 'd'), {}, 0};
     receiverAdmission(port, shards, expected, registry, peers, lookup);
     auto destination = port.dataPeer("peer").value();
     auto ask = [&] {

@@ -382,7 +382,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
   startup.restore(*budget);
   auto& saved = startup.streams.at(0);
   TermRecord old{{space.namespaceId, 0}, term.number, {"owner", 1}, "original",
-      std::string(32, 'a'), "restart", 1, {}, 0, {}, 0};
+      std::string(32, 'a'), {}, 0};
   OwnerIndexJob index{*f.epoch, f.epoch, space, old, {}};
   auto roster = OwnerIndexReply::run(temp, index).index;
   auto stream = roster->page(old, 0).streams.at(0);
@@ -818,7 +818,7 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   cold.registered(space);
   cold.expose(1);
   TermRecord old{{space.namespaceId, 0}, term.number, {epoch->nodeId, 1}, "original",
-      std::string(32, 'a'), "initial", 1, {}, 0, {"peer"}, 1};
+      std::string(32, 'a'), {"peer"}, 1};
   TermRecord next = old;
   next.number = serving.number;
   next.owner = *epoch;

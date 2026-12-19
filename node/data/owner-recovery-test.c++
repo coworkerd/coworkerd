@@ -535,7 +535,7 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   auto shard = shardOf(root.object.objectId, space.shards);
   auto ticket = std::make_shared<const Member>(Member{"owner", 1});
   TermRecord old{{space.namespaceId, shard}, 1, *ticket, "original",
-      std::string(32, 'a'), "first", 1, {}, 0, {}, 0};
+      std::string(32, 'a'), {}, 0};
   OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, OwnerIndexJob::PROPOSE};
   auto start = [&] { OwnerIndexReply::run(path, job); };
   auto freeze = [&] {
@@ -744,7 +744,7 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
   journal.settle(5, DeletionBasis::FACET);
   OwnerFiles files(*dir, facet, term, shard);
   TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
-      std::string(32, 'c'), "restart", 1, {}, 0, {}, 0};
+      std::string(32, 'c'), {}, 0};
   auto ticket = std::make_shared<const Member>(Member{"owner", 2});
   OwnerIndexJob job{*ticket, ticket, space, old, {}};
   for (unsigned boot = 0; boot < 3; ++boot) {
@@ -856,7 +856,7 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
   TermRecord previous{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
-      std::string(32, 'a'), "restart", 1, {}, 0, {}, 0};
+      std::string(32, 'a'), {}, 0};
   auto ticket = std::make_shared<const Member>(previous.owner);
   auto capture = [&] { return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}); };
   reject([&] { capture(); });
@@ -985,7 +985,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
   TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
-      std::string(32, 'c'), "restart", 1, {}, 0, {}, 0};
+      std::string(32, 'c'), {}, 0};
   // The root owes a publication. All but one of its facets were evicted
   // after publication. Close the last one with an independent position.
   RecoveryJournal rootJournal(*dir, root, term);

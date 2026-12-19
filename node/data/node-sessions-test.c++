@@ -24,7 +24,7 @@ void reject(kj::Promise<T> promise, kj::WaitScope& wait) {
 const Shard shard{std::string(64, 'a'), 3};
 const Database db{{shard.namespaceId, std::string(64, 'b')}, 4};
 const Term term{1, 9};
-const TermRecord owner{shard, term.number, local, "left", std::string(32, 'd'), "test", 11, {}, 0, {"peer"}, 1};
+const TermRecord owner{shard, term.number, local, "left", std::string(32, 'd'), {"peer"}, 1};
 
 const std::string cursor("a\0b", 3);
 const Term previous{WRITE_GENERATION, 5};

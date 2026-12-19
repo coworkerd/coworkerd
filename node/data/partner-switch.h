@@ -64,13 +64,12 @@ public:
   // A different eligible plan gets a fresh nonce.
   std::optional<Proposal> propose(std::string nonce, uint64_t now) const {
     auto& old = refresh.open;
-    if (!authorized() || old.number == UINT64_MAX) return {};
+    if (!authorized() || old.number >= UINT32_MAX) return {};
     auto view = sample();
     if (!includesOwner(view.members, old.owner)) return {};
     auto plan = selection(view);
     if (!plan) return {};
-    TermRecord next{old.shard, old.number + 1, old.owner, old.instance, std::move(nonce),
-        "partners", now, old.owner, old.number, std::move(plan->partners), plan->confirmations};
+    TermRecord next{old.shard, old.number + 1, old.owner, old.instance, std::move(nonce), std::move(plan->partners), plan->confirmations};
     (void)encodeTerm(next, format);  // Validate before a synchronous stop.
     // A fresh selection must check the latest term before it can drain.
     // NodePartners reuses its saved proposal on retry, preserving progress.
@@ -139,8 +138,8 @@ private:
   void check(const Proposal& p) const {
     auto& old = refresh.open;
     (void)encodeTerm(p.next, format);
-    KJ_REQUIRE(p.next.shard == old.shard && p.next.previousTerm == old.number &&
-        p.next.previousOwner == old.owner && p.next.owner == old.owner && p.next.instance == old.instance &&
+    KJ_REQUIRE(p.next.shard == old.shard && p.next.number == old.number + 1 &&
+        p.next.owner == old.owner && p.next.instance == old.instance &&
         includesOwner(p.decision.members, old.owner), "unrelated partner switch");
   }
 

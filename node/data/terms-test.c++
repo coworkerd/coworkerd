@@ -46,9 +46,7 @@ struct NoDeparture final: VoluntaryDepartureStore {
 
 TermRecord proposal(Member owner, Strings partners = {}, const TermRecord* old = nullptr) {
   auto count = quorum(partners.size() + 1, partners.size()).confirmations;
-  return {SHARD, old ? old->number + 1 : 1, owner, "instance", std::string(32, owner.nodeId.front()),
-      "takeover", 1234567890123, old ? std::optional(old->owner) : std::nullopt,
-      old ? old->number : 0, std::move(partners), count};
+  return {SHARD, old ? old->number + 1 : 1, owner, "instance", std::string(32, owner.nodeId.front()), std::move(partners), count};
 }
 
 std::string replace(std::string s, std::string_view from, std::string_view to) {

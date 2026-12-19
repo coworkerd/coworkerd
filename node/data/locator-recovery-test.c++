@@ -10,10 +10,8 @@ namespace {
 using namespace coworkerd::data;
 
 const Shard shard{std::string(64, 'a'), 3};
-const TermRecord first{shard, 1, {"a", 10}, "one", std::string(32, '1'), "first", 10,
-    {}, 0, {"p", "q"}, 2};
-const TermRecord second{shard, 2, {"b", 11}, "two", std::string(32, '2'), "takeover", 20,
-    first.owner, 1, {"p", "q"}, 2};
+const TermRecord first{shard, 1, {"a", 10}, "one", std::string(32, '1'), {"p", "q"}, 2};
+const TermRecord second{shard, 2, {"b", 11}, "two", std::string(32, '2'), {"p", "q"}, 2};
 const Database root{{shard.namespaceId, "0000000000000003" + std::string(48, 'a')}, 0};
 
 void expect(bool condition, const char* why) {

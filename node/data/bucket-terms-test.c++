@@ -93,8 +93,7 @@ void chainListings(kj::WaitScope& wait) {
 }
 
 TermRecord proposal() {
-  return {shard, 9, self, "instance", std::string(32, 'e'), "restart", 12,
-      Member{"previous", 8}, 8, {"peer"}, 1};
+  return {shard, 9, self, "instance", std::string(32, 'e'), {"peer"}, 1};
 }
 
 // For the byte identity tests this decoder deliberately
@@ -257,132 +256,6 @@ struct Store {
   }
 };
 
-void endMarks(kj::WaitScope& wait) {
-  auto old = proposal();
-  old.number = 1;
-  old.previousOwner.reset();
-  old.previousTerm = 0;
-  const auto first = key(TermKey{shard, 1, TermKey::TERM});
-  const auto end = key(TermKey{shard, 1, TermKey::END});
-  const Member other{"other", 1};
-  TermCodecs codec{2};
-  Store store;
-  auto terms = store.terms(codec, other);
-  store.bucket[first] = codec.encodeTerm(old);
-  EndDispatch dispatch;
-  store.present = true;
-  rejected(terms.endTerm(old, EndMark::TAKEN, dispatch, false), wait);
-  expect(!store.writes && !dispatch.pending, "displaced a present owner");
-  store.present = false;
-  store.mode = Store::IN_FLIGHT;
-  rejected(terms.endTerm(old, EndMark::TAKEN, dispatch, false), wait);
-  expect(store.writes == 1 && dispatch.pending && store.presenceReads == 2, "missing unresolved end");
-  auto retry = store.terms(codec, {"other", 2});
-  store.present = true;
-  store.mode = Store::LOST;
-  auto tip = retry.endTerm(old, EndMark::TAKEN, dispatch, false).wait(wait);
-  expect(!tip.damaged && tip.end == EndMark{shard, 1, other, EndMark::TAKEN} &&
-      store.attempts[0] == store.attempts[1] && !dispatch.pending &&
-      store.presenceReads == 2, "changed the first end attempt or repeated E2");
-
-  store.bucket.erase(end);
-  store.mode = Store::NORMAL;
-  auto owner = store.terms(codec);
-  rejected(owner.endTerm(old, EndMark::CONTINUED, dispatch, false), wait);
-  EndMark rival{shard, 1, other, EndMark::TAKEN};
-  store.onWrite = [&] {
-    store.bucket.emplace(end, codec.encodeEnd(rival));
-    return kj::READY_NOW;
-  };
-  tip = owner.endTerm(old, EndMark::CONTINUED, dispatch, true).wait(wait);
-  expect(tip.end == rival && !tip.damaged && !dispatch.pending, "ignored competing end");
-  store.bucket[end] = "broken";
-  expect(owner.ended(shard, 1).wait(wait) && owner.tip(shard).wait(wait).damaged &&
-      store.observed->damaged, "malformed end did not fence and damage");
-  store.bucket.erase(end);
-  store.bucket[key(TermKey{shard, 2, TermKey::TERM})] = "bad";
-  expect(owner.tip(shard).wait(wait).damaged, "missed a gap");
-  store.bucket.clear();
-  old.partners.clear();
-  old.confirmations = 0;
-  store.bucket[first] = codec.encodeTerm(old);
-  store.onWrite = [] { return kj::READY_NOW; };
-  store.present = false;
-  rejected(terms.endTerm(old, EndMark::TAKEN, dispatch, false), wait);
-  expect(!store.bucket.contains(end) && !dispatch.pending, "ended a missing sole holder");
-  store.bucket[end] = codec.encodeEnd(rival);
-  store.observed.reset();
-  store.retired = [](std::string) -> kj::Promise<bool> { failStorage("retirement unavailable"); };
-  rejected(terms.tip(shard), wait);
-  expect(!store.observed, "diagnosed an inconclusive read");
-  store.retired = [](std::string) -> kj::Promise<bool> { return false; };
-  expect(terms.tip(shard).wait(wait).damaged, "accepted sole holder taken without retirement");
-  store.retired = [&](std::string id) -> kj::Promise<bool> { return id == self.nodeId; };
-  expect(!terms.tip(shard).wait(wait).damaged && !store.observed->damaged, "retirement not observed");
-  store.bucket.erase(end);
-  expect(terms.endTerm(old, EndMark::TAKEN, dispatch, false).wait(wait).end == rival, "retired owner");
-}
-
-void dispatchTerms(kj::WaitScope& wait) {
-  TermCodecs codec{2};
-  auto first = proposal();
-  first.number = 1;
-  first.previousOwner.reset();
-  first.previousTerm = 0;
-  first.partners.clear();
-  first.confirmations = 0;
-  const auto name = key(TermKey{shard, 1, TermKey::TERM});
-  const std::vector<Member> snapshot{self};
-  Store store;
-  auto terms = store.terms(codec);
-  expect(terms.propose(first, snapshot).wait(wait) == Creation::STALE_MEMBERSHIP &&
-      !store.receipt && !store.writes && store.syncs == 2, "stale first proposal retained a receipt");
-  store.current = snapshot;
-  expect(terms.propose(first, snapshot, [] { return false; }).wait(wait) == Creation::STALE_PARTNERS &&
-      !store.receipt && !store.writes && store.syncs == 4, "lost handover dispatched a create");
-  store.onWrite = [&] {
-    expect(store.receipt == first, "PUT before local receipt");
-    return kj::READY_NOW;
-  };
-  store.mode = Store::IN_FLIGHT;
-  rejected(terms.propose(first, snapshot), wait);
-  expect(store.receipt == first && store.syncs == 5 && store.writes == 1, "forgot an unresolved proposal");
-  store.current.clear();
-  store.mode = Store::LOST;
-  auto restarted = store.terms(codec, {self.nodeId, self.nodeEpoch + 1});
-  auto reads = store.membershipReads;
-  expect(restarted.propose(first, {}).wait(wait) == Creation::MATCH &&
-      store.attempts[0] == store.attempts[1] && store.receipt == first &&
-      store.membershipReads == reads && store.syncs == 5, "rewrote sole-holder replay");
-  expect(restarted.propose(first, {}).wait(wait) == Creation::MATCH && store.writes == 2, "recreated winner");
-  store.bucket[name].append(" ");
-  expect(restarted.propose(first, {}).wait(wait) == Creation::CONFLICT &&
-      !store.receipt && store.syncs == 6 && store.writes == 2, "accepted different bytes");
-  store.bucket.clear();
-  store.mode = Store::NORMAL;
-  store.current = snapshot;
-  expect(terms.propose(first, snapshot).wait(wait) == Creation::MATCH, "first creation failed");
-  store.bucket[key(TermKey{shard, 1, TermKey::END})] =
-      codec.encodeEnd({shard, 1, self, EndMark::CONTINUED});
-  expect(restarted.propose(first, {}).wait(wait) == Creation::CONFLICT &&
-      !store.receipt && store.writes == 3, "kept receipt after reading later key");
-
-  store.onWrite = [] { return kj::READY_NOW; };
-  store.current = original;
-  auto next = proposal();
-  next.number = 2;
-  next.previousOwner = first.owner;
-  next.previousTerm = 1;
-  store.mode = Store::IN_FLIGHT;
-  rejected(terms.propose(next, original), wait);
-  store.current.clear();
-  store.mode = Store::LOST;
-  rejected(restarted.propose(next, {}), wait);
-  expect(terms.propose(next, {}).wait(wait) == Creation::MATCH && !store.receipt &&
-      store.attempts[3] == store.attempts[4], "changed protected replay after membership loss");
-}
-
-
 struct SwitchWorker final: LeavingIO {
   unsigned stops = 0, drains = 0;
   bool live = true, failStop = false;
@@ -413,7 +286,7 @@ struct Switching {
   Store store;
   TermCodecs codec{37};
   SwitchWorker worker;
-  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), "first", 10, {}, 0, {}, 0};
+  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), {}, 0};
   PartnerView view{original, {{"peer", true, false, 100, true}}, false, 100};
   bool released = false;
   unsigned samples = 0;
@@ -835,8 +708,7 @@ void liveDrain(kj::WaitScope& wait) {
     Store store;
     SwitchWorker worker;
     TermCodecs codecs{37};
-    TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), "first", 10,
-        {}, 0, {"peer"}, 1};
+    TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), {"peer"}, 1};
     store.listed = 1;
     store.bucket[name(1)] = codecs.encodeTerm(old);
     store.bucket[name(1, EpochKey::START)] = codecs.encodeStart(Start::OPEN);
@@ -888,8 +760,7 @@ void liveDrain(kj::WaitScope& wait) {
 
 void linkNotices() {
   MemberTable timing{.grantedTtlSeconds = 1, .livenessGraceMs = 4, .listIntervalMs = 800};
-  TermRecord open{shard, 1, self, "instance", std::string(32, 'a'), "first", 10,
-      {}, 0, {"peer", "second"}, 1};
+  TermRecord open{shard, 1, self, "instance", std::string(32, 'a'), {"peer", "second"}, 1};
   uint64_t now = 50;
   auto peer = original[1];
   Member second{"second", 3};
@@ -1006,7 +877,7 @@ void controlEvents(kj::WaitScope& wait) {
   expect(control.active(self).empty(), "accepted obsolete socket");
   event(1, true);
   uint64_t now = 700;
-  TermRecord open{shard, 1, self, "one", std::string(32, 'd'), "first", 1, {}, 0, {"peer"}, 1};
+  TermRecord open{shard, 1, self, "one", std::string(32, 'd'), {"peer"}, 1};
   unsigned decisions = 0;
   PartnerLinks links(open, table, [&] { return now; }, [&] { ++decisions; });
   links.follow(control, original);
@@ -1066,7 +937,7 @@ void liveLinks(kj::WaitScope& wait) {
   auto peer = original[1];
   auto nonce = std::string(32, 'd');
   uint64_t now = 90;
-  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), "first", 10, {}, 0, {"peer"}, 1};
+  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), {"peer"}, 1};
   unsigned decisions = 0;
   PartnerLinks links(old, timing, [&] { return now; }, [&] { ++decisions; });
   links.membership(original);
@@ -1303,10 +1174,8 @@ struct FinishDisk final: PartnerIO {
 struct Transfer {
   state::Bucket bucket{37, std::string(32, 'a')};
   TermCodecs codec{bucket.format};
-  TermRecord old{shard, 1, {"previous", 8}, "prior", std::string(32, 'd'), "first", 10,
-      {}, 0, {self.nodeId}, 1};
-  TermRecord next{shard, 2, {"next", 10}, "instance", std::string(32, 'e'), "takeover", 12,
-      old.owner, 1, {}, 0};
+  TermRecord old{shard, 1, {"previous", 8}, "prior", std::string(32, 'd'), {self.nodeId}, 1};
+  TermRecord next{shard, 2, {"next", 10}, "instance", std::string(32, 'e'), {}, 0};
   Store store;
 
   Transfer() {
@@ -1585,9 +1454,8 @@ void retirementBeforeOpen(kj::WaitScope& wait) {
     Store store;
     store.current = {self};
     store.listed = 1;
-    TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), "first", 10,
-        {}, 0, {"a", "b", "c"}, 2};
-    TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), "takeover", 12, old.owner, 1, {}, 0};
+    TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), {"a", "b", "c"}, 2};
+    TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), {}, 0};
     TermCodecs codec{37};
     store.bucket[name(1)] = codec.encodeTerm(old);
     store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
@@ -1646,9 +1514,8 @@ void finishBeforeOpen(kj::WaitScope& wait) {
   Store store;
   store.current = {self};
   store.listed = 1;
-  TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), "first", 10,
-      {}, 0, {self.nodeId}, 1};
-  TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), "takeover", 12, old.owner, 1, {}, 0};
+  TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), {self.nodeId}, 1};
+  TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), {}, 0};
   state::Bucket expected{37, std::string(32, 'a')};
   TermCodecs codec{expected.format};
   store.bucket[name(1)] = codec.encodeTerm(old);
@@ -1891,10 +1758,8 @@ kj::Promise<void> checkHolder(const kj::Directory& disk, const TermRecord& first
 // The term and alarm services are fixtures. Reopen a separate real journal
 // for each holder after draining and discarding all in-memory proofs.
 void restartBeforeOpen(kj::WaitScope& wait, bool stale) {
-  const TermRecord first{shard, 1, self, "instance", std::string(32, '1'), "first", 10,
-      {}, 0, {"peer", "other"}, 1};
-  const TermRecord next{shard, 2, original.back(), "instance", std::string(32, '2'), "takeover", 20,
-      self, 1, {"other"}, 1};
+  const TermRecord first{shard, 1, self, "instance", std::string(32, '1'), {"peer", "other"}, 1};
+  const TermRecord next{shard, 2, original.back(), "instance", std::string(32, '2'), {"other"}, 1};
   const Database facet{{shard.namespaceId, "0000000000000003" + std::string(48, 'a')}, 3};
   const Term term{WRITE_GENERATION, first.number};
   const auto oldClue = termLocator(first), newClue = termLocator(next);
@@ -2387,8 +2252,6 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   chainListings(wait);
-  endMarks(wait);
-  dispatchTerms(wait);
   evidence(wait);
   locatorBeforeOpen(wait);
   finishAuthority(wait);

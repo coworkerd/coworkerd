@@ -129,8 +129,7 @@ bool sameTermIdentity(const TermRecord& a, const TermRecord& b) {
 bool exactSameProposal(const TermRecord& a, const TermRecord& b) {
   return sameTermIdentity(a, b) &&
       a.partners == b.partners &&
-      a.confirmations == b.confirmations &&
-      a.previousTerm == b.previousTerm;
+      a.confirmations == b.confirmations;
 }
 
 kj::Promise<void> notifyOwners(LeavingIO& io, const StopPlan& plan, uint64_t restartDeadlineMs) {

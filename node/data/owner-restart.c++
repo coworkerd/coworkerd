@@ -20,7 +20,7 @@ OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim c
       "unrelated owner return");
   if (next) {
     KJ_REQUIRE(next->shard == grant.shard && next->owner == grant.local && next->number == prior.number + 1 &&
-        next->previousTerm == prior.number && next->previousOwner == prior.owner &&
+        next->number == prior.number + 1 &&
         this->current.instance == next->instance, "unrelated restart proposal");
   }
   KJ_REQUIRE(bool(this->work.stop) && this->work.settle &&

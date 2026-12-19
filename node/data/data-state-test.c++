@@ -29,8 +29,7 @@ void idle() {
   const std::vector<Member> members{self, {"a", 1}, {"b", 1}, {"c", 1}};
   view.membership(members);
   KJ_REQUIRE(!view.snapshot());
-  TermRecord opened{shard, term.number, self, "instance", std::string(32, 'b'), "partners", 1,
-      self, term.number - 1, {}, 0};
+  TermRecord opened{shard, term.number, self, "instance", std::string(32, 'b'), {}, 0};
   view.adopted(opened);
   auto read = [&] {
     reading = true;

@@ -20,7 +20,7 @@ const Shard shard{std::string(64, 'a'), 0};
 const Database db{{shard.namespaceId, std::string(64, 'b')}, 0};
 const Member self{"departing", 2};
 const state::NodeRegistration registration{self.nodeId, "current", self.nodeEpoch};
-const TermRecord open{shard, 1, self, registration.instance, std::string(32, 'a'), "initial", 1, {}, 0, {}, 0};
+const TermRecord open{shard, 1, self, registration.instance, std::string(32, 'a'), {}, 0};
 const auto termKey = key(EpochKey{shard, open.number, EpochKey::TERM});
 const auto releaseKey = key(EpochKey{shard, open.number, EpochKey::RELEASED});
 const auto retirementKey = state::key(state::RetiredNodeKey{self.nodeId});

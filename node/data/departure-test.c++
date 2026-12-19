@@ -26,8 +26,7 @@ void reject(Action action) {
   throw std::runtime_error("unsafe departure");
 }
 
-const TermRecord old{{std::string(64, 'a'), 2}, 7, {"holder", 1}, "original", "first",
-    "restart", 1, {}, 0, {}, 0};
+const TermRecord old{{std::string(64, 'a'), 2}, 7, {"holder", 1}, "original", "first", {}, 0};
 
 // Substitute for leaving's two permanent callers. In either case a plan
 // made before the admission fence cannot be the list used to retire.

@@ -23,7 +23,7 @@ using Reason = PartnerBlocker;
 const Shard shard{std::string(64, 'a'), 3};
 const Member self{"owner", 2};
 const std::vector<Member> all{self, {"one", 3}, {"two", 4}, {"three", 5}, {"four", 6}};
-const TermRecord first{shard, 1, self, "instance", std::string(32, 'a'), "first", 1, {}, 0, {}, 0};
+const TermRecord first{shard, 1, self, "instance", std::string(32, 'a'), {}, 0};
 
 void expect(bool ok, const char* reason) {
   if (!ok) throw std::runtime_error(reason);

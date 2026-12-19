@@ -67,8 +67,7 @@ void partneredReturn(kj::WaitScope& wait, ObjectStore& objects, uint64_t format,
   auto put = [&](std::string name, std::string bytes) {
     KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
   };
-  TermRecord prior{shard, 1, {"owner", 1}, "one", std::string(32, 'a'), "first", 1,
-      {}, 0, {"offline"}, 1};
+  TermRecord prior{shard, 1, {"owner", 1}, "one", std::string(32, 'a'), {"offline"}, 1};
   put(key(EpochKey{shard, 1, EpochKey::TERM}), encodeTerm(prior, format));
   put(key(EpochKey{shard, 1, EpochKey::START}), encodeStart(Start::OPEN, format));
   auto refused = [&] {
@@ -394,7 +393,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
   auto store = grant.terms({});
   auto old = store.latest(scope).wait(wait).value();
   KJ_REQUIRE(old.number == 1 && old.partners.empty() && grant.retainedOwners()->streams.size() == (retained ? 1 : 0));
-  TermRecord next{scope, 2, local, "two", std::string(32, 'c'), "restart", 2, old.owner, 1, {}, 0};
+  TermRecord next{scope, 2, local, "two", std::string(32, 'c'), {}, 0};
   if (successor) {
     auto other = next;
     other.owner = {"other", 1};

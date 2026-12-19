@@ -385,8 +385,8 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
 
 namespace {
 const Member local{"owner", 1};
-const TermRecord old{shard, 1, {"prior", 1}, "left", std::string(32, 'c'), "first", 1, {}, 0, {"owner"}, 1};
-const TermRecord next{shard, 2, local, "one", std::string(32, 'd'), "timeout", 2, old.owner, 1, {}, 0};
+const TermRecord old{shard, 1, {"prior", 1}, "left", std::string(32, 'c'), {"owner"}, 1};
+const TermRecord next{shard, 2, local, "one", std::string(32, 'd'), {}, 0};
 const Term previous{WRITE_GENERATION, old.number}, nextTerm{WRITE_GENERATION, next.number};
 
 // Give position one a different SQLite user_version. The retained
