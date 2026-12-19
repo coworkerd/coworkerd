@@ -115,6 +115,7 @@ public:
 
 private:
   friend class DurableLogPort;
+  friend class data::NodeFinishReceiver;
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   std::weak_ptr<data::NodeControl> dataControl;
   using Key = std::pair<std::string, uint32_t>;
@@ -148,6 +149,7 @@ private:
   bool storeAtomic() const;
   // This node may take a shard now.
   bool eligible() const;
+  bool registeredForData() const;
   uint64_t ownEpoch() const;
   kj::Promise<ShardRoute> waitForAtomic();
   void log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields);

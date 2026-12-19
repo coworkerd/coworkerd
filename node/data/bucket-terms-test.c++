@@ -510,7 +510,7 @@ void linkNotices() {
   links.stopping(peer, {});
   links.connection({self, second, 1, false});
   links.stopping(peer, 5);
-  expect(current().links[0].notice == Connection::Notice::DISPENSABLE &&
+  expect(!links.requiredStop() && current().links[0].notice == Connection::Notice::DISPENSABLE &&
       planPartners(open, current()).change == PartnerChange::KEEP, "reclassified an old stop");
   ++now;
   links.connection({self, second, 2, true});
@@ -518,7 +518,7 @@ void linkNotices() {
   links.connection({self, second, 3, true});
   expect(current().links[1].unchangedMs == 0, "replacement inherited continuous reachability");
   links.stopping(second, 73);
-  expect(current().links[1].notice == Connection::Notice::REQUIRED &&
+  expect(links.requiredStop() && current().links[1].notice == Connection::Notice::REQUIRED &&
       planPartners(open, current()).change == PartnerChange::REPLACE, "failed to classify a fresh stop");
   bool rejected = false;
   auto stale = complete;

@@ -997,6 +997,15 @@ in epoch 2 before the fence, end that decision even if D has since gone
 silent. If B had stopped while C and D could still confirm, C's later
 departure alone would leave the idle term in place.
 
+When entering temporary maintenance, stop taking ownership immediately.
+While partner admission is still open, continue checking appends for the
+existing term under the same lease, namespace and registration checks.
+A stop notice that leaves too few partners for confirmation blocks new
+foreground dispatch on the owner before the asynchronous change starts.
+Before replying, the owner gives dispatched requests up to 250 ms to
+finish while the partner can still vote. A timeout gives no vote and
+cannot lower the recorded confirmation count.
+
 Before giving up shards, stop confirmations and new acquisitions, then settle or
 fence outstanding changes of ownership and partners. Include every term that gained
 authority before the fence, even if it opened after departure began. Process that

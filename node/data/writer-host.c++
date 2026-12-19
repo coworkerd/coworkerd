@@ -961,12 +961,15 @@ kj::Promise<void> WriterHost::attached(Opening expected) {
 // While the scheduler blocks new routes, let a request already at the
 // child return its hold before the irreversible confirmation fence.
 // Bound the wait: a write that needs a missing vote must still drain.
-kj::Promise<void> WriterHost::quiesce(TermRecord term) {
+kj::Promise<void> WriterHost::quiesce(std::shared_ptr<const TermRecord> term, std::string partner) {
+  KJ_REQUIRE(bool(term) == partner.empty());
   auto until = timer.now() + 250 * kj::MILLISECONDS;
   while (timer.now() < until) {
     bool busy = false;
     for (auto& [_, writer]: streams) {
-      if (writer->opening->winner == term && (writer->holds->count || writer->installing)) {
+      if (!writer->holds->count && !writer->installing) continue;
+      auto& open = writer->opening->winner;
+      if (term ? open == *term : std::ranges::find(open.partners, partner) != open.partners.end()) {
         busy = true;
         break;
       }
@@ -1380,11 +1383,13 @@ kj::Promise<void> DurableLogPort::writerAttached(std::shared_ptr<const data::Wri
   }, std::move(opening));
 }
 
-kj::Promise<void> DurableLogPort::quiesceWriters(std::shared_ptr<const data::TermRecord> term) {
-  return end.ask<void>(shared.toLog, [](LogSide& side, std::shared_ptr<const data::TermRecord> term) {
+kj::Promise<void> DurableLogPort::quiesceWriters(
+    std::shared_ptr<const data::TermRecord> term, std::string partner) {
+  return end.ask<void>(shared.toLog, [](LogSide& side, std::shared_ptr<const data::TermRecord> term,
+      std::string partner) {
     if (!side.writers) return kj::Promise<void>(kj::READY_NOW);
-    return side.writers->quiesce(*term);
-  }, std::move(term));
+    return side.writers->quiesce(std::move(term), std::move(partner));
+  }, std::move(term), std::move(partner));
 }
 
 kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::WriterOpening> opening,

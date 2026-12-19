@@ -91,8 +91,12 @@ bool DurableShards::storeAtomic() const { return membership.conditionalPutAtomic
 uint64_t DurableShards::ownEpoch() const { return decimal(membership.epoch); }
 
 bool DurableShards::eligible() const {
-  return settings.objectStore && store && settings.processes > 0 && storeAtomic() && !draining() && !membership.selfExpired &&
-      !membership.identityTaken && ownEpoch() > 0;
+  return registeredForData() && !draining();
+}
+
+bool DurableShards::registeredForData() const {
+  return settings.objectStore && store && settings.processes > 0 && storeAtomic() &&
+      !membership.selfExpired && !membership.identityTaken && ownEpoch() > 0;
 }
 
 std::string DurableShards::unavailable() const {

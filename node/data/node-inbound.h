@@ -48,7 +48,7 @@ public:
 
   static kj::Promise<PartnerPage> relay(DurableLogPort&, IncomingPage);
   static bool admitted(DurableLogPort&, const IncomingWrite&);
-  static void stopping(DurableLogPort&, IncomingStop);
+  static kj::Promise<void> stopping(DurableLogPort&, IncomingStop);
   static kj::Promise<PartnerAuthority> authorizeWrite(DurableLogPort&, IncomingWrite);
 
 protected:

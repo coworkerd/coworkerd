@@ -5,6 +5,7 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/node-inbound.h"
 #include "data/data-state.h"
 #include "data/shard-state.h"
 #include "data/terms.h"
@@ -1037,9 +1038,13 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(node.dataState().exhausted.empty());
   }
 
-  static void stopPartner(DurableLogPort& port, data::Member owner, data::Member partner) {
+  static data::IncomingStop partnerNotice(DurableLogPort& port, data::Member owner,
+      data::Member sender, std::weak_ptr<const uint8_t> socket) {
     auto& peers = port.dataControl->peers;
-    peers.stopping({peers.bucket(), owner, peers.ticket(owner)}, partner, {});
+    auto peer = port.dataPeer(sender.nodeId).value();
+    KJ_REQUIRE(peer.epoch == sender.nodeEpoch);
+    return {{peers.bucket(), owner, peers.ticket(owner)}, peer,
+        port.registrations.pair(owner.nodeId, sender.nodeId), socket, {}};
   }
 
   static data::ControlPeers::StopWatch watchStops(DurableLogPort& port, data::Member owner,
@@ -2079,8 +2084,8 @@ bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
 }
 void coldChain(DurableLogPort& port, const Shard& shard) { DurableLogChannelTest::coldChain(port, shard); }
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
-void stopPartner(DurableLogPort& port, Member owner, Member partner) {
-  DurableLogChannelTest::stopPartner(port, owner, partner);
+IncomingStop partnerNotice(DurableLogPort& port, Member owner, Member sender, std::weak_ptr<const uint8_t> socket) {
+  return DurableLogChannelTest::partnerNotice(port, owner, sender, socket);
 }
 ControlPeers::StopWatch watchStops(DurableLogPort& port, Member owner, ControlPeers::Stop receive) {
   return DurableLogChannelTest::watchStops(port, std::move(owner), std::move(receive));

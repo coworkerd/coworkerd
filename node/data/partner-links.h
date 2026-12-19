@@ -28,6 +28,8 @@ public:
 
   bool matches(const TermRecord& term) const { return term == open; }
 
+  bool requiredStop() const { return blocked; }
+
   // Reachability qualifies at the boundary. Unannounced silence must
   // exceed it. Account for time spent awaiting a change or a failed read.
   std::optional<uint64_t> nextCheckMs() const { return remaining(now()); }
@@ -142,6 +144,7 @@ private:
   std::function<uint64_t()> now;
   std::function<void()> reconsider;
   Coverage coverage;
+  bool blocked = false;
   uint64_t sampledAt = 0;
   PartnerTracker tracker;
   PartnerView view;
@@ -222,6 +225,12 @@ private:
       links.push_back({id, false, false, time > since ? time - since : 0, false, true});
     view.links = std::move(links);
     view.rememberStops(open);
+    // Foreground dispatch reads this between the synchronous notice
+    // and the scheduled change. Avoid walking every link per request.
+    blocked = std::ranges::any_of(view.links, [&](const auto& link) {
+      return link.notice == Connection::Notice::REQUIRED &&
+          std::ranges::find(open.partners, link.nodeId) != open.partners.end();
+    });
   }
 };
 

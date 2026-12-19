@@ -2200,7 +2200,7 @@ void selectFixtureGeneration(DurableLogPort&);
 void coldChain(DurableLogPort&, const Shard&);
 bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
-void stopPartner(DurableLogPort&, Member, Member);
+IncomingStop partnerNotice(DurableLogPort&, Member, Member, std::weak_ptr<const uint8_t>);
 void withDataListener(kj::AsyncIoContext&,
     std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)>);
 
@@ -2958,7 +2958,8 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(lease->settled(lease->sent(epoch, false, 0, 0), true));
   };
   registerNode(1);
-  DurableShards shards({"owner"}, config, network, timer, membership, [] { return false; });
+  bool maintaining = false;
+  DurableShards shards({"owner"}, config, network, timer, membership, [&] { return maintaining; });
   AlarmSchedule alarms({"owner", {}}, config, network, timer, membership, {});
   auto thread = std::this_thread::get_id();
   unsigned reads = 0;
@@ -2983,7 +2984,7 @@ void nodePortTest(std::string_view mode) {
         2 * kj::SECONDS, {}, [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
   }
   auto lookup = admittedPeer(expected, {holder.nodeId, "two", holder.nodeEpoch});
-  if (!bucket || remote) {
+  if (!bucket || remote || dropped) {
     hooks.lookup = [&](const state::NodeRegistration& key) { return lookup(key); };
   }
   {
@@ -3233,6 +3234,28 @@ void nodePortTest(std::string_view mode) {
     TermRecord old{rolling, 1, peer, "other", std::string(32, 'd'), {self.nodeId}, 1};
     KJ_REQUIRE(objects.createOnce(key(TermKey{rolling, 1, TermKey::TERM}),
         encodeTerm(old, expected.format)).wait(wait).created);
+    // The partner entering maintenance must still admit the live
+    // owner's pending append until that owner answers its stop notice.
+    lookup = admittedPeer(expected, {peer.nodeId, "other", peer.nodeEpoch});
+    membership.members[self.nodeId] = {self.nodeId, "127.0.0.1:4566", "1", 1, "active", 0, 0, 1,
+        "one", 0, INTER_NODE_GENERATION};
+    port.setMembers(membership);
+    auto socket = std::make_shared<const uint8_t>(1);
+    auto notice = partnerNotice(port, self, peer, socket);
+    auto append = [&] {
+      PartnerPosition position{{{rolling.namespaceId, "0000000000000005" + std::string(48, 'b')}, 0},
+          rolling.number, {WRITE_GENERATION, 1}, 1};
+      return NodeFinishReceiver::authorizeWrite(port,
+          {notice.start, notice.sender, "other", notice.registrations, socket, position, false});
+    };
+    append().wait(wait);
+    maintaining = true;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { shards.dataGrant(rolling).wait(wait); }) != kj::none);
+    append().wait(wait);
+    membership.selfExpired = true;
+    refused(append(), wait);
+    membership.selfExpired = false;
+    maintaining = false;
     auto firstScan = routeProbe.scans;
     routeProbe.protectAt = firstScan + 2;
     routeProbe.beforeDispatch = [&]() -> kj::Promise<void> {
@@ -3253,19 +3276,18 @@ void nodePortTest(std::string_view mode) {
     auto place = writer.reserve(1, 12);
     place.hold.sent();
     writer.attach(false);
-    stopPartner(port, self, peer);
+    refused(append(), wait);  // The immutable end for term 1 still fences the old sender.
+    auto stopped = NodeFinishReceiver::stopping(port, notice);
     // Wait for the real pre-dispatch barrier while holding the old
     // request. A forward that matches at entry can cross this exact
     // continuation. The same epoch arriving afterwards is stale.
     auto forward = [&] { return shards.accept(rolling.namespaceId, rolling.number, routed.epoch); };
-    auto deadline = timer.now() + 10 * kj::SECONDS;
     auto pending = forward();
-    while (pending.poll(wait)) {
-      KJ_REQUIRE(pending.wait(wait).epoch == routed.epoch && timer.now() < deadline);
-      timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
-      pending = forward();
-    }
+    KJ_REQUIRE(!pending.poll(wait), "new dispatch crossed the required stop");
+    timer.afterDelay(20 * kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(!stopped.poll(wait), "partner left before the live request settled");
     place.hold.finish();
+    timer.timeoutAfter(kj::SECONDS, kj::mv(stopped)).wait(wait);
     auto switched = [&]() -> kj::Promise<ShardRoute> {
       for (;;) {
         auto attempt = co_await shards.route(rolling.namespaceId, rolling.number);

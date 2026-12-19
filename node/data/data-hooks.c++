@@ -80,11 +80,15 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   co_return page;
 }
 
-void NodeFinishReceiver::stopping(DurableLogPort& port, IncomingStop input) {
+kj::Promise<void> NodeFinishReceiver::stopping(DurableLogPort& port, IncomingStop input) {
   auto& id = input.sender.registration.memberId;
   KJ_REQUIRE(!input.socket.expired() && input.registrations.current() && port.dataPeer(id) == input.sender,
       "withdrawn stopping peer");
+  // Installing a required stop closes the foreground gate in this
+  // turn. Give already dispatched requests time to finish while this
+  // partner can still answer their appends.
   port.dataControl->peers.stopping(input.start, {id, input.sender.epoch}, input.restartBy);
+  return port.quiesceWriters(nullptr, id);
 }
 
 bool NodeFinishReceiver::admitted(DurableLogPort& port, const IncomingWrite& input) {
@@ -103,10 +107,17 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   const auto& id = input.sender.registration.memberId;
   const auto& local = input.start.local;
   Shard shard{pos.database.object.namespaceId, pos.shard};
-  auto current = [&] { return admitted(port, input); };
+  // Maintenance excludes new ownership immediately. The old term's
+  // partner must still be able to finish a write until admission is
+  // actually closed. This grant never leaves the append check.
+  KJ_REQUIRE(bool(node), "withdrawn partner registration");
+  auto& shards = node->shards;
+  auto current = [&] {
+    return admitted(port, input) && shards.registeredForData() && shards.ownEpoch() == local.nodeEpoch;
+  };
   KJ_REQUIRE(current() && pos.term.generation == WRITE_GENERATION && pos.term.number && pos.through,
       "inactive partner delivery");
-  auto grant = co_await node->shards.dataGrant(shard);
+  auto grant = co_await NodeGrant::resolve(node, shard, local, *shards.store, current);
   KJ_REQUIRE(current() && grant->node == node && shardOf(pos.database.object.objectId,
       grant->registration().shards) == shard.number, "misplaced partner delivery");
   TermChecks checks;
