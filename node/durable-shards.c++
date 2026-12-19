@@ -128,7 +128,16 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     // A partner change owns this OPEN until it succeeds or loses its
     // lease. Do not race it with a foreground O4 recovery or dispatch an
-    // event to the closing ledger. Stale forwarded epochs still fail.
+    // event to the closing ledger. A matching forward may already be
+    // here when the barrier goes up. Remember its original opening.
+    uint64_t waitingData = 0, waitingNode = 0;
+    if (incoming && *incoming && routes->switching(key)) {
+      auto prior = held.find(key);
+      if (prior != held.end() && prior->second.epoch == *incoming && prior->second.nodeEpoch == ownEpoch()) {
+        waitingData = prior->second.dataEpoch;
+        waitingNode = prior->second.nodeEpoch;
+      }
+    }
     auto until = timer.now() + 5 * kj::SECONDS;
     while (routes->switching(key)) {
       if (!eligible() || timer.now() >= until)
@@ -136,7 +145,7 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       co_await timer.afterDelay(10 * kj::MILLISECONDS);
     }
     auto current = routes->current(key);
-    if (incoming && *incoming && *incoming != current) co_return mismatch();
+    if (!current && incoming && *incoming) co_return mismatch();
     if (current) {
       ShardRoute local;
       local.kind = ShardRoute::Kind::LOCAL;
@@ -146,6 +155,11 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       auto it = held.find(key);
       if (it != held.end() && it->second.epoch == current && it->second.nodeEpoch == local.nodeEpoch)
         local.dataEpoch = it->second.dataEpoch;
+      // Only a continuous local partner change retains both identities.
+      // A later arrival, a cold recovery or a lease change must refuse.
+      if (incoming && *incoming && *incoming != current &&
+          !(current > *incoming && waitingData == local.dataEpoch && waitingNode == local.nodeEpoch))
+        co_return mismatch();
       co_return local;
     }
     if (!eligible()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "shard service unavailable");

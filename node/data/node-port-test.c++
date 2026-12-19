@@ -3254,7 +3254,17 @@ void nodePortTest(std::string_view mode) {
     place.hold.sent();
     writer.attach(false);
     stopPartner(port, self, peer);
-    timer.afterDelay(20 * kj::MILLISECONDS).wait(wait);
+    // Wait for the real pre-dispatch barrier while holding the old
+    // request. A forward that matches at entry can cross this exact
+    // continuation. The same epoch arriving afterwards is stale.
+    auto forward = [&] { return shards.accept(rolling.namespaceId, rolling.number, routed.epoch); };
+    auto deadline = timer.now() + 10 * kj::SECONDS;
+    auto pending = forward();
+    while (pending.poll(wait)) {
+      KJ_REQUIRE(pending.wait(wait).epoch == routed.epoch && timer.now() < deadline);
+      timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+      pending = forward();
+    }
     place.hold.finish();
     auto switched = [&]() -> kj::Promise<ShardRoute> {
       for (;;) {
@@ -3266,6 +3276,10 @@ void nodePortTest(std::string_view mode) {
     auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
     KJ_REQUIRE(warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
         "partner switch broke the live route", warm.status, warm.reason.c_str(), warm.epoch, warm.dataEpoch);
+    auto accepted = pending.wait(wait);
+    KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&
+        accepted.dataEpoch == warm.dataEpoch, "matching call lost at partner barrier", accepted.status);
+    KJ_REQUIRE(forward().wait(wait).status == 409, "obsolete forward accepted");
     writer.root.shardEpoch = warm.epoch;
     auto resumed = writer.reserve(1, 12);
     resumed.hold.sent();
