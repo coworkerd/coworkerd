@@ -10,7 +10,7 @@ import { deploy, place } from './takeover-live.mjs';
 // Manufacture the exceptional *input*, never the observed result. A fresh
 // shard for each history keeps every first lookup cold. The third node has a
 // live membership but no durable process. All requests go to real nodes.
-async function run(cluster, barriers) {
+export async function coldShards(cluster, barriers) {
   const base = await deploy(cluster, 'damage');
   const nodes = cluster.nodes;
   const hosts = nodes.slice(0, 2);
@@ -76,6 +76,12 @@ async function run(cluster, barriers) {
     });
   }
 
+  return { fresh, term, mark, seed, refuse, damage, command, snapshot, idle };
+}
+
+async function run(cluster, barriers) {
+  const { fresh, term, mark, seed, refuse, damage, command, snapshot, idle } =
+    await coldShards(cluster, barriers);
   const unavailable = fresh('idle');
   const held = term(unavailable, 1, idle);
   await seed(termName(unavailable, 1), held);
@@ -86,57 +92,46 @@ async function run(cluster, barriers) {
 
   // The first owner releases to the other host. The recorded second
   // owner never dispatched this proposal, so T4 cannot justify adopting it.
-  const root = fresh('gap');
-  const [owner, other] = root.order;
-  const first = term(root, 1, other);
-  const end = termName(root, 1) + '.end';
-  await seed(termName(root, 1), first);
-  await seed(end, mark(first, other, 'released'));
-  await seed(termName(root, 2), term(root, 2, owner));
-  await command('arm', end, 'omit');
-  let readers;
-  try {
-    readers = await refuse(root, 'I3 missing predecessor end', true);
-  } finally {
-    await command('arm', end, 'restore');
-  }
+  for (const variant of ['gap', 'partnered']) {
+    const root = fresh(variant);
+    const [owner, other] = root.order;
+    const first = term(root, 1, other);
+    const end = termName(root, 1) + '.end';
+    await seed(termName(root, 1), first);
+    await seed(end, mark(first, other, 'released'));
+    const dropped = term(root, 2, owner);
+    if (variant === 'partnered') Object.assign(dropped, { partners: [other], confirmations: 1 });
+    await seed(termName(root, 2), dropped);
+    await command('arm', end, 'omit');
+    let readers;
+    try {
+      readers = await refuse(root, 'I3 missing predecessor end ' + variant, true);
+    } finally {
+      await command('arm', end, 'restore');
+    }
 
-  const restored = await eventually('I3 whole listing', async () => {
-    const response = await request(cluster.urls[owner], root.route, { timeout: 20000 });
-    assert.notEqual(response.status, 503);
-    return response;
-  });
-  assert.deepEqual(json(restored, 200, 'I3 whole listing'), { id: root.object });
-  const write = await request(cluster.urls[owner], root.route, { method: 'POST', body: root.value, timeout: 20000 });
-  barriers.clientResult(barriers.step(owner, 'client', 'O4 confirmed', 1), write);
-  const expected = { id: root.object, value: root.value };
-  assert.deepEqual(json(write, 200, 'O4 first write'), expected);
-  assert.deepEqual(json(await request(cluster.urls[other], root.route), 200, 'O4 read back'), expected);
-  for (const node of readers) await damage(node, root, false);
-  const good = await snapshot();
-  const chain = historyOf(readChains(good.entries), root);
-  assert.equal(chain.length, 3, 'O4: dropped term must not serve');
-  assert.equal(chain[1].end.kind, 'continued', 'O4: wrong handoff');
-  assert.equal(chain[2].record.nodeId, owner, 'O4: wrong owner');
-  assert.equal(chain[2].end, undefined);
-  const binary = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
-  const rows = await oxKeys(binary, good.entries.map(e => e.key), { signal: barriers.signal });
-  const cuts = rows.filter(({ parsed: p }) => p?.kind === 'cut' && p.objectId === root.object);
-  assert.deepEqual(cuts.map(({ parsed: p }) => [p.term, p.first]), [['3', '1']], 'O3: missing cold cut');
-
-  // Insert invalid marks last. These are intentionally damaged shards,
-  // never a source of client data. Check that the independent reader
-  // rejects each input for E4 rather than an unrelated listing error.
-  for (const kind of ['unknown', 'continued', 'taken']) {
-    const bad = fresh(kind);
-    const [writer, stranger] = bad.order;
-    const record = term(bad, 1, writer);
-    const one = termName(bad, 1);
-    await seed(one, record);
-    await seed(one + '.end', mark(record, kind === 'unknown' ? writer : stranger, kind));
-    await refuse(bad, 'E4 ' + kind);
-    const snap = await snapshot();
-    assert.throws(() => readChains(snap.entries.filter(e => e.key.startsWith(termsPrefix(bad)))), /E4/);
+    const restored = await eventually('I3 whole listing', async () => {
+      const response = await request(cluster.urls[owner], root.route, { timeout: 20000 });
+      assert.notEqual(response.status, 503, 'I3/O4: ' + response.text);
+      return response;
+    });
+    assert.deepEqual(json(restored, 200, 'I3 whole listing'), { id: root.object });
+    const write = await request(cluster.urls[owner], root.route, { method: 'POST', body: root.value, timeout: 20000 });
+    barriers.clientResult(barriers.step(owner, 'client', 'O4 confirmed ' + variant, 1), write);
+    const expected = { id: root.object, value: root.value };
+    assert.deepEqual(json(write, 200, 'O4 first write'), expected);
+    assert.deepEqual(json(await request(cluster.urls[other], root.route), 200, 'O4 read back'), expected);
+    for (const node of readers) await damage(node, root, false);
+    const good = await snapshot();
+    const chain = historyOf(readChains(good.entries), root);
+    assert.equal(chain.length, 3, 'O4: dropped term must not serve');
+    assert.equal(chain[1].end.kind, 'continued', 'O4: wrong handoff');
+    assert.equal(chain[2].record.nodeId, owner, 'O4: wrong owner');
+    assert.equal(chain[2].end, undefined);
+    const binary = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
+    const rows = await oxKeys(binary, good.entries.map(e => e.key), { signal: barriers.signal });
+    const cuts = rows.filter(({ parsed: p }) => p?.kind === 'cut' && p.objectId === root.object);
+    assert.deepEqual(cuts.map(({ parsed: p }) => [p.term, p.first]), [['3', '1']], 'O3: missing cold cut');
   }
 }
 
