@@ -35,6 +35,12 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
       reportMemory() {}
       diagnostics() {}
       compose() { return 'a'.repeat(64); }
+      census(action) {
+        if (action !== 'finish') throw new Error('unexpected case switch');
+        const writes = [['cluster/bucket', [this.firstCase]]];
+        if (this.extra) writes.push([this.extra, [this.firstCase]]);
+        return JSON.stringify({ writes, final: ['cluster/bucket'] });
+      }
       command(program, [action]) {
         if (action === 'inspect') return 'test node-1 ' + this.status;
         console.log('command', action);
@@ -81,7 +87,7 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
   }
 
   const missing = run(1, '.', 'missing-event');
-  assert.match(missing.stdout, /command pause\ncommand unpause\nclosed running true false\n1 executed, 1 failed/);
+  assert.match(missing.stdout, /command pause\ncommand unpause\nBucket census: [^\n]*\nclosed running true false\n1 executed, 1 failed/);
   assert.match(missing.stderr, /missing-event exceeded 100 ms/);
   const trace = run(1, '.', 'trace-error');
   assert.match(trace.stderr, /last result/);
@@ -98,7 +104,14 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
   const stalled = run(1, '.', 'stalled-cleanup');
   assert.match(stalled.stderr, /stalled-cleanup exceeded 100 ms/);
   assert.match(stalled.stderr, /stalled-cleanup cleanup exceeded 100 ms/);
-  assert.match(stalled.stdout, /remaining cleanup\nclosed running true false\n1 executed, 1 failed/);
+  assert.match(stalled.stdout, /remaining cleanup\nBucket census: [^\n]*\nclosed running true false\n1 executed, 1 failed/);
+
+  await add('extra-key', "cluster.extra = 'gone/by-teardown';");
+  const extra = run(1, '.', 'extra-key');
+  assert.match(extra.stdout, /PASS extra-key/);
+  assert.match(extra.stderr, /undocumented key "gone\/by-teardown" written by extra-key/);
+  await add('known-key', '');
+  assert.match(run(0, '.', 'known-key').stdout, /unwritten bucket patterns/);
 
   await add('fatal-attribution', '');
   assert.match(run(1, '.', 'fatal-attribution').stderr, /duplicate cluster case: fatal-attribution/);
