@@ -1,6 +1,6 @@
 # Installing and running Coworkerd
 
-> For release 0.7.0. A 0.7.0 cluster starts on a fresh bucket: it cannot read or convert a 0.6 bucket (section 9).
+> For release 0.7.1. A 0.7 cluster starts on a fresh bucket: it cannot read or convert a 0.6 bucket (section 9).
 > Keep the two versions' buckets and node directories separate.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
@@ -17,14 +17,14 @@ nodes keep recovered SQLite files and an append log. The bucket address, marker 
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.7.0](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.0).
+Download the files for your architecture from [release v0.7.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.1).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.7.0-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.0-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.0-linux-<arch>-image.tar.gz` | The image `coworkerd:0.7.0`, for `docker load` |
-| `coworkerd-0.7.0-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
+| `coworkerd-0.7.1-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.1-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.1-linux-<arch>-image.tar.gz` | The image `coworkerd:0.7.1`, for `docker load` |
+| `coworkerd-0.7.1-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
 In the release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
@@ -32,8 +32,8 @@ image store (the default on new Docker Engine 29 installations) can show an imag
 loaded image ID. Verify the downloaded image archive against `SHA256SUMS`.
 
 The multi-architecture container image (`linux/amd64`, `linux/arm64`) is also published to GitHub Container Registry
-as `ghcr.io/coworkerd/coworkerd:0.7.0` (and `ghcr.io/coworkerd/coworkerd:latest` for the latest release), assembled
-from the same verified release image archives. Pull `ghcr.io/coworkerd/coworkerd:0.7.0` directly when the host can
+as `ghcr.io/coworkerd/coworkerd:0.7.1` (and `ghcr.io/coworkerd/coworkerd:latest` for the latest release), assembled
+from the same verified release image archives. Pull `ghcr.io/coworkerd/coworkerd:0.7.1` directly when the host can
 reach GHCR, or use the `*-image.tar.gz` archive with `docker load` for offline installations.
 
 The package:
@@ -81,9 +81,9 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify, unpack, load the image (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the other architecture's lines when you downloaded only one; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.0-linux-amd64.tar.gz
-docker load -i coworkerd-0.7.0-linux-amd64-image.tar.gz
-cd coworkerd-0.7.0-linux-amd64/docker
+tar -xzf coworkerd-0.7.1-linux-amd64.tar.gz
+docker load -i coworkerd-0.7.1-linux-amd64-image.tar.gz
+cd coworkerd-0.7.1-linux-amd64/docker
 
 # 2. Start the cluster: the object store, initialization, one node and the control plane; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
@@ -92,11 +92,11 @@ docker compose up -d --wait
 ```
 
 To pull the image from GitHub Container Registry instead of downloading and loading `*-image.tar.gz`, pull and tag it
-for the bundled Compose file (which references `coworkerd:0.7.0`):
+for the bundled Compose file (which references `coworkerd:0.7.1`):
 
 ```bash
-docker pull ghcr.io/coworkerd/coworkerd:0.7.0
-docker tag ghcr.io/coworkerd/coworkerd:0.7.0 coworkerd:0.7.0
+docker pull ghcr.io/coworkerd/coworkerd:0.7.1
+docker tag ghcr.io/coworkerd/coworkerd:0.7.1 coworkerd:0.7.1
 ```
 
 The services: `secrets` and `init` run at every start and exit, `storage` is the object store (SeaweedFS 4.48), `node-1` the node and `apiserver` the control plane (the API `cowctl` connects to);
@@ -143,7 +143,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm coworkerd:0.7.0 version` |
+| Show the version | `docker run --rm coworkerd:0.7.1 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -153,7 +153,7 @@ To change ports, tokens or the project directory, copy `.env.example` to `.env` 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.7.0` | The tag of the image the services start |
+| `COWORKERD_VERSION` | `0.7.1` | The tag of the image the services start |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -175,7 +175,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: coworkerd:${COWORKERD_VERSION:-0.7.0}
+    image: coworkerd:${COWORKERD_VERSION:-0.7.1}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -491,7 +491,7 @@ Read and list `members/` and `nodes/` across nodes. Restrict writes there to `me
 and `nodes/<nodeId>/`, including deletion of the node's own expired usage. Keep the final slash
 so `node-1` cannot write for `node-10`. The flat control-plane advertisement
 `members/control-plane-<id>` is outside those write grants. The name `members/tool-<id>` is
-reserved. Tools publish no such record in 0.7.0.
+reserved. Tools publish no such record in 0.7.1.
 
 **Check the effective policy before admitting nodes.** Use a disposable target with the same
 policies. Run `coworkerd check storage` with the deploy and node identities and
@@ -698,7 +698,7 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-No command registers features in 0.7.0. For a future upgrade, first install readers
+No command registers features in 0.7.1. For a future upgrade, first install readers
 on every member, then register the feature. Each writer must observe the registration
 in a complete check, wait **longer than one full check interval** on its monotonic
 clock and recheck the marker and registration before its first incompatible write.
@@ -1385,7 +1385,14 @@ by [fresh setup](#fresh-setup-for-07) on a new bucket with new node directories.
 secrets and deployments are created again through the new control plane. Discard provisional
 integration buckets before switching to the final format.
 
-**Within 0.7.0** nodes restart and are replaced one at a time by the procedure below. A node that logs
+**From 0.7.0 to 0.7.1** keep the bucket and the node directories, and restart the nodes one at a time by the
+procedure below. A node directory in which 0.7.1 has recorded settlement reason 4 in the local owner recovery
+journal ([durable data format, section 7](../durable-data-format.md#7-local-files)) cannot be started by 0.7.0
+again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && registered <= 1 && basis <= 3 &&
+bool(settled) == bool(basis)`. Start such a directory with 0.7.1 or later. The inter-node generation is unchanged
+and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
+
+**Within 0.7** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
 show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
