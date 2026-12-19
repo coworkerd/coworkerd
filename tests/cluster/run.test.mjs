@@ -13,6 +13,7 @@ import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
+import { bucketCensus, readPatterns } from './bucket-census.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
 import { waitForTrialSession } from './websocket-resource-admission.mjs';
@@ -781,4 +782,42 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
   frames.refused = Number.MAX_SAFE_INTEGER;
   const check = await frameReservationCheck(cluster);
   await check();
+});
+
+test('the census checks temporary keys, keeps every writer and only reports gaps', () => {
+  const census = bucketCensus();
+  const probe = 'members/node-1/probe/abcd12345678-0';
+  const alarm = 'alarm-wake/by-owner/node-1/check/00000000000000000003';
+  census.record({ writes: [[probe, ['setup']], [alarm, ['case-a']]], final: [] }, ['setup', 'case-a']);
+  census.record({ writes: [['cluster/bucket', ['case-b']]], final: ['cluster/bucket'] }, ['case-b']);
+  const gaps = census.report();
+  assert.ok(gaps.includes('members/tool-<id>'));
+  assert.ok(!gaps.includes('cluster/bucket'));
+  assert.ok(!gaps.some(pattern => pattern.includes('/check/<epoch>')));
+  assert.equal(gaps.length, new Set(gaps).size);
+
+  census.record({ writes: [['stray/tmp', ['case-a', 'case-b']]], final: ['stray/final'] }, ['case-a', 'case-b']);
+  assert.throws(() => census.report(), error => {
+    assert.match(error.message, /undocumented key "stray\/tmp" written by case-a, case-b/);
+    assert.match(error.message, /unrecorded final key "stray\/final" in case-a, case-b/);
+    return true;
+  });
+});
+
+test('the layouts supply complete keys and exact field spellings', () => {
+  const patterns = readPatterns([
+    '```bucket-keys', 'example/<tenant>/<epoch:10 decimal>/<term:8>.end  new key', '```',
+    '<!-- bucket-keys -->', '', '| Key | Content |', '| --- | --- |', '| `other/<hour>`, `fixed` | ignored `note` |',
+  ].join('\n'));
+  const census = bucketCensus(patterns);
+  const key = 'example/ab-2/0000000007/abcdef00.end';
+  const record = key => census.record({ writes: [[key, ['unit']]], final: [key] }, ['unit']);
+  record(key);
+  record('other/2026-01-02T03');
+  assert.deepEqual(census.report(), ['fixed']);
+  for (const bad of [key + '/extra', key.replace('.end', 'Xend'), key.toUpperCase(),
+    key.replace('abcdef', 'ABCDEF'), key.replace('0000000007', '7'), 'other/2026-01-02T24']) record(bad);
+  assert.throws(() => census.report(), error => error.message.split('undocumented key').length === 7);
+  assert.throws(() => bucketCensus(['test/<typo>']), /unknown field/);
+  assert.throws(() => readPatterns('ordinary prose'), /missing bucket-keys/);
 });

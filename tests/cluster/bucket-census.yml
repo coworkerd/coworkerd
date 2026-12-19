@@ -1,0 +1,28 @@
+# All clients (including fault relays) still use storage:8333. Only the
+# recorder reaches the actual store, which remains the target of faults.
+networks:
+  bucket:
+    internal: true
+services:
+  storage:
+    networks: !override
+      bucket:
+        aliases: [store]
+  census:
+    image: node:22-trixie
+    user: "10001:10001"
+    command: [node, /storage/census.mjs, serve]
+    networks:
+      bucket: {}
+      backend:
+        aliases: [storage]
+    depends_on:
+      storage:
+        condition: service_started
+    volumes:
+      - {type: bind, source: ../tests/cluster/storage, target: /storage, read_only: true, bind: {create_host_path: false}}
+      - {type: volume, source: secrets, target: /fixture, read_only: true, volume: {subpath: apiserver}}
+  init:
+    depends_on:
+      census:
+        condition: service_started

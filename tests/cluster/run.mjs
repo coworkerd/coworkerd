@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { bucketCensus } from './bucket-census.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
@@ -96,18 +97,21 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
 
-export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false) {
+export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false, census) {
   let failed = 0;
   let next = 0;
   while (next < selected.length) {
     signal.throwIfAborted();
     const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
     try {
+      const first = next;
+      if (census) cluster.firstCase = selected[first][0];
       await cluster.start();
       await cluster.reportMemory();
       while (next < selected.length) {
         signal.throwIfAborted();
         const [name, test] = selected[next++];
+        if (census && name !== cluster.firstCase) await cluster.census(name);
         const started = performance.now();
         console.log(`RUN ${name}`);
         try {
@@ -122,6 +126,10 @@ export async function runSuite(selected, kernel, signal, options, freshAfterFail
         }
       }
       signal.throwIfAborted();
+      if (census) {
+        await cluster.compose(['stop', '--timeout', '5', ...cluster.nodes, 'apiserver']);
+        census.record(JSON.parse(await cluster.census('finish')), selected.slice(first, next).map(([name]) => name));
+      }
     } catch (error) {
       await cluster.diagnostics('suite', error);
       throw error;
@@ -980,12 +988,14 @@ export async function main(args, executeSuite = runSuite) {
   const kernel = resolve(kernelDirectory);
   let failed = 0;
   try {
+    const census = bucketCensus();
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
     for (const { selected, options, freshAfterFailure } of suites) {
       controller.signal.throwIfAborted();
-      failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure);
+      failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
+    census.report();
   } finally {
     for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);
