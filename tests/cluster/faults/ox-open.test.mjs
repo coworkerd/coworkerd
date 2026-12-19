@@ -226,7 +226,7 @@ test('the split upload uses its own active writer', async () => {
 });
 
 test('a competing term is confined to the partner switch fixture', async () => {
-  for (const settings of [{ contest: 'void' }, { switchPartners: true, contest: 'unknown' }]) {
+  for (const settings of [{ contest: 'end' }, { switchPartners: true, contest: 'unknown' }]) {
     await assert.rejects(oxFirstTerm('unused', 'unused', {
       ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
       writerSockets: { admission: 3, frames: 4, confirmed() {}, ...settings },

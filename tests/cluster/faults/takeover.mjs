@@ -1,19 +1,8 @@
 import assert from 'node:assert/strict';
 
-// Read the term and start records independently of the successor's walk.
-// The caller supplies one shard, in increasing term order, up to the candidate.
-function lastOpen(history) {
-  for (let i = history.length - 1; i >= 0; --i) {
-    if (history[i].start === 'open') return history[i];
-    assert.equal(history[i].start, 'void', 'undecided predecessor');
-  }
-  assert.fail('expected a previously opened term');
-}
-
 // Enumerate possible minimum confirmation sets. This checks the intersection
 // property without using the successor's answer-count arithmetic.
 export function covers(old, answers, retired = new Set()) {
-  if (old.released) return true;
   if (!old.partners.length) return answers.has(old.owner) || retired.has(old.owner);
   // An uncovered set matters if at least one confirming partner survives.
   // A retired member of that set cannot cover a surviving member's copy.
@@ -35,28 +24,25 @@ function dueNow(hints, candidate) {
     .map(h => h.object));
 }
 
-// Check the bucket at the OPEN boundary. An upload by an unrelated partner
+// Check the bucket at the conditional term create. An upload by an unrelated partner
 // can make all data visible even though the successor still lacks answers.
 export function checkOpening({ history, candidate, asked, answers, retired = [], confirmed, bucket, hints,
-  copies = new Map(), laterFlushes, published, releasedAtCheck, releaseSeenByOpen, returningHolder }) {
-  const old = lastOpen(history);
+  copies = new Map(), laterFlushes, published, returningHolder }) {
+  const old = history.at(-1);
+  assert.equal(candidate.number, old.number + 1, 'intervening term');
+  const kind = old.end?.kind;
+  assert.ok(['taken', 'continued', 'released'].includes(kind), 'missing or invalid predecessor end');
   const lost = new Set(retired);
   const votes = new Set();
-  // A successor may observe the marker after asking but before OPEN.
-  // Its mere presence in the final bucket does not prove that later read.
-  const released = releasedAtCheck || releaseSeenByOpen;
-  if (released) assert.ok(old.released, 'release disappeared');
+  if (kind !== 'taken') assert.equal(old.end.nodeId, old.owner, 'wrong end writer');
   if (returningHolder) {
+    assert.equal(kind, 'continued');
     assert.equal(old.partners.length, 0);
     assert.equal(returningHolder.node, old.owner);
     assert.ok(!lost.has(old.owner), 'retired holder returned');
     assert.equal(returningHolder.uploadedTerm, old.number);
-    if (candidate.owner === old.owner) {
-      assert.equal(candidate.number, old.number + 1, 'intervening term');
-      votes.add(old.owner);
-    }
   }
-  if (releasedAtCheck || !old.partners.length) {
+  if (kind !== 'taken' || !old.partners.length) {
     assert.equal(asked, undefined, 'unexpected partner round');
     assert.equal(answers.length, 0, 'unexpected partner answer');
   } else {
@@ -70,13 +56,13 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
       if (db.number === 0) assert.ok(due.has(db.object), 'missing takeover hint for ' + db.object);
     }
   }
-  assert.ok(covers({ ...old, released }, votes, lost), 'uncovered confirmation set');
+  if (kind === 'taken') assert.ok(covers(old, votes, lost), 'uncovered confirmation set');
   // Keep the confirming disks separate from subsequent durable receipts.
   // A completed upload is evidence even if the final bucket omits the file.
   const holders = old.partners.length ? old.partners : [old.owner];
   for (const write of confirmed) {
     const nodes = copies.get(write);
-    if (!old.released && published && !published.has(write) && laterFlushes &&
+    if (kind === 'taken' && published && !published.has(write) && laterFlushes &&
         !laterFlushes.some(copy => copy.write === write && !retired.includes(copy.node)) &&
         nodes && new Set(nodes).size >= (old.confirmations || 1) &&
         nodes.every(node => holders.includes(node) && retired.includes(node))) continue;
@@ -118,7 +104,7 @@ export function checkWaiting({ old, candidate, completed, retired = [], status, 
   assert.equal(response.status, 503);
   assert.equal(response.body.code, 'DO_SHARD_WAITING');
   assert.equal(response.body.dispatched, false);
-  assert.equal(candidate.start, undefined, 'opened on timeout');
+  assert.ok(!candidate.created, 'opened on timeout');
   assert.deepEqual(writes, [], 'write while waiting');
 }
 

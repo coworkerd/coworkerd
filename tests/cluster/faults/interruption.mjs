@@ -82,6 +82,16 @@ function owner(term) {
   assert.ok(Array.isArray(term.partners) && !term.partners.includes(term.nodeId));
 }
 
+function checkReturn(events, before, winner) {
+  const mark = events.find(e => e.type === 'end' && e.epoch === before.epoch);
+  assert.equal(mark?.kind, 'taken', 'missing return end');
+  assert.equal(mark.nodeId, before.nodeId, 'another node took the term');
+  assert.equal(mark.nodeId, winner.nodeId, 'different returning owner');
+  assert.equal(mark.nodeEpoch, winner.nodeEpoch, 'different returning epoch');
+  assert.equal(epoch(winner.epoch), epoch(before.epoch) + 1n, 'intervening term');
+  interval(mark.at, winner.at);
+}
+
 // The observer emits a term event only for the conditional winner.
 export function transition({ mode, before, stop, until, events }) {
   owner(before);
@@ -119,6 +129,7 @@ export function transition({ mode, before, stop, until, events }) {
       assert.equal(winner.nodeEpoch, process.nodeEpoch);
       assert.equal(winner.instance, process.instance);
       assert.equal(winner.priorEnd, 'taken');
+      checkReturn(events, before, winner);
       interval(launch, ready);
     }
   } else if (winner) {
@@ -233,6 +244,7 @@ export function liveOpening({ events, probes, before, stop, mode }, ready) {
   const end = events.find(e => e.type === 'end' && e.epoch === before.epoch);
   assert.equal(end?.kind, mode === 'departure' ? 'released' : 'taken', 'E1/E2: unexpected predecessor end');
   assert.equal(winner.priorEnd, end.kind);
+  if (mode === 'return') checkReturn(events, before, winner);
   assert.equal(epoch(winner.epoch), epoch(before.epoch) + 1n, 'I1: skipped successor');
   const waiting = events.filter(e => e.type === 'waiting' && e.candidateTerm === winner.epoch);
   const result = {

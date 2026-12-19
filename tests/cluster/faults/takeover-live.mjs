@@ -43,7 +43,7 @@ export function place(root, name, nodes) {
   return { ...root, order, shard, route: '/' + root.name + '/probe?name=' + name, object: id.toString('hex') };
 }
 
-async function stop(barriers, node, operation, position, detail) {
+export async function stop(barriers, node, operation, position, detail) {
   const step = barriers.step(node, operation, position, 1);
   const gate = barriers.hold(step);
   const reach = barriers.reach(step, detail);
@@ -57,7 +57,7 @@ async function stop(barriers, node, operation, position, detail) {
   return gate;
 }
 
-async function active(cluster, node, expected) {
+export async function active(cluster, node, expected) {
   return eventually('active members on ' + node, async () => {
     const { membership } = await cluster.state(node);
     assert.equal(membership.selfExpired, false);

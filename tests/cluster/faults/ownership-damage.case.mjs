@@ -30,7 +30,8 @@ export async function coldShards(cluster, barriers) {
       const root = place(base, name + i, hosts);
       if (used.has(root.shard)) continue;
       used.add(root.shard);
-      return root;
+      const all = place(base, name + i, nodes).order;
+      return { ...root, afterIdle: all[(all.indexOf(idle) + 1) % all.length] };
     }
     assert.fail('could not place an independent shard');
   }
@@ -49,7 +50,9 @@ export async function coldShards(cluster, barriers) {
   async function refuse(root, label, gap = false) {
     const before = await snapshot();
     for (const host of hosts) {
-      const reply = await request(cluster.urls[host], root.route, { timeout: 20000 });
+      const reply = await request(cluster.urls[host], root.route, {
+        method: 'POST', body: `refused-${host}-${root.value}`, timeout: 20000,
+      });
       barriers.clientResult(barriers.step(host, 'client', label, 1), reply);
       assert.equal(reply.status, 503, label + ': served a blocked shard');
     }
@@ -76,19 +79,34 @@ export async function coldShards(cluster, barriers) {
     });
   }
 
-  return { fresh, term, mark, seed, refuse, damage, command, snapshot, idle };
+  async function empty(root, label) {
+    for (const host of root.order) {
+      await eventually(label + ': empty on ' + host, async () => {
+        const reply = await request(cluster.urls[host], root.route, { timeout: 20000 });
+        assert.deepEqual(json(reply, 200, label), { id: root.object });
+      });
+    }
+  }
+
+  return { empty, fresh, term, mark, seed, refuse, damage, command, snapshot, idle };
 }
 
 async function run(cluster, barriers) {
-  const { fresh, term, mark, seed, refuse, damage, command, snapshot, idle } =
+  const { empty, fresh, term, mark, seed, refuse, damage, command, snapshot, idle } =
     await coldShards(cluster, barriers);
   const unavailable = fresh('idle');
   const held = term(unavailable, 1, idle);
+  Object.assign(held, { partners: [unavailable.order[1]], confirmations: 1 });
   await seed(termName(unavailable, 1), held);
   await refuse(unavailable, 'S3 present without durable processes');
   const { membership } = await cluster.state(idle);
   assert.equal(membership.leaseStatus, 'active');
   assert.equal(membership.epoch, held.nodeEpoch);
+  await seed(termName(unavailable, 1) + '.end', mark(held, idle, 'released'));
+  await empty(unavailable, 'S3 after release');
+  const resumed = historyOf(readChains((await snapshot()).entries), unavailable);
+  assert.equal(resumed[0].end.kind, 'released');
+  assert.equal(resumed[1].record.nodeId, unavailable.afterIdle);
 
   // The first owner releases to the other host. The recorded second
   // owner never dispatched this proposal, so T4 cannot justify adopting it.
