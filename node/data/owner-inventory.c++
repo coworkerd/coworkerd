@@ -58,7 +58,7 @@ uint32_t readShard(const kj::Directory& dir, const std::string& stem, uint64_t n
 
 // Only a matching, unconsumed receipt proves an empty roster on
 // return. An absent receipt is also safe in the fenced live process
-// (O4). A consumed receipt always requires a journal.
+// (E1). A consumed receipt always requires a journal.
 bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
   auto& term = job.previous;
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
@@ -82,7 +82,7 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
     return bytes.front() == '0';
   }
   if (job.action == OwnerIndexJob::DISCARD) directory->sync();
-  if (job.action != OwnerIndexJob::PROPOSE) return job.dropped;
+  if (job.action != OwnerIndexJob::PROPOSE) return job.frozenHere;
   auto body = "0" + encodeTerm(term, job.format);
   auto file = directory->replaceFile(name, kj::WriteMode::CREATE);
   file->get().writeAll(kj::arrayPtr(reinterpret_cast<const kj::byte*>(body.data()), body.size()));
@@ -304,8 +304,8 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
   KJ_REQUIRE(space.namespaceId == shard.namespaceId && shard.number < space.shards &&
       holder.number && holder.owner.nodeEpoch && !holder.owner.nodeId.empty() &&
       !holder.instance.empty() && !holder.nonce.empty(), "incomplete owner identity");
-  if (job.dropped) {
-    KJ_REQUIRE(holder.owner == owner, "different registration for dropped owner");
+  if (job.frozenHere) {
+    KJ_REQUIRE(holder.owner == owner, "different registration for frozen owner");
     // No earlier registration may infer an empty roster. In this live
     // process the serialized scan follows the last writer and file job.
     auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));

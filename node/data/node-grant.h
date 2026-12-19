@@ -151,8 +151,9 @@ public:
 
   // Only after stopping the old stream and settling outstanding I/O.
   // A snapshot proves what was held. It grants no right to publish.
-  enum class HandoverMode { STANDARD, DROPPED };
-  kj::Promise<Handover> handover(TermRecord previous, HandoverMode = HandoverMode::STANDARD) const;
+  enum class HandoverMode { STANDARD, DROPPED, DEPARTURE };
+  kj::Promise<Handover> handover(TermRecord previous, HandoverMode = HandoverMode::STANDARD,
+      std::string departureInstance = {}) const;
   kj::Promise<void> settlePreviousWriters(TermRecord previous) const;
 
   // Keep the paged partner round and the due-hint sink on CONTROL.

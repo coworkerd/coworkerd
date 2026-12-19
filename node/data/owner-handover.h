@@ -71,8 +71,12 @@ struct OwnerIndexJob {
   enum Action { INDEX, PROPOSE, DISCARD, RECEIPTS } action = INDEX;
   // RECEIPTS enumerates only this shard on the serialized file worker.
   std::optional<Shard> scope = {};
-  // O4 only. CONTROL has fenced this registration and joined its writers.
-  bool dropped = false;
+  // E1. CONTROL has fenced this registration and joined its writers.
+  bool frozenHere = false;
+  void afterDepartureFreeze(const std::string& instance) {
+    KJ_REQUIRE(previous.owner != owner || previous.instance == instance, "unrelated departure process");
+    frozenHere = previous.owner == owner;
+  }
 };
 
 struct OwnerIndexReply {

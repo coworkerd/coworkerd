@@ -196,7 +196,7 @@ struct DurableShards::Registered final: Routes {
       },
       .handover = [&](data::TermRecord old) -> kj::Promise<data::Handover> {
         auto held = co_await grant(old.shard);
-        co_return co_await held->handover(std::move(old));
+        co_return co_await held->handover(std::move(old), data::NodeGrant::HandoverMode::DEPARTURE, instance);
       },
       .publish = [&](data::TermRecord old, const data::Handover& index,
           const data::OwnerInventory& inventory, data::PublicationSend send) -> kj::Promise<void> {
@@ -547,7 +547,7 @@ private:
   }
 
   kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original,
-      std::shared_ptr<data::RestoreGrant> restore = {}) {
+      std::shared_ptr<data::RestoreGrant> restore = {}, unsigned reselections = 2) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations && control->routes,
         "incomplete shard authority");
@@ -759,6 +759,12 @@ private:
     }
     auto answer = co_await grant->acquire(*members, std::move(claim), std::move(finish), proposal, inputs.policy);
     KJ_REQUIRE(live());
+    // A departing registration can disappear between S2 and the
+    // conditional create. INELIGIBLE sent no proposal. Re-read both
+    // sources in the same flight, before any request has been sent.
+    if (answer.status == data::Takeover::INELIGIBLE && reselections && !grant->restoring() &&
+        tip.end && tip.end->kind == data::EndMark::RELEASED && !unresolved.contains(key))
+      co_return co_await select(key, original, {}, reselections - 1);
     if (answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
     co_return opened(key, proposal, answer.status);
   }

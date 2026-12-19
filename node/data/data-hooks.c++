@@ -122,7 +122,8 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   co_return PartnerAuthority{input.start, grant->registration(), node->revocations};
 }
 
-kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode) const {
+kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode,
+    std::string departureInstance) const {
   KJ_REQUIRE(live() && previous.shard == shard && previous.owner.nodeId == local.nodeId,
       "foreign owner handover");
   auto ticket = node->peers.ticket(local);
@@ -131,7 +132,12 @@ kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode
         control->peers.ready(local) && eligible();
   };
   OwnerIndexJob request{local, ticket, record, previous, {}, node->peers.bucket().format};
-  if (mode == HandoverMode::DROPPED) {
+  if (mode == HandoverMode::DEPARTURE) {
+    // NodeDeparture requests this page only after settleAndFreeze.
+    // Earlier epochs still require positive evidence in the directory.
+    KJ_REQUIRE(!node->departure.expired(), "departure inventory outside drain");
+    request.afterDepartureFreeze(departureInstance);
+  } else if (mode == HandoverMode::DROPPED) {
     auto stopped = [&] {
       return current() && previous.owner == local && !node->openings.contains({shard.namespaceId, shard.number}) &&
           node->revocations->isRevoked(shard, {WRITE_GENERATION, previous.number});
@@ -140,7 +146,7 @@ kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode
     co_await node->port.settleFencedWriters({node->peers.bucket(), local, ticket},
         std::make_shared<const TermRecord>(previous));
     KJ_REQUIRE(stopped(), "expired dropped owner");
-    request.dropped = true;
+    request.frozenHere = true;
   }
   auto frozen = co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(request));
   KJ_REQUIRE(current(), "obsolete owner inventory");

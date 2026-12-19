@@ -544,9 +544,23 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
     return OwnerIndexReply::run(path, read).index->page(old, 0);
   };
   reject([&] { freeze(); });
-  job.dropped = true;
+  // An idle partnered term has neither a solo receipt nor a writer
+  // journal. The process that settled its own inventory may release it.
+  auto idle = job;
+  idle.action = OwnerIndexJob::INDEX;
+  idle.previous.partners = {"other"};
+  idle.previous.confirmations = 1;
+  reject([&] { idle.afterDepartureFreeze("other-process"); });
+  idle.afterDepartureFreeze("original");
+  auto idlePage = OwnerIndexReply::run(path, idle).index->page(idle.previous, 0);
+  expect(idlePage.total == 0, "idle maintenance required a journal");
+  auto liveIdle = idle;
+  idle.owner.nodeEpoch++;
+  idle.afterDepartureFreeze("new-process");
+  reject([&] { OwnerIndexReply::run(path, idle); });
+  job.frozenHere = true;
   expect(freeze().total == 0, "fenced live process required an earlier registration's receipt");
-  job.dropped = false;
+  job.frozenHere = false;
   auto receipts = [&] {
     auto scan = job;
     scan.action = OwnerIndexJob::RECEIPTS;
@@ -573,6 +587,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   discard();
   discard();
   expect(receipts().empty(), "stale receipt after refusal");
+  auto released = OwnerIndexReply::run(path, liveIdle).index->page(liveIdle.previous, 0);
+  expect(released.total == 0, "missing owner journal blocked maintenance");
+  reject([&] { OwnerIndexReply::run(path, idle); });
   start();
   expect(freeze().total == 0, "unwritten winner owed data");
   job.previous.nonce = std::string(32, 'b');
@@ -586,9 +603,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "lost receipt at re-registration");
   discard();
   expect(receipts().empty(), "did not clear displaced receipt after restart");
-  job.dropped = true;
+  job.frozenHere = true;
   reject([&] { freeze(); });  // No same-epoch exemption on return.
-  job.dropped = false;
+  job.frozenHere = false;
   job.owner = *ticket;
   job.registration = ticket;
   start();
@@ -650,7 +667,7 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
     }
   }
   reject([&] { freeze(); });
-  job.dropped = true;
+  job.frozenHere = true;
   reject([&] { freeze(); });  // A consumed receipt contradicts the empty directory.
 }
 

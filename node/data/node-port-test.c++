@@ -3235,6 +3235,32 @@ void nodePortTest(std::string_view mode) {
     auto routed = shards.route(rolling.namespaceId, rolling.number).wait(wait);
     KJ_REQUIRE(routeProbe.scans >= firstScan + 2 && routed.kind == ShardRoute::Kind::LOCAL &&
         routed.epoch == 2, "maintenance release did not reach the successor", routed.status, routed.reason.c_str());
+    // Membership can also change between S2 selection and dispatch.
+    // The first proposal must not be sent with the stale partner set.
+    // The exact same routed request can choose again before dispatch.
+    Shard changing{scope.namespaceId, scope.number + 3};
+    old.shard = changing;
+    auto published = encodeEnd({changing, 1, peer, EndMark::RELEASED}, expected.format);
+    KJ_REQUIRE(objects.createOnce(key(TermKey{changing, 1, TermKey::TERM}),
+        encodeTerm(old, expected.format)).wait(wait).created);
+    KJ_REQUIRE(objects.createOnce(key(TermKey{changing, 1, TermKey::END}), published).wait(wait).created);
+    routeProbe.protectAt = routeProbe.scans + 2;
+    routeProbe.beforeDispatch = [&]() -> kj::Promise<void> {
+      auto joining = memberRecordJson({"third", "127.0.0.1:4568", "draining", "three",
+          2, 1, 1, 1, 0, INTER_NODE_GENERATION});
+      for (auto name: {memberRegistrationKey("third", 2), memberHeartbeatKey("third", 2),
+          memberDrainKey("third", 2)}) {
+        auto put = co_await objects.createOnce(name, joining);
+        KJ_REQUIRE(put.created);
+      }
+    };
+    auto changed = shards.route(changing.namespaceId, changing.number).wait(wait);
+    KJ_REQUIRE(changed.kind == ShardRoute::Kind::LOCAL && changed.epoch == 2,
+        "stale membership escaped as a routing error", changed.status, changed.reason.c_str());
+    auto fresh = shards.dataGrant(changing).wait(wait);
+    auto updated = fresh->terms({});
+    auto next = updated.tip(changing).wait(wait);
+    KJ_REQUIRE(next.term.has_value() && next.term->number == 2 && next.term->partners.size() == 2);
     shards.dropAll("maintenance probe");
     KJ_REQUIRE(port.stop(0).wait(wait));
     return;
