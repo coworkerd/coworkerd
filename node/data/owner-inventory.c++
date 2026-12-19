@@ -56,12 +56,12 @@ uint32_t readShard(const kj::Directory& dir, const std::string& stem, uint64_t n
       (uint32_t(bytes[3]) << 24);
 }
 
-// A missing database journal cannot prove that an OPEN never
+// A missing database journal cannot prove that a term never
 // admitted a database. Only a matching, unconsumed receipt can.
 bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
   auto& term = job.previous;
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
-  auto directory = root->openSubdir(kj::Path({"owner-records"}), job.begin
+  auto directory = root->openSubdir(kj::Path({"owner-records"}), job.action == OwnerIndexJob::PROPOSE
       ? kj::WriteMode::CREATE | kj::WriteMode::MODIFY : kj::WriteMode::MODIFY);
   auto name = OwnerFiles::roster(term.shard, term.number);
   KJ_IF_SOME(file, directory->tryOpenFile(name)) {
@@ -69,13 +69,19 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
     auto bytes = std::string_view(body.begin(), body.size());
     KJ_REQUIRE(job.format && bytes.size() > 1 && (bytes.front() == '0' || bytes.front() == '1') &&
         bytes.substr(1) == encodeTerm(term, job.format), "different owner roster");
-    if (job.begin) {
+    if (job.action == OwnerIndexJob::DISCARD) {
+      KJ_REQUIRE(bytes.front() == '0', "cannot discard a served term");
+      directory->remove(name);
+      directory->sync();
+    } else if (job.action == OwnerIndexJob::PROPOSE) {
+      KJ_REQUIRE(bytes.front() == '0', "cannot propose a served term");
       directory->sync();
       root->sync();
     }
     return bytes.front() == '0';
   }
-  if (!job.begin) return false;
+  if (job.action == OwnerIndexJob::DISCARD) directory->sync();
+  if (job.action != OwnerIndexJob::PROPOSE) return false;
   auto body = "0" + encodeTerm(term, job.format);
   auto file = directory->replaceFile(name, kj::WriteMode::CREATE);
   file->get().writeAll(kj::arrayPtr(reinterpret_cast<const kj::byte*>(body.data()), body.size()));
@@ -327,6 +333,21 @@ bool FrozenOwnerIndex::contains(const OwnerIndexJob& job) const {
 }
 
 OwnerIndexReply OwnerIndexReply::run(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  if (job.action == OwnerIndexJob::RECEIPTS) {
+    KJ_REQUIRE(!job.registration.expired() && !job.read && job.format && job.scope &&
+        job.scope->namespaceId == job.space.namespaceId && job.scope->number < job.space.shards,
+        "unrelated receipt scan");
+    auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+    auto path = kj::Path({"owner-records"});
+    if (!root->exists(path)) return {};
+    auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
+    auto receipts = readOwnerReceipts(*directory, job.format, job.scope);
+    for (const auto& receipt: receipts) {
+      KJ_REQUIRE(receipt.term.owner.nodeId == job.owner.nodeId &&
+          receipt.term.owner.nodeEpoch <= job.owner.nodeEpoch, "foreign proposal receipt");
+    }
+    return {{}, {}, std::move(receipts)};
+  }
   auto& old = job.previous;
   // CONTROL must keep the only strong reference to the registration.
   KJ_REQUIRE(!job.registration.expired() &&
@@ -334,8 +355,8 @@ OwnerIndexReply OwnerIndexReply::run(const std::filesystem::path& stack, const O
       old.owner.nodeEpoch && old.owner.nodeEpoch <= job.owner.nodeEpoch &&
       old.shard.namespaceId == job.space.namespaceId && old.shard.number < job.space.shards,
       "unrelated previous owner");
-  if (job.begin) {
-    KJ_REQUIRE(!job.read && job.format && job.owner == old.owner &&
+  if (job.action == OwnerIndexJob::PROPOSE || job.action == OwnerIndexJob::DISCARD) {
+    KJ_REQUIRE(!job.read && job.format && (job.action == OwnerIndexJob::DISCARD || job.owner == old.owner) &&
         old.partners.empty() && !old.confirmations, "invalid solo owner roster");
     (void)roster(stack, job);
     return {};

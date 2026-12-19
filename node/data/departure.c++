@@ -294,7 +294,8 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     co_return;
   }
   std::map<OwnedPosition, TermRecord> rosters;
-  for (const auto& term: captured.rosters) {
+  for (const auto& receipt: captured.rosters) {
+    const auto& term = receipt.term;
     KJ_REQUIRE(authority.recorded(term), "foreign departure roster");
     insert(rosters, term);
   }

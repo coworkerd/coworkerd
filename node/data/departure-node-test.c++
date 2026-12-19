@@ -513,12 +513,10 @@ void inventory() {
 void roster() {
   Scratch scratch;
   auto directory = kj::newDiskDirectory(scratch.duplicate());
-  auto name = termKey;
-  std::ranges::replace(name, '/', '-');
-  name += ".holder";
+  auto name = receiptName(open.shard, open.number);
   auto bytes = "0" + encodeTerm(open, FORMAT);
   directory->openFile(kj::Path({name.c_str()}), kj::WriteMode::CREATE)->writeAll(kj::str(bytes.c_str()));
-  KJ_REQUIRE(readDepartureRosters(*directory, FORMAT) == std::vector<TermRecord>{open});
+  KJ_REQUIRE(readDepartureRosters(*directory, FORMAT) == (std::vector<OwnerReceipt>{{open, true}}));
   directory->remove(kj::Path({name.c_str()}));
   directory->openFile(kj::Path({"unrelated.holder"}), kj::WriteMode::CREATE)->writeAll(kj::str(bytes.c_str()));
   auto result = kj::runCatchingExceptions([&] { (void)readDepartureRosters(*directory, FORMAT); });

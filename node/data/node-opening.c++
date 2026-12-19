@@ -192,7 +192,7 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, winner),
         "failed to confirm winning locator");
     if (proposal.partners.empty()) {
-      OwnerIndexJob start{local, node->peers.ticket(local), record, proposal, {}, format, true};
+      OwnerIndexJob start{local, node->peers.ticket(local), record, proposal, {}, format, OwnerIndexJob::PROPOSE};
       co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(start)));
       KJ_REQUIRE(current(), "lost candidate before OPEN");
     }

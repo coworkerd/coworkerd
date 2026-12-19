@@ -3,6 +3,7 @@
 #include "departure.h"
 #include "leaving.h"
 #include "owner-files.h"
+#include "owner-receipt.h"
 #include "retirement-view.h"
 #include "shard-state.h"
 
@@ -17,8 +18,8 @@ std::unique_ptr<VoluntaryDepartureStore> makeDepartureStore(kj::AutoCloseFd dire
     state::Bucket expected, std::string nodeId, std::function<bool()> owns);
 
 // Read on the owner file worker. An idle sole holder may have a roster but
-// no database journal. The caller still has to prove OPEN in the bucket.
-std::vector<TermRecord> readDepartureRosters(const kj::Directory& ownerRecords, uint64_t format);
+// no database journal. State 0 still needs an exact read-back.
+std::vector<OwnerReceipt> readDepartureRosters(const kj::Directory& ownerRecords, uint64_t format);
 
 class DepartureAuthority {
 public:
@@ -48,7 +49,7 @@ private:
 struct DepartureInventory {
   std::vector<TermRecord> owned;
   OwnerInventory retained;
-  std::vector<TermRecord> rosters;
+  std::vector<OwnerReceipt> rosters;
 };
 
 // The node supplies the loop-bound operations. Inventory comes from the

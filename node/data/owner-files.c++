@@ -1,4 +1,5 @@
 #include "owner-files.h"
+#include "owner-receipt.h"
 #include "replay-job.h"
 
 #include <algorithm>
@@ -23,9 +24,7 @@ kj::Path OwnerFiles::path(uint64_t number) const {
 }
 
 kj::Path OwnerFiles::roster(const Shard& scope, uint64_t number) {
-  auto name = key(EpochKey{scope, number, EpochKey::TERM});
-  std::replace(name.begin(), name.end(), '/', '-');
-  return kj::Path::parse(kj::str(name.c_str(), ".holder"));
+  return kj::Path::parse(kj::str(receiptName(scope, number).c_str()));
 }
 
 void OwnerFiles::prepare(const state::NamespaceRegistration& space, const File& cut,

@@ -539,7 +539,7 @@ kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLogPort::ownerI
       [](LogSide& side, std::shared_ptr<const data::OwnerIndexJob> job) {
     return side.log.ownerIndex(std::move(job));
   }, job);
-  KJ_REQUIRE(current() && answer && bool(answer->index) == !job->begin &&
+  KJ_REQUIRE(current() && answer && bool(answer->index) == (job->action == data::OwnerIndexJob::INDEX) &&
       bool(job->read) == bool(answer->evidence),
       "expired owner inventory reply");
   if (job->read) {

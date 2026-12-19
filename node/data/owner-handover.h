@@ -2,6 +2,7 @@
 
 #include "departure.h"
 #include "owner-files.h"
+#include "owner-receipt.h"
 #include "uploader.h"
 
 #include <filesystem>
@@ -66,15 +67,16 @@ struct OwnerIndexJob {
     Term term;
   };
   std::optional<Read> read;
-  // Before issuing a sole-holder OPEN, install durable proof that
-  // there has been no database admission under this exact winner.
   uint64_t format = 0;
-  bool begin = false;
+  enum Action { INDEX, PROPOSE, DISCARD, RECEIPTS } action = INDEX;
+  // RECEIPTS enumerates only this shard on the serialized file worker.
+  std::optional<Shard> scope = {};
 };
 
 struct OwnerIndexReply {
   std::shared_ptr<const FrozenOwnerIndex> index;
   std::optional<OwnerEvidence> evidence;
+  std::vector<OwnerReceipt> receipts = {};
   static OwnerIndexReply run(const std::filesystem::path&, const OwnerIndexJob&);
 };
 

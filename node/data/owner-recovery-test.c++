@@ -536,15 +536,35 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   auto ticket = std::make_shared<const Member>(Member{"owner", 1});
   TermRecord old{{space.namespaceId, shard}, 1, *ticket, "original",
       std::string(32, 'a'), "first", 1, {}, 0, {}, 0};
-  OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, true};
+  OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, OwnerIndexJob::PROPOSE};
   auto start = [&] { OwnerIndexReply::run(path, job); };
   auto freeze = [&] {
     auto read = job;
-    read.begin = false;
+    read.action = OwnerIndexJob::INDEX;
     return OwnerIndexReply::run(path, read).index->page(old, 0);
   };
   reject([&] { freeze(); });
+  auto receipts = [&] {
+    auto scan = job;
+    scan.action = OwnerIndexJob::RECEIPTS;
+    scan.scope = old.shard;
+    return OwnerIndexReply::run(path, scan).receipts;
+  };
+  auto discard = [&] {
+    auto drop = job;
+    drop.action = OwnerIndexJob::DISCARD;
+    OwnerIndexReply::run(path, drop);
+  };
+  expect(receipts().empty(), "unexpected proposal");
   start();
+  start();
+  expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "missing state-0 receipt");
+  job.previous.nonce[0] = 'e';
+  reject(discard);
+  job.previous = old;
+  discard();
+  discard();
+  expect(receipts().empty(), "stale receipt after refusal");
   start();
   expect(freeze().total == 0, "unwritten winner owed data");
   job.previous.nonce = std::string(32, 'b');
@@ -555,8 +575,12 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   job.owner = *newer;
   job.registration = newer;
   reject([&] { start(); });
+  expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "lost receipt at re-registration");
+  discard();
+  expect(receipts().empty(), "did not clear displaced receipt after restart");
   job.owner = *ticket;
   job.registration = ticket;
+  start();
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
   Term first{WRITE_GENERATION, 1};
   File cut{File::CUT, 1, 1, first};
@@ -564,6 +588,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   OwnerFiles owner(*dir, root, first, shard);
   owner.prepare(space, cut, std::get<VerifiedHistory>(VerifiedHistory::resolve(root, names, {})));
   expect(freeze().total == 0, "preparation counted as a commit");
+  expect(receipts() == std::vector<OwnerReceipt>{{old, false}}, "unconsumed admission proof");
+  reject(discard);
+  reject(start);
   // Stop just after the first journal replacement for another database
   // on this shard. Recovery must still see the first database's commit.
   owner.append({root, shard, first, 1, 0, 1, {0, 512, std::string(536, 'a')}});
@@ -605,7 +632,7 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
 
   // A lost initial reply cannot reinstall an empty-term certificate
   // after the last evidence of an opened database has gone missing.
-  start();
+  reject(start);
   for (auto& name: dir->listNames()) {
     if (std::string_view(name.begin(), name.size()).ends_with(".recovery")) {
       dir->remove(kj::Path::parse(name));

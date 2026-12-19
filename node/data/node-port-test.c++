@@ -3083,7 +3083,7 @@ void nodePortTest(std::string_view mode) {
     deleted.expose(2);
     deleted.settle(2, DeletionBasis::FACET);
     auto ticket = std::make_shared<const Member>(self);
-    OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, true});
+    OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
   }
   if (remote) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
@@ -3146,7 +3146,7 @@ void nodePortTest(std::string_view mode) {
         !grant->adopt(term, claim.candidate, [] { return true; }).wait(wait) && !catalog.pins,
         "late candidate reacquired after retirement");
     auto inventory = port.departureInventory(self).wait(wait);
-    KJ_REQUIRE(inventory.rosters == std::vector<TermRecord>{emptyTerm} && inventory.retained.streams.empty(),
+    KJ_REQUIRE(inventory.rosters == (std::vector<OwnerReceipt>{{emptyTerm, true}}) && inventory.retained.streams.empty(),
         "departure lost an idle sole holder or charged a settled stream");
     proof.emplace(grant->handover(previous).wait(wait));
     auto page = proof->page(previous, 0).wait(wait);
