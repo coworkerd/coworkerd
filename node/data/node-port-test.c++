@@ -1,3 +1,4 @@
+#include "inter-node-generation.h"
 #include "active-root.h"
 #include "node-partners.h"
 #include "node-finish.h"
@@ -362,7 +363,7 @@ struct Receipts {
 // This entry point runs only on a new isolated bucket, with no other
 // writers. Use the real term adapter, latest-term reads and alarm locator.
 BucketMembers registerOwner(kj::WaitScope& wait, ObjectStore& objects, uint64_t format) {
-  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "one", 1, 1, 1, 1, 0, 2});
+  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "one", 1, 1, 1, 1, 0, INTER_NODE_GENERATION});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 1), record).wait(wait).created);
   KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 1), record).wait(wait).created);
   return BucketMembers(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
@@ -524,7 +525,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   })).wait(wait);
   KJ_REQUIRE(attempts == 1 && !createdCuts && initial.holder->pendingCut(pending, prior) == sent);
   auto join = [&](std::string id) -> kj::Promise<void> {
-    auto record = memberRecordJson({id, "127.0.0.1:1235", "active", id, 1, 1, 1, 1, 0, 2});
+    auto record = memberRecordJson({id, "127.0.0.1:1235", "active", id, 1, 1, 1, 1, 0, INTER_NODE_GENERATION});
     KJ_REQUIRE((co_await objects.createOnce(memberRegistrationKey(id, 1), record)).created);
     KJ_REQUIRE((co_await objects.createOnce(memberHeartbeatKey(id, 1), record)).created);
   };
@@ -1215,9 +1216,9 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   // For the next request it only appears at final dispatch.
   KJ_REQUIRE(BucketMembers::ordered(scope, std::array{self, probe.peer}).front() == probe.peer);
   auto id = probe.peer.nodeId;
-  auto record = memberRecordJson({id, "127.0.0.1:4567", "active", "other", 8, 1, 1, 1, 0, 2});
+  auto record = memberRecordJson({id, "127.0.0.1:4567", "active", "other", 8, 1, 1, 1, 0, INTER_NODE_GENERATION});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey(id, 8), record).wait(wait).created);
-  membership.members[id] = {id, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1, "other", 0, 2};
+  membership.members[id] = {id, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1, "other", 0, INTER_NODE_GENERATION};
   auto heartbeat = memberHeartbeatKey(id, 8);
   auto protect = [&]() -> kj::Promise<void> {
     KJ_REQUIRE((co_await objects.createOnce(heartbeat, record)).created);
@@ -2450,9 +2451,9 @@ void connectHolder(DurableLogPort& port, bool prior = false) {
   std::getline(std::cin, endpoint);
   KJ_REQUIRE(!endpoint.empty() && endpoint.find_first_not_of("0123456789") == std::string::npos);
   MemberTable peers;
-  peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
-  if (prior) peers.members["prior"] = {"prior", "c", "1", 1, "active", 0, 0, 1, "left", 0, 2};
-  peers.members["peer"] = {"peer", "127.0.0.1:" + endpoint, "6", 2, "active", 0, 0, 1, "two", 0, 2};
+  peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, INTER_NODE_GENERATION};
+  if (prior) peers.members["prior"] = {"prior", "c", "1", 1, "active", 0, 0, 1, "left", 0, INTER_NODE_GENERATION};
+  peers.members["peer"] = {"peer", "127.0.0.1:" + endpoint, "6", 2, "active", 0, 0, 1, "two", 0, INTER_NODE_GENERATION};
   port.setMembers(peers);
   selectFixtureGeneration(port);
 }
@@ -2630,12 +2631,12 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   OpenScratch scratch(8u << 20, 4u << 20);
   auto lookup = admittedPeer(bucket, {self.nodeId, "one", self.nodeEpoch});
   MemberTable peers;
-  peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
-  peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
+  peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, INTER_NODE_GENERATION};
+  peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, INTER_NODE_GENERATION};
   if (phase == "seed" || phase == "retry") {
     if (phase == "seed") {
       lookup = admittedPeer(bucket, {"prior", "left", 1});
-      peers.members["prior"] = {"prior", "c", "1", 1, "active", 0, 0, 1, "left", 0, 2};
+      peers.members["prior"] = {"prior", "c", "1", 1, "active", 0, 0, 1, "left", 0, INTER_NODE_GENERATION};
     }
     // Exercise live append and the final takeover through the node's
     // forwarding listener, purpose router and signed CONNECT service.
@@ -3156,8 +3157,8 @@ void nodePortTest(std::string_view mode) {
     // Deliver one page request to LOG with a current epoch pair, but
     // an unrelated candidate. Then withdraw the peer on CONTROL.
     MemberTable peers;
-    peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
-    peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
+    peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, INTER_NODE_GENERATION};
+    peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, INTER_NODE_GENERATION};
     port.setMembers(peers);
     TermRecord proposal{scope, 2, self, "wrong", std::string(32, 'd'), {}, 0};
     receiverAdmission(port, shards, expected, registry, peers, lookup);
@@ -3233,7 +3234,9 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
-    KJ_REQUIRE(reads == 6 && catalog.pins == 1);
+    // Two checks bracket proposal planning and dispatch. The locator
+    // and the second acquire each check owner authority again.
+    KJ_REQUIRE(reads == 8 && catalog.pins == 1, reads);
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);
@@ -3316,7 +3319,7 @@ void nodePortTest(std::string_view mode) {
             if (n == 3) rotated.fulfiller->fulfill();
           }});
           auto written = rotated.promise.fork();
-          auto again = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 3, 3, 3, 1, 0, 2});
+          auto again = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 3, 3, 3, 1, 0, INTER_NODE_GENERATION});
           KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 3), again).wait(wait).created);
           KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 3), again).wait(wait).created);
           registerNode(3);
@@ -3423,7 +3426,7 @@ void nodePortTest(std::string_view mode) {
   refused(terms.checkMarker(), wait);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
-  KJ_REQUIRE(fresh->live() && reads == (bucket ? 7u : 5u));
+  KJ_REQUIRE(fresh->live() && reads == (bucket ? 9u : 5u));
   if (!bucket) {
     KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
   }

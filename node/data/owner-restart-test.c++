@@ -1,3 +1,4 @@
+#include "inter-node-generation.h"
 #include "owner-restart.h"
 #include "departure-store.h"
 #include "node-opening.h"
@@ -317,7 +318,7 @@ std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
   auto boot = std::make_shared<Boot>(objects, bucket, identity);
   inputs.directory = {boot, &boot->directory};
   inputs.departure = {boot, &boot->admission};
-  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 2, 2, 2, 1, 0, 2});
+  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 2, 2, 2, 1, 0, INTER_NODE_GENERATION});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 2), record).wait(wait).created);
   KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 2), record).wait(wait).created);
 
@@ -374,7 +375,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
     std::shared_ptr<NamespaceRevocations> registry, bool successor, bool retained) {
   const uint64_t through = retained ? 3 : 2;
   Member local{"owner", 2};
-  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 2, 2, 2, 1, 0, 2});
+  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 2, 2, 2, 1, 0, INTER_NODE_GENERATION});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 2), record).wait(wait).created);
   KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 2), record).wait(wait).created);
   BucketMembers members(objects, bucket.format, local, 60, 1000, [] { return BucketMembers::Recovery{}; },

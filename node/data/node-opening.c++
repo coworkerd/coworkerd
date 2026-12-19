@@ -155,6 +155,14 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
   auto current = [this, &proposal, fenced = claim.checks().fenced] {
     return live() && canAcquire(proposal) && !stopped(proposal) && !fenced(proposal);
   };
+  // An idempotent call for the installed winner does not make a new
+  // proposal or publish another locator. Recheck it like any owner read.
+  if (node->heldTerm(shard) == proposal.number) {
+    Takeover result{Takeover::SUPERSEDED, proposal.number, 0, 0, 0, {}, local.nodeEpoch};
+    if (current() && co_await currentOwner(proposal) && current() && node->heldTerm(shard) == proposal.number)
+      result.status = Takeover::OPEN;
+    co_return result;
+  }
   auto& bucket = node->peers.bucket();
   if (node->lookup) {
     transport.resolve = [this](const std::string& id) { return node->port.dataPeer(id); };

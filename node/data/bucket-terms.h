@@ -299,13 +299,21 @@ public:
       co_return false;
     KJ_REQUIRE(bool(checks.confirmLocator), "missing locator publisher");
     auto expected = termLocator(candidate);
-    auto locator = co_await checks.confirmLocator(expected);
-    KJ_REQUIRE(locator == expected, "unrelated alarm locator");
+    std::exception_ptr failure;
+    try {
+      auto locator = co_await checks.confirmLocator(expected);
+      KJ_REQUIRE(locator == expected, "unrelated alarm locator");
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    // A failed locator may have raced an end. A conclusive listing
+    // displaces the grant even when the locator reply was interrupted.
     auto final = co_await listTerms<Objects, Progress>(objects, shard, candidate.number);
     if (!currentTerm(final, candidate.number, current.validator)) {
       if (change) change->lost();
       co_return false;
     }
+    if (failure) std::rethrow_exception(failure);
     co_return !fenced(candidate) && co_await active(shard) && !fenced(candidate);
   }
 
@@ -424,15 +432,13 @@ public:
         std::rethrow_exception(failure);
       }
     }
-    if (change && change->dispatch.sent) {
-      change->dispatch.unresolved.reset();
-      if (*result != Creation::MATCH) change->lost();
-    }
+    if (change && change->dispatch.sent) change->dispatch.unresolved.reset();
     if (*result != Creation::MATCH) {
       if (sole) co_await checks.receipt(proposal, false);
       if (sent && checks.sending) checks.sending(proposal, false);
     }
     checkLive();
+    if (change && *result == Creation::CONFLICT) change->lost();
     co_return *result;
   }
 

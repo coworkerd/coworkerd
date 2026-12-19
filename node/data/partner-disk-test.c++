@@ -651,20 +651,21 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
   } else if (!retry && !autonomous) {
-    // Each acquire reads the marker for the term, then LOG consults
-    // CONTROL for the partner page. A matching namespace id alone is
+    // Only the first attempt creates the end. Each attempt then
+    // consults CONTROL for the partner page. A matching namespace id alone is
     // insufficient. A failed deletion read cannot authorize the page.
     KJ_DEFER(probe.beforeMarker = {});
     for (auto fault: {FinishProbe::CHANGED, FinishProbe::UNKNOWN}) {
+      const unsigned admission = terms.ended(shard, previous.number).wait(wait) ? 1 : 2;
       unsigned checks = 0;
       probe.beforeMarker = [&]() -> kj::Promise<void> {
-        if (++checks == 2) probe.fault = fault;
+        if (++checks == admission) probe.fault = fault;
         return kj::READY_NOW;
       };
       auto denied = grant.acquire(members, claim, finish, next).wait(wait);
       probe.beforeMarker = {};
-      KJ_REQUIRE(denied.status == Takeover::WAITING && denied.received == 0 && checks == 2 &&
-          probe.fault == FinishProbe::NONE && !page && !pins && !locators);
+      KJ_REQUIRE(denied.status == Takeover::WAITING && denied.received == 0 && checks == admission &&
+          probe.fault == FinishProbe::NONE && !page && !pins && !locators, checks, admission);
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
 
@@ -678,9 +679,9 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     unsigned checks = 0;
     probe.beforeMarker = [&]() -> kj::Promise<void> {
       ++checks;
-      if (checks == 4) entered.fulfiller->fulfill();
-      if (checks == 6) publishing.fulfiller->fulfill();
-      if (checks == 3 || checks == 4) return held.addBranch();
+      if (checks == 3) entered.fulfiller->fulfill();
+      if (checks == 5) publishing.fulfiller->fulfill();
+      if (checks == 2 || checks == 3) return held.addBranch();
       return kj::READY_NOW;
     };
     {
@@ -689,12 +690,12 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
           entered.promise.exclusiveJoin(pending.addBranch().then([](Takeover) {
         KJ_FAIL_REQUIRE("finish completed before both hint checks");
       }))).wait(wait);
-      KJ_REQUIRE(!pending.addBranch().poll(wait) && checks == 4 && !page);
+      KJ_REQUIRE(!pending.addBranch().poll(wait) && checks == 3 && !page);
     }
     for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     release.fulfiller->fulfill();
     finish.timer.timeoutAfter(10 * kj::SECONDS, kj::mv(publishing.promise)).wait(wait);
-    KJ_REQUIRE(checks == 6 && !page && !pins && !locators && terms.latest(shard).wait(wait) != next);
+    KJ_REQUIRE(checks == 5 && !page && !pins && !locators && terms.latest(shard).wait(wait) != next);
     probe.beforeMarker = {};
     for (size_t i = 0; i < records.size(); ++i) {
       checkHint(i, previous, 2, true).wait(wait);
