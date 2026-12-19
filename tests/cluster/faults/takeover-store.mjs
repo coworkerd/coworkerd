@@ -44,6 +44,7 @@ else if (process.argv[2] === 'seed') {
   assert.equal(reply.status, 200, 'seed ' + key);
 } else if (process.argv[2] === 'arm') {
   const query = new URLSearchParams({ key: process.argv[3], fault: process.argv[4] });
+  if (process.argv[5]) query.set('body', process.argv[5]);
   const reply = await fetch('http://127.0.0.1:8765/?' + query, { method: 'POST' });
   assert.equal(reply.status, 204, 'failed to arm ownership fault');
 } else {
