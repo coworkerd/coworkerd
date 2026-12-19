@@ -88,6 +88,31 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Bucket census
+
+Each project has a storage relay on the backend network. It forwards the signed requests
+to SeaweedFS on a separate internal network. It records successful object PUTs and completed
+multipart uploads, including overwrites and keys deleted before teardown. A request belongs
+to the case active when the relay received it, even if the reply arrives later. Startup counts
+toward the first case, shutdown toward the last. This identifies the observation window for
+background work that outlives a case. Storage faults still target the store itself.
+
+After stopping the nodes and API server, the runner drains the relay and lists every page
+of the bucket. A final key missing from the write record fails the check. The last step
+reports each undocumented key and its writing cases and exits unsuccessfully if any were
+found. Unwritten patterns are informational. A named run or shard reports its own gaps.
+Set `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. CI takes the intersection
+of all shard reports in the required Linux job.
+
+The [bucket layout](../../docs/bucket-format.md#4-layout) and [database layout](../../docs/durable-data-format.md#2-layout)
+use fenced `bucket-keys` listings. Give each full key its own line, with at least two spaces
+before any explanation. In the [cluster state table](../../docs/cluster-state.md#2-the-layout-and-who-writes-it),
+place `<!-- bucket-keys -->` above the table and put each full key in backticks in the first column,
+separated by commas. Link to other layouts for directories. Identical patterns count once.
+Use a named field for an established spelling or specify a width, such as `<term:8>` for
+eight lowercase hexadecimal digits or `<epoch:10 decimal>` for ten decimal digits.
+An unknown field fails the check.
+
 ### Regular project
 
 `durable-threaded-database-release` runs just after `ingress-placement-default`, before the other

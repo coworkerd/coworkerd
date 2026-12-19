@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
@@ -995,7 +995,9 @@ export async function main(args, executeSuite = runSuite) {
       failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
-    census.report();
+    const missing = census.report();
+    const file = process.env.COWORKERD_CLUSTER_CENSUS_FILE;
+    if (file) await writeFile(file, JSON.stringify({ shard, missing }) + '\n');
   } finally {
     for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);

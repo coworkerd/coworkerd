@@ -14,6 +14,8 @@ import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
 import { bucketCensus, readPatterns } from './bucket-census.mjs';
+import { listPages, recorder } from './storage/census.mjs';
+import { createServer } from 'node:http';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
 import { waitForTrialSession } from './websocket-resource-admission.mjs';
@@ -820,4 +822,64 @@ test('the layouts supply complete keys and exact field spellings', () => {
   assert.throws(() => census.report(), error => error.message.split('undocumented key').length === 7);
   assert.throws(() => bucketCensus(['test/<typo>']), /unknown field/);
   assert.throws(() => readPatterns('ordinary prose'), /missing bucket-keys/);
+});
+
+test('overlapping writes keep their original case and multipart counts only on success', { timeout: 5000 }, async t => {
+  const held = Promise.withResolvers();
+  const origin = createServer((request, response) => {
+    request.resume();
+    if (request.url.endsWith('?slow')) return held.resolve(response);
+    if (request.url.endsWith('?lost')) response.statusCode = 412;
+    response.end(request.url.includes('good') ? '<CompleteMultipartUploadResult></CompleteMultipartUploadResult>' :
+      '<Error>conflict</Error>');
+  });
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  const capture = recorder('before', { host: '127.0.0.1', port: origin.address().port });
+  t.after(() => { capture.relay.close(); origin.close(); });
+  await new Promise(resolve => capture.relay.listen(0, '127.0.0.1', resolve));
+  const send = async (path, method = 'PUT') =>
+    (await fetch(`http://127.0.0.1:${capture.relay.address().port}/coworkerd/${path}`, { method })).text();
+  const first = send('same%2Fkey?slow');
+  const reply = await held.promise;
+  capture.select('after');
+  await Promise.all([send('same/key'), send('conflict?lost'), send('pending?uploads', 'POST'),
+    send('part?partNumber=1&uploadId=one'), send('bad?uploadId=one', 'POST'),
+    send('good?uploadId=two', 'POST'), send('deleted', 'DELETE')]);
+  reply.end();
+  await first;
+  const entries = new Map(await capture.finish());
+  assert.deepEqual([...entries.keys()].sort(), ['good', 'same/key']);
+  assert.deepEqual(entries.get('same/key').sort(), ['after', 'before']);
+  assert.deepEqual(entries.get('good'), ['after']);
+});
+
+test('the final listing follows every page and rejects an incomplete scan', async () => {
+  const first = '<Key>one</Key><IsTruncated>true</IsTruncated>';
+  const next = first + '<NextContinuationToken>t&amp;1</NextContinuationToken>';
+  assert.deepEqual(await listPages(async query => {
+    if (!query['continuation-token']) return next;
+    assert.equal(query['continuation-token'], 't&1');
+    return '<Key>two</Key><IsTruncated>false</IsTruncated>';
+  }), ['one', 'two']);
+  for (const page of [first, next]) {
+    await assert.rejects(listPages(async () => page), /missing or repeated continuation token/);
+  }
+});
+
+test('a shared project switches writers before the case and checks before cleanup', async t => {
+  const events = [];
+  t.mock.method(Cluster.prototype, 'start', async function () { events.push(this.firstCase); });
+  t.mock.method(Cluster.prototype, 'reportMemory', async () => {});
+  t.mock.method(Cluster.prototype, 'compose', async args => {
+    if (args[0] === 'stop') return events.push('stop');
+    assert.deepEqual(args.slice(0, 5), ['exec', '-T', 'census', 'node', '/storage/census.mjs']);
+    events.push(args.at(-1));
+    return JSON.stringify({ writes: [['removed', ['second']]], final: [] });
+  });
+  const visit = async () => events.push('visit');
+  const census = bucketCensus(['known']);
+  assert.equal(await runSuite([['first', visit], ['second', visit]], 'kernel', new AbortController().signal,
+    {}, false, census), 0);
+  assert.deepEqual(events, ['first', 'visit', 'second', 'visit', 'stop', 'finish']);
+  assert.throws(() => census.report(), /undocumented key "removed" written by second/);
 });

@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
-const decimal = '(?:0|[1-9][0-9]*)';
+const decimal = '(?:0|[1-9][0-9]{0,19})';
 const counter = '(?!0{20})[0-9]{20}';
 const identifier = limit => `(?!\\.{1,2}(?:/|$))[a-zA-Z0-9_.-]{1,${limit}}`;
 const fields = {
-  tenant: label, hostname: `(?=[^/]{1,253}/)${label}(?:\\.${label})+`,
+  tenant: label, hostname: `(?=[^/]{1,253}(?:/|$))${label}(?:\\.${label})+`,
   feature: '[a-z0-9-]{1,63}', node: identifier(255), id: identifier(128),
   hour: '[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3])',
   sequence: counter, revision: counter, epoch: counter,
@@ -18,17 +18,30 @@ const fields = {
 
 function compile(pattern) {
   const parts = pattern.split(/<([^<>]+)>/);
+  const checks = [];
   const source = parts.map((part, index) => {
     if (index % 2 === 0) {
       assert.match(part, /^[a-zA-Z0-9./-]*$/, pattern);
       return part.replaceAll('.', '\\.');
     }
     const width = /^[a-zA-Z][a-zA-Z0-9 ]*:([1-9][0-9]?)( decimal)?$/.exec(part);
-    if (width) return `${width[2] ? '[0-9]' : '[0-9a-f]'}{${width[1]}}`;
-    assert.ok(Object.hasOwn(fields, part), `unknown field <${part}> in ${pattern}`);
-    return fields[part];
+    assert.ok(width || Object.hasOwn(fields, part), `unknown field <${part}> in ${pattern}`);
+    const spelling = width ? `${width[2] ? '[0-9]' : '[0-9a-f]'}{${width[1]}}` : fields[part];
+    if (part === 'hour') {
+      checks.push(hour => {
+        const date = new Date(hour + ':00:00Z');
+        return date.getTime() >= 0 && date.toISOString().startsWith(hour);
+      });
+    } else if (width?.[2] || spelling === decimal || spelling === counter) {
+      checks.push(value => BigInt(value) < 2n ** 64n);
+    } else return spelling;
+    return '(' + spelling + ')';
   });
-  return new RegExp('^' + source.join('') + '$');
+  const regex = new RegExp('^' + source.join('') + '$');
+  return key => {
+    const match = regex.exec(key);
+    return match && checks.every((check, i) => check(match[i + 1]));
+  };
 }
 
 export function readPatterns(document) {
@@ -63,16 +76,18 @@ export function bucketCensus(patterns = ['bucket-format', 'cluster-state', 'dura
       const retained = new Set(final);
       for (const [key, names] of keys) {
         if (!retained.has(key)) ++removed;
-        const match = rules.find(([, regex]) => regex.test(key));
+        const match = rules.find(([, matches]) => matches(key));
         if (match) missing.delete(match[0]);
         else errors.push(`undocumented key ${JSON.stringify(key)} written by ${names.join(', ')}`);
       }
       console.log(`Bucket census: ${keys.size} distinct writes, ${removed} removed, ${final.length} final`);
     },
     report() {
-      console.log('Unwritten bucket patterns: ' + JSON.stringify([...missing].sort()));
+      const gaps = [...missing].sort();
+      console.log(`${gaps.length} unwritten bucket patterns in this selection`);
+      for (const pattern of gaps) console.log('  ' + pattern);
       if (errors.length) throw new Error('Bucket census failed\n' + errors.join('\n'));
-      return [...missing].sort();
+      return gaps;
     },
   };
 }
