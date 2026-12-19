@@ -279,6 +279,80 @@ void handover(kj::WaitScope& wait) {
       store.writes == 3 && round.calls == 1 && store.receipt == next, "sole holder wait left a trace");
 }
 
+// One request can be delayed while a replacement registration finishes
+// the same handover. Its late reply must leave a newer dispatch intact.
+void interruptedEnds(kj::WaitScope& wait) {
+  Store store;
+  auto old = proposal();
+  old.number = 1;
+  auto next = old;
+  next.number = 2;
+  auto owner = store.terms({2});
+  store.bucket[key(TermKey{shard, 1, TermKey::TERM})] = encodeTerm(old, 2);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.onWrite = [&]() -> kj::Promise<void> {
+    if (store.writes == 1) co_await gate.promise;
+  };
+  auto slow = owner.end(old, EndMark::CONTINUED, true);
+  expect(!slow.poll(wait) && store.dispatch.pending.has_value(), "missing first end dispatch");
+  auto retry = store.terms({2});
+  auto won = retry.end(old, EndMark::RELEASED, true).wait(wait);
+  expect(won.end && won.end->kind == EndMark::CONTINUED &&
+      store.attempts[0] == store.attempts[1], "changed end intent while pending");
+  store.bucket[key(TermKey{shard, 2, TermKey::TERM})] = encodeTerm(next, 2);
+  store.mode = Store::IN_FLIGHT;
+  rejected(retry.end(next, EndMark::RELEASED, true), wait);
+  auto pending = store.dispatch.pending;
+  expect(pending.has_value(), "lost second end");
+  gate.fulfiller->fulfill();
+  expect(slow.wait(wait).term == next && store.dispatch.pending == pending, "late reply erased newer end");
+  store.mode = Store::NORMAL;
+  expect(retry.end(next, EndMark::CONTINUED, true).wait(wait).end ==
+      EndMark{shard, 2, self, EndMark::RELEASED}, "replaced a pending release");
+}
+
+void returns(kj::WaitScope& wait) {
+  for (bool solo: {false, true}) {
+    Store store;
+    auto old = proposal();
+    old.number = 1;
+    if (solo) {
+      old.partners.clear();
+      old.confirmations = 0;
+    }
+    auto back = self;
+    ++back.nodeEpoch;
+    store.current = {back};
+    auto terms = store.terms({2}, back);
+    auto first = key(TermKey{shard, 1, TermKey::TERM});
+    auto last = key(TermKey{shard, 1, TermKey::END});
+    store.bucket[first] = encodeTerm(old, 2);
+    TermRecord next{shard, 2, back, "new-instance", std::string(32, 'c'), {}, 0};
+    struct Finish final: TermPartners {
+      unsigned calls = 0;
+      kj::Promise<void> finish(TermRecord old, TermRecord, DatabaseSink, Answer answer) override {
+        ++calls;
+        answer(old.partners.at(0), true);
+        return kj::READY_NOW;
+      }
+    } finish;
+    if (solo) {
+      auto refused = takeOver(terms, finish, next, store.current, {}).wait(wait);
+      expect(refused.status == Takeover::WAITING && !store.writes && !store.receipt,
+          "sole holder continued without positive local proof");
+    }
+    auto acquired = takeOver(terms, finish, next, store.current, {}, solo ? std::optional<uint64_t>(1) : std::nullopt)
+        .wait(wait);
+    expect(acquired.status == Takeover::OPEN && finish.calls == !solo && store.receipt == next &&
+        decodeEnd(store.bucket.at(last), 2) == EndMark{shard, 1, back, solo ? EndMark::CONTINUED : EndMark::TAKEN},
+        "return used the wrong handover proof");
+    auto beyond = next;
+    beyond.number = uint64_t{UINT32_MAX} + 1;
+    expect(takeOver(terms, finish, beyond, store.current, {}).wait(wait).status == Takeover::INELIGIBLE &&
+        store.writes == 2, "exhausted term was dispatched");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -287,4 +361,6 @@ int main() {
   endMarks(wait);
   dispatchTerms(wait);
   handover(wait);
+  interruptedEnds(wait);
+  returns(wait);
 }

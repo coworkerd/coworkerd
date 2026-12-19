@@ -15,7 +15,7 @@ OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim c
   const auto& next = this->proposal;
   KJ_REQUIRE(prior.shard == grant.shard && prior.owner.nodeId == grant.local.nodeId &&
       prior.owner.nodeEpoch && prior.owner.nodeEpoch < grant.local.nodeEpoch &&
-      prior.number && prior.number < UINT64_MAX && prior.partners.empty() && !prior.confirmations &&
+      prior.number && prior.number < UINT32_MAX && prior.partners.empty() && !prior.confirmations &&
       this->current.nodeId == grant.local.nodeId && this->current.epoch == grant.local.nodeEpoch,
       "unrelated owner return");
   if (next) {

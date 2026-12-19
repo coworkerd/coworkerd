@@ -557,6 +557,11 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   };
   expect(receipts().empty(), "unexpected proposal");
   start();
+  OwnerInventory::reclaimNamespace(path, std::string(64, 'f'), DeletionBasis::NAMESPACE);
+  expect(receipts().size() == 1, "unrelated deletion discarded proposal");
+  OwnerInventory::reclaimNamespace(path, space.namespaceId, DeletionBasis::REGISTRATION_GONE);
+  expect(receipts().empty(), "proposal survived removal of its registration");
+  start();
   start();
   expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "missing state-0 receipt");
   job.previous.nonce[0] = 'e';

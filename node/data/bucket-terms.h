@@ -57,8 +57,7 @@ struct TermChecks {
   std::function<kj::Promise<void>()> marker;         // checked cluster id and features
   std::function<kj::Promise<bool>()> active;         // current mapping and namespaceActive
   std::function<kj::Promise<bool>(std::string)> retired;
-  // Read the complete bucket view in shard order, including protected
-  // restarts and excluding retired ids. Reject a partial or uncertain read.
+  // Read the complete bucket view in shard order, excluding retired ids. Reject a partial or uncertain read.
   std::function<kj::Promise<std::vector<Member>>()> members;
   // Shared by all acquisitions. Covers the original process identity
   // and the specific term stopped by OwnerDrain.
@@ -83,6 +82,7 @@ struct TermChecks {
   std::function<void(const TermTip&)> observed = {};
   std::function<bool(const TermRecord&)> dispatched = {};
   EndDispatch* ending = nullptr;
+  std::function<bool(std::string_view)> rememberValidator = {};
   // Includes present but ineligible owners, unlike the proposal snapshot.
   std::function<kj::Promise<bool>(std::string)> present = {};
   // true syncs the exact proposal, false removes it and syncs the directory.
@@ -99,7 +99,7 @@ struct PartnerDispatch {
 
 // docs/durable-data-format.md §§6.1–6.5. Objects is the node's ObjectStore
 // or a controlled store. The codecs use the verified bucket format. Terms,
-// starts and releases are immutable for the life of the namespace.
+// end marks are immutable for the life of the namespace.
 template <class Objects, class Codecs, class Progress = ListingProgress, class Store = TermStore>
 class BucketTerms final: public Store {
 public:
@@ -126,7 +126,7 @@ public:
   // Resolve an uncertain partner PUT before running the ordinary term
   // algorithm. A visible successor goes through its usual winner checks.
   // Until then, only this exact request may race its own delayed write.
-  kj::Promise<void> replayChange(std::function<kj::Promise<void>()> handover) {
+  kj::Promise<void> replayChange() {
     KJ_REQUIRE(change.has_value());
     auto& [old, next, dispatch, lost] = *change;
     if (!dispatch.unresolved) co_return;
@@ -174,11 +174,19 @@ public:
     }
     KJ_REQUIRE(co_await active(scope), "namespace withdrawn during listing");
     if (result.term && !result.damaged) {
-      if (!preceding || preceding->number < result.term->number) {
-        if (seen) preceding = seen;
+      if (!seen || seen->number < result.term->number) {
+        preceding = std::move(seen);
         seen = result.term;
       }
-      if (result.end) preceding = result.term;
+      // An unanswered end may have landed before this registration.
+      // A subsequent validated key resolves that dispatch too.
+      auto& dispatch = checks.ending ? *checks.ending : localEnd;
+      if (dispatch.pending) {
+        auto pending = codecs.decodeEnd(*dispatch.pending);
+        KJ_REQUIRE(pending.has_value() && pending->shard == shard, "unrelated end dispatch");
+        if (result.term->number > pending->number ||
+            (result.end && result.end->number == pending->number)) dispatch.pending.reset();
+      }
     }
     if (checks.observed) checks.observed(result);
     co_return result;
@@ -210,13 +218,15 @@ public:
     requireScope(old.shard);
     KJ_REQUIRE(bool(checks.grant), "missing namespace grant");
     auto attempt = [&]() -> kj::Promise<bool> {
-      if (checks.waitToDispatch) co_await checks.waitToDispatch();
       co_await checkMarker();
       KJ_REQUIRE(!(co_await declaredLost(member.nodeId)), "retired end writer");
       auto current = co_await tip(shard);
       KJ_REQUIRE(!current.damaged && current.term.has_value(), "no valid term to end");
       if (current.term->number > old.number || (current.term == old && current.end)) {
-        dispatch.pending.reset();
+        if (dispatch.pending) {
+          auto pending = codecs.decodeEnd(*dispatch.pending);
+          if (pending && pending->shard == shard && pending->number == old.number) dispatch.pending.reset();
+        }
         co_return true;
       }
       KJ_REQUIRE(current.term == old, "unrelated term to end");
@@ -252,7 +262,7 @@ public:
       // A 409 or timeout with an absent key leaves the exact bytes
       // bound for the next attempt. The winner may be somebody else's.
       KJ_REQUIRE(co_await ended(shard, old.number), "unresolved end dispatch");
-      dispatch.pending.reset();
+      if (dispatch.pending == bytes) dispatch.pending.reset();
       co_return true;
     };
     KJ_REQUIRE(co_await checks.grant(std::ref(attempt)), "namespace withdrawn during end");
@@ -281,14 +291,22 @@ public:
 
   kj::Promise<bool> confirm(TermRecord candidate) override {
     auto current = co_await tip(shard);
-    if (current.damaged || current.end || current.term != candidate || fenced(candidate)) co_return false;
+    if (current.damaged || current.end || current.term != candidate) {
+      if (change) change->lost();
+      co_return false;
+    }
+    if (fenced(candidate) || (checks.rememberValidator && !checks.rememberValidator(current.validator)))
+      co_return false;
     KJ_REQUIRE(bool(checks.confirmLocator), "missing locator publisher");
     auto expected = termLocator(candidate);
     auto locator = co_await checks.confirmLocator(expected);
     KJ_REQUIRE(locator == expected, "unrelated alarm locator");
     auto final = co_await listTerms<Objects, Progress>(objects, shard, candidate.number);
-    co_return currentTerm(final, candidate.number, current.validator) && !fenced(candidate) &&
-        co_await active(shard);
+    if (!currentTerm(final, candidate.number, current.validator)) {
+      if (change) change->lost();
+      co_return false;
+    }
+    co_return !fenced(candidate) && co_await active(shard) && !fenced(candidate);
   }
 
   const TermRecord& lastOpen(uint64_t number) const {
@@ -305,7 +323,7 @@ public:
 
   kj::Promise<bool> membershipCurrent(Shard scope, std::span<const Member> expected) override {
     requireScope(scope);
-    co_return co_await compareMembers({expected.begin(), expected.end()}, false);
+    co_return co_await compareMembers({expected.begin(), expected.end()});
   }
 
   // T2-T5. A missing snapshot is reserved for an exact replay. The
@@ -346,7 +364,7 @@ public:
       KJ_REQUIRE((current.term.has_value() ? current.end && current.term->number + 1 == proposal.number
                               : proposal.number == 1), "unavailable proposal slot");
       if (first) {
-        if (!co_await compareMembers({expected->begin(), expected->end()}, false)) {
+        if (!co_await compareMembers({expected->begin(), expected->end()})) {
           result = Creation::STALE_MEMBERSHIP;
           co_return false;
         }
@@ -462,11 +480,7 @@ private:
     checkLive();
   }
 
-  kj::Promise<bool> compareMembers(std::vector<Member> expected, bool dispatch) {
-    if (dispatch && checks.waitToDispatch) {
-      co_await checks.waitToDispatch();
-      checkLive();
-    }
+  kj::Promise<bool> compareMembers(std::vector<Member> expected) {
     auto current = co_await checks.members();
     checkLive();
     co_return includesOwner(current, member) &&

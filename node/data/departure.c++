@@ -310,6 +310,7 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
       KJ_REQUIRE(authority.live(), "lease expired during receipt replay");
       if (status == TermStore::Creation::CONFLICT) continue;
       KJ_REQUIRE(status == TermStore::Creation::MATCH, "unresolved departure receipt");
+      proposals.insert(position(term));
     }
     insert(rosters, term);
   }
@@ -537,6 +538,12 @@ kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
     KJ_REQUIRE(!tip.damaged && tip.term &&
         ((tip.term == term && tip.end) || (tip.term->number > where.number && published.contains(where))),
         "departure completion lacks an end or settled predecessor");
+    if (proposals.contains(where)) {
+      // Now that a later key is visible, R1 removes the state-0 receipt.
+      KJ_REQUIRE(co_await store->replayReceipt(term) == TermStore::Creation::CONFLICT,
+          "unresolved ended proposal");
+      proposals.erase(where);
+    }
   }
   KJ_REQUIRE(authority.live(), "expired departure receipt");
   published.erase(where);

@@ -192,6 +192,9 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     return live() && (!operation || operation()) && !stopped(proposal) && !fenced(proposal);
   };
   KJ_REQUIRE(claim.revocations == node->revocations, "foreign alarm registry");
+  checks.rememberValidator = [registry = node->revocations, proof = claim.candidate](std::string_view validator) {
+    return registry->confirmValidator(proof, validator);
+  };
   checks.confirmLocator = [this, &proposal, current, registry = node->revocations,
       observe = claim.beforeLocator, displaced = std::move(displaced)](AlarmLocator clue)
       -> kj::Promise<AlarmLocator> {
@@ -916,7 +919,7 @@ kj::Promise<Takeover> NodePartners::change() {
   KJ_DEFER(changing = false);
   auto terms = store();
   terms.observeChange({original, pending->next, dispatch, [this] { stepBack(); }});
-  co_await terms.replayChange([this] { return transition.recheckHandover(); });
+  co_await terms.replayChange();
   auto result = co_await transition.change(terms, *pending);
   if (result.status != Takeover::OPEN) {
     if (result.status == Takeover::NAMESPACE_GONE) stepBack();

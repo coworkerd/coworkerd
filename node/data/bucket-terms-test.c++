@@ -317,6 +317,47 @@ void bucketMembers() {
   invalid([&] { Directory::ordered(shard, unordered); });
 }
 
+// S1-S3. Only the able subset can win. The larger presence set
+// prevents a draining or temporarily unreachable owner being displaced.
+void selection() {
+  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), {"peer"}, 1};
+  auto peer = original.back();
+  Member spare{"spare", 8}, back{self.nodeId, self.nodeEpoch + 1};
+  BucketMembers::Snapshot view;
+  view.present = {self, peer, spare};
+  view.able = BucketMembers::ordered(shard, view.present);
+  TermTip tip;
+  expect(selectOwner(tip, view) == view.able.front(), "first assignment ignored shard order");
+  tip.term = old;
+  expect(selectOwner(tip, view) == self, "displaced active owner");
+  std::erase(view.able, self);
+  expect(!selectOwner(tip, view), "displaced present owner");
+  std::erase(view.present, self);
+  auto successor = selectOwner(tip, view);
+  expect(successor && *successor != self, "missing able successor");
+  auto writer = *successor == spare ? peer : spare;
+  tip.end = EndMark{shard, 1, writer, EndMark::TAKEN};
+  expect(selectOwner(tip, view) == writer, "taker lost first choice");
+  std::erase(view.able, writer);
+  expect(selectOwner(tip, view) == successor, "unavailable taker prevented fallback");
+  view.present.push_back(back);
+  view.able.push_back(back);
+  tip.end = EndMark{shard, 1, self, EndMark::CONTINUED};
+  expect(selectOwner(tip, view) == back, "continuation did not select current writer epoch");
+  tip.end->kind = EndMark::RELEASED;
+  expect(selectOwner(tip, view) == successor, "release did not put old owner last");
+  view.able = {back};
+  expect(selectOwner(tip, view) == back, "release failed to wrap");
+  tip.end.reset();
+  expect(selectOwner(tip, view) == back, "protected return lost its place");
+  tip.damaged = true;
+  expect(!selectOwner(tip, view), "damaged history selected an owner");
+  tip.damaged = false;
+  tip.term->number = UINT32_MAX;
+  tip.end = EndMark{shard, UINT32_MAX, self, EndMark::RELEASED};
+  expect(!selectOwner(tip, view), "exhausted shard selected another term");
+}
+
 void guardedSwitches(kj::WaitScope& wait) {
   for (bool direct: {false, true}) {
     {
@@ -1223,6 +1264,7 @@ int main() {
   finishBeforeOpen(wait);
   locatorRaces(wait);
   bucketMembers();
+  selection();
   guardedSwitches(wait);
   liveDrain(wait);
   linkNotices();

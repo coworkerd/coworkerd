@@ -106,7 +106,7 @@ void records() {
   for (auto bad: {"[1,]", "[1 2]", "[1}", "{\"a\" 1}", "1.", "1e+", "01", "-", "\"a\tb\"", "\"\\x\""})
     check(!extra(bad), "malformed optional value");
   check(!extra(std::string("\"") + char(0xff) + "\""), "invalid UTF-8");
-  auto escaped = decodeTenantRegistration(R"({"for\u006dat":1,"tenantId":"\u0061","createdUnixMs":"\u0030"})");
+  auto escaped = decodeTenantRegistration(R"({"for\u006dat":2,"tenantId":"\u0061","createdUnixMs":"\u0030"})");
   check(escaped && escaped->tenantId == "a" && !escaped->createdUnixMs, "escaped record fields");
   try {
     encodeDeletion(TenantDeletion{"a/b", 0});

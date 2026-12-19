@@ -16,30 +16,6 @@
 namespace coworkerd {
 
 namespace {
-// S1-S3. Presence prevents a takeover even if the owner cannot
-// receive a request. An ended term can only select an able node.
-std::optional<data::Member> selectOwner(const data::TermTip& tip, const data::BucketMembers::Snapshot& view) {
-  if (tip.damaged || tip.exhausted() || view.able.empty()) return {};
-  if (!tip.term) return view.able.front();
-  auto& prior = tip.term->owner;
-  if (!tip.end) {
-    if (auto epoch = data::memberEpoch(view.present, prior.nodeId)) {
-      data::Member owner{prior.nodeId, *epoch};
-      if (*epoch >= prior.nodeEpoch && data::includesOwner(view.able, owner)) return owner;
-      return {};
-    }
-  } else if (tip.end->kind != data::EndMark::RELEASED) {
-    auto& id = tip.end->writer.nodeId;
-    if (auto epoch = data::memberEpoch(view.able, id)) return data::Member{id, *epoch};
-  }
-  std::vector<std::string> ids;
-  for (auto& member: view.able) ids.push_back(member.nodeId);
-  if (!data::memberEpoch(view.able, prior.nodeId)) ids.push_back(prior.nodeId);
-  auto& shard = tip.term->shard;
-  auto order = rendezvousOrder(shard.namespaceId + "/" + std::to_string(shard.number), ids);
-  return data::successor(order, prior.nodeId, view.able);
-}
-
 ShardRoute forward(const MembershipView& view, const data::Member& selected, uint64_t term) {
   auto& table = view.members;
   auto entry = table.find(selected.nodeId);
@@ -558,11 +534,9 @@ private:
     auto it = returning.find(key);
     KJ_REQUIRE(it != returning.end() && it->second == attempt && attempt->grant->live(),
         "obsolete return attempt");
-    // If a competing proposal won during create, rerun the same holder
-    // to prove and release the old prefix before selecting its successor.
+    // Only an unresolved PUT or an unfinished partner round needs the same attempt.
     if (!answer || answer->status == data::Takeover::OPEN ||
-        (answer->status != data::Takeover::WAITING && answer->status != data::Takeover::SUPERSEDED &&
-            !unresolved.contains(key))) {
+        (answer->status != data::Takeover::WAITING && !unresolved.contains(key))) {
       returning.erase(it);
     }
     if (!answer) {
@@ -708,7 +682,10 @@ private:
             latest->owner.nodeId, latest->instance, latest->owner.nodeEpoch};
       }
       auto previous = latest ? latest->number : 0;
-      if (previous >= UINT32_MAX) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "exhausted shard");
+      if (previous >= UINT32_MAX) {
+        if (control->waits) control->waits->observeChain(shard, data::ShardWaitTracker::Chain::EXHAUSTED);
+        co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "exhausted shard");
+      }
       auto policy = data::quorum(ordered.size(), inputs.policy.partners, inputs.policy.confirmations);
       proposal = {shard, previous + 1, self, instance, termNonce(),
           data::choosePartners(ordered, self.nodeId, {}, policy.partners), policy.confirmations};

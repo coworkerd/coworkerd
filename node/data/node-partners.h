@@ -292,7 +292,7 @@ private:
       dirty = refresh;
     }
     if (!hooks.current() || !binding.active() || owner.open.number < floor ||
-        owner.open.number == UINT64_MAX ||
+        owner.open.number >= UINT32_MAX ||
         hooks.fenced(owner.open.number + 1)) co_return false;
     auto next = binding.propose(hooks.nonce(), hooks.now());
     if (!next) co_return false;

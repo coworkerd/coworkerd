@@ -165,4 +165,28 @@ private:
   RetirementView retirements;
 };
 
+// S1-S3. Presence prevents a takeover even if the owner cannot
+// receive a request. An ended term can only select an able node.
+inline std::optional<Member> selectOwner(const TermTip& tip, const BucketMembers::Snapshot& view) {
+  if (tip.damaged || tip.exhausted() || view.able.empty()) return {};
+  if (!tip.term) return view.able.front();
+  auto& prior = tip.term->owner;
+  if (!tip.end) {
+    if (auto epoch = memberEpoch(view.present, prior.nodeId)) {
+      Member owner{prior.nodeId, *epoch};
+      if (*epoch >= prior.nodeEpoch && includesOwner(view.able, owner)) return owner;
+      return {};
+    }
+  } else if (tip.end->kind != EndMark::RELEASED) {
+    auto& id = tip.end->writer.nodeId;
+    if (auto epoch = memberEpoch(view.able, id)) return Member{id, *epoch};
+  }
+  std::vector<std::string> ids;
+  for (auto& member: view.able) ids.push_back(member.nodeId);
+  if (!memberEpoch(view.able, prior.nodeId)) ids.push_back(prior.nodeId);
+  auto& shard = tip.term->shard;
+  auto order = rendezvousOrder(shard.namespaceId + "/" + std::to_string(shard.number), ids);
+  return successor(order, prior.nodeId, view.able);
+}
+
 }  // namespace coworkerd::data

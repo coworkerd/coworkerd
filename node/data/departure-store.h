@@ -108,7 +108,7 @@ private:
   std::optional<Retirement> retirementRequest;
   std::optional<DepartureWork::Inventory> inventory;
   DepartureTerms::Index owned, retained, superseded;
-  std::set<OwnedPosition> published;
+  std::set<OwnedPosition> published, proposals;
   std::set<std::string> reclaimed;
   std::optional<Publication> publication;
   bool running = false, ownersStopped = false, partnersClosed = false, partnersSettled = false;

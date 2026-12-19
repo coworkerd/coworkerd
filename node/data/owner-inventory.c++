@@ -278,6 +278,23 @@ void OwnerInventory::reclaimNamespace(const std::filesystem::path& stack, const 
     journal.settle(through, basis);
     if (through > std::max(saved.exposed, saved.published)) journal.preserveAdmission(through);
   });
+  auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+  auto path = kj::Path({"owner-records"});
+  if (!root->exists(path)) return;
+  auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
+  auto prefix = shardsPrefix(id);
+  std::replace(prefix.begin(), prefix.end(), '/', '-');
+  for (const auto& entry: directory->listNames()) {
+    std::string_view name(entry.begin(), entry.size());
+    if (!name.starts_with(prefix) || !name.ends_with(".holder")) continue;
+    auto object = std::string(name.substr(0, name.size() - 7));
+    std::replace(object.begin(), object.end(), '-', '/');
+    auto key = parseKey(object);
+    auto term = key ? std::get_if<TermKey>(&*key) : nullptr;
+    if (term && term->kind == TermKey::TERM && term->shard.namespaceId == id &&
+        receiptName(term->shard, term->number) == name) directory->remove(kj::Path({entry}));
+  }
+  directory->sync();
 }
 
 FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerIndexJob& job)
