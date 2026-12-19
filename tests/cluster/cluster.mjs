@@ -116,7 +116,9 @@ export class Cluster {
       WRANGLER_SEND_METRICS: 'false',
       TMPDIR: directory,
     };
-    this.image = `coworkerd:${this.project}`;
+    // docker/docker-compose.yml starts ghcr.io/coworkerd/coworkerd:$COWORKERD_VERSION; built under that name, the
+    // fixture is never pulled.
+    this.image = `ghcr.io/coworkerd/coworkerd:${this.project}`;
     this.releaseImage = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE;
     this.cowctl = process.env.COWORKERD_CLUSTER_COWCTL;
     this.override = join(directory, 'compose.json');

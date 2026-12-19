@@ -41,7 +41,7 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 
 ## 3. Deployment forms
 
-**Compose.** One image, `coworkerd:<version>`, serves every role of Coworkerd; its entry point chooses the role by its first argument (`node`, `apiserver`, `secrets`, `init`, `tool`, `healthcheck`, `version`). Object storage runs from its own image, SeaweedFS 4.48 pinned by digest.
+**Compose.** One image, `ghcr.io/coworkerd/coworkerd:<version>`, serves every role of Coworkerd; its entry point chooses the role by its first argument (`node`, `apiserver`, `secrets`, `init`, `tool`, `healthcheck`, `version`). Object storage runs from its own image, SeaweedFS 4.48 pinned by digest.
 
 | Service | Role |
 | --- | --- |
@@ -119,9 +119,9 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 
 ## 8. The release package
 
-Each architecture (`linux/amd64`, `linux/arm64`) has a package and an image.
+Each architecture (`linux/amd64`, `linux/arm64`) has a package and an image; the images of both are one multi-architecture index in GitHub Container Registry, not release files.
 
 - The package's `bin/` holds `coworkerd`, `coworkerd-apiserver`, `coworkerd-launcher`, `workerd`, the startup and steady-state system call tables of this workerd with `coworkerd-syscalls.json`, the record of how they were made, and the `cowctl` wrapper, which runs it with the `node` on `PATH`; the wrangler `cowctl` pins declares Node.js 22 or newer.
 - `lib/cowctl/` holds `cowctl` and the adapter with their dependencies; `docker/`, `examples/`, six packaged guide pages in `docs/` (`quickstart`, `install`, `compat`, `errors`, `databases`, `durable-objects`), `INSTALL.md`, `VERSION` (the `--version` output) and `SHA256SUMS` of every file complete it. The tarball is reproducible: sorted entries, the source commit's time, no owners, normalised modes.
 - The image is built from the unpacked package, compiles nothing, and holds the four executables and the two tables, without `cowctl`, which needs Node.js.
-- A release record per architecture lists the version, the source, the workerd build with its fork commit, the allowlist and the hashes of the package and the image.
+- A release record per architecture lists the version, the source, the workerd build with its fork commit, the allowlist, the hashes of the package and the image archive, and the digest of the published image index.

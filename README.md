@@ -76,7 +76,6 @@ Worker from the current 0.7.1 release take about ten minutes; [docs/guide/quicks
 
 ```bash
 tar -xzf coworkerd-0.7.1-linux-arm64.tar.gz
-docker load -i coworkerd-0.7.1-linux-arm64-image.tar.gz
 cd coworkerd-0.7.1-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
