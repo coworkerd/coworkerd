@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { checkPublished } from './ownership-end-race.case.mjs';
 import { checkBucket, checkReads } from './takeover-publish.mjs';
 
 const order = ['a', 'b', 'c'];
@@ -104,5 +105,18 @@ test('I1/E4: refuse old hints, an owner taking its own term or a changed record'
     const changed = structuredClone(sample());
     change(changed);
     assert.throws(() => checkBucket(changed), assert.AssertionError);
+  }
+});
+
+test('E1: dispatch requires a completed upload of these bytes for this object', () => {
+  const root = { namespaceId: 'a'.repeat(64), object: 'b'.repeat(64) };
+  const key = 'do/' + root.namespaceId + '/objects/' + root.object + '/00000000/' +
+    'log0-0000000000000001-0000000000000001-00000001-0000000000000001.ltx';
+  const entries = [{ key, body: bytes.toString('base64') }];
+  const put = { key, method: 'PUT', status: 200, digest: hash(bytes), end: 5 };
+  const check = edit => checkPublished(root, { entries, traffic: { events: [{ ...put, ...edit }] } }, { start: 6 });
+  check({});
+  for (const edit of [{ end: 7 }, { key: key + '.other' }, { digest: 'wrong' }, { status: 412 }]) {
+    assert.throws(() => check(edit), /E1: no upload/);
   }
 });

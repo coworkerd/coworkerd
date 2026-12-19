@@ -23,7 +23,8 @@ function omitEnd(xml, key) {
 export function ownershipRelay(storage) {
   const plans = new Map();
   const blocked = new Map();
-  let hidden;
+  const pending = new Map();
+  let hidden, repaired;
   const events = [];
   let seq = 0, overflow = false;
   function control(req, res) {
@@ -32,13 +33,27 @@ export function ownershipRelay(storage) {
       const key = searchParams.get('key'), fault = searchParams.get('fault');
       if (!/^do\/[0-9a-f]{64}\/shards\/\d+\/terms\/[0-9a-f]{8}(\.end)?$/.test(key) ||
           plans.has(key)) return res.writeHead(400).end();
-      if (fault === 'resume' && blocked.has(key)) {
+      const held = pending.get(key);
+      if (held && ['deliver', 'retry', 'race'].includes(fault)) {
+        // The client has already lost its reply. Delivery is independent
+        // of its retries, connection and even the lifetime of the daemon.
+        if (fault === 'retry') held.retry = true;
+        else if (fault === 'race') held.first = true;
+        else {
+          pending.delete(key);
+          held.deliver().then(() => res.writeHead(204).end(), () => res.writeHead(502).end());
+          return;
+        }
+      } else if (fault === 'resume' && blocked.has(key)) {
         for (const response of blocked.get(key)) response.destroy();
         blocked.delete(key);
       } else if (blocked.has(key)) return res.writeHead(400).end();
+      else if (fault === 'repair' && key.endsWith('.end') && !repaired && searchParams.has('body')) {
+        repaired = { key, body: searchParams.get('body') };
+      } else if (fault === 'restore' && key === repaired?.key) repaired = undefined;
       else if (fault === 'omit' && key.endsWith('.end') && !hidden) hidden = key;
       else if (fault === 'restore' && key === hidden) hidden = undefined;
-      else if (['lost', 'late', 'landed', 'absent'].includes(fault)) plans.set(key, { fault });
+      else if (['lost', 'late', 'landed', 'absent', 'defer'].includes(fault)) plans.set(key, { fault });
       else return res.writeHead(400).end();
       return res.writeHead(204).end();
     }
@@ -69,6 +84,15 @@ export function ownershipRelay(storage) {
         return new Promise((resolve, reject) => {
           const upstream = request({ ...storage, method, path: url, headers }, reply => {
             event.status = reply.statusCode;
+            if (repaired?.key === key && event.method === 'GET' && reply.statusCode === 200) {
+              // E4: simulate repair only on read, without overwriting the invalid mark.
+              reply.resume();
+              event.repaired = repaired.body;
+              event.end = ++seq;
+              outgoing.writeHead(200, { 'content-type': 'application/json' }).end(repaired.body);
+              resolve();
+              return;
+            }
             if (hidden && event.method === 'LIST' && hidden.startsWith(key) && reply.statusCode === 200) {
               const omit = hidden;
               buffer(reply).then(bytes => {
@@ -115,6 +139,27 @@ export function ownershipRelay(storage) {
         }
         const plan = method === 'PUT' && plans.get(key);
         if (keep && method === 'PUT') event.conditional = headers['if-none-match'] === '*';
+        if (keep && method === 'PUT' && (plan?.fault === 'defer' || pending.has(key))) {
+          const bytes = await buffer(incoming);
+          event.digest = createHash('sha256').update(bytes).digest('hex');
+          const held = pending.get(key);
+          if (!held) {
+            plans.delete(key);
+            event.fault = 'defer';
+            pending.set(key, { node, deliver: () => forward(bytes, true) });
+          } else if (held.retry || held.node !== node) {
+            event.competitor = ++seq;
+            if (held.first) {
+              pending.delete(key);
+              await held.deliver();
+            }
+            await forward(bytes);
+            return;
+          }
+          event.lost = ++seq;
+          outgoing.destroy();
+          return;
+        }
         if (!plan) {
           if (keep && method === 'PUT') digest(incoming);
           await forward();
