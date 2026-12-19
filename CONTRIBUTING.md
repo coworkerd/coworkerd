@@ -75,17 +75,18 @@ Each Linux runner builds once with `scripts/release.sh` and the dispatched commi
 the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
 The cluster suite uses the saved image and the packaged `cowctl`. Cases that require test hooks replace
 only the node daemon with `coworkerd-platform-test` in an image derived from the saved image.
-After both architectures pass, the workflow verifies the assets and assembles the image index from the two saved
-images. It attaches the two packages, the two records and one `SHA256SUMS` to a draft for the tested commit, and ends
-the draft's notes with the index digest. Each record names the index digest (`image.index`) and the run
-(`image.run`). The saved images are not release files: they stay artifacts of the run for 90 days. Check the draft and
-its assets before publishing it. If an upload fails after GitHub creates the draft, inspect the draft before retrying.
+After both architectures pass, the workflow verifies the assets and assembles the multi-arch image index from the two
+saved images. It keeps the index's OCI layout as the artifact `image-layout` of the run (90 days), attaches the two
+packages, the two records and one `SHA256SUMS` to a draft for the tested commit, and ends the draft's notes with the
+index digest. Each record names the index digest (`image.index`) and the run (`image.run`); the saved images are not
+release files. Check the draft and its assets before publishing it. If an upload fails after GitHub creates the draft,
+inspect the draft before retrying.
 
-Publishing the draft starts [Publish container image](.github/workflows/publish-image.yml). It takes the saved images
-from the run the records name, checks them against the records, assembles the index again and pushes
-`ghcr.io/coworkerd/coworkerd:<version>` (and `latest` for the repository's latest release) only when the digest is
-the one the records name. Publish within the 90 days; after that, the release workflow has to run again. Dispatched
-with a release tag and a run, it checks that run's images and assembles the index without pushing.
+Publishing the draft starts [Publish container image](.github/workflows/publish-image.yml). It takes the layout of
+the run the records name, checks that its only entry is the index the records name and that every blob hashes to its
+digest, and pushes it as it is to `ghcr.io/coworkerd/coworkerd:<version>` (and `latest` for the repository's latest
+release). Publish within the 90 days; after that, the release workflow has to run again. Dispatched with a release tag
+(a draft too) and without `push`, it runs the same checks and pushes nothing.
 
 ## CI and local unit tests
 

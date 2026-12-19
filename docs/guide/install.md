@@ -28,10 +28,10 @@ Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two file
 
 The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.1` in GitHub Container Registry, one index
 for `linux/amd64` and `linux/arm64` (`ghcr.io/coworkerd/coworkerd:latest` is the latest release), and the Compose
-file pulls it. It is pushed when the release is published, from the image archives the release workflow tested. The
-release page and `image.index` in the release record give the index digest; name the image
+file pulls it. The release workflow assembles it from the image archives it tested and it is pushed when the release
+is published. The release page and `image.index` in the release record give the index digest; name the image
 `ghcr.io/coworkerd/coworkerd@<digest>` to run exactly that image. The record's other `image` fields describe the
-tested image archive, an artifact of the release workflow run `image.run` for 90 days.
+tested image archive of the release workflow run `image.run`.
 
 The package:
 

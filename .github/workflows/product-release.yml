@@ -163,8 +163,6 @@ jobs:
         working-directory: ${{ runner.temp }}/product-release
         run: sha256sum --check --strict SHA256SUMS
       - name: Upload the tested assets
-        # The image archive is not a release file: the publication takes it from this artifact when the release is
-        # published (publish-image.yml), so a draft must be published within the retention.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: product-release-${{ matrix.arch }}
@@ -175,7 +173,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-          retention-days: 90
 
   draft:
     if: ${{ !inputs.verify_only }}
@@ -193,16 +190,10 @@ jobs:
         with:
           pattern: product-release-*
           path: ${{ runner.temp }}/tested
-      - name: Verify both architectures, assemble the image index and write a single checksum file
-        id: assemble
-        run: |
-          index=$(python3 scripts/assemble-product-release.py "$VERSION" "$RUNNER_TEMP/tested" "$RUNNER_TEMP/draft" \
-            --run "$GITHUB_RUN_ID")
-          printf 'index=%s\n' "$index" >> "$GITHUB_OUTPUT"
-      - name: Create the draft release for the tested commit
+      - name: Check that neither the tag nor a release exists
+        # Before the image layout is kept: a draft's records name the layout of the attempt that created the draft.
         env:
           GH_TOKEN: ${{ github.token }}
-          INDEX: ${{ steps.assemble.outputs.index }}
         run: |
           tag="v$VERSION"
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
@@ -215,6 +206,29 @@ jobs:
             echo "A release for $tag already exists. Check its draft and assets before retrying." >&2
             exit 1
           fi
+      - name: Verify both architectures, assemble the image index and write a single checksum file
+        id: assemble
+        run: |
+          index=$(python3 scripts/assemble-product-release.py "$VERSION" "$RUNNER_TEMP/tested" "$RUNNER_TEMP/draft" \
+            "$RUNNER_TEMP/image-layout" --run "$GITHUB_RUN_ID")
+          printf 'index=%s\n' "$index" >> "$GITHUB_OUTPUT"
+      - name: Keep the image layout for the publication
+        # Not a release file: publish-image.yml pushes this layout as it is when the release is published, so the
+        # draft has to be published within the retention.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-layout
+          path: ${{ runner.temp }}/image-layout
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 90
+      - name: Create the draft release for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX: ${{ steps.assemble.outputs.index }}
+        run: |
+          tag="v$VERSION"
           notes="$RUNNER_TEMP/notes.md"
           cp "docs/releases/$VERSION.md" "$notes"
           printf '\n## Container image\n\n`ghcr.io/coworkerd/coworkerd:%s` (`linux/amd64`, `linux/arm64`) is pushed when this release is published. Its index digest is `%s`: pin `ghcr.io/coworkerd/coworkerd@%s` to run exactly this image.\n' \

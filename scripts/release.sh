@@ -17,8 +17,8 @@
 #                                                  example), examples/, docs/ (install, quickstart, compat, errors,
 #                                                  databases, durable-objects), INSTALL.md, VERSION, SHA256SUMS
 #   coworkerd-<version>-linux-<arch>-image.tar.gz  the image ghcr.io/coworkerd/coworkerd:<version> (`docker load -i`),
-#                                                  not a release file: an artifact of the release workflow run that
-#                                                  tests it, pushed to the registry when the release is published
+#                                                  not a release file: the release workflow tests it and assembles
+#                                                  the published image index from it
 #   coworkerd-<version>-linux-<arch>.json          what was built from what, with every SHA-256
 # then (re)writes OUT/SHA256SUMS over every asset present. The release workflow
 # (.github/workflows/product-release.yml) runs it on a machine of each architecture and drafts the release from both.

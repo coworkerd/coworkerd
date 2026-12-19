@@ -1,11 +1,10 @@
 name: Publish container image
 
-# The image archives are artifacts of the release workflow run that built and tested them, not release files. The
-# release records name that run (`image.run`), each archive's SHA-256 and the digest of the index assembled from both
-# (`image.index`). A published release takes the archives from that run, checks them against its records, assembles
-# the index again and pushes it only when its digest is the one the records name.
-# Dispatched, it checks the archives of the named run and assembles the index without pushing (a dry run, from any
-# branch), unless `push` is set (from the default branch only).
+# The image is not a release file. The release workflow assembles the multi-arch image index from the image archives it
+# tested, keeps the OCI layout as the artifact `image-layout` of its run and writes the run (`image.run`) and the index
+# digest (`image.index`) into the release records. A published release pushes that layout as it is, after checking it
+# against the records. Dispatched without `push`, the same checks run for a draft or a published release and nothing
+# is pushed (a dry run, from any branch); with `push` (default branch only) a published release is pushed.
 
 on:
   release:
@@ -13,11 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published release tag (v<major>.<minor>.<patch>)
+        description: Release tag (v<major>.<minor>.<patch>); a draft only for a dry run
         required: true
         type: string
       run:
-        description: Release workflow run that keeps the image archives (empty for the run the release records name)
+        description: Release workflow run that keeps the image layout (empty for the run the release records name)
         required: false
         type: string
       push:
@@ -38,34 +37,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    if: >-
-      github.repository == 'coworkerd/coworkerd' && (
-        (github.event_name == 'workflow_dispatch' && (!inputs.push ||
-         github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) ||
-        (github.event_name == 'release' &&
-         !github.event.release.draft &&
-         !github.event.release.prerelease &&
-         startsWith(github.event.release.tag_name, 'v'))
-      )
-    name: Publish multi-arch image to GHCR
+  dry-run:
+    if: github.repository == 'coworkerd/coworkerd' && github.event_name == 'workflow_dispatch' && !inputs.push
+    name: Check the image layout of a release (dry run)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       actions: read
-      contents: read
-      packages: write
+      # Only to see a draft release and download its files: this job writes nothing and cannot push.
+      contents: write
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
-      PUSH: ${{ github.event_name == 'release' || inputs.push }}
-      IMAGE: ghcr.io/coworkerd/coworkerd
+      RELEASE_TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run }}
+      PUSH: false
       IMAGE_SOURCE: https://github.com/coworkerd/coworkerd
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Validate release and resolve tags
+      - &find-release
+        name: Find the release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,8 +63,14 @@ jobs:
             echo "Release tag must match v<major>.<minor>.<patch>: $RELEASE_TAG" >&2
             exit 1
           fi
-          release_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
-          if ! jq -e '.draft == false and .prerelease == false' <<< "$release_json" > /dev/null; then
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -s --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]' > "$RUNNER_TEMP/releases.json"
+          if ! jq -e 'length == 1' "$RUNNER_TEMP/releases.json" > /dev/null; then
+            echo "Expected exactly one release $RELEASE_TAG (a draft is visible to the dry run only)." >&2
+            exit 1
+          fi
+          jq '.[0]' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release.json"
+          if [[ "$PUSH" == true ]] && ! jq -e '.draft == false and .prerelease == false' "$RUNNER_TEMP/release.json" > /dev/null; then
             echo "Release $RELEASE_TAG must be a published non-prerelease release." >&2
             exit 1
           fi
@@ -87,26 +81,25 @@ jobs:
             is_latest=true
           fi
           printf 'version=%s\nis_latest=%s\n' "$version" "$is_latest" >> "$GITHUB_OUTPUT"
-          printf 'Release %s -> %s:%s (latest=%s; repository latest is %s; push=%s)\n' \
-            "$RELEASE_TAG" "$IMAGE" "$version" "$is_latest" "$latest_tag" "$PUSH"
+          printf 'Release %s (draft=%s) -> ghcr.io/coworkerd/coworkerd:%s (latest=%s; repository latest is %s; push=%s)\n' \
+            "$RELEASE_TAG" "$(jq .draft "$RUNNER_TEMP/release.json")" "$version" "$is_latest" "$latest_tag" "$PUSH"
 
-      - name: Take and verify the image archives of the release workflow run
-        id: archives
+      - &take-layout
+        name: Take the release records and the run's image layout
+        id: take
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release.outputs.version }}
-          RUN_ID: ${{ inputs.run }}
         run: |
           set -euo pipefail
           release="$RUNNER_TEMP/release"
           mkdir -p "$release"
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --dir "$release" \
-            --pattern SHA256SUMS \
-            --pattern "coworkerd-$VERSION-linux-amd64.json" \
-            --pattern "coworkerd-$VERSION-linux-arm64.json"
           cd "$release"
+          for name in SHA256SUMS "coworkerd-$VERSION-linux-amd64.json" "coworkerd-$VERSION-linux-arm64.json"; do
+            id=$(jq -er --arg name "$name" '[.assets[] | select(.name == $name)]
+              | if length == 1 then .[0].id else error("expected one release file \($name)") end' "$RUNNER_TEMP/release.json")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$name"
+          done
           test -s SHA256SUMS
           : > RECORD_SHA256SUMS
           for arch in amd64 arm64; do
@@ -134,53 +127,93 @@ jobs:
             echo "The release records name no release workflow run; name one with the run input." >&2
             exit 1
           fi
-          if [[ -z "$index" && "$PUSH" == true ]]; then
-            echo "The release records name no image index; there is nothing to check the assembled index against." >&2
+          layouts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=image-layout" \
+            --jq '[.artifacts[] | select(.expired | not)] | length')
+          if [[ "$layouts" -ne 1 ]]; then
+            echo "Run $run keeps no image layout (artifact image-layout): runs before 0.7.2 have none, and it expires after 90 days." >&2
             exit 1
           fi
-
-          : > IMAGE_SHA256SUMS
-          for arch in amd64 arm64; do
-            file="coworkerd-$VERSION-linux-$arch-image.tar.gz"
-            if ! sum=$(jq -er --arg file "$file" 'select(.image.file == $file) | .image.sha256' "coworkerd-$VERSION-linux-$arch.json"); then
-              echo "The $arch record names no image archive $file" >&2
-              exit 1
-            fi
-            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "product-release-$arch" --dir "$RUNNER_TEMP/artifacts/$arch"
-            printf '%s  %s\n' "$sum" "$RUNNER_TEMP/artifacts/$arch/$file" >> IMAGE_SHA256SUMS
-          done
-          sha256sum --check --strict IMAGE_SHA256SUMS
+          if [[ ! "$index" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "The release records name no image index." >&2
+            exit 1
+          fi
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name image-layout --dir "$RUNNER_TEMP/oci"
           printf 'run=%s\nindex=%s\n' "$run" "$index" >> "$GITHUB_OUTPUT"
 
-      - name: Assemble multi-arch OCI image index
-        id: oci
+      - &check-layout
+        name: Check the image layout against the release records
         env:
-          VERSION: ${{ steps.release.outputs.version }}
-          RUN_ID: ${{ steps.archives.outputs.run }}
-          NAMED_INDEX: ${{ steps.archives.outputs.index }}
+          RUN_ID: ${{ steps.take.outputs.run }}
+          INDEX: ${{ steps.take.outputs.index }}
         run: |
           set -euo pipefail
-          index_digest=$(python3 scripts/image_index.py "$RUNNER_TEMP/oci" \
-            "$RUNNER_TEMP/artifacts/amd64/coworkerd-$VERSION-linux-amd64-image.tar.gz" \
-            "$RUNNER_TEMP/artifacts/arm64/coworkerd-$VERSION-linux-arm64-image.tar.gz")
-          printf 'digest=%s\n' "$index_digest" >> "$GITHUB_OUTPUT"
-          printf 'Assembled OCI image index %s from the archives of run %s\n' "$index_digest" "$RUN_ID"
-          if [[ -n "$NAMED_INDEX" && "$index_digest" != "$NAMED_INDEX" ]]; then
-            echo "The assembled index $index_digest is not the index $NAMED_INDEX the release records name." >&2
+          layout="$RUNNER_TEMP/oci"
+          blobs="$layout/blobs/sha256"
+          # The layout's only entry is the index the records name, and the blob of that digest hashes to it.
+          if ! jq -e --arg digest "$INDEX" '.manifests | length == 1
+               and .[0].mediaType == "application/vnd.oci.image.index.v1+json" and .[0].digest == $digest
+             ' "$layout/index.json" > /dev/null; then
+            echo "The layout of run $RUN_ID does not hold exactly the index $INDEX the release records name." >&2
             exit 1
           fi
-          if [[ "$PUSH" != true ]]; then
-            printf 'Dry run: assembled `%s` from the image archives of run %s (records: `%s`); nothing pushed.\n' \
-              "$index_digest" "$RUN_ID" "${NAMED_INDEX:-no index}" >> "$GITHUB_STEP_SUMMARY"
+          index_blob="$blobs/${INDEX#sha256:}"
+          if [[ "sha256:$(sha256sum "$index_blob" | cut -d' ' -f1)" != "$INDEX" ]]; then
+            echo "The index blob of run $RUN_ID does not hash to $INDEX." >&2
+            exit 1
           fi
+          if ! jq -e --arg source "$IMAGE_SOURCE" '
+              .mediaType == "application/vnd.oci.image.index.v1+json"
+              and .annotations["org.opencontainers.image.source"] == $source
+              and ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort) == ["linux/amd64", "linux/arm64"]
+            ' "$index_blob" > /dev/null; then
+            echo "The index $INDEX is not the linux/amd64 and linux/arm64 index of $IMAGE_SOURCE." >&2
+            exit 1
+          fi
+          # Every manifest, configuration and layer the index names is in the layout, and every blob hashes to its name.
+          jq -r '.manifests[].digest' "$index_blob" | while read -r manifest; do
+            test -s "$blobs/${manifest#sha256:}" || { echo "The layout of run $RUN_ID lacks $manifest" >&2; exit 1; }
+            jq -r '.config.digest, .layers[].digest' "$blobs/${manifest#sha256:}" | while read -r digest; do
+              test -s "$blobs/${digest#sha256:}" || { echo "The layout of run $RUN_ID lacks $digest" >&2; exit 1; }
+            done
+          done
+          (cd "$blobs" && for blob in *; do printf '%s  %s\n' "$blob" "$blob"; done) > "$RUNNER_TEMP/BLOB_SHA256SUMS"
+          (cd "$blobs" && sha256sum --check --strict "$RUNNER_TEMP/BLOB_SHA256SUMS")
+          printf 'Checked the image layout of run %s: index `%s`, as the release records name.\n' "$RUN_ID" "$INDEX" \
+            >> "$GITHUB_STEP_SUMMARY"
 
+  publish:
+    if: >-
+      github.repository == 'coworkerd/coworkerd' && (
+        (github.event_name == 'workflow_dispatch' && inputs.push &&
+         github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+        (github.event_name == 'release' &&
+         !github.event.release.draft &&
+         !github.event.release.prerelease &&
+         startsWith(github.event.release.tag_name, 'v'))
+      )
+    name: Publish multi-arch image to GHCR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+      RUN_ID: ${{ inputs.run }}
+      PUSH: true
+      IMAGE: ghcr.io/coworkerd/coworkerd
+      IMAGE_SOURCE: https://github.com/coworkerd/coworkerd
+    steps:
+      - *find-release
+      - *take-layout
+      - *check-layout
       - name: Push multi-arch image to GHCR and verify
-        if: env.PUSH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release.outputs.version }}
           IS_LATEST: ${{ steps.release.outputs.is_latest }}
-          INDEX_DIGEST: ${{ steps.oci.outputs.digest }}
+          INDEX_DIGEST: ${{ steps.take.outputs.index }}
         run: |
           set -euo pipefail
           oci_dir="$RUNNER_TEMP/oci"
@@ -220,10 +253,5 @@ jobs:
               echo "Pushed digest mismatch for $ref: expected $INDEX_DIGEST, got $pushed_digest" >&2
               exit 1
             fi
-            jq -e --arg source "$IMAGE_SOURCE" '
-              .mediaType == "application/vnd.oci.image.index.v1+json"
-              and .annotations["org.opencontainers.image.source"] == $source
-              and ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort) == ["linux/amd64", "linux/arm64"]
-            ' "$work/pushed-$tag.json" > /dev/null
             printf 'Published `%s` (`%s`).\n' "$ref" "$pushed_digest" >> "$GITHUB_STEP_SUMMARY"
           done
