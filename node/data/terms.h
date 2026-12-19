@@ -310,6 +310,7 @@ public:
   // closed and exposure evidence intact. Live siblings still require
   // publication. A resumed drain waits for the same proof.
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
+  virtual void openingSuccessor() {}
 };
 
 struct PartnerGrowth {

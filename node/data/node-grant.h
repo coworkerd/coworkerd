@@ -125,10 +125,12 @@ public:
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
 
+  enum class Purpose { SERVE, PUBLISH };
+
   // O1. Keep the candidate's original validator in the same shared
   // registry used by the writer and alarm loops. A truncated listing
   // cannot renew authority. A conclusive loss revokes paused work too.
-  kj::Promise<bool> currentOwner(const TermRecord& winner) const {
+  kj::Promise<bool> currentOwner(const TermRecord& winner, Purpose purpose = Purpose::SERVE) const {
     if (winner.shard != shard || winner.owner != local || !live()) co_return false;
     Term term{WRITE_GENERATION, winner.number};
     auto proof = node->revocations->begin(shard, term);
@@ -141,7 +143,7 @@ public:
       node->revocations->revokeTerm(shard, term);
       co_return false;
     }
-    co_return live() && !stopped(winner);
+    co_return live() && !stopped(winner, purpose);
   }
 
   kj::Promise<void> receipt(const TermRecord&, bool install) const;
@@ -261,7 +263,7 @@ private:
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
       std::function<void()> displaced = {}) const;
   bool canAcquire(const TermRecord&) const;
-  bool stopped(const TermRecord&) const;
+  bool stopped(const TermRecord&, Purpose = Purpose::SERVE) const;
   void rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom);
   kj::Promise<OpenedDatabase> joinOpening(NodeOpen request);
   kj::Promise<OpenedDatabase> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);

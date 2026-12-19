@@ -204,6 +204,8 @@ private:
       throw;
     }
     KJ_REQUIRE(authorized(), "owner lost during drain");
+  }
+  void openingSuccessor() override {
     if (progress) progress(PartnerBlocker::OPENING);
   }
 };

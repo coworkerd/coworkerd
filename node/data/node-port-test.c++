@@ -580,7 +580,10 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(kj::runCatchingExceptions([&] {
     NodePartners::bind(other, members, claim, links, worker, streams);
   }) != kj::none);
-  auto terms = other.terms(claim.checks());
+  // Observe both sides of the switch with the shared authority proofs.
+  auto observer = claim;
+  observer.candidate = registry->begin(scope, next);
+  auto terms = other.terms(observer.checks(registry->begin(scope, prior)));
   binding->refresh().wait(wait);
   KJ_REQUIRE(!binding->reportFor(db) && !terms.fenced(old));
   join("peer").wait(wait);
@@ -671,7 +674,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   locator.gate.fulfiller->fulfill();
   auto result = attempt.addBranch().wait(wait);
   KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 4 &&
-      worker.stops == 1 && worker.uploads == 6 && created == 1 && observed == 1);
+      worker.stops == 1 && worker.uploads == 3 && created == 1 && observed == 1, worker.uploads, dispatches, observed);
   // No refresh, I/O or connection event between adoption and this
   // inspection. The new binding must replay the complete four-member
   // view, even though its accepted proposal predates the last join.

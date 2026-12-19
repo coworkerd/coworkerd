@@ -716,6 +716,7 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
       return plan.partners == next.partners && plan.confirmations == next.confirmations;
     };
   }
+  owner.openingSuccessor();
   result.closedThrough = old.number;
   co_return co_await claim(store, next, std::move(result), view.members, nullptr, retry, std::move(check));
 }

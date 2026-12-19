@@ -797,12 +797,16 @@ bool NodeGrant::canAcquire(const TermRecord& proposal) const {
   return it == node->openings.end() || (!it->second->draining && it->second->winner == proposal);
 }
 
-bool NodeGrant::stopped(const TermRecord& proposal) const {
+bool NodeGrant::stopped(const TermRecord& proposal, Purpose purpose) const {
   auto it = node->openings.find({shard.namespaceId, shard.number});
+  if (purpose == Purpose::PUBLISH) {
+    auto end = node->ending.find({shard.namespaceId, shard.number});
+    if (end != node->ending.end() && end->second.pending) return true;
+  }
   if (it == node->openings.end()) return false;
   const auto& held = *it->second;
   return proposal.number < held.term.number ||
-      (proposal.number == held.term.number && (held.draining || proposal != held.winner));
+      (proposal.number == held.term.number && ((held.draining && purpose == Purpose::SERVE) || proposal != held.winner));
 }
 
 std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
@@ -1399,7 +1403,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     }
     hooks.latest = [access, held, term, authorized](Term target) -> kj::Promise<bool> {
       if (target != term || !authorized()) co_return false;
-      co_return co_await access->currentOwner(held->winner) && authorized();
+      co_return co_await access->currentOwner(held->winner, Purpose::PUBLISH) && authorized();
     };
     auto storage = std::make_shared<OwnerStorage>(OwnerStorage{std::move(local), std::move(io),
         std::move(budget), nullptr});
