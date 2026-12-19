@@ -94,6 +94,9 @@ public:
   Proof begin(const Shard&, Term);
   Proof hold(const Shard&, Term);
   bool valid(const Proof&, const Shard&, Term) const;
+  // Bind the first confirmed term validator to this candidate and all
+  // holders of its authority. Never advance it to a replacement object.
+  bool confirmValidator(const Proof&, std::string_view validator);
   size_t tracked() const;
 
   void revokeNamespaceDeleted(const std::string& namespaceId);

@@ -130,11 +130,11 @@ public:
   }
 
   void markOpenInBucket(const Shard& shard, uint64_t termNumber) {
-    objects[key(EpochKey{shard, termNumber, EpochKey::START})] = "OPEN";
+    objects[key(TermKey{shard, termNumber, TermKey::TERM})] = "OPEN";
   }
 
   bool isOpenInBucket(const Shard& shard, uint64_t termNumber) const {
-    const auto it = objects.find(key(EpochKey{shard, termNumber, EpochKey::START}));
+    const auto it = objects.find(key(TermKey{shard, termNumber, TermKey::TERM}));
     return it != objects.end() && it->second == "OPEN";
   }
 
@@ -1788,7 +1788,7 @@ void testExhaustiveInterleavings(kj::WaitScope& wait) {
                 // §§4.1, 6.3 steps 4–5, 11: Before uploading its held commits into the bucket,
                 // the partner FIRST writes its due-now hint `(t1, lastCommit, 0)` into the bucket;
                 // only then do its commits reach the bucket, followed by successor's markDue `(t2,0,0)`
-                // strictly BEFORE EpochKey::START (OPEN).
+                // strictly BEFORE TermKey::TERM (OPEN).
                 auto runPartnerAnswerAndUpload = [&](std::vector<Database> page,
                     const std::map<uint64_t, std::optional<uint64_t>>& partnerLog) {
                   KJ_REQUIRE(!store.isOpenInBucket(SHARD_A, 2), "partner upload & markDue must finish before OPEN");
@@ -2852,7 +2852,7 @@ private:
 
       // Item 12: Configurable cycle length (including 2 for A->B->A AND 1200 for
       // first repeat after 1,200 distinct tokens!) returning token 1 alongside a higher epoch!
-      if (injectLatestCycleLength > 0 && prefix == epochsPrefix(SHARD_A)) {
+      if (injectLatestCycleLength > 0 && prefix == termsPrefix(SHARD_A)) {
         ++latestCycleCalls;
         std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>"
             "<Name>coworkerd</Name><Prefix>" + prefix + "</Prefix>"
@@ -2867,7 +2867,7 @@ private:
           xml += "<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated>"
                  "<NextContinuationToken>tok-" + std::to_string(step + 1) + "</NextContinuationToken>";
         } else {
-          const auto higher = key(EpochKey{SHARD_A, 99, EpochKey::TERM});
+          const auto higher = key(TermKey{SHARD_A, 99, TermKey::TERM});
           xml += "<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated>"
                  "<NextContinuationToken>tok-1</NextContinuationToken>"
                  "<Contents><Key>" + higher + "</Key>"
@@ -3528,7 +3528,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     KJ_REQUIRE(!hintStore->probeCandidateLatest(SHARD_A, t2).wait(wait));
     KJ_REQUIRE(!mainRevocations->isRevoked(SHARD_A, t2),
         "absent-term candidate probe must not permanently revoke term 2");
-    s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::TERM})] = FORMAT_BODY;
+    s3.objects[key(TermKey{SHARD_A, 2, TermKey::TERM})] = FORMAT_BODY;
     {
       FakeAlarmSource probeSource;
       probeSource.shard = SHARD_A;
@@ -3544,7 +3544,6 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
             co_return TermOwner{"node-a", 1};
           }).wait(wait));
       KJ_REQUIRE(s3.objects.contains(key(locator)));
-      s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::START})] = FORMAT_BODY;
       KJ_REQUIRE(hintStore->latest(SHARD_A, t2).wait(wait));
       probeSource.nowUnixMs = 1500;
       probeSource.dbs[OBJ_1] = AuthoritativeDb::synced(1, 1000, true, /*autoUploadOnFire=*/true);
@@ -3574,8 +3573,11 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       leaseAlive = true;
     }
 
-    // Higher term 3 superseding term 2 DOES permanently revoke term 2 in mainRevocations!
-    s3.objects[key(EpochKey{SHARD_A, 3, EpochKey::TERM})] = FORMAT_BODY;
+    // The end alone revokes authority before a successor exists.
+    s3.objects[key(TermKey{SHARD_A, 2, TermKey::END})] = "unreadable";
+    KJ_REQUIRE(!hintStore->latest(SHARD_A, t2).wait(wait));
+    KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t2));
+    s3.objects[key(TermKey{SHARD_A, 3, TermKey::TERM})] = FORMAT_BODY;
     KJ_REQUIRE(!hintStore->latest(SHARD_A, t2).wait(wait));
     KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t2),
         "observing higher term 3 must permanently revoke superseded term 2");
@@ -3583,16 +3585,15 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 
     // Item 26 (b): Direct `latest()` on an acquired term whose `.deleted` mark is created
     // and term removed RIGHT BETWEEN the `.deleted` GET (sees no mark) and the own-term
-    // HEAD (sees no term) MUST revoke the term on the shared registry (§10), stopping a
+    // LIST (sees no term) MUST revoke the term on the shared registry (§10), stopping a
     // paused dispatch for that acquired term!
     {
       const Term t4{WRITE_GENERATION, 4};
       auto store26 = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY,
           [&]() { return leaseAlive; }, SHARD_COUNT);
-      const std::string t4TermKey = key(EpochKey{SHARD_A, 4, EpochKey::TERM});
+      const std::string t4TermKey = key(TermKey{SHARD_A, 4, TermKey::TERM});
       const std::string nsDelKey = state::key(state::NamespaceKey{NS_A, true});
       s3.objects[t4TermKey] = FORMAT_BODY;
-      s3.objects[key(EpochKey{SHARD_A, 4, EpochKey::START})] = FORMAT_BODY;
       store26->createOnce(AlarmHint{SHARD_A, OBJ_1, t4, 1, 100}).wait(wait);
 
       FakeAlarmSource src26;
@@ -3623,22 +3624,23 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       entered.promise.wait(wait);
       KJ_REQUIRE(src26.heldReads.size() == 1 && src26.dbs[OBJ_1].firedCount == 0);
 
-      // Direct latest(): GET sees NO `.deleted`; right before the HEAD
+      // Direct latest(): GET sees NO `.deleted`; right before the LIST
       // (own term), control plane plants `.deleted` AND removes term 4!
       bool sawDeletedGet = false;
       bool deletedAndRemovedTerm = false;
       s3.onBeforeGet = [&](const std::string& name) {
         if (name == nsDelKey) sawDeletedGet = true;
       };
-      s3.onBeforeHead = [&](const std::string& headKey) {
-        if (sawDeletedGet && !deletedAndRemovedTerm && headKey == t4TermKey) {
+      s3.rejectList = [&](const std::string&) {
+        if (sawDeletedGet && !deletedAndRemovedTerm) {
           deletedAndRemovedTerm = true;
           s3.objects[nsDelKey] = FORMAT_BODY;
           s3.objects.erase(t4TermKey);
         }
+        return false;
       };
       KJ_REQUIRE(!store26->latest(SHARD_A, t4).wait(wait));
-      s3.onBeforeHead = nullptr;
+      s3.rejectList = nullptr;
       s3.onBeforeGet = nullptr;
       KJ_REQUIRE(sawDeletedGet && deletedAndRemovedTerm);
       KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t4),
@@ -3660,7 +3662,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     {
       const Term t3{WRITE_GENERATION, 3};
       hintStore->createOnce(AlarmHint{SHARD_A, OBJ_2, t3, 1, 100}).wait(wait);
-      s3.objects.erase(key(EpochKey{SHARD_A, 3, EpochKey::TERM}));
+      s3.objects.erase(key(TermKey{SHARD_A, 3, TermKey::TERM}));
       FakeAlarmSource vanishedSrc;
       vanishedSrc.shard = SHARD_A;
       vanishedSrc.ownedTerm = t3;
@@ -3687,8 +3689,8 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       auto adapterB = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseB; },
           SHARD_COUNT);
       const Term t1{WRITE_GENERATION, 1};
-      s3.objects[key(EpochKey{SHARD_A, 1, EpochKey::TERM})] = FORMAT_BODY;
-      s3.objects[key(EpochKey{SHARD_A2, 1, EpochKey::TERM})] = FORMAT_BODY;
+      s3.objects[key(TermKey{SHARD_A, 1, TermKey::TERM})] = FORMAT_BODY;
+      s3.objects[key(TermKey{SHARD_A2, 1, TermKey::TERM})] = FORMAT_BODY;
       adapterA->createOnce(AlarmHint{SHARD_A, OBJ_1, t1, 0, 0}).wait(wait);
       adapterA->createOnce(AlarmHint{SHARD_A, OBJ_2, t1, 0, 0}).wait(wait);
       adapterB->createOnce(AlarmHint{SHARD_A2, OBJ_SHARD_A2, t1, 0, 0}).wait(wait);

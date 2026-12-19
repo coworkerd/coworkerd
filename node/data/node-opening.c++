@@ -204,18 +204,14 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
         state::formatOnlyBody(format), current, record.shards);
     auto winner = [&](Shard scope, Term term) -> kj::Promise<std::optional<TermOwner>> {
       KJ_REQUIRE(source.stillOwner(scope, term), "expired locator owner");
-      auto value = co_await objects.get(key(EpochKey{scope, term.number, EpochKey::TERM}));
+      auto value = co_await objects.get(key(TermKey{scope, term.number, TermKey::TERM}));
       KJ_REQUIRE(source.stillOwner(scope, term) && value.status == 200 &&
           value.bytes == encodeTerm(proposal, format), "unverified locator owner");
       co_return TermOwner{proposal.owner.nodeId, proposal.owner.nodeEpoch};
     };
     KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, winner),
         "failed to confirm winning locator");
-    if (proposal.partners.empty()) {
-      OwnerIndexJob start{local, node->peers.ticket(local), record, proposal, {}, format, OwnerIndexJob::PROPOSE};
-      co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(start)));
-      KJ_REQUIRE(current(), "lost candidate before OPEN");
-    }
+    KJ_REQUIRE(co_await currentOwner(proposal) && current(), "lost candidate during locator publication");
     co_return clue;
   };
 }
@@ -451,12 +447,8 @@ kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) 
   auto slot = std::make_shared<FirstRoot>(held, db);
   auto measured = co_await measureDatabase({db, term, 4096, slot, {}, {}});
   auto admitted = [&] { return current() && held->cuts.answeredCut(db) == measured.cut; };
-  auto store = terms({.live = admitted});
   auto confirm = [&]() -> kj::Promise<void> {
-    KJ_REQUIRE(admitted() && !co_await store.declaredLost(local.nodeId) &&
-        co_await store.start(shard, term.number) == Start::OPEN &&
-        !(co_await store.release(shard, term.number)) &&
-        co_await store.latest(shard) == held->winner && co_await restore->confirm() && admitted(),
+    KJ_REQUIRE(admitted() && co_await currentOwner(held->winner) && co_await restore->confirm() && admitted(),
         "restore term or reservation changed");
   };
   auto release = [&]() -> kj::Promise<void> {
@@ -464,19 +456,12 @@ kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) 
     // admitted under this grant. Fence before sending the release.
     co_await confirm();
     KJ_REQUIRE(admitted() && held->writers.empty() && held->owners.empty());
-    auto name = key(EpochKey{shard, term.number, EpochKey::RELEASED});
-    auto bytes = encodeRelease({shard, term.number, local}, node->peers.bucket().format);
+    auto& dispatch = node->ending[{shard.namespaceId, shard.number}];
     node->fenceOpening(shard, term.number);
-    KJ_REQUIRE(live(), "lost owner before restore release");
-    try {
-      auto result = co_await objects.createOnce(name, bytes);
-      requireStorage(result.created || result.status == 409 || result.status == 412,
-          "restore release refused");
-    } catch (const kj::Exception& e) {
-      if (!isWriteOutcomeUnknown(e)) throw;
-    }
-    auto result = co_await objects.get(name);
-    requireStorage(result.status == 200 && result.bytes == bytes, "restore release unconfirmed");
+    auto store = terms({});
+    auto tip = co_await store.endTerm(held->winner, EndMark::RELEASED, dispatch, true);
+    EndMark expected{shard, term.number, local, EndMark::RELEASED};
+    KJ_REQUIRE(!tip.damaged && tip.end == expected, "restore release unconfirmed");
   };
   std::shared_ptr<RestoreDestination> destination;
   auto open = [&](RestoreCall call, RestoreIO::Reservation reservation) {
@@ -1074,11 +1059,7 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
       handle->database.object == db.object && handle->database.number > db.number &&
       handle->binding && handle->binding->parent == db.number &&
       record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
-  auto store = terms({.live = current});
-  co_await store.checkMarker();
-  KJ_REQUIRE(co_await store.active(shard) && co_await store.start(shard, term.number) == Start::OPEN &&
-      !co_await store.release(shard, term.number) && co_await store.latest(shard) == held->winner &&
-      current(), "expired facet owner");
+  KJ_REQUIRE(co_await currentOwner(held->winner) && current(), "expired facet owner");
   FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), current);
   auto number = co_await registry.resolve(*handle->binding, FacetAccess::LOOKUP);
   KJ_REQUIRE(number == handle->database && current(), "changed facet registration");
@@ -1231,11 +1212,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
         node->dispatch.alarm(*owner, shard, term, db.object, record.tenantId);
   };
   auto latest = [&](Term expected) -> kj::Promise<bool> {
-    if (expected != term || !alive() || !co_await termsStore.active(shard)) co_return false;
-    if (co_await termsStore.declaredLost(local.nodeId)) co_return false;
-    if (co_await termsStore.start(shard, term.number) != Start::OPEN ||
-        co_await termsStore.release(shard, term.number) ||
-        co_await termsStore.latest(shard) != held->winner) co_return false;
+    if (expected != term || !alive() || !co_await currentOwner(held->winner)) co_return false;
     if (restore) co_return co_await restore->confirm() && admitted();
     auto resolved = co_await node->dispatch.resolve(shard.namespaceId);
     auto current = std::get_if<catalog::NamespaceOwner>(&resolved);
@@ -1410,12 +1387,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     }
     hooks.latest = [access, held, term, authorized](Term target) -> kj::Promise<bool> {
       if (target != term || !authorized()) co_return false;
-      auto store = access->terms({.live = authorized});
-      auto& shard = access->shard;
-      if (!co_await store.active(shard) || co_await store.declaredLost(access->local.nodeId)) co_return false;
-      if (co_await store.start(shard, term.number) != Start::OPEN ||
-          co_await store.release(shard, term.number)) co_return false;
-      co_return co_await store.latest(shard) == held->winner && authorized();
+      co_return co_await access->currentOwner(held->winner) && authorized();
     };
     auto storage = std::make_shared<OwnerStorage>(OwnerStorage{std::move(local), std::move(io),
         std::move(budget), nullptr});

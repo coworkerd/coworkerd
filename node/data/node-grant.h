@@ -91,6 +91,11 @@ public:
       return receipt(term, install);
     };
     checks.retirements = node->retirements;
+    checks.observed = [this](const TermTip& tip) {
+      using Chain = ShardWaitTracker::Chain;
+      if (node->waits) node->waits->observeChain(shard, tip.damaged ? Chain::DAMAGED :
+          tip.exhausted() ? Chain::EXHAUSTED : Chain::HEALTHY);
+    };
     if (!checks.retired) {
       checks.retired = [this](std::string id) -> kj::Promise<bool> {
         co_return (co_await readRetirement(objects, std::move(id), node->peers.bucket().format)).has_value();
@@ -116,6 +121,25 @@ public:
       return node->dispatch.createTerm(shard, record.tenantId, std::move(attempt));
     };
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
+  }
+
+  // O1. Keep the candidate's original validator in the same shared
+  // registry used by the writer and alarm loops. A truncated listing
+  // cannot renew authority. A conclusive loss revokes paused work too.
+  kj::Promise<bool> currentOwner(const TermRecord& winner) const {
+    if (winner.shard != shard || winner.owner != local || !live()) co_return false;
+    Term term{WRITE_GENERATION, winner.number};
+    auto proof = node->revocations->begin(shard, term);
+    auto store = terms({});
+    co_await store.checkMarker();
+    if (!co_await store.active(shard) || co_await store.declaredLost(local.nodeId)) co_return false;
+    auto chain = co_await listTerms(objects, shard, winner.number);
+    if (!currentTerm(chain, winner.number, chain.validator) ||
+        !node->revocations->confirmValidator(proof, chain.validator)) {
+      node->revocations->revokeTerm(shard, term);
+      co_return false;
+    }
+    co_return live() && !stopped(winner);
   }
 
   kj::Promise<void> receipt(const TermRecord&, bool install) const;

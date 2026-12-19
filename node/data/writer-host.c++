@@ -1200,12 +1200,7 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         }
         auto grant = co_await control.shards.dataGrant(term.shard);
         if (!current() || grant->registration() != opening->space) co_return false;
-        auto store = grant->terms({.live = current});
-        co_await store.checkMarker();
-        if (!co_await store.active(term.shard) ||
-            co_await store.start(term.shard, term.number) != data::Start::OPEN ||
-            co_await store.release(term.shard, term.number)) co_return false;
-        co_return co_await store.latest(term.shard) == term && current();
+        co_return co_await grant->currentOwner(term) && current();
       }, std::move(input));
     }, [this](data::WriterHost::Opening input, data::Database db) {
       return end.ask<data::DatabaseSize>(shared.toControl,

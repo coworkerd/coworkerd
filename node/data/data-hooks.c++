@@ -113,22 +113,17 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   checks.live = current;
   auto store = grant->terms(std::move(checks));
   co_await store.checkMarker();
-  auto term = co_await store.latest(shard);
-  // A delayed coverage notice names its own immutable term. It cannot
-  // cover the new owner's stream. Only the current OPEN may append.
-  if (input.notice && term && term->number > pos.term.number) {
-    term = co_await store.previous(shard, pos.term.number + 1);
-  }
-  KJ_REQUIRE(term.has_value() && term->shard == shard && term->number == pos.term.number &&
-      term->owner.nodeId == id && term->owner.nodeEpoch == input.sender.epoch &&
-      term->instance == input.instance && std::ranges::find(term->partners, local.nodeId) != term->partners.end(),
+  // A coverage notice is bound to its original immutable term. Only
+  // appends need to prove that the term is still current.
+  auto term = co_await store.record(shard, pos.term.number);
+  KJ_REQUIRE(term.owner.nodeId == id && term.owner.nodeEpoch == input.sender.epoch &&
+      term.instance == input.instance && std::ranges::find(term.partners, local.nodeId) != term.partners.end(),
       "unrelated partner term");
-  KJ_REQUIRE((co_await store.start(shard, pos.term.number)) == Start::OPEN &&
-      !(co_await store.declaredLost(id)) && !(co_await store.declaredLost(local.nodeId)) &&
+  KJ_REQUIRE(!(co_await store.declaredLost(id)) && !(co_await store.declaredLost(local.nodeId)) &&
       (co_await store.active(shard)), "unavailable partner term");
   if (!input.notice) {
-    KJ_REQUIRE(!(co_await store.release(shard, pos.term.number)) && (co_await store.latest(shard)) == term,
-        "superseded partner term");
+    auto tip = co_await store.tip(shard);
+    KJ_REQUIRE(!tip.damaged && !tip.end && tip.term == term, "superseded partner term");
   }
   KJ_REQUIRE(current() && grant->live(), "expired partner delivery");
   co_return PartnerAuthority{input.start, grant->registration(), node->revocations};
