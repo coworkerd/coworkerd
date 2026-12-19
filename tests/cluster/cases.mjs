@@ -9,6 +9,8 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { changePartners, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
+import { ownership, transition } from './ownership-chain.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
@@ -4148,6 +4150,7 @@ async function durableTakeover(cluster, platformTenant) {
   const concurrency = 16;
   const warm = Promise.withResolvers();
   const acknowledged = new Set();
+  const refused = new Set();
   let sent = 0;
   let pending = 0;
   let interrupted = 0;
@@ -4167,6 +4170,9 @@ async function durableTakeover(cluster, platformTenant) {
           --pending;
         }
         if (killing && (!response || response.status >= 500)) {
+          // An interrupted reply after dispatch is indeterminate, even on
+          // HTTP 503. Only an explicit pre-dispatch refusal proves absence.
+          if (response?.text?.startsWith('{') && JSON.parse(response.text).dispatched === false) refused.add(id);
           ++interrupted;
           writing = false;
           return;
@@ -4226,6 +4232,13 @@ async function durableTakeover(cluster, platformTenant) {
     assert.ok(owner && !owner.released && owner.nodeId !== original.nodeId && cluster.nodes.includes(owner.nodeId));
     assert.ok(BigInt(owner.epoch) > BigInt(original.epoch));
   });
+  for (const id of refused) assert.ok(!stored.has(id), 'stored a refused write ' + id);
+  const { namespaceId } = await namespace();
+  const { chain } = await ownership(cluster, namespaceId, original.shard);
+  const { old, end, next } = transition(chain, original, 'taken');
+  assert.ok(old.partners.length);
+  assert.notEqual(end.nodeId, old.nodeId);
+  assert.equal(next.nodeId, end.nodeId);
 }
 
 async function threadedPlatformDefinition(cluster) {
@@ -6667,7 +6680,19 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'tri
 export const webSocketCases = { 'websocket-admission': webSocketAdmission };
 export const webSocketAdmissionAccounting = cluster => webSocketAdmission(cluster, { handshakesOnly: true });
 
+const ownershipOptions = {
+  nodes: ['node-1', 'node-2', 'node-3'], membership: shortLeaseMembership, holdPeerAcks: false,
+};
+
 export const durableGatedCases = {
+  'durable-rolling-release': { test: rollingRelease, ...ownershipOptions },
+  'durable-change-partners': {
+    test: changePartners, ...ownershipOptions,
+    // With two partners and one confirmation a single stop is dispensable.
+    configureNode: () => ({ durableObjects: { peers: 1 } }),
+  },
+  'durable-sole-return': { test: soleReturn, ...ownershipOptions },
+  'durable-old-directory': { test: oldDirectory, ...ownershipOptions },
   // Both variants create budget-lifetime, but only the first changes its D1 limit.
   'invocation-budget-lifetime': { test: cluster => invocationBudgetLifetime(cluster, true), budgetLifetime },
   'invocation-budget-threaded-background': {

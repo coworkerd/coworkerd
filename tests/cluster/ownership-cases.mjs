@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { ownership, transition } from './ownership-chain.mjs';
+
+async function fixture(cluster) {
+  const tenant = await cluster.tenant('ownership');
+  await cluster.deploy(tenant, 'worker', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Ledger extends DurableObject {
+      instance = crypto.randomUUID();
+      async fetch(request) {
+        if (request.method === 'POST') await this.ctx.storage.put('value', await request.json());
+        return Response.json({ instance: this.instance, value: await this.ctx.storage.get('value') });
+      }
+    }
+    export default { fetch(request, env) { return env.LEDGER.getByName('one').fetch(request); } };
+  `, { wrangler: {
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Ledger'] }],
+    durable_objects: { bindings: [{ name: 'LEDGER', class_name: 'Ledger' }] },
+  } });
+  const view = () => cluster.api(`${tenant.path}/workers/worker/namespaces/Ledger`, { token: tenant.token });
+  const call = (node, value) => request(cluster.urls[node], '/' + tenant.name + '/worker', {
+    timeout: 30000, ...(value && { method: 'POST', body: value }),
+  });
+  const read = async node => {
+    const result = json(await call(node), 200, 'read through ' + node);
+    assert.equal(result.value, 'original');
+    return result.instance;
+  };
+  const open = async node => {
+    const instance = await eventually('open ledger', async () => {
+      const first = json(await call(node, 'original'), 200, 'write ledger');
+      assert.equal(first.value, 'original');
+      return first.instance;
+    });
+    const { namespaceId, owners } = await view();
+    assert.equal(owners.length, 1);
+    const [owner] = owners;
+    const listing = () => ownership(cluster, namespaceId, owner.shard);
+    return { owner, instance, listing };
+  };
+  return { read, call, open, view };
+}
+
+const stop = (cluster, ...nodes) => cluster.compose(['stop', '--timeout', '45', ...nodes], { timeout: 75000 });
+async function start(cluster, ...nodes) {
+  await cluster.compose(['start', ...nodes]);
+  for (const node of nodes) await cluster.refreshUrl(node);
+}
+
+export async function rollingRelease(cluster) {
+  const { open, read, view } = await fixture(cluster);
+  const { owner, listing } = await open(cluster.nodes[0]);
+  const order = [owner.nodeId, ...cluster.nodes.filter(id => id !== owner.nodeId)];
+  for (const node of order) {
+    const ingress = cluster.nodes.find(id => id !== node);
+    let rolling = true;
+    let answered = 0;
+    const restart = (async () => {
+      await stop(cluster, node);
+      await start(cluster, node);
+      await waitForDurableMembership(cluster);
+    })().finally(() => { rolling = false; });
+    const traffic = (async () => {
+      do {
+        await read(ingress);
+        ++answered;
+        await delay(50);
+      } while (rolling);
+    })();
+    // No retries on the traffic path. Finish both jobs before teardown.
+    for (const result of await Promise.allSettled([restart, traffic])) {
+      if (result.status === 'rejected') throw result.reason;
+    }
+    assert.ok(answered > 0);
+    console.log('rolling', node, 'answered', answered);
+  }
+  assert.equal((await view()).owners.length, 1);
+  const { chain } = await listing();
+  const { old, next } = transition(chain, owner, 'released');
+  assert.ok(old.partners.length);
+  assert.notEqual(next.nodeId, old.nodeId);
+  assert.ok(!chain.some(record => record.kind === 'taken'));
+}
+
+export async function changePartners(cluster) {
+  const { open, read, view } = await fixture(cluster);
+  const { owner, instance, listing } = await open(cluster.nodes[0]);
+  const before = await listing();
+  assert.equal(before.cuts.length, 1);
+  const [partner] = before.chain.at(-1).partners;
+  assert.ok(partner);
+  await stop(cluster, partner);
+  await eventually('same owner changes partners', async () => {
+    const [current] = (await view()).owners;
+    assert.equal(current.nodeId, owner.nodeId);
+    assert.ok(!current.released && Number(current.epoch) > Number(owner.epoch));
+  }, { timeout: 90000 });
+  assert.equal(await read(owner.nodeId), instance, 'object evicted during continuation');
+  const { chain, cuts } = await listing();
+  const { old, next } = transition(chain, owner, 'continued');
+  assert.equal(next.nodeId, old.nodeId);
+  assert.equal(next.nodeEpoch, old.nodeEpoch);
+  assert.ok(!next.partners.includes(partner));
+  assert.deepEqual(cuts, before.cuts, 'second cut on warm continuation');
+}
+
+export async function soleReturn(cluster) {
+  const { open, read, call } = await fixture(cluster);
+  const [node, ...others] = cluster.nodes;
+  await stop(cluster, ...others);
+  await eventually('only the sole holder remains', async () => {
+    const { membership } = await cluster.state(node);
+    assert.deepEqual(membership.members.map(member => member.nodeId), [node]);
+  }, { timeout: 60000 });
+  const { owner, listing } = await open(node);
+  const before = await listing();
+  assert.deepEqual(before.chain.at(-1).partners, []);
+  await cluster.compose(['kill', '-s', 'SIGKILL', node]);
+  await start(cluster, ...others);
+  for (const peer of others) {
+    await eventually('sole holder absent at ' + peer, async () => {
+      const { membership } = await cluster.state(peer);
+      assert.ok(!membership.members.some(member => member.nodeId === node));
+    }, { timeout: 60000 });
+    const reply = json(await call(peer, 'refused'), 503, 'sole holder absent');
+    assert.equal(reply.code, 'DO_SHARD_WAITING');
+  }
+  assert.deepEqual(await listing(), before);
+  await start(cluster, node);
+  await waitForDurableMembership(cluster);
+  await eventually('sole holder serves its original value', () => read(others[0]));
+  const { chain } = await listing();
+  const { old, end, next } = transition(chain, owner, 'continued');
+  assert.equal(next.nodeId, node);
+  assert.ok(BigInt(end.nodeEpoch) > BigInt(old.nodeEpoch));
+}
+
+export async function oldDirectory(cluster) {
+  const { open } = await fixture(cluster);
+  const { listing } = await open(cluster.nodes[0]);
+  // The only format-1 binding used at startup is the old cluster's 32-byte
+  // identifier. Give a disposable process its own directory and config.
+  const old = randomBytes(16).toString('hex');
+  const output = await cluster.compose(['run', '--rm', '--no-deps', '-T', '--entrypoint', '/bin/sh',
+    cluster.nodes[0], '-ec', `
+      mkdir /tmp/old
+      printf %s ${old} >/tmp/old/cluster-id
+      sed 's|"/var/lib/coworkerd"|"/tmp/old"|g' "$COWORKERD_CONFIG" >/tmp/old.json
+      if coworkerd --config /tmp/old.json 2>&1; then exit 1; fi
+      test "$(cat /tmp/old/cluster-id)" = ${old}
+    `]);
+  assert.match(output, /node data directory belongs to another cluster/);
+  assert.doesNotMatch(output, /\[server\] ready/);
+  await listing();
+}
