@@ -1243,6 +1243,7 @@ struct Transfer {
   Transfer() {
     store.listed = 1;
     store.current = {next.owner};
+    store.bucket[key(TermKey{shard, 1, TermKey::TERM})] = codec.encodeTerm(old);
     store.bucket[name(1)] = codec.encodeTerm(old);
     store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
     store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
@@ -1257,53 +1258,32 @@ struct Transfer {
 };
 
 void finishAuthority(kj::WaitScope& wait) {
-  for (auto fault: {"none", "instance", "epoch", "stranger", "old-void", "released", "later",
-                    "missing-start", "inactive", "generation", "skipped-open", "retired", "changed",
-                    "void-candidate", "released-candidate"}) {
+  for (std::string_view kind: {"none", "other-sender", "stranger", "missing-end", "inactive",
+                              "generation", "retired", "later", "malformed-end", "withdrawn"}) {
     Transfer f;
-    f.successor();
     auto terms = f.store.terms(f.codec);
-    auto kind = std::string_view(fault);
-    FinishRequest proof{shard, {1, 1}, {1, 2}, f.next.owner, f.next.instance, self.nodeId};
-    if (kind == "instance") proof.instance += 'x';
-    if (kind == "epoch") ++proof.sender.nodeEpoch;
+    auto end = key(TermKey{shard, 1, TermKey::END});
+    f.store.bucket[end] = f.codec.encodeEnd({shard, 1, f.next.owner, EndMark::TAKEN});
+    FinishRequest proof{shard, {1, 1}, f.next.owner, f.next.instance, self.nodeId};
+    if (kind == "other-sender") {
+      proof.sender = {"unrelated", 100};
+      proof.instance = "other";
+    }
     if (kind == "stranger") proof.partner = "foreign";
-    if (kind == "old-void") f.store.bucket[name(1, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
-    if (kind == "released") f.store.bucket[name(1, EpochKey::RELEASED)] =
-        encodeRelease({shard, 1, f.old.owner}, f.bucket.format);
-    if (kind == "void-candidate") f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
-    if (kind == "released-candidate") f.store.bucket[name(2, EpochKey::RELEASED)] =
-        encodeRelease({shard, 2, f.next.owner}, f.bucket.format);
-    if (kind == "missing-start") f.store.bucket.erase(name(1, EpochKey::START));
+    if (kind == "missing-end") f.store.bucket.erase(end);
+    if (kind == "malformed-end") f.store.bucket[end] = "invalid";
     if (kind == "inactive") f.store.active = false;
-    if (kind == "generation") ++proof.successor.generation;
+    if (kind == "generation") ++proof.previous.generation;
     if (kind == "retired") {
-      f.old.partners = {proof.partner = "retired"};
-      f.store.bucket[name(1)] = f.codec.encodeTerm(f.old);
+      f.store.retired = [](std::string) -> kj::Promise<bool> { return true; };
+      rejected(proof.verify(terms), wait);
+      expect(f.store.retirements.seen(self.nodeId), "local retirement did not fence the partner");
+      continue;
     }
-    if (kind == "later" || kind == "skipped-open") {
-      auto latest = f.next;
-      latest.number = 3;
-      latest.previousTerm = 2;
-      latest.previousOwner = f.next.owner;
-      f.store.bucket[name(3)] = f.codec.encodeTerm(latest);
-      f.store.listed = 3;
-      if (kind == "skipped-open") {
-        proof.successor.number = 3;
-        f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
-        expect(proof.verify(terms).wait(wait), "failed to step across VOID");
-        f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::OPEN);
-      }
-    }
-    if (kind == "changed") {
-      f.store.duringCheck = [&] {
-        if (f.store.checks == 2) {
-          f.next.nonce.assign(32, 'f');
-          f.successor();
-        }
-      };
-    }
-    expect(proof.verify(terms).wait(wait) == (kind == "none"), "wrong finish authority");
+    if (kind == "later") f.store.bucket[key(TermKey{shard, 2, TermKey::TERM})] = f.codec.encodeTerm(f.next);
+    if (kind == "withdrawn") f.store.duringCheck = [&] { f.store.active = f.store.checks == 1; };
+    bool allowed = kind == "none" || kind == "other-sender" || kind == "later" || kind == "malformed-end";
+    expect(proof.verify(terms).wait(wait) == allowed && !f.store.membershipReads, "wrong finish authority");
   }
 }
 
@@ -1325,7 +1305,7 @@ void interruptedFinish(kj::WaitScope& wait) {
         asked = true;
         KJ_REQUIRE(proof.sender == f.next.owner && proof.partner == self.nodeId &&
             proof.instance == f.next.instance && proof.shard == shard &&
-            proof.previous == disk.epoch && proof.successor.number == f.next.number);
+            proof.previous == disk.epoch);
         co_await gate.promise;
         co_return kind != "refused";
       }, {}, {}};
@@ -1355,10 +1335,8 @@ void interruptedFinish(kj::WaitScope& wait) {
       output.setShard(shard.number);
     };
     setScope(request.initPrevious());
-    setScope(request.initSuccessor());
     request.getPrevious().setTerm(1);
-    request.getSuccessor().setTerm(2);
-    if (kind == "shard") request.getSuccessor().setShard(4);
+    if (kind == "shard") request.getPrevious().setNamespaceId("malformed");
     auto reply = call.send().then([](auto response) { return response.getResult().isFinished(); });
     if (kind == "destination" || kind == "shard") {
       rejected(kj::mv(reply), wait);
@@ -1386,7 +1364,7 @@ void partnerProcess(int owner, int candidate) {
   auto first = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(owner));
   auto second = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(candidate));
   Transfer f;
-  f.successor();
+  f.store.bucket[key(TermKey{shard, 1, TermKey::END})] = f.codec.encodeEnd({shard, 1, f.next.owner, EndMark::TAKEN});
   auto terms = f.store.terms(f.codec);
   FinishDisk disk;
   disk.includeFacet = true;

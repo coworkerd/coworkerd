@@ -98,12 +98,10 @@ struct Service final: rpc::DataPeer::Server {
         from.getDestinationEpoch() == other.nodeEpoch && from.getInstance() == "left" &&
         from.getClusterId() == bucket.clusterId.c_str());
     auto call = params.getRequest();
-    auto old = call.getPrevious(), next = call.getSuccessor();
-    for (auto scope: {old, next}) {
-      KJ_REQUIRE(scope.getNamespaceId() == shard.namespaceId.c_str() && scope.getShard() == shard.number &&
-          scope.getGeneration() == WRITE_GENERATION);
-    }
-    KJ_REQUIRE(old.getTerm() == previous.number && next.getTerm() == term.number);
+    auto old = call.getPrevious();
+    KJ_REQUIRE(old.getNamespaceId() == shard.namespaceId.c_str() && old.getShard() == shard.number &&
+        old.getGeneration() == WRITE_GENERATION);
+    KJ_REQUIRE(old.getTerm() == previous.number);
     auto raw = call.getCursor().asChars();
     std::string incoming;
     if (raw.size()) incoming.assign(raw.begin(), raw.size());

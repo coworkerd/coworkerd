@@ -2543,7 +2543,7 @@ struct Holder final: kj::HttpService {
       auto& count = owner.pages;
       KJ_REQUIRE(request.shard == scope && request.partner == holder.nodeId &&
           request.sender == self && request.instance == "one" && cursor.empty() == !count);
-      if (request.successor.number == 2 && owner.withdrawing()) {
+      if (request.previous.number == 1 && owner.withdrawing()) {
         // The sender was current when the term reader ran. Withdraw it
         // during LOG's last round trip to CONTROL, just before acceptance.
         owner.beforeCheck = [this] {
@@ -2595,7 +2595,7 @@ struct Holder final: kj::HttpService {
       "one", {2, 2}, 1, [] { return true; }, {}, {},
       [this](FinishRequest proof) -> kj::Promise<bool> {
         KJ_REQUIRE(proof.sender == self && proof.partner == holder.nodeId);
-        if (proof.successor.number == 3) ++denied;
+        if (proof.previous.number == 2) ++denied;
         return true;
       }, {}, [] {}};
     auto receiver = kj::heap<Receiver>(*this, std::move(connection));

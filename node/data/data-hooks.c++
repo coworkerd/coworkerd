@@ -69,12 +69,11 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   TermChecks checks;
   checks.live = [&] { return current() && !registry->isNamespaceDeleted(request.shard.namespaceId); };
   auto store = grant->terms(std::move(checks));
-  co_await store.checkMarker();
   KJ_REQUIRE((co_await request.verify(store)) && current(), "unverified finish candidate");
   // A partner binds this particular registration and journal. It does
   // not adopt the successor's shard or pin the tenant on its behalf.
   LocalFinish job{{start, grant->record, registry, input.remote}, input.instance, request.shard, request.previous,
-      request.successor, std::move(input.cursor), input.limit, {},
+      {WRITE_GENERATION, request.previous.number + 1}, std::move(input.cursor), input.limit, {},
       LocalFinish::Origin{input.registrations, input.socket}};
   auto page = co_await node.port.finishLocal(std::move(job));
   KJ_REQUIRE(current() && grant->live(), "expired partner connection");

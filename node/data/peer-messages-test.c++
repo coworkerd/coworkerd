@@ -124,13 +124,11 @@ int main() {
     identify(call.initSender());
     auto request = call.initRequest();
     setTerm(request.initPrevious(), 17);
-    setTerm(request.initSuccessor(), 20);
     request.initCursor(1)[0] = 42;
   }, [](auto call) {
     checkSender(call.getSender());
     auto request = call.getRequest();
     checkTerm(request.getPrevious(), 17);
-    checkTerm(request.getSuccessor(), 20);
     KJ_REQUIRE(request.getCursor()[0] == 42);
   });
   roundTrip<rpc::DataPeer::FinishTermResults>([](auto reply) {

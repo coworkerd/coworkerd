@@ -224,6 +224,14 @@ public:
     co_return result;
   }
 
+  kj::Promise<TermRecord> record(Shard scope, uint64_t number) {
+    requireScope(scope);
+    auto bytes = co_await read(key(TermKey{scope, number, TermKey::TERM}));
+    auto value = codecs.decodeTerm(bytes);
+    KJ_REQUIRE(value.has_value() && value->number == number && value->shard == scope, "invalid term identity");
+    co_return std::move(*value);
+  }
+
   // P2 and O1: any bytes fence N, even when they cannot justify handover.
   kj::Promise<bool> ended(Shard scope, uint64_t number) {
     requireScope(scope);
