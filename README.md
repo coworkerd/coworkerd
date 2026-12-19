@@ -40,9 +40,9 @@ LTX files per database with shard ownership in terms, and tenant state becomes o
 node loads on demand. It starts on a fresh bucket and does not read a 0.6 bucket. See the
 [0.7.0 release notes](docs/releases/0.7.0.md).
 0.7.1 fixes data correctness and what blocked outside users on top of 0.7.0: a node restarted in place serves its
-objects again, shards serve again after an object store outage without a restart, `deleteAll()` deletes facets
-before the parent, Durable Objects have `ctx.id.name`, and each release publishes an image to GitHub Container
-Registry. See the [0.7.1 release notes](docs/releases/0.7.1.md).
+objects again, a paused owner no longer confirms a write that another node has moved past, shards serve again
+after an object store outage without a restart, `deleteAll()` deletes facets before the parent, Durable Objects
+have `ctx.id.name`, and each release publishes an image to GitHub Container Registry. See the [0.7.1 release notes](docs/releases/0.7.1.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 

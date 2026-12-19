@@ -20,6 +20,12 @@ records past the selected history cannot be started by 0.7.0 again. See the
   restarted. The new epoch now first ends the earlier epoch's writers and rebuilds the owner
   inventory from the local journals, as a process start does.
   [#904](https://github.com/coworkerd/coworkerd/issues/904), [#905](https://github.com/coworkerd/coworkerd/pull/905)
+- A node judges its membership lease by a clock that never runs slower than the object store's: the `Date` of
+  every store answer puts the lease clock forward by time the node's clocks did not count. Before, when an owner's
+  virtual machine was paused while the upload confirming a write was in flight, the write could be answered as
+  successful and then be missing on every node; it is now answered `503 RESULT_UNCERTAIN`. New state fields
+  `membership.leaseClockAheadMs`, `leaseClockSteps`, `leaseClockLastStepMs` and `leaseClockUndatedAnswers`.
+  [#906](https://github.com/coworkerd/coworkerd/issues/906), [#907](https://github.com/coworkerd/coworkerd/pull/907)
 - A node logs the cause once when it cannot install a selected database, and after one immediate repair attempt
   allows one new install per second, so requests no longer each start a full download. The caller still gets
   `503 STORAGE_UNAVAILABLE`. [#895](https://github.com/coworkerd/coworkerd/pull/895)
