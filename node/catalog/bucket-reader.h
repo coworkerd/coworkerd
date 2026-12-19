@@ -2,7 +2,6 @@
 
 #include "tenant-catalog.h"
 
-#include "state/current-hint.h"
 #include "state/tenant-objects.h"
 
 #include <kj/debug.h>
@@ -28,11 +27,6 @@ public:
     try {
       if (!(co_await registered(id)) || co_await deleted(id)) co_return std::nullopt;
       uint64_t candidate = 0;
-      auto current = co_await objects.headObject(state::key(state::ManifestKey{id, {}}));
-      if (current && current->size <= budget)
-        candidate = state::decodeCurrentHint(state::CurrentHint::TENANT,
-            co_await state::readTenantBytes(objects, *current)).value_or(0);
-
       for (;;) {
         std::optional<std::string> body;
         if (candidate) {

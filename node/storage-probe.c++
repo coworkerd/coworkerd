@@ -123,10 +123,15 @@ int runStorageCheck(int argc, char** argv) {
     // The contract of the membership on the object store.
     uint32_t tolerance = 2000;
     if (auto value = std::getenv("COWORKERD_CLOCK_SKEW_TOLERANCE_MS")) tolerance = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
-    const std::string prefix = "check/storage-" + std::to_string(coworkerd::realClockUnixMs()) + "-" + std::to_string(getpid()) + "/";
-    auto first = store.create(prefix + "create", "first\n").wait(io.waitScope);
-    auto second = store.create(prefix + "create", "second\n").wait(io.waitScope);
-    auto kept = store.get(prefix + "create").wait(io.waitScope);
+    const uint64_t started = realClockUnixMs(), pid = getpid();
+    const auto prefix = state::storageCheckPrefix(started, pid);
+    auto checkKey = [started, pid](std::string stamp) {
+      return state::key(state::StorageCheckKey{started, pid, std::move(stamp)});
+    };
+    auto createKey = checkKey({});
+    auto first = store.create(createKey, "first\n").wait(io.waitScope);
+    auto second = store.create(createKey, "second\n").wait(io.waitScope);
+    auto kept = store.get(createKey).wait(io.waitScope);
     coworkerd::ClockSample sample;
     sample.sentUnixMs = coworkerd::realClockUnixMs();
     auto listing = store.list(prefix).wait(io.waitScope);
@@ -135,7 +140,7 @@ int runStorageCheck(int argc, char** argv) {
     const auto clock = coworkerd::checkClock(sample, tolerance);
     bool lastModified = !listing.objects.empty();
     for (const auto& object : listing.objects) lastModified = lastModified && object.lastModifiedUnixMs > 0;
-    store.remove(prefix + "create").wait(io.waitScope);
+    store.remove(createKey).wait(io.waitScope);
     // Reported, not required: a check run with a 0.3 read-only identity (no List) still passes as it did.
     std::string membersListed = "\"ok\":false";
     try {
@@ -151,9 +156,11 @@ int runStorageCheck(int argc, char** argv) {
     std::string policy = "{\"checked\":false,\"reason\":\"COWORKERD_READ_NODE_ID names no node: the read identity's prefix policy "
         "was not checked\"}";
     if (const char* named = std::getenv("COWORKERD_READ_NODE_ID"); named != nullptr && *named) {
-      const std::string node = named, stamp = "check-" + std::to_string(coworkerd::realClockUnixMs()) + "-" + std::to_string(getpid());
+      const std::string node = named, stamp = state::checkStamp(realClockUnixMs(), getpid());
       KJ_REQUIRE(coworkerd::safeName(node), "COWORKERD_READ_NODE_ID is not a node id");
       bool all = true;
+      auto memberProbe = state::key(state::ProbeKey{node, state::ProbeKey::MEMBER, stamp});
+      auto nodeProbe = state::key(state::ProbeKey{node, state::ProbeKey::NODE, state::probeRun() + "-0"});
       std::string items;
       auto item = [&](const char* name, kj::HttpMethod method, const std::string& key, bool allowed, bool empty = false) {
         auto response = reader.request(method, key, method == kj::HttpMethod::PUT && !empty ? std::string("coworkerd check storage\n") : std::string(),
@@ -169,20 +176,24 @@ int runStorageCheck(int argc, char** argv) {
             "\",\"key\":\"" + key + "\",\"status\":" + std::to_string(response.status) + ",\"code\":\"" + code +
             "\",\"expected\":\"" + (allowed ? "allowed" : "denied") + "\",\"ok\":" + (ok ? "true" : "false") + "}";
       };
-      item("write another node's members/", kj::HttpMethod::PUT, "members/" + node + "x/" + stamp, false);
-      item("write another node's nodes/", kj::HttpMethod::PUT, "nodes/" + node + "x/" + stamp, false);
+      auto other = node.size() < 255 ? node + "x" : node.substr(0, 254);
+      item("write another node's members/", kj::HttpMethod::PUT,
+          state::key(state::ProbeKey{other, state::ProbeKey::MEMBER, stamp}), false);
+      item("write another node's nodes/", kj::HttpMethod::PUT,
+          state::key(state::ProbeKey{other, state::ProbeKey::NODE, state::probeRun() + "-0"}), false);
       item("write cluster/", kj::HttpMethod::PUT, "cluster/" + stamp, false);
       for (bool revoked: {false, true}) {
         auto key = state::key(state::CredentialKey{DEFAULT_TENANT, "0000000000000000", revoked});
         item(revoked ? "read revocation" : "read credential", kj::HttpMethod::GET, key, false);
       }
-      item("write its own members/", kj::HttpMethod::PUT, "members/" + node + "/probe/" + stamp, true);
-      item("remove its own members/", kj::HttpMethod::DELETE, "members/" + node + "/probe/" + stamp, true);
-      item("write its own nodes/", kj::HttpMethod::PUT, "nodes/" + node + "/" + stamp, true);
-      item("remove its own nodes/", kj::HttpMethod::DELETE, "nodes/" + node + "/" + stamp, true);
+      item("write its own members/", kj::HttpMethod::PUT, memberProbe, true);
+      item("remove its own members/", kj::HttpMethod::DELETE, memberProbe, true);
+      item("write its own nodes/", kj::HttpMethod::PUT, nodeProbe, true);
+      item("remove its own nodes/", kj::HttpMethod::DELETE, nodeProbe, true);
       const auto alarmPrefix = "alarm-wake/by-owner/" + node + "/";
-      item("write its own alarm marker", kj::HttpMethod::PUT, alarmPrefix + stamp, true, true);
-      item("remove its own alarm marker", kj::HttpMethod::DELETE, alarmPrefix + stamp, true);
+      const auto alarmProbe = alarmPrefix + "check-" + std::to_string(realClockUnixMs()) + "-" + std::to_string(getpid());
+      item("write its own alarm marker", kj::HttpMethod::PUT, alarmProbe, true, true);
+      item("remove its own alarm marker", kj::HttpMethod::DELETE, alarmProbe, true);
       bool markerListed = true;uint32_t markerListStatus = 200;std::string markerListCode;
       try { reader.listPage(alarmPrefix, 1).wait(io.waitScope); }
       catch (const kj::Exception& error) {
@@ -208,7 +219,7 @@ int runStorageCheck(int argc, char** argv) {
     // cluster's marker, cluster/bucket, without which nodes and the control plane refuse to start.
     const auto marker = reader.get(markerKey).wait(io.waitScope);
     // Put the concurrent round last so an outage during the round still leaves a contract report.
-    const auto measurement = coworkerd::measureConditionalPut(store, prefix + "concurrent-", 8, 20).wait(io.waitScope);
+    const auto measurement = coworkerd::measureConditionalPut(store, checkKey, 8, 20).wait(io.waitScope);
     std::string dataFormat = "null";
     bool dataFormatOk = true;
     if (!formatChecks.empty()) {

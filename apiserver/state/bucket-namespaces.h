@@ -199,10 +199,7 @@ private:
   std::optional<Purge> pending;
 
   state::ChangeKey position() {
-    KJ_REQUIRE(next.sequence, "change writer exhausted");
-    auto key = next;
-    ++next.sequence;
-    return key;
+    return state::takeChangePosition(next);
   }
 
   Purge& bind(const Record& record) {
@@ -357,7 +354,7 @@ private:
       if (work.release) {
         const auto& revisions = work.release->revision.change.revisions;
         position = work.release->changeKey;
-        KJ_REQUIRE(work.release->confirmed && position.writer == current.writer &&
+        KJ_REQUIRE(work.release->confirmed && work.release->revision.manifest.writer == current.writer &&
             revisions.contains(record.tenantId) && revisions.at(record.tenantId) == current.revision,
             "namespace release publication mismatch");
       }

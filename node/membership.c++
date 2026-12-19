@@ -324,9 +324,8 @@ public:
       KJ_FAIL_REQUIRE("no live epoch to announce draining under", serverId.c_str());
     }
     state.drainAnnounce = "pending";
-    auto record = recordOf("draining");
     try {
-      co_await bounded(store.put(memberDrainKey(serverId, epoch), memberRecordJson(record)));
+      co_await bounded(store.put(memberDrainKey(serverId, epoch), ""));
     } catch (const kj::Exception& error) {
       state.drainAnnounce = std::string("failed: ") + error.getDescription().cStr();
       throw;
@@ -638,6 +637,7 @@ private:
         co_await waitForIdentity(use, starting);
         continue;
       }
+      KJ_REQUIRE(self.latest() < state::MAX_COUNTER, "membership epoch exhausted");
       const uint64_t next = self.latest() + 1;
       const auto key = memberRegistrationKey(serverId, next);
       auto record = recordOf("active");
@@ -1184,13 +1184,15 @@ private:
               << ",\"observedAtUnixMs\":" << nowUnixMs() << "}" << std::endl;
   }
 
-  // Whether the store's create-if-absent holds under concurrency (4 writers, 5 rounds, under members/<id>/probe/):
+  // Whether the store's create-if-absent holds under concurrency (4 writers, 5 rounds, under nodes/<id>/probe/):
   // reported in the log and the state endpoint; a store where it does not hold is warned of, not refused. A measurement
   // the store failed is tried again every 5 s until one completes (Durable Objects wait for its answer).
   kj::Promise<void> measure() {
     while (!state.stopping) {
       try {
-        auto measurement = co_await measureConditionalPut(store, memberProbePrefix(serverId), 4, 5);
+        auto measurement = co_await measureConditionalPut(store, [this](std::string stamp) {
+          return state::key(state::ProbeKey{serverId, state::ProbeKey::NODE, std::move(stamp)});
+        }, 4, 5);
         state.conditionalPutAtomic = measurement.atomic() ? "true" : "false";
         state.conditionalPutProbe = measurement.json();
         std::cout << "[membership] {\"event\":\"conditional-put\",\"nodeId\":" << quote(serverId) << ",\"measurement\":"

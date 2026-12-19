@@ -218,11 +218,10 @@ public:
           std::string value;
           if (!parseString(value)) return std::nullopt;
           nodeId = std::move(value);
-        } else if (key == "unixMs") {
+        } else if (key == "retiredAtUnixMs") {
           if (!knownKeys.insert(key).second) return std::nullopt;
-          std::string value;
           uint64_t parsed = 0;
-          if (!parseString(value) || !parseExactUint64(value, parsed)) return std::nullopt;
+          if (!parseUint64Token(parsed)) return std::nullopt;
           unixMs = parsed;
         } else if (key == "reason") {
           if (!knownKeys.insert(key).second) return std::nullopt;
@@ -618,8 +617,8 @@ std::string encodeRetirement(const Retirement& record, uint64_t format) {
   std::ostringstream out;
   out << "{\"format\":" << format
       << ",\"nodeId\":" << json::quote(record.nodeId)
-      << ",\"unixMs\":\"" << record.unixMs
-      << "\",\"reason\":" << json::quote(record.reason)
+      << ",\"retiredAtUnixMs\":" << record.unixMs
+      << ",\"reason\":" << json::quote(record.reason)
       << ",\"requestedBy\":" << json::quote(record.requestedBy)
       << '}';
   return out.str();

@@ -2105,8 +2105,8 @@ public:
     std::string fp = summaryFingerprint();
     std::ostringstream body;
     body << "{\"nodeId\":\"" << jsonEscape(serverConfig.serverId)
-         << "\",\"epoch\":\"" << jsonEscape(mv.epoch)
-         << "\",\"instance\":\"" << jsonEscape(mv.instance)
+         << "\",\"epoch\":" << mv.epoch
+         << ",\"instance\":\"" << jsonEscape(mv.instance)
          << "\",\"version\":" << versionJson()
          << ",\"storage\":{\"appliedTenantsRevision\":"
          << (tenantCatalog ? "null" : "\"" + std::to_string(desiredState.state().revision()) + "\"") << "}"
@@ -16483,7 +16483,7 @@ int runSelfCheck(const std::vector<std::string>& args) {
       const auto clock = coworkerd::checkClock(sample, m.clockSkewToleranceMs);
       const auto live = coworkerd::liveMembers(coworkerd::readMemberListing(listing), m.ttlSeconds, m.livenessGraceMs);
       const auto key = coworkerd::state::key(coworkerd::state::ProbeKey{c.serverId,
-          coworkerd::state::ProbeKey::MEMBER, "check-" + std::to_string(sample.sentUnixMs) + "-" + std::to_string(getpid())});
+          coworkerd::state::ProbeKey::MEMBER, coworkerd::state::checkStamp(sample.sentUnixMs, getpid())});
       recheck();
       const auto created = storage.createOnce(key, "coworkerd check --config\n").wait(io.waitScope);
       if (created.created) {

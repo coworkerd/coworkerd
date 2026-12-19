@@ -80,7 +80,7 @@ public:
 
 private:
   enum class Pass { IDLE, TENANT, INVENTORY, MARKS };
-  enum class Phase { CHECK, NAMESPACE, REPAIR, PRUNE, SWEEP, DELETED };
+  enum class Phase { CHECK, NAMESPACE, PRUNE, SWEEP, DELETED };
 
   // A directory needs one token per non-final page. At limit 1 a
   // registration and mark for each of 65,537 ids require 131,074
@@ -333,7 +333,7 @@ private:
         };
         collect(head->databases);
         for (auto& [name, worker]: head->workers) collect(worker.namespaces);
-        v.phase = v.deleting.empty() ? Phase::REPAIR : Phase::NAMESPACE;
+        v.phase = v.deleting.empty() ? Phase::PRUNE : Phase::NAMESPACE;
         break;
       }
       case Phase::NAMESPACE:
@@ -341,14 +341,8 @@ private:
         // proof of deletion before acting on this exact id.
         co_await removal.resumeNamespace(v.deleting.back());
         v.deleting.pop_back();
-        if (v.deleting.empty()) v.phase = Phase::REPAIR;
+        if (v.deleting.empty()) v.phase = Phase::PRUNE;
         break;
-      case Phase::REPAIR: {
-        auto next = co_await jobs.repair(v.id, {}, limit);
-        requireStorage(next.empty(), "unfinished hint repair");
-        v.phase = Phase::PRUNE;
-        break;
-      }
       case Phase::PRUNE:
         if (co_await jobs.prunePage(v.prune, limit)) v.phase = Phase::SWEEP;
         break;

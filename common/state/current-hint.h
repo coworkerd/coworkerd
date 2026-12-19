@@ -7,11 +7,8 @@
 
 namespace coworkerd::state {
 
-// §4.1. The key supplies the tenant or hostname. An unusable hint,
-// including an unknown version, starts a full §5 directory listing.
-enum class CurrentHint { TENANT, HOSTNAME };
-
-std::string encodeCurrentHint(CurrentHint, uint64_t position);
-std::optional<uint64_t> decodeCurrentHint(CurrentHint, std::string_view bytes);
+// An unusable hostname hint starts a full §5 claim directory listing.
+std::string encodeCurrentHint(uint64_t sequence);
+std::optional<uint64_t> decodeCurrentHint(std::string_view bytes);
 
 }  // namespace coworkerd::state

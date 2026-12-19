@@ -88,11 +88,10 @@ void save(int root, const std::string& name, const std::string& body) {
 struct Journal::Files {
   kj::AutoCloseFd root, lock;
   std::string binding, generation;
-  bool fresh = false;
   std::optional<UsageIntent> intent;
 
   std::string header() const {
-    return binding + generation + (fresh ? "\nfresh\n" : "\nimported\n");
+    return binding + generation + "\nfresh\n";
   }
 
   // The lock inode never changes. Bind consumption of the initial grant
@@ -118,9 +117,6 @@ struct Journal::Files {
     KJ_SYSCALL(::fsync(root));
   }
 
-  std::string proofFile(const std::string& key) const {
-    return "usage-baseline." + sha256Hex(header() + key);
-  }
 };
 
 Journal::Journal(const std::filesystem::path& directory, state::Bucket bucket, std::string node)
@@ -148,9 +144,8 @@ Journal::Journal(const std::filesystem::path& directory, state::Bucket bucket, s
   data.remove_prefix(files->binding.size());
   files->generation = line(data);
   auto origin = line(data);
-  requireStorage(files->generation.size() == 64 && (origin == "fresh" || origin == "imported"),
+  requireStorage(files->generation.size() == 64 && origin == "fresh",
       "invalid usage origin");
-  files->fresh = origin == "fresh";
   files->bind();
   if (data == "clean\n") return;
   auto attempt = line(data);
@@ -166,75 +161,10 @@ Journal::~Journal() noexcept(false) = default;
 bool Journal::provisioned() const { return !files->generation.empty(); }
 
 void Journal::provision(UsageOrigin origin) {
-  requireStorage(!provisioned() && origin.bucket == bucket && origin.node == node &&
-      (origin.kind == UsageOrigin::IMPORTED ||
-          (origin.kind == UsageOrigin::FRESH && origin.evidence.empty())), "wrong usage origin");
-  // Publish the generation last. Even interrupted imports cannot mix
-  // a previously prepared total with a new admission.
+  requireStorage(!provisioned() && origin.bucket == bucket && origin.node == node, "wrong usage origin");
   files->generation = nonce();
-  files->fresh = origin.kind == UsageOrigin::FRESH;
-  std::set<std::string> seen;
-  for (const auto& entry: origin.evidence) {
-    auto name = state::key(entry.id);
-    requireStorage(entry.id.nodeId == node && seen.insert(name).second, "wrong or repeated usage evidence");
-    auto bytes = entry.total ? state::encodeUsageRecord(entry.id, *entry.total) : "empty";
-    save(files->root, files->proofFile(name), files->header() + name + "\n" + bytes);
-  }
   save(files->root, WRITER, files->header() + "clean\n");
   files->bind();
-}
-
-// One pass after importing, resumed on an interrupted startup. The
-// generation stamp is committed only after all retained totals are
-// independently readable in the bucket. Empty evidence stays local.
-kj::Promise<void> Journal::publish(
-    std::function<kj::Promise<void>(state::UsageProofKey, UsageCounts)> put) {
-  constexpr char DONE[] = "usage-proofs-published";
-  if (files->fresh || load(files->root, DONE) == files->header()) co_return;
-  int fd;
-  KJ_SYSCALL(fd = ::openat(files->root, ".", READ | O_DIRECTORY));
-  auto dir = ::fdopendir(fd);
-  if (!dir) {
-    ::close(fd);
-    failStorage("cannot open usage evidence directory");
-  }
-  KJ_DEFER(::closedir(dir));
-  for (;;) {
-    errno = 0;
-    auto entry = ::readdir(dir);
-    if (!entry) {
-      requireStorage(!errno, "cannot enumerate usage evidence");
-      break;
-    }
-    std::string_view name(entry->d_name);
-    if (!name.starts_with("usage-baseline.")) continue;
-    auto body = load(files->root, entry->d_name);
-    requireStorage(body.has_value(), "missing usage evidence");
-    if (!body->starts_with(files->header())) continue;  // Abandoned generation.
-    std::string_view data(*body);
-    data.remove_prefix(files->header().size());
-    auto path = line(data);
-    auto parsed = state::parseKey(path);
-    auto id = parsed ? std::get_if<state::UsageProofKey>(&*parsed) : nullptr;
-    requireStorage(id && id->nodeId == node && name == files->proofFile(state::key(*id)),
-        "wrong usage evidence file");
-    if (data != "empty") co_await put(*id, state::decodeUsageRecord(*id, data));
-  }
-  save(files->root, DONE, files->header());
-}
-
-std::optional<UsageBaseline> Journal::lookup(const state::UsageProofKey& id) const {
-  auto name = state::key(id);
-  requireStorage(provisioned() && id.nodeId == node, "wrong usage evidence identity");
-  if (files->fresh) return UsageBaseline{id, {}};
-  auto saved = load(files->root, files->proofFile(name).c_str());
-  if (!saved) return {};
-  auto prefix = files->header() + name + "\n";
-  requireStorage(saved->starts_with(prefix), "misbound usage evidence");
-  std::string_view bytes(*saved);
-  bytes.remove_prefix(prefix.size());
-  if (bytes == "empty") return UsageBaseline{id, {}};
-  return UsageBaseline{id, state::decodeUsageRecord(id, bytes)};
 }
 
 const std::optional<UsageIntent>& Journal::pending() const { return files->intent; }
@@ -246,13 +176,9 @@ void Journal::begin(bool deleting, const std::string& name, const std::string& c
   bool allowed = false;
   if (auto row = std::get_if<state::UsageRowKey>(&*key)) {
     // The writer also prunes strictly superseded rows in retained hours.
-    bool prune = successor && row->revision < UINT64_MAX && *successor ==
+    bool prune = successor && row->revision < state::MAX_COUNTER && *successor ==
         state::UsageRowKey{node, row->tenantId, row->hour, row->revision + 1};
     allowed = row->nodeId == node && (deleting ? row->hour < cutoff || prune : row->hour >= cutoff);
-  } else if (auto proof = std::get_if<state::UsageProofKey>(&*key)) {
-    allowed = proof->nodeId == node && (deleting ? proof->hour < cutoff : proof->hour >= cutoff);
-  } else if (auto old = std::get_if<state::HourlyUsageKey>(&*key)) {
-    allowed = old->nodeId == node && deleting && old->hour < cutoff;
   } else if (auto marker = std::get_if<state::UsageRetentionKey>(&*key)) {
     allowed = marker->nodeId == node && (deleting ? marker->firstHour < cutoff : marker->firstHour == cutoff);
   }

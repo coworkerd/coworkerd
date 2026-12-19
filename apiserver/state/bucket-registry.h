@@ -170,7 +170,6 @@ private:
   kj::Promise<void> publish(state::ManifestKey key) override {
     KJ_REQUIRE(initial.tenantId == key.tenantId && key.revision == 1 && !proposed.empty(),
         "unexpected initial publication");
-    co_await storage.publishCurrent(key);
     co_await storage.checkWriter();
     if (!announcement) announcement = namespaces.position();
     state::Change change;
@@ -204,7 +203,7 @@ private:
 
   kj::Promise<void> deleteNamespaces(std::string id) override {
     namespaces.requireResolved();
-    // A release may have become visible before its hint or change. Finish
+    // A release may have become visible before its change. Finish
     // the original publication even if the mapping has already disappeared.
     if (namespaces.pending) {
       auto record = namespaces.pending->record;

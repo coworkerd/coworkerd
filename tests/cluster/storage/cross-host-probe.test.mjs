@@ -15,8 +15,8 @@ const probe = fileURLToPath(new URL('./cross-host-probe.mjs', import.meta.url));
 test('product readback compares tenant facts and publications only after complete listings', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'storage-probe-'));
   const config = join(dir, 'config.json');
-  const keys = ['tenant-ids/cow318', 'tenants/cow318/manifest/00000000000000000002',
-    'cluster/changes/0123456789abcdef/00000000000000000003', 'do/example/epochs/1'];
+  const keys = ['tenant-ids/cow318', 'tenants/cow318/manifest/0000000002',
+    'cluster/changes/0123456789abcdef/0000000003', 'do/example/epochs/1'];
   let truncated = false;
   const reads = [];
   const server = createServer((req, res) => {

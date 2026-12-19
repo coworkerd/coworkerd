@@ -916,7 +916,7 @@ kj::Promise<void> DurableLog::publishUsage() {
   }
   build.finish(mine.size());
   std::ostringstream out;
-  out << "{\"nodeId\":" << quote(settings.nodeId) << ",\"atUnixMs\":" << realClockUnixMs() << ",\"tenants\":{";
+  out << "{\"nodeId\":" << quote(settings.nodeId) << ",\"publishedAtUnixMs\":" << realClockUnixMs() << ",\"tenants\":{";
   bool first = true;
   for (const auto& [tenant, bytes] : mine) {
     out << (first ? "" : ",") << quote(tenant) << ":\"" << bytes << "\"";

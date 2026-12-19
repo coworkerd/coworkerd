@@ -26,10 +26,9 @@ void refuses(Run run, const char* why) {
 
 const std::string hour = "2026-02-03T05", next = "2026-02-03T06";
 const auto now = usageHourStartMs(hour) + 1800000;
-const UsageProofKey proof{"n", "x", hour};
 const UsageRowKey row{"n", "x", hour, 1};
 const UsageRowKey secondRow{"n", "x", hour, 2};
-const std::string legacy = key(HourlyUsageKey{"n", hour});
+const std::string legacy = "nodes/n/usage/" + hour;
 const std::string seal = key(UsageRetentionKey{"n", next});
 
 // Keep the object store across restarts. Delaying the reply and applying
@@ -139,7 +138,7 @@ struct Fixture {
   UsageAuthority<Store> fresh() {
     auto a = authority();
     a.provision = [this]() -> kj::Promise<UsageOrigin> {
-      co_return UsageOrigin{bucket, "n", UsageOrigin::FRESH, {}};
+      co_return UsageOrigin{bucket, "n"};
     };
     return a;
   }
@@ -178,7 +177,6 @@ void launcher(kj::WaitScope& wait) {
   {
     Fence owner(f.store, f.dir, f.bucket, "n", owns, true);
     auto usage = owner.open(now, 744).wait(wait);
-    check(!owner.confirmsEmpty(proof) && owner.confirmsEmpty({"n", "x", next}), "restart lost sealed boundary");
     usage->ledger().charge("x", hour, {1});
     check(!usage->ledger().dirtyCount(), "clock rollback reopened usage");
   }
@@ -197,7 +195,7 @@ void admission(kj::WaitScope& wait) {
   auto a = f.authority();
   a.provision = [&]() -> kj::Promise<UsageOrigin> {
     co_await gate.promise;
-    co_return UsageOrigin{f.bucket, "n", UsageOrigin::FRESH, {}};
+    co_return UsageOrigin{f.bucket, "n"};
   };
   auto owner = f.writer(std::move(a));
   auto opening = owner.open(now, 1);
@@ -214,7 +212,7 @@ void binding(kj::WaitScope& wait) {
   Fixture f;
   auto bad = f.authority();
   bad.provision = [&]() -> kj::Promise<UsageOrigin> {
-    co_return UsageOrigin{newBucket(integration::FORMAT), "n", UsageOrigin::FRESH, {}};
+    co_return UsageOrigin{newBucket(integration::FORMAT), "n"};
   };
   refuses([&] { f.writer(bad).open(now, 1).wait(wait); }, "foreign origin accepted");
   {
@@ -447,7 +445,7 @@ void confirmation(kj::WaitScope& wait) {
 
 void limits(kj::WaitScope& wait) {
   Fixture f;
-  UsageProofKey id{std::string(255, 'n'), std::string(63, 't'), hour};
+  UsageRowKey id{std::string(255, 'n'), std::string(63, 't'), hour, 1};
   UsageCounts maximum{UINT64_MAX, UINT64_MAX, UINT64_MAX, 1.0, 2.0};
   {
     UsageAuthority<Store> a;
@@ -455,11 +453,11 @@ void limits(kj::WaitScope& wait) {
       return &client == &f.store && bucket == f.bucket && node == id.nodeId;
     };
     a.provision = [&]() -> kj::Promise<UsageOrigin> {
-      co_return UsageOrigin{f.bucket, id.nodeId, UsageOrigin::FRESH, {}};
+      co_return UsageOrigin{f.bucket, id.nodeId};
     };
     Fence owner(f.store, f.dir, f.bucket, id.nodeId, a);
     owner.open(now, 1).wait(wait);
-    UsageRowKey last{id.nodeId, id.tenantId, hour, UINT64_MAX};
+    UsageRowKey last{id.nodeId, id.tenantId, hour, MAX_COUNTER};
     auto before = f.store.mutations;
     refuses([&] { owner.createOnce(key(last), encodeUsageRecord(last, maximum)).wait(wait); },
         "accepted maximum first revision");
@@ -507,7 +505,8 @@ void cancelledDrain(kj::WaitScope& wait) {
   gate.fulfiller->fulfill();
   call.wait(wait);
   retry.wait(wait);
-  check(!owner.confirmsEmpty(proof), "cancelling a seal lowered the cutoff");
+  refuses([&] { owner.createOnce(key(secondRow), encodeUsageRecord(secondRow, {7})).wait(wait); },
+      "cancelling a seal lowered the cutoff");
 }
 
 void scopedMutation(kj::WaitScope& wait) {
@@ -601,7 +600,7 @@ void loss(kj::WaitScope& wait) {
   gate.fulfiller->fulfill();
   refuses([&] { call.wait(wait); }, "late reply accepted after ownership loss");
   refuses([&] { pass.wait(wait); }, "seal completed after ownership loss");
-  check(!f.journal().ends_with("clean\n") && !owner.confirmsEmpty(proof), "lost authority cleared intent");
+  check(!f.journal().ends_with("clean\n") && !owner.held("n"), "lost authority cleared intent");
 }
 
 }  // namespace

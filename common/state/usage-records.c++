@@ -12,14 +12,13 @@
 namespace coworkerd::state {
 namespace {
 
-template <typename Id>
-std::string encode(const Id& id, const UsageCounts& c) {
+std::string encode(const UsageRowKey& id, const UsageCounts& c) {
   key(id);
   requireStorage(std::isfinite(c.cpuMs) && c.cpuMs >= 0 && std::isfinite(c.isolateMs) && c.isolateMs >= 0,
       "invalid usage time");
   std::string out = "{\"format\":1,\"nodeId\":" + json::quote(id.nodeId) + ",\"tenantId\":" +
       json::quote(id.tenantId) + ",\"hour\":" + json::quote(id.hour);
-  if constexpr (requires { id.revision; }) out += ",\"revision\":\"" + std::to_string(id.revision) + "\"";
+  out += ",\"revision\":" + std::to_string(id.revision);
   return out + ",\"requests\":\"" + std::to_string(c.requests) + "\",\"logLines\":\"" +
       std::to_string(c.logLines) + "\",\"egressBytes\":\"" + std::to_string(c.egressBytes) +
       "\",\"cpuMs\":" + std::format("{}", c.cpuMs) + ",\"isolateMs\":" + std::format("{}", c.isolateMs) + "}";
@@ -52,15 +51,14 @@ double milliseconds(json::Json::Reader value, const NumberTokens& tokens) {
   return value.getNumber();
 }
 
-template <typename Id>
-UsageCounts decode(const Id& id, std::string_view bytes) {
+UsageCounts decode(const UsageRowKey& id, std::string_view bytes) {
   key(id);
   capnp::MallocMessageBuilder message;
   auto root = message.initRoot<json::Json>();
   auto tokens = decodeRecordJson(bytes, root);
   requireStorage(tokens.has_value(), "invalid usage JSON");
   auto fields = root.asReader().getObject();
-  auto index = [&](std::string_view field, bool required = true) {
+  auto index = [&](std::string_view field) {
     auto found = fields.size();
     for (auto i: kj::indices(fields)) {
       auto s = fields[i].getName();
@@ -68,7 +66,7 @@ UsageCounts decode(const Id& id, std::string_view bytes) {
       requireStorage(found == fields.size(), "duplicate usage field");
       found = i;
     }
-    requireStorage(!required || found != fields.size(), "missing usage field");
+    requireStorage(found != fields.size(), "missing usage field");
     return found;
   };
   auto get = [&](std::string_view name) { return fields[index(name)].getValue(); };
@@ -76,19 +74,14 @@ UsageCounts decode(const Id& id, std::string_view bytes) {
   requireStorage(version.isNumber() && exactInteger((*tokens)(version)) == 1, "unsupported usage format");
   requireStorage(text(get("nodeId")) == id.nodeId && text(get("tenantId")) == id.tenantId &&
       text(get("hour")) == id.hour, "wrong usage identity");
-  if constexpr (requires { id.revision; }) {
-    requireStorage(integer(get("revision")) == id.revision, "wrong usage revision");
-  } else {
-    requireStorage(index("revision", false) == fields.size(), "replacement cannot serve as proof");
-  }
+  auto revision = get("revision");
+  requireStorage(revision.isNumber() && exactInteger((*tokens)(revision)) == id.revision, "wrong usage revision");
   return {integer(get("requests")), integer(get("logLines")), integer(get("egressBytes")),
       milliseconds(get("cpuMs"), *tokens), milliseconds(get("isolateMs"), *tokens)};
 }
 }  // namespace
 
 std::string encodeUsageRecord(const UsageRowKey& id, const UsageCounts& c) { return encode(id, c); }
-std::string encodeUsageRecord(const UsageProofKey& id, const UsageCounts& c) { return encode(id, c); }
 UsageCounts decodeUsageRecord(const UsageRowKey& id, std::string_view bytes) { return decode(id, bytes); }
-UsageCounts decodeUsageRecord(const UsageProofKey& id, std::string_view bytes) { return decode(id, bytes); }
 
 }  // namespace coworkerd::state

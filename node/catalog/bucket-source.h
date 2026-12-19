@@ -153,7 +153,7 @@ public:
     const auto& old = base->view()->manifest;
     KJ_REQUIRE(edit.status == "active" && edit.tenantId == old.tenantId &&
         edit.revision == old.revision && edit.computation == old.computation &&
-        edit.outbound == old.outbound && edit.revision != UINT64_MAX, "invalid trial base");
+        edit.outbound == old.outbound && edit.revision < state::MAX_COUNTER, "invalid trial base");
     ++edit.revision;
     KJ_REQUIRE(std::holds_alternative<std::string>(state::tryEncodeManifest(edit, {readBudget})),
         "invalid trial edit");

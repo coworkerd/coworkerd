@@ -96,7 +96,7 @@ test('control plane registers, prunes stale registrations, and removes its regis
   const staleKey = 'members/control-plane-stale25h';
   const renewedKey = 'members/control-plane-renewed';
   const replacedKey = 'members/control-plane-replaced';
-  const sibling = 'members/control-plane-node/00000000000000000001';
+  const sibling = 'members/control-plane-node/0000000001';
   const tool = 'members/tool-unrelated';
   let apiserver, apiserverExit, nodeProc, nodeExit, nodeIngressPort;
   let apiserverLog = '', nodeLog = '';
@@ -215,8 +215,8 @@ test('control plane registers, prunes stale registrations, and removes its regis
   for (const name of [renewedKey, replacedKey, sibling, tool])
     putObject(name, JSON.stringify({ instance: 'old:2', addresses: ['127.0.0.1'] }), now - 25 * 3600 * 1000);
   // Seed a fake member pointing at this HTTP server to confirm apiserver sends zero POST /__coworkerd/control-plane.
-  putObject(`members/ghost/${'1'.padStart(20, '0')}`, JSON.stringify({
-    nodeId: 'ghost', epoch: '1', instance: 'ghost-instance', state: 'active',
+  putObject(`members/ghost/${'1'.padStart(10, '0')}`, JSON.stringify({
+    nodeId: 'ghost', epoch: 1, instance: 'ghost-instance', state: 'active',
     address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: now, writtenAtUnixMs: now,
   }), now);
 

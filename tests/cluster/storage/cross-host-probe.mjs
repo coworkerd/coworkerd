@@ -36,7 +36,7 @@ const ask = (gateway, method, key, body, condition, query) => new Promise((resol
 if (phase === 'product-revisions') {
   const gateways = ports.map((_, index) => index);
   const prefixes = ['tenant-ids/', 'tenants/', 'cluster/changes/', 'do/'];
-  const expected = /^(tenant-ids\/[^/]+|tenants\/[^/]+\/manifest\/[0-9]{20}|cluster\/changes\/[0-9a-f]{16}\/[0-9]{20}|do\/.+\/(manifest|epochs)\/[^/]+)$/;
+  const expected = /^(tenant-ids\/[^/]+|tenants\/[^/]+\/manifest\/[0-9]{10}|cluster\/changes\/[0-9a-f]{16}\/[0-9]{10}|do\/.+\/(manifest|epochs)\/[^/]+)$/;
   const sets = await Promise.all(gateways.map(async gateway => {
     const all = new Set();
     for (const prefix of prefixes) {

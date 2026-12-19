@@ -199,8 +199,8 @@ public:
     membershipKeys[nodeId].insert(state::key(state::MemberKey{nodeId, epoch, state::MemberKey::HEARTBEAT}));
     membershipKeys[nodeId].insert(state::key(state::MemberKey{nodeId, epoch, state::MemberKey::SUMMARY}));
     durableUsageNodes.insert(nodeId);
-    hourlyUsageFiles[nodeId].insert(state::key(state::HourlyUsageKey{nodeId, "2026-12-14T05"}));
-    hourlyUsageFiles[nodeId].insert(state::key(state::HourlyUsageKey{nodeId, "2026-12-14T06"}));
+    hourlyUsageFiles[nodeId].insert(state::key(state::UsageRowKey{nodeId, "x", "2026-12-14T05", 1}));
+    hourlyUsageFiles[nodeId].insert(state::key(state::UsageRowKey{nodeId, "x", "2026-12-14T06", 1}));
   }
 
   void commitDelayedCreate() {
@@ -768,7 +768,7 @@ void testRetirementCodec() {
     (void)encodeRetirement(over, 1);
   }, "requestedBy 1025 bytes rejected");
   check(!decodeRetirement(
-      R"({"format":1,"nodeId":"n1","unixMs":"1","reason":")" + std::string(1025, 'x') + R"(","requestedBy":"op"})", 1)
+      R"({"format":1,"nodeId":"n1","retiredAtUnixMs":1,"reason":")" + std::string(1025, 'x') + R"(","requestedBy":"op"})", 1)
       .has_value(), "decoded reason 1025 bytes rejected");
   expectInvalidArg([&] { (void)encodeRetirement(Retirement{"..", "lost", "op", 1}, 1); }, "invalid nodeId ..");
   expectInvalidArg([&] { (void)encodeRetirement(Retirement{"n1", "", "op", 1}, 1); }, "empty reason");
@@ -792,43 +792,43 @@ void testRetirementCodec() {
   check(!decodeRetirement(withExtra(R"("reason":"dup")"), 1).has_value(), "duplicate reason rejected");
   check(!decodeRetirement(withExtra(R"("format":1)"), 1).has_value(), "duplicate format rejected");
   check(!decodeRetirement(withExtra(R"("nodeId":"node-7.az1")"), 1).has_value(), "duplicate nodeId rejected");
-  check(!decodeRetirement(withExtra(R"("unixMs":"1")"), 1).has_value(), "duplicate unixMs rejected");
+  check(!decodeRetirement(withExtra(R"("retiredAtUnixMs":1)"), 1).has_value(), "duplicate retirement time rejected");
   check(!decodeRetirement(withExtra(R"("requestedBy":"op2")"), 1).has_value(), "duplicate requestedBy rejected");
 
-  auto surrogateJson = R"({"format":1,"nodeId":"n1","unixMs":"5","reason":"ok \uD83D\uDE00","requestedBy":"op"})";
+  auto surrogateJson = R"({"format":1,"nodeId":"n1","retiredAtUnixMs":5,"reason":"ok \uD83D\uDE00","requestedBy":"op"})";
   auto decodedEmoji = decodeRetirement(surrogateJson, 1);
   check(decodedEmoji.has_value() && decodedEmoji->reason == "ok \xF0\x9F\x98\x80", "valid surrogate pair");
   check(!decodeRetirement(
-      R"({"format":1,"nodeId":"n1","unixMs":"5","reason":"bad \uD800","requestedBy":"op"})", 1).has_value(),
+      R"({"format":1,"nodeId":"n1","retiredAtUnixMs":5,"reason":"bad \uD800","requestedBy":"op"})", 1).has_value(),
       "lone high surrogate rejected");
   check(!decodeRetirement(
-      R"({"format":1,"nodeId":"n1","unixMs":"5","reason":"bad \uDC00","requestedBy":"op"})", 1).has_value(),
+      R"({"format":1,"nodeId":"n1","retiredAtUnixMs":5,"reason":"bad \uDC00","requestedBy":"op"})", 1).has_value(),
       "lone low surrogate rejected");
   check(!decodeRetirement(
-      R"({"format":1,"nodeId":"n1","unixMs":"5","reason":"bad \u0000","requestedBy":"op"})", 1).has_value(),
+      R"({"format":1,"nodeId":"n1","retiredAtUnixMs":5,"reason":"bad \u0000","requestedBy":"op"})", 1).has_value(),
       "escaped NUL in reason rejected");
   check(!decodeRetirement(encoded + std::string("\0", 1), 1).has_value(), "raw trailing NUL rejected");
   check(!decodeRetirement(encoded + " {}", 1).has_value(), "trailing JSON rejected");
   check(!decodeRetirement(
-      R"({"format":1.0,"nodeId":"n1","unixMs":"5","reason":"r","requestedBy":"op"})", 1).has_value(),
+      R"({"format":1.0,"nodeId":"n1","retiredAtUnixMs":5,"reason":"r","requestedBy":"op"})", 1).has_value(),
       "float format rejected");
   check(!decodeRetirement(
-      R"({"format":01,"nodeId":"n1","unixMs":"5","reason":"r","requestedBy":"op"})", 1).has_value(),
+      R"({"format":01,"nodeId":"n1","retiredAtUnixMs":5,"reason":"r","requestedBy":"op"})", 1).has_value(),
       "leading zero format rejected");
   check(!decodeRetirement(
-      R"({"format":-1,"nodeId":"n1","unixMs":"5","reason":"r","requestedBy":"op"})", 1).has_value(),
+      R"({"format":-1,"nodeId":"n1","retiredAtUnixMs":5,"reason":"r","requestedBy":"op"})", 1).has_value(),
       "negative format rejected");
   check(!decodeRetirement(
-      R"({"format":1,"nodeId":"n1","unixMs":"05","reason":"r","requestedBy":"op"})", 1).has_value(),
+      R"({"format":1,"nodeId":"n1","retiredAtUnixMs":05,"reason":"r","requestedBy":"op"})", 1).has_value(),
       "leading zero unixMs rejected");
   check(!decodeRetirement(
-      R"({"format":1,"nodeId":"n1","unixMs":5,"reason":"r","requestedBy":"op"})", 1).has_value(),
-      "numeric unixMs rejected");
+      R"({"format":1,"nodeId":"n1","retiredAtUnixMs":"string","reason":"r","requestedBy":"op"})", 1).has_value(),
+      "quoted time rejected");
   check(!decodeRetirement(
-      std::string(R"({"format":1,"nodeId":"n1","unixMs":"5","reason":"raw)") + "\x01" + R"(","requestedBy":"op"})", 1)
+      std::string(R"({"format":1,"nodeId":"n1","retiredAtUnixMs":5,"reason":"raw)") + "\x01" + R"(","requestedBy":"op"})", 1)
       .has_value(), "unescaped control char rejected");
   check(!decodeRetirement(
-      std::string(R"({"format":1,"nodeId":"n1","unixMs":"5","reason":")") + "\xff" + R"(","requestedBy":"op"})", 1)
+      std::string(R"({"format":1,"nodeId":"n1","retiredAtUnixMs":5,"reason":")") + "\xff" + R"(","requestedBy":"op"})", 1)
       .has_value(), "invalid UTF-8 rejected");
 }
 
@@ -3056,11 +3056,11 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
   const auto m3 = state::key(state::MemberKey{target, 1, state::MemberKey::SUMMARY});
   const auto m4 = state::key(state::MemberKey{target, 1, state::MemberKey::DRAINING});
   const auto m5 = state::key(state::MemberKey{target, 1, state::MemberKey::SUSPECTS});
-  const auto probeKey = state::key(state::ProbeKey{target, state::ProbeKey::MEMBER, "abcdef012345-1"});
+  const auto probeKey = state::key(state::ProbeKey{target, state::ProbeKey::MEMBER, state::checkStamp(1, 1)});
   const auto unknownExt = state::memberPrefix(target) + "future-extension";
   const auto du = state::key(state::DurableUsageKey{target});
-  const auto hu1 = state::key(state::HourlyUsageKey{target, "2026-12-14T04"});
-  const auto hu2 = state::key(state::HourlyUsageKey{target, "2026-12-14T05"});
+  const auto hu1 = state::key(state::UsageRowKey{target, "x", "2026-12-14T04", 1});
+  const auto hu2 = state::key(state::UsageRowKey{target, "x", "2026-12-14T05", 1});
   const auto sibM = state::key(state::MemberKey{sibling, 1, state::MemberKey::HEARTBEAT});
   const auto sibDu = state::key(state::DurableUsageKey{sibling});
   const auto retKey = state::key(state::RetiredNodeKey{target});
@@ -3157,8 +3157,8 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
       }
     }
     check(insertedMemberKeys.size() == 1005, "seeded exact 1,005 member keys");
-    const auto manyProbe = state::key(state::ProbeKey{manyNode, state::ProbeKey::MEMBER, "abcdef012345-9"});
-    const auto manyKeep = state::key(state::HourlyUsageKey{manyNode, "2026-12-14T07"});
+    const auto manyProbe = state::key(state::ProbeKey{manyNode, state::ProbeKey::MEMBER, state::checkStamp(1, 9)});
+    const auto manyKeep = state::key(state::UsageRowKey{manyNode, "x", "2026-12-14T07", 1});
     s3.objects[manyProbe] = "{}";
     s3.objects[manyKeep] = "{}";
 

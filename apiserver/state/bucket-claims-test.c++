@@ -30,15 +30,14 @@ void publish(kj::WaitScope& wait) {
       o.events.empty(), "default host entered directory");
   o.afterCreate = [&](auto name) {
     if (name == slot(1)) {
-      check(!o.data.contains(hint) && !o.data.contains(directory) && o.changes.empty() &&
+      check(!o.data.contains(hint) && !o.data.contains(obsoleteHint) && o.changes.empty() &&
           ownsHostname(*decodeClaim({host, 1}, o.data.at(name)), o.revision(2)), "claim out of order");
       lost();
     }
   };
   o.loseNotice = true;
   failed(wait, add());
-  check(o.data.at(hint) == encodeCurrentHint(CurrentHint::HOSTNAME, 1) &&
-      o.data.at(directory) == encodeCurrentHint(CurrentHint::TENANT, 2) &&
+  check(o.data.at(hint) == encodeCurrentHint(1) &&
       o.changes.size() == 1 && o.count("write " + slot(1)) == 1, "lost publication identity");
   auto at = o.changes.begin()->first;
   auto position = std::get<ChangeKey>(*parseKey(at));
@@ -77,7 +76,7 @@ void combinedEdit(kj::WaitScope& wait) {
   o.beforeCreate = [&](const std::string& name) {
     if (name != next) return;
     checked = true;
-    check(o.data.contains(slot(1)) && o.data.contains(hint) && !o.data.contains(directory) &&
+    check(o.data.contains(slot(1)) && o.data.contains(hint) && !o.data.contains(obsoleteHint) &&
         o.changes.size() == 1 && o.changes.begin()->second.revisions.empty() &&
         o.changes.begin()->second.claimedHostnames == std::vector{host},
         "first claim published a partially completed revision");
@@ -94,7 +93,6 @@ void combinedEdit(kj::WaitScope& wait) {
   }, attempt).wait(wait);
   auto& announcement = o.changes.at(key(ChangeKey{writer, 1}));
   check(checked && std::get<Manifest>(result).revision == 2 && o.data.contains(next) &&
-      o.data.at(directory) == encodeCurrentHint(CurrentHint::TENANT, 2) &&
       announcement.revisions.at("a") == 2 && announcement.claimedHostnames == std::vector{host, second},
       "ordinary edit lost final publication");
 }
@@ -108,10 +106,8 @@ void delayedNotice(kj::WaitScope& wait) {
   auto current = o.revision(2);
   current.revision = 3;
   o.seed(current);
-  o.data[directory] = encodeCurrentHint(CurrentHint::TENANT, 3);
   claims.publishHints(original).wait(wait);
-  check(o.data.at(directory) == encodeCurrentHint(CurrentHint::TENANT, 3) &&
-      o.changes.begin()->second.revisions.at("a") == 2, "notice rewound or borrowed a later revision");
+  check(o.changes.begin()->second.revisions.at("a") == 2, "notice rewound or borrowed a later revision");
 
   for (auto later: {Claim{host, "a", "1", 1}, Claim{host, "a", "01", 2},
                     Claim{"other.test", "a", "01", 1}, Claim{host, "aa", "01", 1}}) {
@@ -297,7 +293,7 @@ void boundaries(kj::WaitScope& wait) {
   failed(wait, store.publishHints(original));
   check(!o.data.contains(hint), "unfenced hint");
   o.writerAllowed = true;
-  o.afterPut = [&](auto k) { if (k == directory) o.writerAllowed = false; };
+  o.afterPut = [&](auto k) { if (k == hint) o.writerAllowed = false; };
   failed(wait, store.publishHints(original));
   check(o.data.contains(hint) && o.changes.empty(), "unfenced announcement");
   o.writerAllowed = true;

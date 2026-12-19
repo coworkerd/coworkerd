@@ -70,7 +70,6 @@ bool maps(const Manifest& m, const std::string& id) {
 
 struct Bucket {
   std::map<std::string, std::map<uint64_t, Manifest>> history;
-  std::map<std::string, uint64_t> hints;
   std::set<std::string> tenants, deleted;
   std::map<std::string, CodeObject> content;
   std::map<std::string, NamespaceRegistration> namespaces;
@@ -106,7 +105,6 @@ struct Bucket {
     m.deletion = "null";
     m.writer = writer;
     m.revision = revision;
-    hints[tenant] = revision;
     return revisions.insert_or_assign(revision, m).first->second;
   }
   void registerNamespace(const std::string& id, const std::string& tenant, uint64_t age = OLD,
@@ -117,7 +115,6 @@ struct Bucket {
   void purgeTenant(const std::string& tenant) {
     deleted.insert(tenant);
     history.erase(tenant);
-    hints.erase(tenant);
     std::erase_if(content, [&](auto& entry) { return entry.second.key.tenantId == tenant; });
   }
 };
@@ -177,16 +174,10 @@ struct Storage final: TenantStorage {
     co_await io.visit("deleted " + id);
     co_return b.deleted.contains(id);
   }
-  kj::Promise<std::optional<uint64_t>> current(std::string id) override {
-    co_await io.visit("hint " + id);
-    auto it = b.hints.find(id);
-    if (it == b.hints.end()) co_return std::nullopt;
-    co_return it->second;
-  }
   kj::Promise<std::optional<StoredManifest>> read(ManifestKey k) override {
-    co_await io.visit("read " + k.tenantId + "/" + std::to_string(*k.revision));
+    co_await io.visit("read " + k.tenantId + "/" + std::to_string(k.revision));
     auto& revisions = b.history[k.tenantId];
-    auto it = revisions.find(*k.revision);
+    auto it = revisions.find(k.revision);
     if (it == revisions.end()) co_return std::nullopt;
     co_return StoredManifest{it->second, "", ""};
   }
@@ -200,7 +191,7 @@ struct Storage final: TenantStorage {
       page.objects.push_back({key(ManifestKey{id, n})});
       page.nextToken = it == revisions.end() ? "" : std::to_string(n);
     }
-    page.objects.push_back({key(ManifestKey{id, {}})});
+    page.objects.push_back({tenantPrefix(id) + "current"});
     co_return page;
   }
   kj::Promise<TenantPage> list(std::string, uint32_t) override { KJ_UNREACHABLE; }
@@ -212,7 +203,7 @@ struct Storage final: TenantStorage {
     if (auto ns = std::get_if<NamespaceKey>(&k)) {
       if (!b.namespaces.contains(ns->namespaceId)) co_return std::nullopt;
     } else if (auto manifest = std::get_if<ManifestKey>(&k)) {
-      if (!b.history[manifest->tenantId].contains(manifest->revision.value())) co_return std::nullopt;
+      if (!b.history[manifest->tenantId].contains(manifest->revision)) co_return std::nullopt;
       co_return OLD;
     } else if (auto tenant = std::get_if<TenantIdKey>(&k)) {
       // Created once at time zero and never rewritten.
@@ -236,10 +227,6 @@ struct Storage final: TenantStorage {
   }
   std::string encode(const Manifest&, ManifestLimits) const override { KJ_UNREACHABLE; }
   kj::Promise<CreatedRevision> createRevision(ManifestKey, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<void> publishCurrent(ManifestKey k) override {
-    co_await io.visit("w hint " + k.tenantId + "/" + std::to_string(*k.revision));
-    b.hints[k.tenantId] = *k.revision;
-  }
 };
 
 struct Maintenance final: TenantMaintenanceStorage {
@@ -423,65 +410,6 @@ struct World {
 
 const std::string X = nsid('d'), Y = nsid('e');
 
-// §7.2 system hint repair: only the hint, only from a verified revision,
-// and a publication that overtakes the repair wins.
-void repairs(kj::WaitScope& wait) {
-  {
-    World w;
-    w.b.commit("default", 1);
-    w.b.hints.erase("default");
-    w.io.pauseAt = "w hint default/1";
-    auto repair = w.job->repair("default", "", 10);
-    repair.poll(wait);
-    check(w.io.paused(), "repair did not reach its hint write");
-    w.b.commit("default", 2);
-    w.io.resume();
-    check(repair.wait(wait).empty(), "repair returned a continuation");
-    check(w.b.hints.at("default") == 2, "a stale repair left the hint at 1");
-    check(w.b.history.at("default").size() == 2, "repair changed a manifest");
-  }
-  {
-    World w;
-    w.b.commit("a", 1);
-    w.b.commit("a", 2);
-    w.b.hints["a"] = 1;
-    w.job->repair("a", "", 10).wait(wait);
-    check(w.b.hints.at("a") == 2, "repair trusted a stale hint");
-    auto writes = w.io.count("w ");
-    w.job->repair("a", "", 10).wait(wait);
-    check(w.io.count("w ") == writes, "repair rewrote a correct hint");
-  }
-  for (int stop = 0; stop < 3; ++stop) {
-    World w;
-    w.b.commit("a", 1);
-    if (stop == 0) w.b.commit("a", 2).status = "deleting";
-    if (stop == 1) w.b.deleted.insert("a");
-    if (stop == 2) w.b.tenants.erase("a");
-    w.b.hints.erase("a");
-    check(w.job->repair("a", "", 10).wait(wait).empty() && w.io.count("w ") == 0, "repair of a stopped tenant wrote");
-  }
-}
-
-// A repair overtaken at every hint write stops after four writes. The §5
-// read still finds the latest revision and a later repair writes its hint.
-void hintRounds(kj::WaitScope& wait) {
-  World w;
-  w.b.commit("a", 1);
-  w.b.hints.erase("a");
-  for (uint64_t n = 1; n <= MAINTENANCE_HINT_ROUNDS + 1; ++n) {
-    w.io.on["w hint a/" + std::to_string(n)] = [&w, n] { w.b.commit("a", n + 1); };
-  }
-  check(w.job->repair("a", "", 10).wait(wait).empty(), "repair returned a continuation");
-  check(w.io.count("w hint") == MAINTENANCE_HINT_ROUNDS, "repair did not stop after four writes");
-  uint64_t latest = MAINTENANCE_HINT_ROUNDS + 1;
-  check(w.b.hints.at("a") == latest - 1 && w.b.history.at("a").rbegin()->first == latest, "repair was not overtaken");
-  w.io.on.clear();
-  check(w.job->repair("a", "", 10).wait(wait).empty(), "repair returned a continuation");
-  check(w.b.hints.at("a") == latest && w.io.count("w hint") == MAINTENANCE_HINT_ROUNDS + 1,
-      "the §5 read lost the latest revision");
-  check(w.b.history.at("a").size() == latest, "repair changed a manifest");
-}
-
 // §7.2: every page is admitted by its own check of the tenant. A deleting
 // revision stops ordinary pages, and the deletion cleanup still runs.
 void admission(kj::WaitScope& wait) {
@@ -542,12 +470,14 @@ void pruning(kj::WaitScope& wait) {
       for (uint64_t n = 1; n <= latest; ++n) w.b.commit("a", n, n % 2 ? writerA : writerB);
       auto late = w.b.history.at("a").at(1);
       bool secondPage = pageSize + 2 <= latest;
-      w.io.on["list a>0@" + std::to_string(pageSize)] = [&] { w.b.history["a"].emplace(1, late); };
       // A paused sweep of the same tenant does not take part.
       w.io.pauseAt = "scan a";
       auto sweep = w.job->sweep("a", "", 100);
       sweep.poll(wait);
       check(w.io.paused(), "sweep did not pause");
+      w.io.on["w remove a/1"] = [&] {
+        w.io.on["list a>0@" + std::to_string(pageSize)] = [&] { w.b.history["a"].emplace(1, late); };
+      };
       w.job->prune("a", 2).wait(wait);
       std::vector<uint64_t> expected;
       for (uint64_t n = 1; n + 2 <= latest; ++n) expected.push_back(n);
@@ -594,7 +524,7 @@ void pruning(kj::WaitScope& wait) {
 // creates the next revision only if absent, and after a definite loss it
 // prepares again against the new base. Its second look reads every new
 // object back, verifies it and uploads it again if missing or corrupt.
-// Only then does it publish current. Every object here is new to its base.
+// Only then does it announce the revision. Every object here is new to its base.
 struct Writer {
   World& w;
   std::string name, id, label;
@@ -635,7 +565,6 @@ struct Writer {
       }
     }
   }
-  kj::Promise<void> publish() { return w.storage.publishCurrent(ManifestKey{"a", revision}); }
 };
 
 // Old unreferenced content is reported after an age check, a reference
@@ -646,7 +575,7 @@ struct Writer {
 void writers(kj::WaitScope& wait) {
   for (char target: {'A', 'B'}) {
     for (std::string pause: {"age ", "refs "}) {
-      for (int resumeAt = 0; resumeAt <= 10; ++resumeAt) {
+      for (int resumeAt = 0; resumeAt <= 8; ++resumeAt) {
         World w;
         auto v1 = version("a", "one", "v1");
         auto a = version("a", "first", "va");
@@ -677,16 +606,14 @@ void writers(kj::WaitScope& wait) {
             [&] { return second.prepare(); },
             [&] { return second.commit().then(won); },
             [&] { return first.look(); },
-            [&] { return second.look(); },
-            [&] { return first.publish(); },
-            [&] { return second.publish(); }};
-        for (int step = 0; step <= 10; ++step) {
+            [&] { return second.look(); }};
+        for (int step = 0; step <= 8; ++step) {
           if (step == resumeAt) {
             w.io.resume();
             check(sweep.wait(wait).empty(), "one page expected");
             check(w.maintenance.removals.empty() && w.b.marks.empty(), "the sweep submitted a delete");
           }
-          if (step < 10) steps[step]().wait(wait);
+          if (step < 8) steps[step]().wait(wait);
         }
         // An object read before the pause was old and unreferenced. One
         // read at the resume is reported only before its writer's refresh
@@ -711,7 +638,7 @@ void writers(kj::WaitScope& wait) {
         for (auto& [name, writer]: staged) {
           check(w.b.content.contains(name) && verifyContent(w.b.content.at(name)), "content went missing");
         }
-        check(first.revision == 2 && second.revision == 3 && w.b.hints.at("a") == 3, "unexpected publication");
+        check(first.revision == 2 && second.revision == 3, "unexpected publication");
         check(w.maintenance.removals.empty() && w.io.count("w remove") == 0 && w.b.marks.empty(),
             "the sweep submitted a delete");
       }
@@ -1024,7 +951,7 @@ void damage(kj::WaitScope& wait) {
       if (pages++ == 0) continue;
       for (size_t i = from; i < w.io.ops.size(); ++i) {
         auto& op = w.io.ops[i];
-        check(op.starts_with("deleted a") || op.starts_with("registered a") || op.starts_with("hint a") ||
+        check(op.starts_with("deleted a") || op.starts_with("registered a") ||
             op.starts_with("read a/") || op.starts_with("list a>") || op == "writer check" || op == "scan a",
             "unrelated operation on a later page: " + op);
       }
@@ -1334,8 +1261,6 @@ int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   const std::pair<std::string_view, void (*)(kj::WaitScope&)> tests[] = {
-      {"repairs", repairs},
-      {"hintRounds", hintRounds},
       {"admission", admission},
       {"repeats", repeats},
       {"pruning", pruning},

@@ -42,45 +42,65 @@ A listing made after a create returned contains that object.
 
 ## 4. Layout
 
+The [cluster state table](cluster-state.md#2-the-layout-and-who-writes-it) also lists membership,
+alarm discovery and temporary probes. See the [database layout](durable-data-format.md#2-layout)
+for object data and ownership. In these layouts `<name:n>` denotes n lowercase hexadecimal digits
+and `<name:n decimal>` denotes n decimal digits, padded on the left with zeros.
+The short names `<node>`, `<tenant>`, `<namespace>` and `<key>` stand for their respective ids.
+A control plane or tool `<id>` has the node id spelling with a limit of 128 characters.
+
+```bucket-keys
+cluster/bucket                                                     the bucket's marker, created once (section 11)
+cluster/features/<feature>                                         a registered feature, created once (section 11)
+cluster/changes/<writer>/<sequence:10 decimal>                     the change list, a hint (section 7.1)
+cluster/cleanup/<due:16>-<random:12>                               reserved for deferred cleanup orders
+cluster/retired-nodes/<node>                                       a node id that must not come back, created once (section 12)
+
+tenant-ids/<tenant>                                                a tenant id's registration, created once
+tenant-ids/<tenant>.deleted                                        the mark of a deleted tenant, created once
+hostnames/<hostname>/<sequence:10 decimal>                         a hostname claim, created once
+hostnames/<hostname>/current                                       hint: the latest sequence
+
+tenants/<tenant>/manifest/<revision:10 decimal>                    the tenant's manifest, a sequence of revisions
+tenants/<tenant>/definitions/<hash>                                a version definition
+tenants/<tenant>/packages/<hash>                                   the directory of a code package
+tenants/<tenant>/modules/<hash>                                    a module or a static file
+
+credentials/<tenant>/<key>                                         one API key
+credentials/<tenant>/<key>.revoked                                 its revocation, created once
+
+namespaces/<namespace>                                             a namespace's registration, created once
+namespaces/<namespace>.deleted                                     the mark of a deleted namespace, created once
+
+members/control-plane-<id>                                         control plane address and capabilities
+members/tool-<id>                                                  reserved for a participating tool
+
+nodes/<node>/durable-usage                                         latest local Durable Object bytes by tenant (section 12)
+nodes/<node>/usage-rows/<tenant>/<hour>/<revision:10 decimal>      absolute counts for one node, tenant and UTC hour
+nodes/<node>/usage-retention/<hour>                                create-only usage cutoff, ordered by UTC hour (section 12)
 ```
-cluster/bucket                                the bucket's marker, created once (section 11)
-cluster/features/<feature>                    a registered feature, created once (section 11)
-cluster/changes/<writer>/<sequence>           the change list, a hint (section 7.1)
-cluster/cleanup/<due>-<random>                deferred cleanup orders, as in 0.6
-cluster/retired-nodes/<node id>               a node id that must not come back, created once (section 12)
 
-tenant-ids/<tenant id>                        a tenant id's registration, created once
-tenant-ids/<tenant id>.deleted                the mark of a deleted tenant, created once
-hostnames/<hostname>/<sequence>               a hostname claim, created once
-hostnames/<hostname>/current                  hint: the latest sequence
+Manifest and usage-row revisions, claim and change sequences and node epochs start at 1.
+Use exactly ten decimal digits with leading zeros in keys, so byte order is numeric order.
+For example, the claim after `0000000009` is `0000000010`. The last is `9999999999`.
+Refuse a value outside the range and report exhaustion in the state of the node or control
+plane that would write it. Before an ordinary edit, leave one further revision to mark
+the tenant deleting and two per namespace in the proposed manifest to mark and release
+each one. A refusal leaves the manifest unchanged. The administrator sees manifest
+and hostname exhaustion in `storage.lastCounterError` on `/v1/status`. A node reports
+usage-row exhaustion in `usage.lastCounterError` and epoch exhaustion in its membership error.
+Change writers can start another sequence (section 7.1).
 
-tenants/<tenant id>/manifest/<revision>       the tenant's manifest, a sequence of revisions
-tenants/<tenant id>/current                   hint: the latest revision
-tenants/<tenant id>/definitions/<hash>        a version definition
-tenants/<tenant id>/packages/<hash>           the directory of a code package
-tenants/<tenant id>/modules/<hash>            a module or a static file
+A time in a key uses 16 lowercase hexadecimal digits of Unix milliseconds. A usage hour
+is a UTC accounting period such as `2026-01-02T03`. The process id and round in a probe
+are unpadded decimal numbers. The random run id has 12 lowercase hexadecimal digits.
+See [the database layout](durable-data-format.md#2-layout) for object data.
 
-credentials/<tenant id>/<key id>              one API key
-credentials/<tenant id>/<key id>.revoked      its revocation, created once
-
-namespaces/<namespace id>                     a namespace's registration, created once
-namespaces/<namespace id>.deleted             the mark of a deleted namespace, created once
-
-members/control-plane-<id>                   control plane address and capabilities
-members/tool-<id>                            reserved for a participating tool
-
-members/...   nodes/<node id>/...             written by nodes (section 12)
-nodes/<node id>/durable-usage                 latest local Durable Object bytes by tenant (section 12)
-nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   absolute counts for one node, tenant and UTC hour
-nodes/<node id>/usage-retention/<first retained hour>   create-only usage cutoff, ordered by UTC hour (section 12)
-do/<namespace id>/...                         object data and ownership (durable-data-format.md)
-```
-
-A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
-order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
+A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
-Node epoch registrations, control plane and tool member records, state summaries and durable usage estimates have no
-`format` field (section 12).
+Registrations of node epochs, heartbeats, control plane and tool member records,
+state summaries and durable usage estimates have no `format` field (section 12).
+A suspects record is a bare map of tenant ids. The drain marker has an empty body.
 The objects under `tenants/<tenant id>/modules/` are raw module or asset bytes, without a wrapper.
 Definitions and package directories are JSON. Verify the digest of the bytes as stored, then
 validate their fields. Equivalent JSON escapes can give different hashes. A reader need not
@@ -104,7 +124,7 @@ end with a hyphen, each of at most 63 characters; a `<node id>` of up to 255 let
 underscores and dots, excluding `.` and `..`; a `<namespace id>` of 64 and a `<key id>` of 16 lowercase
 hexadecimal digits; a `<writer>` of 16 lowercase hexadecimal digits, drawn at random when the writer starts;
 a `<feature>` of 1 to 63 lowercase letters, digits and hyphens; a cleanup name of the due time in milliseconds,
-20 decimal digits wide, a hyphen and 12 lowercase hexadecimal digits. Every number in a name is below 2^64.
+16 lowercase hexadecimal digits wide, a hyphen and 12 lowercase hexadecimal digits. Every number in a name is below 2^64.
 A name that does not fit is not recognised.
 
 Four kinds of objects are not below a tenant's directory:
@@ -117,7 +137,7 @@ Four kinds of objects are not below a tenant's directory:
 
 Product reads and writes build and parse names in one module (`common/state/keys`).
 The names in this document and the [database layout](durable-data-format.md#2-layout)
-are fixed for bucket format 1. Section 11 governs later additions.
+are fixed for bucket format 2. Section 11 governs later additions.
 
 The isolated fill benchmark may build names itself. For each pull request
 that changes code, the [requested CI run](../CONTRIBUTING.md#asking-for-the-hosted-run)
@@ -140,8 +160,13 @@ Check the exact value of each protocol number before conversion can round it.
 For example, a namespace with `shards` equal to `1024.00000000000001`
 is invalid even if conversion to binary64 would give 1024. Section 4 gives the
 separate rule for numbers in embedded application JSON.
-A 64-bit integer in a manifest is a decimal string without padding. A sequence in a key
-still has 20 digits. A 32-bit integer is a JSON number. Maps are objects ordered by name,
+In a manifest, write `createdAtUnixMs`, `updatedAtUnixMs`, `setAtUnixMs` and non-null
+`restoredAtUnixMs` as JSON integers of Unix milliseconds. A hostname sequence and
+each 32-bit integer are JSON integers too. Other 64-bit integers, including manifest
+revisions and commit numbers, use unpadded decimal strings. Keep the signed time or
+bookmark in a restore request in the form below.
+
+Maps are objects ordered by name,
 routes are sorted by host then path, and a missing optional value is written as `null`.
 Each defined field occurs once.
 
@@ -150,10 +175,10 @@ Each defined field occurs once.
 | Manifest | `format`, `tenantId`, `revision`, `writer` (16 lowercase hex digits), `computation` (32 lowercase hex digits), `createdAtUnixMs`, `updatedAtUnixMs`, `status`, optional `note`, `quotas`, `defaultLimits`, optional `outbound`, `privateNetwork`, optional `deletion` progress object, `hostnames`, `workers`, `databases` |
 | Quotas (64-bit) | `workers`, `versionsPerWorker`, `packageBytes`, `assetFiles`, `assetBytes`, `secrets`, `secretBytes`, `hostnames`, `logLinesPerSecond`, `logBufferBytes`, `maxWorkerCpuMs`, `maxWorkerMemoryMiB`, `durableObjectNamespaces`, `durableObjectBytes` |
 | Limits (32-bit) and outbound | Limits have `cpuMs`, `memoryMiB`, `subrequests`, `d1Queries`. Outbound has `worker`, `entrypoint`, `params` (an object) |
-| Hostname by name | `number` (nonempty string without NUL), `sequence` (positive 64-bit), including pending attempts |
+| Hostname by name | `number` (nonempty string without NUL), `sequence` (1 to 9,999,999,999), including pending attempts |
 | Worker by name | Optional `active` (`versionId`, `definitionHash`, `limits`), `versions` by label (`definitionHash`, `uploadedRevision`), `routes` (list of `host`, `pathPrefix`), `secrets` by name, `namespaces` by class |
 | Sealed secret | `keyFingerprint` (first 12 hex digits of SHA-256 of `coworkerd-secrets-key` followed by the key), `nonce`, `ciphertext`, `setAtUnixMs`. AES-256-GCM authenticates `tenantId/worker/name`. The 12-byte nonce and the ciphertext with its 16-byte tag are base64 strings |
-| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore` and `restoreReceipt`, each a Restore object or `null`, and `restoredAtUnixMs`, a decimal string or `null` |
+| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore` and `restoreReceipt`, each a Restore object or `null`, and `restoredAtUnixMs`, a JSON integer or `null` |
 | Restore | `operationId` (string), `sourceNamespaceId`, `requested` (signed 64-bit Unix milliseconds as a decimal string or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum`, `imageSha256` (64 lowercase hexadecimal digits) |
 | Definition | `format`, `workerId` (tenant id and Worker name joined by a slash), `versionId`, `compatibilityDate`, `compatibilityFlags`, `mainModule`, `package` (directory hash), `bindings`, `variables`, `assets`, `assetsNotFoundHandling`, `assetsRunWorkerFirst`, `assetsRunWorkerFirstRules`, `secrets` (names), `durableObjects`, `declaredClasses`, `deletedClasses`, `renamedClasses`, optional 32-bit `subrequestLimit` |
 | Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
@@ -230,17 +255,13 @@ but still fails if the count exceeds the new limit. Directory counts must round-
 JSON reader's binary64 numbers exactly. The reader rejects a count that would round to a different integer
 and an asset total that would overflow 64 bits.
 
-The key of a `current` hint supplies the tenant or hostname. The API, tool and catalog use one codec.
-
-| Hint | Fields |
-| --- | --- |
-| `tenants/<tenant id>/current` | Numeric `format` 1, `revision` as a positive decimal string without padding, below 2^64 |
-| `hostnames/<hostname>/current` | Numeric `format` 1, `sequence` as a positive decimal string without padding, below 2^64 |
+The key `hostnames/<hostname>/current` supplies the hostname. Its hint holds numeric
+`format` 1 and the claim's `sequence` as a JSON integer from 1 to 9,999,999,999.
 
 Compare the version by exact decimal value. Both `1.0` and `1e0` equal 1. Readers ignore unknown
 fields even when repeated. A repeated known field, an unknown version or the old numeric `rev`
 shape makes the hint unusable. As with a missing or oversized hint, list the whole directory
-for that tenant or hostname under section 5. An unknown hint version never stops that read.
+for that hostname under section 5. An unknown hint version never stops that read.
 
 The sealed byte quota counts nonce, ciphertext and tag before base64. Each decoded text field holds
 at most 536,870,910 bytes. The base64 encoder has a signed 32-bit length. Its output must also fit one
@@ -290,20 +311,18 @@ refusal with a correctly configured read budget.
 
 ## 5. Reading
 
-1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory. `current` is a
-   hint to it. A reader reads the revision the hint gives and then lists the names after it, to the end of the
-   listing (normally one request). With nothing after it, what the reader holds is the tenant's state. Otherwise
-   it reads the largest revision listed and lists again after that one. When the hint is absent or names a
-   revision that does not exist, the reader starts from a listing of the whole directory. The listing comes
+1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory.
+   List the directory to the end, read the largest revision and list again after its name.
+   Follow any larger revision the same way. If pruning removed the selected revision,
+   list the directory afresh. The final listing comes
    after the read, and a reader never takes a revision for the latest because the next number is absent: old
    revisions are pruned, and a number below the kept ones can be created again by a writer that was late
    (section 6.1). Only a revision that is still the latest after it was read is certain to be the one committed
    under its number.
 
-   The manifest read budget (section 4.1, default 8 MiB) applies separately to the
-   tenant's `current` and to each revision. An object exactly at the limit fits.
-   If `current` exceeds it, discard the hint and list the whole directory. If the
-   revision it names exceeds the budget, stop reading its bytes and still list after its
+   The manifest read budget (section 4.1, default 8 MiB) applies separately to each
+   revision. An object exactly at the limit fits. If a revision exceeds the budget,
+   stop reading its bytes and still list after its
    number. Follow a higher revision as above. If none follows and the tenant is live,
    report the size failure. Apply the same test to each later candidate. An unreadable
    latest revision never permits using an older one.
@@ -355,11 +374,9 @@ refusal with a correctly configured read budget.
    rule and is rejected outside Restore in defined manifest records (4.1).
    The stricter rule for hash-addressed objects still applies (4.1).
 
-   For example, commit revision 8, then let a delayed writer set `current`
-   to `{"format":1,"revision":"7"}`. Listing after 7 finds 8. If the hint
-   instead has an unknown version, list from the start and still find 8.
-   The same applies to hostname claims with `"sequence":"7"`. If revision
-   or claim 8 itself has an unknown format, stop. Never fall back to 7.
+   For example, if a delayed writer sets a hostname hint to `{"format":1,"sequence":7}`
+   after claim 8 commits, listing after 7 finds 8. An unknown hint version starts a full
+   listing. An unknown format in claim 8 itself stops the reader. Never fall back to 7.
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
@@ -407,7 +424,7 @@ manifest revision:
    remove only the mapping that still names that id. Recheck the id and deletion state on every attempt.
    If deletion is underway, the writer can report failure immediately and leaves the entry to section 9.
    Only step 5 there releases the name and quota after the purge. An uncertain read cannot prove absence
-   or success. On success create the claims of hostnames this revision added (section 6.2), write `current`
+   or success. On success create the claims of hostnames this revision added (section 6.2)
    and append a change-list entry. Only then is the request answered as done.
 
 Only a definite loss permits recomputation against a fresh read.
@@ -434,7 +451,7 @@ What an interrupted change leaves behind, and who deals with it:
 | The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
 | A late create below the kept revisions | A revision no reader takes | The next pruning |
 | The revision committed, a new registration missing, mismatched or marked | An unusable namespace | Step 3 removes the entry. The next sweep reports any remaining reference |
-| The writer found two or more names after the attempted revision | Uncertain outcome, possibly a committed change without claims, `current` or a change-list entry | The caller checks the current state. The tenant's next write and the nodes' periodic recheck repair omissions |
+| The writer found two or more names after the attempted revision | Uncertain outcome, possibly a committed change without claims or a change-list entry | The caller checks the current state. The tenant's next write and the nodes' periodic recheck repair omissions |
 
 Several control planes that change one tenant meet in one place only: that tenant's next revision. Changes of
 different tenants meet only on a hostname's next claim (section 6.2). Each control plane writes its own
@@ -550,15 +567,15 @@ Claims need no cleanup.
 ### 6.3 Tenants
 
 The registration and deleted mark are JSON objects. The id in the body must match the key. Times are
-unsigned 64-bit Unix milliseconds in decimal strings. They record the start of the request that wrote
+unsigned Unix milliseconds written as JSON integers. They record the start of the request that wrote
 the record, so they need not be in commit order and never decide which writer won.
 
 | Record | Required field | Value |
 | --- | --- | --- |
 | Both | `format` | JSON integer token `1` (record version) |
 | Both | `tenantId` | String, one label as in section 8 |
-| Registration | `createdUnixMs` | Start of the request that reserved the id |
-| Deleted mark | `deletedUnixMs` | Start of the request that wrote the permanent mark |
+| Registration | `createdAtUnixMs` | Start of the request that reserved the id |
+| Deleted mark | `deletedAtUnixMs` | Start of the request that wrote the permanent mark |
 
 - Creating a tenant starts with creating `tenant-ids/<id>` only if absent. If it exists: with a deleted mark the
   request fails. A generated id never adopts an existing registration. Only a definite collision permits
@@ -600,7 +617,8 @@ the record, so they need not be in commit order and never decide which writer wo
 
 `cluster/changes/<writer>/<sequence>` is a hint. An entry names the tenants that reached a new revision, the
 namespaces that were deleted and the hostnames that gained a claim. Each writer has its own sequence; a writer
-that starts takes a new `<writer>` value.
+that starts takes a new `<writer>` value. Before a sequence would exceed ten digits,
+draw another writer id and begin at 1. A retry keeps the original writer, sequence and bytes.
 
 A writer takes the next position only after confirming all the facts in the entry. It binds the position and
 bytes to that publication before dispatch. Only its retries use that position. Two claims of the same
@@ -692,7 +710,7 @@ come from the key. Empty maps and arrays are present.
 | Field | Content |
 | --- | --- |
 | `format` | Number `1` |
-| `revisions` | Object mapping tenant ids to positive revision numbers as unpadded decimal strings below 2^64 |
+| `revisions` | Object mapping tenant ids to revision numbers from 1 to 9,999,999,999 as unpadded decimal strings |
 | `deletedNamespaces` | Array of namespace ids whose deleted marks were created |
 | `claimedHostnames` | Array of hostnames whose conditional claim creates were confirmed |
 
@@ -741,9 +759,6 @@ The deletion flow and its retries continue under sections 6.3 and 9.
 Each further control-plane page costs another tenant check.
 Ordinary requests need no extra check.
 
-An administrator can request repair of the system tenant's `current` hint from
-a verified latest revision. An old repair can leave a stale hint, so readers
-still follow section 5. This can cost an extra read. Repair writes only the hint.
 Only the internal tool changes the system tenant's manifest.
 
 - Finding the tenant of a request: the request's hostname is first put into the form of section 4 (lowercase,
@@ -941,8 +956,8 @@ Both records are JSON objects. All fields listed for a record are required.
 | Registration | `tenantId` | Tenant id (section 8) |
 | Registration | `kind` | `"class"` or `"database"` |
 | Registration | `shards` | JSON integer `1024` in 0.7, fixed for the life of the namespace (durable data §9.5) |
-| Registration | `createdUnixMs` | Creation time in Unix milliseconds, an unsigned 64-bit decimal string |
-| Deleted mark | `deletedUnixMs` | Deletion time in Unix milliseconds, an unsigned 64-bit decimal string |
+| Registration | `createdAtUnixMs` | Creation time in Unix milliseconds, an unsigned JSON integer |
+| Deleted mark | `deletedAtUnixMs` | Deletion time in Unix milliseconds, an unsigned JSON integer |
 
 Deleting a class, a database or a tenant uses one flow:
 
@@ -1054,7 +1069,7 @@ name whether the id is free or held by that other request. Never return the
 other destination. Once step 5 frees the name, an identical request with a
 free id creates a new destination. Retries of that request share that destination.
 
-If `current` still names revision 9 after revision 10 commits, follow
+If a reader holds revision 9 when revision 10 commits, follow
 section 5 through revision 10 before accepting a receipt. If 10 keeps
 the same live receipt, the retry can succeed even after the source point
 expires. If 10 marks the destination deleting, the receipt in 9 cannot
@@ -1123,10 +1138,10 @@ Repeating a defined field is invalid even if the values agree.
 | Key | `scope` | The string `tenant:<tenant id>` for that tenant |
 | Key | `secretHash` | SHA-256 of the 64 ASCII hex digits of the secret, as 64 lowercase hexadecimal digits |
 | Key | `description` | UTF-8 string, possibly empty |
-| Key | `createdUnixMs`, `expiresUnixMs` | Creation and expiry in Unix milliseconds. Zero expiry means no expiry. Otherwise expiry is later than creation and the key is invalid at and after expiry |
-| Revocation | `revokedUnixMs` | Time of the first revocation in Unix milliseconds. The mark takes effect by its presence |
+| Key | `createdAtUnixMs`, `expiresAtUnixMs` | Creation and expiry in Unix milliseconds. Zero expiry means no expiry. Otherwise expiry is later than creation and the key is invalid at and after expiry |
+| Revocation | `revokedAtUnixMs` | Time of the first revocation in Unix milliseconds. The mark takes effect by its presence |
 
-Times are decimal strings representing unsigned 64-bit integers. A credential is usable only while its tenant
+Times are unsigned JSON integers. A credential is usable only while its tenant
 is active. A delayed create after deletion grants no access. Section 6.3 covers removal of late objects.
 
 ## 11. The marker, the cluster id, features
@@ -1263,14 +1278,13 @@ feature by that name. An unrelated optional registration does not prevent readin
 ### Node registration
 
 For peer admission read the create-only registration at
-`members/<node id>/epochs/<epoch>` (section 12). The key uses the existing
-20-digit epoch. The following fields belong to the same JSON object as the
+`members/<node id>/epochs/<epoch>` (section 12). The key uses a ten-digit decimal epoch. The following fields belong to the same JSON object as the
 [ordinary membership fields](cluster-state.md#3-membership).
 
 | Field | Value |
 | --- | --- |
 | `nodeId` | Node id from the key |
-| `epoch` | The same positive unsigned 64-bit epoch as a decimal string without leading zeros |
+| `epoch` | The positive epoch from the key as a JSON integer |
 | `instance` | The nonempty process instance string for this epoch |
 | `role` | The string `node` |
 | `clusterId` | The 32 lowercase hexadecimal digits from the admitted bucket |
@@ -1366,12 +1380,18 @@ An incomplete listing blocks registration.
 
 ## 12. What nodes write about themselves
 
+The registration, heartbeat and state summary store `epoch` as a positive JSON integer.
+Use JSON integers for `startedAtUnixMs` and `writtenAtUnixMs` in membership records.
+In the summary, `deployment.progress.through` maps each writer to a JSON integer
+change sequence. The public deployment API continues to use decimal strings.
+The presence of `.draining` suffices to announce a drain.
+
 ### Planned restarts
 
 Before withdrawing its heartbeat for a planned restart, a node
 conditionally creates an empty marker. The full key is
 `members/<node id>/<epoch>.restarting-<backByUnixMs>`. For example,
-`members/node.2/00000000000000000003.restarting-00000001800000000000`
+`members/node.2/0000000003.restarting-00000001800000000000`
 protects epoch 3 of node.2 until Unix millisecond 1800000000000.
 
 | Key component | Value |
@@ -1380,7 +1400,7 @@ protects epoch 3 of node.2 until Unix millisecond 1800000000000.
 | `epoch` | Its nonzero membership epoch |
 | `backByUnixMs` | The first Unix millisecond without restart protection |
 
-Both numbers are unsigned 64-bit integers written as 20 decimal digits
+The epoch uses ten decimal digits. The existing restart reader expects the deadline as 20 decimal digits
 with leading zeros. Fix the deadline before sending and retry the same
 key. After an uncertain create the writer must confirm that key exists.
 
@@ -1402,7 +1422,7 @@ without a `format` field. Each publication replaces the entire estimate.
 | Field | Value |
 | --- | --- |
 | `nodeId` | Publishing node's id as a string, as in the key |
-| `atUnixMs` | Publication time in milliseconds since the Unix epoch, a JSON integer |
+| `publishedAtUnixMs` | Publication time in milliseconds since the Unix epoch, a JSON integer |
 | `tenants` | Object mapping tenant ids to positive unsigned 64-bit byte counts written as unpadded decimal strings. Omit zero counts. An empty estimate uses `{}`. |
 
 A node adds its current local counts to the last estimates read for
@@ -1474,15 +1494,15 @@ JSON row at `nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>`.
 This node, tenant and hour form one share. The hour has the form
 `2026-01-02T03`. The first row has revision 1 and contains the node's own
 counts for that share. To find the prior revision, list only that share's
-revisions. The key uses 20 decimal digits for the revision, starting at
-`00000000000000000001`. Each row gives absolute counts. Never add
+revisions. The key uses ten decimal digits for the revision, starting at
+`0000000001`. Each row gives absolute counts. Never add
 revisions together.
 
 | JSON field | Value |
 | --- | --- |
 | `format` | The number 1 |
 | `nodeId`, `tenantId`, `hour` | Strings equal to their key components |
-| `revision` | The positive revision from the key, as an unpadded unsigned decimal string |
+| `revision` | The positive revision from the key as a JSON integer |
 | `requests`, `logLines`, `egressBytes` | Unsigned 64-bit counts as unpadded decimal strings, including `"0"` |
 | `cpuMs`, `isolateMs` | Finite nonnegative JSON numbers in milliseconds |
 
@@ -1644,7 +1664,7 @@ unknown fields, even repeated ones.
 | --- | --- |
 | `format` | The bucket format number as a decimal integer from 0 through 2^64 − 1 |
 | `nodeId` | String matching `<node id>` in the key, in the form of section 4 |
-| `unixMs` | Time of retirement in Unix milliseconds, written as a decimal string without leading zeros (except `"0"`) representing an unsigned 64-bit integer |
+| `retiredAtUnixMs` | Time of retirement in Unix milliseconds as an unsigned JSON integer |
 | `reason` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, recording why the node was retired |
 | `requestedBy` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, identifying who asked for retirement |
 

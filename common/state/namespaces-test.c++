@@ -71,11 +71,11 @@ void codecs() {
            replace(bytes, "tenant\"", "Tenant\""), replace(bytes, "database", "unknown"),
            replace(bytes, id, id + "0"), replace(bytes, id, id + "\\u0000"), replace(bytes, "1024", "0"),
            replace(bytes, "1024", "4294967296"), replace(bytes, "1024", "1.5"),
-           replace(bytes, "createdUnixMs", "missing"), replace(bytes, "18446744073709551615", "18446744073709551616")})
+           replace(bytes, "createdAtUnixMs", "missing"), replace(bytes, "18446744073709551615", "18446744073709551616")})
     check(!decodeNamespaceRegistration(bad), "accepted invalid registration: " + bad);
   auto mark = encodeDeletion({id, UINT64_MAX});
   check(decodeNamespaceDeletion(mark) == NamespaceDeletion{id, UINT64_MAX}, "deletion round trip");
-  for (auto bad: {replace(mark, id, "bad"), replace(mark, "deletedUnixMs", "missing"),
+  for (auto bad: {replace(mark, id, "bad"), replace(mark, "deletedAtUnixMs", "missing"),
            replace(mark, "18446744073709551615", "1x"), replace(mark, "\"format\":1", "\"format\":0"), bytes})
     check(!decodeNamespaceDeletion(bad), "accepted invalid deletion: " + bad);
   fails([] { encodeDeletion({"invalid", 0}); }, "encoded bad id");

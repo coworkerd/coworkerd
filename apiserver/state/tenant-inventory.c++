@@ -141,19 +141,15 @@ kj::Promise<void> TenantInventory::history(InventoryAccess access, std::optional
   } while (!cursor.token.empty());
 }
 
-kj::Promise<void> TenantInventory::maintain(InventoryAccess access, InventoryJob job) {
+kj::Promise<void> TenantInventory::maintain(InventoryAccess access) {
   requireAdmin(access);
-  co_await visit(access, std::nullopt, [this, job](const state::Manifest& view) -> kj::Promise<void> {
+  co_await visit(access, std::nullopt, [this](const state::Manifest& view) -> kj::Promise<void> {
     if (view.status != "active") co_return;
-    if (job == InventoryJob::REPAIR && view.tenantId == DEFAULT_TENANT) {
-      co_await source.repairSystemHint(view.revision);
-      co_return;
-    }
     // visit just completed the first §5 read. Check again after each
     // suspension before starting another page for the same tenant.
     Cursor inner;
     for (;;) {
-      inner.advance(co_await source.maintain(job, view.tenantId, inner.token, pageSize));
+      inner.advance(co_await source.maintain(view.tenantId, inner.token, pageSize));
       if (inner.token.empty()) co_return;
       auto latest = co_await current(view.tenantId);
       if (!latest || latest->status != "active") co_return;

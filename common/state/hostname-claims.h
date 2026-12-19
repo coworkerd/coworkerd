@@ -48,6 +48,7 @@ public:
   // Compare the canonical hostname to the configured host. The system
   // tenant id has no role in that comparison.
   virtual bool isDefaultHostname(std::string_view hostname) const = 0;
+  virtual void sequenceExhausted() {}
   // List to the end after the hinted claim, including that claim in the
   // maximum. If the hint or its target is missing, list the full directory.
   // Ignore current and all non-sequences. Never probe successive numbers.

@@ -93,7 +93,7 @@ void transport(kj::WaitScope& wait) {
   Change change{{{"a", 1}}, {}, {}};
   auto name = key(a1);
   check(ObjectStore::stateKey(changesPrefix(), true) && ObjectStore::stateKey(writerPrefix(A), true) &&
-      ObjectStore::stateKey(name, false) && ObjectStore::stateKey(key(ChangeKey{A, UINT64_MAX}), false),
+      ObjectStore::stateKey(name, false) && ObjectStore::stateKey(key(ChangeKey{A, MAX_COUNTER}), false),
       "change path rejected by object store");
   io.lose = true;
   appendChange(changes, a1, change).wait(wait);
@@ -327,10 +327,10 @@ void resident(kj::WaitScope& wait) {
 
 void query() {
   check(deploymentQuery("writer=" + A + "&sequence=2") == a2 &&
-      deploymentQuery("sequence=18446744073709551615&writer=" + B) == ChangeKey{B, UINT64_MAX},
+      deploymentQuery("sequence=9999999999&writer=" + B) == ChangeKey{B, MAX_COUNTER},
       "lost exact deployment key");
   for (std::string value: {"", "0", "01", "-1", "+1", "2.0", "1e2", "2 ", "2x",
-                           "18446744073709551616", "2&", "2&sequence=3", "2&unknown=x"})
+                           "10000000000", "18446744073709551616", "2&", "2&sequence=3", "2&unknown=x"})
     check(!deploymentQuery("writer=" + A + "&sequence=" + value), "accepted invalid sequence");
   for (std::string value: {"", "000000000000000", "aaaaaaaaaaaaaaaaa", "AAAAAAAAAAAAAAAA",
                            "gggggggggggggggg", "bbbbbbbbbbbbbbbb&writer=aaaaaaaaaaaaaaaa"})

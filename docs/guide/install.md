@@ -499,7 +499,7 @@ For bucket format 2, check these grants on a fresh bucket before starting the no
 | --- | --- | --- |
 | Deploy | `check/storage-<time>-<pid>/` | The storage check can create, read, list and remove its own test objects. |
 | Node | `members/<node>/probe/check-<time>-<pid>` | The node can write and remove a membership object before it joins. |
-| Node | `nodes/<node>/probe/<run>-<round>` | The node can measure concurrent conditional creates at startup without adding keys to the membership listing. |
+| Node | `nodes/<node>/probe/<run>-<round>` | The policy check writes round 0. The startup measurement uses the same prefix outside the membership listing. |
 
 Use 16 lowercase hexadecimal digits for the Unix millisecond time and 12 for the random run id.
 The process id and round are unpadded decimal numbers. Keep the node's write and delete
@@ -1246,11 +1246,11 @@ Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-
 
 ### Tenant state and routes in 0.7
 
-Check a tenant in this order, even when `tenants/acme/current` names a revision.
+Check a tenant in this order.
 
 1. Verify the registration `tenant-ids/acme` and check for `tenant-ids/acme.deleted`.
-2. Read the candidate revision under `tenants/acme/manifest/`, then list later names to the end.
-   Follow any higher revision and repeat. Without a usable hint, list the whole manifest directory.
+2. List `tenants/acme/manifest/` to the end. Read the highest ten-digit revision, then
+   list later names. Follow any higher revision and repeat until none is newer.
 3. Check `tenant-ids/acme.deleted` again after the final listing. The mark overrides every
    revision, including a delayed write that appeared after deletion. A `deleting` revision
    already stops service before the permanent mark exists.

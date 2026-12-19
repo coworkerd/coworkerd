@@ -50,8 +50,8 @@ Both clients run inside the private relay. Compose passes the archive and creden
 the upload process environment. Upload, trial, ingress and storage share one event clock.
 The first staging attempt must follow authentication and active tenant verification. A lost
 create reply needs matching read-back or a verified absence before retrying identical bytes.
-After confirming the revision the writer must recheck each new code object, write the
-current hint and confirm the change for revision two before answering the upload.
+After confirming the revision the writer must recheck each new code object
+and confirm the change for revision two before answering the upload.
 
 Once one node confirms the position, the case restarts only that node, keeping its directory.
 The full resident list must gain `smoke` on the first GET. Only reads completed between
@@ -239,7 +239,7 @@ All six files sit directly in the database directory. Their names start with `sn
 or `cut-`. At each size it times creating one more database, listing one database
 (first page), deleting one database by listing its prefix and deleting each file, and the first page of
 `objects/`. The `tenants` series writes 1,000,000 and 3,000,000 tenants with `tenant-ids/<id>`,
-`tenants/<id>/manifest/<revision>` and `tenants/<id>/current`, and a `.deleted` mark beside every tenth flat
+`tenants/<id>/manifest/<revision>`, and a `.deleted` mark beside every tenth flat
 entry. It times a GET of a flat entry, deleting one tenant's directory by prefix, and pages of 1,000 flat
 entries. Each timed step sends one request at a time, up to `--samples` times. The page step has a limit of its
 own: it reads up to `--pages` pages, and only pages of exactly 1,000 entries are samples, so it can have more or

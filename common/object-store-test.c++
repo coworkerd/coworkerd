@@ -2077,12 +2077,12 @@ void controlPlaneAddresses() {
   KJ_REQUIRE(!parseControlPlaneKey("members/control-plane-"));
   KJ_REQUIRE(!parseControlPlaneKey("members/control-plane-a/b"));
   KJ_REQUIRE(!parseControlPlaneKey("members/control-plane-.."));
-  KJ_REQUIRE(!parseControlPlaneKey("members/node-1/00000000000000000001"));
+  KJ_REQUIRE(!parseControlPlaneKey("members/node-1/0000000001"));
   {
     ObjectListing mixed;
     mixed.dateUnixMs = 1000000;
     mixed.objects.push_back({"members/control-plane-cp1", 1000000, "\"e1\"", 40, 1000000});
-    mixed.objects.push_back({"members/node-1/00000000000000000001", 1000000, "\"m1\"", 100, 1000000});
+    mixed.objects.push_back({"members/node-1/0000000001", 1000000, "\"m1\"", 100, 1000000});
     mixed.objects.push_back({"members/unknown", 1000000, "\"u1\"", 10, 1000000});
     uint64_t ignored = 0;
     auto nodes = readMemberListing(mixed, &ignored);
@@ -2252,11 +2252,11 @@ void controlPlaneAddresses() {
 
 void deploymentEvidence(kj::WaitScope& wait) {
   const std::string a(16, 'a'), b(16, 'b');
-  const state::ChangeKey at{a, 9007199254740993ull};
+  const state::ChangeKey at{a, 9999999998ull};
   auto make = [&](const std::string& id) {
     catalog::ProgressSummary progress{{{a, at.sequence}, {b, 100}}, {"waiting"}, false, false, 2,
         catalog::LoadedStats{3, std::string(64, 'c')}};
-    return "{\"nodeId\":\"" + id + "\",\"instance\":\"boot\",\"epoch\":\"7\",\"version\":{},"
+    return "{\"nodeId\":\"" + id + "\",\"instance\":\"boot\",\"epoch\":7,\"version\":{},"
         "\"storage\":{\"appliedTenantsRevision\":null},\"server\":{},\"drain\":{\"draining\":false},"
         "\"processes\":[],\"deployment\":{\"watchConnected\":true,\"progress\":" + progress.json() + "}}";
   };
@@ -2268,6 +2268,8 @@ void deploymentEvidence(kj::WaitScope& wait) {
     return result.replace(offset, from.size(), to);
   };
   const auto heartbeat = memberRecordJson(MemberRecord{"east", "east:80", "active", "boot", 7});
+  KJ_REQUIRE(!parseMemberRecord(R"({"nodeId":"east","epoch":"7","instance":"boot"})"));
+  KJ_REQUIRE(!parseMemberRecord(R"({"nodeId":"east","epoch":10000000000,"instance":"boot"})"));
   KJ_REQUIRE(!parseMemberRecord(heartbeat.substr(0, heartbeat.size() - 1) + R"(,"instance":"boot"})"));
   auto damaged = heartbeat;
   damaged.replace(damaged.find("boot"), 4, R"(boot\u0000x)");
@@ -2295,9 +2297,11 @@ void deploymentEvidence(kj::WaitScope& wait) {
   reject(std::string(64, 'c'), "xyz");
   reject(a, "123");
   reject(a, b);
-  reject("\"9007199254740993\"", "9007199254740993");
-  reject("9007199254740993", "09007199254740993");
-  reject("9007199254740993", "18446744073709551616");
+  reject("9999999998", "\"9999999998\"");
+  reject("9999999998", "10000000000");
+  reject("\"epoch\":7", "\"epoch\":\"7\"");
+  reject("9999999998", "09999999998");
+  reject("9999999998", "18446744073709551616");
   reject("through", "missing");
   reject("pending\"", "missing\"");
 
@@ -2332,7 +2336,7 @@ void deploymentEvidence(kj::WaitScope& wait) {
   auto tenant = renderNodeSummaryJson(first.front(), false, true);
   auto admin = renderNodeSummaryJson(first.front(), true, false);
   KJ_REQUIRE(!tenant.contains("waiting") && !tenant.contains("progress") && !tenant.contains(a));
-  KJ_REQUIRE(admin.contains("\"pending\":[\"waiting\"]") && admin.contains("\"9007199254740993\"") &&
+  KJ_REQUIRE(admin.contains("\"pending\":[\"waiting\"]") && admin.contains("\"9999999998\"") &&
       admin.contains("\"appliedTenantsRevision\":null") && !admin.contains("hidden"));
   KJ_REQUIRE(result("cold", 1100) == yes && result("waiting", 100) == no &&
       result("cold", 1101) == no && result("cold", 99) == no);
@@ -2435,7 +2439,7 @@ void nodeSummary() {
   }
 
   auto makeSummary = [](const std::string& nodeId, uint64_t epoch, uint64_t rev, uint64_t rss) {
-    return "{\"nodeId\":\"" + nodeId + "\",\"epoch\":\"" + std::to_string(epoch) + "\",\"instance\":\"inst-" + nodeId +
+    return "{\"nodeId\":\"" + nodeId + "\",\"epoch\":" + std::to_string(epoch) + ",\"instance\":\"inst-" + nodeId +
         "\",\"version\":{\"server\":\"0.6.4\",\"source\":\"test\",\"workerdCommit\":\"0123456789abcdef0123456789abcdef01234567\","
         "\"workerdUpstream\":null,\"patchSeriesSha256\":null}"
         ",\"storage\":{\"appliedTenantsRevision\":\"" + std::to_string(rev) + "\"}"
@@ -2463,7 +2467,7 @@ void nodeSummary() {
 
     auto buildLargeSummary = [](size_t ordinary, size_t quarantine, size_t durable) {
       const std::string sha(64, 'a');
-      std::string out = "{\"nodeId\":\"node-1\",\"epoch\":\"1\",\"instance\":\"inst-node-1\","
+      std::string out = "{\"nodeId\":\"node-1\",\"epoch\":1,\"instance\":\"inst-node-1\","
           "\"version\":{\"server\":\"0.6.4\",\"source\":\"test\",\"workerdCommit\":\"0123456789abcdef0123456789abcdef01234567\","
           "\"workerdUpstream\":null,\"patchSeriesSha256\":null}"
           ",\"storage\":{\"appliedTenantsRevision\":\"999999\"}"
@@ -2842,7 +2846,7 @@ void summaryPublisher() {
       [&]() -> kj::Promise<BuiltNodeSummary> {
         const auto fp = fingerprint();
         const auto body = "{\"rev\":" + std::to_string(appliedRev) + ",\"rss\":" + std::to_string(rssBytes) +
-            ",\"state\":\"" + procState + "\",\"epoch\":\"" + epoch + "\"}";
+            ",\"state\":\"" + procState + "\",\"epoch\":" + epoch + "}";
         return BuiltNodeSummary{fp, body};
       },
       [&](std::string body) -> kj::Promise<void> {
@@ -2971,7 +2975,7 @@ void summaryPublisher() {
   publisher.notify();
   while (publisher.writesCount() < 9) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(publisher.lastWrittenEpoch() == "2");
-  KJ_REQUIRE(storedBody.find("\"epoch\":\"2\"") != std::string::npos && storedBody.find("\"rev\":10") != std::string::npos);
+  KJ_REQUIRE(storedBody.find("\"epoch\":2") != std::string::npos && storedBody.find("\"rev\":10") != std::string::npos);
 
   // 6. Item 3: A persistent failure in buildSummary() uses the same exponential backoff as writeSummary()
   //    rather than spinning in run(), and does not flag an unknown PUT outcome.

@@ -136,11 +136,9 @@ void copies(kj::WaitScope& wait) {
   Rig restart;
   restart.o.data = r.o.data;
   for (unsigned i = 1; i < 5; ++i) restart.o.data.erase(rev(i));
-  restart.o.data[directory] = encodeCurrentHint(CurrentHint::TENANT, 3);
   BucketRestore again(restart.names.tenants, restart.names, {});
   check(data::restore(again, one, again, restart.names, x, {}).wait(wait) == one.target &&
       one.grants == 2 && !restart.o.data.contains(rev(6)) &&
-      restart.o.data.at(directory) == encodeCurrentHint(CurrentHint::TENANT, 5) &&
       restart.o.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 5, "unpublished surviving receipt");
   sweepSource(wait, r, x, one);
 }
@@ -228,16 +226,16 @@ void publication(kj::WaitScope& wait) {
   r.o.seed(m);
   BucketRestore a(r.names.tenants, r.names, {});
   auto first = [&](int64_t time) { return a.activate("a", "db", db, restoreIntent, time); };
-  r.o.failHint = 2;
+  r.o.failPublication = 2;
   failed(wait, first(250));
   check(r.o.revision(2).databases.at("db").restoredAtUnixMs == 250 && r.o.changes.empty(),
       "activation did not wait for publication");
   {
     BucketRestore b(r.names.tenants, r.names, {});
-    r.o.failHint = 3;
+    r.o.failPublication = 3;
     failed(wait, b.activate("a", "second", target, intent, 300));
   }
-  r.o.failHint = 0;
+  r.o.failPublication = 0;
   r.o.writerAllowed = false;
   failed(wait, a.activate("a", "second", target, intent, 0));
   r.o.writerAllowed = true;
@@ -247,9 +245,9 @@ void publication(kj::WaitScope& wait) {
   check(r.o.changes.empty(), "published another receipt");
   a.activate("a", "second", target, intent, 0).wait(wait);
   first(0).wait(wait);
-  check(r.o.changes.size() == 2 && r.o.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 3 &&
-      r.o.changes.at(key(ChangeKey{writer, 2})).revisions.at("a") == 2 &&
-      r.o.data.at(directory) == encodeCurrentHint(CurrentHint::TENANT, 3) &&
+  std::set<uint64_t> announced;
+  for (const auto& [name, change]: r.o.changes) announced.insert(change.revisions.at("a"));
+  check(r.o.changes.size() == 2 && announced == std::set<uint64_t>{2, 3} &&
       !r.o.data.contains(rev(4)), "one restore consumed another binding's publication");
 }
 
@@ -284,9 +282,9 @@ void concurrent(kj::WaitScope& wait) {
     seed(r);
     if (restart) {
       BucketRestore prior(r.names.tenants, r.names, {});
-      r.o.failHint = 2;
+      r.o.failPublication = 2;
       failed(wait, prior.activate("a", "db", db, restoreIntent, 250));
-      r.o.failHint = 0;
+      r.o.failPublication = 0;
     }
     Notices notices;
     TenantStore store(r.storage, r.names, r.claims, notices, {writer, 1}, {}, r.graph);

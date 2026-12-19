@@ -31,7 +31,6 @@ struct Store final: AccountingSource {
     if (it != rows.end()) page.rows.push_back(it->second);
     co_return page;
   }
-  bool confirmsLegacy(const UsageId&, const UsageCounts&) const override { KJ_UNREACHABLE; }
   kj::Promise<bool> replace(HourlyRow row) override {
     if (send && !(co_await send(row))) co_return false;
     rows[row.id] = row;
@@ -45,7 +44,6 @@ struct Store final: AccountingSource {
   }
   void outsideRetention(const UsageId& id, const std::string&) noexcept override { expired.push_back(id); }
   kj::Promise<std::optional<NodeListing>> retentionNodes(std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<LegacyReread>> rereadLegacy(state::HourlyUsageKey) override { KJ_UNREACHABLE; }
 };
 
 using Counters = std::map<std::string, uint64_t>;

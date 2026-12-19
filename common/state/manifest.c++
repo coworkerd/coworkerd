@@ -107,6 +107,10 @@ template <typename T>
 struct JsonObject { T& bytes; JsonField field; };
 
 // Encoders borrow records, decoders populate them in place.
+// Most 64-bit fields are decimal strings. Mark only the fields whose
+// wire representation is a JSON integer, including nullable timestamps.
+template <typename T> struct Integer { T& value; };
+
 struct Encoder;
 template <typename F, typename T>
 using Record = std::conditional_t<std::is_same_v<F, Encoder>, const T, T>;
@@ -119,8 +123,10 @@ void fields(F& f, Record<F, Manifest>& m) {
   f("revision", m.revision);
   f("writer", m.writer);
   f("computation", m.computation);
-  f("createdAtUnixMs", m.createdAtUnixMs);
-  f("updatedAtUnixMs", m.updatedAtUnixMs);
+  Integer createdAtUnixMs{m.createdAtUnixMs};
+  f("createdAtUnixMs", createdAtUnixMs);
+  Integer updatedAtUnixMs{m.updatedAtUnixMs};
+  f("updatedAtUnixMs", updatedAtUnixMs);
   f("status", m.status);
   f("note", m.note);
   f("quotas", m.quotas);
@@ -171,7 +177,8 @@ void fields(F& f, Record<F, TenantOutbound>& o) {
 template <typename F>
 void fields(F& f, Record<F, HostnamePair>& h) {
   f("number", h.number);
-  f("sequence", h.sequence);
+  Integer sequence{h.sequence};
+  f("sequence", sequence);
 }
 
 template <typename F>
@@ -207,7 +214,8 @@ void fields(F& f, Record<F, SealedSecret>& s) {
   f("keyFingerprint", s.keyFingerprint);
   f("nonce", s.value.nonce);
   f("ciphertext", s.value.ciphertext);
-  f("setAtUnixMs", s.value.setAtUnixMs);
+  Integer setAtUnixMs{s.value.setAtUnixMs};
+  f("setAtUnixMs", setAtUnixMs);
 }
 
 template <typename F>
@@ -223,7 +231,8 @@ void fields(F& f, Record<F, DatabaseEntry>& db) {
   fields(f, static_cast<Record<F, ManifestNamespace>&>(db));
   f("restore", db.restore);
   f("restoreReceipt", db.restoreReceipt);
-  f("restoredAtUnixMs", db.restoredAtUnixMs);
+  Integer restoredAtUnixMs{db.restoredAtUnixMs};
+  f("restoredAtUnixMs", restoredAtUnixMs);
 }
 
 template <typename F>
@@ -378,6 +387,10 @@ struct Encoder {
   void write(const std::string& s) { write(std::string_view(s)); }
   void write(Format) { out += std::to_string(OBJECT_FORMAT); }
   void write(uint32_t n) { out += std::to_string(n); }
+  void write(Integer<const uint64_t> n) { out += std::to_string(n.value); }
+  void write(Integer<const std::optional<uint64_t>> n) {
+    out += n.value ? std::to_string(*n.value) : "null";
+  }
   void write(uint64_t n) { write(std::to_string(n)); }
   void write(int64_t n) { write(std::to_string(n)); }
   void write(bool value) { out += value ? "true" : "false"; }
@@ -464,6 +477,14 @@ struct Decoder {
     n = static_cast<uint32_t>(*exact);
   }
   void read(Value v, uint64_t& n) { n = decimal<uint64_t>(v); }
+  void read(Value v, Integer<uint64_t> n) {
+    auto value = integer(v);
+    require(value.has_value());
+    n.value = *value;
+  }
+  void read(Value v, Integer<std::optional<uint64_t>> n) {
+    if (!v.isNull()) read(v, Integer{n.value.emplace()});
+  }
   void read(Value v, JsonObject<std::string> data) { data.bytes = objectJson(v, data.field); }
   void read(Value v, ComputationId& id) {
     auto s = text(v);

@@ -13,14 +13,6 @@ namespace coworkerd::catalog {
 template <typename Objects, typename Fence>
 class NodeUsage final: private BucketAccounting<Objects> {
 public:
-  // Proof readback and legacy admission use the same numeric equality.
-  static bool same(const UsageCounts& a, const UsageCounts& b) {
-    auto fields = [](const UsageCounts& c) {
-      return std::tie(c.requests, c.logLines, c.egressBytes, c.cpuMs, c.isolateMs);
-    };
-    return fields(a) == fields(b);
-  }
-
   static kj::Promise<std::unique_ptr<NodeUsage>> open(Objects& objects, Fence& fence,
       std::string node, uint64_t nowMs, uint32_t retentionHours) {
     state::nodePrefix(node);
@@ -120,8 +112,6 @@ private:
     requireStorage(fence.held(node), "lost usage writer while seeding");
     co_return std::move(result);
   }
-
-  bool confirmsLegacy(const UsageId&, const UsageCounts&) const override { return false; }
 
   kj::Promise<bool> replace(HourlyRow row) override {
     KJ_REQUIRE(row.id.node == node, "wrong usage owner");

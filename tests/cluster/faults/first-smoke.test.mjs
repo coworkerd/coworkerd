@@ -73,11 +73,11 @@ const content = new Map([
   [keys.modules + hash(source), source],
 ]);
 const code = [...content.keys()];
-const registration = tenantId => JSON.stringify({ format: 1, tenantId, createdUnixMs: '10' });
+const registration = tenantId => JSON.stringify({ format: 1, tenantId, createdAtUnixMs: 10 });
 const presented = 'cwk_smoke_' + keyId + '_' + '0'.repeat(64);
 const credential = JSON.stringify({
   format: 1, tenantId: 'smoke', keyId, scope: 'tenant:smoke', secretHash: hash('0'.repeat(64)),
-  description: '', createdUnixMs: '10', expiresUnixMs: '0',
+  description: '', createdAtUnixMs: 10, expiresAtUnixMs: 0,
 });
 
 // Keep the scripted records in the shapes used by common/state/manifest-test.c++.
@@ -90,7 +90,7 @@ function manifest(revision, tenantId = 'smoke') {
   };
   return JSON.stringify({
     format: 1, tenantId, revision, writer, computation: hash(tenantId + revision).slice(0, 32),
-    generation: revision, createdAtUnixMs: '10', updatedAtUnixMs: '15', status: 'active', note: null,
+    generation: revision, createdAtUnixMs: 10, updatedAtUnixMs: 15, status: 'active', note: null,
     quotas: {
       workers: '100', versionsPerWorker: '50', packageBytes: '167772160', assetFiles: '20000',
       assetBytes: '104857600', secrets: '1000', secretBytes: '1048576', hostnames: '100',
@@ -203,7 +203,7 @@ async function exercise(t, fault) {
   async function storage(client) {
     const proxy = await listen(t, relay(client, '127.0.0.1', store));
     return async (key, body, options = {}) => {
-      const headers = content.has(key) || key === keys.current ? {} : { 'if-none-match': '*' };
+      const headers = content.has(key) ? {} : { 'if-none-match': '*' };
       const response = await fetch('http://127.0.0.1:' + proxy + '/coworkerd/' + key,
         body === undefined ? options : { method: 'PUT', headers, body });
       await response.text();
@@ -279,14 +279,12 @@ async function exercise(t, fault) {
         await api(key);
         if (!objects.has(key)) await api(key, bytes);
       }
-      const hint = '{"format":1,"revision":"2"}';
       const entry = { format: 1, revisions: { smoke: '2' }, deletedNamespaces: [], claimedHostnames: [] };
       if (fault === 'wrong-change') entry.revisions.smoke = '1';
       if (fault === 'no-deletions') delete entry.deletedNamespaces;
       if (fault === 'no-claims') delete entry.claimedHostnames;
       const rounded = body => body.replace('"format":1', '"format":1.00000000000000001');
       const change = JSON.stringify(entry);
-      await api(keys.current, fault === 'rounded-hint' ? rounded(hint) : hint);
       await create(api, position, fault === 'rounded-change' ? rounded(change) : change);
       if (fault === 'partial') return res.writeHead(503).end('{}');
       if (fault === 'leaked' || fault === 'diagnostics') return reply({ ...receipt, record: {
@@ -422,13 +420,15 @@ test('the cold trace requires all reads inside the first ingress request and its
   const extra = (key, method = 'GET', client = 'node') => [
     ...events, { key, method, client, status: 404, start: ingress.end + 1, end: ingress.end + 2 },
   ];
-  check(extra('tenants/default/current'));
+  check(extra(keys.manifest('1', 'default')));
+  for (const key of ['tenants/default/current', 'nodes/n/usage/2026-12-16T03', 'nodes/n/usage-proof/smoke/2026-12-16T03']) {
+    assert.throws(() => check(extra(key)), /obsolete storage access/);
+  }
   assert.throws(() => check(extra('tenants/smoke-2/current', 'HEAD')), /unrelated tenant access/);
   assert.throws(() => check(extra('tenant-ids/', 'LIST')), /unrelated tenant access/);
   assert.throws(() => check(extra(keys.manifest('2', 'default'), 'PUT', 'api')), /system tenant write/);
-  for (const kind of ['usage-proof', 'usage-rows']) {
-    assert.throws(() => check(extra('nodes/node-1/' + kind + '/other/2026-12-16T03')), /unrelated tenant usage/);
-  }
+  assert.throws(() => check(extra('nodes/node-1/usage-rows/other/2026-12-16T03/0000000001')),
+    /unrelated tenant usage/);
   assert.throws(() => check(extra(keys.marker, 'PUT', 'init')), /single fresh marker/);
   assert.throws(() => check(events.map(e => e.sharedMarker ? { ...e, sharedMarker: false } : e)), /bucket format/);
   for (const key of ['cluster/format/1', 'cluster/format/do-root-1']) {
@@ -444,7 +444,7 @@ test('registration, authentication, trial and publication must complete in order
   const write = key => events.find(e => e.key === key && e.method === 'PUT');
   const upload = events.find(e => e.client === 'upload');
   const trial = events.find(e => e.client === 'trial');
-  const manifest = write(keys.manifest('2')), current = write(keys.current);
+  const manifest = write(keys.manifest('2'));
   const change = write(keys.position(writer, sequence));
   const edit = (event, fields) => events.map(e => e === event ? { ...e, ...fields } : e);
   const credentials = events.filter(e => e.method === 'GET' && e.key.startsWith('credentials/'));
@@ -463,13 +463,13 @@ test('registration, authentication, trial and publication must complete in order
   assert.throws(() => check(edit(write(keys.registration), { start: first.end + 1, end: first.end + 2 })),
     /out-of-order create/);
   assert.throws(() => check(edit(verification.find(e => e.registered), { registered: false })), /registered active/);
-  for (const event of events.filter(e => e.conditional && !code.includes(e.key) && e !== current)) {
+  for (const event of events.filter(e => e.conditional && !code.includes(e.key))) {
     assert.throws(() => check(edit(event, { conditional: false })), /conditional/, event.key);
   }
   assert.throws(() => check(edit(write(code[2]), { end: trial.start + 1 })), /trial started before staging/);
   assert.throws(() => check(edit(manifest, { start: trial.start })), /out-of-order create/);
   assert.throws(() => check(edit(change, { start: manifest.start })), /out-of-order create/);
-  for (const event of [current, change]) {
+  for (const event of [change]) {
     assert.throws(() => check(events.filter(e => e !== event)), /missing api PUT/);
     assert.throws(() => check(edit(event, { end: upload.end + 1 })), /missing api PUT/);
     assert.throws(() => check(edit(event, { revision: '1' })), /unrelated published revision/);
@@ -538,8 +538,8 @@ test('an absent revision may retry identical bytes only after checking both atte
   assert.throws(() => check(events.filter(e => e !== attempts[1])), /unresolved create/);
 });
 
-test('the relay checks the actual hint and change bodies before accepting the returned revision', async t => {
-  for (const fault of ['rounded-hint', 'rounded-change', 'no-deletions', 'no-claims', 'wrong-change']) {
+test('the relay checks the actual change body before accepting the returned revision', async t => {
+  for (const fault of ['rounded-change', 'no-deletions', 'no-claims', 'wrong-change']) {
     const { run } = await exercise(t, fault);
     await assert.rejects(run, /unrelated published revision/, fault);
   }

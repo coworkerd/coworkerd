@@ -55,7 +55,7 @@ test('cowctl status and node list print summary ages and last known fields when 
       {
         nodeId: 'node-3', state: 'active', reachable: false, address: '10.0.0.3:8934', epoch: '1',
         lastHeartbeatAgeMs: 1000, summaryAgeMs: null,
-        problem: 'node summary is missing (members/node-3/00000000000000000001.summary)',
+        problem: 'node summary is missing (members/node-3/0000000001.summary)',
       },
     ],
   };

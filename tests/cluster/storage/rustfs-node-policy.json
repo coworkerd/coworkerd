@@ -38,7 +38,10 @@
       "Action": ["s3:PutObject", "s3:DeleteObject"],
       "Resource": [
         "arn:aws:s3:::coworkerd/members/NODE_ID/*",
-        "arn:aws:s3:::coworkerd/nodes/NODE_ID/*",
+        "arn:aws:s3:::coworkerd/nodes/NODE_ID/probe/*",
+        "arn:aws:s3:::coworkerd/nodes/NODE_ID/usage-rows/*",
+        "arn:aws:s3:::coworkerd/nodes/NODE_ID/usage-retention/*",
+        "arn:aws:s3:::coworkerd/nodes/NODE_ID/durable-usage",
         "arn:aws:s3:::coworkerd/do/*/shards/*",
         "arn:aws:s3:::coworkerd/do/*/objects/*",
         "arn:aws:s3:::coworkerd/alarm-wake/by-owner/*"
