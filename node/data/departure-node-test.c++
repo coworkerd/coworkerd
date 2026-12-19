@@ -145,6 +145,7 @@ struct Fixture {
   DepartureAuthority authority{directory, *retirement, registration, view, [] { return true; }, [this] { ++stops; }};
   bool ownersStopped = false, partnerClosed = false, partnerSettled = false, inventoryTaken = false;
   bool partnerDrained = false, confirmedStopped = false;
+  unsigned discarded = 0;
   bool includeOwned = true, includeRetained = false, publish = true;
   kj::Promise<void> publicationGate{kj::READY_NOW};
   kj::Own<kj::PromiseFulfiller<void>> entered;
@@ -211,8 +212,9 @@ struct Fixture {
         checks.grant = [](TermChecks::Attempt attempt) { return attempt(); };
         checks.retired = [](std::string) -> kj::Promise<bool> { return false; };
         checks.fenced = [](const TermRecord&) { return false; };
-        checks.receipt = [](const TermRecord&, bool install) -> kj::Promise<void> {
-          KJ_REQUIRE(!install);
+        checks.receipt = [this](const TermRecord& term, bool install) -> kj::Promise<void> {
+          KJ_REQUIRE(!install && term == open && bucket.files.contains(termKey));
+          ++discarded;
           return kj::READY_NOW;
         };
         checks.marker = [] { return kj::Promise<void>(kj::READY_NOW); };
@@ -286,6 +288,53 @@ TermRecord successor() {
   next.instance = "successor";
   next.nonce = std::string(32, 'b');
   return next;
+}
+
+// R2. A crash can leave a synced state-0 receipt with no request,
+// a winning PUT, or a competing winner. No database has been opened.
+void proposedDeparture() {
+  enum Outcome { ABSENT, OWN, OTHER };
+  for (auto result: {ABSENT, OWN, OTHER}) {
+    Fixture f;
+    if (result == ABSENT) f.bucket.files.clear();
+    if (result == OTHER) {
+      auto rival = successor();
+      rival.number = open.number;
+      f.bucket.files[termKey] = encodeTerm(rival, FORMAT);
+    }
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    auto work = f.work();
+    work.settleAndFreeze = [&]() -> kj::Promise<DepartureWork::Inventory> {
+      KJ_REQUIRE(f.ownersStopped && f.partnerClosed && f.partnerSettled);
+      f.inventoryTaken = true;
+      co_return DepartureWork::Inventory{{}, {}, {{open, true}}};
+    };
+    work.handover = [](TermRecord term) -> kj::Promise<Handover> {
+      KJ_REQUIRE(term == open);
+      return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{Handover::Page{0, {}}};
+      }, {}, {}};
+    };
+    work.hints = {};
+    work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+      return kj::Promise<void>(kj::READY_NOW);
+    };
+    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+    f.wait(io.run(plan()));
+    auto& files = f.bucket.files;
+    auto& puts = f.bucket.puts;
+    KJ_REQUIRE(f.discarded == 1 && files.contains(retirementKey));
+    KJ_REQUIRE(std::ranges::count(puts, termKey) == (result == ABSENT ? 1 : 0));
+    if (result == OTHER) {
+      KJ_REQUIRE(!files.contains(releaseKey), "released another owner's term");
+    } else {
+      KJ_REQUIRE(files.at(termKey) == encodeTerm(open, FORMAT));
+      KJ_REQUIRE(files.at(releaseKey) == encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT));
+      KJ_REQUIRE(std::ranges::find(puts, releaseKey) < std::ranges::find(puts, retirementKey));
+    }
+  }
 }
 
 void retainedInventory() {
@@ -535,6 +584,7 @@ int main(int argc, char** argv) try {
   KJ_REQUIRE(argc == 2);
   std::string_view selected = argv[1];
   if (selected == "publication") publication();
+  else if (selected == "proposed") proposedDeparture();
   else if (selected == "maintenance") maintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
