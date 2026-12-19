@@ -78,8 +78,8 @@ jobs:
             while IFS=$'\t' read -r file previous; do
               for name in "$file" "$previous"; do
                 case "$name" in
-                  # A cluster case compares this page with the product.
-                  docs/guide/compat.md) code=true; break 2 ;;
+                  # The cluster checks the module guide and the bucket layouts.
+                  docs/guide/compat.md|docs/bucket-format.md|docs/cluster-state.md|docs/durable-data-format.md) code=true; break 2 ;;
                   docs/*|*.md) ;;
                   *) code=true; break 2 ;;
                 esac
@@ -338,6 +338,7 @@ jobs:
         timeout-minutes: 30
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          COWORKERD_CLUSTER_CENSUS_FILE: build/census-${{ matrix.shard }}.json
         run: |
           uname -sm
           nproc
@@ -347,6 +348,12 @@ jobs:
           docker version --format 'Docker Engine {{.Server.Version}}'
           docker compose version
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
+      - name: Save unwritten bucket patterns
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bucket-census-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: build/census-*.json
+          if-no-files-found: error
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster-tests.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -392,6 +399,26 @@ jobs:
         run: |
           printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
           test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
+      - name: Collect bucket reports
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bucket-census-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: census
+      - name: Report patterns unwritten across all cluster shards
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          python3 - <<'PYTHON'
+          import json, pathlib
+          reports = [json.loads(p.read_text()) for p in pathlib.Path('census').glob('census-*.json')]
+          count = len(reports)
+          assert count and {r['shard'] for r in reports} == {f'{i+1}/{count}' for i in range(count)}
+          missing = set.intersection(*(set(r['missing']) for r in reports))
+          print(f'{len(missing)} unwritten bucket patterns across {count} shards')
+          for pattern in sorted(missing):
+              print(pattern)
+          PYTHON
       - name: Require a successful Linux build with unit tests where the cluster does not run
         if: needs.changes.outputs.code == 'modules'
         env:

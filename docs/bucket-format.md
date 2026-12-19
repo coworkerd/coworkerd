@@ -42,38 +42,43 @@ A listing made after a create returned contains that object.
 
 ## 4. Layout
 
-```
-cluster/bucket                                the bucket's marker, created once (section 11)
-cluster/features/<feature>                    a registered feature, created once (section 11)
-cluster/changes/<writer>/<sequence>           the change list, a hint (section 7.1)
-cluster/cleanup/<due>-<random>                deferred cleanup orders, as in 0.6
-cluster/retired-nodes/<node id>               a node id that must not come back, created once (section 12)
+The [cluster state table](cluster-state.md#2-the-layout-and-who-writes-it) also lists membership,
+alarm discovery and temporary probes. See the [database layout](durable-data-format.md#2-layout)
+for object data and ownership. In these layouts `<name:n>` denotes n lowercase hexadecimal digits
+and `<name:n decimal>` denotes n decimal digits, padded on the left with zeros.
+The short names `<node>`, `<tenant>`, `<namespace>` and `<key>` stand for their respective ids.
+A control plane or tool `<id>` has the node id spelling with a limit of 128 characters.
 
-tenant-ids/<tenant id>                        a tenant id's registration, created once
-tenant-ids/<tenant id>.deleted                the mark of a deleted tenant, created once
-hostnames/<hostname>/<sequence>               a hostname claim, created once
-hostnames/<hostname>/current                  hint: the latest sequence
+```bucket-keys
+cluster/bucket                                         the bucket's marker, created once (section 11)
+cluster/features/<feature>                             a registered feature, created once (section 11)
+cluster/changes/<writer>/<sequence>                    the change list, a hint (section 7.1)
+cluster/cleanup/<due:20 decimal>-<random:12>           deferred cleanup orders, as in 0.6
+cluster/retired-nodes/<node>                           a node id that must not come back, created once (section 12)
 
-tenants/<tenant id>/manifest/<revision>       the tenant's manifest, a sequence of revisions
-tenants/<tenant id>/current                   hint: the latest revision
-tenants/<tenant id>/definitions/<hash>        a version definition
-tenants/<tenant id>/packages/<hash>           the directory of a code package
-tenants/<tenant id>/modules/<hash>            a module or a static file
+tenant-ids/<tenant>                                    a tenant id's registration, created once
+tenant-ids/<tenant>.deleted                            the mark of a deleted tenant, created once
+hostnames/<hostname>/<sequence>                        a hostname claim, created once
+hostnames/<hostname>/current                           hint: the latest sequence
 
-credentials/<tenant id>/<key id>              one API key
-credentials/<tenant id>/<key id>.revoked      its revocation, created once
+tenants/<tenant>/manifest/<revision>                   the tenant's manifest, a sequence of revisions
+tenants/<tenant>/current                               hint: the latest revision
+tenants/<tenant>/definitions/<hash>                    a version definition
+tenants/<tenant>/packages/<hash>                       the directory of a code package
+tenants/<tenant>/modules/<hash>                        a module or a static file
 
-namespaces/<namespace id>                     a namespace's registration, created once
-namespaces/<namespace id>.deleted             the mark of a deleted namespace, created once
+credentials/<tenant>/<key>                             one API key
+credentials/<tenant>/<key>.revoked                     its revocation, created once
 
-members/control-plane-<id>                   control plane address and capabilities
-members/tool-<id>                            reserved for a participating tool
+namespaces/<namespace>                                 a namespace's registration, created once
+namespaces/<namespace>.deleted                         the mark of a deleted namespace, created once
 
-members/...   nodes/<node id>/...             written by nodes (section 12)
-nodes/<node id>/durable-usage                 latest local Durable Object bytes by tenant (section 12)
-nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   absolute counts for one node, tenant and UTC hour
-nodes/<node id>/usage-retention/<first retained hour>   create-only usage cutoff, ordered by UTC hour (section 12)
-do/<namespace id>/...                         object data and ownership (durable-data-format.md)
+members/control-plane-<id>                             control plane address and capabilities
+members/tool-<id>                                      reserved for a participating tool
+
+nodes/<node>/durable-usage                             latest local Durable Object bytes by tenant (section 12)
+nodes/<node>/usage-rows/<tenant>/<hour>/<revision>     absolute counts for one node, tenant and UTC hour
+nodes/<node>/usage-retention/<hour>                    create-only usage cutoff, ordered by UTC hour (section 12)
 ```
 
 A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
