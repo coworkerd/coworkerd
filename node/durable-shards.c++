@@ -90,6 +90,14 @@ bool DurableShards::storeAtomic() const { return membership.conditionalPutAtomic
 
 uint64_t DurableShards::ownEpoch() const { return decimal(membership.epoch); }
 
+uint64_t DurableShards::heldHomeTerm(const std::string& ns, uint32_t shard,
+    uint64_t dataEpoch, uint64_t homeEpoch) const {
+  if (!dataEpoch || homeEpoch != dataEpoch) return 0;
+  auto it = held.find({ns, shard});
+  if (it == held.end() || it->second.dataEpoch != dataEpoch || it->second.nodeEpoch != ownEpoch()) return 0;
+  return it->second.epoch == heldShardEpoch(ns, shard) ? it->second.epoch : 0;
+}
+
 bool DurableShards::eligible() const {
   return registeredForData() && !draining();
 }

@@ -614,7 +614,14 @@ the term with `continued` and start cold.
 
 On an uninterrupted change the routing epoch advances with the term.
 The local data epoch used for the home name and SQLite path stays at the
-original opening. Fence the old ledger and finish publication before
+original opening. The kernel compares both `dataEpoch` and `shardEpoch`
+when locating that open. Both name the original data epoch in the local
+execution descriptor. The node uses the current term for ownership,
+peer requests and replication. For a socket open it checks the home
+against the held shard, the process generation and the live WAL open,
+then checks the same term again before accepting the reply.
+
+Fence the old ledger and finish publication before
 rebinding an idle root on the same process connection. Check the owner,
 instance, bucket, database, cut, final position and image checksum again.
 Keep the open id, WAL verifier, request sequence and code version. Do not

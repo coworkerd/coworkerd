@@ -110,6 +110,9 @@ public:
   uint64_t heldShardEpoch(const std::string& ns, uint32_t shard) const {
     return routes ? routes->current({ns, shard}) : 0;
   }
+  // A kernel home can outlive a partner change. Resolve its physical
+  // epochs to the current local term before checking the exact WAL open.
+  uint64_t heldHomeTerm(const std::string& ns, uint32_t shard, uint64_t dataEpoch, uint64_t homeEpoch) const;
   size_t heldCount() const { return held.size(); }
   std::string json() const;
 

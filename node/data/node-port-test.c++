@@ -31,6 +31,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <iostream>
+#include <sstream>
 #include <thread>
 
 namespace coworkerd::data {
@@ -2701,7 +2702,21 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
 }
 }  // namespace
 
+// The native kernel compares both epoch fields as part of the Open.
+static std::string homeFields(const std::string& ns, const std::string& id, uint64_t data, uint64_t term) {
+  std::ostringstream fields;
+  makeRootStorageRef(ns, id, data).writeHomeFields(fields, term);
+  return fields.str();
+}
+
 static void activeRootTest() {
+  auto home = [](uint64_t data, uint64_t term) {
+    return homeFields(scope.namespaceId, std::string(64, 'b'), data, term);
+  };
+  KJ_REQUIRE(home(1, 1) == home(1, 2) && home(1, 2) == home(1, 3));
+  KJ_REQUIRE(home(2, 2) != home(1, 2) && home(2, 2) == home(2, 3));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { home(3, 2); }) != kj::none);
+
   catalog::RuntimeConsumers runtime;
   auto ticket = runtime.publish(Catalog::load(scope, "blue"), {}).front();
   auto closure = std::make_shared<const catalog::RuntimeClosure>(
@@ -3302,12 +3317,26 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&
         accepted.dataEpoch == warm.dataEpoch, "matching call lost at partner barrier", accepted.status);
     KJ_REQUIRE(forward().wait(wait).status == 409, "obsolete forward accepted");
+    auto home = [&](const ShardRoute& route) {
+      return homeFields(rolling.namespaceId, writer.root.objectId, route.dataEpoch, route.epoch);
+    };
+    KJ_REQUIRE(home(routed) == home(warm) && home(accepted) == home(routed),
+        "new term changed the kernel home");
+    auto homeTerm = [&](uint64_t data, uint64_t native) {
+      return shards.heldHomeTerm(rolling.namespaceId, rolling.number, data, native);
+    };
+    KJ_REQUIRE(homeTerm(2, 2) == 3 && !homeTerm(2, 3) && !homeTerm(1, 1) && !homeTerm(3, 3));
+    auto previous = writer.root;
     writer.root.shardEpoch = warm.epoch;
     auto resumed = writer.reserve(1, 12);
     resumed.hold.sent();
     auto current = shards.dataGrant(rolling).wait(wait);
     Database db{{rolling.namespaceId, writer.root.objectId}, 0};
     timer.timeoutAfter(kj::SECONDS, current->writerAttached(db, {WRITE_GENERATION, 3})).wait(wait);
+    KJ_REQUIRE(!port.authorizeSocketOpen(previous, 12, 1).wait(wait) &&
+        !port.authorizeSocketOpen(writer.root, 12, 2).wait(wait) &&
+        !port.authorizeSocketOpen(writer.root, 13, 1).wait(wait) &&
+        port.authorizeSocketOpen(writer.root, 12, 1).wait(wait).has_value());
     resumed.hold.finish();
     writer.peer = nullptr;
     channel->ended("empty-12").wait(wait);
