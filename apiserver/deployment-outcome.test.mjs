@@ -507,7 +507,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     const objectKey = n => root + '/manifest/' + String(n).padStart(20, '0');
     const base = JSON.parse(objects.get(objectKey(2)));
     const register = (kind, id) => {
-      objects.set('namespaces/' + id, Buffer.from(JSON.stringify({ format: 1, namespaceId: id,
+      objects.set('namespaces/' + id, Buffer.from(JSON.stringify({ format: 2, namespaceId: id,
         tenantId: owner, kind, shards: 1024, createdUnixMs: '1' })));
       objects.set('do/' + id + '/data', Buffer.from(kind));
       return { id, createdRevision: '2', status: 'active', shards: 1024 };
@@ -528,7 +528,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
       const shardKey = `do/${cls.id}/shards/${shard}/`;
       const put = (key, value) => objects.set(shardKey + key, Buffer.from(JSON.stringify(value)));
       const term = (term, nodeId, nodeEpoch) => ({
-        format: 1, namespaceId: cls.id, shard, term, nodeId, nodeEpoch,
+        format: 2, namespaceId: cls.id, shard, term, nodeId, nodeEpoch,
         instance: 'fixture', nonce: 'a'.repeat(32), partners: [], confirmations: 0,
       });
       const initial = { shard, nodeId: 'first', epoch: '1', released: false, epochUpdatedAtUnixMs: 1730000000000 };
@@ -539,7 +539,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
       put('terms/ffffffff.extra', {});
       splitAfter = shardKey + 'terms/00000001';
       await inspect(initial);
-      put('terms/00000001.end', { format: 1, namespaceId: cls.id, shard,
+      put('terms/00000001.end', { format: 2, namespaceId: cls.id, shard,
         term: 1, kind: 'released', nodeId: 'first', nodeEpoch: '3' });
       await inspect({ ...initial, released: true });
       put('terms/00000002', term(2, 'second', '4'));
@@ -599,7 +599,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   manifest.databases.db = { id: namespace, createdRevision: '2', status: 'active', shards: 1024,
     restore: null, restoreReceipt: null, restoredAtUnixMs: null };
   objects.set(current, Buffer.from(JSON.stringify(manifest)));
-  objects.set('namespaces/' + namespace, Buffer.from(JSON.stringify({ format: 1, namespaceId: namespace,
+  objects.set('namespaces/' + namespace, Buffer.from(JSON.stringify({ format: 2, namespaceId: namespace,
     tenantId: 'routes', kind: 'database', shards: 1024, createdUnixMs: '1' })));
   objects.set(prefix + 'data', Buffer.from('data'));
   multipart = true;
@@ -631,7 +631,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   }
   assert.equal((await request('tenants', 'POST', '{"id":"routes"}')).status, 409);
   // A creator can stop immediately after reserving the id.
-  objects.set('tenant-ids/partial', Buffer.from(JSON.stringify({ format: 1, tenantId: 'partial', createdUnixMs: '1' })));
+  objects.set('tenant-ids/partial', Buffer.from(JSON.stringify({ format: 2, tenantId: 'partial', createdUnixMs: '1' })));
   const partial = await request('tenants/partial', 'DELETE');
   assert.equal(partial.status, 200, JSON.stringify(partial));
   assert.ok(objects.has('tenant-ids/partial.deleted'));

@@ -104,7 +104,7 @@ void failure(Store& s, kj::WaitScope& wait, std::string expected = {}) {
 void successors(kj::WaitScope& wait) {
   auto first = encodeCurrentHint(CurrentHint::TENANT, 1);
   for (auto current: std::vector<std::string>{first, large, encodeCurrentHint(CurrentHint::TENANT, 2), "",
-      R"({"format":2,"revision":"1"})", R"({"rev":1})", R"({"format":1,"revision":"1","revision":"1"})"}) {
+      R"({"format":1,"revision":"1"})", R"({"rev":1})", R"({"format":2,"revision":"1","revision":"1"})"}) {
     Store s;
     if (!current.empty()) s.data[hint] = current;
     s.data[revision(1)] = large;

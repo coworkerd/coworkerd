@@ -207,7 +207,7 @@ test('settle competing proposals before control admission and serve only the sco
   const lose = () => init('--setup-file', competing);
   await assert.rejects(lose(), reserved);
   const proposal = JSON.parse(delayed);
-  assert.equal(proposal.format, 1);
+  assert.equal(proposal.format, 2);
   assert.match(proposal.clusterId, /^[a-f0-9]{32}$/);
   assert.deepEqual(objects.get(marker), delayed);
   const other = JSON.parse(await readFile(competing, 'utf8'));
@@ -296,6 +296,7 @@ test('settle competing proposals before control admission and serve only the sco
     ['cluster/format/1', Buffer.alloc(0)],
     ['cluster/format/do-root-1', Buffer.alloc(0)],
     ['cluster/features/future', json({ format: proposal.format, name: 'future', kind: 'must-understand' })],
+    [marker, json({ ...proposal, format: 1 })],
     [marker, json({ ...proposal, format: 0x70000001 })], // Disposable integration buckets.
     [marker, json({ ...proposal, format: proposal.format + 1 })],
     [marker, undefined],
@@ -441,7 +442,7 @@ test('settle competing proposals before control admission and serve only the sco
     function row(back, revision, requests) {
       const hour = at(back);
       const name = 'nodes/fixture/usage-rows/a/' + hour + '/' + String(revision).padStart(20, '0');
-      objects.set(name, Buffer.from(JSON.stringify({ format: 1, nodeId, tenantId, hour,
+      objects.set(name, Buffer.from(JSON.stringify({ format: 2, nodeId, tenantId, hour,
         revision: String(revision), requests: String(requests), cpuMs: 0, isolateMs: 0, logLines: '0', egressBytes: '0' })));
       return name;
     }

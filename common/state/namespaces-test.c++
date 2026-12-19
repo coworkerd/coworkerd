@@ -65,9 +65,9 @@ void codecs() {
   check(decodeNamespaceRegistration(replace(bytes, "{", "{\"opt\":1,\"opt\":" + optional + ",")) == db,
       "repeated or deep optional fields");
   for (auto bad: {replace(bytes, "1024", "1024.00000000000001"),
-           replace(bytes, "\"format\":1", "\"format\":1.00000000000000001"),
+           replace(bytes, "\"format\":2", "\"format\":2.00000000000000001"),
            replace(bytes, "1024", "1"), replace(bytes, "1024", "1025"),
-           replace(bytes, "{", "{\"x\":[1,],"), replace(bytes, "\"format\":1", "\"format\":2"), replace(bytes, "{", "{\"kind\":\"class\","),
+           replace(bytes, "{", "{\"x\":[1,],"), replace(bytes, "\"format\":2", "\"format\":1"), replace(bytes, "{", "{\"kind\":\"class\","),
            replace(bytes, "tenant\"", "Tenant\""), replace(bytes, "database", "unknown"),
            replace(bytes, id, id + "0"), replace(bytes, id, id + "\\u0000"), replace(bytes, "1024", "0"),
            replace(bytes, "1024", "4294967296"), replace(bytes, "1024", "1.5"),
@@ -76,7 +76,7 @@ void codecs() {
   auto mark = encodeDeletion({id, UINT64_MAX});
   check(decodeNamespaceDeletion(mark) == NamespaceDeletion{id, UINT64_MAX}, "deletion round trip");
   for (auto bad: {replace(mark, id, "bad"), replace(mark, "deletedUnixMs", "missing"),
-           replace(mark, "18446744073709551615", "1x"), replace(mark, "\"format\":1", "\"format\":0"), bytes})
+           replace(mark, "18446744073709551615", "1x"), replace(mark, "\"format\":2", "\"format\":0"), bytes})
     check(!decodeNamespaceDeletion(bad), "accepted invalid deletion: " + bad);
   fails([] { encodeDeletion({"invalid", 0}); }, "encoded bad id");
   fails([] { encodeRegistration({id, "tenant", Registration::CLASS, 0, 5}); }, "encoded zero shards");
@@ -308,7 +308,7 @@ void uncertainReads(kj::WaitScope& wait) {
   b.objects.insert(logKey(id));
   b.now = retireAt;
   auto sweep = [&] { sweepNamespace(store, deletion, retireAt, keep).wait(wait); };
-  for (auto bytes: {replace(encodeDeletion(deletion), "\"format\":1", "\"format\":2"),
+  for (auto bytes: {replace(encodeDeletion(deletion), "\"format\":2", "\"format\":1"),
            encodeDeletion({other, 100})}) {
     b.records[markKey] = bytes;
     storageFailureOnly([&] { deleteNamespace(store, original, 120).wait(wait); });
@@ -349,7 +349,7 @@ void uncertainReads(kj::WaitScope& wait) {
 }
 
 void formatTokens(kj::WaitScope& wait) {
-  for (std::string token: {"1", "1.0", "1e0", "1.0000000000000001", R"("1")"}) {
+  for (std::string token: {"2", "2.0", "2e0", "2.0000000000000001", R"("2")"}) {
     for (bool mark: {false, true}) {
       State s;
       Store store(s);
@@ -358,8 +358,8 @@ void formatTokens(kj::WaitScope& wait) {
       b.objects.insert(logKey(id));
       b.records[markKey] = encodeDeletion(deletion);
       auto& bytes = b.records.at(mark ? markKey : registrationKey);
-      bytes = replace(bytes, R"("format":1)", R"("format":)" + token);
-      bool valid = token == "1";
+      bytes = replace(bytes, R"("format":2)", R"("format":)" + token);
+      bool valid = token == "2";
       check((mark ? decodeNamespaceDeletion(bytes).has_value() : decodeNamespaceRegistration(bytes).has_value())
           == valid, "wrong format token accepted");
       auto collide = [&] {

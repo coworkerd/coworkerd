@@ -69,7 +69,7 @@ uint64_t timestamp(Json::Reader object, const char* name) {
 
 std::string identity(const std::string& tenantId, const std::string& keyId) {
   KJ_REQUIRE(tenant(tenantId) && hex(keyId, 16), "invalid credential identity");
-  return "{\"format\":1,\"tenantId\":\"" + tenantId + "\",\"keyId\":\"" + keyId + '"';
+  return "{\"format\":2,\"tenantId\":\"" + tenantId + "\",\"keyId\":\"" + keyId + '"';
 }
 
 // The pinned JSON reader decodes each UTF-16 escape in isolation. Combine
@@ -121,7 +121,7 @@ std::optional<T> decode(std::string_view bytes, std::initializer_list<std::strin
       if (std::ranges::find(defined, name) != defined.end() && !names.insert(name).second) return std::nullopt;
     }
     auto version = json::field(object, "format");
-    if (!version.isNumber() || state::exactInteger(state::NumberTokens(bytes, object)(version)) != 1)
+    if (!version.isNumber() || state::exactInteger(state::NumberTokens(bytes, object)(version)) != 2)
       return std::nullopt;
     auto result = read(object);
     if (!tenant(result.tenantId) || !hex(result.keyId, 16)) return std::nullopt;
