@@ -212,6 +212,8 @@ struct Store {
   }
   bool present = false;
   unsigned presenceReads = 0;
+  unsigned syncs = 0;
+  std::optional<TermRecord> receipt;
   std::optional<TermTip> observed;
   RetirementView retirements;
   std::function<kj::Promise<bool>(std::string)> retired =
@@ -241,6 +243,13 @@ struct Store {
       [this] { return queued(); }, grant, afterCreate
     };
     hooks.retirements = retirements;
+    hooks.receipt = [this](const TermRecord& term, bool install) -> kj::Promise<void> {
+      ++syncs;
+      KJ_REQUIRE((install ? !receipt : receipt == term));
+      if (install) receipt = term;
+      else receipt.reset();
+      return kj::READY_NOW;
+    };
     hooks.present = [this](std::string) -> kj::Promise<bool> { ++presenceReads; return present; };
     hooks.observed = [this](const TermTip& tip) { observed = tip; };
     if (switching) hooks = switching->bind(std::move(hooks));
@@ -313,6 +322,66 @@ void endMarks(kj::WaitScope& wait) {
   store.bucket.erase(end);
   expect(terms.endTerm(old, EndMark::TAKEN, dispatch, false).wait(wait).end == rival, "retired owner");
 }
+
+void dispatchTerms(kj::WaitScope& wait) {
+  TermCodecs codec{2};
+  auto first = proposal();
+  first.number = 1;
+  first.previousOwner.reset();
+  first.previousTerm = 0;
+  first.partners.clear();
+  first.confirmations = 0;
+  const auto name = key(TermKey{shard, 1, TermKey::TERM});
+  const std::vector<Member> snapshot{self};
+  Store store;
+  auto terms = store.terms(codec);
+  expect(terms.propose(first, snapshot).wait(wait) == Creation::STALE_MEMBERSHIP &&
+      !store.receipt && !store.writes && store.syncs == 2, "stale first proposal retained a receipt");
+  store.current = snapshot;
+  expect(terms.propose(first, snapshot, [] { return false; }).wait(wait) == Creation::STALE_PARTNERS &&
+      !store.receipt && !store.writes && store.syncs == 4, "lost handover dispatched a create");
+  store.onWrite = [&] {
+    expect(store.receipt == first, "PUT before local receipt");
+    return kj::READY_NOW;
+  };
+  store.mode = Store::IN_FLIGHT;
+  rejected(terms.propose(first, snapshot), wait);
+  expect(store.receipt == first && store.syncs == 5 && store.writes == 1, "forgot an unresolved proposal");
+  store.current.clear();
+  store.mode = Store::LOST;
+  auto restarted = store.terms(codec, {self.nodeId, self.nodeEpoch + 1});
+  auto reads = store.membershipReads;
+  expect(restarted.propose(first, {}).wait(wait) == Creation::MATCH &&
+      store.attempts[0] == store.attempts[1] && store.receipt == first &&
+      store.membershipReads == reads && store.syncs == 5, "rewrote sole-holder replay");
+  expect(restarted.propose(first, {}).wait(wait) == Creation::MATCH && store.writes == 2, "recreated winner");
+  store.bucket[name].append(" ");
+  expect(restarted.propose(first, {}).wait(wait) == Creation::CONFLICT &&
+      !store.receipt && store.syncs == 6 && store.writes == 2, "accepted different bytes");
+  store.bucket.clear();
+  store.mode = Store::NORMAL;
+  store.current = snapshot;
+  expect(terms.propose(first, snapshot).wait(wait) == Creation::MATCH, "first creation failed");
+  store.bucket[key(TermKey{shard, 1, TermKey::END})] =
+      codec.encodeEnd({shard, 1, self, EndMark::CONTINUED});
+  expect(restarted.propose(first, {}).wait(wait) == Creation::CONFLICT &&
+      !store.receipt && store.writes == 3, "kept receipt after reading later key");
+
+  store.onWrite = [] { return kj::READY_NOW; };
+  store.current = original;
+  auto next = proposal();
+  next.number = 2;
+  next.previousOwner = first.owner;
+  next.previousTerm = 1;
+  store.mode = Store::IN_FLIGHT;
+  rejected(terms.propose(next, original), wait);
+  store.current.clear();
+  store.mode = Store::LOST;
+  rejected(restarted.propose(next, {}), wait);
+  expect(terms.propose(next, {}).wait(wait) == Creation::MATCH && !store.receipt &&
+      store.attempts[3] == store.attempts[4], "changed protected replay after membership loss");
+}
+
 
 struct SwitchWorker final: LeavingIO {
   unsigned stops = 0, drains = 0;
@@ -2319,6 +2388,7 @@ int main() {
   kj::WaitScope wait(loop);
   chainListings(wait);
   endMarks(wait);
+  dispatchTerms(wait);
   evidence(wait);
   locatorBeforeOpen(wait);
   finishAuthority(wait);

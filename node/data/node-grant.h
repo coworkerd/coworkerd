@@ -87,6 +87,9 @@ public:
   }
 
   BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
+    checks.receipt = [this](const TermRecord& term, bool install) {
+      return receipt(term, install);
+    };
     checks.retirements = node->retirements;
     if (!checks.retired) {
       checks.retired = [this](std::string id) -> kj::Promise<bool> {
@@ -114,6 +117,9 @@ public:
     };
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
+
+  kj::Promise<void> receipt(const TermRecord&, bool install) const;
+  kj::Promise<std::vector<TermRecord>> proposals() const;
 
   // Only after stopping the old stream and settling outstanding I/O.
   // A snapshot proves what was held. It grants no right to publish.

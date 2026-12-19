@@ -86,6 +86,8 @@ struct TermChecks {
   std::function<void(const TermTip&)> observed = {};
   // Includes present but ineligible owners, unlike the proposal snapshot.
   std::function<kj::Promise<bool>(std::string)> present = {};
+  // true syncs the exact proposal, false removes it and syncs the directory.
+  std::function<kj::Promise<void>(const TermRecord&, bool)> receipt = {};
 };
 
 // Owned by a single partner transition, across short-lived store adapters.
@@ -343,6 +345,108 @@ public:
   kj::Promise<bool> membershipCurrent(Shard scope, std::span<const Member> expected) override {
     requireScope(scope);
     co_return co_await compareMembers({expected.begin(), expected.end()}, false);
+  }
+
+  // T2-T5. A missing snapshot is reserved for an exact replay. The
+  // caller retains a dispatched proposal until it is adopted or lost.
+  kj::Promise<Creation> propose(TermRecord proposal, std::optional<std::span<const Member>> expected,
+      typename Store::CheckPartners stillHandedOver = {}) {
+    requireScope(proposal.shard);
+    bool first = expected.has_value();
+    bool sole = proposal.partners.empty();
+    bool previousEpoch = proposal.owner != member;
+    KJ_REQUIRE(!previousEpoch || (!first && sole && proposal.owner.nodeId == member.nodeId &&
+        proposal.owner.nodeEpoch < member.nodeEpoch), "foreign proposal replay");
+    KJ_REQUIRE(previousEpoch || !fenced(proposal), "fenced proposal");
+    KJ_REQUIRE(bool(checks.grant) && (!sole || checks.receipt), "incomplete dispatch guards");
+    auto name = key(TermKey{shard, proposal.number, TermKey::TERM});
+    auto bytes = codecs.encodeTerm(proposal);
+    auto readWinner = [&]() -> kj::Promise<std::optional<Creation>> {
+      auto response = co_await objects.get(name);
+      checkLive();
+      if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
+      requireStorage(response.status == 200, "cannot establish proposal winner");
+      co_return response.bytes == bytes ? Creation::MATCH : Creation::CONFLICT;
+    };
+    std::optional<Creation> result;
+    bool sent = !first;
+    auto send = [&]() -> kj::Promise<bool> {
+      if (checks.waitToDispatch) co_await checks.waitToDispatch();
+      co_await checkMarker();
+      KJ_REQUIRE(!(co_await declaredLost(member.nodeId)), "retired proposer");
+      auto current = co_await tip(shard);
+      KJ_REQUIRE(!current.damaged, "damaged ownership chain");
+      if (current.term && current.term->number >= proposal.number) {
+        result = co_await readWinner();
+        KJ_REQUIRE(result.has_value(), "listed term disappeared");
+        if (current.term->number > proposal.number || current.end) result = Creation::CONFLICT;
+        co_return *result == Creation::MATCH;
+      }
+      KJ_REQUIRE((current.term.has_value() ? current.end && current.term->number + 1 == proposal.number
+                              : proposal.number == 1), "unavailable proposal slot");
+      if (first) {
+        if (!co_await compareMembers({expected->begin(), expected->end()}, false)) {
+          result = Creation::STALE_MEMBERSHIP;
+          co_return false;
+        }
+        if (stillHandedOver && !stillHandedOver()) {
+          result = Creation::STALE_PARTNERS;
+          co_return false;
+        }
+      } else {
+        result = co_await readWinner();
+        if (result) co_return *result == Creation::MATCH;
+      }
+      checkLive();
+      KJ_REQUIRE(previousEpoch || !fenced(proposal), "fenced before term dispatch");
+      if (first && checks.sending) checks.sending(proposal, true);
+      sent = true;
+      bool created = false;
+      try {
+        created = (co_await objects.createOnce(name, bytes)).created;
+      } catch (const kj::Exception& error) {
+        if (!isWriteOutcomeUnknown(error)) throw;
+      }
+      checkLive();
+      if (created) result = Creation::MATCH;
+      else result = co_await readWinner();
+      KJ_REQUIRE(result.has_value(), "unresolved term dispatch");
+      if (*result == Creation::MATCH && checks.afterCreate) co_await checks.afterCreate(proposal);
+      co_return *result == Creation::MATCH;
+    };
+
+    // R1 and T4 both start with a read. Only the missing-key case
+    // re-enters the conditional dispatch under the current lease.
+    if (!first) {
+      result = co_await readWinner();
+      if (result == Creation::MATCH) {
+        auto current = co_await tip(shard);
+        KJ_REQUIRE(!current.damaged && current.term.has_value() &&
+            current.term->number >= proposal.number, "inconclusive proposal listing");
+        if (current.term->number > proposal.number || current.end) result = Creation::CONFLICT;
+      }
+    }
+    if (!result) {
+      if (first && sole) co_await checks.receipt(proposal, true);
+      std::exception_ptr failure;
+      try {
+        bool granted = co_await checks.grant(std::ref(send));
+        KJ_REQUIRE(result.has_value() && (granted || *result != Creation::MATCH),
+            "namespace withdrawn during proposal");
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      if (failure) {
+        if (!sent && sole) co_await checks.receipt(proposal, false);
+        std::rethrow_exception(failure);
+      }
+    }
+    if (*result != Creation::MATCH) {
+      if (sole) co_await checks.receipt(proposal, false);
+      if (sent && checks.sending) checks.sending(proposal, false);
+    }
+    checkLive();
+    co_return *result;
   }
 
   kj::Promise<Creation> createTerm(TermRecord proposal,

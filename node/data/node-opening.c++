@@ -122,6 +122,26 @@ TermChecks NodeClaim::checks(NamespaceRevocations::Proof held) const {
   return result;
 }
 
+kj::Promise<void> NodeGrant::receipt(const TermRecord& term, bool install) const {
+  KJ_REQUIRE(live() && term.shard == shard, "expired receipt scope");
+  OwnerIndexJob job{local, node->peers.ticket(local), record, term, {}, node->peers.bucket().format,
+      install ? OwnerIndexJob::PROPOSE : OwnerIndexJob::DISCARD};
+  co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(job)));
+  KJ_REQUIRE(live(), "lost registration during receipt sync");
+}
+
+kj::Promise<std::vector<TermRecord>> NodeGrant::proposals() const {
+  KJ_REQUIRE(live(), "expired receipt scope");
+  OwnerIndexJob job{local, node->peers.ticket(local), record, {}, {}, node->peers.bucket().format,
+      OwnerIndexJob::RECEIPTS, shard};
+  auto reply = co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(job)));
+  KJ_REQUIRE(live(), "lost registration during receipt scan");
+  std::vector<TermRecord> result;
+  for (const auto& receipt: reply->receipts) if (receipt.proposed) result.push_back(receipt.term);
+  std::ranges::sort(result, {}, &TermRecord::number);
+  co_return result;
+}
+
 kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim, NodeFinish transport,
     TermRecord proposal, PartnerPolicy policy) {
   return attempt(members, std::move(claim), std::move(transport), std::move(proposal), {}, policy);
