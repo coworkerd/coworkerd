@@ -41,10 +41,10 @@ export function publication(events, namespaceId, node, epoch) {
     e.parsed?.namespaceId === namespaceId && e.parsed.shard === shard && e.parsed.term === file.term);
   const locator = writes.find(({ parsed: p }) => p.kind === 'locator' && p.nodeId === node &&
     p.memberEpoch === epoch);
-  const start = writes.find(({ parsed: p }) => p.kind === 'start');
-  assert.ok(registration && locator && start?.conditional && registration.end < locator.start &&
-    locator.end < start.start && start.end < file.start, 'expected registration, locator, start, then file');
-  return { ...file, shard, registration: registration.end, locator: locator.end, open: start.end };
+  const term = writes.find(({ parsed: p }) => p.kind === 'term');
+  assert.ok(registration && locator && term?.conditional && registration.end < term.start &&
+    term.end < locator.start && locator.end < file.start, 'P1: expected registration, term, locator, then file');
+  return { ...file, shard, registration: registration.end, locator: locator.end, open: term.end };
 }
 
 export function requireCold(state, tenants) {
