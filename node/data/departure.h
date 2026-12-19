@@ -180,7 +180,7 @@ struct ProtectedReturn {
     KJ_REQUIRE(prior.has_value() && prior->shard == next.shard && prior->number && next.number > prior->number &&
         next.number - prior->number == 1 && prior->owner.nodeId == current.nodeId &&
         prior->owner.nodeEpoch && prior->owner.nodeEpoch < current.epoch, "another highest term");
-    KJ_REQUIRE(!(co_await store.release(next.shard, prior->number)), "released before return");
+    KJ_REQUIRE(!(co_await store.ended(next.shard, prior->number)), "released before return");
     state::NodeRegistration original{prior->owner.nodeId, prior->instance, prior->owner.nodeEpoch};
     KJ_REQUIRE(directory.boundNodeId() == current.nodeId && directory.recorded(original) &&
         directory.recorded(current) && leased() && admission.mayOpenOrOwnShard(),
@@ -237,8 +237,7 @@ private:
         actual->owner.nodeId == original.nodeId && actual->owner.nodeEpoch == original.epoch &&
         actual->instance == original.instance && actual->nonce == old.nonce &&
         actual->partners.empty() && !actual->confirmations, "different holder or proposal");
-    KJ_REQUIRE((co_await store.start(old.shard, old.number)) == Start::OPEN, "term did not open");
-    KJ_REQUIRE(!(co_await store.release(old.shard, old.number)), "term already released");
+    KJ_REQUIRE(!(co_await store.ended(old.shard, old.number)), "term already released");
     KJ_REQUIRE((co_await directory.newest(current.nodeId)) == current, "registration replaced");
     KJ_REQUIRE(!(co_await directory.retired(current.nodeId)), "retired holder");
     checkIdentity(original);

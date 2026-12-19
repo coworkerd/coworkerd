@@ -108,11 +108,13 @@ inline void drainPartner(const Database& db, const Shard& shard, Term epoch, con
     OpenBoundary::Check check, OpenObserve observe) {
   TermChecks checks{};
   checks.marker = check;
+  checks.active = []() -> kj::Promise<bool> { return true; };
+  checks.retired = [](std::string) -> kj::Promise<bool> { return false; };
   checks.live = [] { return true; };
   BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, partner, checks);
   auto term = terms.latest(shard).wait(wait);
   KJ_REQUIRE(term.has_value() && term->number == epoch.number && term->partners == std::vector{partner.nodeId} &&
-      terms.start(shard, epoch.number).wait(wait) == Start::OPEN, "foreign partner term");
+      !terms.ended(shard, epoch.number).wait(wait), "foreign partner term");
 
   auto fs = kj::newDiskFilesystem();
   const auto& directory = fs->getCurrent();

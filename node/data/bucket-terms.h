@@ -20,10 +20,7 @@ struct TermCodecs {
   auto encodeTerm(const TermRecord& record) const { return data::encodeTerm(record, format); }
   auto encodeEnd(const EndMark& record) const { return data::encodeEnd(record, format); }
   auto decodeEnd(std::string_view bytes) const { return data::decodeEnd(bytes, format); }
-  auto encodeStart(Start start) const { return data::encodeStart(start, format); }
   auto decodeTerm(std::string_view bytes) const { return data::decodeTerm(bytes, format); }
-  auto decodeStart(std::string_view bytes) const { return data::decodeStart(bytes, format); }
-  auto decodeRelease(std::string_view bytes) const { return data::decodeRelease(bytes, format); }
 };
 
 // Local recovery must go through the same durable append fence as remote
@@ -295,6 +292,7 @@ public:
   }
 
   const TermRecord& lastOpen(uint64_t number) const {
+    if (seen && seen->number == number) return *seen;
     KJ_REQUIRE(number && preceding && preceding->number == number, "missing takeover predecessor");
     return *preceding;
   }
@@ -426,70 +424,10 @@ public:
     return propose(std::move(proposal), expected, std::move(checkPartners));
   }
 
-  kj::Promise<std::optional<Start>> createStart(Shard scope, uint64_t number, Start intent,
-      typename Store::CheckOpen checkOpen = {}) override {
-    requireScope(scope);
-    if (intent == Start::OPEN) {
-      // A read-back never needs to create a locator. In particular, do
-      // not recreate one already retired by a later OPEN.
-      if (auto existing = co_await start(scope, number)) co_return *existing;
-      KJ_REQUIRE(matched.has_value() && matched->number == number, "OPEN without a matching term");
-      auto claim = *matched;
-      std::exception_ptr failure;
-      try {
-        co_await checkCandidate(claim);
-        auto expected = termLocator(claim);
-        KJ_REQUIRE(checks.confirmLocator != nullptr, "missing locator publisher");
-        auto proof = co_await checks.confirmLocator(expected);
-        KJ_REQUIRE(proof == expected, "unrelated alarm locator");
-        co_await checkCandidate(claim);
-      } catch (const kj::Exception&) {
-        failure = std::current_exception();
-      }
-      if (failure) {
-        // A competing VOID or an identical attempt may have won during
-        // the wait. An absent start cannot stand in for failed proof.
-        if (auto existing = co_await start(scope, number)) co_return *existing;
-        std::rethrow_exception(failure);
-      }
-      KJ_REQUIRE(!fenced(claim), "fenced before OPEN dispatch");
-      // Locator and candidate checks can yield to another acquisition
-      // which invalidates a finish answer. A decided winner still wins.
-      if (checkOpen && !checkOpen()) co_return co_await start(scope, number);
-    }
-    auto winner = co_await create({scope, number, EpochKey::START}, codecs.encodeStart(intent));
-    auto result = codecs.decodeStart(winner);
-    KJ_REQUIRE(result.has_value(), "invalid term start");
-    if (change && *result == Start::VOID) change->closed(number);
-    co_return *result;
-  }
-
-  kj::Promise<std::optional<Start>> start(Shard scope, uint64_t number) override {
-    requireScope(scope);
-    auto response = co_await objects.get(key(EpochKey{scope, number, EpochKey::START}));
-    checkLive();
-    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
-    requireStorage(response.status == 200, "cannot read term start");
-    auto value = codecs.decodeStart(response.bytes);
-    KJ_REQUIRE(value.has_value(), "invalid term start");
-    if (change && *value == Start::VOID) change->closed(number);
-    co_return value;
-  }
-
-  kj::Promise<std::optional<Release>> release(Shard scope, uint64_t number) override {
-    requireScope(scope);
-    auto response = co_await objects.get(key(EpochKey{scope, number, EpochKey::RELEASED}));
-    checkLive();
-    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
-    requireStorage(response.status == 200, "cannot read release");
-    auto release = codecs.decodeRelease(response.bytes);
-    KJ_REQUIRE(release.has_value() && release->shard == scope && release->number == number,
-        "invalid release identity");
-    auto record = co_await readTerm(number);
-    KJ_REQUIRE(record.owner.nodeId == release->owner.nodeId && record.owner.nodeEpoch == release->owner.nodeEpoch,
-        "release belongs to another owner");
-    if (change) change->closed(number);
-    co_return release;
+  kj::Promise<Creation> replayReceipt(TermRecord term) override {
+    KJ_REQUIRE(term.partners.empty() && !term.confirmations && term.owner.nodeId == member.nodeId,
+        "unrelated local receipt");
+    return propose(std::move(term), {});
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
@@ -513,44 +451,8 @@ private:
   Member member;
   TermChecks checks;
   EndDispatch localEnd;
-  std::optional<TermRecord> seen, preceding, matched;
+  std::optional<TermRecord> seen, preceding;
   std::optional<Change> change;
-
-  kj::Promise<uint64_t> highestNumber() {
-    Progress progress;
-    uint64_t highest = 0;
-    std::string cursor;
-    do {
-      auto page = co_await objects.listPage(epochsPrefix(shard), 1000, cursor);
-      checkLive();
-      progress.advance(page.nextToken);
-      requireStorage(page.commonPrefixes.empty(), "incomplete term listing");
-      for (auto& item : page.objects) {
-        auto parsed = parseKey(item.key);
-        auto epoch = parsed ? std::get_if<EpochKey>(&*parsed) : nullptr;
-        if (epoch && epoch->kind == EpochKey::TERM && epoch->shard == shard) {
-          highest = std::max(highest, epoch->number);
-        }
-      }
-      cursor = std::move(page.nextToken);
-    } while (!cursor.empty());
-    co_return highest;
-  }
-
-  // The candidate may publish a clue, but cannot serve yet. In particular,
-  // a higher term, a release or a namespace deletion can land during proof.
-  kj::Promise<void> checkCandidate(const TermRecord& claim) {
-    KJ_REQUIRE(!fenced(claim), "fenced OPEN candidate");
-    auto current = co_await highestNumber();
-    if (change && current > claim.number) change->lost();
-    KJ_REQUIRE(current == claim.number, "superseded OPEN candidate");
-    auto bytes = co_await read(key(EpochKey{shard, current, EpochKey::TERM}));
-    KJ_REQUIRE(bytes == codecs.encodeTerm(claim), "different OPEN candidate");
-    auto released = co_await release(shard, current);
-    KJ_REQUIRE(!released, "released OPEN candidate");
-    auto eligible = co_await active(shard);
-    KJ_REQUIRE(eligible && !fenced(claim), "inactive OPEN candidate");
-  }
 
   void checkLive() const {
     KJ_REQUIRE(checks.live() && !retirementSeen(member.nodeId), "shard acquisition fenced");
@@ -580,50 +482,7 @@ private:
     co_return std::move(response.bytes);
   }
 
-  kj::Promise<TermRecord> readTerm(uint64_t number) {
-    auto bytes = co_await read(key(EpochKey{shard, number, EpochKey::TERM}));
-    auto term = codecs.decodeTerm(bytes);
-    KJ_REQUIRE(term.has_value() && term->number == number && term->shard == shard, "invalid term identity");
-    co_return std::move(*term);
-  }
 
-  kj::Promise<std::string> create(EpochKey target, std::string bytes,
-      const TermRecord* sending = nullptr, bool replay = false) {
-    auto name = key(target);
-    checkLive();
-    bool created = false;
-    bool proposal = change && target.kind == EpochKey::TERM;
-    KJ_REQUIRE(!replay || proposal, "unbound partner replay");
-    if (proposal) {
-      auto& dispatch = change->dispatch;
-      KJ_REQUIRE(sending && *sending == change->next && target.number == change->next.number,
-          "wrong partner term");
-      KJ_REQUIRE(replay == dispatch.sent, "unexpected partner dispatch");
-      if (replay) {
-        KJ_REQUIRE(dispatch.unresolved == bytes, "changed partner replay");
-      } else {
-        dispatch.unresolved = bytes;
-        dispatch.sent = true;
-      }
-    }
-    try {
-      // Register the original partner attempt exactly once, after retaining
-      // its bytes. A replay continues the existing registration.
-      if (proposal && !replay && checks.sending) checks.sending(*sending, true);
-      created = (co_await objects.createOnce(name, bytes)).created;
-    } catch (const kj::Exception& error) {
-      if (!isWriteOutcomeUnknown(error)) {
-        if (proposal && !replay) change->dispatch = {};
-        if (sending && !replay && checks.sending) checks.sending(*sending, false);
-        throw;
-      }
-    }
-    checkLive();
-    if (created) co_return std::move(bytes);
-    // A 409 can mean another write is still in flight. Only a successful
-    // read establishes the winner. Never dispatch another PUT here.
-    co_return co_await read(std::move(name));
-  }
 };
 
 }  // namespace coworkerd::data

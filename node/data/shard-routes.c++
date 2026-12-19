@@ -242,6 +242,20 @@ struct DurableShards::Registered final: Routes {
           co_return held->live();
         };
         checks.retirements = node->retirements;
+        checks.ending = &node->ending[{shard.namespaceId, shard.number}];
+        checks.fenced = [](const auto&) { return false; }; // replay only, never a serving grant
+        checks.retired = [&](std::string id) -> kj::Promise<bool> {
+          co_return (co_await data::readRetirement(objects, std::move(id), format)).has_value();
+        };
+        checks.grant = [&, shard](data::TermChecks::Attempt attempt) -> kj::Promise<bool> {
+          auto held = co_await grant(shard);
+          co_return co_await node->dispatch.createTerm(shard, held->registration().tenantId, std::move(attempt));
+        };
+        checks.receipt = [&, shard](const data::TermRecord& term, bool install) -> kj::Promise<void> {
+          KJ_REQUIRE(!install, "new proposal while leaving");
+          auto held = co_await grant(shard);
+          co_await held->receipt(term, false);
+        };
         return std::make_unique<data::BucketTerms<ObjectStore, data::TermCodecs>>(
             objects, data::TermCodecs{format}, shard, self, std::move(checks));
       },

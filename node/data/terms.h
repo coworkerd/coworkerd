@@ -65,7 +65,6 @@ struct EndDispatch {
   std::optional<std::string> pending;
 };
 
-enum class Start { OPEN, VOID };
 // The owner gave up this term after meeting the handover obligations.
 // A successor can skip this term's partner round (§§6.1, 6.3).
 // For release, partner answers and drains after restart, verify the
@@ -83,11 +82,7 @@ struct Release {
 // invalid_argument for invalid records. Decoders reject unknown formats,
 // skip additional fields and return nullopt for invalid records.
 std::string encodeTerm(const TermRecord&, uint64_t format);
-std::string encodeStart(Start, uint64_t format);
-std::string encodeRelease(const Release&, uint64_t format);
 std::optional<TermRecord> decodeTerm(std::string_view, uint64_t format);
-std::optional<Start> decodeStart(std::string_view, uint64_t format);
-std::optional<Release> decodeRelease(std::string_view, uint64_t format);
 
 // 1, 2, 3, 4+ members give 0/0, 1/1, 2/1, 3/2. With P partners the
 // minimum for a new term is ceil(P/2), including a larger configured P.
@@ -235,21 +230,7 @@ public:
   // of the proposal retained by this epoch or by a synced receipt.
   virtual kj::Promise<Creation> createTerm(TermRecord,
       std::optional<std::span<const Member>> expected, CheckPartners checkPartners) = 0;
-  // Before sending OPEN, the adapter confirms the exact locator for
-  // the winning owner, epoch, namespace, shard and term, even when
-  // changing partners. Recheck the lease, term and live registration
-  // after waits. A locator grants no authority. VOID and read-back of
-  // a decided start need no new locator.
-  // If provided, call checkOpen immediately before OPEN dispatch, after
-  // any queue or locator wait. Return nullopt only when it vetoes the
-  // write. An already decided start always returns its actual winner.
-  using CheckOpen = std::function<bool()>;
-  virtual kj::Promise<std::optional<Start>> createStart(
-      Shard, uint64_t term, Start, CheckOpen checkOpen = {}) = 0;
-  // Reads return nullopt only for a confirmed absence. A malformed
-  // known record or an uncertain read must reject the promise.
-  virtual kj::Promise<std::optional<Start>> start(Shard, uint64_t term) = 0;
-  virtual kj::Promise<std::optional<Release>> release(Shard, uint64_t term) = 0;
+  virtual kj::Promise<Creation> replayReceipt(TermRecord) = 0;
   // Local, synchronous and shared by simultaneous attempts. Fence all
   // outstanding attempts before starting a release or losing the lease.
   // Also fence a superseded process identity and each term for which

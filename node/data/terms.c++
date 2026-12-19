@@ -200,17 +200,6 @@ std::string encodeTerm(const TermRecord& term, uint64_t format) {
   return out + "],\"confirmations\":" + std::to_string(term.confirmations) + "}";
 }
 
-std::string encodeStart(Start start, uint64_t format) {
-  require(start == Start::OPEN || start == Start::VOID);
-  return header(format) + (start == Start::OPEN ? ",\"start\":\"open\"}" : ",\"start\":\"void\"}");
-}
-
-std::string encodeRelease(const Release& release, uint64_t format) {
-  key(EpochKey{release.shard, release.number, EpochKey::RELEASED});
-  validate(release.owner);
-  return header(format) + location(release.shard) + identity(release.number, release.owner) + "}";
-}
-
 std::optional<TermRecord> decodeTerm(std::string_view bytes, uint64_t format) {
   return decode<TermRecord>(bytes, format, {"format", "shard", "term", "confirmations"}, [](Json obj) {
     TermRecord record{shardOfRecord(obj), number(obj, "term", UINT32_MAX), member(obj),
@@ -221,23 +210,6 @@ std::optional<TermRecord> decodeTerm(std::string_view bytes, uint64_t format) {
     for (auto id : partners.getArray()) record.partners.push_back(stringValue(id));
     validate(record);
     return record;
-  });
-}
-
-std::optional<Start> decodeStart(std::string_view bytes, uint64_t format) {
-  return decode<Start>(bytes, format, {"format"}, [](Json obj) {
-    auto value = stringValue(json::field(obj, "start"));
-    require(value == "open" || value == "void");
-    return value == "open" ? Start::OPEN : Start::VOID;
-  });
-}
-
-std::optional<Release> decodeRelease(std::string_view bytes, uint64_t format) {
-  return decode<Release>(bytes, format, {"format", "shard"}, [](Json obj) {
-    Release result{shardOfRecord(obj), number(obj, "term", UINT32_MAX), member(obj)};
-    key(EpochKey{result.shard, result.number, EpochKey::RELEASED});
-    validate(result.owner);
-    return result;
   });
 }
 

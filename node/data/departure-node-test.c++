@@ -21,8 +21,8 @@ const Database db{{shard.namespaceId, std::string(64, 'b')}, 0};
 const Member self{"departing", 2};
 const state::NodeRegistration registration{self.nodeId, "current", self.nodeEpoch};
 const TermRecord open{shard, 1, self, registration.instance, std::string(32, 'a'), {}, 0};
-const auto termKey = key(EpochKey{shard, open.number, EpochKey::TERM});
-const auto releaseKey = key(EpochKey{shard, open.number, EpochKey::RELEASED});
+const auto termKey = key(TermKey{shard, open.number, TermKey::TERM});
+const auto releaseKey = key(TermKey{shard, open.number, TermKey::END});
 const auto retirementKey = state::key(state::RetiredNodeKey{self.nodeId});
 const auto logKey = key(FileKey{db, {File::SMALL_LOG, 1, 1, {WRITE_GENERATION, open.number}}});
 const auto hintKey = key(AlarmHint{shard, db.object.objectId, {WRITE_GENERATION, open.number}, 1, 0});
@@ -50,7 +50,6 @@ struct Bucket final: kj::HttpService {
   kj::HttpHeaderTable headers;
   std::map<std::string, std::string> files{
     {termKey, encodeTerm(open, FORMAT)},
-    {key(EpochKey{shard, open.number, EpochKey::START}), encodeStart(Start::OPEN, FORMAT)}
   };
   std::vector<std::string> puts;
   bool loseRelease = false, hideReleaseRead = false;
@@ -66,7 +65,7 @@ struct Bucket final: kj::HttpService {
     };
     if (path.find("list-type=2") != path.npos) {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
-      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId) : epochsPrefix(shard);
+      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId) : termsPrefix(shard);
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (const auto& [name, bytes]: files) {
         if (!name.starts_with(prefix)) continue;
@@ -209,6 +208,13 @@ struct Fixture {
       .terms = [this](const Shard& scope) -> std::unique_ptr<TermStore> {
         TermChecks checks{};
         checks.live = [this] { return authority.live(); };
+        checks.grant = [](TermChecks::Attempt attempt) { return attempt(); };
+        checks.retired = [](std::string) -> kj::Promise<bool> { return false; };
+        checks.fenced = [](const TermRecord&) { return false; };
+        checks.receipt = [](const TermRecord&, bool install) -> kj::Promise<void> {
+          KJ_REQUIRE(!install);
+          return kj::READY_NOW;
+        };
         checks.marker = [] { return kj::Promise<void>(kj::READY_NOW); };
         checks.active = [] { return kj::Promise<bool>(true); };
         return std::make_unique<BucketTerms<ObjectStore, TermCodecs>>(objects, TermCodecs{FORMAT}, scope, self,
@@ -259,7 +265,7 @@ void publication() {
   f.publicationGate = kj::READY_NOW;
   f.bucket.loseRelease = true;
   NodeDeparture resumed(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
-  f.rejection(resumed.run(plan()), "unconfirmed departure release");
+  f.rejection(resumed.run(plan()), "unresolved end dispatch");
   KJ_REQUIRE(local.state().pendingLiveUploads.size() == 1 && !local.state().retirementDispatched &&
       f.bucket.files.contains(releaseKey), "uncertain release lost its durable obligation");
   f.wait(resumed.run(plan()));
@@ -276,8 +282,6 @@ void publication() {
 TermRecord successor() {
   auto next = open;
   ++next.number;
-  next.previousOwner = open.owner;
-  next.previousTerm = open.number;
   next.owner = {"successor", 1};
   next.instance = "successor";
   next.nonce = std::string(32, 'b');
@@ -289,7 +293,8 @@ void retainedInventory() {
   f.includeOwned = false;
   f.includeRetained = true;
   auto next = successor();
-  f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+  f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+  f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
@@ -299,8 +304,8 @@ void retainedInventory() {
   auto log = std::ranges::find(puts, logKey);
   auto release = std::ranges::find(puts, releaseKey);
   auto retired = std::ranges::find(puts, retirementKey);
-  KJ_REQUIRE(log < release && release < retired && retired != puts.end() &&
-      !f.bucket.files.contains(key(EpochKey{shard, next.number, EpochKey::RELEASED})),
+  KJ_REQUIRE(log < retired && retired != puts.end() && release == puts.end() &&
+      !f.bucket.files.contains(key(TermKey{shard, next.number, TermKey::END})),
       "retained suffix missed or released the successor");
 }
 
@@ -313,7 +318,8 @@ void selectedDeparture() {
   auto next = successor();
   next.owner = open.owner;
   next.instance = open.instance;
-  f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+  f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+  f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
@@ -337,7 +343,7 @@ void selectedDeparture() {
   NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
   f.wait(io.run(plan()));
   KJ_REQUIRE(reads == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(retirementKey) &&
-      !f.bucket.files.contains(releaseKey), "departure skipped a sibling or released a superseded term");
+      std::ranges::count(f.bucket.puts, releaseKey) == 0, "departure skipped a sibling or released a superseded term");
 }
 
 enum class Fence { TERM, EPOCH, RELEASE };
@@ -361,14 +367,14 @@ void writerFence(Fence fence) {
   std::string_view failure;
   if (fence == Fence::TERM) {
     auto next = successor();
-    f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
-    f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::START}), encodeStart(Start::OPEN, FORMAT));
+    f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+    f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
     failure = "departure writer replaced";
   } else if (fence == Fence::EPOCH) {
     ++f.directory.newestRegistration.epoch;
     failure = "departure registration replaced";
   } else {
-    f.bucket.files.emplace(releaseKey, encodeRelease({shard, open.number, self}, FORMAT));
+    f.bucket.files.emplace(releaseKey, encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT));
     failure = "closed departure publication";
   }
   publish.fulfiller->fulfill();
@@ -387,7 +393,7 @@ void writerFence(Fence fence) {
     f.publicationGate = kj::READY_NOW;
     f.wait(io.run(plan(), f.authority, f.work()));
     KJ_REQUIRE(f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
-        !f.bucket.files.contains(key(EpochKey{shard, successor().number, EpochKey::RELEASED})) &&
+        !f.bucket.files.contains(key(TermKey{shard, successor().number, TermKey::END})) &&
         local.state().pendingLiveUploads.empty() && f.bucket.files.contains(retirementKey),
         "superseded OPEN lost its retained upload or release");
   }
@@ -426,18 +432,18 @@ void maintenanceReplacement() {
     KJ_REQUIRE(f.ownersStopped);
     if (++scans == 1) {
       KJ_REQUIRE(!session.superseded(open));
-      f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
-      // A successor waiting for our release has no START yet.
+      f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+      f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
       co_await session.authorizePublication(open);
       KJ_FAIL_REQUIRE("displaced live writer authorized");
     }
     KJ_REQUIRE(scans == 2 && session.superseded(open) && !f.bucket.files.contains(logKey) &&
-        !f.bucket.files.contains(releaseKey), "maintenance reused stale writer or inventory");
+        std::ranges::count(f.bucket.puts, releaseKey) == 0, "maintenance reused stale writer or inventory");
     co_return co_await inventory();
   };
   f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
   KJ_REQUIRE(scans == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
-      !f.bucket.files.contains(key(EpochKey{shard, next.number, EpochKey::RELEASED})) &&
+      !f.bucket.files.contains(key(TermKey{shard, next.number, TermKey::END})) &&
       !f.bucket.files.contains(retirementKey), "maintenance lost the old sole holder");
 }
 

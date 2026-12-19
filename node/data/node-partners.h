@@ -56,9 +56,8 @@ private:
 // complete shard membership. A failed read must reject the promise.
 struct IdleDispatch {
   TermRecord latest;
-  std::optional<Release> release;
+  std::optional<EndMark> end;
   std::vector<Member> members;
-  std::optional<Start> start;
   // Set only after checking this registration's retained proposal or
   // in-flight acquisition. A missing start alone cannot prove ownership.
   bool localPending = false;
@@ -229,23 +228,27 @@ private:
   std::optional<uint64_t> selected(const IdleDispatch& d) {
     const auto& term = d.latest;
     KJ_REQUIRE(term.shard == shard && term.number && term.number >= floor, "stale dispatch");
-    if (d.release) {
-      KJ_REQUIRE(d.release->shard == shard && d.release->number == term.number &&
-          d.release->owner == term.owner, "unrelated release");
+    if (d.end) {
+      KJ_REQUIRE(d.end->shard == shard && d.end->number == term.number &&
+          endProof(term, *d.end) != EndProof::INVALID, "unrelated release");
     }
     floor = term.number;
     if (!includesOwner(d.members, local)) return {};
-    if (term.owner == local) {
-      if (d.localPending && d.start != Start::VOID && !d.release) return term.number;
+    if (term.owner == local && !d.end) {
+      if (d.localPending) return term.number;
       return {};
     }
-    if (term.number == UINT64_MAX) return {};
-    if (term.owner.nodeId == local.nodeId && term.owner.nodeEpoch >= local.nodeEpoch) return {};
+    if (term.number >= UINT32_MAX) return {};
+    if (d.end && d.end->kind != EndMark::RELEASED && memberEpoch(d.members, d.end->writer.nodeId)) {
+      if (d.end->writer.nodeId == local.nodeId) return term.number + 1;
+      return {};
+    }
+    if (!d.end && term.owner.nodeId == local.nodeId && term.owner.nodeEpoch >= local.nodeEpoch) return {};
     // Joining an existing proposal is also possible before its create
     // becomes visible. Never infer the proposal from the latest number.
     if (d.localPending) return term.number + 1;
     bool lost = ownerLost(d.members, term.owner);
-    if (!lost && !d.release) {
+    if (!lost && !d.end) {
       // Only the returning owner may use its protected disk. The
       // acquisition path still verifies identity, authority and start.
       if (term.owner.nodeId == local.nodeId) return term.number + 1;

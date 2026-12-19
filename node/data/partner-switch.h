@@ -105,7 +105,7 @@ public:
     };
     guards.locallyReleased = released;
     guards.isTermOpen = [&store](Shard shard, uint64_t term) -> kj::Promise<bool> {
-      co_return (co_await store.start(shard, term)) == Start::OPEN;
+      co_return !(co_await store.ended(shard, term));
     };
     guards.expectedMembers = proposal.decision.members;
     // A pending commit can become covered during the last release read.
