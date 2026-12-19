@@ -35,7 +35,7 @@ In 0.6.3 a Worker's memory limit and CPU limit also end optimized loops, the mem
 grow in place, and a call that a limit has ended runs no more of the Worker's code. See the [0.6.3 release notes](docs/releases/0.6.3.md).
 In 0.6.4 a node spreads requests, Worker calls and WebSocket traffic across its CPU cores, with one forwarding
 loop for each CPU it may use. See the [0.6.4 release notes](docs/releases/0.6.4.md).
-0.7.0 settles the layout of the bucket, so that later releases need no migration: Durable Object data becomes
+0.7.0 changes the layout of the bucket: Durable Object data becomes
 LTX files per database with shard ownership in terms, and tenant state becomes one directory per tenant that a
 node loads on demand. It starts on a fresh bucket and does not read a 0.6 bucket. See the
 [0.7.0 release notes](docs/releases/0.7.0.md).
