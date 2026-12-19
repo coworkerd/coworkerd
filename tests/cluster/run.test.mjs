@@ -789,13 +789,13 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
 test('the census checks temporary keys, keeps every writer and only reports gaps', () => {
   const census = bucketCensus();
   const probe = 'members/node-1/probe/abcd12345678-0';
-  const alarm = 'alarm-wake/by-owner/node-1/check/00000000000000000003';
+  const alarm = 'alarm-wake/by-owner/node-1/check-1797700366086-20';
   census.record({ writes: [[probe, ['setup']], [alarm, ['case-a']]], final: [] }, ['setup', 'case-a']);
   census.record({ writes: [['cluster/bucket', ['case-b']]], final: ['cluster/bucket'] }, ['case-b']);
   const gaps = census.report();
   assert.ok(gaps.includes('members/tool-<id>'));
   assert.ok(!gaps.includes('cluster/bucket'));
-  assert.ok(!gaps.some(pattern => pattern.includes('/check/<epoch>')));
+  assert.ok(!gaps.includes('alarm-wake/by-owner/<node>/check-<time>-<pid>'));
   assert.equal(gaps.length, new Set(gaps).size);
 
   census.record({ writes: [['stray/tmp', ['case-a', 'case-b']]], final: ['stray/final'] }, ['case-a', 'case-b']);

@@ -75,7 +75,6 @@ The two epochs in an alarm locator are the membership epoch and the shard epoch,
 | `do/<namespace>/shards/<shard>/owner` | Hint to locate the latest term | A node resolving the shard |
 | `do/<namespace>/shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
 | `alarm-wake/by-owner/<node>/<epoch>/<namespace>/<shard>/<epoch>/<presence:32>` | Empty locator for discovery, present before the term opens even on a shard with no alarms | The opening owner |
-| `alarm-wake/by-owner/<node>/check/<epoch>` | Empty permission probe. After a write denial the node retries a PUT and DELETE here when no live marker is due. A denied DELETE can be retried alone. | The node checking alarm publication |
 | `do/<namespace>/objects/<object>/facets/<db>` | Permanent number, parent and exact name. Deletion adds a term-specific request and then a permanent `.deleted` mark | The shard owner |
 | [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts, logs and snapshots. Partners can publish small logs. Restore writes a new target |
 | `nodes/<node>/durable-usage` | What that node's Durable Objects of each tenant hold, as it last published them (the `durableObjectBytes` quota, section 12) | The node itself |
