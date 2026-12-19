@@ -178,7 +178,6 @@ public:
   bool failNextPartnerUpload = false;
   bool failNextRelease = false;
   bool loseNextReleaseReplyAfterPersist = false;
-  bool loseNextReleasePreviousReplyAfterPersist = false;
   bool holdNotifyReply = false;
   bool holdPartnerUpload = false;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldNotifyReplies;
@@ -195,7 +194,6 @@ public:
   uint64_t hintPublishCalls = 0;
   uint64_t partnerHintPublishCalls = 0;
   uint64_t uploadAllCalls = 0;
-  uint64_t releasePreviousCalls = 0;
   uint64_t releaseIfHighestCalls = 0;
   uint64_t isRetiredCalls = 0;
   uint64_t reclaimDeletedCalls = 0;
@@ -483,20 +481,6 @@ public:
     co_return bucket.latestOf(s);
   }
 
-  kj::Promise<void> releasePrevious(Release r) override {
-    ++releasePreviousCalls;
-    bucket.releases.insert({r.shard.namespaceId, r.shard.number, r.number});
-    timeline.push_back("releasePrevious:" + std::to_string(r.number));
-    if (loseNextReleasePreviousReplyAfterPersist) {
-      loseNextReleasePreviousReplyAfterPersist = false;
-      throw std::runtime_error("simulated lost releasePrevious reply after persistence");
-    }
-    std::erase_if(disk.retainedOwnerLogTerms, [&](const TermRecord& t) {
-      return t.shard == r.shard && t.number == r.number;
-    });
-    co_return;
-  }
-
   static std::string termCursorKey(const TermRecord& t) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), ":%010u:%020llu", t.shard.number,
@@ -707,7 +691,6 @@ public:
   kj::Promise<void> markRestart(Member, uint64_t) override { co_return; }
   kj::Promise<bool> releaseIfHighest(Release) override { co_return true; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) override { co_return std::nullopt; }
-  kj::Promise<void> releasePrevious(Release) override { co_return; }
   kj::Promise<void> uploadPartnerRecords() override { ++uploadPartnerCalls; co_return; }
   kj::Promise<void> retire(Member) override { ++retireCalls; co_return; }
 
@@ -1223,7 +1206,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     KJ_REQUIRE(bucket.retiredNodes.empty(), "wrong-node permanent plan must never retire A");
 
     KJ_REQUIRE(procB.uploadAllCalls == 0, "wrong holder must perform zero uploads");
-    KJ_REQUIRE(procB.releasePreviousCalls == 0 && procB.releaseIfHighestCalls == 0);
+    KJ_REQUIRE(procB.releaseIfHighestCalls == 0);
     KJ_REQUIRE(!bucket.isReleased(SHARD_1, 3), "A's term 3 must remain unreleased");
 
     // Retired node A calling recoverSoleHolder OR leave(MAINTENANCE) MUST be refused!
@@ -1256,7 +1239,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
   }
 
   // 2. Item 20: Lease expiry DURING latest() OR DURING isRetired() in BOTH
-  //    recoverSoleHolder AND leave(MAINTENANCE) MUST block releasePrevious (§6.5)!
+  //    recoverSoleHolder AND leave(MAINTENANCE) MUST block a release (§6.5)!
   for (const bool expireDuringRetiredCheck : {false, true}) {
     SharedBucket bucket;
     const auto term3 = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
@@ -1274,7 +1257,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
       procA.onBeforeLatest = [&]() { procA.leaseAlive = false; };
     } else {
       // First isRetired() happens before uploadAll; expire lease on the 2nd isRetired()
-      // (after latest() returned term 4, right before releasePrevious)!
+      // (after latest() returned term 4, right before a release)!
       // Uses procA.isRetiredCalls directly (no dangling local capture!).
       procA.onBeforeIsRetired = [&]() {
         if (procA.isRetiredCalls == 2) procA.leaseAlive = false;
@@ -1282,9 +1265,9 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     }
 
     KJ_REQUIRE(throwsAny([&] { (void)recoverSoleHolder(procA, term3).wait(wait); }),
-        "expired lease during latest/isRetired must abort recoverSoleHolder before releasePrevious");
-    KJ_REQUIRE(procA.releasePreviousCalls == 0 && !bucket.isReleased(SHARD_1, 3),
-        "expired lease must never dispatch releasePrevious");
+        "expired lease during latest/isRetired must abort recoverSoleHolder before a release");
+    KJ_REQUIRE(!bucket.isReleased(SHARD_1, 3),
+        "expired lease must never dispatch a release");
     if (!expireDuringRetiredCheck) {
       KJ_REQUIRE(procA.isRetiredCalls == 1,
           "lease expiry during latest() must abort immediately before second isRetired()");
@@ -1315,7 +1298,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
 
     // 4. Item 15: Sole holder returns with a LATER term -> failed publishHintsBeforeUpload
     //    blocks uploadAll and release; failed uploadAll blocks release; succeeding enforces
-    //    leaving.c++-driven order: stopConfirming < hints < uploadAll < log < latest < releasePrevious!
+    //    leaving.c++-driven order: stopConfirming < hints < uploadAll < log < latest!
   {
     SharedBucket bucket;
     const auto term3 = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
@@ -1342,7 +1325,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     KJ_REQUIRE(action == ReturnAction::RELEASED);
     KJ_REQUIRE(bucket.publishedHints.contains({NS_A, 1, 3}));
     KJ_REQUIRE(bucket.uploadedCommits.contains("sole-commit-2"));
-    KJ_REQUIRE(proc.releasePreviousCalls == 0 && !bucket.isReleased(SHARD_1, 3));
+    KJ_REQUIRE(!bucket.isReleased(SHARD_1, 3));
 
     auto posOf = [&](const std::string& prefix) {
       for (size_t i = 0; i < timeline.size(); ++i) {
@@ -1354,7 +1337,6 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     KJ_REQUIRE(posOf("hints:") < posOf("uploadAll:"));
     KJ_REQUIRE(posOf("uploadAll:") < posOf("log:sole-commit-2"));
     KJ_REQUIRE(posOf("log:sole-commit-2") < posOf("latest:"));
-    KJ_REQUIRE(posOf("releasePrevious:3") == std::string::npos);
   }
 }
 
@@ -1503,7 +1485,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     disk.ownedTerms.clear();
     FakeNodeProcess returning(bucket, disk, timeline);
     leavePermanently(returning, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}, {}}).wait(wait);
-    KJ_REQUIRE(bucket.retiredNodes.contains(NODE_A.nodeId) && !returning.releasePreviousCalls);
+    KJ_REQUIRE(bucket.retiredNodes.contains(NODE_A.nodeId));
   }
 
   //    (b2b) Item 30 exact scenario: A confirms an alarm through partner B and crashes!
@@ -1660,7 +1642,6 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     KJ_REQUIRE(bucket.isReleased(SHARD_1, 6), "term 6 must be released");
     KJ_REQUIRE(!bucket.isReleased(SHARD_1, 5),
         "stale plan.owned must NEVER write an extra release for term 5 after uninterrupted 5->6 switch");
-    KJ_REQUIRE(procA.releasePreviousCalls == 0);
     KJ_REQUIRE(bucket.retiredNodes.contains("node-a"));
   }
 
@@ -1802,7 +1783,6 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       kj::Promise<void> markRestart(Member, uint64_t) override { co_return; }
       kj::Promise<bool> releaseIfHighest(Release) override { co_return true; }
       kj::Promise<std::optional<TermRecord>> latest(Shard) override { co_return std::nullopt; }
-      kj::Promise<void> releasePrevious(Release) override { co_return; }
       kj::Promise<void> uploadPartnerRecords() override { co_return; }
       kj::Promise<void> retire(Member) override { co_return; }
       kj::Promise<void> closePartnerAdmissionDurably() override { co_return; }
@@ -2490,9 +2470,6 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     return PartnerSwitchGuards{
       .leaseValid = [&]() { return leaseAlive; },
       .locallyReleased = [&]() { return localRel; },
-      .isTermOpen = [&](Shard s, uint64_t num) -> kj::Promise<bool> {
-        co_return bucket.isOpen(s, num);
-      },
       .revalidateProposal = [reval = std::move(reval)](const TermRecord& next) -> kj::Promise<bool> {
         co_return reval ? reval(next) : true;
       },
@@ -3025,7 +3002,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     }
   }
 
-  // 2. Lost releaseIfHighest & lost releasePrevious replies -> retry succeeds cleanly!
+  // 2. Lost releaseIfHighest replies -> retry succeeds cleanly!
   {
     SharedBucket bucket;
     const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1, "nonce-1");
@@ -3087,7 +3064,6 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     PartnerSwitchGuards guards{
       .leaseValid = [&]() { return leaseAlive; },
       .locallyReleased = [&]() { return localRel; },
-      .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
       .proposalNeeded = [](const TermRecord&) { return true; },
       .expectedMembers = {NODE_A, NODE_C},

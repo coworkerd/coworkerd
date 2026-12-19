@@ -116,7 +116,6 @@ private:
   void closeOwners();
   kj::Promise<void> freeze(bool durable);
   kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest);
-  kj::Promise<bool> releaseVerified(Release, bool previous);
   kj::Promise<void> clear(const OwnedPosition&);
   kj::Promise<void> completeRetirement();
   kj::Promise<void> sendOwned(TermRecord, std::weak_ptr<const bool>, std::function<kj::Promise<void>()>);
@@ -133,7 +132,6 @@ private:
   kj::Promise<void> publishHintsBeforeUpload(TermRecord) override;
   kj::Promise<void> uploadAll(TermRecord) override;
   kj::Promise<bool> releaseIfHighest(Release) override;
-  kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
   kj::Promise<void> uploadPartnerRecords() override;
   kj::Promise<void> drainPartnersForDeparture(const Member&) override;

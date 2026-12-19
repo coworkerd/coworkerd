@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { changePartners, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
-import { ownership, transition } from './ownership-chain.mjs';
+import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
@@ -4169,10 +4169,8 @@ async function durableTakeover(cluster, platformTenant) {
         } finally {
           --pending;
         }
-        if (killing && (!response || response.status >= 500)) {
-          // An interrupted reply after dispatch is indeterminate, even on
-          // HTTP 503. Only an explicit pre-dispatch refusal proves absence.
-          if (response?.text?.startsWith('{') && JSON.parse(response.text).dispatched === false) refused.add(id);
+        if (killing && (!response || response.status >= 500 || refusedWrite(response))) {
+          if (refusedWrite(response)) refused.add(id);
           ++interrupted;
           writing = false;
           return;
@@ -4215,7 +4213,7 @@ async function durableTakeover(cluster, platformTenant) {
     if (result.status === 'rejected') throw result.reason;
   }
   console.log(`Durable writes through ${survivor} to ${original.nodeId}: ${acknowledged.size}/${sent} acknowledged, ` +
-    `${inFlightAtKill} pending at kill request, ${interrupted} interrupted`);
+    `${inFlightAtKill} pending at kill request, ${interrupted} interrupted, ${refused.size} refused`);
   assert.ok(interrupted > 0, 'the owner loss interrupted at least one write');
 
   const recovered = await eventually('a surviving node serves a read after owner loss', async () => {

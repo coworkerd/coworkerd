@@ -653,7 +653,11 @@ private:
       auto number = latest && !tip.end && latest->owner == *selected ? latest->number : 0;
       co_return forward(view, *selected, number);
     }
-    bool restart = latest && !tip.end && latest->owner.nodeId == self.nodeId && latest->owner != self;
+    // A protected return can stall after its taken mark. Retain the
+    // directory checks on a subsequent attempt to finish that handover.
+    bool restart = latest && latest->owner.nodeId == self.nodeId && latest->owner != self &&
+        (!tip.end || (!latest->partners.empty() && tip.end->kind == data::EndMark::TAKEN &&
+            tip.end->writer == self));
     std::optional<state::NodeRegistration> originalOwner;
     data::TermRecord proposal;
     auto pending = unresolved.find(key);

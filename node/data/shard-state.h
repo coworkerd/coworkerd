@@ -250,7 +250,7 @@ private:
 };
 
 // Executes actual bucket uploads of live records, local reclamation of deleted
-// databases (never uploaded), and shard release markers during voluntary departure.
+// databases (never uploaded), and shard end marks during voluntary departure.
 class VoluntaryDepartureIO {
 public:
   virtual ~VoluntaryDepartureIO() = default;

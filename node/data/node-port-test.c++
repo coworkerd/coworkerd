@@ -462,7 +462,6 @@ struct IdleDrain: LeavingIO {
   kj::Promise<void> markRestart(Member, uint64_t) override { KJ_UNREACHABLE; }
   kj::Promise<bool> releaseIfHighest(Release) override { KJ_UNREACHABLE; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) override { KJ_UNREACHABLE; }
-  kj::Promise<void> releasePrevious(Release) override { KJ_UNREACHABLE; }
   kj::Promise<void> uploadPartnerRecords() override { KJ_UNREACHABLE; }
   kj::Promise<void> retire(Member) override { KJ_UNREACHABLE; }
 };
@@ -2366,7 +2365,7 @@ void receiverAdmission(DurableLogPort& port, DurableShards& shards, const state:
   };
   bool connected = true;
   DataConnection input{bucket, self, {{holder.nodeId, bucket.clusterId, {"fixture"}}, holder.nodeEpoch},
-      "two", {2, 2}, 1, [&] { return connected; }, {}, {},
+      "two", {INTER_NODE_GENERATION, INTER_NODE_GENERATION}, 1, [&] { return connected; }, {}, {},
       [](FinishRequest) -> kj::Promise<bool> { KJ_UNREACHABLE; }, {}, [] {}};
   auto reject = [&](DataConnection value, std::string instance) {
     auto error = kj::runCatchingExceptions([&] {
@@ -2383,7 +2382,7 @@ void receiverAdmission(DurableLogPort& port, DurableShards& shards, const state:
   ++wrong.remote.epoch;
   reject(wrong, "one");
   wrong = input;
-  wrong.generations = {3, 3};
+  wrong.generations = {2, 2};
   reject(wrong, "one");
   wrong = input;
   wrong.remote.registration.known.clear();
@@ -2581,7 +2580,7 @@ struct Holder final: kj::HttpService {
     auto source = port.dataPeer(self.nodeId);
     KJ_REQUIRE(source.has_value());
     DataConnection connection{bucket, holder, std::move(*source),
-      "one", {2, 2}, 1, [] { return true; }, {}, {},
+      "one", {INTER_NODE_GENERATION, INTER_NODE_GENERATION}, 1, [] { return true; }, {}, {},
       [this](FinishRequest proof) -> kj::Promise<bool> {
         KJ_REQUIRE(proof.sender == self && proof.partner == holder.nodeId);
         if (proof.previous.number == 2) ++denied;

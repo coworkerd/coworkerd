@@ -222,7 +222,6 @@ struct SwitchWorker final: LeavingIO {
   kj::Promise<void> markRestart(Member, uint64_t) override { KJ_UNREACHABLE; }
   kj::Promise<bool> releaseIfHighest(Release) override { KJ_UNREACHABLE; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) override { KJ_UNREACHABLE; }
-  kj::Promise<void> releasePrevious(Release) override { KJ_UNREACHABLE; }
   kj::Promise<void> uploadPartnerRecords() override { KJ_UNREACHABLE; }
   kj::Promise<void> retire(Member) override { KJ_UNREACHABLE; }
 };

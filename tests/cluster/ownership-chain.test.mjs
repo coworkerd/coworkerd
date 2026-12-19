@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkChains, transition } from './ownership-chain.mjs';
+import { checkChains, refusedWrite, transition } from './ownership-chain.mjs';
 
 test('all shard chains alternate from 1, including an ended tip', () => {
   const namespaceId = 'a'.repeat(64);
@@ -21,4 +21,12 @@ test('all shard chains alternate from 1, including an ended tip', () => {
   }
   records[keys.at(-1)].kind = 'void';
   assert.throws(() => checkChains({ keys, records }), assert.AssertionError);
+});
+
+test('a transport loss or ambiguous write is never counted as a refusal', () => {
+  const reply = body => ({ status: 503, text: JSON.stringify(body) });
+  for (const value of [undefined, reply({ code: 'RESULT_UNCERTAIN' }), reply({ code: 'STORAGE_UNAVAILABLE' }),
+    { status: 502, text: 'bad gateway' }]) assert.equal(refusedWrite(value), false);
+  assert.ok(refusedWrite(reply({ code: 'DO_SHARD_WAITING' })));
+  assert.ok(refusedWrite(reply({ dispatched: false })));
 });

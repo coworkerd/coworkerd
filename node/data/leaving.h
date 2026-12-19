@@ -56,7 +56,6 @@ public:
   virtual kj::Promise<bool> releaseIfHighest(Release) = 0;
   // On return, consult the bucket even if no peer can be reached.
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
-  virtual kj::Promise<void> releasePrevious(Release) = 0;
   virtual kj::Promise<void> uploadPartnerRecords() = 0;
   virtual kj::Promise<void> retire(Member) = 0;
 
@@ -239,16 +238,13 @@ private:
   std::map<std::string, uint64_t> unobservedSinceMs;
 };
 
-// Authority, OPEN-predecessor, and proposal-revalidation guards required before
-// switching partners without a release marker (§§4.1, 6.1, 6.3, 6.5).
+// Authority and proposal checks for a warm continuation (§§4.1, 6.1, 6.3, 6.5).
 struct PartnerSwitchGuards {
   // Must return true only while this owner's membership epoch has not expired
   // on its lease clock (§6.5). Checked before every write and before returning OPEN.
   std::function<bool()> leaseValid;
   // Must return true if this node locally released or stepped down from the shard.
   std::function<bool()> locallyReleased;
-  // Read-only bucket check confirming `termNumber` holds an OPEN start record (§6.1).
-  std::function<kj::Promise<bool>(Shard, uint64_t termNumber)> isTermOpen;
   // Revalidate the proposal after upload, before the final membership read.
   std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
   // Samples pending writes and partner eligibility without waiting and
@@ -265,12 +261,8 @@ struct PartnerSwitchGuards {
   TermStore::CheckPartners checkPartners;
 };
 
-// Keep ownership continuously across a partner change (§6.1): confirm `oldTerm`
-// is open, latest, and unreleased; stop old confirmations; upload everything
-// held of `old`; revalidate the proposal and lease; create precisely `old+1`
-// (handling exact-proposal retry on lost reply); and open it immediately
-// without writing a release marker. Stepping back on replacement, expiry, local
-// release, or VOID leaves the shard cleanly.
+// Only an uninterrupted owner that reads back both its own continued
+// mark and the exact successor can keep an open database (§6.5).
 struct PartnerSwitchResult {
   enum Status { OPEN, SUPERSEDED };
   Status status = SUPERSEDED;

@@ -77,7 +77,7 @@ private:
   Store store;
   std::optional<Handover> frozen;
   std::optional<Holder> holder;
-  bool running = false, stopped = false, proven = false, releasing = false;
+  bool running = false, stopped = false, proven = false;
 
   std::optional<Member> selfMember() const override;
   bool leaseValid() const override;
@@ -87,7 +87,6 @@ private:
   kj::Promise<void> publishHintsBeforeUpload(TermRecord) override;
   kj::Promise<void> uploadAll(TermRecord) override;
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
-  kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<Takeover> acquire();
 
   // Only recoverSoleHolder receives this interface.

@@ -95,10 +95,6 @@ kj::Promise<std::optional<TermRecord>> OwnerRestart::latest(Shard shard) {
   co_return newest;
 }
 
-kj::Promise<void> OwnerRestart::releasePrevious(Release release) {
-  KJ_FAIL_REQUIRE("superseded terms already ended");
-}
-
 kj::Promise<Takeover> OwnerRestart::acquire() {
   KJ_REQUIRE(proven && proposal.has_value() && leaseValid() && admission.mayOpenOrOwnShard(),
       "no authenticated sole-holder return");
@@ -127,7 +123,7 @@ kj::Promise<std::optional<Takeover>> OwnerRestart::run() {
   }
   auto action = co_await recoverSoleHolder(*this, old);
   if (action == ReturnAction::RELEASED) co_return std::nullopt;
-  KJ_REQUIRE(action == ReturnAction::REOPEN && proposal.has_value() && !releasing, "unresolved previous release");
+  KJ_REQUIRE(action == ReturnAction::REOPEN && proposal.has_value(), "unresolved previous release");
   ProtectedReturn<Store> gate{directory, current, store, [this] { return leaseValid(); }, admission};
   std::optional<Takeover> result;
   co_await gate.propose(*proposal, [&](TermRecord next) -> kj::Promise<void> {

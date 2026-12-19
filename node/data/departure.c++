@@ -483,7 +483,7 @@ kj::Promise<std::optional<TermRecord>> NodeDeparture::latest(Shard shard) {
   co_return result;
 }
 
-kj::Promise<bool> NodeDeparture::releaseVerified(Release release, bool previous) {
+kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
   co_await authority.check();
   auto store = work.terms(release.shard);
   KJ_REQUIRE(store != nullptr, "missing departure release authority");
@@ -491,7 +491,7 @@ kj::Promise<bool> NodeDeparture::releaseVerified(Release release, bool previous)
   KJ_REQUIRE(co_await store->active(release.shard), "inactive release shard");
   auto tip = co_await store->tip(release.shard);
   KJ_REQUIRE(!tip.damaged && tip.term && tip.term->number >= release.number, "missing departure tip");
-  if (tip.term->number > release.number) co_return previous;
+  if (tip.term->number > release.number) co_return false;
   KJ_REQUIRE(sameRelease(release, *tip.term), "replaced departure term");
   if (tip.end) co_return true;
   KJ_REQUIRE(publication.has_value() && publication->verified && sameRelease(release, publication->term),
@@ -500,7 +500,7 @@ kj::Promise<bool> NodeDeparture::releaseVerified(Release release, bool previous)
   co_await publication->handover.verify(term);
   co_await authority.check();
   KJ_REQUIRE(co_await store->active(release.shard), "release namespace changed during publication proof");
-  KJ_REQUIRE(!previous && authority.live() && authority.recorded(term), "unrelated departure release");
+  KJ_REQUIRE(authority.live() && authority.recorded(term), "unrelated departure release");
   // On returning to a protected term, local publication alone says
   // nothing about the partners. A draining return must still write taken.
   auto kind = term.owner != authority.member() && !term.partners.empty()
@@ -511,14 +511,6 @@ kj::Promise<bool> NodeDeparture::releaseVerified(Release release, bool previous)
   KJ_REQUIRE(authority.live(), "expired departure release reply");
   if (work.released) work.released(term);
   co_return true;
-}
-
-kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
-  return releaseVerified(std::move(release), false);
-}
-
-kj::Promise<void> NodeDeparture::releasePrevious(Release release) {
-  KJ_REQUIRE(co_await releaseVerified(std::move(release), true), "unresolved old release");
 }
 
 kj::Promise<void> NodeDeparture::clear(const OwnedPosition& where) {

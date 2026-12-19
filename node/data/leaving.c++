@@ -201,11 +201,8 @@ kj::Promise<void> drainAndReleaseOneTerm(LeavingIO& io, const Member& self, Term
   }
 }
 
-// Drains one retained owner term (unuploaded logs OR an unsettled release
-// obligation from a prior crashed/superseded term, §§6.3 step 4, 6.4).
-// Publishes hints before uploading logs, and retries on `releaseIfHighest == false`
-// by re-reading `latest()` so a concurrent successor on a sole-holder term
-// receives `releasePrevious` instead of waiting indefinitely.
+// Publish retained logs before ending a still-current term. A later
+// term already proves handover.
 kj::Promise<void> drainRetainedOwnerLogOneTerm(LeavingIO& io, const Member& self, TermRecord term) {
   validateOwnedTerm(term, self.nodeId);
   if (co_await io.isRetired(self.nodeId)) {
@@ -241,9 +238,6 @@ kj::Promise<void> drainRetainedOwnerLogOneTerm(LeavingIO& io, const Member& self
       if (co_await io.releaseIfHighest(Release{term.shard, term.number, term.owner})) {
         co_return;
       }
-      // Concurrent createTerm landed between latest() and releaseIfHighest():
-      // re-read latest() so a superseding successor on a sole-holder term gets
-      // releasePrevious rather than waiting forever (§6.3).
       continue;
     }
     co_return;
@@ -510,14 +504,13 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO& io, TermRecord previous) 
   if (co_await io.isRetired(self->nodeId)) {
     throw std::invalid_argument("retired node must never recover or release a sole-holder term");
   }
-  requireLeaseValid(io, "sole-holder releasePrevious");
+  requireLeaseValid(io, "sole-holder return");
 
   if (current->number == previous.number) {
     if (current->owner.nodeId != self->nodeId) {
       throw std::invalid_argument("cannot recover or release on behalf of a different holder");
     }
-    // No later term exists: reopen directly without writing a release marker
-    // that would invite another successor.
+    // The caller must still write continued and win the next term.
     co_return ReturnAction::REOPEN;
   }
 
@@ -930,12 +923,12 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
       nextTerm.nonce.empty() ||
       !validPartnerList(nextTerm.owner.nodeId, nextTerm.partners) ||
       !validNewTermConfirmations(nextTerm.partners.size(), nextTerm.confirmations) ||
-      !guards.isTermOpen || !guards.revalidateProposal || !guards.proposalNeeded ||
+      !guards.revalidateProposal || !guards.proposalNeeded ||
       !stillAuthorized()) {
     co_return out;
   }
 
-  // Confirm `oldTerm` is OPEN, unreleased, and either still latest or already
+  // The predecessor is current, ended by this drain, or already
   // followed strictly by our OWN exact `nextTerm` proposal (retry after lost reply).
   const auto cur = co_await store.latest(oldTerm.shard);
   if (!stillAuthorized() || !cur) co_return out;

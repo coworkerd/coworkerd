@@ -1626,7 +1626,7 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     if (auto it = pending.find(shard); it != pending.end() && it->second.candidate <= closed) pending.erase(it);
     if (auto it = opened.find(shard); it != opened.end() && it->second <= closed) opened.erase(it);
   };
-  // The bucket can prove replacement, VOID or release even when the
+  // The bucket can prove replacement or an end even when the
   // reporting lease has expired. Local authority never crosses epochs.
   if (takeover.closedThrough) closeThrough(clearedThrough, takeover.closedThrough);
   // A delayed result may be stale for this term but its verified

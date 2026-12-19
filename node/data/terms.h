@@ -194,7 +194,7 @@ struct Takeover {
   // Scope of the local authority decision. A different epoch may reuse
   // a number that was never created. Bucket facts survive that change.
   uint64_t localEpoch;
-  uint64_t closedThrough = 0;  // a later term exists, or a release/VOID won
+  uint64_t closedThrough = 0;  // an end or a later term was observed
   // Neither missing nor answered. Preserve identities across WAITING updates.
   std::set<std::string> retiredPartners = {};
 };

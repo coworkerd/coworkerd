@@ -92,8 +92,7 @@ public:
     busy = true;
     KJ_DEFER(busy = false);
     const auto& old = refresh.open;
-    // A new store adapter has no matched-proposal cache. On retry pin the
-    // original bytes before asking it to create the missing start record.
+    // A new store adapter verifies the recorded winner before resuming.
     if (decision && (co_await store.latest(old.shard)) == proposal.next) {
       if (co_await store.createTerm(proposal.next, std::nullopt, {}) !=
           TermStore::Creation::MATCH) co_return PartnerSwitchResult{};
@@ -104,9 +103,6 @@ public:
       return authorized() && (decision || !store.fenced(old));
     };
     guards.locallyReleased = released;
-    guards.isTermOpen = [&store](Shard shard, uint64_t term) -> kj::Promise<bool> {
-      co_return !(co_await store.ended(shard, term));
-    };
     guards.expectedMembers = proposal.decision.members;
     // A pending commit can become covered during the last release read.
     // Sample again in the same turn that records a fresh fence.

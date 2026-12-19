@@ -43,3 +43,15 @@ export function transition(chain, owner, kind) {
   if (kind !== 'taken') assert.equal(end.nodeId, old.nodeId);
   return { old, end, next };
 }
+
+// docs/guide/errors.md marks these as not executed. Other errors, including
+// RESULT_UNCERTAIN and a broken connection, may follow a committed write.
+const beforeExecution = new Set(['DO_SHARD_EPOCH_MISMATCH', 'DO_UNAVAILABLE', 'DO_OWNER_EXPIRED',
+  'DO_OWNER_DRAINING', 'DO_SHARD_WAITING', 'DO_RECOVERING', 'SERVER_DRAINING']);
+
+export function refusedWrite(response) {
+  if (!response || response.status < 400) return false;
+  let error;
+  try { error = JSON.parse(response.text); } catch { return false; }
+  return error?.dispatched === false || beforeExecution.has(error?.code);
+}

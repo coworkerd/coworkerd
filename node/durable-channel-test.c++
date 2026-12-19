@@ -1,3 +1,4 @@
+#include "inter-node-generation.h"
 #include "durable-log.h"
 #include "binding-rpc.h"
 #include "execution-grant-handoff.h"
@@ -1041,7 +1042,7 @@ struct DurableLogChannelTest {
   static void selectFixtureGeneration(DurableLogPort& port) {
     onSide(port, [](LogSide& side) {
       KJ_REQUIRE(bool(side.dataSessions));
-      side.dataSessions->binding->generation = 2;
+      side.dataSessions->binding->generation = INTER_NODE_GENERATION;
     });
   }
 
