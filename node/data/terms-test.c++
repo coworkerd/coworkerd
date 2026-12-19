@@ -56,6 +56,30 @@ std::string replace(std::string s, std::string_view from, std::string_view to) {
 }
 
 void codecs() {
+  for (auto kind: {EndMark::RELEASED, EndMark::CONTINUED, EndMark::TAKEN}) {
+    EndMark mark{SHARD, 1, B, kind};
+    auto bytes = encodeEnd(mark, FORMAT);
+    check(decodeEnd(bytes, FORMAT) == mark && !decodeEnd(bytes, FORMAT + 1), "end format");
+    check(decodeEnd(replace(bytes, "{", R"({"future":true,)"), FORMAT) == mark, "additional end field");
+    for (auto replacement: {"0", "4294967296", "1.0000000000000001", "1e0", "\"1\""}) {
+      check(!decodeEnd(replace(bytes, "\"term\":1", std::string("\"term\":") + replacement), FORMAT), "end term");
+    }
+    check(!decodeEnd(replace(bytes, "{", R"({"kind":"taken",)"), FORMAT), "duplicate end kind");
+    check(!decodeEnd(replace(bytes, "\"kind\":", "\"kind\":\"other\",\"old\":"), FORMAT), "unknown end kind");
+    for (auto term: {proposal(B), proposal(B, {"a"})}) {
+      bool sole = term.partners.empty();
+      bool taken = kind == EndMark::TAKEN;
+      auto proof = [&](Member writer) { return endProof(term, {SHARD, 1, writer, kind}); };
+      check(proof(B) == (taken ? EndProof::INVALID : EndProof::OWNER), "same registration");
+      check(proof({"b", 1}) == EndProof::INVALID, "expired owner");
+      check(proof({"b", 3}) == (taken ? (sole ? EndProof::INVALID : EndProof::PARTNERS)
+          : (sole ? EndProof::OWNER : EndProof::INVALID)), "returning owner");
+      check(proof(A) == (!taken ? EndProof::INVALID :
+          sole ? EndProof::RETIREMENT_REQUIRED : EndProof::PARTNERS), "foreign writer");
+      check(endProof(term, {SHARD, 2, B, kind}) == EndProof::INVALID, "unrelated term");
+      check(endProof(term, {{SHARD.namespaceId, 5}, 1, B, kind}) == EndProof::INVALID, "unrelated shard");
+    }
+  }
   auto first = proposal(A);
   auto term = proposal(B, {"a", "c", "d"}, &first);
   term.reason = "owner \"left\"\n";

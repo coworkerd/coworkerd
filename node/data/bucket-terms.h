@@ -4,6 +4,7 @@
 #include "partner-log.h"
 #include "retirement-view.h"
 #include "term-membership.h"
+#include "term-listing.h"
 #include "object-store.h"
 
 #include <kj/debug.h>
@@ -17,6 +18,8 @@ namespace coworkerd::data {
 struct TermCodecs {
   uint64_t format;
   auto encodeTerm(const TermRecord& record) const { return data::encodeTerm(record, format); }
+  auto encodeEnd(const EndMark& record) const { return data::encodeEnd(record, format); }
+  auto decodeEnd(std::string_view bytes) const { return data::decodeEnd(bytes, format); }
   auto encodeStart(Start start) const { return data::encodeStart(start, format); }
   auto decodeTerm(std::string_view bytes) const { return data::decodeTerm(bytes, format); }
   auto decodeStart(std::string_view bytes) const { return data::decodeStart(bytes, format); }
@@ -80,6 +83,9 @@ struct TermChecks {
   // Retain our winner until adoption. Clear only a definite failure or conflict here.
   std::function<void(const TermRecord&, bool)> sending = {};
   RetirementView retirements = {};
+  std::function<void(const TermTip&)> observed = {};
+  // Includes present but ineligible owners, unlike the proposal snapshot.
+  std::function<kj::Promise<bool>(std::string)> present = {};
 };
 
 // Owned by a single partner transition, across short-lived store adapters.
@@ -190,6 +196,99 @@ public:
     checkLive();
     co_await checks.marker();
     checkLive();
+  }
+
+  // I3 and E4. Read only the tip's end mark. A failed GET cannot
+  // establish damage. Recheck the namespace before publishing a result.
+  kj::Promise<TermTip> tip(Shard scope) {
+    requireScope(scope);
+    KJ_REQUIRE(co_await active(scope), "inactive shard");
+    auto chain = co_await listTerms<Objects, Progress>(objects, scope);
+    checkLive();
+    TermTip result{{}, {}, chain.validator, chain.acquired, chain.damaged};
+    if (!chain.damaged && chain.number) {
+      auto bytes = co_await read(key(TermKey{scope, chain.number, TermKey::TERM}));
+      result.term = codecs.decodeTerm(bytes);
+      KJ_REQUIRE(result.term.has_value() && result.term->number == chain.number && result.term->shard == scope,
+          "invalid term identity");
+      if (chain.ended) {
+        auto mark = co_await read(key(TermKey{scope, chain.number, TermKey::END}));
+        result.end = codecs.decodeEnd(mark);
+        auto proof = result.end ? endProof(*result.term, *result.end) : EndProof::INVALID;
+        result.damaged = proof == EndProof::INVALID ||
+            (proof == EndProof::RETIREMENT_REQUIRED && !(co_await declaredLost(result.term->owner.nodeId)));
+      }
+    }
+    KJ_REQUIRE(co_await active(scope), "namespace withdrawn during listing");
+    if (checks.observed) checks.observed(result);
+    co_return result;
+  }
+
+  // P2 and O1: any bytes fence N, even when they cannot justify handover.
+  kj::Promise<bool> ended(Shard scope, uint64_t number) {
+    requireScope(scope);
+    auto response = co_await objects.get(key(TermKey{scope, number, TermKey::END}));
+    checkLive();
+    if (response.status == 200) co_return true;
+    requireStorage(response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey",
+        "cannot establish end mark");
+    co_return false;
+  }
+
+  // E1-E5. The caller has stopped confirmation and supplies the result
+  // of the local publication / directory proof for owner marks.
+  kj::Promise<TermTip> endTerm(TermRecord old, EndMark::Kind intent, EndDispatch& dispatch,
+      bool published) {
+    requireScope(old.shard);
+    KJ_REQUIRE(bool(checks.grant), "missing namespace grant");
+    auto attempt = [&]() -> kj::Promise<bool> {
+      if (checks.waitToDispatch) co_await checks.waitToDispatch();
+      co_await checkMarker();
+      KJ_REQUIRE(!(co_await declaredLost(member.nodeId)), "retired end writer");
+      auto current = co_await tip(shard);
+      KJ_REQUIRE(!current.damaged && current.term.has_value(), "no valid term to end");
+      if (current.term->number > old.number || (current.term == old && current.end)) {
+        dispatch.pending.reset();
+        co_return true;
+      }
+      KJ_REQUIRE(current.term == old, "unrelated term to end");
+      std::string bytes;
+      if (dispatch.pending) {
+        bytes = *dispatch.pending;
+        auto initial = codecs.decodeEnd(bytes);
+        KJ_REQUIRE(initial.has_value() && initial->shard == shard && initial->number == old.number &&
+            initial->writer.nodeId == member.nodeId && initial->writer.nodeEpoch <= member.nodeEpoch,
+            "unrelated end replay");
+      } else {
+        EndMark proposal{shard, old.number, member, intent};
+        auto proof = endProof(old, proposal);
+        KJ_REQUIRE(proof != EndProof::INVALID, "ineligible end writer");
+        if (proof == EndProof::OWNER) {
+          KJ_REQUIRE(published, "missing handover proof");
+        } else if (member.nodeId != old.owner.nodeId && !(co_await declaredLost(old.owner.nodeId))) {
+          KJ_REQUIRE(proof == EndProof::PARTNERS && bool(checks.present) &&
+              !(co_await checks.present(old.owner.nodeId)), "owner is protected");
+        }
+        bytes = codecs.encodeEnd(proposal);
+      }
+      checkLive();
+      KJ_REQUIRE(!dispatch.pending || *dispatch.pending == bytes, "concurrent end dispatch");
+      dispatch.pending = bytes;
+      auto name = key(TermKey{shard, old.number, TermKey::END});
+      try {
+        co_await objects.createOnce(name, bytes);
+      } catch (const kj::Exception& error) {
+        if (!isWriteOutcomeUnknown(error)) throw;
+      }
+      checkLive();
+      // A 409 or timeout with an absent key leaves the exact bytes
+      // bound for the next attempt. The winner may be somebody else's.
+      KJ_REQUIRE(co_await ended(shard, old.number), "unresolved end dispatch");
+      dispatch.pending.reset();
+      co_return true;
+    };
+    KJ_REQUIRE(co_await checks.grant(std::ref(attempt)), "namespace withdrawn during end");
+    co_return co_await tip(shard);
   }
 
   kj::Promise<std::optional<TermRecord>> latest(Shard scope) override {

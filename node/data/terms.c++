@@ -155,6 +155,46 @@ std::optional<T> decode(std::string_view bytes, uint64_t format, std::initialize
 }
 }  // namespace
 
+std::string encodeEnd(const EndMark& mark, uint64_t format) {
+  key(TermKey{mark.shard, mark.number, TermKey::END});
+  validate(mark.writer);
+  const char* kind;
+  switch (mark.kind) {
+    case EndMark::RELEASED: kind = "released"; break;
+    case EndMark::CONTINUED: kind = "continued"; break;
+    case EndMark::TAKEN: kind = "taken"; break;
+    default: throw std::invalid_argument("invalid end kind");
+  }
+  return header(format) + location(mark.shard) + "\"term\":" + std::to_string(mark.number) +
+      ",\"nodeId\":" + quote(mark.writer.nodeId) + ",\"nodeEpoch\":\"" +
+      std::to_string(mark.writer.nodeEpoch) + "\",\"kind\":" + quote(kind) + "}";
+}
+
+std::optional<EndMark> decodeEnd(std::string_view bytes, uint64_t format) {
+  return decode<EndMark>(bytes, format, {"format", "shard", "term"}, [](Json obj) {
+    auto kind = stringValue(json::field(obj, "kind"));
+    require(kind == "released" || kind == "continued" || kind == "taken");
+    EndMark result{shardOfRecord(obj), number(obj, "term", UINT32_MAX), member(obj),
+        kind == "released" ? EndMark::RELEASED : kind == "continued" ? EndMark::CONTINUED : EndMark::TAKEN};
+    key(TermKey{result.shard, result.number, TermKey::END});
+    validate(result.writer);
+    return result;
+  });
+}
+
+EndProof endProof(const TermRecord& term, const EndMark& mark) {
+  if (mark.shard != term.shard || mark.number != term.number) return EndProof::INVALID;
+  bool same = mark.writer.nodeId == term.owner.nodeId;
+  bool later = mark.writer.nodeEpoch > term.owner.nodeEpoch;
+  if (mark.kind == EndMark::TAKEN) {
+    if (term.partners.empty()) return same ? EndProof::INVALID : EndProof::RETIREMENT_REQUIRED;
+    return !same || later ? EndProof::PARTNERS : EndProof::INVALID;
+  }
+  if (mark.kind != EndMark::RELEASED && mark.kind != EndMark::CONTINUED) return EndProof::INVALID;
+  return mark.writer == term.owner || (same && later && term.partners.empty())
+      ? EndProof::OWNER : EndProof::INVALID;
+}
+
 std::string encodeTerm(const TermRecord& term, uint64_t format) {
   validate(term);
   auto out = header(format) + location(term.shard) + identity(term.number, term.owner) +

@@ -200,6 +200,19 @@ struct Store {
     }
     return page;
   }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor,
+      std::string delimiter, std::string after) {
+    ++lists;
+    KJ_REQUIRE(cursor.empty() && delimiter.empty() && prefix == termsPrefix(shard));
+    ObjectListingPage page;
+    for (const auto& [path, bytes]: bucket) {
+      if (path.starts_with(prefix) && path > after) page.objects.push_back({path, 10, "validator"});
+    }
+    return page;
+  }
+  bool present = false;
+  unsigned presenceReads = 0;
+  std::optional<TermTip> observed;
   RetirementView retirements;
   std::function<kj::Promise<bool>(std::string)> retired =
       [](std::string id) -> kj::Promise<bool> { return id == "retired"; };
@@ -228,10 +241,78 @@ struct Store {
       [this] { return queued(); }, grant, afterCreate
     };
     hooks.retirements = retirements;
+    hooks.present = [this](std::string) -> kj::Promise<bool> { ++presenceReads; return present; };
+    hooks.observed = [this](const TermTip& tip) { observed = tip; };
     if (switching) hooks = switching->bind(std::move(hooks));
     return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, std::move(hooks));
   }
 };
+
+void endMarks(kj::WaitScope& wait) {
+  auto old = proposal();
+  old.number = 1;
+  old.previousOwner.reset();
+  old.previousTerm = 0;
+  const auto first = key(TermKey{shard, 1, TermKey::TERM});
+  const auto end = key(TermKey{shard, 1, TermKey::END});
+  const Member other{"other", 1};
+  TermCodecs codec{2};
+  Store store;
+  auto terms = store.terms(codec, other);
+  store.bucket[first] = codec.encodeTerm(old);
+  EndDispatch dispatch;
+  store.present = true;
+  rejected(terms.endTerm(old, EndMark::TAKEN, dispatch, false), wait);
+  expect(!store.writes && !dispatch.pending, "displaced a present owner");
+  store.present = false;
+  store.mode = Store::IN_FLIGHT;
+  rejected(terms.endTerm(old, EndMark::TAKEN, dispatch, false), wait);
+  expect(store.writes == 1 && dispatch.pending && store.presenceReads == 2, "missing unresolved end");
+  auto retry = store.terms(codec, {"other", 2});
+  store.present = true;
+  store.mode = Store::LOST;
+  auto tip = retry.endTerm(old, EndMark::TAKEN, dispatch, false).wait(wait);
+  expect(!tip.damaged && tip.end == EndMark{shard, 1, other, EndMark::TAKEN} &&
+      store.attempts[0] == store.attempts[1] && !dispatch.pending &&
+      store.presenceReads == 2, "changed the first end attempt or repeated E2");
+
+  store.bucket.erase(end);
+  store.mode = Store::NORMAL;
+  auto owner = store.terms(codec);
+  rejected(owner.endTerm(old, EndMark::CONTINUED, dispatch, false), wait);
+  EndMark rival{shard, 1, other, EndMark::TAKEN};
+  store.onWrite = [&] {
+    store.bucket.emplace(end, codec.encodeEnd(rival));
+    return kj::READY_NOW;
+  };
+  tip = owner.endTerm(old, EndMark::CONTINUED, dispatch, true).wait(wait);
+  expect(tip.end == rival && !tip.damaged && !dispatch.pending, "ignored competing end");
+  store.bucket[end] = "broken";
+  expect(owner.ended(shard, 1).wait(wait) && owner.tip(shard).wait(wait).damaged &&
+      store.observed->damaged, "malformed end did not fence and damage");
+  store.bucket.erase(end);
+  store.bucket[key(TermKey{shard, 2, TermKey::TERM})] = "bad";
+  expect(owner.tip(shard).wait(wait).damaged, "missed a gap");
+  store.bucket.clear();
+  old.partners.clear();
+  old.confirmations = 0;
+  store.bucket[first] = codec.encodeTerm(old);
+  store.onWrite = [] { return kj::READY_NOW; };
+  store.present = false;
+  rejected(terms.endTerm(old, EndMark::TAKEN, dispatch, false), wait);
+  expect(!store.bucket.contains(end) && !dispatch.pending, "ended a missing sole holder");
+  store.bucket[end] = codec.encodeEnd(rival);
+  store.observed.reset();
+  store.retired = [](std::string) -> kj::Promise<bool> { failStorage("retirement unavailable"); };
+  rejected(terms.tip(shard), wait);
+  expect(!store.observed, "diagnosed an inconclusive read");
+  store.retired = [](std::string) -> kj::Promise<bool> { return false; };
+  expect(terms.tip(shard).wait(wait).damaged, "accepted sole holder taken without retirement");
+  store.retired = [&](std::string id) -> kj::Promise<bool> { return id == self.nodeId; };
+  expect(!terms.tip(shard).wait(wait).damaged && !store.observed->damaged, "retirement not observed");
+  store.bucket.erase(end);
+  expect(terms.endTerm(old, EndMark::TAKEN, dispatch, false).wait(wait).end == rival, "retired owner");
+}
 
 struct SwitchWorker final: LeavingIO {
   unsigned stops = 0, drains = 0;
@@ -2259,6 +2340,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   chainListings(wait);
+  endMarks(wait);
   evidence(wait);
   locatorBeforeOpen(wait);
   finishAuthority(wait);

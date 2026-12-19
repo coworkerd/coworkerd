@@ -38,6 +38,36 @@ struct TermRecord {
   uint32_t confirmations;
   bool operator==(const TermRecord&) const = default;
 };
+struct EndMark {
+  enum Kind { RELEASED, CONTINUED, TAKEN };
+  Shard shard;
+  uint64_t number;
+  Member writer;
+  Kind kind;
+  bool operator==(const EndMark&) const = default;
+};
+std::string encodeEnd(const EndMark&, uint64_t format);
+std::optional<EndMark> decodeEnd(std::string_view, uint64_t format);
+// The reader must establish retirement for a foreign TAKEN on a sole
+// holder. An inconclusive read leaves the decision pending.
+enum class EndProof { INVALID, OWNER, PARTNERS, RETIREMENT_REQUIRED };
+EndProof endProof(const TermRecord&, const EndMark&);
+
+struct TermTip {
+  std::optional<TermRecord> term;
+  std::optional<EndMark> end;
+  std::string validator;
+  uint64_t acquiredAtUnixMs = 0;
+  bool damaged = false;
+  bool exhausted() const { return !damaged && end && end->number == UINT32_MAX; }
+};
+
+// Keep this at the node, across cancellation, adapters and registrations.
+// A retry runs under today's lease but never rewrites the writer epoch.
+struct EndDispatch {
+  std::optional<std::string> pending;
+};
+
 enum class Start { OPEN, VOID };
 // The owner gave up this term after meeting the handover obligations.
 // A successor can skip this term's partner round (§§6.1, 6.3).
