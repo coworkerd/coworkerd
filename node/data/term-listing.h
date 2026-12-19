@@ -8,14 +8,15 @@
 
 namespace coworkerd::data {
 
-// A suffix beginning at N skips N-1 and N-1.end. The slash follows
-// the dot in byte order. Pass StartAfter only on the first page.
+// N-1.end is the last recognized key before N. A trailing slash
+// instead can make SeaweedFS return N-1.end before the requested
+// boundary. Pass the exact end key only on the first page.
 template <class Objects, class Progress = ListingProgress>
 kj::Promise<state::TermChain> listTerms(Objects& objects, Shard shard, uint64_t first = 1) {
   KJ_REQUIRE(first && first <= UINT32_MAX, "invalid term listing boundary");
   const auto prefix = termsPrefix(shard);
   std::string after;
-  if (first > 1) after = key(TermKey{shard, first - 1, TermKey::TERM}) + "/";
+  if (first > 1) after = key(TermKey{shard, first - 1, TermKey::END});
   state::TermChain chain;
   chain.number = first - 1;
   Progress progress;

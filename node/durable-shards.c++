@@ -150,7 +150,14 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
     co_return route;
   } catch (const kj::Exception& e) {
     ++acquireFailures;
-    co_return ShardRoute::refuse(503, isStorageFailure(e) ? "STORAGE_UNAVAILABLE" : "DO_UNAVAILABLE",
+    const bool storage = isStorageFailure(e);
+    // Keep the public response generic. Sample repeated storage failures
+    // on the node, including malformed or incomplete ownership listings.
+    if (storage && (acquireFailures & (acquireFailures - 1)) == 0) {
+      log("unresolved", key.first, key.second, "\"code\":\"STORAGE_UNAVAILABLE\",\"error\":" +
+          quote(e.getDescription().cStr()));
+    }
+    co_return ShardRoute::refuse(503, storage ? "STORAGE_UNAVAILABLE" : "DO_UNAVAILABLE",
         "could not verify shard ownership");
   }
 }

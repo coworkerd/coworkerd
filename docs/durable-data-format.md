@@ -597,7 +597,9 @@ Before confirming, answering or writing or deleting for the shard, require
 a live lease by the lease clock, an active namespace, a matching marker,
 no retirement and no local decision to end the term. For term N list
 `terms/` starting after the previous eight-digit number followed by
-`/` (from the beginning for 1). The first recognized key must be N
+`.end` (from the beginning for 1). This is the last recognized key before
+N. Use the exact key because a store may interpret a trailing slash as a
+directory boundary. The first recognized key must be N
 with the remembered validator and there must be no other recognized key
 through the last page. The end key for N itself fails this check.
 

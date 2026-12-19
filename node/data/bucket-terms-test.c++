@@ -81,7 +81,9 @@ void chainListings(kj::WaitScope& wait) {
   store.pages = {{"00000001.end"}};
   expect(scan().damaged, "accepted orphan end mark");
   store.pages = {{"00000002"}, {}, {"00000002.end"}};
-  store.start = termsPrefix(shard) + "00000001/";
+  // A directory-style boundary can include the previous end on
+  // SeaweedFS. Use the exact last recognized key before term 2.
+  store.start = termsPrefix(shard) + "00000001.end";
   tip = scan(2);
   expect(!tip.damaged && tip.ended && !currentTerm(tip, 2, "etag-00000002"), "missed end on last page");
   store.pages.back() = {"00000002.unknown"};
