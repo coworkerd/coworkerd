@@ -71,6 +71,17 @@ public:
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
       std::function<void()> beforeProposal = {},
       kj::Own<kj::PromiseFulfiller<void>> attached = {}, Reports reports = {});
+  // O2 retains a verified, idle SQLite attachment across an unbroken
+  // change of partners. The old ledger stays pinned but cannot admit.
+  bool canContinue(const WriterRoute&) const;
+  struct Continuation {
+    std::shared_ptr<void> ledger;
+    uint64_t checksum;
+    std::optional<std::string> definition;
+  };
+  void preserve(const WriterRoute&, Continuation);
+  bool preserved(const WriterRoute&, std::optional<std::string>& definition);
+  void cancelInstall(const WriterRoute&, Continuation);
   void discardUnused(const WriterRoute& route);
 
   // Bodies exclude the length prefix. Do not wait for peer votes or the

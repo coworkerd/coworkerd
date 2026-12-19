@@ -612,6 +612,15 @@ with no journals or receipt can establish that this same process admitted
 nothing. A consumed receipt with missing journals is inconsistent. End
 the term with `continued` and start cold.
 
+On an uninterrupted change the routing epoch advances with the term.
+The local data epoch used for the home name and SQLite path stays at the
+original opening. Fence the old ledger and finish publication before
+rebinding an idle root on the same process connection. Check the owner,
+instance, bucket, database, cut, final position and image checksum again.
+Keep the open id, WAL verifier, request sequence and code version. Do not
+replace a live SQLite file. Pending grants, unconfirmed writes, a code
+drain, socket handoff or attached facets require ordered retirement.
+
 For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Use the actual length of the list, including retained silent partners even if the configured partner limit fell during a drain. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
 
 Within a process, keep one tracker per shard across changes of the local
@@ -1172,6 +1181,10 @@ followed by `.holder`. It has no trailing newline.
 After syncing the first database journal and before admitting a write, the
 owner atomically replaces state `0` with `1` and syncs the directory. A create
 retry cannot reset this state. Recovery scans the journals in either state.
+During a live departure, the same process in the same registration first
+freezes admission and settles all writers and file jobs. Only then can a
+complete scan with neither journals nor a receipt prove that it never
+admitted a database for this term. A consumed receipt still requires a journal.
 On return in a higher epoch with no journals, only an exact receipt in state `0` can prove
 an empty roster. This file is private to the holder.
 

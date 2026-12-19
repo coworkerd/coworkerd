@@ -126,6 +126,15 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
   };
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
+    // A partner change owns this OPEN until it succeeds or loses its
+    // lease. Do not race it with a foreground O4 recovery or dispatch an
+    // event to the closing ledger. Stale forwarded epochs still fail.
+    auto until = timer.now() + 5 * kj::SECONDS;
+    while (routes->switching(key)) {
+      if (!eligible() || timer.now() >= until)
+        co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "changing shard partners");
+      co_await timer.afterDelay(10 * kj::MILLISECONDS);
+    }
     auto current = routes->current(key);
     if (incoming && *incoming && *incoming != current) co_return mismatch();
     if (current) {
@@ -134,6 +143,9 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       local.nodeId = settings.nodeId;
       local.nodeEpoch = ownEpoch();
       local.epoch = local.dataEpoch = current;
+      auto it = held.find(key);
+      if (it != held.end() && it->second.epoch == current && it->second.nodeEpoch == local.nodeEpoch)
+        local.dataEpoch = it->second.dataEpoch;
       co_return local;
     }
     if (!eligible()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "shard service unavailable");

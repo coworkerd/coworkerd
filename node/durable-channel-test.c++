@@ -1037,6 +1037,11 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(node.dataState().exhausted.empty());
   }
 
+  static void stopPartner(DurableLogPort& port, data::Member owner, data::Member partner) {
+    auto& peers = port.dataControl->peers;
+    peers.stopping({peers.bucket(), owner, peers.ticket(owner)}, partner, {});
+  }
+
   static data::ControlPeers::StopWatch watchStops(DurableLogPort& port, data::Member owner,
       data::ControlPeers::Stop receive) {
     return port.dataControl->peers.watchStops(owner, std::move(receive));
@@ -2074,6 +2079,9 @@ bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
 }
 void coldChain(DurableLogPort& port, const Shard& shard) { DurableLogChannelTest::coldChain(port, shard); }
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
+void stopPartner(DurableLogPort& port, Member owner, Member partner) {
+  DurableLogChannelTest::stopPartner(port, owner, partner);
+}
 ControlPeers::StopWatch watchStops(DurableLogPort& port, Member owner, ControlPeers::Stop receive) {
   return DurableLogChannelTest::watchStops(port, std::move(owner), std::move(receive));
 }

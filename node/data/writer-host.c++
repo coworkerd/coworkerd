@@ -588,7 +588,11 @@ kj::Promise<void> WriterHost::install(Opening input) {
     log.log("root-install-started", "\"namespace\":" + json::quote(input->db().object.namespaceId));
   co_await writer.prepare();
   KJ_REQUIRE(!child.draining && !child.ending, "process ended during registration");
-  co_await log.prepareWriterImage(input);
+  // A continued SQLite open still owns the live files. Replacing them
+  // underneath that handle would invalidate its WAL and page cache.
+  bool continued = child.connection->preserved(input->route(), writer.definition);
+  if (!continued) co_await log.prepareWriterImage(input);
+  else writer.holds->dispatched = true;
   KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
   auto& object = input->db().object;
   DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
@@ -938,7 +942,25 @@ kj::Promise<void> WriterHost::attached(Opening expected) {
   return writer.attached.addBranch();
 }
 
-kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
+// While the scheduler blocks new routes, let a request already at the
+// child return its hold before the irreversible confirmation fence.
+// Bound the wait: a write that needs a missing vote must still drain.
+kj::Promise<void> WriterHost::quiesce(TermRecord term) {
+  auto until = timer.now() + 250 * kj::MILLISECONDS;
+  while (timer.now() < until) {
+    bool busy = false;
+    for (auto& [_, writer]: streams) {
+      if (writer->opening->winner == term && (writer->holds->count || writer->installing)) {
+        busy = true;
+        break;
+      }
+    }
+    if (!busy) co_return;
+    co_await timer.afterDelay(5 * kj::MILLISECONDS);
+  }
+}
+
+kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing) {
   auto key = databasePrefix(expected->db());
   auto& writer = *streams.at(key);
   KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
@@ -947,10 +969,20 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   // A client waiting on this stream holds a request. Stop its reply
   // before testing for outstanding requests, or the drain waits on itself.
   writer.stream->stop();
-  KJ_REQUIRE(!writer.holds->count && writer.relays.use_count() == 1, "owner is still in use");
   writer.draining = true;
   KJ_DEFER(writer.draining = false);
-  if (auto process = writer.child.lock()) {
+  auto until = timer.now() + log.settings.config.confirmTimeoutMs * kj::MILLISECONDS;
+  while ((writer.holds->count || writer.relays.use_count() != 1) && timer.now() < until && writer.leased())
+    co_await timer.afterDelay(5 * kj::MILLISECONDS);
+  KJ_REQUIRE(writer.leased() && !writer.holds->count && writer.relays.use_count() == 1, "owner is still in use");
+  auto child = writer.child.lock();
+  bool keep = continuing && child && !child->ending && !writer.parent && !writer.definitionDeadline &&
+      !writer.sockets && !writer.selecting && !writer.checkpoint->saving &&
+      child->connection->canContinue(expected->route()) &&
+      std::none_of(streams.begin(), streams.end(), [&](const auto& entry) {
+        return entry.second->parent && &entry.second->root() == &writer;
+      });
+  if (auto process = child; process && !keep) {
     // A partner change closes the root in place. Each numbered stream
     // still needs its own ordered CLOSE before its ledger can retire.
     KJ_REQUIRE(!process->ending && (!writer.parent ||
@@ -968,10 +1000,12 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   // process reuse a name while permanent marks remain outstanding.
   KJ_REQUIRE(writer.parent != nullptr || !writer.cuts->pendingFacets(expected->db().object, expected->term()),
       "facet deletion is still pending");
-  co_await settleWriterExit(*writer.writes, writer.skippedGrant, [&] {
-    return writer.opening == expected && writer.leased() && writer.child.expired() &&
-        !writer.holds->count && !writer.checkpoint->saving;
-  });
+  if (!keep) {
+    co_await settleWriterExit(*writer.writes, writer.skippedGrant, [&] {
+      return writer.opening == expected && writer.leased() && writer.child.expired() &&
+          !writer.holds->count && !writer.checkpoint->saving;
+    });
+  }
   KJ_REQUIRE(writer.leased() && !writer.checkpoint->saving, "expired writer settlement");
   co_await writer.stream->drain();
   KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
@@ -979,6 +1013,12 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   KJ_REQUIRE(writer.leased(), "owner lost during drain");
   writer.checkCharge();
   auto through = writer.stream->sizes().current().through;
+  if (keep) {
+    auto& history = expected->image->history;
+    auto checksum = through == history.plan().through ? history.checksum() : writer.stream->checksumAt(through);
+    KJ_REQUIRE(!child->ending && child->connection, "process ended during continuation");
+    child->connection->preserve(expected->route(), {streams.at(key), checksum, writer.definition});
+  }
   growth.evictDatabase(expected->db());
   writer.retired = through;
   co_return through;
@@ -1128,8 +1168,12 @@ void WriterHost::forget(Opening expected) {
       it->second->draining) return;
   if (!it->second->retired) {
     KJ_REQUIRE(expected->owner.expired() && !expected->served->load(), "lost live writer registration");
-    if (auto child = it->second->child.lock(); child && child->connection)
-      child->connection->discardUnused(expected->route());
+    if (auto child = it->second->child.lock(); child && child->connection) {
+      auto& writer = *it->second;
+      writer.stream->stop();
+      child->connection->cancelInstall(expected->route(),
+          {it->second, expected->image->history.checksum(), writer.definition});
+    }
     growth.evictDatabase(expected->db());
   }
   streams.erase(it);
@@ -1309,11 +1353,19 @@ kj::Promise<void> DurableLogPort::writerAttached(std::shared_ptr<const data::Wri
   }, std::move(opening));
 }
 
-kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::WriterOpening> opening) {
-  return end.ask<uint64_t>(shared.toLog, [](LogSide& side, data::WriterHost::Opening input) {
+kj::Promise<void> DurableLogPort::quiesceWriters(std::shared_ptr<const data::TermRecord> term) {
+  return end.ask<void>(shared.toLog, [](LogSide& side, std::shared_ptr<const data::TermRecord> term) {
+    if (!side.writers) return kj::Promise<void>(kj::READY_NOW);
+    return side.writers->quiesce(*term);
+  }, std::move(term));
+}
+
+kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::WriterOpening> opening,
+    bool continuing) {
+  return end.ask<uint64_t>(shared.toLog, [](LogSide& side, data::WriterHost::Opening input, bool keep) {
     KJ_REQUIRE(bool(side.writers));
-    return side.writers->drain(std::move(input));
-  }, std::move(opening));
+    return side.writers->drain(std::move(input), keep);
+  }, std::move(opening), continuing);
 }
 
 void DurableLogPort::forgetWriter(std::shared_ptr<const data::WriterOpening> opening) {

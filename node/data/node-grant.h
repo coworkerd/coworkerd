@@ -262,6 +262,7 @@ private:
   friend class NodeFinishReceiver;
   friend struct RetainedPublisher;
   friend class NodePartners;
+  kj::Promise<void> quiesceWriters(const TermRecord& term);
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
       std::function<void()> displaced = {}) const;
   bool canAcquire(const TermRecord&) const;

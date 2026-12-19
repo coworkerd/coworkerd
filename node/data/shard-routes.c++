@@ -89,6 +89,11 @@ struct DurableShards::Registered final: Routes {
     return fence == service.ownerFenceThrough.end() || number > fence->second ? number : 0;
   }
 
+  bool switching(const Key& key) const override {
+    auto it = serving.find(key);
+    return it != serving.end() && it->second->binding->switching();
+  }
+
   void membersChanged() override {
     // A heartbeat timestamp alone does not require a fresh LIST for
     // every shard. The address cache can wake a check but cannot select
@@ -314,7 +319,7 @@ private:
               KJ_REQUIRE(prior.has_value() && next.number == prior->number + 1 && next.number == answer.candidate &&
                   next.owner.nodeEpoch == epoch && routes.current(key) == next.number,
                   "obsolete partner change");
-              routes.opened(key, next, answer.status);
+              routes.opened(key, next, answer.status, prior->number);
               adopt(next);
             },
             [this](std::optional<uint64_t> ms) {
@@ -509,7 +514,8 @@ private:
     });
   }
 
-  ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status) {
+  ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,
+      uint64_t continuedFrom = 0) {
     if (status == data::Takeover::WAITING)
       return ShardRoute::refuse(503, "DO_SHARD_WAITING", "waiting for the previous term to finish");
     if (status != data::Takeover::OPEN || current(key) != proposal.number)
@@ -517,14 +523,23 @@ private:
     unresolved.erase(key);
     auto& self = proposal.owner;
     const std::string reason = proposal.number == 1 ? "first" : "takeover";
-    service.held[key] = {proposal.number, proposal.number, self.nodeEpoch, realClockUnixMs(), reason};
+    // The kernel name and SQLite path follow the original opening.
+    // Only O2 can carry them forward. Authority always uses the new term.
+    auto dataEpoch = proposal.number;
+    if (continuedFrom) {
+      auto& prior = service.held.at(key);
+      KJ_REQUIRE(prior.epoch == continuedFrom && prior.nodeEpoch == self.nodeEpoch);
+      dataEpoch = prior.dataEpoch;
+    }
+    service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason};
     ++service.takeovers[reason];
     if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number);
     ShardRoute route;
     route.kind = ShardRoute::Kind::LOCAL;
     route.nodeId = self.nodeId;
     route.nodeEpoch = self.nodeEpoch;
-    route.epoch = route.dataEpoch = proposal.number;
+    route.epoch = proposal.number;
+    route.dataEpoch = dataEpoch;
     return route;
   }
 

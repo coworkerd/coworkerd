@@ -21,7 +21,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     kj::PromiseFulfillerPair<void> expired = kj::newPromiseAndFulfiller<void>();
     ~Disk() noexcept override = default;
     uint64_t now = 1;
-    bool peer = false, admitting = true, pending = false;
+    bool peer = false, admitting = true, pending = false, continuing = false;
     bool mayConfirm() const override { return admitting; }
     void writesPending(bool value) override { pending = value; }
     kj::ForkedPromise<void> deadline = kj::mv(expired.promise).fork();
@@ -34,12 +34,15 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     }
     kj::Promise<void> flush(const Commit& row) override {
       if (peer) return kj::READY_NOW;
-      KJ_REQUIRE(row.number == 1);
+      KJ_REQUIRE(row.number == (continuing ? 2 : 1));
       started.fulfiller->fulfill();
       return kj::mv(landed.promise);
     }
     bool openAndLeased(const TermRecord&) const override { return true; }
-    std::string oldPage(uint64_t, uint32_t) override { KJ_UNREACHABLE; }
+    std::string oldPage(uint64_t, uint32_t) override {
+      KJ_REQUIRE(continuing);
+      return std::string(512, 0);
+    }
     kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
     kj::Promise<void> send(std::string name, const Commit& row, bool) override {
       KJ_REQUIRE(peer && name == "p");
@@ -69,8 +72,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{WRITE_GENERATION, 1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
@@ -276,7 +279,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(channel.attached(r, b.id) && started == 2 && !running.poll(wait));
       continue;
     }
-    if (!peered) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
+    if (!peered && order != PARTNER_CONTINUE) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
     auto attempt = [&](Root& r, uint64_t n) { return le(r.id, 8) + le(n, 8); };
     auto offer = le(512, 4) + le(0, 4) + le(1, 4) + le(1, 4) + le(1, 4);
     if (exiting) {
@@ -375,7 +378,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(8, 1) + le(id, 8) + le(request, 8) + text(route.objectName + "/0") + le(42, 8));
     };
     auto ack = [&](uint64_t request, uint8_t status) { read(le(1, 1) + le(request, 8) + le(status, 1)); };
-    if (order == WRITTEN_CLOSE) {
+    if (order == WRITTEN_CLOSE || order == PARTNER_CONTINUE) {
       // Finish a real commit, then put SELECT directly behind CLOSE.
       // The empty image used at the first ATTACH is now obsolete.
       commit(a, 31);
@@ -400,6 +403,57 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       image.ownsWriter = [&](SizeHistory& h, OwnerLog& log) {
         return &h == &a.stream->sizes() && &log == &a.stream->owner();
       };
+      if (order == PARTNER_CONTINUE) {
+        // Keep the very same child, binding, SQLite open and WAL. Its
+        // next frame has no header and depends on frame one's checksum.
+        kj::evalLast([] {}).wait(wait);
+        KJ_REQUIRE(!channel.canContinue(r));
+        a.disk.admitting = false;
+        KJ_REQUIRE(channel.canContinue(r));
+        channel.preserve(r, {std::make_shared<int>(1), sum, "definition-1"});
+        std::optional<std::string> definition;
+        KJ_REQUIRE(channel.preserved(r, definition) && definition == "definition-1" &&
+            !channel.attached(r, a.id));
+        Term next{WRITE_GENERATION, 2};
+        b.disk.continuing = true;
+        b.winner = a.winner;
+        b.winner.number = 2;
+        b.winner.nonce = std::string(32, 'e');
+        b.holder = std::make_shared<ShardOpenings>(b.winner.shard, 1024, term);
+        b.holder->answered(cut, term);
+        b.holder->partnersChanged(term, next);
+        auto policy = writerPolicy({db.object.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1});
+        b.stream = std::make_unique<OwnerStream>(history, b.winner, std::nullopt, *b.holder, objects,
+            bucket, b.disk, *budget, defaultPendingLimits(1000), policy, PublicationHooks{}, recovered, listing);
+        auto ledger = cut;
+        ledger.file.term = next;
+        b.guard = std::make_unique<GuardedWrite>(history, ledger, *b.holder, *b.stream, policy, wait, "blue", false);
+        image.winner = b.winner;
+        image.holder = b.holder;
+        image.ownsWriter = [&](SizeHistory& h, OwnerLog& log) {
+          return &h == &b.stream->sizes() && &log == &b.stream->owner();
+        };
+        auto install = [&] {
+          channel.registerWriter(r, image, b.guard->writes, b.guard->history, b.guard->sizes, b.stream->owner());
+        };
+        ++image.winner.owner.nodeEpoch;
+        KJ_REQUIRE(kj::runCatchingExceptions(install) != kj::none);
+        image.winner = b.winner;
+        install();
+        KJ_REQUIRE(channel.active() == 1 && channel.attached(r, a.id));
+        auto second = le(512, 4) + le(1, 4) + le(1, 4) + le(2, 4) + le(1, 4);
+        action(a, 5, attempt(a, 2) + second + le(0, 1));
+        action(a, 6, attempt(a, 2));
+        send(le(2, 1) + le(a.id, 8) + le(32, 8) + text(r.objectName + "/0") +
+            text(r.objectName) + text(r.storageId) + le(0, 8) + text("") +
+            le(1, 8) + le(0, 8) + le(512, 4) + le(2, 4) + le(1, 4) + le(1, 4) +
+            std::string(24, 0) + le(0, 1) + frame(1, 1, 0x9b0a0907, 0x2cdcf716));
+        timer.timeoutAfter(kj::SECONDS, kj::mv(b.disk.started.promise)).wait(wait);
+        b.disk.landed.fulfiller->fulfill();
+        ack(32, 0);
+        KJ_REQUIRE(b.guard->history.current().through == 2 && guard.history.current().through == 1);
+        continue;
+      }
       reinstall = [&]() -> kj::Promise<bool> {
         KJ_REQUIRE(channel.detachClosed(r));
         a.guard.reset();

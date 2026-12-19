@@ -30,6 +30,7 @@ public:
   std::optional<TermRecord> propose(std::string nonce, uint64_t now);
   kj::Promise<Takeover> change();
   bool active() const;
+  bool switching() const;
 
 private:
   static std::shared_ptr<NodePartners> bind(NodeGrant&, BucketMembers&, NodeClaim,

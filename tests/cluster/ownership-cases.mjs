@@ -86,7 +86,7 @@ export async function rollingRelease(cluster) {
 }
 
 export async function changePartners(cluster) {
-  const { open, read, view } = await fixture(cluster);
+  const { open, call, view } = await fixture(cluster);
   const { owner, instance, listing } = await open(cluster.nodes[0]);
   const before = await listing();
   assert.equal(before.cuts.length, 1);
@@ -94,19 +94,49 @@ export async function changePartners(cluster) {
   assert.equal(first.partners.length, 1);
   assert.equal(first.confirmations, 1);
   const [partner] = first.partners;
-  await stop(cluster, partner);
-  await eventually('same owner changes partners', async () => {
-    const [current] = (await view()).owners;
-    assert.equal(current.nodeId, owner.nodeId);
-    assert.ok(!current.released && Number(current.epoch) > Number(owner.epoch));
-  }, { timeout: 90000 });
-  assert.equal(await read(owner.nodeId), instance, 'object evicted during continuation');
-  const { chain, cuts } = await listing();
-  const { old, next } = transition(chain, owner, 'continued');
-  assert.equal(next.nodeId, old.nodeId);
-  assert.equal(next.nodeEpoch, old.nodeEpoch);
-  assert.ok(!next.partners.includes(partner));
-  assert.deepEqual(cuts, before.cuts, 'second cut on warm continuation');
+
+  // Keep the actor busy across both transitions. A new instance with
+  // the right SQLite contents still violates O2. Never retry a request.
+  let value = 'original';
+  let writes = 0;
+  const check = async write => {
+    if (write) value = 'value-' + ++writes;
+    const result = json(await call(owner.nodeId, write ? value : undefined), 200, 'partner change');
+    assert.equal(result.value, value);
+    assert.equal(result.instance, instance, 'object evicted during continuation');
+  };
+  const change = async (from, action, joining) => {
+    let changing = true;
+    const transitionDone = (async () => {
+      await action();
+      await eventually('same owner changes partners', async () => {
+        const [current] = (await view()).owners;
+        assert.equal(current.nodeId, owner.nodeId);
+        assert.ok(!current.released && Number(current.epoch) > from.term);
+      }, { timeout: 90000 });
+    })().finally(() => { changing = false; });
+    const traffic = (async () => {
+      do {
+        await check(true);
+        await delay(50);
+        await check(false);
+      } while (changing);
+    })();
+    for (const result of await Promise.allSettled([transitionDone, traffic])) {
+      if (result.status === 'rejected') throw result.reason;
+    }
+    await check(false);
+    const { chain, cuts } = await listing();
+    const { old, next } = transition(chain, { ...owner, epoch: from.term }, 'continued');
+    assert.equal(next.nodeId, old.nodeId);
+    assert.equal(next.nodeEpoch, old.nodeEpoch);
+    assert.equal(next.partners.includes(partner), joining);
+    assert.deepEqual(cuts, before.cuts, 'second cut on warm continuation');
+    return next;
+  };
+  const solo = await change(first, () => stop(cluster, partner), false);
+  await change(solo, () => start(cluster, partner), true);
+  console.log('partner changes preserved the object through', writes, 'writes');
 }
 
 export async function soleReturn(cluster) {

@@ -237,18 +237,18 @@ struct ProcessPin {
   std::shared_ptr<std::atomic<bool>> served = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<LocalDatabase> slot;
   std::shared_ptr<const WriterOpening> opening;
-  std::function<kj::Promise<uint64_t>()> drain;
+  std::function<kj::Promise<uint64_t>(bool)> drain;
   std::function<void()> forget;
   std::optional<uint64_t> result;
   bool busy = false;
 
-  kj::Promise<uint64_t> finish() {
+  kj::Promise<uint64_t> finish(bool continuing = false) {
     if (result) co_return *result;
     KJ_REQUIRE(!busy && served->load() && bool(owner), "writer not ready for retirement");
     admission.reset();
     busy = true;
     KJ_DEFER(busy = false);
-    result = co_await drain();
+    result = co_await drain(continuing);
     forget();
     owner.reset();
     co_return *result;
@@ -299,7 +299,7 @@ struct OpenedShard {
     }
   }
 
-  kj::Promise<void> drainOwners() {
+  kj::Promise<void> drainOwners(bool continuing = false) {
     KJ_REQUIRE(draining, "owner drain before fence");
     // No new owner or eviction can complete once the fence is set.
     // Keep each pin alive even if its installation is cancelled.
@@ -307,7 +307,7 @@ struct OpenedShard {
       auto it = writers.begin();
       auto key = it->first;
       auto pin = it->second;
-      co_await pin->finish();
+      co_await pin->finish(continuing);
       writers.erase(key);
     }
     for (auto& [_, link]: owners) {
@@ -875,7 +875,7 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         // confirmations. Keep the lease and answered cuts for publication.
         held->stopOwners();
       }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); },
-          [this] { return held->drainOwners(); }),
+          [this] { return held->drainOwners(true); }),
       coverage(original.shard, grant->record.shards, original.owner,
           [this](const TermRecord& old) { return !active() || store().fenced(old); },
           [this](const TermRecord&) {
@@ -885,6 +885,10 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
             if (growth.state == PartnerGrowth::INVALID_POLICY) return PartnerBlocker::POLICY;
             return PartnerBlocker::ELIGIBILITY;
           }) {}
+
+bool NodePartners::switching() const {
+  return (changing || held->draining) && active();
+}
 
 bool NodePartners::active() const {
   auto& owners = grant->node->openings;
@@ -930,10 +934,19 @@ void NodePartners::stepBack() {
   if (active()) grant->release(held->term);
 }
 
+kj::Promise<void> NodeGrant::quiesceWriters(const TermRecord& term) {
+  KJ_REQUIRE(live() && term.owner == local && term.shard == shard);
+  return node->port.quiesceWriters(std::make_shared<const TermRecord>(term));
+}
+
 kj::Promise<Takeover> NodePartners::change() {
   KJ_REQUIRE(active() && !changing && pending.has_value(), "missing or overlapping partner proposal");
   changing = true;
   KJ_DEFER(changing = false);
+  if (!held->draining && !held->writers.empty()) {
+    co_await grant->quiesceWriters(original);
+    KJ_REQUIRE(active(), "lost owner before partner change");
+  }
   auto terms = store();
   terms.observeChange({original, pending->next, dispatch, [this] { stepBack(); }});
   co_await terms.replayChange();
@@ -1488,7 +1501,9 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
         {node->peers.bucket(), local, node->peers.ticket(local)}, record, held->winner, *cut, staged,
         {window->begin(), window->end()}, *request.process, node->revocations, node->uploads,
         pin->owner, pin->admission, pin->served, node->quotas->bind(owner->tenant, record.tenantId)});
-    pin->drain = [&port = node->port, input = pin->opening] { return port.drainWriter(input); };
+    pin->drain = [&port = node->port, input = pin->opening](bool continuing) {
+      return port.drainWriter(input, continuing);
+    };
     pin->forget = [&port = node->port, input = pin->opening] { port.forgetWriter(input); };
     KJ_REQUIRE(held->writers.emplace(key, pin).second, "duplicate process writer");
     co_await node->port.installWriter(pin->opening);

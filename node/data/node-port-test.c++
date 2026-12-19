@@ -1139,7 +1139,7 @@ struct EmptyWriter {
   // Finish the empty open. Stop reading before the ATTACH reply, leaving
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
-  void skipGrant() {
+  void attach(bool skipGrant) {
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
     auto write = [&](std::string bytes) {
@@ -1161,6 +1161,13 @@ struct EmptyWriter {
     char replies[4 + 19 + 4 + 10];
     peer->read(kj::arrayPtr(replies, sizeof(replies)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(!replies[4 + 18] && !replies[sizeof(replies) - 1]);
+    if (!skipGrant) {
+      write(action(4, little(1, 8) + little(0, 4)));
+      char attached[4 + 19];
+      peer->read(kj::arrayPtr(attached, sizeof(attached)).asBytes()).wait(io.waitScope);
+      KJ_REQUIRE(!attached[4 + 18]);
+      return;
+    }
     KJ_SYSCALL(::shutdown(KJ_ASSERT_NONNULL(peer->getFd()), SHUT_RD));
     write(action(4, little(1, 8) + little(0, 4)) +
         action(5, little(1, 8) + little(1, 8) + page + little(0, 4) + little(1, 4) +
@@ -2193,6 +2200,7 @@ void selectFixtureGeneration(DurableLogPort&);
 void coldChain(DurableLogPort&, const Shard&);
 bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
+void stopPartner(DurableLogPort&, Member, Member);
 void withDataListener(kj::AsyncIoContext&,
     std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)>);
 
@@ -3235,6 +3243,39 @@ void nodePortTest(std::string_view mode) {
     auto routed = shards.route(rolling.namespaceId, rolling.number).wait(wait);
     KJ_REQUIRE(routeProbe.scans >= firstScan + 2 && routed.kind == ShardRoute::Kind::LOCAL &&
         routed.epoch == 2, "maintenance release did not reach the successor", routed.status, routed.reason.c_str());
+    // Exercise the scheduled switch, CONTROL admission and LOG using
+    // one attached process socket. There is no second SELECT or ATTACH.
+    EmptyWriter writer{io, port, *channel};
+    writer.root.objectId = "0000000000000005" + std::string(48, 'b');
+    writer.root.shard = rolling.number;
+    writer.root.dataEpoch = writer.root.shardEpoch = routed.epoch;
+    writer.launch(12);
+    auto place = writer.reserve(1, 12);
+    place.hold.sent();
+    writer.attach(false);
+    stopPartner(port, self, peer);
+    timer.afterDelay(20 * kj::MILLISECONDS).wait(wait);
+    place.hold.finish();
+    auto switched = [&]() -> kj::Promise<ShardRoute> {
+      for (;;) {
+        auto attempt = co_await shards.route(rolling.namespaceId, rolling.number);
+        if (attempt.epoch != routed.epoch) co_return attempt;
+        co_await timer.afterDelay(5 * kj::MILLISECONDS);
+      }
+    };
+    auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
+    KJ_REQUIRE(warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
+        "partner switch broke the live route", warm.status, warm.reason.c_str(), warm.epoch, warm.dataEpoch);
+    writer.root.shardEpoch = warm.epoch;
+    auto resumed = writer.reserve(1, 12);
+    resumed.hold.sent();
+    auto current = shards.dataGrant(rolling).wait(wait);
+    Database db{{rolling.namespaceId, writer.root.objectId}, 0};
+    timer.timeoutAfter(kj::SECONDS, current->writerAttached(db, {WRITE_GENERATION, 3})).wait(wait);
+    resumed.hold.finish();
+    writer.peer = nullptr;
+    channel->ended("empty-12").wait(wait);
+
     // Membership can also change between S2 selection and dispatch.
     // The first proposal must not be sent with the stale partner set.
     // The exact same routed request can choose again before dispatch.
@@ -3395,7 +3436,7 @@ void nodePortTest(std::string_view mode) {
           KJ_REQUIRE(freeBudget());
           if (!exitAfterRotation) {
             request.hold.sent();
-            writer.skipGrant();
+            writer.attach(true);
           }
           writer.peer = nullptr;
           if (!exitAfterRotation) {
@@ -3457,7 +3498,7 @@ void nodePortTest(std::string_view mode) {
           auto live = writer.reserve(3, 13);
           auto activeRelay = nextPort.holdConnection(writer.root, "empty", 13);
           live.hold.sent();
-          writer.skipGrant();
+          writer.attach(true);
           live.hold.finish();
           writer.peer = nullptr;
           channel->ended("empty-13").wait(wait);

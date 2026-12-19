@@ -59,6 +59,11 @@ uint8_t status(admission::Answer result) {
 }  // namespace
 
 struct ProcessWriters::Slot {
+  // Destroy after the receiver and all references into its ledger.
+  std::optional<Continuation> preserved;
+  bool rebound = false;
+  // A socket send can outlive the mapping, even on cancellation.
+  std::shared_ptr<const uint8_t> activity = std::make_shared<const uint8_t>();
   WriterRoute route;
   NodeImage image;
   OwnerWrites& writes;
@@ -332,6 +337,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> deliver(kj::Promise<void> previous, Lane& lane, Slot& slot,
       uint64_t bytes, std::string body, uint64_t until) {
+    auto active = slot.activity;
     co_await kj::mv(previous);
     lane.queued -= bytes;
     auto reply = co_await process.receive(std::move(body), until);
@@ -449,6 +455,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
             }
           }
         }
+        auto active = type == 12 ? process.bindings.at(binding)->activity : nullptr;
         auto reply = co_await process.receive(std::move(body), deadline());
         if (type == 12 && !reply.empty() && reply[18] == 0) {
           authority = process.bindings.at(binding);
@@ -631,6 +638,46 @@ ProcessWriters::ProcessWriters(uint32_t pid, uint64_t generation): pid(pid), gen
 }
 ProcessWriters::~ProcessWriters() noexcept { disconnect(); }
 
+bool ProcessWriters::canContinue(const WriterRoute& route) const {
+  if (!ready() || failed() || !running || running->ended || running->draining) return false;
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end()) return false;
+  auto& slot = *it->second;
+  if (slot.route != route || slot.closed || !slot.open || !slot.receiver.get() ||
+      slot.image.writerCurrent() || slot.unconfirmed || slot.activity.use_count() != 1 || slot.attached.get() ||
+      slot.clear || slot.openingFacet || slot.reopening || slot.retirement || slot.queuedGrant ||
+      slot.gate.pending() || !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
+  auto lane = running->deliveries.find(slot.open);
+  return lane != running->deliveries.end() && !lane->second.closing && !lane->second.recording &&
+      !lane->second.queued;
+}
+
+void ProcessWriters::preserve(const WriterRoute& route, Continuation state) {
+  KJ_REQUIRE(canContinue(route) && state.ledger, "writer changed during continuation");
+  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  slot.preserved = std::move(state);
+  slot.rebound = false;
+}
+
+void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state) {
+  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  if (!slot.rebound) return discardUnused(route);
+  // CONTROL may lose its selection after LOG has rebound the child,
+  // before it serves even one event. Pin this fenced ledger too. Only
+  // this unserved selection may be retried at the very same term.
+  KJ_REQUIRE(slot.route == route && !slot.image.writerCurrent() && state.ledger);
+  slot.preserved = std::move(state);
+}
+
+bool ProcessWriters::preserved(const WriterRoute& route, std::optional<std::string>& definition) {
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end() || !it->second->preserved) return false;
+  if (it->second->closed && detachClosed(route)) return false;
+  KJ_REQUIRE(canContinue(route), "previous attachment is still in use");
+  definition = it->second->preserved->definition;
+  return true;
+}
+
 void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
     SizeHistory& history, ObjectSize& sizes, OwnerLog& owner, std::function<void()> beforeProposal,
     kj::Own<kj::PromiseFulfiller<void>> attached, Reports reports) {
@@ -642,9 +689,38 @@ void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWri
       image.writerCurrent() && image.ownsWriter(history, owner) &&
       writes.boundTo(history, sizes, owner) && !*image.writerBound);
   auto key = route.objectName + "/" + std::to_string(route.facet);
-  KJ_REQUIRE(!routes.contains(key));
-  routes.emplace(std::move(key), std::make_unique<Slot>(std::move(route), std::move(image),
-      writes, history, sizes, owner, std::move(beforeProposal), kj::mv(attached), std::move(reports)));
+  auto next = std::make_unique<Slot>(std::move(route), std::move(image),
+      writes, history, sizes, owner, std::move(beforeProposal), kj::mv(attached), std::move(reports));
+  auto it = routes.find(key);
+  if (it == routes.end()) {
+    routes.emplace(std::move(key), std::move(next));
+    return;
+  }
+  auto& old = *it->second;
+  auto& a = old.image.winner;
+  auto& b = next->image.winner;
+  KJ_REQUIRE(bool(old.preserved) && canContinue(next->route) && old.database() == db &&
+      a.shard == b.shard && a.owner == b.owner && a.instance == b.instance &&
+      (b.number > a.number || (old.rebound && b == a)) &&
+      old.image.expected == next->image.expected && old.image.cut == next->image.cut &&
+      old.preserved->checksum == next->image.image->history.checksum() &&
+      bindings.at(old.binding) == &old && opens.at(old.open) == &old,
+      "unrelated partner continuation");
+  next->binding = old.binding;
+  next->open = old.open;
+  next->last = old.last;
+  next->verified = true;
+  next->rebound = true;
+  next->receiver = WriterFrames::continueOpen(*old.receiver, next->image, writes, history, sizes, owner);
+  bindings.at(old.binding) = next.get();
+  opens.at(old.open) = next.get();
+  it->second = std::move(next);
+  auto& installed = *it->second;
+  if (installed.reports.beginMaintenance) installed.reports.beginMaintenance();
+  if (installed.attached.get()) {
+    installed.attached->fulfill();
+    installed.attached = nullptr;
+  }
 }
 
 void ProcessWriters::discardUnused(const WriterRoute& route) {

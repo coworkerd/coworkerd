@@ -400,6 +400,13 @@ dispatch. It checks the chain and membership again after each delay, up to
 1.875 seconds of delays plus storage time. If the owner is still present and
 draining without an end mark, requests get `503 DO_SHARD_WAITING`.
 
+If membership changes before a successor sends its create after a release,
+it may select again up to twice. During a local change of partners, new
+requests wait up to five seconds for the new term before dispatch. An
+unfinished change returns `503 DO_SHARD_WAITING`. A forwarded request
+carrying an obsolete epoch still gets `409 DO_SHARD_EPOCH_MISMATCH`.
+Neither wait repeats a dispatched request.
+
 For `taken`, use the partners and confirmation count from that term. Joining or
 leaving the live member list does not change that term's confirmation count.
 

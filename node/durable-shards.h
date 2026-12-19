@@ -125,6 +125,7 @@ private:
     virtual kj::Promise<ShardRoute> resolve(Key) = 0;
     virtual kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant>) = 0;
     virtual uint64_t current(const Key&) const = 0;
+    virtual bool switching(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
     virtual kj::Promise<void> maintain(double deadline, Released&) = 0;
