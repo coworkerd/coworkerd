@@ -5,7 +5,7 @@ object holds, and the rules for reading and writing them. Object data (everythin
 [durable-data-format.md](durable-data-format.md). The two documents together are the format of 0.7: a name or a
 field that is not in them is not part of the format.
 
-Status: the format of 0.7.0. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
+Status: the format of 0.7.2. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
 `definitions/`, `packages/` and `modules/`); a 0.6 bucket is not read and not converted.
 
 ## 1. Scope
@@ -117,7 +117,7 @@ Four kinds of objects are not below a tenant's directory:
 
 Product reads and writes build and parse names in one module (`common/state/keys`).
 The names in this document and the [database layout](durable-data-format.md#2-layout)
-are fixed for bucket format 1. Section 11 governs later additions.
+are fixed for bucket format 2. Section 11 governs later additions.
 
 The isolated fill benchmark may build names itself. For each pull request
 that changes code, the [requested CI run](../CONTRIBUTING.md#asking-for-the-hosted-run)
@@ -951,8 +951,8 @@ Deleting a class, a database or a tenant uses one flow:
    proceeds directly to step 2. In an active tenant each namespace needs its own mark.
 2. `namespaces/<namespace id>.deleted` is created, and a change-list entry names it.
 3. Nodes that see the mark stop serving and let their shards go. A candidate checks the registration and mark
-   before and after creating a term. A delayed `open` can land after the mark. The record alone grants no
-   authority. After resolving `open`, even on retry, the candidate must again find the same registration and
+   before and after creating a term or end mark. A delayed create can land after the mark. The record alone grants no
+   authority. After resolving the create, even on retry, the candidate must again find the same registration and
    no mark. Read the registration, check the mark, then verify the same registration still exists
    in case both records retired during the check. Missing or mismatched registration, deletion or
    an inconclusive read prevents acquisition. The mark lookup orders the check against deletion.
@@ -1201,8 +1201,11 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. Coworkerd 0.7.0 uses **format 1** for the shared marker
-and every feature. The old key `cluster/format/1` belongs to a different layout.
+Both objects are JSON. Coworkerd 0.7.2 uses **format 2** for the shared marker
+and every record carrying a format. Versions 0.7.0 and 0.7.1 require format 1.
+Each refuses the other's bucket. Start with a fresh bucket and fresh node
+directories. A node refuses a directory whose `cluster-id` differs from the
+cluster id in the marker. The old key `cluster/format/1` belongs to a different layout.
 Discard provisional buckets (format `1879048193`) and their setup files and node
 directories before creating a fresh cluster. Never edit the marker in place.
 
@@ -1218,8 +1221,8 @@ The marker can represent zero. An initializer must reject a proposed format
 of zero before sending the create, even when another initializer is racing
 to create the marker. If a marker already contains zero, refuse it and leave
 it in place. Never replace or delete it. Before enabling object data, require
-a supported positive format. Reject zero in every term, start and release
-record (durable data section 6.1).
+a supported positive format. Reject zero in every term
+record and end mark (durable data section 6.1).
 
 Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
 and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
@@ -1368,11 +1371,8 @@ An incomplete listing blocks registration.
 
 ### Planned restarts
 
-Before withdrawing its heartbeat for a planned restart, a node
-conditionally creates an empty marker. The full key is
-`members/<node id>/<epoch>.restarting-<backByUnixMs>`. For example,
-`members/node.2/00000000000000000003.restarting-00000001800000000000`
-protects epoch 3 of node.2 until Unix millisecond 1800000000000.
+The restart key remains reserved. No product path writes it. Its spelling is
+`members/<node id>/<epoch>.restarting-<backByUnixMs>`.
 
 | Key component | Value |
 | --- | --- |
@@ -1381,18 +1381,8 @@ protects epoch 3 of node.2 until Unix millisecond 1800000000000.
 | `backByUnixMs` | The first Unix millisecond without restart protection |
 
 Both numbers are unsigned 64-bit integers written as 20 decimal digits
-with leading zeros. Fix the deadline before sending and retry the same
-key. After an uncertain create the writer must confirm that key exists.
-
-Use the same complete membership listing for selection and cleanup.
-The names supply all three fields even after the heartbeat disappears.
-Read no bodies. A malformed restart name or missing listing clock
-blocks the decision. Keep the registration for every epoch with any
-mark whose deadline exceeds the first page's date, even across later
-restarts. Remove each expired mark by its own key before collecting
-the registration. A mark keeps the member in the shard election and
-gives it no authority to serve requests. See
-[durable data §6.4](durable-data-format.md).
+with leading zeros. A restart mark grants no authority and does not count
+as presence in a shard election (durable data section 6.2).
 
 ### Durable Object usage estimates
 

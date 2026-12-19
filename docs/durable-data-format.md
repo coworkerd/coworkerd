@@ -1,8 +1,8 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.0.** [Bucket format 1](bucket-format.md#11-the-marker-the-cluster-id-features)
-covers both desired state and Durable Object data. Start with a fresh bucket.
-A 0.7 node refuses 0.6 and provisional buckets. Later changes follow section 9.
+**Status: 0.7.2.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+covers both desired state and Durable Object data. Start with a fresh bucket
+and fresh node directories. A 0.7.2 node refuses format 1. Later changes follow section 9.
 
 It covers the data of Durable Objects (and of everything built on them, D1 included) below `do/<namespace>/`, and the ownership files that data depends on. The desired state (tenants, deployments, code), the bucket's own marker and the feature registry are in [bucket-format.md](bucket-format.md).
 
@@ -50,11 +50,8 @@ children's names cannot select databases under the new parent.
 
 ```
 do/<namespace>/
-  shards/<shard>/epochs/<term>             ownership: whoever creates the next term owns the shard.
-                                           Content: this term's owner, its partners and its confirmation count
-  shards/<shard>/epochs/<term>.start       this term was opened, or voided; created once (6.1)
-  shards/<shard>/epochs/<term>.released    the owner of this term gave it up after meeting the obligations of section 6.1
-  shards/<shard>/owner                     a hint to the latest term and its owner; overwritten; never decides
+  shards/<shard>/terms/<term>             the owner, partners and confirmation count, created once
+  shards/<shard>/terms/<term>.end         how the term ended and who ended it, created once (6.1)
   shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>    an alarm hint of the object (section 11)
   objects/<object>/facets/<db>             registry of the object's databases: one entry per facet database,
                                            created once. Content: the parent database's number and the facet's name
@@ -73,7 +70,7 @@ do/<namespace>/
 - A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the owner sends, uploads or confirms the first commit, even on a single node (4.1). The registry entry and a permanent `.deleted` mark stay for the life of the namespace. The deletion request and the mark each carry only the format number in their body.
 - A database is one SQLite database. An object has one of its own, number 0, which has no registry entry; an object that uses facets has one more per facet. Every database has its own directory and its own commit numbers. A database number is assigned when the database is created and never reused: a facet deleted and created again under the same name gets a new number.
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
-- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Within one database, names with the same kind prefix sort by the first position in the name. A listing under that prefix can start at a given position. Across kinds, section 3 determines replay order. The shard number is decimal without padding, as in 0.6.
+- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms in data files and alarm hints, and times (milliseconds) 16 digits, generation, database number and terms under `terms/` 8 digits. Within one database, names with the same kind prefix sort by the first position in the name. A listing under that prefix can start at a given position. Across kinds, section 3 determines replay order. The shard number is decimal without padding, as in 0.6.
 - An object id is 64 lowercase hexadecimal digits. Its shard is the number its first 16 digits spell, modulo the namespace's number of shards, as in 0.6.
 - D1 uses database number 0 of the root object named `database`. To derive
   its object id, decode the namespace id from hexadecimal to 32 bytes. Append
@@ -179,7 +176,7 @@ differ. Restore also checks validators and modification times (section 4.2).
 
 For choosing partners, the moment of term creation is the first dispatch of the conditional create.
 After any queueing, immediately before that dispatch, check the proposal against the last complete
-bucket membership read in shard order, including epochs and protected restarts and excluding
+bucket membership read in shard order, including membership epochs and excluding
 retired ids. On a partner change also recheck reachability and each return's continuous
 interval (6.3). Refuse a mismatch or uncertainty. A later join leaves the winning list and
 count intact even if it precedes acceptance. Fill any missing slots under 6.3.
@@ -274,7 +271,7 @@ A disconnect after dispatch leaves the winning term's list and count intact.
   the fence succeeds and the last borrower releases the bytes. Apply later
   coverage as it arrives. Neither waits for the deletion lookup. Keep the stream closed
   and retain every uncovered charge until its own obligation is resolved.
-- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. The answer is judged with its own time: the store's `Date` on it goes into the owner's lease clock before the commit is counted, so an answer the store gave after the lease's end, by the store's time, counts nothing, whatever the owner's own clocks say (cluster-state.md, section 3). A file found after a lost answer is judged by the answer that found it (a `HEAD` or a listing), which the store gave after it took the file. It does so only once its own contiguous flush through that commit has landed; a failed flush leaves that commit not confirmed. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
+- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. The answer is judged with its own time: the store's `Date` on it goes into the owner's lease clock before the commit is counted, so an answer the store gave after the lease's end, by the store's time, counts nothing, whatever the owner's own clocks say (cluster-state.md, section 3). A file found after a lost answer is judged by the answer that found it (a `HEAD` or a listing), which the store gave after it took the file. It does so only once its own contiguous flush through that commit has landed; a failed flush leaves that commit not confirmed. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or the next term record exists.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads the records it still owes (section 6.3) in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
   A notice that the prefix is in the bucket gives no page size. Whenever
@@ -496,7 +493,7 @@ The directory decides which files may be removed. The shard's latest term decide
 A holder answering `finish`, releasing a term or changing partners
 first settles admitted work and publishes the records it owes for every live
 database. A partner may settle a superseded record locally under
-section 6.3 once a later term is open. For a permanently deleted facet,
+section 6.3 once the next term record exists. For a permanently deleted facet,
 verify the permanent mark for that exact number and finish durable
 settlement under section 4.1 instead. The deletion check also applies
 to a returning sole holder. A pending deletion request or an empty
@@ -519,45 +516,102 @@ the bound is known and settlement covers it.
 The usual refusal, term, release and lease checks still apply. Deletion of a
 whole namespace follows section 10.
 
-- A namespace has a fixed number of shards, written in its registration (1,024 in 0.7); an object belongs to a shard by its id. A shard has one owner at a time.
-- A candidate lists the shard's terms and creates the next term file at the largest number plus one. Only one create can succeed at that name.
-- Before and after creating a term, the candidate checks that the namespace is registered and has no deletion mark. It proceeds only if each check succeeds. After creating or reading back "open", including on retry or a change of partners, it verifies that it still holds the latest unreleased term under a live lease and has not begun to give it up. It checks the namespace again before taking authority (bucket-format.md, section 9).
-- Every data file carries its term in its name.
-- The term file holds the term's owner (its node id, its membership epoch and a value drawn for this create, so that two creators never write equal bytes), the term's partners (node ids) and its confirmation count. A successor reads it and knows whose loss lets it act, whom to ask and how many answers it needs.
-- Every term has a start record, created once as "open" or "void". Before creating "open", the owner must establish that the last open term has met the handover rule above. It has the required answers (6.3, step 4), sees a release marker or, for its own prior term, has met the upload obligations above, apart from a suffix durably invalidated under section 4.1. Until the new term opens it sends nothing to partners and confirms no write.
-- An owner changing partners or the confirmation count keeps the shard and writes no release marker. It stops confirming under the old term, completes the required uploads, creates the next term, confirms its locator (section 11) and opens it. The new term must be exactly the old term plus one. If another owner won, it steps back. A successor therefore cannot mistake the change for a release.
-- A release marker records that the owner gave up the term after meeting its handover obligations. The next owner can proceed without asking that term’s partners. A node writes it on a shard's highest term when it lets the shard go (6.4), and on a term of its own without partners when it comes back and finds a later one (6.3, step 4).
-- Term files, start records and release markers are not deleted in 0.7. A shard that is in use gains a term with each takeover, each return from a restart and each change of partners; a rolling upgrade of a two-node cluster adds about three terms to each of its active shards, a few hundred bytes each. Removing old ones is not a policy that can simply be switched on: the creator of a term would first have to confirm its place after the create, as the writer of a manifest revision does (bucket-format.md, section 6.1).
+A namespace's registration fixes its shard count (1,024 in 0.7). Each shard has
+one chain under `terms/`. Read the keys in name order, through the last page,
+skipping unknown names. The chain begins with `00000001`, then
+`00000001.end`, `00000002`, `00000002.end` and so on. Each transition
+creates just the next key, only if absent. Keep every key for the life of the
+namespace. Refuse term 2^32 before dispatch and show the shard as exhausted.
 
-The three records are JSON objects. Readers ignore added fields and reject an unsupported format. The shard, term and owner in a release must match the term it releases. A retry of a term create uses the original bytes, including the nonce.
+The last recognized key is the tip. A term record there means that term is
+current. **Any** object at its end key ends it, regardless of content.
+The next term can be created only after the previous term has been handed
+over (6.3). Thus every earlier confirmation is already in the bucket or
+was lost through a recorded retirement. No database has to be opened to
+determine who owns the shard.
+
+Both records are JSON objects. All fields below are required where shown.
+Skip additional fields. Reject repeated field names, including ignored ones.
+The reader accepts 64 nested levels counting the record itself.
 
 | Record | Fields | Meaning |
 | --- | --- | --- |
-| All three | `format` | Positive integer matching the bucket marker |
-| Term and release | `namespaceId`, `shard`, `epoch` | Namespace id, unsigned 32-bit shard number and term number matching the key |
-| Term and release | `nodeId`, `nodeEpoch` | Owner's node id and membership epoch |
-| Term | `instance`, `nonce` | Nonempty membership instance string and 16 random bytes as 32 lowercase hexadecimal digits, freshly drawn for this proposal |
-| Term | `acquiredAtUnixMs`, `reason` | Nonnegative integer milliseconds since the Unix epoch and a string recording why the term was taken |
-| Term after the first | `previous` | Object with `epoch`, `nodeId` and `nodeEpoch` of the immediately preceding term, even if void |
-| Term | `partners`, `confirmations` | Array of distinct node ids in shard order excluding the owner, and an unsigned 32-bit count from 1 to the array length (0 for an empty array) |
-| Start | `start` | String `"open"` or `"void"` |
+| Both | `format` | Positive integer matching the marker exactly (bucket-format.md, section 11) |
+| Both | `namespaceId`, `shard`, `term` | Namespace id, unsigned 32-bit shard number and positive 32-bit term number matching the key |
+| Both | `nodeId`, `nodeEpoch` | Owner on a term, **writer** on an end mark |
+| Term | `instance`, `nonce` | Nonempty membership instance without NUL and 16 fresh random bytes as 32 lowercase hexadecimal digits |
+| Term | `partners`, `confirmations` | Distinct node ids in shard order excluding the owner, and a count from 1 through the list length (0 for an empty list) |
+| End | `kind` | `released`, `continued` or `taken` |
 
-All listed fields are required where shown. The first term omits `previous`. Both `epoch` and `nodeEpoch` are positive unsigned 64-bit integers written as decimal strings without leading zeros. The other numbers in the table are unsigned JSON integer tokens without fractions or exponents.
-Compare `format` exactly with the bucket marker's integer token, up to 2^64 − 1 (bucket-format.md, section 11).
-For example, with marker `9007199254740993`, all three records must carry `9007199254740993`.
-Reject `9007199254740992` even if conversion would round both to the same number.
-The other JSON numbers must be below 2^53 for exact representation.
-The fields `instance` and `reason` contain no NUL. Node ids follow bucket-format.md §4. Field names must be distinct in a record and in `previous`, including names a reader ignores. The JSON reader accepts up to 64 levels of nested objects and arrays, counting the record itself, including in unknown fields.
+Node ids follow bucket-format.md section 4. Write `nodeEpoch` as a positive
+unsigned 64-bit decimal string without leading zeros. Other numbers are
+unsigned JSON integer tokens without fractions or exponents. Read the time
+of acquisition from the term object's modification time.
 
-Ordinary traffic produces at most two levels of nesting. Reaching the nesting bound would require an extension. The 32-bit count would require more than four billion partners, and even a million term or membership changes per second would take over 580,000 years to exhaust a 64-bit epoch. The timestamp bound is more than 280,000 years from the Unix epoch. The format number changes only on a format change. Node id and nonce lengths are fixed when constructing identities, independent of traffic.
+#### Ending a term
+
+To write `released` (giving up the shard) or `continued` (keeping it), the
+owner first stops confirming for good and meets the publication and settlement
+obligations above, with hints before uploads. Its own process with a live lease
+in the recorded membership epoch can do this with any partner count. If it
+dropped the term, it first closes all writers and handles. At a higher epoch
+the same id can do it only without partners, with directory continuity verified
+against the newest registration at startup and a local roster or exact state-0
+receipt (section 7). Never restore a directory from a copy taken during a run.
+
+A different node may write `taken` when the term has partners and no epoch
+of the owner's id has a live heartbeat, or when it has seen the owner's
+permanent retirement record, regardless of partner count. The owner itself
+at a higher epoch writes `taken` whenever the term has partners. A departing
+owner first drains its retained logs even in this case. Partners must still
+be asked. For a sole holder without retirement or positive proof on return, leave the bucket unchanged, show the wait and answer 503.
+
+At first dispatch verify the lease, marker, active namespace, absence of
+the writer's retirement and the current term at the tip. A different writer
+also rechecks the takeover condition against the bucket. Check the namespace
+again afterwards. Active means registered without a deletion mark, with a
+live reservation and grant for a restore destination. After an uncertain
+outcome, read the key and follow the actual winner. While absent, resend
+only the original bytes, including the original writer epoch, under a live
+present lease. Repeat the checks except the takeover condition. A returning
+owner with partners would itself write `taken`.
+
+Validate only a tip end mark against its term. Besides the fields above,
+require the following evidence.
+
+| Kind | Valid writer |
+| --- | --- |
+| `released`, `continued` | Owner id at the recorded epoch, or a higher epoch if there are no partners |
+| `taken` with partners | Different id, or the owner id at a higher epoch |
+| `taken` without partners | Different id with a verified retirement record for the owner |
+
+An invalid tip end mark or a break in alternation damages the shard. Show
+it in node state, refuse service and add no key. Judge again on every complete
+listing of an active namespace. Never diagnose damage during namespace
+removal. An inconclusive read calls for a retry and proves neither validity
+nor damage.
+
+#### Serving a term
+
+Before confirming, answering or writing or deleting for the shard, require
+a live lease by the lease clock, an active namespace, a matching marker,
+no retirement and no local decision to end the term. For term N list
+`terms/` starting after the previous eight-digit number followed by
+`/` (from the beginning for 1). The first recognized key must be N
+with the remembered validator and there must be no other recognized key
+through the last page. The end key for N itself fails this check.
+
+Keep open databases without another cut only when the same process held
+N continuously in the same unbroken membership epoch and read back its
+own bytes both at N's `continued` mark and at N+1. Otherwise close every
+writer and handle before acting again, including before ending a term
+after re-registration. Open cold and cut on first access (6.5). This also
+applies when the epoch changes between the two creates. A process finding
+its own current term in its present epoch without holding it may adopt
+its exact dispatched, unserved proposal. Otherwise it dropped that term.
+End it with `continued` and start cold.
 
 For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Use the actual length of the list, including retained silent partners even if the configured partner limit fell during a drain. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
-
-Suppose term 7 is the latest. A candidate loses eligibility before it sends
-the create for 8. This attempt consumes no term number. If the candidate
-qualifies again and 7 is still the latest, it can compete for 8. A successful
-open and the authority checks above allow it to proceed. A delayed report
-of an earlier open cannot restore authority after release or replacement.
 
 Within a process, keep one tracker per shard across changes of the local
 membership epoch. A new process rebuilds its tracker from the bucket.
@@ -573,38 +627,25 @@ epoch or consume a term number. Whatever the reporting epoch, the tracker
 keeps verified facts from the bucket. A term seen created, released or
 replaced stays so.
 
-For example, C queues a proposal for 8 and its membership epoch expires
-before dispatch. With 7 still latest, C registers a higher epoch and wins
-8. The old proposal's refusal can arrive before the new wait, during it
-or after C verifies the open. In all three orders C can wait for the
-required answers and serve once it verifies the open.
-
-In the return case in section 6.4, A sees 4 released while B is present
-and declines to compete for 5. A delayed report of the open for 4 cannot
-revive 4. Term 5 remains available.
-
-#### Owner hint
-
-The overwritable JSON object at `do/<namespace>/shards/<shard>/owner`
-has no `format` field. It can be absent or out of date.
-
-| Field | Value |
-| --- | --- |
-| `epoch` | Shard term number as a positive unsigned 64-bit decimal string without leading zeros |
-| `nodeId` | Owner's node id as a string |
-| `nodeEpoch` | Owner's membership epoch in the same encoding as `epoch` |
-| `released` | JSON boolean indicating whether the writer saw a release for this term |
-| `writtenAtUnixMs` | Time the hint was written in milliseconds since the Unix epoch, a JSON integer |
-
-A reader can use `epoch` to fetch the term. The term record decides
-who owns it. If the hint is missing, cannot be decoded or leads to
-no matching term, list the terms. Always decide takeover from the
-listing and the records it names. Neither `released` nor the time
-of the hint proves release or liveness.
-
 ### 6.2 Who takes over
 
-Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. The walk wraps once and ends at the owner itself: a node that released the shard and is back, with a higher node epoch, as the only member takes its own released term, since a release needs no partner round (6.1). While another member is present, that member takes over. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
+Use the complete membership read in shard order. A node can receive requests
+when its current epoch has a live heartbeat, its state is active, it has
+an address and durable processes, and it has neither a drain marker nor
+a retirement record. With no keys choose the first such node.
+
+For a current term select the recorded owner if able. A present owner at
+that epoch unable to serve leaves requests waiting with 503. A higher
+epoch of that id handles the return. When the owner is absent, choose
+the first able member after it, wrapping once with the owner last.
+For a `released` tip use that same walk immediately, even before the drain
+is visible. For `continued` or `taken`, prefer the mark's writer if able,
+otherwise use the walk. An invalid tip selects nobody.
+
+The selected node acts even without a waiting request. Others forward
+once. A forwarded request reaching a node that does not select itself
+gets `409 DO_SHARD_EPOCH_MISMATCH`. Concurrent handovers can repeat the
+partner round. The conditional create decides who wins.
 
 Skip a member already draining when choosing a fresh partner for a slot.
 Take the next eligible member in shard order, limiting the count to the
@@ -625,39 +666,39 @@ even when the new target is three partners. If a returning candidate loses its l
 while waiting, its interval restarts. Replan before a fresh dispatch and keep the old
 term fenced.
 
-If the owner fenced 7 to change partners and the conditional create of 8
-had an unknown outcome, keep 7 fenced. Read back 8. An empty probe cannot
-rule out a late winner. In this local membership epoch the only permitted
-send for 8 is a conditional replay at the same key with exactly the original
-bytes, including the nonce. Retry automatically at the usual store retry
-intervals. Before each replay check the lease and namespace again. Verify
-that 7 is still the latest term, that this owner has it fenced and that
-handover obligations are met. If any check fails or is uncertain, withhold
-the send and follow the rules for loss of authority.
+Before the first dispatch compare the ids and epochs in order from selection
+and partner choice with a fresh complete membership read including the creator
+and excluding retired ids (4.1). A changed list requires a fresh decision.
+Every dispatch requires a live lease, matching marker, active namespace,
+no local retirement and the preceding end mark at the tip (empty chain
+for term 1). Check the namespace again afterwards.
 
-The first dispatch fixed the proposal. A changed partner plan neither
-blocks a replay nor permits different bytes. If the first send never
-lands, the replay can still win. If either send finds a conflict, read
-back the winner. Exact bytes verify this proposal. Other bytes mean
-another writer won. Apply section 6.1 before taking authority. If a
-partner has left, open a winning 8 with its recorded list and follow
-the ordinary partner change rules for 9.
-
-A refusal before dispatch permits a fresh proposal for 8 (6.1) only
-if no earlier dispatch for 8 remains unresolved. For example, send 8,
-lose the reply, then refuse a queued retry before it leaves. Even if the
-partner plan changes, the next permitted replay must still use the
-original bytes and nonce.
+After refusal or an uncertain outcome read the proposed key. Exact bytes
+win. Other bytes lose, so remove any local receipt and start from the new
+tip. While absent, replay only those bytes, without another membership
+comparison. A change of partners after dispatch calls for a continuation
+after winning. A proposal with partners binds the sender for its membership
+epoch only. If it lands late, follow the current term as above. A proposal
+without partners survives an epoch change (6.4).
 
 ### 6.3 After the owner is lost
 
-A different node may start takeover only if membership dropped the highest
-term's owner or that term carries a release marker. Loss of connectivity
-alone does not qualify. Section 6.4 covers the protected owner's return.
-
-1. The successor creates the next term, with its own partners and confirmation count.
-2. It looks for the last opened term. Going back from the term before its own, it tries to create "void" for each: created -- that term is void for good, its partners need not be asked, go on; already void -- go on; already open -- stop at this term.
-3. It asks that term's partners to finish the term. Each partner accepting the request stops taking appends for the shard and term, settles admitted writes and meets section 6.1 for everything it holds, including writes that reached disk despite a reported failure. Before sending even the first page of its answer it must have both flushed the refusal to disk and completed the required uploads or settlements. A restart may forget the request only if the refusal had not become durable. Once durable, the refusal survives a lost answer and every restart. A retry completes any outstanding obligations before answering. A term without partners has nobody to ask. If the term has a release marker, this step and the next are skipped.
+1. Read the chain and end the current term under 6.1 if necessary.
+2. Read and validate the end mark. A `released` or `continued` mark proves
+   handover. So does a valid `taken` without partners, through retirement.
+   In these cases go straight to step 6. For `taken` with partners, collect
+   answers as follows.
+3. A partner admits an append only while the term is current and names the
+   sender's id, epoch and process instance as owner and this partner in its
+   list. Verify the marker, active namespace and neither party retired.
+   Seeing the end closes admission even without a request. Accept `finish`
+   from any admitted inter-node session after independently checking the
+   marker, active namespace, own non-retirement, inclusion as a partner in
+   the record and existence of the end key. Generation 3 names no successor.
+   Persist refusal for that shard and term, settle admitted writes and meet
+   section 6.1 for everything held, including writes that reached disk
+   despite a reported failure. Answer only then. A durable refusal survives
+   a lost answer and every restart.
 4. For a term with partners, read the partner count P and confirmation count Q
    from that term's file. Let R count those partners whose retirement records
    the successor has seen. Wait for `min(P − Q + 1, P − R)` distinct
@@ -665,7 +706,7 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
    itself a partner counts itself after meeting step 3. A retirement supplies
    no answer. A timeout cannot establish retirement. If all partners have retired,
    the successor waits for no answers. If a takeover wait was already
-   recorded, inspection shows `0/0 awaiting OPEN` with no missing partners
+   recorded, inspection shows `0/0 awaiting creation` with no missing partners
    until the term opens or the wait is invalidated. Retirement alone
    neither creates a wait nor authorizes service.
 
@@ -674,19 +715,21 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
    partner must answer. Either way a confirmed commit still owed to the bucket
    is covered if any confirming partner still holds it and has not retired.
 
-   A term without partners has one holder, its owner, and nobody else can answer
-   for it. On return, that node finds the later term in the bucket, meets section
-   6.1 under that term, and then writes the term's release marker. The bucket
-   delivers this answer even when the two nodes cannot reach each other. When
-   no later term exists, it opens the next term itself instead (6.4). A successor
-   goes on without that marker only once the node is retired. An answer counts
-   because a node id belongs to one data directory (bucket-format.md, section 11).
-   Without enough answers the shard does not start writing.
-5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
-6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
+   Recount at dispatch, dropping any answer whose partner has since
+   been seen retired and increasing R. A local answer requires the same
+   bucket observation and work as a remote answer.
+5. For every object whose own database appears in the answers, put a hint
+   due at once under the next term (section 11). Stream pages without
+   opening databases or keeping the list.
+6. Fix the proposal bytes, including the nonce, partners and confirmation
+   count. Without partners, sync the state-0 receipt as the last local
+   step. Create the term under 6.2. Term 1 starts at this step. On refusal
+   before first dispatch remove the receipt and sync removal before fixing
+   different bytes. After reading its own bytes the winner confirms its
+   locator (section 11) before sending any record or confirming any write.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
-**Superseded records.** Once a later term of the shard is open, a partner
+**Superseded records.** Once the next term record exists, a partner
 may settle an old record locally if a non-owner read of that database under
 section 3 proves that the record can no longer affect replay. The same read
 and evidence apply whether the partner stayed online or returned. No
@@ -704,8 +747,8 @@ A later term alone, a cut outside the chain, a matching commit number
 or a missing file is insufficient.
 
 Before settling a superseded record, close append admission for its shard
-and term as in step 3, even if this partner never received `finish`. The
-later open term ends the old term for the whole shard. Settle admitted
+and term as in step 3, even if this partner never received `finish`. The end
+mark closes the old term for the whole shard. Settle admitted
 writes and flush the refusal to disk before persisting any such settlement
 or reclaiming any such record. The durable refusal survives every restart.
 
@@ -758,9 +801,9 @@ Require both pages and all the usual checks before uploading (section 8).
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
-with a newer term. A partner repeats its answer from its records. A database stays
-on that list until the owner's notice covers it or a later term of the shard is open
-(4.1). A successor that stops after step 6 leaves its hints for the next owner.
+from the current tip. A partner repeats its answer from its records. A database stays
+on that list until the owner's notice covers it or the next term record exists
+(4.1). An end mark alone leaves the list intact for another contender. A successor that stops after step 6 leaves its hints for the next owner.
 
 If publication of the same commit is proven while a partner checks its
 predecessor, a late read cannot trigger a second upload or shorten the
@@ -898,32 +941,24 @@ read lowers the default enough.
 
 ### 6.4 Restart and leaving
 
-In this release an ordinary stop follows the long maintenance row, and operators cannot yet select protected restart or permanent departure.
+An ordinary stop drains the node and writes `released` after settlement.
+An unexpected stop leaves the term to the rules in 6.1. On restart or
+re-registration rebuild the inventory and verify the directory before
+acting. Never serve under a dead epoch.
 
-| Case | What happens |
-| --- | --- |
-| Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. On return it follows the handover steps below. Partners and a returning sole holder meet section 6.1 before handover. It reuses matching local images under section 7 |
-| Long maintenance, leaving for good | The node meets section 6.1, then writes release markers. Successors take over directly, without asking partners. They write cut markers as every owner does (6.5). Permanent departure also follows the retirement order below |
-| A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. After that time of stable reachability it can fill a vacancy in a new term. A process that ends without telling falls under the silence rule |
-| Not back in time | As in 6.3 |
+Resolve each state-0 receipt before any other proposal for that shard.
+Read its exact key. Different bytes or any later key void the receipt.
+So does proven namespace deletion (section 10) or loss of the restore
+reservation. Remove a void receipt. If absent, replay only the recorded
+bytes after checking the lease, marker, active namespace, own non-retirement
+and preceding tip as in 6.2, then read back. An exact match at the tip proves
+ownership without prior service. End it under 6.1 and remove the receipt
+once a later key has been read. A draining node must resolve these receipts
+and release any term it thereby owns before leaving. If its lease expires
+it retains unresolved receipts for its return.
 
-A protected return is a continuation by the same node id and data directory.
-After checking retirement and obtaining a live membership lease, verify that
-the highest term still belongs to that node and is unreleased. The returning
-node starts a fresh term under 6.1 and follows steps 1–7 of 6.3 without
-requiring its own removal or release. It cannot resume writes in the old term.
-For its own last open term without partners it meets 6.1 itself in step 4.
-If a different node won, follow the ordinary successor and returning-holder
-rules. The restart mark alone grants no authority.
-
-Suppose A owns the highest term, 4, and returns at a higher node epoch with B next
-in shard order. If A sees a release for 4, B goes first (6.2). A failed lookup stops A.
-If A finds no release and a delayed release lands before A dispatches its proposal,
-B may see the release and both may compete for term 5. Each rechecks membership
-and authority at dispatch. The conditional create of term 5 alone decides the winner.
-After a lost reply, read back term 5 and continue only if it holds the contender's own
-proposal. A retry preserves that proposal. Neither node may serve before opening
-the term and completing the usual checks.
+A partner about to stop tells the owners it serves. An owner that needs
+the partner to confirm changes partners immediately.
 
 Apply each stop notice to its sender. If enough partners remain when it arrives,
 a later loss of another connection follows the silence rule in 6.3. For that
@@ -963,13 +998,6 @@ term. An empty ownership page cannot discharge them. Before dispatching
 retirement, make the block on local acquisitions and confirmations durable
 across restarts. Keep it through any uncertain outcome. An unavailable retirement lookup proves nothing.
 
-Only the returning, unretired holder of the original node id and data directory
-can answer for its own open, unreleased term without partners (6.3, step 4).
-Verify the identity and term on every path. Recheck the current lease before each write.
-An unopened proposal cannot stand in for the last open term. If a successor wins
-during return, the old holder meets section 6.1 and releases the old term.
-Only a new open term that still passes 6.1 grants authority to write.
-
 The upload and handover duties in sections 4 and 6 apply while the namespace exists.
 Once deletion is proven under section 10, settle the records locally even during
 recovery. Departure need not wait for removal of the registration.
@@ -985,8 +1013,6 @@ The partner can start that read while the reply is pending. Retirement
 still waits for settlement.
 
 For an unreachable node the operator first prevents the node from running or restarting under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
-
-Not letting go on restart means that the node's databases are unavailable for the length of the restart, and in exchange nothing is downloaded again and ownership does not move at every upgrade. This is policy, not format.
 
 ### 6.5 An owner that stalls and wakes
 
@@ -1024,7 +1050,7 @@ An owner can stall as a whole (a virtual machine its hypervisor paused) and wake
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.
 - On reading, the higher term decides (section 3, rule 4). A late file of the old owner or of a partner either has the content of the new owner's history (a harmless duplicate) or reaches beyond the new term's line (does not count). A cut draws a line only if it belongs to the chain selected by rule 4.
 
-The cut marker serves the third rule: it states where a term starts on this database. An owner writes one on first access to a database, including for the size check in 4.1, before it serves it, and it serves only once the create was answered while its epoch had not expired. Until then it writes no file of that term to the database's directory, deletes none from it by the table of section 5, and removes no alarm hint of the object (section 11). A node that returns from a restart writes one, and so does a successor after a release marker: a file of an earlier owner can arrive late whichever way the term before ended. Only a process that already wrote one for this database and has held the shard without a break since, through changes of partners, writes no second one.
+The cut marker serves the third rule: it states where a term starts on this database. An owner writes one on first access to a database, including for the size check in 4.1, before it serves it, and it serves only once the create was answered while its epoch had not expired. Until then it writes no file of that term to the database's directory, deletes none from it by the table of section 5, and removes no alarm hint of the object (section 11). A node that returns from a restart writes one, and so does a successor after a release: a file of an earlier owner can arrive late whichever way the term before ended. Only a process that already wrote one for this database and has held the shard without a break since, through changes of partners, writes no second one.
 
 Before sending its first cut or admitting writes on a facet, the successor resolves deletion requests under section 2.1. A permanent mark can still be in flight when the lookup finds none. Only a higher-term cut already in the bucket or a snapshot covering that cut can exclude an older request. If it sees a request with no such evidence, the successor completes deletion under its own term. It cannot create a cut to dismiss that request. Removing a request never grants permission to serve.
 
@@ -1133,17 +1159,17 @@ confirmation, upload notice or takeover vote. These lines are private to the nod
 
 **Local sole-holder term receipt**
 
-Before sending an OPEN for a term with no partners, the owner syncs a file in
+Before dispatching a create for a term with no partners, the owner syncs a file in
 `owner-records`. Its name is the term key with slashes replaced by hyphens,
 followed by `.holder`. It has no trailing newline.
 
 | Bytes | Field | Meaning |
 | --- | --- | --- |
 | 0 | State | ASCII `0` before any database admission. ASCII `1` consumes this proof. |
-| 1 to end | Winner | The encoded term record, including the original owner, instance and nonce. |
+| 1 to end | Proposal | The exact encoded term record, even if it never lands, including the original owner, instance and nonce. |
 
 After syncing the first database journal and before admitting a write, the
-owner atomically replaces state `0` with `1` and syncs the directory. An OPEN
+owner atomically replaces state `0` with `1` and syncs the directory. A create
 retry cannot reset this state. Recovery scans the journals in either state.
 When none remain for this term, only an exact receipt in state `0` can prove
 an empty roster. This file is private to the holder.
@@ -1470,7 +1496,7 @@ Changing any of these needs a migration, so they are fixed now:
 - How names are written (section 2). Every 0.7 reader that opens a facet must understand the deletion request and permanent mark (2.1). Changes to this protocol follow section 9.4.
 - The file contents: the pinned LTX version, holding SQLite pages.
 - The reading rules (section 3) and the deleting rules (section 5).
-- The content of the term file (owner, partners, confirmation count), the start record, the registry of an object's databases.
+- The content of the term file (owner, partners, confirmation count), the end mark, the registry of an object's databases.
 
 ### 9.2 Policy
 
@@ -1633,12 +1659,12 @@ term's locator leads to the shard and the holders of the outstanding records.
 Four rules preserve the evidence needed to wake the object:
 
 - **Before the upload.** Before publishing a small log, merged log or snapshot, the uploader ensures a hint is in the bucket for each alarm-setting commit the file newly covers. A snapshot covers commits through the starting position of its read transaction, even those still awaiting their first log. Replacing files for already published history preserves the hint required by the removal rule below. It does not recreate hints that rule has retired. The owner writes it under its term and that commit, with the alarm's time; a partner that uploads on its own first writes one with time 0, under the records' term and the last commit it uploads (4.1). So an object whose alarm was set is either still named in a partner's answer or has a hint in the bucket, also when the commit was confirmed by the bucket alone.
-- **At takeover.** Before it opens its term, a successor writes a hint with time 0, under its own term and commit 0, for every object whose own database its partners' answers name (6.3, step 5). The work is not lost with a successor that stops right after opening.
+- **At takeover.** Before it creates its term, a successor writes a hint with time 0, under its own term and commit 0, for every object whose own database its partners' answers name (6.3, step 5). The work is not lost with a successor that stops right after opening.
 - **A name is one hint.** A hint is never changed, and whoever writes under a name writes the same hint: a create that finds the name taken has succeeded. Another time, another commit or another term is another name, so the owner's hint and a partner's hint for the same commit stand side by side, and a write or a delete that arrives late touches only the one hint it names.
 - **Removal.** An owner removes hints of an object only after its cut marker of the object's database was answered (6.5), and only at or below its own position: its term, and the last commit of the object's database that is in the bucket and that it has read. First, if an alarm is set at that position, the hint with exactly that position and that time is in the bucket; the owner writes it when it is not there. No other hint will do, not even one that carries the same time: a delete sent by an earlier owner, or by this owner at an earlier position, can still be on its way to it, and none was ever sent for the hint at the owner's present position. Then the owner confirms in the bucket that its term is still the shard's latest. Then it deletes the object's other hints at or below its position, and leaves those above it alone. A hint that arrives late costs one needless opening and is removed the same way.
 
-**Finding the shard.** Before creating any `open`, including the first and a change of
-partners, confirm a locator for this owner, membership epoch, namespace, shard and term
+**Finding the shard.** After reading back the winning bytes and before the first
+confirmation or send to a partner, confirm a locator for this owner, membership epoch, namespace, shard and term
 under `alarm-wake/by-owner/<node id>/...`. The candidate checks its lease, the winning
 term and the live namespace. It may publish this clue before it may serve. Resolve a
 lost reply by confirming the exact name. Keep the locator even with no hints. The
@@ -1649,10 +1675,10 @@ This costs a locator for every opened term, even on idle shards.
 On loss or release, the eligible successor (6.2–6.4) follows the locator without waiting
 for a request. Revisit lost and released owners in pages, including after restart. Process
 each page without waiting for later pages. Check the namespace and latest term even if
-the locator names an earlier one. A locator can precede a failed start and grants no
+the locator names an earlier one. A locator grants no
 authority. Its spelling stays outside the fixed format.
 
-For a live namespace retire an old locator only after confirming a later open term and
+For a live namespace retire an old locator only after confirming a later term record and
 the locator for that term. Delete only the old name. A larger term number, an empty
 hint listing or a pending replacement is insufficient. A locator stays readable
 for as long as it can be the last clue, even across upgrades and long idle periods.
