@@ -13,6 +13,7 @@
 #include <kj/compat/http.h>
 
 #include <cstdint>
+#include <limits>
 #include <functional>
 #include <array>
 #include <map>
@@ -59,8 +60,9 @@ struct Member {
 //
 // The lease clock is CLOCK_BOOTTIME put forward by what the store's answers show it did not count (StoreTimeGauge,
 // common/object-store.h): a pause of the machine ends the lease with the first answer of the store after it. A
-// heartbeat's cadence slot moves with it (the cadence is kept by the event loop's clock, which did not count the pause
-// either).
+// heartbeat's slot moves with it (the cadence is kept by the event loop's clock, which did not count the pause either),
+// but which slot it is, is decided on the cadence (cadencePosition); how long it is waited for is judged by the lease
+// clock and never past S + T + I.
 class LeaseTracker {
 public:
   enum class Verdict : uint8_t { HELD, WAIT, NOT_HELD, EXPIRED };
@@ -97,6 +99,10 @@ public:
     return onCadence && held ? cadenceSlot(sinceRenewedSlotMs, aheadMs) : sentMs;
   }
   bool renewed() const { return held; }
+  // Where a slot taken with the lease clock put forward by `aheadMs` lies on the cadence of the renewing heartbeat: the
+  // slot less what the lease clock was put forward by since that renewal. On a healthy node the store's answers move
+  // the lease clock by a few milliseconds all the time; the slot on the TTL is still exactly S + T here.
+  double cadencePosition(double slotMs, double aheadMs) const { return slotMs - (aheadMs - okAheadMs); }
   // A heartbeat abandoned without an answer (its request was canceled): it keeps nothing back any more.
   void forget(uint64_t id) { pending.erase(id); }
   // The lease of `epoch` at `nowMs`. EXPIRED for the current epoch fences it (the reason is kept).
@@ -114,7 +120,9 @@ private:
   double ttlMs, intervalMs;
   uint64_t current = 0, nextId = 0;
   bool currentFenced = false, held = false;
-  double okSentMs = 0, okSlotMs = 0, okAheadMs = 0, lastNowMs = 0, lastSentSlotMs = -1;
+  // lastSentBaseMs: the latest computed slot sent, less what the lease clock was put forward by then.
+  double okSentMs = 0, okSlotMs = 0, okAheadMs = 0, lastNowMs = 0,
+      lastSentBaseMs = -std::numeric_limits<double>::infinity();
   const char* reason = "";
   std::map<uint64_t, Pending> pending;
 };

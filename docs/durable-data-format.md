@@ -1013,8 +1013,12 @@ An owner can stall as a whole (a virtual machine its hypervisor paused) and wake
   was given within the TTL and that second of the renewing heartbeat by the
   store's clock: before any node could drop the owner, so before any later term
   record and any cut. The successor's history contains the file. The grace is
-  the margin for that second, the expiry check and differences between the
-  store's own clocks. A partner's acknowledgement is judged by the partner's
+  the margin for that second, for the second the others' reading of the
+  heartbeat's time names, for the expiry check and for differences between the
+  store's own clocks: in the worst case 2 s while the lease is held and the
+  interval plus 2 s while the heartbeat on the TTL is waited for. The
+  configuration check asks for more than the interval plus 1,150 ms, which
+  does not count the second of the `Date` yet; the defaults leave 5 s. A partner's acknowledgement is judged by the partner's
   lease clock as it stands; a partner that was paused learns of it with its own
   first answer of the store after the pause.
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.

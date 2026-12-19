@@ -493,37 +493,46 @@ double StoreTimeGauge::aheadMs() const {
 }
 
 void StoreTimeGauge::answered(double receivedRawMs, uint64_t dateUnixMs) {
-  std::lock_guard lock(mutex);
-  ++counts.answers;
-  if (!dateUnixMs || !(receivedRawMs >= 0)) {
-    ++counts.undated;
-    if (!std::exchange(warned, true)) {
-      std::cout << "[lease-clock] {\"event\":\"lease-clock\",\"warning\":\"an answer of the object store carries no "
-                   "usable Date header: the lease clock is not checked against the store's time for such answers (the "
-                   "local clock alone judges the lease)\"}" << std::endl;
+  // What to log is decided under the lock and written after it: the lease is judged under this lock (NodeLease::read),
+  // and a blocked standard output must not hold that up.
+  bool warn = false;
+  double step = 0, aheadNow = 0;
+  {
+    std::lock_guard lock(mutex);
+    ++counts.answers;
+    if (!dateUnixMs || !(receivedRawMs >= 0)) {
+      ++counts.undated;
+      warn = !std::exchange(warned, true);
+    } else {
+      const double lower = double(dateUnixMs) - receivedRawMs;
+      if (!started) {
+        started = true;
+        high = lower;
+        lastRawMs = receivedRawMs;
+      } else {
+        if (receivedRawMs > lastRawMs) {
+          high -= DECAY * (receivedRawMs - lastRawMs);
+          lastRawMs = receivedRawMs;
+        }
+        if (lower > high) {
+          step = lower - high;
+          high = lower;
+          ahead += step;
+          ++counts.steps;
+          counts.lastStepMs = step;
+          aheadNow = ahead;
+        }
+      }
     }
-    return;
   }
-  const double lower = double(dateUnixMs) - receivedRawMs;
-  if (!started) {
-    started = true;
-    high = lower;
-    lastRawMs = receivedRawMs;
-    return;
+  if (warn) {
+    std::cout << "[lease-clock] {\"event\":\"lease-clock\",\"warning\":\"an answer of the object store carries no "
+                 "usable Date header: the lease clock is not checked against the store's time for such answers (the "
+                 "local clock alone judges the lease)\"}" << std::endl;
   }
-  if (receivedRawMs > lastRawMs) {
-    high -= DECAY * (receivedRawMs - lastRawMs);
-    lastRawMs = receivedRawMs;
-  }
-  if (lower <= high) return;
-  const double step = lower - high;
-  high = lower;
-  ahead += step;
-  ++counts.steps;
-  counts.lastStepMs = step;
   if (step >= 1000) {
     std::cout << "[lease-clock] {\"event\":\"lease-clock-forward\",\"stepMs\":" << uint64_t(step) << ",\"aheadMs\":"
-              << uint64_t(ahead) << ",\"reason\":\"the store's clock advanced by that much more than this machine's "
+              << uint64_t(aheadNow) << ",\"reason\":\"the store's clock advanced by that much more than this machine's "
                  "clocks since the earlier answers\"}" << std::endl;
   }
 }

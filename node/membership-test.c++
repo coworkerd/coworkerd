@@ -1752,6 +1752,61 @@ void testLeaseClockStoreTime() {
     const auto summary = node.gauge->summary();
     KJ_REQUIRE(node.verdict() == V::HELD && summary.aheadMs == 0 && summary.undated == summary.answers);
   }
+  // 5. A healthy node survives two failed heartbeats in a row while the store's answers move the lease clock a little
+  // (here: the store's clock gains 30 ms on this machine's after the renewal, and the decay is climbed back): the
+  // heartbeat on the TTL is still the slot on the TTL, and one the store takes within its interval keeps the epoch.
+  for (const double latency : {20., 4000.}) {
+    StoreClockRun node(15000, 5000);
+    node.run(20000);
+    const auto renewed = node.renewedSlot;
+    const auto aheadAtRenewal = node.gauge->aheadMs();
+    node.offset += 30;
+    double next = renewed + 5000;
+    while (simulatedRaw < renewed + 15000) {
+      simulatedRaw = std::min(simulatedRaw + 100, renewed + 15000);
+      node.answer(10);
+      if (simulatedRaw >= next && next < renewed + 15000) {
+        // The heartbeats on S + I and S + 2I: the store fails them.
+        const auto id = node.lease.sent(1, true, simulatedRaw - next, next - renewed);
+        KJ_REQUIRE(id != 0);
+        KJ_REQUIRE(!node.lease.settled(id, false));
+        next += 5000;
+      }
+      KJ_REQUIRE(node.verdict() != V::EXPIRED, simulatedRaw - renewed, node.lease.summary(1).reason);
+    }
+    KJ_REQUIRE(next == renewed + 15000);
+    KJ_REQUIRE(node.gauge->aheadMs() > aheadAtRenewal, node.gauge->aheadMs(), aheadAtRenewal);
+    const auto id = node.lease.sent(1, true, 0, simulatedRaw - renewed);
+    KJ_REQUIRE(id != 0);
+    for (double waited = 0; waited < latency; waited += 100) {
+      simulatedRaw += 100;
+      node.answer(10);
+      KJ_REQUIRE(node.verdict() == V::WAIT, waited, node.lease.summary(1).reason);
+    }
+    node.answer(latency / 2);
+    KJ_REQUIRE(node.lease.settled(id, true), latency);
+    KJ_REQUIRE(node.verdict() == V::HELD && !node.lease.summary(1).closed);
+  }
+  // 6. A pause past the renewing slot plus TTL plus one interval: the heartbeat on the cadence goes out after it, before
+  // any answer of the store moved the lease clock (so it is sent with the lease clock as the pause left it), and
+  // renews nothing -- the answer to it is what shows the pause.
+  {
+    StoreClockRun node(15000, 5000);
+    node.run(20000);
+    const auto renewed = node.renewedSlot;
+    while (simulatedRaw < renewed + 2000) {
+      simulatedRaw += 100;
+      node.answer(10);
+    }
+    node.offset += 21000;  // paused 21 s: from S + 2 s to S + 23 s by the store's clock, past S + T + I = S + 20 s
+    simulatedRaw = renewed + 5000;
+    const auto id = node.lease.sent(1, true, 0, 5000);
+    KJ_REQUIRE(id != 0);
+    simulatedRaw += 20;
+    node.answer(10);
+    KJ_REQUIRE(!node.lease.settled(id, true));
+    KJ_REQUIRE(node.verdict() == V::EXPIRED && node.lease.summary(1).closed);
+  }
 }
 
 }  // namespace

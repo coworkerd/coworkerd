@@ -1218,14 +1218,15 @@ void LeaseTracker::begin(uint64_t epoch) {
   current = epoch;
   currentFenced = held = false;
   okSentMs = okSlotMs = okAheadMs = 0;
-  lastSentSlotMs = -1;
+  lastSentBaseMs = -std::numeric_limits<double>::infinity();
   reason = "";
 }
 
 uint64_t LeaseTracker::sent(uint64_t epoch, double nowMs, double slotMs, double aheadMs) {
   if (!epoch || epoch != current || currentFenced || !(nowMs >= 0)) return 0;
-  // The slot as computed: the last slot within the TTL counts as sent even if a reading put it a hair after now.
-  lastSentSlotMs = std::max(lastSentSlotMs, slotMs);
+  // The slot as computed: the last slot within the TTL counts as sent even if a reading put it a hair after now. Kept
+  // without what the lease clock was put forward by, so that it compares on the cadence (cadencePosition).
+  lastSentBaseMs = std::max(lastSentBaseMs, slotMs - aheadMs);
   slotMs = std::min(slotMs, nowMs);
   pending[++nextId] = {epoch, nowMs, slotMs, slotMs + intervalMs, aheadMs};
   return nextId;
@@ -1275,17 +1276,25 @@ LeaseTracker::Judgment LeaseTracker::judge(uint64_t epoch, double nowMs) {
   }
   lastNowMs = nowMs;
   if (held && nowMs < okSentMs + ttlMs) return {Verdict::HELD, okSentMs + ttlMs, ""};
+  // Which slot a heartbeat is on is decided on the cadence (cadencePosition: what the store's answers put the lease
+  // clock forward by since the renewal does not move it); how long one is waited for, by the lease clock, and never past
+  // the renewing slot plus TTL plus one interval -- a pause past that renews nothing.
+  const auto last = okSlotMs + ttlMs + intervalMs;
   double until = 0;
   for (const auto& [id, beat] : pending) {
-    if (beat.epoch != current || !(nowMs < beat.endMs) || (held && beat.slotMs > okSlotMs + ttlMs + SLOT_ROUNDING_MS)) continue;
-    until = until == 0 ? beat.endMs : std::min(until, beat.endMs);
+    const auto end = held ? std::min(beat.endMs, last) : beat.endMs;
+    if (beat.epoch != current || !(nowMs < end) ||
+        (held && cadencePosition(beat.slotMs, beat.aheadMs) > okSlotMs + ttlMs + SLOT_ROUNDING_MS))
+      continue;
+    until = until == 0 ? end : std::min(until, end);
   }
   if (held) {
     // The last slot within the TTL has come (now >= S + T >= its slot) but its heartbeat has not gone out yet: it may
     // still go out and settle before that slot's end.
     const auto boundary = okSlotMs + std::floor(ttlMs / intervalMs) * intervalMs;
-    if (lastSentSlotMs < boundary - SLOT_ROUNDING_MS && nowMs < boundary + intervalMs)
-      until = until == 0 ? boundary + intervalMs : std::min(until, boundary + intervalMs);
+    const auto end = std::min(boundary + intervalMs, last);
+    if (lastSentBaseMs + okAheadMs < boundary - SLOT_ROUNDING_MS && nowMs < end)
+      until = until == 0 ? end : std::min(until, end);
   }
   if (until != 0) return {Verdict::WAIT, until, "a heartbeat in flight decides"};
   if (!held) return {Verdict::NOT_HELD, 0, "no heartbeat of the epoch has renewed its lease yet"};
