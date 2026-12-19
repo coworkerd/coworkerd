@@ -757,9 +757,22 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
     const address = '127.0.0.1:' + reservation.address().port;
     await new Promise(resolve => reservation.close(resolve));
     await new Promise(resolve => peer.close(resolve));
+    // A format-1 directory carries only its old cluster id. Startup
+    // must explain the mismatch without replacing that binding.
+    const args = root => [join(root, 'workers/manifest.json'), '/usr/bin/false',
+      address, 'unused', 'unused', config];
+    const foreign = join(stack, 'old');
+    await mkdir(foreign);
+    const previous = randomBytes(16).toString('hex');
+    await writeFile(join(foreign, 'cluster-id'), previous);
+    await assert.rejects(run(process.argv[3], args(foreign), { env, timeout: 5000 }), error => {
+      assert.match(error.stderr, /node data directory belongs to another cluster/);
+      assert.doesNotMatch(error.stdout, /\[server\] ready/);
+      return error.code !== 0 && !error.killed;
+    });
+    assert.equal(await readFile(join(foreign, 'cluster-id'), 'utf8'), previous);
     requests.length = 0;
-    const node = spawn(process.argv[3], [join(stack, 'workers/manifest.json'), '/usr/bin/false',
-      address, 'unused', 'unused', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const node = spawn(process.argv[3], args(stack), { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const stopped = once(node, 'close');
     const kill = setTimeout(() => node.kill('SIGKILL'), 15000);
     let output = '';
