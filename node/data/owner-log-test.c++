@@ -154,6 +154,8 @@ struct Disk : OwnerIO {
   bool disconnected = false;
   bool open = true;
   bool lease = true;
+  // The node's lease judged by a lease clock (owner-log-test's uploadAnswerAfterPause); none: `lease` alone.
+  std::function<bool()> leaseClock;
   mutable uint64_t membershipEpoch = 3;
   mutable bool expireOnRead = false;
   mutable unsigned readsToExpiry = 0;
@@ -175,7 +177,7 @@ struct Disk : OwnerIO {
     return metadata + c.frames.size();
   }
   bool openAndLeased(const TermRecord& r) const override {
-    return open && lease && r.owner.nodeEpoch == membershipEpoch &&
+    return open && lease && (!leaseClock || leaseClock()) && r.owner.nodeEpoch == membershipEpoch &&
         r.shard.namespaceId == root.object.namespaceId && r.shard.number == testShard;
   }
   std::string oldPage(uint64_t through, uint32_t page) override {
@@ -405,6 +407,38 @@ void uploadDuringSend(kj::WaitScope& wait) {
   ack(log, "p", 1);
   resume(log, "q", 0);
   KJ_REQUIRE(disk.sent["q"].size() == 2 && log.pending().count == 0);
+}
+
+// The store's answer to an upload that was in flight while the hypervisor paused the owner's machine (issue 906). Its
+// time goes into the lease clock (StoreTimeGauge) as the store client hands the answer over, before uploaded() counts
+// the commit; the partners never answered. Paused 34 s with a TTL of 6 s: the lease has ended by the store's time, the
+// upload counts nothing and the write is not confirmed. Not paused: the same answer confirms it.
+void uploadAnswerAfterPause(kj::WaitScope& wait) {
+  for (bool paused : {true, false}) {
+    coworkerd::StoreTimeGauge gauge;
+    double raw = 5000, store = 1772000000000.0 + 437;
+    const double leaseEnd = 5000 + 6000;  // renewed at 5000, TTL 6 s
+    auto answer = [&] { gauge.answered(raw, uint64_t((raw + store) / 1000) * 1000); };
+    for (; raw < 5900; raw += 100) answer();
+    Disk disk;
+    disk.leaseClock = [&] { return raw + gauge.aheadMs() < leaseEnd; };
+    auto log = makeLog(disk, record(3));
+    auto a = append(log, writePage(), 100);
+    disk.land(0, wait);
+    KJ_REQUIRE(!a.poll(wait) && log.unuploaded(0, 3).size() == 1);
+    if (paused) store += 34000;
+    raw += 600;
+    KJ_REQUIRE(disk.leaseClock(), "by its own clocks the owner still holds its lease");
+    answer();
+    log.uploaded(file(root, first, 1));
+    if (paused) {
+      KJ_REQUIRE(!disk.leaseClock() && !a.poll(wait) && log.unuploaded(0, 3).size() == 1);
+      disk.advance(100);
+      KJ_REQUIRE(a.wait(wait) == no);
+    } else {
+      KJ_REQUIRE(a.wait(wait) == yes && log.unuploaded(0, 3).empty());
+    }
+  }
 }
 
 template <typename F>
@@ -3893,6 +3927,7 @@ int main() {
   largerTerms(wait);
   lostReplies(wait);
   uploadDuringSend(wait);
+  uploadAnswerAfterPause(wait);
   inspectLateConfirmation(wait);
   limitsAndTimeouts(wait);
   admissionDuringDrain(wait);
