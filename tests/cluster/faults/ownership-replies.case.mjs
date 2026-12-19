@@ -68,7 +68,13 @@ async function run(cluster, barriers) {
   await command('arm', two, 'lost');
   await cluster.compose(['stop', '--timeout', '45', owner], { timeout: 70000 });
   await ready(successor, [successor]);
-  await read(successor, 'E5/T4 after lost replies', { value: root.value });
+  try {
+    await read(successor, 'E5/T4 after lost replies', { value: root.value });
+  } catch (error) {
+    const { events } = JSON.parse(await command('trace'));
+    const writes = events.filter(e => e.key.startsWith(one.slice(0, -8)) && e.method === 'PUT');
+    throw new Error(error.message + ' ownership PUTs ' + JSON.stringify(writes.slice(-8)), { cause: error });
+  }
 
   const snap = JSON.parse(await command('snapshot'));
   const chain = historyOf(readChains(snap.entries), root);
