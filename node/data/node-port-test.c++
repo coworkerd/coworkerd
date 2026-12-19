@@ -3208,6 +3208,34 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(shards.route(target.namespaceId, target.number).wait(wait).epoch == 2);
     }
     shards.dropAll("dropped-term probe");
+
+    // The first tip read races a maintenance release. The incumbent
+    // is still active in the address cache but its drain marker already
+    // forbids forwarding. Only a second full read may select a successor.
+    Shard rolling{scope.namespaceId, scope.number + 2};
+    const auto peer = routeProbe.peer;
+    auto info = memberRecordJson({peer.nodeId, "127.0.0.1:4567", "active", "other",
+        peer.nodeEpoch, 1, 1, 1, 0, INTER_NODE_GENERATION});
+    membership.members[peer.nodeId] = {peer.nodeId, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1,
+        "other", 0, INTER_NODE_GENERATION};
+    for (auto name: {memberRegistrationKey(peer.nodeId, peer.nodeEpoch),
+        memberHeartbeatKey(peer.nodeId, peer.nodeEpoch), memberDrainKey(peer.nodeId, peer.nodeEpoch)}) {
+      KJ_REQUIRE(objects.createOnce(name, info).wait(wait).created);
+    }
+    TermRecord old{rolling, 1, peer, "other", std::string(32, 'd'), {self.nodeId}, 1};
+    KJ_REQUIRE(objects.createOnce(key(TermKey{rolling, 1, TermKey::TERM}),
+        encodeTerm(old, expected.format)).wait(wait).created);
+    auto firstScan = routeProbe.scans;
+    routeProbe.protectAt = firstScan + 2;
+    routeProbe.beforeDispatch = [&]() -> kj::Promise<void> {
+      auto mark = encodeEnd({rolling, 1, peer, EndMark::RELEASED}, expected.format);
+      auto put = co_await objects.createOnce(key(TermKey{rolling, 1, TermKey::END}), mark);
+      KJ_REQUIRE(put.created);
+    };
+    auto routed = shards.route(rolling.namespaceId, rolling.number).wait(wait);
+    KJ_REQUIRE(routeProbe.scans >= firstScan + 2 && routed.kind == ShardRoute::Kind::LOCAL &&
+        routed.epoch == 2, "maintenance release did not reach the successor", routed.status, routed.reason.c_str());
+    shards.dropAll("maintenance probe");
     KJ_REQUIRE(port.stop(0).wait(wait));
     return;
   }

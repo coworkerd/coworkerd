@@ -90,8 +90,10 @@ export async function changePartners(cluster) {
   const { owner, instance, listing } = await open(cluster.nodes[0]);
   const before = await listing();
   assert.equal(before.cuts.length, 1);
-  const [partner] = before.chain.at(-1).partners;
-  assert.ok(partner);
+  const first = before.chain.at(-1);
+  assert.equal(first.partners.length, 1);
+  assert.equal(first.confirmations, 1);
+  const [partner] = first.partners;
   await stop(cluster, partner);
   await eventually('same owner changes partners', async () => {
     const [current] = (await view()).owners;
@@ -149,7 +151,7 @@ export async function oldDirectory(cluster) {
       mkdir /tmp/old
       printf %s ${old} >/tmp/old/cluster-id
       sed 's|"/var/lib/coworkerd"|"/tmp/old"|g' "$COWORKERD_CONFIG" >/tmp/old.json
-      if coworkerd --config /tmp/old.json 2>&1; then exit 1; fi
+      if COWORKERD_CONFIG=/tmp/old.json COWORKERD_STACK_DIR=/tmp/old coworkerd-entrypoint node 2>&1; then exit 1; fi
       test "$(cat /tmp/old/cluster-id)" = ${old}
     `]);
   assert.match(output, /node data directory belongs to another cluster/);

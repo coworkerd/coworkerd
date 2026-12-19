@@ -320,7 +320,7 @@ void bucketMembers() {
 
 // S1-S3. Only the able subset can win. The larger presence set
 // prevents a draining or temporarily unreachable owner being displaced.
-void selection() {
+void selection(kj::WaitScope& wait) {
   TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), {"peer"}, 1};
   auto peer = original.back();
   Member spare{"spare", 8}, back{self.nodeId, self.nodeEpoch + 1};
@@ -333,6 +333,28 @@ void selection() {
   expect(selectOwner(tip, view) == self, "displaced active owner");
   std::erase(view.able, self);
   expect(!selectOwner(tip, view), "displaced present owner");
+  unsigned checks = 0;
+  auto release = [&](unsigned) -> kj::Promise<void> {
+    expect(!selectOwner(tip, view), "selected before maintenance release");
+    if (++checks == 2) tip.end = EndMark{shard, 1, self, EndMark::RELEASED};
+    co_return;
+  };
+  awaitRelease(tip, view, release).wait(wait);
+  expect(!checks, "waited for an owner without a drain marker");
+  view.draining = {back};
+  awaitRelease(tip, view, release).wait(wait);
+  expect(!checks, "waited for a different registration");
+  view.draining = {self};
+  awaitRelease(tip, view, release).wait(wait);
+  expect(checks == 2 && selectOwner(tip, view).has_value(), "failed to wait for the release");
+  tip.end.reset();
+  unsigned waited = 0;
+  awaitRelease(tip, view, [&](unsigned ms) -> kj::Promise<void> {
+    waited += ms;
+    co_return;
+  }).wait(wait);
+  expect(waited > 0 && waited <= 2000 && !selectOwner(tip, view), "drain timeout displaced an owner");
+  view.draining.clear();
   std::erase(view.present, self);
   auto successor = selectOwner(tip, view);
   expect(successor && *successor != self, "missing able successor");
@@ -1265,7 +1287,7 @@ int main() {
   finishBeforeOpen(wait);
   locatorRaces(wait);
   bucketMembers();
-  selection();
+  selection(wait);
   guardedSwitches(wait);
   liveDrain(wait);
   linkNotices();

@@ -6686,8 +6686,9 @@ export const durableGatedCases = {
   'durable-rolling-release': { test: rollingRelease, ...ownershipOptions },
   'durable-change-partners': {
     test: changePartners, ...ownershipOptions,
-    // With two partners and one confirmation a single stop is dispensable.
-    configureNode: () => ({ durableObjects: { peers: 1 } }),
+    // Two hosts give the owner one indispensable partner. Keep the
+    // third node live for forwarding, without a durable process.
+    configureNode: node => node === 'node-3' ? { durableObjects: { processes: 0 } } : {},
   },
   'durable-sole-return': { test: soleReturn, ...ownershipOptions },
   'durable-old-directory': { test: oldDirectory, ...ownershipOptions },

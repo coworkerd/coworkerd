@@ -618,6 +618,18 @@ private:
       }
     }
     auto snapshot = co_await members->readView(shard);
+    if (latest && latest->owner != self) {
+      // The drain marker can precede the release by the time it takes
+      // to finish calls and publish their writes. No event has been sent.
+      co_await data::awaitRelease(tip, snapshot, [&](unsigned ms) -> kj::Promise<void> {
+        co_await service.timer.afterDelay(ms * kj::MILLISECONDS);
+        KJ_REQUIRE(live() && grant->live(), "expired during maintenance");
+        tip = co_await terms.tip(shard);
+        snapshot = co_await members->readView(shard);
+        KJ_REQUIRE(live() && grant->live(), "expired maintenance view");
+      });
+      latest = tip.term;
+    }
     auto& ordered = snapshot.participants;
     KJ_REQUIRE(live() && !ordered.empty() && ordered.size() <= UINT32_MAX);
     // Placement uses the complete bucket view. If an address or peer

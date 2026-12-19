@@ -395,6 +395,11 @@ A valid `released` or `continued` mark proves handover. On release, skip
 the releaser until all other able members have been tried in shard order.
 On `continued` or `taken` prefer the writer if able. A present but unable
 owner of a current term blocks requests until it ends the term or can serve.
+When a remote owner is draining, route lookup can wait for its release before
+dispatch. It checks the chain and membership again after each delay, up to
+1.875 seconds of delays plus storage time. If the owner is still present and
+draining without an end mark, requests get `503 DO_SHARD_WAITING`.
+
 For `taken`, use the partners and confirmation count from that term. Joining or
 leaving the live member list does not change that term's confirmation count.
 

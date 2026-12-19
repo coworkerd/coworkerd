@@ -19,7 +19,7 @@ public:
     std::vector<Member> previous;
   };
   struct Snapshot {
-    std::vector<Member> participants, present, able;
+    std::vector<Member> participants, present, able, draining;
   };
   struct Candidate {
     Member member;
@@ -85,10 +85,13 @@ public:
       if (!participates(member, response.bytes, expected)) continue;
       result.participants.push_back(member);
       auto heartbeat = parseMemberRecord(response.bytes);
-      if (heartbeat->state == "active" && !heartbeat->address.empty() &&
-          !nodes.at(member.nodeId).epochs.at(member.nodeEpoch).draining) result.able.push_back(member);
+      if (heartbeat->state == "draining" || nodes.at(member.nodeId).epochs.at(member.nodeEpoch).draining) {
+        result.draining.push_back(member);
+      } else if (heartbeat->state == "active" && !heartbeat->address.empty()) {
+        result.able.push_back(member);
+      }
     }
-    for (auto* group: {&result.present, &result.able, &result.participants}) {
+    for (auto* group: {&result.present, &result.able, &result.participants, &result.draining}) {
       std::erase_if(*group, [&](const Member& m) { return retirements.seen(m.nodeId); });
       *group = ordered(shard, *group);
     }
@@ -187,6 +190,20 @@ inline std::optional<Member> selectOwner(const TermTip& tip, const BucketMembers
   auto& shard = tip.term->shard;
   auto order = rendezvousOrder(shard.namespaceId + "/" + std::to_string(shard.number), ids);
   return successor(order, prior.nodeId, view.able);
+}
+
+// S3 still selects nobody while an incumbent drains. A shared route
+// lookup may wait briefly for its release before returning that refusal.
+// Only a fresh, complete observation can change the selection.
+template <class Refresh>
+kj::Promise<void> awaitRelease(const TermTip& tip, const BucketMembers::Snapshot& view, Refresh refresh) {
+  if (!tip.term) co_return;
+  const auto owner = tip.term->owner;
+  for (unsigned ms: {25u, 50u, 100u, 200u, 250u, 250u, 250u, 250u, 250u, 250u}) {
+    if (tip.damaged || tip.exhausted() || tip.end || !tip.term || tip.term->owner != owner ||
+        !includesOwner(view.draining, owner)) co_return;
+    co_await refresh(ms);
+  }
 }
 
 }  // namespace coworkerd::data
