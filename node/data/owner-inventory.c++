@@ -56,8 +56,9 @@ uint32_t readShard(const kj::Directory& dir, const std::string& stem, uint64_t n
       (uint32_t(bytes[3]) << 24);
 }
 
-// A missing database journal cannot prove that a term never
-// admitted a database. Only a matching, unconsumed receipt can.
+// Only a matching, unconsumed receipt proves an empty roster on
+// return. An absent receipt is also safe in the fenced live process
+// (O4). A consumed receipt always requires a journal.
 bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
   auto& term = job.previous;
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
@@ -81,7 +82,7 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
     return bytes.front() == '0';
   }
   if (job.action == OwnerIndexJob::DISCARD) directory->sync();
-  if (job.action != OwnerIndexJob::PROPOSE) return false;
+  if (job.action != OwnerIndexJob::PROPOSE) return job.dropped;
   auto body = "0" + encodeTerm(term, job.format);
   auto file = directory->replaceFile(name, kj::WriteMode::CREATE);
   file->get().writeAll(kj::arrayPtr(reinterpret_cast<const kj::byte*>(body.data()), body.size()));
@@ -303,6 +304,13 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
   KJ_REQUIRE(space.namespaceId == shard.namespaceId && shard.number < space.shards &&
       holder.number && holder.owner.nodeEpoch && !holder.owner.nodeId.empty() &&
       !holder.instance.empty() && !holder.nonce.empty(), "incomplete owner identity");
+  if (job.dropped) {
+    KJ_REQUIRE(holder.owner == owner, "different registration for dropped owner");
+    // No earlier registration may infer an empty roster. In this live
+    // process the serialized scan follows the last writer and file job.
+    auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+    if (!root->exists(kj::Path({"owner-records"}))) return;
+  }
   auto selected = [&](const OwnerEvidence& saved) {
     return saved.database.object.namespaceId == shard.namespaceId &&
         saved.term == Term{WRITE_GENERATION, holder.number} &&
@@ -320,8 +328,8 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
     // registration journal with no admitted position.
     if (through) rows.push_back({saved.database, saved.term, through});
   });
-  // Do not infer an idle term from an empty directory or another
-  // term's journals. A prepared journal can attest zero admissions.
+  // A returning registration needs positive local evidence. Always
+  // validate an existing receipt, even on a same-process handover.
   bool empty = roster(stack, job);
   KJ_REQUIRE(found || empty, "no owner journal for this term");
   // The index is keyed by canonical database prefix. Reverse that

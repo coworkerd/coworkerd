@@ -670,10 +670,28 @@ private:
     } else {
       if (latest && !tip.end && latest->owner == self) {
         // O4. A dropped term in this process must not reopen from memory.
-        KJ_REQUIRE(!control->openings.contains(key), "old handles still open");
-        co_await grant->settlePreviousWriters(*latest);
-        auto proof = co_await grant->handover(*latest);
+        KJ_REQUIRE(!control->openings.contains(key) && latest->instance == instance, "unrelated dropped owner");
+        data::Term prior{data::WRITE_GENERATION, latest->number};
+        auto fence = control->revocations->hold(shard, prior);
+        control->revocations->revokeTerm(shard, prior);
+        auto proof = co_await grant->handover(*latest, data::NodeGrant::HandoverMode::DROPPED);
+        auto inventory = co_await control->port.departureInventory(self);
+        auto stopped = [&] {
+          return live() && grant->live() && !control->openings.contains(key) &&
+              control->revocations->isRevoked(shard, prior);
+        };
+        data::RetainedPublisher publisher{*grant, *latest, proof, data::writerPolicy(grant->registration()),
+            [&](std::function<kj::Promise<void>()> send) -> kj::Promise<void> {
+          co_await terms.checkMarker();
+          KJ_REQUIRE(!(co_await terms.declaredLost(self.nodeId)), "retired dropped owner");
+          auto now = co_await terms.tip(shard);
+          KJ_REQUIRE(stopped() && !now.damaged && !now.end && now.term == latest &&
+              !tip.validator.empty() && now.validator == tip.validator, "lost dropped owner");
+          co_await send();
+        }};
+        co_await publisher.publishRoots(inventory.retained);
         co_await proof.verify(*latest);
+        KJ_REQUIRE(stopped(), "expired dropped term handover");
         tip = co_await terms.end(*latest, data::EndMark::CONTINUED, true);
         if (tip.damaged || !tip.end || tip.end->writer != self || tip.term != latest)
           co_return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "term ended elsewhere");

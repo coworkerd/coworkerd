@@ -2844,6 +2844,7 @@ void nodePortTest(std::string_view mode) {
   const bool boundary = mode == "object-boundary";
   bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
+  bool dropped = mode == "data-port-dropped";
   bool loss = mode == "data-port-contest" || mode == "data-port-end";
   bool rotate = mode == "data-port-switch" || loss;
   bool retained = mode == "data-port-tail-return" || mode == "data-port-tail-release";
@@ -2965,7 +2966,7 @@ void nodePortTest(std::string_view mode) {
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   RouteProbe routeProbe;
-  if (mode == "data-port-log") {
+  if (mode == "data-port-log" || dropped) {
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
@@ -3099,7 +3100,7 @@ void nodePortTest(std::string_view mode) {
       config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
   std::optional<ProcessPool::DurableChannel> channel;
-  if (mode == "data-port-log") {
+  if (mode == "data-port-log" || dropped) {
     channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, *hooks.routes);
   } else {
     bindDataHooks(shards, port, alarms, hooks);
@@ -3179,6 +3180,36 @@ void nodePortTest(std::string_view mode) {
     proposal.instance = "one";
     auto removed = kj::runCatchingExceptions([&] { ask().wait(wait); });
     KJ_REQUIRE(KJ_ASSERT_NONNULL(removed).getDescription().contains("unregistered finish destination"));
+  }
+  if (dropped) {
+    // O4. Neither term came from this process's pending dispatch map.
+    // The two owner records require no local database or receipt.
+    registerOwner(wait, objects, expected.format);
+    for (bool partnered: {false, true}) {
+      Shard target{scope.namespaceId, scope.number + unsigned(partnered)};
+      TermRecord old{target, 1, self, "one", std::string(32, 'c'), {}, 0};
+      if (partnered) {
+        old.partners = {"peer"};
+        old.confirmations = 1;
+      }
+      auto put = objects.createOnce(key(TermKey{target, 1, TermKey::TERM}), encodeTerm(old, expected.format));
+      KJ_REQUIRE(put.wait(wait).created);
+      auto selected = shards.route(target.namespaceId, target.number).wait(wait);
+      KJ_REQUIRE(selected.kind == ShardRoute::Kind::LOCAL && selected.epoch == 2 &&
+          selected.dataEpoch == 2, "dropped term not replaced", partnered, selected.status);
+      auto reader = shards.dataGrant(target).wait(wait);
+      auto store = reader->terms({});
+      auto end = objects.get(key(TermKey{target, 1, TermKey::END})).wait(wait);
+      KJ_REQUIRE(end.status == 200 &&
+          end.bytes == encodeEnd({target, 1, self, EndMark::CONTINUED}, expected.format));
+      auto tip = store.tip(target).wait(wait);
+      KJ_REQUIRE(!tip.damaged && !tip.end && tip.term && tip.term->number == 2 && tip.term->owner == self);
+      KJ_REQUIRE(shards.accept(target.namespaceId, target.number, 1).wait(wait).status == 409);
+      KJ_REQUIRE(shards.route(target.namespaceId, target.number).wait(wait).epoch == 2);
+    }
+    shards.dropAll("dropped-term probe");
+    KJ_REQUIRE(port.stop(0).wait(wait));
+    return;
   }
   if (remote || autonomous || mode == "data-port-finish") {
     auto members = registerOwner(wait, objects, expected.format);

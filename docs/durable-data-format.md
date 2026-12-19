@@ -611,7 +611,11 @@ after re-registration. Open cold and cut on first access (6.5). This also
 applies when the epoch changes between the two creates. A process finding
 its own current term in its present epoch without holding it may adopt
 its exact dispatched, unserved proposal. Otherwise it dropped that term.
-End it with `continued` and start cold.
+Fence the dropped term and settle its writers before scanning the directory
+again. Publish any outstanding records and verify the handover. A scan
+with no journals or receipt can establish that this same process admitted
+nothing. A consumed receipt with missing journals is inconsistent. End
+the term with `continued` and start cold.
 
 For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Use the actual length of the list, including retained silent partners even if the configured partner limit fell during a drain. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
 
@@ -1173,7 +1177,7 @@ followed by `.holder`. It has no trailing newline.
 After syncing the first database journal and before admitting a write, the
 owner atomically replaces state `0` with `1` and syncs the directory. A create
 retry cannot reset this state. Recovery scans the journals in either state.
-When none remain for this term, only an exact receipt in state `0` can prove
+On return in a higher epoch with no journals, only an exact receipt in state `0` can prove
 an empty roster. This file is private to the holder.
 
 **Local owner commit records**

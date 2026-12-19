@@ -991,9 +991,9 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
 // The independent publisher must prove coverage before OPEN or release.
 kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<const TermRecord> previous,
     std::function<bool()> current) {
-  KJ_REQUIRE(previous->owner.nodeId == start.local.nodeId &&
-      previous->owner.nodeEpoch <= start.local.nodeEpoch && previous->partners.empty() &&
-      !previous->confirmations, "unrelated sole holder");
+  KJ_REQUIRE(previous->owner == start.local || (previous->owner.nodeId == start.local.nodeId &&
+      previous->owner.nodeEpoch < start.local.nodeEpoch && previous->partners.empty() &&
+      !previous->confirmations), "unrelated fenced holder");
   auto unused = [&](const Writer& writer) {
     auto& input = *writer.opening;
     bool registration = previous->owner == start.local
@@ -1167,9 +1167,10 @@ kj::Promise<void> DurableLogPort::settleFencedWriters(data::SessionStart start,
     auto current = [&side, start] {
       return side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
           !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
-          side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers;
+          side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none;
     };
     KJ_REQUIRE(current(), "expired owner settlement");
+    if (!side.writers) return kj::Promise<void>(kj::READY_NOW);
     return side.writers->settleFenced(start, std::move(previous), std::move(current));
   }, start, std::move(previous));
 }

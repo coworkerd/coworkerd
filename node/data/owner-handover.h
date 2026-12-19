@@ -71,6 +71,8 @@ struct OwnerIndexJob {
   enum Action { INDEX, PROPOSE, DISCARD, RECEIPTS } action = INDEX;
   // RECEIPTS enumerates only this shard on the serialized file worker.
   std::optional<Shard> scope = {};
+  // O4 only. CONTROL has fenced this registration and joined its writers.
+  bool dropped = false;
 };
 
 struct OwnerIndexReply {

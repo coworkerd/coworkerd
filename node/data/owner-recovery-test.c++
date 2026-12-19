@@ -544,6 +544,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
     return OwnerIndexReply::run(path, read).index->page(old, 0);
   };
   reject([&] { freeze(); });
+  job.dropped = true;
+  expect(freeze().total == 0, "fenced live process required an earlier registration's receipt");
+  job.dropped = false;
   auto receipts = [&] {
     auto scan = job;
     scan.action = OwnerIndexJob::RECEIPTS;
@@ -583,6 +586,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "lost receipt at re-registration");
   discard();
   expect(receipts().empty(), "did not clear displaced receipt after restart");
+  job.dropped = true;
+  reject([&] { freeze(); });  // No same-epoch exemption on return.
+  job.dropped = false;
   job.owner = *ticket;
   job.registration = ticket;
   start();
@@ -644,6 +650,8 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
     }
   }
   reject([&] { freeze(); });
+  job.dropped = true;
+  reject([&] { freeze(); });  // A consumed receipt contradicts the empty directory.
 }
 
 void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) {
