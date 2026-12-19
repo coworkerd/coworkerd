@@ -7,6 +7,7 @@
 
 #include <kj/debug.h>
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <tuple>
@@ -104,7 +105,7 @@ struct Handover {
   std::function<kj::Promise<OwnerEvidence>(Database, Term)> read;
   std::function<kj::Promise<bool>(std::string)> exists;
 
-  kj::Promise<void> verify(TermRecord old) const {
+  kj::Promise<void> verify(TermRecord old, std::optional<TermRecord> successor = {}) const {
     size_t offset = 0;
     std::optional<size_t> total;
     std::optional<Database> previous;
@@ -126,6 +127,16 @@ struct Handover {
         auto proof = co_await read(db, stream.term);
         proof.requireStream(db, stream.term);
         KJ_REQUIRE(proof.exposed <= stream.through, "unsettled owner suffix");
+        // Only SelectedOwnerCut can persist this reason. It closes the
+        // excluded suffix of this stream without crediting publication.
+        // Never use it to authorize an owner mark for a current term.
+        if (proof.deletion == DeletionBasis::SUPERSEDED) {
+          KJ_REQUIRE(successor.has_value() && successor->shard == old.shard && successor->number > old.number &&
+              proof.registered && proof.settled == stream.through && proof.published < proof.settled &&
+              proof.settled - std::max(proof.published, proof.exposed) <= 1,
+              "unproved superseded owner stream");
+          continue;
+        }
         if (proof.settled) {
           // Namespace deletion has its own retirement path. Neither that
           // nor a facet request is permission to release a live shard.

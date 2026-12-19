@@ -451,7 +451,9 @@ kj::Promise<void> NodeDeparture::uploadAll(TermRecord term) {
     auto stage = std::make_shared<const bool>();
     co_await work.publish(term, publication->handover, inventory->retained, sender(term, stage));
   }
-  co_await publication->handover.verify(term);
+  std::optional<TermRecord> successor;
+  if (retained.contains(position(term))) successor = co_await latest(term.shard);
+  co_await publication->handover.verify(term, std::move(successor));
   KJ_REQUIRE(authority.live(), "expired departure proof");
   publication->verified = true;
   published.insert(position(term));

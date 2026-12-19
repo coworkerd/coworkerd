@@ -304,6 +304,42 @@ void retainedInventory() {
       "retained suffix missed or released the successor");
 }
 
+// The returning owner opened one database in the new term and settled
+// its excluded suffix. Its sibling still owes a log and has no new handle.
+void selectedDeparture() {
+  Fixture f;
+  f.includeOwned = false;
+  f.includeRetained = true;
+  auto next = successor();
+  next.owner = open.owner;
+  next.instance = open.instance;
+  f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  const Database excluded{{shard.namespaceId, std::string(64, 'c')}, 0};
+  unsigned reads = 0;
+  auto work = f.work();
+  work.handover = [&](TermRecord previous) -> kj::Promise<Handover> {
+    KJ_REQUIRE(previous == open);
+    return Handover{1, [&](TermRecord, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+      KJ_REQUIRE(offset < 2);
+      return std::optional{Handover::Page{2, {{offset ? db : excluded,
+          {WRITE_GENERATION, open.number}, 1}}}};
+    }, [&](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
+      ++reads;
+      if (database == excluded)
+        return OwnerEvidence{database, epoch, true, 1, 0, 1, DeletionBasis::SUPERSEDED};
+      KJ_REQUIRE(database == db);
+      return OwnerEvidence{db, epoch, true, 1, uint64_t(f.bucket.files.contains(logKey))};
+    }, {}};
+  };
+  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+  f.wait(io.run(plan()));
+  KJ_REQUIRE(reads == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(retirementKey) &&
+      !f.bucket.files.contains(releaseKey), "departure skipped a sibling or released a superseded term");
+}
+
 enum class Fence { TERM, EPOCH, RELEASE };
 
 void writerFence(Fence fence) {
@@ -498,6 +534,7 @@ int main(int argc, char** argv) try {
   else if (selected == "maintenance") maintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
+  else if (selected == "selected-suffix") selectedDeparture();
   else if (selected == "retained-inventory") retainedInventory();
   else if (selected == "self-retirement") selfRetirement();
   else if (selected == "writer-replaced") writerFence(Fence::TERM);

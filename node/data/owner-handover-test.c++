@@ -811,6 +811,39 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
     restored.restore(*fresh);
     KJ_REQUIRE(!fresh->reserve(db, term, 1) && fresh->reserve(db, serving, 3 * charge));
   }
+  // Reopen the frozen journals as departure does. The selected cut for
+  // db cannot discharge the sibling that has not opened in the new term.
+  Database sibling{{space.namespaceId, std::string(64, 'a')}, 0};
+  RecoveryJournal cold(*dir, sibling, term);
+  cold.registered(space);
+  cold.expose(1);
+  TermRecord old{{space.namespaceId, 0}, term.number, {epoch->nodeId, 1}, "original",
+      std::string(32, 'a'), "initial", 1, {}, 0, {"peer"}, 1};
+  TermRecord next = old;
+  next.number = serving.number;
+  next.owner = *epoch;
+  OwnerIndexJob job{*epoch, epoch, space, old, {}};
+  unsigned reads = 0;
+  Handover handover{1,
+    [&](TermRecord holder, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+      KJ_REQUIRE(holder == old && offset < 2);
+      return std::optional{Handover::Page{2, {{offset ? sibling : db, term, offset ? 1u : 3u}}}};
+    },
+    [&](Database database, Term t) -> kj::Promise<OwnerEvidence> {
+      ++reads;
+      return RecoveryJournal(*dir, database, t).read();
+    }, {}};
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { handover.verify(old, next).wait(wait); }) != kj::none &&
+      reads == 2, "selected cut supplied a sibling publication");
+  cold.published({sibling, {File::SMALL_LOG, 1, 1, term}});
+  auto frozen = OwnerIndexReply::run(temp, job).index;
+  handover.page = [&](TermRecord holder, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+    return std::optional{frozen->page(holder, offset)};
+  };
+  KJ_REQUIRE(frozen->page(old, 0).total == 2);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { handover.verify(old).wait(wait); }) != kj::none,
+      "selected cut authorized a release");
+  handover.verify(old, next).wait(wait);
 }
 
 void selectedReplay(kj::WaitScope& wait) {
