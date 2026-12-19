@@ -116,7 +116,7 @@ struct Site {
 
 template <typename F>
 void mustFail(F run) {
-  KJ_REQUIRE(kj::runCatchingExceptions(run) != nullptr, "expected unresolved dispatch");
+  KJ_REQUIRE(kj::runCatchingExceptions(run) != nullptr, "expected operation to be refused");
 }
 
 void termReplies(kj::WaitScope& wait) {
@@ -212,6 +212,37 @@ void race(kj::WaitScope& wait) {
     KJ_REQUIRE(bucket.puts.size() == 2 && bucket.data.at(end) == bucket.puts.back().second &&
         bucket.puts.front().second != bucket.puts.back().second, "E1/E2: expected one immutable end");
     KJ_REQUIRE(!owner.confirm(first).wait(wait), "E5: confirmed after end");
+    bucket.chain({one, end});
+  }
+}
+
+void partnerAdmission(kj::WaitScope& wait) {
+  for (auto kind: {EndMark::CONTINUED, EndMark::RELEASED, EndMark::TAKEN}) {
+    Bucket bucket;
+    bucket.data.emplace(one, encodeTerm(first, 2));
+    Site peer(bucket, {b, c});
+    auto receiving = peer.store(b);
+    auto append = [&] {
+      authorizePartnerTerm(receiving, first, a, first.instance, b.nodeId, false).wait(wait);
+    };
+    append();  // An unconditional refusal would also pass all the negative checks.
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    auto delayed = kj::mv(gate.promise).then([&] {
+      return authorizePartnerTerm(receiving, first, a, first.instance, b.nodeId, false);
+    }).eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!delayed.poll(wait));
+    auto writer = peer.store(kind == EndMark::TAKEN ? c : a);
+    auto closed = writer.end(first, kind, kind != EndMark::TAKEN).wait(wait);
+    KJ_REQUIRE(closed.end.has_value() && closed.end->kind == kind);
+    KJ_REQUIRE(receiving.tip(shard).wait(wait).end == closed.end, "P3: partner missed the end");
+    gate.fulfiller->fulfill();
+    mustFail([&] { delayed.wait(wait); });
+    mustFail(append);  // A fresh send after the end.
+    Site restarted(bucket);
+    auto cold = restarted.store(b);
+    mustFail([&] {
+      authorizePartnerTerm(cold, first, a, first.instance, b.nodeId, false).wait(wait);
+    });
     bucket.chain({one, end});
   }
 }
@@ -403,6 +434,7 @@ int main(int argc, char** argv) {
   else if (rule == "E5") endReplies(wait);
   else if (rule == "E1-E2") race(wait);
   else if (rule == "T1b" || rule == "E4") retired(wait, rule == "E4");
+  else if (rule == "P1-P3") partnerAdmission(wait);
   else if (rule == "T3") deleted(wait);
   else KJ_FAIL_REQUIRE("unknown rule");
 }

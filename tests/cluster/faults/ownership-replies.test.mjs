@@ -65,14 +65,17 @@ test('I3: omit one end from LIST only and restore the original page', async t =>
   const control = 'http://' + host + ':' + await serve(t, relay.control);
   const arm = fault => fetch(control + '/?' + new URLSearchParams({ key: end, fault }), { method: 'POST' });
   const endpoint = 'http://' + host + ':' + await serve(t, relay.listener('b')) + '/coworkerd/';
-  const list = async () => (await fetch(endpoint + '?list-type=2&prefix=' + encodeURIComponent(prefix))).text();
+  const list = async (suffix = '') =>
+    (await fetch(endpoint + '?list-type=2&prefix=' + encodeURIComponent(prefix) + suffix)).text();
   assert.equal((await arm('omit')).status, 204);
   assert.equal(await list(), page([names[0], names[2]]));
   assert.equal(await (await fetch(endpoint + end)).text(), 'mark');
   assert.equal((await arm('restore')).status, 204);
   assert.equal(await list(), page(names));
+  assert.equal(await list('&start-after=' + encodeURIComponent(end)), page(names));
   const { events } = await (await fetch(control)).json();
-  assert.deepEqual(events.map(e => e.omitted), [end, undefined, undefined]);
+  assert.deepEqual(events.map(e => e.omitted), [end, undefined, undefined, undefined]);
+  assert.equal(events.at(-1).after, end);
 });
 
 for (const fault of ['absent', 'landed']) {

@@ -53,6 +53,9 @@ export function ownershipRelay(storage) {
       const key = params.get('prefix') ?? decodeURIComponent(path.replace(/^\/coworkerd\//, ''));
       const event = { node, method: params.has('list-type') ? 'LIST' : method, key, start: ++seq };
       const keep = key.startsWith('do/');
+      if (keep && event.method === 'LIST' && params.has('start-after')) {
+        event.after = params.get('start-after');
+      }
       if (keep) {
         if (events.length < 4096) events.push(event);
         else overflow = true;
