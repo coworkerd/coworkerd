@@ -20,23 +20,20 @@ and runs on that node or another one according to the placement rules. The **con
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
 Download the files for your architecture from [release v0.7.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.1).
-Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three files each, plus one checksum file:
+Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
 | `coworkerd-0.7.1-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.1-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.1-linux-<arch>-image.tar.gz` | The image `coworkerd:0.7.1`, for `docker load` |
-| `coworkerd-0.7.1-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
+| `coworkerd-0.7.1-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-In the release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
-image store (the default on new Docker Engine 29 installations) can show an image manifest or index digest as the
-loaded image ID. Verify the downloaded image archive against `SHA256SUMS`.
-
-The multi-architecture container image (`linux/amd64`, `linux/arm64`) is also published to GitHub Container Registry
-as `ghcr.io/coworkerd/coworkerd:0.7.1` (and `ghcr.io/coworkerd/coworkerd:latest` for the latest release), assembled
-from the same verified release image archives. Pull `ghcr.io/coworkerd/coworkerd:0.7.1` directly when the host can
-reach GHCR, or use the `*-image.tar.gz` archive with `docker load` for offline installations.
+The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.1` in GitHub Container Registry, one index
+for `linux/amd64` and `linux/arm64` (`ghcr.io/coworkerd/coworkerd:latest` is the latest release), and the Compose
+file pulls it. The release workflow assembles it from the image archives it tested and it is pushed when the release
+is published. The release page and `image.index` in the release record give the index digest; name the image
+`ghcr.io/coworkerd/coworkerd@<digest>` to run exactly that image. The record's other `image` fields describe the
+tested image archive of the release workflow run `image.run`.
 
 The package:
 
@@ -81,24 +78,25 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ## 2. Option one: compose, one node (one command)
 
 ```bash
-# 1. Verify, unpack, load the image (amd64 as the example)
-sha256sum -c --ignore-missing SHA256SUMS      # skips the other architecture's lines when you downloaded only one; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
+# 1. Verify and unpack the package (amd64 as the example)
+sha256sum -c --ignore-missing SHA256SUMS      # skips the lines of files you did not download; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
 tar -xzf coworkerd-0.7.1-linux-amd64.tar.gz
-docker load -i coworkerd-0.7.1-linux-amd64-image.tar.gz
 cd coworkerd-0.7.1-linux-amd64/docker
 
-# 2. Start the cluster: the object store, initialization, one node and the control plane; --wait waits until the ingress is ready (usually 10-30 seconds)
+# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.1; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
 ```
 
-To pull the image from GitHub Container Registry instead of downloading and loading `*-image.tar.gz`, pull and tag it
-for the bundled Compose file (which references `coworkerd:0.7.1`):
+**A host that cannot reach the registry.** On a host that can reach `ghcr.io`, pull and save the image for the
+target's architecture; copy the file to the target and load it there before `docker compose up`, which then starts the
+loaded image:
 
 ```bash
-docker pull ghcr.io/coworkerd/coworkerd:0.7.1
-docker tag ghcr.io/coworkerd/coworkerd:0.7.1 coworkerd:0.7.1
+docker pull --platform linux/amd64 ghcr.io/coworkerd/coworkerd:0.7.1
+docker save --platform linux/amd64 -o coworkerd-0.7.1-linux-amd64-image.tar ghcr.io/coworkerd/coworkerd:0.7.1
+docker load -i coworkerd-0.7.1-linux-amd64-image.tar      # on the target host
 ```
 
 The services: `secrets` and `init` run at every start and exit, `storage` is the object store (SeaweedFS 4.48), `node-1` the node and `apiserver` the control plane (the API `cowctl` connects to);
@@ -145,7 +143,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm coworkerd:0.7.1 version` |
+| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.1 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -155,7 +153,7 @@ To change ports, tokens or the project directory, copy `.env.example` to `.env` 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.7.1` | The tag of the image the services start |
+| `COWORKERD_VERSION` | `0.7.1` | The tag of `ghcr.io/coworkerd/coworkerd` the services start |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -177,7 +175,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: coworkerd:${COWORKERD_VERSION:-0.7.1}
+    image: ghcr.io/coworkerd/coworkerd:${COWORKERD_VERSION:-0.7.1}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -1405,7 +1403,7 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   Within `drainTimeoutMs` it waits for calls to finish, closes workerd and publishes outstanding Durable Object writes. A successor can take over each released shard immediately.
   If the lease or time runs out, successors use the normal recovery procedure for unreleased shards. The node writes usage, removes its heartbeat and drain marker, and exits. Its node ID remains reusable.
   A second SIGTERM exits immediately. Compose allows 45 seconds (`stop_grace_period`).
-- **Upgrading nodes** uses the same maintenance procedure. Load the new image, run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
+- **Upgrading nodes** uses the same maintenance procedure. Set `COWORKERD_VERSION` to the new version and pull the image (`docker compose pull node-1`), run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
   Shards can move during the upgrade. This release offers no operator command for protected restart or permanent retirement.
   Keep at least two nodes in membership. Have the front load balancer remove a node when readiness turns 503. Clients should retry `503 SERVER_DRAINING` and connection failures on another node.
 - To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.

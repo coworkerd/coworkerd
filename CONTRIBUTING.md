@@ -17,9 +17,9 @@
 - **Linux binaries, a release package and its image**: `scripts/release.sh <version>` builds `coworkerd`,
   `coworkerd-apiserver` and `coworkerd-launcher` in a Linux toolchain container
   ([scripts/toolchain/](scripts/toolchain/) has setup instructions), calls the same fetch script, and assembles the
-  package and image `coworkerd:<version>` with the verified binaries and allowlist. Use `--kernel-dir DIR`
-  to consume a local release mirror. The toolchain container needs a configured CMake tree, and the release version
-  must match `cli/package.json`. Build each product release archive on a machine of its architecture.
+  package and image `ghcr.io/coworkerd/coworkerd:<version>` with the verified binaries and allowlist. Use
+  `--kernel-dir DIR` to consume a local release mirror. The toolchain container needs a configured CMake tree, and the
+  release version must match `cli/package.json`. Build each product release archive on a machine of its architecture.
 
 ### Building the kernel from source
 
@@ -75,9 +75,18 @@ Each Linux runner builds once with `scripts/release.sh` and the dispatched commi
 the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
 The cluster suite uses the saved image and the packaged `cowctl`. Cases that require test hooks replace
 only the node daemon with `coworkerd-platform-test` in an image derived from the saved image.
-After both architectures pass, the workflow verifies and attaches the six assets and one `SHA256SUMS`
-to a draft for the tested commit. Check the draft and its assets before publishing it. If an upload fails
-after GitHub creates the draft, inspect the draft before retrying.
+After both architectures pass, the workflow verifies the assets and assembles the multi-arch image index from the two
+saved images. It keeps the index's OCI layout as the artifact `image-layout` of the run (90 days), attaches the two
+packages, the two records and one `SHA256SUMS` to a draft for the tested commit, and ends the draft's notes with the
+index digest. Each record names the index digest (`image.index`) and the run (`image.run`); the saved images are not
+release files. Check the draft and its assets before publishing it. If an upload fails after GitHub creates the draft,
+inspect the draft before retrying.
+
+Publishing the draft starts [Publish container image](.github/workflows/publish-image.yml). It takes the layout of
+the run the records name, checks that its only entry is the index the records name and that every blob hashes to its
+digest, and pushes it as it is to `ghcr.io/coworkerd/coworkerd:<version>` (and `latest` for the repository's latest
+release). Publish within the 90 days; after that, the release workflow has to run again. Dispatched with a release tag
+(a draft too) and without `push`, it runs the same checks and pushes nothing.
 
 ## CI and local unit tests
 
@@ -197,7 +206,7 @@ cp build/coworkerd build/coworkerd-apiserver build/coworkerd-launcher build/clus
 cp "$KERNEL_DIR/workerd" "$KERNEL_DIR/coworkerd-threaded" "$KERNEL_DIR"/allowlist/coworkerd-syscalls-*.txt build/cluster/bin/
 cp docker/Dockerfile docker/entrypoint.sh build/cluster/docker/
 export COWORKERD_VERSION=dev COWORKERD_PROJECT=coworkerd-dev
-docker build --build-arg COWORKERD_VERSION="$COWORKERD_VERSION" -t "coworkerd:$COWORKERD_VERSION" \
+docker build --build-arg COWORKERD_VERSION="$COWORKERD_VERSION" -t "ghcr.io/coworkerd/coworkerd:$COWORKERD_VERSION" \
   -f build/cluster/docker/Dockerfile build/cluster
 (cd docker && docker compose --profile cluster up -d --wait)
 ```

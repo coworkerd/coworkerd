@@ -1,7 +1,7 @@
 # The Coworkerd image: the binaries of a release package, nothing compiled here. The build context is an
 # unpacked package (bin/, docker/), as scripts/release.sh builds it:
-#   docker build --platform linux/<arch> --build-arg COWORKERD_VERSION=<version> -t coworkerd:<version> \
-#     -f docker/Dockerfile <package directory>
+#   docker build --platform linux/<arch> --build-arg COWORKERD_VERSION=<version> \
+#     -t ghcr.io/coworkerd/coworkerd:<version> -f docker/Dockerfile <package directory>
 # The base is Debian 13 slim (glibc 2.41, OpenSSL 3), what the binaries are built against; BASE may name the
 # same image under a local tag where the registry cannot be reached.
 ARG BASE=debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f

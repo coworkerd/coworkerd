@@ -16,12 +16,12 @@
 #                                                  docker/ (compose, entry point, Dockerfile, the hello
 #                                                  example), examples/, docs/ (install, quickstart, compat, errors,
 #                                                  databases, durable-objects), INSTALL.md, VERSION, SHA256SUMS
-#   coworkerd-<version>-linux-<arch>-image.tar.gz  the image coworkerd:<version> (`docker load -i`)
+#   coworkerd-<version>-linux-<arch>-image.tar.gz  the image ghcr.io/coworkerd/coworkerd:<version> (`docker load -i`),
+#                                                  not a release file: the release workflow tests it and assembles
+#                                                  the published image index from it
 #   coworkerd-<version>-linux-<arch>.json          what was built from what, with every SHA-256
-# then (re)writes OUT/SHA256SUMS over every asset present and prints the upload command. The other
-# architecture is built the same way on a machine of that architecture (an amd64 Linux machine); its three assets (the
-# package, the image and the record) are copied into OUT, and SHA256SUMS written again over every asset there, before
-# the upload (SHA256SUMS lists only the assets present when it was written).
+# then (re)writes OUT/SHA256SUMS over every asset present. The release workflow
+# (.github/workflows/product-release.yml) runs it on a machine of each architecture and drafts the release from both.
 #
 # Environment:
 #   COWORKERD_BUILD_CONTAINER  the toolchain container (default coworkerd-capacity-linux), running, with this
@@ -280,18 +280,19 @@ PY
 # ---- The image ----------------------------------------------------------------------------------------------
 IMAGE_TAR=""
 IMAGE_ID=""
+TAG="ghcr.io/coworkerd/coworkerd:$VERSION"
 if $IMAGE; then
-  log "building the image coworkerd:$VERSION for linux/$ARCH"
+  log "building the image $TAG for linux/$ARCH"
   base=()
   [[ -n ${COWORKERD_IMAGE_BASE:-} ]] && base=(--build-arg "BASE=$COWORKERD_IMAGE_BASE")
   docker build --platform "linux/$ARCH" ${base[@]+"${base[@]}"} --build-arg "COWORKERD_VERSION=$VERSION" \
-    -t "coworkerd:$VERSION" -f "$STAGE/docker/Dockerfile" "$STAGE" >&2
-  IMAGE_ID=$(docker image inspect "coworkerd:$VERSION" --format '{{.Id}}')
+    -t "$TAG" -f "$STAGE/docker/Dockerfile" "$STAGE" >&2
+  IMAGE_ID=$(docker image inspect "$TAG" --format '{{.Id}}')
   IMAGE_TAR="$OUT/$NAME-image.tar.gz"
-  docker save "coworkerd:$VERSION" | gzip -n -6 >"$IMAGE_TAR.next"
+  docker save "$TAG" | gzip -n -6 >"$IMAGE_TAR.next"
   mv "$IMAGE_TAR.next" "$IMAGE_TAR"
   for binary in coworkerd coworkerd-apiserver; do
-    image_version=$(docker run --rm --entrypoint "$binary" "coworkerd:$VERSION" --version)
+    image_version=$(docker run --rm --entrypoint "$binary" "$TAG" --version)
     if ! grep -Fxq "$binary $VERSION" <<<"$image_version" ||
        ! grep -Fxq "workerd commit $WORKERD_COMMIT" <<<"$image_version"; then
       log "the image's $binary reports unexpected version metadata: $image_version"
@@ -302,10 +303,10 @@ fi
 
 # ---- The record and the sums --------------------------------------------------------------------------------
 python3 - "$OUT" "$NAME" "$ARCH" "$VERSION" "$SOURCE" \
-    "$KERNEL_ARCHIVE" "$BUILD_SECONDS" "$IMAGE_ID" "$IMAGE_TAR" "${COWORKERD_IMAGE_BASE:-}" "$GLIBC" "$ROOT" <<'PY'
+    "$KERNEL_ARCHIVE" "$BUILD_SECONDS" "$TAG" "$IMAGE_ID" "$IMAGE_TAR" "${COWORKERD_IMAGE_BASE:-}" "$GLIBC" "$ROOT" <<'PY'
 import hashlib, json, os, sys
 (out, name, arch, version, source, archive,
- seconds, image_id, image_tar, image_base, glibc, checkout) = sys.argv[1:]
+ seconds, tag, image_id, image_tar, image_base, glibc, checkout) = sys.argv[1:]
 def sha(path):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -335,7 +336,7 @@ record = {
                    "sha256": sha(os.path.join(stage, "bin/coworkerd-syscalls.json"))},
     })(json.load(open(os.path.join(stage, "bin/coworkerd-syscalls.json")))),
     "package": {"file": name + ".tar.gz", "bytes": os.path.getsize(os.path.join(out, name + ".tar.gz")), "sha256": sha(os.path.join(out, name + ".tar.gz"))},
-    "image": None if not image_tar else {"tag": "coworkerd:" + version, "id": image_id, "base": image_base or "Dockerfile default",
+    "image": None if not image_tar else {"tag": tag, "id": image_id, "base": image_base or "Dockerfile default",
                                          "file": os.path.basename(image_tar), "bytes": os.path.getsize(image_tar), "sha256": sha(image_tar)},
     "buildSeconds": int(seconds),
 }
@@ -353,5 +354,3 @@ print(json.dumps(record))
 PY
 log "assets in $OUT:"
 (cd "$OUT" && ls -l coworkerd-"$VERSION"-* SHA256SUMS | sed 's/^/[release]   /' >&2)
-log "upload (once both architectures are in $OUT):"
-log "  gh release create v$VERSION --repo coworkerd/coworkerd --draft --target '$(git -C "$ROOT" rev-parse HEAD)' --title 'Coworkerd $VERSION' --notes-file <notes> $OUT/coworkerd-$VERSION-linux-*.tar.gz $OUT/coworkerd-$VERSION-linux-*.json $OUT/SHA256SUMS"

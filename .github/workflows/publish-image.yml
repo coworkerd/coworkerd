@@ -1,14 +1,29 @@
 name: Publish container image
 
+# The image is not a release file. The release workflow assembles the multi-arch image index from the image archives it
+# tested, keeps the OCI layout as the artifact `image-layout` of its run and writes the run (`image.run`) and the index
+# digest (`image.index`) into the release records. A published release pushes that layout as it is, after checking it
+# against the records. Dispatched without `push`, the same checks run for a draft or a published release and nothing
+# is pushed (a dry run, from any branch); with `push` (default branch only) a published release is pushed.
+
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Published release tag to publish (v<major>.<minor>.<patch>)
+        description: Release tag (v<major>.<minor>.<patch>); a draft only for a dry run
         required: true
         type: string
+      run:
+        description: Release workflow run that keeps the image layout (empty for the run the release records name)
+        required: false
+        type: string
+      push:
+        description: Push to GitHub Container Registry (default branch only); without it, a dry run
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,28 +37,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    if: >-
-      github.repository == 'coworkerd/coworkerd' && (
-        (github.event_name == 'workflow_dispatch' &&
-         github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
-        (github.event_name == 'release' &&
-         !github.event.release.draft &&
-         !github.event.release.prerelease &&
-         startsWith(github.event.release.tag_name, 'v'))
-      )
-    name: Publish multi-arch image to GHCR
+  dry-run:
+    if: github.repository == 'coworkerd/coworkerd' && github.event_name == 'workflow_dispatch' && !inputs.push
+    name: Check the image layout of a release (dry run)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: read
-      packages: write
+      actions: read
+      # Only to see a draft release and download its files: this job writes nothing and cannot push.
+      contents: write
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
-      IMAGE: ghcr.io/coworkerd/coworkerd
+      RELEASE_TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run }}
+      PUSH: false
       IMAGE_SOURCE: https://github.com/coworkerd/coworkerd
     steps:
-      - name: Validate release and resolve tags
+      - &find-release
+        name: Find the release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,8 +63,14 @@ jobs:
             echo "Release tag must match v<major>.<minor>.<patch>: $RELEASE_TAG" >&2
             exit 1
           fi
-          release_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
-          if ! jq -e '.draft == false and .prerelease == false' <<< "$release_json" > /dev/null; then
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -s --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]' > "$RUNNER_TEMP/releases.json"
+          if ! jq -e 'length == 1' "$RUNNER_TEMP/releases.json" > /dev/null; then
+            echo "Expected exactly one release $RELEASE_TAG (a draft is visible to the dry run only)." >&2
+            exit 1
+          fi
+          jq '.[0]' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release.json"
+          if [[ "$PUSH" == true ]] && ! jq -e '.draft == false and .prerelease == false' "$RUNNER_TEMP/release.json" > /dev/null; then
             echo "Release $RELEASE_TAG must be a published non-prerelease release." >&2
             exit 1
           fi
@@ -65,174 +81,139 @@ jobs:
             is_latest=true
           fi
           printf 'version=%s\nis_latest=%s\n' "$version" "$is_latest" >> "$GITHUB_OUTPUT"
-          printf 'Release %s -> %s:%s (latest=%s; repository latest is %s)\n' \
-            "$RELEASE_TAG" "$IMAGE" "$version" "$is_latest" "$latest_tag"
+          printf 'Release %s (draft=%s) -> ghcr.io/coworkerd/coworkerd:%s (latest=%s; repository latest is %s; push=%s)\n' \
+            "$RELEASE_TAG" "$(jq .draft "$RUNNER_TEMP/release.json")" "$version" "$is_latest" "$latest_tag" "$PUSH"
 
-      - name: Download and verify release image archives
+      - &take-layout
+        name: Take the release records and the run's image layout
+        id: take
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/release"
-          mkdir -p "$out"
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --dir "$out" \
-            --pattern SHA256SUMS \
-            --pattern "coworkerd-$VERSION-linux-amd64-image.tar.gz" \
-            --pattern "coworkerd-$VERSION-linux-arm64-image.tar.gz"
-          cd "$out"
+          release="$RUNNER_TEMP/release"
+          mkdir -p "$release"
+          cd "$release"
+          for name in SHA256SUMS "coworkerd-$VERSION-linux-amd64.json" "coworkerd-$VERSION-linux-arm64.json"; do
+            id=$(jq -er --arg name "$name" '[.assets[] | select(.name == $name)]
+              | if length == 1 then .[0].id else error("expected one release file \($name)") end' "$RUNNER_TEMP/release.json")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$name"
+          done
           test -s SHA256SUMS
-          : > IMAGE_SHA256SUMS
+          : > RECORD_SHA256SUMS
           for arch in amd64 arm64; do
-            file="coworkerd-$VERSION-linux-$arch-image.tar.gz"
-            test -s "$file"
-            match=$(awk -v f="$file" 'NF == 2 && $2 == f { print }' SHA256SUMS)
+            record="coworkerd-$VERSION-linux-$arch.json"
+            match=$(awk -v f="$record" 'NF == 2 && $2 == f { print }' SHA256SUMS)
             if [[ -z "$match" || $(wc -l <<< "$match") -ne 1 ]]; then
-              echo "Expected exactly one SHA256SUMS entry for $file" >&2
+              echo "Expected exactly one SHA256SUMS entry for $record" >&2
               exit 1
             fi
-            printf '%s\n' "$match" >> IMAGE_SHA256SUMS
+            printf '%s\n' "$match" >> RECORD_SHA256SUMS
           done
-          sha256sum --check --strict IMAGE_SHA256SUMS
+          sha256sum --check --strict RECORD_SHA256SUMS
 
-      - name: Verify loaded image platforms
+          # Both records name the same run and index. Records of releases before 0.7.2 name neither.
+          named=$(jq -sr --arg version "$VERSION" '
+            if [.[] | [.version, .architecture]] != [[$version, "amd64"], [$version, "arm64"]] then
+              error("the records are not those of \($version) amd64 and arm64")
+            elif (.[0].image | [.run, .index]) != (.[1].image | [.run, .index]) then
+              error("the records name different runs or indexes")
+            else .[0].image | "\(.run // "") \(.index // "")" end
+          ' "coworkerd-$VERSION-linux-amd64.json" "coworkerd-$VERSION-linux-arm64.json")
+          read -r named_run index <<< "$named"
+          run="${RUN_ID:-$named_run}"
+          if [[ ! "$run" =~ ^[0-9]+$ ]]; then
+            echo "The release records name no release workflow run; name one with the run input." >&2
+            exit 1
+          fi
+          layouts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=image-layout" \
+            --jq '[.artifacts[] | select(.expired | not)] | length')
+          if [[ "$layouts" -ne 1 ]]; then
+            echo "Run $run keeps no image layout (artifact image-layout): runs before 0.7.2 have none, and it expires after 90 days." >&2
+            exit 1
+          fi
+          if [[ ! "$index" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "The release records name no image index." >&2
+            exit 1
+          fi
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name image-layout --dir "$RUNNER_TEMP/oci"
+          printf 'run=%s\nindex=%s\n' "$run" "$index" >> "$GITHUB_OUTPUT"
+
+      - &check-layout
+        name: Check the image layout against the release records
         env:
-          VERSION: ${{ steps.release.outputs.version }}
+          RUN_ID: ${{ steps.take.outputs.run }}
+          INDEX: ${{ steps.take.outputs.index }}
         run: |
           set -euo pipefail
-          image="coworkerd:$VERSION"
-          for arch in amd64 arm64; do
-            tarball="$RUNNER_TEMP/release/coworkerd-$VERSION-linux-$arch-image.tar.gz"
-            docker image rm -f "$image" >/dev/null 2>&1 || true
-            docker load -i "$tarball"
-            platform=$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')
-            if [[ "$platform" != "linux/$arch" ]]; then
-              echo "Expected $tarball to contain linux/$arch, got $platform" >&2
-              exit 1
-            fi
-            docker image rm -f "$image" >/dev/null
+          layout="$RUNNER_TEMP/oci"
+          blobs="$layout/blobs/sha256"
+          # The layout's only entry is the index the records name, and the blob of that digest hashes to it.
+          if ! jq -e --arg digest "$INDEX" '.manifests | length == 1
+               and .[0].mediaType == "application/vnd.oci.image.index.v1+json" and .[0].digest == $digest
+             ' "$layout/index.json" > /dev/null; then
+            echo "The layout of run $RUN_ID does not hold exactly the index $INDEX the release records name." >&2
+            exit 1
+          fi
+          index_blob="$blobs/${INDEX#sha256:}"
+          if [[ "sha256:$(sha256sum "$index_blob" | cut -d' ' -f1)" != "$INDEX" ]]; then
+            echo "The index blob of run $RUN_ID does not hash to $INDEX." >&2
+            exit 1
+          fi
+          if ! jq -e --arg source "$IMAGE_SOURCE" '
+              .mediaType == "application/vnd.oci.image.index.v1+json"
+              and .annotations["org.opencontainers.image.source"] == $source
+              and ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort) == ["linux/amd64", "linux/arm64"]
+            ' "$index_blob" > /dev/null; then
+            echo "The index $INDEX is not the linux/amd64 and linux/arm64 index of $IMAGE_SOURCE." >&2
+            exit 1
+          fi
+          # Every manifest, configuration and layer the index names is in the layout, and every blob hashes to its name.
+          jq -r '.manifests[].digest' "$index_blob" | while read -r manifest; do
+            test -s "$blobs/${manifest#sha256:}" || { echo "The layout of run $RUN_ID lacks $manifest" >&2; exit 1; }
+            jq -r '.config.digest, .layers[].digest' "$blobs/${manifest#sha256:}" | while read -r digest; do
+              test -s "$blobs/${digest#sha256:}" || { echo "The layout of run $RUN_ID lacks $digest" >&2; exit 1; }
+            done
           done
+          (cd "$blobs" && for blob in *; do printf '%s  %s\n' "$blob" "$blob"; done) > "$RUNNER_TEMP/BLOB_SHA256SUMS"
+          (cd "$blobs" && sha256sum --check --strict "$RUNNER_TEMP/BLOB_SHA256SUMS")
+          printf 'Checked the image layout of run %s: index `%s`, as the release records name.\n' "$RUN_ID" "$INDEX" \
+            >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Assemble multi-arch OCI image index
-        id: oci
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/work"
-          oci_dir="$RUNNER_TEMP/oci"
-          policy="$RUNNER_TEMP/skopeo-policy.json"
-          registries="$RUNNER_TEMP/registries.conf"
-          mkdir -p "$work" "$oci_dir"
-          : > "$registries"
-          cat > "$policy" <<'JSON'
-          {
-            "default": [{"type": "reject"}],
-            "transports": {
-              "docker-archive": {"": [{"type": "insecureAcceptAnything"}]},
-              "oci": {"": [{"type": "insecureAcceptAnything"}]}
-            }
-          }
-          JSON
-          for arch in amd64 arm64; do
-            tarball="$RUNNER_TEMP/release/coworkerd-$VERSION-linux-$arch-image.tar.gz"
-            gzip -dc "$tarball" > "$work/$arch.tar"
-            CONTAINERS_REGISTRIES_CONF="$registries" \
-              skopeo --policy "$policy" copy --format oci \
-                "docker-archive:$work/$arch.tar" "oci:$oci_dir:$arch"
-            rm -f "$work/$arch.tar"
-          done
-          index_digest=$(python3 - "$oci_dir" <<'PY'
-          import hashlib
-          import json
-          import os
-          import sys
-          from pathlib import Path
-
-          oci_dir = Path(sys.argv[1])
-          source = os.environ["IMAGE_SOURCE"]
-          index_path = oci_dir / "index.json"
-          raw_index = json.loads(index_path.read_text(encoding="utf-8"))
-          entries = raw_index.get("manifests", [])
-          if len(entries) != 2:
-              raise SystemExit(f"Expected 2 manifests in {index_path}, found {len(entries)}")
-
-          by_ref = {
-              entry.get("annotations", {}).get("org.opencontainers.image.ref.name"): entry
-              for entry in entries
-          }
-          manifests = []
-          for arch in ("amd64", "arm64"):
-              entry = by_ref.get(arch)
-              if not entry:
-                  raise SystemExit(f"Missing {arch} manifest in {index_path}")
-              if entry.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
-                  raise SystemExit(f"Unexpected mediaType for {arch}: {entry.get('mediaType')}")
-              digest = entry["digest"]
-              if not digest.startswith("sha256:"):
-                  raise SystemExit(f"Unexpected manifest digest for {arch}: {digest}")
-              manifest_hex = digest.removeprefix("sha256:")
-              manifest_bytes = (oci_dir / "blobs" / "sha256" / manifest_hex).read_bytes()
-              if hashlib.sha256(manifest_bytes).hexdigest() != manifest_hex:
-                  raise SystemExit(f"Manifest blob digest mismatch for {arch}")
-              manifest = json.loads(manifest_bytes)
-              config_digest = manifest["config"]["digest"]
-              if not config_digest.startswith("sha256:"):
-                  raise SystemExit(f"Unexpected config digest for {arch}: {config_digest}")
-              config_hex = config_digest.removeprefix("sha256:")
-              config_bytes = (oci_dir / "blobs" / "sha256" / config_hex).read_bytes()
-              if hashlib.sha256(config_bytes).hexdigest() != config_hex:
-                  raise SystemExit(f"Config blob digest mismatch for {arch}")
-              config = json.loads(config_bytes)
-              if (config.get("os"), config.get("architecture")) != ("linux", arch):
-                  raise SystemExit(
-                      f"Config platform mismatch for {arch}: {config.get('os')}/{config.get('architecture')}"
-                  )
-              platform = {"architecture": arch, "os": "linux"}
-              if config.get("variant"):
-                  platform["variant"] = config["variant"]
-              manifests.append({
-                  "mediaType": entry["mediaType"],
-                  "digest": digest,
-                  "size": len(manifest_bytes),
-                  "platform": platform,
-              })
-
-          image_index = {
-              "schemaVersion": 2,
-              "mediaType": "application/vnd.oci.image.index.v1+json",
-              "manifests": manifests,
-              "annotations": {
-                  "org.opencontainers.image.source": source,
-              },
-          }
-          index_bytes = json.dumps(image_index, separators=(",", ":")).encode("utf-8")
-          index_hex = hashlib.sha256(index_bytes).hexdigest()
-          index_digest = f"sha256:{index_hex}"
-          (oci_dir / "blobs" / "sha256" / index_hex).write_bytes(index_bytes)
-          top_index = {
-              "schemaVersion": 2,
-              "manifests": [{
-                  "mediaType": "application/vnd.oci.image.index.v1+json",
-                  "digest": index_digest,
-                  "size": len(index_bytes),
-              }],
-          }
-          index_path.write_text(json.dumps(top_index, indent=2) + "\n", encoding="utf-8")
-          print(index_digest)
-          PY
-          )
-          printf 'digest=%s\n' "$index_digest" >> "$GITHUB_OUTPUT"
-          printf 'Assembled OCI image index %s\n' "$index_digest"
-
+  publish:
+    if: >-
+      github.repository == 'coworkerd/coworkerd' && (
+        (github.event_name == 'workflow_dispatch' && inputs.push &&
+         github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+        (github.event_name == 'release' &&
+         !github.event.release.draft &&
+         !github.event.release.prerelease &&
+         startsWith(github.event.release.tag_name, 'v'))
+      )
+    name: Publish multi-arch image to GHCR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+      RUN_ID: ${{ inputs.run }}
+      PUSH: true
+      IMAGE: ghcr.io/coworkerd/coworkerd
+      IMAGE_SOURCE: https://github.com/coworkerd/coworkerd
+    steps:
+      - *find-release
+      - *take-layout
+      - *check-layout
       - name: Push multi-arch image to GHCR and verify
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release.outputs.version }}
           IS_LATEST: ${{ steps.release.outputs.is_latest }}
-          INDEX_DIGEST: ${{ steps.oci.outputs.digest }}
+          INDEX_DIGEST: ${{ steps.take.outputs.index }}
         run: |
           set -euo pipefail
           oci_dir="$RUNNER_TEMP/oci"
@@ -240,7 +221,17 @@ jobs:
           registries="$RUNNER_TEMP/registries.conf"
           authfile="$RUNNER_TEMP/auth.json"
           work="$RUNNER_TEMP/work"
+          mkdir -p "$work"
           trap 'rm -f "$authfile"' EXIT
+          : > "$registries"
+          cat > "$policy" <<'JSON'
+          {
+            "default": [{"type": "reject"}],
+            "transports": {
+              "oci": {"": [{"type": "insecureAcceptAnything"}]}
+            }
+          }
+          JSON
 
           export CONTAINERS_REGISTRIES_CONF="$registries"
           skopeo login --authfile "$authfile" \
@@ -262,10 +253,5 @@ jobs:
               echo "Pushed digest mismatch for $ref: expected $INDEX_DIGEST, got $pushed_digest" >&2
               exit 1
             fi
-            jq -e --arg source "$IMAGE_SOURCE" '
-              .mediaType == "application/vnd.oci.image.index.v1+json"
-              and .annotations["org.opencontainers.image.source"] == $source
-              and ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort) == ["linux/amd64", "linux/arm64"]
-            ' "$work/pushed-$tag.json" > /dev/null
             printf 'Published `%s` (`%s`).\n' "$ref" "$pushed_digest" >> "$GITHUB_STEP_SUMMARY"
           done

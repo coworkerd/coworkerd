@@ -13,8 +13,8 @@ a Worker's full name is `tenant/Worker`, so two tenants can each have a Worker c
 - **Docker Engine 28 or newer** and the Docker Compose plugin (Docker Desktop on the Mac has both; on Linux take a Compose that supports volume `subpath` and the healthcheck's `start_interval`, which the compose file uses; this page was run with Docker 29.2 and Compose 5.1);
 - **Node.js 22.5 or newer** (`node --version`): the wrangler that `cowctl deploy` runs requires Node.js 22, and `cowctl`'s adapter uses `path.matchesGlob`, which Node.js has since 22.5;
 - `curl`;
-- your architecture's two files from [release v0.7.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.1) and the checksums: `coworkerd-0.7.1-linux-<arch>.tar.gz`, `coworkerd-0.7.1-linux-<arch>-image.tar.gz`,
-  `SHA256SUMS`. A Mac (Apple silicon) uses `arm64`; most Linux servers use `amd64`.
+- your architecture's package from [release v0.7.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.1) and the checksums: `coworkerd-0.7.1-linux-<arch>.tar.gz`,
+  `SHA256SUMS`. A Mac (Apple silicon) uses `arm64`; most Linux servers use `amd64`. The image, `ghcr.io/coworkerd/coworkerd:0.7.1`, is pulled by the first `docker compose up`.
 
 ## 1. Start the cluster (well under a minute)
 
@@ -23,7 +23,6 @@ The commands below use the ARM64 package. For AMD64, replace `arm64` with `amd64
 ```bash
 shasum -a 256 -c --ignore-missing SHA256SUMS
 tar -xzf coworkerd-0.7.1-linux-arm64.tar.gz
-docker load -i coworkerd-0.7.1-linux-arm64-image.tar.gz
 cd coworkerd-0.7.1-linux-arm64
 export COWORKERD_PACKAGE="$PWD" PATH="$PWD/bin:$PATH"
 (cd docker && docker compose up -d --wait)
