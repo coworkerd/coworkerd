@@ -119,7 +119,28 @@ TermChecks NodeClaim::checks(NamespaceRevocations::Proof held) const {
   result.waitToDispatch = waitToDispatch;
   result.afterCreate = afterCreate;
   result.sending = sending;
+  result.dispatched = dispatched;
   return result;
+}
+
+kj::Promise<void> NodeGrant::receipt(const TermRecord& term, bool install) const {
+  KJ_REQUIRE(live() && term.shard == shard, "expired receipt scope");
+  OwnerIndexJob job{local, node->peers.ticket(local), record, term, {}, node->peers.bucket().format,
+      install ? OwnerIndexJob::PROPOSE : OwnerIndexJob::DISCARD};
+  co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(job)));
+  KJ_REQUIRE(live(), "lost registration during receipt sync");
+}
+
+kj::Promise<std::vector<TermRecord>> NodeGrant::proposals() const {
+  KJ_REQUIRE(live(), "expired receipt scope");
+  OwnerIndexJob job{local, node->peers.ticket(local), record, {}, {}, node->peers.bucket().format,
+      OwnerIndexJob::RECEIPTS, shard};
+  auto reply = co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(job)));
+  KJ_REQUIRE(live(), "lost registration during receipt scan");
+  std::vector<TermRecord> result;
+  for (const auto& receipt: reply->receipts) if (receipt.proposed) result.push_back(receipt.term);
+  std::ranges::sort(result, {}, &TermRecord::number);
+  co_return result;
 }
 
 kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim, NodeFinish transport,
@@ -134,6 +155,14 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
   auto current = [this, &proposal, fenced = claim.checks().fenced] {
     return live() && canAcquire(proposal) && !stopped(proposal) && !fenced(proposal);
   };
+  // An idempotent call for the installed winner does not make a new
+  // proposal or publish another locator. Recheck it like any owner read.
+  if (node->heldTerm(shard) == proposal.number) {
+    Takeover result{Takeover::SUPERSEDED, proposal.number, 0, 0, 0, {}, local.nodeEpoch};
+    if (current() && co_await currentOwner(proposal) && current() && node->heldTerm(shard) == proposal.number)
+      result.status = Takeover::OPEN;
+    co_return result;
+  }
   auto& bucket = node->peers.bucket();
   if (node->lookup) {
     transport.resolve = [this](const std::string& id) { return node->port.dataPeer(id); };
@@ -171,6 +200,9 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     return live() && (!operation || operation()) && !stopped(proposal) && !fenced(proposal);
   };
   KJ_REQUIRE(claim.revocations == node->revocations, "foreign alarm registry");
+  checks.rememberValidator = [registry = node->revocations, proof = claim.candidate](std::string_view validator) {
+    return registry->confirmValidator(proof, validator);
+  };
   checks.confirmLocator = [this, &proposal, current, registry = node->revocations,
       observe = claim.beforeLocator, displaced = std::move(displaced)](AlarmLocator clue)
       -> kj::Promise<AlarmLocator> {
@@ -184,18 +216,14 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
         state::formatOnlyBody(format), current, record.shards);
     auto winner = [&](Shard scope, Term term) -> kj::Promise<std::optional<TermOwner>> {
       KJ_REQUIRE(source.stillOwner(scope, term), "expired locator owner");
-      auto value = co_await objects.get(key(EpochKey{scope, term.number, EpochKey::TERM}));
+      auto value = co_await objects.get(key(TermKey{scope, term.number, TermKey::TERM}));
       KJ_REQUIRE(source.stillOwner(scope, term) && value.status == 200 &&
           value.bytes == encodeTerm(proposal, format), "unverified locator owner");
       co_return TermOwner{proposal.owner.nodeId, proposal.owner.nodeEpoch};
     };
     KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, winner),
         "failed to confirm winning locator");
-    if (proposal.partners.empty()) {
-      OwnerIndexJob start{local, node->peers.ticket(local), record, proposal, {}, format, true};
-      co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(start)));
-      KJ_REQUIRE(current(), "lost candidate before OPEN");
-    }
+    KJ_REQUIRE(co_await currentOwner(proposal) && current(), "lost candidate during locator publication");
     co_return clue;
   };
 }
@@ -209,18 +237,18 @@ struct ProcessPin {
   std::shared_ptr<std::atomic<bool>> served = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<LocalDatabase> slot;
   std::shared_ptr<const WriterOpening> opening;
-  std::function<kj::Promise<uint64_t>()> drain;
+  std::function<kj::Promise<uint64_t>(bool)> drain;
   std::function<void()> forget;
   std::optional<uint64_t> result;
   bool busy = false;
 
-  kj::Promise<uint64_t> finish() {
+  kj::Promise<uint64_t> finish(bool continuing = false) {
     if (result) co_return *result;
     KJ_REQUIRE(!busy && served->load() && bool(owner), "writer not ready for retirement");
     admission.reset();
     busy = true;
     KJ_DEFER(busy = false);
-    result = co_await drain();
+    result = co_await drain(continuing);
     forget();
     owner.reset();
     co_return *result;
@@ -271,7 +299,7 @@ struct OpenedShard {
     }
   }
 
-  kj::Promise<void> drainOwners() {
+  kj::Promise<void> drainOwners(bool continuing = false) {
     KJ_REQUIRE(draining, "owner drain before fence");
     // No new owner or eviction can complete once the fence is set.
     // Keep each pin alive even if its installation is cancelled.
@@ -279,7 +307,7 @@ struct OpenedShard {
       auto it = writers.begin();
       auto key = it->first;
       auto pin = it->second;
-      co_await pin->finish();
+      co_await pin->finish(continuing);
       writers.erase(key);
     }
     for (auto& [_, link]: owners) {
@@ -431,12 +459,8 @@ kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) 
   auto slot = std::make_shared<FirstRoot>(held, db);
   auto measured = co_await measureDatabase({db, term, 4096, slot, {}, {}});
   auto admitted = [&] { return current() && held->cuts.answeredCut(db) == measured.cut; };
-  auto store = terms({.live = admitted});
   auto confirm = [&]() -> kj::Promise<void> {
-    KJ_REQUIRE(admitted() && !co_await store.declaredLost(local.nodeId) &&
-        co_await store.start(shard, term.number) == Start::OPEN &&
-        !(co_await store.release(shard, term.number)) &&
-        co_await store.latest(shard) == held->winner && co_await restore->confirm() && admitted(),
+    KJ_REQUIRE(admitted() && co_await currentOwner(held->winner) && co_await restore->confirm() && admitted(),
         "restore term or reservation changed");
   };
   auto release = [&]() -> kj::Promise<void> {
@@ -444,19 +468,12 @@ kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) 
     // admitted under this grant. Fence before sending the release.
     co_await confirm();
     KJ_REQUIRE(admitted() && held->writers.empty() && held->owners.empty());
-    auto name = key(EpochKey{shard, term.number, EpochKey::RELEASED});
-    auto bytes = encodeRelease({shard, term.number, local}, node->peers.bucket().format);
+    auto& dispatch = node->ending[{shard.namespaceId, shard.number}];
     node->fenceOpening(shard, term.number);
-    KJ_REQUIRE(live(), "lost owner before restore release");
-    try {
-      auto result = co_await objects.createOnce(name, bytes);
-      requireStorage(result.created || result.status == 409 || result.status == 412,
-          "restore release refused");
-    } catch (const kj::Exception& e) {
-      if (!isWriteOutcomeUnknown(e)) throw;
-    }
-    auto result = co_await objects.get(name);
-    requireStorage(result.status == 200 && result.bytes == bytes, "restore release unconfirmed");
+    auto store = terms({});
+    auto tip = co_await store.endTerm(held->winner, EndMark::RELEASED, dispatch, true);
+    EndMark expected{shard, term.number, local, EndMark::RELEASED};
+    KJ_REQUIRE(!tip.damaged && tip.end == expected, "restore release unconfirmed");
   };
   std::shared_ptr<RestoreDestination> destination;
   auto open = [&](RestoreCall call, RestoreIO::Reservation reservation) {
@@ -742,6 +759,13 @@ DataState NodeControl::dataState() const {
         if (auto row = binding->snapshot()) state.open.push_back(std::move(*row));
       }
     }
+    auto affected = [&](ShardWaitTracker::Chain problem) {
+      auto rows = waits->affected(problem);
+      std::erase_if(rows, [&](auto& shard) { return revocations->isNamespaceDeleted(shard.namespaceId); });
+      return rows;
+    };
+    state.damaged = affected(ShardWaitTracker::Chain::DAMAGED);
+    state.exhausted = affected(ShardWaitTracker::Chain::EXHAUSTED);
     state.waiting = waits->allWaiting();
     std::erase_if(state.waiting, [&](auto& row) {
       return revocations->isRevoked(row.shard, {WRITE_GENERATION, row.candidate});
@@ -756,6 +780,11 @@ bool NodeControl::rotate(uint64_t epoch) {
   if (waits) {
     if (epoch) waits->beginLocalEpoch(epoch);
     else waits->expireLocalEpoch(prior);
+  } else if (epoch && routes && routes->departure && routes->departure->recovered()) {
+    // A cold route can refuse a damaged or exhausted chain before
+    // selecting an owner. Observe that first listing even on a node
+    // that has never attempted a takeover.
+    waits = std::make_shared<ShardWaitTracker>(*routes->departure, epoch);
   }
   releaseOpenings();
   return true;
@@ -773,12 +802,16 @@ bool NodeGrant::canAcquire(const TermRecord& proposal) const {
   return it == node->openings.end() || (!it->second->draining && it->second->winner == proposal);
 }
 
-bool NodeGrant::stopped(const TermRecord& proposal) const {
+bool NodeGrant::stopped(const TermRecord& proposal, Purpose purpose) const {
   auto it = node->openings.find({shard.namespaceId, shard.number});
+  if (purpose == Purpose::PUBLISH) {
+    auto end = node->ending.find({shard.namespaceId, shard.number});
+    if (end != node->ending.end() && end->second.pending) return true;
+  }
   if (it == node->openings.end()) return false;
   const auto& held = *it->second;
   return proposal.number < held.term.number ||
-      (proposal.number == held.term.number && (held.draining || proposal != held.winner));
+      (proposal.number == held.term.number && ((held.draining && purpose == Purpose::SERVE) || proposal != held.winner));
 }
 
 std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
@@ -842,7 +875,7 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         // confirmations. Keep the lease and answered cuts for publication.
         held->stopOwners();
       }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); },
-          [this] { return held->drainOwners(); }),
+          [this] { return held->drainOwners(true); }),
       coverage(original.shard, grant->record.shards, original.owner,
           [this](const TermRecord& old) { return !active() || store().fenced(old); },
           [this](const TermRecord&) {
@@ -852,6 +885,10 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
             if (growth.state == PartnerGrowth::INVALID_POLICY) return PartnerBlocker::POLICY;
             return PartnerBlocker::ELIGIBILITY;
           }) {}
+
+bool NodePartners::switching() const {
+  return (changing || held->draining) && active();
+}
 
 bool NodePartners::active() const {
   auto& owners = grant->node->openings;
@@ -897,13 +934,22 @@ void NodePartners::stepBack() {
   if (active()) grant->release(held->term);
 }
 
+kj::Promise<void> NodeGrant::quiesceWriters(const TermRecord& term) {
+  KJ_REQUIRE(live() && term.owner == local && term.shard == shard);
+  return node->port.quiesceWriters(std::make_shared<const TermRecord>(term));
+}
+
 kj::Promise<Takeover> NodePartners::change() {
   KJ_REQUIRE(active() && !changing && pending.has_value(), "missing or overlapping partner proposal");
   changing = true;
   KJ_DEFER(changing = false);
+  if (!held->draining && !held->writers.empty()) {
+    co_await grant->quiesceWriters(original);
+    KJ_REQUIRE(active(), "lost owner before partner change");
+  }
   auto terms = store();
   terms.observeChange({original, pending->next, dispatch, [this] { stepBack(); }});
-  co_await terms.replayChange([this] { return transition.recheckHandover(); });
+  co_await terms.replayChange();
   auto result = co_await transition.change(terms, *pending);
   if (result.status != Takeover::OPEN) {
     if (result.status == Takeover::NAMESPACE_GONE) stepBack();
@@ -1047,11 +1093,7 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
       handle->database.object == db.object && handle->database.number > db.number &&
       handle->binding && handle->binding->parent == db.number &&
       record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
-  auto store = terms({.live = current});
-  co_await store.checkMarker();
-  KJ_REQUIRE(co_await store.active(shard) && co_await store.start(shard, term.number) == Start::OPEN &&
-      !co_await store.release(shard, term.number) && co_await store.latest(shard) == held->winner &&
-      current(), "expired facet owner");
+  KJ_REQUIRE(co_await currentOwner(held->winner) && current(), "expired facet owner");
   FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), current);
   auto number = co_await registry.resolve(*handle->binding, FacetAccess::LOOKUP);
   KJ_REQUIRE(number == handle->database && current(), "changed facet registration");
@@ -1204,11 +1246,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
         node->dispatch.alarm(*owner, shard, term, db.object, record.tenantId);
   };
   auto latest = [&](Term expected) -> kj::Promise<bool> {
-    if (expected != term || !alive() || !co_await termsStore.active(shard)) co_return false;
-    if (co_await termsStore.declaredLost(local.nodeId)) co_return false;
-    if (co_await termsStore.start(shard, term.number) != Start::OPEN ||
-        co_await termsStore.release(shard, term.number) ||
-        co_await termsStore.latest(shard) != held->winner) co_return false;
+    if (expected != term || !alive() || !co_await currentOwner(held->winner)) co_return false;
     if (restore) co_return co_await restore->confirm() && admitted();
     auto resolved = co_await node->dispatch.resolve(shard.namespaceId);
     auto current = std::get_if<catalog::NamespaceOwner>(&resolved);
@@ -1265,10 +1303,10 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   }
   auto handoff = Handoff::SAME_PROCESS;
   if (held->returningFrom && !held->cuts.answeredCut(db) && !needsLocalSize(db)) {
-    auto& prior = held->winner.previousOwner;
-    KJ_REQUIRE(prior.has_value() && prior->nodeId == local.nodeId && prior->nodeEpoch < local.nodeEpoch &&
-        *held->returningFrom == held->winner.previousTerm);
-    co_await privateImage.restore({node->peers.bucket(), *prior, {WRITE_GENERATION, *held->returningFrom}});
+    auto prior = co_await termsStore.record(shard, *held->returningFrom);
+    KJ_REQUIRE(prior.owner.nodeId == local.nodeId && prior.owner.nodeEpoch < local.nodeEpoch &&
+        prior.number + 1 == held->winner.number);
+    co_await privateImage.restore({node->peers.bucket(), prior.owner, {WRITE_GENERATION, prior.number}});
     handoff = Handoff::PROCESS_RESTART;
   }
   auto position = co_await data::openDatabase(store, privateImage, db, term, handoff,
@@ -1383,12 +1421,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     }
     hooks.latest = [access, held, term, authorized](Term target) -> kj::Promise<bool> {
       if (target != term || !authorized()) co_return false;
-      auto store = access->terms({.live = authorized});
-      auto& shard = access->shard;
-      if (!co_await store.active(shard) || co_await store.declaredLost(access->local.nodeId)) co_return false;
-      if (co_await store.start(shard, term.number) != Start::OPEN ||
-          co_await store.release(shard, term.number)) co_return false;
-      co_return co_await store.latest(shard) == held->winner && authorized();
+      co_return co_await access->currentOwner(held->winner, Purpose::PUBLISH) && authorized();
     };
     auto storage = std::make_shared<OwnerStorage>(OwnerStorage{std::move(local), std::move(io),
         std::move(budget), nullptr});
@@ -1468,7 +1501,9 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
         {node->peers.bucket(), local, node->peers.ticket(local)}, record, held->winner, *cut, staged,
         {window->begin(), window->end()}, *request.process, node->revocations, node->uploads,
         pin->owner, pin->admission, pin->served, node->quotas->bind(owner->tenant, record.tenantId)});
-    pin->drain = [&port = node->port, input = pin->opening] { return port.drainWriter(input); };
+    pin->drain = [&port = node->port, input = pin->opening](bool continuing) {
+      return port.drainWriter(input, continuing);
+    };
     pin->forget = [&port = node->port, input = pin->opening] { port.forgetWriter(input); };
     KJ_REQUIRE(held->writers.emplace(key, pin).second, "duplicate process writer");
     co_await node->port.installWriter(pin->opening);

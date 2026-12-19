@@ -535,16 +535,61 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   auto shard = shardOf(root.object.objectId, space.shards);
   auto ticket = std::make_shared<const Member>(Member{"owner", 1});
   TermRecord old{{space.namespaceId, shard}, 1, *ticket, "original",
-      std::string(32, 'a'), "first", 1, {}, 0, {}, 0};
-  OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, true};
+      std::string(32, 'a'), {}, 0};
+  OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, OwnerIndexJob::PROPOSE};
   auto start = [&] { OwnerIndexReply::run(path, job); };
   auto freeze = [&] {
     auto read = job;
-    read.begin = false;
+    read.action = OwnerIndexJob::INDEX;
     return OwnerIndexReply::run(path, read).index->page(old, 0);
   };
   reject([&] { freeze(); });
+  // An idle partnered term has neither a solo receipt nor a writer
+  // journal. The process that settled its own inventory may release it.
+  auto idle = job;
+  idle.action = OwnerIndexJob::INDEX;
+  idle.previous.partners = {"other"};
+  idle.previous.confirmations = 1;
+  reject([&] { idle.afterDepartureFreeze("other-process"); });
+  idle.afterDepartureFreeze("original");
+  auto idlePage = OwnerIndexReply::run(path, idle).index->page(idle.previous, 0);
+  expect(idlePage.total == 0, "idle maintenance required a journal");
+  auto liveIdle = idle;
+  idle.owner.nodeEpoch++;
+  idle.afterDepartureFreeze("new-process");
+  reject([&] { OwnerIndexReply::run(path, idle); });
+  job.frozenHere = true;
+  expect(freeze().total == 0, "fenced live process required an earlier registration's receipt");
+  job.frozenHere = false;
+  auto receipts = [&] {
+    auto scan = job;
+    scan.action = OwnerIndexJob::RECEIPTS;
+    scan.scope = old.shard;
+    return OwnerIndexReply::run(path, scan).receipts;
+  };
+  auto discard = [&] {
+    auto drop = job;
+    drop.action = OwnerIndexJob::DISCARD;
+    OwnerIndexReply::run(path, drop);
+  };
+  expect(receipts().empty(), "unexpected proposal");
   start();
+  OwnerInventory::reclaimNamespace(path, std::string(64, 'f'), DeletionBasis::NAMESPACE);
+  expect(receipts().size() == 1, "unrelated deletion discarded proposal");
+  OwnerInventory::reclaimNamespace(path, space.namespaceId, DeletionBasis::REGISTRATION_GONE);
+  expect(receipts().empty(), "proposal survived removal of its registration");
+  start();
+  start();
+  expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "missing state-0 receipt");
+  job.previous.nonce[0] = 'e';
+  reject(discard);
+  job.previous = old;
+  discard();
+  discard();
+  expect(receipts().empty(), "stale receipt after refusal");
+  auto released = OwnerIndexReply::run(path, liveIdle).index->page(liveIdle.previous, 0);
+  expect(released.total == 0, "missing owner journal blocked maintenance");
+  reject([&] { OwnerIndexReply::run(path, idle); });
   start();
   expect(freeze().total == 0, "unwritten winner owed data");
   job.previous.nonce = std::string(32, 'b');
@@ -555,8 +600,15 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   job.owner = *newer;
   job.registration = newer;
   reject([&] { start(); });
+  expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "lost receipt at re-registration");
+  discard();
+  expect(receipts().empty(), "did not clear displaced receipt after restart");
+  job.frozenHere = true;
+  reject([&] { freeze(); });  // No same-epoch exemption on return.
+  job.frozenHere = false;
   job.owner = *ticket;
   job.registration = ticket;
+  start();
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
   Term first{WRITE_GENERATION, 1};
   File cut{File::CUT, 1, 1, first};
@@ -564,6 +616,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   OwnerFiles owner(*dir, root, first, shard);
   owner.prepare(space, cut, std::get<VerifiedHistory>(VerifiedHistory::resolve(root, names, {})));
   expect(freeze().total == 0, "preparation counted as a commit");
+  expect(receipts() == std::vector<OwnerReceipt>{{old, false}}, "unconsumed admission proof");
+  reject(discard);
+  reject(start);
   // Stop just after the first journal replacement for another database
   // on this shard. Recovery must still see the first database's commit.
   owner.append({root, shard, first, 1, 0, 1, {0, 512, std::string(536, 'a')}});
@@ -605,13 +660,15 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
 
   // A lost initial reply cannot reinstall an empty-term certificate
   // after the last evidence of an opened database has gone missing.
-  start();
+  reject(start);
   for (auto& name: dir->listNames()) {
     if (std::string_view(name.begin(), name.size()).ends_with(".recovery")) {
       dir->remove(kj::Path::parse(name));
     }
   }
   reject([&] { freeze(); });
+  job.frozenHere = true;
+  reject([&] { freeze(); });  // A consumed receipt contradicts the empty directory.
 }
 
 void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) {
@@ -717,7 +774,7 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
   journal.settle(5, DeletionBasis::FACET);
   OwnerFiles files(*dir, facet, term, shard);
   TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
-      std::string(32, 'c'), "restart", 1, {}, 0, {}, 0};
+      std::string(32, 'c'), {}, 0};
   auto ticket = std::make_shared<const Member>(Member{"owner", 2});
   OwnerIndexJob job{*ticket, ticket, space, old, {}};
   for (unsigned boot = 0; boot < 3; ++boot) {
@@ -829,7 +886,7 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
   TermRecord previous{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
-      std::string(32, 'a'), "restart", 1, {}, 0, {}, 0};
+      std::string(32, 'a'), {}, 0};
   auto ticket = std::make_shared<const Member>(previous.owner);
   auto capture = [&] { return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}); };
   reject([&] { capture(); });
@@ -958,7 +1015,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
   TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
-      std::string(32, 'c'), "restart", 1, {}, 0, {}, 0};
+      std::string(32, 'c'), {}, 0};
   // The root owes a publication. All but one of its facets were evicted
   // after publication. Close the last one with an independent position.
   RecoveryJournal rootJournal(*dir, root, term);

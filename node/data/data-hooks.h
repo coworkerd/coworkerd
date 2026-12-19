@@ -88,6 +88,8 @@ struct NodeControl {
   RetirementView retirements = {};
   std::shared_ptr<ShardWaitTracker> waits = {};
   std::shared_ptr<WriterQuotas> quotas = {};
+  // Survives rotation of the registration and all short-lived grants.
+  std::map<std::pair<std::string, uint32_t>, EndDispatch> ending = {};
   void beginTakeover(const Member&);
   DataState dataState() const;
   bool rotate(uint64_t epoch);

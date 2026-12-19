@@ -81,6 +81,11 @@ public:
   uint64_t position() const { return through; }
   uint64_t pendingBytes() const { return writes.committedBytes(); }
 
+  // Move the verification state of the same SQLite open to a newly
+  // registered ledger. Never reset frame, request or proposal numbers.
+  static kj::Own<WriterFrames> continueOpen(WriterFrames& old, NodeImage& next,
+      OwnerWrites&, SizeHistory&, ObjectSize&, OwnerLog&);
+
   // Only after ordered CLOSE. A ledger that has seen even a refused
   // proposal belongs to that open and must follow the full drain path.
   bool retireReadOnly() {

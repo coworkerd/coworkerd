@@ -20,6 +20,8 @@
 #include "state/inventory-requests.h"
 #include "state/namespace-requests.h"
 #include "state/record-json.h"
+#include "state/term-chain.h"
+#include "state/fresh-bucket.h"
 #include "state/restore-requests.h"
 #include "state/tenant-patch.h"
 #include "state/usage-response.h"
@@ -1081,39 +1083,30 @@ private:
     co_return co_await sendJson(response, 200, only ? out : out + "]}");
   }
 
-  // The hint can be rewritten later. Read the acquisition time from the term
-  // named by this particular hint, even when a newer term exists.
-  kj::Promise<std::optional<uint64_t>> shardAcquiredAt(const std::string& namespaceId, const std::string& shard,
-      const std::string& epoch, const std::string& nodeId, const std::string& nodeEpoch) {
-    uint64_t term;
-    auto end = epoch.data() + epoch.size();
-    auto parsed = std::from_chars(epoch.data(), end, term);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || epoch.front() == '0' || nodeEpoch.empty())
-      co_return std::nullopt;
-    try {
-      auto answer = co_await storage.get(std::format("do/{}/shards/{}/epochs/{:016x}", namespaceId, shard, term));
-      if (answer.status != 200) co_return std::nullopt;
-      capnp::MallocMessageBuilder message;
-      auto value = message.initRoot<capnp::JsonValue>();
-      auto tokens = coworkerd::state::decodeRecordJson(answer.bytes, value);
-      if (!tokens) co_return std::nullopt;
-      auto reader = value.asReader();
-      auto shardNumber = coworkerd::json::field(reader, "shard");
-      if (coworkerd::json::text(reader, "namespaceId") != namespaceId ||
-          !shardNumber.isNumber() || (*tokens)(shardNumber) != shard ||
-          coworkerd::json::text(reader, "epoch") != epoch || coworkerd::json::text(reader, "nodeId") != nodeId ||
-          coworkerd::json::text(reader, "nodeEpoch") != nodeEpoch)
-        co_return std::nullopt;
-      auto time = coworkerd::json::field(reader, "acquiredAtUnixMs");
-      if (!time.isNumber()) co_return std::nullopt;
-      auto stamp = (*tokens)(time);
-      uint64_t unixMs;
-      auto stampEnd = stamp.data() + stamp.size();
-      auto decoded = std::from_chars(stamp.data(), stampEnd, unixMs);
-      if (decoded.ec == std::errc{} && decoded.ptr == stampEnd && unixMs < (uint64_t{1} << 53))
-        co_return unixMs;
-    } catch (const kj::Exception&) {}
-    co_return std::nullopt;
+  // Namespace inspection is advisory. Keep one tip per shard across pages
+  // and fetch just the displayed term, even if its end mark was listed last.
+  kj::Promise<std::map<uint32_t, coworkerd::state::TermChain>> shardTips(const std::string& namespaceId) {
+    const auto prefix = coworkerd::state::dataPrefix(namespaceId) + "shards/";
+    std::map<uint32_t, coworkerd::state::TermChain> tips;
+    coworkerd::ListingProgress progress(coworkerd::ListingProgress::Scope::INCREMENTAL);
+    std::string token;
+    do {
+      auto page = co_await storage.listPage(prefix, 1000, std::move(token));
+      progress.advance(page.nextToken);
+      for (const auto& item: page.objects) {
+        auto rest = std::string_view(item.key).substr(prefix.size());
+        auto slash = rest.find('/');
+        if (slash == rest.npos || !slash || (slash > 1 && rest.front() == '0') ||
+            !rest.substr(slash).starts_with("/terms/")) continue;
+        uint32_t shard;
+        auto parsed = std::from_chars(rest.data(), rest.data() + slash, shard);
+        if (parsed.ec != std::errc{} || parsed.ptr != rest.data() + slash) continue;
+        auto position = coworkerd::state::parseTermPosition(rest.substr(slash + 7));
+        if (position) tips[shard].observe(*position, item.etag, item.lastModifiedUnixMs);
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    co_return tips;
   }
 
   // The owners of a namespace's shards and the numbers the nodes report, appended to `head` (which is left open).
@@ -1123,36 +1116,33 @@ private:
     uint64_t objects = 0, bytes = 0;
     size_t taken = 0;
     try {
-      // do/<ns>/shards/<s>/owner: the hint beside each shard's epochs, written by whoever took it.
-      auto listing = co_await storage.list("do/" + namespaceId + "/shards/", 1000);
-      for (const auto& listed : listing.objects) {
-        if (!listed.key.ends_with("/owner")) continue;
-        const auto rest = listed.key.substr(("do/" + namespaceId + "/shards/").size());
-        const auto slash = rest.find('/');
-        if (slash == std::string::npos) continue;
-        const auto shard = rest.substr(0, slash);
-        auto answer = co_await storage.get(listed.key);
-        if (answer.status != 200) continue;
-        std::string nodeId, epoch, nodeEpoch;
-        bool released = false;
-        try {
-          capnp::MallocMessageBuilder message;
-          auto value = message.initRoot<capnp::JsonValue>();
-          capnp::JsonCodec().decodeRaw(kj::arrayPtr(answer.bytes.data(), answer.bytes.size()), value);
-          auto reader = value.asReader();
-          nodeId = coworkerd::json::text(reader, "nodeId");
-          epoch = coworkerd::json::text(reader, "epoch");
-          auto membership = coworkerd::json::field(reader, "nodeEpoch");
-          if (membership.isString()) nodeEpoch = membership.getString().cStr();
-          released = coworkerd::json::boolean(reader, "released");
-        } catch (const kj::Exception&) {
+      auto tips = co_await shardTips(namespaceId);
+      for (const auto& [shard, tip]: tips) {
+        if (tip.damaged) {
+          problem = "incomplete shard ownership chain";
           continue;
         }
-        auto acquiredAt = co_await shardAcquiredAt(namespaceId, shard, epoch, nodeId, nodeEpoch);
-        owners += std::string(taken++ ? "," : "") + "{\"shard\":" + shard + ",\"nodeId\":\"" +
-            jsonEscape(nodeId) + "\",\"epoch\":\"" + jsonEscape(epoch) + "\",\"released\":" +
-            (released ? "true" : "false") + ",\"epochUpdatedAtUnixMs\":" +
-            (acquiredAt ? std::to_string(*acquiredAt) : "null") + "}";
+        auto answer = co_await storage.get(std::format("do/{}/shards/{}/terms/{:08x}",
+            namespaceId, shard, tip.number));
+        if (answer.status != 200) continue;
+        capnp::MallocMessageBuilder message;
+        auto value = message.initRoot<capnp::JsonValue>();
+        auto tokens = coworkerd::state::decodeRecordJson(answer.bytes, value);
+        if (!tokens) continue;
+        auto reader = value.asReader();
+        auto matches = [&](const char* field, uint64_t n) {
+          auto number = coworkerd::json::field(reader, field);
+          return number.isNumber() && (*tokens)(number) == std::to_string(n);
+        };
+        if (!matches("format", coworkerd::state::integration::FORMAT) || !matches("shard", shard) ||
+            !matches("term", tip.number) || coworkerd::json::text(reader, "namespaceId") != namespaceId)
+          continue;
+        auto nodeId = coworkerd::json::text(reader, "nodeId");
+        if (!coworkerd::nodeIdName(nodeId)) continue;
+        owners += std::string(taken++ ? "," : "") + "{\"shard\":" + std::to_string(shard) +
+            ",\"nodeId\":\"" + jsonEscape(nodeId) + "\",\"epoch\":\"" + std::to_string(tip.number) +
+            "\",\"released\":" + (tip.ended ? "true" : "false") + ",\"epochUpdatedAtUnixMs\":" +
+            (tip.acquired ? std::to_string(tip.acquired) : "null") + "}";
       }
     } catch (const kj::Exception& error) {
       problem = cleanReason(error.getDescription().cStr());

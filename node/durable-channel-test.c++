@@ -1,9 +1,12 @@
+#include "inter-node-generation.h"
 #include "durable-log.h"
 #include "binding-rpc.h"
 #include "execution-grant-handoff.h"
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/data-state.h"
+#include "data/shard-state.h"
 #include "data/terms.h"
 #include "data/partner-disk.h"
 #include "event-loop-trace.h"
@@ -1019,6 +1022,26 @@ struct DurableLogChannelTest {
     }, reinterpret_cast<uintptr_t>(task));
     return result.get();
   }
+  static void coldChain(DurableLogPort& port, const data::Shard& shard) {
+    // No grant or takeover has been attempted. The first listing can
+    // refuse the shard before there is a proposal to observe.
+    auto& node = *port.dataControl;
+    KJ_REQUIRE(node.waits != nullptr, "missing cold shard observer");
+    using Chain = data::ShardWaitTracker::Chain;
+    node.waits->observeChain(shard, Chain::DAMAGED);
+    KJ_REQUIRE(node.dataState().damaged == std::vector{shard});
+    node.waits->observeChain(shard, Chain::EXHAUSTED);
+    auto state = node.dataState();
+    KJ_REQUIRE(state.damaged.empty() && state.exhausted == std::vector{shard});
+    node.waits->observeChain(shard, Chain::HEALTHY);
+    KJ_REQUIRE(node.dataState().exhausted.empty());
+  }
+
+  static void stopPartner(DurableLogPort& port, data::Member owner, data::Member partner) {
+    auto& peers = port.dataControl->peers;
+    peers.stopping({peers.bucket(), owner, peers.ticket(owner)}, partner, {});
+  }
+
   static data::ControlPeers::StopWatch watchStops(DurableLogPort& port, data::Member owner,
       data::ControlPeers::Stop receive) {
     return port.dataControl->peers.watchStops(owner, std::move(receive));
@@ -1041,7 +1064,7 @@ struct DurableLogChannelTest {
   static void selectFixtureGeneration(DurableLogPort& port) {
     onSide(port, [](LogSide& side) {
       KJ_REQUIRE(bool(side.dataSessions));
-      side.dataSessions->binding->generation = 2;
+      side.dataSessions->binding->generation = INTER_NODE_GENERATION;
     });
   }
 
@@ -1853,7 +1876,7 @@ struct DurableLogChannelTest {
     const auto writes = store.written;
     const data::Shard scope{std::string(64, 'a'), 3};
     const data::Member self{"owner", 1};
-    using data::EpochKey;
+    using data::TermKey;
     auto& wait = io.waitScope;
     auto& network = io.provider->getNetwork();
     auto& timer = io.provider->getTimer();
@@ -1877,27 +1900,23 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(first.kind == Kind::FORWARD && first.nodeId == "owner" && !first.epoch);
     KJ_REQUIRE(store.written == writes);
 
-    auto put = [&](EpochKey keyName, std::string bytes) {
+    auto put = [&](TermKey keyName, std::string bytes) {
       store.objects.emplace(key(keyName), std::move(bytes));
     };
-    data::TermRecord record{scope, 10, self, "one", std::string(32, 'a'), "released", 1,
-        data::Member{"other", 1}, 9, {}, 0};
-    put({scope, 10, EpochKey::TERM}, encodeTerm(record, format));
-    auto pending = lookup();
-    KJ_REQUIRE(pending.kind == Kind::FORWARD && pending.nodeId == "owner" && !pending.epoch);
-    put({scope, 10, EpochKey::START}, encodeStart(data::Start::OPEN, format));
+    data::TermRecord record{scope, 1, self, "one", std::string(32, 'a'), {}, 0};
+    put({scope, 1, TermKey::TERM}, encodeTerm(record, format));
     auto open = lookup();
     KJ_REQUIRE(open.kind == Kind::FORWARD && open.nodeId == "owner" && open.nodeEpoch == 1 &&
-        open.epoch == 10 && open.dataEpoch == 10);
+        open.epoch == 1 && open.dataEpoch == 1);
     KJ_REQUIRE(reader.accept(scope.namespaceId, scope.number, 0).wait(wait).kind == Kind::REFUSE);
     view.members.at("owner").epoch = "2";
     auto restart = lookup();
     KJ_REQUIRE(restart.kind == Kind::FORWARD && restart.nodeEpoch == 2 && !restart.epoch);
-    put({scope, 10, EpochKey::RELEASED}, data::encodeRelease({scope, 10, self}, format));
+    put({scope, 1, TermKey::END}, data::encodeEnd({scope, 1, self, data::EndMark::RELEASED}, format));
     view.members["other"] = {"other", "127.0.0.1:1235", "1", 1};
     auto next = lookup();
     KJ_REQUIRE(next.kind == Kind::FORWARD && next.nodeId == "other" && !next.epoch);
-    put({scope, 11, EpochKey::TERM}, "invalid");
+    put({scope, 2, TermKey::TERM}, "invalid");
     KJ_REQUIRE(lookup().kind == Kind::REFUSE);
     KJ_REQUIRE(store.written == writes);
   }
@@ -2058,7 +2077,11 @@ void nodePortTest(std::string_view mode);
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
 }
+void coldChain(DurableLogPort& port, const Shard& shard) { DurableLogChannelTest::coldChain(port, shard); }
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
+void stopPartner(DurableLogPort& port, Member owner, Member partner) {
+  DurableLogChannelTest::stopPartner(port, owner, partner);
+}
 ControlPeers::StopWatch watchStops(DurableLogPort& port, Member owner, ControlPeers::Stop receive) {
   return DurableLogChannelTest::watchStops(port, std::move(owner), std::move(receive));
 }
@@ -2101,8 +2124,8 @@ int main(int argc, char* argv[]) {
       mode == "data-port-cold" || mode == "data-port-switch" || mode == "data-port-finish" ||
       mode == "data-port-resume" || mode == "data-port-tail-return" || mode == "data-port-tail-release" ||
       mode == "data-port-recover" || mode == "data-port-return" || mode == "data-port-release" ||
-      mode == "data-port-remote" || mode == "data-port-holder" ||
-      mode == "data-port-contest" || mode == "data-port-void") {
+      mode == "data-port-remote" || mode == "data-port-holder" || mode == "data-port-dropped" ||
+      mode == "data-port-contest" || mode == "data-port-end") {
     coworkerd::data::nodePortTest(mode);
   }
   else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();

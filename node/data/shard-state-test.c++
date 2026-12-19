@@ -128,10 +128,6 @@ TermRecord makeTerm(const Shard& shard, uint64_t number, std::string ownerId, ui
   record.owner = Member{std::move(ownerId), ownerEpoch};
   record.instance = "inst-1";
   record.nonce = std::string(32, 'f');
-  record.acquiredAtUnixMs = 1000;
-  record.reason = "takeover";
-  record.previousTerm = number > 1 ? number - 1 : 0;
-  if (record.previousTerm > 0) record.previousOwner = Member{"prev-owner", 1};
   record.partners = std::move(partners);
   record.confirmations = confirmations;
   return record;
@@ -845,6 +841,20 @@ void testNoBypassOnPublicRetireNode(kj::WaitScope& ws) {
   FakeVoluntaryDepartureStore depStore;
 
   auto successor = makeRecoveredTracker("node-c", depStore, ws);
+  {
+    using Chain = ShardWaitTracker::Chain;
+    const Shard other{NS2, 1};
+    successor.observeChain(shard, Chain::DAMAGED);
+    successor.observeChain(other, Chain::EXHAUSTED);
+    check(successor.affected(Chain::DAMAGED) == std::vector{shard}, "lost damage report");
+    successor.observeChain(shard, Chain::HEALTHY);
+    check(successor.affected(Chain::DAMAGED).empty() &&
+        successor.affected(Chain::EXHAUSTED) == std::vector{other}, "recheck crossed namespaces");
+    successor.observeNamespaceDeleted(NS2);
+    successor.observeChain(other, Chain::DAMAGED);
+    check(successor.affected(Chain::DAMAGED).empty() &&
+        successor.affected(Chain::EXHAUSTED).empty(), "reported a deleted namespace");
+  }
   successor.observeTakeover(prev, Takeover{Takeover::WAITING, 4, 3, 1, 0, {"node-b"}, 1});
 
   const Retirement req{"node-b", "premature", "ops", 500};
@@ -2065,7 +2075,6 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
     const auto term7 = makeTerm(waiting, 7, "node-1", 1, {"node-2", "node-3"}, 1);
     auto term8 = makeTerm(waiting, 8, "node-1", 1, {"node-2", "node-3"}, 1);
-    term8.previousOwner = term7.owner;
     (void)tracker.observeTakeover(term8, Takeover{Takeover::WAITING, 9, 8, 2, 0, {"node-2", "node-3"}, 1});
     check(tracker.recordPartnerAnswer(waiting, 9, "node-2", true, 1), "first answer for candidate 9");
     for (auto status : {Takeover::UNCHANGED, Takeover::DRAINING}) {
@@ -2100,7 +2109,6 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     const Shard missed{NS1, 13};
     const auto term3 = makeTerm(missed, 3, "node-1", 1, {"node-2", "node-3"}, 1);
     auto term4 = makeTerm(missed, 4, "node-1", 1, {"node-2", "node-3"}, 1);
-    term4.previousOwner = term3.owner;
     check(tracker.observeTakeover(term3, Takeover{Takeover::WAITING, 4, 3, 2, 0, {"node-2", "node-3"}, 1}) &&
         tracker.checkRequest(missed).action == ShardRequestAction::WAIT_ERROR, "no wait for term 4");
     check(!tracker.observeTakeover(term4, Takeover{Takeover::DRAINING, 5, 4, 0, 0, {}, 1}) &&

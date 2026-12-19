@@ -326,7 +326,7 @@ order, including duplicates and `parsed: null` for unknown names. Keep the
 original metadata alongside each result. Only the probe accesses the bucket.
 [The native parser](../../../node/data/keys.h) supplies the identities.
 
-- `term`, `start`, `release`, `owner-hint`, `locator` and `hint` identify
+- `term`, `end`, `locator` and `hint` identify
   a shard. Fetch and decode the start body to distinguish OPEN from VOID.
   A locator or owner hint alone grants no authority.
 - `facet`, `facet-mark`, `snapshot`, `small-log`, `merged-log` and `cut`

@@ -71,7 +71,7 @@ struct WriterOpening {
 class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
-  using Latest = std::function<kj::Promise<bool>(Opening)>;
+  using Latest = std::function<kj::Promise<bool>(Opening, bool publishing)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
   using Reinstall = std::function<kj::Promise<bool>(Opening)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
@@ -97,7 +97,8 @@ public:
       const DurableLog::ObjectIdentity&, uint64_t generation, uint64_t openId);
   std::vector<std::string> closeNamespaces(const std::vector<std::string>&);
   kj::Promise<void> attached(Opening);
-  kj::Promise<uint64_t> drain(Opening);
+  kj::Promise<void> quiesce(TermRecord);
+  kj::Promise<uint64_t> drain(Opening, bool continuing);
   void forget(Opening);
   kj::Promise<void> settleFenced(SessionStart, std::shared_ptr<const TermRecord>, std::function<bool()> current);
   // Before a later registration of this daemon scans the journals. False

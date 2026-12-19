@@ -12,14 +12,14 @@ OwnedPosition position(const TermRecord& term) { return {term.shard, term.number
 constexpr std::string_view OBLIGATION = "departure-term/";
 
 std::string obligation(const OwnedPosition& position) {
-  return std::string(OBLIGATION) + key(EpochKey{position.shard, position.number, EpochKey::TERM});
+  return std::string(OBLIGATION) + key(TermKey{position.shard, position.number, TermKey::TERM});
 }
 
 OwnedPosition decodePosition(std::string_view name) {
   KJ_REQUIRE(name.starts_with(OBLIGATION), "not a departure term");
   auto parsed = parseKey(name.substr(OBLIGATION.size()));
-  auto epoch = parsed ? std::get_if<EpochKey>(&*parsed) : nullptr;
-  KJ_REQUIRE(epoch && epoch->kind == EpochKey::TERM && epoch->number, "invalid departure term position");
+  auto epoch = parsed ? std::get_if<TermKey>(&*parsed) : nullptr;
+  KJ_REQUIRE(epoch && epoch->kind == TermKey::TERM && epoch->number, "invalid departure term position");
   OwnedPosition result{epoch->shard, epoch->number};
   KJ_REQUIRE(name == obligation(result), "noncanonical departure term position");
   return result;
@@ -294,8 +294,24 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     co_return;
   }
   std::map<OwnedPosition, TermRecord> rosters;
-  for (const auto& term: captured.rosters) {
+  for (const auto& receipt: captured.rosters) {
+    const auto& term = receipt.term;
     KJ_REQUIRE(authority.recorded(term), "foreign departure roster");
+    if (receipt.proposed) {
+      // R2. A disappearing request can leave a receipt even before the
+      // first PUT. Settle it before deciding which terms need publication.
+      if (!(co_await namespaceActive(term.shard.namespaceId))) {
+        co_await reclaimDeletedNamespace(term.shard.namespaceId);
+        continue;
+      }
+      auto store = work.terms(term.shard);
+      KJ_REQUIRE(store != nullptr && authority.live(), "expired receipt replay");
+      auto status = co_await store->replayReceipt(term);
+      KJ_REQUIRE(authority.live(), "lease expired during receipt replay");
+      if (status == TermStore::Creation::CONFLICT) continue;
+      KJ_REQUIRE(status == TermStore::Creation::MATCH, "unresolved departure receipt");
+      proposals.insert(position(term));
+    }
     insert(rosters, term);
   }
   // The file worker verifies the exact shard on every surviving suffix.
@@ -338,12 +354,6 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     if (auto roster = rosters.find(where); roster != rosters.end()) {
       KJ_REQUIRE(roster->second == term, "local roster differs from term");
     }
-    if (co_await store->start(where.shard, where.number) != Start::OPEN) {
-      KJ_REQUIRE(!owned.contains(where) && rosters.contains(where) && !debt.contains(where),
-          "unopened retained owner term");
-      if (durable) co_await clear(where);
-      continue;
-    }
     if (auto it = owned.find(where); it != owned.end()) {
       KJ_REQUIRE(it->second == term, "departure OPEN identity changed");
       if (*highest == term) {
@@ -383,14 +393,16 @@ kj::Promise<void> NodeDeparture::authorizeUpload(const TermRecord& term, bool re
   KJ_REQUIRE(store != nullptr, "missing departure publication authority");
   co_await store->checkMarker();
   KJ_REQUIRE(co_await store->active(term.shard), "inactive departure shard");
-  KJ_REQUIRE(co_await store->start(term.shard, term.number) == Start::OPEN &&
-      !(co_await store->release(term.shard, term.number)) && authority.live(), "closed departure publication");
   auto latest = co_await store->latest(term.shard);
   KJ_REQUIRE(latest.has_value() && co_await exactTerm(*store, position(term), *latest) == term,
       "replaced departure term identity");
   if (requireHighest && *latest != term) {
     if (term.partners.empty() && !term.confirmations) insert(superseded, term);
     KJ_FAIL_REQUIRE("departure writer replaced");
+  }
+  if (requireHighest) {
+    KJ_REQUIRE(!(co_await store->ended(term.shard, term.number)) && authority.live(),
+        "closed departure publication");
   }
   KJ_REQUIRE(!requireHighest || !superseded.contains(position(term)), "departure writer fenced");
   KJ_REQUIRE(authority.live() && !local.state().retirementDispatched, "expired departure publication grant");
@@ -425,8 +437,9 @@ kj::Promise<void> NodeDeparture::publishHintsBeforeUpload(TermRecord term) {
   KJ_REQUIRE(inventory.has_value() && authority.recorded(term), "missing departure publication inventory");
   auto store = work.terms(term.shard);
   KJ_REQUIRE(store != nullptr, "missing departure term reader");
-  if (auto released = co_await store->release(term.shard, term.number)) {
-    KJ_REQUIRE(sameRelease(*released, term) && authority.live(), "unrelated recorded departure release");
+  auto tip = co_await store->tip(term.shard);
+  KJ_REQUIRE(!tip.damaged && authority.live(), "unverified departure chain");
+  if (tip.term == term && tip.end && tip.end->kind != EndMark::TAKEN) {
     publication.reset();
     co_return;
   }
@@ -442,8 +455,10 @@ kj::Promise<void> NodeDeparture::uploadAll(TermRecord term) {
   if (!publication) {
     auto store = work.terms(term.shard);
     KJ_REQUIRE(store != nullptr, "missing released term reader");
-    auto released = co_await store->release(term.shard, term.number);
-    KJ_REQUIRE(released.has_value() && sameRelease(*released, term) && authority.live(), "missing departure upload and release");
+    auto tip = co_await store->tip(term.shard);
+    KJ_REQUIRE(!tip.damaged && tip.term && tip.term->number >= term.number &&
+        (tip.term->number > term.number || (tip.end && tip.end->kind != EndMark::TAKEN)) &&
+        authority.live(), "missing departure upload and release");
     co_return;
   }
   KJ_REQUIRE(publication->term == term, "unrelated departure publication");
@@ -451,7 +466,9 @@ kj::Promise<void> NodeDeparture::uploadAll(TermRecord term) {
     auto stage = std::make_shared<const bool>();
     co_await work.publish(term, publication->handover, inventory->retained, sender(term, stage));
   }
-  co_await publication->handover.verify(term);
+  std::optional<TermRecord> successor;
+  if (retained.contains(position(term))) successor = co_await latest(term.shard);
+  co_await publication->handover.verify(term, std::move(successor));
   KJ_REQUIRE(authority.live(), "expired departure proof");
   publication->verified = true;
   published.insert(position(term));
@@ -466,51 +483,34 @@ kj::Promise<std::optional<TermRecord>> NodeDeparture::latest(Shard shard) {
   co_return result;
 }
 
-kj::Promise<bool> NodeDeparture::releaseVerified(Release release, bool previous) {
+kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
   co_await authority.check();
   auto store = work.terms(release.shard);
   KJ_REQUIRE(store != nullptr, "missing departure release authority");
   co_await store->checkMarker();
   KJ_REQUIRE(co_await store->active(release.shard), "inactive release shard");
-  if (auto existing = co_await store->release(release.shard, release.number)) {
-    KJ_REQUIRE(existing->owner == release.owner && authority.live(), "unrelated recorded release");
-    co_return true;
-  }
+  auto tip = co_await store->tip(release.shard);
+  KJ_REQUIRE(!tip.damaged && tip.term && tip.term->number >= release.number, "missing departure tip");
+  if (tip.term->number > release.number) co_return false;
+  KJ_REQUIRE(sameRelease(release, *tip.term), "replaced departure term");
+  if (tip.end) co_return true;
   KJ_REQUIRE(publication.has_value() && publication->verified && sameRelease(release, publication->term),
       "release before publication proof");
   const auto& term = publication->term;
   co_await publication->handover.verify(term);
   co_await authority.check();
   KJ_REQUIRE(co_await store->active(release.shard), "release namespace changed during publication proof");
-  KJ_REQUIRE(co_await store->start(release.shard, release.number) == Start::OPEN, "release of unopened term");
-  auto highest = co_await store->latest(release.shard);
-  KJ_REQUIRE(highest.has_value() && co_await exactTerm(*store, position(term), *highest) == term && authority.recorded(term),
-      "unrelated release term");
-  if (!previous && highest->number != release.number) co_return false;
-  KJ_REQUIRE(!previous || (term.partners.empty() && !term.confirmations && highest->number > term.number),
-      "old release requires a successor and a sole holder");
-  KJ_REQUIRE(authority.live(), "departure release lost lease");
-  auto name = key(EpochKey{release.shard, release.number, EpochKey::RELEASED});
-  auto body = encodeRelease(release, format);
-  try {
-    auto result = co_await objects.createOnce(name, body);
-    requireStorage(result.created || result.status == 409 || result.status == 412, "departure release rejected");
-  } catch (const kj::Exception& error) {
-    if (!isWriteOutcomeUnknown(error)) throw;
-  }
-  auto response = co_await objects.get(name);
-  requireStorage(response.status == 200 && response.bytes == body, "unconfirmed departure release");
+  KJ_REQUIRE(authority.live() && authority.recorded(term), "unrelated departure release");
+  // On returning to a protected term, local publication alone says
+  // nothing about the partners. A draining return must still write taken.
+  auto kind = term.owner != authority.member() && !term.partners.empty()
+      ? EndMark::TAKEN : EndMark::RELEASED;
+  auto winner = co_await store->end(term, kind, true);
+  KJ_REQUIRE(!winner.damaged && winner.term && winner.term->number >= term.number &&
+      (winner.term->number > term.number || winner.end), "unconfirmed departure end");
   KJ_REQUIRE(authority.live(), "expired departure release reply");
   if (work.released) work.released(term);
   co_return true;
-}
-
-kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
-  return releaseVerified(std::move(release), false);
-}
-
-kj::Promise<void> NodeDeparture::releasePrevious(Release release) {
-  KJ_REQUIRE(co_await releaseVerified(std::move(release), true), "unresolved old release");
 }
 
 kj::Promise<void> NodeDeparture::clear(const OwnedPosition& where) {
@@ -526,13 +526,15 @@ kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
     auto store = work.terms(where.shard);
     KJ_REQUIRE(store != nullptr, "missing departure completion reader");
     co_await store->checkMarker();
-    if (auto release = co_await store->release(where.shard, where.number)) {
-      KJ_REQUIRE(sameRelease(*release, term), "unrelated departure completion release");
-    } else {
-      auto highest = co_await store->latest(where.shard);
-      KJ_REQUIRE(highest.has_value() && highest->number > where.number && published.contains(where) &&
-          (!term.partners.empty() || highest->owner.nodeId == term.owner.nodeId),
-          "departure completion lacks a release or settled predecessor");
+    auto tip = co_await store->tip(where.shard);
+    KJ_REQUIRE(!tip.damaged && tip.term &&
+        ((tip.term == term && tip.end) || (tip.term->number > where.number && published.contains(where))),
+        "departure completion lacks an end or settled predecessor");
+    if (proposals.contains(where)) {
+      // Now that a later key is visible, R1 removes the state-0 receipt.
+      KJ_REQUIRE(co_await store->replayReceipt(term) == TermStore::Creation::CONFLICT,
+          "unresolved ended proposal");
+      proposals.erase(where);
     }
   }
   KJ_REQUIRE(authority.live(), "expired departure receipt");

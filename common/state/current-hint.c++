@@ -16,7 +16,7 @@ std::string_view field(CurrentHint kind) {
 
 std::string encodeCurrentHint(CurrentHint kind, uint64_t position) {
   if (!position) throw std::invalid_argument("missing hint position");
-  return "{\"format\":1,\"" + std::string(field(kind)) + "\":\"" + std::to_string(position) + "\"}";
+  return "{\"format\":2,\"" + std::string(field(kind)) + "\":\"" + std::to_string(position) + "\"}";
 }
 
 std::optional<uint64_t> decodeCurrentHint(CurrentHint kind, std::string_view bytes) {
@@ -33,7 +33,7 @@ std::optional<uint64_t> decodeCurrentHint(CurrentHint kind, std::string_view byt
       std::string_view key(name.begin(), name.size());
       auto value = fields[i].getValue();
       if (key == "format") {
-        if (version || !value.isNumber() || exactInteger((*tokens)(value)) != 1) return std::nullopt;
+        if (version || !value.isNumber() || exactInteger((*tokens)(value)) != 2) return std::nullopt;
         version = true;
       } else if (key == field(kind)) {
         if (position || !value.isString()) return std::nullopt;

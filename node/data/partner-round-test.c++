@@ -23,8 +23,7 @@ void expect(bool condition, const char* message) {
 }
 
 TermRecord candidate() {
-  return {shard, 7, {"self", 42}, "instance", std::string(32, 'a'), "timeout",
-      50, Member{"prior", 12}, 6, {"new"}, 1};
+  return {shard, 7, {"self", 42}, "instance", std::string(32, 'a'), {"new"}, 1};
 }
 
 enum class Fault {
@@ -54,12 +53,10 @@ public:
         sender.getInstance() == "instance" && sender.getClusterId() == expected.clusterId.c_str() &&
         sender.getDestinationEpoch() == 93);
     auto request = context.getParams().getRequest();
-    auto old = request.getPrevious(), next = request.getSuccessor();
-    for (auto scope : {old, next}) {
-      KJ_REQUIRE(scope.getNamespaceId() == shard.namespaceId.c_str() && scope.getShard() == shard.number &&
-          scope.getGeneration() == 1);
-    }
-    KJ_REQUIRE(old.getTerm() == 4 && next.getTerm() == 7);
+    auto old = request.getPrevious();
+    KJ_REQUIRE(old.getNamespaceId() == shard.namespaceId.c_str() && old.getShard() == shard.number &&
+        old.getGeneration() == 1);
+    KJ_REQUIRE(old.getTerm() == 4);
     auto cursor = request.getCursor().asChars();
     bool last = cursor.size() != 0;
     KJ_REQUIRE(!last || std::string(cursor.begin(), cursor.size()) == token);

@@ -3,6 +3,7 @@
 #include "departure.h"
 #include "leaving.h"
 #include "owner-files.h"
+#include "owner-receipt.h"
 #include "retirement-view.h"
 #include "shard-state.h"
 
@@ -17,8 +18,8 @@ std::unique_ptr<VoluntaryDepartureStore> makeDepartureStore(kj::AutoCloseFd dire
     state::Bucket expected, std::string nodeId, std::function<bool()> owns);
 
 // Read on the owner file worker. An idle sole holder may have a roster but
-// no database journal. The caller still has to prove OPEN in the bucket.
-std::vector<TermRecord> readDepartureRosters(const kj::Directory& ownerRecords, uint64_t format);
+// no database journal. State 0 still needs an exact read-back.
+std::vector<OwnerReceipt> readDepartureRosters(const kj::Directory& ownerRecords, uint64_t format);
 
 class DepartureAuthority {
 public:
@@ -48,7 +49,7 @@ private:
 struct DepartureInventory {
   std::vector<TermRecord> owned;
   OwnerInventory retained;
-  std::vector<TermRecord> rosters;
+  std::vector<OwnerReceipt> rosters;
 };
 
 // The node supplies the loop-bound operations. Inventory comes from the
@@ -107,7 +108,7 @@ private:
   std::optional<Retirement> retirementRequest;
   std::optional<DepartureWork::Inventory> inventory;
   DepartureTerms::Index owned, retained, superseded;
-  std::set<OwnedPosition> published;
+  std::set<OwnedPosition> published, proposals;
   std::set<std::string> reclaimed;
   std::optional<Publication> publication;
   bool running = false, ownersStopped = false, partnersClosed = false, partnersSettled = false;
@@ -115,7 +116,6 @@ private:
   void closeOwners();
   kj::Promise<void> freeze(bool durable);
   kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest);
-  kj::Promise<bool> releaseVerified(Release, bool previous);
   kj::Promise<void> clear(const OwnedPosition&);
   kj::Promise<void> completeRetirement();
   kj::Promise<void> sendOwned(TermRecord, std::weak_ptr<const bool>, std::function<kj::Promise<void>()>);
@@ -132,7 +132,6 @@ private:
   kj::Promise<void> publishHintsBeforeUpload(TermRecord) override;
   kj::Promise<void> uploadAll(TermRecord) override;
   kj::Promise<bool> releaseIfHighest(Release) override;
-  kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
   kj::Promise<void> uploadPartnerRecords() override;
   kj::Promise<void> drainPartnersForDeparture(const Member&) override;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
+import { fixtureStore } from './fixture-store.mjs';
 import { eventually } from './cluster.mjs';
 
 export async function membershipGeneration(cluster) {
@@ -7,13 +7,7 @@ export async function membershipGeneration(cluster) {
   const initial = await cluster.state(restarting);
   const generation = initial.membership.interNodeGeneration;
   assert.ok(Number.isInteger(generation) && generation > 0);
-  const store = async (action, prefix = '') => JSON.parse(await cluster.command('docker', [
-    'run', '--rm', '--network', `${cluster.project}_backend`, '--user', '10001:10001',
-    '--mount', `type=volume,source=${cluster.project}_secrets,target=/var/lib/coworkerd-secrets,volume-subpath=apiserver,readonly`,
-    '-v', `${fileURLToPath(new URL('./membership-generation-store.mjs', import.meta.url))}:/membership-generation-store.mjs:ro`,
-    '-v', `${fileURLToPath(new URL('./storage/s3-request.mjs', import.meta.url))}:/s3-request.mjs:ro`,
-    'node:22-trixie', 'node', '/membership-generation-store.mjs', action, prefix,
-  ]));
+  const store = (action, prefix) => fixtureStore(cluster, action, prefix);
   await cluster.compose(['stop', '--timeout', '10', restarting]);
   const before = await store('list', `members/${restarting}/`);
   await store('seed');

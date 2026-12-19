@@ -45,20 +45,20 @@ void codec() {
   Claim claim{host, "tenant", "a\"b", UINT64_MAX};
   auto name = std::get<HostnameKey>(*parseKey(key(HostnameKey{host, claim.sequence})));
   auto bytes = encodeClaim(claim);
-  check(bytes == R"({"format":1,"tenantId":"tenant","number":"a\"b"})", "claim spelling");
+  check(bytes == R"({"format":2,"tenantId":"tenant","number":"a\"b"})", "claim spelling");
   auto parsed = decodeClaim(name, bytes);
   check(parsed && parsed->hostname == host && describe(*parsed) == describe(claim), "claim round trip");
   check(!decodeClaim({host, {}}, bytes) && !decodeClaim({host, 0}, bytes) &&
       !decodeClaim({"BAD", 1}, bytes), "invalid claim key");
-  check(decodeClaim(name, R"({"future":{},"number":"x","format":1,"tenantId":"a"})").has_value(),
+  check(decodeClaim(name, R"({"future":{},"number":"x","format":2,"tenantId":"a"})").has_value(),
       "unknown optional field");
   for (auto bad: {"{", "[]", R"({"tenantId":"a","number":"x"})",
-      R"({"format":2,"tenantId":"a","number":"x"})", R"({"format":"1","tenantId":"a","number":"x"})",
-      R"({"format":1,"tenantId":"-a","number":"x"})", R"({"format":1,"number":"x"})",
-      R"({"format":1,"tenantId":"a"})", R"({"format":1,"tenantId":"a","number":1})",
-      R"({"format":1,"tenantId":"a","number":""})", R"({"format":1,"tenantId":"a","number":"x\u0000y"})",
-      R"({"format":1,"tenantId":"a","number":"x","number":"y"})",
-      R"({"format":1,"format":2,"tenantId":"a","number":"x"})"}) {
+      R"({"format":1,"tenantId":"a","number":"x"})", R"({"format":"1","tenantId":"a","number":"x"})",
+      R"({"format":2,"tenantId":"-a","number":"x"})", R"({"format":2,"number":"x"})",
+      R"({"format":2,"tenantId":"a"})", R"({"format":2,"tenantId":"a","number":1})",
+      R"({"format":2,"tenantId":"a","number":""})", R"({"format":2,"tenantId":"a","number":"x\u0000y"})",
+      R"({"format":2,"tenantId":"a","number":"x","number":"y"})",
+      R"({"format":2,"format":1,"tenantId":"a","number":"x"})"}) {
     check(!decodeClaim(name, bad), "accepted malformed claim");
   }
   claim.sequence = 0;
@@ -334,7 +334,7 @@ void storedClaims(kj::WaitScope& wait) {
     m.hostnames[host] = {number, 1};
     m = decodeManifest(encodeManifest(m, {}), "a", 1);
     b.claims.emplace(1, Claim{host, "a", number, 1});
-    store.storedBytes = std::string(R"({"format":1,"tenantId":"a","number":")") + json + "\"}";
+    store.storedBytes = std::string(R"({"format":2,"tenantId":"a","number":")") + json + "\"}";
     auto owner = resolveHostname(store, host).wait(wait);
     check(owner && owner->number == number, "claim and manifest decoded different bytes");
     check(repairHostname(store, "a", host).wait(wait) == Result::CLAIMED &&
@@ -347,12 +347,12 @@ void storedClaims(kj::WaitScope& wait) {
     m.hostnames[host] = {number, 1};
     check(!ownsHostname(Claim{host, "a", other, 1}, m), "normalized a claim number");
   }
-  for (auto format: {"1", "1.0", "1e0", "10e-1", "0.01E+02"}) {
+  for (auto format: {"2", "2.0", "2e0", "20e-1", "0.02E+02"}) {
     auto bytes = std::string(R"({"extra":[1],"n":7,"f\u006frmat":)") + format +
         R"(,"tenantId":"a","number":"x"})";
     check(decodeClaim({host, 1}, bytes).has_value(), "rejected exact version one");
   }
-  for (auto format: {"1.0000000000000001", "0.99999999999999999", "1.01e0", "1e1"}) {
+  for (auto format: {"2.0000000000000001", "1.99999999999999999", "2.01e0", "2e1"}) {
     Bucket b;
     b.claims.emplace(1, Claim{host, "b", "released", 1});
     Store store(b);

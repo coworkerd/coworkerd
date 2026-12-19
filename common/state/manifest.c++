@@ -100,7 +100,7 @@ bool hex(std::string_view s, size_t size) {
 
 // Each record has one field list shared by both directions. A map key is
 // data, even when it has the same spelling as a future record field.
-constexpr unsigned OBJECT_FORMAT = 1;
+constexpr unsigned OBJECT_FORMAT = 2;
 struct Format {};
 enum class JsonField { DELETION, OUTBOUND_PARAMS };
 template <typename T>

@@ -196,21 +196,8 @@ private:
 
 }  // namespace
 
-std::vector<TermRecord> readDepartureRosters(const kj::Directory& directory, uint64_t format) {
-  std::vector<TermRecord> result;
-  for (const auto& entry: directory.listNames()) {
-    std::string_view name(entry.begin(), entry.size());
-    if (!name.ends_with(".holder")) continue;
-    auto bytes = directory.openFile(kj::Path({entry}))->readAllText();
-    KJ_REQUIRE(bytes.size() > 1 && (bytes[0] == '0' || bytes[0] == '1'), "invalid departure roster");
-    auto term = decodeTerm(std::string_view(bytes.begin() + 1, bytes.size() - 1), format);
-    KJ_REQUIRE(term.has_value() && term->partners.empty() && !term->confirmations, "invalid sole holder roster");
-    auto canonical = key(EpochKey{term->shard, term->number, EpochKey::TERM});
-    std::replace(canonical.begin(), canonical.end(), '/', '-');
-    KJ_REQUIRE(name == canonical + ".holder", "departure roster does not match its name");
-    result.push_back(std::move(*term));
-  }
-  return result;
+std::vector<OwnerReceipt> readDepartureRosters(const kj::Directory& directory, uint64_t format) {
+  return readOwnerReceipts(directory, format);
 }
 
 std::unique_ptr<VoluntaryDepartureStore> makeDepartureStore(kj::AutoCloseFd directory,

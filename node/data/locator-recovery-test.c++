@@ -10,10 +10,8 @@ namespace {
 using namespace coworkerd::data;
 
 const Shard shard{std::string(64, 'a'), 3};
-const TermRecord first{shard, 1, {"a", 10}, "one", std::string(32, '1'), "first", 10,
-    {}, 0, {"p", "q"}, 2};
-const TermRecord second{shard, 2, {"b", 11}, "two", std::string(32, '2'), "takeover", 20,
-    first.owner, 1, {"p", "q"}, 2};
+const TermRecord first{shard, 1, {"a", 10}, "one", std::string(32, '1'), {"p", "q"}, 2};
+const TermRecord second{shard, 2, {"b", 11}, "two", std::string(32, '2'), {"p", "q"}, 2};
 const Database root{{shard.namespaceId, "0000000000000003" + std::string(48, 'a')}, 0};
 
 void expect(bool condition, const char* why) {
@@ -23,7 +21,6 @@ void expect(bool condition, const char* why) {
 struct History {
   bool live = true, released = false, lost = true;
   std::optional<TermRecord> current = second;
-  std::optional<Start> winner;
   unsigned reads = 0, attempts = 0;
   std::set<std::string> locators{key(termLocator(first))};
   std::function<kj::Promise<void>()> reply = [] { return kj::READY_NOW; };
@@ -38,15 +35,10 @@ struct History {
     ++reads;
     return current;
   }
-  kj::Promise<std::optional<Release>> release(Shard scope, uint64_t n) {
-    expect(current && scope == shard && n == current->number, "checked release of the clue");
+  kj::Promise<bool> ended(Shard scope, uint64_t n) {
+    expect(current && scope == shard && n == current->number, "checked end of the clue");
     co_await reply();
-    if (released) co_return Release{scope, n, current->owner};
-    co_return std::nullopt;
-  }
-  kj::Promise<std::optional<Start>> start(Shard scope, uint64_t n) {
-    expect(current && scope == shard && n == current->number, "checked start of the clue");
-    return winner;
+    co_return released;
   }
 
   LocatorRecovery<History> restart() {
@@ -77,21 +69,20 @@ void coldRestart(kj::WaitScope& wait) {
     History h;
     std::set<std::string> partners{"p", "q"};
     std::optional<AlarmHint> due;
-    if (phase == 0) h.current = first;
+    if (phase < 3) h.current = first;
     if (phase >= 2) {
       // The partner page has been marked before it can count as an answer.
       due = AlarmHint{shard, root.object.objectId, {WRITE_GENERATION, second.number}, 0, 0};
       partners.clear();
     }
-    if (phase >= 3) h.locators.insert(key(next));
-    if (phase == 4) h.winner = Start::OPEN;
+    if (phase == 4) h.locators.insert(key(next));
 
     auto proof = h.restart().replacement(old).wait(wait);
-    expect(proof.has_value() == (phase == 4), "retired predecessor before replacement OPEN and locator");
+    expect(proof.has_value() == (phase == 4), "retired predecessor before replacement term and locator");
     if (proof) expect(*proof == next, "wrong replacement");
     bool found = false;
     h.takeover = [&](TermRecord record) {
-      expect(record.number == (phase ? 2 : 1), "trusted the locator instead of the latest term");
+      expect(record.number == (phase >= 3 ? 2 : 1), "trusted the locator instead of the latest term");
       if (due) found = due->objectId == root.object.objectId && due->dueUnixMs == 0;
       else for (auto& id: first.partners) found |= partners.contains(id);
     };
@@ -123,11 +114,7 @@ void evidence(kj::WaitScope& wait) {
   auto original = first.owner;
   ++original.nodeEpoch;
   recovery.follow(old, original).wait(wait);
-  expect(h.attempts == 1, "live proposal hid the returning holder");
-  h.winner = Start::OPEN;
-  recovery.follow(old, original).wait(wait);
-  expect(h.attempts == 1, "revisited predecessor after successor opened");
-  h.winner.reset();
+  expect(!h.attempts, "revisited a predecessor after a successor was created");
   h.attempts = 0;
   recovery.follow(old, returning).wait(wait);
   expect(h.attempts == 1, "missed the local owner's return under a new registration");
@@ -139,12 +126,9 @@ void evidence(kj::WaitScope& wait) {
   auto wrong = next;
   ++wrong.memberEpoch;
   h.locators.insert(key(wrong));
-  h.winner = Start::OPEN;
   expect(!recovery.replacement(old).wait(wait), "accepted another membership epoch");
   h.locators.insert(key(next));
-  h.winner = Start::VOID;
-  expect(!recovery.replacement(old).wait(wait), "a VOID retired its predecessor");
-  h.winner = Start::OPEN;
+  expect(recovery.replacement(old).wait(wait) == next, "missing successor locator");
   expect(!recovery.replacement(next).wait(wait), "retired the current locator");
 
   for (bool retire: {false, true}) {
@@ -375,7 +359,6 @@ void coldSchedule(kj::WaitScope& wait) {
   bucket.names.insert(key(older));
   markDue(bucket, shard, acquired, {root, {sibling, 1}}, registration.shards, [] { return true; }).wait(wait);
   h.current = second;
-  h.winner = Start::OPEN;
   h.locators.insert(key(termLocator(second)));
   expect(recovery.replacement(termLocator(first)).wait(wait) == termLocator(second), "missing successor");
 

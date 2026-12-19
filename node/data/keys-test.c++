@@ -228,13 +228,18 @@ int main(int argc, char** argv) {
   check(parseShardPrefix(base) == shard && !parseShardPrefix(base + "owner") &&
       !parseShardPrefix(prefix + "shards/017/") && !parseShardPrefix(prefix + "shards/17") &&
       !parseShardPrefix(prefix + "objects/17/"), "shard listing group");
+  const auto chain = base + "terms/";
+  check(termsPrefix(shard) == chain, "term prefix");
+  roundTrip(TermKey{shard, 1, TermKey::TERM}, chain + "00000001");
+  roundTrip(TermKey{shard, 175, TermKey::END}, chain + "000000af.end");
+  roundTrip(TermKey{shard, UINT32_MAX, TermKey::TERM}, chain + "ffffffff");
+  invalid(TermKey{shard, 0, TermKey::TERM});
+  invalid(TermKey{shard, uint64_t{1} << 32, TermKey::END});
+  for (auto bad: {"00000000", "00000000.end", "0000000A", "0000001", "000000001", "100000000",
+                  "00000001.end.end", "00000001.start", "00000001.released", "00000001/"})
+    check(!parseKey(chain + bad), "accepted " + chain + bad);
   const auto epoch = base + "epochs/00000000000000af";
-  roundTrip(EpochKey{shard, 175, EpochKey::TERM}, epoch);
-  roundTrip(EpochKey{shard, 175, EpochKey::START}, epoch + ".start");
-  roundTrip(EpochKey{shard, 175, EpochKey::RELEASED}, epoch + ".released");
-  roundTrip(OwnerHint{shard}, base + "owner");
   alarmNames(shard, object, base);
-  roundTrip(OwnerHint{{ns, 0}}, prefix + "shards/0/owner");
 
   const auto obj = prefix + "objects/" + object + "/";
   roundTrip(FacetKey{facet, false}, obj + "facets/0000001a");
@@ -253,7 +258,6 @@ int main(int argc, char** argv) {
   const auto db = obj + "0000001a/";
   check(namespacePrefix(ns) == prefix, "namespace prefix");
   check(shardsPrefix(ns) == prefix + "shards/", "shards prefix");
-  check(epochsPrefix(shard) == base + "epochs/", "epochs prefix");
   check(alarmsPrefix(shard) == base + "alarms/", "alarms prefix");
   check(objectsPrefix(ns) == prefix + "objects/", "objects prefix");
   check(facetsPrefix(facet.object) == obj + "facets/", "facets prefix");
@@ -325,7 +329,8 @@ int main(int argc, char** argv) {
     bad.term.number = 0;
     invalid(FileKey{root, bad});
   }
-  for (auto bad : {epoch + ".deleted", epoch + ".start.released", base + "epochs/0000000000000000",
+  for (auto bad : {epoch, epoch + ".start", epoch + ".released", base + "owner",
+           epoch + ".deleted", epoch + ".start.released", base + "epochs/0000000000000000",
            base + "epochs/00000000000000AF", base + "alarms/" + object + "/1", base + "owner/",
            prefix + "shards/017/owner", prefix + "shards/4294967296/owner", prefix + "shards/1a/owner",
            prefix + "shards//owner", obj + "facets/00000000", obj + "facets/1.deleted",
@@ -338,9 +343,7 @@ int main(int argc, char** argv) {
   check(!parseKey("do/" + ns.substr(1) + "G/shards/17/owner"), "namespace character");
   check(!parseKey(prefix + "objects/" + object.substr(1) + "G/00000001/snapshot-" + tail), "object id");
   invalid(FacetKey{root, false});
-  invalid(OwnerHint{{"a/b", 0}});
   invalid(AlarmHint{shard, std::string(64, 'A'), term, 0, 0});
-  invalid(EpochKey{shard, 0, EpochKey::TERM});
   invalid(FileKey{root, {File::MERGED_LOG, 2, 1, {1, 1}}});
   invalid(FileKey{root, {File::SNAPSHOT, 2, 2, {1, 1}}});
   invalid(FileKey{root, {File::CUT, 2, 3, {1, 1}}});

@@ -138,7 +138,7 @@ async function history(cluster, b, roots, phase) {
   for (const { parsed } of rows) {
     assert.ok(roots.some(r => r.namespaceId === parsed?.namespaceId), 'unknown bucket key or unexpected namespace');
   }
-  const names = rows.filter(({ parsed }) => ['term', 'start'].includes(parsed.kind)).map(row => row.key);
+  const names = rows.filter(({ parsed }) => ['term', 'end'].includes(parsed.kind)).map(row => row.key);
   const [marker, ...records] = await probe('cluster/bucket', ...names);
   assert.ok(Number.isSafeInteger(marker.format) && marker.format > 0);
   const bodies = new Map(names.map((key, i) => [key, records[i]]));

@@ -3,17 +3,30 @@
 #include "append-transfer.h"
 #include "rpc-clock.h"
 
+#include <algorithm>
+
 namespace coworkerd::data {
 
 // Copied across the log/control boundary. Resolve a TermStore for this
 // namespace and shard, then verify on the control loop before fencing.
 struct FinishRequest {
   Shard shard;
-  Term previous, successor;
+  Term previous;
   Member sender;
   std::string instance, partner;
 
-  kj::Promise<bool> verify(TermStore&) const;
+  // Sender identity belongs to session admission only. The requesting
+  // node need not be the eventual winner, or present in a shard view.
+  template <class Store>
+  kj::Promise<bool> verify(Store& store) const {
+    if (previous.generation != WRITE_GENERATION || !previous.number || previous.number > UINT32_MAX ||
+        !(co_await store.active(shard))) co_return false;
+    co_await store.checkMarker();
+    auto old = co_await store.record(shard, previous.number);
+    co_return std::ranges::find(old.partners, partner) != old.partners.end() &&
+        (co_await store.ended(shard, previous.number)) &&
+        !(co_await store.declaredLost(partner)) && (co_await store.active(shard));
+  }
 };
 
 // One binding per authenticated connection. Identity and generation come

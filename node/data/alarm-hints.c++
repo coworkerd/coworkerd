@@ -1,4 +1,5 @@
 #include "alarm-hints.h"
+#include "term-listing.h"
 #include "state/keys.h"
 
 #include <kj/array.h>
@@ -192,40 +193,15 @@ public:
     }
     requireStorage(mark.status == 404 && objectErrorCode(mark.bytes) == "NoSuchKey",
         "could not verify namespace deletion mark");
-    const auto ownKey = key(EpochKey{shard, term.number, EpochKey::TERM});
-    if (!co_await store.exists(ownKey)) {
-      // Section 10: for an acquired term (`latest()`), a missing term file is
-      // equivalent to finding a newer term and must revoke `term` immediately
-      // on the shared registry so paused dispatches stop. Candidate probes
-      // (`probeCandidateLatest()`) return false without revoking the uncreated term.
-      if (revokeIfOwnTermAbsent) {
+    auto proof = revocations->begin(shard, term);
+    auto chain = co_await listTerms(store, shard, term.number);
+    if (!currentTerm(chain, term.number, chain.validator) ||
+        !revocations->confirmValidator(proof, chain.validator)) {
+      // A not-yet-created candidate is the sole non-revoking miss.
+      if (revokeIfOwnTermAbsent || chain.damaged || chain.number >= term.number) {
         loseAuthority(shard, term, false, observer);
       }
       co_return false;
-    }
-
-    const auto prefix = epochsPrefix(shard);
-    std::string token;
-    std::string startAfter = ownKey;
-    ContinuationHistory guard;
-    while (true) {
-      auto page = co_await store.listPage(prefix, 1000, token, "", startAfter);
-      // Validate continuation progress BEFORE returning false on a higher epoch
-      // on this page so a repeating-token storage fault is never masked (§12).
-      observeContinuation(guard, "shard epoch listing", page.nextToken);
-      for (const auto& entry : page.objects) {
-        const auto parsed = parseKey(entry.key);
-        if (!parsed) continue;
-        if (const auto* epoch = std::get_if<EpochKey>(&*parsed)) {
-          if (epoch->shard == shard && epoch->number > term.number) {
-            loseAuthority(shard, term, false, observer);
-            co_return false;
-          }
-        }
-      }
-      if (page.nextToken.empty()) break;
-      token = std::move(page.nextToken);
-      startAfter.clear();
     }
     co_return true;
   }
@@ -665,6 +641,7 @@ kj::Promise<void> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard s
 struct NamespaceRevocations::Records {
   struct Entry {
     size_t users = 0, holders = 0;
+    std::string validator;
     bool revoked = false;
   };
   using Key = std::tuple<std::string, uint32_t, Term>;
@@ -738,6 +715,15 @@ bool NamespaceRevocations::valid(const Proof& proof, const Shard& shard, Term te
   return proof && proof->records == records && proof->parent &&
       proof->key == Records::Key{shard.namespaceId, shard.number, term} &&
       !proof->entry->revoked && !proof->parent->entry->revoked;
+}
+
+bool NamespaceRevocations::confirmValidator(const Proof& proof, std::string_view validator) {
+  std::lock_guard lock(records->mutex);
+  if (!proof || proof->records != records || !proof->parent || proof->parent->entry->revoked ||
+      proof->entry->revoked || validator.empty()) return false;
+  auto& remembered = proof->entry->validator;
+  if (remembered.empty()) remembered = validator;
+  return remembered == validator;
 }
 
 size_t NamespaceRevocations::tracked() const {

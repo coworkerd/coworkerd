@@ -385,8 +385,8 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
 
 namespace {
 const Member local{"owner", 1};
-const TermRecord old{shard, 1, {"prior", 1}, "left", std::string(32, 'c'), "first", 1, {}, 0, {"owner"}, 1};
-const TermRecord next{shard, 2, local, "one", std::string(32, 'd'), "timeout", 2, old.owner, 1, {}, 0};
+const TermRecord old{shard, 1, {"prior", 1}, "left", std::string(32, 'c'), {"owner"}, 1};
+const TermRecord next{shard, 2, local, "one", std::string(32, 'd'), {}, 0};
 const Term previous{WRITE_GENERATION, old.number}, nextTerm{WRITE_GENERATION, next.number};
 
 // Give position one a different SQLite user_version. The retained
@@ -429,11 +429,9 @@ void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStor
   if (seed) {
     auto source = old;
     if (remote) source.partners = {"peer"};
-    KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::TERM}),
+    KJ_REQUIRE(objects.createOnce(key(TermKey{shard, old.number, TermKey::TERM}),
         encodeTerm(source, format)).wait(wait).created);
     makeLocatorStore(objects, [] { return true; })->createLocator(termLocator(old)).wait(wait);
-    KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::START}),
-        encodeStart(Start::OPEN, format)).wait(wait).created);
     for (auto& entry: inputs()) {
       auto cut = key(FileKey{entry.database, {File::CUT, 1, 1, previous}});
       KJ_REQUIRE(objects.createOnce(cut, state::formatOnlyBody(format)).wait(wait).created);
@@ -617,7 +615,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   };
   unsigned locators = 0;
   claim.beforeLocator = [&](const AlarmLocator& clue) -> kj::Promise<void> {
-    KJ_REQUIRE(clue == termLocator(next) && !pins && !(co_await terms.start(shard, next.number)));
+    KJ_REQUIRE(clue == termLocator(next) && !pins && (co_await terms.latest(shard)) == next);
     for (size_t i = 0; i < records.size(); ++i) co_await checkHint(i, nextTerm, 0, true);
     ++locators;
   };
@@ -644,29 +642,32 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     auto target = remote->dataPeer("peer").value();
     KJ_REQUIRE(target.registration.clusterId == cluster && target.registration.known.contains("fixture"));
     finish.afterLocal = [](const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
+    // Generation 3 sends only the term to finish. Ask about the missing
+    // second term, including on retries where the first already ended.
     auto wrong = next;
     wrong.number = 3;
-    auto call = std::make_shared<const FinishTransfer>(FinishTransfer{wrong, target, previous, {}, {}});
+    auto call = std::make_shared<const FinishTransfer>(FinishTransfer{wrong, target, nextTerm, {}, {}});
     auto refused = kj::runCatchingExceptions([&] { remote->finishPage(call).wait(wait); });
-    KJ_REQUIRE(refused != kj::none && !pins && !terms.start(shard, next.number).wait(wait));
+    KJ_REQUIRE(refused != kj::none && !pins && terms.latest(shard).wait(wait) != next);
     if (!retry) {
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
   } else if (!retry && !autonomous) {
-    // Each acquire reads the marker for the term, then LOG consults
-    // CONTROL for the partner page. A matching namespace id alone is
+    // Only the first attempt creates the end. Each attempt then
+    // consults CONTROL for the partner page. A matching namespace id alone is
     // insufficient. A failed deletion read cannot authorize the page.
     KJ_DEFER(probe.beforeMarker = {});
     for (auto fault: {FinishProbe::CHANGED, FinishProbe::UNKNOWN}) {
+      const unsigned admission = terms.ended(shard, previous.number).wait(wait) ? 1 : 2;
       unsigned checks = 0;
       probe.beforeMarker = [&]() -> kj::Promise<void> {
-        if (++checks == 2) probe.fault = fault;
+        if (++checks == admission) probe.fault = fault;
         return kj::READY_NOW;
       };
       auto denied = grant.acquire(members, claim, finish, next).wait(wait);
       probe.beforeMarker = {};
-      KJ_REQUIRE(denied.status == Takeover::WAITING && denied.received == 0 && checks == 2 &&
-          probe.fault == FinishProbe::NONE && !page && !pins && !locators);
+      KJ_REQUIRE(denied.status == Takeover::WAITING && denied.received == 0 && checks == admission &&
+          probe.fault == FinishProbe::NONE && !page && !pins && !locators, checks, admission);
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
 
@@ -680,9 +681,9 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     unsigned checks = 0;
     probe.beforeMarker = [&]() -> kj::Promise<void> {
       ++checks;
-      if (checks == 4) entered.fulfiller->fulfill();
-      if (checks == 6) publishing.fulfiller->fulfill();
-      if (checks == 3 || checks == 4) return held.addBranch();
+      if (checks == 3) entered.fulfiller->fulfill();
+      if (checks == 5) publishing.fulfiller->fulfill();
+      if (checks == 2 || checks == 3) return held.addBranch();
       return kj::READY_NOW;
     };
     {
@@ -691,12 +692,12 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
           entered.promise.exclusiveJoin(pending.addBranch().then([](Takeover) {
         KJ_FAIL_REQUIRE("finish completed before both hint checks");
       }))).wait(wait);
-      KJ_REQUIRE(!pending.addBranch().poll(wait) && checks == 4 && !page);
+      KJ_REQUIRE(!pending.addBranch().poll(wait) && checks == 3 && !page);
     }
     for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     release.fulfiller->fulfill();
     finish.timer.timeoutAfter(10 * kj::SECONDS, kj::mv(publishing.promise)).wait(wait);
-    KJ_REQUIRE(checks == 6 && !page && !pins && !locators && !terms.start(shard, next.number).wait(wait));
+    KJ_REQUIRE(checks == 5 && !page && !pins && !locators && terms.latest(shard).wait(wait) != next);
     probe.beforeMarker = {};
     for (size_t i = 0; i < records.size(); ++i) {
       checkHint(i, previous, 2, true).wait(wait);
@@ -705,10 +706,10 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   }
   auto result = grant.acquire(members, claim, finish, next).wait(wait);
   KJ_REQUIRE(page == (remote ? 0 : 2) && result.required == 1 && result.received == unsigned(retry) &&
-      terms.latest(shard).wait(wait) == next && pins == unsigned(retry) && locators == unsigned(retry));
-  auto start = terms.start(shard, next.number).wait(wait);
+      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry));
+  auto created = terms.latest(shard).wait(wait) == next;
   if (!retry) {
-    KJ_REQUIRE(result.status == Takeover::WAITING && !start);
+    KJ_REQUIRE(result.status == Takeover::WAITING && !created);
     if (withdrew) {
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
@@ -716,7 +717,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     checkHint(1, nextTerm, 0, false).wait(wait);
     return;
   }
-  KJ_REQUIRE(result.status == Takeover::OPEN && start == Start::OPEN);
+  KJ_REQUIRE(result.status == Takeover::OPEN && created && !terms.ended(shard, next.number).wait(wait));
   auto fs = kj::newDiskFilesystem();
   auto& directory = fs->getCurrent();
 

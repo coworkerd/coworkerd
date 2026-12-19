@@ -122,14 +122,15 @@ void run() {
   ShardOpenings holder(shard, 1, epoch);
   TermChecks checks{};
   checks.marker = check;
+  checks.active = []() -> kj::Promise<bool> { return true; };
+  checks.retired = [](std::string) -> kj::Promise<bool> { return false; };
   checks.live = [&] { return holder.owns(db, epoch); };
   BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, {"owner", 1}, checks);
   auto latest = [&](Term candidate) -> kj::Promise<bool> {
     auto latest = co_await terms.latest(shard);
     if (!latest || latest->number != candidate.number || latest->instance != instance ||
         latest->owner.nodeId != "owner" || latest->owner.nodeEpoch != 1) co_return false;
-    if ((co_await terms.start(shard, candidate.number)) != Start::OPEN) co_return false;
-    co_return !(co_await terms.release(shard, candidate.number));
+    co_return !(co_await terms.ended(shard, candidate.number));
   };
   KJ_REQUIRE(latest(epoch).wait(wait), "missing OPEN grant");
   BucketOpenStore store(listing, local, db, epoch, expected, latest, holder);

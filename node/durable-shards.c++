@@ -104,16 +104,6 @@ std::string DurableShards::unavailable() const {
   return {};
 }
 
-std::vector<std::string> DurableShards::candidates(const std::string& namespaceId, uint32_t shard) const {
-  std::vector<std::string> ids;
-  for (const auto& [id, member] : membership.members) {
-    if (member.durableProcesses == 0 || member.state == "draining") continue;
-    if (id == settings.nodeId) continue;
-    ids.push_back(id);
-  }
-  return rendezvousOrder(namespaceId + "/" + std::to_string(shard), ids);
-}
-
 kj::Promise<ShardRoute> DurableShards::waitForAtomic() {
   if (!settings.objectStore || !store)
     co_return ShardRoute::refuse(503, "DO_UNSUPPORTED_STORE", unavailable());
@@ -136,14 +126,40 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
   };
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
+    // A partner change owns this OPEN until it succeeds or loses its
+    // lease. Do not race it with a foreground O4 recovery or dispatch an
+    // event to the closing ledger. A matching forward may already be
+    // here when the barrier goes up. Remember its original opening.
+    uint64_t waitingData = 0, waitingNode = 0;
+    if (incoming && *incoming && routes->switching(key)) {
+      auto prior = held.find(key);
+      if (prior != held.end() && prior->second.epoch == *incoming && prior->second.nodeEpoch == ownEpoch()) {
+        waitingData = prior->second.dataEpoch;
+        waitingNode = prior->second.nodeEpoch;
+      }
+    }
+    auto until = timer.now() + 5 * kj::SECONDS;
+    while (routes->switching(key)) {
+      if (!eligible() || timer.now() >= until)
+        co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "changing shard partners");
+      co_await timer.afterDelay(10 * kj::MILLISECONDS);
+    }
     auto current = routes->current(key);
-    if (incoming && *incoming && *incoming != current) co_return mismatch();
+    if (!current && incoming && *incoming) co_return mismatch();
     if (current) {
       ShardRoute local;
       local.kind = ShardRoute::Kind::LOCAL;
       local.nodeId = settings.nodeId;
       local.nodeEpoch = ownEpoch();
       local.epoch = local.dataEpoch = current;
+      auto it = held.find(key);
+      if (it != held.end() && it->second.epoch == current && it->second.nodeEpoch == local.nodeEpoch)
+        local.dataEpoch = it->second.dataEpoch;
+      // Only a continuous local partner change retains both identities.
+      // A later arrival, a cold recovery or a lease change must refuse.
+      if (incoming && *incoming && *incoming != current &&
+          !(current > *incoming && waitingData == local.dataEpoch && waitingNode == local.nodeEpoch))
+        co_return mismatch();
       co_return local;
     }
     if (!eligible()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "shard service unavailable");
@@ -160,7 +176,14 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
     co_return route;
   } catch (const kj::Exception& e) {
     ++acquireFailures;
-    co_return ShardRoute::refuse(503, isStorageFailure(e) ? "STORAGE_UNAVAILABLE" : "DO_UNAVAILABLE",
+    const bool storage = isStorageFailure(e);
+    // Keep the public response generic. Sample repeated storage failures
+    // on the node, including malformed or incomplete ownership listings.
+    if (storage && (acquireFailures & (acquireFailures - 1)) == 0) {
+      log("unresolved", key.first, key.second, "\"code\":\"STORAGE_UNAVAILABLE\",\"error\":" +
+          quote(e.getDescription().cStr()));
+    }
+    co_return ShardRoute::refuse(503, storage ? "STORAGE_UNAVAILABLE" : "DO_UNAVAILABLE",
         "could not verify shard ownership");
   }
 }
@@ -314,8 +337,6 @@ std::string DurableShards::json() const {
       << ",\"dropped\":" << dropped << ",\"drops\":" << drops << ",\"lastDrop\":" << lastDrop
       << ",\"refusals\":" << counts(refusals) << ",\"forwards\":" << counts(forwards)
       << ",\"cache\":{\"entries\":0,\"hits\":0,\"misses\":0,\"owners\":[]}"
-      << ",\"hintReads\":0,\"hintMisses\":0,\"hintsWritten\":" << hintsWritten
-      << ",\"hintsRepaired\":0,\"hintFailures\":" << hintFailures
       << ",\"listings\":0,\"recordReads\":0,\"ownerProbes\":0,\"waits\":" << waits
       << ",\"store\":" << (store ? store->stats().json() : std::string("null")) << "}";
   return out.str();

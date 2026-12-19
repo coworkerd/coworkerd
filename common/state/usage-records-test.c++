@@ -42,7 +42,7 @@ void codec() {
       evidence.find("revision") == evidence.npos, "wrong revision field");
   verify(row, body);
   verify(proof, evidence);
-  verify(row, R"({"extra":{"format":2},"extra":null,)" + body.substr(1));
+  verify(row, R"({"extra":{"format":1},"extra":null,)" + body.substr(1));
   fails([&] { decodeUsageRecord(row, evidence); });
   fails([&] { decodeUsageRecord(proof, body); });
   fails([&] { decodeUsageRecord(first, body); });
@@ -54,12 +54,12 @@ void codec() {
     auto start = body.find("\"" + field + "\":") + field.size() + 3;
     return std::string(body).replace(start, body.find_first_of(",}", start) - start, value);
   };
-  verify(row, edit("format", "10e-1"));
-  verify(proof, R"({"more":[1e400,{"format":2}],"more":"\n\"1.",)" + evidence.substr(1));
+  verify(row, edit("format", "20e-1"));
+  verify(proof, R"({"more":[1e400,{"format":1}],"more":"\n\"1.",)" + evidence.substr(1));
   fails([&] { decodeUsageRecord(proof, R"({"extra":[0.],)" + evidence.substr(1)); });
   fails([&] { decodeUsageRecord(row, "{\"extra\":\"\n\"," + body.substr(1)); });
   fails([&] { decodeUsageRecord(proof, evidence + '\0'); });
-  fails([&] { decodeUsageRecord(row, R"({"extra":[1],)" + edit("format", "1.00000000000000001").substr(1)); });
+  fails([&] { decodeUsageRecord(row, R"({"extra":[1],)" + edit("format", "2.00000000000000001").substr(1)); });
   // Read the version first even when the time tokens precede it.
   auto reordered = [&](std::string cpu, std::string isolate) {
     return R"({"cpuMs":)" + cpu + R"(,"isolateMs":)" + isolate + "," +
@@ -72,7 +72,7 @@ void codec() {
   for (auto name: {"cpuMs", "isolateMs"}) {
     fails([&] { decodeUsageRecord(row, edit(name, "-1e-400")); });
   }
-  for (auto bad: {"2", "1.00000000000000001", "\"1\"", "1e1", "true"})
+  for (auto bad: {"1", "2.00000000000000001", "\"1\"", "1e1", "true"})
     fails([&] { decodeUsageRecord(row, edit("format", bad)); });
   for (auto name: {"format", "nodeId", "tenantId", "hour", "revision", "requests", "logLines", "egressBytes",
            "cpuMs", "isolateMs"}) {
