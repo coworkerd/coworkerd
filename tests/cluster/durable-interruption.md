@@ -132,8 +132,8 @@ The full measurement covers both sizes, histories and node counts.
 Each return uses SIGKILL and immediately starts the same container again.
 This stop has no protected restart mark. The
 `return` row checks the same boot and directory device/inode, a different
-daemon instance, the next membership epoch and a matching OPEN with
-reason `restart`. Neither a release nor a different successor qualifies.
+daemon instance, the next membership epoch and a matching term after
+a `taken` end. Neither a release nor a different successor qualifies.
 In both histories the returning owner retains its volume. Hot and cold
 describe prior ownership by the ingress. First-use measurements show
 what the returning owner read from storage, independently of that history.
@@ -141,7 +141,7 @@ what the returning owner read from storage, independently of that history.
 `startupMs` runs from the start command to the first observed ready durable
 child in the new daemon. `membershipReturnMs` runs from that command to
 the first sample in which every node sees the new active epoch. Both
-include observation latency and can overlap OPEN and first use.
+include observation latency and can overlap term creation and first use.
 
 ## Reading a sample
 
@@ -149,8 +149,8 @@ One client uses `performance.now()` for requests, operation boundaries,
 membership samples and arrivals from the [store relay](faults/interruption-store.mjs).
 The relay preserves each node's signed target. It streams request starts,
 completed response sizes and term metadata without credentials or page
-contents. Observation includes transport and scheduling delay. A successful
-conditional term write must have a matching OPEN. The fixture checks the
+contents. Observation includes transport and scheduling delay. Only a winning
+conditional term write starts a term. The fixture checks the
 predecessor chain, the release marker for maintenance, and the installed
 holder on the nodes. The control may change partners while retaining the
 same node and process.
@@ -158,16 +158,16 @@ same node and process.
 - `detectionMs` runs from observed exit until every survivor's periodic view
   has dropped the old node. A fresher bucket listing can permit takeover
   before this observation. `releaseMs` starts at the stop request.
-- `createToOpenMs` bounds the finish round and includes other work between
-  the winning term and OPEN. Private RPC times are unavailable. The observer
+- `endToTermMs` bounds the finish round and includes other work between
+  the end mark and the next term. Private RPC times are unavailable. The observer
   samples outstanding answers every 200 ms after exit. A fast round can
   escape sampling. `uploads` counts successful old-term LTX PUTs by its
   partners for the measured root. A partner can answer without uploading.
 - `firstUse` identifies the first storage call of a fresh object instance
   by its reply. Without a matching reply the measurement stays null.
-  The request can be in flight at OPEN. `openToReplyMs` and
+  The request can be in flight at term creation. `openToReplyMs` and
   `storeToReplyMs` include client and queuing time. `transferMs` is the
-  union of observed GET intervals from OPEN to that reply on the successor.
+  union of observed GET intervals from term creation to that reply on the successor.
   `bytes` includes LIST responses and retries scoped to the database,
   `ltxBytes` counts successful log and snapshot response bodies.
   `storageBytes` covers all nodes over the full post-stop observation.
@@ -177,7 +177,7 @@ same node and process.
 
 `last` is the last successful completion before interruption. `firstAfterStop`
 is the first success sent after the operation began. For the target,
-`first` further requires dispatch at or after the observed new OPEN. The
+`first` further requires dispatch at or after the observed new term. The
 control uses the interruption boundary. The gap spans `last` to `first`.
 Request cadence, forwarding and observer delay contribute to that gap.
 Reports give nearest-rank median and worst observed gaps separately for reads
