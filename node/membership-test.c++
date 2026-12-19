@@ -20,11 +20,13 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -1634,6 +1636,124 @@ void testLeaseJudgedByTwoThreads() {
   KJ_REQUIRE(shared.judge(1).verdict == LeaseTracker::Verdict::HELD, shared.summary(1).reason);
 }
 
+// The lease clock against the store's time (StoreTimeGauge). A node and its store on simulated clocks: `raw` is this
+// machine's lease clock (CLOCK_BOOTTIME), the store's clock is raw + offset; a pause of the machine by its hypervisor
+// adds to the offset and (almost) nothing to raw.
+double simulatedRaw = 0;
+double simulatedClock() { return simulatedRaw; }
+
+struct StoreClockRun {
+  double offset = 1772000000000.0 + 437;
+  std::shared_ptr<StoreTimeGauge> gauge = std::make_shared<StoreTimeGauge>();
+  NodeLease lease;
+  double interval;
+  double renewedSlot = 0;
+  bool renewedOnce = false;
+  std::mt19937 random{906};
+  StoreClockRun(double ttl, double interval, bool dated = true)
+      : lease(ttl, interval, simulatedClock, gauge), interval(interval), dated(dated) {
+    simulatedRaw = 1000;
+    lease.begin(1);
+  }
+  bool dated;
+  // An answer that arrives now, dated by a store clock `skew` ms off the others, `latency` ms before it arrived.
+  void answer(double latency = 0, double skew = 0) {
+    const auto stamp = simulatedRaw - latency + offset + skew;
+    gauge->answered(simulatedRaw, dated ? uint64_t(stamp / 1000) * 1000 : 0);
+  }
+  // A heartbeat on the cadence kept by the event loop's clock (which does not count a pause either), answered
+  // `latency` later.
+  void heartbeat(double latency = 20) {
+    const auto slot = simulatedRaw;
+    const auto id = renewedOnce ? lease.sent(1, true, 0, slot - renewedSlot) : lease.sent(1, false, 0, 0);
+    KJ_REQUIRE(id != 0, "the lease was closed", lease.summary(1).reason);
+    simulatedRaw += latency;
+    answer(latency / 2);
+    if (lease.settled(id, true)) {
+      renewedSlot = slot;
+      renewedOnce = true;
+    }
+  }
+  LeaseTracker::Verdict verdict() { return lease.judge(1).verdict; }
+  // `ms` of ordinary work: an answer every 100 ms (`latency` and `skew` per answer), a heartbeat every interval; the
+  // lease is held all along.
+  void run(double ms, std::function<double(uint64_t)> latency = {}, std::function<double(uint64_t)> skew = {}) {
+    const auto end = simulatedRaw + ms;
+    for (uint64_t n = 0; simulatedRaw < end; ++n) {
+      simulatedRaw += 100;
+      answer(latency ? latency(n) : 0, skew ? skew(n) : 0);
+      if (!renewedOnce || simulatedRaw - renewedSlot >= interval) heartbeat();
+      const auto judged = lease.judge(1);
+      KJ_REQUIRE(judged.verdict == LeaseTracker::Verdict::HELD, "a healthy lease was not held", judged.reason,
+          simulatedRaw, gauge->aheadMs());
+    }
+  }
+};
+
+void testLeaseClockStoreTime() {
+  using V = LeaseTracker::Verdict;
+  // 1. A pause seen only through the store's answers ends the lease with the first of them: the issue's two runs (TTL
+  // 6 s, heartbeat 1 s, paused 34.6 s; TTL 15 s, heartbeat 5 s, paused 57.4 s; the guest's clocks counted 0.6 s).
+  for (auto [ttl, interval, pause] : {std::tuple{6000., 1000., 34600.}, std::tuple{15000., 5000., 57400.}}) {
+    StoreClockRun node(ttl, interval);
+    node.run(20000);
+    // The first answers' Dates climb to the store's second once: less than a second.
+    const auto before = node.gauge->aheadMs();
+    KJ_REQUIRE(before < 1000, before);
+    node.offset += pause - 600;
+    simulatedRaw += 600;
+    // By its own clocks alone the node still holds its lease: that is what counted the late upload.
+    KJ_REQUIRE(node.verdict() == V::HELD);
+    node.answer();  // the store's answer to the upload that was in flight
+    const auto judged = node.lease.judge(1);
+    KJ_REQUIRE(judged.verdict == V::EXPIRED && node.lease.summary(1).closed, judged.reason);
+    const auto step = node.gauge->aheadMs() - before;
+    KJ_REQUIRE(step > pause - 600 - 1000 && step <= pause - 600 + 100, step);
+  }
+  // 2. The short-pause control: paused 7.6 s, TTL 15 s. The lease clock counts the pause, the lease still holds, and the
+  // next heartbeat on the cadence renews it (its slot moves with the lease clock).
+  {
+    StoreClockRun node(15000, 5000);
+    node.run(20000);
+    node.heartbeat();
+    simulatedRaw += 2000;
+    node.answer();
+    const auto before = node.gauge->aheadMs();
+    node.offset += 7500;
+    simulatedRaw += 100;
+    node.answer();
+    KJ_REQUIRE(node.verdict() == V::HELD && node.gauge->aheadMs() - before > 6400, node.gauge->aheadMs() - before);
+    node.run(60000);
+    KJ_REQUIRE(!node.lease.summary(1).closed && node.lease.summary(1).lateSuccesses == 0);
+  }
+  // 3. What must not end a lease the local clock holds: the Date's one-second resolution, ordinary jitter, slow answers
+  // (dated up to 4 s before they arrive), two store clocks 1.4 s apart answering in turn, and a store clock that steps
+  // back 20 s and, ten minutes later, forward again -- an hour of it, TTL 6 s and heartbeat 1 s.
+  {
+    StoreClockRun node(6000, 1000);
+    std::uniform_real_distribution<double> jitter(0, 80);
+    node.run(30 * 60000, [&](uint64_t n) { return n % 50 == 7 ? 4000. : jitter(node.random); },
+        [](uint64_t n) { return n % 2 ? 700. : -700.; });
+    node.offset -= 20000;
+    node.run(10 * 60000, [&](uint64_t) { return jitter(node.random); }, [](uint64_t n) { return n % 2 ? 700. : -700.; });
+    node.offset += 20000;
+    node.run(20 * 60000, [&](uint64_t) { return jitter(node.random); }, [](uint64_t n) { return n % 2 ? 700. : -700.; });
+    // Put forward once by the first answers' climb and by the store clocks' difference, and by at most DECAY of the time.
+    const auto ahead = node.gauge->aheadMs();
+    KJ_REQUIRE(ahead < 1000 + 1400 + StoreTimeGauge::DECAY * 3600000 + 500, ahead);
+    KJ_REQUIRE(!node.lease.summary(1).closed && node.lease.summary(1).lateSuccesses == 0);
+  }
+  // 4. A store without a usable time: nothing is put forward, the local clock alone judges (as without the gauge).
+  {
+    StoreClockRun node(6000, 1000, false);
+    node.run(20000);
+    node.offset += 34000;
+    node.answer();
+    const auto summary = node.gauge->summary();
+    KJ_REQUIRE(node.verdict() == V::HELD && summary.aheadMs == 0 && summary.undated == summary.answers);
+  }
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -1662,6 +1782,7 @@ int main(int argc, char** argv) {
     else if (label == "lease-ended-event") testLeaseEndedEvent();
     else if (label == "lease-closed-before-removal") testLeaseClosedBeforeRemoval();
     else if (label == "lease-judged-by-two-threads") testLeaseJudgedByTwoThreads();
+    else if (label == "lease-clock-store-time") testLeaseClockStoreTime();
     else if (label == "heartbeat-withheld") testHeartbeatWithheld();
     else if (label == "generation-record") testGenerationRecord();
     else if (label == "generation-wait") testGenerationWait();

@@ -15682,6 +15682,10 @@ int run(Launch launch) {
   std::unique_ptr<coworkerd::data::VoluntaryDepartureStore> departures;
   std::shared_ptr<coworkerd::data::VoluntaryDepartureController> departure;
   std::optional<catalog::NodeAdmission> admission;
+  // The lease clock: every answer of this node's object store shows it the store's time (StoreTimeGauge). Set before
+  // anything is made from the configuration, so that every client of the store -- the membership's, the durable log's
+  // and its workers', the shards' and the alarms' -- feeds the one gauge the lease is judged by.
+  serverConfig.desiredState.objectStore.storeTime = std::make_shared<coworkerd::StoreTimeGauge>();
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
       io.provider->getNetwork(), timer, *headerTable, serverConfig.desiredState.objectStore);

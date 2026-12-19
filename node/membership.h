@@ -56,6 +56,11 @@ struct Member {
 // from D's slot (cadenceSlot), so that the slot on the TTL is exactly D + T, whatever the clock readings' jitter. A success counts only when it is handled before its heartbeat's end, for
 // the epoch it was sent for, and never moves S or D back. Before the first success of an epoch nothing is held
 // (NOT_HELD), which fences nothing. A clock that cannot be read or goes back fences the epoch.
+//
+// The lease clock is CLOCK_BOOTTIME put forward by what the store's answers show it did not count (StoreTimeGauge,
+// common/object-store.h): a pause of the machine ends the lease with the first answer of the store after it. A
+// heartbeat's cadence slot moves with it (the cadence is kept by the event loop's clock, which did not count the pause
+// either).
 class LeaseTracker {
 public:
   enum class Verdict : uint8_t { HELD, WAIT, NOT_HELD, EXPIRED };
@@ -71,19 +76,25 @@ public:
   void begin(uint64_t epoch);
   // A heartbeat of the current epoch goes out at `nowMs` for the cadence slot `slotMs` (at most `nowMs`). Its id, or 0
   // when the epoch is not the current one or is fenced: nothing is sent then.
-  uint64_t sent(uint64_t epoch, double nowMs, double slotMs);
-  // The store's answer to heartbeat `id`, handled at `nowMs`. True when it renewed the lease.
-  bool settled(uint64_t id, bool ok, double nowMs);
+  // `aheadMs`: how far the lease clock was put forward at that time (StoreTimeGauge).
+  uint64_t sent(uint64_t epoch, double nowMs, double slotMs, double aheadMs = 0);
+  // The store's answer to heartbeat `id`, handled at `nowMs`, with the lease clock put forward by `aheadMs` by then.
+  // True when it renewed the lease. The heartbeat's end moves with what the lease clock was put forward by while it was
+  // in flight: that is time this machine did not count, not time the heartbeat took.
+  bool settled(uint64_t id, bool ok, double nowMs, double aheadMs = 0);
   // The lease-clock slot of a heartbeat `sinceRenewedSlotMs` after the slot of the heartbeat that last renewed the
-  // lease, on the cadence (only meaningful once renewed()).
-  double cadenceSlot(double sinceRenewedSlotMs) const { return okSlotMs + sinceRenewedSlotMs; }
+  // lease, on the cadence (only meaningful once renewed()), with the lease clock put forward by `aheadMs` by then: the
+  // distance comes from the event loop's clock, which does not count what the lease clock was put forward by since.
+  double cadenceSlot(double sinceRenewedSlotMs, double aheadMs = 0) const {
+    return okSlotMs + sinceRenewedSlotMs + (aheadMs - okAheadMs);
+  }
   // The slot writeHeartbeat sends a heartbeat for: once the epoch was renewed, a heartbeat on the cadence is the
   // renewing slot plus the cadence's distance (an exact multiple of the interval), never a reading -- `sentMs` and
   // `lateMs` (how late the event loop's timer fired) carry the readings' jitter and are not used for it. The epoch's
   // first heartbeat, and one off the cadence, take their send reading.
-  double slotFor(bool onCadence, double sentMs, double lateMs, double sinceRenewedSlotMs) const {
+  double slotFor(bool onCadence, double sentMs, double lateMs, double sinceRenewedSlotMs, double aheadMs = 0) const {
     (void)lateMs;
-    return onCadence && held ? cadenceSlot(sinceRenewedSlotMs) : sentMs;
+    return onCadence && held ? cadenceSlot(sinceRenewedSlotMs, aheadMs) : sentMs;
   }
   bool renewed() const { return held; }
   // A heartbeat abandoned without an answer (its request was canceled): it keeps nothing back any more.
@@ -99,11 +110,11 @@ public:
   uint64_t lateSuccesses = 0, fences = 0;
 
 private:
-  struct Pending { uint64_t epoch; double sentMs, slotMs, endMs; };
+  struct Pending { uint64_t epoch; double sentMs, slotMs, endMs, aheadMs; };
   double ttlMs, intervalMs;
   uint64_t current = 0, nextId = 0;
   bool currentFenced = false, held = false;
-  double okSentMs = 0, okSlotMs = 0, lastNowMs = 0, lastSentSlotMs = -1;
+  double okSentMs = 0, okSlotMs = 0, okAheadMs = 0, lastNowMs = 0, lastSentSlotMs = -1;
   const char* reason = "";
   std::map<uint64_t, Pending> pending;
 };
@@ -117,7 +128,10 @@ private:
 // the loss to other nodes has to come after the closing.
 class NodeLease {
 public:
-  NodeLease(double ttlMs, double intervalMs, double (*clock)() = leaseClockMs): tracker(ttlMs, intervalMs), clock(clock) {}
+  // `storeTime`: the store's answers put the lease clock forward (StoreTimeGauge); without it the local clock alone.
+  NodeLease(double ttlMs, double intervalMs, double (*clock)() = leaseClockMs,
+      std::shared_ptr<StoreTimeGauge> storeTime = {})
+      : tracker(ttlMs, intervalMs), clock(clock), storeTime(std::move(storeTime)) {}
   KJ_DISALLOW_COPY_AND_MOVE(NodeLease);
 
   struct Judgment: LeaseTracker::Judgment {
@@ -138,11 +152,16 @@ public:
     uint64_t closings = 0, lateSuccesses = 0;
   };
   Summary summary(uint64_t epoch) const;
+  // What the store's answers put the lease clock forward by (zeros without a gauge).
+  StoreTimeGauge::Summary storeTimeSummary() const { return storeTime ? storeTime->summary() : StoreTimeGauge::Summary{}; }
 
 private:
+  // The lease clock: the local reading (-1 when it cannot be read) plus what the store's answers put it forward by.
+  double read(double& aheadMs) const;
   mutable std::mutex mutex;
   LeaseTracker tracker;
   double (*clock)();
+  std::shared_ptr<StoreTimeGauge> storeTime;
 };
 
 // What the durable log knows of the membership. It gets a copy of its own whenever something of it changed (onMembers).
@@ -213,6 +232,10 @@ struct MembershipView: MemberTable {
   // The lease (LeaseTracker): the clock it is judged by ("boottime" on Linux, else "monotonic", for development), why
   // the current epoch was fenced, and the heartbeat successes that came too late to renew it.
   std::string leaseClock, leaseFenceReason;
+  // What the store's answers put the lease clock forward by (StoreTimeGauge): in all, the steps, the last one, and the
+  // answers that carried no usable Date.
+  double leaseClockAheadMs = 0, leaseClockLastStepMs = 0;
+  uint64_t leaseClockSteps = 0, leaseClockUndatedAnswers = 0;
   uint64_t leaseFences = 0, lateHeartbeats = 0;
   // Every heartbeat PUT, answered or not, from its start to its end by the monotonic clock (on its own connections:
   // ObjectStoreLane::HEARTBEAT): the last, the longest, the sum (a mean) and how many took longer than 10, 50, 100, 250,
