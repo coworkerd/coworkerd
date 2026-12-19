@@ -4,6 +4,7 @@
 #include "bucket-terms.h"
 
 #include "departure-store.h"
+#include "../../common/state/namespaces.h"
 
 #include <kj/debug.h>
 #include <algorithm>
@@ -25,12 +26,14 @@ struct Bucket {
   std::map<std::string, std::string> data;
   std::vector<std::pair<std::string, std::string>> puts;
   std::vector<std::string> gets;
-  std::function<kj::Promise<void>()> pause;
+  std::function<kj::Promise<void>()> pause, beforeList;
   bool drop = false, lose = false;
 
   kj::Promise<ObjectListingPage> listPage(std::string dir, uint32_t, std::string token,
       std::string delimiter, std::string after) {
     KJ_REQUIRE(dir == prefix && delimiter.empty() && token.empty());
+    auto hook = std::exchange(beforeList, {});
+    if (hook) co_await hook();
     ObjectListingPage page;
     for (const auto& [name, bytes]: data) {
       if (name > after) page.objects.push_back({name, 1000, name, bytes.size()});
@@ -69,12 +72,22 @@ struct Bucket {
 
 using Store = BucketTerms<Bucket, TermCodecs>;
 using Status = TermStore::Creation;
-struct Site {
+struct Site final: state::NamespaceReader {
   Bucket& bucket;
   std::vector<Member> members;
   std::set<std::string> retired;
   bool active = true, leased = true, deleteAtGrant = false;
-  bool sent = false;
+  std::optional<TermRecord> sent;
+  unsigned markReads = 0;
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+    KJ_REQUIRE(id == shard.namespaceId);
+    return std::optional{state::NamespaceRegistration{id, "blue", state::NamespaceRegistration::CLASS, 1024, 1}};
+  }
+  kj::Promise<bool> deleted(std::string id) override {
+    KJ_REQUIRE(id == shard.namespaceId);
+    ++markReads;
+    return !active;
+  }
   EndDispatch ending;
   std::optional<TermRecord> receipt;
   explicit Site(Bucket& bucket, std::vector<Member> members = {a, b, c}):
@@ -94,12 +107,15 @@ struct Site {
         deleteAtGrant = false;
         active = false;
       }
-      if (!active) co_return false;
-      auto ok = co_await run();
-      co_return active && ok;
+      co_return co_await state::createNamespaceTerm(*this, shard.namespaceId, "blue", std::move(run));
     };
-    checks.dispatched = [this](const TermRecord&) { return sent; };
-    checks.sending = [this](const TermRecord&, bool value) { sent = value; };
+    checks.dispatched = [this](const TermRecord& record) { return sent == record; };
+    checks.sending = [this](const TermRecord& record, bool value) {
+      if (value) {
+        KJ_REQUIRE(!sent || sent == record, "concurrent term create");
+        sent = record;
+      } else if (sent == record) sent.reset();
+    };
     checks.ending = &ending;
     checks.present = [this](std::string id) -> kj::Promise<bool> {
       for (const auto& member: members) if (member.nodeId == id) return true;
@@ -130,9 +146,18 @@ void termReplies(kj::WaitScope& wait) {
     if (!landed) {
       mustFail(write);
       bucket.chain({});
-      KJ_REQUIRE(home.sent && !bucket.gets.empty() && bucket.gets.back() == one, "T4: dropped create not resolved by read");
+      KJ_REQUIRE(home.sent.has_value() && !bucket.gets.empty() && bucket.gets.back() == one, "T4: dropped create not resolved by read");
     }
-    KJ_REQUIRE(write() == Status::MATCH, "T4: lost own term");
+    if (!landed) {
+      auto changed = first;
+      changed.nonce.assign(32, 'f');
+      mustFail([&] { store.createTerm(changed, std::nullopt, {}).wait(wait); });
+      KJ_REQUIRE(bucket.puts.size() == 1 && home.sent == first, "T4: different replay escaped");
+      home.members.push_back({"d", 12});
+      KJ_REQUIRE(store.createTerm(first, std::nullopt, {}).wait(wait) == Status::MATCH);
+    } else {
+      KJ_REQUIRE(write() == Status::MATCH, "T4: lost own term");
+    }
     bucket.chain({one});
     KJ_REQUIRE(bucket.puts.size() == (landed ? 1 : 2) && bucket.puts.front() == bucket.puts.back() &&
         bucket.data.at(one) == bucket.puts.front().second, "T4: proposal changed");
@@ -264,10 +289,14 @@ void partnerAdmission(kj::WaitScope& wait) {
     };
     append();  // An unconditional refusal would also pass all the negative checks.
     auto gate = kj::newPromiseAndFulfiller<void>();
-    auto delayed = kj::mv(gate.promise).then([&] {
-      return authorizePartnerTerm(receiving, first, a, first.instance, b.nodeId, false);
-    }).eagerlyEvaluate(nullptr);
-    KJ_REQUIRE(!delayed.poll(wait));
+    bool listing = false;
+    bucket.beforeList = [&] {
+      listing = true;
+      return kj::mv(gate.promise);
+    };
+    auto delayed = authorizePartnerTerm(receiving, first, a, first.instance, b.nodeId, false)
+        .eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!delayed.poll(wait) && listing, "P3: admission has not reached storage");
     auto writer = peer.store(kind == EndMark::TAKEN ? c : a);
     auto closed = writer.end(first, kind, kind != EndMark::TAKEN).wait(wait);
     KJ_REQUIRE(closed.end.has_value() && closed.end->kind == kind);
@@ -306,6 +335,10 @@ void retired(kj::WaitScope& wait, bool sole) {
   auto start = [&] { return takeOver(store, partners, next, peer.members,
       [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; }).wait(wait); };
   if (sole) {
+    auto waiting = start();
+    KJ_REQUIRE(waiting.status == Takeover::WAITING && waiting.required == 1 &&
+        waiting.waitingFor == std::vector<std::string>{"a"} && bucket.puts.empty(), "E2: early takeover");
+    bucket.chain({one});
     mustFail([&] { store.end(old, EndMark::TAKEN, false).wait(wait); });
     KJ_REQUIRE(bucket.puts.empty(), "E2: attempted a premature end");
     peer.retired.insert("a");
@@ -331,15 +364,41 @@ void deleted(kj::WaitScope& wait) {
     auto store = peer.store(b);
     if (!beforeEnd) store.end(first, EndMark::TAKEN, false).wait(wait);
     auto dispatched = bucket.puts.size();
+    auto before = peer.markReads;
     peer.deleteAtGrant = true;
     mustFail([&] {
       if (beforeEnd) store.end(first, EndMark::TAKEN, false).wait(wait);
       else store.createTerm(next, peer.members, {}).wait(wait);
     });
-    KJ_REQUIRE(!peer.active && bucket.puts.size() == dispatched && !peer.receipt,
+    KJ_REQUIRE(!peer.active && peer.markReads > before && bucket.puts.size() == dispatched && !peer.receipt,
         "T3: dispatched after loss of the namespace grant or left a receipt");
     if (beforeEnd) bucket.chain({one});
     else bucket.chain({one, end});
+  }
+  // Withdraw the registration after dispatch. A successful conditional
+  // create is now visible, but the post-create check must withhold the grant.
+  for (bool closing: {true, false}) {
+    Bucket bucket;
+    bucket.data.emplace(one, encodeTerm(first, 2));
+    Site peer(bucket, {b});
+    auto store = peer.store(b);
+    if (!closing) store.end(first, EndMark::TAKEN, false).wait(wait);
+    unsigned atDispatch = 0;
+    bucket.pause = [&]() -> kj::Promise<void> {
+      atDispatch = peer.markReads;
+      peer.active = false;
+      return kj::READY_NOW;
+    };
+    mustFail([&] {
+      if (closing) store.end(first, EndMark::TAKEN, false).wait(wait);
+      else store.createTerm(next, peer.members, {}).wait(wait);
+    });
+    KJ_REQUIRE(atDispatch > 0 && peer.markReads > atDispatch, "T3: missing namespace recheck");
+    if (closing) bucket.chain({one, end});
+    else {
+      bucket.chain({one, end, two});
+      mustFail([&] { store.confirm(next).wait(wait); });
+    }
   }
 }
 // A state-0 receipt is the only trace of this shard at drain time. Lose the
@@ -370,10 +429,15 @@ struct Directory final: state::NodeDirectory {
 
 struct Retirements final: RetirementStore {
   Bucket& bucket;
-  bool done = false;
+  bool done = false, reclaimed = false;
   explicit Retirements(Bucket& bucket): bucket(bucket) {}
   kj::Promise<bool> retired(std::string) override { return done; }
   kj::Promise<Retirement> createOnce(const WriteToken&, Retirement record) override {
+    if (reclaimed) {
+      KJ_REQUIRE(!done && bucket.data.empty());
+      done = true;
+      return record;
+    }
     KJ_REQUIRE(!done && bucket.data.contains(end), "R2: retired before ending the term");
     auto mark = decodeEnd(bucket.data.at(end), 2);
     KJ_REQUIRE(mark.has_value() && mark->kind == EndMark::RELEASED && mark->writer == a);
@@ -391,7 +455,9 @@ void leaving() {
   config.endpoint = "http://127.0.0.1:1";
   config.bucket = config.accessKey = config.secretKey = "unused";
   ObjectStore objects(config, io.provider->getNetwork(), io.provider->getTimer());
-  for (bool expire: {false, true}) {
+  enum Outcome { CLEAN, EXPIRED, DELETED };
+  for (auto outcome: {CLEAN, EXPIRED, DELETED}) {
+    bool expire = outcome == EXPIRED;
     Bucket bucket;
     Site node(bucket, {a});
     auto term = first;
@@ -414,8 +480,14 @@ void leaving() {
     work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
       return DepartureInventory{{}, {}, {{term, true}}};
     };
-    work.active = [](std::string) -> kj::Promise<bool> { return true; };
-    work.reclaim = [](std::string) -> kj::Promise<void> { KJ_UNREACHABLE; };
+    node.active = outcome != DELETED;
+    work.active = [&](std::string id) { return state::namespaceActive(node, std::move(id), "blue"); };
+    work.reclaim = [&](std::string id) -> kj::Promise<void> {
+      KJ_REQUIRE(id == shard.namespaceId && !node.active && node.receipt == term);
+      retirement.reclaimed = true;
+      node.receipt.reset();
+      return kj::READY_NOW;
+    };
     work.handover = [&](TermRecord t) -> kj::Promise<Handover> {
       KJ_REQUIRE(t == term && bucket.data.contains(one) && node.leased && !bucket.data.contains(end));
       return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
@@ -436,6 +508,12 @@ void leaving() {
     bucket.pause = [&] { return kj::mv(gate.promise); };
     bucket.lose = true;
     auto stop = drain.run({a, StopReason::PERMANENT, {}, {}, {}}).eagerlyEvaluate(nullptr);
+    if (outcome == DELETED) {
+      stop.wait(io.waitScope);
+      KJ_REQUIRE(retirement.done && retirement.reclaimed && !node.receipt && bucket.puts.empty() &&
+          bucket.gets.empty() && node.markReads >= 2, "R1: replayed a void receipt");
+      continue;
+    }
     KJ_REQUIRE(!stop.poll(io.waitScope) && !retirement.done && node.receipt == term &&
         bucket.puts.size() == 1 && bucket.puts.front().second == encodeTerm(term, 2),
         "R2: did not wait for the original proposal");
