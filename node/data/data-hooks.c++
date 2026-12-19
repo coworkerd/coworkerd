@@ -116,15 +116,8 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   // A coverage notice is bound to its original immutable term. Only
   // appends need to prove that the term is still current.
   auto term = co_await store.record(shard, pos.term.number);
-  KJ_REQUIRE(term.owner.nodeId == id && term.owner.nodeEpoch == input.sender.epoch &&
-      term.instance == input.instance && std::ranges::find(term.partners, local.nodeId) != term.partners.end(),
-      "unrelated partner term");
-  KJ_REQUIRE(!(co_await store.declaredLost(id)) && !(co_await store.declaredLost(local.nodeId)) &&
-      (co_await store.active(shard)), "unavailable partner term");
-  if (!input.notice) {
-    auto tip = co_await store.tip(shard);
-    KJ_REQUIRE(!tip.damaged && !tip.end && tip.term == term, "superseded partner term");
-  }
+  co_await authorizePartnerTerm(store, std::move(term), {id, input.sender.epoch},
+      input.instance, local.nodeId, input.notice);
   KJ_REQUIRE(current() && grant->live(), "expired partner delivery");
   co_return PartnerAuthority{input.start, grant->registration(), node->revocations};
 }

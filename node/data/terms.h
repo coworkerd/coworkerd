@@ -248,6 +248,11 @@ public:
   // Neither a later absence nor a timeout may undo that observation.
   virtual bool retirementSeen(const std::string& nodeId) const = 0;
 };
+// After reading the immutable term, check the sender and both retirement
+// records. An append also requires this exact term to remain open.
+kj::Promise<void> authorizePartnerTerm(TermStore& store, TermRecord term, Member sender,
+    std::string instance, std::string localId, bool notice);
+
 class TermPartners {
 public:
   virtual ~TermPartners() = default;

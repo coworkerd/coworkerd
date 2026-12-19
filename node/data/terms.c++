@@ -150,6 +150,19 @@ std::optional<T> decode(std::string_view bytes, uint64_t format, std::initialize
 }
 }  // namespace
 
+kj::Promise<void> authorizePartnerTerm(TermStore& store, TermRecord term, Member sender,
+    std::string instance, std::string localId, bool notice) {
+  KJ_REQUIRE(term.owner == sender &&
+      term.instance == instance && std::ranges::find(term.partners, localId) != term.partners.end(),
+      "unrelated partner term");
+  KJ_REQUIRE(!(co_await store.declaredLost(sender.nodeId)) && !(co_await store.declaredLost(localId)) &&
+      (co_await store.active(term.shard)), "unavailable partner term");
+  if (!notice) {
+    auto tip = co_await store.tip(term.shard);
+    KJ_REQUIRE(!tip.damaged && !tip.end && tip.term == term, "superseded partner term");
+  }
+}
+
 std::string encodeEnd(const EndMark& mark, uint64_t format) {
   key(TermKey{mark.shard, mark.number, TermKey::END});
   validate(mark.writer);
