@@ -404,7 +404,9 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
     auto failed = kj::runCatchingExceptions([&] { opened = open().wait(wait).status == Takeover::OPEN; });
     if (registry->isNamespaceDeleted(scope.namespaceId)) {
       KJ_REQUIRE(!opened && !observed && !terms.ended(scope, 1).wait(wait));
-      KJ_REQUIRE(terms.latest(scope).wait(wait) == next);
+      // The create landed, but a deleted namespace has no serving tip.
+      KJ_REQUIRE(terms.record(scope, 1).wait(wait) == next);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { terms.latest(scope).wait(wait); }) != kj::none);
       return;
     }
     KJ_IF_SOME(error, failed) { kj::throwRecoverableException(kj::mv(error)); }
