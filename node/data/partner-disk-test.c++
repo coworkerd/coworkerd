@@ -429,11 +429,9 @@ void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStor
   if (seed) {
     auto source = old;
     if (remote) source.partners = {"peer"};
-    KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::TERM}),
+    KJ_REQUIRE(objects.createOnce(key(TermKey{shard, old.number, TermKey::TERM}),
         encodeTerm(source, format)).wait(wait).created);
     makeLocatorStore(objects, [] { return true; })->createLocator(termLocator(old)).wait(wait);
-    KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::START}),
-        encodeStart(Start::OPEN, format)).wait(wait).created);
     for (auto& entry: inputs()) {
       auto cut = key(FileKey{entry.database, {File::CUT, 1, 1, previous}});
       KJ_REQUIRE(objects.createOnce(cut, state::formatOnlyBody(format)).wait(wait).created);
@@ -617,7 +615,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   };
   unsigned locators = 0;
   claim.beforeLocator = [&](const AlarmLocator& clue) -> kj::Promise<void> {
-    KJ_REQUIRE(clue == termLocator(next) && !pins && !(co_await terms.start(shard, next.number)));
+    KJ_REQUIRE(clue == termLocator(next) && !pins && (co_await terms.latest(shard)) == next);
     for (size_t i = 0; i < records.size(); ++i) co_await checkHint(i, nextTerm, 0, true);
     ++locators;
   };
@@ -648,7 +646,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     wrong.number = 3;
     auto call = std::make_shared<const FinishTransfer>(FinishTransfer{wrong, target, previous, {}, {}});
     auto refused = kj::runCatchingExceptions([&] { remote->finishPage(call).wait(wait); });
-    KJ_REQUIRE(refused != kj::none && !pins && !terms.start(shard, next.number).wait(wait));
+    KJ_REQUIRE(refused != kj::none && !pins && terms.latest(shard).wait(wait) != next);
     if (!retry) {
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
@@ -696,7 +694,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     release.fulfiller->fulfill();
     finish.timer.timeoutAfter(10 * kj::SECONDS, kj::mv(publishing.promise)).wait(wait);
-    KJ_REQUIRE(checks == 6 && !page && !pins && !locators && !terms.start(shard, next.number).wait(wait));
+    KJ_REQUIRE(checks == 6 && !page && !pins && !locators && terms.latest(shard).wait(wait) != next);
     probe.beforeMarker = {};
     for (size_t i = 0; i < records.size(); ++i) {
       checkHint(i, previous, 2, true).wait(wait);
@@ -705,10 +703,10 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   }
   auto result = grant.acquire(members, claim, finish, next).wait(wait);
   KJ_REQUIRE(page == (remote ? 0 : 2) && result.required == 1 && result.received == unsigned(retry) &&
-      terms.latest(shard).wait(wait) == next && pins == unsigned(retry) && locators == unsigned(retry));
-  auto start = terms.start(shard, next.number).wait(wait);
+      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry));
+  auto created = terms.latest(shard).wait(wait) == next;
   if (!retry) {
-    KJ_REQUIRE(result.status == Takeover::WAITING && !start);
+    KJ_REQUIRE(result.status == Takeover::WAITING && !created);
     if (withdrew) {
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
@@ -716,7 +714,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     checkHint(1, nextTerm, 0, false).wait(wait);
     return;
   }
-  KJ_REQUIRE(result.status == Takeover::OPEN && start == Start::OPEN);
+  KJ_REQUIRE(result.status == Takeover::OPEN && created && !terms.ended(shard, next.number).wait(wait));
   auto fs = kj::newDiskFilesystem();
   auto& directory = fs->getCurrent();
 

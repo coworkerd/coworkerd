@@ -51,7 +51,6 @@ void idle() {
     emit(name, std::array{read()}, DataAccounting{});
   }
   emit("idle", std::array{before}, DataAccounting{});
-  opened.previousTerm = opened.number;
   ++opened.number;
   opened.partners = {"a"};
   opened.confirmations = 1;

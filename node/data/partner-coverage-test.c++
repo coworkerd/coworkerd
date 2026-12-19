@@ -86,9 +86,7 @@ void idleShard() {
   eligible = false;
   auto next = first;
   for (uint32_t count = 1; count <= 3; ++count) {
-    next.previousTerm = next.number;
     ++next.number;
-    next.previousOwner = self;
     next.partners.push_back(all[count].nodeId);
     next.confirmations = (count + 1) / 2;
     next.nonce[0]++;

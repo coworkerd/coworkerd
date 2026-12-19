@@ -335,7 +335,7 @@ void beforeLocator(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, 
   auto clue = objects.get(key(termLocator(candidate))).wait(wait);
   KJ_REQUIRE(clue.status == 404 && objectErrorCode(clue.bytes) == "NoSuchKey");
   KJ_REQUIRE(!attempt.addBranch().poll(wait) && terms.latest(scope).wait(wait) == candidate &&
-      !terms.start(scope, candidate.number).wait(wait));
+      !terms.ended(scope, candidate.number).wait(wait));
 }
 
 // The isolated process has a dedicated receipt stream. Its caller owns
@@ -351,7 +351,7 @@ struct Receipts {
         << ",\"clusterId\":\"" << expected.clusterId << "\""
         << ",\"registration\":\"" << state::key(state::NamespaceKey{ns, false})
         << "\",\"mark\":\"" << state::key(state::NamespaceKey{ns, true})
-        << "\",\"key\":\"" << key(EpochKey{scope, 1, EpochKey::TERM})
+        << "\",\"key\":\"" << key(TermKey{scope, 1, TermKey::TERM})
         << "\",\"nonce\":\"" << std::string(32, 'b') << "\"}}" << std::endl;
     std::string answer;
     std::getline(std::cin, answer);
@@ -366,9 +366,7 @@ BucketMembers registerOwner(kj::WaitScope& wait, ObjectStore& objects, uint64_t 
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 1), record).wait(wait).created);
   KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 1), record).wait(wait).created);
   return BucketMembers(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
-      [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
-    return std::vector<BucketMembers::Restart>{};
-  });
+      [](const ObjectListing&) -> kj::Promise<void> { return kj::READY_NOW; });
 }
 
 void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, NodeGrant& grant, uint64_t format,
@@ -404,7 +402,7 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
     bool opened = false;
     auto failed = kj::runCatchingExceptions([&] { opened = open().wait(wait).status == Takeover::OPEN; });
     if (registry->isNamespaceDeleted(scope.namespaceId)) {
-      KJ_REQUIRE(!opened && !observed && !terms.start(scope, 1).wait(wait));
+      KJ_REQUIRE(!opened && !observed && !terms.ended(scope, 1).wait(wait));
       KJ_REQUIRE(terms.latest(scope).wait(wait) == next);
       return;
     }
@@ -417,7 +415,7 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
   locator.gate.fulfiller->fulfill();
   KJ_REQUIRE(attempt.addBranch().wait(wait).status == Takeover::OPEN && observed &&
       terms.latest(scope).wait(wait) == next);
-  KJ_REQUIRE(terms.start(scope, 1).wait(wait) == Start::OPEN && !terms.release(scope, 1).wait(wait));
+  KJ_REQUIRE(terms.latest(scope).wait(wait) == next && !terms.ended(scope, 1).wait(wait));
   observed = false;
   KJ_REQUIRE(open().wait(wait).status == Takeover::OPEN && !observed, "retry recreated a locator");
 }
@@ -531,9 +529,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
     KJ_REQUIRE((co_await objects.createOnce(memberHeartbeatKey(id, 1), record)).created);
   };
   BucketMembers members(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
-      [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
-    return std::vector<BucketMembers::Restart>{};
-  });
+      [](const ObjectListing&) -> kj::Promise<void> { return kj::READY_NOW; });
   NodeClaim claim{registry, [&](const TermRecord& record) { return record.instance != old.instance; }};
   unsigned dispatches = 0, created = 0, observed = 0;
   Hold queued;
@@ -617,7 +613,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   NoPredecessor none;
   refused(other.acquire(members, claim, none, *first, {}), wait);
   binding->refresh().wait(wait);
-  KJ_REQUIRE(terms.latest(scope).wait(wait) == old && !terms.release(scope, 1).wait(wait));
+  KJ_REQUIRE(terms.latest(scope).wait(wait) == old && !terms.ended(scope, 1).wait(wait));
   hold.gate.fulfiller->fulfill();
   refused(changing.addBranch(), wait);
   shortfall = binding->reportFor(db);
@@ -661,7 +657,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
   refused(binding->change(), wait);
   KJ_REQUIRE(dispatches == 4 && created == 1 && !observed && terms.latest(scope).wait(wait) == second &&
-      !terms.start(scope, 2).wait(wait) && !initial.writerCurrent());
+      terms.ended(scope, 1).wait(wait) && !initial.writerCurrent());
   shortfall = binding->reportFor(db);
   KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::OPENING);
   join("after").wait(wait);
@@ -688,7 +684,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(current->active() && report.has_value() && report->openTerm == 2 &&
       report->recorded == 1 && report->defaultPartners == 3 && !report->localFlushAlone &&
       report->blocker == PartnerBlocker::ELIGIBILITY && !idle.stops && !idle.uploads);
-  KJ_REQUIRE(!terms.release(scope, 1).wait(wait) && terms.start(scope, 2).wait(wait) == Start::OPEN &&
+  KJ_REQUIRE(terms.ended(scope, 1).wait(wait) && !terms.ended(scope, 2).wait(wait) &&
       terms.latest(scope).wait(wait) == second && !terms.fenced(*second) && terms.fenced(old));
   KJ_REQUIRE(!binding->reportFor(db));
   other.release(prior);
@@ -713,14 +709,12 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
 // The reopened second term has no pending stream. Lose a third term
 // either at its conditional create or while proving its locator.
 void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
-    const NodeImage& reopened, std::shared_ptr<NamespaceRevocations> registry, bool voidStart) {
+    const NodeImage& reopened, std::shared_ptr<NamespaceRevocations> registry, bool endAtLocator) {
   const auto& old = reopened.winner;
   const auto& db = reopened.image->history.database();
   const auto format = reopened.expected.format;
   BucketMembers members(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
-      [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
-    return std::vector<BucketMembers::Restart>{};
-  });
+      [](const ObjectListing&) -> kj::Promise<void> { return kj::READY_NOW; });
   IdleDrain worker(grant, reopened);
   MemberTable table;
   table.grantedTtlSeconds = 60;
@@ -736,21 +730,20 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   claim.waitToDispatch = [&]() -> kj::Promise<void> {
     ++dispatches;
     KJ_REQUIRE(dispatches == 1 && expected.has_value() && !checking.fulfiller->isWaiting());
-    if (voidStart) co_return;
+    if (endAtLocator) co_return;
     auto rival = *expected;
     rival.owner = {"later", 1};
     rival.instance = "later";
     rival.nonce = std::string(32, 'a');
     rival.partners = {self.nodeId};
     rival.confirmations = 1;
-    rival.reason = "takeover";
-    KJ_REQUIRE((co_await objects.createOnce(key(EpochKey{scope, 3, EpochKey::TERM}),
+    KJ_REQUIRE((co_await objects.createOnce(key(TermKey{scope, 3, TermKey::TERM}),
         encodeTerm(rival, format))).created);
     expected = std::move(rival);
   };
   Hold locator;
   claim.beforeLocator = [&](const AlarmLocator& clue) -> kj::Promise<void> {
-    KJ_REQUIRE(voidStart && expected.has_value() && clue == termLocator(*expected));
+    KJ_REQUIRE(endAtLocator && expected.has_value() && clue == termLocator(*expected));
     locator.entered.fulfiller->fulfill();
     co_await kj::mv(locator.gate.promise);
     KJ_FAIL_REQUIRE("interrupted locator proof");
@@ -794,10 +787,11 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
       state->shortfall.has_value() && state->shortfall->blocker == PartnerBlocker::CHECKING,
       "fresh selection is checking the latest term");
   KJ_REQUIRE(binding->propose(std::string(32, 'a'), 8) == expected);
-  if (voidStart) {
+  if (endAtLocator) {
     beforeLocator(wait, objects, grant, locator, attempt, *expected);
     KJ_REQUIRE(binding->active());
-    KJ_REQUIRE(terms.createStart(scope, 3, Start::VOID).wait(wait) == Start::VOID);
+    KJ_REQUIRE(objects.createOnce(key(TermKey{scope, 3, TermKey::END}),
+        encodeEnd({scope, 3, {"later", 1}, EndMark::TAKEN}, format)).wait(wait).created);
     locator.gate.fulfiller->fulfill();
   }
   KJ_REQUIRE(attempt.addBranch().wait(wait).status == Takeover::SUPERSEDED);
@@ -806,12 +800,10 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
       !reopened.holder->owns(db, {WRITE_GENERATION, 2}) && !reopened.holder->answeredCut(db));
   refused(binding->change(), wait);
   refused(binding->refresh(), wait);
-  auto bytes = objects.get(key(EpochKey{scope, 3, EpochKey::TERM})).wait(wait);
+  auto bytes = objects.get(key(TermKey{scope, 3, TermKey::TERM})).wait(wait);
   KJ_REQUIRE(bytes.status == 200 && bytes.bytes == encodeTerm(*expected, format));
-  KJ_REQUIRE(terms.latest(scope).wait(wait) == expected && !terms.release(scope, 2).wait(wait) &&
-      !terms.release(scope, 3).wait(wait) && terms.start(scope, 2).wait(wait) == Start::OPEN);
-  auto start = terms.start(scope, 3).wait(wait);
-  KJ_REQUIRE((voidStart ? start == Start::VOID : !start));
+  KJ_REQUIRE(terms.latest(scope).wait(wait) == expected && terms.ended(scope, 2).wait(wait) &&
+      terms.ended(scope, 3).wait(wait) == endAtLocator);
 }
 
 // The kernel proposes real SQLite commits starting at the empty image.
@@ -1226,19 +1218,16 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   auto record = memberRecordJson({id, "127.0.0.1:4567", "active", "other", 8, 1, 1, 1, 0, 2});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey(id, 8), record).wait(wait).created);
   membership.members[id] = {id, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1, "other", 0, 2};
-  auto deadline = probe.now + 300000;
-  RestartMark mark{probe.peer, deadline, state::key(state::MemberKey{id, 8, state::MemberKey::RESTARTING, deadline})};
-  auto protect = [&] {
-    return writeRestartMark(objects, probe.peer, deadline, [&](const Member& member) { return member == probe.peer; });
+  auto heartbeat = memberHeartbeatKey(id, 8);
+  auto protect = [&]() -> kj::Promise<void> {
+    KJ_REQUIRE((co_await objects.createOnce(heartbeat, record)).created);
   };
   auto reset = [&] {
-    auto removed = objects.remove(mark.key).wait(wait);
+    auto removed = objects.remove(heartbeat).wait(wait);
     KJ_REQUIRE(removed.status == 204 || removed.status == 200);
   };
   protect().wait(wait);
-  protect().wait(wait);
-  auto listing = objects.list(MEMBERS_PREFIX, 1).wait(wait);
-  KJ_REQUIRE(listing.pages > 1 && readRestartMarks(listing) == std::vector{mark});
+  KJ_REQUIRE(objects.list(MEMBERS_PREFIX, 1).wait(wait).pages > 1);
   membership.members[id].epoch = "9";
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait));
   membership.members[id].epoch = "8";
@@ -1247,8 +1236,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
       !forward.epoch && !terms.latest(scope).wait(wait));
   KJ_REQUIRE(accept(0).wait(wait).status == 409, "forwarded a forwarded request");
   reset();
-  KJ_REQUIRE(readRestartMarks(listing) == std::vector{mark});
-  KJ_REQUIRE(readRestartMarks(objects.list(MEMBERS_PREFIX).wait(wait)).empty());
+  KJ_REQUIRE(!objects.exists(heartbeat).wait(wait));
   probe.beforeDispatch = protect;
   probe.protectAt = probe.scans + 3;
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait) &&
@@ -1271,7 +1259,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !shards.heldShardEpoch(ns, index));
   auto original = terms.latest(scope).wait(wait);
   KJ_REQUIRE(original.has_value() && original->owner == self && original->partners.empty() &&
-      !terms.start(scope, 1).wait(wait) && probe.afterDispatch->fault == FinishProbe::NONE);
+      !terms.ended(scope, 1).wait(wait) && probe.afterDispatch->fault == FinishProbe::NONE);
   protect().wait(wait);
   Hold gate;
   probe.pause = &gate;
@@ -1299,7 +1287,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   auto winner = terms.latest(scope).wait(wait);
   KJ_REQUIRE(winner.has_value() && winner == original && winner->number == 1 && winner->owner == self &&
       winner->instance == "one" && winner->partners.empty() && !winner->confirmations &&
-      terms.start(scope, 1).wait(wait) == Start::OPEN && !terms.release(scope, 1).wait(wait) &&
+      !terms.ended(scope, 1).wait(wait) &&
       objects.get(key(termLocator(*winner))).wait(wait).status == 200);
   reset();
   std::cout << "ox-winner " << winner->nonce << std::endl;
@@ -2056,8 +2044,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       recovered.exposed == (serving == term ? 2 : 0), "wrong evidence after reopen");
   refused(initial->evictOwner(), wait);
   KJ_REQUIRE(stream->accepting() && reopened->writerCurrent());
-  if (mode == "data-port-contest" || mode == "data-port-void") {
-    contest(wait, objects, grant, *reopened, rotate, mode == "data-port-void");
+  if (mode == "data-port-contest" || mode == "data-port-end") {
+    contest(wait, objects, grant, *reopened, rotate, mode == "data-port-end");
     KJ_REQUIRE(!stream->accepting());
     slot = std::make_shared<ProbeSlot>();
     refused(second->openDatabase(request()), wait);
@@ -2849,7 +2837,7 @@ void nodePortTest(std::string_view mode) {
   const bool boundary = mode == "object-boundary";
   bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
-  bool loss = mode == "data-port-contest" || mode == "data-port-void";
+  bool loss = mode == "data-port-contest" || mode == "data-port-end";
   bool rotate = mode == "data-port-switch" || loss;
   bool retained = mode == "data-port-tail-return" || mode == "data-port-tail-release";
   bool restart = retained || mode == "data-port-resume" || mode == "data-port-return" || mode == "data-port-release";
@@ -3337,8 +3325,8 @@ void nodePortTest(std::string_view mode) {
             auto installed = written.addBranch().then([] { return true; })
                 .exclusiveJoin(timer.afterDelay(300 * kj::MILLISECONDS).then([] { return false; })).wait(wait);
             KJ_REQUIRE(!installed && !replacement.heldShardEpoch(shard.namespaceId, shard.number) &&
-                !objects.exists(key(EpochKey{scope, 3, EpochKey::TERM})).wait(wait) &&
-                !objects.exists(key(EpochKey{shard, 2, EpochKey::TERM})).wait(wait),
+                !objects.exists(key(TermKey{scope, 3, TermKey::TERM})).wait(wait) &&
+                !objects.exists(key(TermKey{shard, 2, TermKey::TERM})).wait(wait),
                 "a registration was installed while a writer of the earlier one was in use");
           };
           KJ_REQUIRE(!owner->live() && !catalog.pins);
@@ -3362,9 +3350,8 @@ void nodePortTest(std::string_view mode) {
           // The earlier account went with its writers. The rebuilt one
           // holds no charge for the grant the ended generation skipped.
           account = current->uploadBudget();
-          KJ_REQUIRE(account != prior && winner.reason == "restart" &&
-              winner.previousOwner == old.owner && winner.owner.nodeEpoch == 3 &&
-              terms.start(shard, 2).wait(wait) == Start::OPEN);
+          KJ_REQUIRE(account != prior && winner.owner.nodeEpoch == 3 &&
+              terms.ended(shard, 1).wait(wait) && !terms.ended(shard, 2).wait(wait));
           KJ_REQUIRE(freeBudget(), "old registration retained the skipped grant");
           writer.launch(13);
           KJ_REQUIRE(!nextPort.reserveObject(writer.root, 2, "empty", 13, "v1").wait(wait).ready);

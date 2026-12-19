@@ -688,6 +688,7 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     if (!fence) fencePartners(store, owner, old, expected);
     KJ_REQUIRE(store.fenced(old), "old term must remain fenced");
     co_await owner.uploadAll(old);
+    if (store.fenced(next)) co_return result;
     tip = co_await store.end(old, EndMark::CONTINUED, true);
     if (tip.damaged || tip.term != old || tip.end != continued) co_return result;
   }

@@ -92,41 +92,8 @@ void chainListings(kj::WaitScope& wait) {
   expect(!currentTerm(scan(2), 2, "etag-00000002"), "served absent term");
 }
 
-TermRecord proposal() {
-  return {shard, 9, self, "instance", std::string(32, 'e'), {"peer"}, 1};
-}
-
-// For the byte identity tests this decoder deliberately
-// ignores suffixes so a decoded identity alone cannot prove a create.
-struct Records {
-  std::string encodeTerm(const TermRecord& record) const { return "proposal-" + record.nonce; }
-  std::optional<TermRecord> decodeTerm(std::string_view bytes) const {
-    auto result = proposal();
-    if (bytes.starts_with("proposal-")) return result;
-    if (bytes == "other") result.shard = other;
-    else if (bytes == "eight") result.number = 8;
-    else return {};
-    return result;
-  }
-  std::string encodeStart(Start start) const { return start == Start::OPEN ? "open" : "void"; }
-  std::optional<Start> decodeStart(std::string_view bytes) const {
-    if (bytes == "open") return Start::OPEN;
-    if (bytes == "void") return Start::VOID;
-    return {};
-  }
-  std::optional<Release> decodeRelease(std::string_view bytes) const {
-    Release result{shard, 9, self};
-    if (bytes == "foreign") result.shard = other;
-    else if (bytes == "earlier") result.number = 8;
-    else if (bytes == "owner") result.owner.nodeId = "another";
-    else if (bytes == "epoch") result.owner.nodeEpoch++;
-    else if (bytes != "released") return {};
-    return result;
-  }
-};
-
-std::string name(uint64_t number, EpochKey::Kind kind = EpochKey::TERM) {
-  return key(EpochKey{shard, number, kind});
+std::string name(uint64_t number, TermKey::Kind kind = TermKey::TERM) {
+  return key(TermKey{shard, number, kind});
 }
 
 struct Store {
@@ -134,8 +101,7 @@ struct Store {
   bool live = true, active = true, expireOnRead = false, failListing = false;
   std::function<void()> duringCheck = [] {};
   unsigned cycle = 0, membershipReads = 0;
-  uint64_t listed = 0;
-  bool grouped = false;
+  std::string validator = "validator";
   std::function<kj::Promise<AlarmLocator>(AlarmLocator)> confirm =
       [](AlarmLocator locator) -> kj::Promise<AlarmLocator> { return locator; };
   bool incomplete = false, stopped = false, unavailable = false;
@@ -144,7 +110,7 @@ struct Store {
   std::vector<Member> current = original;
   std::function<kj::Promise<void>()> queued = [] { return kj::READY_NOW; };
   std::function<void()> afterRead = [] {};
-  std::function<void()> atRelease = [] {};
+  std::function<void()> atRead = [] {};
   unsigned heads = 0;
   kj::Promise<std::optional<uint64_t>> headSize(std::string path) {
     ++heads;
@@ -172,32 +138,11 @@ struct Store {
   }
   kj::Promise<ObjectResponse> get(std::string path) {
     ++reads;
-    if (path == name(1, EpochKey::RELEASED)) atRelease();
+    if (path == name(1)) atRead();
     if (expireOnRead) live = false;
     if (unavailable) return ObjectResponse{503, {}};
     if (!bucket.contains(path)) return ObjectResponse{404, missing};
     return ObjectResponse{200, bucket.at(path)};
-  }
-  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor) {
-    ++lists;
-    KJ_REQUIRE(prefix == epochsPrefix(shard));
-    ObjectListingPage page;
-    if (grouped) page.commonPrefixes.push_back(prefix);
-    if (listed) {
-      page.objects = {{name(listed)}};
-    } else if (cycle) {
-      if (cycle <= 3) page.nextToken = cycle == 2 ? "B" : "A";
-      ++cycle;
-    } else if (cursor.empty()) {
-      page.objects = {{name(8)}, {name(8, EpochKey::START)}};
-      page.nextToken = "second";
-    } else {
-      KJ_REQUIRE(cursor == "second");
-      if (failListing) failStorage("listing interrupted");
-      page.objects = {{name(9)}, {name(10, EpochKey::RELEASED)}, {prefix + "unknown"},
-          {key(EpochKey{other, 12, EpochKey::TERM})}};
-    }
-    return page;
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor,
       std::string delimiter, std::string after) {
@@ -205,7 +150,7 @@ struct Store {
     KJ_REQUIRE(cursor.empty() && delimiter.empty() && prefix == termsPrefix(shard));
     ObjectListingPage page;
     for (const auto& [path, bytes]: bucket) {
-      if (path.starts_with(prefix) && path > after) page.objects.push_back({path, 10, "validator"});
+      if (path.starts_with(prefix) && path > after) page.objects.push_back({path, 10, validator});
     }
     return page;
   }
@@ -221,7 +166,7 @@ struct Store {
   std::function<kj::Promise<void>(const TermRecord&)> afterCreate;
   std::function<kj::Promise<bool>(TermChecks::Attempt)> grant =
       [](TermChecks::Attempt write) { return write(); };
-  template <class Codec = Records>
+  template <class Codec = TermCodecs>
   auto terms(Codec codec = {}, Member owner = self, PartnerSwitch* switching = nullptr) {
     TermChecks hooks{
       [this] { return live; },
@@ -294,57 +239,11 @@ struct Switching {
       [](const auto&) {}}, [&] { return released; }, codec.format};
 
   Switching() {
-    store.listed = old.number;
     store.bucket[name(1)] = codec.encodeTerm(old);
-    store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
-    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
   }
   auto terms() { return store.terms(codec, self, &owner); }
   auto proposal() { return owner.propose(std::string(32, 'b'), 11).value(); }
 };
-
-void restartMarks(kj::WaitScope& wait) {
-  Store store;
-  auto live = [&](const Member& member) { return store.live && member == self; };
-  auto put = [&](uint64_t deadline = 10001) { return writeRestartMark(store, self, deadline, live); };
-  store.live = false;
-  rejected(put(), wait);
-  store.live = true;
-  rejected(put(0), wait);
-  expect(!store.writes, "sent an invalid restart mark");
-  auto path = state::key(state::MemberKey{"local", 19, state::MemberKey::RESTARTING, 10001});
-  store.mode = Store::IN_FLIGHT;
-  rejected(put(), wait);
-  store.mode = Store::LOST;
-  put().wait(wait);
-  expect(store.heads == 2 && store.bucket.at(path).empty(), "wrong restart probe or body");
-  store.mode = Store::NORMAL;
-  put().wait(wait);
-  expect(store.heads == 2 && store.bucket.size() == 1, "retried another restart name");
-  store.mode = Store::FAILED;
-  rejected(put(), wait);
-  store.mode = Store::NORMAL;
-  store.onWrite = [&] { store.live = false; return kj::READY_NOW; };
-  rejected(put(), wait);
-  auto newer = state::key(state::MemberKey{"local", 20, state::MemberKey::RESTARTING, 11001});
-  ObjectListing listing{{{memberHeartbeatKey("local", 19)}, {path}, {newer},
-      {"members/control-plane-a.restarting-1"}, {"members/tool-x"}, {"members/a/other"}}, 10001, 2};
-  auto marks = readRestartMarks(listing);
-  expect(marks == std::vector<RestartMark>{{self, 10001, path}, {{"local", 20}, 11001, newer}} &&
-      !store.reads && !store.lists, "wrong restart name, epoch or deadline");
-  auto invalid = [&] {
-    try { readRestartMarks(listing); } catch (const kj::Exception&) { return; }
-    throw std::runtime_error("accepted uncertain restart listing");
-  };
-  listing.objects.push_back({"members/local/19.restarting-10001"});
-  invalid();
-  listing.objects.pop_back();
-  listing.dateUnixMs = 0;
-  invalid();
-  listing.dateUnixMs = 10001;
-  listing.pages = 0;
-  invalid();
-}
 
 void bucketMembers() {
   using Directory = BucketMembers;
@@ -359,16 +258,13 @@ void bucketMembers() {
   add(memberHeartbeatKey("held", 2), 8000, 20500);
   add(memberRegistrationKey("returning", 3), 12000, 20500);
   Directory::Recovery anchor{20001, {{"held", 2}, {"peer", 27}, {"absent", 4}}};
-  std::vector<Directory::Restart> restarts{{{"returning", 3}, 20001}, {{"peer", 22}, 21000}};
-  auto pick = [&] { return Directory::select(listing, self, 5, 500, anchor, restarts); };
+  auto pick = [&] { return Directory::select(listing, self, 5, 500, anchor); };
   auto initial = pick();
-  expect(initial == Candidates{{{"held", 2}, true}, {self, true}, {{"peer", 26}, true},
-      {{"returning", 3}, false}}, "incorrect recovery or restart membership");
-  expect(initial.front().recordKey() == memberHeartbeatKey("held", 2) &&
-      initial.back().recordKey() == memberRegistrationKey("returning", 3),
-      "wrong membership record on restart");
-  anchor.untilUnixMs = restarts.front().backByUnixMs = listing.dateUnixMs;
-  expect(pick() == Candidates{{self, true}, {{"peer", 26}, true}}, "retained an expired protection");
+  expect(initial == Candidates{{{"held", 2}, true}, {self, true}, {{"peer", 26}, true}},
+      "registration alone counted as presence");
+  expect(initial.front().recordKey() == memberHeartbeatKey("held", 2), "wrong membership record");
+  anchor.untilUnixMs = listing.dateUnixMs;
+  expect(pick() == Candidates{{self, true}, {{"peer", 26}, true}}, "retained an expired anchor");
   auto invalid = [&](auto read) {
     try { read(); } catch (const kj::Exception&) { return; }
     throw std::runtime_error("accepted incomplete bucket membership");
@@ -379,12 +275,6 @@ void bucketMembers() {
   listing.pages = 0;
   invalid(pick);
   listing.pages = 2;
-  restarts.push_back({{"unknown", 22}, 21000});
-  invalid(pick);
-  add(memberDrainKey("unknown", 22), 19900, 20500);
-  invalid(pick);
-  listing.objects.pop_back();
-  restarts.pop_back();
   listing.objects.back().key = memberHeartbeatKey("peer", 28);
   listing.objects.back().lastModifiedUnixMs = 20200;
   expect(pick() == Candidates{{self, true}, {{"peer", 28}, true}}, "ignored newest live epoch");
@@ -449,7 +339,10 @@ void guardedSwitches(kj::WaitScope& wait) {
       auto terms = f.terms();
       auto proposed = f.proposal();
       auto gate = kj::newPromiseAndFulfiller<void>();
-      f.store.queued = [&] { return kj::mv(gate.promise); };
+      f.store.queued = [&]() -> kj::Promise<void> {
+        if (!f.store.writes) return kj::READY_NOW;
+        return kj::mv(gate.promise);
+      };
       auto run = [&]() -> kj::Promise<bool> {
         if (direct) {
           auto result = co_await f.owner.change(terms, proposed);
@@ -459,7 +352,7 @@ void guardedSwitches(kj::WaitScope& wait) {
         co_return result.status == PartnerSwitchResult::OPEN && !result.wroteRelease && !result.requiresNewCut;
       };
       auto attempt = run();
-      expect(!attempt.poll(wait) && f.store.writes == 0 && f.store.membershipReads == 1 &&
+      expect(!attempt.poll(wait) && f.store.writes == 1 && f.store.membershipReads == !direct &&
           f.worker.stops == 1 && f.worker.drains == 1 && f.owner.fence() == PartnerFence{} &&
           terms.fenced(f.old) && !terms.fenced(proposed.next), "missing guarded partner dispatch");
       auto kind = std::string_view(fault);
@@ -475,230 +368,11 @@ void guardedSwitches(kj::WaitScope& wait) {
       } catch (const kj::Exception&) {
         if (kind != "lost-lease" && kind != "released") throw;
       }
-      expect(f.store.membershipReads == 2 && opened == (kind == "none") &&
-          f.store.writes == (opened ? 2 : 0) && !f.store.bucket.contains(name(1, EpochKey::RELEASED)),
+      expect(opened == (kind == "none") &&
+          f.store.writes == (opened ? 2 : 1) && f.store.bucket.contains(name(1, TermKey::END)),
           "stale partner create or premature release");
     }
   }
-}
-
-void displacedSwitch(kj::WaitScope& wait) {
-  for (std::string_view fault: {"earlier", "released", "foreign", "read-back", "void", "higher"}) {
-    Switching f;
-    auto request = f.proposal();
-    auto terms = f.terms();
-    unsigned losses = 0;
-    PartnerDispatch dispatched;
-    terms.observeChange({f.old, request.next, dispatched, [&] {
-      ++losses;
-      f.owner.displaced();
-    }});
-    if (fault == "earlier") {
-      auto rival = request.next;
-      rival.nonce = std::string(32, 'c');
-      f.store.listed = 2;
-      f.store.bucket[name(2)] = f.codec.encodeTerm(rival);
-    } else if (fault == "released" || fault == "foreign") {
-      auto member = self;
-      if (fault == "foreign") ++member.nodeEpoch;
-      f.store.bucket[name(1, EpochKey::RELEASED)] = encodeRelease({shard, 1, member}, f.codec.format);
-    } else if (fault == "read-back") {
-      f.store.listed = 2;
-      auto bytes = f.codec.encodeTerm(request.next) + " ";
-      expect(f.codec.decodeTerm(bytes) == request.next, "expected the same parsed term");
-      f.store.bucket[name(2)] = std::move(bytes);
-    } else if (fault == "void") {
-      f.store.onWrite = [&]() -> kj::Promise<void> {
-        f.store.listed = 2;
-        if (f.store.writes == 2) f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
-        co_return;
-      };
-    } else {
-      f.store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
-        f.store.listed = 3;
-        co_return clue;
-      };
-    }
-    auto result = f.owner.change(terms, request);
-    if (fault == "foreign" || fault == "higher") {
-      rejected(kj::mv(result), wait);
-    } else {
-      expect(result.wait(wait).status == Takeover::SUPERSEDED, "served after displacement");
-    }
-    bool lost = fault != "foreign";
-    expect(losses == unsigned(lost) && f.worker.stops == unsigned(lost),
-        "did not fence once on conclusive evidence");
-    expect(f.store.writes == (fault == "void" ? 2u : fault == "higher" ? 1u : 0u),
-        "sent after observing displacement");
-  }
-}
-
-void uncertainSwitch(kj::WaitScope& wait) {
-  for (bool cancel: {false, true}) {
-    Switching f;
-    auto request = f.proposal();
-    PartnerDispatch dispatched;
-    auto bind = [&] {
-      auto terms = f.terms();
-      terms.observeChange({f.old, request.next, dispatched, [] {
-        throw std::runtime_error("mistook uncertainty for a competing term");
-      }});
-      return terms;
-    };
-    f.store.onWrite = [] { return kj::READY_NOW; };
-    f.store.mode = Store::FAILED;
-    auto first = bind();
-    rejected(f.owner.change(first, request), wait);
-    expect(!dispatched.sent && f.worker.stops == 1, "definite failure prevented dispatch");
-    f.store.mode = Store::IN_FLIGHT;
-    if (cancel) {
-      auto gate = kj::newPromiseAndFulfiller<void>();
-      f.store.onWrite = [&] { return kj::mv(gate.promise); };
-      auto attempt = f.owner.change(first, request);
-      expect(!attempt.poll(wait), "cancel missed in-flight term");
-    } else {
-      rejected(f.owner.change(first, request), wait);
-    }
-    expect(dispatched.sent && f.store.writes == 2, "forgot dispatched partner term");
-    f.store.mode = Store::NORMAL;
-    f.store.onWrite = [] { return kj::READY_NOW; };
-    auto retry = bind();
-    auto drains = f.worker.drains;
-    rejected(f.owner.change(retry, request), wait);
-    expect(f.store.writes == 2 && dispatched.sent && f.worker.drains == drains,
-        "restarted a drain or recreated a term after an empty probe");
-    f.store.bucket[name(2)] = f.codec.encodeTerm(request.next);
-    f.store.listed = 2;
-    f.view.members.push_back({"joined", 55});
-    expect(f.owner.change(retry, request).wait(wait).status == Takeover::OPEN &&
-        f.store.writes == 3 && f.worker.stops == 1 &&
-        f.store.bucket.at(name(2, EpochKey::START)) == f.codec.encodeStart(Start::OPEN),
-        "failed to resume the original term after a late reply");
-  }
-}
-
-void replaySwitch(kj::WaitScope& wait) {
-  for (std::string_view fault: {"none", "cancel", "visible", "conflict", "other", "lease",
-          "namespace", "release", "handover", "changed", "absent", "definite"}) {
-    Switching f;
-    auto request = f.proposal();
-    const auto expected = f.codec.encodeTerm(request.next);
-    PartnerDispatch dispatch;
-    unsigned losses = 0;
-    auto bind = [&] {
-      auto terms = f.terms();
-      terms.observeChange({f.old, request.next, dispatch, [&] { ++losses; }});
-      return terms;
-    };
-    auto first = bind();
-    f.store.mode = Store::IN_FLIGHT;
-    f.store.onWrite = [] { return kj::READY_NOW; };
-    if (fault == "cancel") {
-      auto pending = kj::newPromiseAndFulfiller<void>();
-      f.store.onWrite = [&] { return kj::mv(pending.promise); };
-      auto attempt = f.owner.change(first, request);
-      expect(!attempt.poll(wait), "missed sent request");
-    } else {
-      rejected(f.owner.change(first, request), wait);
-    }
-    expect(dispatch.sent && dispatch.unresolved == expected && f.worker.stops == 1 &&
-        f.store.writes == 1 && f.worker.drains == 1, "lost first dispatch or fence");
-
-    // The old term is still latest. The former selection would now fail
-    // both membership and partner eligibility at a fresh dispatch.
-    f.store.current = {self, {"replacement", 52}};
-    f.view.members = f.store.current;
-    f.view.links.clear();
-    const auto checks = f.store.membershipReads;
-    f.store.mode = Store::NORMAL;
-    f.store.onWrite = [&]() -> kj::Promise<void> {
-      f.store.listed = 2;
-      if (fault == "conflict") f.store.bucket[name(2)] = expected;
-      if (fault == "other") f.store.bucket[name(2)] = expected + " ";
-      co_return;
-    };
-    if (fault == "visible") {
-      f.store.bucket[name(2)] = expected;
-      f.store.listed = 2;
-    }
-    if (fault == "lease") f.store.queued = [&] { f.worker.live = false; return kj::READY_NOW; };
-    if (fault == "namespace") f.store.active = false;
-    if (fault == "release") {
-      f.store.bucket[name(1, EpochKey::RELEASED)] = encodeRelease({shard, 1, self}, f.codec.format);
-    }
-    if (fault == "handover") {
-      f.worker.upload = []() -> kj::Promise<void> { KJ_FAIL_REQUIRE("still draining"); };
-    }
-    if (fault == "changed") request.next.nonce.assign(32, 'z');
-    if (fault == "absent") {
-      f.store.listed = 0;
-      f.store.grouped = true;
-    }
-    auto retry = bind();
-    auto replay = [&] {
-      return retry.replayChange([&] { return f.owner.recheckHandover(); });
-    };
-    if (fault == "definite") {
-      f.store.mode = Store::FAILED;
-      rejected(replay(), wait);
-      expect(dispatch.sent && dispatch.unresolved == expected && f.store.writes == 2,
-          "definite retry failure erased the still unresolved first request");
-    } else if (fault == "other") {
-      rejected(replay(), wait);
-      expect(losses == 1 && f.store.writes == 2 && !f.store.bucket.contains(name(2, EpochKey::START)),
-          "accepted a different byte winner");
-    } else if (fault == "none" || fault == "cancel" || fault == "visible" || fault == "conflict") {
-      replay().wait(wait);
-      expect(f.store.writes == (fault == "visible" ? 1u : 2u) &&
-          f.store.attempts.front() == std::pair{name(2), expected} &&
-          f.store.attempts.back() == f.store.attempts.front() && f.store.bucket.at(name(2)) == expected,
-          "wrong conditional replay or rewrote a visible winner");
-      auto result = f.owner.change(retry, request).wait(wait);
-      expect(result.status == Takeover::OPEN && f.store.membershipReads == checks &&
-          f.worker.stops == 1 && f.worker.drains == (fault == "visible" ? 1u : 2u) &&
-          !dispatch.unresolved && !losses, "replanned or lost the original winner");
-      const auto writes = f.store.writes;
-      replay().wait(wait);
-      expect(f.store.writes == writes, "recreated a resolved term");
-    } else {
-      rejected(replay(), wait);
-      expect(f.store.writes == 1 && dispatch.sent && f.worker.stops == 1,
-          "replayed without authority or with different bytes");
-    }
-  }
-}
-
-void retainedSwitch(kj::WaitScope& wait) {
-  Switching f;
-  auto terms = f.terms();
-  auto proposal = f.proposal();
-  auto growth = f.owner.growth(terms);
-  expect(growth.state == PartnerGrowth::DRAINING && f.worker.stops == 1 &&
-      terms.fenced(f.old) && !terms.fenced(proposal.next), "growth did not fence immediately");
-  auto upload = kj::newPromiseAndFulfiller<void>();
-  f.worker.upload = [&] { return kj::mv(upload.promise); };
-  {
-    auto blocked = f.owner.change(terms, proposal);
-    expect(!blocked.poll(wait) && f.worker.drains == 1, "no upload on growth");
-  }
-  expect(f.owner.fence() == PartnerFence{} && !f.store.writes, "cancel dropped the drain");
-  f.worker.upload = [] { return kj::READY_NOW; };
-  f.store.confirm = [](AlarmLocator) -> kj::Promise<AlarmLocator> { KJ_FAIL_REQUIRE("lost locator reply"); };
-  rejected(f.owner.withoutRelease(terms, proposal), wait);
-  expect(f.store.writes == 1 && f.worker.stops == 1 && f.owner.fence().has_value(),
-      "repeated the stop or created OPEN without its locator");
-
-  // An interrupted create may be resumed through a fresh bucket adapter.
-  // Do not recalculate the winning bytes, even after a membership change.
-  f.store.confirm = [](AlarmLocator locator) -> kj::Promise<AlarmLocator> { return locator; };
-  f.store.incomplete = true;
-  f.view.members.push_back({"joined", 55});
-  auto replacement = f.terms();
-  auto result = f.owner.withoutRelease(replacement, proposal).wait(wait);
-  expect(result.status == PartnerSwitchResult::OPEN && f.worker.stops == 1 && f.store.writes == 2 &&
-      f.store.bucket.at(name(2)) == f.codec.encodeTerm(proposal.next) &&
-      f.store.bucket.at(name(2, EpochKey::START)) == f.codec.encodeStart(Start::OPEN),
-      "failed to reuse the exact winner");
 }
 
 void liveDrain(kj::WaitScope& wait) {
@@ -709,10 +383,7 @@ void liveDrain(kj::WaitScope& wait) {
     SwitchWorker worker;
     TermCodecs codecs{37};
     TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), {"peer"}, 1};
-    store.listed = 1;
     store.bucket[name(1)] = codecs.encodeTerm(old);
-    store.bucket[name(1, EpochKey::START)] = codecs.encodeStart(Start::OPEN);
-    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
     PartnerView view{store.current, {{"peer", false, false, 101}}, false, 100};
     Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
     Term term{WRITE_GENERATION, old.number};
@@ -731,14 +402,14 @@ void liveDrain(kj::WaitScope& wait) {
     auto stale = owner.propose(nonce, 11).value();
     expect(stale.next.partners.empty(), "missing first silence decision");
     bool covered = false;
-    store.atRelease = [&] { covered = history.confirmed(db, term, 1); };
+    store.atRead = [&] { covered |= history.confirmed(db, term, 1); };
     if (direct) {
       auto result = owner.change(terms, stale).wait(wait);
       expect(result.status == Takeover::UNCHANGED, "mistook coverage for displacement");
     } else {
       expect(!run(stale).wait(wait), "switched after coverage");
     }
-    store.atRelease = [] {};
+    store.atRead = [] {};
     expect(covered && !owner.fence() && !terms.fenced(old) && !worker.stops && !store.writes,
         "used a stale write after coverage");
     view.links[0].announcedStop = true;
@@ -995,8 +666,6 @@ void liveLinks(kj::WaitScope& wait) {
   // The other partner dropped from membership with its socket still
   // up. A stop on the remaining link now breaks quorum, even while idle.
   auto pair = next;
-  pair.previousOwner = old.owner;
-  pair.previousTerm = old.number;
   pair.nonce = nonce;
   pair.partners.push_back("other");
   for (bool beforeAdoption: {false, true}) {
@@ -1045,16 +714,19 @@ void liveLinks(kj::WaitScope& wait) {
     expect(f.worker.stops == 1 && terms.fenced(f.old), "idle owner did not fence synchronously");
     auto proposal = owner.propose(nonce, 12).value();
     auto gate = kj::newPromiseAndFulfiller<void>();
-    f.store.queued = [&] { return kj::mv(gate.promise); };
+    f.store.queued = [&]() -> kj::Promise<void> {
+        if (!f.store.writes) return kj::READY_NOW;
+        return kj::mv(gate.promise);
+      };
     auto attempt = owner.withoutRelease(terms, proposal);
-    expect(!attempt.poll(wait) && !f.store.writes && f.worker.drains == 1, "missed final dispatch wait");
+    expect(!attempt.poll(wait) && f.store.writes == 1 && f.worker.drains == 1, "missed final dispatch wait");
     events.lost();
     events.connected(watch, {self, peer, 2, true});
     sessions.connection({self, peer, 1, false});
     gate.fulfiller->fulfill();
     bool won = false;
     try { won = attempt.wait(wait).status == PartnerSwitchResult::OPEN; } catch (const kj::Exception&) {}
-    expect(!won && !f.store.writes, "reconnected partner passed the final check");
+    expect(!won && f.store.writes == 1, "reconnected partner passed the final check");
     now += 2007;
     f.store.queued = [] { return kj::READY_NOW; };
     auto retry = owner.withoutRelease(terms, proposal).wait(wait);
@@ -1077,7 +749,7 @@ void membershipAtUpload(kj::WaitScope& wait) {
     gate.fulfiller->fulfill();
     auto result = blocked.wait(wait);
     expect(result.status == PartnerSwitchResult::SUPERSEDED &&
-        f.store.membershipReads == (changedLocally ? 0u : 1u) && !f.store.writes &&
+        f.store.membershipReads == (changedLocally ? 0u : 1u) && f.store.writes == 1 &&
         f.owner.fence().has_value(), "dispatched with a replaced membership snapshot");
   }
 }
@@ -1179,19 +851,14 @@ struct Transfer {
   Store store;
 
   Transfer() {
-    store.listed = 1;
     store.current = {next.owner};
-    store.bucket[key(TermKey{shard, 1, TermKey::TERM})] = codec.encodeTerm(old);
     store.bucket[name(1)] = codec.encodeTerm(old);
-    store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
-    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
   }
   PeerIdentity identity(Member member) {
     return {{member.nodeId, bucket.clusterId, {}}, member.nodeEpoch};
   }
   void successor() {
     store.bucket[name(2)] = codec.encodeTerm(next);
-    store.listed = 2;
   }
 };
 
@@ -1397,7 +1064,7 @@ void ownerProcess(int owner, int candidate) {
         return kj::READY_NOW;
       });
   io.provider->getTimer().timeoutAfter(10 * kj::SECONDS, kj::mv(arrived.promise)).wait(wait);
-  expect(!pending.poll(wait) && !f.store.bucket.contains(name(2, EpochKey::START)), "early OPEN");
+  expect(!pending.poll(wait) && !f.store.bucket.contains(name(2)) && f.store.bucket.contains(name(1, TermKey::END)), "early OPEN");
   commit.number = 2;
   commit.preChecksum = commit.postChecksum;
   sender.send(self.nodeId, commit, false).wait(wait);
@@ -1405,7 +1072,7 @@ void ownerProcess(int owner, int candidate) {
   gate.fulfiller->fulfill();
   auto result = pending.wait(wait);
   expect(result.status == Takeover::OPEN && result.received == 1 &&
-      terms.start(shard, 2).wait(wait) == Start::OPEN, "missing remote finish");
+      terms.latest(shard).wait(wait) == f.next, "missing remote finish");
 }
 
 // Fork before either event loop exists. The partner cannot share callbacks,
@@ -1436,91 +1103,14 @@ void processTransport() {
   expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "partner process failed");
 }
 
-// One successor, two attempts. The first has A and B. While the
-// locator is pending another handle learns that A permanently retired.
-// With three original partners and two confirmations B alone cannot open.
-void retirementBeforeOpen(kj::WaitScope& wait) {
-  struct Answers final: TermPartners {
-    bool retry = false;
-    kj::Promise<void> finish(TermRecord, TermRecord, DatabaseSink, Answer answer) override {
-      answer("a", true);
-      answer("b", true);
-      if (retry) answer("c", true);
-      return kj::READY_NOW;
-    }
-  };
-  for (std::optional<Start> concurrent: std::array{std::optional<Start>{},
-           std::optional{Start::OPEN}, std::optional{Start::VOID}}) {
-    Store store;
-    store.current = {self};
-    store.listed = 1;
-    TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), {"a", "b", "c"}, 2};
-    TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), {}, 0};
-    TermCodecs codec{37};
-    store.bucket[name(1)] = codec.encodeTerm(old);
-    store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
-    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
-    auto key = name(2, EpochKey::START);
-    auto locator = kj::newPromiseAndFulfiller<void>();
-    unsigned locators = 0;
-    store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
-      if (!locators++) co_await locator.promise;
-      co_return clue;
-    };
-    auto terms = store.terms(codec);
-    Answers answers;
-    auto pending = takeOver(terms, answers, next, store.current, {});
-    expect(!pending.poll(wait) && locators == 1 && !store.bucket.contains(key), "missed locator wait");
-
-    auto late = kj::newPromiseAndFulfiller<void>();
-    bool delayed = true;
-    store.retired = [&](std::string id) -> kj::Promise<bool> {
-      if (std::exchange(delayed, false)) {
-        co_await late.promise;
-        co_return false;
-      }
-      co_return id == "a";
-    };
-    auto stale = terms.declaredLost("a");
-    expect(!stale.poll(wait), "missed late absence");
-    auto other = store.terms(codec);
-    expect(other.declaredLost("a").wait(wait) && terms.retirementSeen("a"), "retirement not shared");
-    late.fulfiller->fulfill();
-    expect(stale.wait(wait) && terms.retirementSeen("a"), "late absence undid retirement");
-    if (concurrent) store.bucket[key] = codec.encodeStart(*concurrent);
-    locator.fulfiller->fulfill();
-    auto result = pending.wait(wait);
-    auto openWrites = [&] {
-      return std::ranges::count(store.attempts, std::pair{key, codec.encodeStart(Start::OPEN)});
-    };
-    expect(!openWrites(), "sent OPEN with a retired answer");
-    if (concurrent) {
-      expect(result.status == (*concurrent == Start::OPEN ? Takeover::OPEN : Takeover::SUPERSEDED),
-          "ignored decided start at veto");
-      continue;
-    }
-    expect(result.status == Takeover::WAITING && result.received == 1 && result.required == 2 &&
-        result.retiredPartners.contains("a") && result.waitingFor == std::vector<std::string>{"c"} &&
-        !store.bucket.contains(key), "incorrect wait after retirement");
-    answers.retry = true;
-    auto resumed = takeOver(other, answers, next, store.current, {}).wait(wait);
-    expect(resumed.status == Takeover::OPEN && resumed.received == 2 && resumed.required == 2 &&
-        openWrites() == 1 && store.bucket.at(key) == codec.encodeStart(Start::OPEN),
-        "failed to open on B and C");
-  }
-}
-
 void finishBeforeOpen(kj::WaitScope& wait) {
   Store store;
   store.current = {self};
-  store.listed = 1;
   TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), {self.nodeId}, 1};
   TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), {}, 0};
   state::Bucket expected{37, std::string(32, 'a')};
   TermCodecs codec{expected.format};
   store.bucket[name(1)] = codec.encodeTerm(old);
-  store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
-  store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
   auto terms = store.terms(codec);
   FinishDisk disk;
   PartnerLog log(self.nodeId, disk, 30000, 68ull << 20, ltx::codec());
@@ -1576,675 +1166,51 @@ void finishBeforeOpen(kj::WaitScope& wait) {
         due = disk.pageSent && scope == shard && t.number == next.number && dbs == std::vector{disk.db};
         return kj::READY_NOW;
       });
-  expect(!takeover.poll(wait) && due && atOpen && !store.bucket.contains(name(2, EpochKey::START)),
+  expect(!takeover.poll(wait) && due && atOpen && store.bucket.contains(name(2)),
       "did not hold OPEN after the final page");
   expect(append(2) == rpc::AppendResult::REFUSED && disk.writes == 1 && disk.closed &&
-      !store.bucket.contains(name(2, EpochKey::START)), "old partner confirmed after finish");
+      store.bucket.contains(name(2)), "old partner confirmed after finish");
   gate.fulfiller->fulfill();
-  expect(takeover.wait(wait).status == Takeover::OPEN && terms.start(shard, 2).wait(wait) == Start::OPEN,
+  expect(takeover.wait(wait).status == Takeover::OPEN && terms.latest(shard).wait(wait) == next,
       "successor failed to open");
 }
 
-struct MarkerReader final: state::MarkerStore {
-  const state::Bucket expected{37, std::string(32, 'a')};
-  state::Bucket visible = expected;
-  bool required = false, unavailable = false;
-  unsigned scans = 0;
-  std::function<kj::Promise<void>()> lastPage = [] { return kj::READY_NOW; };
 
-  kj::Promise<std::optional<state::Bucket>> read() override {
-    if (unavailable) failStorage("marker read failed");
-    co_return visible;
-  }
-  kj::Promise<bool> exists(state::Marker) override { return false; }
-  kj::Promise<void> visitFeatures(std::function<void(const state::Feature&)> visit) override {
-    ++scans;
-    visit({"annotation", state::Feature::MAY_IGNORE, expected.format});
-    co_await lastPage();
-    if (required) visit({"compression", state::Feature::MUST_UNDERSTAND, expected.format});
-  }
-  std::optional<std::string> localClusterId() override { return expected.clusterId; }
-  void rememberClusterId(std::string) override { KJ_FAIL_REQUIRE("changed directory binding"); }
-  kj::Promise<bool> clusterEmpty() override { KJ_FAIL_REQUIRE("unexpected setup"); }
-  kj::Promise<bool> createOnce(state::Bucket) override { KJ_FAIL_REQUIRE("unexpected create"); }
-  kj::Promise<std::optional<state::BucketError>> registerOnce(state::Bucket, state::Feature,
-      std::vector<state::MemberFeatures>) override { KJ_FAIL_REQUIRE("unexpected registration"); }
-
-  kj::Promise<void> check() {
-    state::MemberFeatures local{self.nodeId, expected.clusterId, {}};
-    auto error = co_await state::checkBucket(*this, expected.format, expected, state::Access::READ, local);
-    KJ_REQUIRE(!error, "bucket rejected");
-  }
-};
-
-void markerBeforeTerm(kj::WaitScope& wait) {
-  MarkerReader reader;
-  Store store;
-  store.marker = [&] { return reader.check(); };
-  auto terms = store.terms();
-  terms.checkMarker().wait(wait);
-  unsigned passed = 0;
-  auto attempt = [&]() -> kj::Promise<void> {
-    co_await terms.checkMarker();
-    ++passed;
-    auto result = co_await terms.createTerm(proposal(), original, {});
-    KJ_REQUIRE(result == Creation::MATCH);
-    co_await terms.createStart(shard, 9, Start::OPEN);
-  };
-
-  // A successful startup check is not evidence for a queued attempt.
-  for (unsigned fault = 0; fault < 3; ++fault) {
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    reader.lastPage = [&] { return kj::mv(gate.promise); };
-    auto pending = attempt();
-    expect(!pending.poll(wait) && !store.writes && reader.scans == fault + 2,
-        "term did not wait for the entire feature listing");
-    if (fault == 0) reader.visible.clusterId[0] = 'b';
-    if (fault == 1) reader.required = true;
-    if (fault == 2) store.live = false;
-    gate.fulfiller->fulfill();
-    rejected(kj::mv(pending), wait);
-    expect(!passed && !store.writes, "failed or stale marker check allowed a term");
-    reader.visible = reader.expected;
-    reader.required = false;
-    store.live = true;
-  }
-  reader.lastPage = [] { return kj::READY_NOW; };
-  reader.unavailable = true;
-  rejected(attempt(), wait);
-  reader.unavailable = false;
-  store.live = false;
-  rejected(attempt(), wait);
-  expect(store.markers == 5 && !store.writes, "checked without a lease or ignored storage failure");
-  store.live = true;
-  attempt().wait(wait);
-  expect(store.markers == 6 && reader.scans == 5 && passed == 1 && store.writes == 2 &&
-      store.bucket.at(name(9, EpochKey::START)) == "open", "fresh retry did not check and open once");
-}
-
-void evidence(kj::WaitScope& wait) {
-  Store store;
-  auto terms = store.terms();
-  terms.checkMarker().wait(wait);
-  expect(store.markers == 1 && terms.active(shard).wait(wait), "skipped marker or namespace");
-  store.active = false;
-  expect(!terms.active(shard).wait(wait) && store.checks == 2, "cached live namespace");
-  expect(!terms.declaredLost("absent").wait(wait) && terms.declaredLost("retired").wait(wait),
-      "membership loss counted as retirement");
-  rejected(terms.active(other), wait);
-
-  store.bucket[name(9)] = Records{}.encodeTerm(proposal());
-  store.bucket[name(8)] = "eight";
-  auto previousCalls = TestListingProgress::calls;
-  expect(terms.latest(shard).wait(wait)->number == 9 && store.lists == 2 && store.reads == 1,
-      "latest skipped a page or read the wrong key");
-  expect(TestListingProgress::calls == previousCalls + 2, "missed a term page");
-  store.cycle = 1;
-  rejected(terms.latest(shard), wait);
-  expect(store.cycle == 4, "passed a repeated term cursor");
-  store.cycle = 0;
-  expect(terms.latest(shard).wait(wait)->number == 9, "failed to restart term listing");
-  expect(terms.previous(shard, 9).wait(wait)->number == 8, "wrong predecessor");
-  expect(!terms.previous(shard, 1).wait(wait), "invented term zero");
-  store.failListing = true;
-  rejected(terms.latest(shard), wait);
-  store.bucket.erase(name(8));
-  rejected(terms.previous(shard, 9), wait);
-  for (auto bad : {"other", "eight", "invalid"}) {
-    store.bucket[name(9)] = bad;
-    rejected(terms.previous(shard, 10), wait);
-  }
-}
-
-void locatorBeforeOpen(kj::WaitScope& wait) {
-  for (bool first: {true, false}) {
-    Store store;
-    auto terms = store.terms();
-    auto claim = proposal();
-    if (first) {
-      claim.number = 1;
-      claim.previousTerm = 0;
-      claim.previousOwner.reset();
-      claim.reason = "first";
-    } else {
-      claim.previousOwner = self;
-      claim.reason = "partners";
-    }
-    store.listed = claim.number;
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    AlarmLocator wanted{self.nodeId, self.nodeEpoch, shard, claim.number, claim.nonce};
-    unsigned proofs = 0;
-    store.confirm = [&](AlarmLocator locator) -> kj::Promise<AlarmLocator> {
-      expect(locator == wanted && key(locator) == key(wanted), "wrong locator for the matched proposal");
-      ++proofs;
-      co_await gate.promise;
-      co_return locator;
-    };
-    expect(terms.createTerm(claim, original, {}).wait(wait) == Creation::MATCH, "term did not win");
-    auto pending = terms.createStart(shard, claim.number, Start::OPEN);
-    expect(!pending.poll(wait) && proofs == 1 && store.writes == 1 && store.bucket.size() == 1,
-        "sent OPEN before the locator was confirmed");
-    store.mode = Store::LOST;
-    gate.fulfiller->fulfill();
-    expect(pending.wait(wait) == Start::OPEN && store.writes == 2 &&
-        store.bucket.at(name(claim.number, EpochKey::START)) == "open", "lost OPEN reply");
-    expect(terms.createStart(shard, claim.number, Start::OPEN).wait(wait) == Start::OPEN &&
-        proofs == 1 && store.writes == 2, "read-back republished a retired locator or start");
-  }
-}
-
-kj::Promise<void> checkHolder(const kj::Directory& disk, const TermRecord& first,
-    const Database& facet, Store& store) {
-  Term term{WRITE_GENERATION, first.number};
-  Handover local{4,
-    [&](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
-      // The drained index records two admissions independently of how far
-      // this holder got persisting its terminal settlement.
-      return std::optional{Handover::Page{1, {{facet, term, 2}}}};
-    },
-    [&](Database db, Term t) -> kj::Promise<OwnerEvidence> {
-      return RecoveryJournal(disk, db, t).read();
-    },
-    [&](std::string path) -> kj::Promise<bool> {
-      expect(path == key(FacetKey{facet, true}), "checked a different facet mark");
-      auto result = co_await store.get(std::move(path));
-      requireStorage(result.status == 200 || result.status == 404, "unknown facet mark");
-      co_return result.status == 200;
-    }};
-  co_await local.verify(first);
-}
-
-// Both recorded partners must answer (two partners, one confirmation).
-// The term and alarm services are fixtures. Reopen a separate real journal
-// for each holder after draining and discarding all in-memory proofs.
-void restartBeforeOpen(kj::WaitScope& wait, bool stale) {
-  const TermRecord first{shard, 1, self, "instance", std::string(32, '1'), {"peer", "other"}, 1};
-  const TermRecord next{shard, 2, original.back(), "instance", std::string(32, '2'), {"other"}, 1};
-  const Database facet{{shard.namespaceId, "0000000000000003" + std::string(48, 'a')}, 3};
-  const Term term{WRITE_GENERATION, first.number};
-  const auto oldClue = termLocator(first), newClue = termLocator(next);
-  struct RestartRecords: Records {
-    TermRecord first, next;
-    std::optional<TermRecord> decodeTerm(std::string_view bytes) const {
-      if (bytes == encodeTerm(first)) return first;
-      if (bytes == encodeTerm(next)) return next;
-      return {};
-    }
-  } records{{}, first, next};
-
-  Store store;
-  store.current.push_back({"other", 27});
-  store.listed = first.number;
-  store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
-    store.bucket.emplace(key(clue), "");
-    return clue;
-  };
-  {
-    auto owner = store.terms(records, first.owner);
-    expect(owner.createTerm(first, store.current, {}).wait(wait) == Creation::MATCH &&
-        owner.createStart(shard, 1, Start::OPEN).wait(wait) == Start::OPEN &&
-        store.bucket.contains(key(oldClue)), "first OPEN skipped its locator");
-  }
-
-  auto path = (std::filesystem::temp_directory_path() / "holder-restart-XXXXXX").string();
-  KJ_REQUIRE(::mkdtemp(path.data()) != nullptr);
-  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(path, ignored); });
-  auto fs = kj::newDiskFilesystem();
-  auto reopen = [&](const std::string& id) {
-    return fs->getRoot().openSubdir(fs->getCurrentPath().evalNative((path + "/" + id).c_str()),
-        kj::WriteMode::MODIFY);
-  };
-  for (const auto& id: first.partners) {
-    std::filesystem::create_directory(path + "/" + id);
-    auto disk = reopen(id);
-    RecoveryJournal journal(*disk, facet, term);
-    RecordBorrows borrows;
-    auto held = borrows.borrow();
-    journal.expose(1);
-    auto drained = borrows.close();
-    expect(!drained.poll(wait), "drained a borrowed record");
-    if (!stale || id == first.partners.front()) journal.expose(2);
-    held.reset();
-    drained.wait(wait);
-  }
-  store.bucket.emplace(key(FacetKey{facet, false}), "binding");
-  store.bucket.emplace(key(FacetKey{facet, true}), "");
-  for (const auto& id: first.partners) {
-    auto disk = reopen(id);
-    RecoveryJournal journal(*disk, facet, term);
-    bool uncertain = id == first.partners.back();
-    if (!uncertain) journal.settle(2, DeletionBasis::FACET);
-    else if (stale) journal.settle(1, DeletionBasis::FACET);
-  }
-
-  store.current.erase(store.current.begin());  // The first owner has left membership.
-  auto successor = store.terms(records, next.owner);
-  bool discovered = false;
-  LocatorRecovery<decltype(successor)> discovery(successor, {
-    [&](const Member& member) { return member.nodeId == self.nodeId; },
-    [&](TermRecord current) -> kj::Promise<void> {
-      discovered = current.number == first.number;
-      return kj::READY_NOW;
-    },
-    [&](AlarmLocator clue) -> kj::Promise<bool> { return store.bucket.contains(key(clue)); }
-  });
-  auto prefix = alarmsPrefix(shard);
-  auto hints = store.bucket.lower_bound(prefix);
-  expect(hints == store.bucket.end() || !hints->first.starts_with(prefix), "expected idle shard");
-  expect(!discovery.replacement(oldClue).wait(wait), "empty hints retired the only locator");
-  for (const auto& item: store.bucket) {
-    auto parsed = parseKey(item.first);
-    if (!parsed) continue;
-    if (auto clue = std::get_if<AlarmLocator>(&*parsed)) discovery.follow(*clue).wait(wait);
-  }
-  expect(discovered, "restart lost an idle shard");
-  expect(successor.createTerm(next, store.current, {}).wait(wait) == Creation::MATCH, "lost successor");
-  store.listed = next.number;
-
-  auto gate = kj::newPromiseAndFulfiller<void>();
-  store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
-    expect(clue == newClue, "confirmed a different locator");
-    store.bucket.emplace(key(clue), "");
-    co_await gate.promise;
-    co_return clue;
-  };
-  auto finish = [&]() -> kj::Promise<std::optional<Start>> {
-    for (const auto& id: first.partners) {
-      auto disk = reopen(id);
-      co_await checkHolder(*disk, first, facet, store);
-    }
-    co_return co_await successor.createStart(shard, next.number, Start::OPEN);
-  };
-  auto blocked = finish();
-  expect(blocked.poll(wait), "incomplete holder reached locator publication");
-  rejected(kj::mv(blocked), wait);
-  expect(!store.bucket.contains(key(newClue)) && !store.bucket.contains(name(2, EpochKey::START)) &&
-      !discovery.replacement(oldClue).wait(wait), "incomplete holder advanced the successor");
-  if (stale) return;
-  {
-    auto disk = reopen(first.partners.back());
-    RecoveryJournal journal(*disk, facet, term);
-    auto before = journal.read();
-    expect(before.exposed == 2 && !before.published && !before.settled, "mark settled an uncertain holder");
-    journal.settle(2, DeletionBasis::FACET);
-  }
-  for (const auto& id: first.partners) {
-    auto disk = reopen(id);
-    RecoveryJournal journal(*disk, facet, term);
-    auto saved = journal.read();
-    expect(saved.settled == 2 && saved.exposed == 2 && !saved.published, "lost exposure at restart");
-    try {
-      journal.expose(3);
-      throw std::runtime_error("settled stream reopened");
-    } catch (const kj::Exception&) {}
-  }
-  // The local decision must still be paired with the exact bucket mark.
-  store.unavailable = true;
-  {
-    auto disk = reopen(first.partners.back());
-    rejected(checkHolder(*disk, first, facet, store), wait);
-  }
-  store.unavailable = false;
-  auto pending = finish();
-  expect(!pending.poll(wait) && store.bucket.contains(key(oldClue)) && store.bucket.contains(key(newClue)) &&
-      !store.bucket.contains(name(2, EpochKey::START)) && !discovery.replacement(oldClue).wait(wait),
-      "pending successor retired a locator or opened early");
-  gate.fulfiller->fulfill();
-  expect(pending.wait(wait) == Start::OPEN && discovery.replacement(oldClue).wait(wait) == newClue,
-      "missing proof for the replacement locator");
-  store.bucket.erase(key(oldClue));
-  expect(store.bucket.contains(key(newClue)) && !discovery.replacement(newClue).wait(wait),
-      "lost current locator without hints");
-}
-
+// The locator barrier is local. A rival may end the term during its
+// publication, and a successful locator PUT cannot resurrect authority.
 void locatorRaces(kj::WaitScope& wait) {
-  for (unsigned fault = 0; fault < 14; ++fault) {
-    Store store;
-    auto terms = store.terms();
-    auto term = proposal();
-    expect(terms.createTerm(term, original, {}).wait(wait) == Creation::MATCH, "missing claim");
+  for (std::string_view fault: {"none", "ended", "higher", "validator", "lease", "deleted", "unrelated"}) {
+    Switching f;
+    auto terms = f.terms();
     auto gate = kj::newPromiseAndFulfiller<void>();
-    store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+    auto proposal = f.proposal();
+    bool entered = false;
+    f.store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+      entered = true;
       co_await gate.promise;
-      switch (fault) {
-        case 0: clue.nodeId = "other"; break;
-        case 1: ++clue.memberEpoch; break;
-        case 2: clue.shard.namespaceId = other.namespaceId; break;
-        case 3: ++clue.shard.number; break;
-        case 4: --clue.shardEpoch; break;
-        case 5: clue.presence[0] = 'b'; break;
-        case 6: failStorage("unproved locator after a lost reply");
+      co_return fault == "unrelated" ? termLocator(f.old) : clue;
+    };
+    auto pending = f.owner.change(terms, proposal);
+    expect(!pending.poll(wait) && entered && f.store.writes == 2 &&
+        f.store.bucket.at(name(2)) == f.codec.encodeTerm(proposal.next), "locator before term");
+    if (fault == "ended" || fault == "higher") {
+      f.store.bucket[name(2, TermKey::END)] = f.codec.encodeEnd({shard, 2, {"peer", 26}, EndMark::TAKEN});
+      if (fault == "higher") {
+        auto next = proposal.next;
+        next.number = 3;
+        f.store.bucket[name(3)] = f.codec.encodeTerm(next);
       }
-      co_return clue;
-    };
-    auto pending = terms.createStart(shard, 9, Start::OPEN);
-    expect(!pending.poll(wait) && store.writes == 1, "start did not await proof");
-    switch (fault) {
-      case 7: store.stopped = true; break;
-      case 8: store.live = false; break;
-      case 9: store.active = false; break;
-      case 10:
-        store.listed = 10;
-        store.bucket[name(10)] = store.bucket.at(name(9));
-        break;
-      case 11: store.bucket[name(9)] += "-other"; break;
-      case 12: store.bucket[name(9, EpochKey::RELEASED)] = "released"; break;
-      case 13: store.grouped = true; break;
     }
+    if (fault == "validator") f.store.validator = "changed";
+    if (fault == "lease") f.store.live = false;
+    if (fault == "deleted") f.store.active = false;
     gate.fulfiller->fulfill();
-    rejected(kj::mv(pending), wait);
-    expect(store.writes == 1 && !store.bucket.contains(name(9, EpochKey::START)),
-        "published OPEN on stale or incomplete proof");
-  }
-
-  for (bool failed: {false, true}) {
-    Store store;
-    auto terms = store.terms();
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    unsigned proofs = 0;
-    store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
-      ++proofs;
-      co_await gate.promise;
-      if (failed) failStorage("reply lost");
-      co_return clue;
-    };
-    expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::MATCH, "missing claim");
-    unsigned checks = 0;
-    auto pending = terms.createStart(shard, 9, Start::OPEN, [&] { ++checks; return false; });
-    expect(!pending.poll(wait) && proofs == 1 && !checks, "no pending locator");
-    expect(terms.createStart(shard, 9, Start::VOID).wait(wait) == Start::VOID && proofs == 1,
-        "VOID waited for a locator");
-    gate.fulfiller->fulfill();
-    expect(pending.wait(wait) == Start::VOID && proofs == 1 && checks == (failed ? 0u : 1u) &&
-        store.writes == 2, "lost competing VOID");
-  }
-
-  Store store;
-  unsigned proofs = 0;
-  store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> { ++proofs; return clue; };
-  auto terms = store.terms();
-  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::MATCH, "missing claim");
-  rejected(terms.createStart(shard, 8, Start::OPEN), wait);
-  store.active = false;
-  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  store.active = true;
-  store.stopped = true;
-  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  store.stopped = false;
-  store.listed = 10;
-  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  expect(!proofs && store.writes == 1, "published a locator without a live winning term");
-}
-
-void winners(kj::WaitScope& wait) {
-  for (auto mode : {Store::NORMAL, Store::LOST}) {
-    Store store;
-    auto terms = store.terms();
-    store.mode = mode;
-    expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::MATCH, "lost our own term");
-    expect(store.bucket.at(name(9)) == Records{}.encodeTerm(proposal()), "wrong term key or body");
-    expect(store.reads == (mode == Store::LOST ? 1 : 0), "unproved create");
-    expect(terms.createTerm(proposal(), std::nullopt, {}).wait(wait) == Creation::MATCH, "same proposal did not resume");
-    store.bucket[name(9)] += "-extra";
-    expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::CONFLICT, "accepted different bytes");
-    store.bucket[name(9)] = Records{}.encodeTerm(proposal());
-    auto another = proposal();
-    another.nonce[0] = 'f';
-    expect(terms.createTerm(another, std::nullopt, {}).wait(wait) == Creation::CONFLICT, "ignored the proposal nonce");
-    expect(terms.createStart(shard, 9, Start::VOID).wait(wait) == Start::VOID, "lost a VOID");
-    expect(terms.createStart(shard, 9, Start::OPEN).wait(wait) == Start::VOID, "overrode a VOID");
-    store.bucket[name(9, EpochKey::START)] = "invalid";
-    rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-    expect(store.writes == 3, "retried a conditional write");
-  }
-  Store store;
-  auto terms = store.terms();
-  store.mode = Store::IN_FLIGHT;
-  rejected(terms.createTerm(proposal(), original, {}), wait);
-  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  expect(store.reads == 2 && store.writes == 1, "409 proved success or triggered a second PUT");
-  store.mode = Store::FAILED;
-  store.bucket[name(9)] = Records{}.encodeTerm(proposal());
-  rejected(terms.createTerm(proposal(), original, {}), wait);
-  expect(store.reads == 2, "definite failure became a successful retry");
-  expect(terms.createTerm(proposal(), std::nullopt, {}).wait(wait) == Creation::MATCH, "lost term");
-  store.mode = Store::IN_FLIGHT;
-  auto writes = store.writes;
-  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  expect(store.writes == writes + 1 && !store.bucket.contains(name(9, EpochKey::START)),
-      "unconfirmed OPEN was repeated or counted as success");
-}
-
-void queuedCreate(kj::WaitScope& wait) {
-  for (auto changed: std::vector<std::vector<Member>>{
-      {self}, {self, {"peer", 27}}, {self, {"new", 26}}, {{"peer", 26}, self},
-      {self, {"peer", 26}, {"join", 1}}}) {
-    Store store;
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    store.queued = [&] { return kj::mv(gate.promise); };
-    auto terms = store.terms();
-    expect(terms.membershipCurrent(shard, original).wait(wait), "rejected original membership");
-    auto snapshot = original;
-    unsigned checks = 0;
-    auto pending = terms.createTerm(proposal(), snapshot, [&] { ++checks; return false; });
-    expect(!pending.poll(wait) && !store.writes && store.membershipReads == 1, "checked before dequeue");
-    snapshot = store.current = changed;
-    gate.fulfiller->fulfill();
-    expect(pending.wait(wait) == Creation::STALE_MEMBERSHIP && store.membershipReads == 2 &&
-        !checks && !store.writes && store.bucket.empty(), "dispatched a stale queued proposal");
-  }
-  Store store;
-  auto terms = store.terms();
-  store.incomplete = true;
-  rejected(terms.createTerm(proposal(), original, {}), wait);
-  store.incomplete = false;
-  for (auto invalid: std::vector<Member>{self, {"", 1}, {"..", 1}, {"join", 0}}) {
-    store.current = original;
-    store.current.push_back(invalid);
-    rejected(terms.createTerm(proposal(), store.current, {}), wait);
-  }
-  store.current = {{"peer", 26}};
-  expect(!terms.membershipCurrent(shard, store.current).wait(wait), "accepted a view without the owner");
-  store.current = {{"local", self.nodeEpoch + 1}};
-  expect(!terms.membershipCurrent(shard, store.current).wait(wait), "accepted the replacement owner");
-  rejected(terms.membershipCurrent(other, original), wait);
-  store.current = original;
-  store.afterRead = [&] { store.stopped = true; };
-  rejected(terms.createTerm(proposal(), original, {}), wait);
-  auto next = proposal();
-  ++next.number;
-  expect(terms.fenced(proposal()) && !terms.fenced(next), "old fence did not distinguish a successor");
-  store.stopped = false;
-  store.afterRead = [&] { store.live = false; };
-  rejected(terms.createTerm(proposal(), original, {}), wait);
-  expect(!store.reads && !store.writes, "wrote or probed after an uncertain or fenced check");
-}
-
-void returningPartner(kj::WaitScope& wait) {
-  // O3 has already selected the returning peer. Its id and epoch stay
-  // fixed across a disconnect and reconnect. Only the stable interval resets.
-  for (bool duringRead: {false, true}) {
-    Store store;
-    auto terms = store.terms();
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    store.queued = [&] { return kj::mv(gate.promise); };
-    Connection link{"peer", true, false, 10};
-    auto reconnect = [&] {
-      link.reachable = false;
-      link.unchangedMs = 0;
-      link.reachable = true;
-    };
-    unsigned checks = 0;
-    auto eligible = [&] { ++checks; return link.reachable && link.unchangedMs >= 10; };
-    expect(terms.membershipCurrent(shard, original).wait(wait) && eligible(), "invalid starting decision");
-    auto pending = terms.createTerm(proposal(), original, eligible);
-    expect(!pending.poll(wait) && checks == 1, "checked the plan before the queue drained");
-    if (duringRead) store.afterRead = reconnect;
-    else reconnect();
-    gate.fulfiller->fulfill();
-    expect(pending.wait(wait) == Creation::STALE_PARTNERS && store.membershipReads == 2 && checks == 2 &&
-        !store.writes && store.bucket.empty(), "sent a stale partner plan after reconnect");
-
-    store.queued = [] { return kj::READY_NOW; };
-    store.afterRead = [] {};
-    link.unchangedMs = 10;
-    expect(terms.createTerm(proposal(), original, eligible).wait(wait) == Creation::MATCH &&
-        checks == 3 && store.writes == 1, "stable peer could not requalify");
-  }
-
-  Store store;
-  auto terms = store.terms();
-  rejected(terms.createTerm(proposal(), original, []() -> bool {
-    throw KJ_EXCEPTION(FAILED, "connection state unknown");
-  }), wait);
-  rejected(terms.createTerm(proposal(), original, [&] {
-    store.stopped = true;
-    return true;
-  }), wait);
-  expect(!store.writes && !store.reads, "dispatched without current eligibility or authority");
-}
-
-void joinAfterDispatch(kj::WaitScope& wait) {
-  Store store;
-  store.mode = Store::LOST;
-  auto terms = store.terms();
-  auto gate = kj::newPromiseAndFulfiller<void>();
-  store.onWrite = [&] { return kj::mv(gate.promise); };
-  unsigned checks = 0;
-  auto eligible = [&] { ++checks; return store.writes == 0; };
-  auto pending = terms.createTerm(proposal(), original, eligible);
-  expect(!pending.poll(wait) && checks == 1 && store.writes == 1 && store.bucket.empty(),
-      "missing dispatch after eligibility check");
-  store.current.push_back({"late", 10});
-  gate.fulfiller->fulfill();
-  expect(pending.wait(wait) == Creation::MATCH && store.membershipReads == 1, "join invalidated the winner");
-  store.incomplete = true;
-  expect(terms.createTerm(proposal(), std::nullopt, eligible).wait(wait) == Creation::MATCH && checks == 1,
-      "rechecked membership or eligibility on read-back");
-  store.bucket.clear();
-  rejected(terms.createTerm(proposal(), std::nullopt, {}), wait);
-  expect(store.writes == 1 && store.reads == 3 && store.bucket.empty(), "recreated a purged proposal");
-}
-
-void releases(kj::WaitScope& wait) {
-  Store store;
-  auto terms = store.terms();
-  store.unavailable = true;
-  rejected(terms.start(shard, 9), wait);
-  rejected(terms.release(shard, 9), wait);
-  store.unavailable = false;
-  for (auto body: {"", "<Error><Code>NoSuchBucket</Code></Error>", "<Error><Code>AccessDenied</Code></Error>"}) {
-    store.missing = body;
-    rejected(terms.start(shard, 9), wait);
-    rejected(terms.release(shard, 9), wait);
-    rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-    expect(!store.writes, "uncertain lookup created a start");
-  }
-  store.missing = "<Error><Code>NoSuchKey</Code></Error>";
-  auto start = name(9, EpochKey::START);
-  expect(!terms.start(shard, 9).wait(wait), "absent start counted");
-  for (auto value: {Start::OPEN, Start::VOID}) {
-    store.bucket[start] = Records{}.encodeStart(value);
-    expect(terms.start(shard, 9).wait(wait) == value, "lost the actual start");
-  }
-  store.bucket[start] = "invalid";
-  rejected(terms.start(shard, 9), wait);
-  auto release = name(9, EpochKey::RELEASED);
-  expect(!terms.release(shard, 9).wait(wait), "absent release counted");
-  store.bucket[release] = "released";
-  rejected(terms.release(shard, 9), wait);
-  store.bucket[name(9)] = Records{}.encodeTerm(proposal());
-  expect(terms.release(shard, 9).wait(wait)->owner.nodeEpoch == self.nodeEpoch, "ignored matching release");
-  for (auto bad : {"invalid", "foreign", "earlier", "owner", "epoch"}) {
-    store.bucket[release] = bad;
-    rejected(terms.release(shard, 9), wait);
+    if (fault == "unrelated") rejected(kj::mv(pending), wait);
+    else expect((pending.wait(wait).status == Takeover::OPEN) == (fault == "none"), "locator granted stale authority");
+    expect(f.store.writes == 2, "additional writes after the locator");
   }
 }
 
-void watchedCreate(kj::WaitScope& wait) {
-  Store store;
-  auto delayed = kj::newPromiseAndFulfiller<void>();
-  store.grant = [&](TermChecks::Attempt send) -> kj::Promise<bool> {
-    co_await kj::mv(delayed.promise);
-    co_return co_await send();
-  };
-  auto queued = store.terms();
-  auto pending = queued.createTerm(proposal(), original, {});
-  expect(!pending.poll(wait) && !store.membershipReads && !store.writes, "dispatch outside grant");
-  ++store.current.back().nodeEpoch;
-  delayed.fulfiller->fulfill();
-  expect(pending.wait(wait) == Creation::STALE_MEMBERSHIP && !store.writes,
-      "used membership from before the namespace read");
-
-  store.current = original;
-  bool checked = false;
-  auto hold = kj::newPromiseAndFulfiller<void>();
-  store.afterCreate = [&](const TermRecord& claimed) {
-    expect(claimed == proposal() && store.bucket.contains(name(9)), "unrelated create receipt");
-    return kj::mv(hold.promise);
-  };
-  store.grant = [&](TermChecks::Attempt send) -> kj::Promise<bool> {
-    KJ_REQUIRE(co_await send());
-    checked = true;
-    co_return false;  // deletion noticed during the post-create read
-  };
-  auto revoked = store.terms();
-  auto landing = revoked.createTerm(proposal(), original, {});
-  expect(!landing.poll(wait) && store.writes == 1 && !checked, "missed post-create hold");
-  hold.fulfiller->fulfill();
-  rejected(kj::mv(landing), wait);
-  expect(checked, "missed post-create namespace check");
-  rejected(revoked.createStart(shard, 9, Start::OPEN), wait);
-  expect(store.writes == 1 && !store.bucket.contains(name(9, EpochKey::START)),
-      "OPEN after revoked namespace");
-}
-
-void fenced(kj::WaitScope& wait) {
-  {
-    Store store;
-    store.retired = [](std::string) -> kj::Promise<bool> { return true; };
-    auto first = store.terms();
-    auto second = store.terms();
-    expect(first.declaredLost("peer").wait(wait) &&
-        !second.membershipCurrent(shard, original).wait(wait), "retired partner in a fresh view");
-    rejected(second.declaredLost(self.nodeId), wait);
-    expect(first.fenced(proposal()) && store.terms().fenced(proposal()), "retired owner remained live");
-  }
-  Store store;
-  auto terms = store.terms();
-  auto record = proposal();
-  record.instance = "restarted";
-  rejected(terms.createTerm(record, original, {}), wait);
-  record = proposal();
-  ++record.owner.nodeEpoch;
-  rejected(terms.createTerm(record, original, {}), wait);
-  record.owner = {"other", self.nodeEpoch};
-  rejected(terms.createTerm(record, original, {}), wait);
-  store.live = false;
-  expect(terms.fenced(proposal()), "expired lease left the term usable");
-  rejected(terms.createTerm(proposal(), original, {}), wait);
-  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  expect(store.writes == 0, "fenced owner wrote to the store");
-
-  for (bool expire: {true, false}) {
-    Store slow;
-    auto attempt = slow.terms();
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    slow.onWrite = [&] { return kj::mv(gate.promise); };
-    auto pending = attempt.createTerm(proposal(), original, {});
-    expect(!pending.poll(wait), "claimed before response");
-    slow.live = !expire;
-    slow.stopped = !expire;
-    gate.fulfiller->fulfill();
-    rejected(kj::mv(pending), wait);
-    expect(slow.writes == 1 && slow.bucket.contains(name(9)), "late term did not land");
-  }
-  store.live = true;
-  store.bucket[name(9)] = Records{}.encodeTerm(proposal());
-  store.expireOnRead = true;
-  rejected(terms.previous(shard, 10), wait);
-}
 }  // namespace
 
 int main() {
@@ -2252,33 +1218,15 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   chainListings(wait);
-  evidence(wait);
-  locatorBeforeOpen(wait);
   finishAuthority(wait);
   interruptedFinish(wait);
   finishBeforeOpen(wait);
-  retirementBeforeOpen(wait);
-  markerBeforeTerm(wait);
   locatorRaces(wait);
-  restartBeforeOpen(wait, true);
-  restartBeforeOpen(wait, false);
-  winners(wait);
-  queuedCreate(wait);
-  returningPartner(wait);
-  restartMarks(wait);
   bucketMembers();
   guardedSwitches(wait);
-  displacedSwitch(wait);
-  uncertainSwitch(wait);
-  replaySwitch(wait);
-  retainedSwitch(wait);
   liveDrain(wait);
   linkNotices();
   liveLinks(wait);
   controlEvents(wait);
   membershipAtUpload(wait);
-  joinAfterDispatch(wait);
-  releases(wait);
-  watchedCreate(wait);
-  fenced(wait);
 }

@@ -2071,7 +2071,7 @@ struct DurableLogChannelTest {
     auto writes = store.written;
     const data::Shard scope{std::string(64, 'a'), 3};
     const data::Member self{"owner", 1};
-    using data::EpochKey;
+    using data::TermKey;
     auto& wait = io.waitScope;
     auto& network = io.provider->getNetwork();
     auto& timer = io.provider->getTimer();
@@ -2088,26 +2088,23 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(first.kind == Kind::FORWARD && first.nodeId == "owner" && !first.epoch);
     KJ_REQUIRE(store.written == writes);
 
-    auto put = [&](EpochKey keyName, std::string bytes) {
+    auto put = [&](TermKey keyName, std::string bytes) {
       store.objects.emplace(key(keyName), std::move(bytes));
     };
-    data::TermRecord record{scope, 10, self, "one", std::string(32, 'a'), {}, 0};
-    put({scope, 10, EpochKey::TERM}, encodeTerm(record, format));
-    auto pending = lookup();
-    KJ_REQUIRE(pending.kind == Kind::FORWARD && pending.nodeId == "owner" && !pending.epoch);
-    put({scope, 10, EpochKey::START}, encodeStart(data::Start::OPEN, format));
+    data::TermRecord record{scope, 1, self, "one", std::string(32, 'a'), {}, 0};
+    put({scope, 1, TermKey::TERM}, encodeTerm(record, format));
     auto open = reader.route(scope.namespaceId, scope.number, true, "other", true).wait(wait);
     KJ_REQUIRE(open.kind == Kind::FORWARD && open.nodeId == "owner" && open.nodeEpoch == 1 &&
-        open.epoch == 10 && open.dataEpoch == 10);
+        open.epoch == 1 && open.dataEpoch == 1);
     KJ_REQUIRE(reader.accept(scope.namespaceId, scope.number, 0, "other").wait(wait).kind == Kind::REFUSE);
     view.members.at("owner").epoch = "2";
     auto restart = reader.background(scope.namespaceId, scope.number).wait(wait);
     KJ_REQUIRE(restart.kind == Kind::FORWARD && restart.nodeEpoch == 2 && !restart.epoch);
-    put({scope, 10, EpochKey::RELEASED}, data::encodeRelease({scope, 10, self}, format));
+    put({scope, 1, TermKey::END}, data::encodeEnd({scope, 1, self, data::EndMark::RELEASED}, format));
     view.members["other"] = {"other", "127.0.0.1:1235", "1", 1};
     auto next = lookup();
     KJ_REQUIRE(next.kind == Kind::FORWARD && next.nodeId == "other" && !next.epoch);
-    put({scope, 11, EpochKey::TERM}, "invalid");
+    put({scope, 2, TermKey::TERM}, "invalid");
     KJ_REQUIRE(lookup().kind == Kind::REFUSE);
     KJ_REQUIRE(store.written == writes);
   }
@@ -2313,7 +2310,7 @@ int main(int argc, char* argv[]) {
       mode == "data-port-resume" || mode == "data-port-tail-return" || mode == "data-port-tail-release" ||
       mode == "data-port-recover" || mode == "data-port-return" || mode == "data-port-release" ||
       mode == "data-port-remote" || mode == "data-port-holder" ||
-      mode == "data-port-contest" || mode == "data-port-void") {
+      mode == "data-port-contest" || mode == "data-port-end") {
     coworkerd::data::nodePortTest(mode);
   }
   else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();

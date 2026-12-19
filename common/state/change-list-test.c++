@@ -679,7 +679,7 @@ void bounds(kj::WaitScope& wait) {
     olderPolicy(wait, padded, swap);
     olderPolicy(wait, R"({"format":18446744073709551616})", swap);
     olderPolicy(wait, R"({"format":1,"extension":)" + nested + "}", swap);
-    olderPolicy(wait, R"({"extension":)" + nested + R"(,"f\u006frmat" : 2e0 })", swap);
+    olderPolicy(wait, R"({"extension":)" + nested + R"(,"f\u006frmat" : 3e0 })", swap);
   }
 
   Cursor heads;
@@ -980,7 +980,7 @@ void futureHint(kj::WaitScope& wait) {
   check(!load.poll(wait), "missing first load");
   catalog.facts["new"] = catalog.facts["left"] = catalog.facts["right"] = 2;
   auto future = encodeChange(edit(999, "new"));
-  future.replace(future.find(":1,"), 3, ":2,");
+  future.replace(future.find(":2,"), 3, ":3,");
   bucket.objects[key(ChangeKey{a, 1})] = {future, bucket.now};
   bucket.put({b, 1}, edit(2, "right"));
   rejects([&] { reader.poll(2, true, false).wait(wait); }, "hid failed future hint recovery");
@@ -1073,8 +1073,8 @@ void versionTokens(kj::WaitScope& wait) {
   }
   // Spellings outside the JSON grammar leave an entry that does not decode.
   for (auto invalid : {"1.", "01"}) rejects([&] { lookup(invalid); }, "read an invalid version");
-  // Version 1 keeps the depth bound, and a repeated version is invalid.
-  rejects([&] { lookup(R"(1,"extension":)" + std::string(80, '[') + std::string(80, ']')); }, "version 2 too deep");
+  // Version 2 keeps the depth bound, and a repeated version is invalid.
+  rejects([&] { lookup(R"(2,"extension":)" + std::string(80, '[') + std::string(80, ']')); }, "version 2 too deep");
   rejects([&] { lookup(R"(2,"format":1)"); }, "repeated version");
   // A failed GET stays an error, never a gap or a damaged entry.
   lookup("0");

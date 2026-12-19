@@ -96,8 +96,7 @@ struct Driver {
       if (dispatch && result.status == Takeover::OPEN) {
         dispatch->latest.owner = local;
         dispatch->latest.number = result.candidate;
-        dispatch->release.reset();
-        dispatch->start = Start::OPEN;
+        dispatch->end.reset();
         dispatch->localPending = false;
       }
     },
@@ -127,8 +126,8 @@ void protectedReturn(kj::WaitScope& wait) {
   for (unsigned scenario = 0; scenario < 5; ++scenario) {
     Driver d;
     d.dispatch->members.push_back({"peer", peer.nodeEpoch + 1});
-    if (scenario == 1) d.dispatch->release = Release{shard, 1, peer};
-    if (scenario == 2) d.dispatch->release = Release{shard, 1, local};
+    if (scenario == 1) d.dispatch->end = EndMark{shard, 1, peer, EndMark::RELEASED};
+    if (scenario == 2) d.dispatch->end = EndMark{shard, 1, local, EndMark::RELEASED};
     if (scenario == 3) d.dispatch->members = {{"owner", 24}};
     if (scenario == 4) d.dispatch->members = {local, local};
     auto run = d.drive.run();
@@ -159,11 +158,11 @@ void released(kj::WaitScope& wait) {
     Driver d;
     Member prior{local.nodeId, scenario == 0 ? 23u : 22u};
     d.dispatch->latest.owner = prior;
-    if (scenario != 2) d.dispatch->release = Release{shard, 1, prior};
+    if (scenario != 2) d.dispatch->end = EndMark{shard, 1, prior, EndMark::RELEASED};
     if (scenario == 3) d.dispatch->members.push_back(peer);
     d.drive.wake();
     auto run = d.drive.run();
-    check(!run.poll(wait) && !d.errors && d.takes == (scenario == 1 || scenario == 2), "unsafe released-owner wrap");
+    check(!run.poll(wait) && !d.errors && d.takes == (scenario <= 2), "unsafe released-owner wrap");
   }
   Driver d;
   d.dispatch->latest = owned;
@@ -192,7 +191,7 @@ void finalCheck(kj::WaitScope& wait) {
       case 3: ++d.dispatch->latest.number; break;
       case 4: d.dispatch.reset(); break;
       case 5: d.drive.wake(); break;
-      case 6: d.dispatch->members.push_back(peer); d.dispatch->release = Release{shard, 1, peer}; break;
+      case 6: d.dispatch->members.push_back(peer); d.dispatch->end = EndMark{shard, 1, peer, EndMark::RELEASED}; break;
     }
     gate.fulfiller->fulfill();
     check(run.poll(wait) == !d.live, "drive outlived registration");
@@ -258,10 +257,11 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
 
   TermRecord before = old, next = owned;
   std::optional<TermRecord> winner;
-  std::optional<Start> opened;
+  bool opened = false;
+  std::optional<EndMark> mark;
   Database alarm{{shard.namespaceId, "0000000000000003" + std::string(48, 'a')}, 0};
   bool answering = false, loseOpen = false, stopped = false;
-  unsigned attempts = 0, answers = 0, starts = 0;
+  unsigned attempts = 0, answers = 0, creates = 0;
   std::string original;
 
   // Exercise the alarm-hint scanner against the new OPEN. Preserve the
@@ -271,7 +271,7 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
   unsigned wakes = 0;
   bool stillOwner(const Shard& s, Term t) const override {
     return adopted && s == shard && t == Term{WRITE_GENERATION, next.number} &&
-        winner == next && opened == Start::OPEN && !stopped;
+        winner == next && opened && !stopped;
   }
   kj::Promise<AlarmState> readAlarm(Object object, Term t) override {
     check(stillOwner(shard, t) && object == alarm.object, "wake without verified OPEN");
@@ -287,8 +287,6 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
     if (returning) {
       before.owner = {local.nodeId, local.nodeEpoch - 1};
       before.instance = next.instance;
-      next.previousOwner = before.owner;
-      next.reason = "restart";
       next.partners = {peer.nodeId};
       next.confirmations = 1;
     }
@@ -314,23 +312,32 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
     check(encodeTerm(t, 9) == original && members.has_value() == !winner &&
         (!winner || t == *winner), "changed retained proposal bytes");
     ++attempts;
-    winner = t;
+    if (!winner) {
+      check(mark && answers &&
+          hints.names.contains(key(AlarmHint{shard, alarm.object.objectId, {WRITE_GENERATION, 2}, 0, 0})),
+          "created before finish and alarm");
+      ++creates;
+      winner = t;
+      opened = true;
+      if (loseOpen) return KJ_EXCEPTION(DISCONNECTED, "lost term reply");
+    }
     return Creation::MATCH;
   }
-  kj::Promise<std::optional<Start>> createStart(Shard, uint64_t n, Start start, CheckOpen guard) override {
-    if (n == 1) return std::optional(Start::OPEN);
-    check(n == 2 && start == Start::OPEN && guard && guard() && answers &&
-        hints.names.contains(key(AlarmHint{shard, alarm.object.objectId, {WRITE_GENERATION, 2}, 0, 0})),
-        "OPEN before finish and alarm");
-    ++starts;
-    opened = start;
-    if (loseOpen) return KJ_EXCEPTION(DISCONNECTED, "lost OPEN reply");
-    return opened;
+  kj::Promise<TermTip> tip(Shard) override {
+    TermTip t;
+    t.term = winner.value_or(before);
+    if (!winner) t.end = mark;
+    return t;
   }
-  kj::Promise<std::optional<Start>> start(Shard, uint64_t n) override {
-    return n == 1 ? std::optional(Start::OPEN) : opened;
+  kj::Promise<TermTip> end(TermRecord t, EndMark::Kind kind, bool) override {
+    check(t == before && kind == EndMark::TAKEN && !winner, "bad end");
+    mark = EndMark{shard, t.number, local, kind};
+    return tip(shard);
   }
-  kj::Promise<std::optional<Release>> release(Shard, uint64_t) override { return std::optional<Release>{}; }
+  kj::Promise<bool> ended(Shard, uint64_t n) override { return n == 1 && mark.has_value(); }
+  kj::Promise<bool> confirm(TermRecord t) override { return winner == t; }
+  bool dispatched(const TermRecord& t) const override { return winner == t; }
+  kj::Promise<Creation> replayReceipt(TermRecord) override { KJ_UNREACHABLE; }
   bool fenced(const TermRecord& t) const override { return stopped && t == owned; }
   kj::Promise<bool> declaredLost(std::string) override { return false; }
   bool retirementSeen(const std::string&) const override { return false; }
@@ -355,7 +362,6 @@ void pendingAndReturn(kj::WaitScope& wait) {
     Recovery bucket(returning);
     Driver d;
     d.dispatch->latest = bucket.before;
-    d.dispatch->start = Start::OPEN;
     if (returning) d.dispatch->members.push_back(peer);
     d.predecessor = bucket.before;
     d.take = [&]() -> kj::Promise<Takeover> {
@@ -363,30 +369,30 @@ void pendingAndReturn(kj::WaitScope& wait) {
       KJ_DEFER({
         if (bucket.winner) {
           d.dispatch->latest = *bucket.winner;
-          d.dispatch->start = bucket.opened;
+          d.dispatch->end.reset();
         }
       });
       co_return co_await bucket.acquire(d);
     };
     d.drive.wake();
     auto run = d.drive.run();
-    check(!run.poll(wait) && d.takes == 1 && d.reports == 1 && bucket.attempts == 1 &&
+    check(!run.poll(wait) && d.takes == 1 && d.reports == 1 && bucket.attempts == 0 &&
         !bucket.opened && bucket.hints.names.empty() && d.timer.get() && d.timer->isWaiting(),
         "missing partner did not block checked takeover");
     bucket.answering = true;
     bucket.loseOpen = true;
     d.timer->fulfill();
-    check(!run.poll(wait) && d.errors == 1 && bucket.opened == Start::OPEN && bucket.starts == 1 &&
+    check(!run.poll(wait) && d.errors == 1 && bucket.opened && bucket.creates == 1 &&
         bucket.answers == 1 && d.dispatch->localPending && d.timer->isWaiting(), "lost OPEN not retained");
     Term successor{WRITE_GENERATION, bucket.next.number};
     wakeDue(bucket.hints, bucket, shard, successor, 20, 4).wait(wait);
     check(!bucket.wakes, "used unverified OPEN");
     bucket.loseOpen = false;
     d.timer->fulfill();
-    check(!run.poll(wait) && d.takes == 3 && bucket.attempts == 3 && bucket.starts == 1 &&
+    check(!run.poll(wait) && d.takes == 3 && bucket.attempts == 2 && bucket.creates == 1 &&
         d.reports == 2 && !d.dispatch->localPending && d.dispatch->latest == bucket.next &&
         bucket.answers == 1 && bucket.hints.names.size() == 1, "did not read back retained OPEN");
-    bucket.adopted = d.dispatch->start == Start::OPEN && !d.dispatch->localPending;
+    bucket.adopted = bucket.opened && !d.dispatch->localPending;
     wakeDue(bucket.hints, bucket, shard, successor, 20, 4).wait(wait);
     check(bucket.wakes == 1 && bucket.hints.names.size() == 1, "stranded pending alarm");
     d.drive.wake();
@@ -408,22 +414,26 @@ void pendingAndReturn(kj::WaitScope& wait) {
     };
     d.drive.wake();
     auto run = d.drive.run();
-    check(!run.poll(wait) && bucket.opened == Start::OPEN && bucket.answers == 1,
+    check(!run.poll(wait) && bucket.winner == bucket.next && !bucket.answers,
         "lost retained proposal before key observation");
   }
   for (bool released: {false, true}) {
     Driver d;
     d.dispatch->latest = owned;
     d.dispatch->localPending = true;
-    d.dispatch->start = released ? Start::OPEN : Start::VOID;
-    if (released) d.dispatch->release = Release{shard, owned.number, local};
+    d.dispatch->members.push_back(peer);
+    d.dispatch->localPending = false;
+    d.dispatch->latest.partners = {peer.nodeId};
+    d.dispatch->latest.confirmations = 1;
+    d.dispatch->end = released ? EndMark{shard, owned.number, local, EndMark::RELEASED}
+                               : EndMark{shard, owned.number, peer, EndMark::TAKEN};
     d.drive.wake();
     auto run = d.drive.run();
     check(!run.poll(wait) && !d.takes, "retried a closed proposal");
   }
 }
 
-void skippedTerm(kj::WaitScope& wait) {
+void waitingTerm(kj::WaitScope& wait) {
   struct Local final: VoluntaryDepartureStore {
     kj::Promise<std::optional<VoluntaryDepartureState>> load(std::string) override {
       co_return std::nullopt;
@@ -436,15 +446,14 @@ void skippedTerm(kj::WaitScope& wait) {
   Driver d;
   d.tracker = &tracker;
   d.predecessor = old;
-  d.dispatch->latest.number = 2;  // Created, never opened. The successor voids it.
+  d.dispatch->latest = old;
   d.take = [&]() -> kj::Promise<Takeover> {
-    auto result = outcome(d.takes == 1 ? Takeover::WAITING : Takeover::OPEN, 3);
+    auto result = outcome(d.takes == 1 ? Takeover::WAITING : Takeover::OPEN, 2);
     result.lastOpen = 1;
     if (d.takes == 1) {
       result.required = 1;
       result.waitingFor = {peer.nodeId};
-      d.dispatch->latest = owned;
-      d.dispatch->latest.number = 3;
+      d.dispatch->latest = old;
       d.dispatch->localPending = true;
     }
     return result;
@@ -452,7 +461,7 @@ void skippedTerm(kj::WaitScope& wait) {
   d.drive.wake();
   auto run = d.drive.run();
   check(!run.poll(wait) && tracker.waitingFor(shard) && tracker.waitingFor(shard)->lastOpen == 1 &&
-      tracker.waitingFor(shard)->candidate == 3, "wait lost actual last OPEN");
+      tracker.waitingFor(shard)->candidate == 2, "wait lost actual last OPEN");
   d.timer->fulfill();
   check(!run.poll(wait) && tracker.checkRequest(shard).action == ShardRequestAction::SERVE &&
       !tracker.waitingFor(shard), "OPEN lost actual predecessor");
@@ -478,13 +487,12 @@ void continuous(kj::WaitScope& wait) {
 }
 
 struct Discovery {
-  kj::Promise<std::optional<Start>> start(Shard shard, uint64_t term) {
-    check(shard == old.shard && term == old.number, "unrelated locator start");
-    return std::optional{Start::OPEN};
+  kj::Promise<bool> ended(Shard shard, uint64_t term) {
+    check(shard == old.shard && term == old.number, "unrelated locator end");
+    return false;
   }
   kj::Promise<bool> active(Shard) { return true; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) { return std::optional{old}; }
-  kj::Promise<std::optional<Release>> release(Shard, uint64_t) { return std::optional<Release>{}; }
 };
 
 void locator(kj::WaitScope& wait) {
@@ -1046,7 +1054,7 @@ int main() {
   quietOwners(wait);
   secondLookup(wait);
   pendingAndReturn(wait);
-  skippedTerm(wait);
+  waitingTerm(wait);
   continuous(wait);
   suspendedRefresh(wait);
   adoptDuringLookup(wait);

@@ -68,8 +68,7 @@ void partneredReturn(kj::WaitScope& wait, ObjectStore& objects, uint64_t format,
     KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
   };
   TermRecord prior{shard, 1, {"owner", 1}, "one", std::string(32, 'a'), {"offline"}, 1};
-  put(key(EpochKey{shard, 1, EpochKey::TERM}), encodeTerm(prior, format));
-  put(key(EpochKey{shard, 1, EpochKey::START}), encodeStart(Start::OPEN, format));
+  put(key(TermKey{shard, 1, TermKey::TERM}), encodeTerm(prior, format));
   auto refused = [&] {
     KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held() &&
         terms.latest(shard).wait(wait) == prior, "accepted unverified return directory");
@@ -88,12 +87,10 @@ void partneredReturn(kj::WaitScope& wait, ObjectStore& objects, uint64_t format,
   auto blocked = request().wait(wait);
   auto candidate = terms.latest(shard).wait(wait);
   KJ_REQUIRE(blocked.kind == Kind::REFUSE && blocked.code == "DO_SHARD_WAITING" && !held() &&
-      candidate && candidate->number == 2 && candidate->owner == (Member{"owner", 2}) &&
-      candidate->previousOwner == prior.owner && !terms.start(shard, 2).wait(wait),
-      "partnered return did not wait in its new term");
-  auto name = key(EpochKey{shard, 2, EpochKey::TERM});
-  auto bytes = objects.get(name).wait(wait).bytes;
-  KJ_REQUIRE(bytes == encodeTerm(*candidate, format));
+      candidate == prior && terms.ended(shard, 1).wait(wait),
+      "partnered return must wait before its term create");
+  auto name = key(TermKey{shard, 2, TermKey::TERM});
+  KJ_REQUIRE(!objects.exists(name).wait(wait));
 
   // The missing partner still blocks OPEN until its permanent record
   // is visible. Lose local adoption after the real OPEN is in the bucket.
@@ -102,10 +99,14 @@ void partneredReturn(kj::WaitScope& wait, ObjectStore& objects, uint64_t format,
   refusePin = true;
   directory.original = false;
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held() && refusePin &&
-      !terms.start(shard, 2).wait(wait), "unverified directory resumed a partnered proposal");
+      !objects.exists(name).wait(wait), "unverified directory resumed a partnered proposal");
   directory.original = true;
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held() && !refusePin &&
-      terms.start(shard, 2).wait(wait) == Start::OPEN, "did not reach adoption after partner retirement");
+      objects.exists(name).wait(wait), "did not reach adoption after partner retirement");
+  candidate = terms.latest(shard).wait(wait);
+  auto bytes = objects.get(name).wait(wait).bytes;
+  KJ_REQUIRE(candidate.has_value() && candidate->number == 2 && candidate->owner == (Member{"owner", 2}) &&
+      bytes == encodeTerm(*candidate, format));
   directory.denyAfterHint = name;
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held(), "adopted under a stale registration");
   directory.denyAfterHint.reset();
@@ -117,7 +118,7 @@ void partneredReturn(kj::WaitScope& wait, ObjectStore& objects, uint64_t format,
         result.nodeEpoch == 2 && held() == 2, "failed to rejoin the existing OPEN");
   }
   KJ_REQUIRE(terms.latest(shard).wait(wait) == candidate && objects.get(name).wait(wait).bytes == bytes &&
-      !terms.release(shard, 1).wait(wait), "rewrote the returning proposal");
+      terms.ended(shard, 1).wait(wait), "rewrote the returning proposal");
   std::cout << "ox-partnered " << candidate->nonce << std::endl;
   grant->release({WRITE_GENERATION, 2});
   directory.original = false;
@@ -306,9 +307,7 @@ std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
 
     Boot(ObjectStore& objects, const state::Bucket& bucket, std::filesystem::path identity)
         : members(objects, bucket.format, {"owner", 2}, 60, 1000, [] { return BucketMembers::Recovery{}; },
-              [](const ObjectListing& listing) -> kj::Promise<std::vector<RestartMark>> {
-            return readRestartMarks(listing);
-          }), directory(objects, members),
+              [](const ObjectListing&) -> kj::Promise<void> { return kj::READY_NOW; }), directory(objects, members),
           disk(makeDepartureStore(openIdentity(identity), bucket, "owner", [] { return true; })),
           admission("owner", *disk) {}
   };
@@ -331,7 +330,7 @@ std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
     auto refused = [&] {
       KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE &&
           !shards.heldShardEpoch(scope.namespaceId, scope.number) &&
-          !terms.release(scope, 1).wait(wait) && !terms.start(scope, 2).wait(wait));
+          !terms.ended(scope, 2).wait(wait));
     };
     // Neither an unrecovered departure nor just the new receipt authorizes a return.
     refused();
@@ -344,8 +343,7 @@ std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
     refused();
     auto won = terms.latest(scope).wait(wait);
     KJ_REQUIRE(won.has_value() && won->number == 2 && won->instance == "two" &&
-        won->owner == (Member{"owner", 2}) && won->previousOwner == old->owner &&
-        won->previousTerm == 1 && won->reason == "restart", "lost original return proposal");
+        won->owner == (Member{"owner", 2}) && terms.ended(scope, 1).wait(wait), "lost original return proposal");
     // The term PUT alone does not let a new directory claim the retry.
     boot->directory.original = false;
     refused();
@@ -357,8 +355,8 @@ std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
       KJ_REQUIRE(route.kind == Kind::LOCAL && route.dataEpoch == 2 && route.epoch == 2 && route.nodeEpoch == 2,
           route.reason.c_str());
     }
-    KJ_REQUIRE(terms.latest(scope).wait(wait) == won && !terms.release(scope, 1).wait(wait) &&
-        terms.start(scope, 2).wait(wait) == Start::OPEN &&
+    KJ_REQUIRE(terms.latest(scope).wait(wait) == won && terms.ended(scope, 1).wait(wait) &&
+        !terms.ended(scope, 2).wait(wait) &&
         shards.heldShardEpoch(scope.namespaceId, scope.number) == 2);
     std::cout << "ox-return " << won->nonce << std::endl;
     Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
@@ -380,9 +378,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 2), record).wait(wait).created);
   KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 2), record).wait(wait).created);
   BucketMembers members(objects, bucket.format, local, 60, 1000, [] { return BucketMembers::Recovery{}; },
-      [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
-    return std::vector<BucketMembers::Restart>{};
-  });
+      [](const ObjectListing&) -> kj::Promise<void> { return kj::READY_NOW; });
   Receipts directory(objects, members);
   auto identity = stack / "identity";
   KJ_REQUIRE(std::filesystem::create_directory(identity));
@@ -399,7 +395,9 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
     other.owner = {"other", 1};
     other.instance = "three";
     other.nonce = std::string(32, 'd');
-    KJ_REQUIRE(objects.createOnce(key(EpochKey{scope, 2, EpochKey::TERM}),
+    KJ_REQUIRE(objects.createOnce(key(TermKey{scope, 1, TermKey::END}),
+        encodeEnd({scope, 1, old.owner, EndMark::RELEASED}, bucket.format)).wait(wait).created);
+    KJ_REQUIRE(objects.createOnce(key(TermKey{scope, 2, TermKey::TERM}),
         encodeTerm(other, bucket.format)).wait(wait).created);
   }
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
@@ -447,12 +445,12 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
   auto attempt = restart.run().fork();
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(entered.promise)).wait(wait);
   KJ_REQUIRE(!attempt.addBranch().poll(wait) && !hints && !uploads &&
-      !store.release(scope, 1).wait(wait) && !store.start(scope, 2).wait(wait));
+      store.ended(scope, 1).wait(wait) == successor && !store.ended(scope, 2).wait(wait));
   KJ_REQUIRE(kj::runCatchingExceptions([&] { restart.run().wait(wait); }) != kj::none);
   resume.fulfiller->fulfill();
   // A different directory can have identical membership and bucket replies.
   KJ_REQUIRE(kj::runCatchingExceptions([&] { attempt.addBranch().wait(wait); }) != kj::none);
-  KJ_REQUIRE(!hints && !uploads && !creates && !store.release(scope, 1).wait(wait));
+  KJ_REQUIRE(!hints && !uploads && !creates && store.ended(scope, 1).wait(wait) == successor);
   directory.original = true;
   if (retained) {
     // Invalidate the registration after the hint is durable, before
@@ -462,7 +460,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
     directory.denyAfterHint = hint;
     KJ_REQUIRE(kj::runCatchingExceptions([&] { restart.run().wait(wait); }) != kj::none);
     KJ_REQUIRE(!creates && uploads == 1 && objects.exists(hint).wait(wait) && !objects.exists(log).wait(wait) &&
-        !store.release(scope, 1).wait(wait) && !store.start(scope, 2).wait(wait) &&
+        store.ended(scope, 1).wait(wait) == successor && !store.ended(scope, 2).wait(wait) &&
         !grant.uploadBudget()->reserve(db, prior, limit), "published with replaced registration");
     directory.denyAfterHint.reset();
 
@@ -471,7 +469,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
     // trim the record, refund its bytes or choose either handover path.
     KJ_REQUIRE(kj::runCatchingExceptions([&] { restart.run().wait(wait); }) != kj::none);
     KJ_REQUIRE(!creates && uploads == 2 && puts == 1 && objects.exists(log).wait(wait) &&
-        !store.release(scope, 1).wait(wait) && !store.start(scope, 2).wait(wait) &&
+        store.ended(scope, 1).wait(wait) == successor && !store.ended(scope, 2).wait(wait) &&
         grant.needsLocalSize(db) && !grant.uploadBudget()->reserve(db, prior, limit), "unanswered PUT discharged old term");
     auto fs = kj::newDiskFilesystem();
     auto records = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str())
@@ -481,15 +479,16 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
   }
   if (successor) {
     KJ_REQUIRE(!restart.run().wait(wait) && !restart.run().wait(wait) && !creates);
-    auto released = store.release(scope, 1).wait(wait);
-    KJ_REQUIRE(released.has_value() && released->owner == old.owner && !store.start(scope, 2).wait(wait));
+    auto released = objects.get(key(TermKey{scope, 1, TermKey::END})).wait(wait);
+    KJ_REQUIRE(decodeEnd(released.bytes, bucket.format) == (EndMark{scope, 1, old.owner, EndMark::RELEASED}) &&
+        !store.ended(scope, 2).wait(wait));
   } else {
     auto lost = kj::runCatchingExceptions([&] { restart.run().wait(wait); });
     KJ_REQUIRE(lost != kj::none && creates == 1 && store.latest(scope).wait(wait) == next &&
-        !store.release(scope, 1).wait(wait) && !store.start(scope, 2).wait(wait));
+        store.ended(scope, 1).wait(wait) && !store.ended(scope, 2).wait(wait));
     auto result = restart.run().wait(wait);
-    KJ_REQUIRE(result.has_value() && result->status == Takeover::OPEN && result->lastOpen == 1 &&
-        store.start(scope, 2).wait(wait) == Start::OPEN && !store.release(scope, 1).wait(wait));
+    KJ_REQUIRE(result.has_value() && result->status == Takeover::OPEN &&
+        !store.ended(scope, 2).wait(wait) && store.ended(scope, 1).wait(wait));
     serveReturned(wait, grant, next, stack, db, through, objects, nullptr);
   }
   KJ_REQUIRE(stops == 1 && settles == 1 && hints == (retained ? 3 : 1) && uploads == hints &&

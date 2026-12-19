@@ -151,7 +151,7 @@ void candidates(kj::WaitScope& wait) {
   storageError(wait, store.current("a"));
   storageError(wait, store.read(name));
   o.failHead = false;
-  for (auto unusable: {R"({"format":2,"revision":"7"})", R"({"rev":7})", "unusable"}) {
+  for (auto unusable: {R"({"format":1,"revision":"7"})", R"({"rev":7})", "unusable"}) {
     o.data[hint] = unusable;
     check(!store.current("a").wait(wait), "invented hint");
   }

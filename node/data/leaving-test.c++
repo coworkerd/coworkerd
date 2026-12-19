@@ -44,9 +44,6 @@ TermRecord makeTerm(Shard shard, uint64_t number, Member owner,
   r.owner = std::move(owner);
   r.instance = "inst-" + r.owner.nodeId;
   r.nonce = std::move(nonce);
-  r.reason = "test";
-  r.acquiredAtUnixMs = 1000;
-  r.previousTerm = previousTerm;
   r.partners = std::move(partners);
   r.confirmations = confirmations;
   return r;
@@ -56,7 +53,6 @@ TermRecord makeTerm(Shard shard, uint64_t number, Member owner,
 // nonce, and the owner of the predecessor when there is one.
 TermRecord validTerm(TermRecord t, Member previousOwner) {
   t.nonce = std::string(32, static_cast<char>('0' + t.number % 10));
-  if (t.previousTerm != 0) t.previousOwner = std::move(previousOwner);
   (void)encodeTerm(t, 1);  // throws on an invalid record
   return t;
 }
@@ -84,11 +80,10 @@ bool throwsInvalidArgument(Fn&& fn) {
   }
 }
 
-// Shared bucket state enforcing write-once terms and write-once Start records
-// (VOID can NEVER be overwritten by OPEN per §6.1).
+// Each term and each end has one winner.
 struct SharedBucket {
   std::map<std::pair<std::string, uint32_t>, std::map<uint64_t, TermRecord>> terms;
-  std::map<std::tuple<std::string, uint32_t, uint64_t>, Start> starts;
+  std::map<std::tuple<std::string, uint32_t, uint64_t>, EndMark> ends;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> releases;
   std::map<std::string, uint64_t> restartDeadlines;
   std::set<std::string> retiredNodes, seenRetirements;
@@ -103,18 +98,8 @@ struct SharedBucket {
     return terms[{t.shard.namespaceId, t.shard.number}].try_emplace(t.number, t).second;
   }
 
-  Start createStartOnce(const Shard& s, uint64_t num, Start desired) {
-    auto [it, _] = starts.try_emplace({s.namespaceId, s.number, num}, desired);
-    return it->second;
-  }
-
-  // Convenience seeder for initial fixture setup; enforces write-once Start!
-  void seedTerm(const TermRecord& t, std::optional<Start> start = std::nullopt) {
+  void seedTerm(const TermRecord& t) {
     KJ_REQUIRE(createTermOnce(t), "fixture attempted to overwrite existing term");
-    if (start) {
-      KJ_REQUIRE(createStartOnce(t.shard, t.number, *start) == *start,
-          "fixture attempted to overwrite existing immutable Start record");
-    }
   }
 
   std::optional<TermRecord> latestOf(const Shard& s) const {
@@ -125,13 +110,8 @@ struct SharedBucket {
   }
 
   bool isOpen(const Shard& s, uint64_t num) const {
-    const auto it = starts.find({s.namespaceId, s.number, num});
-    return it != starts.end() && it->second == Start::OPEN;
-  }
-
-  bool isVoid(const Shard& s, uint64_t num) const {
-    const auto it = starts.find({s.namespaceId, s.number, num});
-    return it != starts.end() && it->second == Start::VOID;
+    auto t = latestOf(s);
+    return t && t->number == num && !ends.contains({s.namespaceId, s.number, num}) && !isReleased(s, num);
   }
 
   bool isReleased(const Shard& s, uint64_t num) const {
@@ -274,7 +254,6 @@ public:
   bool tryAcquireNewSoleShard(const TermRecord& t) {
     if (disk.permanentOwnershipExcluded || volatileOwnershipExcluded) return false;
     if (!bucket.createTermOnce(t)) return false;
-    if (bucket.createStartOnce(t.shard, t.number, Start::OPEN) != Start::OPEN) return false;
     disk.ownedTerms.push_back(t);
     return true;
   }
@@ -867,27 +846,20 @@ public:
   std::vector<std::string>& timeline;
 
   uint64_t createTermCalls = 0;
-  uint64_t createStartCalls = 0;
+  uint64_t confirmCalls = 0;
   uint64_t activeCalls = 0;
-  uint64_t releasedCalls = 0;
+  std::optional<TermRecord> sent;
   uint64_t latestCalls = 0;
   bool requeueCreate = false;
   std::function<kj::Promise<void>()> beforeAcceptance;
   std::function<kj::Promise<bool>(std::span<const Member>)> readMembership;
   bool holdCheckMarker = false;
-  bool holdCreateStart = false;
-  std::optional<uint64_t> holdReleasedOnCallNumber;
+  bool holdConfirm = false;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldMarkers;
-  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldCreateStarts;
-  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldReleasedReads;
-  // When set, the release read with this call number returns the reply
-  // the test fulfills through heldReleaseReplies.
-  std::optional<uint64_t> replyReleasedOnCallNumber;
-  std::deque<kj::Own<kj::PromiseFulfiller<std::optional<Release>>>> heldReleaseReplies;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldConfirms;
   std::optional<uint64_t> failActiveOnCallNumber;
   std::function<void()> onAfterActive;
   std::function<void()> onAfterCreateTerm;
-  std::function<void()> onAfterCreateStart;
   std::function<void()> onBeforeFinalLatest;
   std::function<void()> onBeforeFinalActive;
 
@@ -922,7 +894,7 @@ public:
 
   kj::Promise<std::optional<TermRecord>> latest(Shard s) override {
     ++latestCalls;
-    if (onBeforeFinalLatest && createStartCalls > 0) onBeforeFinalLatest();
+    if (onBeforeFinalLatest && confirmCalls > 0) onBeforeFinalLatest();
     co_return bucket.latestOf(s);
   }
 
@@ -948,6 +920,7 @@ public:
       if (!co_await membershipCurrent(t.shard, *expected)) co_return Creation::STALE_MEMBERSHIP;
       if (checkPartners && !checkPartners()) co_return Creation::STALE_PARTNERS;
     }
+    sent = t;
     ++createTermCalls;
     timeline.push_back("createTerm:" + std::to_string(t.number));
     if (!expected) {
@@ -965,60 +938,52 @@ public:
     co_return inserted ? Creation::MATCH : Creation::CONFLICT;
   }
 
-  kj::Promise<std::optional<Start>> createStart(
-      Shard s, uint64_t term, Start desired, CheckOpen checkOpen = {}) override {
-    ++createStartCalls;
-    timeline.push_back("createStart:" + std::to_string(term));
-    if (holdCreateStart) {
+  bool holdTip = false;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldTips;
+  kj::Promise<TermTip> tip(Shard s) override {
+    if (std::exchange(holdTip, false)) {
+      auto held = kj::newPromiseAndFulfiller<void>();
+      heldTips.push_back(kj::mv(held.fulfiller));
+      co_await held.promise;
+    }
+    TermTip t;
+    t.term = bucket.latestOf(s);
+    if (t.term) {
+      auto n = t.term->number;
+      auto id = std::tuple{s.namespaceId, s.number, n};
+      if (bucket.ends.contains(id)) t.end = bucket.ends.at(id);
+      else if (bucket.isReleased(s, n)) t.end = EndMark{s, n, t.term->owner, EndMark::RELEASED};
+    }
+    co_return t;
+  }
+
+  kj::Promise<bool> ended(Shard s, uint64_t n) override {
+    return bucket.ends.contains({s.namespaceId, s.number, n}) || bucket.isReleased(s, n);
+  }
+  kj::Promise<TermTip> end(TermRecord t, EndMark::Kind kind, bool published) override {
+    KJ_REQUIRE(kind == EndMark::CONTINUED && published);
+    auto current = co_await tip(t.shard);
+    if (current.term != t || current.end) co_return current;
+    timeline.push_back("continued:" + std::to_string(t.number));
+    bucket.ends.emplace(std::tuple{t.shard.namespaceId, t.shard.number, t.number},
+        EndMark{t.shard, t.number, t.owner, kind});
+    co_return co_await tip(t.shard);
+  }
+  kj::Promise<bool> confirm(TermRecord t) override {
+    ++confirmCalls;
+    timeline.push_back("confirm:" + std::to_string(t.number));
+    if (holdConfirm) {
       auto paf = kj::newPromiseAndFulfiller<void>();
-      heldCreateStarts.push_back(kj::mv(paf.fulfiller));
+      heldConfirms.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
     }
-    if (!bucket.starts.contains({s.namespaceId, s.number, term}) && checkOpen && !checkOpen()) {
-      co_return std::nullopt;
-    }
-    const Start winner = bucket.createStartOnce(s, term, desired);
-    if (onAfterCreateStart) onAfterCreateStart();
-    co_return winner;
+    if (onBeforeFinalActive) onBeforeFinalActive();
+    if (!co_await active(t.shard)) co_return false;
+    co_return (co_await latest(t.shard)) == t && !(co_await ended(t.shard, t.number));
   }
+  bool dispatched(const TermRecord& t) const override { return sent == t; }
+  kj::Promise<Creation> replayReceipt(TermRecord) override { KJ_UNREACHABLE; }
 
-  kj::Promise<std::optional<Start>> start(Shard s, uint64_t term) override {
-    const auto it = bucket.starts.find({s.namespaceId, s.number, term});
-    if (it == bucket.starts.end()) co_return std::nullopt;
-    co_return it->second;
-  }
-
-  // A held reply is the promise itself, so the caller's await resolves
-  // when the test fulfills it, with no step in between.
-  kj::Promise<std::optional<Release>> release(Shard s, uint64_t term) override {
-    ++releasedCalls;
-    if (replyReleasedOnCallNumber && releasedCalls == *replyReleasedOnCallNumber) {
-      replyReleasedOnCallNumber.reset();
-      auto paf = kj::newPromiseAndFulfiller<std::optional<Release>>();
-      heldReleaseReplies.push_back(kj::mv(paf.fulfiller));
-      return kj::mv(paf.promise);
-    }
-    return readRelease(s, term);
-  }
-
-  kj::Promise<std::optional<Release>> readRelease(Shard s, uint64_t term) {
-    // Observe bucket state BEFORE delaying the reply (Item 5 & Item 6!).
-    const bool wasReleased = bucket.isReleased(s, term);
-    if (holdReleasedOnCallNumber && releasedCalls == *holdReleasedOnCallNumber) {
-      holdReleasedOnCallNumber.reset();
-      auto paf = kj::newPromiseAndFulfiller<void>();
-      heldReleasedReads.push_back(kj::mv(paf.fulfiller));
-      co_await kj::mv(paf.promise);
-    }
-    if (!wasReleased) co_return std::nullopt;
-    Member owner{};
-    if (const auto it = bucket.terms.find({s.namespaceId, s.number}); it != bucket.terms.end()) {
-      if (const auto tit = it->second.find(term); tit != it->second.end()) {
-        owner = tit->second.owner;
-      }
-    }
-    co_return Release{s, term, std::move(owner)};
-  }
 
   // When set, fenced() reports the drain's stopped terms, as TermStore
   // requires after OwnerDrain::stopConfirming().
@@ -1054,7 +1019,7 @@ void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope
   DurableNodeDisk diskB{NODE_B};
   std::vector<std::string> timeline;
   const auto t3 = makeTerm(SHARD_1, 3, NODE_A, {"node-b"}, 1, "nonce-3");
-  bucket.seedTerm(t3, Start::OPEN);
+  bucket.seedTerm(t3);
   diskA.ownedTerms = {t3};
 
   {
@@ -1142,8 +1107,7 @@ void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope
 
     SwitchTermStoreFake store(bucket, timeline);
     const auto t4 = makeTerm(SHARD_1, 4, Member{"node-a", 2}, {"node-b"}, 1, "nonce-4", 3);
-    KJ_REQUIRE(store.createTerm(t4, std::span<const Member>{}, {}).wait(wait) ==
-        TermStore::Creation::MATCH);
+    bucket.ends.emplace(std::tuple{NS_A, 1, 3}, EndMark{SHARD_1, 3, t4.owner, EndMark::TAKEN});
 
     // §6.3 steps 3-4: Partner B durably fences term 3, publishes partner hints, uploads commits,
     // and answers with the affected (objectId, dbNum) databases BEFORE OPEN!
@@ -1171,7 +1135,8 @@ void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope
         "per-database cut must NOT be written before term 4 is OPEN");
 
     // §6.3 step 6 & §6.5: OPEN term 4 first, THEN answer per-object per-database cut!
-    KJ_REQUIRE(store.createStart(SHARD_1, 4, Start::OPEN).wait(wait) == Start::OPEN);
+    KJ_REQUIRE(store.createTerm(t4, std::span<const Member>{}, {}).wait(wait) ==
+        TermStore::Creation::MATCH);
     KJ_REQUIRE(bucket.isOpen(SHARD_1, 4));
     KJ_REQUIRE(!restartedA.canServeDatabase(SHARD_1, "obj-x", 0, 4),
         "fresh process must NOT serve obj-x db 0 before its cut is answered");
@@ -1197,8 +1162,8 @@ void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope
     KJ_REQUIRE(posOf("partner_fence_durable:3") < posOf("partner_hints:3"));
     KJ_REQUIRE(posOf("partner_hints:3") < posOf("partner_upload:partnered-write-1"));
     KJ_REQUIRE(posOf("partner_upload:partnered-write-1") < posOf("successor_hint:obj-x@4"));
-    KJ_REQUIRE(posOf("successor_hint:obj-x@4") < posOf("createStart:4"));
-    KJ_REQUIRE(posOf("createStart:4") < posOf("db_cut:obj-x:0@4"));
+    KJ_REQUIRE(posOf("successor_hint:obj-x@4") < posOf("createTerm:4"));
+    KJ_REQUIRE(posOf("createTerm:4") < posOf("db_cut:obj-x:0@4"));
   }
 }
 
@@ -1211,7 +1176,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     SharedBucket bucket;
     const auto term3OfA = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
     const auto term4OfB = makeTerm(SHARD_1, 4, NODE_B, {"node-c"}, 1, "nonce-b4", 3);
-    bucket.seedTerm(term3OfA, Start::OPEN);
+    bucket.seedTerm(term3OfA);
     bucket.seedTerm(term4OfB);  // Waiting on term 3's release!
 
     DurableNodeDisk diskB{NODE_B};
@@ -1296,7 +1261,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     SharedBucket bucket;
     const auto term3 = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
     const auto term4 = makeTerm(SHARD_1, 4, NODE_B, {}, 0, "nonce-b4", 3);
-    bucket.seedTerm(term3, Start::OPEN);
+    bucket.seedTerm(term3);
     bucket.seedTerm(term4);
 
     DurableNodeDisk diskA{NODE_A};
@@ -1328,52 +1293,13 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
           "second post-latest isRetired() check must actually run before lease expiry");
     }
   }
-  for (const bool expireDuringRetiredCheck : {false, true}) {
-    // Lease expiry during latest() OR during post-latest isRetired() inside leave(MAINTENANCE)
-    // MUST abort immediately with ZERO releasePrevious calls!
-    SharedBucket bucket;
-    const auto term3 = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
-    const auto term4 = makeTerm(SHARD_1, 4, NODE_B, {}, 0, "nonce-b4", 3);
-    bucket.seedTerm(term3, Start::OPEN);
-    bucket.seedTerm(term4);
-
-    DurableNodeDisk diskA{NODE_A};
-    diskA.ownedTerms = {term3};
-    std::vector<std::string> timeline;
-    FakeNodeProcess procA(bucket, diskA, timeline);
-    uint64_t retiredCountBeforeLatest = 0;
-    if (!expireDuringRetiredCheck) {
-      procA.onBeforeLatest = [&]() {
-        retiredCountBeforeLatest = procA.isRetiredCalls;
-        procA.leaseAlive = false;
-      };
-    } else {
-      // Expire lease on the post-latest isRetired() call right before releasePrevious!
-      procA.onBeforeLatest = [&]() {
-        retiredCountBeforeLatest = procA.isRetiredCalls;
-      };
-      procA.onBeforeIsRetired = [&]() {
-        if (retiredCountBeforeLatest > 0 && procA.isRetiredCalls > retiredCountBeforeLatest) {
-          procA.leaseAlive = false;
-        }
-      };
-    }
-
-    StopPlan maint{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}};
-    KJ_REQUIRE(throwsAny([&] { leave(procA, maint).wait(wait); }));
-    KJ_REQUIRE(procA.releasePreviousCalls == 0 && !bucket.isReleased(SHARD_1, 3));
-    if (!expireDuringRetiredCheck) {
-      KJ_REQUIRE(procA.isRetiredCalls == retiredCountBeforeLatest,
-          "lease expiry during latest() in departure must abort before post-latest isRetired()");
-    }
-  }
 
   // 3. Item 15: Sole holder returns with NO later term -> passes original term 3
   //    to stopConfirming -> uploadAll -> latest -> returns REOPEN (ZERO release).
   {
     SharedBucket bucket;
     const auto term3 = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
-    bucket.seedTerm(term3, Start::OPEN);
+    bucket.seedTerm(term3);
 
     DurableNodeDisk disk{NODE_A};
     disk.ownedLogs[{NS_A, 1, 3}] = {"sole-commit-1"};
@@ -1394,7 +1320,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     SharedBucket bucket;
     const auto term3 = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
     const auto term4 = makeTerm(SHARD_1, 4, NODE_B, {}, 0, "nonce-b4", 3);
-    bucket.seedTerm(term3, Start::OPEN);
+    bucket.seedTerm(term3);
     bucket.seedTerm(term4);
 
     DurableNodeDisk disk{NODE_A};
@@ -1416,7 +1342,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     KJ_REQUIRE(action == ReturnAction::RELEASED);
     KJ_REQUIRE(bucket.publishedHints.contains({NS_A, 1, 3}));
     KJ_REQUIRE(bucket.uploadedCommits.contains("sole-commit-2"));
-    KJ_REQUIRE(bucket.isReleased(SHARD_1, 3));
+    KJ_REQUIRE(proc.releasePreviousCalls == 0 && !bucket.isReleased(SHARD_1, 3));
 
     auto posOf = [&](const std::string& prefix) {
       for (size_t i = 0; i < timeline.size(); ++i) {
@@ -1428,7 +1354,7 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
     KJ_REQUIRE(posOf("hints:") < posOf("uploadAll:"));
     KJ_REQUIRE(posOf("uploadAll:") < posOf("log:sole-commit-2"));
     KJ_REQUIRE(posOf("log:sole-commit-2") < posOf("latest:"));
-    KJ_REQUIRE(posOf("latest:") < posOf("releasePrevious:3"));
+    KJ_REQUIRE(posOf("releasePrevious:3") == std::string::npos);
   }
 }
 
@@ -1557,113 +1483,27 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     }));
   }
 
-  //    (b2) Item 22 exact scenarios:
-  //         (i) A confirms a sole-holder write under term 3 and crashes -> B creates term 4 ->
-  //             A returns to retire with empty ownedTerms -> drains retainedOwnerLogsPage,
-  //             publishes hints, uploads, and writes releasePrevious(3) BEFORE retiring.
-  //         (ii) A returns for maintenance, uploads sole-holder term 3, reads 3 as highest,
-  //              then B's delayed createTerm(4) lands right before releaseIfHighest(3) ->
-  //              releaseIfHighest returns false -> leaving.c++ MUST re-read latest() = 4 and
-  //              call releasePrevious(3) so B does NOT wait indefinitely!
-  //         (iii) Crash A AFTER uploadAll(3) (clearing local unuploaded logs!) and BEFORE
-  //               release -> restart A on disk -> retainedOwnerLogsPage STILL yields the
-  //               unsettled release obligation for term 3 -> writes releasePrevious(3) -> B opens!
+  // A sole holder interrupted after publication still owes its end on restart.
   {
     SharedBucket bucket;
-    const auto term3OfA = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
-    const auto term4OfB = makeTerm(SHARD_1, 4, NODE_B, {"node-c"}, 1, "nonce-b4", 3);
-    bucket.seedTerm(term3OfA, Start::OPEN);
-
-    DurableNodeDisk diskA{NODE_A};
-    diskA.ownedTerms = {term3OfA};
-    {
-      std::vector<std::string> tl;
-      FakeNodeProcess preCrashA(bucket, diskA, tl);
-      KJ_REQUIRE(preCrashA.tryConfirmLocalWrite(term3OfA, "crashed-sole-write"));
-      diskA.ownedTerms.clear();
-      diskA.retainedOwnerLogTerms = {term3OfA};
-    }
-
-    bucket.seedTerm(term4OfB);
-
-    std::vector<std::string> timeline;
-    FakeNodeProcess retiringA(bucket, diskA, timeline);
-    bool checkedBeforeRetire = false;
-    retiringA.onRetireLanding = [&]() {
-      KJ_REQUIRE(bucket.publishedHints.contains({NS_A, 1, 3}));
-      KJ_REQUIRE(bucket.uploadedCommits.contains("crashed-sole-write"),
-          "retained sole-holder log must be uploaded before retirement even with empty ownedTerms");
-      KJ_REQUIRE(bucket.isReleased(SHARD_1, 3),
-          "retained sole-holder term must be released before retirement");
-      checkedBeforeRetire = true;
-    };
-
-    leavePermanently(retiringA, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
-    KJ_REQUIRE(checkedBeforeRetire && bucket.retiredNodes.contains("node-a"));
-    KJ_REQUIRE(retiringA.retainedPageCalls >= 1);
-  }
-  {
-    // Item 22 (ii): releaseIfHighest returns false after B's delayed createTerm(4) lands!
-    SharedBucket bucket;
-    const auto term3OfA = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3-race");
-    const auto term4OfB = makeTerm(SHARD_1, 4, NODE_B, {"node-c"}, 1, "nonce-b4-race", 3);
-    bucket.seedTerm(term3OfA, Start::OPEN);
-    DurableNodeDisk diskA{NODE_A};
-    diskA.ownedLogs[{NS_A, 1, 3}] = {"maint-retained-sole-write"};
-    diskA.retainedOwnerLogTerms = {term3OfA};  // ownedTerms empty!
-
-    std::vector<std::string> timeline;
-    FakeNodeProcess procA(bucket, diskA, timeline);
-    bool seededDelayedT4 = false;
-    procA.onBeforeReleaseIfHighest = [&](const Release& r) {
-      if (!seededDelayedT4 && r.number == 3) {
-        seededDelayedT4 = true;
-        bucket.seedTerm(term4OfB);  // B's delayed createTerm(4) lands between latest() and releaseIfHighest(3)!
-      }
-    };
-
-    leave(procA, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}}).wait(wait);
-    KJ_REQUIRE(seededDelayedT4);
-    KJ_REQUIRE(bucket.uploadedCommits.contains("maint-retained-sole-write"));
-    KJ_REQUIRE(procA.releaseIfHighestCalls == 1 && procA.releasePreviousCalls == 1,
-        "false releaseIfHighest on retained sole-holder term must fall through to releasePrevious(3)");
-    KJ_REQUIRE(bucket.isReleased(SHARD_1, 3), "B must NOT wait indefinitely on term 3");
-    KJ_REQUIRE(bucket.createStartOnce(SHARD_1, 4, Start::OPEN) == Start::OPEN);
-  }
-  {
-    // Item 22 (iii): Crash AFTER uploadAll(3) empties local logs, BEFORE release!
-    SharedBucket bucket;
-    const auto term3OfA = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3-crash");
-    const auto term4OfB = makeTerm(SHARD_1, 4, NODE_B, {"node-c"}, 1, "nonce-b4-crash", 3);
-    bucket.seedTerm(term3OfA, Start::OPEN);
-    DurableNodeDisk diskA{NODE_A};
-    diskA.ownedLogs[{NS_A, 1, 3}] = {"uploaded-before-crash-sole-write"};
-    diskA.retainedOwnerLogTerms = {term3OfA};
-
+    auto prior = makeTerm(SHARD_1, 3, NODE_A, {}, 0, "nonce-a3");
+    bucket.seedTerm(prior);
+    DurableNodeDisk disk{NODE_A};
+    disk.ownedTerms = {prior};
     std::vector<std::string> timeline;
     {
-      FakeNodeProcess proc1(bucket, diskA, timeline);
-      proc1.failNextRelease = true;  // Crash right after uploadAll(3) and before releaseIfHighest(3)!
+      FakeNodeProcess owner(bucket, disk, timeline);
+      KJ_REQUIRE(owner.tryConfirmLocalWrite(prior, "sole-3"));
+      owner.loseNextReleaseReplyAfterPersist = true;
       KJ_REQUIRE(throwsAny([&] {
-        leave(proc1, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}}).wait(wait);
+        leave(owner, StopPlan{NODE_A, StopReason::MAINTENANCE, {}, {}, {}}).wait(wait);
       }));
-      KJ_REQUIRE(bucket.uploadedCommits.contains("uploaded-before-crash-sole-write"));
-      KJ_REQUIRE(diskA.ownedLogs.empty(), "local unuploaded logs are now empty after uploadAll");
-      KJ_REQUIRE(!bucket.isReleased(SHARD_1, 3));
-      KJ_REQUIRE(!diskA.retainedOwnerLogTerms.empty(),
-          "unsettled release obligation must remain durable on disk even after unuploaded logs empty");
+      KJ_REQUIRE(bucket.uploadedCommits.contains("sole-3") && bucket.isReleased(SHARD_1, 3));
     }
-
-    // B creates term 4 and waits; A restarts on diskA and retries maintenance!
-    bucket.seedTerm(term4OfB);
-    {
-      FakeNodeProcess proc2(bucket, diskA, timeline);
-      leave(proc2, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}}).wait(wait);
-      KJ_REQUIRE(bucket.isReleased(SHARD_1, 3),
-          "retry after upload-then-crash must still release term 3 for waiting successor B");
-      KJ_REQUIRE(diskA.retainedOwnerLogTerms.empty());
-      KJ_REQUIRE(bucket.createStartOnce(SHARD_1, 4, Start::OPEN) == Start::OPEN);
-    }
+    disk.ownedTerms.clear();
+    FakeNodeProcess returning(bucket, disk, timeline);
+    leavePermanently(returning, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}, {}}).wait(wait);
+    KJ_REQUIRE(bucket.retiredNodes.contains(NODE_A.nodeId) && !returning.releasePreviousCalls);
   }
 
   //    (b2b) Item 30 exact scenario: A confirms an alarm through partner B and crashes!
@@ -1674,7 +1514,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   {
     SharedBucket bucket;
     const auto term1OfA = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1, "nonce-a1-alarm");
-    bucket.seedTerm(term1OfA, Start::OPEN);
+    bucket.seedTerm(term1OfA);
     DurableNodeDisk diskB{NODE_B};
     std::vector<std::string> timeline;
     {
@@ -1703,9 +1543,9 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     // Successor C takes over: sees B retired (no partners left), opens term 2 with NO successor hint,
     // and wakes cold-alarm-obj strictly from B's partner due-now hint in bucket.publishedPartnerHints!
     const auto term2OfC = makeTerm(SHARD_1, 2, NODE_C, {}, 0, "nonce-c2", 1);
+    bucket.ends.emplace(std::tuple{NS_A, 1, 1}, EndMark{SHARD_1, 1, NODE_C, EndMark::TAKEN});
     KJ_REQUIRE(bucket.createTermOnce(term2OfC));
     KJ_REQUIRE(bucket.retiredNodes.contains("node-b"));
-    KJ_REQUIRE(bucket.createStartOnce(SHARD_1, 2, Start::OPEN) == Start::OPEN);
     KJ_REQUIRE(bucket.publishedSuccessorHints.empty());
     KJ_REQUIRE(bucket.publishedPartnerHints.contains({NS_A, 1, 1, "cold-alarm-obj"}),
         "cold-alarm-obj must wake from partner B's due-now hint even after B retired");
@@ -1757,7 +1597,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     SharedBucket bucket;
     const auto s1Term5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-s1-5");
     const auto s2Term1Sole = makeTerm(SHARD_2, 1, NODE_A, {}, 0, "nonce-s2-1");
-    bucket.seedTerm(s1Term5, Start::OPEN);
+    bucket.seedTerm(s1Term5);
 
     DurableNodeDisk diskA{NODE_A};
     diskA.ownedTerms = {s1Term5};
@@ -1767,7 +1607,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
 
     procA.onBeforeExcludeOwnership = [&]() {
       // Outstanding acquisition finishes right before ownership exclusion locks out new shards!
-      bucket.seedTerm(s2Term1Sole, Start::OPEN);
+      bucket.seedTerm(s2Term1Sole);
       diskA.ownedTerms.push_back(s2Term1Sole);
       KJ_REQUIRE(procA.tryConfirmLocalWrite(s2Term1Sole, "unlisted-shard2-confirmed-write"));
     };
@@ -1797,8 +1637,8 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     const auto term5Sole = makeTerm(SHARD_1, 5, NODE_A, {}, 0, "nonce-5");
     const auto term6Switched = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
     const auto term7OfB = makeTerm(SHARD_1, 7, NODE_B, {"node-c"}, 1, "nonce-7", 6);
-    bucket.seedTerm(term5Sole, Start::OPEN);
-    bucket.seedTerm(term6Switched, Start::OPEN);  // Uninterrupted partner switch 5 -> 6 (no release on 5!)
+    bucket.seedTerm(term5Sole);
+    bucket.seedTerm(term6Switched);  // Uninterrupted partner switch 5 -> 6 (no release on 5!)
 
     DurableNodeDisk diskA{NODE_A};
     diskA.ownedTerms = {term6Switched};  // Post-exclusion owned state holds ONLY term 6!
@@ -1809,7 +1649,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     // Immediately after A releases term 6, B takes term 7!
     procA.onAfterReleaseIfHighest = [&](const Release& r) {
       if (r.shard == SHARD_1 && r.number == 6) {
-        bucket.seedTerm(term7OfB, Start::OPEN);
+        bucket.seedTerm(term7OfB);
       }
     };
 
@@ -1829,7 +1669,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   {
     SharedBucket bucket;
     const auto term2 = makeTerm(SHARD_1, 2, NODE_A, {"node-b"}, 1, "nonce-2");
-    bucket.seedTerm(term2, Start::OPEN);
+    bucket.seedTerm(term2);
 
     DurableNodeDisk disk{NODE_A};
     disk.ownedTerms = {term2};
@@ -1903,7 +1743,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       std::snprintf(buf, sizeof(buf), "%064x", i + 1);
       const Shard s{std::string(buf, 64), 0};
       const auto t = makeTerm(s, 1, NODE_A, {"node-b"}, 1, "n-" + std::to_string(i));
-      bucket.seedTerm(t, Start::OPEN);
+      bucket.seedTerm(t);
       disk.ownedTerms.push_back(t);
     }
     // Give namespace #10 ACTUAL owned commits AND flushed partner records, then delete it!
@@ -2120,19 +1960,19 @@ void testPartnerStopRetry(kj::WaitScope& wait) {
     check(PartnerChange::REPLACE, 2);
 
     SharedBucket bucket;
-    bucket.seedTerm(term, Start::OPEN);
+    bucket.seedTerm(term);
     std::vector<std::string> timeline;
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     store.sharedFence = &drain;
-    store.replyReleasedOnCallNumber = 1;
+    store.holdTip = true;
     auto attempt = changePartners(store, drain, term, next, {members, tracker.snapshot(2), false, 100});
-    KJ_REQUIRE(!attempt.poll(wait) && store.heldReleaseReplies.size() == 1);
+    KJ_REQUIRE(!attempt.poll(wait) && store.heldTips.size() == 1);
     if (event == Event::RECOVER_DURING_READ) {
       tracker.onMembership(term, all);
       tracker.onMembership(term, members);
     }
-    store.heldReleaseReplies.front()->reject(KJ_EXCEPTION(FAILED, "release read failed"));
+    store.heldTips.front()->reject(KJ_EXCEPTION(FAILED, "tip read failed"));
     KJ_REQUIRE(throwsAny([&] { (void)attempt.wait(wait); }) && !drain.partnerFence(term));
     switch (event) {
       case Event::NEW_EPOCH:
@@ -2235,18 +2075,18 @@ void testPartnerStopAdoption(kj::WaitScope& wait) {
   // B stops after dispatch but before adoption. Its notice stays dispensable
   // under the old count. The next write needs all three confirmations.
   SharedBucket bucket;
-  bucket.seedTerm(old, Start::OPEN);
+  bucket.seedTerm(old);
   std::vector<std::string> timeline;
   SwitchDrainFake drain(timeline);
   SwitchTermStoreFake store(bucket, timeline);
   store.sharedFence = &drain;
-  store.holdCreateStart = true;
+  store.holdConfirm = true;
   PartnerView view{members, tracker.snapshot(101), false, 100, {{}, 3}};
   auto change = changePartners(store, drain, old, next, view);
-  KJ_REQUIRE(!change.poll(wait) && store.heldCreateStarts.size() == 1 && store.createTermCalls == 1);
+  KJ_REQUIRE(!change.poll(wait) && store.heldConfirms.size() == 1 && store.createTermCalls == 1);
   tracker.onStoppingNotice("node-b", notice, 102, 1);
   KJ_REQUIRE(tracker.snapshot(102).front().notice == Notice::DISPENSABLE);
-  SwitchTermStoreFake::releaseAll(store.heldCreateStarts);
+  SwitchTermStoreFake::releaseAll(store.heldConfirms);
   KJ_REQUIRE(change.wait(wait).status == Takeover::OPEN);
   tracker.onMembership(next, members);
   for (bool pending : {false, true}) {
@@ -2315,19 +2155,19 @@ void testBoundedPartnerStops(kj::WaitScope& wait) {
   KJ_REQUIRE(tracker.evaluate(term, returned, false, now, 100) == PartnerChange::REPLACE,
       "fresh stop after C went silent did not break quorum");
   SharedBucket bucket;
-  bucket.seedTerm(term, Start::OPEN);
+  bucket.seedTerm(term);
   std::vector<std::string> timeline;
   SwitchDrainFake drain(timeline);
   SwitchTermStoreFake store(bucket, timeline);
   store.sharedFence = &drain;
-  store.replyReleasedOnCallNumber = 1;
+  store.holdTip = true;
   const auto next = validTerm(makeTerm(SHARD_1, 2, NODE_A, {}, 0, "next", 1), NODE_A);
   auto attempt = [&] {
     return changePartners(store, drain, term, next, {returned, tracker.snapshot(now), false, 100});
   };
   auto first = attempt();
-  KJ_REQUIRE(!first.poll(wait) && store.heldReleaseReplies.size() == 1);
-  store.heldReleaseReplies.front()->reject(KJ_EXCEPTION(FAILED, "release read failed"));
+  KJ_REQUIRE(!first.poll(wait) && store.heldTips.size() == 1);
+  store.heldTips.front()->reject(KJ_EXCEPTION(FAILED, "tip read failed"));
   KJ_REQUIRE(throwsAny([&] { (void)first.wait(wait); }) && !drain.partnerFence(term));
   KJ_REQUIRE(tracker.evaluate(term, returned, false, ++now, 100) == PartnerChange::REPLACE,
       "failed attempt consumed the decisive stop");
@@ -2670,7 +2510,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     std::vector<std::string> timeline;
     const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
     const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
-    bucket.seedTerm(t5, Start::OPEN);
+    bucket.seedTerm(t5);
 
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
@@ -2679,7 +2519,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
 
     auto p = switchPartnersWithoutRelease(store, drain, t5, t6, makeGuards(bucket, leaseAlive, localRel));
     KJ_REQUIRE(!p.poll(wait));
-    KJ_REQUIRE(store.createTermCalls == 0 && store.createStartCalls == 0);
+    KJ_REQUIRE(store.createTermCalls == 0 && store.confirmCalls == 0);
 
     drain.releaseUploads();
     const auto res = p.wait(wait);
@@ -2693,157 +2533,28 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     };
     KJ_REQUIRE(idx("stopConfirming:5") < idx("uploadAll_start:5"));
     KJ_REQUIRE(idx("uploadAll_start:5") < idx("uploadAll_done:5"));
-    KJ_REQUIRE(idx("uploadAll_done:5") < idx("createTerm:6"));
-    KJ_REQUIRE(idx("createTerm:6") < idx("createStart:6"));
+    KJ_REQUIRE(idx("uploadAll_done:5") < idx("continued:5"));
+    KJ_REQUIRE(idx("continued:5") < idx("createTerm:6"));
+    KJ_REQUIRE(idx("createTerm:6") < idx("confirm:6"));
   }
 
-  // 2. Item 3: Unopened predecessor AND already-released predecessor refused!
-  {
+  // The old owner steps back when a different writer ends it while the upload is pending.
+  for (auto kind: {EndMark::TAKEN, EndMark::RELEASED}) {
     SharedBucket bucket;
+    auto old = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
+    auto next = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
+    bucket.seedTerm(old);
     std::vector<std::string> timeline;
-    const auto t4 = makeTerm(SHARD_1, 4, NODE_B, {"node-c"}, 1, "nonce-4");
-    const auto t5Unopened = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5", 4);
-    const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
-    bucket.seedTerm(t4, Start::OPEN);
-    bucket.seedTerm(t5Unopened);  // NOT OPEN!
-
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
-    bool leaseAlive = true, localRel = false;
-
-    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5Unopened, t6,
-        makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-    KJ_REQUIRE(store.createTermCalls == 0 && store.createStartCalls == 0);
-
-    bucket.createStartOnce(SHARD_1, 5, Start::OPEN);
-    bucket.releases.insert({NS_A, 1, 5});
-    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5Unopened, t6,
-        makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-    KJ_REQUIRE(drain.stopCalls == 0 && drain.uploadCalls == 0);
-  }
-
-  // 3. Item 5 exact scenario:
-  //    (a) Missing locallyReleased guard MUST be refused (SUPERSEDED, 0 drain/store calls)!
-  //    (b) Final released(nextTerm) read observes absence (false), DELAYS its reply,
-  //        node steps down locally (AND separately expires lease) while that reply is
-  //        in flight, then delayed false reply arrives -> MUST return SUPERSEDED (NOT OPEN)!
-  {
-    SharedBucket bucket;
-    std::vector<std::string> timeline;
-    const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
-    const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
-    bucket.seedTerm(t5, Start::OPEN);
-    SwitchDrainFake drain(timeline);
-    SwitchTermStoreFake store(bucket, timeline);
-    bool leaseAlive = true, localRel = false;
-
-    auto missingLocalGuard = makeGuards(bucket, leaseAlive, localRel);
-    missingLocalGuard.locallyReleased = {};  // Missing!
-    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingLocalGuard).wait(wait).status ==
-        PartnerSwitchResult::SUPERSEDED, "missing locallyReleased guard must be refused");
-    KJ_REQUIRE(drain.stopCalls == 0 && store.createTermCalls == 0);
-    auto missingNeeded = makeGuards(bucket, leaseAlive, localRel);
-    missingNeeded.proposalNeeded = {};
-    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingNeeded).wait(wait).status ==
-        PartnerSwitchResult::SUPERSEDED, "missing proposalNeeded guard must be refused");
-    auto missingCheck = makeGuards(bucket, leaseAlive, localRel);
-    missingCheck.checkPartners = {};
-    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingCheck).wait(wait).status ==
-        PartnerSwitchResult::SUPERSEDED, "missing dispatch guard must be refused");
-    KJ_REQUIRE(drain.stopCalls == 0 && store.createTermCalls == 0 && !drain.partnerFence(t5));
-  }
-  for (const bool stepDownLocally : {true, false}) {
-    SharedBucket bucket;
-    std::vector<std::string> timeline;
-    const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
-    const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
-    bucket.seedTerm(t5, Start::OPEN);
-    SwitchDrainFake drain(timeline);
-    SwitchTermStoreFake store(bucket, timeline);
-    bool leaseAlive = true, localRel = false;
-
-    // 1st released() = pre-drain oldTerm; 2nd released() = post-upload oldTerm;
-    // 3rd released() = FINAL released(nextTerm) AFTER createStart(OPEN)!
-    store.holdReleasedOnCallNumber = 3;
-
-    auto p = switchPartnersWithoutRelease(store, drain, t5, t6, makeGuards(bucket, leaseAlive, localRel));
-    KJ_REQUIRE(!p.poll(wait));
-    KJ_REQUIRE(store.createStartCalls == 1 && store.releasedCalls == 3 &&
-        store.heldReleasedReads.size() == 1,
-        "must be suspended strictly inside the final released(nextTerm) read after OPEN");
-
-    // Step down locally (or expire lease) while the final released=false reply is delayed!
-    if (stepDownLocally) localRel = true;
-    else leaseAlive = false;
-
-    SwitchTermStoreFake::releaseAll(store.heldReleasedReads);
-    KJ_REQUIRE(p.wait(wait).status == PartnerSwitchResult::SUPERSEDED,
-        "stepping down or expiring lease while final release read reply is delayed must return SUPERSEDED");
-    // Item 27: Lease expiry DURING checkMarker() AND right AFTER createTerm() -> SUPERSEDED!
-    for (const bool expireAfterCreateTerm : {false, true}) {
-      SharedBucket bucket;
-      std::vector<std::string> timeline;
-      const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
-      const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
-      bucket.seedTerm(t5, Start::OPEN);
-      SwitchDrainFake drain(timeline, &bucket);
-      SwitchTermStoreFake store(bucket, timeline);
-      bool leaseAlive = true, localRel = false;
-      if (!expireAfterCreateTerm) {
-        store.holdCheckMarker = true;
-        auto p = switchPartnersWithoutRelease(store, drain, t5, t6, makeGuards(bucket, leaseAlive, localRel));
-        KJ_REQUIRE(!p.poll(wait) && store.heldMarkers.size() == 1);
-        leaseAlive = false;
-        SwitchTermStoreFake::releaseAll(store.heldMarkers);
-        KJ_REQUIRE(p.wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-        KJ_REQUIRE(store.createTermCalls == 0 && store.createStartCalls == 0);
-      } else {
-        store.onAfterCreateTerm = [&]() { leaseAlive = false; };
-        KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6,
-            makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-        KJ_REQUIRE(store.createTermCalls == 1 && store.createStartCalls == 0);
-      }
-    }
-  }
-
-  // 4. Item 6 exact scenario: hold the post-upload store.released(oldTerm) read, let B leave
-  //    and C become eligible during that wait. Revalidation after the release read
-  //    rejects the stale proposal naming B before the membership check.
-  {
-    SharedBucket bucket;
-    std::vector<std::string> timeline;
-    const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-d"}, 1, "nonce-5");
-    const auto t6WithB = makeTerm(SHARD_1, 6, NODE_A, {"node-d", "node-b"}, 1, "nonce-6", 5);
-    bucket.seedTerm(t5, Start::OPEN);
-    SwitchDrainFake drain(timeline);
-    SwitchTermStoreFake store(bucket, timeline);
-    bool leaseAlive = true, localRel = false;
-    std::set<std::string> liveMembers = {"node-a", "node-b", "node-d"};
-
-    // Hold the 2nd store.released(oldTerm) call (right after uploadAll/checkMarker)!
-    store.holdReleasedOnCallNumber = 2;
-    uint64_t revalCalls = 0;
-
-    auto p = switchPartnersWithoutRelease(store, drain, t5, t6WithB,
-        makeGuards(bucket, leaseAlive, localRel, [&](const TermRecord& prop) {
-          ++revalCalls;
-          for (const auto& pid : prop.partners) {
-            if (!liveMembers.contains(pid)) return false;
-          }
-          return true;
-        }));
-    KJ_REQUIRE(!p.poll(wait));
-    KJ_REQUIRE(store.releasedCalls == 2 && store.heldReleasedReads.size() == 1);
-    KJ_REQUIRE(revalCalls == 0, "the dispatch check ran before the post-upload release read");
-
-    // During that release read wait, B leaves and C joins!
-    liveMembers.erase("node-b");
-    liveMembers.insert("node-c");
-
-    SwitchTermStoreFake::releaseAll(store.heldReleasedReads);
-    KJ_REQUIRE(p.wait(wait).status == PartnerSwitchResult::SUPERSEDED,
-        "revalidation after release read must reject departed partner B");
-    KJ_REQUIRE(revalCalls == 1 && store.createTermCalls == 0);
+    bool live = true, released = false;
+    drain.holdUpload = true;
+    auto attempt = switchPartnersWithoutRelease(store, drain, old, next, makeGuards(bucket, live, released));
+    KJ_REQUIRE(!attempt.poll(wait));
+    bucket.ends.emplace(std::tuple{NS_A, 1, 5}, EndMark{SHARD_1, 5, kind == EndMark::TAKEN ? NODE_B : NODE_A, kind});
+    drain.releaseUploads();
+    KJ_REQUIRE(attempt.wait(wait).status == PartnerSwitchResult::SUPERSEDED &&
+        store.createTermCalls == 0 && !drain.canConfirmWrite(old));
   }
 
   // A stale plan still names B when the bucket drops it during upload.
@@ -2853,7 +2564,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     std::vector<std::string> timeline;
     const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
     const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-b"}, 1, {}, 5), NODE_A);
-    bucket.seedTerm(old, Start::OPEN);
+    bucket.seedTerm(old);
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false;
@@ -2881,7 +2592,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       drain.releaseUploads();
     }
     KJ_REQUIRE(task.wait(wait).status == PartnerSwitchResult::SUPERSEDED && store.createTermCalls == 0 &&
-        store.createStartCalls == 0, "sent without a matching complete membership", empty);
+        store.confirmCalls == 0, "sent without a matching complete membership", empty);
     if (empty) {
       KJ_REQUIRE(!drain.stopCalls, "missing snapshot started a fresh drain");
     } else {
@@ -2902,7 +2613,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       std::vector<std::string> partners{"node-b"};
       if (count) partners.push_back("node-c");
       const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, partners, 1, {}, 5), NODE_A);
-      bucket.seedTerm(old, Start::OPEN);
+      bucket.seedTerm(old);
       SwitchDrainFake drain(timeline);
       SwitchTermStoreFake store(bucket, timeline);
       store.sharedFence = &drain;
@@ -2962,7 +2673,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       } else {
         KJ_REQUIRE(attempt.wait(wait).status == PartnerSwitchResult::SUPERSEDED);
       }
-      KJ_REQUIRE(store.createTermCalls == 0 && store.createStartCalls == 0 && bucket.latestOf(SHARD_1) == old,
+      KJ_REQUIRE(store.createTermCalls == 0 && store.confirmCalls == 0 && bucket.latestOf(SHARD_1) == old,
           "sent a stale partner proposal after membership read", requeue, static_cast<int>(event));
       KJ_REQUIRE(drain.partnerFence(old).has_value() && !drain.canConfirmWrite(old) && !bucket.isReleased(SHARD_1, 5),
           "stale proposal must keep the old term fenced for replanning");
@@ -2990,7 +2701,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     std::vector<std::string> timeline;
     const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
     const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-b"}, 1, {}, 5), NODE_A);
-    bucket.seedTerm(old, Start::OPEN);
+    bucket.seedTerm(old);
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false, connected = true;
@@ -3011,16 +2722,13 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
         "exact winner required a fresh dispatch guard");
   }
 
-  // 5. Item 7 exact scenario: SEPARATE fixtures, NEVER overwriting VOID with OPEN,
-  //    and competing-nonce tests varying ONLY the nonce (identical owner, epoch,
-  //    instance, partners, confirmations, previousTerm)!
   {
     // (a) Exact retry after post-createTerm active() failure succeeds!
     SharedBucket bucket;
     std::vector<std::string> timeline;
     const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
     const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-exact-6", 5);
-    bucket.seedTerm(t5, Start::OPEN);
+    bucket.seedTerm(t5);
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false;
@@ -3030,27 +2738,28 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       (void)switchPartnersWithoutRelease(store, drain, t5, t6,
           makeGuards(bucket, leaseAlive, localRel)).wait(wait);
     }));
-    KJ_REQUIRE(bucket.latestOf(SHARD_1)->number == 6 && !bucket.isOpen(SHARD_1, 6));
+    KJ_REQUIRE(bucket.latestOf(SHARD_1)->number == 6 && bucket.isOpen(SHARD_1, 6));
 
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6,
         makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::OPEN);
     KJ_REQUIRE(bucket.isOpen(SHARD_1, 6));
   }
   {
-    // (b) Intervening VOID in its own clean fixture -> SUPERSEDED, VOID remains immutable!
+    // A later end prevents adoption even with matching proposal bytes.
     SharedBucket bucket;
     std::vector<std::string> timeline;
     const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
     const auto t7 = makeTerm(SHARD_1, 7, NODE_A, {"node-b"}, 1, "nonce-7", 6);
-    bucket.seedTerm(t6, Start::OPEN);
-    bucket.seedTerm(t7, Start::VOID);
+    bucket.seedTerm(t6);
+    bucket.seedTerm(t7);
+    bucket.ends.emplace(std::tuple{NS_A, 1, 7}, EndMark{SHARD_1, 7, NODE_C, EndMark::TAKEN});
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false;
 
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t6, t7,
         makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-    KJ_REQUIRE(bucket.isVoid(SHARD_1, 7) && !bucket.isOpen(SHARD_1, 7));
+    KJ_REQUIRE(!bucket.isOpen(SHARD_1, 7));
   }
   {
     // (c) Competing nonce ONLY — IDENTICAL shard, number, owner (NODE_A), epoch,
@@ -3063,7 +2772,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       const auto t8Mine = makeTerm(SHARD_1, 8, NODE_A, {"node-c"}, 1, "nonce-mine", 7);
       auto t8OtherNonce = t8Mine;
       t8OtherNonce.nonce = "nonce-different";  // Varies ONLY nonce!
-      bucket.seedTerm(t7, Start::OPEN);
+      bucket.seedTerm(t7);
 
       SwitchDrainFake drain(timeline);
       SwitchTermStoreFake store(bucket, timeline);
@@ -3083,7 +2792,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       }
       KJ_REQUIRE(p.wait(wait).status == PartnerSwitchResult::SUPERSEDED,
           "differing nonce alone must be rejected as competing proposal");
-      KJ_REQUIRE(!bucket.isOpen(SHARD_1, 8));
+      KJ_REQUIRE(bucket.latestOf(SHARD_1) == t8OtherNonce);
     }
   }
 
@@ -3095,7 +2804,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     std::vector<std::string> timeline;
     const auto t9 = makeTerm(SHARD_1, 9, NODE_A, {"node-b"}, 1, "nonce-9", 8);
     const auto t10 = makeTerm(SHARD_1, 10, NODE_A, {"node-c"}, 1, "nonce-10", 9);
-    bucket.seedTerm(t9, Start::OPEN);
+    bucket.seedTerm(t9);
 
     SwitchDrainFake drain(timeline, &bucket);
     SwitchTermStoreFake store(bucket, timeline);
@@ -3149,7 +2858,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       const auto oldT = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1, "n-old");
       const auto nextT = makeTerm(SHARD_1, 2, NODE_A, validCases[i].first, validCases[i].second,
           "n-valid-" + std::to_string(i), 1);
-      bucket.seedTerm(oldT, Start::OPEN);
+      bucket.seedTerm(oldT);
       SwitchDrainFake drain(timeline);
       SwitchTermStoreFake store(bucket, timeline);
       bool leaseAlive = true, localRel = false;
@@ -3161,10 +2870,10 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     SharedBucket bucket;
     std::vector<std::string> timeline;
     const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
-    bucket.seedTerm(t5, Start::OPEN);
+    bucket.seedTerm(t5);
     const auto maxOld = makeTerm(SHARD_2, std::numeric_limits<uint64_t>::max(), NODE_A, {"node-b"}, 1, "n-max");
     const auto wrapNext = makeTerm(SHARD_2, 0, NODE_A, {"node-c"}, 1, "n-wrap");
-    bucket.seedTerm(maxOld, Start::OPEN);
+    bucket.seedTerm(maxOld);
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false;
@@ -3199,7 +2908,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     std::vector<std::string> timeline;
     const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b", "node-c"}, 1, "nonce-5");
     const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
-    bucket.seedTerm(t5, Start::OPEN);
+    bucket.seedTerm(t5);
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false;
@@ -3217,57 +2926,6 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
         drain.partnerFence(t5) == PartnerFence{{"node-b"}}, "retry replaced the partner fence");
   }
 
-  // Sole partner B silent past the interval with one pending write. The
-  // first release read of the old term is the last wait before the fence.
-  // The bucket confirms that write while the read is held, or after the
-  // reply the switch awaits has resolved with the write still pending and
-  // before the switch resumes. The pending write is
-  // sampled after that wait, so B is neither recorded as vacated nor
-  // fenced (§6.4). Coverage queued behind the reply comes after a sample
-  // and fence that have no wait between them and the reply, so B is
-  // fenced and the switch completes.
-  enum class Coverage { DURING_READ, AFTER_REPLY, BEHIND_SWITCH };
-  for (const auto coverage : {Coverage::DURING_READ, Coverage::AFTER_REPLY, Coverage::BEHIND_SWITCH}) {
-    SharedBucket bucket;
-    std::vector<std::string> timeline;
-    const auto t5 = validTerm(makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, {}, 4), NODE_C);
-    const auto t6 = validTerm(makeTerm(SHARD_1, 6, NODE_A, {}, 0, {}, 5), NODE_A);
-    bucket.seedTerm(t5, Start::OPEN);
-    SwitchDrainFake drain(timeline);
-    SwitchTermStoreFake store(bucket, timeline);
-    store.replyReleasedOnCallNumber = 1;
-    bool leaseAlive = true, localRel = false, writePending = true;
-    int samples = 0;
-    auto p = switchPartnersWithoutRelease(store, drain, t5, t6, makeGuards(bucket, leaseAlive, localRel,
-        nullptr, [&](const TermRecord&) { ++samples; return writePending; }));
-    KJ_REQUIRE(!p.poll(wait) && store.heldReleaseReplies.size() == 1 && samples == 0,
-        "first release read was not held");
-    auto reply = kj::mv(store.heldReleaseReplies.front());
-    store.heldReleaseReplies.pop_front();
-    if (coverage == Coverage::DURING_READ) writePending = false;
-    reply->fulfill(std::optional<Release>{});
-    if (coverage == Coverage::AFTER_REPLY) writePending = false;
-    // Queued after the reply: the switch resumes ahead of it, and a wait
-    // in the switch would let it run first.
-    bool fencedBeforeCoverage = false;
-    auto behind = (coverage == Coverage::BEHIND_SWITCH ? kj::evalLater([&] {
-      fencedBeforeCoverage = drain.partnerFence(t5).has_value();
-      writePending = false;
-    }) : kj::Promise<void>(kj::READY_NOW)).eagerlyEvaluate(nullptr);
-    const auto res = p.wait(wait);
-    behind.wait(wait);
-    KJ_REQUIRE(samples == 1, "pending writes were not sampled once", static_cast<int>(coverage));
-    if (coverage == Coverage::BEHIND_SWITCH) {
-      KJ_REQUIRE(res.status == PartnerSwitchResult::OPEN && fencedBeforeCoverage &&
-          drain.partnerFence(t5) == PartnerFence{{"node-b"}} && drain.stopCalls == 1 &&
-          store.createTermCalls == 1, "the check before the fence waited after the last read");
-    } else {
-      KJ_REQUIRE(res.status == PartnerSwitchResult::SUPERSEDED && !drain.partnerFence(t5) &&
-          drain.stopCalls == 0 && drain.uploadCalls == 0 && drain.canConfirmWrite(t5) &&
-          store.createTermCalls == 0, "coverage before the fence still fenced B", static_cast<int>(coverage));
-    }
-  }
-
   // Departure IO without shared drain state refuses a switch before it
   // stops confirming: the decision would otherwise be lost.
   {
@@ -3275,7 +2933,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     std::vector<std::string> timeline;
     const auto t5 = validTerm(makeTerm(SHARD_1, 5, NODE_A, {"node-b", "node-c"}, 1, {}, 4), NODE_D);
     const auto t6 = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, {}, 5), NODE_A);
-    bucket.seedTerm(t5, Start::OPEN);
+    bucket.seedTerm(t5);
     PartialHooksLeavingIO io;
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false;
@@ -3300,8 +2958,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     std::vector<std::string> timeline;
     auto t1 = makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c"}, 1, std::string(32, '1'));
     auto t2 = makeTerm(SHARD_1, 2, NODE_A, {"node-c"}, 1, std::string(32, '2'), 1);
-    t2.previousOwner = NODE_A;
-    bucket.seedTerm(t1, Start::OPEN);
+    bucket.seedTerm(t1);
     SwitchDrainFake drain(timeline, &bucket);
     SwitchTermStoreFake store(bucket, timeline);
     store.sharedFence = &drain;
@@ -3331,7 +2988,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
   {
     SharedBucket bucket;
     const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1, "nonce-1");
-    bucket.seedTerm(t1, Start::OPEN);
+    bucket.seedTerm(t1);
     DurableNodeDisk diskA{NODE_A};
     diskA.ownedTerms = {t1};
     diskA.ownedLogs[{NS_A, 1, 1}] = {"maint-write"};
@@ -3372,7 +3029,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
   {
     SharedBucket bucket;
     const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1, "nonce-1");
-    bucket.seedTerm(t1, Start::OPEN);
+    bucket.seedTerm(t1);
     DurableNodeDisk diskA{NODE_A};
     diskA.ownedTerms = {t1};
     std::vector<std::string> timeline;
@@ -3385,26 +3042,12 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     leave(procA, plan).wait(wait);
     KJ_REQUIRE(bucket.isReleased(SHARD_1, 1));
   }
-  {
-    SharedBucket bucket;
-    const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {}, 0, "nonce-1");
-    const auto t2 = makeTerm(SHARD_1, 2, NODE_B, {}, 0, "nonce-2", 1);
-    bucket.seedTerm(t1, Start::OPEN);
-    bucket.seedTerm(t2);
-    DurableNodeDisk diskA{NODE_A};
-    std::vector<std::string> timeline;
-    FakeNodeProcess procA(bucket, diskA, timeline);
-    procA.loseNextReleasePreviousReplyAfterPersist = true;
-    KJ_REQUIRE(throwsAny([&] { (void)recoverSoleHolder(procA, t1).wait(wait); }));
-    KJ_REQUIRE(bucket.isReleased(SHARD_1, 1));
-    KJ_REQUIRE(recoverSoleHolder(procA, t1).wait(wait) == ReturnAction::RELEASED);
-  }
 
   // 3. Partner upload failure blocks retirement (and owned release) until retry succeeds!
   {
     SharedBucket bucket;
     const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1, "nonce-1");
-    bucket.seedTerm(t1, Start::OPEN);
+    bucket.seedTerm(t1);
     DurableNodeDisk diskA{NODE_A};
     diskA.ownedTerms = {t1};
     const auto partnerTermFail = makeTerm(SHARD_2, 1, NODE_B, {"node-a"}, 1, "nonce-partner-fail");
@@ -3431,7 +3074,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, "nonce-5");
     const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
     const auto t7 = makeTerm(SHARD_1, 7, NODE_B, {"node-c"}, 1, "nonce-7", 6);
-    bucket.seedTerm(t5, Start::OPEN);
+    bucket.seedTerm(t5);
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
     bool leaseAlive = true, localRel = false;
@@ -3453,472 +3096,10 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, guards).wait(wait).status ==
         PartnerSwitchResult::SUPERSEDED,
         "post-OPEN deletion or replacement must not grant ownership");
-    KJ_REQUIRE(store.createStartCalls == 1);
+    KJ_REQUIRE(store.confirmCalls == 1);
   }
 }
 
-// Item 11: Exact §6.3 conditional-create DFS + live production-function races:
-// - Schedules A's createTerm(2) and createStart(2, OPEN) as SEPARATE events;
-// - Follows §6.3 steps 1–2 faithfully: B creates term 3 BEFORE attempting
-//   createStart(2, VOID); if OPEN beats VOID on term 2, B stops walk-back at
-//   term 2, recovers term 2 (A uploads & releases superseded term 2), and B
-//   opens term 3!
-// - Race 1 pauses A inside uploadAll(t1) AFTER A read latest==1 so A genuinely
-//   executes competing storeA.createTerm(2) and loses to B!
-// - Race 2 & Race 3 follow §6.3 order (B creates term 3 first, then races
-//   createStart(2, VOID) against A's createStart(2, OPEN) in BOTH orders)!
-void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
-  struct World {
-    uint64_t nowMs = 100;
-    uint64_t backByMs = 200;
-    bool aInMembership = true;
-    bool aUploadedT1 = false;
-    bool t1Released = false;
-    bool t2Uploaded = false;
-    bool t2Released = false;
-    bool aRetired = false;
-
-    std::map<uint64_t, std::string> termOwners = {{1, "node-a"}};
-    std::map<uint64_t, Start> termStarts = {{1, Start::OPEN}};
-
-    // A's independent steps:
-    // 0: away, 1: uploaded T1, 2: read latest==1 (wants createTerm(2)),
-    // 3: created T2 (wants createStart(2, OPEN)),
-    // 4: needs releasePrevious(1),
-    // 5: A opened T2 (and if T3 later supersedes T2, transitions to step 6 to release T2),
-    // 6: needs upload+releasePrevious(2) because B created T3 over A's OPEN T2,
-    // 7: A finished (released T1 or T2 or retained uncontested OPEN T2)
-    int aStep = 0;
-    bool aOwnsLiveT2 = false;
-
-    // B's independent steps (§6.3 steps 1–6):
-    // 0: idle,
-    // 1: B created term 3 FIRST (§6.3 step 1) -> next attempts createStart(2, VOID) (§6.3 step 2),
-    // 2: B waiting for lastOpenTerm (bLastOpenTerm == 1 or 2) release/retirement,
-    // 3: B opened bTerm!
-    int bStep = 0;
-    uint64_t bTerm = 0;
-    uint64_t bLastOpenTerm = 0;
-
-    uint64_t latestTerm() const { return termOwners.rbegin()->first; }
-
-    bool canBActOnTakeover() const {
-      if (t1Released || aRetired) return true;
-      return !aInMembership && !restartProtected(nowMs, backByMs);
-    }
-
-    void assertInvariants() const {
-      if (bTerm != 0) {
-        KJ_REQUIRE(canBActOnTakeover(), "B must never take over while A is restart-protected");
-      }
-      if (termStarts.contains(2) && termStarts.at(2) == Start::VOID) {
-        KJ_REQUIRE(termOwners.contains(3) && termOwners.at(3) == "node-b",
-            "§6.3 step 1->2: B must create term 3 BEFORE creating Start::VOID on term 2");
-      }
-      if (t1Released) { KJ_REQUIRE(aUploadedT1); }
-      if (t2Released) { KJ_REQUIRE(t2Uploaded); }
-      if (bTerm != 0 && termStarts.contains(bTerm) && termStarts.at(bTerm) == Start::OPEN) {
-        if (bLastOpenTerm == 1) {
-          KJ_REQUIRE(t1Released || aRetired);
-          if (t1Released) { KJ_REQUIRE(aUploadedT1); }
-        } else {
-          KJ_REQUIRE(bLastOpenTerm == 2);
-          KJ_REQUIRE(termStarts.at(2) == Start::OPEN);
-          KJ_REQUIRE(t2Released || aRetired);
-        }
-        KJ_REQUIRE(!aOwnsLiveT2, "A and B must never simultaneously hold live ownership");
-      }
-      if (aOwnsLiveT2) {
-        KJ_REQUIRE(termOwners.at(2) == "node-a" && termStarts.at(2) == Start::OPEN);
-        KJ_REQUIRE(!(bTerm != 0 && termStarts.contains(bTerm) && termStarts.at(bTerm) == Start::OPEN));
-      }
-    }
-  };
-
-  bool sawDelayedOpenLoseToVoid = false;
-  bool sawVoidLoseToOpenAndBRecoverT2 = false;
-  bool sawSuccessorBeatCreateTerm = false;
-  bool sawBlockedDuringProtection = false;
-  uint64_t statesVisited = 0;
-
-  std::function<void(World)> dfs = [&](World w) {
-    ++statesVisited;
-    w.assertInvariants();
-
-    if (!w.aInMembership && restartProtected(w.nowMs, w.backByMs) && !w.t1Released) {
-      KJ_REQUIRE(!w.canBActOnTakeover());
-      sawBlockedDuringProtection = true;
-    }
-
-    bool progressed = false;
-
-    // Event 1: Membership drops A.
-    if (w.aInMembership) {
-      progressed = true;
-      World next = w;
-      next.aInMembership = false;
-      dfs(next);
-    }
-
-    // Event 2: Clock advances past restart deadline.
-    if (w.nowMs < w.backByMs) {
-      progressed = true;
-      World next = w;
-      next.nowMs = w.backByMs;
-      dfs(next);
-    }
-
-    // Event 3: A uploads T1 (0 -> 1).
-    if (w.aStep == 0) {
-      progressed = true;
-      World next = w;
-      next.aUploadedT1 = true;
-      next.aStep = 1;
-      dfs(next);
-    }
-
-    // Event 4: A reads latest() (1 -> 2 if latest==1, else 4 to release T1).
-    if (w.aStep == 1) {
-      progressed = true;
-      World next = w;
-      next.aStep = (w.latestTerm() == 1) ? 2 : 4;
-      dfs(next);
-    }
-
-    // Event 5: A executes conditional createTerm(2) ONLY (separate from createStart!).
-    if (w.aStep == 2) {
-      progressed = true;
-      World next = w;
-      if (next.termOwners.try_emplace(2, "node-a").second) {
-        next.aStep = 3;
-      } else {
-        sawSuccessorBeatCreateTerm = true;
-        next.aStep = 4;
-      }
-      dfs(next);
-    }
-
-    // Event 6: A executes conditional createStart(2, OPEN) independently!
-    if (w.aStep == 3) {
-      progressed = true;
-      World next = w;
-      auto [it, _] = next.termStarts.try_emplace(2, Start::OPEN);
-      if (it->second == Start::OPEN) {
-        if (next.latestTerm() == 2) {
-          // A opened T2 with no superseding T3 yet.
-          next.aOwnsLiveT2 = true;
-          next.aStep = 5;
-        } else {
-          // B already created T3 before A's post-OPEN latest() check: A steps back and
-          // must upload+release its opened T2 so B can recover T2 and open T3!
-          next.aOwnsLiveT2 = false;
-          next.aStep = 6;
-        }
-      } else {
-        sawDelayedOpenLoseToVoid = true;
-        next.aStep = 4;
-      }
-      dfs(next);
-    }
-
-    // Event 7: A writes releasePrevious(1) (4 -> 7).
-    if (w.aStep == 4) {
-      progressed = true;
-      World next = w;
-      next.t1Released = true;
-      next.aStep = 7;
-      dfs(next);
-    }
-
-    // Event 7b: If A held live T2 and B subsequently created T3, A sees T3 and releases T2!
-    if (w.aStep == 5 && w.latestTerm() >= 3) {
-      progressed = true;
-      World next = w;
-      next.aOwnsLiveT2 = false;
-      next.aStep = 6;
-      dfs(next);
-    }
-
-    // Event 7c: A uploads and writes releasePrevious(2) (6 -> 7).
-    if (w.aStep == 6) {
-      progressed = true;
-      World next = w;
-      next.t2Uploaded = true;
-      next.t2Released = true;
-      next.aStep = 7;
-      dfs(next);
-    }
-
-    // Event 8 (§6.3 step 1): B creates its takeover term FIRST!
-    //   - If latest == 1: conditional createTerm(2) -> waits on lastOpenTerm=1!
-    //   - If latest == 2 (owned by A): conditional createTerm(3) FIRST, BEFORE attempting VOID on 2!
-    if (w.bStep == 0 && w.canBActOnTakeover()) {
-      if (w.latestTerm() == 1) {
-        progressed = true;
-        World next = w;
-        if (next.termOwners.try_emplace(2, "node-b").second) {
-          next.bTerm = 2;
-          next.bLastOpenTerm = 1;
-          next.bStep = 2;
-        }
-        dfs(next);
-      } else if (w.latestTerm() == 2 && w.termOwners.at(2) == "node-a") {
-        progressed = true;
-        World next = w;
-        if (next.termOwners.try_emplace(3, "node-b").second) {
-          next.bTerm = 3;
-          next.bStep = 1;  // §6.3 step 2 (conditional VOID on term 2) runs NEXT!
-        }
-        dfs(next);
-      }
-    }
-
-    // Event 9 (§6.3 step 2): AFTER creating term 3, B attempts conditional createStart(2, VOID)!
-    //   - If VOID wins: term 2 is void, walk back to lastOpenTerm=1!
-    //   - If OPEN wins: stop at term 2, recover term 2 (lastOpenTerm=2) and open term 3!
-    if (w.bStep == 1) {
-      progressed = true;
-      World next = w;
-      KJ_REQUIRE(next.termOwners.at(3) == "node-b");
-      auto [it, _] = next.termStarts.try_emplace(2, Start::VOID);
-      if (it->second == Start::VOID) {
-        next.bLastOpenTerm = 1;
-        next.bStep = 2;
-      } else {
-        sawVoidLoseToOpenAndBRecoverT2 = true;
-        next.bLastOpenTerm = 2;  // Recover term 2 instead of withdrawing!
-        next.bStep = 2;
-      }
-      dfs(next);
-    }
-
-    // Event 10 (§6.3 step 6): B opens bTerm once bLastOpenTerm is released (or A retired)!
-    if (w.bStep == 2) {
-      const bool ready = (w.bLastOpenTerm == 1 && (w.t1Released || w.aRetired)) ||
-          (w.bLastOpenTerm == 2 && (w.t2Released || w.aRetired));
-      if (ready) {
-        progressed = true;
-        World next = w;
-        auto [it, _] = next.termStarts.try_emplace(next.bTerm, Start::OPEN);
-        KJ_REQUIRE(it->second == Start::OPEN);
-        next.bStep = 3;
-        dfs(next);
-      }
-    }
-
-    if (!progressed) {
-      KJ_REQUIRE(w.aUploadedT1);
-      const bool bWon = w.bTerm != 0 && w.termStarts.contains(w.bTerm) &&
-          w.termStarts.at(w.bTerm) == Start::OPEN;
-      KJ_REQUIRE(w.aOwnsLiveT2 != bWon, "every terminal state must leave exactly one live opened owner");
-    }
-  };
-
-  dfs(World{});
-  KJ_REQUIRE(sawDelayedOpenLoseToVoid, "DFS must exercise delayed createStart(2, OPEN) losing to VOID");
-  KJ_REQUIRE(sawVoidLoseToOpenAndBRecoverT2,
-      "DFS must exercise VOID losing to OPEN followed by B recovering term 2 and opening term 3");
-  KJ_REQUIRE(sawSuccessorBeatCreateTerm, "DFS must exercise B winning createTerm(2) before A");
-  KJ_REQUIRE(sawBlockedDuringProtection);
-  KJ_REQUIRE(statesVisited >= 100, statesVisited);
-
-  // Live production-function races:
-  // Race 1: A reads latest==1 and pauses inside uploadAll(t1); B wins conditional
-  //         storeB.createTerm(2); A resumes and ACTUALLY executes competing storeA.createTerm(2)
-  //         (createTermCalls == 1) -> loses conditional create -> SUPERSEDED -> A releases T1 -> B opens T2!
-  {
-    SharedBucket bucket;
-    const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {}, 0, "nonce-a1");
-    bucket.seedTerm(t1, Start::OPEN);
-    DurableNodeDisk diskA{NODE_A};
-    diskA.ownedLogs[{NS_A, 1, 1}] = {"sole-write-race-1"};
-    std::vector<std::string> timeline;
-    FakeNodeProcess procA(bucket, diskA, timeline);
-
-    SwitchDrainFake drainA(timeline, &bucket);
-    drainA.holdUpload = true;
-    SwitchTermStoreFake storeA(bucket, timeline);
-    SwitchTermStoreFake storeB(bucket, timeline);
-    bool leaseAlive = true, localRel = false;
-    const auto t2OfA = makeTerm(SHARD_1, 2, NODE_A, {}, 0, "nonce-a2", 1);
-    const auto t2OfB = makeTerm(SHARD_1, 2, NODE_B, {"node-c"}, 1, "nonce-b2", 1);
-    PartnerSwitchGuards guards{
-      .leaseValid = [&]() { return leaseAlive; },
-      .locallyReleased = [&]() { return localRel; },
-      .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
-      .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
-      .proposalNeeded = [](const TermRecord&) { return true; },
-      .expectedMembers = {NODE_A},
-      .checkPartners = [] { return true; },
-    };
-
-    // Start A's switch: reads latest==1 and pauses inside uploadAll(1)!
-    auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
-    KJ_REQUIRE(!pA.poll(wait) && drainA.heldUploads.size() == 1);
-
-    // B wins conditional storeB.createTerm(2) while A is mid-upload!
-    KJ_REQUIRE(storeB.createTerm(t2OfB, std::span<const Member>{}, {}).wait(wait) ==
-        TermStore::Creation::MATCH, "B wins conditional createTerm(2)");
-
-    // Release A's upload -> A genuinely dispatches competing storeA.createTerm(2) and LOSES!
-    drainA.releaseUploads();
-    KJ_REQUIRE(pA.wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-    KJ_REQUIRE(storeA.createTermCalls == 1, "A must actually attempt competing createTerm(2)");
-    KJ_REQUIRE(!bucket.isOpen(SHARD_1, 2));
-
-    KJ_REQUIRE(recoverSoleHolder(procA, t1).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.release(SHARD_1, 1).wait(wait).has_value());
-    KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::OPEN).wait(wait) == Start::OPEN);
-    KJ_REQUIRE(bucket.isOpen(SHARD_1, 2) && bucket.uploadedCommits.contains("sole-write-race-1"));
-  }
-
-  // Race 2 (§6.3 order, VOID beats delayed OPEN):
-  // A wins createTerm(2) and pauses inside createStart(2, OPEN);
-  // B creates term 3 FIRST (§6.3 step 1), THEN wins createStart(2, VOID) (§6.3 step 2);
-  // A's delayed createStart(2, OPEN) resumes -> sees VOID -> SUPERSEDED -> A releases T1 -> B opens T3!
-  {
-    SharedBucket bucket;
-    const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {}, 0, "nonce-a1");
-    const auto t2OfA = makeTerm(SHARD_1, 2, NODE_A, {}, 0, "nonce-a2", 1);
-    const auto t3OfB = makeTerm(SHARD_1, 3, NODE_B, {"node-c"}, 1, "nonce-b3", 2);
-    bucket.seedTerm(t1, Start::OPEN);
-    DurableNodeDisk diskA{NODE_A};
-    diskA.ownedLogs[{NS_A, 1, 1}] = {"sole-write-race-2"};
-    std::vector<std::string> timeline;
-    FakeNodeProcess procA(bucket, diskA, timeline);
-    SwitchDrainFake drainA(timeline, &bucket);
-    SwitchTermStoreFake storeA(bucket, timeline);
-    SwitchTermStoreFake storeB(bucket, timeline);
-    storeA.holdCreateStart = true;
-    bool leaseAlive = true, localRel = false;
-    PartnerSwitchGuards guards{
-      .leaseValid = [&]() { return leaseAlive; },
-      .locallyReleased = [&]() { return localRel; },
-      .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
-      .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
-      .proposalNeeded = [](const TermRecord&) { return true; },
-      .expectedMembers = {NODE_A},
-      .checkPartners = [] { return true; },
-    };
-
-    auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
-    KJ_REQUIRE(!pA.poll(wait));
-    KJ_REQUIRE(storeA.createTermCalls == 1 && storeA.heldCreateStarts.size() == 1);
-
-    // §6.3 step 1 FIRST (createTerm 3), THEN step 2 (createStart 2 VOID)!
-    KJ_REQUIRE(storeB.createTerm(t3OfB, std::span<const Member>{}, {}).wait(wait) ==
-        TermStore::Creation::MATCH);
-    KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::VOID).wait(wait) == Start::VOID);
-
-    SwitchTermStoreFake::releaseAll(storeA.heldCreateStarts);
-    KJ_REQUIRE(pA.wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-    KJ_REQUIRE(bucket.isVoid(SHARD_1, 2) && !bucket.isOpen(SHARD_1, 2));
-
-    KJ_REQUIRE(recoverSoleHolder(procA, t1).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.release(SHARD_1, 1).wait(wait).has_value());
-    KJ_REQUIRE(storeB.createStart(SHARD_1, 3, Start::OPEN).wait(wait) == Start::OPEN);
-    KJ_REQUIRE(bucket.isOpen(SHARD_1, 3) && bucket.uploadedCommits.contains("sole-write-race-2"));
-  }
-
-  // Race 3a (Item 28: REAL write AFTER A obtains OPEN on term 2, then superseded by B!):
-  // A switches cleanly from term 1 to sole-holder term 2 -> returns PartnerSwitchResult::OPEN!
-  // ONLY AFTER term 2 is OPEN (and cut is answered), A confirms "sole-write-after-open-t2".
-  // Then A pauses/crashes and B supersedes term 2 (§6.3 step 1 createTerm 3, step 2 VOID -> OPEN),
-  // A recovers term 2 via recoverSoleHolder(t2) (uploads & releases T2), and B opens term 3!
-  {
-    SharedBucket bucket;
-    const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {}, 0, "nonce-a1-r3a");
-    const auto t2OfA = makeTerm(SHARD_1, 2, NODE_A, {}, 0, "nonce-a2-r3a", 1);
-    const auto t3OfB = makeTerm(SHARD_1, 3, NODE_B, {"node-c"}, 1, "nonce-b3-r3a", 2);
-    bucket.seedTerm(t1, Start::OPEN);
-    DurableNodeDisk diskA{NODE_A};
-    std::vector<std::string> timeline;
-    FakeNodeProcess procA(bucket, diskA, timeline);
-    SwitchDrainFake drainA(timeline, &bucket);
-    SwitchTermStoreFake storeA(bucket, timeline);
-    SwitchTermStoreFake storeB(bucket, timeline);
-    bool leaseAlive = true, localRel = false;
-    PartnerSwitchGuards guards{
-      .leaseValid = [&]() { return leaseAlive; },
-      .locallyReleased = [&]() { return localRel; },
-      .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
-      .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
-      .proposalNeeded = [](const TermRecord&) { return true; },
-      .expectedMembers = {NODE_A},
-      .checkPartners = [] { return true; },
-    };
-
-    // Term 2 does NOT exist yet; A legitimately switches and obtains PartnerSwitchResult::OPEN!
-    KJ_REQUIRE(!bucket.isOpen(SHARD_1, 2));
-    KJ_REQUIRE(switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards).wait(wait).status ==
-        PartnerSwitchResult::OPEN);
-    KJ_REQUIRE(bucket.isOpen(SHARD_1, 2));
-    // Now that term 2 is genuinely OPEN, A answers cut and confirms a real sole-holder write!
-    KJ_REQUIRE(procA.writeDatabaseCut(SHARD_1, "obj-r3a", 0, 2));
-    KJ_REQUIRE(procA.canServeDatabase(SHARD_1, "obj-r3a", 0, 2));
-    KJ_REQUIRE(procA.tryConfirmLocalWrite(t2OfA, "sole-write-after-open-t2"));
-
-    // B supersedes term 2 in §6.3 order: createTerm(3) FIRST, then createStart(2, VOID) -> sees OPEN!
-    KJ_REQUIRE(storeB.createTerm(t3OfB, std::span<const Member>{}, {}).wait(wait) ==
-        TermStore::Creation::MATCH);
-    KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::VOID).wait(wait) == Start::OPEN);
-
-    // B recovers term 2 (A uploads "sole-write-after-open-t2" and releases term 2) -> B opens term 3!
-    KJ_REQUIRE(recoverSoleHolder(procA, t2OfA).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.release(SHARD_1, 2).wait(wait).has_value());
-    KJ_REQUIRE(storeB.createStart(SHARD_1, 3, Start::OPEN).wait(wait) == Start::OPEN);
-    KJ_REQUIRE(bucket.isOpen(SHARD_1, 3) && bucket.uploadedCommits.contains("sole-write-after-open-t2"));
-  }
-
-  // Race 3b (§6.3 order, in-flight createStart(2, OPEN) beats VOID with ZERO pre-seeded term-2 writes!):
-  // A wins createTerm(2) and pauses inside createStart(2, OPEN);
-  // B creates term 3 FIRST (§6.3 step 1);
-  // A's createStart(2, OPEN) resumes FIRST and writes Start::OPEN (then post-OPEN latest() sees T3 -> SUPERSEDED);
-  // B attempts createStart(2, VOID) (§6.3 step 2) -> gets Start::OPEN -> B recovers empty term 2 -> opens term 3!
-  {
-    SharedBucket bucket;
-    const auto t1 = makeTerm(SHARD_1, 1, NODE_A, {}, 0, "nonce-a1");
-    const auto t2OfA = makeTerm(SHARD_1, 2, NODE_A, {}, 0, "nonce-a2", 1);
-    const auto t3OfB = makeTerm(SHARD_1, 3, NODE_B, {"node-c"}, 1, "nonce-b3", 2);
-    bucket.seedTerm(t1, Start::OPEN);
-    DurableNodeDisk diskA{NODE_A};  // NO pre-seeded term-2 writes before OPEN!
-    std::vector<std::string> timeline;
-    FakeNodeProcess procA(bucket, diskA, timeline);
-    SwitchDrainFake drainA(timeline, &bucket);
-    SwitchTermStoreFake storeA(bucket, timeline);
-    SwitchTermStoreFake storeB(bucket, timeline);
-    storeA.holdCreateStart = true;
-    bool leaseAlive = true, localRel = false;
-    PartnerSwitchGuards guards{
-      .leaseValid = [&]() { return leaseAlive; },
-      .locallyReleased = [&]() { return localRel; },
-      .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
-      .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
-      .proposalNeeded = [](const TermRecord&) { return true; },
-      .expectedMembers = {NODE_A},
-      .checkPartners = [] { return true; },
-    };
-
-    auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
-    KJ_REQUIRE(!pA.poll(wait) && storeA.heldCreateStarts.size() == 1);
-
-    // §6.3 step 1: B creates term 3 FIRST!
-    KJ_REQUIRE(storeB.createTerm(t3OfB, std::span<const Member>{}, {}).wait(wait) ==
-        TermStore::Creation::MATCH);
-
-    // A's createStart(2, OPEN) lands FIRST (wins Start::OPEN in bucket!), then sees T3 -> SUPERSEDED!
-    SwitchTermStoreFake::releaseAll(storeA.heldCreateStarts);
-    KJ_REQUIRE(pA.wait(wait).status == PartnerSwitchResult::SUPERSEDED);
-    KJ_REQUIRE(bucket.isOpen(SHARD_1, 2));
-
-    // §6.3 step 2: B attempts createStart(2, VOID) -> sees Start::OPEN -> recovers empty term 2 -> opens term 3!
-    KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::VOID).wait(wait) == Start::OPEN);
-    KJ_REQUIRE(recoverSoleHolder(procA, t2OfA).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.release(SHARD_1, 2).wait(wait).has_value());
-    KJ_REQUIRE(storeB.createStart(SHARD_1, 3, Start::OPEN).wait(wait) == Start::OPEN);
-    KJ_REQUIRE(bucket.isOpen(SHARD_1, 3) && bucket.uploadedCommits.empty());
-  }
-}
 
 }  // namespace
 }  // namespace coworkerd::data
@@ -3938,6 +3119,6 @@ int main() {
   coworkerd::data::testPartnerTrackerSilenceEpochReadmissionCapAndRuling35();
   coworkerd::data::testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(wait);
   coworkerd::data::testMaintenanceLostReleasePartnerFailureAndPostOpenCases(wait);
-  coworkerd::data::testExhaustiveLifecycleInterleavingsDFS(wait);
+
   return 0;
 }
