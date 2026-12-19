@@ -181,6 +181,7 @@ export class Cluster {
       '-f', join(this.productRoot, 'docker/docker-compose.yml'),
       ...(this.launcherSandbox ? ['-f', join(this.productRoot, 'docker/docker-compose.sandbox.yml')] : []),
       ...[this.composeOverlay].flat().filter(Boolean).flatMap(file => ['-f', file]),
+      ...(this.firstCase ? ['-f', join(root, 'tests/cluster/bucket-census.yml')] : []),
       '-f', this.override, ...args,
     ];
   }
@@ -197,7 +198,7 @@ export class Cluster {
     return startStoppedStorage({
       compose: (args, opts) => this.composeWithOutput(args, opts),
       command: (program, args, opts) => this.commandWithOutput(program, args, opts),
-    }, options);
+    }, this.firstCase ? { probeService: 'census', storageHost: 'store', ...options } : options);
   }
 
   async prepareImage() {
@@ -236,6 +237,10 @@ export class Cluster {
     await this.command('docker', ['build', '--tag', this.image, '-f', join(context, 'docker/Dockerfile'), context], { timeout: 240000 });
   }
 
+  census(name) {
+    return this.compose(['exec', '-T', 'census', 'node', '/storage/census.mjs', name], { maxBuffer: 64 * 1024 * 1024 });
+  }
+
   async start() {
     if (this.objectDrainGate) await mkdir(this.objectDrainGate, { mode: 0o755 });
     if (this.peerAckGate) await mkdir(this.peerAckGate, { mode: 0o755 });
@@ -250,6 +255,7 @@ export class Cluster {
     if (this.ordinaryJoinGate) await mkdir(this.ordinaryJoinGate, { mode: 0o755 });
     if (this.daemonSampleDirectory) await mkdir(this.daemonSampleDirectory, { mode: 0o755 });
     const overrides = {};
+    if (this.firstCase) overrides.census = { environment: { FIRST_CASE: this.firstCase } };
     const extraNode = this.nodes[3];
     if (extraNode) {
       overrides.secrets = { environment: { COWORKERD_NODE_IDS: this.nodes.join(',') } };

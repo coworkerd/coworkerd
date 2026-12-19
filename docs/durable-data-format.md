@@ -48,25 +48,19 @@ children's names cannot select databases under the new parent.
 
 **Object keys**
 
-```
-do/<namespace>/
-  shards/<shard>/epochs/<term>             ownership: whoever creates the next term owns the shard.
-                                           Content: this term's owner, its partners and its confirmation count
-  shards/<shard>/epochs/<term>.start       this term was opened, or voided; created once (6.1)
-  shards/<shard>/epochs/<term>.released    the owner of this term gave it up after meeting the obligations of section 6.1
-  shards/<shard>/owner                     a hint to the latest term and its owner; overwritten; never decides
-  shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>    an alarm hint of the object (section 11)
-  objects/<object>/facets/<db>             registry of the object's databases: one entry per facet database,
-                                           created once. Content: the parent database's number and the facet's name
-  objects/<object>/facets/<db>.delete-<generation>-<term>    this term's request to delete the facet
-  objects/<object>/facets/<db>.deleted     permanent decision to delete this database number
-  objects/<object>/<db>/
-      snapshot-<end>-<generation>-<term>.ltx          the whole database up to commit <end>
-      log1-<start>-<end>-<generation>-<term>.ltx      a merged log
-      log0-<start>-<end>-<generation>-<term>.ltx      a small log
-      cut-<start>-<generation>-<term>-<generation>-<term>
-                                                      a cut marker (6.5): where a term starts on this database,
-                                                      and the term of the cut marker before it (zeros: none)
+```bucket-keys
+do/<namespace>/shards/<shard>/epochs/<term>  Owner, partners and confirmation count for the term
+do/<namespace>/shards/<shard>/epochs/<term>.start  this term was opened, or voided; created once (6.1)
+do/<namespace>/shards/<shard>/epochs/<term>.released  the owner of this term gave it up after meeting the obligations of section 6.1
+do/<namespace>/shards/<shard>/owner  a hint to the latest term and its owner; overwritten; never decides
+do/<namespace>/shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>  an alarm hint of the object (section 11)
+do/<namespace>/objects/<object>/facets/<db>  One entry per facet with its parent number and name
+do/<namespace>/objects/<object>/facets/<db>.delete-<generation>-<term>  this term's request to delete the facet
+do/<namespace>/objects/<object>/facets/<db>.deleted  permanent decision to delete this database number
+do/<namespace>/objects/<object>/<db>/snapshot-<end>-<generation>-<term>.ltx  the whole database up to commit <end>
+do/<namespace>/objects/<object>/<db>/log1-<start>-<end>-<generation>-<term>.ltx  a merged log
+do/<namespace>/objects/<object>/<db>/log0-<start>-<end>-<generation>-<term>.ltx  a small log
+do/<namespace>/objects/<object>/<db>/cut-<start>-<generation>-<term>-<generation>-<term>  First commit of this term and previous cut term (zeros if none)
 ```
 
 - A namespace id is assigned at random, does not change when a class is renamed, and is never used again after the namespace is deleted.

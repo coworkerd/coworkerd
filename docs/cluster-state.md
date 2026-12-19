@@ -46,35 +46,43 @@ Stateless placement tolerates an inaccurate membership view because rerouting re
 
 ## 2. The layout and who writes it
 
+Probe times (Unix milliseconds), process ids and round numbers are unpadded decimal.
+The two epochs in an alarm locator are the membership epoch and the shard epoch, both
+20 decimal digits. Its presence id is 32 lowercase hexadecimal digits.
+
+<!-- bucket-keys -->
+
 | Key | Content | Written by |
 | --- | --- | --- |
 | `cluster/bucket`, `cluster/features/<feature>` | Bucket identity, format and registered features ([bucket format §11](bucket-format.md#11-the-marker-the-cluster-id-features)) | The setup tool creates the marker once. Feature registration requires a compatible membership |
-| `tenant-ids/`, `hostnames/`, `namespaces/`, `cluster/changes/` | Registrations, hostname claims, namespace owners and change hints ([bucket format §4](bucket-format.md#4-layout)) | The control plane and the operations tool |
-| `credentials/<tenant id>/<key id>` and its `.revoked` mark | One credential and its independent revocation | The control plane |
-| `tenants/<tenant>/manifest/<rev>`, `tenants/<tenant>/current` | The tenant's manifest -- its record (state, quotas, hostnames, default limits, deletion progress), its generation, and for each Worker the active version with its definition hash and limits, the versions, the routes, sealed secrets, class namespaces and tenant databases -- and its hint | The control plane, and the operations tool (its default tenant, or the tenant its `--tenant` names) |
-| `tenants/<tenant id>/definitions/<definitionHash>` | A version definition, created once. An existing key must hold the same bytes | The control plane and the operations tool |
-| `cluster/cleanup/<due>-<random>` | The objects a deletion's cleanup left for later -- younger than `control.cleanupGraceMs`, or whose references could not be read -- and when they are due (`<due>`: Unix milliseconds, 20 digits) | The control plane and the operations tool; the control plane's sweep removes each once due (section 8) |
-| `tenants/<tenant id>/packages/<hash>`, `tenants/<tenant id>/modules/<hash>` | Package directories, module bytes and static assets (section 6) | The control plane and the operations tool |
-| `members/<nodeId>/epochs/<epoch>` | An epoch's registration, created only if absent | That node |
-| `members/<nodeId>/<epoch>` | The epoch's heartbeat: the node's id, epoch, advertised address, start time, state (`active` or `draining`), the process's instance and the time written | That node |
-| `members/<nodeId>/<epoch>.draining` | The epoch's drain marker | That node |
-| `members/<nodeId>/<epoch>.suspects` | The suspects this node identified (section 9) | That node |
-| `members/<nodeId>/<epoch>.summary` | Bounded node state summary (version, deployment progress, drain state, deployment counts, processes, configuration, sandbox, rotation; no per-tenant maps), written on change and refreshed every 30 s | That node |
-| `members/<nodeId>/probe/` | The node's startup measurement of create-if-absent, removed afterwards | That node |
+| `tenant-ids/<tenant>`, `tenant-ids/<tenant>.deleted`, `hostnames/<hostname>/<sequence>`, `hostnames/<hostname>/current`, `namespaces/<namespace>`, `namespaces/<namespace>.deleted`, `cluster/changes/<writer>/<sequence>` | Registrations, hostname claims, namespace owners and change hints ([bucket format §4](bucket-format.md#4-layout)) | The control plane and the operations tool |
+| `credentials/<tenant>/<key>`, `credentials/<tenant>/<key>.revoked` | One credential and its independent revocation | The control plane |
+| `tenants/<tenant>/manifest/<revision>`, `tenants/<tenant>/current` | The tenant's manifest -- its record (state, quotas, hostnames, default limits, deletion progress), its generation, and for each Worker the active version with its definition hash and limits, the versions, the routes, sealed secrets, class namespaces and tenant databases -- and its hint | The control plane, and the operations tool (its default tenant, or the tenant its `--tenant` names) |
+| `tenants/<tenant>/definitions/<hash>` | A version definition, created once. An existing key must hold the same bytes | The control plane and the operations tool |
+| `cluster/cleanup/<due:20 decimal>-<random:12>` | The objects a deletion's cleanup left for later -- younger than `control.cleanupGraceMs`, or whose references could not be read -- and when they are due (`<due>`: Unix milliseconds, 20 digits) | The control plane and the operations tool; the control plane's sweep removes each once due (section 8) |
+| `tenants/<tenant>/packages/<hash>`, `tenants/<tenant>/modules/<hash>` | Package directories, module bytes and static assets (section 6) | The control plane and the operations tool |
+| `members/<node>/epochs/<epoch>` | An epoch's registration, created only if absent | That node |
+| `members/<node>/<epoch>` | The epoch's heartbeat: the node's id, epoch, advertised address, start time, state (`active` or `draining`), the process's instance and the time written | That node |
+| `members/<node>/<epoch>.draining` | The epoch's drain marker | That node |
+| `members/<node>/<epoch>.suspects` | The suspects this node identified (section 9) | That node |
+| `members/<node>/<epoch>.summary` | Bounded node state summary (version, deployment progress, drain state, deployment counts, processes, configuration, sandbox, rotation; no per-tenant maps), written on change and refreshed every 30 s | That node |
+| `members/<node>/<epoch>.restarting-<backByUnixMs:20 decimal>` | End of protection for a planned restart | That node |
+| `members/<node>/probe/<run:12>-<round>` | The node's startup measurement of create-if-absent, removed afterwards | That node |
 | `members/control-plane-<id>` | A control plane's own addresses (`instance` and `addresses`), renewed every 10 s and removed on clean shutdown; single-segment so no node's `members/<nodeId>/` write policy covers it, while nodes read it in their existing listing of `members/` | That control plane (`deploy` identity) |
 | `do/<namespace>/shards/<shard>/epochs/<term>` | Immutable owner and membership epoch, partners and confirmation count | The winner of a conditional create |
-| `…/epochs/<term>.start` | Immutable decision to open or void that term | The owner opening its term or a successor closing an undecided term |
-| `…/epochs/<term>.released` | Release after settlement | The recorded owner |
+| `do/<namespace>/shards/<shard>/epochs/<term>.start` | Immutable decision to open or void that term | The owner opening its term or a successor closing an undecided term |
+| `do/<namespace>/shards/<shard>/epochs/<term>.released` | Release after settlement | The recorded owner |
 | `do/<namespace>/shards/<shard>/owner` | Hint to locate the latest term | A node resolving the shard |
 | `do/<namespace>/shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
-| `alarm-wake/by-owner/<nodeId>/<nodeEpoch>/<namespace>/<shard>/<shardEpoch>/<presence>` | Empty locator for discovery, present before the term opens even on a shard with no alarms | The opening owner |
+| `alarm-wake/by-owner/<node>/<epoch>/<namespace>/<shard>/<epoch>/<presence:32>` | Empty locator for discovery, present before the term opens even on a shard with no alarms | The opening owner |
 | `do/<namespace>/objects/<object>/facets/<db>` | Permanent number, parent and exact name. Deletion adds a term-specific request and then a permanent `.deleted` mark | The shard owner |
-| `do/<namespace>/objects/<object>/<db>/` | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts, logs and snapshots. Partners can publish small logs. Restore writes a new target |
+| [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts, logs and snapshots. Partners can publish small logs. Restore writes a new target |
 | `nodes/<node>/durable-usage` | What that node's Durable Objects of each tenant hold, as it last published them (the `durableObjectBytes` quota, section 12) | The node itself |
 | `nodes/<node>/usage/<hour>` | Frozen legacy node totals for one UTC hour (section 9) | Earlier node writer |
 | `nodes/<node>/usage-rows/<tenant>/<hour>/<revision>` | Absolute counts for one tenant on that node | That node under the writer fence |
 | `nodes/<node>/usage-proof/<tenant>/<hour>`, `nodes/<node>/usage-retention/<hour>` | Independent proof of acknowledged legacy totals and the first retained hour ([bucket format §12](bucket-format.md#12-what-nodes-write-about-themselves)) | A writer holding the node fence |
-| `check/` | `coworkerd check storage` creates and removes temporary probes. Its signed content probe uses the tenant module layout in [bucket format §4](bucket-format.md#4-layout). With a node identity it also checks and removes a key below each of `members/<nodeId>/probe/` and `nodes/<nodeId>/` | The storage check with the deploy identity and the configured node identity |
+| `check/storage-<time>-<pid>/create`, `check/storage-<time>-<pid>/concurrent-<run:12>-<round>` | Temporary conditional creates. The signed content check uses the tenant module layout in [bucket format §4](bucket-format.md#4-layout). | The storage check with the deploy identity |
+| `members/<node>/probe/check-<time>-<pid>`, `nodes/<node>/check-<time>-<pid>`, `alarm-wake/by-owner/<node>/check-<time>-<pid>` | Temporary policy checks | The storage check with the configured node identity |
 
 Tenant revisions and membership epochs in their own keys use 20 decimal digits. Shard term numbers use 16 lowercase hexadecimal digits. A database number uses eight lowercase hexadecimal digits. A sequence of revisions is created only if absent, `rev + 1` after the last; its hint `current` holds `{"rev":n}` and only says which revision is current. A reader always reads the revision a hint names, and lists the sequence for its largest revision when the hint is missing or behind what the reader already knows. Each revision object, the cluster's marker included, names its writer: the writing process's instance, the time and a random value of that write. The control plane keeps the latest 20 revisions of each sequence and removes older ones.
 
