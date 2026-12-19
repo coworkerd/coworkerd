@@ -642,9 +642,11 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     auto target = remote->dataPeer("peer").value();
     KJ_REQUIRE(target.registration.clusterId == cluster && target.registration.known.contains("fixture"));
     finish.afterLocal = [](const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
+    // Generation 3 sends only the term to finish. Ask about the missing
+    // second term, including on retries where the first already ended.
     auto wrong = next;
     wrong.number = 3;
-    auto call = std::make_shared<const FinishTransfer>(FinishTransfer{wrong, target, previous, {}, {}});
+    auto call = std::make_shared<const FinishTransfer>(FinishTransfer{wrong, target, nextTerm, {}, {}});
     auto refused = kj::runCatchingExceptions([&] { remote->finishPage(call).wait(wait); });
     KJ_REQUIRE(refused != kj::none && !pins && terms.latest(shard).wait(wait) != next);
     if (!retry) {
