@@ -95,8 +95,8 @@ The `CI` workflow runs on pushes to `main` and, for a pull request, when a run i
 and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
 the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md). The shards start when
 a build job of their own has uploaded the daemons; they do not wait for the unit tests.
-A pull request that changes only documents (`docs/` and `*.md`; `docs/guide/compat.md` counts as code, because a
-cluster case compares it with the product) runs a document check instead of the builds and the cluster, and the
+A pull request that changes only documents (`docs/` and `*.md`, except for `docs/guide/compat.md`,
+`docs/bucket-format.md`, `docs/cluster-state.md` and `docs/durable-data-format.md`, which the cluster checks) runs a document check instead of the builds and the cluster, and the
 required check passes on that.
 A pull request that changes only modules of 0.7 that nothing calls yet (files below `node/data/`, `common/state/`,
 `apiserver/state/` and `node/catalog/`, with or without documents) runs the builds and the unit tests and skips the

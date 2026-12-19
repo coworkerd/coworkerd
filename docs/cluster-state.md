@@ -48,7 +48,10 @@ Stateless placement tolerates an inaccurate membership view because rerouting re
 
 The [bucket layout](bucket-format.md#4-layout) defines fixed widths. A probe timestamp
 under `check/` or `members/` uses 16 lowercase hexadecimal digits of Unix milliseconds.
-The pid and round are unpadded decimal numbers.
+Process ids and round numbers use unpadded decimal digits. The alarm policy check
+uses an unpadded decimal timestamp. The two epochs in an alarm locator are the
+membership epoch and the shard epoch, both 20 decimal digits. Its presence id is
+32 lowercase hexadecimal digits.
 
 <!-- bucket-keys -->
 

@@ -853,26 +853,7 @@ bool DurableLog::Catalog::active(const std::string& namespaceId) const {
 }
 
 void DurableLog::setCatalog(Catalog applied) {
-  auto before = std::exchange(catalog, std::move(applied));
-  if (before.namespaces && catalog.namespaces && before.namespaces != catalog.namespaces)
-    tasks.add(forgetNamespaces(std::move(before.namespaces)));
-}
-
-// Drops what was learned of the shards of every namespace that was in the catalog and is not in it any more. One that
-// never was is newer than the catalog.
-kj::Promise<void> DurableLog::forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before) {
-  StartupSlice budget;
-  for (const auto& [namespaceId, owner] : *before) {
-    if (!namespaceRegistered(namespaceId)) {
-      learnedShardEpochs.erase(learnedShardEpochs.lower_bound({namespaceId, 0}),
-          learnedShardEpochs.upper_bound({namespaceId, UINT32_MAX}));
-    }
-    if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
-  }
-}
-
-bool DurableLog::namespaceRegistered(const std::string& namespaceId) const {
-  return catalog.namespaces && catalog.namespaces->contains(namespaceId);
+  catalog = std::move(applied);
 }
 
 uint64_t DurableLog::Catalog::quotaBytes(const std::string& tenant) const {
@@ -971,25 +952,10 @@ bool DurableLog::ownerFenced(const std::string& namespaceId, uint32_t shard, uin
   return epoch && found != ownerFenceThrough.end() && epoch <= found->second;
 }
 
-uint64_t DurableLog::knownEpoch(const std::string& namespaceId, uint32_t shard) const {
-  const std::pair key{namespaceId, shard};
-  const auto learned = learnedShardEpochs.find(key);
-  const auto fence = ownerFenceThrough.find(key);
-  return std::max(learned == learnedShardEpochs.end() ? 0 : learned->second,
-      fence == ownerFenceThrough.end() ? 0 : fence->second + 1);
-}
-
 void DurableLog::guardRoot(ObjectResponse accepted, std::function<void()> changed) {
   if (!enabled()) return;
   rootGuard = kj::heap<DurableRootGuard>(*store, timer, std::move(accepted));
   rootGuard->onFence = [changed = std::move(changed)](std::string) { changed(); };
-}
-
-void DurableLog::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-    std::shared_ptr<const ObjectResponse>) {
-  const std::pair key{namespaceId, shard};
-  auto& known = learnedShardEpochs[key];
-  known = std::max(known, shardEpoch);
 }
 
 void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,

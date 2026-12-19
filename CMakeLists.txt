@@ -152,8 +152,6 @@ add_library(coworkerd-node OBJECT
   node/durable-transaction.c++
   node/durable-log-peers.c++
   node/durable-log-port.c++
-  node/alarm-publication.c++
-  node/alarm-discovery.c++
   node/alarm-schedule.c++
   node/root-objects.c++
   node/platform-definition.c++
@@ -238,8 +236,6 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/durable-transaction.c++
   node/durable-log-peers.c++
   node/durable-log-port.c++
-  node/alarm-publication.c++
-  node/alarm-discovery.c++
   node/alarm-schedule.c++
   node/root-objects.c++
   node/durable-shards.c++
@@ -347,7 +343,6 @@ add_test(NAME durable-websocket-upload-metadata COMMAND coworkerd-durable-channe
 add_test(NAME durable-websocket-delivery COMMAND coworkerd-durable-channel-test websocket-delivery)
 add_test(NAME durable-websocket-upload-budget COMMAND coworkerd-durable-channel-test websocket-upload-budget)
 add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test threaded-alarms)
-add_test(NAME durable-alarm-hooks COMMAND coworkerd-durable-channel-test alarm-hooks)
 add_test(NAME durable-shard-leaves COMMAND coworkerd-durable-channel-test shard-leaves)
 add_test(NAME durable-epoch-command COMMAND coworkerd-durable-channel-test epoch-command)
 add_test(NAME durable-bounded-stop COMMAND coworkerd-durable-channel-test bounded-stop)

@@ -13,6 +13,9 @@ import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
+import { bucketCensus, readPatterns } from './bucket-census.mjs';
+import { listPages, recorder } from './storage/census.mjs';
+import { createServer } from 'node:http';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
 import { waitForTrialSession } from './websocket-resource-admission.mjs';
@@ -24,7 +27,13 @@ const twoPeers = prefix + 'two-peers';
 const homePeer = prefix + 'home-peer';
 const nodes = ['node-1', 'node-2', 'node-3'];
 
-beforeEach(t => { t.mock.method(console, 'log', () => {}); });
+// The shard partition test calls main thousands of times. A method mock
+// retains the arguments and stack of every log call until the test ends.
+beforeEach(t => {
+  const log = console.log;
+  console.log = () => {};
+  t.after(() => { console.log = log; });
+});
 
 test('cluster startup waits for a partner to list the owner before the first case', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'cluster-membership-'));
@@ -781,4 +790,123 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
   frames.refused = Number.MAX_SAFE_INTEGER;
   const check = await frameReservationCheck(cluster);
   await check();
+});
+
+test('the census checks temporary keys, keeps every writer and only reports gaps', () => {
+  const census = bucketCensus();
+  const probes = [
+    'nodes/node-1/probe/abcd12345678-0',
+    'members/node-1/probe/check-000001a292d65f06-20',
+    'check/storage-000001a292d65f06-20/create',
+    'check/storage-000001a292d65f06-20/concurrent-abcd12345678-19',
+  ];
+  const alarm = 'alarm-wake/by-owner/node-1/check-1797700366086-20';
+  const writes = probes.map(key => [key, ['setup']]);
+  writes.push([alarm, ['case-a']]);
+  census.record({ writes, final: [] }, ['setup', 'case-a']);
+  census.record({ writes: [['cluster/bucket', ['case-b']]], final: ['cluster/bucket'] }, ['case-b']);
+  const gaps = census.report();
+  assert.ok(gaps.includes('members/tool-<id>'));
+  assert.ok(!gaps.includes('cluster/bucket'));
+  assert.ok(!gaps.includes('nodes/<node>/probe/<run:12>-<round>'));
+  assert.ok(!gaps.includes('members/<node>/probe/check-<time:16>-<pid>'));
+  assert.ok(!gaps.includes('alarm-wake/by-owner/<node>/check-<time>-<pid>'));
+  assert.equal(gaps.length, new Set(gaps).size);
+
+  census.record({ writes: [['stray/tmp', ['case-a', 'case-b']]], final: ['stray/final'] }, ['case-a', 'case-b']);
+  assert.throws(() => census.report(), error => {
+    assert.match(error.message, /undocumented key "stray\/tmp" written by case-a, case-b/);
+    assert.match(error.message, /unrecorded final key "stray\/final" in case-a, case-b/);
+    return true;
+  });
+});
+
+test('the control layouts exclude retired names and the old counter width', () => {
+  const census = bucketCensus();
+  const old = [
+    'members/node-1/probe/abcd12345678-0', 'nodes/node-1/check-1797700366086-20',
+    'tenants/acme/current', 'tenants/acme/manifest/00000000000000000001',
+    'nodes/node-1/usage/2026-01-02T03', 'nodes/node-1/usage-proof/acme/2026-01-02T03',
+  ];
+  census.record({ writes: old.map(key => [key, ['setup']]), final: [] }, ['setup']);
+  assert.throws(() => census.report(), error => old.every(key =>
+    error.message.includes('undocumented key "' + key + '" written by setup')));
+});
+
+test('the layouts supply complete keys and exact field spellings', () => {
+  const patterns = readPatterns([
+    '```bucket-keys', 'example/<tenant>/<epoch:10 decimal>/<term:8>.end  new key', '```',
+    '<!-- bucket-keys -->', '', '| Key | Content |', '| --- | --- |', '| `other/<hour>`, `fixed` | ignored `note` |',
+  ].join('\n'));
+  const census = bucketCensus(patterns);
+  const key = 'example/ab-2/0000000007/abcdef00.end';
+  const record = key => census.record({ writes: [[key, ['unit']]], final: [key] }, ['unit']);
+  record(key);
+  record('other/2026-01-02T03');
+  assert.deepEqual(census.report(), ['fixed']);
+  for (const bad of [key + '/extra', key.replace('.end', 'Xend'), key.toUpperCase(),
+    key.replace('abcdef', 'ABCDEF'), key.replace('0000000007', '7'), 'other/2026-01-02T24']) record(bad);
+  assert.throws(() => census.report(), error => error.message.split('undocumented key').length === 7);
+  assert.throws(() => bucketCensus(['test/<typo>']), /unknown field/);
+  assert.throws(() => readPatterns('ordinary prose'), /missing bucket-keys/);
+});
+
+test('overlapping writes keep their original case and multipart counts only on success', { timeout: 5000 }, async t => {
+  const held = Promise.withResolvers();
+  const origin = createServer((request, response) => {
+    request.resume();
+    if (request.url.endsWith('?slow')) return held.resolve(response);
+    if (request.url.endsWith('?lost')) response.statusCode = 412;
+    response.end(request.url.includes('good') ? '<CompleteMultipartUploadResult></CompleteMultipartUploadResult>' :
+      '<Error>conflict</Error>');
+  });
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  const capture = recorder('before', { host: '127.0.0.1', port: origin.address().port });
+  t.after(() => { capture.relay.close(); origin.close(); });
+  await new Promise(resolve => capture.relay.listen(0, '127.0.0.1', resolve));
+  const send = async (path, method = 'PUT') =>
+    (await fetch(`http://127.0.0.1:${capture.relay.address().port}/coworkerd/${path}`, { method })).text();
+  const first = send('same%2Fkey?slow');
+  const reply = await held.promise;
+  capture.select('after');
+  await Promise.all([send('same/key'), send('conflict?lost'), send('pending?uploads', 'POST'),
+    send('part?partNumber=1&uploadId=one'), send('bad?uploadId=one', 'POST'),
+    send('good?uploadId=two', 'POST'), send('deleted', 'DELETE')]);
+  reply.end();
+  await first;
+  const entries = new Map(await capture.finish());
+  assert.deepEqual([...entries.keys()].sort(), ['good', 'same/key']);
+  assert.deepEqual(entries.get('same/key').sort(), ['after', 'before']);
+  assert.deepEqual(entries.get('good'), ['after']);
+});
+
+test('the final listing follows every page and rejects an incomplete scan', async () => {
+  const first = '<Key>one</Key><IsTruncated>true</IsTruncated>';
+  const next = first + '<NextContinuationToken>t&amp;1</NextContinuationToken>';
+  assert.deepEqual(await listPages(async query => {
+    if (!query['continuation-token']) return next;
+    assert.equal(query['continuation-token'], 't&1');
+    return '<Key>two</Key><IsTruncated>false</IsTruncated>';
+  }), ['one', 'two']);
+  for (const page of [first, next]) {
+    await assert.rejects(listPages(async () => page), /missing or repeated continuation token/);
+  }
+});
+
+test('a shared project switches writers before the case and checks before cleanup', async t => {
+  const events = [];
+  t.mock.method(Cluster.prototype, 'start', async function () { events.push(this.firstCase); });
+  t.mock.method(Cluster.prototype, 'reportMemory', async () => {});
+  t.mock.method(Cluster.prototype, 'compose', async args => {
+    if (args[0] === 'stop') return events.push('stop');
+    assert.deepEqual(args.slice(0, 5), ['exec', '-T', 'census', 'node', '/storage/census.mjs']);
+    events.push(args.at(-1));
+    return JSON.stringify({ writes: [['removed', ['second']]], final: [] });
+  });
+  const visit = async () => events.push('visit');
+  const census = bucketCensus(['known']);
+  assert.equal(await runSuite([['first', visit], ['second', visit]], 'kernel', new AbortController().signal,
+    {}, false, census), 0);
+  assert.deepEqual(events, ['first', 'visit', 'second', 'visit', 'stop', 'finish']);
+  assert.throws(() => census.report(), /undocumented key "removed" written by second/);
 });

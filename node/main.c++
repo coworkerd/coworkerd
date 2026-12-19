@@ -9548,10 +9548,7 @@ public:
                 request.remoteOpen(route.nodeId, makeInvocation(), route.address, deadline, *version), controlOpen)
           : co_await controlOpen();
       if (!result.failure) {
-        if (!designated) shards.confirmed(request.target.namespaceId, request.target.shard, route.epoch);
         shards.forwarded(designated, "accepted");
-        if (route.source == "restart-forward") shards.restartForwardAccepted(
-            request.target.namespaceId, request.target.shard, route.nodeId, route.nodeEpoch);
         // The owner writes the request's own line, with its answer.
         log(line, request.target, nullptr, 0, "", started);
         co_return BindingDispatch::Dispatched{kj::mv(result.dispatcher)};
@@ -9563,9 +9560,8 @@ public:
       server.observeLocalRefusal(failure, "durableObject");
       log(line, request.target, nullptr, failure.status, failure.code, started);
       line.attempt = attempt + 1;
-      shards.refusedBy(request.target.namespaceId, request.target.shard, failure.code);
       const auto previous = route;
-      route = co_await shards.route(request.target.namespaceId, request.target.shard, true, route.nodeId, designated);
+      route = co_await shards.route(request.target.namespaceId, request.target.shard);
       // Refresh ownership once, but do not spend a second peer timeout on the same unavailable owner instance.
       // A new owner or epoch can still take the request, since no event has been sent.
       if (failure.code == "PEER_UNAVAILABLE" && route.kind == coworkerd::ShardRoute::Kind::FORWARD &&
@@ -9735,7 +9731,7 @@ public:
     if (request.target.shard != shard)
       co_return refused(server.refusal("DO_SHARD_EPOCH_MISMATCH", "the request names shard " + std::to_string(shard) +
           " of the object, which this node counts in shard " + std::to_string(request.target.shard), 409));
-    auto pendingRoute = shards.accept(request.target.namespaceId, shard, expectedEpoch, from).fork();
+    auto pendingRoute = shards.accept(request.target.namespaceId, shard, expectedEpoch).fork();
     // A restart can be reclaiming this shard for the proactive healer. Keep
     // immediate route refusals in open(), but do not spend its two-second RPC
     // budget waiting for a slow epoch create. The accepted capability starts
@@ -14412,10 +14408,8 @@ private:
     }
   }
 
-  // The Durable Object shards this node holds go as soon as their objects are quiet, while the rest of the drain goes on:
-  // new requests to them are refused (DO_OWNER_DRAINING) and their WebSocket connections were told to go away (1001) at the
-  // announcement; the requests in flight finish, within the drain's period; the durable processes close, every object's
-  // facet with them; then a release marker beside each shard's epoch lets the next owner take it at once.
+  // Let in-flight object requests finish within the drain period, then
+  // close the durable processes before handing over registered shards.
   kj::Promise<void> releaseShards() {
     const double deadline = startedAt + timeoutMs;
     try {
@@ -15897,10 +15891,10 @@ int run(Launch launch) {
       // The log's own sessions with its peers, on its loop (node/durable-log-peers.h).
       {&peerAuth, peerCapabilities, runtime.invocationSocketBudget()});
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
-  coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
+  coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId,
       server.placementConfig().durableLog, logPort.enabled()}, server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
-      {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
+      [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
   kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
   if (logPort.enabled()) {
     KJ_REQUIRE(deployment && admission && departure && departure->recovered(),
@@ -15918,10 +15912,6 @@ int run(Launch launch) {
   }
   if (!runtime.durableProcesses() && membership->view().backend == "objectStore")
     shards.useReadOnlyRoutes(binding->checked().format);
-  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-      std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
-    logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
-  });
   logPort.listen({
       .leaseEnded = [&membership](uint64_t epoch) { membership->leaseEnded(epoch); },
       .shardLost = [&shards](const std::string& namespaceId, uint32_t shard, uint64_t through) {
@@ -15959,17 +15949,8 @@ int run(Launch launch) {
     if (lost) loseShards();
     else logPort.leaseSettled();
   });
-  // A shard taken: the alarms its objects had scheduled are read from their hints, so the node that lost it does not
-  // take its objects' alarms with it (node/alarm-schedule.h).
-  shards.onShardTaken([&alarmSchedule, &server, &deployment](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-                          const std::string& reason) {
-    if (deployment) {
-      alarmSchedule.shardTaken(namespaceId, shard, shardEpoch,
-          deployment->catalog().dispatch().loadedTenant(namespaceId).value_or(""));
-    } else {
-      auto owner = server.namespaceOwner(namespaceId);
-      alarmSchedule.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
-    }
+  shards.onShardTaken([&alarmSchedule](const std::string& ns, uint32_t shard, uint64_t term) {
+    alarmSchedule.shardTaken(ns, shard, term);
   });
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable,
       timer, deployment ? &deployment->catalog() : nullptr, stackDirectory);
@@ -15987,18 +15968,6 @@ int run(Launch launch) {
     return deliverDurableSocket(prepareDurableSocket(durable, server, std::move(frame), socketOpen),
         httpOverCapnpFactory, *headerTable, kj::mv(upload));
   });
-  alarmSchedule.setAlarmTakeoverHook([&shards, &server](std::string ns, uint32_t shard, uint32_t waited) {
-    const auto owner = server.namespaceOwner(ns);
-    if (!owner || !owner->active() || shard >= owner->shards) return kj::Promise<coworkerd::ShardRoute>(
-        coworkerd::ShardRoute::refuse(503, "DO_UNAVAILABLE", "the alarm namespace is not active"));
-    return shards.background(std::move(ns), shard, waited);
-  }, [&server](const std::string& ns) {
-    const auto owner = server.namespaceOwner(ns);return owner ? owner->tenant : ns;
-  }, [&shards](const std::string& ns, uint32_t shard, const std::string& exclude) {
-    return shards.backgroundRank(ns, shard, exclude);
-  }, [&server](const std::string& ns, uint32_t shard) {
-    const auto owner = server.namespaceOwner(ns);return owner && owner->active() && shard < owner->shards;
-  }, [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
   // Firing an alarm is a request to the object, so it needs the dispatcher.
   alarmSchedule.setAlarmSchedulingHooks([&server, &deployment](const std::string& ns) {
     if (!deployment) return alarmNamespaceStatus(server, ns);
@@ -16203,7 +16172,6 @@ int run(Launch launch) {
 
   if (rootGuard) {
     rootGuard->onFence = [&drain](std::string reason) { drain.rootFormatChanged(std::move(reason)); };
-    shards.setRootGuard(*rootGuard);
     logPort.guardRoot(rootGuard->accepted());
   }
 
