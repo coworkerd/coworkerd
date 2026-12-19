@@ -33,52 +33,19 @@ uint64_t randomBelow(uint64_t bound) {
 }  // namespace
 
 AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& storeConfig, kj::Network& network,
-    kj::Timer& timerParam, const MembershipView& membershipParam, Hooks hooksParam)
+    kj::Timer& timerParam, const MembershipView& membershipParam, Held held)
     : settings(std::move(settingsParam)),
       timer(timerParam),
       membership(membershipParam),
-      hooks(std::move(hooksParam)) {
+      alarmHeld(std::move(held)) {
   if (const auto* v = std::getenv("COWORKERD_ALARM_THREAD_CPU_FOR_TEST")) measureAlarmCpu = std::string_view(v) == "1";
   if (settings.objectStore && !storeConfig.endpoint.empty()) {
     store.emplace(storeConfig, network, timer);
-    alarmPublication = std::make_unique<AlarmPublication>(*store, timer, this->settings.nodeId,
-        [this](const std::string& ns, uint32_t shard, uint64_t epoch, uint64_t memberEpoch) {
-          if (stopped || memberEpoch != nodeEpoch || membership.selfExpired || membership.identityTaken) return false;
-          if (epoch && alarmHeld && alarmHeld(ns, shard) != epoch) return false;
-          const auto known = hooks.knownShardEpoch ? hooks.knownShardEpoch(ns, shard) : 0;
-          return !epoch || !known || known == epoch;
-        },
-        [this](const std::string& ns, const std::string& object, uint32_t shard, uint64_t epoch,
-            const std::string& tenant, uint64_t at) {
-          adoptHint(ns, object, shard, epoch, tenant, at);
-        }, [this](const std::string& event, const std::string& fields) { log(event, fields); });
-    const auto pendingDirectory = this->settings.stackDirectory / "alarm-pending";
-    alarmPublication->setPendingDirectory(pendingDirectory);
-    alarmPublication->setReadBudget(alarmReads);
-    alarmDiscovery = std::make_unique<AlarmDiscovery>(AlarmDiscovery::Settings{this->settings.nodeId,
-        pendingDirectory, this->settings.config.alarmDiscoveryIntervalMs,
-        this->settings.config.alarmTakeoverConcurrency},
-        *store, timer, membership, alarmReads,
-        [this]() { return running && !stopped && alarmTake && alarmValid && nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses; },
-        [this](std::string ns, uint32_t shard, uint32_t waited) { return alarmTake(std::move(ns), shard, waited); },
-        [this](const std::string& ns) { return alarmTenant ? alarmTenant(ns) : ns; },
-        [this](const std::string& ns, uint32_t shard, const std::string& exclude) { return alarmRank ? alarmRank(ns, shard, exclude) : 0; },
-        [this](const std::string& ns, uint32_t shard) { return alarmValid(ns, shard); },
-        [this](const std::string& ns, uint32_t shard, uint64_t epoch) {
-          alarmPublication->ensureTake(ns, shard, epoch, alarmTenant ? alarmTenant(ns) : ns);
-        }, [this](const std::string& ns, uint32_t shard) { return alarmPublication->forgetPending(ns, shard); },
-        [this](const std::string& ns, uint32_t shard) { return alarmHeld ? alarmHeld(ns, shard) : uint64_t(0); },
-        [this](const std::string& ns, uint32_t shard, uint64_t epoch) { return alarmPublication->publicationState(ns, shard, epoch); },
-        [this](const std::string& ns, uint32_t shard, uint64_t epoch, bool adoptionOnly) { return alarmPublication->waitPublished(ns, shard, epoch, adoptionOnly); },
-        [this](const std::string& ns, uint32_t shard, uint64_t epoch) { return alarmPublication->hintsReady(ns, shard, epoch); },
-        [this](const std::string& ns, uint32_t shard, uint64_t epoch, const std::string& marker) { return alarmPublication->claimRetirement(ns, shard, epoch, marker); });
   }
 }
 
 void AlarmSchedule::useRegisteredAlarms(Discover discover, Scan scan) {
   KJ_REQUIRE(!running && !this->discover && discover && scan);
-  alarmDiscovery.reset();
-  alarmPublication.reset();
   this->discover = std::move(discover);
   this->scan = std::move(scan);
 }
@@ -144,13 +111,10 @@ void AlarmSchedule::adoptHint(const std::string& ns, const std::string& object, 
 
 AlarmSchedule::~AlarmSchedule() noexcept(false) {
   stopped = true;
-  alarmDiscovery.reset();
-  alarmPublication.reset();
 }
 
 void AlarmSchedule::setNodeEpoch(uint64_t epoch) {
   nodeEpoch = epoch;
-  if (alarmPublication) alarmPublication->setNodeEpoch(epoch);
 }
 
 void AlarmSchedule::taskFailed(kj::Exception&& error) {
@@ -175,7 +139,7 @@ kj::Promise<void> AlarmSchedule::run() {
 // object; the durable process reports every change and every open, and this node keeps the schedule. Firing is a
 // request to the object like any other -- only the node can make one, which is why the schedule is here and not in
 // the process: the object's class comes from the Worker version the node names, the CPU is topped up for the event,
-// the lease is renewed and the lines are kept. A hint beside the shard's epochs names each object's next alarm, so
+// the lease is renewed and the lines are kept. The data module publishes alarm hints, so
 // the node that takes the shard over knows which objects to wake; the object's own database then decides.
 void AlarmSchedule::alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs) {
   if (alarmHeld && alarmHeld(object.namespaceId, object.shard) != object.shardEpoch) return;
@@ -192,7 +156,6 @@ void AlarmSchedule::alarmReported(const ObjectIdentity& object, uint32_t facetId
     if (previous || had) {
       log("alarm-cleared", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId) +
               ",\"was\":" + std::to_string(previous));
-      writeAlarmHint(object.namespaceId, object.objectId, object.shard, 0, facetId, object.shardEpoch, object.tenant);
     }
     return;
   }
@@ -222,21 +185,11 @@ void AlarmSchedule::alarmReported(const ObjectIdentity& object, uint32_t facetId
     state.notBeforeMs = 0;
     log("alarm-set", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId) +
             ",\"atUnixMs\":" + std::to_string(atUnixMs));
-    writeAlarmHint(object.namespaceId, object.objectId, object.shard, atUnixMs, facetId, object.shardEpoch, object.tenant);
   }
   indexAlarm(key, state);
 }
 
-// Publication is auxiliary and never joins a storage confirmation. The latest desired state is coalesced.
-void AlarmSchedule::writeAlarmHint(std::string namespaceId, std::string objectId, uint32_t shard,
-    uint64_t atUnixMs, uint32_t facetId, uint64_t shardEpoch, std::string tenant) {
-  if (!enabled() || facetId != 0 || !alarmPublication) return;
-  alarmPublication->report(std::move(namespaceId), std::move(objectId), shard, shardEpoch, std::move(tenant), atUnixMs);
-}
-
-kj::Promise<void> AlarmSchedule::readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch,
-    std::string tenant) {
-  if (alarmPublication) alarmPublication->take(std::move(namespaceId), shard, shardEpoch, std::move(tenant));
+kj::Promise<void> AlarmSchedule::readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch) {
   while (scan && !stopped && alarmHeld && alarmHeld(namespaceId, shard) == shardEpoch) {
     try {
       co_await scan(namespaceId, shard, shardEpoch);
@@ -437,7 +390,7 @@ void AlarmSchedule::scheduleAlarmPump() {
   tasks.add(kj::evalLater([this]() { alarmPumpScheduled = false;pumpAlarmFires(); }));
 }
 void AlarmSchedule::pumpAlarmFires() {
-  AlarmCpuScope measured(*this);if (stopped || !hooks.fireAlarm) return;
+  AlarmCpuScope measured(*this);if (stopped || !dispatch) return;
   const auto wall = alarmWallMs();const auto now = alarmMonotonicMs();unsigned promoted = 0;
   while (promoted++ < 64 && !alarmDeadlines.empty() && std::get<0>(*alarmDeadlines.begin()) <= wall) {
     const auto row = *alarmDeadlines.begin();alarmDeadlines.erase(alarmDeadlines.begin());refreshAlarmBucket({std::get<1>(row), std::get<2>(row)});
@@ -540,7 +493,6 @@ kj::Promise<void> AlarmSchedule::alarmLoop() {
     co_await timer.afterDelay(200 * kj::MILLISECONDS);
     const auto started = monotonicTimeMs();const auto thread = measureCpu ? cpu() : 0;
     alarmLoopMaxLagMs = std::max(alarmLoopMaxLagMs, started - expected);
-    if (alarmPublication) alarmPublication->tick();
     pumpAlarmFires();
     const auto ns = uint64_t((monotonicTimeMs() - started) * 1000000);
     ++alarmTickSamples;++alarmTickUs[std::min<uint64_t>(1023, ns / 1000)];alarmTickMaxNs = std::max(alarmTickMaxNs, ns);
@@ -559,7 +511,7 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
   AlarmResult result;
   try {
     kj::Promise<AlarmResult> operation = nullptr;
-    { AlarmCpuScope measured(*this);++alarmAttempts;operation = hooks.fireAlarm(ask); }
+    { AlarmCpuScope measured(*this);++alarmAttempts;operation = dispatch(ask); }
     result = co_await kj::mv(operation);
   } catch (const kj::Exception& error) {
     result = AlarmResult{AlarmOutcome::UNAVAILABLE, 0, std::string(error.getDescription().cStr())};
@@ -619,14 +571,12 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
       state.fromHint = false;
       if (result.atUnixMs == 0) {
         eraseAlarm(key);
-        writeAlarmHint(ask.namespaceId, ask.objectId, ask.shard, 0, ask.facetId, ask.shardEpoch, ask.tenant);
       } else {
         state.atUnixMs = result.atUnixMs;
         state.dueObserved = false;
         state.retries = 0;
         state.clearing = false;
         state.notBeforeMs = 0;
-        writeAlarmHint(ask.namespaceId, ask.objectId, ask.shard, result.atUnixMs, ask.facetId, ask.shardEpoch, ask.tenant);
       }
       co_return;
     }
@@ -658,7 +608,6 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
             ask.facetId, 0);
       } else {
         eraseAlarm(key);
-        writeAlarmHint(ask.namespaceId, ask.objectId, ask.shard, 0, ask.facetId, ask.shardEpoch, ask.tenant);
       }
       co_return;
     case AlarmOutcome::STOP:
@@ -692,14 +641,12 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
   }
 }
 
-void AlarmSchedule::shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-    const std::string& tenant) {
+void AlarmSchedule::shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
   if (!enabled()) return;
-  tasks.add(readAlarmHints(namespaceId, shard, shardEpoch, tenant));
+  tasks.add(readAlarmHints(namespaceId, shard, shardEpoch));
 }
 
 uint32_t AlarmSchedule::shardGone(const std::string& namespaceId, uint32_t shard) {
-  if (alarmPublication) alarmPublication->gone(namespaceId, shard);
   uint32_t droppedAlarms = 0;
   for (auto it = alarms.begin(); it != alarms.end();) {
     if (it->second.namespaceId == namespaceId && it->second.shard == shard) {
@@ -737,9 +684,7 @@ std::string AlarmSchedule::json() const {
       << ",\"tickMaxUs\":" << alarmTickMaxNs / 1000.0 << ",\"tickThreadCpuNs\":" << alarmTickCpuNs
       << ",\"loopMaxLagMs\":" << alarmLoopMaxLagMs
       << ",\"notDue\":" << alarmsNotDue << ",\"adopted\":" << alarmsAdopted << ",\"dropped\":"
-      << alarmsDropped << ",\"hintWrites\":" << (alarmHintWrites + (alarmPublication ? alarmPublication->hintWrites : 0)) << ",\"hintFailures\":" << (alarmHintFailures + (alarmPublication ? alarmPublication->hintFailures : 0))
-      << (alarmPublication ? "," + alarmPublication->json() : "")
-      << (alarmDiscovery ? ",\"discovery\":" + alarmDiscovery->json() : "")
+      << alarmsDropped << ",\"hintWrites\":0,\"hintFailures\":0"
       << ",\"processInFlight\":[";
   bool first = true;
   for (const auto& [process, counts]: alarmProcessFires) {

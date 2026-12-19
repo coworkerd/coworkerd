@@ -8,10 +8,11 @@
 #include "../durable-shards.h"
 #include "../durable-log-port.h"
 #include "../alarm-schedule.h"
-
-#include <deque>
+#include "json.h"
 
 #include <cstdlib>
+#include <deque>
+#include <iostream>
 
 namespace coworkerd {
 
@@ -29,7 +30,6 @@ ShardRoute forward(const MembershipView& view, const data::Member& selected, uin
   route.address = entry->second.address;
   route.nodeEpoch = selected.nodeEpoch;
   route.epoch = route.dataEpoch = term;
-  route.source = term ? "listing" : "designated";
   return route;
 }
 }  // namespace
@@ -56,7 +56,7 @@ void DurableShards::useReadOnlyRoutes(uint64_t format) {
     // The receiving host checks the authoritative membership and term.
     // A newer registration or an undecided start must get a designation
     // (epoch zero), never an assertion that it already holds the OPEN.
-    auto order = candidates(shard.namespaceId, shard.number, {});
+    auto order = candidates(shard.namespaceId, shard.number);
     if (order.empty())
       co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "no member that runs durable processes can own the shard");
     std::vector<data::Member> members;
@@ -431,7 +431,7 @@ private:
       [&](data::TermRecord latest) -> kj::Promise<void> {
         // The clue confers no rights. Use the normal route, including
         // directory receipts, predecessor finish and OPEN verification.
-        if (grant->live()) co_await service.background(latest.shard.namespaceId, latest.shard.number, 0);
+        if (grant->live()) co_await service.route(latest.shard.namespaceId, latest.shard.number);
       },
       [&](data::AlarmLocator name) { return locators.locatorPresent(std::move(name)); }
     });
@@ -452,7 +452,7 @@ private:
     // The ordinary route rereads the bucket membership, checks the
     // successor's rank and joins any concurrent foreground acquisition.
     if (!grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
-    auto route = co_await service.background(shard.namespaceId, shard.number, 0);
+    auto route = co_await service.route(shard.namespaceId, shard.number);
     if (route.kind == ShardRoute::Kind::REFUSE) scanShards = true;
   }
 
@@ -514,6 +514,17 @@ private:
     });
   }
 
+  static kj::Promise<void> writeHint(DurableShards& service, std::string key, std::string bytes) {
+    try {
+      co_await service.store->put(std::move(key), std::move(bytes));
+      ++service.hintsWritten;
+    } catch (const kj::Exception& error) {
+      ++service.hintFailures;
+      std::cerr << "[do-shard] hint write failed node=" << service.settings.nodeId
+                << " error=" << error.getDescription().cStr() << std::endl;
+    }
+  }
+
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status) {
     if (status == data::Takeover::WAITING)
       return ShardRoute::refuse(503, "DO_SHARD_WAITING", "waiting for the previous term to finish");
@@ -525,15 +536,17 @@ private:
     service.held[key] = {proposal.number, proposal.number, self.nodeEpoch, proposal.acquiredAtUnixMs, reason};
     // The namespace API displays this hint. Route selection still reads
     // the winning term, its start and release, never the hint.
-    service.writeHint(proposal.shard, proposal.number, self, false);
+    auto bytes = "{\"epoch\":" + json::quote(std::to_string(proposal.number)) + ",\"nodeId\":" + json::quote(self.nodeId) +
+        ",\"nodeEpoch\":" + json::quote(std::to_string(self.nodeEpoch)) + ",\"released\":false,\"writtenAtUnixMs\":" +
+        std::to_string(realClockUnixMs()) + "}";
+    service.tasks.add(writeHint(service, data::key(data::OwnerHint{proposal.shard}), std::move(bytes)));
     ++service.takeovers[reason];
-    if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, reason);
+    if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number);
     ShardRoute route;
     route.kind = ShardRoute::Kind::LOCAL;
     route.nodeId = self.nodeId;
     route.nodeEpoch = self.nodeEpoch;
     route.epoch = route.dataEpoch = proposal.number;
-    route.source = "acquired";
     return route;
   }
 
@@ -800,7 +813,7 @@ void DurableShards::monitorRestored(std::unique_ptr<data::NodeGrant> grant, cons
 }
 
 void DurableShards::useDataRoutes() {
-  KJ_REQUIRE(!routes && held.empty() && acquiring.empty() && !dataControl.expired());
+  KJ_REQUIRE(!routes && !readOnly && held.empty() && !dataControl.expired());
   routes = std::make_unique<Registered>(*this);
 }
 
