@@ -1,13 +1,10 @@
 #pragma once
 
-#include "alarm-discovery.h"
-#include "alarm-publication.h"
 #include "durable-log.h"
 
 #include <array>
 #include <cstdint>
 #include <deque>
-#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -20,12 +17,8 @@
 
 namespace coworkerd {
 
-// ---- Alarms ----
-//   do/<ns>/shards/<s>/alarms/<objectId>   a hint: the next alarm of that object, so the node that takes the shard
-//                                          over knows which objects to wake. The time itself is in the object's own
-//                                          database (SQLite's _cf_METADATA), replicated and recovered with it, so
-//                                          this object is only ever a hint -- it is never read for correctness.
-
+// The data module discovers alarms on takeover. The object's own
+// database decides whether a hint is still current when the alarm fires.
 // One database's alarm, as the durable process reports it.
 struct DurableAlarm {
   std::string namespaceId, objectId, tenant;
@@ -64,26 +57,16 @@ public:
   using ObjectIdentity = DurableLog::ObjectIdentity;
   struct Settings {
     std::string nodeId;
-    std::filesystem::path stackDirectory;
     DurableLogConfig config;
     bool objectStore = true;
   };
-  // `knownShardEpoch` is this node's view of who owns a shard (0: it does not know).
-  struct Hooks {
-    std::function<uint64_t(const std::string& namespaceId, uint32_t shard)> knownShardEpoch;
-    // Runs one object's alarm handler as an event of its Worker (its CPU topped up, its lease renewed, its lines
-    // kept): the firing of an alarm is a request to the object like any other, so only the node can do it.
-    std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> fireAlarm;
-  };
+  using Held = std::function<uint64_t(const std::string&, uint32_t)>;
   AlarmSchedule(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
-      const MembershipView& membership, Hooks hooks);
+      const MembershipView& membership, Held held);
   ~AlarmSchedule() noexcept(false);
 
   void setAlarmHook(std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> hook) {
-    hooks.fireAlarm = std::move(hook);
-  }
-  void setAlarmTakeoverHook(AlarmDiscovery::Take take, AlarmDiscovery::Tenant tenant, AlarmDiscovery::Rank rank, AlarmDiscovery::Valid valid, AlarmDiscovery::Held held) {
-    alarmTake = std::move(take);alarmTenant = std::move(tenant);alarmRank = std::move(rank);alarmValid = std::move(valid);alarmHeld = std::move(held);
+    dispatch = std::move(hook);
   }
   void setAlarmSchedulingHooks(std::function<AlarmNamespace(const std::string&)> ns,
       std::function<std::string(const DurableAlarm&)> destination) {
@@ -93,7 +76,7 @@ public:
 
   // This node has taken the shard: the alarm hints of its objects are read, so the alarms the node before it had
   // scheduled go on being fired here. Each one is checked against the object's own database when it fires.
-  void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& tenant);
+  void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch);
   using Discover = std::function<kj::Promise<void>(uint32_t concurrency)>;
   using Scan = std::function<kj::Promise<void>(std::string, uint32_t, uint64_t)>;
   void useRegisteredAlarms(Discover discover, Scan scan);
@@ -148,9 +131,7 @@ private:
     std::string destination;
   };
 
-  void writeAlarmHint(std::string namespaceId, std::string objectId, uint32_t shard, uint64_t atUnixMs,
-      uint32_t facetId, uint64_t shardEpoch, std::string tenant);
-  kj::Promise<void> readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch, std::string tenant);
+  kj::Promise<void> readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch);
   kj::Promise<void> alarmLoop();
   kj::Promise<void> fireAlarm(std::string key, uint64_t token);
   void unindexAlarm(const std::string&, AlarmState&);
@@ -185,7 +166,8 @@ private:
   Settings settings;
   kj::Timer& timer;
   const MembershipView& membership;
-  Hooks hooks;
+  Held alarmHeld;
+  std::function<kj::Promise<AlarmResult>(DurableAlarm)> dispatch;
   std::optional<ObjectStore> store;
   uint64_t nodeEpoch = 0;
   bool running = false, stopped = false;
@@ -231,19 +213,11 @@ private:
   std::array<uint64_t, 1024> alarmTickUs{};
   double alarmLoopMaxLagMs = 0;
   uint64_t alarmsSet = 0, alarmsCleared = 0, alarmsFired = 0, alarmFailures = 0, alarmRetries = 0;
-  uint64_t alarmsNotDue = 0, alarmsAdopted = 0, alarmHintWrites = 0, alarmHintFailures = 0, alarmsDropped = 0;
+  uint64_t alarmsNotDue = 0, alarmsAdopted = 0, alarmsDropped = 0;
   Discover discover;
   bool discoveryRequested = false;
   Scan scan;
   kj::Promise<void> discoverAlarms();
-  std::unique_ptr<AlarmPublication> alarmPublication;
-  AlarmPublication::ReadBudget alarmReads;
-  std::unique_ptr<AlarmDiscovery> alarmDiscovery;
-  AlarmDiscovery::Take alarmTake;
-  AlarmDiscovery::Tenant alarmTenant;
-  AlarmDiscovery::Rank alarmRank;
-  AlarmDiscovery::Valid alarmValid;
-  AlarmDiscovery::Held alarmHeld;
   kj::TaskSet tasks{*this};
 };
 

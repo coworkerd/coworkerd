@@ -52,7 +52,7 @@ namespace coworkerd {
 namespace data {
 state::Bucket setupListenerBucket(kj::AsyncIoContext&, const ObjectStoreConfig&);
 kj::Own<void> bindListenerPort(kj::AsyncIoContext&, DurableLogPort&, const ObjectStoreConfig&,
-    const std::filesystem::path&, const state::Bucket&, const std::string&, uint64_t);
+    const state::Bucket&, const std::string&, uint64_t);
 }
 struct DurableLogChannelTest {
   // ---- A log on its own loop ----
@@ -636,74 +636,6 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(schedule.alarms.empty());
   }
 
-  // What the schedule needs of the node may be there before the schedule is, or come later and in parts.
-  static void alarmHooks() {
-    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-alarm-hooks-test-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
-    auto io = kj::setupAsyncIo();
-    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
-    kj::HttpHeaderTable::Builder builder;
-    auto ifNoneMatch = builder.add("If-None-Match");
-    auto table = builder.build();
-    HeldStore held(*table, ifNoneMatch);
-    const std::string ownMarkers = "alarm-wake/by-owner/node/";
-    held.unreadable.insert(ownMarkers);
-    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    kj::HttpServer server(clock, *table, held);
-    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-    ObjectStoreConfig store;
-    store.bucket = "b";
-    store.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-    store.accessKey = "test-only";
-    store.secretKey = "test-only";
-    MembershipView membership;
-    membership.backend = "objectStore";
-    membership.epoch = "5";
-    membership.durableProcesses = 1;
-    const std::string ns(64, 'a');
-    std::filesystem::create_directories(std::filesystem::path(temp) / "alarm-pending");
-    std::ofstream(std::filesystem::path(temp) / "alarm-pending" / (ns + "-3.pending")) << "\n";
-
-    AlarmSchedule schedule({"node", temp, {}, true}, store, io.provider->getNetwork(), clock, membership, {});
-    const auto tick = [&] {
-      for (uint32_t i = 0; i < 3; ++i) {
-        clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
-        schedule.alarmPublication->tick();
-        KJ_REQUIRE(io.waitScope.poll(1000) < 1000);
-        io.provider->getTimer().afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
-      }
-    };
-    const auto take = [](std::string, uint32_t, uint32_t) -> kj::Promise<ShardRoute> {
-      return ShardRoute::refuse(503, "DO_UNAVAILABLE", "test");
-    };
-    uint32_t asked = 0;
-    tick();
-    schedule.setAlarmTakeoverHook(take, {}, {}, {}, {});
-    tick();
-    schedule.setAlarmTakeoverHook(take, {}, {}, [&](const std::string& name, uint32_t shard) {
-      KJ_REQUIRE(name == ns && shard == 3);
-      ++asked;
-      return false;
-    }, {});
-    tick();
-    schedule.setNodeEpoch(5);
-    tick();
-    KJ_REQUIRE(asked == 0, "the log has not read yet what is on this node");
-    auto running = schedule.run().eagerlyEvaluate(nullptr);
-    tick();
-    KJ_REQUIRE(asked != 0, "the discovery starts once it can ask for everything it needs");
-    // The store's client repeats a request on its own; from then on the schedule waits, by the machine's clock.
-    tick();
-    const auto listed = held.listCalls[ownMarkers];
-    for (uint32_t i = 0; i < 4; ++i) tick();
-    KJ_REQUIRE(listed != 0 && held.listCalls[ownMarkers] == listed,
-        "a listing of the own markers that failed is repeated after a pause", listed, held.listCalls[ownMarkers]);
-    schedule.setNodeEpoch(6);
-    for (uint32_t i = 0; i < 4; ++i) tick();
-    KJ_REQUIRE(held.listCalls[ownMarkers] > listed, "the first listing of another epoch does not wait for that pause");
-  }
-
   // A shard that leaves names the epoch it was held at, and what that epoch had on this node goes with it: its alarms,
   // and the objects' right to confirm. What the node serves at a later epoch stays.
   static void shardLeaves() {
@@ -713,161 +645,53 @@ struct DurableLogChannelTest {
     auto io = kj::setupAsyncIo();
     readOnlyRoutes(io);
     auto& timer = io.provider->getTimer();
-    kj::HttpHeaderTable::Builder builder;
-    auto ifNoneMatch = builder.add("If-None-Match");
-    auto table = builder.build();
-    HeldStore store(*table, ifNoneMatch);
-    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    kj::HttpServer server(timer, *table, store);
-    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-    ObjectStoreConfig config;
-    config.bucket = "b";
-    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-    config.accessKey = "test-only";
-    config.secretKey = "test-only";
+    PeerStore fixture(io);
     MembershipView membership;
     membership.epoch = "9";
-    membership.conditionalPutAtomic = "true";
-    std::unique_ptr<DurableShards> shards;
-    DurableLogPort port({"node", "instance", temp, {}}, config, timer, membership, {});
+    DurableLogPort port({"node", "instance", temp, {}}, fixture.config, timer, membership, {});
     duringLog(port, [](DurableLog& log) { return log.setNodeEpoch(9); }).wait(io.waitScope);
-    AlarmSchedule schedule({.config = {}, .objectStore = false}, {}, io.provider->getNetwork(), timer, membership, {});
-    schedule.setAlarmTakeoverHook({}, {}, {}, {}, [&](const std::string& ns, uint32_t shard) {
-      return shards->heldShardEpoch(ns, shard);
-    });
+
+    const std::string ns(64, 'a');
+    DurableLog::ObjectIdentity object{ns, std::string(64, 'b'), "tenant", 1, 1, 0};
+    uint64_t held = 1;
+    AlarmSchedule schedule({.config = {}, .objectStore = false}, {}, io.provider->getNetwork(), timer, membership,
+        [&](const std::string&, uint32_t) { return held; });
     port.listen({
-        .shardLost = [&](const std::string& ns, uint32_t shard, uint64_t through) { shards->fenceOwner(ns, shard, through); },
+        .shardLost = [&](const std::string& id, uint32_t shard, uint64_t through) {
+          KJ_REQUIRE(id == ns && shard == 0);
+          if (held && held <= through) {
+            held = 0;
+            port.shardGone(id, shard, through, "fenced", schedule.shardGone(id, shard));
+          }
+        },
         .objectChanged = [&](const DurableLogPort::ObjectNews& news) {
           if (news.alarmAtUnixMs) schedule.alarmReported(news.object, 0, *news.alarmAtUnixMs);
         }});
-    shards = std::make_unique<DurableShards>(DurableShards::Settings{"node"}, config,
-        io.provider->getNetwork(), timer, membership, [] { return false; });
-
-    using Gone = std::tuple<uint32_t, uint64_t, std::string>;
-    std::vector<Gone> gone;
-    shards->onShardGone([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch, const std::string& reason) {
-      gone.emplace_back(shard, shardEpoch, reason);
-      port.shardGone(ns, shard, shardEpoch, reason, schedule.shardGone(ns, shard));
-    });
-    shards->onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch,
-        std::shared_ptr<const ObjectResponse> predecessor) {
-      port.shardEpochLearned(ns, shard, shardEpoch, std::move(predecessor));
-    });
     const auto settle = [&] { DurableLogChannelTest::settle(port, io.waitScope); };
+    onLog(port, [&](DurableLog& log) { log.alarmReportedHook(object, UINT64_MAX / 2); });
+    settle();
+    KJ_REQUIRE(schedule.alarms.size() == 1);
+    onLog(port, [&](DurableLog& log) {
+      log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
+      KJ_REQUIRE(log.ownerFenced(ns, 0, 1), "the log refuses at once");
+      log.alarmReportedHook(object, UINT64_MAX / 3);
+    });
+    KJ_REQUIRE(held == 1, "the rest of the node learns of it in a turn of its own");
+    settle();
+    KJ_REQUIRE(!held && schedule.alarms.empty());
+    onLog(port, [&](DurableLog& log) { log.alarmReportedHook(object, UINT64_MAX / 2); });
+    settle();
+    KJ_REQUIRE(schedule.alarms.empty(), "a late report brings none of them back");
 
-    const std::string ns(64, 'a');
-    // The node takes the shard and serves one object of it, which has an alarm. What this gives is the log's.
-    const auto take = [&](uint32_t shard) {
-      const auto route = shards->accept(ns, shard, 0, "peer").wait(io.waitScope);
-      KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.code.c_str(), route.reason.c_str());
-      char id[65];
-      snprintf(id, sizeof(id), "%064x", shard + 1);
-      DurableLog::ObjectIdentity object{ns, id, "tenant", 1, route.epoch, shard};
-      onLog(port, [&](DurableLog& log) { log.alarmReportedHook(object, UINT64_MAX / 2); });
-      settle();
-      KJ_REQUIRE(schedule.alarms.contains(ns + "/" + id + "/0"));
-      return object;
-    };
-
-    { // The log finds that another node owns the shard.
-      auto object = take(0);
-      KJ_REQUIRE(schedule.alarms.size() == 1);
-      onLog(port, [&](DurableLog& log) {
-        log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
-        KJ_REQUIRE(log.ownerFenced(ns, 0, 1), "the log refuses at once");
-        log.alarmReportedHook(object, UINT64_MAX / 3);  // The process does not know of it yet.
-      });
-      KJ_REQUIRE(gone.empty() && shards->holds(ns, 0), "the rest of the node learns of it in a turn of its own");
-      settle();
-      KJ_REQUIRE(gone == std::vector<Gone>({{0, 1, "fenced"}}) && !shards->holds(ns, 0));
-      KJ_REQUIRE(schedule.alarms.empty(), "the alarms of the shard are the new owner's");
-      onLog(port, [&](DurableLog& log) { log.alarmReportedHook(object, UINT64_MAX / 2); });
-      settle();
-      KJ_REQUIRE(schedule.alarms.empty(), "a late report brings none of them back");
-      onLog(port, [&](DurableLog& log) {
-        KJ_REQUIRE(!log.ownerFenced(ns, 0, 2), "the node may take the shard again");
-        log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
-      });
-      settle();
-      KJ_REQUIRE(gone.size() == 1);
-    }
-    { // The word about an epoch arrives when the node serves the object at the next one already.
-      gone.clear();
-      take(1);
-      port.shardGone(ns, 1, 1, "late", 0);
-      onLog(port, [&](DurableLog& log) {
-        KJ_REQUIRE(log.ownerFenced(ns, 1, 1) && !log.ownerFenced(ns, 1, 2));
-      });
-      shards->fenceOwner(ns, 1, 0);
-      KJ_REQUIRE(gone.empty() && shards->holds(ns, 1) && schedule.alarms.size() == 1);
-    }
-    { // The membership is lost: every shard goes, nothing is written.
-      take(2);
-      KJ_REQUIRE(shards->dropAll("dropped") == 2);
-      KJ_REQUIRE(gone == std::vector<Gone>({{1, 1, "dropped"}, {2, 1, "dropped"}}));
-      settle();
-      KJ_REQUIRE(onLog(port, [&](DurableLog& log) { return log.ownerFenced(ns, 2, 1); }) &&
-          schedule.alarms.empty());
-    }
-    { // The node drains.
-      gone.clear();
-      take(3);
-      KJ_REQUIRE(shards->releaseAll(1e18).wait(io.waitScope).written == 1);
-      KJ_REQUIRE(gone == std::vector<Gone>({{3, 1, "released"}}) && schedule.alarms.empty());
-      KJ_REQUIRE(store.objects.contains(shardReleasedKey(ns, 3, 1)));
-      gone.clear();
-      take(4);
-      KJ_REQUIRE(shards->releaseAll(0).wait(io.waitScope).failed == 1);
-      KJ_REQUIRE(gone == std::vector<Gone>({{4, 1, "released-deadline"}}) && schedule.alarms.empty());
-      KJ_REQUIRE(!store.objects.contains(shardReleasedKey(ns, 4, 1)));
-    }
-    { // What the node learns of a shard's owner, the log knows after it and does not forget.
-      MembershipView others;
-      others.epoch = "12";
-      others.conditionalPutAtomic = "true";
-      DurableShards other({"other"}, config, io.provider->getNetwork(), timer, others, [] { return false; });
-      KJ_REQUIRE(other.accept(ns, 5, 0, "node").wait(io.waitScope).epoch == 1);
-      Member member;
-      member.id = "other"; member.epoch = "12"; member.durableProcesses = 1;
-      membership.members["other"] = member;
-      KJ_REQUIRE(shards->route(ns, 5).wait(io.waitScope).kind == ShardRoute::Kind::FORWARD);
-      onLog(port, [&](DurableLog& log) {
-        KJ_REQUIRE(log.knownEpoch(ns, 4) == 2 && log.knownEpoch(ns, 5) == 1 && log.knownEpoch(ns, 6) == 0,
-            "the epoch at which this node gave shard 4 up is over");
-      });
-      shards->dropAll("dropped");
-      KJ_REQUIRE(shards->knownShardEpoch(ns, 5) == 0);
-      onLog(port, [&](DurableLog& log) {
-        log.shardEpochLearned(ns, 5, 3);
-        log.shardEpochLearned(ns, 5, 2);
-        KJ_REQUIRE(log.knownEpoch(ns, 5) == 3);
-        log.fenceOwner(ns, 5, 3, "test", false);
-        KJ_REQUIRE(log.knownEpoch(ns, 5) == 4);
-      });
-      // Until the namespace is gone from the catalog. One that the catalog has never had is too new for it.
-      const std::string another(64, 'b'), newer(64, 'c');
-      const auto catalog = [&](std::vector<std::string> namespaces) {
-        auto owners = std::make_shared<DeploymentState::NamespaceOwners>();
-        for (auto& id : namespaces) owners->emplace(id, DeploymentState::NamespaceOwner{.tenant = "tenant"});
-        for (int i = 0; i < 200; ++i) owners->emplace(std::to_string(i), DeploymentState::NamespaceOwner{});
-        port.setCatalog({std::move(owners), {}});
-      };
-      for (const auto& id : {ns, another, newer})
-        for (uint32_t shard : {0u, 7u, 1023u}) port.shardEpochLearned(id, shard, 8, {});
-      catalog({ns, another});
-      catalog({another});
-      onLog(port, [](DurableLog&) {});
-      catalog({ns, another});
-      onLog(port, [](DurableLog&) {});
-      catalog({another});
-      onLog(port, [](DurableLog&) {});
-      duringLog(port, [](DurableLog& log) { return log.timer.afterDelay(5 * kj::MILLISECONDS); }).wait(io.waitScope);
-      onLog(port, [&](DurableLog& log) {
-        for (uint32_t shard : {0u, 7u, 1023u})
-          KJ_REQUIRE(log.knownEpoch(ns, shard) < 8 && log.knownEpoch(another, shard) == 8 && log.knownEpoch(newer, shard) == 8);
-        KJ_REQUIRE(log.knownEpoch(ns, 5) == 4, "a fence stays");
-      });
-    }
+    held = 2;
+    object.shardEpoch = 2;
+    onLog(port, [&](DurableLog& log) {
+      KJ_REQUIRE(!log.ownerFenced(ns, 0, 2), "the node may take the shard again");
+      log.alarmReportedHook(object, UINT64_MAX / 2);
+      log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
+    });
+    settle();
+    KJ_REQUIRE(held == 2 && schedule.alarms.size() == 1);
   }
 
   // The log learns of a newer epoch of the node as a command. What is asked after it waits until the log writes under
@@ -1293,7 +1117,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(lease->settled(lease->sent(epoch, false, 0, 0), true));
       port = kj::heap<DurableLogPort>(DurableLog::Settings{id, "instance-" + id, directory, {}}, store, timer, members,
           lease, DurableLogPort::PeerSessions{&auth, 0, sockets});
-      fixture = data::bindListenerPort(io, *port, store, directory, bucket, id, epoch);
+      fixture = data::bindListenerPort(io, *port, store, bucket, id, epoch);
     }
 
     const std::string id;
@@ -1922,10 +1746,10 @@ struct DurableLogChannelTest {
         "the control loop's samples after the log's start went elsewhere");
   }
 
-  // A conditional object store with controllable reads and creates.
-  class HeldStore final: public kj::HttpService {
+  // A conditional object store for the listener and read-only route fixtures.
+  class TestStore final: public kj::HttpService {
   public:
-    HeldStore(const kj::HttpHeaderTable& table, kj::HttpHeaderId ifNoneMatch): table(table), ifNoneMatch(ifNoneMatch) {}
+    TestStore(const kj::HttpHeaderTable& table, kj::HttpHeaderId ifNoneMatch): table(table), ifNoneMatch(ifNoneMatch) {}
     kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
         kj::AsyncInputStream& body, Response& response) override {
       const std::string target(url.cStr());
@@ -1935,15 +1759,6 @@ struct DurableLogChannelTest {
       const auto key = path.size() > 3 ? path.substr(3) : std::string();  // "/b/<key>"
       if (method == kj::HttpMethod::GET && query.find("list-type=2") != std::string::npos) {
         const auto prefix = decode(parameter(query, "prefix"));
-        if (auto gate = reads.find(prefix); gate != reads.end()) {
-          heldReads.insert(prefix);
-          co_await gate->second.addBranch();
-        }
-        ++listCalls[prefix];
-        if (unreadable.contains(prefix)) {
-          co_await send(response, 503, "");
-          co_return;
-        }
         const auto token = decode(parameter(query, "continuation-token"));
         const auto after = token.empty() ? decode(parameter(query, "start-after")) : token;
         const auto limit = size_t(std::stoul(parameter(query, "max-keys")));
@@ -1956,7 +1771,6 @@ struct DurableLogChannelTest {
               std::to_string(bytes.size()) + "</Size></Contents>";
           last = name;
         }
-        listedKeys[prefix] += keys;
         if (at != objects.end() && at->first.starts_with(prefix))
           xml += "<IsTruncated>true</IsTruncated><NextContinuationToken>" + last + "</NextContinuationToken>";
         else xml += "<IsTruncated>false</IsTruncated>";
@@ -1964,15 +1778,6 @@ struct DurableLogChannelTest {
         co_return;
       }
       if (method == kj::HttpMethod::GET) {
-        ++getCalls[key];
-        if (auto gate = reads.find(key); gate != reads.end()) {
-          heldReads.insert(key);
-          co_await gate->second.addBranch();
-        }
-        if (unreadable.contains(key)) {
-          co_await send(response, 503, "");
-          co_return;
-        }
         auto found = objects.find(key);
         co_await send(response, found == objects.end() ? 404 : 200,
             found == objects.end() ? std::string("<Error><Code>NoSuchKey</Code></Error>") : found->second);
@@ -1980,16 +1785,6 @@ struct DurableLogChannelTest {
       }
       auto bytes = co_await body.readAllBytes();
       std::string text(bytes.asChars().begin(), bytes.size());
-      if (!hold.empty() && key.find(hold) != std::string::npos) {
-        ++held;
-        if (parked) parked->fulfill();
-        co_await release.addBranch();
-      }
-      if (!fail.empty() && key.find(fail) != std::string::npos) {
-        ++failed;
-        co_await send(response, 503, "");
-        co_return;
-      }
       if (headers.get(ifNoneMatch) != kj::none && objects.contains(key)) {
         co_await send(response, 412, "");
         co_return;
@@ -1999,16 +1794,7 @@ struct DurableLogChannelTest {
       co_await send(response, 200, "");
     }
     std::map<std::string, std::string> objects;
-    std::set<std::string> unreadable;
-    std::map<std::string, uint64_t> listCalls, listedKeys, getCalls;
-    std::map<std::string, kj::ForkedPromise<void>> reads;
-    std::set<std::string> heldReads;
-    std::string hold, fail;
-    bool sendStoreTimes = false;
-    uint32_t held = 0, failed = 0, written = 0;
-    kj::Own<kj::PromiseFulfiller<void>> parked;
-    kj::PromiseFulfillerPair<void> gate = kj::newPromiseAndFulfiller<void>();
-    kj::ForkedPromise<void> release = gate.promise.fork();
+    uint32_t written = 0;
   private:
     static std::string decode(const std::string& text) {
       std::string out;
@@ -2029,10 +1815,6 @@ struct DurableLogChannelTest {
     }
     kj::Promise<void> send(Response& response, uint32_t status, std::string text) {
       kj::HttpHeaders out(table);
-      if (sendStoreTimes) {
-        out.add("Date", "Fri, 20 Nov 2026 00:00:10 GMT");
-        out.add("Last-Modified", "Fri, 20 Nov 2026 00:00:00 GMT");
-      }
       auto stream = response.send(status, status == 200 ? "OK" : "Error", out, uint64_t(text.size()));
       if (!text.empty()) co_await stream->write(kj::arrayPtr(text.data(), text.size()).asBytes());
     }
@@ -2044,7 +1826,7 @@ struct DurableLogChannelTest {
     kj::HttpHeaderTable::Builder builder;
     kj::HttpHeaderId match = builder.add("If-None-Match");
     kj::Own<kj::HttpHeaderTable> table = builder.build();
-    HeldStore store{*table, match};
+    TestStore store{*table, match};
     kj::Own<kj::ConnectionReceiver> listener;
     kj::HttpServer server;
     kj::Promise<void> serving;
@@ -2068,7 +1850,7 @@ struct DurableLogChannelTest {
     PeerStore fixture(io);
     auto format = fixture.bucket.format;
     auto& store = fixture.store;
-    auto writes = store.written;
+    const auto writes = store.written;
     const data::Shard scope{std::string(64, 'a'), 3};
     const data::Member self{"owner", 1};
     using data::TermKey;
@@ -2078,6 +1860,13 @@ struct DurableLogChannelTest {
     MembershipView view;
     view.epoch = "1";
     view.conditionalPutAtomic = "true";
+    // Even with a usable store, a host without its writer channels
+    // cannot take a shard through either entry point.
+    DurableShards unbound({"host"}, fixture.config, network, timer, view, [] { return false; });
+    KJ_REQUIRE(unbound.route(scope.namespaceId, scope.number).wait(wait).kind == ShardRoute::Kind::REFUSE);
+    KJ_REQUIRE(unbound.accept(scope.namespaceId, scope.number, 0).wait(wait).kind == ShardRoute::Kind::REFUSE);
+    KJ_REQUIRE(!unbound.heldCount() && store.written == writes);
+
     DurableShards reader({"reader", 0}, fixture.config, network, timer, view, [] { return false; });
     reader.useReadOnlyRoutes(format);
     using Kind = ShardRoute::Kind;
@@ -2093,12 +1882,12 @@ struct DurableLogChannelTest {
     };
     data::TermRecord record{scope, 1, self, "one", std::string(32, 'a'), {}, 0};
     put({scope, 1, TermKey::TERM}, encodeTerm(record, format));
-    auto open = reader.route(scope.namespaceId, scope.number, true, "other", true).wait(wait);
+    auto open = lookup();
     KJ_REQUIRE(open.kind == Kind::FORWARD && open.nodeId == "owner" && open.nodeEpoch == 1 &&
         open.epoch == 1 && open.dataEpoch == 1);
-    KJ_REQUIRE(reader.accept(scope.namespaceId, scope.number, 0, "other").wait(wait).kind == Kind::REFUSE);
+    KJ_REQUIRE(reader.accept(scope.namespaceId, scope.number, 0).wait(wait).kind == Kind::REFUSE);
     view.members.at("owner").epoch = "2";
-    auto restart = reader.background(scope.namespaceId, scope.number).wait(wait);
+    auto restart = lookup();
     KJ_REQUIRE(restart.kind == Kind::FORWARD && restart.nodeEpoch == 2 && !restart.epoch);
     put({scope, 1, TermKey::END}, data::encodeEnd({scope, 1, self, data::EndMark::RELEASED}, format));
     view.members["other"] = {"other", "127.0.0.1:1235", "1", 1};
@@ -2302,7 +2091,6 @@ int main(int argc, char* argv[]) {
   else if (mode == "websocket-delivery") coworkerd::DurableLogChannelTest::webSocketDelivery();
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
-  else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
   else if (mode == "process-end" || mode == "object-boundary" || mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
       mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-process" || mode == "data-port-log" || mode == "data-port-fenced" ||

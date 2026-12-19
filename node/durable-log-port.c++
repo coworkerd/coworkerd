@@ -440,14 +440,6 @@ void DurableLogPort::setNodeEpoch(uint64_t epoch) {
   }, epoch, bool(dataControl));
 }
 
-void DurableLogPort::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-    std::shared_ptr<const ObjectResponse> predecessor) {
-  shared.toLog->send([](LogSide& side, std::string namespaceId, uint32_t shard, uint64_t shardEpoch,
-      std::shared_ptr<const ObjectResponse> predecessor) {
-    side.log.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
-  }, namespaceId, shard, shardEpoch, std::move(predecessor));
-}
-
 void DurableLogPort::shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
     const std::string& reason, uint32_t droppedAlarms) {
   shared.toLog->send([](LogSide& side, std::string namespaceId, uint32_t shard, uint64_t shardEpoch, std::string reason,

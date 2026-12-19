@@ -108,9 +108,6 @@ public:
     uint64_t quotaBytes(const std::string& tenant) const;
   };
   void setCatalog(Catalog applied);
-  // Retain the highest epoch observed by the shard authority.
-  void shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-      std::shared_ptr<const ObjectResponse> predecessor = {});
   // Called with every epoch this node's records carry from then on.
   void setNodeEpochHook(std::function<void(uint64_t nodeEpoch)> hook) { nodeEpochHook = std::move(hook); }
   void setOwnerFenceHook(std::function<void(const std::string&, uint32_t, uint64_t)> hook) {
@@ -224,7 +221,6 @@ public:
   }
 
 private:
-  bool namespaceRegistered(const std::string& namespaceId) const;
   // What this node's own objects of the tenant hold.
   uint64_t tenantBytesHere(const std::string& tenant) const;
 
@@ -251,10 +247,8 @@ private:
   kj::Promise<void> sampleDiskUsage();
   kj::Promise<void> diskUsageLoop();
   uint32_t peerCount() const;
-  uint64_t knownEpoch(const std::string& namespaceId, uint32_t shard) const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
       const std::string& reason, bool notifyShard);
-  kj::Promise<void> forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before);
 
   // ---- Durable Object storage per tenant ----
   kj::Promise<void> usageLoop();
@@ -286,8 +280,6 @@ private:
   // A complete remote owner proof freezes every earlier ownership in this
   // process. Keep the boundary even when no object of an epoch is resident.
   std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough;
-  // Retain the highest observed epoch per shard until the namespace goes away.
-  std::map<std::pair<std::string, uint32_t>, uint64_t> learnedShardEpochs;
   std::function<void(const std::string&, uint32_t, uint64_t)> ownerFenceHook;
   std::function<void(const ObjectIdentity&, uint64_t)> alarmReportedHook;
   std::function<void(const ObjectIdentity&, bool)> objectLocalHook;
