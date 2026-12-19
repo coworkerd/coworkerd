@@ -1209,7 +1209,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   const auto& ns = scope.namespaceId;
   auto index = scope.number;
   auto request = [&] { return shards.route(ns, index); };
-  auto accept = [&](uint64_t epoch) { return shards.accept(ns, index, epoch, "caller"); };
+  auto accept = [&](uint64_t epoch) { return shards.accept(ns, index, epoch); };
   using Kind = ShardRoute::Kind;
   KJ_REQUIRE(accept(1).wait(wait).status == 409 && !probe.scans);
   probe.unknown = true;
@@ -1282,7 +1282,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   auto designated = accept(0);
   KJ_REQUIRE(!local.poll(wait) && !designated.poll(wait) && !shards.heldShardEpoch(ns, index));
   cancelled.reset();
-  auto idle = shards.background(ns, index);
+  auto idle = shards.route(ns, index);
   KJ_REQUIRE(!idle.poll(wait));
   gate.gate.fulfiller->fulfill();
   auto check = [&](ShardRoute route) {
@@ -1295,7 +1295,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   check(accept(1).wait(wait));
   check(request().wait(wait));
   KJ_REQUIRE(probe.scans == before + 1 && shards.heldShardEpoch(ns, index) == 1 &&
-      shards.knownShardEpoch(ns, index) == 1 && accept(2).wait(wait).status == 409);
+      accept(2).wait(wait).status == 409);
   auto winner = terms.latest(scope).wait(wait);
   KJ_REQUIRE(winner.has_value() && winner == original && winner->number == 1 && winner->owner == self &&
       winner->instance == "one" && winner->partners.empty() && !winner->confirmations &&
@@ -2482,7 +2482,7 @@ void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const sta
   lease->begin(1);
   KJ_REQUIRE(lease->settled(lease->sent(1, false, 0, 0), true));
   DurableShards shards({"prior"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
-  AlarmSchedule alarms({"prior", root, {}}, config, io.provider->getNetwork(), timer, membership, {});
+  AlarmSchedule alarms({"prior", {}}, config, io.provider->getNetwork(), timer, membership, {});
   PeerAuth auth({"peer.json", 30000}, "prior", timer);
   xs::SetupStore<ObjectStore> markers(objects);
   state::MemberFeatures member{"prior", bucket.clusterId, {}};
@@ -2638,7 +2638,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   membership.epoch = std::to_string(holder.nodeEpoch);
   DurableShards shards({holder.nodeId}, config, network, timer, membership, [] { return false; });
   auto root = std::filesystem::absolute(holderRoot);
-  AlarmSchedule alarms({holder.nodeId, root, {}}, config, network, timer, membership, {});
+  AlarmSchedule alarms({holder.nodeId, {}}, config, network, timer, membership, {});
   OpenScratch scratch(8u << 20, 4u << 20);
   auto lookup = admittedPeer(bucket, {self.nodeId, "one", self.nodeEpoch});
   MemberTable peers;
@@ -2803,7 +2803,7 @@ state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfi
 }
 
 kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, const ObjectStoreConfig& config,
-    const std::filesystem::path& root, const state::Bucket& bucket, const std::string& id, uint64_t epoch) {
+    const state::Bucket& bucket, const std::string& id, uint64_t epoch) {
   struct Fixture {
     coworkerd::MembershipView membership;
     Reader reader;
@@ -2817,17 +2817,17 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
     DurableShards shards;
     AlarmSchedule alarms;
 
-    Fixture(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const std::filesystem::path& root,
+    Fixture(kj::AsyncIoContext& io, const ObjectStoreConfig& config,
         const state::Bucket& bucket, const std::string& id, uint64_t epoch)
         : objects(config, io.provider->getNetwork(), io.provider->getTimer()), markers(objects),
           member{id, bucket.clusterId, {}},
           shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, [] { return false; }),
-          alarms({id, root, {}}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, {}) {
+          alarms({id, {}}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, {}) {
       membership.conditionalPutAtomic = "true";
       membership.epoch = std::to_string(epoch);
     }
   };
-  auto fixture = kj::heap<Fixture>(io, config, root, bucket, id, epoch);
+  auto fixture = kj::heap<Fixture>(io, config, bucket, id, epoch);
   auto marker = [self = fixture.get()]() -> kj::Promise<void> {
     KJ_REQUIRE(!(co_await xs::check(self->markers, state::Access::READ, self->member)));
   };
@@ -2955,7 +2955,7 @@ void nodePortTest(std::string_view mode) {
   };
   registerNode(1);
   DurableShards shards({"owner"}, config, network, timer, membership, [] { return false; });
-  AlarmSchedule alarms({"owner", root, {}}, config, network, timer, membership, {});
+  AlarmSchedule alarms({"owner", {}}, config, network, timer, membership, {});
   auto thread = std::this_thread::get_id();
   unsigned reads = 0;
   bool fail = true;
@@ -3227,7 +3227,7 @@ void nodePortTest(std::string_view mode) {
       shards.fenceOwner(scope.namespaceId, scope.number, 1);
       KJ_REQUIRE(!catalog.pins && !registry->valid(delayed, scope, term) && !shards.heldCount() &&
           !shards.heldShardEpoch(scope.namespaceId, scope.number) &&
-          shards.accept(scope.namespaceId, scope.number, 1, "caller").wait(wait).status == 409 &&
+          shards.accept(scope.namespaceId, scope.number, 1).wait(wait).status == 409 &&
           shards.route(scope.namespaceId, scope.number).wait(wait).kind == ShardRoute::Kind::REFUSE);
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
