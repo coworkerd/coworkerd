@@ -48,7 +48,7 @@ struct ShardRoute {
   }
 };
 
-class DurableShards final {
+class DurableShards final: private kj::TaskSet::ErrorHandler {
 public:
   struct Settings {
     std::string nodeId;
@@ -143,12 +143,11 @@ private:
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
     std::string reason;
   };
+  void taskFailed(kj::Exception&& error) override;
   bool storeAtomic() const;
   // This node may take a shard now.
   bool eligible() const;
   uint64_t ownEpoch() const;
-  // Hosts in rendezvous order for a read-only caller.
-  std::vector<std::string> candidates(const std::string& namespaceId, uint32_t shard) const;
   kj::Promise<ShardRoute> waitForAtomic();
   void log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields);
 

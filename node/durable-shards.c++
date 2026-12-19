@@ -76,6 +76,10 @@ DurableShards::DurableShards(Settings settings, const ObjectStoreConfig& storeCo
 }
 DurableShards::~DurableShards() noexcept(false) = default;
 
+void DurableShards::taskFailed(kj::Exception&& error) {
+  std::cerr << "[do-shard] background write failed node=" << settings.nodeId << " error=" << error.getDescription().cStr() << std::endl;
+}
+
 void DurableShards::log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields) {
   std::cout << "[do-shard] {\"nodeId\":" << quote(settings.nodeId) << ",\"event\":" << quote(event) << ",\"namespaceId\":"
             << quote(shortId(namespaceId)) << ",\"shard\":" << shard << (fields.empty() ? "" : ",") << fields
@@ -98,16 +102,6 @@ std::string DurableShards::unavailable() const {
     return "the object store's create-if-absent did not hold under concurrency (conditionalPutAtomic false)";
   if (!storeAtomic()) return "the object store's create-if-absent has not been measured yet";
   return {};
-}
-
-std::vector<std::string> DurableShards::candidates(const std::string& namespaceId, uint32_t shard) const {
-  std::vector<std::string> ids;
-  for (const auto& [id, member] : membership.members) {
-    if (member.durableProcesses == 0 || member.state == "draining") continue;
-    if (id == settings.nodeId) continue;
-    ids.push_back(id);
-  }
-  return rendezvousOrder(namespaceId + "/" + std::to_string(shard), ids);
 }
 
 kj::Promise<ShardRoute> DurableShards::waitForAtomic() {
