@@ -48,19 +48,6 @@ struct TermKey {
   bool operator==(const TermKey&) const = default;
 };
 
-struct EpochKey {
-  enum Kind { TERM, START, RELEASED };
-  Shard shard;
-  uint64_t number;
-  Kind kind;
-  bool operator==(const EpochKey&) const = default;
-};
-
-struct OwnerHint {
-  Shard shard;
-  bool operator==(const OwnerHint&) const = default;
-};
-
 // Immutable hints name only database zero (§11). A commit of zero precedes
 // the first commit. A due time of zero means wake immediately.
 struct AlarmHint {
@@ -117,7 +104,6 @@ std::string namespacePrefix(std::string_view namespaceId);
 std::string shardsPrefix(std::string_view namespaceId);
 std::optional<Shard> parseShardPrefix(std::string_view prefix);
 std::string termsPrefix(const Shard& shard);
-std::string epochsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard, std::string_view objectId);
 std::string alarmWakePrefix();
@@ -132,14 +118,12 @@ std::string databasePrefix(const Database& database);
 std::string filePrefix(const Database& database, File::Kind kind);
 
 std::string key(const TermKey&);
-std::string key(const EpochKey&);
-std::string key(const OwnerHint&);
 std::string key(const AlarmHint&);
 std::string key(const AlarmLocator&);
 std::string key(const FacetKey&);
 std::string key(const FacetIntentKey&);
 std::string key(const FileKey&);
-using Key = std::variant<TermKey, EpochKey, OwnerHint, AlarmHint, AlarmLocator, FacetKey, FileKey, FacetIntentKey>;
+using Key = std::variant<TermKey, AlarmHint, AlarmLocator, FacetKey, FileKey, FacetIntentKey>;
 std::optional<Key> parseKey(std::string_view key);
 
 // Relative to databasePrefix(). The caller selects covering logs, then

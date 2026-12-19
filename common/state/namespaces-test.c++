@@ -25,7 +25,7 @@ const NamespaceDeletion deletion{id, 100};
 constexpr uint64_t keep = 60000, retireAt = 62000;
 using Published = std::optional<Registration>;
 std::string termKey(const std::string& ns, uint64_t number = 1) {
-  return data::key(data::EpochKey{{ns, 0}, number, data::EpochKey::TERM});
+  return data::key(data::TermKey{{ns, 0}, number, data::TermKey::TERM});
 }
 std::string logKey(const std::string& ns, uint64_t commit = 1) {
   return data::key(data::FileKey{{{ns, std::string(64, '0')}, 0},
@@ -88,10 +88,6 @@ struct Bucket {
   std::map<std::string, std::string> records{{registrationKey, encodeRegistration(original)}};
   std::set<std::string> objects;
   std::set<Upload> uploads;
-  std::map<std::string, std::string> starts;
-  void createStart(const std::string& name, std::string decision) {
-    if (objects.insert(name).second) starts.emplace(name, std::move(decision));
-  }
   uint64_t now = 1000, modified = 1000;
   std::map<std::string, ObjectResponse> faults;
   unsigned pageSize = 1;
@@ -200,7 +196,6 @@ struct Bucket {
   }
   kj::Promise<void> removeListed(std::string root, std::string name) {
     check(name.starts_with(root) && objects.erase(name) == 1, "changed listed name");
-    starts.erase(name);
     event("remove");
     co_return;
   }
@@ -438,9 +433,9 @@ void pendingNotice(kj::WaitScope& wait) {
   }
 }
 
-void delayedOpen(kj::WaitScope& wait) {
-  enum Event { VOID_WINS, BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT };
-  for (auto when: {VOID_WINS, BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT}) {
+void delayedGrant(kj::WaitScope& wait) {
+  enum Event { ENDED, BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT };
+  for (auto when: {ENDED, BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT}) {
     State s;
     auto& b = s.bucket;
     Store store(s);
@@ -448,34 +443,30 @@ void delayedOpen(kj::WaitScope& wait) {
     check(createNamespaceTerm(store, id, "tenant", [&]() -> kj::Promise<bool> {
       co_return b.objects.insert(termKey(id)).second;
     }).wait(wait), "term did not win");
-    auto start = data::key(data::EpochKey{{id, 0}, 1, data::EpochKey::START});
+    auto end = data::key(data::TermKey{{id, 0}, 1, data::TermKey::END});
     auto delivery = kj::newPromiseAndFulfiller<void>();
     auto open = [&]() -> kj::Promise<bool> {
       co_await kj::mv(delivery.promise);
-      b.createStart(start, "open");
-      // Lose the reply. OPEN and VOID compete for the very same key.
-      auto decision = b.starts.find(start);
-      if (decision == b.starts.end() || decision->second != "open") co_return false;
+      if (b.objects.contains(end)) co_return false;
       co_return co_await namespaceActive(store, id, "tenant");
     };
     auto permission = open();
-    check(!permission.poll(wait), "OPEN did not wait for delivery");
-    if (when == VOID_WINS) b.createStart(start, "void");
+    check(!permission.poll(wait), "grant did not wait for delivery");
+    if (when == ENDED) b.objects.insert(end);
     if (when == BEFORE_REPLY) b.records[markKey] = encodeDeletion(deletion);
     unsigned reads = 0;
     auto gate = kj::newPromiseAndFulfiller<void>();
     b.afterRead = [&](const std::string& name) -> kj::Promise<void> {
-      if (name == registrationKey && ++reads == 2 && when != VOID_WINS) co_await kj::mv(gate.promise);
+      if (name == registrationKey && ++reads == 2 && when != ENDED) co_await kj::mv(gate.promise);
     };
     delivery.fulfiller->fulfill();
     if (when == BEFORE_GRANT || when == AFTER_GRANT) {
-      check(!permission.poll(wait) && reads == 2, "no final registration read after OPEN");
+      check(!permission.poll(wait) && reads == 2, "no final registration read after term readback");
       if (when == BEFORE_GRANT) store.markDeletedOnce(deletion).wait(wait);
       gate.fulfiller->fulfill();
     }
     s.serving = permission.wait(wait);
-    check(b.starts.at(start) == (when == VOID_WINS ? "void" : "open"), "overwrote an immutable start");
-    check((when != VOID_WINS || reads == 0) && s.serving == (when == AFTER_GRANT), "wrong authority after OPEN");
+    check((when != ENDED || reads == 0) && s.serving == (when == AFTER_GRANT), "wrong authority after term readback");
     if (s.serving) {
       deleteNamespace(store, original, 100).wait(wait);
       check(!s.serving, "deletion left the owner serving");
@@ -1369,7 +1360,7 @@ int main() try {
   uncertainReads(wait);
   lostRegistration(wait);
   pendingNotice(wait);
-  delayedOpen(wait);
+  delayedGrant(wait);
   changedRegistration(wait);
   completionDuringProbe(wait);
   permanentCleanup(wait);
