@@ -228,6 +228,16 @@ int main(int argc, char** argv) {
   check(parseShardPrefix(base) == shard && !parseShardPrefix(base + "owner") &&
       !parseShardPrefix(prefix + "shards/017/") && !parseShardPrefix(prefix + "shards/17") &&
       !parseShardPrefix(prefix + "objects/17/"), "shard listing group");
+  const auto chain = base + "terms/";
+  check(termsPrefix(shard) == chain, "term prefix");
+  roundTrip(TermKey{shard, 1, TermKey::TERM}, chain + "00000001");
+  roundTrip(TermKey{shard, 175, TermKey::END}, chain + "000000af.end");
+  roundTrip(TermKey{shard, UINT32_MAX, TermKey::TERM}, chain + "ffffffff");
+  invalid(TermKey{shard, 0, TermKey::TERM});
+  invalid(TermKey{shard, uint64_t{1} << 32, TermKey::END});
+  for (auto bad: {"00000000", "00000000.end", "0000000A", "0000001", "000000001", "100000000",
+                  "00000001.end.end", "00000001.start", "00000001.released", "00000001/"})
+    check(!parseKey(chain + bad), "accepted " + chain + bad);
   const auto epoch = base + "epochs/00000000000000af";
   roundTrip(EpochKey{shard, 175, EpochKey::TERM}, epoch);
   roundTrip(EpochKey{shard, 175, EpochKey::START}, epoch + ".start");

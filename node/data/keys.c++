@@ -99,6 +99,7 @@ uint32_t shardOf(View objectId, uint32_t shardCount) {
 std::string namespacePrefix(View ns) { return state::dataPrefix(ns); }
 std::string shardsPrefix(View ns) { return namespacePrefix(ns) + "shards/"; }
 std::string objectsPrefix(View ns) { return namespacePrefix(ns) + "objects/"; }
+std::string termsPrefix(const Shard& shard) { return shardPrefix(shard) + "terms/"; }
 std::string epochsPrefix(const Shard& shard) { return shardPrefix(shard) + "epochs/"; }
 std::string alarmsPrefix(const Shard& shard) { return shardPrefix(shard) + "alarms/"; }
 std::string alarmsPrefix(const Shard& shard, View objectId) {
@@ -135,6 +136,16 @@ std::string databasePrefix(const Database& db) {
 }
 std::string filePrefix(const Database& db, File::Kind kind) {
   return databasePrefix(db) + std::string(kindPrefix(kind));
+}
+
+std::string key(const TermKey& term) {
+  require(term.number && term.number <= UINT32_MAX);
+  auto base = termsPrefix(term.shard) + std::format("{:08x}", term.number);
+  switch (term.kind) {
+    case TermKey::TERM: return base;
+    case TermKey::END: return base + ".end";
+  }
+  throw std::invalid_argument("unknown term key kind");
 }
 
 std::string key(const EpochKey& epoch) {
@@ -254,6 +265,12 @@ std::optional<Key> parseKey(View name) {
           !valid(hint.term) || !readHex(take(name, '-'), hint.commit) || !readHex(name, hint.dueUnixMs))
         return std::nullopt;
       return hint;
+    }
+    if (consume(name, "terms/")) {
+      auto kind = strip(name, ".end") ? TermKey::END : TermKey::TERM;
+      uint32_t number;
+      if (!readHex(name, number) || !number) return std::nullopt;
+      return TermKey{shard, number, kind};
     }
     if (!consume(name, "epochs/")) return std::nullopt;
     EpochKey epoch{shard, 0, EpochKey::TERM};

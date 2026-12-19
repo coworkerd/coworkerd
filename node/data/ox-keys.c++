@@ -6,7 +6,7 @@
 #include <type_traits>
 
 // Test fixture only. Decode the names from one independent listing page.
-// Keep uint64 values lossless across JSON. Never infer a winning start,
+// Keep uint64 values lossless across JSON. Never infer ownership,
 // publication, coverage or deletion from the name of an object.
 namespace {
 using namespace coworkerd::data;
@@ -27,11 +27,9 @@ std::string termFields(Term term) {
 
 std::string describe(const auto& value) {
   using T = std::remove_cvref_t<decltype(value)>;
-  if constexpr (std::is_same_v<T, EpochKey>) {
-    auto kind = value.kind == EpochKey::TERM ? "term" : value.kind == EpochKey::START ? "start" : "release";
+  if constexpr (std::is_same_v<T, TermKey>) {
+    auto kind = value.kind == TermKey::TERM ? "term" : "end";
     return std::format(R"("kind":"{}",{},"term":"{}")", kind, shardFields(value.shard), value.number);
-  } else if constexpr (std::is_same_v<T, OwnerHint>) {
-    return R"("kind":"owner-hint",)" + shardFields(value.shard);
   } else if constexpr (std::is_same_v<T, AlarmHint>) {
     return std::format(R"("kind":"hint",{},"objectId":{},{},"commit":"{}","dueUnixMs":"{}")",
         shardFields(value.shard), quote(value.objectId), termFields(value.term), value.commit, value.dueUnixMs);
