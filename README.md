@@ -39,6 +39,8 @@ loop for each CPU it may use. See the [0.6.4 release notes](docs/releases/0.6.4.
 LTX files per database with shard ownership in terms, and tenant state becomes one directory per tenant that a
 node loads on demand. It starts on a fresh bucket and does not read a 0.6 bucket. See the
 [0.7.0 release notes](docs/releases/0.7.0.md).
+The layout of the bucket changes once more in a later 0.7 release, which starts on a fresh bucket and does not
+read a bucket created by 0.7.0 or 0.7.1. Use 0.7.1 for trials; data kept in it does not carry over.
 0.7.1 fixes data correctness and what blocked outside users on top of 0.7.0: a node restarted in place serves its
 objects again, a paused owner no longer confirms a write that another node has moved past, shards serve again
 after an object store outage without a restart, `deleteAll()` deletes facets before the parent, Durable Objects
