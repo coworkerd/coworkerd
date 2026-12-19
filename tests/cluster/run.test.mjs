@@ -27,7 +27,13 @@ const twoPeers = prefix + 'two-peers';
 const homePeer = prefix + 'home-peer';
 const nodes = ['node-1', 'node-2', 'node-3'];
 
-beforeEach(t => { t.mock.method(console, 'log', () => {}); });
+// The shard partition test calls main thousands of times. A method mock
+// retains the arguments and stack of every log call until the test ends.
+beforeEach(t => {
+  const log = console.log;
+  console.log = () => {};
+  t.after(() => { console.log = log; });
+});
 
 test('cluster startup waits for a partner to list the owner before the first case', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'cluster-membership-'));
