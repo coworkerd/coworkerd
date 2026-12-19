@@ -51,7 +51,8 @@ DataAccounting::PendingWrites DataAccounting::pending(const Shard& shard, Term t
 }
 
 std::string dataStateJson(std::span<const OpenDataState> open,
-    std::span<const WaitingShard> waiting, const std::optional<DataAccounting>& accounting) {
+    std::span<const WaitingShard> waiting, const std::optional<DataAccounting>& accounting,
+    std::span<const Shard> damaged, std::span<const Shard> exhausted) {
   std::ostringstream shortfalls, pending, result;
   for (const auto& entry: open) {
     if (const auto& gap = entry.shortfall) {
@@ -79,6 +80,15 @@ std::string dataStateJson(std::span<const OpenDataState> open,
     if (&wait != waiting.data()) result << ',';
     result << waitingStatus(wait);
   }
+  auto append = [&](const char* name, std::span<const Shard> rows) {
+    result << "],\"" << name << "\":[";
+    for (const auto& shard: rows) {
+      if (&shard != rows.data()) result << ',';
+      result << "{\"namespaceId\":" << json::quote(shard.namespaceId) << ",\"shard\":" << shard.number << "}";
+    }
+  };
+  append("damaged", damaged);
+  append("exhausted", exhausted);
   result << "]}";
   return std::move(result).str();
 }

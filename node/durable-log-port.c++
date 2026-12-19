@@ -602,7 +602,8 @@ kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
     section += "\"writersEnding\":" + (side.writers ? side.writers->endingJson() : std::string("null")) + "}";
     if (state) {
       section.back() = ',';
-      section += "\"data\":" + data::dataStateJson(state->open, state->waiting, accounting) + "}";
+      section += "\"data\":" + data::dataStateJson(state->open, state->waiting, accounting,
+          state->damaged, state->exhausted) + "}";
     }
     trace.finish(section.size());
     return section;

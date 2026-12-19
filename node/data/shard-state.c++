@@ -1584,6 +1584,7 @@ void ShardWaitTracker::observeNamespaceDeleted(std::string_view namespaceId) {
       else ++it;
     }
   };
+  eraseNamespace(problems);
   eraseNamespace(pending);
   eraseNamespace(opened);
   eraseNamespace(highestTerm);
@@ -1872,6 +1873,20 @@ std::optional<WaitingShard> ShardWaitTracker::waitingFor(const Shard& shard) con
   return it->second.snapshot();
 }
 
+void ShardWaitTracker::observeChain(const Shard& shard, Chain state) {
+  validateShard(shard);
+  if (state == Chain::HEALTHY || deletedNamespaces.contains(shard.namespaceId)) problems.erase(shard);
+  else problems[shard] = state;
+}
+
+std::vector<Shard> ShardWaitTracker::affected(Chain state) const {
+  std::vector<Shard> shards;
+  for (const auto& [shard, problem]: problems) {
+    if (problem == state) shards.push_back(shard);
+  }
+  return shards;
+}
+
 std::vector<WaitingShard> ShardWaitTracker::allWaiting() const {
   std::vector<WaitingShard> result;
   result.reserve(pending.size());
@@ -1895,6 +1910,7 @@ std::string ShardWaitTracker::statusJson() const {
 }
 
 ShardRequestDecision ShardWaitTracker::checkRequest(const Shard& shard) const {
+  if (problems.contains(shard)) return ShardRequestDecision{};
   if (!recovered || retiredSelf || departing || deletedNamespaces.contains(shard.namespaceId)) {
     return ShardRequestDecision{};
   }

@@ -845,6 +845,20 @@ void testNoBypassOnPublicRetireNode(kj::WaitScope& ws) {
   FakeVoluntaryDepartureStore depStore;
 
   auto successor = makeRecoveredTracker("node-c", depStore, ws);
+  {
+    using Chain = ShardWaitTracker::Chain;
+    const Shard other{NS2, 1};
+    successor.observeChain(shard, Chain::DAMAGED);
+    successor.observeChain(other, Chain::EXHAUSTED);
+    check(successor.affected(Chain::DAMAGED) == std::vector{shard}, "lost damage report");
+    successor.observeChain(shard, Chain::HEALTHY);
+    check(successor.affected(Chain::DAMAGED).empty() &&
+        successor.affected(Chain::EXHAUSTED) == std::vector{other}, "recheck crossed namespaces");
+    successor.observeNamespaceDeleted(NS2);
+    successor.observeChain(other, Chain::DAMAGED);
+    check(successor.affected(Chain::DAMAGED).empty() &&
+        successor.affected(Chain::EXHAUSTED).empty(), "reported a deleted namespace");
+  }
   successor.observeTakeover(prev, Takeover{Takeover::WAITING, 4, 3, 1, 0, {"node-b"}, 1});
 
   const Retirement req{"node-b", "premature", "ops", 500};

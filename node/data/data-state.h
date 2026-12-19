@@ -17,6 +17,7 @@ namespace coworkerd::data {
 struct DataState {
   std::vector<OpenDataState> open;
   std::vector<WaitingShard> waiting;
+  std::vector<Shard> damaged, exhausted;
 };
 
 // LOG builds one value per sample. Supply each current or retained history
@@ -48,6 +49,7 @@ private:
 // takeover. Never attribute a different term's pending writes to this
 // OPEN. An unavailable LOG sample is distinct from an empty one.
 std::string dataStateJson(std::span<const OpenDataState> open,
-    std::span<const WaitingShard> waiting, const std::optional<DataAccounting>& accounting);
+    std::span<const WaitingShard> waiting, const std::optional<DataAccounting>& accounting,
+    std::span<const Shard> damaged = {}, std::span<const Shard> exhausted = {});
 
 }  // namespace coworkerd::data

@@ -146,6 +146,8 @@ void takeover() {
 }  // namespace
 
 int main() {
+  std::cout << "problems " << dataStateJson({}, {}, DataAccounting{},
+      std::array{shard, Shard{shard.namespaceId, 4}}, std::array{other}) << '\n';
   idle();
   accounting();
   siblings();

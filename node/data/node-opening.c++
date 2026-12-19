@@ -742,6 +742,13 @@ DataState NodeControl::dataState() const {
         if (auto row = binding->snapshot()) state.open.push_back(std::move(*row));
       }
     }
+    auto affected = [&](ShardWaitTracker::Chain problem) {
+      auto rows = waits->affected(problem);
+      std::erase_if(rows, [&](auto& shard) { return revocations->isNamespaceDeleted(shard.namespaceId); });
+      return rows;
+    };
+    state.damaged = affected(ShardWaitTracker::Chain::DAMAGED);
+    state.exhausted = affected(ShardWaitTracker::Chain::EXHAUSTED);
     state.waiting = waits->allWaiting();
     std::erase_if(state.waiting, [&](auto& row) {
       return revocations->isRevoked(row.shard, {WRITE_GENERATION, row.candidate});
