@@ -780,6 +780,11 @@ bool NodeControl::rotate(uint64_t epoch) {
   if (waits) {
     if (epoch) waits->beginLocalEpoch(epoch);
     else waits->expireLocalEpoch(prior);
+  } else if (epoch && routes && routes->departure && routes->departure->recovered()) {
+    // A cold route can refuse a damaged or exhausted chain before
+    // selecting an owner. Observe that first listing even on a node
+    // that has never attempted a takeover.
+    waits = std::make_shared<ShardWaitTracker>(*routes->departure, epoch);
   }
   releaseOpenings();
   return true;

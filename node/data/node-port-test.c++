@@ -2190,6 +2190,7 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
+void coldChain(DurableLogPort&, const Shard&);
 bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
 void withDataListener(kj::AsyncIoContext&,
@@ -2229,6 +2230,7 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
       dispatch, catalog, recovery, {}, routes});
   port.start(1).wait(wait);
+  coldChain(port, scope);
   refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
   intent->beginDeparture().wait(wait);
   refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);

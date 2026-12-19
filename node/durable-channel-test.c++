@@ -5,6 +5,8 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/data-state.h"
+#include "data/shard-state.h"
 #include "data/terms.h"
 #include "data/partner-disk.h"
 #include "event-loop-trace.h"
@@ -1020,6 +1022,21 @@ struct DurableLogChannelTest {
     }, reinterpret_cast<uintptr_t>(task));
     return result.get();
   }
+  static void coldChain(DurableLogPort& port, const data::Shard& shard) {
+    // No grant or takeover has been attempted. The first listing can
+    // refuse the shard before there is a proposal to observe.
+    auto& node = *port.dataControl;
+    KJ_REQUIRE(node.waits != nullptr, "missing cold shard observer");
+    using Chain = data::ShardWaitTracker::Chain;
+    node.waits->observeChain(shard, Chain::DAMAGED);
+    KJ_REQUIRE(node.dataState().damaged == std::vector{shard});
+    node.waits->observeChain(shard, Chain::EXHAUSTED);
+    auto state = node.dataState();
+    KJ_REQUIRE(state.damaged.empty() && state.exhausted == std::vector{shard});
+    node.waits->observeChain(shard, Chain::HEALTHY);
+    KJ_REQUIRE(node.dataState().exhausted.empty());
+  }
+
   static data::ControlPeers::StopWatch watchStops(DurableLogPort& port, data::Member owner,
       data::ControlPeers::Stop receive) {
     return port.dataControl->peers.watchStops(owner, std::move(receive));
@@ -2055,6 +2072,7 @@ void nodePortTest(std::string_view mode);
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
 }
+void coldChain(DurableLogPort& port, const Shard& shard) { DurableLogChannelTest::coldChain(port, shard); }
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
 ControlPeers::StopWatch watchStops(DurableLogPort& port, Member owner, ControlPeers::Stop receive) {
   return DurableLogChannelTest::watchStops(port, std::move(owner), std::move(receive));
