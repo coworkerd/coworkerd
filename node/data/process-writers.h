@@ -82,6 +82,9 @@ public:
   void preserve(const WriterRoute&, Continuation);
   bool preserved(const WriterRoute&, std::optional<std::string>& definition);
   void cancelInstall(const WriterRoute&, Continuation);
+  // Retained SQLite opens remain visible to maintenance even when
+  // there is no dispatchable stream between two terms.
+  bool closePreserved(const std::function<bool(const Shard&)>& matches);
   void discardUnused(const WriterRoute& route);
 
   // Bodies exclude the length prefix. Do not wait for peer votes or the

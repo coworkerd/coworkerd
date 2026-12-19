@@ -590,7 +590,17 @@ kj::Promise<void> WriterHost::install(Opening input) {
   KJ_REQUIRE(!child.draining && !child.ending, "process ended during registration");
   // A continued SQLite open still owns the live files. Replacing them
   // underneath that handle would invalidate its WAL and page cache.
-  bool continued = child.connection->preserved(input->route(), writer.definition);
+  auto route = input->route();
+  if (!route.facet) {
+    for (auto& [_, other]: children) {
+      if (other == registered || !other->connection) continue;
+      std::optional<std::string> ignored;
+      if (other->connection->preserved(route, ignored)) {
+        KJ_REQUIRE(other->connection->close(route), "previous process still has this SQLite open");
+      }
+    }
+  }
+  bool continued = child.connection->preserved(route, writer.definition);
   if (!continued) co_await log.prepareWriterImage(input);
   else writer.holds->dispatched = true;
   KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
@@ -897,7 +907,13 @@ std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::stri
       pending.insert(ns);
   }
   std::vector<std::string> closed;
-  for (auto& ns: namespaces) if (!pending.contains(ns)) closed.push_back(ns);
+  for (auto& ns: namespaces) {
+    for (auto& [_, child]: children) {
+      if (child->connection && !child->connection->closePreserved(
+          [&](const Shard& shard) { return shard.namespaceId == ns; })) pending.insert(ns);
+    }
+    if (!pending.contains(ns)) closed.push_back(ns);
+  }
   return closed;
 }
 
@@ -1044,6 +1060,13 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
         input.admission.expired() && !writer.installing && writer.child.expired() && !writer.holds->count &&
         writer.relays.use_count() == 1 && !writer.checkpoint->saving;
   };
+  for (auto& [_, child]: children) {
+    if (child->connection) {
+      KJ_REQUIRE(child->connection->closePreserved([&](const Shard& shard) {
+        return shard == previous->shard;
+      }), "previous SQLite open still in use");
+    }
+  }
   // Pin the entire set before the first wait. A cancelled attempt can
   // retry a settled prefix, but must never erase a later registration.
   std::vector<Writer*> previousWriters;
@@ -1113,6 +1136,10 @@ kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
         writer.relays.use_count() == 1 && !writer.checkpoint->saving;
   };
   auto settled = [&] {
+    for (auto& [_, child]: children) {
+      if (child->connection && !child->connection->closePreserved([](const Shard&) { return true; }))
+        return false;
+    }
     return reopening.empty() &&
         std::all_of(streams.begin(), streams.end(), [&](auto& row) { return idle(*row.second); });
   };

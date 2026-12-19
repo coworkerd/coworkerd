@@ -659,6 +659,15 @@ void ProcessWriters::preserve(const WriterRoute& route, Continuation state) {
   slot.rebound = false;
 }
 
+bool ProcessWriters::closePreserved(const std::function<bool(const Shard&)>& matches) {
+  bool closed = true;
+  for (auto& [_, slot]: routes) {
+    if (slot->preserved && !slot->closed && matches(slot->image.winner.shard) && !close(slot->route))
+      closed = false;
+  }
+  return closed;
+}
+
 void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state) {
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
   if (!slot.rebound) return discardUnused(route);

@@ -414,6 +414,13 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         std::optional<std::string> definition;
         KJ_REQUIRE(channel.preserved(r, definition) && definition == "definition-1" &&
             !channel.attached(r, a.id));
+        unsigned parked = 0;
+        auto inspect = [&](const Shard& shard) {
+          KJ_REQUIRE(shard == a.winner.shard);
+          ++parked;
+          return false;
+        };
+        KJ_REQUIRE(channel.closePreserved(inspect) && parked == 1);
         Term next{WRITE_GENERATION, 2};
         b.disk.continuing = true;
         b.winner = a.winner;
@@ -441,6 +448,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         image.winner = b.winner;
         install();
         KJ_REQUIRE(channel.active() == 1 && channel.attached(r, a.id));
+        KJ_REQUIRE(channel.closePreserved(inspect) && parked == 1);
         auto second = le(512, 4) + le(1, 4) + le(1, 4) + le(2, 4) + le(1, 4);
         action(a, 5, attempt(a, 2) + second + le(0, 1));
         action(a, 6, attempt(a, 2));
