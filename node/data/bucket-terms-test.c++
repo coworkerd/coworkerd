@@ -1,5 +1,6 @@
 #include "node-grant.h"
 #include "bucket-terms.h"
+#include "term-listing.h"
 #include "partner-switch.h"
 #include "partner-links.h"
 #include "bucket-members.h"
@@ -43,6 +44,52 @@ void rejected(kj::Promise<T> promise, kj::WaitScope& wait) {
     return;
   }
   throw std::runtime_error("accepted uncertain or inconsistent evidence");
+}
+
+// I1, I3 and O1. Keep a single scan across unknown names and empty pages.
+void chainListings(kj::WaitScope& wait) {
+  struct Pages {
+    std::vector<std::vector<std::string>> pages;
+    std::string start;
+    unsigned reads = 0;
+
+    kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token,
+        std::string delimiter, std::string after) {
+      KJ_REQUIRE(prefix == termsPrefix(shard) && delimiter.empty());
+      KJ_REQUIRE(token == (reads ? std::to_string(reads) : "") && after == (reads ? "" : start));
+      ObjectListingPage page;
+      for (auto& name: pages.at(reads)) page.objects.push_back({prefix + name, 10, "etag-" + name});
+      if (++reads < pages.size()) page.nextToken = std::to_string(reads);
+      return page;
+    }
+  } store;
+  auto scan = [&](uint64_t first = 1) {
+    store.reads = 0;
+    auto tip = listTerms(store, shard, first).wait(wait);
+    expect(store.reads == store.pages.size(), "did not finish term listing");
+    return tip;
+  };
+  store.pages = {{}};
+  expect(!scan().number, "non-empty initial chain");
+  store.pages = {{"00000001", "00000001.end"}, {}, {"00000002", "junk"}};
+  auto tip = scan();
+  expect(currentTerm(tip, 2, "etag-00000002") && !currentTerm(tip, 2, "changed"), "wrong validator");
+  store.pages.front().pop_back();
+  expect(scan().damaged, "accepted gap between terms");
+  store.pages.front().push_back("00000001.end");
+  expect(!scan().damaged, "damage survived complete listing");
+  store.pages = {{"00000001.end"}};
+  expect(scan().damaged, "accepted orphan end mark");
+  store.pages = {{"00000002"}, {}, {"00000002.end"}};
+  store.start = termsPrefix(shard) + "00000001/";
+  tip = scan(2);
+  expect(!tip.damaged && tip.ended && !currentTerm(tip, 2, "etag-00000002"), "missed end on last page");
+  store.pages.back() = {"00000002.unknown"};
+  expect(currentTerm(scan(2), 2, "etag-00000002"), "unknown name revoked authority");
+  store.pages.back() = {"00000003"};
+  expect(scan(2).damaged, "accepted higher term without end");
+  store.pages = {{"00000003"}};
+  expect(!currentTerm(scan(2), 2, "etag-00000002"), "served absent term");
 }
 
 TermRecord proposal() {
@@ -2211,6 +2258,7 @@ int main() {
   processTransport();
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  chainListings(wait);
   evidence(wait);
   locatorBeforeOpen(wait);
   finishAuthority(wait);

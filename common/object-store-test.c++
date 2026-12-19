@@ -1326,6 +1326,8 @@ void listingAnswers() {
       "<MaxKeys>1</MaxKeys>" + close};
   KJ_REQUIRE(within(io, store.listPage(prefix, 1, "", "", name)).objects.empty());
   KJ_REQUIRE(fails(io, store.listPage(prefix, 1, "", "", prefix + "before")));
+  fake.reply = {200, open + "<Prefix>do/test/</Prefix><StartAfter>do/test/00000001/</StartAfter>" + close};
+  KJ_REQUIRE(within(io, store.listPage(prefix, 1, "", "", prefix + "00000001/")).objects.empty());
   fake.reply = {200, open + "<Prefix>do/test/</Prefix><ContinuationToken>a&amp;b</ContinuationToken>" + close};
   KJ_REQUIRE(within(io, store.listPage(prefix, 1, "a&b")).objects.empty());
   KJ_REQUIRE(fails(io, store.listPage(prefix, 1, "a+b")));

@@ -15,6 +15,8 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-deployment-api-'));
   const objects = new Map();
   let fault;
+  const modified = new Map();
+  let splitAfter;
   const namespace = 'b'.repeat(64);
   const prefix = 'do/' + namespace + '/';
   let multipart = false;
@@ -110,9 +112,15 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     if (url.searchParams.has('list-type')) {
       const prefix = url.searchParams.get('prefix');
       const after = url.searchParams.get('start-after') ?? '';
-      const entries = [...objects].filter(([key]) => key.startsWith(prefix) && key > after).sort().map(([key, bytes]) =>
-        `<Contents><Key>${key}</Key><Size>${bytes.length}</Size><LastModified>${now.toISOString()}</LastModified></Contents>`).join('');
-      return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${entries}</ListBucketResult>`);
+      const cursor = url.searchParams.get('continuation-token');
+      const page = [...objects].filter(([key]) => key.startsWith(prefix) && key > (cursor ?? after)).sort();
+      const split = page.findIndex(([key]) => key === splitAfter);
+      const more = split >= 0 && split + 1 < page.length;
+      if (more) page.length = split + 1;
+      const entries = page.map(([key, bytes]) =>
+        `<Contents><Key>${key}</Key><Size>${bytes.length}</Size><LastModified>${(modified.get(key) ?? now).toISOString()}</LastModified></Contents>`).join('');
+      const next = more ? `<NextContinuationToken>${splitAfter}</NextContinuationToken>` : '';
+      return reply(response, 200, `<ListBucketResult><IsTruncated>${more}</IsTruncated>${entries}${next}</ListBucketResult>`);
     }
     const revision = fault && key === `tenants/${fault.tenant}/manifest/${String(fault.revision ?? 2).padStart(20, '0')}`;
     const hint = fault && key === `tenants/${fault.tenant}/current`;
@@ -519,25 +527,29 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
       const shard = 7;
       const shardKey = `do/${cls.id}/shards/${shard}/`;
       const put = (key, value) => objects.set(shardKey + key, Buffer.from(JSON.stringify(value)));
-      const term = (epoch, nodeId, nodeEpoch, acquiredAtUnixMs, previous) => ({
-        format: 1, namespaceId: cls.id, shard, epoch, nodeId, nodeEpoch, acquiredAtUnixMs, previous,
-        reason: 'takeover', instance: 'fixture', nonce: 'a'.repeat(32), partners: [], confirmations: 0,
+      const term = (term, nodeId, nodeEpoch) => ({
+        format: 1, namespaceId: cls.id, shard, term, nodeId, nodeEpoch,
+        instance: 'fixture', nonce: 'a'.repeat(32), partners: [], confirmations: 0,
       });
-      const initial = { shard, nodeId: 'first', epoch: '42', released: true };
-      const successor = { shard, nodeId: 'second', epoch: '43', released: false };
-      put('epochs/000000000000002a', term('42', 'first', '3', 1730000000123,
-        { epoch: '41', nodeId: 'first', nodeEpoch: '2' }));
-      put('owner', { ...initial, nodeEpoch: '3', writtenAtUnixMs: 1730000009999 });
-      await inspect({ ...initial, epochUpdatedAtUnixMs: 1730000000123 });
-
-      put('owner', { ...successor, nodeEpoch: '4', writtenAtUnixMs: 1730000019999 });
-      await inspect({ ...successor, epochUpdatedAtUnixMs: null });
-      put('epochs/000000000000002b', term('43', 'second', '3', 1730000010123,
-        { epoch: '42', nodeId: 'first', nodeEpoch: '3' }));
-      await inspect({ ...successor, epochUpdatedAtUnixMs: null });
-      put('epochs/000000000000002b', term('43', 'second', '4', 1730000010123,
-        { epoch: '42', nodeId: 'first', nodeEpoch: '3' }));
-      await inspect({ ...successor, epochUpdatedAtUnixMs: 1730000010123 });
+      const initial = { shard, nodeId: 'first', epoch: '1', released: false, epochUpdatedAtUnixMs: 1730000000000 };
+      const successor = { shard, nodeId: 'second', epoch: '2', released: false, epochUpdatedAtUnixMs: 1730000010000 };
+      put('terms/00000001', term(1, 'first', '3'));
+      modified.set(shardKey + 'terms/00000001', new Date(initial.epochUpdatedAtUnixMs));
+      put('owner', { ...successor, nodeEpoch: '4' }); // Ignore an obsolete hint.
+      put('terms/ffffffff.extra', {});
+      splitAfter = shardKey + 'terms/00000001';
+      await inspect(initial);
+      put('terms/00000001.end', { format: 1, namespaceId: cls.id, shard,
+        term: 1, kind: 'released', nodeId: 'first', nodeEpoch: '3' });
+      await inspect({ ...initial, released: true });
+      put('terms/00000002', term(2, 'second', '4'));
+      modified.set(shardKey + 'terms/00000002', new Date(successor.epochUpdatedAtUnixMs));
+      await inspect(successor);
+      objects.delete(shardKey + 'terms/00000001.end');
+      const damaged = await request(route, 'GET', undefined, issued.body.credential);
+      assert.deepEqual(damaged.body.owners, []);
+      assert.match(damaged.body.problem, /incomplete shard ownership chain/);
+      splitAfter = undefined;
     });
     for (const [route, entry, field, name, revision] of [
       ['/workers/app/namespaces/Counter', cls, 'namespace', 'Counter', 4],

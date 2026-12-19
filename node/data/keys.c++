@@ -1,5 +1,6 @@
 #include "keys.h"
 #include "state/keys.h"
+#include "state/term-chain.h"
 #include "support.h"
 
 #include <charconv>
@@ -267,10 +268,9 @@ std::optional<Key> parseKey(View name) {
       return hint;
     }
     if (consume(name, "terms/")) {
-      auto kind = strip(name, ".end") ? TermKey::END : TermKey::TERM;
-      uint32_t number;
-      if (!readHex(name, number) || !number) return std::nullopt;
-      return TermKey{shard, number, kind};
+      auto position = state::parseTermPosition(name);
+      if (!position) return std::nullopt;
+      return TermKey{shard, position->number, position->ended ? TermKey::END : TermKey::TERM};
     }
     if (!consume(name, "epochs/")) return std::nullopt;
     EpochKey epoch{shard, 0, EpochKey::TERM};
