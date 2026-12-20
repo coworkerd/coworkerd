@@ -136,13 +136,14 @@ struct TenantCatalog::State {
   struct Progress {
     // Delivery numbers are local to this catalog. Forgetting a writer
     // also detaches its unfinished work, even if the id appears again.
-    uint64_t first = 0, last = 0;
+    uint64_t first = 0, lastSeen = 0;
     uint64_t applied = 0, through = 0;
     unsigned pending = 0;
     bool failed = false;
     Revisions retry;
   };
-  uint64_t delivery = 0, discovery = 0;
+  uint64_t delivery = 0;
+  unsigned retirementChecks = 0;
   std::map<std::string, Progress> progress;
   Misses misses;
 
@@ -867,15 +868,19 @@ struct TenantCatalog::State {
     KJ_REQUIRE(single || keys.size() == changes.entries.size(), "missing change writer");
     const auto batch = ++delivery;
     if (changes.observedHeads) {
-      discovery = batch;
-      // The reader may have already completed its own recovery while
-      // the catalog's asynchronous reload failed. Retry any retirement.
-      if (std::ranges::any_of(progress, [&](const auto& entry) {
-            return !changes.observedHeads->contains(entry.first);
-          })) changes.recheckLoaded = true;
+      // A later sighting protects a returning writer from an older
+      // recheck. It grants no progress. Repeated absences do not cancel
+      // that recheck or restart all its resident reads on a busy node.
+      for (auto& [id, item]: progress) {
+        if (changes.observedHeads->contains(id)) item.lastSeen = batch;
+        else if (!retirementChecks) changes.recheckLoaded = true;
+      }
     }
     // A gap requires one successful recheck of the entire loaded set.
     if (changes.recheckLoaded || single) {
+      bool retiring = changes.observedHeads && changes.recheckLoaded;
+      if (retiring) ++retirementChecks;
+      KJ_DEFER(if (retiring) --retirementChecks);
       co_await apply(std::move(changes), batch);
       co_return;
     }
@@ -974,7 +979,7 @@ struct TenantCatalog::State {
       auto [it, added] = progress.try_emplace(writer);
       auto& item = it->second;
       if (added) item.first = batch;
-      item.last = batch;
+      item.lastSeen = batch;
       item.through = std::max(position, item.through);
       ++item.pending;
     }
@@ -1008,10 +1013,8 @@ struct TenantCatalog::State {
     // §7.1. The listing supplies membership only. A new position in
     // this delivery or a later one wins over absence. A copied cursor
     // was filtered out above and supplies no such evidence.
-    if (changes.observedHeads && discovery == batch) {
-      std::erase_if(progress, [&](const auto& entry) {
-        return entry.second.last < batch && !changes.observedHeads->contains(entry.first);
-      });
+    if (changes.observedHeads && changes.recheckLoaded) {
+      std::erase_if(progress, [&](const auto& entry) { return entry.second.lastSeen < batch; });
     }
     applied = true;
   }

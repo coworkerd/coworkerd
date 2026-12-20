@@ -1328,6 +1328,37 @@ void retireRetries(kj::WaitScope& wait) {
       "retired retry floor survived rediscovery");
 }
 
+void busyRetirement(kj::WaitScope& wait) {
+  for (bool reappears: {false, true}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    f.start();
+    s.put("a");
+    expect(f.get("a"), "a");
+    s.put("a", 2);
+    auto gate = s.delay("read:a");
+    auto retirement = f.catalog.refresh({{}, {}, true, {}, Cursor{}});
+    check(!retirement.poll(wait), "retirement did not start a full recheck");
+    auto reads = s.calls["read:default"];
+    for (uint64_t n = 1; n <= 16; ++n) {
+      Cursor heads{{otherWriter, n}};
+      if (reappears) heads[writer] = 9;
+      auto next = f.catalog.refresh({{{otherWriter, n}}, {Change{{{"cold", n}}, {}, {}}},
+          false, {{otherWriter, n}}, heads});
+      check(next.poll(wait), "ordinary discovery restarted a busy retirement");
+      next.wait(wait);
+      check(f.catalog.applied().at(otherWriter) == n, "unrelated writer waited behind retirement");
+    }
+    gate->fulfill();
+    retirement.wait(wait);
+    expect(f.get("a"), "a", 2);
+    check(s.calls["read:a"] == 2 && s.calls["read:default"] == reads, "resident read restarted");
+    Cursor expected{{otherWriter, 16}};
+    if (reappears) expected[writer] = 1;
+    check(f.catalog.applied() == expected, "late retirement ignored the latest writer set");
+  }
+}
+
 void lateAfterRetirement(kj::WaitScope& wait) {
   for (bool returns: {false, true}) {
     Fixture f(wait);
@@ -2908,6 +2939,7 @@ int main() {
   retireWriters(wait);
   exactDuringAbsence(wait);
   retireRetries(wait);
+  busyRetirement(wait);
   lateAfterRetirement(wait);
   independentWriters(wait);
   missingAttribution(wait);
