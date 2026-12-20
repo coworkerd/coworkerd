@@ -99,8 +99,8 @@ skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.1 
 Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
 pulls the image from that registry. The copy has the digest of the release page, so the pin above holds for it too.
 Before an upgrade, copy the new version the same way. The store's image comes from Docker Hub
-(`chrislusf/seaweedfs`, pinned by digest in the Compose file): a host that cannot reach Docker Hub either needs a
-Docker Hub mirror that holds it (`registry-mirrors` in the Docker daemon's configuration).
+(`chrislusf/seaweedfs`, pinned by digest in the Compose file). A host that cannot reach Docker Hub needs a mirror of
+Docker Hub that holds it (`registry-mirrors` in the Docker daemon's configuration); this step was not tested.
 
 The services: `secrets` and `init` run at every start and exit, `storage` is the object store (SeaweedFS 4.48), `node-1` the node and `apiserver` the control plane (the API `cowctl` connects to);
 `node-2` and `node-3` are in the profile `cluster` (section 3), and `tool`, the operations tool, in the profile `tools`, run on demand. The store's bucket `coworkerd` holds desired state and uploaded durable history. Node volumes also hold SQLite files and the local append log; retain them because they may contain the latest confirmed tail.
