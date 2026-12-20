@@ -29,11 +29,10 @@ Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two file
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
 The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.1` in GitHub Container Registry, one index
-for `linux/amd64` and `linux/arm64` (`ghcr.io/coworkerd/coworkerd:latest` is the latest release), and the Compose
-file pulls it. The release workflow assembles it from the image archives it tested and it is pushed when the release
-is published. The release page and `image.index` in the release record give the index digest; name the image
-`ghcr.io/coworkerd/coworkerd@<digest>` to run exactly that image. The record's other `image` fields describe the
-tested image archive of the release workflow run `image.run`.
+for `linux/amd64` and `linux/arm64`, and the Compose file pulls it on the first start. Use the version's tag:
+`ghcr.io/coworkerd/coworkerd:latest` moves to each new release. The release page and `image.index` in the release
+record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.1@sha256:<digest>` in `.env`
+(section 2); Docker then pulls the image by its digest.
 
 The package:
 
@@ -89,15 +88,19 @@ docker compose up -d --wait
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
 ```
 
-**A host that cannot reach the registry.** On a host that can reach `ghcr.io`, pull and save the image for the
-target's architecture; copy the file to the target and load it there before `docker compose up`, which then starts the
-loaded image:
+**A host that cannot reach `ghcr.io`.** From a machine that reaches `ghcr.io` and a registry the host can reach, copy
+the image into that registry. `--all` copies the index with both architectures, and `--preserve-digests` keeps its
+digest or fails:
 
 ```bash
-docker pull --platform linux/amd64 ghcr.io/coworkerd/coworkerd:0.7.1
-docker save --platform linux/amd64 -o coworkerd-0.7.1-linux-amd64-image.tar ghcr.io/coworkerd/coworkerd:0.7.1
-docker load -i coworkerd-0.7.1-linux-amd64-image.tar      # on the target host
+skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.1 docker://registry.example.com/coworkerd:0.7.1
 ```
+
+Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
+pulls the image from that registry. The copy has the digest of the release page, so the pin above holds for it too.
+Before an upgrade, copy the new version the same way. The store's image comes from Docker Hub
+(`chrislusf/seaweedfs`, pinned by digest in the Compose file): a host that cannot reach Docker Hub either needs a
+Docker Hub mirror that holds it (`registry-mirrors` in the Docker daemon's configuration).
 
 The services: `secrets` and `init` run at every start and exit, `storage` is the object store (SeaweedFS 4.48), `node-1` the node and `apiserver` the control plane (the API `cowctl` connects to);
 `node-2` and `node-3` are in the profile `cluster` (section 3), and `tool`, the operations tool, in the profile `tools`, run on demand. The store's bucket `coworkerd` holds desired state and uploaded durable history. Node volumes also hold SQLite files and the local append log; retain them because they may contain the latest confirmed tail.
@@ -149,11 +152,12 @@ Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
 can also take around 30 seconds while the `init` storage checks and the service health checks run.
 
-To change ports, tokens or the project directory, copy `.env.example` to `.env` and edit it (every entry may be left out):
+To change the image, ports, tokens or the project directory, copy `.env.example` to `.env` and edit it (every entry may be left out):
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.7.1` | The tag of `ghcr.io/coworkerd/coworkerd` the services start |
+| `COWORKERD_IMAGE_REPOSITORY` | `ghcr.io/coworkerd/coworkerd` | The image repository the services start: a registry of your own that holds a copy (section 2, "A host that cannot reach `ghcr.io`") |
+| `COWORKERD_VERSION` | `0.7.1` | The tag the services start, the version; `0.7.1@sha256:<digest>` starts exactly the image of that digest (section 1) |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -175,7 +179,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: ghcr.io/coworkerd/coworkerd:${COWORKERD_VERSION:-0.7.1}
+    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.1}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
