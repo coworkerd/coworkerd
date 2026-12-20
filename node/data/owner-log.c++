@@ -1147,6 +1147,19 @@ void OwnerLog::confirm(std::string name, rpc::Position::Reader pos) {
   if (it != s.partners.end()) s.acknowledge(it->second, pos.getCommit());
 }
 
+void OwnerLog::partnerStopping(const std::string& partner) {
+  auto& s = *state;
+  if (!s.partners.contains(partner) || s.partners.size() <= s.record.confirmations ||
+      s.confirmed >= s.local || !s.active()) return;
+  for (auto& [name, peer]: s.partners) {
+    if (name == partner) continue;
+    // Only the partner's durable prefix or a bucket upload covers a
+    // position. Reuse the bounded retry slot and keep live sends intact.
+    peer.sent = std::max(peer.durable, s.bucket);
+    s.send(name, peer, peer.retries);
+  }
+}
+
 void OwnerLog::uploaded(const FileKey& key) {
   auto& s = *state;
   auto& f = key.file;

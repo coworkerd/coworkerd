@@ -345,8 +345,8 @@ void proposedDeparture() {
 // The route or partner monitor can be gone before the conditional PUT
 // returns. The bucket and the real departure reader decide who won.
 void dispatchedDeparture() {
-  enum Outcome { FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND };
-  for (auto result: {FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND}) {
+  enum Outcome { FIRST, CONTINUATION, LATE, RIVAL, PRIOR, RESTART, EXPIRED, UNBOUND };
+  for (auto result: {FIRST, CONTINUATION, LATE, RIVAL, PRIOR, RESTART, EXPIRED, UNBOUND}) {
     Fixture f;
     auto sent = open;
     sent.partners = {"peer"};
@@ -359,10 +359,10 @@ void dispatchedDeparture() {
     } else {
       f.bucket.files.clear();
     }
-    if (result == PRIOR || result == EXPIRED) sent.owner.nodeEpoch = 1;
+    if (result == PRIOR || result == RESTART || result == EXPIRED) sent.owner.nodeEpoch = 1;
     auto name = key(TermKey{shard, sent.number, TermKey::TERM});
     auto end = key(TermKey{shard, sent.number, TermKey::END});
-    if (result == PRIOR || result == CONTINUATION) f.bucket.files[name] = encodeTerm(sent, FORMAT);
+    if (result == PRIOR || result == RESTART || result == CONTINUATION) f.bucket.files[name] = encodeTerm(sent, FORMAT);
     if (result == RIVAL) {
       auto rival = sent;
       rival.owner = {"other", 1};
@@ -371,15 +371,20 @@ void dispatchedDeparture() {
     auto disk = f.scratch.load();
     VoluntaryDepartureController local(self.nodeId, *disk);
     f.wait(local.recover());
-    if (result != UNBOUND) f.dispatched = sent;
+    if (result != UNBOUND && result != RESTART) f.dispatched = sent;
     auto work = f.work(false);
     work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
       KJ_REQUIRE(f.ownersStopped);
       DepartureInventory inventory;
       if (changing) inventory.owned.push_back(open);
-      inventory.partnered.push_back(sent);
+      if (result != RESTART) inventory.partnered.push_back(sent);
       co_return inventory;
     };
+    if (result == RESTART) {
+      // After a process restart no dispatch, OPEN or unuploaded bytes
+      // remain. Only the bucket can identify the prior partnered term.
+      work.discover = [](DepartureWork::Visit visit) -> kj::Promise<void> { co_await visit(shard); };
+    }
     work.stopConfirming = [&](const TermRecord& term) { KJ_REQUIRE(term == open || term == sent); };
     work.handover = [&](TermRecord term) -> kj::Promise<Handover> {
       KJ_REQUIRE(term == open || (term == sent && term.owner == self));
@@ -399,9 +404,9 @@ void dispatchedDeparture() {
     if (result == RIVAL || result == EXPIRED || result == UNBOUND) {
       KJ_REQUIRE(!f.bucket.files.contains(end));
     } else {
-      KJ_REQUIRE(f.bucket.files.at(name) == encodeTerm(sent, FORMAT) &&
+      KJ_REQUIRE(f.bucket.files.contains(end) && f.bucket.files.at(name) == encodeTerm(sent, FORMAT) &&
           f.bucket.files.at(end) == encodeEnd({shard, sent.number, self,
-              result == PRIOR ? EndMark::TAKEN : EndMark::RELEASED}, FORMAT));
+              result == PRIOR || result == RESTART ? EndMark::TAKEN : EndMark::RELEASED}, FORMAT));
     }
   }
 }

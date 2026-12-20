@@ -76,6 +76,8 @@ struct DepartureWork {
   std::function<std::unique_ptr<TermStore>(const Shard&)> terms;
   std::function<uint64_t()> clock;
   std::function<void(const TermRecord&)> released = {};
+  using Visit = std::function<kj::Promise<void>(Shard)>;
+  std::function<kj::Promise<void>(Visit)> discover = {};
 };
 
 // Kept by CONTROL across a retry. The old-term reader and upload grant
@@ -119,6 +121,8 @@ private:
   kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest);
   kj::Promise<void> clear(const OwnedPosition&);
   kj::Promise<void> completeRetirement();
+  kj::Promise<void> finishEarlierTerms();
+  kj::Promise<void> endEarlier(TermStore&, const TermRecord&);
   kj::Promise<void> sendOwned(TermRecord, std::weak_ptr<const bool>, std::function<kj::Promise<void>()>);
   DepartureWork::Send sender(const TermRecord&, std::weak_ptr<const bool>);
   std::optional<Member> selfMember() const override;

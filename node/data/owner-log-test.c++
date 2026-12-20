@@ -1691,6 +1691,30 @@ void lastLeaseCheck(kj::WaitScope& wait) {
   }
 }
 
+void remainingPartner(kj::WaitScope& wait) {
+  Disk disk;
+  disk.holdSends = true;
+  auto log = makeLog(disk, record(3));
+  auto reply = append(log, writePage(), 5000);
+  disk.land(0, wait);
+  KJ_REQUIRE(disk.sends.size() == 2 && !reply.poll(wait));
+  log.partnerStopping("p");
+  log.partnerStopping("p");
+  wait.poll();
+  KJ_REQUIRE(disk.sent["p"].size() == 1 && disk.sent["q"].size() == 2 &&
+      same(disk.sent["q"].back(), disk.local.front()) && !reply.poll(wait),
+      "stop must prompt one live retry without counting it as a vote");
+  disk.sends.back()->fulfill();
+  wait.poll();
+  ack(log, "q", 1);
+  KJ_REQUIRE(reply.wait(wait) == yes && disk.sends.front()->isWaiting());
+  auto next = append(log, writePage('b'), 5000);
+  disk.land(1, wait);
+  KJ_REQUIRE(!next.poll(wait));
+  ack(log, "q", 2);
+  KJ_REQUIRE(next.wait(wait) == yes && !log.pending().count);
+}
+
 void slowRetry(kj::WaitScope& wait) {
   for (uint64_t deadline : {50, 3000}) {
     Disk disk;
@@ -3907,6 +3931,7 @@ int main() {
   staleAbsence(wait);
   drain(wait);
   lastLeaseCheck(wait);
+  remainingPartner(wait);
   slowRetry(wait);
   retryAndFence(wait);
   confirmationWhileChecking(wait);

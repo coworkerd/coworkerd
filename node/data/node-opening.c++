@@ -414,7 +414,7 @@ kj::Promise<void> installProcess(NodeGrant& grant, std::shared_ptr<OpenedShard> 
 kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr<OpenedShard> held,
     Database db, Term term, std::shared_ptr<const WriterDispatch> target,
     std::shared_ptr<ProcessPin> previous) {
-  auto grant = co_await node->shards.dataGrant(held->winner.shard);
+  auto grant = co_await node->shards.dataGrant(held->winner.shard, held->winner.number);
   auto current = [&] {
     auto entry = node->openings.find({db.object.namespaceId, held->winner.shard.number});
     return grant->live() && entry != node->openings.end() && entry->second == held && !held->draining &&

@@ -68,7 +68,8 @@ public:
 
   // Resolve on CONTROL before opening a term store. The grant and its
   // pending operations belong to this shard service and end before it.
-  kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard);
+  kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard, uint64_t serving = 0);
+  void closeLocalRoutes() { closing = true; }
   void monitorRestored(std::unique_ptr<data::NodeGrant>, const data::TermRecord&);
 
   // On CONTROL. Only a definite non-owner result before copying is empty.
@@ -127,6 +128,7 @@ private:
   struct Routes {
     virtual ~Routes() noexcept(false) = default;
     virtual kj::Promise<ShardRoute> resolve(Key) = 0;
+    virtual kj::Promise<ShardRoute> duringDrain(Key) = 0;
     virtual kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant>) = 0;
     virtual uint64_t current(const Key&) const = 0;
     virtual bool switching(const Key&) const = 0;
@@ -153,6 +155,8 @@ private:
   // This node may take a shard now.
   bool eligible() const;
   bool registeredForData() const;
+  bool closing = false;
+  kj::Promise<std::unique_ptr<data::NodeGrant>> registeredGrant(data::Shard);
   uint64_t ownEpoch() const;
   kj::Promise<ShardRoute> waitForAtomic();
   void log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields);

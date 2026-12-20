@@ -60,7 +60,8 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   };
   KJ_REQUIRE(live() && request.partner == start.local.nodeId &&
       input.remote.matches(start.expected, request.sender.nodeId) && input.remote.epoch == request.sender.nodeEpoch);
-  auto grant = co_await shards.dataGrant(request.shard);
+  // P2 authorizes settlement on this session independently of ownership admission.
+  auto grant = co_await shards.registeredGrant(request.shard);
   auto& node = *grant->node;
   auto current = [&] {
     return live() && node.peers.owns(start) && node.port.dataPeer(request.sender.nodeId) == input.remote;
@@ -611,11 +612,24 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLogPort::stageDatab
   co_return image;
 }
 
-kj::Promise<std::unique_ptr<data::NodeGrant>> DurableShards::dataGrant(data::Shard shard) {
-  KJ_REQUIRE(eligible(), "shard service unavailable");
+kj::Promise<std::unique_ptr<data::NodeGrant>> DurableShards::registeredGrant(data::Shard shard) {
+  KJ_REQUIRE(registeredForData(), "shard service unavailable");
   auto epoch = ownEpoch();
   return data::NodeGrant::resolve(dataControl.lock(), std::move(shard), {settings.nodeId, epoch},
-      *store, [this, epoch] { return eligible() && ownEpoch() == epoch; });
+      *store, [this, epoch] { return registeredForData() && ownEpoch() == epoch; });
+}
+
+kj::Promise<std::unique_ptr<data::NodeGrant>> DurableShards::dataGrant(data::Shard shard, uint64_t serving) {
+  KJ_REQUIRE(registeredForData(), "shard service unavailable");
+  auto epoch = ownEpoch();
+  auto live = [this, epoch, shard, serving] {
+    if (ownEpoch() != epoch) return false;
+    // A writer may finish an existing OPEN. A selection or a partner
+    // change never gets this exception, even when the node owns the shard.
+    return eligible() || (serving && heldShardEpoch(shard.namespaceId, shard.number) == serving);
+  };
+  return data::NodeGrant::resolve(dataControl.lock(), std::move(shard), {settings.nodeId, epoch},
+      *store, std::move(live));
 }
 
 }  // namespace coworkerd

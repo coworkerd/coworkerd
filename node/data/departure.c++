@@ -141,6 +141,7 @@ kj::Promise<void> NodeDeparture::run(StopPlan plan) {
   publication.reset();
   partnersSettled = false;
   co_await leave(*this, std::move(plan));
+  if (reason == StopReason::MAINTENANCE) co_await finishEarlierTerms();
   if (firstFailure) std::rethrow_exception(firstFailure);
 }
 
@@ -354,9 +355,7 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     auto& prior = *tip.term;
     KJ_REQUIRE(authority.recorded(prior), "unrecorded earlier winner");
     if (debt.contains(position(prior)) || rosters.contains(position(prior))) continue;
-    auto ended = co_await store->end(prior, EndMark::TAKEN, false);
-    KJ_REQUIRE(authority.live() && !ended.damaged && ended.term &&
-        (ended.term->number > prior.number || (ended.term == prior && ended.end)), "unconfirmed earlier end");
+    co_await endEarlier(*store, prior);
   } catch (const kj::Exception&) {
     ownerFailed(sent.shard, std::current_exception());
   }
@@ -413,6 +412,40 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   std::erase_if(owned, blocked);
   std::erase_if(retained, blocked);
   inventory.emplace(std::move(captured));
+}
+
+kj::Promise<void> NodeDeparture::endEarlier(TermStore& store, const TermRecord& prior) {
+  co_await authority.check();
+  KJ_REQUIRE(authority.recorded(prior) && prior.owner.nodeEpoch < authority.member().nodeEpoch &&
+      !prior.partners.empty(), "unverified partnered return");
+  auto ended = co_await store.end(prior, EndMark::TAKEN, false);
+  KJ_REQUIRE(authority.live() && !ended.damaged && ended.term &&
+      (ended.term->number > prior.number || (ended.term == prior && ended.end)), "unconfirmed earlier end");
+}
+
+// An earlier process can have a partnered PUT in the bucket without a
+// receipt, an OPEN here, or even a first database. Give known obligations
+// priority. Once settled, only a failed shard can still have local debt.
+kj::Promise<void> NodeDeparture::finishEarlierTerms() {
+  const auto self = authority.member();
+  if (self.nodeEpoch == 1 || !work.discover) co_return;
+  co_await authority.check();
+  co_await work.discover([this, self](Shard shard) -> kj::Promise<void> {
+    if (skipped(shard)) co_return;
+    try {
+      if (!co_await namespaceActive(shard.namespaceId)) co_return;
+      auto store = work.terms(shard);
+      KJ_REQUIRE(store != nullptr, "missing prior term reader");
+      co_await store->checkMarker();
+      auto tip = co_await store->tip(shard);
+      if (tip.damaged || !tip.term || tip.end || tip.term->partners.empty() ||
+          tip.term->owner.nodeId != self.nodeId || tip.term->owner.nodeEpoch >= self.nodeEpoch) co_return;
+      co_await endEarlier(*store, *tip.term);
+    } catch (const kj::Exception&) {
+      ownerFailed(shard, std::current_exception());
+    }
+  });
+  KJ_REQUIRE(authority.live(), "expired prior term scan");
 }
 
 kj::Promise<OwnedTermPage> NodeDeparture::ownedTermsPage(std::string cursor, size_t limit) {
@@ -589,6 +622,7 @@ kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
 }
 
 kj::Promise<void> NodeDeparture::retire(Member self) {
+  co_await finishEarlierTerms();
   if (firstFailure) std::rethrow_exception(firstFailure);
   KJ_REQUIRE(self == authority.member() && inventory && partnersSettled && partnerAdmissionClosed() &&
       ownershipExcludedDurably() && local.state().readyForRetirement(), "unfinished departure");

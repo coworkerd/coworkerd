@@ -156,6 +156,7 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
         co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "changing shard partners");
       co_await timer.afterDelay(10 * kj::MILLISECONDS);
     }
+    if (incoming && draining()) co_return mismatch();
     auto current = routes->current(key);
     if (!current && incoming && *incoming) co_return mismatch();
     if (current) {
@@ -201,7 +202,21 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
 }
 
 kj::Promise<ShardRoute> DurableShards::route(std::string namespaceId, uint32_t shard) {
-  if (routes) co_return co_await registeredRoute({namespaceId, shard}, {});
+  if (routes) {
+    const auto epoch = ownEpoch();
+    auto result = co_await registeredRoute({namespaceId, shard}, {});
+    if (result.kind != ShardRoute::Kind::REFUSE || !draining() || !registeredForData() ||
+        epoch != ownEpoch()) co_return result;
+    // Drain can start at any await inside the shared acquisition. No
+    // event has run. Only a local caller may now look for another node.
+    try {
+      co_return co_await routes->duringDrain({namespaceId, shard});
+    } catch (const kj::Exception& e) {
+      ++acquireFailures;
+      co_return ShardRoute::refuse(503, isStorageFailure(e) ? "STORAGE_UNAVAILABLE" : "DO_UNAVAILABLE",
+          "could not verify shard ownership");
+    }
+  }
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     if (membership.selfExpired || membership.identityTaken)

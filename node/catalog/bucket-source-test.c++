@@ -852,6 +852,21 @@ void catalogTimer(kj::WaitScope& wait) {
       std::get<Refusal>(n.route(wait)).status == 503 && held.worker() == "site", "missed terminal marker change");
   n.expectWatch(false, 3, "incompatible bucket");
 
+  {
+    Node leaving(wait);
+    auto drain = kj::newPromiseAndFulfiller<void>();
+    auto driver = leaving.live.run(timer, 5, 8, kj::mv(drain.promise));
+    auto heads = leaving.feed.headReads;
+    drain.fulfiller->fulfill();
+    check(!driver.poll(wait), "drain revoked the catalog");
+    advance(10);
+    check(!driver.poll(wait) && leaving.feed.headReads == heads, "drain applied a deployment");
+    leaving.live.checkMarker().wait(wait);
+    leaving.store.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+    refusedBucket([&] { leaving.live.checkMarker().wait(wait); });
+    refusedBucket([&] { driver.wait(wait); });
+  }
+
   Node stopped(wait);
   auto admitted = std::get<RuntimeRequest>(stopped.route(wait));
   stopped.store.publish(active("b"));
