@@ -24,7 +24,7 @@ export function ownershipRelay(storage) {
   const plans = new Map();
   const blocked = new Map();
   const pending = new Map();
-  let hidden, repaired;
+  let hidden, repaired, deletionKey, replay;
   const events = [];
   let seq = 0, overflow = false;
   function control(req, res) {
@@ -53,7 +53,14 @@ export function ownershipRelay(storage) {
       } else if (fault === 'restore' && key === repaired?.key) repaired = undefined;
       else if (fault === 'omit' && key.endsWith('.end') && !hidden) hidden = key;
       else if (fault === 'restore' && key === hidden) hidden = undefined;
-      else if (['lost', 'late', 'landed', 'absent', 'defer'].includes(fault)) plans.set(key, { fault });
+      else if (fault === 'dispatch' && key === replay?.key) {
+        replay.release();
+        replay = undefined;
+      } else if (fault === 'withdraw' && !replay && !key.endsWith('.end')) {
+        const namespaceId = key.split('/')[1];
+        deletionKey = 'namespaces/' + namespaceId + '.deleted';
+        plans.set(key, { fault });
+      } else if (['lost', 'late', 'landed', 'absent', 'defer'].includes(fault)) plans.set(key, { fault });
       else return res.writeHead(400).end();
       return res.writeHead(204).end();
     }
@@ -67,7 +74,7 @@ export function ownershipRelay(storage) {
       const params = new URLSearchParams(query);
       const key = params.get('prefix') ?? decodeURIComponent(path.replace(/^\/coworkerd\//, ''));
       const event = { node, method: params.has('list-type') ? 'LIST' : method, key, start: ++seq };
-      const keep = key.startsWith('do/');
+      const keep = key.startsWith('do/') || key === deletionKey;
       if (keep && event.method === 'LIST' && params.has('start-after')) {
         event.after = params.get('start-after');
       }
@@ -137,6 +144,12 @@ export function ownershipRelay(storage) {
           event.blocked = true;
           return;
         }
+        if (replay?.key === key && method === 'PUT') {
+          incoming.resume();
+          event.retry = true;
+          outgoing.destroy();
+          return;
+        }
         const plan = method === 'PUT' && plans.get(key);
         if (keep && method === 'PUT') event.conditional = headers['if-none-match'] === '*';
         if (keep && method === 'PUT' && (plan?.fault === 'defer' || pending.has(key))) {
@@ -170,7 +183,14 @@ export function ownershipRelay(storage) {
         if (stop) blocked.set(key, [outgoing]);
         const bytes = await buffer(incoming);
         event.digest = createHash('sha256').update(bytes).digest('hex');
-        if (stop) {
+        if (plan.fault === 'withdraw') {
+          // T3: the real signed PUT is in flight. Let the permanent mark
+          // win first, then deliver both the PUT and its actual reply.
+          event.paused = ++seq;
+          await new Promise(release => { replay = { key, release }; });
+          event.resumed = ++seq;
+          await forward(bytes);
+        } else if (stop) {
           event.fault = plan.fault;
           if (plan.fault === 'landed') await forward(bytes, 'hold');
           else event.held = ++seq;
