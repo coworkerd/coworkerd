@@ -71,7 +71,7 @@ fail the trace before the runner's 4 MiB output limit.
 ### Running shards
 
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
-setup or teardown exits nonzero. Linux pull-request CI runs seven shards on separate Ubuntu runners,
+setup or teardown exits nonzero. Linux pull-request CI runs nine shards on separate Ubuntu runners,
 using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
 sequentially. Cases that share a Compose project stay in their original order on the same shard.
 The required Linux check passes when the Linux build, unit tests and every shard pass.
@@ -120,7 +120,7 @@ database cases. It uses the default peer settings and checks the pinned executab
 dispatch for its own tenant and namespace. `durable-takeover` runs last because it kills the owner.
 Selecting the release case by name still starts a fresh project for that case alone.
 
-Custom runners can request at most one shard per project. CI runs seven shards.
+Custom runners can request at most one shard per project. CI runs nine shards.
 
 ### Node.js module guide
 
