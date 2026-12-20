@@ -52,6 +52,7 @@ struct Bucket final: ChangeBucket {
   bool failList = false, failDelete = false, stallCreate = false, refuse = false;
   std::function<void()> beforeRead;
   kj::Promise<void>* delayedDelete = nullptr;
+  kj::Promise<void>* delayedRead = nullptr;
   kj::Promise<void>* delayedCreate = nullptr;
   std::function<void(unsigned)> onPage;
   bool cycle = false, expiredOnRepeat = false;
@@ -78,6 +79,7 @@ struct Bucket final: ChangeBucket {
   }
   kj::Promise<std::optional<std::string>> read(std::string name) override {
     gets.push_back(name);
+    if (auto gate = std::exchange(delayedRead, nullptr)) co_await *gate;
     if (beforeRead) std::exchange(beforeRead, {})();
     if (unreadable || name == badRead) failStorage("read failed");
     if (!objects.contains(name)) co_return std::nullopt;
@@ -1532,6 +1534,51 @@ void rediscovery(kj::WaitScope& wait) {
   check(calls.back().recheckLoaded && !calls.back().observedHeads, "timer invented a discovery");
 }
 
+void twoAbsences(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1, 1);
+  std::vector<Changes> calls;
+  bool allow = false;
+  ChangeReader reader(store, {{a, 7}}, [&](Changes batch) -> kj::Promise<void> {
+    calls.push_back(batch);
+    KJ_REQUIRE(allow, "recheck unavailable");
+    co_return;
+  });
+  auto fails = [&] {
+    rejects([&] { reader.poll(1, true, false).wait(wait); }, "unexpected recovery");
+    check(reader.pending() && reader.pending()->recheckLoaded, "lost the full recheck");
+  };
+  fails();
+  check(calls.size() == 1 && calls.back().observedHeads == Cursor{} &&
+      reader.applied() == Cursor{{a, 7}}, "one absence retired a writer");
+  bucket.failList = true;
+  fails();
+  check(calls.size() == 1 && reader.applied() == Cursor{{a, 7}}, "failed listing counted");
+  bucket.failList = false;
+  bucket.emptyFirst = true;
+  fails();
+  check(calls.size() == 2 && reader.applied() == Cursor{{a, 7}}, "partial listing counted");
+  fails();
+  check(calls.size() == 3 && calls.back().observedHeads == Cursor{} &&
+      reader.applied().empty(), "second complete absence did not retire the cursor");
+
+  bucket.emptyFirst = false;
+  bucket.put({a, 8}, edit(8));
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  bucket.delayedRead = &gate.promise;
+  auto poll = reader.poll(1, true, false);
+  check(!poll.poll(wait) && !bucket.delayedRead && bucket.gets.back() == key(ChangeKey{a, 8}) &&
+      reader.pending()->recheckLoaded && reader.applied().empty() && calls.size() == 3,
+      "rediscovery alone acknowledged 8");
+  gate.fulfiller->fulfill();
+  rejects([&] { poll.wait(wait); }, "exact read skipped the pending recheck");
+  check(reader.applied().empty() && reader.pending()->recheckLoaded &&
+      calls.back().entryKeys == std::vector{ChangeKey{a, 8}}, "recovery lost the first kept entry");
+  allow = true;
+  reader.poll(1, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 8}} && !reader.pending(), "recovery did not settle at 8");
+}
+
 void recover(kj::WaitScope& wait) {
   Bucket bucket;
   PagedChangeStore store(bucket, 1);
@@ -1618,6 +1665,7 @@ int main() {
     failedRecheck(wait);
     membership(wait);
     rediscovery(wait);
+    twoAbsences(wait);
     stale(wait);
     deferred(wait);
     claimDuringLoad(wait);
