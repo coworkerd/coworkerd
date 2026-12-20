@@ -164,7 +164,7 @@ function partnerChange(owner, listing, view, before, partner) {
         await check(false);
       } while (changing);
     })();
-    for (const result of await Promise.allSettled([transitionDone, traffic])) {
+    for (const result of await Promise.allSettled([traffic, transitionDone])) {
       if (result.status === 'rejected') throw result.reason;
     }
     await check(false);
@@ -275,8 +275,13 @@ async function liveTree(cluster, { open, call, view, path }) {
     };
     await check(false);
     const pair = await change(solo, () => start(cluster, partner), true, check);
+    // Exercise the first confirmed facet write with the returning
+    // partner while it is still up, then keep writing through its stop.
+    await check(true);
+    await check(false);
     assert.equal(await managed('joined'), instance + ':retained:joined');
     await change(pair, () => stop(cluster, partner), false, check);
+    await check(true);
     assert.equal(await managed('left'), instance + ':retained:left');
     console.log('partner changes preserved both sockets and the live tree through', writes, 'writes');
   } finally {
