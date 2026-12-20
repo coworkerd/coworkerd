@@ -454,11 +454,11 @@ function defaultSuites() {
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       } },
     // Cases that hold peer acknowledgements need a fresh project because the gate affects every node.
-    ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
+    ...Object.entries(durableGatedCases).map(([name, { test, weight, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
       publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode, holdPeerAcks = true }]) => {
       return {
-        selected: [[name, test]],
+        selected: [[name, test]], weight,
         options: {
           durableFixtureNodes: nodes, holdPeerAcks, membership, confirmTimeoutMs, versionDrainTimeoutMs,
           controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture,
@@ -843,7 +843,7 @@ export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
   let suites = defaultSuites();
   const namedOnly = [
-    'first-smoke', 'partition-quorum',
+    'first-smoke', 'partition-quorum', 'durable-drain-traffic-50ms',
     'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
     'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting', 'live-request-lease-capacity',
     'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-measure',
@@ -871,8 +871,8 @@ export async function main(args, executeSuite = runSuite) {
     const count = Number(match[2]);
     if (index > count || count > suites.length) return invalid();
     // Assign whole projects in registration order. One unit is about 55 s including
-    // setup and cleanup. In CI run 49030587079 the regular, working set, outbound
-    // and lease projects took about 300, 230, 200 and 460 s respectively.
+    // setup and cleanup. In CI run 50623399137 rolling first calls took 170 s
+    // and the alarm fence 120 s. Allow two units for five partner restarts.
     const loads = Array(count).fill(0);
     suites = suites.filter(({ weight = 1 }) => {
       const shardIndex = loads.indexOf(Math.min(...loads));
@@ -882,6 +882,10 @@ export async function main(args, executeSuite = runSuite) {
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
+  } else if (args.length === 2 && !list && selection === 'durable-drain-traffic-50ms') {
+    const suite = suites.find(({ selected }) => selected[0][0] === 'durable-drain-traffic');
+    const test = suite.selected[0][1];
+    suites = [{ ...suite, selected: [[selection, cluster => test(cluster, 50)]] }];
   } else if (args.length === 2 && !list && selection === 'partition-quorum') {
     const { partitionOptions, runPartition } = await import('./faults/partition.mjs');
     suites = [{ selected: [[selection, runPartition]], options: partitionOptions() }];

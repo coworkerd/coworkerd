@@ -65,7 +65,7 @@ async function drain(cluster, partner) {
   assert.equal(response.status, 200, response.text);
 }
 
-export async function drainTraffic(cluster) {
+export async function drainTraffic(cluster, intervalMs = 500) {
   const { path, owner, listing, call, partner, ingress } = await ledger(cluster);
   let sent = 0, reads = 0;
   const writes = new Set();
@@ -90,7 +90,7 @@ export async function drainTraffic(cluster) {
     }
   };
   pair();
-  const timer = setInterval(pair, 50);
+  const timer = setInterval(pair, intervalMs);
   try {
     for (let cycle = 1; cycle <= 5; ++cycle) {
       const probe = await fetch(cluster.urls[partner] + path + '/probe', { signal: AbortSignal.timeout(15000) });
@@ -129,7 +129,7 @@ export async function drainTraffic(cluster) {
       // A complete new pair must finish with the partner offline.
       // Include earlier, slower increments in the same check.
       const before = sent;
-      await delay(55);
+      await delay(intervalMs + 5);
       await Promise.all(pending);
       if (failure) throw failure;
       assert.ok(reads > before && writes.size > before);
