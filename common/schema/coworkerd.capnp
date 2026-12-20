@@ -634,8 +634,8 @@ struct ServerConfig {
   # The workerd processes' least-privilege environment: each workerd started through
   # coworkerd-launcher (launcher/PROTOCOL.md).
   sandbox @35 :SandboxConfig;
-  # Per-tenant usage: counted on each node, one object per hour with every tenant's counts below its own prefix,
-  # nodes/<nodeId>/usage/<hour>.
+  # Absolute per-tenant counts for each node and UTC hour. The highest revision wins under
+  # nodes/<nodeId>/usage-rows/<tenant>/<hour>/.
   usage @36 :UsageConfig;
   # Tenant Workers' outbound requests (docs/egress-and-auth.md): a tenant's fetch() reaches this node's egress
   # service through <stack>/run/egress.sock; the node checks the destination against the policy, resolves the name and

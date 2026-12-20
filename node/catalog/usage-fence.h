@@ -7,19 +7,9 @@
 
 namespace coworkerd::catalog {
 
-// Local evidence for §12. An absent total in a supplied entry means a
-// positively established empty history, never an unsuccessful lookup.
-// The authority supplies final totals independently of the legacy GET.
-struct UsageBaseline {
-  state::UsageProofKey id;
-  std::optional<UsageCounts> total;
-};
-
 struct UsageOrigin {
   state::Bucket bucket;
   std::string node;
-  enum Kind { IMPORTED, FRESH } kind = IMPORTED;
-  std::vector<UsageBaseline> evidence;
 };
 
 // Distinguish successive attempts on the same key, even across crashes.
@@ -38,8 +28,7 @@ struct UsageAuthority {
   std::function<bool(const Objects&, const state::Bucket&, const std::string&)> owns;
 
   // Only for initial provisioning, after excluding all prior producers
-  // and settling their PUTs AND DELETEs. FRESH means this identity could
-  // never have had legacy charges. Missing local state cannot imply FRESH.
+  // and settling their PUTs AND DELETEs.
   // Ordinary restarts leave this callback empty.
   std::function<kj::Promise<UsageOrigin>()> provision;
 
@@ -60,8 +49,6 @@ public:
   const std::string node;
   bool provisioned() const;
   void provision(UsageOrigin);
-  kj::Promise<void> publish(std::function<kj::Promise<void>(state::UsageProofKey, UsageCounts)> put);
-  std::optional<UsageBaseline> lookup(const state::UsageProofKey&) const;
   const std::optional<UsageIntent>& pending() const;
   void begin(bool deleting, const std::string& name, const std::string& cutoff,
       const std::optional<state::UsageRowKey>& successor);
@@ -121,16 +108,6 @@ public:
     state::UsageRetention retention(objects);
     confirmed = cutoff = co_await retention.read(node);
     requireStorage(owned(), "lost usage directory during retention recovery");
-    co_await journal.publish([this](state::UsageProofKey id, UsageCounts counts) -> kj::Promise<void> {
-      if (id.hour < cutoff) co_return;
-      auto body = state::encodeUsageRecord(id, counts);
-      auto reply = co_await create(state::key(id), body);
-      if (!reply.created) {
-        auto prior = co_await state::readUsageProof(objects, id);
-        requireStorage(owned() && prior && Ledger::same(*prior, counts), "conflicting usage proof");
-      }
-    });
-    requireStorage(owned(), "lost usage directory at startup");
     ready = true;
   }
 
@@ -153,18 +130,6 @@ public:
       co_await pair.promise;
     }
     requireStorage(held(node) && !journal.pending(), "usage mutation did not settle");
-  }
-
-  std::optional<UsageCounts> acknowledged(const state::UsageProofKey& id) const {
-    if (!held(id.nodeId) || id.hour < cutoff) return {};
-    auto evidence = journal.lookup(id);
-    return evidence ? evidence->total : std::nullopt;
-  }
-
-  bool confirmsEmpty(const state::UsageProofKey& id) const {
-    if (!held(id.nodeId) || id.hour < cutoff) return false;
-    auto evidence = journal.lookup(id);
-    return evidence && !evidence->total;
   }
 
   auto listPage(std::string prefix, uint32_t limit, std::string token, std::string delimiter = {}) {
@@ -200,7 +165,7 @@ public:
     auto parsed = state::parseKey(name);
     if (auto row = parsed ? std::get_if<state::UsageRowKey>(&*parsed) : nullptr;
         row && row->hour >= confirmed) {
-      requireStorage(row->nodeId == journal.node && row->revision < UINT64_MAX, "invalid usage predecessor");
+      requireStorage(row->nodeId == journal.node && row->revision < state::MAX_COUNTER, "invalid usage predecessor");
       ++row->revision;
       auto successor = co_await state::readUsageRow(objects, *row);
       requireStorage(successor.has_value(), "cannot prune latest usage revision");
@@ -240,7 +205,7 @@ private:
     };
     if (freshHistory) {
       result.provision = [expected, node]() -> kj::Promise<UsageOrigin> {
-        co_return UsageOrigin{expected, node, UsageOrigin::FRESH, {}};
+        co_return UsageOrigin{expected, node};
       };
     }
     return result;

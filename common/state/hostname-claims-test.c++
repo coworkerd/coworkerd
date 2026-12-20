@@ -42,7 +42,7 @@ std::string describe(const Claim& c) {
 }
 
 void codec() {
-  Claim claim{host, "tenant", "a\"b", UINT64_MAX};
+  Claim claim{host, "tenant", "a\"b", MAX_COUNTER};
   auto name = std::get<HostnameKey>(*parseKey(key(HostnameKey{host, claim.sequence})));
   auto bytes = encodeClaim(claim);
   check(bytes == R"({"format":2,"tenantId":"tenant","number":"a\"b"})", "claim spelling");
@@ -130,6 +130,8 @@ struct Store final: ClaimStore, ClaimDirectory {
   std::string fail, observed;
   unsigned draws = 0, removes = 0, replacements = 0;
   bool conflict = false;
+  bool exhausted = false;
+  void sequenceExhausted() override { exhausted = true; }
   std::optional<std::string> replay;
   std::string proposed;
   std::optional<std::string> storedBytes;
@@ -516,11 +518,11 @@ void lifecycle(kj::WaitScope& wait) {
   releaseHostname(store, old).wait(wait);
   check(b.tenants.at("a").hostnames.at(host).number == b.claims.at(2).number, "stale release");
   verify(b, wait);
-  b.claims.emplace(UINT64_MAX, Claim{host, "b", "released", UINT64_MAX});
+  b.claims.emplace(MAX_COUNTER, Claim{host, "b", "released", MAX_COUNTER});
   try {
     addHostname(store, "b", host).wait(wait);
   } catch (const kj::Exception&) {
-    check(b.tenants.at("b").hostnames.empty(), "published a wrapped sequence");
+    check(store.exhausted && b.tenants.at("b").hostnames.empty(), "missing exhaustion or wrapped sequence");
     return;
   }
   throw std::runtime_error("wrapped sequence");

@@ -349,7 +349,7 @@ export async function oxTakeover(binary, keys, {
   // Only the known setup and membership keys can be outside the data
   // grammar. A second, legacy log anywhere in the bucket fails the check.
   const setup = new Set(['cluster/bucket', 'namespaces/' + namespaceId, 'nodes/owner/durable-usage',
-    'members/owner/00000000000000000001', 'members/owner/epochs/00000000000000000001']);
+    'members/owner/0000000001', 'members/owner/epochs/0000000001']);
   if (remote) {
     setup.add('nodes/prior/durable-usage');
     setup.add('nodes/peer/durable-usage');

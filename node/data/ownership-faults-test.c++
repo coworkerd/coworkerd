@@ -450,11 +450,6 @@ struct Retirements final: RetirementStore {
 
 void leaving() {
   auto io = kj::setupAsyncIo();
-  // The client is used only for restart markers, never on permanent leave.
-  ObjectStoreConfig config;
-  config.endpoint = "http://127.0.0.1:1";
-  config.bucket = config.accessKey = config.secretKey = "unused";
-  ObjectStore objects(config, io.provider->getNetwork(), io.provider->getTimer());
   enum Outcome { CLEAN, EXPIRED, DELETED };
   for (auto outcome: {CLEAN, EXPIRED, DELETED}) {
     bool expire = outcome == EXPIRED;
@@ -503,11 +498,11 @@ void leaving() {
       return std::unique_ptr<TermStore>(new Store(node.store(a)));
     };
     work.clock = [] { return 100; };
-    NodeDeparture drain(objects, 2, controller, retirement, authority, std::move(work));
+    NodeDeparture drain(controller, retirement, authority, std::move(work));
     auto gate = kj::newPromiseAndFulfiller<void>();
     bucket.pause = [&] { return kj::mv(gate.promise); };
     bucket.lose = true;
-    auto stop = drain.run({a, StopReason::PERMANENT, {}, {}, {}}).eagerlyEvaluate(nullptr);
+    auto stop = drain.run({a, StopReason::PERMANENT, {}, {}}).eagerlyEvaluate(nullptr);
     if (outcome == DELETED) {
       stop.wait(io.waitScope);
       KJ_REQUIRE(retirement.done && retirement.reclaimed && !node.receipt && bucket.puts.empty() &&

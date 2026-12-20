@@ -120,7 +120,7 @@ void claimDirectory(kj::WaitScope& wait) {
   check(!source.latest(host).wait(wait), "absent claim");
   store.data[name(2)] = encodeClaim({host, "old", "1", 2});
   store.data[name(7)] = encodeClaim({host, "new", "01", 7});
-  store.data[hint] = encodeCurrentHint(CurrentHint::HOSTNAME, 2);
+  store.data[hint] = encodeCurrentHint(2);
   unsigned pages = 0;
   store.claims = [&](const std::string& token, const std::string& after) {
     ObjectListingPage page;
@@ -137,8 +137,8 @@ void claimDirectory(kj::WaitScope& wait) {
   check(pages == 2 && highest && highest->tenantId == "new" && highest->sequence == 7 &&
       highest->number == "01" && store.reads[name(2)] == 1 && store.reads.size() == 3, "wrong claim");
   store.claims = {};
-  for (auto bytes: {std::string("{"), encodeCurrentHint(CurrentHint::TENANT, 9),
-                    encodeCurrentHint(CurrentHint::HOSTNAME, 9)}) {
+  for (auto bytes: {std::string("{"), std::string(R"({"format":1,"revision":"9"})"),
+                    encodeCurrentHint(9)}) {
     store.data[hint] = bytes;
     check(source.latest(host).wait(wait)->sequence == 7, "invalid hint hid winner");
   }
@@ -155,7 +155,7 @@ void claimDirectory(kj::WaitScope& wait) {
     }
     store.errors.erase(path);
   }
-  store.data[hint] = encodeCurrentHint(CurrentHint::HOSTNAME, 2);
+  store.data[hint] = encodeCurrentHint(2);
   store.data[name(2)] = "{}";
   reject();
   store.data.erase(hint);
@@ -335,7 +335,7 @@ void claimedRoute(kj::WaitScope& wait) {
     auto put = [&](uint64_t n, std::string number) {
       f.store.data[key(HostnameKey{host, n})] = encodeClaim({host, "a", number, n});
     };
-    f.store.data[key(HostnameKey{host, {}})] = encodeCurrentHint(CurrentHint::HOSTNAME, 2);
+    f.store.data[key(HostnameKey{host, {}})] = encodeCurrentHint(2);
     put(2, "01");
     TenantCatalog catalog(f.source, {4, 8, 1000, 100, 1000, 200}, "entry.test", f.source.contentGraph());
     catalog.start({}).wait(wait);
@@ -500,13 +500,10 @@ struct Feed final: ChangeStore, DeploymentInvalidation {
 struct Meter final: BucketAccounting<Store> {
   using BucketAccounting<Store>::BucketAccounting;
   std::vector<HourlyRow> writes;
-  bool fail = false, unproven = false;
+  bool fail = false;
   kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string) override {
-    UsagePage result;
-    if (unproven) result.legacy.push_back({"node", query.firstHour, 1, {{query.tenant, {5}}}});
-    co_return std::move(result);
+    co_return UsagePage{};
   }
-  bool confirmsLegacy(const UsageId&, const UsageCounts&) const override { return false; }
   kj::Promise<bool> replace(HourlyRow row) override {
     writes.push_back(std::move(row));
     if (std::exchange(fail, false)) failStorage("unconfirmed replacement");
@@ -723,10 +720,8 @@ void usageAdmission(kj::WaitScope& wait) {
   check(flushUsageBatch(ledger, 1).wait(wait) && meter.writes.size() == 3 &&
       meter.writes.back().id == meter.writes.front().id && meter.writes.back().counts.requests == 2 &&
       ledger.dirtyCount() == 1, "flush exceeded the batch or changed the retry");
-  meter.unproven = true;
-  check(!flushUsageBatch(ledger, 1).wait(wait) && meter.writes.size() == 3 && ledger.dirtyCount() == 1 &&
-      std::holds_alternative<Tenant>(access.byId("cold").wait(wait)),
-      "a row awaiting only legacy proof prevented a new load");
+  check(flushUsageBatch(ledger, 1).wait(wait) && meter.writes.size() == 4 && !ledger.dirtyCount() &&
+      std::holds_alternative<Tenant>(access.byId("cold").wait(wait)), "settled rows blocked a new load");
 }
 
 void stoppedStartup(kj::WaitScope& wait) {
@@ -1444,13 +1439,13 @@ struct Gateway final: SelectedIngressOwner {
 };
 
 void registrationFields() {
-  MemberRecord record{"east", "host:1234", "active", "boot", UINT64_MAX};
+  MemberRecord record{"east", "host:1234", "active", "boot", MAX_COUNTER};
   record.interNodeGeneration = 7;
-  NodeRegistration key{"east", "boot", UINT64_MAX};
+  NodeRegistration key{"east", "boot", MAX_COUNTER};
   MemberFeatures node{"east", std::string(32, 'a'), {"fast-read", "v2"}};
   auto text = encodeNodeRegistration(record, node);
   auto old = parseMemberRecord(text);
-  check(old && old->nodeId == "east" && old->instance == "boot" && old->epoch == UINT64_MAX &&
+  check(old && old->nodeId == "east" && old->instance == "boot" && old->epoch == MAX_COUNTER &&
       old->address == "host:1234" && old->interNodeGeneration == 7, "lost ordinary membership fields");
   auto decode = [&](const std::string& raw) { return decodeNodeRegistration(raw, key); };
   auto prefix = text.substr(0, text.size() - 1);
@@ -1475,7 +1470,7 @@ void registrationFields() {
   check(!changed("\"east\"", "\"west\"") && !changed("\"boot\"", "\"boot2\"") &&
       !changed("\"node\"", "\"tool\"") && !changed("\"node\"", "1") &&
       !changed("\"node\"", "\"node\\u0000x\"") &&
-      !changed("18446744073709551615", "18446744073709551614") &&
+      !changed("9999999999", "9999999998") &&
       !changed(node.clusterId, std::string(31, 'a')) && !changed(node.clusterId, std::string(32, 'A')),
       "accepted the wrong registration identity");
   check(!changed("\"fast-read\"", "\"v2\"") && !changed("\"fast-read\"", "\"bad/name\"") &&
@@ -3336,7 +3331,7 @@ void trialRecords(kj::WaitScope& wait) {
   Fixture f;
   auto pin = versionPin(readDefinition(f.add("site", "new", package("a", f.contents))));
   auto& m = f.tenant;
-  m.revision = 9007199254740993ull;
+  m.revision = 9999999998ull;
   m.workers.at("site").versions.at("new").uploadedRevision = m.revision + 1;
   m.workers.at("site").active->limits = {47, 256};
   m.workers.at("site").routes = {{"*", "/a"}};
@@ -3346,7 +3341,7 @@ void trialRecords(kj::WaitScope& wait) {
   auto view = bytes.substr(split + 1);
   auto wire = m;
   ++wire.revision;
-  check(view == encodeManifest(wire, {}) && header.find("9007199254740993") != header.npos &&
+  check(view == encodeManifest(wire, {}) && header.find("9999999998") != header.npos &&
       header.find("versionId") == header.npos, "trial rewrote the manifest or rounded the base");
   struct Input final: kj::AsyncInputStream {
     std::string_view text;
@@ -3391,9 +3386,9 @@ void trialRecords(kj::WaitScope& wait) {
   replace("60000", "0");
   replace("60000", "1.00000000000000001");
   replace("60000", "4294967297");
-  replace("9007199254740993", "9007199254740992");
-  replace("9007199254740993", "18446744073709551615");
-  replace("9007199254740993", "0");
+  replace("9999999998", "9999999997");
+  replace("9999999998", "18446744073709551615");
+  replace("9999999998", "0");
   replace("\"revision\"", "\"timeoutMs\"");
   replace("a/site", "aa/site");
   replace("a/site", "a/missing");

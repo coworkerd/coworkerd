@@ -66,7 +66,7 @@ ConditionalEdit deleteWorkerSecret(WorkerTarget, std::string name, const WorkerS
     state::MemberFeatures::Role role = state::MemberFeatures::CONTROL_PLANE);
 
 // Keep one per admitted writer. An unchanged PATCH may be a retry after
-// the revision was created but before its hint or notice was published.
+// the revision was created but before its notice was published.
 // Reannounce that exact head without creating a second revision.
 template <typename Objects>
 class WorkerManagement final {
@@ -141,10 +141,6 @@ public:
     auto replay = take();
     auto current = co_await replay->stream->names.tenants.read(id);
     if (!current || *current != result.manifest) failConflict("Worker limits changed during publication");
-    state::ManifestKey revision{id, current->revision};
-    // A matching PATCH did not attempt a manifest create. Propagate a
-    // hint or notice failure without claiming ownership of this revision.
-    co_await writer.storage.publishCurrent(revision);
     co_await writer.storage.checkWriter();
     state::Change change;
     change.revisions.emplace(id, current->revision);

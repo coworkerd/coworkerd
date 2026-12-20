@@ -16,16 +16,6 @@ public:
   auto fetch(state::CodeKey id) { return content.fetch(std::move(id)); }
   auto ageMs(state::CodeKey id) { return content.ageMs(std::move(id)); }
   void reportUnreferenced(state::CodeKey id, uint64_t age) { reports.reportUnreferenced(std::move(id), age); }
-  void unprovenUsage(const state::HourlyUsageKey& id, const std::string& tenant) {
-    reports.unprovenUsage(id, tenant);
-  }
-
-  kj::Promise<std::optional<LegacyUsageProof>> legacyProof(state::HourlyUsageKey id, std::string tenant) {
-    state::UsageProofKey name{id.nodeId, tenant, id.hour};
-    auto counts = co_await state::readUsageProof(objects, std::move(name));
-    if (!counts) co_return std::nullopt;
-    co_return LegacyUsageProof{std::move(id), std::move(tenant), *counts};
-  }
 
   // No synthetic continuation spans multiple directories. A pass keeps
   // one node page, one tenant page, one key page and at most one decoded
@@ -35,7 +25,7 @@ public:
       const UsageResponse* range, Batch& batch) {
     auto observe = [&](state::UsageRowKey id) -> kj::Promise<void> {
       if (range && !range->includes(id.hour)) co_return;
-      batch.observe({id.nodeId, id.hour}, id.tenantId, id.revision, 0, std::nullopt);
+      batch.observe({id.nodeId, id.hour}, id.tenantId, id.revision, std::nullopt);
     };
     ListingProgress discovery(ListingProgress::Scope::INCREMENTAL);
     std::string token;

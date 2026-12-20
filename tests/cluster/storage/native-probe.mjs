@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 export function classifyNativeProbe(concurrency, records) {
   const { writers, rounds, statuses } = concurrency;
   const newest = records.map(record => record.probe).sort((a, b) =>
-    Number(a.split('-')[0]) - Number(b.split('-')[0])).at(-1);
+    a.split('-')[0].localeCompare(b.split('-')[0])).at(-1);
   const requests = records.filter(record => record.probe === newest && record.method === 'PUT');
   const firstAttempts = new Set();
   const unexpectedResponses = new Map();

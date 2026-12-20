@@ -68,7 +68,7 @@ void fixtures() {
   const std::string revision =
       R"({"format":2,"tenantId":"org","revision":"1","writer":"aaaaaaaaaaaaaaaa",)"
       R"("computation":"120000000000000000000000000000ab",)"
-      R"("createdAtUnixMs":"10","updatedAtUnixMs":"15","status":"active","note":null,)"
+      R"("createdAtUnixMs":10,"updatedAtUnixMs":15,"status":"active","note":null,)"
       R"("quotas":{"workers":"100","versionsPerWorker":"50","packageBytes":"167772160",)"
       R"("assetFiles":"20000","assetBytes":"104857600","secrets":"1000","secretBytes":"2097152",)"
       R"("hostnames":"100","logLinesPerSecond":"100","logBufferBytes":"1048576","maxWorkerCpuMs":"30000",)"
@@ -107,15 +107,15 @@ void fixtures() {
 
 void pages() {
   auto revision = [](uint64_t n) { return ListedObject{key(ManifestKey{"org", n})}; };
-  std::vector<ListedObject> page{{key(ManifestKey{"another", 48})}, {key(ManifestKey{"org", {}})},
+  std::vector<ListedObject> page{{key(ManifestKey{"another", 48})}, {"tenants/org/current"},
       {key(TenantIdKey{"org", false})}, {manifestsPrefix("org") + "47"},
       {manifestsPrefix("org") + "00000000000000000000"}, {manifestsPrefix("org") + "18446744073709551616"}};
   check(!latestManifestRevision("org", page), "counted a foreign key, hint or malformed revision");
   page.push_back(revision(7));
   page.push_back(revision(1));
   check(latestManifestRevision("org", page) == 7, "page maximum across a gap");
-  page.push_back(revision(UINT64_MAX));
-  check(latestManifestRevision("org", page) == UINT64_MAX, "uint64 revision");
+  page.push_back(revision(MAX_COUNTER));
+  check(latestManifestRevision("org", page) == MAX_COUNTER, "uint64 revision");
   check(!latestManifestRevision("org", {}), "empty page");
 }
 
@@ -157,7 +157,7 @@ void identities() {
 
 void restart() {
   const std::string hostname = "app.example";
-  const HostnamePair pending{std::string(32, 'c'), UINT64_MAX};
+  const HostnamePair pending{std::string(32, 'c'), MAX_COUNTER};
   auto bytes = [&] {
     auto m = base();
     m.hostnames[hostname] = pending;
@@ -174,8 +174,8 @@ void restart() {
   check(pair == pending, "recovered pair differs");
   check(pair != HostnamePair{pending.number, 1}, "pair equality ignored the slot");
   check(pair != HostnamePair{"different", pending.sequence}, "pair equality ignored the number");
-  const auto seq = ",\"sequence\":\"" + std::to_string(pending.sequence) + '"';
-  for (auto replacement: {"", ",\"sequence\":\"0\"", ",\"sequence\":\"18446744073709551616\""}) {
+  const auto seq = ",\"sequence\":" + std::to_string(pending.sequence);
+  for (auto replacement: {"", ",\"sequence\":0", ",\"sequence\":10000000000", ",\"sequence\":\"1\""}) {
     auto invalid = replace(bytes, seq, replacement);
     refuses([&] { decodeManifest(invalid, "org", 2); }, "missing, zero or overflowing claim slot");
   }
@@ -191,7 +191,7 @@ void restart() {
 
 void roundTrip() {
   auto m = base();
-  m.revision = UINT64_MAX;
+  m.revision = MAX_COUNTER;
   m.note = "notes \"a\"\nβ";
   m.status = "deleting";
   m.deletion = R"({"steps":["credentials"]})";
@@ -221,7 +221,7 @@ void roundTrip() {
   m = decoded;
   auto& restore = *m.databases.at("copy").restore;
   restore.requested = restore.resolved;
-  check(decodeManifest(encodeManifest(m, {}), "org", UINT64_MAX) == m, "bookmark or resolved position lost");
+  check(decodeManifest(encodeManifest(m, {}), "org", MAX_COUNTER) == m, "bookmark or resolved position lost");
   auto& entry = m.databases.at("copy");
   entry.status = "active";
   refuses([&] { encodeManifest(m, {}); }, "active database retained restore");
@@ -235,7 +235,7 @@ void roundTrip() {
 
   for (auto field: {"\"writer\":", "\"secretBytes\":", "\"keyFingerprint\":", "\"resolved\":", "\"sequence\":"}) {
     auto extended = replace(bytes, field, std::string("\"newField\":true,") + field);
-    auto future = decodeManifest(extended, "org", UINT64_MAX);
+    auto future = decodeManifest(extended, "org", MAX_COUNTER);
     check(future.workers == decoded.workers && future.databases == decoded.databases, "read optional field");
     ++future.computation.front();
     refuses([&] { encodeManifest(future, {}); }, "rewrite dropped unknown field");
@@ -247,7 +247,7 @@ void roundTrip() {
                    "uploadedRevision", "pathPrefix", "keyFingerprint", "createdRevision", "restore", "through"}) {
     auto field = std::string("\"") + name + "\":";
     auto bad = replace(bytes, field, R"("operationId":"Restore-00000001",)" + field);
-    refuses([&] { decodeManifest(bad, "org", UINT64_MAX); }, "operation id outside Restore");
+    refuses([&] { decodeManifest(bad, "org", MAX_COUNTER); }, "operation id outside Restore");
   }
   auto data = base();
   data.workers["operationId"].namespaces["operationId"] = {std::string(64, 'b'), 1, "active", 1024};
@@ -474,7 +474,7 @@ void restoreReceipts() {
         if (!reservation) bytes = replace(bytes, object, "null");
         if (receipt) {
           bytes = replace(bytes, R"("restoreReceipt":null)", R"("restoreReceipt":)" + object);
-          bytes = replace(bytes, R"("restoredAtUnixMs":null)", R"("restoredAtUnixMs":"100")");
+          bytes = replace(bytes, R"("restoredAtUnixMs":null)", R"("restoredAtUnixMs":100)");
         }
         const bool valid = (db.status == "restoring" && reservation && !receipt) ||
             (db.status == "active" && !reservation) || (db.status == "deleting" && !reservation && !receipt);
@@ -498,10 +498,10 @@ void restoreReceipts() {
   db.restoredAtUnixMs = 100;
   const auto restored = encodeManifest(m, {});
   check(decodeManifest(restored, "org", 1) == m, "restore time did not round trip");
-  const auto time = std::string(R"("restoredAtUnixMs":"100")");
+  const auto time = std::string(R"("restoredAtUnixMs":100)");
   for (auto [receipt, at, bytes]: {
            std::tuple{true, std::optional<uint64_t>(), replace(restored, time, R"("restoredAtUnixMs":null)")},
-           std::tuple{true, std::optional<uint64_t>(0), replace(restored, time, R"("restoredAtUnixMs":"0")")},
+           std::tuple{true, std::optional<uint64_t>(0), replace(restored, time, R"("restoredAtUnixMs":0)")},
            std::tuple{false, std::optional<uint64_t>(100),
                replace(restored, R"("restoreReceipt":)" + object, R"("restoreReceipt":null)")}}) {
     db.restoreReceipt = receipt ? std::optional(intent) : std::nullopt;
@@ -657,7 +657,7 @@ void invalidEntries() {
   pos = bookmark;
   m.hostnames["app.example"] = {"pending", 3};
   auto repeated = replace(encodeManifest(m, {}), R"("hostnames":{)",
-      R"("hostnames":{"app.example":{"number":"pending","sequence":"3"},)");
+      R"("hostnames":{"app.example":{"number":"pending","sequence":3},)");
   refuses([&] { decodeManifest(repeated, "org", 1); }, "duplicate hostname");
 }
 

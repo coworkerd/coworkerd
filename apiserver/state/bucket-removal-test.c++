@@ -73,7 +73,7 @@ void attemptedRevision(kj::WaitScope& wait) {
         auto& o = r.o;
         auto name = key(ManifestKey{"a", revision});
         if (committed) {
-          o.failHint = revision;
+          o.failPublication = revision;
         } else {
           o.beforeCreate = [&](auto k) { if (k == name) loseWrite(); };
         }
@@ -195,24 +195,23 @@ void quotaAfterPurge(kj::WaitScope& wait) {
 
     o.failDelete = false;
     if (path) {
-      o.failHint = 3;
+      o.failPublication = 3;
       auto error = failed(wait, r.remove.resumeNamespace(cls));
-      check(isWriteOutcomeUnknown(error) && decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 2,
-          "expected lost release with stale hint");
+      check(isWriteOutcomeUnknown(error) && o.data.contains(key(ManifestKey{"a", 3})),
+          "expected lost release publication");
       if (path == 3) {
         BucketRemoval interrupted(r.api);
         failed(wait, interrupted.retireNamespace({cls, 30}, 10, 20, 30));
         check(o.data.contains(key(NamespaceKey{cls, false})) && o.data.contains(key(NamespaceKey{cls, true})),
             "lost retirement evidence during publication");
       }
-      o.failHint = 0;
+      o.failPublication = 0;
       if (path >= 2) {
         if (path == 3) {
           BucketRemoval another(r.api);
           another.retireNamespace({cls, 30}, 10, 20, 30).wait(wait);
           check(!o.data.contains(key(NamespaceKey{cls, false})) &&
-              !o.data.contains(key(NamespaceKey{cls, true})) &&
-              decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 3,
+              !o.data.contains(key(NamespaceKey{cls, true})),
               "retired registration before release publication");
         }
         r.remove.removeNamespace("a", Record::CLASS, cls).wait(wait);
@@ -222,8 +221,7 @@ void quotaAfterPurge(kj::WaitScope& wait) {
           auto change = decodeChange(v);
           if (change && change->revisions == Cursor{{"a", 3}}) published = true;
         }
-        check(published && decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 3 &&
-            o.count("write " + key(ManifestKey{"a", 3})) == 1 &&
+        check(published && o.count("write " + key(ManifestKey{"a", 3})) == 1 &&
             !o.data.contains(key(ManifestKey{"a", 4})), "retry lost release publication");
       }
     } else {
@@ -232,7 +230,7 @@ void quotaAfterPurge(kj::WaitScope& wait) {
       auto notice = decodeChange(o.data.at(key(ChangeKey{release.writer, 1})));
       check(notice && notice->revisions == Cursor{{"a", 3}}, "missing step 5 change");
     }
-    // A separate tenant reader catches up from the hint even after a
+    // A separate tenant reader catches up by listing even after a
     // lost publication. Only removal of this id frees the occupied slot.
     auto observed = r.rig.names.tenants.read("a").wait(wait);
     check(observed && observed->revision == 3 && observed->workers.at("worker").namespaces.empty() &&
@@ -387,7 +385,7 @@ void tenantCleanup(kj::WaitScope& wait) {
   };
   restarted.resumeTenant("a").wait(wait);
   auto first = o.data.at(dead);
-  check(closed && !o.data.contains(credential) && !o.data.contains(late) && !o.data.contains(directory) &&
+  check(closed && !o.data.contains(credential) && !o.data.contains(late) && !o.data.contains(obsoleteHint) &&
       o.data.contains(neighbor) && o.data.contains(key(TenantIdKey{"a", false})), "tenant purge incomplete");
 
   o.beforeDelete = {};
@@ -402,7 +400,7 @@ void tenantCleanup(kj::WaitScope& wait) {
   o.uploads[snapshot(other)] = "unfinished";
   restarted.resumeNamespace(other).wait(wait);
   check(o.data.contains(orphanMark) && o.uploads.empty() && o.count("stop " + other) == 1 &&
-      !o.data.contains(directory), "lost late upload without a live manifest");
+      !o.data.contains(obsoleteHint), "lost late upload without a live manifest");
 }
 
 void retirement(kj::WaitScope& wait) {
@@ -792,8 +790,7 @@ void cancelledOrphan(kj::WaitScope& wait) {
 void publishSystemRelease(kj::WaitScope& wait) {
   Removal tool(wait, MemberFeatures::TOOL, DEFAULT_TENANT);
   auto& o = tool.o;
-  const auto hint = key(ManifestKey{DEFAULT_TENANT, {}});
-  auto current = [&] { return decodeCurrentHint(CurrentHint::TENANT, o.data.at(hint)); };
+  const auto release = key(ManifestKey{DEFAULT_TENANT, 3});
   auto published = [&] {
     for (auto& [k, v]: o.data) {
       if (!k.starts_with(changesPrefix())) continue;
@@ -803,16 +800,13 @@ void publishSystemRelease(kj::WaitScope& wait) {
     return false;
   };
   auto remove = [&] { return tool.remove.removeNamespace(DEFAULT_TENANT, Record::DATABASE, db, 30); };
-  o.afterPut = [&](const auto& name) {
-    if (name == hint && current() == 3) {
-      o.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 2);
-      failStorage("lost system release hint");
-    }
+  o.beforeCreate = [&](const auto& name) {
+    if (name.starts_with(changesPrefix()) && o.data.contains(release)) failStorage("lost system release change");
   };
   auto error = failed(wait, remove());
   auto attempt = tenantWriteAttempt(error);
   check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == DEFAULT_TENANT &&
-      attempt->revision == 3 && current() == 2 && !published(), "expected stale system hint");
+      attempt->revision == 3 && o.data.contains(release) && !published(), "expected unpublished system release");
 
   auto local = o.local;
   local.role = MemberFeatures::CONTROL_PLANE;
@@ -822,22 +816,15 @@ void publishSystemRelease(kj::WaitScope& wait) {
   BucketRemoval maintenance(api);
   auto retire = [&] { return maintenance.retireNamespace({db, 30}, 10, 20, 30); };
   failed(wait, retire());
-  check(o.data.contains(reg) && o.data.contains(mark) && current() == 2 && !published(),
-      "retired system id without its hint");
-  o.afterPut = {};
-  o.beforeCreate = [&](const auto& name) {
-    if (name.starts_with(changesPrefix()) && current() == 3) failStorage("lost system release change");
-  };
-  failed(wait, retire());
-  check(o.data.contains(reg) && o.data.contains(mark) && current() == 3 && !published(),
+  check(o.data.contains(reg) && o.data.contains(mark) && o.data.contains(release) && !published(),
       "retired system id without its change");
   o.beforeCreate = {};
   o.beforeDelete = [&](const auto& name) {
-    if (name == reg || name == mark) check(current() == 3 && published(), "retired before publication");
+    if (name == reg || name == mark) check(o.data.contains(release) && published(), "retired before publication");
   };
   retire().wait(wait);
   remove().wait(wait);
-  check(!o.data.contains(reg) && !o.data.contains(mark) && current() == 3 && published() &&
+  check(!o.data.contains(reg) && !o.data.contains(mark) && o.data.contains(release) && published() &&
       o.count("write " + key(ManifestKey{DEFAULT_TENANT, 3})) == 1 &&
       !o.data.contains(key(ManifestKey{DEFAULT_TENANT, 4})), "missing publication or extra system edit");
 }

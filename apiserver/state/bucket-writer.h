@@ -59,6 +59,8 @@ public:
 
   bool isStopped() const { return stopped; }
 
+  const std::string& exhaustedCounter() const { return storage.exhaustedCounter; }
+
   void stop() {
     stopped = true;
     idle.clear();
@@ -294,8 +296,6 @@ private:
     const auto& id = result.manifest.tenantId;
     auto current = co_await read(id);
     if (!current || *current != result.manifest) failConflict("tenant changed during publication repair");
-    state::ManifestKey hint{id, current->revision};
-    co_await storage.publishCurrent(hint);
     // BucketChanges checks writer admission again on the conditional create.
     state::Change change;
     change.revisions.emplace(id, current->revision);

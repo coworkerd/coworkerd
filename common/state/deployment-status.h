@@ -2,6 +2,7 @@
 
 #include "bucket-marker.h"
 #include "change-list.h"
+#include "number-tokens.h"
 #include "json.h"
 
 #include <map>
@@ -30,7 +31,8 @@ struct ProgressSummary {
   uint64_t loadedTenants = 0;
   std::optional<LoadedStats> local;
 
-  std::string json() const;
+  enum Encoding { STORED, API };
+  std::string json(Encoding encoding = STORED) const;
   bool took(const state::ChangeKey&, const std::string& tenant) const;
 };
 
@@ -58,7 +60,7 @@ WaitDecision checkDeployment(const state::ChangeKey&, const std::string& tenant,
     uint64_t nowMonotonicMs, uint64_t lossWindowMs, bool timedOut);
 
 // A file-mode summary has no progress. Malformed bucket evidence throws.
-std::optional<ObservedProgress> readDeploymentProgress(json::Json::Reader summary);
+std::optional<ObservedProgress> readDeploymentProgress(json::Json::Reader summary, const state::NumberTokens& tokens);
 
 // Only the writer and sequence from the published change. Neither a
 // tenant revision nor a local generation can substitute for this pair.

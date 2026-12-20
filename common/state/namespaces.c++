@@ -142,7 +142,7 @@ public:
   }
   std::string text(const char* name) const { return unquote(fields.at(name)); }
   uint64_t timestamp(const char* name) const {
-    auto token = text(name);
+    auto token = fields.at(name);
     uint64_t value;
     auto end = token.data() + token.size();
     auto parsed = std::from_chars(token.data(), end, value);
@@ -188,17 +188,17 @@ std::string encodeRegistration(const Registration& record) {
   std::string kind = record.kind == Registration::CLASS ? "class" : "database";
   return "{\"format\":2,\"namespaceId\":\"" + record.namespaceId + "\",\"tenantId\":\"" + record.tenantId +
       "\",\"kind\":\"" + kind + "\",\"shards\":" + std::to_string(record.shards) +
-      ",\"createdUnixMs\":\"" + std::to_string(record.createdUnixMs) + "\"}";
+      ",\"createdAtUnixMs\":" + std::to_string(record.createdUnixMs) + "}";
 }
 
 std::optional<Registration> decodeNamespaceRegistration(std::string_view bytes) {
   try {
-    Record object(bytes, {"format", "kind", "namespaceId", "tenantId", "shards", "createdUnixMs"});
+    Record object(bytes, {"format", "kind", "namespaceId", "tenantId", "shards", "createdAtUnixMs"});
     auto kind = object.text("kind");
     KJ_REQUIRE(kind == "class" || kind == "database", "unknown namespace kind");
     Registration result{object.text("namespaceId"), object.text("tenantId"),
         kind == "class" ? Registration::CLASS : Registration::DATABASE,
-        object.shards(), object.timestamp("createdUnixMs")};
+        object.shards(), object.timestamp("createdAtUnixMs")};
     validate(result);
     return result;
   } catch (const kj::Exception&) {
@@ -211,15 +211,15 @@ std::optional<Registration> decodeNamespaceRegistration(std::string_view bytes) 
 std::string encodeDeletion(const NamespaceDeletion& mark) {
   dataPrefix(mark.namespaceId);
   return "{\"format\":2,\"namespaceId\":\"" + mark.namespaceId +
-      "\",\"deletedUnixMs\":\"" + std::to_string(mark.deletedUnixMs) + "\"}";
+      "\",\"deletedAtUnixMs\":" + std::to_string(mark.deletedUnixMs) + "}";
 }
 
 std::optional<NamespaceDeletion> decodeNamespaceDeletion(std::string_view bytes) {
   try {
-    Record object(bytes, {"format", "namespaceId", "deletedUnixMs"});
+    Record object(bytes, {"format", "namespaceId", "deletedAtUnixMs"});
     auto id = object.text("namespaceId");
     dataPrefix(id);
-    return NamespaceDeletion{id, object.timestamp("deletedUnixMs")};
+    return NamespaceDeletion{id, object.timestamp("deletedAtUnixMs")};
   } catch (const kj::Exception&) {
     return std::nullopt;
   } catch (const std::invalid_argument&) {

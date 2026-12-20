@@ -116,7 +116,6 @@ struct Fake final: CatalogSource, ContentGraph {
   std::map<std::string, std::map<uint64_t, Manifest>> tenants;
   std::set<std::string> deleted;
   std::map<std::string, NamespaceRegistration> registrations;
-  std::map<std::string, uint64_t> hints;
   static constexpr uint64_t readBudget = 32;  // fake storage bytes
   std::map<std::string, uint64_t> sizes, bytesRead;
 
@@ -214,8 +213,7 @@ struct Fake final: CatalogSource, ContentGraph {
     uint64_t tooLarge = 0;
     if (tenants.contains(id) && !deleted.contains(id)) {
       auto& versions = tenants.at(id);
-      auto hint = key(ManifestKey{id, std::nullopt});
-      auto candidate = sizes.contains(hint) && oversized(hint) ? 0 : hints[id];
+      uint64_t candidate = 0;
       for (;;) {
         if (candidate && versions.contains(candidate)) {
           auto name = key(ManifestKey{id, candidate});
@@ -298,13 +296,10 @@ void histories(kj::WaitScope& wait) {
   s.claim("app", "site.test");
   f.start();
   using Listings = std::vector<std::pair<std::string, uint64_t>>;
-  for (uint64_t hint : {0, 1, 2, 5, 8, 9}) {
+  {
     s.listings.clear();
-    s.hints["app"] = hint;
     expect(f.get("app"), "app", 9);
-    auto after = hint == 5 ? 0 : hint;
-    Listings expected{{manifestsPrefix("app"), after}};
-    if (after != 9) expected.emplace_back(manifestsPrefix("app"), 9);
+    Listings expected{{manifestsPrefix("app"), 0}, {manifestsPrefix("app"), 9}};
     auto confirm = expected;
     expected.emplace_back(hostnamePrefix("site.test"), 0);
     expected.insert(expected.end(), confirm.begin(), confirm.end());
@@ -321,7 +316,7 @@ void histories(kj::WaitScope& wait) {
     for (uint64_t n = after + 1; n <= 3; ++n) pages.push_back(key(HostnameKey{"site.test", n}));
     if (hint) pages.push_back(key(HostnameKey{"site.test", std::nullopt}));
     check(s.claimPages == pages &&
-        s.listings == Listings{{hostnamePrefix("site.test"), after}, {manifestsPrefix("app"), 9}},
+        s.listings == Listings{{hostnamePrefix("site.test"), after}, {manifestsPrefix("app"), 0}, {manifestsPrefix("app"), 9}},
         "incomplete or out-of-scope claim listing");
     if (hint != 7) f.catalog.evict();
   }
@@ -338,7 +333,6 @@ void readRaces(kj::WaitScope& wait) {
   f.start();
   s.manifestReads.clear();
   s.put("racing", 1);
-  s.hints["racing"] = 1;
   s.afterRead = [&](uint64_t revision) {
     if (revision == 1) { s.put("racing", 2); s.put("racing", 3); }
     if (revision == 3) s.put("racing", 4);
@@ -378,7 +372,6 @@ void readRaces(kj::WaitScope& wait) {
   for (std::string id : {"purging", "empty"}) {
     if (id == "purging") {
       s.put(id);
-      s.hints[id] = 1;
     } else {
       s.tenants.try_emplace(id);
     }
@@ -398,14 +391,12 @@ void readBudgets(kj::WaitScope& wait) {
   Fixture f(wait);
   auto& s = f.store;
   f.start();
-  auto hint = key(ManifestKey{"app", std::nullopt});
   auto two = key(ManifestKey{"app", 2});
   auto four = key(ManifestKey{"app", 4});
   auto five = key(ManifestKey{"app", 5});
   auto prefix = manifestsPrefix("app");
   using Listings = decltype(s.listings);
 
-  s.hints["app"] = 2;
   auto original = s.put("app", 2).computation;
   s.put("app", 3);
   s.put("app", 4);
@@ -416,45 +407,20 @@ void readBudgets(kj::WaitScope& wait) {
   s.listings.clear();
   s.manifestReads.clear();
   expect(f.get("app"), "app", 4);
-  check(s.listings == Listings{{prefix, 2}, {prefix, 4}} &&
-      s.manifestReads == std::vector<std::string>{two, four} &&
-      s.bytesRead[two] == Fake::readBudget && s.bytesRead[four] == Fake::readBudget,
+  check(s.listings == Listings{{prefix, 0}, {prefix, 4}} &&
+      s.manifestReads == std::vector<std::string>{four} &&
+      !s.bytesRead[two] && s.bytesRead[four] == Fake::readBudget,
       "oversized late create hid the head or exceeded the read budget");
   f.catalog.evict();
 
-  // Equality fits for both independent reads. The hint must actually
-  // be used, and reading its bytes cannot reduce the revision budget.
-  s.hints["app"] = 4;
-  s.sizes[hint] = Fake::readBudget;
-  s.bytesRead.clear();
-  s.listings.clear();
-  s.manifestReads.clear();
-  expect(f.get("app"), "app", 4);
-  check(s.listings == Listings{{prefix, 4}} && s.manifestReads == std::vector<std::string>{four} &&
-      s.bytesRead[hint] == Fake::readBudget && s.bytesRead[four] == Fake::readBudget,
-      "hint and revision did not each receive the full budget");
-  f.catalog.evict();
-
-  s.bytesRead.clear();
-  s.sizes[hint] = Fake::readBudget + 1;
-  s.listings.clear();
-  s.manifestReads.clear();
-  expect(f.get("app"), "app", 4);
-  check(s.listings == Listings{{prefix, 0}, {prefix, 4}} &&
-      s.manifestReads == std::vector<std::string>{four} && s.bytesRead[hint] == Fake::readBudget,
-      "oversized current did not restart at the beginning");
-  f.catalog.evict();
-
   // An oversized successor read can itself acquire a successor.
-  s.sizes.erase(hint);
-  s.hints["app"] = 3;
   s.sizes[four] = Fake::readBudget + 1;
   s.afterRead = [&](uint64_t version) {
     if (version == 4) s.put("app", 5);
   };
   s.listings.clear();
   expect(f.get("app"), "app", 5);
-  check(s.listings == Listings{{prefix, 3}, {prefix, 4}, {prefix, 5}},
+  check(s.listings == Listings{{prefix, 0}, {prefix, 4}, {prefix, 5}},
       "stopped at a later oversized candidate");
   s.afterRead = {};
   f.catalog.evict();
@@ -631,11 +597,9 @@ void lateOversizedCheck(kj::WaitScope& wait) {
   for (bool evict : {false, true}) {
     Fixture f(wait);
     auto& s = f.store;
-    auto hint = key(ManifestKey{"a", std::nullopt});
     auto revision = [](uint64_t n) { return key(ManifestKey{"a", n}); };
-    s.sizes[hint] = s.sizes[revision(4)] = s.sizes[revision(6)] = Fake::readBudget;
+    s.sizes[revision(4)] = s.sizes[revision(6)] = Fake::readBudget;
     s.sizes[revision(5)] = Fake::readBudget + 1;
-    s.hints["a"] = 4;
     auto& four = s.put("a", 4);
     four.hostnames["old.test"] = {"old", 1};
     four.workers["worker"].routes.push_back({"old.test", "/"});
@@ -649,17 +613,15 @@ void lateOversizedCheck(kj::WaitScope& wait) {
     five.hostnames["site.test"] = {"new", 1};
     five.workers.at("worker").routes.push_back({"site.test", "/"});
     s.claim("a", "site.test");
-    s.hints["a"] = 5;
     s.deletionChecks.clear();
     auto mark = s.delay("mark:a");
     auto oversized = f.catalog.route("site.test", "/");
     check(!oversized.poll(wait) && s.deletionChecks.empty() && s.calls["mark:a"] == 1 &&
         s.listings.back() == std::make_pair(manifestsPrefix("a"), uint64_t{5}) &&
-        s.bytesRead[revision(5)] == Fake::readBudget && s.bytesRead[hint] == 2 * Fake::readBudget,
+        s.bytesRead[revision(5)] == Fake::readBudget,
         "5 did not reach the final check with independent budgets");
 
     s.put("a", 6).hostnames.erase("old.test");
-    s.hints["a"] = 6;
     auto current = expect(f.get("a"), "a", 6);
     check(s.calls["code:a"] == 1 && s.bytesRead[revision(6)] == 2 * Fake::readBudget,
         "6 did not confirm the winning pair");

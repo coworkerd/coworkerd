@@ -13,7 +13,7 @@ inline std::optional<TenantRefusal> workerNamespaces(Revision& edit, const Versi
     bool activate) {
   if (!version.hasDurableObjects()) return {};
   auto& tenant = edit.manifest;
-  KJ_REQUIRE(tenantOf(version.workerId) == tenant.tenantId && tenant.revision < UINT64_MAX,
+  KJ_REQUIRE(tenantOf(version.workerId) == tenant.tenantId && tenant.revision < state::MAX_COUNTER,
       "invalid namespace target");
   auto& entries = tenant.workers.at(workerNameOf(version.workerId)).namespaces;
   auto refused = [](std::string reason) { return TenantRefusal{422, "DEPLOYMENT_REFUSED", std::move(reason)}; };

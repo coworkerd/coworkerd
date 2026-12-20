@@ -320,8 +320,8 @@ struct Walk {
           run = 0;
         }
         if (++run == 8) {
-          range.startAfter(key(ChangeKey{writer, UINT64_MAX}));
-          searchTail = last->sequence != UINT64_MAX;
+          range.startAfter(key(ChangeKey{writer, MAX_COUNTER}));
+          searchTail = last->sequence != MAX_COUNTER;
         }
       }
     }
@@ -334,7 +334,7 @@ struct PagedChangeStore::Scan {
   Walk walk;
   ChangeWindow window;
   std::optional<ListingRange> seek;
-  uint64_t high = UINT64_MAX;
+  uint64_t high = MAX_COUNTER;
 };
 
 PagedChangeStore::PagedChangeStore(ChangeBucket& bucket, uint32_t pageSize, uint32_t pagesPerPoll)
@@ -375,7 +375,7 @@ kj::Promise<bool> PagedChangeStore::nextPage(Scan& scan) {
     // Find the largest observed position without enumerating the tail.
     // A nonempty answer raises the lower bound to an actual key. An
     // empty range lowers the upper bound. Even with concurrent writes
-    // this takes at most 64 binary decisions, including sparse histories.
+    // this takes at most 34 binary decisions, including sparse histories.
     auto& low = scan.window.heads.at(walk.writer);
     auto mid = low + (scan.high - low) / 2;
     if (!scan.seek) scan.seek.emplace().startAfter(key(ChangeKey{walk.writer, mid}));
@@ -402,7 +402,7 @@ kj::Promise<bool> PagedChangeStore::nextPage(Scan& scan) {
       scan.window.heads[at->writer] = at->sequence;
     }
   }
-  if (walk.searchTail) scan.high = UINT64_MAX;
+  if (walk.searchTail) scan.high = MAX_COUNTER;
   co_return walk.range.done();
 }
 
@@ -457,6 +457,14 @@ ChangeKey newChangeWriter() {
   kj::byte bytes[8];
   KJ_REQUIRE(RAND_bytes(bytes, sizeof(bytes)) == 1, "cannot draw change writer");
   return {kj::encodeHex(bytes).cStr(), 1};
+}
+
+ChangeKey takeChangePosition(ChangeKey& next) {
+  KJ_REQUIRE(next.sequence && next.sequence <= MAX_COUNTER, "invalid change sequence");
+  auto at = next;
+  if (next.sequence == MAX_COUNTER) next = newChangeWriter();
+  else ++next.sequence;
+  return at;
 }
 
 kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) {
@@ -550,9 +558,8 @@ kj::Promise<ChangeKey> ChangeWriter::finish() {
       it->second.confirmedDigest.empty() || it->second.confirmedDigest != sha256Hex(encodeChange(*pending))) {
     co_await appendChange(store, next, *pending);
   }
+  auto written = takeChangePosition(next);
   pending.reset();
-  auto written = next;
-  ++next.sequence;
   co_return written;
 }
 
@@ -569,7 +576,6 @@ kj::Promise<ChangeKey> ChangeWriter::append(Change change) {
   busy = true;
   KJ_DEFER(busy = false);
   if (pending) co_await finish();
-  KJ_REQUIRE(next.sequence != 0, "writer exhausted");
   pending = std::move(change);
   co_return co_await finish();
 }
@@ -664,7 +670,7 @@ kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     auto it = ready.front();
     ready.pop_front();
     auto& [writer, through] = *it;
-    if (through == UINT64_MAX || outstanding.contains(writer)) continue;
+    if (through == MAX_COUNTER || outstanding.contains(writer)) continue;
     ChangeKey next{writer, through + 1};
     --probes;
     lastWriter = writer;

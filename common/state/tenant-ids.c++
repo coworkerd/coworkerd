@@ -18,7 +18,7 @@ namespace {
 std::string encode(const std::string& id, const char* field, uint64_t time) {
   if (!validTenantId(id)) throw std::invalid_argument("invalid tenant id");
   return "{\"format\":2,\"tenantId\":" + json::quote(id) +
-      ",\"" + field + "\":\"" + std::to_string(time) + "\"}";
+      ",\"" + field + "\":" + std::to_string(time) + "}";
 }
 
 // The wire format is an integer token. JsonValue rounds numbers to double
@@ -142,12 +142,12 @@ public:
       } else if (name == "tenantId") {
         if (!id.empty() || !text(id) || !validTenantId(id)) return std::nullopt;
       } else if (name == field) {
-        std::string digits;
-        if (time || !text(digits)) return std::nullopt;
+        if (time || rest.empty()) return std::nullopt;
         uint64_t n;
-        auto end = digits.data() + digits.size();
-        auto result = std::from_chars(digits.data(), end, n);
-        if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+        auto result = std::from_chars(rest.data(), rest.data() + rest.size(), n);
+        if (result.ec != std::errc{} || (rest.front() == '0' && result.ptr != rest.data() + 1))
+          return std::nullopt;
+        rest.remove_prefix(result.ptr - rest.data());
         time = n;
       } else if (!skipValue()) {
         return std::nullopt;
@@ -208,7 +208,7 @@ kj::Promise<bool> reserve(TenantRegistry& store, const std::string& id, uint64_t
 }
 
 kj::Promise<bool> confirmed(TenantRegistry& store, const ManifestKey& key) {
-  auto count = co_await store.successors(key.tenantId, *key.revision);
+  auto count = co_await store.successors(key.tenantId, key.revision);
   if (co_await store.deleted(key.tenantId)) co_return false;
   if (count >= 2) {
     // Two ordinary edits during slow confirmation suffice for pruning
@@ -274,7 +274,7 @@ kj::Promise<void> purge(TenantRegistry& store, const std::string& id) {
 }  // namespace
 
 void markTenantRevisionUnknown(kj::Exception& error, ManifestKey attempted) {
-  if (!validTenantId(attempted.tenantId) || !attempted.revision.value_or(0)) {
+  if (!validTenantId(attempted.tenantId) || !attempted.revision) {
     // Incomplete context must not turn uncertainty into a definite failure.
     markWriteOutcomeUnknown(error);
     return;
@@ -297,16 +297,16 @@ std::optional<TenantWriteAttempt> tenantWriteAttempt(const kj::Exception& error)
 }
 
 std::string encodeRegistration(const TenantRegistration& record) {
-  return encode(record.tenantId, "createdUnixMs", record.createdUnixMs);
+  return encode(record.tenantId, "createdAtUnixMs", record.createdUnixMs);
 }
 std::optional<TenantRegistration> decodeTenantRegistration(std::string_view bytes) {
-  return decode<TenantRegistration>(bytes, "createdUnixMs");
+  return decode<TenantRegistration>(bytes, "createdAtUnixMs");
 }
 std::string encodeDeletion(const TenantDeletion& record) {
-  return encode(record.tenantId, "deletedUnixMs", record.deletedUnixMs);
+  return encode(record.tenantId, "deletedAtUnixMs", record.deletedUnixMs);
 }
 std::optional<TenantDeletion> decodeTenantDeletion(std::string_view bytes) {
-  return decode<TenantDeletion>(bytes, "deletedUnixMs");
+  return decode<TenantDeletion>(bytes, "deletedAtUnixMs");
 }
 
 std::string TenantRegistry::randomId() {
@@ -328,7 +328,7 @@ kj::Promise<bool> TenantRegistry::deleted(std::string id) {
 }
 
 kj::Promise<bool> publishTenantRevision(TenantRegistry& store, ManifestKey key) {
-  KJ_REQUIRE(validTenantId(key.tenantId) && key.revision && *key.revision, "invalid tenant revision");
+  KJ_REQUIRE(validTenantId(key.tenantId) && key.revision, "invalid tenant revision");
   try {
     if (!(co_await confirmed(store, key))) co_return false;
     co_await store.publish(key);

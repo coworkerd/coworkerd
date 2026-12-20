@@ -29,6 +29,7 @@ public:
   }
 
   bool isDefaultHostname(std::string_view host) const override { return host == defaultHost; }
+  void sequenceExhausted() override { storage.exhaustedCounter = "hostname sequence exhausted"; }
 
   kj::Promise<std::optional<Claim>> largest(std::string host) override {
     return state::largestClaim(directory, std::move(host));
@@ -154,7 +155,7 @@ private:
     auto owner = co_await current(claim.tenantId);
     requireStorage(owner && state::ownsHostname(claim, *owner), "hostname pair no longer current");
     auto hint = state::key(state::HostnameKey{claim.hostname, {}});
-    auto bytes = state::encodeCurrentHint(state::CurrentHint::HOSTNAME, claim.sequence);
+    auto bytes = state::encodeCurrentHint(claim.sequence);
     co_await storage.checkWriter();
     co_await storage.objects.put(std::move(hint), std::move(bytes));
     state::Change change;
@@ -162,10 +163,6 @@ private:
     // finish. Only the standalone pair operation owns a revision here.
     bool standalone = listed && listed->matches(claim);
     if (standalone) {
-      if (owner->revision == listed->revision) {
-        state::ManifestKey name{claim.tenantId, listed->revision};
-        co_await storage.publishCurrent(std::move(name));
-      }
       change.revisions.emplace(claim.tenantId, listed->revision);
     }
     change.claimedHostnames.push_back(claim.hostname);

@@ -25,9 +25,9 @@ async function send(key, query = {}, body = '') {
 }
 
 if (action === 'seed') {
-  const key = 'members/legacy-generation/00000000000000000001';
+  const key = 'members/legacy-generation/0000000001';
   // Deliberately omit interNodeGeneration: this is a real legacy membership value.
-  await send(key, {}, JSON.stringify({ nodeId: 'legacy-generation', epoch: '1', address: 'legacy-generation:8934',
+  await send(key, {}, JSON.stringify({ nodeId: 'legacy-generation', epoch: 1, address: 'legacy-generation:8934',
     instance: 'generation-fixture', state: 'active', startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now() }));
   console.log(JSON.stringify({ key }));
 } else {

@@ -68,10 +68,10 @@ public:
     PublishedTenant published{std::move(std::get<state::Manifest>(result)), {}};
     if (attempt) {
       // A nonzero sequence alone only means that dispatch was attempted.
-      // TenantStore has now completed the hint and the change publication.
+      // The writer may have rotated between committing and announcing.
       const auto& revisions = attempt->revision.change.revisions;
       const auto& key = attempt->changeKey;
-      KJ_REQUIRE(attempt->confirmed && key.sequence && key.writer == published.manifest.writer &&
+      KJ_REQUIRE(attempt->confirmed && key.sequence && attempt->revision.manifest.writer == published.manifest.writer &&
           published.manifest.tenantId == id && revisions.contains(id) &&
           revisions.at(id) == published.manifest.revision, "incomplete deployment publication");
       published.change = key;

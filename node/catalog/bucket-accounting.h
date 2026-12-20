@@ -11,7 +11,7 @@
 namespace coworkerd::catalog {
 
 // Reads shared by the history reader and the node writer. The writer
-// supplies its own fence, row stream and independent legacy proof.
+// supplies its own fence and row stream.
 template <typename Objects>
 class BucketAccounting: public AccountingSource {
 public:
@@ -31,14 +31,6 @@ public:
     try {
       auto page = co_await state::readUsageNodes(objects, std::move(after));
       co_return NodeListing{std::move(page.nodes), std::move(page.next)};
-    } catch (const kj::Exception&) {
-      co_return std::nullopt;
-    }
-  }
-
-  kj::Promise<std::optional<LegacyReread>> rereadLegacy(state::HourlyUsageKey id) final {
-    try {
-      co_return LegacyReread{co_await state::readLegacyHour(objects, std::move(id))};
     } catch (const kj::Exception&) {
       co_return std::nullopt;
     }

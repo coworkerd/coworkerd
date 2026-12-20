@@ -38,7 +38,6 @@ void checkFillKeys(const char* path) {
     const auto id = "t" + coworkerd::sha256Hex("tenant/" + std::to_string(index)).substr(0, 16);
     compare(TenantIdKey{id, false});
     compare(ManifestKey{id, 1});
-    compare(ManifestKey{id, std::nullopt});
     if (index == 9 || index == 19) compare(TenantIdKey{id, true});
   }
   check(!std::getline(input, expected) && input.eof(), "unexpected extra tenant key");
@@ -71,24 +70,17 @@ int main(int argc, char** argv) {
   roundTrip(FeatureKey{"test-feature-2"}, "cluster/features/test-feature-2");
   roundTrip(FeatureKey{"a"}, "cluster/features/a");
   roundTrip(FeatureKey{std::string(63, 'a')}, "cluster/features/" + std::string(63, 'a'));
-  roundTrip(ChangeKey{writer, 10}, "cluster/changes/0123456789abcdef/00000000000000000010");
-  roundTrip(ChangeKey{id, UINT64_MAX}, "cluster/changes/bbbbbbbbbbbbbbbb/18446744073709551615");
-  roundTrip(CleanupKey{13, "aaaaaaaaaaaa"}, "cluster/cleanup/00000000000000000013-aaaaaaaaaaaa");
+  roundTrip(ChangeKey{writer, 10}, "cluster/changes/0123456789abcdef/0000000010");
+  roundTrip(ChangeKey{id, MAX_COUNTER}, "cluster/changes/bbbbbbbbbbbbbbbb/9999999999");
+  roundTrip(CleanupKey{13, "aaaaaaaaaaaa"}, "cluster/cleanup/000000000000000d-aaaaaaaaaaaa");
   roundTrip(RetiredNodeKey{"node.2"}, "cluster/retired-nodes/node.2");
-  const std::string node = "node.2", epoch = "00000000000000000003";
+  const std::string node = "node.2", epoch = "0000000003";
   roundTrip(MemberKey{node, 3, MemberKey::REGISTRATION}, "members/node.2/epochs/" + epoch);
   roundTrip(MemberKey{node, 3, MemberKey::HEARTBEAT}, "members/node.2/" + epoch);
   roundTrip(MemberKey{node, 3, MemberKey::DRAINING}, "members/node.2/" + epoch + ".draining");
   roundTrip(MemberKey{node, 3, MemberKey::SUSPECTS}, "members/node.2/" + epoch + ".suspects");
   roundTrip(MemberKey{node, 3, MemberKey::SUMMARY}, "members/node.2/" + epoch + ".summary");
-  auto restart = "members/node.2/" + epoch + ".restarting-";
-  roundTrip(MemberKey{node, 3, MemberKey::RESTARTING, 42}, restart + "00000000000000000042");
-  invalid(MemberKey{node, 3, MemberKey::RESTARTING});
-  invalid(MemberKey{node, 3, MemberKey::DRAINING, 42});
-  for (auto bad: {"", "42", "00000000000000000000", "18446744073709551616", "0000000000000000003a"})
-    check(!parseKey(restart + bad), "invalid restart deadline");
-  check(!parseKey("members/node.2/3.restarting-" + epoch), "unpadded restart epoch");
-  check(!parseKey("members/node.2/epochs/" + epoch + ".restarting-" + epoch), "restart inside registrations");
+  check(!parseKey("members/node.2/" + epoch + ".restarting-00000000000000000042"), "retired restart mark");
   roundTrip(MemberKey{"control-plane-a", 3, MemberKey::HEARTBEAT}, "members/control-plane-a/" + epoch);
   roundTrip(ControlPlaneKey{"a_1"}, "members/control-plane-a_1");
   roundTrip(ToolKey{"a_1"}, "members/tool-a_1");
@@ -109,38 +101,56 @@ int main(int argc, char** argv) {
   check(ignored == 1 && members.size() == 2 && members.at("a").epochs.at(3).heartbeat &&
       members.at("tool-a").epochs.at(3).heartbeat, "mixed membership roles");
   check(planes.size() == 1 && planes.front().id == "a", "tool entered address discovery");
-  roundTrip(ProbeKey{node, ProbeKey::MEMBER, "abcd01234567-0"}, "members/node.2/probe/abcd01234567-0");
-  roundTrip(ProbeKey{node, ProbeKey::MEMBER, "check-910-7"}, "members/node.2/probe/check-910-7");
-  roundTrip(ProbeKey{node, ProbeKey::NODE, "check-910-7"}, "nodes/node.2/check-910-7");
+  prefix(nodeProbePrefix(node), "nodes/node.2/probe/");
+  roundTrip(ProbeKey{node, ProbeKey::NODE, "abcd01234567-0"}, "nodes/node.2/probe/abcd01234567-0");
+  roundTrip(ProbeKey{node, ProbeKey::MEMBER, checkStamp(910, 7)}, "members/node.2/probe/check-000000000000038e-7");
+  check(storageCheckPrefix(UINT64_MAX, 7) == "check/storage-ffffffffffffffff-7/", "storage check time");
+  roundTrip(StorageCheckKey{0, 7, {}}, "check/storage-0000000000000000-7/create");
+  roundTrip(StorageCheckKey{UINT64_MAX, 7, "0123456789ab-19"},
+      "check/storage-ffffffffffffffff-7/concurrent-0123456789ab-19");
+  invalid(StorageCheckKey{0, 7, "123-0"});
+  for (auto bad: {"check/storage-123-7/create", "check/storage-0000000000000000-07/create",
+           "check/storage-0000000000000000-7/concurrent-", "check/storage-0000000000000000-7/other"})
+    check(!parseKey(bad), "malformed storage probe");
+  roundTrip(CleanupKey{UINT64_MAX, "aaaaaaaaaaaa"}, "cluster/cleanup/ffffffffffffffff-aaaaaaaaaaaa");
+  check(key(CleanupKey{15, "ffffffffffff"}) < key(CleanupKey{16, "000000000000"}), "cleanup ordering");
+  for (auto bad: {"members/node.2/probe/abcd01234567-0", "members/node.2/probe/check-910-7",
+           "nodes/node.2/check-910-7", "nodes/node.2/probe/abcd01234567-01", "tenants/default/current",
+           "nodes/node.2/usage/2024-02-29T23", "nodes/node.2/usage-proof/x-1/2024-02-29T23",
+           "cluster/cleanup/000000000000000D-aaaaaaaaaaaa", "cluster/cleanup/00000000000000000013-aaaaaaaaaaaa"})
+    check(!parseKey(bad), bad);
   roundTrip(DurableUsageKey{node}, "nodes/node.2/durable-usage");
-  roundTrip(HourlyUsageKey{node, "2024-02-29T23"}, "nodes/node.2/usage/2024-02-29T23");
-  const std::string hour = "2024-02-29T23", rows = "nodes/node.2/usage-rows/", proof = "nodes/node.2/usage-proof/";
+  const std::string hour = "2024-02-29T23", rows = "nodes/node.2/usage-rows/";
   const auto revisions = rows + "x-1/" + hour + "/";
-  roundTrip(UsageRowKey{node, "x-1", hour, 1}, revisions + "00000000000000000001");
-  roundTrip(UsageRowKey{node, "x-1", hour, UINT64_MAX}, revisions + "18446744073709551615");
-  roundTrip(UsageProofKey{node, "x-1", hour}, proof + "x-1/" + hour);
+  roundTrip(UsageRowKey{node, "x-1", hour, 1}, revisions + "0000000001");
+  roundTrip(UsageRowKey{node, "x-1", hour, MAX_COUNTER}, revisions + "9999999999");
   prefix(usageRowsPrefix(node), rows);
   prefix(usageRowsPrefix(node, "x-1"), rows + "x-1/");
   prefix(usageRevisionsPrefix(node, "x-1", hour), revisions);
-  prefix(usageProofPrefix(node), proof);
   check(key(UsageRowKey{node, "x", hour, 9}) < key(UsageRowKey{node, "x", hour, 10}), "usage revision order");
   invalid(UsageRowKey{node, "x", hour, 0});
-  for (auto bad: {"", "1", "00000000000000000000", "0000000000000000000a", "18446744073709551616", "1/2"})
+  for (auto bad: {"", "1", "0000000000", "000000000a", "18446744073709551616", "1/2"})
     check(!parseKey(revisions + bad), "bad usage revision");
   for (auto bad: {"", "2024-02-30T00", "2024-01-01T24", "2024-01-01T00/extra"}) {
     invalid(UsageRowKey{node, "x", bad, 3});
-    invalid(UsageProofKey{node, "x", bad});
-    check(!parseKey(rows + "x/" + bad + "/" + epoch) && !parseKey(proof + "x/" + bad), "bad usage hour");
+    check(!parseKey(rows + "x/" + bad + "/" + epoch), "bad usage hour");
   }
   roundTrip(UsageRetentionKey{node, "2024-02-29T23"}, "nodes/node.2/usage-retention/2024-02-29T23");
-  check(!parseKey("nodes/node.2/wal/" + epoch + "/00000000000000000009"), "obsolete segment");
-  check(!parseKey("nodes/node.2/usage"), "hourly usage is separate");
+  check(!parseKey("nodes/node.2/wal/" + epoch + "/0000000009"), "obsolete segment");
+  check(!parseKey("nodes/node.2/usage"), "obsolete hourly usage");
   roundTrip(TenantIdKey{"app-2", false}, "tenant-ids/app-2");
   roundTrip(TenantIdKey{"app-2", true}, "tenant-ids/app-2.deleted");
-  roundTrip(HostnameKey{"app.example", 9}, "hostnames/app.example/00000000000000000009");
+  roundTrip(HostnameKey{"app.example", 9}, "hostnames/app.example/0000000009");
   roundTrip(HostnameKey{"app.example", std::nullopt}, "hostnames/app.example/current");
-  roundTrip(ManifestKey{"default", 1}, "tenants/default/manifest/00000000000000000001");
-  roundTrip(ManifestKey{"default", std::nullopt}, "tenants/default/current");
+  roundTrip(ManifestKey{"default", 1}, "tenants/default/manifest/0000000001");
+  roundTrip(ManifestKey{"default", MAX_COUNTER}, "tenants/default/manifest/9999999999");
+  for (auto bad: {"000000001", "00000000001", "00000000000000000001", "10000000000", "0000000000", "000000000x"})
+    check(!parseKey(manifestsPrefix("default") + bad), "invalid revision");
+  invalid(MemberKey{node, MAX_COUNTER + 1, MemberKey::HEARTBEAT});
+  invalid(ChangeKey{id, MAX_COUNTER + 1});
+  invalid(UsageRowKey{node, "x", hour, MAX_COUNTER + 1});
+  invalid(ManifestKey{"app", MAX_COUNTER + 1});
+  invalid(HostnameKey{"app.example", MAX_COUNTER + 1});
   roundTrip(CodeKey{"app", CodeKey::DEFINITION, digest}, "tenants/app/definitions/" + digest);
   roundTrip(CodeKey{"app", CodeKey::PACKAGE, digest}, "tenants/app/packages/" + digest);
   roundTrip(CodeKey{"app", CodeKey::MODULE, digest}, "tenants/app/modules/" + digest);
@@ -168,7 +178,6 @@ int main(int argc, char** argv) {
   for (auto bad: {"nodes/", "nodes//", "members/a/", "nodes/../", "nodes/./", "nodes/n", "nodes/a/b/"})
     check(!parseNodePrefix(bad), "bad node prefix");
   check(!parseNodePrefix(nodesPrefix() + std::string(256, 'a') + "/"), "overlong node prefix");
-  prefix(usagePrefix(node), "nodes/node.2/usage/");
   prefix(usageRetentionPrefix(node), "nodes/node.2/usage-retention/");
   prefix(tenantIdsPrefix(), "tenant-ids/");
   prefix(hostnamePrefix("app.example"), "hostnames/app.example/");
@@ -198,23 +207,21 @@ int main(int argc, char** argv) {
     check(!validTenantId(bad), "invalid tenant id");
     invalid(TenantIdKey{bad, true});
     invalid(UsageRowKey{node, bad, hour, 3});
-    invalid(UsageProofKey{node, bad, hour});
-    check(!parseKey(rows + bad + "/" + hour + "/" + epoch) &&
-        !parseKey(proof + bad + "/" + hour), "bad usage tenant");
-    check(!parseKey("tenants/" + std::string(bad) + "/current"), "malformed tenant");
+    check(!parseKey(rows + bad + "/" + hour + "/" + epoch), "bad usage tenant");
+    check(!parseKey("tenants/" + std::string(bad) + "/manifest/0000000001"), "malformed tenant");
   }
   for (auto bad : {"cluster/bucket/1", "cluster/features/..", "cluster/retired-nodes/.",
-           "cluster/changes/0123456789abcdef/18446744073709551616", "cluster/changes//00000000000000000001",
-           "cluster/changes/0123456789abcdef/00000000000000000000", "cluster/cleanup/00000000000000000013-AAAAAAAAAAAA",
+           "cluster/changes/0123456789abcdef/18446744073709551616", "cluster/changes//0000000001",
+           "cluster/changes/0123456789abcdef/0000000000", "cluster/cleanup/000000000000000d-AAAAAAAAAAAA",
            "tenant-ids/app.deleted.deleted", "hostnames/a.example/1", "hostnames/A.example/current",
-           "hostnames/../00000000000000000001", "tenants/app/manifest/current", "tenants/app/manifest/1",
-           "tenants/app/manifest/0000000000000000000a", "tenants/app/modules/1", "credentials/app/1.revoked",
+           "hostnames/../0000000001", "tenants/app/manifest/current", "tenants/app/manifest/1",
+           "tenants/app/manifest/000000000a", "tenants/app/modules/1", "credentials/app/1.revoked",
            "namespaces/.deleted", "cluster/tenants/current", "cluster/credentials/current"})
     check(!parseKey(bad), bad);
   const std::string label(63, 'a'), longNode(255, 'N');
   const std::string host = label + "." + label + "." + label + "." + std::string(61, 'a');
-  roundTrip(HostnameKey{host, 1}, "hostnames/" + host + "/00000000000000000001");
-  roundTrip(HostnameKey{"a.b", 1}, "hostnames/a.b/00000000000000000001");
+  roundTrip(HostnameKey{host, 1}, "hostnames/" + host + "/0000000001");
+  roundTrip(HostnameKey{"a.b", 1}, "hostnames/a.b/0000000001");
   roundTrip(RetiredNodeKey{longNode}, "cluster/retired-nodes/" + longNode);
   roundTrip(DurableUsageKey{"1"}, "nodes/1/durable-usage");
   for (auto bad : {host + "x", label + "a.net", std::string("a"), std::string("a.-b"), std::string("x..y")}) {
@@ -224,15 +231,14 @@ int main(int argc, char** argv) {
   for (auto bad : {longNode + "x", std::string(""), std::string("n?")}) {
     invalid(DurableUsageKey{bad});
     invalid(UsageRowKey{bad, "x", hour, 3});
-    invalid(UsageProofKey{bad, "x", hour});
     invalid(UsageRetentionKey{bad, "2024-02-29T23"});
     check(!parseKey("members/" + bad + "/" + epoch), "invalid member");
     check(!parseKey("cluster/retired-nodes/" + bad), "invalid retirement");
   }
   for (auto bad : {"cluster/features/App", "cluster/features/a.b", "cluster/features/a_b",
-           "cluster/changes/0123456789abcdeF/00000000000000000001", "cluster/changes/app/00000000000000000001",
-           "cluster/cleanup/00000000000000000013-aaaaaaaaaaaz", "members/a/epochs/00000000000000000000",
-           "members/a/00000000000000000003.unknown", "members/a/epochs/00000000000000000003.summary",
+           "cluster/changes/0123456789abcdeF/0000000001", "cluster/changes/app/0000000001",
+           "cluster/cleanup/000000000000000d-aaaaaaaaaaaz", "members/a/epochs/0000000000",
+           "members/a/0000000003.unknown", "members/a/epochs/0000000003.summary",
            "members/control-plane-..", "members/a/probe/unknown", "nodes/a/check-1-x",
            "nodes/a/usage/2025-02-29T23", "nodes/a/usage/2024-03-01T24", "nodes/a/wal/1/2",
            "nodes/a/usage-retention/", "nodes/a/usage-retention/2024-02-30T01",
@@ -250,7 +256,6 @@ int main(int argc, char** argv) {
   invalid(ChangeKey{"writer_a", 1});
   invalid(FeatureKey{"test.feature"});
   invalid(MemberKey{node, 0, MemberKey::REGISTRATION});
-  invalid(HourlyUsageKey{node, "2024-02-30T00"});
   invalid(UsageRetentionKey{node, "2024-02-30T00"});
   invalid(ProbeKey{node, ProbeKey::NODE, "unknown"});
   invalid(ManifestKey{"app", 0});

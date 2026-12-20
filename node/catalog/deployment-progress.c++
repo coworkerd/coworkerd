@@ -9,8 +9,10 @@
 
 namespace coworkerd::catalog {
 namespace {
-std::string position(const std::string& writer, uint64_t sequence) {
-  return json::quote(writer) + ":\"" + std::to_string(sequence) + "\"";
+std::string position(const std::string& writer, uint64_t sequence, ProgressSummary::Encoding encoding) {
+  KJ_REQUIRE(sequence <= state::MAX_COUNTER, "change sequence exhausted");
+  auto digits = std::to_string(sequence);
+  return json::quote(writer) + ":" + (encoding == ProgressSummary::API ? json::quote(digits) : digits);
 }
 
 bool sameClaim(const state::Claim& a, const state::Claim& b) {
@@ -393,7 +395,7 @@ bool DeploymentProgress::trialReady(const std::string& tenant, uint64_t revision
   return it != loaded.end() && !it->second.pending && it->second.installed >= revision;
 }
 
-std::string ProgressSummary::json() const {
+std::string ProgressSummary::json(Encoding encoding) const {
   std::string out = "{\"coverage\":\"loaded\",\"tenants\":" + std::to_string(loadedTenants);
   if (local) {
     out += ",\"workers\":" + std::to_string(local->workers) + ",\"digest\":" + json::quote(local->digest);
@@ -401,7 +403,7 @@ std::string ProgressSummary::json() const {
   out += ",\"through\":{";
   for (const auto& [writer, sequence] : through) {
     if (out.back() != '{') out += ',';
-    out += position(writer, sequence);
+    out += position(writer, sequence, encoding);
   }
   out += "},\"writersCut\":";
   out += writersCut ? "true" : "false";
@@ -438,7 +440,7 @@ std::optional<ProgressSummary> DeploymentProgress::summary(
     auto held = barriers.find(writer);
     if (held != barriers.end() && !held->second.previous) continue;
     auto sequence = held == barriers.end() ? readThrough : *held->second.previous;
-    size_t cost = position(writer, sequence).size() + !out.through.empty();
+    size_t cost = position(writer, sequence, ProgressSummary::STORED).size() + !out.through.empty();
     if (cost > limit - used) {
       out.writersCut = true;
       break;

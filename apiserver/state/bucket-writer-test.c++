@@ -69,7 +69,7 @@ void registration(kj::WaitScope& wait) {
   auto pair = m.hostnames.at("shop.test");
   auto claim = key(HostnameKey{"shop.test", 1});
   check(pair.sequence == 1 && o.data.contains(claim) && first.change == ChangeKey{m.writer, 1} &&
-      decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 1, "missing registration position");
+      !o.data.contains(obsoleteHint), "missing registration position");
   auto change = decodeChange(o.data.at(key(*first.change)));
   check(change && change->revisions == Cursor{{"a", 1}} &&
       change->claimedHostnames == request.hostnames, "incomplete initial change");
@@ -112,14 +112,14 @@ void registrationRace(kj::WaitScope& wait) {
       };
       auto result = std::get<CreatedTenant>(api.create(request).wait(wait));
       check(result.result == Creation::ALREADY_EXISTS && !o.revision(1).note &&
-          !o.data.contains(key(ManifestKey{"a", 2})) && !o.data.contains(directory) &&
+          !o.data.contains(key(ManifestKey{"a", 2})) && !o.data.contains(obsoleteHint) &&
           !o.data.contains(key(HostnameKey{"pending.test", 1})), "repaired or edited a competing create");
     } else if (fault == 1) {
       o.data[dead] = encodeDeletion(TenantDeletion{"a", 10});
       auto result = std::get<CreatedTenant>(api.create(request).wait(wait));
       check(result.result == Creation::DELETED && !o.data.contains(first), "revived deleted id");
     } else if (fault == 2) {
-      o.afterPut = [&](auto name) { if (name == directory) o.writerAllowed = false; };
+      o.afterCreate = [&](auto name) { if (name == key(ManifestKey{"a", 1})) o.writerAllowed = false; };
       auto error = failed(wait, api.create(request));
       auto attempted = tenantWriteAttempt(error);
       auto writer = o.revision(1).writer;
@@ -138,7 +138,7 @@ void registrationRace(kj::WaitScope& wait) {
       auto gate = kj::newPromiseAndFulfiller<void>();
       o.publishing = &gate.promise;
       auto pending = api.create(request);
-      check(!pending.poll(wait) && !o.publishing && o.data.contains(directory), "early registration receipt");
+      check(!pending.poll(wait) && !o.publishing && !o.data.contains(obsoleteHint), "early registration receipt");
       auto original = o.revision(1);
       auto later = api.publish("a", update).wait(wait);
       gate.fulfiller->fulfill();
@@ -472,7 +472,7 @@ void sequence(kj::WaitScope& wait) {
   auto first = api.publish("a", update).wait(wait);
   check(first.change && first.change->sequence == 1 && first.change->writer == first.manifest.writer &&
       first.manifest == o.revision(2) && first.manifest.note == "updated" &&
-      decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 2, "wrong revision or position");
+      !o.data.contains(obsoleteHint), "wrong revision or position");
   auto second = api.publish("aa", update).wait(wait);
   check(second.change == ChangeKey{first.change->writer, 2} && second.manifest.tenantId == "aa" &&
       second.manifest.revision == 2 && !o.count("list " + changesPrefix()) && o.changes.empty(),
@@ -528,7 +528,7 @@ void overlap(kj::WaitScope& wait) {
   auto gate = kj::newPromiseAndFulfiller<void>();
   o.publishing = &gate.promise;
   auto head = api.publish("a", update);
-  check(!head.poll(wait) && !o.publishing && o.data.contains(directory), "early deployment receipt");
+  check(!head.poll(wait) && !o.publishing && !o.data.contains(obsoleteHint), "early deployment receipt");
   auto other = api.publish("b", update);
   check(other.poll(wait), "blocked unrelated tenant");
   auto b = other.wait(wait);
@@ -555,8 +555,8 @@ void fencing(kj::WaitScope& wait) {
     seed(o, "a");
     Writer api(o, o.marker, o.local, options(o));
     api.check().wait(wait);
-    o.afterPut = [&](auto k) {
-      if (k != directory) return;
+    o.afterCreate = [&](auto k) {
+      if (k != key(ManifestKey{"a", 2})) return;
       if (fault == 0) o.writerAllowed = false;
       if (fault == 1) o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
       if (fault == 2) api.stop();
@@ -567,7 +567,7 @@ void fencing(kj::WaitScope& wait) {
     };
     failed(wait, api.publish("a", update));
     auto head = o.revision(2);
-    check(!o.data.contains(key(ChangeKey{head.writer, 1})) && o.data.contains(directory),
+    check(!o.data.contains(key(ChangeKey{head.writer, 1})) && !o.data.contains(obsoleteHint),
         "notice escaped the final writer check");
     if (fault == 1 || fault == 2 || fault == 4) {
       check(api.isStopped(), "writer accepted a terminal mismatch");
@@ -648,7 +648,7 @@ void systemSetup(kj::WaitScope& wait) {
   };
   const auto id = key(TenantIdKey{"default", false});
   const auto first = key(ManifestKey{"default", 1});
-  const auto hint = key(ManifestKey{"default", {}});
+  const std::string hint = "tenants/default/current";
   for (const std::string mode: {"fresh", "resume", "lost", "absent", "unreadable", "api", "marker",
       "fence", "taken", "marked", "registration-refused", "manifest-refused", "confirmed", "interrupt", "postcheck"}) {
     Objects o(MemberFeatures::TOOL);
@@ -703,7 +703,7 @@ void systemSetup(kj::WaitScope& wait) {
           !head->outbound && !head->privateNetwork && head->databases.empty(), "invalid system tenant");
       auto notice = key(ChangeKey{head->writer, 1});
       auto published = decodeChange(o.data.at(notice));
-      check(o.data.size() == 5 && o.data.contains(first) && decodeCurrentHint(CurrentHint::TENANT, o.data.at(hint)) == 1 &&
+      check(o.data.size() == 4 && o.data.contains(first) && !o.data.contains(hint) &&
           published && published->revisions == Cursor{{"default", 1}}, "missing system publication");
       check(o.count("write " + id) == (mode == "resume" ? 0 : 1) && o.count("write " + first) == 1,
           "repeated reservation or first manifest");

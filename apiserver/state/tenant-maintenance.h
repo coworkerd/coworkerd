@@ -60,7 +60,7 @@ private:
 };
 
 // The listing guards are ListingProgress from common/object-store.h.
-// - The §5 read lists the revisions above its hint under a bulk guard of
+// - The §5 read lists manifest revisions under a bulk guard of
 //   99,999 further pages. Ordinary traffic does not reach it, because
 //   pruning keeps few revisions.
 // - A sweep pass and a prune each keep one incremental guard, which fails
@@ -94,10 +94,5 @@ inline constexpr size_t MAINTENANCE_ORPHAN_CANDIDATES = 4096;
 // much. It delays an unreferenced-content report by at most this long plus
 // the store time the reference check takes.
 inline constexpr uint64_t MAINTENANCE_AGE_RESOLUTION_MS = 1000;
-
-// A repair rereads the tenant after writing its hint and corrects a hint
-// that a concurrent publication overtook. Ordinary traffic reaches this
-// bound when a tenant commits a new revision during each of four rounds.
-inline constexpr unsigned MAINTENANCE_HINT_ROUNDS = 4;
 
 }  // namespace coworkerd::control

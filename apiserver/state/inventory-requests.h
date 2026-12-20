@@ -21,9 +21,6 @@ struct ControlReports {
   void reportUnreferenced(coworkerd::state::CodeKey, uint64_t) {
     std::cerr << "[control] unreferenced tenant content" << std::endl;
   }
-  void unprovenUsage(const coworkerd::state::HourlyUsageKey&, const std::string&) {
-    std::cerr << "[control] unproven usage contribution" << std::endl;
-  }
 };
 
 // One binding per admitted API. Only the stateless storage adapters live

@@ -93,7 +93,7 @@ public:
       for (const auto& entry: page.objects) {
         auto parsed = state::parseKey(entry.key);
         auto manifest = parsed ? std::get_if<state::ManifestKey>(&*parsed) : nullptr;
-        if (!manifest || !manifest->revision || *manifest->revision <= after) continue;
+        if (!manifest || manifest->revision <= after) continue;
         if (first && first != manifest->revision) co_return 2;
         first = manifest->revision;
       }

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <deque>
-#include <limits>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -132,14 +131,10 @@ bool exactSameProposal(const TermRecord& a, const TermRecord& b) {
       a.confirmations == b.confirmations;
 }
 
-kj::Promise<void> notifyOwners(LeavingIO& io, const StopPlan& plan, uint64_t restartDeadlineMs) {
+kj::Promise<void> notifyOwners(LeavingIO& io, const StopPlan& plan) {
   capnp::MallocMessageBuilder message;
   auto notice = message.initRoot<rpc::Stopping>();
-  if (plan.reason == StopReason::RESTART) {
-    notice.setRestarting(restartDeadlineMs);
-  } else {
-    notice.setLeaving();
-  }
+  notice.setLeaving();
   const auto reader = notice.asReader();
 
   for (const auto& owner : plan.ownersToNotify) {
@@ -340,7 +335,7 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
   // A delayed reply must not hold up the partner drain, which may first read
   // a missing predecessor page size from the bucket (§§6.3, 6.4). Retirement
   // still waits for every notice.
-  auto notified = notifyOwners(io, plan, 0).eagerlyEvaluate(nullptr);
+  auto notified = notifyOwners(io, plan).eagerlyEvaluate(nullptr);
 
   // Step 3: Settle every partner append admitted prior to closure before uploading.
   co_await io.settleAdmittedAppends();
@@ -404,7 +399,6 @@ kj::Promise<bool> LeavingIO::isRetired(std::string) {
 
 bool LeavingIO::leaseValid() const { return false; }
 
-uint64_t LeavingIO::currentUnixMs() const { return 0; }
 
 kj::Promise<bool> LeavingIO::namespaceActive(std::string) {
   throw std::logic_error("namespace activity check must be implemented");
@@ -456,10 +450,6 @@ kj::Promise<void> LeavingIO::publishPartnerHintsBeforeUpload(TermRecord) {
 
 kj::Promise<void> LeavingIO::uploadPartnerTermRecords(TermRecord) {
   throw std::logic_error("permanent departure requires uploading partner term records");
-}
-
-bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs) {
-  return backByUnixMs != 0 && nowUnixMs < backByUnixMs;
 }
 
 kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO& io, TermRecord previous) {
@@ -539,51 +529,6 @@ kj::Promise<void> leave(LeavingIO& io, StopPlan plan) {
     validateOwnedTerm(term, self.nodeId);
   }
 
-  if (plan.reason == StopReason::RESTART) {
-    if (co_await io.isRetired(self.nodeId)) {
-      throw std::invalid_argument("retired node cannot mark a planned restart");
-    }
-    uint64_t deadline = 0;
-    if (plan.backByUnixMs) {
-      if (*plan.backByUnixMs == 0) {
-        throw std::invalid_argument("planned restart requires a positive backByUnixMs deadline");
-      }
-      deadline = *plan.backByUnixMs;
-    } else {
-      const uint64_t now = io.currentUnixMs();
-      if (now == 0) {
-        throw std::invalid_argument("planned restart without backByUnixMs requires currentUnixMs");
-      }
-      deadline = now > std::numeric_limits<uint64_t>::max() - DEFAULT_RESTART_WINDOW_MS
-          ? std::numeric_limits<uint64_t>::max()
-          : now + DEFAULT_RESTART_WINDOW_MS;
-    }
-    // Recheck node identity (including nodeEpoch) and lease validity immediately
-    // before marking restart so an epoch change during the isRetired() await
-    // cannot mark an obsolete epoch (§6.4).
-    (void)requireSelfMatchingPlan(io, plan.member);
-    requireLeaseValid(io, "markRestart");
-    // Publish restart protection mark first, notify owners as a partner, and
-    // stop local confirmations without releasing any shard or retiring.
-    co_await io.markRestart(plan.member, deadline);
-    co_await notifyOwners(io, plan, deadline);
-    for (const auto& term : plan.owned) {
-      io.stopConfirming(term);
-    }
-    std::string cursor;
-    CursorCycleGuard guard("restart owned terms pagination");
-    while (true) {
-      auto page = co_await io.ownedTermsPage(cursor, OWNED_DRAIN_BATCH_SIZE);
-      guard.observe(page.nextCursor);
-      for (const auto& term : page.terms) {
-        io.stopConfirming(term);
-      }
-      if (page.nextCursor.empty()) break;
-      cursor = std::move(page.nextCursor);
-    }
-    co_return;
-  }
-
   if (plan.reason == StopReason::PERMANENT) {
     co_await runPermanentDeparture(io, std::move(plan));
     co_return;
@@ -595,7 +540,7 @@ kj::Promise<void> leave(LeavingIO& io, StopPlan plan) {
   if (co_await io.isRetired(self.nodeId)) {
     throw std::invalid_argument("retired node cannot execute maintenance departure");
   }
-  co_await notifyOwners(io, plan, 0);
+  co_await notifyOwners(io, plan);
   co_await io.excludeNewOwnershipAndSettleChanges();
   co_await drainOwnedForDeparture(io, self);
   co_await drainRetainedOwnerLogsForDeparture(io, self);

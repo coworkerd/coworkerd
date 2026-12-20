@@ -79,7 +79,7 @@ std::optional<state::ChangeKey> deploymentQuery(std::string_view query) {
       if (!hex(*writer, 16)) return {};
     } else if (!sequence && field.starts_with("sequence=")) {
       sequence = decimal(field.substr(9));
-      if (!sequence || !*sequence) return {};
+      if (!sequence || !*sequence || *sequence > state::MAX_COUNTER) return {};
     } else {
       return {};
     }
@@ -90,11 +90,17 @@ std::optional<state::ChangeKey> deploymentQuery(std::string_view query) {
   return state::ChangeKey{std::string(*writer), *sequence};
 }
 
-std::optional<ObservedProgress> readDeploymentProgress(Value summary) {
+std::optional<ObservedProgress> readDeploymentProgress(Value summary, const state::NumberTokens& tokens) {
   auto deployment = required(summary, "deployment");
   auto body = optional(deployment, "progress");
   if (!body) return {};
-  auto epoch = decimal(text(required(summary, "epoch")));
+  auto counter = [&](Value value) {
+    KJ_REQUIRE(value.isNumber(), "deployment counter required");
+    auto n = state::exactInteger(tokens(value));
+    KJ_REQUIRE(n.has_value() && *n <= state::MAX_COUNTER, "invalid deployment counter");
+    return n;
+  };
+  auto epoch = counter(required(summary, "epoch"));
   KJ_REQUIRE(epoch.has_value() && *epoch, "invalid deployment epoch");
   auto node = text(required(summary, "nodeId"));
   auto instance = text(required(summary, "instance"));
@@ -119,7 +125,7 @@ std::optional<ObservedProgress> readDeploymentProgress(Value summary) {
   KJ_REQUIRE(through.isObject() && pending.isArray(), "missing deployment positions");
   for (auto field: through.getObject()) {
     auto writer = view(field.getName());
-    auto position = decimal(text(field.getValue()));
+    auto position = counter(field.getValue());
     KJ_REQUIRE(hex(writer, 16) && position.has_value() && progress.through.emplace(writer, *position).second,
         "invalid deployment position");
   }
@@ -153,7 +159,7 @@ std::string MemberStateDirectory::deploymentStatus(const state::ChangeKey& key, 
       capnp::MallocMessageBuilder message;
       auto root = message.initRoot<json::Json>();
       capnp::JsonCodec().decodeRaw(kj::arrayPtr(summary.rawJson.data(), summary.rawJson.size()), root);
-      if (auto report = catalog::readDeploymentProgress(root.asReader())) {
+      if (auto report = catalog::readDeploymentProgress(root.asReader(), state::NumberTokens(summary.rawJson, root.asReader()))) {
         report->ageAtListMs = summary.ageAtListMs;
         MemberRecord record{row.id, {}, row.state, tracked.deploymentInstance, row.epoch};
         // Use the listing instant as time zero. Evaluate one summary at

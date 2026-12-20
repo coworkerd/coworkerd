@@ -60,23 +60,23 @@ void roundTrip(kj::WaitScope& wait) {
   kj::HttpHeaders empty(r.headers);
   auto missing = r.api.authenticate(empty, r.administrator, 10).wait(wait);
   check(!missing.caller && missing.refusal.status == 401 && o.events.empty(), "missing credentials");
-  auto token = r.create(wait, R"({"description":"test","expiresAtUnixMs":9007199254740993})");
+  auto token = r.create(wait, R"({"description":"test","expiresAtUnixMs":9007199254740991})");
   auto name = key(CredentialKey{"a", token.keyId, false});
   auto mark = key(CredentialKey{"a", token.keyId, true});
   auto stored = o.data.at(name);
   auto record = decodeCredential(stored);
   check(record && record->description == "test" && record->createdUnixMs == 10 &&
-      record->expiresUnixMs == 9007199254740993ull && stored.find(token.secret) == std::string::npos,
+      record->expiresUnixMs == 9007199254740991ull && stored.find(token.secret) == std::string::npos,
       "credential record or timestamp changed");
   o.events.clear();
   auto presented = encodeToken(token);
-  auto accepted = r.authenticate(wait, presented, 9007199254740992ull);
+  auto accepted = r.authenticate(wait, presented, 9007199254740990ull);
   check(accepted.caller && !accepted.caller->admin && accepted.caller->tenant == "a" &&
       accepted.caller->keyId == token.keyId && o.count("get " + name) == 1 && o.count("get " + mark) == 1 &&
       o.count("list " + manifestsPrefix("a")) && !o.count("list " + prefixA) &&
       !o.count("list " + credentialsPrefix("aa")) && !o.count("list " + tenantIdsPrefix()),
       "wrong authentication reads or caller");
-  auto expired = r.authenticate(wait, presented, 9007199254740993ull);
+  auto expired = r.authenticate(wait, presented, 9007199254740991ull);
   check(!expired.caller && expired.refusal.status == 401 && expired.refusal.reason == missing.refusal.reason,
       "expiry boundary");
   auto removed = r.api.revoke(*accepted.caller, "a", token.keyId, 11).wait(wait);
@@ -90,7 +90,7 @@ void roundTrip(kj::WaitScope& wait) {
       "revocation not applied");
   auto page = r.api.list(admin, "a", "limit=10").wait(wait);
   check(page.status == 200 && page.body == R"({"tenant":"a","credentials":[{"keyId":)" + json::quote(token.keyId) +
-      R"(,"scope":"tenant:a","description":"test","createdAtUnixMs":10,"expiresAtUnixMs":9007199254740993,)"
+      R"(,"scope":"tenant:a","description":"test","createdAtUnixMs":10,"expiresAtUnixMs":9007199254740991,)"
       R"("revokedAtUnixMs":11}],"cursor":""})", "wrong public credential fields");
 }
 
@@ -108,6 +108,7 @@ void scope(kj::WaitScope& wait) {
       r.api.revoke(admin, "default", token.keyId, 11).wait(wait).status == 403, "credential scope");
   for (auto body: {"[]", "{", R"({"other":1})", R"({"description":1})", R"({"expiresAtUnixMs":10})",
       R"({"description":"a","description":"b"})", R"({"expiresAtUnixMs":11,"expiresAtUnixMs":12})",
+      R"({"expiresAtUnixMs":9007199254740992})", R"({"expiresAtUnixMs":9007199254740993})",
       R"({"expiresAtUnixMs":11.00000000000000001})", R"({"expiresAtUnixMs":18446744073709551616})"})
     check(r.api.create(admin, "a", body, 10).wait(wait).status == 400, "accepted invalid fields");
   check(r.api.create(admin, "a", "{\"description\":\"" + std::string(201, 'a') + "\"}", 10).wait(wait).status == 400 &&

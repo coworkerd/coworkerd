@@ -39,7 +39,6 @@ void storageError(kj::WaitScope& wait, kj::Promise<T> request, bool large = fals
   kj::throwFatalException(kj::mv(error));
 }
 
-const auto hint = key(ManifestKey{"a", {}});
 const ManifestKey name{"a", 7};
 const auto revision = key(name);
 
@@ -133,28 +132,18 @@ void candidates(kj::WaitScope& wait) {
   bytes.insert(1, " ");
   BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, 50, bytes.size());
   check(store.manifestReadBudget() == bytes.size(), "writer lost the actual read budget");
-  check(!store.current("a").wait(wait) && !store.read(name).wait(wait), "invented manifest");
-  o.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 7);
-  o.data[hint].resize(bytes.size(), ' ');
+  check(!store.read(name).wait(wait), "invented manifest");
   o.data[revision] = bytes;
-  check(store.current("a").wait(wait) == 7, "rejected exact-fit hint");
   auto result = store.read(name).wait(wait);
   check(result && result->manifest == m && result->bytes == bytes && result->etag == "\"tag\"",
       "lost exact-fit manifest, verbatim bytes or validator");
   check(store.encode(m, {}) == encodeManifest(m, {}), "different encoding");
-  o.data[hint] += " ";
   o.data[revision] += " ";
-  storageError(wait, store.current("a"), true);
   storageError(wait, store.read(name), true);
-  check(o.ranges == std::vector{hint, revision}, "read oversized body");
+  check(o.ranges == std::vector{revision}, "read oversized body");
   o.failHead = true;
-  storageError(wait, store.current("a"));
   storageError(wait, store.read(name));
   o.failHead = false;
-  for (auto unusable: {R"({"format":1,"revision":"7"})", R"({"rev":7})", "unusable"}) {
-    o.data[hint] = unusable;
-    check(!store.current("a").wait(wait), "invented hint");
-  }
   o.data[revision] = bytes;
   o.truncate = true;
   storageError(wait, store.read(name));
@@ -205,7 +194,7 @@ void publication(kj::WaitScope& wait) {
   check(store.randomComputation() != store.randomComputation(), "reused computation");
   auto bytes = encodeManifest(view(), {});
   auto won = store.createRevision(name, bytes).wait(wait);
-  check(won.created && !won.definitelyRejected && o.data.at(revision) == bytes && !o.data.contains(hint),
+  check(won.created && !won.definitelyRejected && o.data.at(revision) == bytes && !o.data.contains("tenants/a/current"),
       "misplaced revision");
   for (auto answer: {CreateResult{false, 412}, CreateResult{false, 409}, CreateResult{false, 412, 0, true},
       CreateResult{false, 412, 0, false, 1}, CreateResult{false, 0}}) {
@@ -217,24 +206,18 @@ void publication(kj::WaitScope& wait) {
   o.lose = true;
   auto error = failed(wait, store.createRevision(name, bytes));
   check(isWriteOutcomeUnknown(error) && o.writes.size() == 7, "retried or hid ambiguous create");
-  store.publishCurrent(name).wait(wait);
-  check(o.data.at(hint) == encodeCurrentHint(CurrentHint::TENANT, 7) && o.data.at(revision) == bytes, "hint overwrote fact");
-  failed(wait, store.createRevision({"a", {}}, bytes));
   failed(wait, store.createRevision({"a", 0}, bytes));
-  failed(wait, store.publishCurrent({"a", {}}));
   auto code = state::module("a", "worker");
   o.writer = false;
-  failed(wait, store.publishCurrent(name));
   failed(wait, store.createRevision(name, bytes));
   failed(wait, store.upload(code));
   o.writer = true;
   o.optional = true;
   failed(wait, store.checkWriter());
-  failed(wait, store.publishCurrent(name));
   o.optional = false;
   o.marker = newBucket(o.marker.format);
   failed(wait, store.createRevision(name, bytes));
-  check(o.writes.size() == 8, "unexpected publication");
+  check(o.writes.size() == 7, "unexpected publication");
 }
 
 void content(kj::WaitScope& wait) {

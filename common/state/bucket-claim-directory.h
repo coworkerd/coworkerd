@@ -18,7 +18,7 @@ public:
     HostnameKey name{std::move(host), {}};
     auto bytes = co_await get(std::move(name));
     if (!bytes) co_return std::nullopt;
-    co_return decodeCurrentHint(CurrentHint::HOSTNAME, *bytes);
+    co_return decodeCurrentHint(*bytes);
   }
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, std::string startAfter,

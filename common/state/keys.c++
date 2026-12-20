@@ -4,13 +4,14 @@
 #include "tenant-manifest.h"
 
 #include <charconv>
+#include <kj/encoding.h>
+#include <openssl/rand.h>
 #include <format>
 #include <stdexcept>
 
 namespace coworkerd::state {
 namespace {
 using View = std::string_view;
-constexpr size_t DECIMAL_WIDTH = 20;
 
 void require(bool valid) {
   if (!valid) throw std::invalid_argument("invalid desired state key");
@@ -34,27 +35,27 @@ bool validHour(const std::string& hour) {
   }
 }
 
-bool unpadded(View digits) {
-  if (digits.empty() || (digits.size() > 1 && digits.front() == '0')) return false;
+std::optional<uint64_t> unpadded(View digits) {
+  if (digits.empty() || (digits.size() > 1 && digits.front() == '0')) return {};
   uint64_t value;
   auto end = digits.data() + digits.size();
   auto result = std::from_chars(digits.data(), end, value);
-  return result.ec == std::errc{} && result.ptr == end;
+  if (result.ec != std::errc{} || result.ptr != end) return {};
+  return value;
 }
 
-// The node checks use check-<time>-<pid>. A member also measures conditional
-// creates with a random six-byte run id followed by the round number.
 bool validProbe(ProbeKey::Area area, View stamp) {
   auto dash = stamp.rfind('-');
   if (dash == View::npos || !unpadded(stamp.substr(dash + 1))) return false;
   auto run = stamp.substr(0, dash);
-  if (run.starts_with("check-")) return unpadded(run.substr(6));
-  return area == ProbeKey::MEMBER && hex(run, 12);
+  if (area == ProbeKey::MEMBER) return run.starts_with("check-") && hex(run.substr(6), 16);
+  return hex(run, 12);
 }
 
 std::string number(std::string prefix, uint64_t value) {
   require(value != 0);
-  return prefix + std::format("{:020}", value);
+  if (value > MAX_COUNTER) throw std::invalid_argument("control counter exhausted");
+  return prefix + std::format("{:0{}}", value, DECIMAL_WIDTH);
 }
 
 std::string build(Marker marker) {
@@ -72,16 +73,21 @@ std::string build(const FeatureKey& feature) {
 std::string build(const ChangeKey& change) {
   return number(writerPrefix(change.writer), change.sequence);
 }
+std::string build(const StorageCheckKey& check) {
+  auto prefix = storageCheckPrefix(check.unixMs, check.pid);
+  if (check.stamp.empty()) return prefix + "create";
+  require(validProbe(ProbeKey::NODE, check.stamp));
+  return prefix + "concurrent-" + check.stamp;
+}
 std::string build(const CleanupKey& cleanup) {
   require(hex(cleanup.random, 12));
-  return cleanupPrefix() + std::format("{:020}-{}", cleanup.dueUnixMs, cleanup.random);
+  return cleanupPrefix() + std::format("{:016x}-{}", cleanup.dueUnixMs, cleanup.random);
 }
 std::string build(const RetiredNodeKey& retired) {
   require(nodeIdName(retired.nodeId));
   return retiredNodesPrefix() + retired.nodeId;
 }
 std::string build(const MemberKey& member) {
-  require((member.kind == MemberKey::RESTARTING) == (member.backByUnixMs != 0));
   auto base = number(member.kind == MemberKey::REGISTRATION ? memberEpochsPrefix(member.nodeId)
                                                             : memberPrefix(member.nodeId), member.epoch);
   switch (member.kind) {
@@ -90,7 +96,6 @@ std::string build(const MemberKey& member) {
     case MemberKey::DRAINING: return base + ".draining";
     case MemberKey::SUSPECTS: return base + ".suspects";
     case MemberKey::SUMMARY: return base + ".summary";
-    case MemberKey::RESTARTING: return number(base + ".restarting-", member.backByUnixMs);
   }
   throw std::invalid_argument("unknown member key kind");
 }
@@ -104,22 +109,14 @@ std::string build(const ToolKey& tool) {
 }
 std::string build(const ProbeKey& probe) {
   require(validProbe(probe.area, probe.stamp));
-  return (probe.area == ProbeKey::MEMBER ? memberProbePrefix(probe.nodeId) : nodePrefix(probe.nodeId)) +
+  return (probe.area == ProbeKey::MEMBER ? memberProbePrefix(probe.nodeId) : nodeProbePrefix(probe.nodeId)) +
       probe.stamp;
 }
 std::string build(const DurableUsageKey& usage) {
   return nodePrefix(usage.nodeId) + "durable-usage";
 }
-std::string build(const HourlyUsageKey& usage) {
-  require(validHour(usage.hour));
-  return usagePrefix(usage.nodeId) + usage.hour;
-}
 std::string build(const UsageRowKey& row) {
   return number(usageRevisionsPrefix(row.nodeId, row.tenantId, row.hour), row.revision);
-}
-std::string build(const UsageProofKey& proof) {
-  require(validTenantId(proof.tenantId) && validHour(proof.hour));
-  return usageProofPrefix(proof.nodeId) + proof.tenantId + '/' + proof.hour;
 }
 std::string build(const UsageRetentionKey& marker) {
   require(validHour(marker.firstHour));
@@ -134,8 +131,7 @@ std::string build(const HostnameKey& claim) {
   return claim.sequence ? number(prefix, *claim.sequence) : prefix + "current";
 }
 std::string build(const ManifestKey& manifest) {
-  return manifest.revision ? number(manifestsPrefix(manifest.tenantId), *manifest.revision)
-                           : tenantPrefix(manifest.tenantId) + "current";
+  return number(manifestsPrefix(manifest.tenantId), manifest.revision);
 }
 std::string build(const CodeKey& code) {
   require(hex(code.hash, 64));
@@ -197,6 +193,18 @@ std::string memberProbePrefix(const std::string& nodeId) { return memberPrefix(n
 std::string controlPlanePrefix() { return "members/control-plane-"; }
 std::string toolPrefix() { return "members/tool-"; }
 std::string nodesPrefix() { return "nodes/"; }
+std::string nodeProbePrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "probe/"; }
+std::string probeRun() {
+  kj::byte bytes[6];
+  KJ_REQUIRE(RAND_bytes(bytes, sizeof(bytes)) == 1, "cannot name probe");
+  return kj::encodeHex(bytes).cStr();
+}
+std::string checkStamp(uint64_t unixMs, uint64_t pid) {
+  return std::format("check-{:016x}-{}", unixMs, pid);
+}
+std::string storageCheckPrefix(uint64_t unixMs, uint64_t pid) {
+  return std::format("check/storage-{:016x}-{}/", unixMs, pid);
+}
 std::string nodePrefix(const std::string& nodeId) {
   require(nodeIdName(nodeId));
   return nodesPrefix() + nodeId + '/';
@@ -207,7 +215,6 @@ std::optional<std::string> parseNodePrefix(View prefix) {
   if (!nodeIdName(node)) return std::nullopt;
   return node;
 }
-std::string usagePrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage/"; }
 std::string usageRowsPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-rows/"; }
 std::string usageRowsPrefix(const std::string& nodeId, const std::string& tenantId) {
   require(validTenantId(tenantId));
@@ -217,7 +224,6 @@ std::string usageRevisionsPrefix(const std::string& nodeId, const std::string& t
   require(validHour(hour));
   return usageRowsPrefix(nodeId, tenantId) + hour + '/';
 }
-std::string usageProofPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-proof/"; }
 std::string usageRetentionPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-retention/"; }
 std::string tenantIdsPrefix() { return "tenant-ids/"; }
 std::string tenantsPrefix() { return "tenants/"; }
@@ -276,17 +282,31 @@ std::string key(const Key& entry) {
 std::optional<Key> parseKey(View name) {
   for (auto marker : {Marker::BUCKET, Marker::LEGACY_CLUSTER, Marker::LEGACY_ROOT})
     if (name == build(marker)) return marker;
-  if (consume(name, featuresPrefix())) {
+  if (consume(name, "check/storage-")) {
+    auto time = name.substr(0, 16);
+    if (!hex(time, 16)) return {};
+    uint64_t unixMs;
+    std::from_chars(time.data(), time.data() + time.size(), unixMs, 16);
+    name.remove_prefix(time.size());
+    if (!consume(name, "-")) return {};
+    auto pid = unpadded(component(name));
+    if (!pid) return {};
+    if (name == "create") return StorageCheckKey{unixMs, *pid, {}};
+    if (consume(name, "concurrent-") && validProbe(ProbeKey::NODE, name))
+      return StorageCheckKey{unixMs, *pid, std::string(name)};
+  } else if (consume(name, featuresPrefix())) {
     if (validFeature(name)) return FeatureKey{std::string(name)};
   } else if (consume(name, changesPrefix())) {
     auto writer = component(name);
     auto seq = decimal(name);
     if (hex(writer, 16) && seq && *seq) return ChangeKey{writer, *seq};
   } else if (consume(name, cleanupPrefix())) {
-    auto due = decimal(name.substr(0, DECIMAL_WIDTH));
-    if (due) {
-      name.remove_prefix(DECIMAL_WIDTH);
-      if (consume(name, "-") && hex(name, 12)) return CleanupKey{*due, std::string(name)};
+    auto time = name.substr(0, 16);
+    if (hex(time, 16)) {
+      uint64_t due;
+      std::from_chars(time.data(), time.data() + time.size(), due, 16);
+      name.remove_prefix(time.size());
+      if (consume(name, "-") && hex(name, 12)) return CleanupKey{due, std::string(name)};
     }
   } else if (consume(name, retiredNodesPrefix())) {
     if (nodeIdName(std::string(name))) return RetiredNodeKey{std::string(name)};
@@ -310,33 +330,20 @@ std::optional<Key> parseKey(View name) {
     else if (strip(name, ".draining")) kind = MemberKey::DRAINING;
     else if (strip(name, ".suspects")) kind = MemberKey::SUSPECTS;
     else if (strip(name, ".summary")) kind = MemberKey::SUMMARY;
-    else if (name.size() > DECIMAL_WIDTH) {
-      auto epoch = decimal(name.substr(0, DECIMAL_WIDTH));
-      name.remove_prefix(DECIMAL_WIDTH);
-      if (!epoch || !*epoch || !consume(name, ".restarting-")) return std::nullopt;
-      if (auto deadline = decimal(name); deadline && *deadline)
-        return MemberKey{node, *epoch, MemberKey::RESTARTING, *deadline};
-      return std::nullopt;
-    }
     if (auto epoch = decimal(name); epoch && *epoch) return MemberKey{node, *epoch, kind};
   } else if (consume(name, nodesPrefix())) {
     auto node = component(name);
     if (!nodeIdName(node)) return std::nullopt;
     if (name == "durable-usage") return DurableUsageKey{node};
-    if (consume(name, "usage/")) {
-      if (validHour(std::string(name))) return HourlyUsageKey{node, std::string(name)};
-    } else if (consume(name, "usage-rows/")) {
+    if (consume(name, "usage-rows/")) {
       auto tenant = component(name);
       auto hour = component(name);
       auto revision = decimal(name);
       if (validTenantId(tenant) && validHour(hour) && revision && *revision)
         return UsageRowKey{node, tenant, hour, *revision};
-    } else if (consume(name, "usage-proof/")) {
-      auto tenant = component(name);
-      if (validTenantId(tenant) && validHour(std::string(name))) return UsageProofKey{node, tenant, std::string(name)};
     } else if (consume(name, "usage-retention/")) {
       if (validHour(std::string(name))) return UsageRetentionKey{node, std::string(name)};
-    } else if (validProbe(ProbeKey::NODE, name)) {
+    } else if (consume(name, "probe/") && validProbe(ProbeKey::NODE, name)) {
       return ProbeKey{node, ProbeKey::NODE, std::string(name)};
     }
   } else if (consume(name, tenantIdsPrefix())) {
@@ -350,9 +357,8 @@ std::optional<Key> parseKey(View name) {
   } else if (consume(name, tenantsPrefix())) {
     auto tenant = component(name);
     if (!validTenantId(tenant)) return std::nullopt;
-    if (name == "current") return ManifestKey{tenant, std::nullopt};
     if (consume(name, "manifest/")) {
-      if (auto rev = decimal(name); rev && *rev) return ManifestKey{tenant, rev};
+      if (auto rev = decimal(name); rev && *rev) return ManifestKey{tenant, *rev};
       return std::nullopt;
     }
     auto kind = component(name);

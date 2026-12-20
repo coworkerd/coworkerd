@@ -16,9 +16,7 @@
 namespace coworkerd::catalog {
 
 // §12. Ordinary traffic reaches this bound when many tenants each run once in
-// the same hour. Each replacement object has one node, hour, tenant and a
-// fixed set of counters. Freeze legacy hours on writer upgrade. Revision 1
-// includes this tenant's legacy baseline. Later revisions are absolute too.
+// the same hour. Each row holds absolute counts for one node, hour and tenant.
 struct UsageId {
   std::string node, hour, tenant;
   auto operator<=>(const UsageId&) const = default;
@@ -33,35 +31,21 @@ struct UsageQuery {
   std::optional<std::string> node;          // absent includes departed nodes
 };
 struct UsagePage {
-  std::vector<NodeUsageHour> legacy;
   std::vector<HourlyRow> rows;
   std::string next;  // empty only at end
-  // Only for a complete, single-identity local seed read. The store
-  // answered but the baseline is unproven. Keep this charge dirty
-  // without counting it against admission (§7.2).
-  bool unprovenSeed = false;
 };
 
 struct NodeListing {
   std::vector<std::string> nodes;
   std::string next;
 };
-struct LegacyReread {
-  std::optional<NodeUsageHour> hour;
-};
 
 class AccountingSource {
 public:
   virtual ~AccountingSource() noexcept(false) = default;
-  // Stream both forms. Exclude prior writers and settle or fence their
-  // uploads before seeding. Prove misses as well, including on restart.
-  // Return nullopt for an incomplete read. A completed local read
-  // without independent evidence returns an unproven seed instead.
+  // Exclude prior writers and settle outstanding uploads before seeding.
+  // Return nullopt for an incomplete read.
   virtual kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string after) = 0;
-  // XW supplies evidence for the selected legacy counts after paging.
-  // Every acknowledged charge must be represented exactly once. Neither
-  // settled uploads nor the last reply or final object alone proves this.
-  virtual bool confirmsLegacy(const UsageId&, const UsageCounts&) const = 0;
   // Serialize publication under the node writer fence. Advance one revision,
   // accept an identical retry and reject stale writes. This is a logical
   // operation, not a requirement for conditional overwrite in the bucket.
@@ -79,10 +63,6 @@ public:
   // `after` (empty for the first). An empty `next` ends the listing. Extra
   // node ids are harmless. Return nullopt unless the page is complete.
   virtual kj::Promise<std::optional<NodeListing>> retentionNodes(std::string after) = 0;
-  // One authoritative read of a legacy hour after paging, for a tie at the
-  // latest timestamp. Return nullopt if the read fails, which fails the
-  // query, and an empty `hour` if the store confirms the object absent.
-  virtual kj::Promise<std::optional<LegacyReread>> rereadLegacy(state::HourlyUsageKey) = 0;
   // Synchronous notification for each nonzero charge rejected by retention,
   // including deltas from logs(). The default writes a node diagnostic.
   // An override must log without reentering the ledger or retaining references.
@@ -103,12 +83,9 @@ public:
 // incomplete mark (§12, decisions 62 and 63).
 struct HourlyTotal {
   std::string hour;
-  // The sum of the proven node contributions. Absent when the hour has
-  // contributions and none of them is proven (decision 105). Neither a zero
-  // nor an unproven count takes the place of a missing contribution.
   std::optional<UsageCounts> counts;
   // False when a contribution may be missing: a node read in the query
-  // sealed the hour (decision 62), or a node's count lacks proof (§12 step 3).
+  // sealed the hour (decision 62).
   bool complete;
 };
 
@@ -121,19 +98,13 @@ struct HourlyTotal {
 // page at a time.
 constexpr size_t USAGE_SCAN_LIMIT = 65536;
 
-// No membership filter. Hours in order. An incomplete read, a failed reread
-// or a failed bound check produces no history at all. A node's legacy count
-// without proof in a retained hour, or its tie that no reread resolved, is
-// left out of that hour's sum and marks the hour incomplete; an hour with
-// no proven contribution is returned without counts. Other hours are
-// returned as usual (§12 step 3, decision 105). An expired or empty hour
-// is left out.
+// No membership filter. An incomplete read or failed bound check
+// produces no history. Omit expired and empty hours.
 kj::Promise<std::optional<std::vector<HourlyTotal>>> historicalUsage(
     AccountingSource&, UsageQuery, size_t limit = USAGE_SCAN_LIMIT);
 
-// A complete page from one stable listing of both representations.
+// A complete page from one stable listing of usage rows.
 struct UsageListing {
-  std::vector<state::HourlyUsageKey> legacy;
   std::vector<UsageId> rows;
 };
 
@@ -160,10 +131,7 @@ struct LogCursor {
 // each. Loaded tenants keep serving and accepted charges are kept, so work
 // of tenants admitted earlier, including log deltas that arrive after an
 // eviction, can exceed the bound. The flush pass after a sweep attempt drops
-// hours before the retention cutoff. Rows that wait only for proof of a
-// legacy baseline do not count: they exist only for hours that hold legacy
-// rows of this node, which current writers never create, and they leave
-// with retention. Ordinary traffic reaches the bound when 65,536
+// hours before the retention cutoff. Ordinary traffic reaches the bound when 65,536
 // tenant-hours wait for their writes at once: while writes fail (a node
 // serving 1,000 tenants each hour fills it after about 65 hours), or with
 // working writes when that many tenant-hours are charged before a flush
@@ -184,9 +152,8 @@ public:
   // for usage: charge() and logs() keep every delta, also across an outage
   // and an hour rollover. Before loading a tenant that is not loaded, check
   // admitsLoad() and refuse the load with the store-unavailable answer when
-  // it returns false. Rows waiting for proof of a legacy baseline do not
-  // count, so they never block loads while the store is healthy.
-  bool admitsLoad() const { return pending.size() - proofWaits < dirtyLimit; }
+  // it returns false.
+  bool admitsLoad() const { return pending.size() < dirtyLimit; }
   uint32_t retentionHours() const { return keepMs / 3600000; }
   // Advance the ledger cutoff and establish the writer fence before
   // starting any listing. On failure retry before reading page one.
@@ -198,6 +165,7 @@ public:
       uint64_t sequence, uint64_t epoch, uint64_t kept);
   // Dirty tenant-hours, including rows whose write is in flight.
   size_t dirtyCount() const { return pending.size(); }
+  bool revisionExhausted() const { return exhausted; }
   bool isDirty(const UsageId& id) const { return pending.contains(id); }
   // The next identities of the current flush pass, at most `limit`, oldest
   // hour first. A pass covers exactly the rows dirty when it started; rows
@@ -211,11 +179,12 @@ public:
   kj::Promise<bool> flush(UsageId id);
 
 private:
+  bool exhausted = false;
   struct Pending {
     UsageCounts delta;
     std::optional<HourlyRow> sending;
     uint64_t arrival = 0;  // a pass covers rows that arrived before it started
-    bool busy = false, waitsForProof = false;
+    bool busy = false;
   };
   void drop(std::map<UsageId, Pending>::iterator);
   AccountingSource& source;
@@ -224,7 +193,6 @@ private:
   size_t dirtyLimit;
   std::string cutoff;
   std::map<UsageId, Pending> pending;
-  size_t proofWaits = 0;
   uint64_t arrivals = 0, passStart = 0;
   std::optional<UsageId> passCursor;
 };

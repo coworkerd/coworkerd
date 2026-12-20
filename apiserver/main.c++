@@ -1065,7 +1065,10 @@ private:
         jsonEscape(settings.storage.endpoint) + "\",\"pathRouting\":" + (settings.pathRouting ? "true" : "false");
     out += "},\"caller\":" + std::string(caller.admin ? "{\"admin\":true}" : "{\"admin\":false,\"tenant\":\"" + caller.tenant + "\"}") +
         ",\"etcdRevision\":null,\"storage\":{\"tenantsRevision\":null,\"credentialsRevision\":null,\"client\":" +
-        storage.stats().json() + "},\"nodes\":[";
+        storage.stats().json();
+    if (caller.admin && !writer.exhaustedCounter().empty())
+      out += ",\"lastCounterError\":" + coworkerd::json::quote(writer.exhaustedCounter());
+    out += "},\"nodes\":[";
     for (size_t i = 0; i < list.size(); ++i)
       out += (i ? "," : "") + coworkerd::renderNodeSummaryJson(list[i], false, !caller.admin, nowUnixMs);
     co_return out + "]}";

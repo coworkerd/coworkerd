@@ -36,22 +36,17 @@ bool empty(const UsageCounts& c) {
 }
 
 struct Latest {
-  uint64_t revision = 0, legacyTime = 0;
+  uint64_t revision = 0;
   UsageCounts counts;
-  bool conflict = false, expired = false, unproven = false;
+  bool expired = false;
 };
-bool equalCounts(const UsageCounts& a, const UsageCounts& b) {
-  return std::tie(a.requests, a.logLines, a.egressBytes, a.cpuMs, a.isolateMs) ==
-      std::tie(b.requests, b.logLines, b.egressBytes, b.cpuMs, b.isolateMs);
-}
 using Selection = std::map<UsageId, Latest>;
 struct Selected {
   Selection rows;
   std::string bound;  // greatest first retained hour of any node read
 };
 
-// Restart and historical queries must agree even if a listing repeats a row
-// or returns the legacy object last. Retain only the queried tenant's rows.
+// Only the greatest revision counts, even across repeated listing pages.
 kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, UsageQuery query,
     size_t limit, std::string* writerCutoff = nullptr) {
   checkTenant(query.tenant);
@@ -79,58 +74,20 @@ kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, Usage
     auto page = co_await source.page(query, after);
     if (!page) co_return std::nullopt;
     progress.advance(page->next);
-    if (page->unprovenSeed) {
-      if (!writerCutoff || !query.node || query.firstHour != query.lastHour ||
-          !after.empty() || !page->next.empty() || !page->legacy.empty() || !page->rows.empty())
-        co_return std::nullopt;
-      auto seed = slot({*query.node, query.firstHour, query.tenant});
-      if (!seed) co_return std::nullopt;
-      seed->unproven = true;
-    }
-    for (const auto& legacy : page->legacy) {
-      UsageId id{legacy.nodeId, legacy.hour, query.tenant};
-      auto it = legacy.tenants.find(query.tenant);
-      if (!matches(id) || it == legacy.tenants.end()) continue;
-      state::key(state::HourlyUsageKey{id.node, id.hour});
-      bool first = !selected.contains(id);
-      auto best = slot(id);
-      if (!best) co_return std::nullopt;
-      if (best->revision) continue;
-      if (first || legacy.updatedAtUnixMs > best->legacyTime) {
-        *best = {0, legacy.updatedAtUnixMs, it->second};
-      } else if (legacy.updatedAtUnixMs == best->legacyTime && !equalCounts(it->second, best->counts)) {
-        best->conflict = true;
-      }
-    }
     for (const auto& row : page->rows) {
       if (!matches(row.id)) continue;
-      state::key(state::HourlyUsageKey{row.id.node, row.id.hour});
-      KJ_REQUIRE(row.revision != 0);
+      state::key(state::UsageRowKey{row.id.node, row.id.tenant, row.id.hour, row.revision});
       auto best = slot(row.id);
       if (!best) co_return std::nullopt;
-      if (row.revision > best->revision) *best = {row.revision, 0, row.counts};
+      if (row.revision > best->revision) *best = {row.revision, row.counts};
     }
     after = std::move(page->next);
   } while (!after.empty());
 
-  // §12 step 1. Read the authoritative hour again for a tie that no
-  // replacement resolved. Proof is still required for the reread count.
-  for (auto& [id, best] : selected) {
-    if (best.revision || !best.conflict) continue;
-    auto exact = co_await source.rereadLegacy(state::HourlyUsageKey{id.node, id.hour});
-    if (!exact) co_return std::nullopt;
-    if (!exact->hour || exact->hour->nodeId != id.node || exact->hour->hour != id.hour) continue;
-    auto it = exact->hour->tenants.find(id.tenant);
-    if (it == exact->hour->tenants.end()) continue;
-    best = {0, exact->hour->updatedAtUnixMs, it->second};
-  }
-
-  // Read the durable cutoff after the last page and every reread. A sweep
-  // can seal an hour between reading its legacy value and looking up its
-  // replacement. Both forms expire at that seal, independent of physical
-  // deletion order. Check an explicit owner even on an empty page.
+  // A sweep can seal an hour during the scan. Read retention after the
+  // last page, even if an explicit owner has no rows.
   auto observe = [&](const std::string& owner, const std::string& bound) {
-    if (!bound.empty()) state::key(state::HourlyUsageKey{owner, bound});
+    if (!bound.empty()) state::key(state::UsageRetentionKey{owner, bound});
     if (writerCutoff) *writerCutoff = std::max(*writerCutoff, bound);
     result.bound = std::max(result.bound, bound);
   };
@@ -170,13 +127,6 @@ kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, Usage
   }
   std::erase_if(selected, [](const auto& entry) { return entry.second.expired; });
 
-  // A replacement or a strictly newer observation can resolve a tie
-  // on a later page. Require independent proof for any remaining legacy
-  // row. Proof covers one node and one hour (decision 105).
-  for (auto& [id, best] : selected) {
-    if (!best.revision && (best.conflict || !source.confirmsLegacy(id, best.counts)))
-      best.unproven = true;
-  }
   co_return result;
 }
 }  // namespace
@@ -185,27 +135,13 @@ kj::Promise<std::optional<std::vector<HourlyTotal>>> historicalUsage(
     AccountingSource& source, UsageQuery query, size_t limit) {
   auto selected = co_await selectUsage(source, std::move(query), limit);
   if (!selected) co_return std::nullopt;
-  // §12: proof, expiry and completeness apply per node and hour.
-  struct Hour {
-    std::optional<UsageCounts> proven;
-    bool unproven = false;
-  };
-  std::map<std::string, Hour> hours;
+  std::map<std::string, UsageCounts> hours;
   for (const auto& [id, best] : selected->rows) {
     auto& total = hours[id.hour];
-    if (best.unproven) {
-      total.unproven = true;
-    } else {
-      total.proven = plus(total.proven.value_or(UsageCounts{}), best.counts);
-    }
+    total = plus(total, best.counts);
   }
   std::vector<HourlyTotal> history;
-  for (auto& [hour, total] : hours) {
-    // A node read in this query sealed the hour, or a node's count lacks
-    // proof: a share may be missing.
-    bool complete = hour >= selected->bound && !total.unproven;
-    history.push_back({hour, total.proven, complete});
-  }
+  for (auto& [hour, total] : hours) history.push_back({hour, total, hour >= selected->bound});
   co_return history;
 }
 
@@ -214,7 +150,7 @@ kj::Promise<std::optional<UsageSweep>> TenantAccounting::beginSweep(uint64_t now
   auto confirmed = co_await source.sealBefore(node, cutoff);
   // A newer sweep or seed may have advanced the ledger during the listing.
   if (!confirmed || *confirmed < cutoff) co_return std::nullopt;
-  if (!confirmed->empty()) state::key(state::HourlyUsageKey{node, *confirmed});
+  if (!confirmed->empty()) state::key(state::UsageRetentionKey{node, *confirmed});
   cutoff = *confirmed;
   co_return UsageSweep(node, cutoff);
 }
@@ -223,12 +159,8 @@ std::optional<UsageListing> UsageSweep::expiredUsage(const std::optional<UsageLi
   if (!page) return std::nullopt;
   UsageListing remove;
   if (cutoff.empty()) return remove;
-  for (const auto& key : page->legacy) {
-    state::key(key);
-    if (key.nodeId == node && key.hour < cutoff) remove.legacy.push_back(key);
-  }
   for (const auto& id : page->rows) {
-    state::key(state::HourlyUsageKey{id.node, id.hour});
+    state::key(state::UsageRetentionKey{id.node, id.hour});
     checkTenant(id.tenant);
     if (id.node == node && id.hour < cutoff) remove.rows.push_back(id);
   }
@@ -246,7 +178,7 @@ TenantAccounting::TenantAccounting(AccountingSource& source, std::string node,
   state::nodePrefix(this->node);
   keepMs = uint64_t(state::effectiveUsageRetentionHours(retentionHours)) * 3600000;
   cutoff = source.sealedBefore(this->node);
-  if (!cutoff.empty()) state::key(state::HourlyUsageKey{this->node, cutoff});
+  if (!cutoff.empty()) state::key(state::UsageRetentionKey{this->node, cutoff});
   if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));
 }
 
@@ -257,7 +189,7 @@ void AccountingSource::outsideRetention(const UsageId& id, const std::string& fi
 
 void TenantAccounting::charge(std::string tenant, std::string hour, UsageCounts delta) {
   checkTenant(tenant);
-  state::key(state::HourlyUsageKey{node, hour});
+  state::key(state::UsageRetentionKey{node, hour});
   if (empty(delta)) return;
   UsageId id{node, std::move(hour), std::move(tenant)};
   if (id.hour < cutoff) {
@@ -271,7 +203,6 @@ void TenantAccounting::charge(std::string tenant, std::string hour, UsageCounts 
 }
 
 void TenantAccounting::drop(std::map<UsageId, Pending>::iterator it) {
-  if (it->second.waitsForProof) --proofWaits;
   pending.erase(it);
 }
 
@@ -332,13 +263,10 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
       if (id.hour < cutoff) co_return true;
       if (!previous) co_return false;
       auto& base = previous->rows[id];
-      if (base.unproven) {
-        // Retried on every pass, but blocks no load (DIRTY_LIMIT).
-        if (!std::exchange(entry.waitsForProof, true)) ++proofWaits;
-        co_return false;
+      if (base.revision >= state::MAX_COUNTER) {
+        exhausted = true;
+        KJ_FAIL_REQUIRE("usage row revision exhausted");
       }
-      if (std::exchange(entry.waitsForProof, false)) --proofWaits;
-      KJ_REQUIRE(base.revision != MAX_COUNT);
       entry.sending = HourlyRow{id, base.revision + 1, plus(plus({}, base.counts), entry.delta)};
       entry.delta = {};
     }

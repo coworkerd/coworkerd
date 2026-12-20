@@ -263,7 +263,7 @@ void repair(kj::WaitScope& wait) {
       f.input.routes.clear();
     }
     auto request = f.request(activate);
-    f.o.failHint = 2;
+    f.o.failPublication = 2;
     auto lost = f.send(wait, request);
     check(lost.code == "DEPLOYMENT_OUTCOME_UNKNOWN" && f.o.revision(2).revision == 2,
         "missing original manifest attempt");
@@ -271,13 +271,10 @@ void repair(kj::WaitScope& wait) {
     auto interrupted = f.send(wait, request);
     check(interrupted.status == 503 && interrupted.code == "STORAGE_UNAVAILABLE" &&
         interrupted.body.find("attemptedRevision") == std::string::npos, "retry invented a manifest attempt");
-    f.o.failHint = 0;
-    unsigned hints = 0;
+    f.o.failPublication = 0;
     std::optional<ChangeKey> denied;
-    f.o.afterPut = [&](auto name) { if (name == directory) ++hints; };
     f.o.beforeCreate = [&](auto name) {
       if (name.starts_with(changesPrefix())) {
-        check(hints == 1, "notice before hint");
         denied = std::get<ChangeKey>(parseKey(name).value());
         failStorage("notice refused");
       }
@@ -287,8 +284,7 @@ void repair(kj::WaitScope& wait) {
         incomplete.body.find("attemptedRevision") == std::string::npos, "lost notice accepted");
     f.o.beforeCreate = {};
     auto done = f.send(wait, request);
-    check(done.status == 200 && hints == 2 &&
-        decodeCurrentHint(CurrentHint::TENANT, f.o.data.at(directory)) == 2, "retry skipped hint");
+    check(done.status == 200, "retry failed");
     auto position = receipt(f.o, done, 2);
     auto next = receipt(f.o, f.send(wait, request), 2);
     check(denied && position.writer != denied->writer && position.writer == next.writer &&
@@ -311,21 +307,17 @@ void repair(kj::WaitScope& wait) {
     if (kind == "quota") f.o.seed(newer);
     if (kind == "digest") f.version.root.bytes.push_back(' ');
     if (kind == "foreign") f.version.leaf = module("aa", "foreign content");
-    unsigned hints = 0;
     f.o.afterPut = [&](auto name) {
       if (name == missing && kind == "competing") f.o.seed(newer);
       if (name == missing && kind == "deleted") f.o.data[dead] = encodeDeletion(TenantDeletion{"a", 10});
-      if (name == directory) {
-        ++hints;
-        if (kind == "fenced") f.o.writerAllowed = false;
-      }
+      if (name == missing && kind == "fenced") f.o.writerAllowed = false;
     };
     const auto start = f.o.events.size();
     auto answer = f.send(wait, request);
     bool changed = kind == "competing" || kind == "deleted";
     check(answer.status == (changed ? 409 : kind == "quota" ? 422 : 503),
         "accepted an invalid or stale repair");
-    check(hints == (kind == "fenced") && !f.o.data.contains(key(ManifestKey{"a", 4})) &&
+    check(!f.o.data.contains(key(ManifestKey{"a", 4})) &&
         !f.o.data.contains(key(module("aa", "foreign content").key)), "repair wrote outside the verified base");
     if (kind != "fenced" && !changed)
       check(!f.o.data.contains(missing), "repair began before validation");
@@ -409,7 +401,7 @@ void failure(kj::WaitScope& wait) {
     }
     if (kind == "reject") { f.reject = true; status = 422; }
     if (kind == "winner") { f.competitor = true; status = 422; }
-    if (kind == "lost") { f.o.failHint = 2; status = 503; }
+    if (kind == "lost") { f.o.failPublication = 2; status = 503; }
     auto result = f.send(wait, request);
     check(result.status == status, "wrong refusal");
     if (kind == "reject") {

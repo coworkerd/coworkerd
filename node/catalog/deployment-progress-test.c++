@@ -725,8 +725,8 @@ void verifyJson(const ProgressSummary& summary, bool cut) {
       !json::field(data, "pendingCut").getBoolean(), "serialized counts and flags");
   check(pending.size() == 2 && pending[0].getString() == "a" &&
       pending[1].getString() == "b", "serialized pending names");
-  check(through.getObject().size() == (cut ? 1u : 2u) && json::integer(through, A) == UINT64_MAX &&
-      (cut || json::integer(through, B) == 1), "serialized writer positions");
+  check(through.getObject().size() == (cut ? 1u : 2u) && json::field(through, A).getNumber() == state::MAX_COUNTER &&
+      (cut || json::field(through, B).getNumber() == 1), "serialized writer positions");
   if (!cut) {
     check(json::field(data, "workers").getNumber() == 5 && json::text(data, "digest") == "a\"b",
         "serialized loaded stats");
@@ -735,16 +735,16 @@ void verifyJson(const ProgressSummary& summary, bool cut) {
 
 void ceiling() {
   constexpr size_t ceiling = 256 * 1024;
-  // A 16-character writer and a one-digit position use 23 bytes with
+  // A 16-character writer and a one-digit position use 21 bytes with
   // the separator. Widen positions until the complete report fits exactly.
   state::Cursor writers;
   auto available = ceiling - ProgressSummary{}.json().size() + 1;
-  for (size_t i = 0; i < available / 23; ++i) {
+  for (size_t i = 0; i < available / 21; ++i) {
     auto id = std::to_string(i);
     writers.emplace(std::string(16 - id.size(), '0') + id, 1);
   }
   auto row = writers.begin();
-  for (size_t extra = available % 23; extra; --extra) (row++)->second = 10;
+  for (size_t extra = available % 21; extra; --extra) (row++)->second = 10;
   auto exact = DeploymentProgress(writers).summary(0, ceiling + 1, {}).value();
   check(!exact.writersCut && exact.json().size() == ceiling, "exact 256 KiB fit");
   row->second = 10;
@@ -754,7 +754,7 @@ void ceiling() {
 }
 
 void bounds() {
-  DeploymentProgress node({{A, UINT64_MAX}, {B, 1}});
+  DeploymentProgress node({{A, state::MAX_COUNTER}, {B, 1}});
   node.begin("a");
   auto none = node.summary(0, 4096, {}).value();
   check(none.pendingCut && none.pending.empty() && !none.took({B, 1}, "other"), "zero pending slots");
@@ -765,7 +765,7 @@ void bounds() {
   check(full.json().find("\"coverage\":\"loaded\"") != std::string::npos &&
       full.json().find("\"workers\":5") != std::string::npos && full.loadedTenants == 2 &&
       full.json().find("a\\\"b") != std::string::npos, "local stats and escaped digest");
-  check(!full.pendingCut && full.took({A, UINT64_MAX}, "other"), "complete pending list");
+  check(!full.pendingCut && full.took({A, state::MAX_COUNTER}, "other"), "complete pending list");
   auto cut = node.summary(1, 4096, stats).value();
   check(cut.pendingCut && cut.pending.size() == 1 && !cut.took({B, 1}, "other"), "cut fails closed");
   check(cut.json().find("\"pendingCut\":true") != std::string::npos, "visible truncation");

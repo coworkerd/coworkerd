@@ -4,22 +4,16 @@
 
 #include <capnp/message.h>
 
-#include <charconv>
+#include "keys.h"
 #include <stdexcept>
 
 namespace coworkerd::state {
-namespace {
-std::string_view field(CurrentHint kind) {
-  return kind == CurrentHint::TENANT ? "revision" : "sequence";
-}
-}  // namespace
-
-std::string encodeCurrentHint(CurrentHint kind, uint64_t position) {
-  if (!position) throw std::invalid_argument("missing hint position");
-  return "{\"format\":2,\"" + std::string(field(kind)) + "\":\"" + std::to_string(position) + "\"}";
+std::string encodeCurrentHint(uint64_t sequence) {
+  if (!sequence || sequence > MAX_COUNTER) throw std::invalid_argument("invalid hostname sequence");
+  return "{\"format\":2,\"sequence\":" + std::to_string(sequence) + "}";
 }
 
-std::optional<uint64_t> decodeCurrentHint(CurrentHint kind, std::string_view bytes) {
+std::optional<uint64_t> decodeCurrentHint(std::string_view bytes) {
   try {
     capnp::MallocMessageBuilder message;
     auto root = message.initRoot<json::Json>();
@@ -35,14 +29,10 @@ std::optional<uint64_t> decodeCurrentHint(CurrentHint kind, std::string_view byt
       if (key == "format") {
         if (version || !value.isNumber() || exactInteger((*tokens)(value)) != 2) return std::nullopt;
         version = true;
-      } else if (key == field(kind)) {
-        if (position || !value.isString()) return std::nullopt;
-        auto text = value.getString();
-        if (!text.size() || text[0] == '0') return std::nullopt;
-        uint64_t n;
-        auto [end, ec] = std::from_chars(text.begin(), text.end(), n);
-        if (ec != std::errc{} || end != text.end()) return std::nullopt;
-        position = n;
+      } else if (key == "sequence") {
+        if (position || !value.isNumber()) return std::nullopt;
+        position = exactInteger((*tokens)(value));
+        if (!position || !*position || *position > MAX_COUNTER) return std::nullopt;
       }
     }
     if (version) return position;
