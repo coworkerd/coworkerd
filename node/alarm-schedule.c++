@@ -55,7 +55,8 @@ kj::Promise<void> AlarmSchedule::discoverAlarms() {
   double next = 0;
   while (!stopped) {
     if (nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses &&
-        !membership.selfExpired && !membership.identityTaken &&
+        !membership.selfExpired && !membership.identityTaken && !membership.draining &&
+        membership.conditionalPutAtomic == "true" &&
         (discoveryRequested || lastEpoch != nodeEpoch || alarmMonotonicMs() >= next)) {
       discoveryRequested = false;
       lastEpoch = nodeEpoch;

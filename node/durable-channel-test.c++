@@ -458,6 +458,30 @@ struct DurableLogChannelTest {
 
   static void threadedAlarms() {
     auto io = kj::setupAsyncIo();
+    {
+      kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+      MembershipView starting;
+      starting.epoch = "1";
+      unsigned discoveries = 0;
+      AlarmSchedule pending({.config = {}, .objectStore = false},
+          {}, io.provider->getNetwork(), clock, starting, {});
+      pending.setNodeEpoch(1);
+      pending.discover = [&](uint32_t) -> kj::Promise<void> {
+        ++discoveries;
+        co_return;
+      };
+      pending.requestDiscovery();
+      auto run = pending.discoverAlarms();
+      KJ_REQUIRE(!run.poll(io.waitScope) && !discoveries && pending.discoveryRequested,
+          "discovery ran before the conditional PUT measurement");
+      starting.conditionalPutAtomic = "true";
+      clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
+      KJ_REQUIRE(!run.poll(io.waitScope) && discoveries == 1 && !pending.discoveryRequested);
+      starting.draining = true;
+      pending.requestDiscovery();
+      clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
+      KJ_REQUIRE(!run.poll(io.waitScope) && discoveries == 1, "discovery started during drain");
+    }
     MembershipView membership;
     DurableLog log({.config = {}, .objectStore = false},
         {}, io.provider->getNetwork(), io.provider->getTimer(), *io.lowLevelProvider, membership, {});
