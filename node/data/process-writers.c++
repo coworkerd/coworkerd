@@ -659,10 +659,10 @@ void ProcessWriters::preserve(const WriterRoute& route, Continuation state) {
   slot.rebound = false;
 }
 
-bool ProcessWriters::closePreserved(const std::function<bool(const Shard&)>& matches) {
+bool ProcessWriters::closePreserved(const std::function<bool(const TermRecord&)>& matches) {
   bool closed = true;
   for (auto& [_, slot]: routes) {
-    if (slot->preserved && !slot->closed && matches(slot->image.winner.shard) && !close(slot->route))
+    if (slot->preserved && !slot->closed && matches(slot->image.winner) && !close(slot->route))
       closed = false;
   }
   return closed;

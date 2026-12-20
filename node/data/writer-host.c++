@@ -910,7 +910,7 @@ std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::stri
   for (auto& ns: namespaces) {
     for (auto& [_, child]: children) {
       if (child->connection && !child->connection->closePreserved(
-          [&](const Shard& shard) { return shard.namespaceId == ns; })) pending.insert(ns);
+          [&](const TermRecord& held) { return held.shard.namespaceId == ns; })) pending.insert(ns);
     }
     if (!pending.contains(ns)) closed.push_back(ns);
   }
@@ -1065,8 +1065,8 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
   };
   for (auto& [_, child]: children) {
     if (child->connection) {
-      KJ_REQUIRE(child->connection->closePreserved([&](const Shard& shard) {
-        return shard == previous->shard;
+      KJ_REQUIRE(child->connection->closePreserved([&](const TermRecord& held) {
+        return held.shard == previous->shard;
       }), "previous SQLite open still in use");
     }
   }
@@ -1140,7 +1140,7 @@ kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
   };
   auto settled = [&] {
     for (auto& [_, child]: children) {
-      if (child->connection && !child->connection->closePreserved([](const Shard&) { return true; }))
+      if (child->connection && !child->connection->closePreserved([](const TermRecord&) { return true; }))
         return false;
     }
     return reopening.empty() &&
@@ -1187,6 +1187,18 @@ kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
   streams.clear();
   budget.reset();
   co_return true;
+}
+
+void WriterHost::closePreserved(const TermRecord& released) {
+  for (auto& [_, child]: children) {
+    if (!child->connection) continue;
+    // Idle actors may skip several terms. Never close a later winner
+    // if LOG receives the release after another opening.
+    child->connection->closePreserved([&](const TermRecord& held) {
+      return held.shard == released.shard && held.owner == released.owner &&
+          held.instance == released.instance && held.number <= released.number;
+    });
+  }
 }
 
 // Receiving the drain result and dropping an unserved selection are
@@ -1398,6 +1410,12 @@ kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::Wr
     KJ_REQUIRE(bool(side.writers));
     return side.writers->drain(std::move(input), keep);
   }, std::move(opening), continuing);
+}
+
+void DurableLogPort::closePreserved(std::shared_ptr<const data::TermRecord> released) {
+  shared.toLog->send([](LogSide& side, std::shared_ptr<const data::TermRecord> term) {
+    if (side.writers) side.writers->closePreserved(*term);
+  }, std::move(released));
 }
 
 void DurableLogPort::forgetWriter(std::shared_ptr<const data::WriterOpening> opening) {

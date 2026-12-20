@@ -3346,6 +3346,15 @@ void nodePortTest(std::string_view mode) {
     auto place = writer.reserve(1, 12);
     place.hold.sent();
     writer.attach(false);
+    // Leave a second open idle even after the next term wins.
+    EmptyWriter idle{io, port, *channel};
+    idle.root = writer.root;
+    idle.root.objectId.back() = 'c';
+    idle.launch(13);
+    auto idlePlace = idle.reserve(1, 13);
+    idlePlace.hold.sent();
+    idle.attach(false);
+    idlePlace.hold.finish();
     refused(append(), wait);  // The immutable end for term 1 still fences the old sender.
     auto stopped = NodeFinishReceiver::stopping(port, notice);
     // Wait for the real pre-dispatch barrier while holding the old
@@ -3393,6 +3402,17 @@ void nodePortTest(std::string_view mode) {
         !port.authorizeSocketOpen(writer.root, 13, 1).wait(wait) &&
         port.authorizeSocketOpen(writer.root, 12, 1).wait(wait).has_value());
     resumed.hold.finish();
+    // A late fence cannot close a continued home. Losing the current
+    // grant must ask the idle actor to close without another dispatch.
+    char request[13];
+    auto close = idle.peer->read(kj::arrayPtr(request, sizeof(request)).asBytes());
+    shards.fenceOwner(rolling.namespaceId, rolling.number, routed.epoch);
+    KJ_REQUIRE(!close.poll(wait));
+    shards.fenceOwner(rolling.namespaceId, rolling.number, warm.epoch);
+    timer.timeoutAfter(kj::SECONDS, kj::mv(close)).wait(wait);
+    KJ_REQUIRE(std::string_view(request, sizeof(request)) == little(9, 4) + little(6, 1) + little(1, 8));
+    idle.peer = nullptr;
+    channel->ended("empty-13").wait(wait);
     writer.peer = nullptr;
     channel->ended("empty-12").wait(wait);
 
