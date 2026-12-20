@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <optional>
@@ -91,6 +92,9 @@ public:
   // A node with a PartnerLog can reuse its durable, paged global drain.
   virtual kj::Promise<void> drainPartnersForDeparture(const Member&);
   virtual kj::Promise<void> ownerTermDrained(TermRecord);
+  // A node can defer a shard failure until the rest of its inventory
+  // has drained. Other implementations still fail immediately.
+  virtual void ownerFailed(const Shard&, std::exception_ptr error) { std::rethrow_exception(error); }
 };
 
 // On return as the sole holder, upload the retained log under its original

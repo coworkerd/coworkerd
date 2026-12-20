@@ -76,6 +76,8 @@ struct DepartureWork {
   std::function<std::unique_ptr<TermStore>(const Shard&)> terms;
   std::function<uint64_t()> clock;
   std::function<void(const TermRecord&)> released = {};
+  using Visit = std::function<kj::Promise<void>(Shard)>;
+  std::function<kj::Promise<void>(Visit)> discover = {};
 };
 
 // Kept by CONTROL across a retry. The old-term reader and upload grant
@@ -110,11 +112,17 @@ private:
   std::optional<Publication> publication;
   bool running = false, ownersStopped = false, partnersClosed = false, partnersSettled = false;
 
+  std::set<std::pair<std::string, uint32_t>> failed;
+  std::exception_ptr firstFailure;
+  void ownerFailed(const Shard&, std::exception_ptr) override;
+  bool skipped(const Shard& shard) const { return failed.contains({shard.namespaceId, shard.number}); }
   void closeOwners();
   kj::Promise<void> freeze(bool durable);
   kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest);
   kj::Promise<void> clear(const OwnedPosition&);
   kj::Promise<void> completeRetirement();
+  kj::Promise<void> finishEarlierTerms();
+  kj::Promise<void> endEarlier(TermStore&, const TermRecord&);
   kj::Promise<void> sendOwned(TermRecord, std::weak_ptr<const bool>, std::function<kj::Promise<void>()>);
   DepartureWork::Send sender(const TermRecord&, std::weak_ptr<const bool>);
   std::optional<Member> selfMember() const override;
@@ -151,6 +159,7 @@ public:
   kj::Promise<void> run(StopPlan, DepartureAuthority&, DepartureWork);
   kj::Promise<void> authorizePublication(TermRecord);
   bool superseded(const TermRecord&) const;
+  void ownerFailed(const Shard&, std::exception_ptr);
 
 private:
   VoluntaryDepartureController& local;

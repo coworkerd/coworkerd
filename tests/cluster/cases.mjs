@@ -9,6 +9,7 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { drainFinish, drainTraffic } from './drain-continuity.mjs';
 import { changePartners, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
 import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
@@ -6683,6 +6684,8 @@ const ownershipOptions = {
 };
 
 export const durableGatedCases = {
+  'durable-drain-traffic': { test: drainTraffic, weight: 2, ...ownershipOptions },
+  'durable-drain-finish': { test: drainFinish, ...ownershipOptions },
   'durable-rolling-release': { test: rollingRelease, ...ownershipOptions },
   'durable-change-partners': {
     test: changePartners, ...ownershipOptions,
@@ -6799,7 +6802,7 @@ export const durableGatedCases = {
   },
   // First calls compete for four homes on a single node without peers.
   'durable-threaded-rolling-first-calls': {
-    test: durableRollingFirstCalls, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
+    test: durableRollingFirstCalls, weight: 3, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 4 } }),
   },
   // Mixed admission needs a fresh four-home pool for each repetition.
@@ -6923,7 +6926,7 @@ export const durableGatedCases = {
     confirmTimeoutMs: 25000,
   },
   'durable-threaded-alarm-fence': {
-    test: threadedAlarmTakeover, nodes: ['node-1', 'node-2', 'node-3'],
+    test: threadedAlarmTakeover, weight: 2, nodes: ['node-1', 'node-2', 'node-3'],
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
     confirmTimeoutMs: 25000,
   },

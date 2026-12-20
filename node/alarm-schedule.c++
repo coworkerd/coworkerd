@@ -55,7 +55,8 @@ kj::Promise<void> AlarmSchedule::discoverAlarms() {
   double next = 0;
   while (!stopped) {
     if (nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses &&
-        !membership.selfExpired && !membership.identityTaken &&
+        !membership.selfExpired && !membership.identityTaken && !membership.draining &&
+        membership.conditionalPutAtomic == "true" &&
         (discoveryRequested || lastEpoch != nodeEpoch || alarmMonotonicMs() >= next)) {
       discoveryRequested = false;
       lastEpoch = nodeEpoch;
@@ -477,6 +478,7 @@ void AlarmSchedule::pumpAlarmFires() {
 }
 
 bool AlarmSchedule::alarmFireIsCurrent(const DurableAlarm& alarm) const {
+  if (stopped) return false;
   const auto key = alarm.namespaceId + "/" + alarm.objectId + "/" + std::to_string(alarm.facetId);
   const auto found = alarms.find(key);
   if (found == alarms.end()) return false;
@@ -501,6 +503,7 @@ kj::Promise<void> AlarmSchedule::alarmLoop() {
 }
 
 kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
+  if (stopped) co_return;
   auto found = alarms.find(key);
   if (found == alarms.end() || found->second.fireToken != token) co_return;
   DurableAlarm ask{found->second.namespaceId, found->second.objectId, found->second.tenant, found->second.shard,

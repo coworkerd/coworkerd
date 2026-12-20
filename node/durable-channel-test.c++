@@ -458,6 +458,30 @@ struct DurableLogChannelTest {
 
   static void threadedAlarms() {
     auto io = kj::setupAsyncIo();
+    {
+      kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+      MembershipView starting;
+      starting.epoch = "1";
+      unsigned discoveries = 0;
+      AlarmSchedule pending({.config = {}, .objectStore = false},
+          {}, io.provider->getNetwork(), clock, starting, {});
+      pending.setNodeEpoch(1);
+      pending.discover = [&](uint32_t) -> kj::Promise<void> {
+        ++discoveries;
+        co_return;
+      };
+      pending.requestDiscovery();
+      auto run = pending.discoverAlarms();
+      KJ_REQUIRE(!run.poll(io.waitScope) && !discoveries && pending.discoveryRequested,
+          "discovery ran before the conditional PUT measurement");
+      starting.conditionalPutAtomic = "true";
+      clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
+      KJ_REQUIRE(!run.poll(io.waitScope) && discoveries == 1 && !pending.discoveryRequested);
+      starting.draining = true;
+      pending.requestDiscovery();
+      clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
+      KJ_REQUIRE(!run.poll(io.waitScope) && discoveries == 1, "discovery started during drain");
+    }
     MembershipView membership;
     DurableLog log({.config = {}, .objectStore = false},
         {}, io.provider->getNetwork(), io.provider->getTimer(), *io.lowLevelProvider, membership, {});
@@ -636,8 +660,28 @@ struct DurableLogChannelTest {
     const auto& wake = attempts.back().alarm;
     KJ_REQUIRE(wake.objectId == "hinted" && wake.shardEpoch == 8 && !wake.dataEpoch &&
         schedule.alarmFireIsCurrent(wake) && !schedule.reportedAlarms.contains(hintedName));
+    // Opening from a hint can report no scheduled alarm before the
+    // dispatch itself returns. Clearing the hint must not fire it.
+    schedule.alarmReported(later, 0, 0);
+    auto fired = schedule.alarmsFired;
     complete(AlarmOutcome::NOT_DUE);
-    KJ_REQUIRE(schedule.alarms.empty());
+    KJ_REQUIRE(schedule.alarms.empty() && schedule.alarmsFired == fired);
+
+    schedule.adoptHint("namespace", "hinted", 0, 8, "tenant", 0);
+    flush();
+    const auto pending = attempts.back().alarm;
+    KJ_REQUIRE(schedule.alarmFireIsCurrent(pending));
+    const auto beforeDrain = attempts.size();
+    schedule.adoptHint("namespace", "queued", 0, 8, "tenant", 0);
+    schedule.pumpAlarmFires();
+    KJ_REQUIRE(schedule.alarms.at("namespace/queued/0").firing);
+    schedule.stop();
+    KJ_REQUIRE(!schedule.alarmFireIsCurrent(pending), "pending alarm survived drain admission fence");
+    complete(AlarmOutcome::UNAVAILABLE);
+    now += 10000;
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeDrain && schedule.alarms.contains(hintedKey),
+        "drain re-fired or cleared a pending alarm");
   }
 
   // A shard that leaves names the epoch it was held at, and what that epoch had on this node goes with it: its alarms,

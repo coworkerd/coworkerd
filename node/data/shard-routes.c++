@@ -81,7 +81,7 @@ struct DurableShards::Registered final: Routes {
 
   uint64_t current(const Key& key) const override {
     auto control = service.dataControl.lock();
-    if (!control || !service.eligible() ||
+    if (!control || service.closing || !service.registeredForData() ||
         (control->routes && control->routes->departure && !control->routes->departure->mayOpenOrOwnShard()) ||
         !control->peers.ready({service.settings.nodeId, service.ownEpoch()})) return 0;
     auto number = control->heldTerm({key.first, key.second});
@@ -252,6 +252,12 @@ struct DurableShards::Registered final: Routes {
         // the held route to its new number. Count that shard only once.
         if (entry != service.held.end() && term.owner == self && entry->second.epoch <= term.number &&
             confirmed.insert(key).second) ++result.written;
+      },
+      .discover = [&](data::DepartureWork::Visit visit) -> kj::Promise<void> {
+        co_await data::visitShardGroups(objects, leased,
+            [&](std::vector<data::Shard> page) -> kj::Promise<void> {
+          for (auto& shard: page) co_await visit(std::move(shard));
+        });
       }
     };
     co_await node->peers.check(self);
@@ -263,6 +269,39 @@ struct DurableShards::Registered final: Routes {
     Key key{shard.namespaceId, shard.number};
     KJ_REQUIRE(!current(key) && !pending.contains(key), "restore route already opening");
     return select(key, session, std::move(grant));
+  }
+
+  // Independent of the acquisition session, which maintenance cancels.
+  // Never replay receipts, end a term, or start a local OPEN here.
+  kj::Promise<ShardRoute> duringDrain(Key key) override {
+    auto control = service.dataControl.lock();
+    KJ_REQUIRE(bool(control) && control->routes && service.draining());
+    data::Shard shard{key.first, key.second};
+    const data::Member self{service.settings.nodeId, service.ownEpoch()};
+    auto grant = co_await service.registeredGrant(shard);
+    auto members = readMembers(*control, self);
+    auto terms = grant->terms(members->bind(shard, {}));
+    co_await terms.checkMarker();
+    auto tip = co_await terms.tip(shard);
+    auto snapshot = co_await members->routingView(shard);
+    // The local fence can precede the drain announcement in the bucket.
+    if (!data::includesOwner(snapshot.draining, self)) snapshot.draining.push_back(self);
+    co_await data::awaitRelease(tip, snapshot, [&](unsigned ms) -> kj::Promise<void> {
+      co_await service.timer.afterDelay(ms * kj::MILLISECONDS);
+      tip = co_await terms.tip(shard);
+      snapshot = co_await members->routingView(shard);
+      if (!data::includesOwner(snapshot.draining, self)) snapshot.draining.push_back(self);
+    });
+    std::erase(snapshot.able, self);
+    auto selected = selectOwner(tip, snapshot);
+    if (!selected) co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "no able shard owner");
+    const auto& view = service.membership;
+    auto it = view.members.find(selected->nodeId);
+    if (control->routes->refreshMembers && (it == view.members.end() ||
+        it->second.epoch != std::to_string(selected->nodeEpoch))) co_await control->routes->refreshMembers();
+    KJ_REQUIRE(grant->live() && !control->revocations->isNamespaceDeleted(key.first));
+    auto number = tip.term && !tip.end && tip.term->owner == *selected ? tip.term->number : 0;
+    co_return forward(view, *selected, number);
   }
 
   kj::Promise<ShardRoute> resolve(Key key, uint64_t expected) override {
@@ -645,7 +684,7 @@ private:
         latest = tip.term;
       }
     }
-    auto snapshot = co_await members->readView(shard);
+    auto snapshot = co_await members->routingView(shard);
     if (latest && latest->owner != self) {
       // The drain marker can precede the release by the time it takes
       // to finish calls and publish their writes. No event has been sent.
@@ -653,7 +692,7 @@ private:
         co_await service.timer.afterDelay(ms * kj::MILLISECONDS);
         KJ_REQUIRE(live() && grant->live(), "expired during maintenance");
         tip = co_await terms.tip(shard);
-        snapshot = co_await members->readView(shard);
+        snapshot = co_await members->routingView(shard);
         KJ_REQUIRE(live() && grant->live(), "expired maintenance view");
       });
       latest = tip.term;
