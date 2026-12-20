@@ -1691,6 +1691,32 @@ void lastLeaseCheck(kj::WaitScope& wait) {
   }
 }
 
+void laggingPartner(kj::WaitScope& wait) {
+  Disk disk;
+  auto log = makeLog(disk, record(3));
+  // A long outage must not enqueue the entire tail on every retry.
+  // No bucket publication, only the other partner confirms each write.
+  for (unsigned i = 1; i <= 64; ++i) {
+    auto reply = append(log, writePage(char(i)), 5000);
+    disk.land(i - 1, wait);
+    KJ_REQUIRE(disk.sent["q"].back().number == i);
+    ack(log, "q", i);
+    KJ_REQUIRE(reply.wait(wait) == yes);
+  }
+  auto batch = disk.sent["p"].size();
+  KJ_REQUIRE(batch && batch < disk.local.size(), "lagging partner monopolized delivery");
+  disk.advance(disk.now + 1000);
+  wait.poll();
+  KJ_REQUIRE(disk.sent["p"].size() == 2 * batch);
+  // Cumulative answers restart delivery without waiting for a timer.
+  for (unsigned i = 1; i <= disk.local.size(); ++i) {
+    KJ_REQUIRE(same(disk.sent["p"].at(batch + i - 1), disk.local[i - 1]));
+    ack(log, "p", i);
+    wait.poll();
+  }
+  KJ_REQUIRE(disk.sent["p"].size() == batch + disk.local.size());
+}
+
 void remainingPartner(kj::WaitScope& wait) {
   Disk disk;
   disk.holdSends = true;
@@ -3931,6 +3957,7 @@ int main() {
   staleAbsence(wait);
   drain(wait);
   lastLeaseCheck(wait);
+  laggingPartner(wait);
   remainingPartner(wait);
   slowRetry(wait);
   retryAndFence(wait);

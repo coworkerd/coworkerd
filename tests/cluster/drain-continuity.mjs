@@ -152,9 +152,9 @@ export async function drainFinish(cluster) {
   });
   await cluster.compose(['kill', '-s', 'SIGKILL', owner.nodeId]);
   // P=2 Q=1 requires BOTH answers. Poll the takeover, never restart a node.
-  await eventually('takeover while partner drains', async () => {
-    assert.equal(await call(ingress), 1);
-  }, { timeout: 20000, interval: 500 });
+  const count = await eventually('takeover while partner drains', () => call(ingress),
+    { timeout: 20000, interval: 500 });
+  assert.equal(count, 1);
   const { end, next } = transition((await listing()).chain, owner, 'taken');
   assert.equal(end.nodeId, ingress);
   assert.equal(next.nodeId, ingress);

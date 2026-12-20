@@ -53,6 +53,7 @@ struct Bucket final: kj::HttpService {
   };
   std::vector<std::string> puts;
   bool loseRelease = false, hideReleaseRead = false;
+  std::string conflict;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& in,
       kj::AsyncInputStream& input, Response& response) override {
@@ -88,7 +89,9 @@ struct Bucket final: kj::HttpService {
       KJ_REQUIRE(conditional);
       auto bytes = co_await input.readAllText();
       puts.push_back(name);
-      if (!files.emplace(name, std::string(bytes.begin(), bytes.size())).second) {
+      if (name == conflict) {
+        co_await send(409, "Conflict", "<Error><Code>ConditionalRequestConflict</Code></Error>");
+      } else if (!files.emplace(name, std::string(bytes.begin(), bytes.size())).second) {
         co_await send(412, "Precondition Failed", "<Error><Code>PreconditionFailed</Code></Error>");
       } else if (name == releaseKey && std::exchange(loseRelease, false)) {
         hideReleaseRead = true;
@@ -533,21 +536,38 @@ void writerFence(Fence fence) {
 // The failed shard sorts before the healthy one. An incomplete drain
 // must still report failure, even after the second end has landed.
 void independentRelease() {
-  for (bool damaged: {true, false}) {
+  enum Failure { DAMAGED, PUBLICATION, RESEND, TAKEN };
+  for (auto failure: {DAMAGED, PUBLICATION, RESEND, TAKEN}) {
     Fixture f;
     auto good = open;
     good.shard.number = 1;
     auto name = key(TermKey{good.shard, good.number, TermKey::TERM});
     auto end = key(TermKey{good.shard, good.number, TermKey::END});
     f.bucket.files[name] = encodeTerm(good, FORMAT);
-    if (damaged) f.bucket.files[key(TermKey{shard, 2, TermKey::TERM})] = "gap";
+    if (failure == DAMAGED) f.bucket.files[key(TermKey{shard, 2, TermKey::TERM})] = "gap";
+    auto pending = open;
+    if (failure == RESEND || failure == TAKEN) {
+      pending.partners = {"peer"};
+      pending.confirmations = 1;
+      if (failure == RESEND) {
+        f.bucket.files.erase(termKey);
+        f.dispatched = pending;
+        f.bucket.conflict = termKey;
+      } else {
+        pending.owner.nodeEpoch = 1;
+        f.bucket.files[termKey] = encodeTerm(pending, FORMAT);
+        f.bucket.conflict = releaseKey;
+      }
+    }
     auto disk = f.scratch.load();
     VoluntaryDepartureController local(self.nodeId, *disk);
     f.wait(local.recover());
     auto work = f.work(false);
     work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
       DepartureInventory inventory;
-      inventory.owned = {open, good};
+      if (failure == RESEND || failure == TAKEN) inventory.partnered.push_back(pending);
+      else inventory.owned.push_back(open);
+      inventory.owned.push_back(good);
       co_return inventory;
     };
     work.stopConfirming = [](const TermRecord&) {};
@@ -563,7 +583,8 @@ void independentRelease() {
     };
     NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
     f.rejection(io.run({self, StopReason::MAINTENANCE, {}, {}}),
-        damaged ? "damaged shard history" : "publication failed");
+        failure == DAMAGED ? "damaged shard history" : failure == PUBLICATION ? "publication failed" :
+        failure == RESEND ? "unresolved term dispatch" : "unresolved end dispatch");
     KJ_REQUIRE(!f.bucket.files.contains(releaseKey) && f.bucket.files.contains(end) &&
         f.bucket.files.at(end) == encodeEnd({good.shard, good.number, self, EndMark::RELEASED}, FORMAT),
         "a failed shard blocked its healthy neighbor");

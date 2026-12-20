@@ -181,7 +181,8 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
     // proposal. A cancelled first waiter must not erase a later waiter.
     auto route = co_await routes->resolve(key);
     if (route.kind == ShardRoute::Kind::LOCAL) {
-      if (!route.epoch || route.nodeEpoch != ownEpoch() || route.epoch != routes->current(key))
+      if ((incoming && draining()) || !route.epoch || route.nodeEpoch != ownEpoch() ||
+          route.epoch != routes->current(key))
         co_return mismatch();
     } else if ((incoming || !eligible()) && route.kind == ShardRoute::Kind::FORWARD) {
       co_return mismatch();

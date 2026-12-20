@@ -906,7 +906,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     notify();
   }
 
-  void acknowledge(Partner& peer, uint64_t through) {
+  void acknowledge(const std::string& name, Partner& peer, uint64_t through) {
     if (through <= peer.durable || through > peer.sent) return;
     peer.durable = through;
     // This partner contributes once at every position in its prefix.
@@ -920,11 +920,17 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       ++prefix;
     }
     advance(prefix);
+    if (!draining && peer.sent < local) send(name, peer, peer.sends);
   }
 
   void send(const std::string& name, Partner& peer, Sends& operations, bool timer = false) {
-    peer.sent = std::max(peer.sent, bucket);
-    while (peer.sent < local && active()) {
+    // Keep each destination moving independently. A returning partner
+    // can be thousands of positions behind. Replaying that entire suffix
+    // on every tick starves the live peer on the shared event loops.
+    constexpr uint64_t window = 8;
+    auto base = std::max({peer.durable, bucket, peer.refused.value_or(0)});
+    peer.sent = std::max(peer.sent, base);
+    while (peer.sent < local && (base >= confirmed || peer.sent - base < window) && active()) {
       auto commit = at(++peer.sent).commit;
       auto* flight = &operations[peer.sent];
       if (flight->running) {
@@ -1144,7 +1150,7 @@ void OwnerLog::confirm(std::string name, rpc::Position::Reader pos) {
   auto& s = *state;
   if (!matches(pos, s.db, s.shard, s.term) || !s.active()) return;
   auto it = s.partners.find(name);
-  if (it != s.partners.end()) s.acknowledge(it->second, pos.getCommit());
+  if (it != s.partners.end()) s.acknowledge(name, it->second, pos.getCommit());
 }
 
 void OwnerLog::partnerStopping(const std::string& partner) {
