@@ -260,8 +260,7 @@ void DurableShards::fenceOwner(const std::string& namespaceId, uint32_t shard, u
   if (gone && shardGone) shardGone(key.first, shard, gone, "fenced");
 }
 
-void DurableShards::onShardTaken(
-    std::function<void(const std::string&, uint32_t, uint64_t)> callback) {
+void DurableShards::onShardTaken(ShardTaken callback) {
   shardTaken = std::move(callback);
 }
 

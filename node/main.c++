@@ -690,6 +690,7 @@ public:
   public:
     virtual void goAway(const std::string& cause) = 0;
     virtual const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const = 0;
+    virtual void continueHome(uint64_t term) {}
     virtual std::string_view managedId() const { return {}; }
     virtual const char* managedRoute() const { return "managed"; }
     virtual std::string_view peerNode() const = 0;
@@ -958,7 +959,13 @@ public:
       return relay.role == Role::EXECUTION && relay.processId == processId && relay.generation == generation;
     });
   }
-  void continueShard(const coworkerd::DurableShards&, const std::string& ns, uint32_t shard, uint64_t term);
+  void continueShard(const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t dataEpoch) {
+    for (auto* relay: relays) {
+      auto* object = relay->durableIdentity();
+      if (object && object->namespaceId == ns && object->shard == shard &&
+          object->shardEpoch == prior && object->dataEpoch == dataEpoch) relay->continueHome(term);
+    }
+  }
   uint32_t goAwayShard(const std::string& namespaceId, uint32_t shard) {
     return goAwayWhere("owner-expired", [&](const Relay& relay) {
       const auto* object = relay.durableIdentity();
@@ -5396,14 +5403,9 @@ public:
   const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const override {
     return durableLog ? &durableObject : nullptr;
   }
-  void continueHome(const coworkerd::DurableShards& shards, const std::string& ns, uint32_t shard, uint64_t term) {
-    // The pump and the kernel keep the original home identity. Only
-    // delivery to the local ledger moves, and only across O2.
-    auto& object = durableObject;
-    if (!closing && object.namespaceId == ns && object.shard == shard && object.shardEpoch < term &&
-        shards.heldHomeTerm(ns, shard, object.dataEpoch, managedOwner.shardEpoch) == term)
-      object.shardEpoch = term;
-  }
+  // The pump and kernel keep the original home identity. Only
+  // delivery to the local ledger moves to the continued term.
+  void continueHome(uint64_t term) override { durableObject.shardEpoch = term; }
   std::string_view managedId() const override {
     return managed ? std::string_view(identity.invocationId) : std::string_view();
   }
@@ -6322,12 +6324,6 @@ private:
   std::string direction, cause, failure, firstReason;
   uint16_t firstCode = 0;
 };
-
-void WebSocketRegistry::continueShard(const coworkerd::DurableShards& shards, const std::string& ns,
-    uint32_t shard, uint64_t term) {
-  for (auto& [_, relay]: managed)
-    static_cast<WebSocketRelay&>(*relay).continueHome(shards, ns, shard, term);
-}
 
 kj::Promise<void> PeerSocketHandoffTransport::releaseHttp(ReleaseHttpContext context) {
   if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
@@ -15983,8 +15979,9 @@ int run(Launch launch) {
     if (lost) loseShards();
     else logPort.leaseSettled();
   });
-  shards.onShardTaken([&alarmSchedule, &server, &shards](const std::string& ns, uint32_t shard, uint64_t term) {
-    server.webSockets().continueShard(shards, ns, shard, term);
+  shards.onShardTaken([&alarmSchedule, &server](const std::string& ns, uint32_t shard, uint64_t term,
+                          uint64_t prior, uint64_t dataEpoch) {
+    if (prior) server.webSockets().continueShard(ns, shard, term, prior, dataEpoch);
     alarmSchedule.shardTaken(ns, shard, term);
   });
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable,

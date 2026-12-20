@@ -681,7 +681,20 @@ void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state)
 const ProcessWriters::Continuation* ProcessWriters::preserved(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end() || !it->second->preserved) return nullptr;
-  if (it->second->closed && detachClosed(route)) return nullptr;
+  if (it->second->closed) {
+    // Idle retirement can finish while the preserved tree has no
+    // dispatchable ledger. A cold root must not inherit the old local
+    // facet slots. Require the ordered close of each one before reuse.
+    if (!route.facet) {
+      for (auto child = std::next(it); child != routes.end() &&
+          child->second->route.objectName == route.objectName;) {
+        auto& slot = *child++->second;
+        KJ_REQUIRE(slot.preserved.has_value() && detachClosed(slot.route), "continued facet still in use");
+      }
+    }
+    KJ_REQUIRE(detachClosed(route), "continued writer still in use");
+    return nullptr;
+  }
   KJ_REQUIRE(canContinue(route), "previous attachment is still in use");
   return &*it->second->preserved;
 }

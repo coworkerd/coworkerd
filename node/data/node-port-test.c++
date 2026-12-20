@@ -3372,6 +3372,11 @@ void nodePortTest(std::string_view mode) {
     idle.attach(false);
     idlePlace.hold.finish();
     refused(append(), wait);  // The immutable end for term 1 still fences the old sender.
+    bool sawContinuation = false;
+    shards.onShardTaken([&](const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t data) {
+      if (ns == rolling.namespaceId && shard == rolling.number)
+        sawContinuation = prior == routed.epoch && term == 3 && data == routed.dataEpoch;
+    });
     auto stopped = NodeFinishReceiver::stopping(port, notice);
     // Wait for the real pre-dispatch barrier while holding the old
     // request. A forward that matches at entry can cross this exact
@@ -3391,7 +3396,8 @@ void nodePortTest(std::string_view mode) {
       }
     };
     auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
-    KJ_REQUIRE(warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
+    shards.onShardTaken({});
+    KJ_REQUIRE(sawContinuation && warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
         "partner switch broke the live route", warm.status, warm.reason.c_str(), warm.epoch, warm.dataEpoch);
     auto accepted = pending.wait(wait);
     KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&

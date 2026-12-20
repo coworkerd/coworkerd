@@ -103,8 +103,10 @@ public:
   using ShardGone = std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       const std::string& reason)>;
   void onShardGone(ShardGone callback) { shardGone = std::move(callback); }
-  // Start scanning for alarms when a local term opens.
-  void onShardTaken(std::function<void(const std::string&, uint32_t, uint64_t)> callback);
+  // Only a local O2 opening carries a previous term and its home.
+  using ShardTaken = std::function<void(const std::string& ns, uint32_t shard, uint64_t term,
+      uint64_t continuedFrom, uint64_t dataEpoch)>;
+  void onShardTaken(ShardTaken callback);
 
   // Whether this node may hold shards ("" when it may): processes, the store's create-if-absent, the membership.
   std::string unavailable() const;
@@ -174,7 +176,7 @@ private:
   std::map<Key, uint64_t> ownerFenceThrough;
   std::map<std::string, uint64_t> takeovers, refusals, forwards;
   ShardGone shardGone;
-  std::function<void(const std::string&, uint32_t, uint64_t)> shardTaken;
+  ShardTaken shardTaken;
   uint64_t acquireFailures = 0;
   uint64_t releases = 0, releaseFailures = 0, dropped = 0, drops = 0;
   uint64_t waits = 0;

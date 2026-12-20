@@ -1049,6 +1049,7 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing) {
   auto eligible = [&](Writer& member) {
     return child && !child->ending && member.child.lock() == child && !member.installing && !member.closing &&
         !member.holds->count && !member.definitionDeadline && !member.selecting && !member.checkpoint->saving &&
+        (!member.home->sockets || !member.home->sockets->parkedOpen.load(std::memory_order_acquire)) &&
         child->connection->canContinue(member.opening->route());
   };
   // CONTROL fences the whole tree and drains in database order. Decide
