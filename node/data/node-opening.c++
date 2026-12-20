@@ -277,10 +277,14 @@ struct OpenedShard {
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
   std::map<OpeningKey, std::shared_ptr<ProcessPin>> writers;
-  void release() {
+  bool mayHavePreserved = false;
+  void release(DurableLogPort& port) {
     stopOwners();
     for (auto& [_, pin]: writers) pin->owner.reset();
     cuts.release();
+    // A drained writer is no longer in writers. Its SQLite open may
+    // still be waiting for the first dispatch of a later continuation.
+    if (mayHavePreserved) port.closePreserved(std::make_shared<const TermRecord>(winner));
   }
 
   void stopOwners() {
@@ -307,6 +311,7 @@ struct OpenedShard {
       auto it = writers.begin();
       auto key = it->first;
       auto pin = it->second;
+      if (continuing) mayHavePreserved = true;
       co_await pin->finish(continuing);
       writers.erase(key);
     }
@@ -669,7 +674,7 @@ void NodeControl::fenceOpening(const Shard& shard, uint64_t through) {
   auto it = openings.find({shard.namespaceId, shard.number});
   if (it == openings.end() || it->second->term > through) return;
   auto& held = *it->second;
-  held.release();
+  held.release(port);
   dispatch.release(shard, held.term);  // Revokes the term before releasing the pin.
   openings.erase(it);
   port.refreshDataPeers();
@@ -740,7 +745,7 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
 
 void NodeControl::releaseOpenings() {
   for (auto& [_, held]: openings) {
-    held->release();
+    held->release(port);
     dispatch.release(held->winner.shard, held->term);
   }
   openings.clear();
@@ -915,6 +920,15 @@ kj::Promise<void> NodePartners::refresh() {
   auto complete = co_await members.read(original.shard);
   KJ_REQUIRE(active(), "membership arrived after release");
   grant->follow(links, std::move(complete));
+  // After continued we may no longer be eligible to propose. In that
+  // case no conditional PUT will report the competing winner.
+  if (held->draining && held->mayHavePreserved && !changing) {
+    auto terms = store();
+    auto tip = co_await terms.tip(original.shard);
+    if (active() && !tip.damaged && tip.term && tip.term->number > original.number &&
+        (tip.end || !dispatch.sent || !pending || *tip.term != pending->next))
+      stepBack();
+  }
 }
 
 std::optional<PartnerShortfall> NodePartners::reportFor(const Database& db) const {
@@ -1041,7 +1055,7 @@ kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
 void NodeGrant::release(Term term) {
   auto it = node->openings.find({shard.namespaceId, shard.number});
   if (it != node->openings.end() && it->second->term == term && it->second->winner.owner == local) {
-    it->second->release();
+    it->second->release(node->port);
     node->openings.erase(it);
     node->port.refreshDataPeers();
   }

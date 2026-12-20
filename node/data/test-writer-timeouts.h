@@ -415,8 +415,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         KJ_REQUIRE(channel.preserved(r, definition) && definition == "definition-1" &&
             !channel.attached(r, a.id));
         unsigned parked = 0;
-        auto inspect = [&](const Shard& shard) {
-          KJ_REQUIRE(shard == a.winner.shard);
+        auto inspect = [&](const TermRecord& held) {
+          KJ_REQUIRE(held == a.winner);
           ++parked;
           return false;
         };

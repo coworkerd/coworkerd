@@ -99,6 +99,7 @@ public:
   kj::Promise<void> attached(Opening);
   kj::Promise<void> quiesce(std::shared_ptr<const TermRecord>, std::string partner);
   kj::Promise<uint64_t> drain(Opening, bool continuing);
+  void closePreserved(const TermRecord&);
   void forget(Opening);
   kj::Promise<void> settleFenced(SessionStart, std::shared_ptr<const TermRecord>, std::function<bool()> current);
   // Before a later registration of this daemon scans the journals. False

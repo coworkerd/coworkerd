@@ -223,11 +223,13 @@ private:
   friend class data::NodeFinishReceiver;
   friend class data::NodeGrant;
   friend struct data::NodeControl;
+  friend struct data::OpenedShard;
   kj::Promise<void> settleFencedWriters(data::SessionStart, std::shared_ptr<const data::TermRecord>);
   kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> quiesceWriters(std::shared_ptr<const data::TermRecord>, std::string partner = {});
   kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>, bool continuing = false);
+  void closePreserved(std::shared_ptr<const data::TermRecord>);
   void forgetWriter(std::shared_ptr<const data::WriterOpening>);
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   friend struct DurableLogChannelTest;
