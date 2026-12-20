@@ -23,7 +23,7 @@ The bucket holds the cluster's desired state, code, membership, shard ownership 
 Durable data also needs [conditional range reads, multipart operations and complete listings](durable-data-format.md#12-what-the-store-must-do).
 Check these through the endpoint and proxies the nodes actually use.
 
-1. **Create-if-absent that holds under concurrency**: of several writers creating one key with `If-None-Match: *`, exactly one succeeds and the others are told it exists (412, or 409 for a conditional write already in flight). Epoch registrations, every revision of the desired state, the definitions and the epochs of a Durable Object shard's ownership are created this way.
+1. **Create-if-absent that holds under concurrency**: of several writers creating one key with `If-None-Match: *`, exactly one succeeds and the others are told it exists (412, or 409 for a conditional write already in flight). Epoch registrations, every revision of the desired state, the definitions and the term records and end marks of a Durable Object shard are created this way.
 2. **Strong read-after-write**: a read after a write returns that write.
 3. **Listing with `LastModified`, complete after a create**: a listing names each object with the time the store last wrote it, and its answer carries the store's `Date`; liveness is judged from these two, both of the store's clock. A listing started after a create returned contains that object, names the objects in byte order, and can start strictly after a given name. `coworkerd check storage` with `COWORKERD_CHECK_DATA_FORMAT` checks this as `listingAfterCreate`: 8 writers create 1,600 keys whose byte order differs from their numeric order, and listings started afterwards, 100 keys per page, must return every key in byte order, also after an existing and after an absent name, 20 times.
 4. **Overwrite**: small objects are overwritten in place -- hostname hints, heartbeats, drain markers, suspects, summaries and durable usage estimates; nothing that decides who wins a write depends on an overwrite.
@@ -518,7 +518,7 @@ A store outage can leave more than one interval of writes on disk. Large files c
 multipart uploads. Readers check range requests against the listed validator. Cleanup
 verifies replacement and current authority before deleting inputs and respects retention.
 These thresholds and cache policy can change independently of the
-[frozen format](durable-data-format.md#91-frozen-with-07).
+[fixed format](durable-data-format.md#91-fixed-in-format-2).
 
 D1 keeps history for seven days by default. Ordinary objects default to no extra history.
 A [D1 restore](guide/databases.md#11-restore-to-a-published-point) reads a published point
