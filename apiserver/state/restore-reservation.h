@@ -35,7 +35,12 @@ struct RestoreBinding {
 // binding from the manifest, never from a proposed destination.
 class RestoreReservations {
 public:
-  RestoreReservations(TenantStore& store, state::NamespaceReader& reader): store(store), reader(reader) {}
+  // The API server reads and selects on a shared reader. Only the
+  // conditional publication borrows one of its serial writers.
+  using Commit = std::function<kj::Promise<CommitResult>(
+      std::string, ConditionalEdit, std::optional<Publication>&)>;
+  RestoreReservations(TenantStore& store, state::NamespaceReader& reader, Commit commit = {})
+      : store(store), reader(reader), commit(std::move(commit)) {}
   RestoreReservations(const RestoreReservations&) = delete;
 
   // Pass expected when resuming work already tied to one destination. If the
@@ -47,6 +52,7 @@ public:
 private:
   TenantStore& store;
   state::NamespaceReader& reader;
+  Commit commit;
   struct Pending {
     RestoreOperation op;
     std::optional<Publication> publication;

@@ -1,4 +1,5 @@
 #include "bucket-restore.h"
+#include "restore-requests.h"
 #include "bucket-maintenance.h"
 #include "bucket-test-support.h"
 
@@ -150,6 +151,104 @@ void seed(Rig& r) {
   entry.status = "restoring";
   entry.restore = restoreIntent;
   r.o.seed(m);
+}
+
+enum class Hold { SELECT, COPY, RECOVERY };
+
+void restorePool(kj::WaitScope& wait, Hold stage) {
+  bool selecting = stage == Hold::SELECT;
+  using Writer = BucketWriter<Objects>;
+  Rig r;
+  auto& o = r.o;
+  seed(r);
+  auto head = o.revision(1);
+  head.databases["source"] = {{other, 1, "active", 1024}, {}};
+  head.quotas.durableObjectNamespaces = 32;
+  if (selecting) head.databases.erase("db");
+  o.add({other, "a", Record::DATABASE, 1024, 5});
+  o.seed(head);
+  o.data[key(Marker::BUCKET)] = encodeBucket(o.marker);
+  Manifest b{};
+  b.status = "active";
+  b.tenantId = "b";
+  b.writer = writer;
+  b.deletion = "null";
+  b.revision = 1;
+  o.data[key(TenantIdKey{"b", false})] = encodeRegistration(TenantRegistration{"b", 1});
+  o.seed(b);
+  Writer api(o, o.marker, o.local, {"entry.test", {}, 60000, ManifestLimits{}.encodedBytes,
+      [&] { return o.writerAllowed; }, [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }});
+  api.check().wait(wait);
+  std::vector<kj::Own<kj::PromiseFulfiller<void>>> posts;
+  RestoreRequests<Objects> requests(api, [&](std::string path, std::string)
+      -> kj::Promise<std::optional<std::string>> {
+    bool selection = path.ends_with("/restore-point");
+    if (selection == selecting) {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      posts.push_back(kj::mv(gate.fulfiller));
+      co_await gate.promise;
+    }
+    if (selection) {
+      check(selecting, "reselected a reserved point");
+      co_return R"({"namespaceId":")" + other + R"(","through":"2","checksum":"9223372036854775825",)"
+          R"("imageSha256":")" + db + R"(","writtenAtUnixMs":"90"})";
+    }
+    auto id = path.substr(path.find("/restore/") - 64, 64);
+    co_return R"({"namespaceId":")" + id + R"(","operationId":"Restore-00000001","firstFileUnixMs":"250"})";
+  });
+  std::vector<kj::Promise<ApiAnswer>> calls;
+  for (size_t i = 0; i < Writer::MAX_STREAMS; ++i) {
+    calls.push_back(requests.handle({false, "a", "key"}, "a", "source", "",
+        R"({"name":"db","timestamp":"100","operationId":"Restore-00000001"})"));
+    check(!calls.back().poll(wait) && posts.size() == i + 1, "restore did not reach the node");
+  }
+  if (stage != Hold::RECOVERY) {
+    auto otherEdit = api.publish("b", [](const Manifest& base) {
+      Revision edit{base};
+      edit.manifest.note = "unrelated";
+      return edit;
+    });
+    check(otherEdit.poll(wait), selecting ? "selection blocked tenant b" : "copy blocked tenant b");
+    check(otherEdit.wait(wait).manifest.revision == 2, "tenant b did not publish");
+    posts.front()->fulfill();
+    auto answer = calls.front().wait(wait);
+    check(answer.status == 200 && answer.body.contains(R"("phase":"completed")") &&
+        o.revision(selecting ? 3 : 2).databases.at("db").restoreReceipt == restoreIntent,
+        "restore could not publish after the node replied");
+    return;
+  }
+
+  // The first activation writes the receipt. Each caller loses its
+  // notice and pauses at the first read of readRestoreProgress().
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto release = gate.promise.fork();
+  size_t paused = 0;
+  bool hold = false;
+  o.beforeCreate = [&](const std::string& name) {
+    if (name.starts_with(changesPrefix())) {
+      hold = true;
+      failStorage("activation notice unavailable");
+    }
+  };
+  o.readDelay = [&](const std::string& name) -> kj::Promise<void> {
+    if (name == dead && std::exchange(hold, false)) {
+      ++paused;
+      co_await release.addBranch();
+    }
+  };
+  for (size_t i = 0; i < calls.size(); ++i) {
+    posts[i]->fulfill();
+    check(!calls[i].poll(wait) && paused == i + 1, "receipt recovery did not pause");
+  }
+  o.beforeCreate = {};
+  gate.fulfiller->fulfill();
+  for (auto& call: calls) {
+    check(call.poll(wait), "receipt recovery deadlocked the writer pool");
+    auto answer = call.wait(wait);
+    check(answer.status == 200 && answer.body.contains(R"("phase":"completed")") &&
+        answer.body.contains(R"("change":)"), "unconfirmed activation");
+  }
+  check(!o.data.contains(rev(3)), "recovery wrote another activation");
 }
 
 void conditional(kj::WaitScope& wait) {
@@ -370,6 +469,9 @@ void late(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  restorePool(wait, Hold::RECOVERY);
+  restorePool(wait, Hold::COPY);
+  restorePool(wait, Hold::SELECT);
   copies(wait);
   conditional(wait);
   uncertain(wait);
