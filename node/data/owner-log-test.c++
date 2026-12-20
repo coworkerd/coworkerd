@@ -1717,6 +1717,40 @@ void laggingPartner(kj::WaitScope& wait) {
   KJ_REQUIRE(disk.sent["p"].size() == batch + disk.local.size());
 }
 
+void cumulativeAfterReplay(kj::WaitScope& wait) {
+  for (bool stopping: {true, false}) {
+    Disk disk;
+    disk.holdSends = true;
+    auto log = makeLog(disk, record(3));
+    // Both partners received the whole batch before p answered first.
+    for (unsigned i = 0; i < 29; ++i) {
+      auto canceled = append(log, writePage(char(i)), 5000);
+      disk.land(i, wait);
+    }
+    auto last = append(log, writePage('x'), 5000);
+    disk.land(29, wait);
+    KJ_REQUIRE(disk.sent["q"].back().number == 30);
+    ack(log, "p", 29);
+    auto next = append(log, writePage('y'), 5000);
+    if (stopping) log.partnerStopping("p");
+    else disk.advance(disk.now + 1000);
+    wait.poll();
+    // Only a window is replayed. The answer to an earlier send can
+    // cover more than that window, but never a position not yet sent.
+    KJ_REQUIRE(disk.sent["q"].back().number < 30);
+    disk.land(30, wait);
+    KJ_REQUIRE(disk.sent["q"].back().number < 30);
+    ack(log, "q", 31);
+    KJ_REQUIRE(!last.poll(wait) && !next.poll(wait), "accepted an unsent position");
+    ack(log, "q", 30);
+    KJ_REQUIRE(last.poll(wait) && last.wait(wait) == yes && !next.poll(wait),
+        "lost a cumulative answer across replay", stopping);
+    KJ_REQUIRE(disk.sent["q"].back().number == 31);
+    ack(log, "q", 31);
+    KJ_REQUIRE(next.wait(wait) == yes && !log.pending().count);
+  }
+}
+
 void remainingPartner(kj::WaitScope& wait) {
   Disk disk;
   disk.holdSends = true;
@@ -3958,6 +3992,7 @@ int main() {
   drain(wait);
   lastLeaseCheck(wait);
   laggingPartner(wait);
+  cumulativeAfterReplay(wait);
   remainingPartner(wait);
   slowRetry(wait);
   retryAndFence(wait);

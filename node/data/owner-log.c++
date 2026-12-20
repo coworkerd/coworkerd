@@ -713,7 +713,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   };
   using Sends = std::map<uint64_t, Attempt>;
   struct Partner {
-    uint64_t durable, sent, notified = 0;
+    // sent is the replay cursor. A stop, refusal or timer can rewind
+    // it while earlier sends still have cumulative answers in flight.
+    uint64_t durable, sent, highestSent = 0, notified = 0;
     std::optional<uint64_t> refused;
     Sends sends, retries;
 
@@ -907,8 +909,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   void acknowledge(const std::string& name, Partner& peer, uint64_t through) {
-    if (through <= peer.durable || through > peer.sent) return;
+    if (through <= peer.durable || through > peer.highestSent) return;
     peer.durable = through;
+    peer.sent = std::max(peer.sent, through);
     // This partner contributes once at every position in its prefix.
     // Once a position lacks support, no later position can have it.
     auto prefix = confirmed;
@@ -949,6 +952,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       // The transport borrows the immutable bytes until completion or
       // cancellation. Cancel covered operations before returning capacity.
       // Evidence changes between attempts, the commit itself never does.
+      peer.highestSent = std::max(peer.highestSent, commit->number);
       auto sending = kj::evalNow([&]() { return io.send(name, *commit, commit->number - 1 == bucket); });
       auto attempt = sending.attach(std::move(commit)).catch_([](kj::Exception&&) {
         // A disconnect contributes no vote. Retry from the durable prefix.
