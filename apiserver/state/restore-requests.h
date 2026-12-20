@@ -212,7 +212,7 @@ private:
         co_return timeTravel::missing();
     }
 
-    auto stream = writer.take();
+    auto stream = co_await writer.take();
     co_await writer.storage.checkWriter();
     bool missing = false;
     BucketRestore control(stream->names.tenants, stream->names,
@@ -261,7 +261,7 @@ private:
       }
     }
     writer.requireReady();
-    if (!interrupted) writer.idle.push_back(kj::mv(stream));
+    if (!interrupted) writer.recycle(kj::mv(stream));
     co_return co_await readRestoreProgress(writer, caller, tenant, operation, &target);
   }
 };

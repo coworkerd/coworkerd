@@ -90,21 +90,21 @@ public:
   }
 
   // One outstanding orphan per maintenance driver. The driver owns the
-  // sweep's observations. Keep the binding here before the first await so
+  // sweep's observations. Keep the binding here before the first write so
   // even cancellation during the mark PUT leaves the id available.
   kj::Promise<bool> runOrphan(std::string id, state::OrphanSweep& sweep, state::OrphanChecks& checks,
       uint64_t ageMs, uint64_t windowMs) {
-    KJ_REQUIRE(!pending, "resume the interrupted orphan first");
+    KJ_REQUIRE(!busy && !pending, "resume the interrupted orphan first");
     // The release can verify other registrations in the same manifest.
-    // Bind only the sweep's own id, before even the first writer check.
+    // Bind only the sweep's own id, before the first writer check.
     KJ_REQUIRE(sweep.namespaceId() == id, "wrong orphan candidate");
-    pending.emplace(std::move(id), writer.take());
     busy = true;
     KJ_DEFER(busy = false);
+    pending.emplace(std::move(id), co_await writer.take());
     co_await writer.storage.checkWriter();
     bool removed = co_await sweepCandidate(sweep, checks, ageMs, windowMs);
     writer.requireReady();
-    writer.idle.push_back(kj::mv(pending->stream));
+    writer.recycle(kj::mv(pending->stream));
     pending.reset();
     co_return removed;
   }
@@ -122,7 +122,8 @@ public:
     co_await writer.storage.checkWriter();
     // A late revision is terminal for that publisher. Re-read the
     // registration, mark and current tenant through a fresh operation.
-    if (pending->stream->names.uncertain) pending->stream = writer.take();
+    if (pending->stream.get() && pending->stream->names.uncertain) pending->stream = nullptr;
+    if (!pending->stream.get()) pending->stream = co_await writer.take();
     auto& names = pending->stream->names;
     auto record = co_await names.registration(pending->id);
     if (record && (co_await names.deleted(pending->id)) && !(co_await names.toolPending(*record))) {
@@ -211,11 +212,11 @@ private:
   // definite refusal. Let the caller see the original exception details.
   template <typename Action>
   kj::Promise<void> request(Action action) {
-    auto stream = writer.take();
+    auto stream = co_await writer.take();
     co_await writer.storage.checkWriter();
     co_await action(stream->names);
     writer.requireReady();
-    writer.idle.push_back(kj::mv(stream));
+    writer.recycle(kj::mv(stream));
   }
 };
 
