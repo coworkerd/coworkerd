@@ -225,6 +225,10 @@ struct DurableShards::Registered final: Routes {
         checks.retirements = node->retirements;
         checks.ending = &node->ending[{shard.namespaceId, shard.number}];
         checks.fenced = [](const auto&) { return false; }; // replay only, never a serving grant
+        checks.dispatched = [&](const data::TermRecord& term) {
+          auto it = node->partnered.find({term.shard.namespaceId, term.shard.number});
+          return it != node->partnered.end() && *it->second == term;
+        };
         checks.retired = [&](std::string id) -> kj::Promise<bool> {
           co_return (co_await data::readRetirement(objects, std::move(id), format)).has_value();
         };
@@ -244,7 +248,9 @@ struct DurableShards::Registered final: Routes {
       .released = [&](const data::TermRecord& term) {
         Key key{term.shard.namespaceId, term.shard.number};
         auto entry = service.held.find(key);
-        if (entry != service.held.end() && entry->second.epoch == term.number &&
+        // A continuation may win just before the fence without moving
+        // the held route to its new number. Count that shard only once.
+        if (entry != service.held.end() && term.owner == self && entry->second.epoch <= term.number &&
             confirmed.insert(key).second) ++result.written;
       }
     };

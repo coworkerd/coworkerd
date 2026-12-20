@@ -111,7 +111,9 @@ struct Bucket final: kj::HttpService {
 struct Directory final: state::NodeDirectory {
   state::NodeRegistration newestRegistration = registration;
   std::optional<std::string> boundNodeId() const override { return self.nodeId; }
-  bool recorded(const state::NodeRegistration& value) const override { return value == registration; }
+  bool recorded(const state::NodeRegistration& value) const override {
+    return value == registration || value == state::NodeRegistration{self.nodeId, registration.instance, 1};
+  }
   kj::Promise<std::optional<state::NodeRegistration>> newest(std::string id) override {
     KJ_REQUIRE(id == self.nodeId);
     return std::optional{newestRegistration};
@@ -146,6 +148,7 @@ struct Fixture {
   bool ownersStopped = false, partnerClosed = false, partnerSettled = false, inventoryTaken = false;
   bool partnerDrained = false, confirmedStopped = false;
   unsigned discarded = 0;
+  std::optional<TermRecord> dispatched;
   bool includeOwned = true, includeRetained = false, publish = true;
   kj::Promise<void> publicationGate{kj::READY_NOW};
   kj::Own<kj::PromiseFulfiller<void>> entered;
@@ -208,6 +211,7 @@ struct Fixture {
       .notify = [](Member, std::optional<uint64_t>) -> kj::Promise<void> { KJ_UNREACHABLE; },
       .terms = [this](const Shard& scope) -> std::unique_ptr<TermStore> {
         TermChecks checks{};
+        checks.dispatched = [this](const TermRecord& term) { return dispatched == term; };
         checks.live = [this] { return authority.live(); };
         checks.grant = [](TermChecks::Attempt attempt) { return attempt(); };
         checks.retired = [](std::string) -> kj::Promise<bool> { return false; };
@@ -337,6 +341,70 @@ void proposedDeparture() {
   }
 }
 
+// The route or partner monitor can be gone before the conditional PUT
+// returns. The bucket and the real departure reader decide who won.
+void dispatchedDeparture() {
+  enum Outcome { FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND };
+  for (auto result: {FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND}) {
+    Fixture f;
+    auto sent = open;
+    sent.partners = {"peer"};
+    sent.confirmations = 1;
+    const bool changing = result == CONTINUATION || result == LATE;
+    if (changing) {
+      f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+      ++sent.number;
+      sent.nonce.assign(32, 'd');
+    } else {
+      f.bucket.files.clear();
+    }
+    if (result == PRIOR || result == EXPIRED) sent.owner.nodeEpoch = 1;
+    auto name = key(TermKey{shard, sent.number, TermKey::TERM});
+    auto end = key(TermKey{shard, sent.number, TermKey::END});
+    if (result == PRIOR || result == CONTINUATION) f.bucket.files[name] = encodeTerm(sent, FORMAT);
+    if (result == RIVAL) {
+      auto rival = sent;
+      rival.owner = {"other", 1};
+      f.bucket.files[name] = encodeTerm(rival, FORMAT);
+    }
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    if (result != UNBOUND) f.dispatched = sent;
+    auto work = f.work(false);
+    work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+      KJ_REQUIRE(f.ownersStopped);
+      DepartureInventory inventory;
+      if (changing) inventory.owned.push_back(open);
+      inventory.partnered.push_back(sent);
+      co_return inventory;
+    };
+    work.stopConfirming = [&](const TermRecord& term) { KJ_REQUIRE(term == open || term == sent); };
+    work.handover = [&](TermRecord term) -> kj::Promise<Handover> {
+      KJ_REQUIRE(term == open || (term == sent && term.owner == self));
+      return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{Handover::Page{0, {}}};
+      }, {}, {}};
+    };
+    work.hints = {};
+    work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+      return kj::Promise<void>(kj::READY_NOW);
+    };
+    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+    auto run = io.run({self, StopReason::MAINTENANCE, {}, {}, {}});
+    if (result == UNBOUND) f.rejection(kj::mv(run), "unbound term replay");
+    else f.wait(kj::mv(run));
+    KJ_REQUIRE(std::ranges::count(f.bucket.puts, name) == (result == FIRST || result == LATE ? 1 : 0));
+    if (result == RIVAL || result == EXPIRED || result == UNBOUND) {
+      KJ_REQUIRE(!f.bucket.files.contains(end));
+    } else {
+      KJ_REQUIRE(f.bucket.files.at(name) == encodeTerm(sent, FORMAT) &&
+          f.bucket.files.at(end) == encodeEnd({shard, sent.number, self,
+              result == PRIOR ? EndMark::TAKEN : EndMark::RELEASED}, FORMAT));
+    }
+  }
+}
+
 void retainedInventory() {
   Fixture f;
   f.includeOwned = false;
@@ -364,10 +432,17 @@ void selectedDeparture() {
   Fixture f;
   f.includeOwned = false;
   f.includeRetained = true;
+  // The prior registration lost a partnered term. A continued end
+  // would already prove publication of the entire predecessor.
+  auto prior = open;
+  prior.owner.nodeEpoch = 1;
+  prior.partners = {"peer"};
+  prior.confirmations = 1;
+  f.bucket.files[termKey] = encodeTerm(prior, FORMAT);
   auto next = successor();
   next.owner = open.owner;
   next.instance = open.instance;
-  f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+  f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::TAKEN}, FORMAT));
   f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
@@ -375,8 +450,9 @@ void selectedDeparture() {
   const Database excluded{{shard.namespaceId, std::string(64, 'c')}, 0};
   unsigned reads = 0;
   auto work = f.work();
+  work.stopConfirming = [&](const TermRecord& term) { KJ_REQUIRE(term == prior); };
   work.handover = [&](TermRecord previous) -> kj::Promise<Handover> {
-    KJ_REQUIRE(previous == open);
+    KJ_REQUIRE(previous == prior);
     return Handover{1, [&](TermRecord, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
       KJ_REQUIRE(offset < 2);
       return std::optional{Handover::Page{2, {{offset ? db : excluded,
@@ -584,6 +660,7 @@ int main(int argc, char** argv) try {
   KJ_REQUIRE(argc == 2);
   std::string_view selected = argv[1];
   if (selected == "publication") publication();
+  else if (selected == "dispatched") dispatchedDeparture();
   else if (selected == "proposed") proposedDeparture();
   else if (selected == "maintenance") maintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();

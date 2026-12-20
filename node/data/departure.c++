@@ -323,6 +323,48 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
         stream.evidence.term.number, "unidentified retained owner suffix");
     debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term.number});
   }
+  // A partnered PUT has no receipt. Its issuer may have been cancelled
+  // before installing an OPEN. Resolve it before reading the highest
+  // term for any predecessor, even when that predecessor is still held.
+  for (const auto& sent: captured.partnered) {
+    KJ_REQUIRE(!sent.partners.empty() && authority.recorded(sent), "foreign partnered dispatch");
+    if (owned.contains(position(sent))) {
+      KJ_REQUIRE(owned.at(position(sent)) == sent, "conflicting partnered OPEN");
+      continue;
+    }
+    if (!(co_await namespaceActive(sent.shard.namespaceId))) {
+      co_await reclaimDeletedNamespace(sent.shard.namespaceId);
+      continue;
+    }
+    auto store = work.terms(sent.shard);
+    KJ_REQUIRE(store != nullptr, "missing partnered term reader");
+    co_await authority.check();
+    co_await store->checkMarker();
+    if (sent.owner == authority.member()) {
+      auto result = co_await store->createTerm(sent, {}, {});
+      KJ_REQUIRE(authority.live(), "expired partnered dispatch");
+      if (result == TermStore::Creation::MATCH) {
+        insert(rosters, sent);
+        continue;
+      }
+      KJ_REQUIRE(result == TermStore::Creation::CONFLICT, "unresolved partnered dispatch");
+    }
+    // A partnered proposal expires with its registration. Never send
+    // those bytes again. A prior PUT can also beat this epoch's attempt
+    // at the same slot. A visible old winner with no local debt still
+    // needs TAKEN, never an empty publication proof or RELEASED.
+    auto tip = co_await store->tip(sent.shard);
+    KJ_REQUIRE(authority.live() && !tip.damaged, "unverified earlier dispatch");
+    if (tip.end || !tip.term || tip.term->partners.empty() ||
+        tip.term->owner.nodeId != sent.owner.nodeId ||
+        tip.term->owner.nodeEpoch >= authority.member().nodeEpoch) continue;
+    auto& prior = *tip.term;
+    KJ_REQUIRE(authority.recorded(prior), "unrecorded earlier winner");
+    if (debt.contains(position(prior)) || rosters.contains(position(prior))) continue;
+    auto ended = co_await store->end(prior, EndMark::TAKEN, false);
+    KJ_REQUIRE(authority.live() && !ended.damaged && ended.term &&
+        (ended.term->number > prior.number || (ended.term == prior && ended.end)), "unconfirmed earlier end");
+  }
   auto worklist = debt;
   for (const auto& [where, _]: rosters) worklist.insert(where);
   // CONTROL can still hold the fenced OPEN after a successor won the
