@@ -132,15 +132,19 @@ struct TenantCatalog::State {
       : catalog(catalog), source(source), limits(limits), graph(graph), events(events),
         defaultHost(catalogHost(std::move(defaultHost))) {}
 
-  Cursor cursor;
+  using Revisions = std::map<std::string, uint64_t>;
   struct Progress {
-    uint64_t through = 0;
+    // Delivery numbers are local to this catalog. Forgetting a writer
+    // also detaches its unfinished work, even if the id appears again.
+    uint64_t first = 0, lastSeen = 0;
+    uint64_t applied = 0, through = 0;
     unsigned pending = 0;
     bool failed = false;
+    Revisions retry;
   };
+  uint64_t delivery = 0;
+  unsigned retirementChecks = 0;
   std::map<std::string, Progress> progress;
-  using Revisions = std::map<std::string, uint64_t>;
-  std::map<std::string, Revisions> retry;
   Misses misses;
 
   // maxTenants includes default and all ownership pins. The LRU contains
@@ -862,9 +866,22 @@ struct TenantCatalog::State {
     const auto& keys = changes.entryKeys;
     bool single = changes.through.size() == 1 && keys.empty();
     KJ_REQUIRE(single || keys.size() == changes.entries.size(), "missing change writer");
+    const auto batch = ++delivery;
+    if (changes.observedHeads) {
+      // A later sighting protects a returning writer from an older
+      // recheck. It grants no progress. Repeated absences do not cancel
+      // that recheck or restart all its resident reads on a busy node.
+      for (auto& [id, item]: progress) {
+        if (changes.observedHeads->contains(id)) item.lastSeen = batch;
+        else if (!retirementChecks) changes.recheckLoaded = true;
+      }
+    }
     // A gap requires one successful recheck of the entire loaded set.
     if (changes.recheckLoaded || single) {
-      co_await apply(std::move(changes));
+      bool retiring = changes.observedHeads && changes.recheckLoaded;
+      if (retiring) ++retirementChecks;
+      KJ_DEFER(if (retiring) --retirementChecks);
+      co_await apply(std::move(changes), batch);
       co_return;
     }
 
@@ -883,14 +900,14 @@ struct TenantCatalog::State {
     // Start all of them and drain even the ones following a failure.
     kj::Vector<kj::Promise<void>> work;
     for (auto& [writer, position] : changes.through) {
-      auto old = cursor.find(writer);
-      if (old != cursor.end() && position <= old->second && !entries.contains(writer)) continue;
-      work.add(apply({{{writer, position}}, std::move(entries[writer]), false}));
+      auto old = progress.find(writer);
+      if (old != progress.end() && position <= old->second.applied && !entries.contains(writer)) continue;
+      work.add(apply({{{writer, position}}, std::move(entries[writer]), false}, batch));
     }
     co_await kj::joinPromises(work.releaseAsArray());
   }
 
-  kj::Promise<void> apply(Changes changes) {
+  kj::Promise<void> apply(Changes changes, uint64_t batch) {
     std::map<std::string, uint64_t> targets;
     std::set<std::string> claims, deleted;
     if (changes.recheckLoaded) {
@@ -946,12 +963,12 @@ struct TenantCatalog::State {
     // the failed entries. Carry their revision floors forward for this
     // writer only. An unchanged position may accompany another writer.
     std::erase_if(changes.through, [&](auto& entry) {
-      auto it = cursor.find(entry.first);
-      return it != cursor.end() && entry.second <= it->second;
+      auto it = progress.find(entry.first);
+      return it != progress.end() && entry.second <= it->second.applied;
     });
     for (auto& [writer, position] : changes.through) {
-      if (auto it = retry.find(writer); it != retry.end()) {
-        for (auto& [id, revision] : it->second) {
+      if (auto it = progress.find(writer); it != progress.end()) {
+        for (auto& [id, revision] : it->second.retry) {
           if (residents.contains(id)) targets[id] = std::max(targets[id], revision);
         }
       }
@@ -959,19 +976,24 @@ struct TenantCatalog::State {
     // A later batch may finish first (e.g. it touched a different tenant).
     // Report a writer only when all of its overlapping batches succeeded.
     for (auto& [writer, position] : changes.through) {
-      auto& item = progress[writer];
+      auto [it, added] = progress.try_emplace(writer);
+      auto& item = it->second;
+      if (added) item.first = batch;
+      item.lastSeen = batch;
       item.through = std::max(position, item.through);
       ++item.pending;
     }
     bool applied = false;
     KJ_DEFER({
       for (auto& [writer, position] : changes.through) {
-        auto& item = progress.at(writer);
+        auto it = progress.find(writer);
+        if (it == progress.end() || it->second.first > batch) continue;
+        auto& item = it->second;
         if (!applied) {
           item.failed = true;
           // Retain at most one floor per resident, never a history of
           // batches. Evicted tenants read current state on the next demand.
-          auto& owed = retry[writer];
+          auto& owed = item.retry;
           std::erase_if(owed, [&](auto& entry) { return !residents.contains(entry.first); });
           for (auto& [id, revision] : targets) {
             if (residents.contains(id)) owed[id] = std::max(owed[id], revision);
@@ -979,14 +1001,21 @@ struct TenantCatalog::State {
         }
         if (--item.pending == 0) {
           if (!item.failed) {
-            cursor[writer] = std::max(cursor[writer], item.through);
-            retry.erase(writer);
+            item.applied = std::max(item.applied, item.through);
+            item.retry.clear();
           }
-          progress.erase(writer);
+          item.through = 0;
+          item.failed = false;
         }
       }
     });
     co_await reload(targets);
+    // §7.1. The listing supplies membership only. A new position in
+    // this delivery or a later one wins over absence. A copied cursor
+    // was filtered out above and supplies no such evidence.
+    if (changes.observedHeads && changes.recheckLoaded) {
+      std::erase_if(progress, [&](const auto& entry) { return entry.second.lastSeen < batch; });
+    }
     applied = true;
   }
 };
@@ -1000,7 +1029,7 @@ TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::s
 TenantCatalog::~TenantCatalog() = default;
 
 kj::Promise<void> TenantCatalog::start(state::Cursor heads) {
-  state->cursor = std::move(heads);
+  for (const auto& [writer, position] : heads) state->progress[writer].applied = position;
   auto result = co_await state->lookup({Name::ID, DEFAULT_TENANT}, true);
   KJ_REQUIRE(std::holds_alternative<Tenant>(result), "cannot load the system tenant");
 }
@@ -1052,7 +1081,12 @@ kj::Promise<void> TenantCatalog::recheckDue() {
   co_await state->reload(targets);
 }
 
-state::Cursor TenantCatalog::applied() const { return state->cursor; }
+state::Cursor TenantCatalog::applied() const {
+  state::Cursor result;
+  for (const auto& [writer, item] : state->progress)
+    if (item.applied) result.emplace(writer, item.applied);
+  return result;
+}
 
 uint64_t TenantCatalog::missRetryAfterMs() const {
   return state->misses.remainingMs(state->source.monotonicMs(), state->limits);

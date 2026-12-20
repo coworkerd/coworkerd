@@ -212,22 +212,28 @@ private:
         co_return timeTravel::missing();
     }
 
-    auto stream = writer.take();
     co_await writer.storage.checkWriter();
-    bool missing = false;
-    BucketRestore control(stream->names.tenants, stream->names,
-        [&](data::Database db, RestorePoint point) -> kj::Promise<std::optional<data::RestoreRequest>> {
-      auto selected = co_await select(tenant, sourceName, db.object.namespaceId, point);
-      missing = !selected;
-      if (missing) co_return std::nullopt;
-      co_return data::RestoreRequest{db.object.namespaceId, std::move(point), std::move(selected->point)};
-    });
     if (target.id.empty()) {
+      auto& reader = writer.reader.names;
+      RestoreReservations reservations(reader.tenants, reader, [this](std::string id,
+          ConditionalEdit edit, std::optional<Publication>& attempt) -> kj::Promise<CommitResult> {
+        auto stream = co_await writer.take();
+        auto result = co_await stream->names.tenants.commit(std::move(id), std::move(edit), attempt);
+        writer.recycle(kj::mv(stream));
+        co_return std::move(result);
+      });
+      bool missing = false;
       try {
-        data::RestoreCall call{tenant, name, operation, timeTravel::root(source.id), requested};
-        auto reserved = co_await control.reserve(std::move(call));
-        target.id = reserved.target.object.namespaceId;
-        target.intent.resolved = timeTravel::position(reserved.resolved);
+        RestoreOperation call{tenant, name, operation, timeTravel::root(source.id), requested};
+        auto binding = co_await reservations.reserve(std::move(call),
+            [&](data::Database db, RestorePoint point) -> kj::Promise<std::optional<data::RestoreRequest>> {
+          auto selected = co_await select(tenant, sourceName, db.object.namespaceId, point);
+          missing = !selected;
+          if (missing) co_return std::nullopt;
+          co_return data::RestoreRequest{db.object.namespaceId, std::move(point), std::move(selected->point)};
+        });
+        target.id = binding.reservation.target.object.namespaceId;
+        target.intent.resolved = timeTravel::position(binding.reservation.resolved);
       } catch (const kj::Exception& error) {
         if (missing && !isStorageFailure(error) && !isWriteConflict(error)) co_return timeTravel::missing();
         throw;
@@ -235,12 +241,12 @@ private:
     }
     // A retry is pinned to the existing reservation. Never select again,
     // even when the original timestamp now resolves to a later commit.
-    auto current = co_await control.live(tenant);
-    auto destination = current.databases.find(name);
-    if (current.status != "active" || destination == current.databases.end() ||
+    auto current = co_await writer.read(tenant);
+    KJ_REQUIRE(current.has_value(), "missing restore tenant");
+    auto destination = current->databases.find(name);
+    if (current->status != "active" || destination == current->databases.end() ||
         destination->second.id != target.id) failConflict("restore destination changed");
     const auto& db = destination->second;
-    bool interrupted = false;
     if (db.restoreReceipt != target.intent) {
       if (db.status != "restoring" || db.restore != target.intent) failConflict("restore reservation changed");
       requireStorage(co_await writer.activeNamespace(tenant, db, state::NamespaceRegistration::DATABASE),
@@ -253,15 +259,17 @@ private:
         auto first = timeTravel::time(fields["firstFileUnixMs"]);
         KJ_REQUIRE(first > 0 && fields["namespaceId"] == target.id && fields["operationId"] == operation,
             "unconfirmed destination snapshot");
-        co_await control.activate(tenant, name, target.id, target.intent, first);
+        // Neither node RPC needs a stream. Leave this scope (including
+        // on a failed notice) before progress may publish the receipt.
+        auto stream = co_await writer.take();
+        BucketRestore activation(stream->names.tenants, stream->names, {});
+        co_await activation.activate(tenant, name, target.id, target.intent, first);
+        writer.recycle(kj::mv(stream));
       } catch (const kj::Exception&) {
-        // Retire the interrupted publication stream. Only a fresh matching
-        // receipt can establish completion, including after a lost reply.
-        interrupted = true;
+        // Only a fresh matching receipt can establish completion.
       }
     }
     writer.requireReady();
-    if (!interrupted) writer.idle.push_back(kj::mv(stream));
     co_return co_await readRestoreProgress(writer, caller, tenant, operation, &target);
   }
 };

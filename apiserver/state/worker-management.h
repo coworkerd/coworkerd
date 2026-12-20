@@ -71,22 +71,7 @@ ConditionalEdit deleteWorkerSecret(WorkerTarget, std::string name, const WorkerS
 template <typename Objects>
 class WorkerManagement final {
   using Writer = BucketWriter<Objects>;
-  struct Replay {
-    explicit Replay(Writer& writer): stream(writer.take()), notices(stream->changes) {}
-    kj::Own<typename Writer::Stream> stream;
-    state::ChangeWriter notices;
-  };
-
   Writer& writer;
-  std::vector<kj::Own<Replay>> idle;
-
-  kj::Own<Replay> take() {
-    writer.requireReady();
-    if (idle.empty()) return kj::heap<Replay>(writer);
-    auto replay = kj::mv(idle.back());
-    idle.pop_back();
-    return replay;
-  }
 
 public:
   explicit WorkerManagement(Writer& writer): writer(writer) {}
@@ -138,14 +123,14 @@ public:
 
     // A failed or cancelled publication discards its stream. Keep the
     // same notice writer across successful serial retries.
-    auto replay = take();
-    auto current = co_await replay->stream->names.tenants.read(id);
+    auto stream = co_await writer.take();
+    auto current = co_await stream->names.tenants.read(id);
     if (!current || *current != result.manifest) failConflict("Worker limits changed during publication");
     co_await writer.storage.checkWriter();
     state::Change change;
     change.revisions.emplace(id, current->revision);
-    result.change = co_await replay->notices.append(std::move(change));
-    if (!writer.isStopped()) idle.push_back(kj::mv(replay));
+    result.change = co_await stream->confirmations.append(std::move(change));
+    writer.recycle(kj::mv(stream));
     co_return std::move(result);
   }
 };

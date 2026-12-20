@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <functional>
 #include <map>
 #include <set>
@@ -1234,6 +1235,149 @@ void failedBatch(kj::WaitScope& wait) {
   f.refresh(changed("b", 3, 23));
   expect(f.get("a"), "a", 3);
   check(f.catalog.applied().at(writer) == 23, "failed batch never recovered");
+}
+
+void retireWriters(kj::WaitScope& wait) {
+  Fixture f(wait);
+  const auto a = writer, b = otherWriter, c = "0000000000000003";
+  f.catalog.start({{a, 7}, {b, 2}, {c, 4}}).wait(wait);
+  Cursor live{{a, 7}, {c, 4}};
+  f.refresh({f.catalog.applied(), {}, true});
+  check(f.catalog.applied().contains(b), "timer retired a writer");
+  f.refresh({f.catalog.applied(), {}, true, {}, live});
+  check(f.catalog.applied() == live, "discovery retained b's unchanged cursor");
+
+  for (uint64_t i = 10; i < 110; ++i) {
+    auto id = std::format("{:016x}", i);
+    Cursor next{{id, 1}};
+    f.refresh({next, {}, true, {}, next});
+    check(f.catalog.applied() == next, "writer turnover grew the cursor");
+  }
+  f.refresh({{}, {}, true, {}, Cursor{}});
+  check(f.catalog.applied().empty(), "empty discovery kept a writer");
+}
+
+void exactDuringAbsence(kj::WaitScope& wait) {
+  // LIST captured the empty prefix before entry 8 arrived. Its reply
+  // and the exact GET can complete in either order in this delivery.
+  struct Replies final: ChangeBucket {
+    kj::Promise<ObjectListingPage>& listed;
+    kj::Promise<std::optional<std::string>>& got;
+    Replies(kj::Promise<ObjectListingPage>& listed, kj::Promise<std::optional<std::string>>& got)
+        : listed(listed), got(got) {}
+    kj::Promise<bool> createOnce(std::string, std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<void> remove(std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<ObjectListingPage> listPage(std::string p, uint32_t, std::string, std::string) override {
+      check(p == changesPrefix(), "wrong discovery prefix");
+      return kj::mv(listed);
+    }
+    kj::Promise<std::optional<std::string>> read(std::string name) override {
+      check(name == key(ChangeKey{writer, 8}), "wrong exact position");
+      return kj::mv(got);
+    }
+  };
+  for (bool listingFirst: {false, true}) {
+    Fixture f(wait);
+    f.catalog.start({{writer, 7}}).wait(wait);
+    auto& s = f.store;
+    s.errors.insert("read:default");
+    rejects(f.catalog.refresh({{}, {}, true, {}, Cursor{}}), wait);
+    check(f.catalog.applied() == Cursor{{writer, 7}}, "failed recheck retired a writer");
+    s.errors.clear();
+    auto listed = kj::newPromiseAndFulfiller<ObjectListingPage>();
+    auto got = kj::newPromiseAndFulfiller<std::optional<std::string>>();
+    Replies replies(listed.promise, got.promise);
+    PagedChangeStore store(replies, 1);
+    auto listing = store.heads();
+    auto read = store.read({writer, 8});
+    auto reply = [&] { got.fulfiller->fulfill(encodeChange(Change{{{"cold", 1}}, {}, {}})); };
+    if (listingFirst) {
+      listed.fulfiller->fulfill({});
+      check(listing.poll(wait) && !read.poll(wait), "GET did not wait for LIST");
+      reply();
+    } else {
+      reply();
+      check(read.poll(wait) && !listing.poll(wait), "LIST did not wait for GET");
+      listed.fulfiller->fulfill({});
+    }
+    f.refresh({{{writer, 8}}, {read.wait(wait).value()}, true, {{writer, 8}}, listing.wait(wait)});
+    check(f.catalog.applied() == Cursor{{writer, 8}}, "second absence lost the exact advance");
+    f.refresh({{}, {}, true, {}, Cursor{}});
+    check(f.catalog.applied().empty(), "exact advance outlived the next discovery");
+  }
+}
+
+void retireRetries(kj::WaitScope& wait) {
+  Fixture f(wait);
+  f.catalog.start({}).wait(wait);
+  auto& s = f.store;
+  s.put("a");
+  expect(f.get("a"), "a");
+  s.put("a", 2);
+  s.errors.insert("code:a");
+  rejects(f.catalog.refresh(changed("a", 2, 1)), wait);
+  s.errors.clear();
+  s.tenants.at("a").erase(2);
+  f.refresh({{}, {}, true, {}, Cursor{{writer, 2}}});
+  check(f.catalog.applied().empty(), "listing credited a failed first refresh");
+  rejects(f.catalog.refresh(changed("cold", 1, 2)), wait);
+  f.refresh({{}, {}, true, {}, Cursor{}});
+  auto reads = s.calls["read:a"];
+  f.refresh(changed("cold", 1, 3));
+  check(s.calls["read:a"] == reads && f.catalog.applied() == Cursor{{writer, 3}},
+      "retired retry floor survived rediscovery");
+}
+
+void busyRetirement(kj::WaitScope& wait) {
+  for (bool reappears: {false, true}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    f.start();
+    s.put("a");
+    expect(f.get("a"), "a");
+    s.put("a", 2);
+    auto gate = s.delay("read:a");
+    auto retirement = f.catalog.refresh({{}, {}, true, {}, Cursor{}});
+    check(!retirement.poll(wait), "retirement did not start a full recheck");
+    auto reads = s.calls["read:default"];
+    for (uint64_t n = 1; n <= 16; ++n) {
+      Cursor heads{{otherWriter, n}};
+      if (reappears) heads[writer] = 9;
+      auto next = f.catalog.refresh({{{otherWriter, n}}, {Change{{{"cold", n}}, {}, {}}},
+          false, {{otherWriter, n}}, heads});
+      check(next.poll(wait), "ordinary discovery restarted a busy retirement");
+      next.wait(wait);
+      check(f.catalog.applied().at(otherWriter) == n, "unrelated writer waited behind retirement");
+    }
+    gate->fulfill();
+    retirement.wait(wait);
+    expect(f.get("a"), "a", 2);
+    check(s.calls["read:a"] == 2 && s.calls["read:default"] == reads, "resident read restarted");
+    Cursor expected{{otherWriter, 16}};
+    if (reappears) expected[writer] = 1;
+    check(f.catalog.applied() == expected, "late retirement ignored the latest writer set");
+  }
+}
+
+void lateAfterRetirement(kj::WaitScope& wait) {
+  for (bool returns: {false, true}) {
+    Fixture f(wait);
+    f.start();
+    auto& s = f.store;
+    s.put("a");
+    expect(f.get("a"), "a");
+    s.put("a", 2);
+    auto gate = s.delay("code:a");
+    auto old = f.catalog.refresh(changed("a", 2, 8));
+    check(!old.poll(wait), "old delivery did not wait");
+    f.catalog.evict();
+    f.refresh({{}, {}, true, {}, Cursor{}});
+    if (returns) f.refresh(changed("cold", 1, 9));
+    gate->fulfill();
+    old.wait(wait);
+    check(f.catalog.applied() == (returns ? Cursor{{writer, 9}} : Cursor{}),
+        "late completion revived or rewound a writer");
+  }
 }
 
 void independentWriters(kj::WaitScope& wait) {
@@ -2792,6 +2936,11 @@ int main() {
   gapInvalidation(wait);
   reconciliation(wait);
   failedBatch(wait);
+  retireWriters(wait);
+  exactDuringAbsence(wait);
+  retireRetries(wait);
+  busyRetirement(wait);
+  lateAfterRetirement(wait);
   independentWriters(wait);
   missingAttribution(wait);
   overlap(wait);

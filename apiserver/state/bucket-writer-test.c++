@@ -549,6 +549,82 @@ void overlap(kj::WaitScope& wait) {
       o.count("write " + key(ChangeKey{cancelled, 2})) == 1, "resumed cancelled publication");
 }
 
+void boundedWriters(kj::WaitScope& wait) {
+  for (bool cancel: {false, true}) {
+    Objects o(MemberFeatures::CONTROL_PLANE);
+    Writer api(o, o.marker, o.local, options(o));
+    auto id = [](size_t i) { return "tenant" + std::to_string(i); };
+    constexpr auto limit = Writer::MAX_STREAMS;
+    for (size_t i = 0; i <= limit; ++i) seed(o, id(i));
+    api.check().wait(wait);
+    std::vector<kj::Own<kj::PromiseFulfiller<void>>> gates;
+    std::vector<kj::Promise<PublishedTenant>> operations;
+    for (size_t i = 0; i < limit; ++i) {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      o.publishing = &gate.promise;
+      operations.push_back(api.publish(id(i), update));
+      check(!operations.back().poll(wait) && !o.publishing, "publication did not reach its own slot");
+      gates.push_back(kj::mv(gate.fulfiller));
+    }
+    auto before = o.events;
+    {
+      auto abandoned = api.publish(id(limit), update);
+      check(!abandoned.poll(wait), "extra publication bypassed the bound");
+    }
+    auto next = api.publish(id(limit), update);
+    check(!next.poll(wait) && o.events == before, "queued request touched the store");
+    auto previous = decodeManifest(o.data.at(key(ManifestKey{id(limit - 1), 2})), id(limit - 1), 2).writer;
+    if (cancel) {
+      operations.pop_back();
+    } else {
+      gates.back()->fulfill();
+      operations.back().wait(wait);
+      operations.pop_back();
+    }
+    auto result = next.wait(wait);
+    check(result.change && (cancel ? result.change->writer != previous && result.change->sequence == 1
+        : *result.change == ChangeKey{previous, 2}), "reused an uncertain id or wasted a settled one");
+    auto last = kj::newPromiseAndFulfiller<void>();
+    o.publishing = &last.promise;
+    auto held = api.publish(id(limit), update);
+    check(!held.poll(wait) && !o.publishing, "missing final barrier");
+    auto waiting = api.publish(id(limit), update);
+    check(!waiting.poll(wait), "waiter got an occupied slot");
+    api.stop();
+    failed(wait, kj::mv(waiting));
+  }
+}
+
+void pruneChanges(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  seed(o, "a");
+  Writer api(o, o.marker, o.local, options(o));
+  api.check().wait(wait);
+  auto live = *api.publish("a", update).wait(wait).change;
+  auto old = key(ChangeKey{writer, 1});
+  auto young = key(ChangeKey{writer, 2});
+  auto tail = key(ChangeKey{writer, 3});
+  auto retired = key(ChangeKey{notices, 1});
+  for (auto name: {old, young, tail, retired}) o.data[name] = o.data.at(key(live));
+  o.listing = [&](std::string p, uint32_t, std::string) -> std::optional<ObjectListingPage> {
+    if (p != changesPrefix()) return std::nullopt;
+    ObjectListingPage page;
+    page.dateUnixMs = 3601000;
+    for (const auto& [k, value]: o.data) if (k.starts_with(p)) {
+      uint64_t modified = k == young ? 1001 : k == key(live) ? 0 : 1000;
+      page.objects.push_back({k, modified});
+    }
+    return page;
+  };
+  o.writerAllowed = false;
+  failed(wait, api.pruneChanges());
+  check(o.data.contains(old) && o.data.contains(retired), "inactive writer pruned changes");
+  o.writerAllowed = true;
+  api.pruneChanges().wait(wait);
+  check(!o.data.contains(old) && !o.data.contains(retired) && o.data.contains(young) &&
+      o.data.contains(tail) && o.data.contains(key(live)), "wrong expired change prefix");
+}
+
 void fencing(kj::WaitScope& wait) {
   for (int fault: {0, 1, 2, 3, 4}) {
     Objects o(MemberFeatures::CONTROL_PLANE);
@@ -790,6 +866,8 @@ int main() try {
   sequence(wait);
   claim(wait);
   overlap(wait);
+  boundedWriters(wait);
+  pruneChanges(wait);
   fencing(wait);
   interruptions(wait);
   recheck(wait);

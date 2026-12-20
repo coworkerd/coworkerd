@@ -119,7 +119,7 @@ kj::Promise<RestoreBinding> RestoreReservations::publish(Pending& work, SelectRe
       saved = intent(op, selected->resolved);
     }
 
-    auto result = co_await store.commit(op.tenantId, [&](const state::Manifest& latest) -> std::optional<Revision> {
+    ConditionalEdit edit = [&](const state::Manifest& latest) -> std::optional<Revision> {
       if (lookup(latest, op)) return std::nullopt;
       // TenantStore retries unresolved bytes without calling this edit.
       // After proven loss on resume, resolve again. Within one call, a
@@ -133,7 +133,9 @@ kj::Promise<RestoreBinding> RestoreReservations::publish(Pending& work, SelectRe
       edit.manifest.databases[op.name] = {{slot, latest.revision + 1, "restoring", 1024}, *saved};
       edit.registrations.push_back({slot, op.tenantId, state::NamespaceRegistration::DATABASE, 1024, 0});
       return edit;
-    }, attempt);
+    };
+    auto result = co_await (commit ? commit(op.tenantId, std::move(edit), attempt)
+                                   : store.commit(op.tenantId, std::move(edit), attempt));
     attempt.reset();
     if (auto committed = std::get_if<state::Manifest>(&result)) {
       if (auto existing = lookup(*committed, op)) co_return std::move(*existing);

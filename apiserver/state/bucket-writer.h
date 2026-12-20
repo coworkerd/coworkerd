@@ -57,6 +57,19 @@ public:
 
   bool servesApi() const { return local.role == state::MemberFeatures::CONTROL_PLANE; }
 
+  // A burst reaches this bound when eight operations are still waiting
+  // for the store. Later edits wait for a slot, not a new writer id.
+  static constexpr size_t MAX_STREAMS = 8;
+
+  kj::Promise<void> pruneChanges() {
+    requireReady();
+    KJ_REQUIRE(servesApi(), "only the control plane prunes change entries");
+    co_await storage.checkWriter();
+    // Changes are disposable hints (§7.1). Keep an hour of history for
+    // lagging readers. Each DELETE checks writer admission again.
+    co_await reader.changes.prune(60 * 60 * 1000);
+  }
+
   bool isStopped() const { return stopped; }
 
   const std::string& exhaustedCounter() const { return storage.exhaustedCounter; }
@@ -64,6 +77,7 @@ public:
   void stop() {
     stopped = true;
     idle.clear();
+    notifyAvailable();
   }
 
   kj::Promise<std::optional<state::Manifest>> read(std::string id) {
@@ -130,7 +144,7 @@ public:
   }
 
   kj::Promise<RegistrationResult> create(TenantRegistrationRequest request, uint64_t started = nowUnixMs()) {
-    auto stream = take();
+    auto stream = co_await take();
     std::set<std::string> seen;
     KJ_REQUIRE(request.hostnames.size() <= request.quotas.hostnames &&
         request.hostnames.size() < state::MAX_CHANGE_ITEMS, "hostname quota or publication limit exceeded");
@@ -144,7 +158,7 @@ public:
       BucketRegistry<Objects> registry(stream->names, markers, expected, local, started);
       result = co_await registry.create(std::move(request));
     }
-    if (!stopped) idle.push_back(kj::mv(stream));
+    recycle(kj::mv(stream));
     co_return std::move(result);
   }
 
@@ -233,14 +247,14 @@ public:
   // returns its serial publishers to the pool. On error or cancellation
   // abandon the streams so a later request cannot finish this one's work.
   kj::Promise<PublishedTenant> publish(std::string id, ConditionalEdit edit) {
-    auto stream = take();
+    auto stream = co_await take();
     PublishedTenant result;
     {
       BucketRegistry<Objects> registry(stream->names, markers, expected, local, nowUnixMs());
       auto operation = registry.beginDeployment(std::move(id), std::move(edit));
       result = co_await operation.publish();
     }
-    if (!stopped) idle.push_back(kj::mv(stream));
+    recycle(kj::mv(stream));
     co_return std::move(result);
   }
 
@@ -261,9 +275,9 @@ private:
   NamespaceObjects<Objects> transport;
   state::ManifestContentGraph graph;
 
-  // One set of publication positions per simultaneous operation, never
-  // per tenant. A held PUT cannot serialize a different tenant. A second
-  // operation on a settled stream advances that same writer's sequence.
+  // A slot spans the whole operation, including a suspended orphan purge.
+  // Settled streams retain their sequences. Cancelling a request releases
+  // its slot but discards its ids: an old PUT may still arrive.
   struct Stream {
     explicit Stream(BucketWriter& owner)
         : changes(owner.listing, 1000), claims(owner.storage, owner.options.defaultHost),
@@ -271,6 +285,13 @@ private:
               owner.options.limits, owner.graph, owner.options.stopNamespace) {
       claims.bind(names.tenants);
     }
+    ~Stream() noexcept(false) {
+      if (pool) {
+        --pool->allocated;
+        pool->notifyAvailable();
+      }
+    }
+    BucketWriter* pool = nullptr;
     state::PagedChangeStore changes;
     state::ChangeWriter confirmations{changes};
     BucketClaims<Objects> claims;
@@ -279,6 +300,9 @@ private:
   // Reads use the stateless TenantStore::read and list paths. A large list
   // or many simultaneous reads cannot allocate new publication streams.
   Stream reader{*this};
+  size_t allocated = 0;
+  kj::ForkedPromise<void> available = nullptr;
+  kj::Own<kj::PromiseFulfiller<void>> signal;
   std::vector<kj::Own<Stream>> idle;
 
   kj::Promise<void> stageContent(const std::string& id, std::vector<state::CodeObject>& content) {
@@ -292,7 +316,7 @@ private:
   // writer's work. Recheck after staging. Use our own position and discard
   // the stream if interrupted. No manifest create was attempted here.
   kj::Promise<void> announceCurrent(PublishedTenant& result) {
-    auto stream = take();
+    auto stream = co_await take();
     const auto& id = result.manifest.tenantId;
     auto current = co_await read(id);
     if (!current || *current != result.manifest) failConflict("tenant changed during publication repair");
@@ -300,19 +324,46 @@ private:
     state::Change change;
     change.revisions.emplace(id, current->revision);
     result.change = co_await stream->confirmations.append(std::move(change));
-    if (!stopped) idle.push_back(kj::mv(stream));
+    recycle(kj::mv(stream));
   }
 
   void requireReady() const {
     KJ_REQUIRE(ready && !stopped, "control bucket is not active");
   }
 
-  kj::Own<Stream> take() {
+  void notifyAvailable() {
+    if (signal.get()) {
+      auto wake = kj::mv(signal);
+      wake->fulfill();
+    }
+  }
+
+  void recycle(kj::Own<Stream> stream) {
+    if (stopped) return;
+    idle.push_back(kj::mv(stream));
+    notifyAvailable();
+  }
+
+  kj::Promise<kj::Own<Stream>> take() {
     requireReady();
-    if (idle.empty()) return kj::heap<Stream>(*this);
+    while (idle.empty() && allocated == MAX_STREAMS) {
+      if (!signal.get()) {
+        auto pair = kj::newPromiseAndFulfiller<void>();
+        available = pair.promise.fork();
+        signal = kj::mv(pair.fulfiller);
+      }
+      co_await available.addBranch();
+      requireReady();
+    }
+    if (idle.empty()) {
+      auto stream = kj::heap<Stream>(*this);
+      stream->pool = this;
+      ++allocated;
+      co_return kj::mv(stream);
+    }
     auto stream = kj::mv(idle.back());
     idle.pop_back();
-    return stream;
+    co_return kj::mv(stream);
   }
 
 public:

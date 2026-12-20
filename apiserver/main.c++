@@ -406,6 +406,23 @@ public:
         credentials(writer), inventory(writer, reports, settings.cleanupGraceMs),
         workers(writer, storage, {&secretsKey, 1}, settings.pathRouting) {}
 
+  // Run independently of tenant activity, including immediately after a
+  // control-plane restart. A slow prefix must not stall other maintenance.
+  kj::Promise<void> pruneChanges() {
+    for (;;) {
+      if (admission.active()) {
+        try {
+          co_await writer.pruneChanges();
+        } catch (const kj::Exception& error) {
+          if (writer.isStopped()) throw;
+          std::cerr << "[control] change pruning interrupted: "
+                    << cleanReason(error.getDescription().cStr()) << std::endl;
+        }
+      }
+      co_await timer.afterDelay(5 * kj::MINUTES);
+    }
+  }
+
   kj::Promise<void> maintainTenants() {
     for (;;) {
       co_await timer.afterDelay(settings.pollIntervalMs * kj::MILLISECONDS);
@@ -1604,6 +1621,7 @@ int runControlPlane(const std::vector<std::string>& args) {
       .exclusiveJoin(renewControlPlaneForever(admission, timer))
       .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
       .exclusiveJoin(service.maintainTenants())
+      .exclusiveJoin(service.pruneChanges())
       .exclusiveJoin(checkBucketForever(writer, timer, settings.pollIntervalMs)).wait(io.waitScope);
   writer.stop();
   try {
