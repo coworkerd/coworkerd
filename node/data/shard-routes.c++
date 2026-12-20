@@ -304,12 +304,19 @@ struct DurableShards::Registered final: Routes {
     co_return forward(view, *selected, number);
   }
 
-  kj::Promise<ShardRoute> resolve(Key key) override {
-    auto& slot = pending[key];
-    auto flight = slot.lock();
+  kj::Promise<ShardRoute> resolve(Key key, uint64_t expected) override {
+    auto it = pending.find(key);
+    auto flight = it == pending.end() ? nullptr : it->second.lock();
+    if (expected) {
+      // A peer can read the term between its conditional PUT and OPEN.
+      // It may join that proposal, but cannot start a selection.
+      auto sent = unresolved.find(key);
+      if (!flight || sent == unresolved.end() || sent->second.proposal.number != expected)
+        co_return mismatch();
+    }
     if (!flight) {
       flight = std::make_shared<Flight>(Flight{select(key, session).fork()});
-      slot = flight;
+      pending[key] = flight;
     } else {
       ++service.waits;
     }

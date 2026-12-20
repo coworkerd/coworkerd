@@ -3229,9 +3229,41 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(KJ_ASSERT_NONNULL(removed).getDescription().contains("unregistered finish destination"));
   }
   if (dropped) {
+    registerOwner(wait, objects, expected.format);
+    // A peer can see the first term before its owner has finished OPEN.
+    for (bool drop: {false, true}) {
+      Shard cold{scope.namespaceId, scope.number + 5 + unsigned(drop)};
+      auto accept = [&](uint64_t epoch) { return shards.accept(cold.namespaceId, cold.number, epoch); };
+      KJ_REQUIRE(accept(1).wait(wait).status == 409);
+      Hold opening;
+      auto name = key(TermKey{cold, 1, TermKey::TERM});
+      KJ_DEFER(namespaces.probe.beforeMarker = {});
+      namespaces.probe.beforeMarker = [&]() -> kj::Promise<void> {
+        if (opening.entered.fulfiller->isWaiting() && (co_await objects.exists(name))) {
+          opening.entered.fulfiller->fulfill();
+          co_await kj::mv(opening.gate.promise);
+        }
+      };
+      auto local = shards.route(cold.namespaceId, cold.number);
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(opening.entered.promise)).wait(wait);
+      KJ_REQUIRE(!shards.heldShardEpoch(cold.namespaceId, cold.number));
+      auto matching = accept(1);
+      auto wrong = accept(2);
+      KJ_REQUIRE(wrong.poll(wait) && kj::mv(wrong).wait(wait).status == 409);
+      KJ_REQUIRE(!matching.poll(wait), "refused the visible term before OPEN completed");
+      if (drop) shards.dropAll("lost while opening");
+      opening.gate.fulfiller->fulfill();
+      auto owner = kj::mv(local).wait(wait);
+      auto joined = kj::mv(matching).wait(wait);
+      if (drop) {
+        KJ_REQUIRE(owner.kind == ShardRoute::Kind::REFUSE && joined.kind == ShardRoute::Kind::REFUSE);
+      } else {
+        KJ_REQUIRE(owner.epoch == 1 && joined.kind == ShardRoute::Kind::LOCAL &&
+            joined.epoch == 1 && joined.dataEpoch == 1);
+      }
+    }
     // O4. Neither term came from this process's pending dispatch map.
     // The two owner records require no local database or receipt.
-    registerOwner(wait, objects, expected.format);
     for (bool partnered: {false, true}) {
       Shard target{scope.namespaceId, scope.number + unsigned(partnered)};
       TermRecord old{target, 1, self, "one", std::string(32, 'c'), {}, 0};

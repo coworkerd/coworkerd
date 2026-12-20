@@ -127,7 +127,7 @@ private:
   // the node's log or storage implementations.
   struct Routes {
     virtual ~Routes() noexcept(false) = default;
-    virtual kj::Promise<ShardRoute> resolve(Key) = 0;
+    virtual kj::Promise<ShardRoute> resolve(Key, uint64_t expected) = 0;
     virtual kj::Promise<ShardRoute> duringDrain(Key) = 0;
     virtual kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant>) = 0;
     virtual uint64_t current(const Key&) const = 0;
@@ -145,6 +145,9 @@ private:
   std::set<std::string> restoring;
   static std::string termNonce();
   void useDataRoutes();
+  static ShardRoute mismatch() {
+    return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected shard is no longer held");
+  }
   kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming);
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
