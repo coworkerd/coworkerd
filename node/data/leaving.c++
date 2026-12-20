@@ -283,8 +283,12 @@ kj::Promise<void> drainOwnedForDeparture(LeavingIO& io, const Member& self) {
     auto page = co_await io.ownedTermsPage(cursor, OWNED_DRAIN_BATCH_SIZE);
     guard.observe(page.nextCursor);
     for (const auto& term : page.terms) {
-      co_await drainAndReleaseOneTerm(io, self, term);
-      co_await io.ownerTermDrained(term);
+      try {
+        co_await drainAndReleaseOneTerm(io, self, term);
+        co_await io.ownerTermDrained(term);
+      } catch (const kj::Exception&) {
+        io.ownerFailed(term.shard, std::current_exception());
+      }
     }
     if (page.nextCursor.empty()) break;
     cursor = std::move(page.nextCursor);
@@ -300,8 +304,12 @@ kj::Promise<void> drainRetainedOwnerLogsForDeparture(LeavingIO& io, const Member
     auto page = co_await io.retainedOwnerLogsPage(cursor, OWNED_DRAIN_BATCH_SIZE);
     guard.observe(page.nextCursor);
     for (const auto& term : page.terms) {
-      co_await drainRetainedOwnerLogOneTerm(io, self, term);
-      co_await io.ownerTermDrained(term);
+      try {
+        co_await drainRetainedOwnerLogOneTerm(io, self, term);
+        co_await io.ownerTermDrained(term);
+      } catch (const kj::Exception&) {
+        io.ownerFailed(term.shard, std::current_exception());
+      }
     }
     if (page.nextCursor.empty()) break;
     cursor = std::move(page.nextCursor);

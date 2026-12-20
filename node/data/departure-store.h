@@ -110,6 +110,10 @@ private:
   std::optional<Publication> publication;
   bool running = false, ownersStopped = false, partnersClosed = false, partnersSettled = false;
 
+  std::set<std::pair<std::string, uint32_t>> failed;
+  std::exception_ptr firstFailure;
+  void ownerFailed(const Shard&, std::exception_ptr) override;
+  bool skipped(const Shard& shard) const { return failed.contains({shard.namespaceId, shard.number}); }
   void closeOwners();
   kj::Promise<void> freeze(bool durable);
   kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest);
@@ -151,6 +155,7 @@ public:
   kj::Promise<void> run(StopPlan, DepartureAuthority&, DepartureWork);
   kj::Promise<void> authorizePublication(TermRecord);
   bool superseded(const TermRecord&) const;
+  void ownerFailed(const Shard&, std::exception_ptr);
 
 private:
   VoluntaryDepartureController& local;

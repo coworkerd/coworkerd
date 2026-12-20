@@ -65,7 +65,8 @@ struct Bucket final: kj::HttpService {
     };
     if (path.find("list-type=2") != path.npos) {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
-      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId) : termsPrefix(shard);
+      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId)
+          : termsPrefix({shard.namespaceId, path.find("shards%2F1%2F") != path.npos ? 1u : 0u});
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (const auto& [name, bytes]: files) {
         if (!name.starts_with(prefix)) continue;
@@ -524,6 +525,46 @@ void writerFence(Fence fence) {
   }
 }
 
+// The failed shard sorts before the healthy one. An incomplete drain
+// must still report failure, even after the second end has landed.
+void independentRelease() {
+  for (bool damaged: {true, false}) {
+    Fixture f;
+    auto good = open;
+    good.shard.number = 1;
+    auto name = key(TermKey{good.shard, good.number, TermKey::TERM});
+    auto end = key(TermKey{good.shard, good.number, TermKey::END});
+    f.bucket.files[name] = encodeTerm(good, FORMAT);
+    if (damaged) f.bucket.files[key(TermKey{shard, 2, TermKey::TERM})] = "gap";
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    auto work = f.work(false);
+    work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+      DepartureInventory inventory;
+      inventory.owned = {open, good};
+      co_return inventory;
+    };
+    work.stopConfirming = [](const TermRecord&) {};
+    work.handover = [](TermRecord term) -> kj::Promise<Handover> {
+      KJ_REQUIRE(term != open, "publication failed");
+      return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{Handover::Page{0, {}}};
+      }, {}, {}};
+    };
+    work.hints = {};
+    work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+      return kj::Promise<void>(kj::READY_NOW);
+    };
+    NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
+    f.rejection(io.run({self, StopReason::MAINTENANCE, {}, {}}),
+        damaged ? "damaged shard history" : "publication failed");
+    KJ_REQUIRE(!f.bucket.files.contains(releaseKey) && f.bucket.files.contains(end) &&
+        f.bucket.files.at(end) == encodeEnd({good.shard, good.number, self, EndMark::RELEASED}, FORMAT),
+        "a failed shard blocked its healthy neighbor");
+  }
+}
+
 void maintenance() {
   Fixture f;
   auto disk = f.scratch.load();
@@ -656,6 +697,7 @@ int main(int argc, char** argv) try {
   if (selected == "publication") publication();
   else if (selected == "dispatched") dispatchedDeparture();
   else if (selected == "proposed") proposedDeparture();
+  else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();

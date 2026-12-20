@@ -707,7 +707,7 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   auto captured = openings;
   auto session = departure.lock();
   KJ_REQUIRE(bool(session), "departure ended before inventory");
-  for (auto& [key, held]: captured) {
+  for (auto& [key, held]: captured) try {
     KJ_REQUIRE(held->winner.owner == local && held->draining && held->pending.empty() &&
         openings.at(key) == held && peers.ready(local), "unsettled departure opening");
     if (!session->superseded(held->winner)) {
@@ -728,6 +728,8 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
     } else {
       KJ_REQUIRE(held->owners.empty(), "unsettled displaced owner");
     }
+  } catch (const kj::Exception&) {
+    session->ownerFailed(held->winner.shard, std::current_exception());
   }
   auto result = co_await port.departureInventory(local);
   KJ_REQUIRE(openings == captured, "ownership changed during departure");
