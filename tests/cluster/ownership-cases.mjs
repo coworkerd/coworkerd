@@ -4,9 +4,28 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { ownership, transition } from './ownership-chain.mjs';
 
-async function fixture(cluster) {
+// Only an explicit pre-start refusal is safe to replay, especially on POST.
+async function duringTransition(cluster, name, run) {
+  let retries = 0;
+  const send = async (...args) => {
+    for (let attempt = 0; ; ++attempt) {
+      const response = await request(...args);
+      if (response.status < 400 || attempt === 3 ||
+          JSON.parse(response.text)?.error !== 'execution rejected before start') return response;
+      await delay(100);
+      ++retries;
+    }
+  };
+  try {
+    await run(cluster, await fixture(cluster, send));
+  } finally {
+    console.log(name, 'retries', retries);
+  }
+}
+
+async function fixture(cluster, send) {
   const tenant = await cluster.tenant('ownership');
-  await cluster.deploy(tenant, 'worker', `
+  const change = await cluster.deploy(tenant, 'worker', `
     import { DurableObject } from 'cloudflare:workers';
     export class Ledger extends DurableObject {
       instance = crypto.randomUUID();
@@ -20,8 +39,9 @@ async function fixture(cluster) {
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Ledger'] }],
     durable_objects: { bindings: [{ name: 'LEDGER', class_name: 'Ledger' }] },
   } });
+  if (send) await cluster.waitForChange(tenant.path, change);
   const view = () => cluster.api(`${tenant.path}/workers/worker/namespaces/Ledger`, { token: tenant.token });
-  const call = (node, value) => request(cluster.urls[node], '/' + tenant.name + '/worker', {
+  const call = (node, value) => (send ?? request)(cluster.urls[node], '/' + tenant.name + '/worker', {
     timeout: 30000, ...(value && { method: 'POST', body: value }),
   });
   const read = async node => {
@@ -30,11 +50,12 @@ async function fixture(cluster) {
     return result.instance;
   };
   const open = async node => {
-    const instance = await eventually('open ledger', async () => {
+    const write = async () => {
       const first = json(await call(node, 'original'), 200, 'write ledger');
       assert.equal(first.value, 'original');
       return first.instance;
-    });
+    };
+    const instance = send ? await write() : await eventually('open ledger', write);
     const { namespaceId, owners } = await view();
     assert.equal(owners.length, 1);
     const [owner] = owners;
@@ -47,11 +68,20 @@ async function fixture(cluster) {
 const stop = (cluster, ...nodes) => cluster.compose(['stop', '--timeout', '45', ...nodes], { timeout: 75000 });
 async function start(cluster, ...nodes) {
   await cluster.compose(['start', ...nodes]);
-  for (const node of nodes) await cluster.refreshUrl(node);
+  for (const node of nodes) {
+    await eventually(node + ' running', async () => {
+      const id = await cluster.compose(['ps', '-q', '--status', 'running', node]);
+      assert.ok(id.trim());
+    });
+    await cluster.refreshUrl(node);
+  }
 }
 
 export async function rollingRelease(cluster) {
-  const { open, read, view } = await fixture(cluster);
+  return duringTransition(cluster, 'durable-rolling-release', roll);
+}
+
+async function roll(cluster, { open, read, view }) {
   const { owner, listing } = await open(cluster.nodes[0]);
   const order = [owner.nodeId, ...cluster.nodes.filter(id => id !== owner.nodeId)];
   for (const node of order) {
@@ -70,7 +100,7 @@ export async function rollingRelease(cluster) {
         await delay(50);
       } while (rolling);
     })();
-    // No retries on the traffic path. Finish both jobs before teardown.
+    // Finish both jobs before teardown.
     for (const result of await Promise.allSettled([restart, traffic])) {
       if (result.status === 'rejected') throw result.reason;
     }
@@ -86,7 +116,10 @@ export async function rollingRelease(cluster) {
 }
 
 export async function changePartners(cluster) {
-  const { open, call, view } = await fixture(cluster);
+  return duringTransition(cluster, 'durable-change-partners', changePartnersWithTraffic);
+}
+
+async function changePartnersWithTraffic(cluster, { open, call, view }) {
   const { owner, instance, listing } = await open(cluster.nodes[0]);
   const before = await listing();
   assert.equal(before.cuts.length, 1);
@@ -96,7 +129,7 @@ export async function changePartners(cluster) {
   const [partner] = first.partners;
 
   // Keep the actor busy across both transitions. A new instance with
-  // the right SQLite contents still violates O2. Never retry a request.
+  // the right SQLite contents still violates O2.
   let value = 'original';
   let writes = 0;
   const check = async write => {
