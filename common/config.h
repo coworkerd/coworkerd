@@ -97,9 +97,10 @@ struct ProcessPoolConfig {
   void validate() const;
 };
 
-// With the object store's membership, livenessGraceMs must exceed heartbeatIntervalMs by more than this: the
-// expiry check (100 ms), the ownership watcher (50 ms) and the store's whole-second Date (1,000 ms).
-constexpr uint32_t LIVENESS_GRACE_MARGIN_MS = 1150;
+// Allow one whole second for the heartbeat timestamp read by other nodes and one for
+// the response Date that advances the owner's lease clock, plus the expiry check (100 ms)
+// and the ownership watcher (50 ms).
+constexpr uint32_t LIVENESS_GRACE_MARGIN_MS = 2150;
 
 struct MembershipConfig {
   // file or objectStore; ServerConfig::load makes it objectStore when the file has the storage block and names none.

@@ -81,7 +81,7 @@ export default {
   name: 'owner-lookup',
   options: {
     nodeComposeResources: { cpus: 2 },
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
     composeOverlay: fileURLToPath(new URL('./takeover-store.yml', import.meta.url)),
     configureNode: node => ({
       ...(node === reader && { durableObjects: { processes: 0 } }),

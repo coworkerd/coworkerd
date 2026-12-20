@@ -185,7 +185,7 @@ function defaultSuites() {
   return [
     // The generation check stops and restarts a member under short membership timeouts.
     { selected: [['membership-generation', membershipGeneration]], options: {
-      membership: { ttlSeconds: 8, heartbeatIntervalMs: 1000, livenessGraceMs: 2500,
+      membership: { ttlSeconds: 8, heartbeatIntervalMs: 1000, livenessGraceMs: 3500,
         listIntervalMs: 200, startupTimeoutMs: 3000, createSettleMs: 0 },
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       nodeComposeResources: { cpus: 2 },
@@ -530,14 +530,14 @@ function defaultSuites() {
     // Address discovery needs published peer ports and an empty cluster address list at startup.
     { selected: [['control-plane-addresses', controlPlaneAddresses]], options: {
       publishPeerPorts: true,
-      membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 1000 },
+      membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 1000 },
       configureNode: configureControlPlaneAddresses,
     } },
     // The summary test restricts the control plane to trial loads through a proxy.
     { selected: [['node-state-summary', nodeStateSummary]], options: {
       trialOnlyProxy: true,
-      membership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 2500, listIntervalMs: 1000 },
-      apiserverMembership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 2500 },
+      membership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 1000 },
+      apiserverMembership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 3500 },
       configureNode: configureNodeStateSummary,
     } },
     // The hook reuses an invocation ID to check the replacement dispatch slot and its lease.

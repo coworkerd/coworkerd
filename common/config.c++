@@ -18,10 +18,8 @@ namespace coworkerd {
 namespace rpc = v1::rpc;
 namespace fs = std::filesystem;
 
-// A node stops confirming its Durable Object writes when its own lease ends, at the latest one heartbeat interval after
-// the TTL (a heartbeat in flight). The others must wait longer than that before they take its shards: the interval, the
-// expiry check (100 ms), the ownership watcher (50 ms) and the store's whole-second Date (1,000 ms). Nodes only: the
-// control plane holds no lease (it reads the TTL and the grace to judge the members).
+// Other nodes must wait out an in-flight heartbeat and the lease clock margin before taking a shard.
+// The control plane uses the TTL and grace to judge members but holds no lease itself.
 void checkNodeLeaseMargin(const MembershipConfig& m) {
   if (m.backend != "objectStore") return;
   if (uint64_t(m.livenessGraceMs) <= uint64_t(m.heartbeatIntervalMs) + LIVENESS_GRACE_MARGIN_MS) {
@@ -440,7 +438,10 @@ ServerConfig ServerConfig::load(const fs::path& path) {
       KJ_REQUIRE(m.ttlSeconds >= 2 && m.ttlSeconds <= 86400, "membership.ttlSeconds must be 2 to 86400");
       KJ_REQUIRE(m.heartbeatIntervalMs > 0 && uint64_t(m.heartbeatIntervalMs) * 2 < uint64_t(m.ttlSeconds) * 1000,
           "membership.heartbeatIntervalMs must be positive and less than half of ttlSeconds");
-      KJ_REQUIRE(m.livenessGraceMs >= m.heartbeatIntervalMs, "membership.livenessGraceMs must be at least heartbeatIntervalMs");
+      KJ_REQUIRE(m.livenessGraceMs >= m.heartbeatIntervalMs,
+          "membership.livenessGraceMs must be at least heartbeatIntervalMs",
+          kj::str("the smallest livenessGraceMs for a node with this interval is ",
+              uint64_t(m.heartbeatIntervalMs) + LIVENESS_GRACE_MARGIN_MS + 1));
       KJ_REQUIRE(m.listIntervalMs > 0, "membership.listIntervalMs must be positive");
       KJ_REQUIRE(m.clockSkewToleranceMs > 0, "membership.clockSkewToleranceMs must be positive");
       KJ_REQUIRE(m.createSettleMs <= 60000, "membership.createSettleMs must be at most 60000");

@@ -6728,7 +6728,7 @@ export const durableGatedCases = {
   // The slow holder needs a recovery relay between the nodes.
   'durable-slow-holder': {
     test: durableSlowHolder, delayRecoveryPeers: true,
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
   },
   // Recovery rotates a child, cuts its durable channel and kills the successor node.
   'durable-threaded-rotation-recovery': { test: durableRotationRecovery, nodes: ['node-1', 'node-2', 'node-3'] },
@@ -6742,7 +6742,7 @@ export const durableGatedCases = {
     publishPeerPorts: true, controlDurableLifecycle: true, holdPeerAcks: false,
     // Keep a third node for ingress and leave exactly one eligible owner after either kill.
     configureNode: node => node === 'node-3' ? { durableObjects: { processes: 0 } } : {},
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
   },
   // Admission fills a three-home pool while peer acknowledgements are on hold.
   'durable-threaded-database-admission': {
@@ -6912,7 +6912,7 @@ export const durableGatedCases = {
   'durable-threaded-takeover': { test: durableTakeover, nodes: ['node-1', 'node-2', 'node-3'] },
   'durable-platform-definition': {
     test: threadedPlatformDefinition, nodes: ['node-1', 'node-2', 'node-3'], controlDurableLifecycle: true,
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
     platformFixture: node => ['platform-first/object', 'platform-second/object'].flatMap(worker => [
       // Each node deliberately forwards a different class name for the same namespace.
       ...['Record', 'Probe'].map(bindingClass => ({ worker, bindingClass, className: `PlatformStore${node.at(-1)}` })),
@@ -6922,12 +6922,12 @@ export const durableGatedCases = {
   // Both fence tests hold peer acknowledgements and pause the owner to force a takeover.
   'durable-threaded-fence': {
     test: durableThreadedFence, nodes: ['node-1', 'node-2', 'node-3'],
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
     confirmTimeoutMs: 25000,
   },
   'durable-threaded-alarm-fence': {
     test: threadedAlarmTakeover, weight: 2, nodes: ['node-1', 'node-2', 'node-3'],
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
     confirmTimeoutMs: 25000,
   },
   // Migration needs a dedicated version drain timeout on all three nodes.
@@ -6937,7 +6937,7 @@ export const durableGatedCases = {
   // The hibernation test pauses a node under short membership timeouts.
   'durable-threaded-hibernation': {
     test: threadedSocketHibernation, nodes: ['node-1', 'node-2', 'node-3'],
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
   },
   // The frame check reduces the entire node's socket frame budget to eight bytes.
   'durable-threaded-socket-frame-budget': {

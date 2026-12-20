@@ -11,7 +11,7 @@ import { checkPartitionHistory } from './partition-history.mjs';
 import { peerLink, peerLinkOptions } from './peer-link.mjs';
 
 const pair = ['node-1', 'node-2'];
-const membership = { ttlSeconds: 4, heartbeatIntervalMs: 500, livenessGraceMs: 2500, listIntervalMs: 200 };
+const membership = { ttlSeconds: 4, heartbeatIntervalMs: 500, livenessGraceMs: 3000, listIntervalMs: 200 };
 const windowMs = 1000 * membership.ttlSeconds + membership.livenessGraceMs;
 const source = `import { DurableObject } from 'cloudflare:workers';
 export class Root extends DurableObject {

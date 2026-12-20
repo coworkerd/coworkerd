@@ -15,7 +15,7 @@ import { ownership, transition } from './ownership-chain.mjs';
 
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 
-export const shortLeaseMembership = { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 };
+export const shortLeaseMembership = { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 };
 // Node defaults: docs/guide/install.md.
 const defaultMembership = { ttlSeconds: 15, livenessGraceMs: 10000 };
 
