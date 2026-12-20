@@ -192,7 +192,7 @@ function defaultSuites() {
     } },
     // The session loss test kills the process serving the in-flight calls.
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
-    // Keep the owner kill last. Seven units keep the seven shards balanced after removing the SQL project.
+    // Keep the owner kill last. Seven units keep the shards balanced after removing the SQL project.
     { selected: Object.entries(regularCases), weight: 7 },
     // Admission needs a two-socket limit on the first node and a fixed descriptor budget.
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
