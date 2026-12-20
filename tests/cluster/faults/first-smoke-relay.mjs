@@ -47,13 +47,13 @@ function inspect(stream, accept) {
 }
 
 // Inspect the number token before rounding can turn a different format
-// into 1. Equivalent spellings such as 1.0 and 10e-1 still name version 1.
+// into 2. Equivalent spellings such as 2.0 and 20e-1 still name version 2.
 function exactFormat(name, value, context) {
-  if (name !== 'format' || value !== 1) return value;
+  if (name !== 'format' || value !== 2) return value;
   const [mantissa, exponent = '0'] = context.source.toLowerCase().split('e');
   const [whole, fraction = ''] = mantissa.split('.');
   const digits = (whole + fraction).replace(/^0+/, '');
-  return /^10*$/.test(digits) && Number(exponent) === fraction.length + 1 - digits.length ? 1 : null;
+  return /^20*$/.test(digits) && Number(exponent) === fraction.length + 1 - digits.length ? 2 : null;
 }
 
 function decoded(bytes) {
@@ -80,14 +80,14 @@ function observeWrite(stream, event) {
   if (event.key === keys.marker) {
     // Check the setup writer's canonical bytes without recording the cluster id.
     inspect(stream, bytes => {
-      event.sharedMarker = /^\{"format":1,"clusterId":"[0-9a-f]{32}"\}$/.test(bytes.toString());
+      event.sharedMarker = /^\{"format":2,"clusterId":"[0-9a-f]{32}"\}$/.test(bytes.toString());
     });
     return;
   }
   if (!event.key.startsWith(keys.changes)) return;
   inspect(stream, bytes => {
     const value = decoded(bytes);
-    if (value?.format !== 1) return;
+    if (value?.format !== 2) return;
     // A single path-routed Worker claims no hostname and deletes no namespace.
     if (!Array.isArray(value.deletedNamespaces) || value.deletedNamespaces.length ||
         !Array.isArray(value.claimedHostnames) || value.claimedHostnames.length ||
