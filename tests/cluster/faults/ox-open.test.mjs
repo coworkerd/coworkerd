@@ -11,7 +11,7 @@ import { oxOpen, oxDrainPartner } from './ox-open.mjs';
 // case runs the native worker against an independently provisioned store.
 const database = { namespaceId: 'ns', objectId: 'object', number: 0 };
 const work = { database, requestId: 'one' };
-const bucket = { port: 1, name: 'ox-disposable', format: '1', clusterId: 'expected',
+const bucket = { port: 1, name: 'ox-disposable', format: '2', clusterId: 'expected',
   accessKey: 'fixture-only', secretKey: 'never-in-trace' };
 
 async function fixture(t, mode = 'open') {

@@ -61,7 +61,9 @@ test('node grants cover tenant reads and exclude credentials and desired state w
   const policy = section('Tenant storage permissions in 0.7');
   const grants = {};
   const rows = table(policy, '| Object or prefix | Node access | Purpose |');
-  assert.equal(policy.split('\n').filter(line => line.includes('|')).length, rows.length + 2);
+  const probes = table(policy, '| Identity | Temporary keys | What the check establishes |');
+  assert.deepEqual(probes.map(([identity]) => identity), ['Deploy', 'Node', 'Node']);
+  assert.equal(policy.split('\n').filter(line => line.includes('|')).length, rows.length + probes.length + 4);
   for (const [paths, access] of rows) {
     for (const path of paths.split(', ')) {
       const name = path.match(/^`([^`]+)`$/);
@@ -126,10 +128,11 @@ test('the export warns about a failed request above the unsigned 64-bit limit', 
 
 test('tenant reads recheck the deletion mark after listing revisions', () => {
   const state = section('Tenant state and routes in 0.7');
-  const steps = state.split('\n').filter(line => /^\d+\. /.test(line));
+  const steps = state.replace(/\n {3}/g, ' ').split('\n').filter(line => /^\d+\. /.test(line));
   assert.equal(steps.length, 3);
   assert.match(steps[0], /^1\. Verify the registration `tenant-ids\/acme` and check for `tenant-ids\/acme\.deleted`\./);
-  assert.match(steps[1], /^2\. Read the candidate revision .*then list later names to the end\./);
+  assert.equal(steps[1], '2. List `tenants/acme/manifest/` to the end. Read the highest ten-digit revision, then ' +
+    'list later names. Follow any higher revision and repeat until none is newer.');
   assert.match(steps[2], /^3\. Check `tenant-ids\/acme\.deleted` again after the final listing\./);
   assert.match(prose(usage), /Export before deleting a tenant\./);
 });

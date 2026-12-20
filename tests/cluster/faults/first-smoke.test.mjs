@@ -58,11 +58,11 @@ const writer = '0123456789abcdef';
 const sequence = '9007199254740993';
 const keyId = 'a'.repeat(16);
 const source = 'export default { fetch() { return new Response("smoke/hello@v1"); } };\n';
-const directory = JSON.stringify({ format: 1, directory: { modules: [
+const directory = JSON.stringify({ format: 2, directory: { modules: [
   { bytes: Buffer.byteLength(source), name: 'index.js', sha256: hash(source), type: 'esm' },
 ] } });
 const definition = JSON.stringify({
-  format: 1, workerId: 'smoke/hello', versionId: 'v1', compatibilityDate: '2026-10-01', compatibilityFlags: [],
+  format: 2, workerId: 'smoke/hello', versionId: 'v1', compatibilityDate: '2026-10-01', compatibilityFlags: [],
   mainModule: 'index.js', package: hash(directory), bindings: [], variables: [], assets: false,
   assetsNotFoundHandling: '', assetsRunWorkerFirst: false, assetsRunWorkerFirstRules: [], secrets: [],
   durableObjects: [], declaredClasses: [], deletedClasses: [], renamedClasses: [], subrequestLimit: null,
@@ -73,10 +73,10 @@ const content = new Map([
   [keys.modules + hash(source), source],
 ]);
 const code = [...content.keys()];
-const registration = tenantId => JSON.stringify({ format: 1, tenantId, createdAtUnixMs: 10 });
+const registration = tenantId => JSON.stringify({ format: 2, tenantId, createdAtUnixMs: 10 });
 const presented = 'cwk_smoke_' + keyId + '_' + '0'.repeat(64);
 const credential = JSON.stringify({
-  format: 1, tenantId: 'smoke', keyId, scope: 'tenant:smoke', secretHash: hash('0'.repeat(64)),
+  format: 2, tenantId: 'smoke', keyId, scope: 'tenant:smoke', secretHash: hash('0'.repeat(64)),
   description: '', createdAtUnixMs: 10, expiresAtUnixMs: 0,
 });
 
@@ -89,7 +89,7 @@ function manifest(revision, tenantId = 'smoke') {
     routes: [{ host: '*', pathPrefix: '/smoke/hello' }], secrets: {}, namespaces: {},
   };
   return JSON.stringify({
-    format: 1, tenantId, revision, writer, computation: hash(tenantId + revision).slice(0, 32),
+    format: 2, tenantId, revision, writer, computation: hash(tenantId + revision).slice(0, 32),
     generation: revision, createdAtUnixMs: 10, updatedAtUnixMs: 15, status: 'active', note: null,
     quotas: {
       workers: '100', versionsPerWorker: '50', packageBytes: '167772160', assetFiles: '20000',
@@ -228,7 +228,7 @@ async function exercise(t, fault) {
     await read(keys.manifest(revision));
     await confirm(read, revision);
   }
-  await create(init, keys.marker, JSON.stringify({ format: 1, clusterId: 'a'.repeat(32) }));
+  await create(init, keys.marker, JSON.stringify({ format: 2, clusterId: 'a'.repeat(32) }));
   await create(init, keys.system, registration('default'));
   await create(init, keys.manifest('1', 'default'), manifest('1', 'default'));
   const port = await listen(t, createServer(async (req, res) => {
@@ -279,11 +279,11 @@ async function exercise(t, fault) {
         await api(key);
         if (!objects.has(key)) await api(key, bytes);
       }
-      const entry = { format: 1, revisions: { smoke: '2' }, deletedNamespaces: [], claimedHostnames: [] };
+      const entry = { format: 2, revisions: { smoke: '2' }, deletedNamespaces: [], claimedHostnames: [] };
       if (fault === 'wrong-change') entry.revisions.smoke = '1';
       if (fault === 'no-deletions') delete entry.deletedNamespaces;
       if (fault === 'no-claims') delete entry.claimedHostnames;
-      const rounded = body => body.replace('"format":1', '"format":1.00000000000000001');
+      const rounded = body => body.replace('"format":2', '"format":2.00000000000000001');
       const change = JSON.stringify(entry);
       await create(api, position, fault === 'rounded-change' ? rounded(change) : change);
       if (fault === 'partial') return res.writeHead(503).end('{}');
@@ -536,6 +536,27 @@ test('an absent revision may retry identical bytes only after checking both atte
   assert.throws(() => check(events.map(e => e === attempts[1] ? { ...e, digest: hash('new') } : e)),
     /changed create bytes/);
   assert.throws(() => check(events.filter(e => e !== attempts[1])), /unresolved create/);
+});
+
+test('the relay requires a canonical format 2 marker and an exact format 2 change', async t => {
+  const port = await listen(t, createServer(async (req, res) => {
+    await text(req);
+    res.end();
+  }));
+  const { relay, snapshot } = observer();
+  const proxy = await listen(t, relay('api', '127.0.0.1', port));
+  async function put(key, body) {
+    const response = await fetch('http://127.0.0.1:' + proxy + '/coworkerd/' + key, { method: 'PUT', body });
+    await response.text();
+    return snapshot().events.at(-1);
+  }
+  for (const token of ['1', '2', '3', '2.0', '20e-1', '2.00000000000000001', '"2"']) {
+    const marker = await put(keys.marker, `{"format":${token},"clusterId":"${'a'.repeat(32)}"}`);
+    assert.equal(marker.sharedMarker, token === '2', token);
+    const change = await put(keys.position(writer, sequence),
+      `{"format":${token},"revisions":{"smoke":"2"},"deletedNamespaces":[],"claimedHostnames":[]}`);
+    assert.equal(change.revision, ['2', '2.0', '20e-1'].includes(token) ? '2' : undefined, token);
+  }
 });
 
 test('the relay checks the actual change body before accepting the returned revision', async t => {
