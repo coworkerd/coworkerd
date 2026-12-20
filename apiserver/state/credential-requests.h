@@ -65,7 +65,8 @@ public:
             described = true;
           } else if (name == "expiresAtUnixMs" && !expiry && value.isNumber()) {
             auto requested = state::exactInteger(numbers(value));
-            if (!requested || *requested <= now) co_return invalid();
+            // Expiry is a JSON number in both the record and the API.
+            if (!requested || *requested <= now || *requested > 9007199254740991ull) co_return invalid();
             expiry = *requested;
           } else {
             co_return invalid();

@@ -110,7 +110,7 @@ The services: `secrets` and `init` run at every start and exit, `storage` is the
 | Credential | Used by |
 | --- | --- |
 | The object store identity `deploy` | The control plane and `tool`: it reads, writes and lists the whole bucket, as the store's administrator (`init` creates the bucket with it) |
-| An object store identity `node-<nodeId>` for every node | That node: it reads what a node reads -- every node's `nodes/` prefix among it, where the Durable Object log's segments are -- and writes only its own `members/<nodeId>/` and `nodes/<nodeId>/` and the objects' own prefixes (section 4, "Object storage identities") |
+| An object store identity `node-<nodeId>` for every node | That node: it reads what a node reads -- including usage reports under `nodes/` -- and writes only its own `members/<nodeId>/` and `nodes/<nodeId>/` and the objects' own prefixes (section 4, "Object storage identities") |
 | The **secrets key** `secrets-key.json` | The control plane seals secrets' values with it before they are stored, and every node opens them with it |
 | The **cluster key** | The nodes sign their peer connections with it (section 12) |
 | The **management token** (unless `COWORKERD_MANAGEMENT_TOKEN` is set) | The control plane, the operations tool and operators calling a node's management endpoints (section 8); nodes sign their own sessions with the cluster key |
@@ -495,7 +495,20 @@ Read and list `members/` and `nodes/` across nodes. Restrict writes there to `me
 and `nodes/<nodeId>/`, including deletion of the node's own expired usage. Keep the final slash
 so `node-1` cannot write for `node-10`. The flat control-plane advertisement
 `members/control-plane-<id>` is outside those write grants. The name `members/tool-<id>` is
-reserved. Tools publish no such record in 0.7.1.
+reserved for feature registration.
+
+For bucket format 2, check these grants on a fresh bucket before starting the nodes.
+
+| Identity | Temporary keys | What the check establishes |
+| --- | --- | --- |
+| Deploy | `check/storage-<time>-<pid>/` | The storage check can create, read, list and remove its own test objects. |
+| Node | `members/<node>/probe/check-<time>-<pid>` | The node can write and remove a membership object before it joins. |
+| Node | `nodes/<node>/probe/<run>-<round>` | The policy check writes round 0. The startup measurement uses the same prefix outside the membership listing. |
+
+Use 16 lowercase hexadecimal digits for the Unix millisecond time and 12 for the random run id.
+The process id and round are unpadded decimal numbers. Keep the node's write and delete
+permissions for `nodes/<node>/durable-usage`, `nodes/<node>/usage-rows/` and
+`nodes/<node>/usage-retention/`. Other nodes can read these reports and list their prefixes.
 
 **Check the effective policy before admitting nodes.** Use a disposable target with the same
 policies. Run `coworkerd check storage` with the deploy and node identities and
@@ -894,10 +907,12 @@ If a build lacks that diagnostic, use the table below to plan exports.
 | 744 | 744 |
 | 745 | 744 |
 
-Under `nodes/<node id>/`, `usage/<hour>` holds older totals, `usage-proof/<tenant id>/<hour>`
-records evidence for them and `usage-rows/<tenant id>/<hour>/<revision>` holds replacements.
-Each replacement is an absolute count. Use the API to reconcile them. Adding revisions together
-or adding a replacement to that tenant's earlier total will double-count usage.
+A node writes one absolute count per tenant and UTC hour at
+`nodes/<node>/usage-rows/<tenant>/<hour>/<revision>`. For example, the third flush for
+tenant `acme` in the hour starting at noon UTC on 1 May 2026 can create
+`nodes/node-1/usage-rows/acme/2026-05-01T12/0000000003`. Only the highest revision
+counts. Adding the revisions double-counts earlier requests. Use the usage API to sum
+the latest counts across nodes.
 
 Each node subtracts the effective period from the current time and rounds down to the UTC hour.
 At 12:30 UTC on 1 June with 744 hours, the configured cutoff is 12:00 UTC on 1 May.
@@ -1235,11 +1250,11 @@ Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-
 
 ### Tenant state and routes in 0.7
 
-Check a tenant in this order, even when `tenants/acme/current` names a revision.
+Check a tenant in this order.
 
 1. Verify the registration `tenant-ids/acme` and check for `tenant-ids/acme.deleted`.
-2. Read the candidate revision under `tenants/acme/manifest/`, then list later names to the end.
-   Follow any higher revision and repeat. Without a usable hint, list the whole manifest directory.
+2. List `tenants/acme/manifest/` to the end. Read the highest ten-digit revision, then
+   list later names. Follow any higher revision and repeat until none is newer.
 3. Check `tenant-ids/acme.deleted` again after the final listing. The mark overrides every
    revision, including a delayed write that appeared after deletion. A `deleting` revision
    already stops service before the permanent mark exists.

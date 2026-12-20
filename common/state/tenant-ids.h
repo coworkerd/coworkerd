@@ -88,7 +88,7 @@ public:
   virtual kj::Promise<bool> initialManifest(std::string tenantId, InitialState) = 0;
   // True for our bytes, false for another writer's, nullopt for absence.
   virtual kj::Promise<std::optional<bool>> readInitialManifest(std::string tenantId) = 0;
-  // Only after confirmation. Complete claims, current and the change entry.
+  // Only after confirmation. Complete claims and the change entry.
   virtual kj::Promise<void> publish(ManifestKey) = 0;
   // Commit markTenantDeleting against the latest revision. Recompute on
   // contention. Only return once deletion is effective.

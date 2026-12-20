@@ -29,7 +29,7 @@ kj::Promise<std::optional<StoredManifest>> fact(TenantStorage& storage, const st
 }
 
 // A request lists only this sequence. Continue through empty pages and
-// ignore current and names that do not belong to this manifest directory.
+// ignore names that do not belong to this manifest directory.
 template <typename Visit>
 kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint64_t after, Visit visit) {
   ListingProgress progress;
@@ -41,8 +41,8 @@ kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint6
       auto parsed = parseKey(object.key);
       if (!parsed) continue;
       auto key = std::get_if<ManifestKey>(&*parsed);
-      if (key && key->tenantId == id && key->revision && *key->revision > after &&
-          !visit(*key->revision)) co_return;
+      if (key && key->tenantId == id && key->revision > after &&
+          !visit(key->revision)) co_return;
     }
     cursor = std::move(page.nextToken);
   } while (!cursor.empty());
@@ -52,22 +52,13 @@ bool oversized(const kj::Exception& error) {
   return error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) != kj::none;
 }
 
-kj::Promise<std::optional<uint64_t>> readHint(TenantStorage& storage, const std::string& id) {
-  try {
-    co_return co_await storage.current(id);
-  } catch (const kj::Exception& error) {
-    if (!oversized(error)) throw;
-    co_return std::nullopt;
-  }
-}
-
 struct Head {
   bool deleted;
   std::optional<StoredManifest> revision;
 };
 
-kj::Promise<Head> latest(TenantStorage& storage, const std::string& id, std::optional<uint64_t> hint) {
-  uint64_t after = hint.value_or(0);
+kj::Promise<Head> latest(TenantStorage& storage, const std::string& id) {
+  uint64_t after = 0;
   for (;;) {
     std::optional<StoredManifest> head;
     std::optional<kj::Exception> sizeError;
@@ -78,24 +69,20 @@ kj::Promise<Head> latest(TenantStorage& storage, const std::string& id, std::opt
         if (!oversized(error)) throw;
         sizeError.emplace(error.clone());
       }
-      if (!head && !sizeError) {
-        if (after != hint) {
-          if (co_await storage.deleted(id)) co_return Head{true};
-          KJ_FAIL_REQUIRE("listed manifest disappeared");
-        }
-        after = 0;
-        hint.reset();
-      }
     }
     // A pruned position may have been recreated, even with oversized
     // bytes. Only the listing after this GET can establish its position.
+    // Pruning can remove the selected revision between LIST and GET.
+    // Relist from the start, but never retreat to a late, lower revision.
+    const bool missing = after && !head && !sizeError;
     uint64_t largest = after;
-    co_await revisions(storage, id, after, [&](uint64_t n) {
+    co_await revisions(storage, id, missing ? 0 : after, [&](uint64_t n) {
       largest = std::max(largest, n);
       return true;
     });
     if (largest == after) {
       if (co_await storage.deleted(id)) co_return Head{true};
+      KJ_REQUIRE(!missing, "listed manifest disappeared without a successor");
       if (sizeError) kj::throwFatalException(kj::mv(*sizeError));
       co_return Head{false, std::move(head)};
     }
@@ -524,7 +511,11 @@ kj::Promise<bool> prepareClaims(ClaimStore& store, const Manifest& base, Revisio
           if (last->tenantId != base.tenantId) failConflict("hostname taken");
           co_return false;  // Read the winning manifest and preserve its pair.
         }
-        KJ_REQUIRE(last->sequence != UINT64_MAX && last->number != claim.number, "invalid next claim");
+        if (last->sequence >= state::MAX_COUNTER) {
+          store.sequenceExhausted();
+          KJ_FAIL_REQUIRE("hostname sequence exhausted");
+        }
+        KJ_REQUIRE(last->number != claim.number, "invalid next claim");
         claim.sequence = last->sequence + 1;
       }
       pairs.at(claim.hostname).sequence = claim.sequence;
@@ -588,6 +579,7 @@ struct TenantStore::State {
   state::ChangeKey next;
   state::ManifestLimits limits;
   const state::ContentGraph& graph;
+  const std::string originalWriter = next.writer;
 
   // An edit, a §6.1 correction, a completed §9 purge or a §6.2 hostname repair.
   using Operation = std::variant<ConditionalEdit, std::set<std::string>, state::NamespaceRegistration, PairChange>;
@@ -596,23 +588,14 @@ struct TenantStore::State {
 
   kj::Promise<void> publish(const state::Manifest& manifest, state::Change& change, state::ChangeKey& position) {
     // Dispatch can confirm before its fork delivers the result. The
-    // publication still owns this position even if the hint has expired.
+    // publication still owns this position after a writer rotation.
     if (changes.locallyConfirmed(position)) co_return;
-    state::ManifestKey hint{manifest.tenantId, manifest.revision};
-    auto current = co_await readHint(storage, manifest.tenantId);
-    if (!current || !*current || *current > manifest.revision) {
-      auto head = co_await latest(storage, manifest.tenantId, current);
-      KJ_REQUIRE(!head.deleted && head.revision.has_value(), "tenant unavailable during publication");
-      hint.revision = head.revision->manifest.revision;
-    }
-    co_await storage.publishCurrent(hint);
+    co_await storage.checkWriter();
     // Bind the payload and its position together, only once the final
     // revision is known. A retry may find an even newer revision.
     if (!position.sequence) {
-      KJ_REQUIRE(next.sequence != 0, "writer sequence exhausted");
       change.revisions = {{manifest.tenantId, manifest.revision}};
-      position = next;
-      ++next.sequence;
+      position = state::takeChangePosition(next);
     }
     co_await state::appendChange(changes, position, change);
   }
@@ -642,7 +625,7 @@ kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
   auto& storage = state->storage;
   if (co_await storage.deleted(id)) co_return std::nullopt;
   if (!(co_await storage.registered(id))) co_return std::nullopt;
-  auto head = co_await latest(storage, id, co_await readHint(storage, id));
+  auto head = co_await latest(storage, id);
   if (!head.revision) co_return std::nullopt;
   co_return std::move(head.revision->manifest);
 }
@@ -660,7 +643,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
     bool retry = attempt.has_value();
     if (retry) {
       auto& m = attempt->revision.manifest;
-      KJ_REQUIRE(m.tenantId == id && m.writer == s.next.writer && attempt->changeKey.writer == s.next.writer &&
+      KJ_REQUIRE(m.tenantId == id && attempt->originalWriter == s.originalWriter &&
           m.revision && !attempt->bytes.empty(), "wrong publication context");
       if (attempt->confirmed) break;
       state::ManifestKey key{id, m.revision};
@@ -676,7 +659,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       }
     }
 
-    auto head = co_await latest(s.storage, id, co_await readHint(s.storage, id));
+    auto head = co_await latest(s.storage, id);
     KJ_REQUIRE(!head.deleted, "tenant deleted during read");
     state::Manifest base{};
     base.tenantId = id;
@@ -752,7 +735,18 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
             (co_await s.namespaces.deleted(completed.namespaceId)), "missing namespace deletion evidence");
       }
       auto& next = proposal.manifest;
-      KJ_REQUIRE(next.tenantId == id && base.revision != UINT64_MAX, "invalid tenant revision");
+      KJ_REQUIRE(next.tenantId == id, "invalid tenant revision");
+      // Reserve the tenant mark and enough room to mark and release
+      // every namespace, even if none has started closing yet.
+      uint64_t reserve = 0;
+      if (next.status != "deleting") {
+        reserve = 1 + 2 * next.databases.size();
+        for (const auto& [name, worker]: next.workers) reserve += 2 * worker.namespaces.size();
+      }
+      if (base.revision >= state::MAX_COUNTER || reserve >= state::MAX_COUNTER - base.revision) {
+        s.storage.exhaustedCounter = "tenant manifest revision exhausted";
+        KJ_FAIL_REQUIRE("tenant manifest revision exhausted");
+      }
       KJ_REQUIRE(base.status != "deleting" || next.status == "deleting", "cannot revive a deleting tenant");
       KJ_REQUIRE(proposal.change.deletedNamespaces.empty(), "namespace deletion belongs to the purge flow");
       if (!std::holds_alternative<PairChange>(operation) && !(co_await prepareClaims(s.claims, base, proposal)))
@@ -766,6 +760,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       next.writer = s.next.writer;
       next.computation = s.storage.randomComputation();
       prepared.emplace(Publication{std::move(proposal), {s.next.writer, 0}});
+      prepared->originalWriter = s.originalWriter;
     }
 
     auto& pending = retry ? *attempt : *prepared;

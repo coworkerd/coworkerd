@@ -18,7 +18,8 @@ inline std::optional<MemberFeatures> decodeNodeRegistration(
   if (!nodeIdName(expected.nodeId) || !expected.epoch || expected.instance.empty()) return {};
   capnp::MallocMessageBuilder message;
   auto root = message.initRoot<json::Json>();
-  if (!decodeRecordJson(bytes, root)) return {};
+  auto tokens = decodeRecordJson(bytes, root);
+  if (!tokens) return {};
   MemberFeatures member{expected.nodeId, {}, {}, MemberFeatures::NODE};
   bool id = false, instance = false, epoch = false, role = false, features = false;
   for (auto field: root.asReader().getObject()) {
@@ -40,7 +41,13 @@ inline std::optional<MemberFeatures> decodeNodeRegistration(
       }
       continue;
     }
-    if (name != "nodeId" && name != "instance" && name != "epoch" &&
+    if (name == "epoch") {
+      if (epoch || !value.isNumber() || expected.epoch > MAX_COUNTER ||
+          exactInteger((*tokens)(value)) != expected.epoch) return {};
+      epoch = true;
+      continue;
+    }
+    if (name != "nodeId" && name != "instance" &&
         name != "role" && name != "clusterId") continue;
     if (!value.isString()) return {};
     auto text = value.getString();
@@ -51,9 +58,6 @@ inline std::optional<MemberFeatures> decodeNodeRegistration(
     } else if (name == "instance") {
       if (instance || token != expected.instance) return {};
       instance = true;
-    } else if (name == "epoch") {
-      if (epoch || token != std::to_string(expected.epoch)) return {};
-      epoch = true;
     } else if (name == "role") {
       if (role || token != "node") return {};
       role = true;

@@ -158,8 +158,8 @@ struct DurableShards::Registered final: Routes {
         {self.nodeId, instance, self.nodeEpoch}, node->retirements, leased,
         [node, self] { node->ended(self.nodeEpoch); });
     auto departure = std::make_shared<data::DepartureSession>(
-        objects, format, *node->routes->departure, *retirement);
-    data::StopPlan plan{self, data::StopReason::MAINTENANCE, {}, {}, {}};
+        *node->routes->departure, *retirement);
+    data::StopPlan plan{self, data::StopReason::MAINTENANCE, {}, {}};
     for (auto& [id, member]: service.membership.members) {
       if (id != self.nodeId && member.durableProcesses) {
         if (auto peer = node->port.dataPeer(id)) plan.ownersToNotify.push_back({id, peer->epoch});

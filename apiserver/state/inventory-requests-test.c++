@@ -11,7 +11,6 @@ struct Reports {
   void reportMissing(std::string, std::string, std::string, CodeKey) { KJ_UNREACHABLE; }
   void reportDeleted(std::string, std::string) { KJ_UNREACHABLE; }
   void reportUnreferenced(CodeKey, uint64_t) { KJ_UNREACHABLE; }
-  void unprovenUsage(const HourlyUsageKey&, const std::string&) { KJ_UNREACHABLE; }
 };
 }  // namespace
 

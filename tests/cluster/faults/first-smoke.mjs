@@ -112,7 +112,9 @@ function checkScope(events, keyId) {
         assert.ok(['GET', 'HEAD', 'LIST'].includes(method), 'system tenant write ' + access);
       }
     }
-    const usage = /^nodes\/[^/]+\/usage-(?:proof|rows)\/(.*)$/.exec(key);
+    assert.doesNotMatch(key, /^tenants\/[^/]+\/current$|^nodes\/[^/]+\/usage(?:-proof)?\//,
+      'obsolete storage access ' + access);
+    const usage = /^nodes\/[^/]+\/usage-rows\/(.*)$/.exec(key);
     // Retention can list a node's directory. A named row must belong to this project.
     if (usage && (usage[1] || method !== 'LIST')) {
       assert.match(usage[1], /^(smoke|default)\//, 'unrelated tenant usage ' + access);
@@ -251,12 +253,10 @@ export function checkPublication(events, keyId, { writer, sequence, revision }) 
   const manifest = keys.manifest(revision);
   const position = keys.position(writer, sequence);
   const commit = created(inside, 'api', manifest, trial.end, revision);
-  const current = requireEvent(inside, 'api', 'PUT', keys.current);
-  assert.ok(commit.end < current.start, 'hint before verified commit');
-  const checks = inside.filter(e => commit.end < e.start && e.end < current.start);
+  const change = created(inside, 'api', position, commit.end);
+  const checks = inside.filter(e => commit.end < e.start && e.end < change.start);
   for (const key of code) recheck(checks, key);
-  const change = created(inside, 'api', position, current.end);
-  assert.ok(current.revision === revision && change.revision === revision, 'unrelated published revision');
+  assert.equal(change.revision, revision, 'unrelated published revision');
   return { manifest, position, code, request };
 }
 

@@ -1,6 +1,7 @@
 #include "object-state.h"
 #include "state/deployment-status.h"
 #include "state/keys.h"
+#include "state/number-tokens.h"
 #include "json.h"
 #include "log-cleaning.h"
 #include "tenancy.h"
@@ -15,51 +16,12 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cctype>
 #include <ctime>
 #include <set>
 #include <sstream>
 #include <variant>
 
 namespace coworkerd {
-namespace {
-std::string padded(uint64_t value) {
-  const auto digits = std::to_string(value);
-  return std::string(REVISION_DIGITS - digits.size(), '0') + digits;
-}
-// A key segment that is exactly a 20-digit epoch, or none.
-std::optional<uint64_t> epochSegment(std::string_view text) {
-  if (text.size() != REVISION_DIGITS) return std::nullopt;
-  uint64_t value = 0;
-  for (char c : text) {
-    if (!std::isdigit(static_cast<unsigned char>(c))) return std::nullopt;
-    const uint64_t digit = c - '0';
-    if (value > (UINT64_MAX - digit) / 10) return std::nullopt;
-    value = value * 10 + digit;
-  }
-  if (value == 0) return std::nullopt;
-  return value;
-}
-}  // namespace
-
-std::string revisionKey(const std::string& prefix, uint64_t revision) {
-  return prefix + '/' + padded(revision);
-}
-
-std::optional<uint64_t> parseRevision(const std::string& key, const std::string& prefix) {
-  if (key.size() != prefix.size() + 1 + REVISION_DIGITS || !key.starts_with(prefix) || key[prefix.size()] != '/')
-    return std::nullopt;
-  return epochSegment(std::string_view(key).substr(prefix.size() + 1));
-}
-
-uint64_t latestRevision(const ObjectListing& listing, const std::string& prefix) {
-  uint64_t latest = 0;
-  for (const auto& object : listing.objects) {
-    if (auto revision = parseRevision(object.key, prefix)) latest = std::max(latest, *revision);
-  }
-  return latest;
-}
-
 uint64_t realClockUnixMs() {
   timespec now{};
   KJ_REQUIRE(clock_gettime(CLOCK_REALTIME, &now) == 0, "cannot read the real-time clock");
@@ -80,55 +42,48 @@ ClockCheck checkClock(const ClockSample& sample, uint32_t toleranceMs) {
   return check;
 }
 
-std::string memberPrefix(const std::string& nodeId) { return std::string(MEMBERS_PREFIX) + nodeId + '/'; }
-std::string memberEpochsPrefix(const std::string& nodeId) { return memberPrefix(nodeId) + "epochs"; }
+std::string memberPrefix(const std::string& nodeId) { return state::memberPrefix(nodeId); }
 std::string memberRegistrationKey(const std::string& nodeId, uint64_t epoch) {
-  return revisionKey(memberEpochsPrefix(nodeId), epoch);
+  return state::key(state::MemberKey{nodeId, epoch, state::MemberKey::REGISTRATION});
 }
-std::string memberHeartbeatKey(const std::string& nodeId, uint64_t epoch) { return memberPrefix(nodeId) + padded(epoch); }
-std::string memberDrainKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".draining"; }
-std::string memberSuspectsKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".suspects"; }
-std::string memberSummaryKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".summary"; }
-std::string memberProbePrefix(const std::string& nodeId) { return memberPrefix(nodeId) + "probe/"; }
-std::string controlPlaneRegistrationKey(const std::string& id) { return std::string(CONTROL_PLANE_KEY_PREFIX) + id; }
+std::string memberHeartbeatKey(const std::string& nodeId, uint64_t epoch) {
+  return state::key(state::MemberKey{nodeId, epoch, state::MemberKey::HEARTBEAT});
+}
+std::string memberDrainKey(const std::string& nodeId, uint64_t epoch) {
+  return state::key(state::MemberKey{nodeId, epoch, state::MemberKey::DRAINING});
+}
+std::string memberSuspectsKey(const std::string& nodeId, uint64_t epoch) {
+  return state::key(state::MemberKey{nodeId, epoch, state::MemberKey::SUSPECTS});
+}
+std::string memberSummaryKey(const std::string& nodeId, uint64_t epoch) {
+  return state::key(state::MemberKey{nodeId, epoch, state::MemberKey::SUMMARY});
+}
+std::string controlPlaneRegistrationKey(const std::string& id) { return state::key(state::ControlPlaneKey{id}); }
 
 std::optional<std::string> parseControlPlaneKey(std::string_view key) {
-  const std::string_view prefix(CONTROL_PLANE_KEY_PREFIX);
-  if (!key.starts_with(prefix)) return std::nullopt;
-  const auto id = key.substr(prefix.size());
-  if (id.empty() || id.size() > 128 || id.find('/') != std::string_view::npos) return std::nullopt;
-  std::string text(id);
-  if (!safeName(text) || text == "." || text == "..") return std::nullopt;
-  return text;
+  auto parsed = state::parseKey(key);
+  auto plane = parsed ? std::get_if<state::ControlPlaneKey>(&*parsed) : nullptr;
+  if (!plane) return std::nullopt;
+  return plane->id;
 }
 
 std::map<std::string, ListedNode> readMemberListing(const ObjectListing& listing, uint64_t* ignored) {
   std::map<std::string, ListedNode> nodes;
-  const std::string_view root(MEMBERS_PREFIX);
-  const auto tools = state::toolPrefix();
+  using enum state::MemberKey::Kind;
   for (const auto& object : listing.objects) {
-    const std::string_view key(object.key);
-    if (parseControlPlaneKey(key).has_value()) continue;
-    const auto slash = key.find('/', root.size());
-    if (slash == key.npos && key.starts_with(tools) && state::parseKey(key)) continue;
-    const bool rooted = key.starts_with(root) && slash != std::string_view::npos;
-    const std::string id(rooted ? key.substr(root.size(), slash - root.size()) : std::string_view());
-    const auto rest = rooted ? key.substr(slash + 1) : std::string_view();
-    std::optional<uint64_t> epoch;
-    enum { REGISTRATION, HEARTBEAT, DRAINING, SUSPECTS, SUMMARY, NONE } kind = NONE;
-    if (rooted && safeName(id) && id != "." && id != "..") {
-      if (rest.starts_with("epochs/")) { epoch = epochSegment(rest.substr(7)); kind = REGISTRATION; }
-      else if (rest.ends_with(".draining")) { epoch = epochSegment(rest.substr(0, rest.size() - 9)); kind = DRAINING; }
-      else if (rest.ends_with(".suspects")) { epoch = epochSegment(rest.substr(0, rest.size() - 9)); kind = SUSPECTS; }
-      else if (rest.ends_with(".summary")) { epoch = epochSegment(rest.substr(0, rest.size() - 8)); kind = SUMMARY; }
-      else if (rest.starts_with("probe/")) { if (ignored) ++*ignored; continue; }
-      else { epoch = epochSegment(rest); kind = HEARTBEAT; }
+    auto parsed = state::parseKey(object.key);
+    if (parsed && (std::holds_alternative<state::ControlPlaneKey>(*parsed) ||
+        std::holds_alternative<state::ToolKey>(*parsed))) continue;
+    auto member = parsed ? std::get_if<state::MemberKey>(&*parsed) : nullptr;
+    if (!member) {
+      if (ignored) ++*ignored;
+      continue;
     }
-    if (!epoch || kind == NONE) { if (ignored) ++*ignored; continue; }
-    auto& node = nodes[id];
-    node.id = id;
-    auto& listed = node.epochs[*epoch];
-    listed.epoch = *epoch;
+    auto kind = member->kind;
+    auto& node = nodes[member->nodeId];
+    node.id = member->nodeId;
+    auto& listed = node.epochs[member->epoch];
+    listed.epoch = member->epoch;
     if (kind == REGISTRATION) { listed.registered = true; listed.registeredUnixMs = object.lastModifiedUnixMs; }
     else if (kind == HEARTBEAT) {
       listed.heartbeat = true;
@@ -192,7 +147,8 @@ IdentityUse identityUse(const ListedNode& node, uint64_t dateUnixMs, uint32_t tt
 
 std::string memberRecordJson(const MemberRecord& record) {
   using json::quote;
-  return "{\"nodeId\":" + quote(record.nodeId) + ",\"epoch\":" + quote(std::to_string(record.epoch)) +
+  KJ_REQUIRE(record.epoch && record.epoch <= state::MAX_COUNTER, "member epoch exhausted");
+  return "{\"nodeId\":" + quote(record.nodeId) + ",\"epoch\":" + std::to_string(record.epoch) +
       ",\"address\":" + quote(record.address) + ",\"startedAtUnixMs\":" + std::to_string(record.startedAtUnixMs) +
       ",\"state\":" + quote(record.state) + ",\"writtenAtUnixMs\":" + std::to_string(record.writtenAtUnixMs) +
       ",\"instance\":" + quote(record.instance) + ",\"durableProcesses\":" + std::to_string(record.durableProcesses) +
@@ -206,12 +162,17 @@ std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::str
     auto json = message.initRoot<capnp::JsonValue>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), json);
     auto reader = json.asReader();
+    state::NumberTokens tokens(bytes, reader);
     MemberRecord record;
     bool generationSeen = false;
     std::set<std::string_view> identity;
     for (auto entry : reader.getObject()) {
       auto name = std::string_view(entry.getName().begin(), entry.getName().size());
-      if (name == "instance" || name == "nodeId" || name == "epoch" || name == "state") {
+      if (name == "epoch") {
+        auto value = entry.getValue();
+        KJ_REQUIRE(identity.insert(name).second && value.isNumber(), "invalid member epoch");
+        record.epoch = state::exactInteger(tokens(value)).value_or(0);
+      } else if (name == "instance" || name == "nodeId" || name == "state") {
         auto value = entry.getValue();
         KJ_REQUIRE(identity.insert(name).second && value.isString() &&
             std::string_view(value.getString().begin(), value.getString().size()).find('\0') == std::string_view::npos,
@@ -227,12 +188,8 @@ std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::str
       generationSeen = true;
     }
     record.nodeId = json::text(reader, "nodeId");
-    const auto epoch = json::text(reader, "epoch");
     KJ_REQUIRE(safeName(record.nodeId), "invalid member nodeId");
-    KJ_REQUIRE(!epoch.empty() && epoch.size() <= 20 && std::all_of(epoch.begin(), epoch.end(),
-        [](unsigned char c) { return std::isdigit(c); }), "invalid member epoch");
-    record.epoch = std::stoull(epoch);
-    KJ_REQUIRE(record.epoch > 0, "invalid member epoch");
+    KJ_REQUIRE(record.epoch > 0 && record.epoch <= state::MAX_COUNTER, "invalid member epoch");
     record.instance = json::text(reader, "instance");
     KJ_REQUIRE(!record.instance.empty(), "a member record without its instance");
     if (auto address = json::field(reader, "address"); address.isString()) record.address = address.getString().cStr();
@@ -241,7 +198,11 @@ std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::str
     for (auto [name, target] : {std::pair{"startedAtUnixMs", &record.startedAtUnixMs},
         std::pair{"writtenAtUnixMs", &record.writtenAtUnixMs}}) {
       auto value = json::field(reader, name);
-      if (value.isNumber() && value.getNumber() > 0) *target = static_cast<uint64_t>(value.getNumber());
+      if (value.isNumber()) {
+        auto time = state::exactInteger(tokens(value));
+        KJ_REQUIRE(time.has_value(), "invalid member timestamp");
+        *target = *time;
+      }
     }
     if (auto durable = json::field(reader, "durableProcesses"); durable.isNumber()) {
       KJ_REQUIRE(durable.getNumber() >= 0 && durable.getNumber() <= 64, "invalid member durableProcesses");
@@ -345,17 +306,19 @@ bool validateNodeSummaryJson(const std::string& bytes, const std::string& expect
     auto reader = json.asReader();
     KJ_REQUIRE(reader.isObject(), "node summary is not a JSON object");
     const auto nodeId = json::text(reader, "nodeId");
-    const auto epoch = json::text(reader, "epoch");
+    state::NumberTokens tokens(bytes, reader);
+    const auto epoch = json::field(reader, "epoch");
     const auto instance = json::text(reader, "instance");
     KJ_REQUIRE(nodeId == expectedNodeId, "node summary nodeId mismatch");
-    KJ_REQUIRE(epoch == std::to_string(expectedEpoch), "node summary epoch mismatch");
+    KJ_REQUIRE(epoch.isNumber() && expectedEpoch && expectedEpoch <= state::MAX_COUNTER &&
+        state::exactInteger(tokens(epoch)) == expectedEpoch, "node summary epoch mismatch");
     KJ_REQUIRE(!instance.empty() && instance.size() <= 128, "node summary missing instance");
     KJ_REQUIRE(json::field(reader, "version").isObject(), "node summary missing version");
     KJ_REQUIRE(json::field(reader, "storage").isObject(), "node summary missing storage");
     KJ_REQUIRE(json::field(reader, "server").isObject(), "node summary missing server");
     KJ_REQUIRE(json::field(reader, "drain").isObject(), "node summary missing drain");
     KJ_REQUIRE(json::field(reader, "deployment").isObject(), "node summary missing deployment");
-    catalog::readDeploymentProgress(reader);
+    catalog::readDeploymentProgress(reader, tokens);
     auto processes = json::field(reader, "processes");
     KJ_REQUIRE(processes.isArray() && processes.getArray().size() <= NODE_SUMMARY_MAX_PROCESSES,
         "node summary missing or oversized processes array");
@@ -445,7 +408,7 @@ std::string renderNodeSummaryJson(const EvaluatedMember& evaluated, bool detail,
     out += ",\"version\":" + (tenantView
         ? pickJsonFields(version, {"server"})
         : pickJsonFields(version, {"server", "source", "workerdCommit", "workerdUpstream", "patchSeriesSha256"}, true));
-    auto progress = catalog::readDeploymentProgress(reader);
+    auto progress = catalog::readDeploymentProgress(reader, state::NumberTokens(*evaluated.summaryJson, reader));
     out += ",\"storage\":" + pickJsonFields(json::field(reader, "storage"), {"appliedTenantsRevision"}, progress.has_value());
     if (tenantView) return out + "}";
     out += ",\"server\":" + pickJsonFields(json::field(reader, "server"), {"binarySha256", "pid", "startedAtUnixMs"});
@@ -457,7 +420,7 @@ std::string renderNodeSummaryJson(const EvaluatedMember& evaluated, bool detail,
       // forward unknown fields or the pending ids to a tenant caller.
       deployment.pop_back();
       if (deployment.size() > 1) deployment += ',';
-      deployment += "\"progress\":" + progress->progress.json() + "}";
+      deployment += "\"progress\":" + progress->progress.json(catalog::ProgressSummary::API) + "}";
     }
     out += ",\"deployment\":" + deployment;
     out += ",\"processes\":[";
@@ -1216,18 +1179,15 @@ kj::Promise<void> removeQuietly(ObjectStore& store, std::string key) {
 }
 }  // namespace
 
-kj::Promise<ConditionalPutMeasurement> measureConditionalPut(ObjectStore& store, std::string prefix, uint32_t writers,
-    uint32_t rounds) {
+kj::Promise<ConditionalPutMeasurement> measureConditionalPut(ObjectStore& store,
+    std::function<std::string(std::string)> keyForStamp, uint32_t writers, uint32_t rounds) {
   KJ_REQUIRE(writers >= 2 && rounds >= 1, "a measurement needs two writers and a round");
-  std::array<unsigned char, 6> random;
-  KJ_REQUIRE(RAND_bytes(random.data(), random.size()) == 1, "cannot name the measurement's keys");
-  std::string run;
-  for (auto byte : random) { run += "0123456789abcdef"[byte >> 4]; run += "0123456789abcdef"[byte & 15]; }
+  auto run = state::probeRun();
   const auto started = std::chrono::steady_clock::now();
   std::vector<std::string> keys;
   kj::Vector<kj::Promise<CreateOutcome>> calls;
   for (uint32_t round = 0; round < rounds; ++round) {
-    keys.push_back(prefix + run + '-' + std::to_string(round));
+    keys.push_back(keyForStamp(run + '-' + std::to_string(round)));
     for (uint32_t writer = 0; writer < writers; ++writer) calls.add(createOutcome(store, keys.back(), std::to_string(writer)));
   }
   auto outcomes = co_await kj::joinPromises(calls.releaseAsArray());

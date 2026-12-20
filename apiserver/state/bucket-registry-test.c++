@@ -35,14 +35,14 @@ void freshBucket(kj::WaitScope& wait) {
   BucketRegistry registry(names, reader, proposal, o.local, 30);
   auto result = createTenant(registry, "a", 30).wait(wait);
   check(result.result == Creation::CREATED && reader.localClusterId() == proposal.clusterId &&
-      o.revision(1).tenantId == "a" && o.data.contains(directory) && o.changes.size() == 1,
+      o.revision(1).tenantId == "a" && !o.data.contains(obsoleteHint) && o.changes.size() == 1,
       "tenant publication did not use the setup identity");
 
   // A successful first write never authorizes a later one.
   auto refused = [&] {
     auto before = o.data;
     failed(wait, registry.registerOnce({"b", 31}));
-    failed(wait, storage.publishCurrent({"a", 2}));
+    failed(wait, storage.createRevision({"a", 2}, "unreachable"));
     check(o.data == before && o.changes.size() == 1 && reader.localClusterId() == proposal.clusterId,
         "writer continued after the bucket became incompatible");
   };
@@ -91,11 +91,11 @@ void interruptions(kj::WaitScope& wait) {
   check(o.uploads.empty() && o.data.contains(prefix + "data") && !o.data.contains(key(ManifestKey{"a", 3})),
       "released before purge");
   o.failDelete = false;
-  o.failHint = 3;
+  o.failPublication = 3;
   failed(wait, deleteNamespace(r.names, database, 43));
   check(o.revision(3).databases.empty() && !o.data.contains(prefix + "data") && o.changes.size() == 2,
       "incorrect release after purge");
-  o.failHint = 0;
+  o.failPublication = 0;
   deleteNamespace(r.names, database, 44).wait(wait);
   auto latest = r.names.tenants.read("a").wait(wait);
   check(latest && latest->revision == 3 && latest->workers.at("worker").namespaces.at("class").id == cls &&
@@ -183,10 +183,10 @@ void expiredMark(kj::WaitScope& wait) {
       if (whole) return deleteTenant(interrupted.registry, "a", 30);
       return deleteNamespace(interrupted.names, database, 30);
     };
-    storage.failHint = 2;
+    storage.failPublication = 2;
     failed(wait, remove());
     check(storage.changes.empty() && !storage.data.contains(mark), "advanced before publishing");
-    storage.failHint = 0;
+    storage.failPublication = 0;
     remove().wait(wait);
     check(storage.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 2,
         "skipped unfinished publication");
@@ -227,10 +227,10 @@ void deletionBudget(kj::WaitScope& wait) {
 
   Rig r(role, {activeBytes - 1}, needed);
   r.seed();
-  r.o.failHint = 2;
+  r.o.failPublication = 2;
   failed(wait, markTenant(r));
   check(r.o.revision(2).status == "deleting" && r.o.changes.empty(), "unpublished tenant mark");
-  r.o.failHint = 0;
+  r.o.failPublication = 0;
   markTenant(r).wait(wait);
   check(r.o.count("write " + key(ManifestKey{"a", 2})) == 1 && r.o.changes.size() == 1,
       "lost or replayed the tenant mark");
@@ -308,7 +308,7 @@ void loweredDeletion(kj::WaitScope& wait) {
       released = true;
     };
     deleteTenant(r.registry, "a", 30).wait(wait);
-    check(released && o.data.contains(dead) && !o.data.contains(directory) && !o.data.contains(cred) &&
+    check(released && o.data.contains(dead) && !o.data.contains(obsoleteHint) && !o.data.contains(cred) &&
         o.data.at(neighbor) == "value" && !o.data.contains(key(HostnameKey{"pending.test", 1})),
         "deletion repaired a pending claim or crossed tenant boundaries");
   }
@@ -331,10 +331,10 @@ void tenantDeletion(kj::WaitScope& wait) {
   failed(wait, static_cast<TenantRegistry&>(r.registry).markDeleting("aa"));
   o.changes.clear();
   o.failDelete = false;
-  o.failHint = 3;
+  o.failPublication = 3;
   failed(wait, deleteTenant(r.registry, "a", 30));
   check(o.revision(3).databases.empty() && o.data.contains(cred), "interrupted release lost credentials");
-  o.failHint = 0;
+  o.failPublication = 0;
   o.beforeDelete = [&](auto name) {
     if (name != cred) return;
     auto head = o.revision(4);
@@ -344,7 +344,7 @@ void tenantDeletion(kj::WaitScope& wait) {
   };
   deleteTenant(r.registry, "a", 30).wait(wait);
   check(o.data.contains(dead) && o.data.contains(neighbor) && !o.data.contains(cred) &&
-      !o.data.contains(directory) && !o.data.contains(dataPrefix(cls) + "x") &&
+      !o.data.contains(obsoleteHint) && !o.data.contains(dataPrefix(cls) + "x") &&
       o.changes.at(key(ChangeKey{notices, 2})).deletedNamespaces == std::vector{cls},
       "incomplete tenant deletion");
 }
@@ -442,7 +442,7 @@ void revisions(kj::WaitScope& wait) {
   check(result.result == Creation::CREATED && head.status == "active" && head.writer == writer &&
       head.createdAtUnixMs == 30 && head.updatedAtUnixMs == 30 && head.computation != ComputationId{} &&
       o.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 1 &&
-      o.count("write " + key(ManifestKey{"a", 1})) == 1 && o.data.contains(directory),
+      o.count("write " + key(ManifestKey{"a", 1})) == 1 && !o.data.contains(obsoleteHint),
       "first revision lost its identity or publication");
 
   Rig otherWriter;
@@ -455,7 +455,7 @@ void revisions(kj::WaitScope& wait) {
   };
   auto loser = createTenant(otherWriter.registry, "a", 30).wait(wait);
   check(loser.result == Creation::ALREADY_EXISTS && otherWriter.o.changes.empty() &&
-      !otherWriter.o.data.contains(directory), "adopted another computation");
+      !otherWriter.o.data.contains(obsoleteHint), "adopted another computation");
 
   Rig ambiguous;
   ambiguous.o.ambiguousFirst = true;
@@ -523,15 +523,15 @@ void registryAuthority(kj::WaitScope& wait) {
   // second name on the same page needs its own check before dispatch.
   o.writerAllowed = true;
   o.data[dead] = encodeDeletion(TenantDeletion{"a", 30});
-  o.data[directory] = "hint";
+  o.data[obsoleteHint] = "hint";
   o.beforeDelete = [&](const auto&) { o.writerAllowed = false; };
   failed(wait, registry.removeDirectory("a"));
   auto revision = key(ManifestKey{"a", 1});
-  check(o.data.contains(directory) != o.data.contains(revision), "issued a second unfenced DELETE");
+  check(o.data.contains(obsoleteHint) != o.data.contains(revision), "issued a second unfenced DELETE");
   o.beforeDelete = {};
   o.writerAllowed = true;
   registry.removeDirectory("a").wait(wait);
-  check(!o.data.contains(directory) && !o.data.contains(revision), "did not resume directory purge");
+  check(!o.data.contains(obsoleteHint) && !o.data.contains(revision), "did not resume directory purge");
 }
 
 void fences(kj::WaitScope& wait) {
@@ -581,10 +581,10 @@ void boundaries(kj::WaitScope& wait) {
   Rig r;
   r.seed();
   auto& o = r.o;
-  o.failHint = 2;
+  o.failPublication = 2;
   failed(wait, deleteNamespace(r.names, database, 30));
   check(!o.data.contains(mark) && o.changes.empty(), "marked before closing publication");
-  o.failHint = 0;
+  o.failPublication = 0;
   o.afterCreate = [&](const auto& name) { if (name == mark) o.writerAllowed = false; };
   failed(wait, deleteNamespace(r.names, database, 30));
   check(o.data.contains(mark) && o.changes.size() == 1 && !o.count("notice " + db) &&

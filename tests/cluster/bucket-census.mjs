@@ -32,6 +32,8 @@ function compile(pattern) {
         const date = new Date(hour + ':00:00Z');
         return date.getTime() >= 0 && date.toISOString().startsWith(hour);
       });
+    } else if (width?.[1] === '10' && width[2]) {
+      checks.push(value => value !== '0000000000');
     } else if (width?.[2] || spelling === decimal || spelling === counter) {
       checks.push(value => BigInt(value) < 2n ** 64n);
     } else return spelling;

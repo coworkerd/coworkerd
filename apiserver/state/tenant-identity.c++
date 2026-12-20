@@ -196,7 +196,7 @@ void reportTenantLimit(state::ManifestError error, const state::Manifest& m, sta
 
 namespace {
 state::Manifest firstDeletion(const state::Manifest& m) {
-  KJ_REQUIRE(m.revision != UINT64_MAX, "no revision left for tenant deletion");
+  KJ_REQUIRE(m.revision < state::MAX_COUNTER, "tenant manifest revision exhausted");
   auto next = m;
   state::markTenantDeleting(next);
   ++next.revision;

@@ -26,12 +26,12 @@ void positions(kj::WaitScope& wait) {
     ++edits;
     return update(base);
   });
-  o.failHint = 2;
+  o.failPublication = 2;
   auto hintError = failed(wait, write.publish());
   receipt(hintError);
   check(isStorageFailure(hintError), "lost hint storage error");
   check(o.data.contains(rev(2)) && o.changes.empty(), "announced without hint");
-  o.failHint = 0;
+  o.failPublication = 0;
   o.loseRevision = true;
   receipt(failed(wait, write.publish()));
   auto notice = key(ChangeKey{writer, 1});
@@ -63,9 +63,10 @@ void positions(kj::WaitScope& wait) {
       check(false, "invalid position serialized");
     } catch (const std::invalid_argument&) {}
   }
-  auto high = catalog::deploymentQuery("writer=" + notices + "&sequence=9007199254740993");
+  auto high = catalog::deploymentQuery("writer=" + notices + "&sequence=9999999999");
   check(high && PublishedTenant{done.manifest, high}.changeJson() ==
-      R"({"writer":"eeeeeeeeeeeeeeee","sequence":"9007199254740993"})", "lossy decimal position");
+      R"({"writer":"eeeeeeeeeeeeeeee","sequence":"9999999999"})", "lossy decimal position");
+  check(!catalog::deploymentQuery("writer=" + notices + "&sequence=10000000000"), "oversized position");
 }
 
 void suspended(kj::WaitScope& wait) {
@@ -249,8 +250,8 @@ void boundaries(kj::WaitScope& wait) {
   check(!r.o.data.contains(rev(2)) && r.o.changes.empty(), "published outside the writer fence");
 
   auto large = storageFailure(kj::Exception::Type::FAILED, kj::str("unreadable"));
-  markTenantRevisionUnknown(large, {"a", UINT64_MAX});
-  receipt(large.clone(), UINT64_MAX);
+  markTenantRevisionUnknown(large, {"a", MAX_COUNTER});
+  receipt(large.clone(), MAX_COUNTER);
   for (auto invalid: {ManifestKey{"a", {}}, ManifestKey{"a", 0}, ManifestKey{"a/b", 1}}) {
     auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("unreadable"));
     markTenantRevisionUnknown(error, invalid);

@@ -143,6 +143,7 @@ std::string UsageDriver::json() const {
       ",\"flushes\":" + std::to_string(flushes) + ",\"flushFailures\":" + std::to_string(flushFailures) +
       ",\"prunes\":" + std::to_string(sweeps) + ",\"pruneFailures\":" + std::to_string(sweepFailures) +
       ",\"unwrittenRows\":" + std::to_string(dirtyCount()) + ",\"stopped\":" + (lost ? "true" : "false") +
+      (ledger && ledger->revisionExhausted() ? ",\"lastCounterError\":\"usage row revision exhausted\"" : "") +
       ",\"hours\":" + sampler.hoursJson() + "}";
 }
 

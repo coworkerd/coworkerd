@@ -463,7 +463,6 @@ struct IdleDrain: LeavingIO {
     co_return;
   }
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }
-  kj::Promise<void> markRestart(Member, uint64_t) override { KJ_UNREACHABLE; }
   kj::Promise<bool> releaseIfHighest(Release) override { KJ_UNREACHABLE; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) override { KJ_UNREACHABLE; }
   kj::Promise<void> uploadPartnerRecords() override { KJ_UNREACHABLE; }

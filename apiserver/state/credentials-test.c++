@@ -160,11 +160,11 @@ void codecs() {
   check(!decodeCredential(replace(bytes, "}", ",\"scope\":\"admin\"}")), "duplicate scope after valid scope");
   for (auto bad : {replace(bytes, "{", "{\"scope\":\"ignored\","), replace(bytes, SCOPE, "admin"),
           replace(bytes, "secretHash", "absent"), replace(bytes, key.secretHash, "bad"),
-          replace(bytes, "description", "absent"), replace(bytes, "createdUnixMs", "other"),
-          replace(bytes, "expiresUnixMs", "other"), replace(bytes, token.keyId, token.keyId + "\\u0000"),
+          replace(bytes, "description", "absent"), replace(bytes, "createdAtUnixMs", "other"),
+          replace(bytes, "expiresAtUnixMs", "other"), replace(bytes, token.keyId, token.keyId + "\\u0000"),
           replace(bytes, std::to_string(UINT64_MAX), std::to_string(UINT64_MAX - 1)),
           replace(bytes, std::to_string(UINT64_MAX), std::to_string(UINT64_MAX) + "0"),
-          replace(bytes, std::to_string(UINT64_MAX), "0.0"), bytes + "x", std::string("[]")}) {
+          replace(bytes, std::to_string(UINT64_MAX), "0.1"), bytes + "x", std::string("[]")}) {
     check(!decodeCredential(bad), "bad credential decoded");
   }
   // Section 10: the version token before rounding. Unknown fields may
@@ -194,7 +194,7 @@ void codecs() {
     return result;
   };
   for (auto& twice : repeats(bytes, {"format", "tenantId", "keyId", "scope", "secretHash", "description",
-           "createdUnixMs", "expiresUnixMs"})) {
+           "createdAtUnixMs", "expiresAtUnixMs"})) {
     check(!decodeCredential(twice), "second defined field with an equal value");
   }
   // A skipped field is still JSON: the decoder alone would accept "1.".
@@ -207,8 +207,8 @@ void codecs() {
   check(!decodeRevocation(format(revoked, "2.00000000000000001")), "rounded revocation format");
   auto repeated = decodeRevocation(replace(revoked, "{", R"({"extra":1,"extra":2,)"));
   check(repeated && encodeRevocation(*repeated) == revoked, "repeated unknown revocation field");
-  check(!decodeRevocation(replace(revoked, "}", ",\"revokedUnixMs\":\"1\"}")), "duplicate revocation time");
-  for (auto& twice : repeats(revoked, {"format", "tenantId", "keyId", "revokedUnixMs"})) {
+  check(!decodeRevocation(replace(revoked, "}", ",\"revokedAtUnixMs\":\"1\"}")), "duplicate revocation time");
+  for (auto& twice : repeats(revoked, {"format", "tenantId", "keyId", "revokedAtUnixMs"})) {
     check(!decodeRevocation(twice), "second revocation field with an equal value");
   }
   check(!decodeRevocation(replace(revoked, "{", R"({"extra":1.,"extra":2,)")), "malformed number in a skipped mark field");
@@ -279,15 +279,14 @@ void tokens(kj::WaitScope& wait) {
 
 void missingHint(kj::WaitScope& wait) {
   // The live reader is supplied by the control plane. Model its §5 read
-  // with no current hint, one revision and a final permanent-mark lookup.
+  // with one revision and a final permanent-mark lookup.
   struct Reader: BucketCredentials<Objects> {
     Objects& bucket;
     bool closeDuringRead = false;
     explicit Reader(Objects& bucket): BucketCredentials(bucket), bucket(bucket) {}
     kj::Promise<bool> active(std::string id) override {
       auto registered = co_await bucket.get(state::key(state::TenantIdKey{id, false}));
-      auto hint = co_await bucket.get(state::key(state::ManifestKey{id, std::nullopt}));
-      check(registered.status == 200 && hint.status == 404, "expected registered tenant with no hint");
+      check(registered.status == 200, "expected registered tenant with no hint");
       auto prefix = state::manifestsPrefix(id);
       auto page = co_await bucket.listPage(prefix, 2, {});
       check(page.objects.size() == 1 && page.nextToken.empty(), "expected a single revision");
@@ -307,7 +306,6 @@ void missingHint(kj::WaitScope& wait) {
   auto a = synthetic('a');
   auto registration = state::key(state::TenantIdKey{TENANT, false});
   auto deleted = state::key(state::TenantIdKey{TENANT, true});
-  auto hint = state::key(state::ManifestKey{TENANT, std::nullopt});
   auto revision = state::key(state::ManifestKey{TENANT, 7});
   auto prefix = state::manifestsPrefix(TENANT);
   objects.bytes[name(a)] = encodeCredential(record(a));
@@ -319,8 +317,8 @@ void missingHint(kj::WaitScope& wait) {
     objects.lists.clear();
     auto verified = verify(store, a, SCOPE, 2).wait(wait);
     check(objects.lists == std::vector{prefix, prefix} &&
-        objects.reads == std::vector{name(a), name(a, true), registration, hint, revision, deleted},
-        "missing hint must list only tenant manifests after named credential reads");
+        objects.reads == std::vector{name(a), name(a, true), registration, revision, deleted},
+        "must list only tenant manifests after named credential reads");
     check(verified.has_value() == !closing, "permanent mark during manifest lookup");
   }
 }

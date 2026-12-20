@@ -14,7 +14,7 @@ void check(bool condition, const char* message) {
 
 const auto registration = key(TenantIdKey{"a", false});
 const auto mark = key(TenantIdKey{"a", true});
-const auto hint = key(ManifestKey{"a", {}});
+const std::string hint = "tenants/a/current";
 std::string revision(uint64_t n) { return key(ManifestKey{"a", n}); }
 
 std::string encoded(uint64_t n, std::string id = "a") {
@@ -102,35 +102,30 @@ void failure(Store& s, kj::WaitScope& wait, std::string expected = {}) {
 }
 
 void successors(kj::WaitScope& wait) {
-  auto first = encodeCurrentHint(CurrentHint::TENANT, 1);
-  for (auto current: std::vector<std::string>{first, large, encodeCurrentHint(CurrentHint::TENANT, 2), "",
-      R"({"format":1,"revision":"1"})", R"({"rev":1})", R"({"format":2,"revision":"1","revision":"1"})"}) {
+  for (auto current: std::vector<std::string>{large, "", R"({"format":2,"revision":"1"})"}) {
     Store s;
     if (!current.empty()) s.data[hint] = current;
     s.data[revision(1)] = large;
     s.data[revision(3)] = encoded(3);
     s.data[revision(5)] = large;
     s.data[revision(7)] = encoded(7);
-    s.pages = {{current == first ? revision(1) : "", "", "A", {3}}, {"", "A", "B", {}},
+    s.pages = {{"", "", "A", {3}}, {"", "A", "B", {}},
         {"", "B", "", {5}}, {revision(5), "", "A", {7}}, {"", "A", "", {}}, {revision(7), "", "", {}}};
     auto result = fetch(s, wait);
     check(result && result->revision == 7 && s.calls == s.pages.size(), "did not confirm latest head");
-    std::vector<std::string> expected;
-    if (!current.empty() && current.size() <= budget) expected.push_back(hint);
-    expected.push_back(revision(7));
+    std::vector expected{revision(7)};
     check(s.ranges == expected && s.reads == std::vector{registration, mark, mark}, "unbounded or unverified read");
   }
 }
 
 void oversized(kj::WaitScope& wait) {
   Store initial;
-  initial.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 1);
   initial.data[revision(1)] = encoded(1);
   initial.data[revision(2)] = large;
-  initial.pages = {{revision(1), "", "", {2}}, {revision(2), "", "A", {}}, {"", "A", "", {}}};
+  initial.pages = {{"", "", "", {2}}, {revision(2), "", "A", {}}, {"", "A", "", {}}};
   auto live = initial;
   failure(live, wait, "2");
-  check(live.calls == 3 && live.reads.back() == mark && live.ranges == std::vector{hint, revision(1)},
+  check(live.calls == 3 && live.reads.back() == mark && live.ranges.empty(),
       "unconfirmed head");
   auto deleted = initial;
   deleted.deleteOnLastPage = true;
@@ -155,13 +150,12 @@ void retained(kj::WaitScope& wait) {
   // A delayed create in a pruned slot can itself be a valid manifest
   // that exceeds this reader's budget. Only the newest revision counts.
   Store s;
-  s.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 2);
   s.data[revision(2)] = encoded(2);
   s.data[revision(2)].insert(1, 1, ' ');
   s.data[revision(4)] = encoded(4);
-  s.pages = {{revision(2), "", "next", {}}, {"", "next", "", {4}}, {revision(4), "", "", {}}};
+  s.pages = {{"", "", "next", {}}, {"", "next", "", {4}}, {revision(4), "", "", {}}};
   auto result = fetch(s, wait);
-  check(result && result->revision == 4 && s.ranges == std::vector{hint, revision(4)},
+  check(result && result->revision == 4 && s.ranges == std::vector{revision(4)},
       "recreated oversized revision suppressed retained history");
 
   // History written under a higher limit must not be decoded with
@@ -185,14 +179,12 @@ void restoreHead(kj::WaitScope& wait) {
   Store s;
   auto& bytes = s.data[revision(2)] = encodeManifest(next, {});
   s.limit = bytes.size();
-  // Three objects at the limit each get the complete read budget.
-  s.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 1);
-  s.data[hint].resize(s.limit, ' ');
+  // Only the latest revision needs a body read.
   s.data[revision(1)] = encoded(1);
   s.data[revision(1)].resize(s.limit, ' ');
-  s.pages = {{revision(1), "", "", {2}}, {revision(2), "", "", {}}};
+  s.pages = {{"", "", "", {2}}, {revision(2), "", "", {}}};
   auto confirmed = fetch(s, wait);
-  check(confirmed && *confirmed == next && s.ranges == std::vector{hint, revision(1), revision(2)},
+  check(confirmed && *confirmed == next && s.ranges == std::vector{revision(2)},
       "shared the read budget or lost the ordered restore image");
 
   // The late response names the same commit and checksum but another image.
@@ -206,10 +198,9 @@ void restoreHead(kj::WaitScope& wait) {
 void corrupt(kj::WaitScope& wait) {
   for (auto body: {encoded(4, "b"), encoded(5), std::string("{")}) {
     Store s;
-    s.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 1);
     s.data[revision(1)] = encoded(1);
     s.data[revision(4)] = body;
-    s.pages = {{revision(1), "", "", {4}}, {revision(4), "", "", {}}};
+    s.pages = {{"", "", "", {4}}, {revision(4), "", "", {}}};
     failure(s, wait);
     check(s.calls == 2 && s.reads.back() == mark, "invalid head bypassed final evidence");
   }

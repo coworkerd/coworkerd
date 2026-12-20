@@ -36,34 +36,9 @@ kj::Promise<UsageNodePage> readUsageNodes(Objects& objects, std::string after) {
   co_return std::move(result);
 }
 
-// §12, decision 116. Only a confirmed miss leaves a tie unresolved.
-// A failed read invalidates the query, even if a later sweep would
-// expire this hour. A successful read still needs independent proof.
-template <typename Objects>
-kj::Promise<std::optional<NodeUsageHour>> readLegacyHour(Objects& objects, HourlyUsageKey id) {
-  auto reply = co_await objects.get(key(id));
-  if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") co_return std::nullopt;
-  requireStorage(reply.status == 200, "cannot read legacy usage");
-  try {
-    auto hour = decodeNodeUsageHour(reply.bytes);
-    requireStorage(hour.nodeId == id.nodeId && hour.hour == id.hour, "wrong legacy usage identity");
-    co_return std::move(hour);
-  } catch (const kj::Exception&) {
-    failStorage("invalid legacy usage response");
-  }
-}
-
-template <typename Objects>
-kj::Promise<std::optional<UsageCounts>> readUsageProof(Objects& objects, UsageProofKey id) {
-  auto reply = co_await objects.get(key(id));
-  if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") co_return std::nullopt;
-  requireStorage(reply.status == 200, "cannot read usage proof");
-  co_return decodeUsageRecord(id, reply.bytes);
-}
-
 // A listed revision may disappear after its successor or the retention
 // marker lands. An exact miss needs one of those observations. It can
-// never authorize a lower row, a legacy share or an empty seed.
+// never authorize a lower row or an empty seed.
 template <typename Objects>
 kj::Promise<std::optional<UsageCounts>> readUsageRow(Objects& objects, UsageRowKey id) {
   auto reply = co_await objects.get(key(id));

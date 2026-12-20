@@ -965,17 +965,36 @@ void testRegistrationOwnership() {
   KJ_REQUIRE(!s.fence->owns() && !s.activate(s.first) && s.stops == 1, "restored lost authority");
 }
 
+void testEpochExhaustion() {
+  auto io = kj::setupAsyncIo();
+  auto headers = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headers);
+  auto config = testMembershipConfig("127.0.0.1:19801");
+  const auto last = memberRegistrationKey("node-1", state::MAX_COUNTER);
+  store.put(last, memberRecordJson(MemberRecord{"node-1", config.advertisedAddress, "active", "old", state::MAX_COUNTER}));
+  store.objects.at(last).lastModified = "2000-01-01T00:00:00Z";
+  auto membership = newMembership(config, "node-1", config.advertisedAddress, {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headers, store.storeConfig());
+  auto startup = membership->start().eagerlyEvaluate(nullptr);
+  pumpUntil(io, [&] { return membership->view().lastError.find("epoch exhausted") != std::string::npos; },
+      2000, "visible epoch exhaustion");
+  KJ_REQUIRE(store.objects.size() == 1 && store.objects.contains(last) && membership->view().registrations == 0,
+      "wrapped or replaced the last epoch");
+}
+
 void testRegistrationLimits() {
+  testEpochExhaustion();
   PublicationSite s(std::string(255, 'x'));
-  s.first.epoch = UINT64_MAX - 1;
-  s.second.epoch = UINT64_MAX;
+  s.first.epoch = state::MAX_COUNTER - 1;
+  s.second.epoch = state::MAX_COUNTER;
   s.second.instance = s.first.instance;
   s.open(s.first.instance);
   KJ_REQUIRE(s.activate(s.first), "first wide epoch");
   s.interrupt = true;
   s.rejected(s.second);
   auto snapshot = readFile(s.file);
-  KJ_REQUIRE(snapshot.size() == 32 + 1 + 255 + 1 + 2 * 54 && std::filesystem::equivalent(s.file, s.pending),
+  KJ_REQUIRE(snapshot.size() == 32 + 1 + 255 + 1 + 2 * (34 + state::DECIMAL_WIDTH) &&
+      std::filesystem::equivalent(s.file, s.pending),
       "truncated full-width history");
   s.close();
   s.interrupt = false;
@@ -1135,7 +1154,7 @@ void testVerifiedEpoch() {
     unsigned attempts = 0, checks = 0, writes = 0;
     bool revoked = false;
     store.onPut = [&](const std::string& key) {
-      if (key.starts_with(memberEpochsPrefix(local.memberId))) ++writes;
+      if (key.starts_with(state::memberEpochsPrefix(local.memberId))) ++writes;
       if (mode == DURING_PUT && key == memberHeartbeatKey(local.memberId, 1)) revoked = true;
       // Close the replacement lease before its first successful reply.
       // Epoch 2 may rotate the log but must never appear as active.
@@ -1253,6 +1272,7 @@ void testVerifiedEpoch() {
     const auto directory = membership->memberDirectoryPublication().snapshot();
     KJ_REQUIRE(directory->members.at(local.memberId).epoch == "3", "missing replacement in published directory");
     membership->announceDraining().wait(io.waitScope);
+    KJ_REQUIRE(store.objects.at(memberDrainKey(local.memberId, 3)).bytes.empty(), "nonempty draining marker");
     auto expected = std::vector<std::string>{"live-1", "fenced-1", "lost", "fenced-2", "rotate",
         "fenced-3", "rotate", "live-3", "draining"};
     KJ_REQUIRE(events == expected, "view not refreshed at the lease and epoch boundaries");

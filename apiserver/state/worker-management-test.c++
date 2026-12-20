@@ -648,16 +648,14 @@ void publicationRefusal(kj::WaitScope& wait) {
 // all its in-memory receipt state. The client's PATCH is the only retry.
 void interruptedLimits(kj::WaitScope& wait) {
   using Writer = BucketWriter<Objects>;
-  enum Stop { BEFORE_HINT, BEFORE_NOTICE, PRUNED_BEFORE_RETRY };
-  for (auto scenario: {BEFORE_HINT, BEFORE_NOTICE, PRUNED_BEFORE_RETRY}) {
-    bool beforeHint = scenario != BEFORE_NOTICE;
+  enum Stop { BEFORE_NOTICE, PRUNED_BEFORE_RETRY };
+  for (auto scenario: {BEFORE_NOTICE, PRUNED_BEFORE_RETRY}) {
     Objects objects{MemberFeatures::CONTROL_PLANE};
     objects.data[key(Marker::BUCKET)] = encodeBucket(objects.marker);
     Writer::Options options{"*", {}, 60000, ManifestLimits{}.encodedBytes, [&] { return objects.writerAllowed; },
         [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }};
     WorkerTarget app{"a", "app", 900};
     std::optional<ApiAnswer> refusal;
-    auto current = [&] { return decodeCurrentHint(CurrentHint::TENANT, objects.data.at(directory)); };
     auto notices = [&] {
       size_t found = 0;
       for (auto& [name, data]: objects.data)
@@ -672,17 +670,16 @@ void interruptedLimits(kj::WaitScope& wait) {
       std::get<PublishedTenant>(api.create(request).wait(wait));
       api.publish("a", initialWorker).wait(wait);
       WorkerManagement<Objects> workers(api);
-      if (beforeHint) objects.failHint = 3;
-      else objects.beforeCreate = [](auto name) {
+      objects.beforeCreate = [](auto name) {
         if (name.starts_with(changesPrefix())) failStorage("interrupted before notice");
       };
       auto attempt = tenantWriteAttempt(failed(wait, workers.setLimits(app, {70, 128}, refusal)));
-      check(attempt && attempt->revision == 3 && !refusal && current() == (beforeHint ? 2 : 3) && !notices(),
+      check(attempt && attempt->revision == 3 && !refusal && !notices(),
           "wrong interruption point");
     }
     auto committed = objects.revision(3);
     check(committed.workers.at("app").active->limits == WorkerLimits{70, 128}, "lost committed limits");
-    objects.failHint = 0;
+    objects.failPublication = 0;
     objects.beforeCreate = {};
     auto install = [&](Manifest base, uint64_t revision, char id) {
       base.writer = std::string(16, id);
@@ -690,7 +687,6 @@ void interruptedLimits(kj::WaitScope& wait) {
       base.revision = revision;
       base.note = "winner " + std::to_string(revision);
       objects.seed(base);
-      objects.data[directory] = encodeCurrentHint(CurrentHint::TENANT, revision);
     };
     auto noticeCount = [&] {
       return std::ranges::count_if(objects.data, [](const auto& item) {
@@ -708,15 +704,11 @@ void interruptedLimits(kj::WaitScope& wait) {
       Writer fresh(objects, objects.marker, objects.local, options);
       fresh.check().wait(wait);
       WorkerManagement<Objects> retry(fresh);
-      bool hinted = false;
-      objects.afterPut = [&](auto name) {
-        if (name == directory) {
-          hinted = true;
-          objects.writerAllowed = false;
-        }
+      objects.beforeCreate = [&](auto name) {
+        if (name.starts_with(changesPrefix())) failStorage("lost replay notice");
       };
       auto lost = failed(wait, retry.setLimits(app, {70, 128}, refusal));
-      check(hinted && current() == 5 && !tenantWriteAttempt(lost) && !refusal && noticeCount() == count &&
+      check(!tenantWriteAttempt(lost) && !refusal && noticeCount() == count &&
           !objects.data.contains(key(ManifestKey{"a", 6})), "attributed another writer's revision to replay");
       continue;
     }
@@ -725,17 +717,16 @@ void interruptedLimits(kj::WaitScope& wait) {
     WorkerManagement<Objects> workers(restarted);
     auto patch = [&] { return workers.setLimits(app, {70, 128}, refusal); };
     auto result = patch().wait(wait);
-    check(current() == 3, "retry omitted current hint");
     check(result.change && notices() == 1 && result.manifest == committed && !refusal &&
         decodeChange(objects.data.at(key(*result.change)))->revisions == Cursor{{"a", 3}},
         "retry omitted notice");
     auto again = patch().wait(wait);
     check(again.change && again.change->writer == result.change->writer &&
         again.change->sequence == result.change->sequence + 1, "lost settled replay stream");
-    objects.afterPut = [&](auto name) { if (name == directory) objects.writerAllowed = false; };
+    objects.beforeHead = [&](auto name) { if (name == key(ManifestKey{"a", 3})) objects.writerAllowed = false; };
     auto stopped = failed(wait, patch());
     check(!tenantWriteAttempt(stopped) && notices() == 2, "replay crossed writer fence");
-    objects.afterPut = {};
+    objects.beforeHead = {};
     objects.writerAllowed = true;
     auto resumed = patch().wait(wait);
     check(resumed.change && resumed.change->writer != again.change->writer && notices() == 3,
@@ -753,7 +744,7 @@ void interruptedLimits(kj::WaitScope& wait) {
       winner.workers.at("app").active->limits = {42, 128};
       install(winner, 4, 'b');
     };
-    check(isWriteConflict(failed(wait, patch())) && reads >= 3 && current() == 4 &&
+    check(isWriteConflict(failed(wait, patch())) && reads >= 3 && objects.data.contains(key(ManifestKey{"a", 4})) &&
         noticeCount() == count, "replayed superseded limits");
     objects.beforeRead = {};
   }

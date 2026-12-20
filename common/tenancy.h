@@ -155,11 +155,4 @@ NodeUsageHour decodeNodeUsageHour(const std::string& bytes);
 std::string usageHour(uint64_t unixMs);
 uint64_t usageHourStartMs(const std::string& hour);  // throws on a malformed hour
 
-// The nodes' own objects: nodes/<nodeId>/... -- a node's identity writes only its own prefix (and members/<nodeId>/).
-inline constexpr const char* NODES_OBJECT_PREFIX = "nodes/";
-std::string nodeUsagePrefix(const std::string& nodeId);                         // nodes/<nodeId>/usage/
-std::string nodeUsageKey(const std::string& nodeId, const std::string& hour);  // nodes/<nodeId>/usage/<hour>
-// The node and the hour of a key nodes/<nodeId>/usage/<hour>; none for any other key.
-std::optional<std::pair<std::string, std::string>> parseNodeUsageKey(const std::string& key);
-
 }  // namespace coworkerd

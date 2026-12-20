@@ -2066,10 +2066,10 @@ struct DurableLogChannelTest {
     record.peerCapabilities = both | future;
     const auto advertised = parseMemberRecord(memberRecordJson(record));
     KJ_REQUIRE(advertised.has_value() && advertised->peerCapabilities == both);
-    const auto oldMember = parseMemberRecord(R"({"nodeId":"holder","epoch":"9","instance":"legacy"})");
+    const auto oldMember = parseMemberRecord(R"({"nodeId":"holder","epoch":9,"instance":"legacy"})");
     KJ_REQUIRE(oldMember.has_value() && oldMember->peerCapabilities == 0);
     const auto invalid = parseMemberRecord(
-        R"({"nodeId":"holder","epoch":"9","instance":"legacy","peerCapabilities":"18446744073709551616"})");
+        R"({"nodeId":"holder","epoch":9,"instance":"legacy","peerCapabilities":"18446744073709551616"})");
     KJ_REQUIRE(invalid.has_value() && invalid->peerCapabilities == 0);
   }
 

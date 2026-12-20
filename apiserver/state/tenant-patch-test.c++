@@ -47,7 +47,7 @@ void accepted(kj::WaitScope& wait) {
   auto same = s.patch(wait, R"({"hostnames":["old.test","keep.test"],"egress":{}})");
   check(same.status == 200 && same.body.ends_with(R"("revision":"1","change":null})") &&
       o.revision(1) == base && !o.data.contains(key(ManifestKey{"a", 2})) &&
-      decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(hint)) == base.hostnames.at("keep.test").sequence,
+      decodeCurrentHint(o.data.at(hint)) == base.hostnames.at("keep.test").sequence,
       "unchanged patch lost the hint or replaced the pair");
   std::set<std::string> refreshed;
   for (const auto& [name, bytes]: o.data) {
@@ -173,7 +173,7 @@ void interruptedClaim(kj::WaitScope& wait) {
   o.writerAllowed = true;
   auto repeated = s.patch(wait, body);
   check(repeated.status == 200 && o.revision(2) == base && !o.data.contains(key(ManifestKey{"a", 3})) &&
-      o.count("write " + claim) == 1 && decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(hint)) == 1,
+      o.count("write " + claim) == 1 && decodeCurrentHint(o.data.at(hint)) == 1,
       "repeated claim did not repair its original hint");
   for (const auto& [name, bytes]: o.data) {
     if (!name.starts_with(changesPrefix()) || before.contains(name)) continue;
@@ -219,8 +219,8 @@ void interruptedPair(kj::WaitScope& wait, bool afterHint) {
   };
   auto retry = patchTenant(s.api, admin, "a", R"({"hostnames":["j.test","h.test"]})", now);
   check(!retry.poll(wait) && hints == std::set{h, j} && announced == std::set<std::string>{"h.test", "j.test"} &&
-      decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(h)) == 1 &&
-      decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(j)) == 1, "retry did not await both publications");
+      decodeCurrentHint(o.data.at(h)) == 1 &&
+      decodeCurrentHint(o.data.at(j)) == 1, "retry did not await both publications");
   gate.fulfiller->fulfill();
   check(retry.wait(wait).status == 200 && o.revision(2) == base && !o.data.contains(key(ManifestKey{"a", 3})) &&
       o.count("write " + first) == 1 && o.count("write " + second) == 1, "retry replaced an original pair");
@@ -330,7 +330,7 @@ void policy(kj::WaitScope& wait) {
   auto change = s.patch(wait, R"({"outbound":{"worker":"p/next"}})");
   auto revised = o.revision(2);
   check(change.status == 200 && revised.outbound && revised.outbound->worker == "p/next", "lost replacement policy");
-  o.failHint = 3;
+  o.failPublication = 3;
   auto unknown = s.patch(wait, R"({"outbound":null})");
   check(unknown.status == 503 && unknown.code == "DEPLOYMENT_OUTCOME_UNKNOWN" &&
       unknown.body.find(R"("tenantId":"a","attemptedRevision":"3")") != unknown.body.npos &&

@@ -109,7 +109,7 @@ std::string claimJson(std::string_view bytes, std::vector<std::string_view>& num
 }
 
 bool valid(const Claim& claim) {
-  return hostnameValid(claim.hostname) && claim.sequence != 0 && validTenantId(claim.tenantId) &&
+  return hostnameValid(claim.hostname) && claim.sequence != 0 && claim.sequence <= MAX_COUNTER && validTenantId(claim.tenantId) &&
       !claim.number.empty() && claim.number.find('\0') == std::string::npos;
 }
 
@@ -169,7 +169,10 @@ kj::Promise<ClaimResult> rejectThrough(ClaimStore& store, const std::string& ten
 
 Claim next(ClaimStore& store, const std::string& tenant, const std::string& hostname, const Head& head) {
   auto previous = head.last ? head.last->sequence : 0;
-  KJ_REQUIRE(previous != UINT64_MAX, "hostname sequence exhausted");
+  if (previous >= MAX_COUNTER) {
+    store.sequenceExhausted();
+    KJ_FAIL_REQUIRE("hostname sequence exhausted");
+  }
   // A withdrawn attempt may never reach the bucket. No history lookup
   // can detect a replay of its number by a restarted provider.
   auto number = objectSha256(freshClaimNumber() + store.randomNumber());

@@ -48,17 +48,6 @@ public:
     co_return fence.held(id.nodeId);
   }
 
-  // Only publish the durable acknowledged total supplied by the fence.
-  // No read of the legacy object can establish this evidence.
-  template <typename Fence>
-  kj::Promise<bool> prove(UsageProofKey id, Fence& fence) {
-    if (!(co_await writable(id, fence))) co_return false;
-    auto total = fence.acknowledged(id);
-    if (!total) co_return false;
-    auto confirmed = co_await publish(id, *total, encodeUsageRecord(id, *total), fence);
-    co_return confirmed && fence.held(id.nodeId);
-  }
-
 private:
   Objects& objects;
 

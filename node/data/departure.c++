@@ -1,5 +1,4 @@
 #include "departure-store.h"
-#include "restart-marks.h"
 
 #include <algorithm>
 #include <exception>
@@ -103,13 +102,13 @@ kj::Promise<void> DepartureAuthority::check() const {
   KJ_REQUIRE(!(co_await retired()) && live(), "departure no longer authorized");
 }
 
-NodeDeparture::NodeDeparture(ObjectStore& objects, uint64_t format, VoluntaryDepartureController& local,
+NodeDeparture::NodeDeparture(VoluntaryDepartureController& local,
     RetirementStore& retirement, DepartureAuthority& authority, DepartureWork work)
-    : objects(objects), format(format), local(local), retirement(retirement), authority(authority), work(std::move(work)) {
+    : local(local), retirement(retirement), authority(authority), work(std::move(work)) {
   auto& io = this->work;
-  KJ_REQUIRE(format && io.stopOwners && io.stopConfirming && io.settleAndFreeze && io.closePartner &&
+  KJ_REQUIRE((io.stopOwners && io.stopConfirming && io.settleAndFreeze && io.closePartner &&
       io.settlePartner && io.drainPartner && io.active && io.reclaim && io.handover && io.publish && io.notify &&
-      io.terms && io.clock, "incomplete departure operations");
+      io.terms && io.clock), "incomplete departure operations");
 }
 
 kj::Promise<void> NodeDeparture::run(StopPlan plan) {
@@ -128,15 +127,6 @@ kj::Promise<void> NodeDeparture::run(StopPlan plan) {
   if (plan.reason == StopReason::PERMANENT && local.state().retirementDispatched) {
     co_await completeRetirement();
     co_return;
-  }
-  if (plan.reason == StopReason::RESTART) {
-    KJ_REQUIRE(!local.state().departureActive(), "permanent departure already started");
-    if (!restartBy) {
-      auto now = work.clock();
-      KJ_REQUIRE(plan.backByUnixMs.has_value() || now, "missing restart clock");
-      restartBy = plan.backByUnixMs.value_or(now + std::min(DEFAULT_RESTART_WINDOW_MS, UINT64_MAX - now));
-    }
-    plan.backByUnixMs = restartBy;
   }
   if (plan.reason != StopReason::PERMANENT) {
     KJ_REQUIRE(!local.state().departureActive(), "permanent departure already started");
@@ -158,8 +148,8 @@ kj::Promise<void> DepartureSession::run(StopPlan plan, DepartureAuthority& curre
     running = false;
     grants.cancel("departure attempt ended");
   });
-  if (!attempt || (attempt->restarting() && plan.reason == StopReason::PERMANENT)) {
-    attempt.emplace(objects, format, local, retirement, current, std::move(work));
+  if (!attempt) {
+    attempt.emplace(local, retirement, current, std::move(work));
     bound = &current;
   }
   KJ_REQUIRE(bound == &current, "departure authority changed during retry");
@@ -199,7 +189,6 @@ void NodeDeparture::closeOwners() {
 
 std::optional<Member> NodeDeparture::selfMember() const { return authority.member(); }
 bool NodeDeparture::leaseValid() const { return authority.live(); }
-uint64_t NodeDeparture::currentUnixMs() const { return work.clock(); }
 
 kj::Promise<bool> NodeDeparture::isRetired(std::string id) {
   KJ_REQUIRE(id == authority.member().nodeId, "unrelated departure retirement read");
@@ -207,18 +196,9 @@ kj::Promise<bool> NodeDeparture::isRetired(std::string id) {
 }
 
 kj::Promise<void> NodeDeparture::notify(Member owner, rpc::Stopping::Reader notice) {
-  std::optional<uint64_t> deadline;
-  if (notice.isRestarting()) deadline = notice.getRestarting();
+  KJ_REQUIRE(notice.isLeaving());
   co_await authority.check();
-  co_await work.notify(std::move(owner), deadline);
-}
-
-kj::Promise<void> NodeDeparture::markRestart(Member self, uint64_t deadline) {
-  co_await authority.check();
-  co_await writeRestartMark(objects, self, deadline, [this](const Member& member) {
-    return member == authority.member() && authority.live();
-  });
-  closeOwners();
+  co_await work.notify(std::move(owner), std::nullopt);
 }
 
 kj::Promise<bool> NodeDeparture::namespaceActive(std::string id) {
@@ -288,10 +268,6 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   for (const auto& term: captured.owned) {
     KJ_REQUIRE(authority.recorded(term), "foreign owned term at departure");
     insert(owned, term);
-  }
-  if (reason == StopReason::RESTART) {
-    inventory.emplace(std::move(captured));
-    co_return;
   }
   std::map<OwnedPosition, TermRecord> rosters;
   for (const auto& receipt: captured.rosters) {
@@ -413,7 +389,6 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
 }
 
 kj::Promise<OwnedTermPage> NodeDeparture::ownedTermsPage(std::string cursor, size_t limit) {
-  if (!inventory && reason == StopReason::RESTART) co_await freeze(false);
   KJ_REQUIRE(inventory.has_value() && authority.live(), "unavailable owned term inventory");
   co_return page(owned, cursor, limit);
 }

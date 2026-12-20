@@ -71,6 +71,8 @@ struct Publication {
   // The failed edit can be retired once its correction has published or
   // a newer revision has already removed, replaced or retired the mapping.
   bool correctionSettled = false;
+  // Stable across rotation of the change list while a PUT is unresolved.
+  std::string originalWriter;
 };
 struct LateRevision {
   // Outcome uncertain. The caller must read the current tenant state
@@ -89,7 +91,7 @@ struct MaintenancePage {
 
 class TenantStorage {
 public:
-  // current() and read() each get the full configured manifest read
+  // read() gets the full configured manifest read
   // budget (default 8 MiB) per object. An exact fit is valid. Only if
   // that object exceeds the limit, stop and attach this detail with
   // an empty payload. Never forward it from another operation or attach
@@ -98,6 +100,8 @@ public:
   static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
 
   virtual ~TenantStorage() = default;
+  // The control loop retains the last refused counter for administrator status.
+  std::string exhaustedCounter;
   // The same per-object bound used by read(). The tenant mark and
   // subsequent purge releases must fit it even if the write limit fell.
   virtual uint64_t manifestReadBudget() const = 0;
@@ -107,7 +111,6 @@ public:
   virtual state::ComputationId randomComputation() = 0;
   virtual kj::Promise<bool> registered(std::string tenantId) = 0;
   virtual kj::Promise<bool> deleted(std::string tenantId) = 0;
-  virtual kj::Promise<std::optional<uint64_t>> current(std::string tenantId) = 0;
   virtual kj::Promise<std::optional<StoredManifest>> read(state::ManifestKey) = 0;
   // Start strictly after this revision (zero for the entire directory).
   // Continue with the returned token when the listing spans pages.
@@ -133,7 +136,6 @@ public:
   // could not commit. Mark ambiguous dispatches, including a lost reply.
   // Such a failure on a retry cannot settle an earlier dispatch.
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
-  virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
 };
 
 // T8M adds these operations to the store reads used by T8. The request
@@ -157,7 +159,7 @@ public:
   // Reporting never schedules a delete, even when a report is retried.
   virtual void reportUnreferenced(state::CodeKey key, uint64_t ageMs) = 0;
   // Only a numbered manifest revision can be pruned. No content DELETE
-  // or removal of current. One request, including on a lost answer.
+  // is allowed. One request, including on a lost answer.
   virtual kj::Promise<void> removeRevision(std::string tenantId, uint64_t revision) = 0;
 };
 
@@ -166,10 +168,9 @@ public:
   TenantStore(TenantStorage&, state::NamespaceStore&, state::ClaimStore&, state::ChangeStore&,
       state::ChangeKey nextChange, state::ManifestLimits, const state::ContentGraph&);
   ~TenantStore();
-  // Check registration and deletion. Read the hinted revision, then list
-  // all names after it. Read the largest successor and repeat until the
-  // listing after a read finds none. With a missing hint or target list
-  // from the start. Never stop at a gap. Check the deleted mark again
+  // Check registration and deletion. List from the start, read the
+  // largest revision and repeat from there until the listing after
+  // a read finds no successor. Check the deleted mark again
   // after the final listing, even if empty. Only a proven miss is absent.
   kj::Promise<std::optional<state::Manifest>> read(std::string tenantId);
 
@@ -211,7 +212,7 @@ public:
   // changes. If deletion is underway, leave the mapping to §9 step 5,
   // which releases the name and quota after purge. An uncertain read
   // permits neither removal nor success. After verification, finish the
-  // claims, update current and append the change entry before reporting
+  // claims and append the change entry before reporting
   // success.
   // Compute edits without side effects. The input may contain pending
   // hostname pairs. Tenant deletion withdraws them directly. Otherwise
@@ -262,9 +263,6 @@ public:
   kj::Promise<void> prune(std::string tenantId, uint64_t keep);
   // One listing page and at most limit removals. True ends the pass.
   kj::Promise<bool> prunePage(RevisionPrune&, uint32_t limit);
-  // Administrative pages only. Filter deleted registrations. Restore hints
-  // from facts. Return the next continuation, empty at the end.
-  kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
   // Report missing objects by version and invalid registration references
   // each round. Report old unreferenced content without deleting it (§6.1).
   // Observe the orphan registration first, then read the tenant's current

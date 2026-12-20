@@ -166,14 +166,13 @@ private:
 // A retry keeps the same key and exact bytes. Include only hostnames
 // whose conditional claim was confirmed.
 ChangeKey newChangeWriter();
+// Allocate only for a new publication. Retries keep the returned key.
+ChangeKey takeChangePosition(ChangeKey& next);
 kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
 
 // A serial publisher for callers without their own publication record.
 // Each append is a new publication, even if its body repeats. Resolve a
 // prior uncertain position first. Only retryPending resumes the same call.
-// Queue simultaneous deployments on a serial writer. After UINT64_MAX
-// start a new writer. Even one million entries per second would need
-// over 580,000 years to reach that position. Never publish sequence zero.
 class ChangeWriter {
 public:
   explicit ChangeWriter(ChangeStore&);

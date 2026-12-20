@@ -117,13 +117,11 @@ void retained(kj::WaitScope& wait) {
   failed(wait, io.retainedReferences(db));
   o.listing = {};
 
-  io.jobs.repair("a", "", 100).wait(wait);
-  check(decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 3, "hint was not repaired");
   o.writerAllowed = false;
   failed(wait, io.removeRevision("a", 1));
   o.writerAllowed = true;
   failed(wait, io.removeRevision("a", 0));
-  check(!o.count("remove " + one) && o.data.contains(directory), "unverified prune");
+  check(!o.count("remove " + one), "unverified prune");
   o.removeReply = ObjectResponse{500, {}};
   failed(wait, io.removeRevision("a", 1));
   check(o.count("remove " + one) == 1 && o.data.contains(one), "retried failed delete");
@@ -133,7 +131,7 @@ void retained(kj::WaitScope& wait) {
   o.removeReply.reset();
   io.jobs.prune("a", 2).wait(wait);
   check(o.count("remove " + one) == 3 && !o.data.contains(one) && o.data.contains(two) &&
-      o.data.contains(three) && o.data.contains(directory), "wrong prune set");
+      o.data.contains(three), "wrong prune set");
   m.revision = 4;
   o.seed(m);
   io.jobs.prune("a", 2).wait(wait);

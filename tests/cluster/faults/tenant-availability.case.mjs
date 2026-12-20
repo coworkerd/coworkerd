@@ -69,18 +69,17 @@ export function publication(events, { tenant, revision, change, code }) {
   }
   const prefix = 'tenants/' + tenant + '/';
   const manifest = put(keys.manifest(revision, tenant));
-  const current = put(prefix + 'current', digest({ format: 2, revision }));
   const position = put(keys.position(change.writer, change.sequence), digest({
     format: 2, revisions: { [tenant]: revision }, deletedNamespaces: [], claimedHostnames: [],
   }));
   assert.ok(manifest.conditional && position.conditional, 'unconditional publication');
-  assert.ok(manifest.end < current.start && current.end < position.start, 'out of order publication');
+  assert.ok(manifest.end < position.start, 'out of order publication');
   const objects = Object.entries(code ?? {}).map(([kind, sha]) => {
     const object = put(prefix + kind + '/' + sha, sha);
     assert.ok(object.end < manifest.start, 'content staged after manifest');
     return object;
   });
-  assert.equal(writes.length, objects.length + 3, 'unexpected bucket mutation during ' + tenant + ' publication');
+  assert.equal(writes.length, objects.length + 2, 'unexpected bucket mutation during ' + tenant + ' publication');
   return { manifest, objects };
 }
 

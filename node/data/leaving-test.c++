@@ -85,7 +85,6 @@ struct SharedBucket {
   std::map<std::pair<std::string, uint32_t>, std::map<uint64_t, TermRecord>> terms;
   std::map<std::tuple<std::string, uint32_t, uint64_t>, EndMark> ends;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> releases;
-  std::map<std::string, uint64_t> restartDeadlines;
   std::set<std::string> retiredNodes, seenRetirements;
   std::set<std::string> deletedNamespaces;
   std::set<std::string> uploadedCommits;
@@ -153,14 +152,12 @@ public:
   DurableNodeDisk& disk;
   std::vector<std::string>& timeline;
 
-  uint64_t nowMs = 0;
   bool leaseAlive = true;
   bool omitSelfMember = false;
   bool volatileOwnershipExcluded = false;  // Item 21: temporary maintenance exclusion (cleared on restart!).
   std::set<std::tuple<std::string, uint32_t, uint64_t>> fencedTerms;
   // Volatile per-process per-object per-database answered cut set (cleared on process restart!, Item 29).
   std::set<std::tuple<std::string, uint32_t, std::string, uint32_t, uint64_t>> answeredDbCuts;
-  std::vector<std::pair<std::string, uint64_t>> notifiedRestarts;
   std::vector<std::string> notifiedLeaving;
   std::set<std::string> unreachableNotifyTargets;
 
@@ -358,7 +355,6 @@ public:
 
   bool leaseValid() const override { return leaseAlive; }
 
-  uint64_t currentUnixMs() const override { return nowMs; }
 
   kj::Promise<bool> namespaceActive(std::string namespaceId) override {
     co_return !bucket.deletedNamespaces.contains(namespaceId);
@@ -428,25 +424,15 @@ public:
     if (unreachableNotifyTargets.contains(owner.nodeId)) {
       throw std::runtime_error("unreachable notify target " + owner.nodeId);
     }
-    if (notice.isRestarting()) {
-      notifiedRestarts.emplace_back(owner.nodeId, notice.getRestarting());
-      timeline.push_back("notify_restart:" + owner.nodeId + ":" + std::to_string(notice.getRestarting()));
-    } else {
-      notifiedLeaving.push_back(owner.nodeId);
-      timeline.push_back("notify_leaving:" + owner.nodeId);
-    }
+    KJ_REQUIRE(notice.isLeaving());
+    notifiedLeaving.push_back(owner.nodeId);
+    timeline.push_back("notify_leaving:" + owner.nodeId);
     if (holdNotifyReply) {
       auto paf = kj::newPromiseAndFulfiller<void>();
       heldNotifyReplies.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
       timeline.push_back("notify_reply:" + owner.nodeId);
     }
-    co_return;
-  }
-
-  kj::Promise<void> markRestart(Member m, uint64_t backByUnixMs) override {
-    bucket.restartDeadlines[m.nodeId] = backByUnixMs;
-    timeline.push_back("markRestart:" + m.nodeId + ":" + std::to_string(backByUnixMs));
     co_return;
   }
 
@@ -688,7 +674,6 @@ public:
   void stopConfirming(const TermRecord&) override { ++stopCalls; }
   kj::Promise<void> uploadAll(TermRecord) override { ++uploadCalls; co_return; }
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { co_return; }
-  kj::Promise<void> markRestart(Member, uint64_t) override { co_return; }
   kj::Promise<bool> releaseIfHighest(Release) override { co_return true; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) override { co_return std::nullopt; }
   kj::Promise<void> uploadPartnerRecords() override { ++uploadPartnerCalls; co_return; }
@@ -986,17 +971,7 @@ public:
   }
 };
 
-void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope& wait) {
-  // 1. restartProtected boundary semantics (< deadline only; 0 never protects).
-  KJ_REQUIRE(!restartProtected(0, 0));
-  KJ_REQUIRE(!restartProtected(100, 0));
-  KJ_REQUIRE(restartProtected(999, 1000));
-  KJ_REQUIRE(!restartProtected(1000, 1000));
-  KJ_REQUIRE(!restartProtected(1001, 1000));
-
-  // 2. Omitted backByUnixMs uses the 5-minute default through leave(RESTART),
-  //    notifies reachable owners (tolerating one unreachable owner), fences local
-  //    writes, and writes ZERO releases!
+void testPartneredRecovery(kj::WaitScope& wait) {
   SharedBucket bucket;
   DurableNodeDisk diskA{NODE_A};
   DurableNodeDisk diskB{NODE_B};
@@ -1008,8 +983,6 @@ void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope
   {
     FakeNodeProcess procA(bucket, diskA, timeline);
     FakeNodeProcess procB(bucket, diskB, timeline);
-    procA.nowMs = 1'000'000;
-    procA.unreachableNotifyTargets.insert("node-c");
     // Items 15 & 29: Per §§4.1 & 6.5, owner A answers database cut for ("obj-x", 0) FIRST,
     // writes commit to A's own local disk FIRST, partner B flushes & acknowledges, and
     // ONLY THEN does owner A confirm the partnered write!
@@ -1023,70 +996,13 @@ void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope
     KJ_REQUIRE(!diskB.flushedPartnerRecords.empty(), "partner must flush before owner confirms");
     KJ_REQUIRE(procA.confirmPartneredWrite(t3, "obj-x", 0, "partnered-write-1"));
 
-    StopPlan plan;
-    plan.member = NODE_A;
-    plan.reason = StopReason::RESTART;
-    plan.backByUnixMs = std::nullopt;
-    plan.owned = {t3};
-    plan.ownersToNotify = {NODE_C, NODE_B, NODE_A};
-
-    leave(procA, plan).wait(wait);
-
-    const uint64_t expectedDeadline = 1'000'000 + DEFAULT_RESTART_WINDOW_MS;
-    KJ_REQUIRE(bucket.restartDeadlines.at("node-a") == expectedDeadline);
-    KJ_REQUIRE(procA.notifiedRestarts.size() == 1 &&
-        procA.notifiedRestarts[0] == std::make_pair(std::string("node-b"), expectedDeadline));
-    KJ_REQUIRE(!procA.tryConfirmLocalWrite(t3, "after-restart"),
-        "planned restart must fence local confirmations on every owned shard");
-    KJ_REQUIRE(bucket.releases.empty(), "planned restart must write zero release markers");
-    KJ_REQUIRE(bucket.retiredNodes.empty(), "planned restart must never retire node");
-    // procA destroyed here -> process restarts!
+    // A stops after confirmation. Recovery must consult the new term and its partner.
   }
 
-  // 3. Items 15, 26 & 29: Genuine partnered restart recovery in a fresh process incarnation
-  //    rebuilt from diskA with new memberEpoch=2 before deadline expires:
-  //    - Item 26 (a): Epoch-2 node rejects stale epoch-1 restart plan immediately.
-  //    - Item 26 (b): Epoch-1 node whose epoch advances to 2 DURING the isRetired() await
-  //      MUST recheck identity immediately before markRestart and refuse with zero overwrite!
-  //    - Item 15 & 29: Acquire term 4 -> partner B durably fences term 3 (rejecting late
-  //      term-3 appends even after B restarts!), publishes partner hints, uploads commits,
-  //      and returns database answers -> A writes successor hints BEFORE OPEN -> OPEN term 4 ->
-  //      per-object per-database cut for ("obj-x", 0) leaves ("obj-y", 0) and ("obj-x", 1) unserved!
   {
-    const uint64_t expectedDeadline = 1'000'000 + DEFAULT_RESTART_WINDOW_MS;
-    KJ_REQUIRE(restartProtected(expectedDeadline - 1, expectedDeadline));
-    const uint64_t prevDeadline = bucket.restartDeadlines.at("node-a");
-
-    // Item 26 (b): Node starts on epoch 1, advances to epoch 2 DURING isRetired() await!
-    {
-      DurableNodeDisk raceDisk = diskA;
-      raceDisk.identity = Member{"node-a", 1};
-      std::vector<std::string> raceTl;
-      FakeNodeProcess raceA(bucket, raceDisk, raceTl);
-      raceA.nowMs = 1'000'400;
-      raceA.onBeforeIsRetired = [&]() {
-        raceDisk.identity = Member{"node-a", 2};  // Epoch 2 registered during isRetired() await!
-      };
-      StopPlan epoch1Plan{Member{"node-a", 1}, StopReason::RESTART, expectedDeadline + 9999, {}, {}};
-      KJ_REQUIRE(throwsInvalidArgument([&] {
-        leave(raceA, epoch1Plan).wait(wait);
-      }), "epoch advance during isRetired() await must prevent marking obsolete epoch 1");
-      KJ_REQUIRE(bucket.restartDeadlines.at("node-a") == prevDeadline,
-          "recheck before markRestart must prevent overwriting restart mark with epoch 1");
-    }
-
     diskA.identity = Member{"node-a", 2};
     FakeNodeProcess restartedA(bucket, diskA, timeline);
     FakeNodeProcess partnerB(bucket, diskB, timeline);
-    restartedA.nowMs = 1'000'500;
-
-    // Item 26 (a): A registered epoch 2 -> stale epoch-1 restart plan MUST throw std::invalid_argument!
-    StopPlan staleEpoch1Restart{Member{"node-a", 1}, StopReason::RESTART, std::nullopt, {}, {}};
-    KJ_REQUIRE(throwsInvalidArgument([&] {
-      leave(restartedA, staleEpoch1Restart).wait(wait);
-    }), "epoch-2 node must reject stale epoch-1 restart plan");
-    KJ_REQUIRE(bucket.restartDeadlines.at("node-a") == prevDeadline,
-        "rejected stale-epoch restart plan must not overwrite restart deadline");
 
     SwitchTermStoreFake store(bucket, timeline);
     const auto t4 = makeTerm(SHARD_1, 4, Member{"node-a", 2}, {"node-b"}, 1, "nonce-4", 3);
@@ -1171,10 +1087,10 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
       (void)recoverSoleHolder(procB, term3OfA).wait(wait);
     }), "2-arg recoverSoleHolder must refuse node B releasing node A's sole-holder term");
 
-    // Item 4: Give B's IO A's maintenance/permanent/restart plan (both with term3OfA AND
+    // Item 4: Give B's IO A's maintenance/permanent plan (both with term3OfA AND
     // with empty plan.owned so requireSelfMatchingPlan itself must reject the node mismatch!).
-    StopPlan maintPlanOfA{NODE_A, StopReason::MAINTENANCE, std::nullopt, {term3OfA}, {}};
-    StopPlan maintPlanOfAEmpty{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}};
+    StopPlan maintPlanOfA{NODE_A, StopReason::MAINTENANCE, {term3OfA}, {}};
+    StopPlan maintPlanOfAEmpty{NODE_A, StopReason::MAINTENANCE, {}, {}};
     KJ_REQUIRE(throwsInvalidArgument([&] {
       leave(procB, maintPlanOfA).wait(wait);
     }), "leave(MAINTENANCE) on B's IO must refuse A's plan");
@@ -1182,8 +1098,8 @@ void testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(kj::WaitScope& wait) 
       leave(procB, maintPlanOfAEmpty).wait(wait);
     }), "leave(MAINTENANCE) on B's IO must refuse A's empty plan via selfMember check");
 
-    StopPlan permPlanOfA{NODE_A, StopReason::PERMANENT, std::nullopt, {term3OfA}, {}};
-    StopPlan permPlanOfAEmpty{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}};
+    StopPlan permPlanOfA{NODE_A, StopReason::PERMANENT, {term3OfA}, {}};
+    StopPlan permPlanOfAEmpty{NODE_A, StopReason::PERMANENT, {}, {}};
     KJ_REQUIRE(throwsInvalidArgument([&] {
       leave(procB, permPlanOfA).wait(wait);
     }), "leave(PERMANENT) on B's IO must refuse A's plan");
@@ -1350,7 +1266,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
 
     KJ_REQUIRE(procB.tryAdmitPartnerAppend("commit-from-A-1", /*pauseFlush=*/true));
 
-    StopPlan plan{NODE_B, StopReason::PERMANENT, std::nullopt, {}, {NODE_A}};
+    StopPlan plan{NODE_B, StopReason::PERMANENT, {}, {NODE_A}};
     auto dep = useGenericLeave ? leave(procB, plan) : leavePermanently(procB, plan);
     KJ_REQUIRE(!dep.poll(wait), "departure must wait for paused admitted append to settle");
     KJ_REQUIRE(diskB.admissionClosed);
@@ -1371,7 +1287,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   {
     PartialHooksLeavingIO missingClosure;
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingClosure, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+      leave(missingClosure, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(missingClosure.retireCalls == 0);
 
@@ -1380,7 +1296,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     missingExclude.implementOwnedTermsPage = true;
     missingExclude.implementRetainedOwnerLogsPage = true;  // Only excludeNewOwnership is missing!
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingExclude, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+      leave(missingExclude, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(missingExclude.retireCalls == 0,
         "omitting excludeNewOwnershipAndSettleChanges must fail closed before retiring");
@@ -1393,7 +1309,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     nonDurableExclude.implementOwnedTermsPage = true;
     nonDurableExclude.implementRetainedOwnerLogsPage = true;
     KJ_REQUIRE(throwsAny([&] {
-      leave(nonDurableExclude, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+      leave(nonDurableExclude, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(nonDurableExclude.uploadPartnerCalls == 0 && nonDurableExclude.retireCalls == 0,
         "non-durable ownership exclusion must fail immediately before uploads or retirement");
@@ -1403,7 +1319,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     missingPaging.implementExcludeOwnership = true;
     missingPaging.implementRetainedOwnerLogsPage = true;  // Only ownedTermsPage is missing!
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingPaging, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+      leave(missingPaging, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(missingPaging.retireCalls == 0,
         "omitting ownedTermsPage must fail closed before retiring");
@@ -1414,7 +1330,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     missingRetainedPaging.implementExcludeOwnership = true;
     missingRetainedPaging.implementOwnedTermsPage = true;  // Only retainedOwnerLogsPage is missing!
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingRetainedPaging, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+      leave(missingRetainedPaging, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(missingRetainedPaging.retireCalls == 0,
         "omitting retainedOwnerLogsPage must fail closed before retiring");
@@ -1427,13 +1343,10 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     missingIsRetired.implementOwnedTermsPage = true;
     missingIsRetired.implementRetainedOwnerLogsPage = true;
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingIsRetired, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+      leave(missingIsRetired, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     }), "unimplemented isRetired() must fail closed on PERMANENT departure (never silently succeed)");
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingIsRetired, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}}).wait(wait);
-    }));
-    KJ_REQUIRE(throwsAny([&] {
-      leave(missingIsRetired, StopPlan{NODE_A, StopReason::RESTART, 5000, {}, {}}).wait(wait);
+      leave(missingIsRetired, StopPlan{NODE_A, StopReason::MAINTENANCE, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(throwsAny([&] {
       (void)recoverSoleHolder(missingIsRetired, makeTerm(SHARD_1, 1, NODE_A, {}, 0)).wait(wait);
@@ -1448,20 +1361,20 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     missingPartnerDrain.implementRetainedOwnerLogsPage = true;
     missingPartnerDrain.implementPartnerTermDrain = false;
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingPartnerDrain, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+      leave(missingPartnerDrain, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(missingPartnerDrain.retireCalls == 0,
         "omitting partner term drain hooks must fail closed before retiring");
 
     // Also fail closed on MAINTENANCE when hooks are missing!
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingExclude, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}}).wait(wait);
+      leave(missingExclude, StopPlan{NODE_A, StopReason::MAINTENANCE, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingPaging, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}}).wait(wait);
+      leave(missingPaging, StopPlan{NODE_A, StopReason::MAINTENANCE, {}, {}}).wait(wait);
     }));
     KJ_REQUIRE(throwsAny([&] {
-      leave(missingRetainedPaging, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}}).wait(wait);
+      leave(missingRetainedPaging, StopPlan{NODE_A, StopReason::MAINTENANCE, {}, {}}).wait(wait);
     }));
   }
 
@@ -1478,13 +1391,13 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       KJ_REQUIRE(owner.tryConfirmLocalWrite(prior, "sole-3"));
       owner.loseNextReleaseReplyAfterPersist = true;
       KJ_REQUIRE(throwsAny([&] {
-        leave(owner, StopPlan{NODE_A, StopReason::MAINTENANCE, {}, {}, {}}).wait(wait);
+        leave(owner, StopPlan{NODE_A, StopReason::MAINTENANCE, {}, {}}).wait(wait);
       }));
       KJ_REQUIRE(bucket.uploadedCommits.contains("sole-3") && bucket.isReleased(SHARD_1, 3));
     }
     disk.ownedTerms.clear();
     FakeNodeProcess returning(bucket, disk, timeline);
-    leavePermanently(returning, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}, {}}).wait(wait);
+    leavePermanently(returning, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
     KJ_REQUIRE(bucket.retiredNodes.contains(NODE_A.nodeId));
   }
 
@@ -1506,7 +1419,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       // Failing partner hint publish MUST block partner upload AND retirement!
       procB.failNextPartnerHintPublish = true;
       KJ_REQUIRE(throwsAny([&] {
-        leavePermanently(procB, StopPlan{NODE_B, StopReason::PERMANENT, std::nullopt, {}, {NODE_A}}).wait(wait);
+        leavePermanently(procB, StopPlan{NODE_B, StopReason::PERMANENT, {}, {NODE_A}}).wait(wait);
       }));
       KJ_REQUIRE(!bucket.uploadedCommits.contains("alarm-commit-1"),
           "failed partner hint must block uploading partner commit");
@@ -1514,7 +1427,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
           "failed partner hint must block retiring partner");
 
       // Retry succeeds: partner due-now hint published strictly BEFORE partner log upload & retire!
-      leavePermanently(procB, StopPlan{NODE_B, StopReason::PERMANENT, std::nullopt, {}, {NODE_A}}).wait(wait);
+      leavePermanently(procB, StopPlan{NODE_B, StopReason::PERMANENT, {}, {NODE_A}}).wait(wait);
       KJ_REQUIRE(procB.partnerPageCalls >= 1 && procB.partnerHintPublishCalls >= 1);
     }
     KJ_REQUIRE(bucket.retiredNodes.contains("node-b"));
@@ -1545,7 +1458,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     std::unique_ptr<FakeNodeProcess> proc1 = std::make_unique<FakeNodeProcess>(bucket, diskA, timeline);
     proc1->holdRetireBeforePersist = true;
 
-    StopPlan plan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}};
+    StopPlan plan{NODE_A, StopReason::PERMANENT, {}, {}};
     dep1 = leavePermanently(*proc1, plan);
     KJ_REQUIRE(!dep1.poll(wait), "retire create must be delayed before landing in bucket");
     KJ_REQUIRE(proc1->heldRetireBeforePersist.size() == 1);
@@ -1605,7 +1518,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       verifiedAtRetire = true;
     };
 
-    StopPlan plan{NODE_A, StopReason::PERMANENT, std::nullopt, {s1Term5}, {NODE_B}};
+    StopPlan plan{NODE_A, StopReason::PERMANENT, {s1Term5}, {NODE_B}};
     leavePermanently(procA, plan).wait(wait);
     KJ_REQUIRE(verifiedAtRetire && bucket.retiredNodes.contains("node-a"));
   }
@@ -1636,7 +1549,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     };
 
     // Stale StopPlan still carries term5Sole from before the 5->6 partner switch!
-    StopPlan stalePlan{NODE_A, StopReason::PERMANENT, std::nullopt, {term5Sole}, {NODE_C}};
+    StopPlan stalePlan{NODE_A, StopReason::PERMANENT, {term5Sole}, {NODE_C}};
     leavePermanently(procA, stalePlan).wait(wait);
 
     KJ_REQUIRE(bucket.isReleased(SHARD_1, 6), "term 6 must be released");
@@ -1670,7 +1583,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       KJ_REQUIRE(proc2.partnerAdmissionClosed());
       KJ_REQUIRE(!proc2.tryAdmitPartnerAppend("rejected-after-crash"));
       proc2.failNextRelease = true;
-      StopPlan plan{NODE_A, StopReason::PERMANENT, std::nullopt, {term2}, {}};
+      StopPlan plan{NODE_A, StopReason::PERMANENT, {term2}, {}};
       KJ_REQUIRE(throwsAny([&] { leavePermanently(proc2, plan).wait(wait); }));
       KJ_REQUIRE(bucket.uploadedCommits.contains("owned-commit-2"));
       KJ_REQUIRE(!bucket.isReleased(SHARD_1, 2));
@@ -1689,7 +1602,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
         KJ_REQUIRE(bucket.isReleased(SHARD_1, 2));
         checkedAtRetire = true;
       };
-      StopPlan plan{NODE_A, StopReason::PERMANENT, std::nullopt, {term2}, {}};
+      StopPlan plan{NODE_A, StopReason::PERMANENT, {term2}, {}};
       auto dep3 = leavePermanently(proc3, plan);
       KJ_REQUIRE(!dep3.poll(wait));
       KJ_REQUIRE(checkedAtRetire);
@@ -1706,7 +1619,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       FakeNodeProcess proc4(bucket, disk, timeline);
       KJ_REQUIRE(proc4.partnerAdmissionClosed());
       KJ_REQUIRE(!proc4.tryAdmitPartnerAppend("after-lost-retire-reply"));
-      StopPlan plan{NODE_A, StopReason::PERMANENT, std::nullopt, {term2}, {}};
+      StopPlan plan{NODE_A, StopReason::PERMANENT, {term2}, {}};
       leavePermanently(proc4, plan).wait(wait);
       KJ_REQUIRE(proc4.uploadAllCalls == 0 && proc4.releaseIfHighestCalls == 0);
       KJ_REQUIRE(bucket.retiredNodes.contains("node-a"));
@@ -1737,7 +1650,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     bucket.deletedNamespaces.insert(deletedTerm.shard.namespaceId);
 
     FakeNodeProcess proc(bucket, disk, timeline);
-    StopPlan plan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}};
+    StopPlan plan{NODE_A, StopReason::PERMANENT, {}, {}};
     leavePermanently(proc, plan).wait(wait);
 
     KJ_REQUIRE(proc.maxObservedPageSize <= OWNED_DRAIN_BATCH_SIZE, proc.maxObservedPageSize);
@@ -1780,7 +1693,6 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       void stopConfirming(const TermRecord&) override {}
       kj::Promise<void> uploadAll(TermRecord) override { co_return; }
       kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { co_return; }
-      kj::Promise<void> markRestart(Member, uint64_t) override { co_return; }
       kj::Promise<bool> releaseIfHighest(Release) override { co_return true; }
       kj::Promise<std::optional<TermRecord>> latest(Shard) override { co_return std::nullopt; }
       kj::Promise<void> uploadPartnerRecords() override { co_return; }
@@ -1810,7 +1722,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
       CyclicPageIO io;
       io.cycleLen = len;
       KJ_REQUIRE(throwsAny([&] {
-        leavePermanently(io, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
+        leavePermanently(io, StopPlan{NODE_A, StopReason::PERMANENT, {}, {}}).wait(wait);
       }), "pagination cycle must throw rather than loop forever");
     }
   }
@@ -1829,7 +1741,7 @@ void testDepartureDrainStartsBeforeNoticeReply(kj::WaitScope& wait) {
     procB.holdNotifyReply = true;
     procB.holdPartnerUpload = true;
 
-    StopPlan plan{NODE_B, StopReason::PERMANENT, std::nullopt, {}, {NODE_A}};
+    StopPlan plan{NODE_B, StopReason::PERMANENT, {}, {NODE_A}};
     auto dep = leavePermanently(procB, plan);
     KJ_REQUIRE(!dep.poll(wait));
     KJ_REQUIRE(procB.heldNotifyReplies.size() == 1 && procB.heldPartnerUploads.size() == 1,
@@ -2972,7 +2884,8 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     std::vector<std::string> timeline;
     {
       FakeNodeProcess procA(bucket, diskA, timeline);
-      StopPlan plan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {t1}, {NODE_B}};
+      procA.unreachableNotifyTargets.insert("node-c");
+      StopPlan plan{NODE_A, StopReason::MAINTENANCE, {t1}, {Member{"node-c", 1}, NODE_B}};
       leave(procA, plan).wait(wait);
 
       KJ_REQUIRE(bucket.uploadedCommits.contains("maint-write"));
@@ -3013,7 +2926,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     FakeNodeProcess procA(bucket, diskA, timeline);
     procA.loseNextReleaseReplyAfterPersist = true;
 
-    StopPlan plan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {}, {}};
+    StopPlan plan{NODE_A, StopReason::MAINTENANCE, {}, {}};
     KJ_REQUIRE(throwsAny([&] { leave(procA, plan).wait(wait); }));
     KJ_REQUIRE(bucket.isReleased(SHARD_1, 1), "release persisted before reply was lost");
     leave(procA, plan).wait(wait);
@@ -3033,7 +2946,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
     FakeNodeProcess procA(bucket, diskA, timeline);
     procA.failNextPartnerUpload = true;
 
-    StopPlan plan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}};
+    StopPlan plan{NODE_A, StopReason::PERMANENT, {}, {}};
     KJ_REQUIRE(throwsAny([&] { leavePermanently(procA, plan).wait(wait); }));
     KJ_REQUIRE(!bucket.retiredNodes.contains("node-a"), "partner upload failure must block retirement");
     KJ_REQUIRE(!bucket.isReleased(SHARD_1, 1), "owned release must not run before partner upload succeeds");
@@ -3083,7 +2996,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
-  coworkerd::data::testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(wait);
+  coworkerd::data::testPartneredRecovery(wait);
   coworkerd::data::testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(wait);
   coworkerd::data::testPermanentDepartureHooksExclusionStalePlanCrashAndScale(wait);
   coworkerd::data::testDepartureDrainStartsBeforeNoticeReply(wait);

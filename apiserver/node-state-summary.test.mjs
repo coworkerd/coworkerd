@@ -206,7 +206,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
       '--setup-file', join(directory, 'proposal')], { env });
 
   const now = Date.now();
-  const epoch1 = '00000000000000000001';
+  const epoch1 = '0000000001';
   const summaryKey1 = `members/node-1/${epoch1}.summary`;
   const suspectsKey1 = `members/node-1/${epoch1}.suspects`;
   const hbKey1 = `members/node-1/${epoch1}`;
@@ -215,11 +215,11 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
   if (!nodeBin) {
     // Seed node-1 (with summary + suspects) and node-2 (without summary — un-upgraded member).
     putObject(hbKey1, JSON.stringify({
-      nodeId: 'node-1', epoch: '1', address: decoyAddr, startedAtUnixMs: now - 10000,
+      nodeId: 'node-1', epoch: 1, address: decoyAddr, startedAtUnixMs: now - 10000,
       state: 'active', writtenAtUnixMs: now, instance: 'inst-1', durableProcesses: 0, peerCapabilities: '0',
     }), now);
     putObject(summaryKey1, JSON.stringify({
-      nodeId: 'node-1', epoch: '1', instance: 'inst-1',
+      nodeId: 'node-1', epoch: 1, instance: 'inst-1',
       version: { server: '0.6.4', source: 'test', workerdCommit: '0'.repeat(40), workerdUpstream: null, patchSeriesSha256: null },
       storage: { appliedTenantsRevision: '4' },
       server: { binarySha256: 'sha-node', pid: 4242, startedAtUnixMs: now - 10000 },
@@ -237,7 +237,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
         invocationId: 'inv-1', count: 1, recognizedAtUnixMs: now - 1000, expiresAtUnixMs: now + 60000, durationMs: 61000 },
     }), now - 1000);
     putObject(hbKey2, JSON.stringify({
-      nodeId: 'node-2', epoch: '1', address: decoyAddr, startedAtUnixMs: now - 10000,
+      nodeId: 'node-2', epoch: 1, address: decoyAddr, startedAtUnixMs: now - 10000,
       state: 'active', writtenAtUnixMs: now, instance: 'inst-2', durableProcesses: 0, peerCapabilities: '0',
     }), now);
   }
@@ -291,7 +291,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     const cred = await api('/v1/tenants/alpha/credentials', { method: 'POST', body: {} });
     const tenantToken = cred.credential;
     const writer = 'a'.repeat(16);
-    const sequence = '9007199254740993';
+    const sequence = '9999999999';
     const path = '/v1/tenants/alpha/deployment?writer=' + writer + '&sequence=' + sequence;
     const read = () => api(path, { token: tenantToken });
     // The first membership listing can fail before the directory has a cached view.
@@ -405,7 +405,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     putObject(summaryKey1, JSON.stringify(legacy), Date.now() - 1000);
     assert.deepEqual(await read(), pending);
     const progress = { coverage: 'loaded', tenants: 2, through: {
-      [writer]: '9007199254740992', ['b'.repeat(16)]: '18446744073709551615',
+      [writer]: 9999999998, ['b'.repeat(16)]: 9999999999,
     }, writersCut: false, pending: ['unrelated'], pendingCut: false };
     const publish = () => {
       renew();
@@ -414,11 +414,13 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     };
     publish();
     assert.deepEqual(await read(), pending);
-    progress.through[writer] = sequence;
+    progress.through[writer] = Number(sequence);
     publish();
     assert.deepEqual(await read(), confirmed);
     assert.deepEqual(await api(path), { ...confirmed, confirmedNodes: ['node-1'], unconfirmedNodes: [] });
-    assert.deepEqual((await api('/v1/nodes/node-1')).deployment.progress, progress);
+    assert.deepEqual((await api('/v1/nodes/node-1')).deployment.progress, {
+      ...progress, through: { [writer]: sequence, ['b'.repeat(16)]: '9999999999' },
+    });
     assert.ok(!JSON.stringify(await api('/v1/status', { token: tenantToken })).includes('unrelated'));
     progress.pending.push('alpha');
     publish();
@@ -444,7 +446,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     assert.deepEqual(await api(path), { ...pending, confirmedNodes: [], unconfirmedNodes: ['node-1'] });
     failListings = false;
     renew();
-    putObject(hbKey2, JSON.stringify({ nodeId: 'node-2', epoch: '1', address: decoyAddr,
+    putObject(hbKey2, JSON.stringify({ nodeId: 'node-2', epoch: 1, address: decoyAddr,
       state: 'active', instance: 'inst-2' }), Date.now() - 1000);
     const joined = { confirmed: 1, unconfirmed: 1, complete: false };
     assert.deepEqual(await read(), joined);

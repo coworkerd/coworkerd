@@ -101,7 +101,7 @@ test('settle competing proposals before control admission and serve only the sco
         const [header, edit] = Buffer.concat(chunks).toString().split('\n').map(JSON.parse);
         if (header.revision === 6) {
           assert.equal(req.headers['content-type'], 'application/x-ndjson');
-          assert.ok(!objects.has('tenants/a/manifest/00000000000000000007'));
+          assert.ok(!objects.has('tenants/a/manifest/0000000007'));
           const { app, service } = edit.workers;
           assert.equal(app.active.versionId, 'v');
           assert.equal(service.active.versionId, 'v');
@@ -114,7 +114,7 @@ test('settle competing proposals before control admission and serve only the sco
         const active = edit.workers.app.active;
         assert.equal(active.versionId, 'v');
         assert.equal(edit.workers.app.routes[0].pathPrefix, '/a/');
-        assert.ok(!objects.has('tenants/a/manifest/00000000000000000003'));
+        assert.ok(!objects.has('tenants/a/manifest/0000000003'));
         const revision = String(header.revision);
         assert.equal(revision, '2');
         return reply(200, JSON.stringify({ nodeId: 'fixture', workerId: header.workerId,
@@ -220,7 +220,7 @@ test('settle competing proposals before control admission and serve only the sco
   assert.equal(result.clusterId, proposal.clusterId);
   assert.equal(result.format, 'present');
   assert.ok(objects.has('tenant-ids/default'));
-  assert.ok(objects.has('tenants/default/current'));
+  assert.ok(!objects.has('tenants/default/current'));
   assert.equal(writes.filter(name => name.startsWith('tenants/default/manifest/')).length, 1);
   assert.ok(writes.some(name => name.startsWith('cluster/changes/')));
   assert.ok(writes.every(name => name === marker || name === 'tenant-ids/default' ||
@@ -264,7 +264,7 @@ test('settle competing proposals before control admission and serve only the sco
     assert.equal(seen[0], 'GET ' + marker);
     const changes = seen.filter(k => /^(PUT|DELETE) /.test(k));
     if (membership || ['conflict', 'before-delete', 'lost'].includes(probeFault)) {
-      assert.match(changes[0], /^PUT members\/checker\/probe\/check-\d+-\d+$/);
+      assert.match(changes[0], /^PUT members\/checker\/probe\/check-[0-9a-f]{16}-\d+$/);
       const key = changes[0].slice(4);
       if (membership) {
         assert.deepEqual(changes, ['PUT ' + key, 'DELETE ' + key]);
@@ -441,9 +441,9 @@ test('settle competing proposals before control admission and serve only the sco
     const cutoff = 'nodes/fixture/usage-retention/' + at(1);
     function row(back, revision, requests) {
       const hour = at(back);
-      const name = 'nodes/fixture/usage-rows/a/' + hour + '/' + String(revision).padStart(20, '0');
+      const name = 'nodes/fixture/usage-rows/a/' + hour + '/' + String(revision).padStart(10, '0');
       objects.set(name, Buffer.from(JSON.stringify({ format: 2, nodeId, tenantId, hour,
-        revision: String(revision), requests: String(requests), cpuMs: 0, isolateMs: 0, logLines: '0', egressBytes: '0' })));
+        revision, requests: String(requests), cpuMs: 0, isolateMs: 0, logLines: '0', egressBytes: '0' })));
       return name;
     }
     const usage = 'tenants/a/usage';
@@ -483,9 +483,9 @@ test('settle competing proposals before control admission and serve only the sco
     for (const name of objects.keys()) if (name.startsWith('nodes/fixture/usage-rows/')) objects.delete(name);
     const patched = await request('PATCH', 'tenants/a', admin, { hostnames: ['one.test'] });
     assert.equal(patched.revision, '2');
-    const epoch = '00000000000000000001';
+    const epoch = '0000000001';
     objects.set('members/fixture/' + epoch, Buffer.from(JSON.stringify({
-      nodeId: 'fixture', address: '127.0.0.1:' + server.address().port, epoch: '1', state: 'active', instance: 'one',
+      nodeId: 'fixture', address: '127.0.0.1:' + server.address().port, epoch: 1, state: 'active', instance: 'one',
       startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(), durableProcesses: 0,
       peerCapabilities: '0', interNodeGeneration: 0,
     })));
@@ -534,7 +534,7 @@ test('settle competing proposals before control admission and serve only the sco
     assert.equal(uploaded.activated, true);
     assert.equal(uploaded.files, 2);
     const checkPosition = ({ change }) => {
-      const notice = objects.get('cluster/changes/' + change.writer + '/' + change.sequence.padStart(20, '0'));
+      const notice = objects.get('cluster/changes/' + change.writer + '/' + change.sequence.padStart(10, '0'));
       assert.deepEqual(JSON.parse(notice).revisions, { a: '3' });
     };
     checkPosition(uploaded);
@@ -547,7 +547,7 @@ test('settle competing proposals before control admission and serve only the sco
     assert.notDeepEqual(repaired.change, uploaded.change);
     checkPosition(repaired);
     assert.equal(trials, 2);
-    assert.ok(!objects.has('tenants/a/manifest/00000000000000000004'));
+    assert.ok(!objects.has('tenants/a/manifest/0000000004'));
     const toolEndpoint = 'http://127.0.0.1:' + toolServer.address().port;
     const tool = async (...args) => {
       const command = run(process.argv[2], ['tool', ...args, '--storage-endpoint', toolEndpoint,
@@ -571,9 +571,9 @@ test('settle competing proposals before control admission and serve only the sco
     assert.equal(secret.created, true);
     assert.equal(secret.declaredByActiveVersion, false);
     assert.equal(secret.revision, '4');
-    const notice = 'cluster/changes/' + secret.change.writer + '/' + secret.change.sequence.padStart(20, '0');
+    const notice = 'cluster/changes/' + secret.change.writer + '/' + secret.change.sequence.padStart(10, '0');
     assert.deepEqual(JSON.parse(objects.get(notice)).revisions, { a: '4' });
-    assert.ok(!objects.get('tenants/a/manifest/00000000000000000004').includes('sample-value'));
+    assert.ok(!objects.get('tenants/a/manifest/0000000004').includes('sample-value'));
     const metadata = await request('GET', 'tenants/a/workers/app/secrets', key.credential);
     assert.deepEqual(metadata, await tool('secret', 'list', 'app', '--tenant', 'a'));
     assert.equal(metadata.secrets[0].bytes, 12);
@@ -581,13 +581,13 @@ test('settle competing proposals before control admission and serve only the sco
     assert.deepEqual((await request('GET', 'tenants/a/workers/app/secrets', key.credential)).secrets, []);
     await assert.rejects(tool('remove', '--tenant', 'a', '--worker', 'app', '--worker', 'missing'),
       e => e.code === 1 && !e.stdout);
-    assert.ok(!objects.has('tenants/a/manifest/00000000000000000006'));
+    assert.ok(!objects.has('tenants/a/manifest/0000000006'));
     const removed = await tool('remove', '--tenant', 'a', '--worker', 'app', '--max-retries', '0');
     assert.deepEqual(removed.removed, ['a/app']);
     assert.equal(removed.revision, '6');
     assert.ok(removed.change.writer && removed.change.sequence);
-    const before = JSON.parse(objects.get('tenants/a/manifest/00000000000000000005')).workers.app;
-    const after = JSON.parse(objects.get('tenants/a/manifest/00000000000000000006')).workers.app;
+    const before = JSON.parse(objects.get('tenants/a/manifest/0000000005')).workers.app;
+    const after = JSON.parse(objects.get('tenants/a/manifest/0000000006')).workers.app;
     assert.deepEqual(after, { ...before, active: null, routes: [] });
     // Both targets share one file and one trial view. A refused ordinary
     // path must not reach the trial or create the next tenant revision.
@@ -615,7 +615,7 @@ test('settle competing proposals before control admission and serve only the sco
     assert.equal(applied.revision, '8');
     assert.deepEqual(applied.removed, ['a/service']);
     assert.deepEqual(applied.trial.versions, []);
-    const final = JSON.parse(objects.get('tenants/a/manifest/00000000000000000008'));
+    const final = JSON.parse(objects.get('tenants/a/manifest/0000000008'));
     assert.equal(final.workers.app.active.versionId, 'v');
     assert.equal(final.workers.service.active, null);
     assert.ok(final.workers.service.versions.v);
@@ -652,7 +652,7 @@ test('settle competing proposals before control admission and serve only the sco
     assert.deepEqual(completed.point, { revision: selected.through, bookmark });
     const active = latestTenant().databases.copy;
     assert.equal(active.id, completed.namespaceId);
-    assert.equal(active.restoredAtUnixMs, '450');
+    assert.equal(active.restoredAtUnixMs, 450);
     assert.equal(active.restore, null);
     assert.equal(active.restoreReceipt.sourceNamespaceId, database.namespaceId);
     assert.deepEqual(active.restoreReceipt.resolved, active.restoreReceipt.requested);

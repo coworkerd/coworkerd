@@ -65,11 +65,11 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     const { writer, sequence } = response.body.change;
     assert.match(writer, /^[0-9a-f]{16}$/);
     assert.match(sequence, /^[1-9][0-9]*$/);
-    const entry = objects.get(`cluster/changes/${writer}/${sequence.padStart(20, '0')}`);
+    const entry = objects.get(`cluster/changes/${writer}/${sequence.padStart(10, '0')}`);
     assert.ok(entry, 'no change at the returned position');
     assert.deepEqual(JSON.parse(entry).revisions, { [tenant]: String(expected) });
     assert.equal(response.body.revision, String(expected));
-    assert.equal(JSON.parse(objects.get(`tenants/${tenant}/current`)).revision, String(expected));
+    assert.ok(!objects.has(`tenants/${tenant}/current`));
     return writer + '/' + sequence;
   };
   let trials = 0, rejectTrial = false, duringTrial;
@@ -122,11 +122,10 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
       const next = more ? `<NextContinuationToken>${splitAfter}</NextContinuationToken>` : '';
       return reply(response, 200, `<ListBucketResult><IsTruncated>${more}</IsTruncated>${entries}${next}</ListBucketResult>`);
     }
-    const revision = fault && key === `tenants/${fault.tenant}/manifest/${String(fault.revision ?? 2).padStart(20, '0')}`;
-    const hint = fault && key === `tenants/${fault.tenant}/current`;
+    const revision = fault && key === `tenants/${fault.tenant}/manifest/${String(fault.revision ?? 2).padStart(10, '0')}`;
     const notice = fault && key.startsWith('cluster/changes/');
     const definition = fault && key.startsWith(`tenants/${fault.tenant}/definitions/`);
-    const applied = fault && objects.has(`tenants/${fault.tenant}/manifest/${String(fault.revision ?? 2).padStart(20, '0')}`);
+    const applied = fault && objects.has(`tenants/${fault.tenant}/manifest/${String(fault.revision ?? 2).padStart(10, '0')}`);
     if (request.method === 'PUT') {
       if (revision && ['before', 'transient'].includes(fault.kind)) {
         ++fault.hits; return reply(response, fault.kind === 'before' ? 403 : 503);
@@ -141,7 +140,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
       if (request.headers['if-none-match'] === '*' && objects.has(key)) return reply(response, 412);
       objects.set(key, body);
       if ((definition && fault.kind === 'definition') || (revision && ['confirmed', 'unreadable'].includes(fault.kind)) ||
-          (hint && applied && fault.kind === 'hint') || (notice && applied && fault.kind === 'notice')) {
+          (notice && applied && fault.kind === 'notice')) {
         ++fault.hits;
         request.socket.destroy();
         return;
@@ -272,7 +271,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     return readFile(join(root, 'package.tar'));
   };
   const archive = await archiveFor('v1');
-  for (const kind of ['definition', 'before', 'transient', 'confirmed', 'unreadable', 'hint', 'notice', 'repair', 'notice-contention']) {
+  for (const kind of ['definition', 'before', 'transient', 'confirmed', 'unreadable', 'notice', 'repair', 'notice-contention']) {
     const tenant = `outcome-${kind}`;
     const created = await request('tenants', 'POST', JSON.stringify({ id: tenant }));
     assert.equal(created.status, 200, JSON.stringify(created));
@@ -283,7 +282,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     assert.equal(first.status, kind === 'confirmed' ? 200 : 503, JSON.stringify(first));
     if (kind !== 'confirmed') assert.equal(first.body.code,
       ['before', 'definition'].includes(kind) ? 'STORAGE_UNAVAILABLE' : 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(first));
-    assert.equal(objects.has(`tenants/${tenant}/manifest/${'2'.padStart(20, '0')}`), !['before', 'definition', 'transient'].includes(kind));
+    assert.equal(objects.has(`tenants/${tenant}/manifest/${'2'.padStart(10, '0')}`), !['before', 'definition', 'transient'].includes(kind));
     const unknown = first.body.code === 'DEPLOYMENT_OUTCOME_UNKNOWN';
     assert.equal(first.body.tenantId, unknown ? tenant : undefined, kind);
     assert.equal(first.body.attemptedRevision, unknown ? '2' : undefined, kind);
@@ -304,14 +303,14 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     const repeated = await request(path, 'PUT', archive);
     assert.equal(repeated.status, 200, JSON.stringify(repeated));
     assert.notEqual(checkReceipt(repeated, tenant, 2), position);
-    assert(!objects.has(`tenants/${tenant}/manifest/${'3'.padStart(20, '0')}`), 'same version retry must not create another manifest');
-    const saved = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'2'.padStart(20, '0')}`));
+    assert(!objects.has(`tenants/${tenant}/manifest/${'3'.padStart(10, '0')}`), 'same version retry must not create another manifest');
+    const saved = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'2'.padStart(10, '0')}`));
     assert.deepEqual(Object.keys(saved.workers.app.versions), ['v1']);
   }
-  // The real activation endpoint runs its trial, then loses the hint after
+  // The real activation endpoint runs its trial, then loses the change notice after
   // committing a rollback from v2 to v1. The node verdict alone is stubbed.
-  objects.set(`members/fixture/${'1'.padStart(20, '0')}`, Buffer.from(JSON.stringify({
-    nodeId: 'fixture', epoch: '1', instance: 'fixture-instance', state: 'active',
+  objects.set(`members/fixture/${'1'.padStart(10, '0')}`, Buffer.from(JSON.stringify({
+    nodeId: 'fixture', epoch: 1, instance: 'fixture-instance', state: 'active',
     durableProcesses: 0, peerCapabilities: '0', interNodeGeneration: 0,
     address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(),
   })));
@@ -336,7 +335,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(activated.status, 200, JSON.stringify(activated));
   assert.equal(activated.body.unchanged, false);
   checkReceipt(activated, tenant, 4);
-  fault = { kind: 'hint', tenant, revision: 5, hits: 0 };
+  fault = { kind: 'notice', tenant, revision: 5, hits: 0 };
   const rollback = await request(`${workerPath}/versions/v1:activate`, 'POST');
   assert.equal(rollback.status, 503, JSON.stringify(rollback));
   assert.equal(rollback.body.code, 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(rollback));
@@ -344,11 +343,11 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(rollback.body.tenantId, tenant);
   assert.equal(rollback.body.attemptedRevision, '5');
   assert.equal(trials, 2, 'both activations reached the trial before the manifest write');
-  assert.ok(objects.has(`tenants/${tenant}/manifest/${'5'.padStart(20, '0')}`));
+  assert.ok(objects.has(`tenants/${tenant}/manifest/${'5'.padStart(10, '0')}`));
   fault = undefined;
   const retry = await request(`${workerPath}/versions/v1:activate`, 'POST');
   assert.equal(retry.status, 200, JSON.stringify(retry));
-  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'6'.padStart(20, '0')}`));
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'6'.padStart(10, '0')}`));
   assert.equal(retry.body.unchanged, true);
   checkReceipt(retry, tenant, 5);
 
@@ -356,7 +355,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   // Retrying the identical limits after a committed but unpublished write must
   // finish the notice without running another trial or adding another revision.
   const limits = { cpuMs: 100, memoryMiB: 128 };
-  fault = { kind: 'hint', tenant, revision: 6, hits: 0 };
+  fault = { kind: 'notice', tenant, revision: 6, hits: 0 };
   const changedLimits = await request(`${workerPath}/versions/v1:activate`, 'POST', JSON.stringify({ limits }));
   assert.equal(changedLimits.status, 503, JSON.stringify(changedLimits));
   assert.equal(changedLimits.body.code, 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(changedLimits));
@@ -364,13 +363,13 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(changedLimits.body.tenantId, tenant);
   assert.equal(changedLimits.body.attemptedRevision, '6');
   assert.equal(trials, 3, 'changing limits on the active version must run a trial');
-  const changedManifest = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'6'.padStart(20, '0')}`));
+  const changedManifest = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'6'.padStart(10, '0')}`));
   assert.deepEqual(changedManifest.workers.app.active.limits, { ...limits, subrequests: 0, d1Queries: 0 });
   fault = undefined;
   const limitsRetry = await request(`${workerPath}/versions/v1:activate`, 'POST', JSON.stringify({ limits }));
   assert.equal(limitsRetry.status, 200, JSON.stringify(limitsRetry));
   assert.equal(trials, 3, 'retrying identical active limits completes publication without another trial');
-  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'7'.padStart(20, '0')}`));
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'7'.padStart(10, '0')}`));
   assert.equal(limitsRetry.body.unchanged, true);
   const repaired = checkReceipt(limitsRetry, tenant, 6);
   const repeated = await request(`${workerPath}/versions/v1:activate`, 'POST', '{}');
@@ -383,7 +382,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(reset.body.unchanged, false);
   checkReceipt(reset, tenant, 7);
   assert.equal(trials, 4);
-  const resetManifest = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'7'.padStart(20, '0')}`));
+  const resetManifest = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'7'.padStart(10, '0')}`));
   assert.deepEqual(resetManifest.workers.app.active.limits, { cpuMs: 0, memoryMiB: 0, subrequests: 0, d1Queries: 0 });
   const v2Key = `tenants/${tenant}/definitions/${resetManifest.workers.app.versions.v2.definitionHash}`;
   const saved = objects.get(v2Key);
@@ -397,7 +396,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   }
   objects.set(v2Key, saved);
   assert.equal(trials, 4);
-  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'8'.padStart(20, '0')}`));
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'8'.padStart(10, '0')}`));
 
   // An explicit refusal carries only the tenant-facing diagnostic.
   rejectTrial = true;
@@ -408,7 +407,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(refused.body.category, 'STARTUP');
   assert.equal(refused.body.message, 'cannot start module');
   assert.doesNotMatch(JSON.stringify(refused.body), /private-fixture|fixture-instance/);
-  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'8'.padStart(20, '0')}`));
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'8'.padStart(10, '0')}`));
 
   // Change the inherited budget on another real request while the node
   // still has the trial for revision 7. Its reply cannot publish at 9.
@@ -421,8 +420,8 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(conflict.status, 409, JSON.stringify(conflict));
   assert.equal(conflict.body.code, 'CONFLICT');
   assert.equal(trials, 6);
-  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'9'.padStart(20, '0')}`));
-  const winner = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'8'.padStart(20, '0')}`));
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'9'.padStart(10, '0')}`));
+  const winner = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'8'.padStart(10, '0')}`));
   assert.equal(winner.workers.app.active.versionId, 'v1');
   assert.equal(winner.defaultLimits.cpuMs, 17);
   const retried = await request(`${workerPath}/versions/v2:activate`, 'POST');
@@ -463,7 +462,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     assert.equal(clash.body.code, 'VERSION_EXISTS');
   }
   assert.equal(trials, 9);
-  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'10'.padStart(20, '0')}`));
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'10'.padStart(10, '0')}`));
 
   // A winning default can invalidate an inherited budget during PUT just
   // as during :activate. Neither a retry nor a new label may hide the race.
@@ -479,8 +478,8 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(stale.status, 409, JSON.stringify(stale));
   assert.equal(stale.body.code, 'CONFLICT');
   assert.equal(trials, 10);
-  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'11'.padStart(20, '0')}`));
-  const base = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'10'.padStart(20, '0')}`));
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'11'.padStart(10, '0')}`));
+  const base = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'10'.padStart(10, '0')}`));
   assert.equal(base.workers.app.active.versionId, 'v2');
   assert.ok(!base.workers.app.versions.v3);
   const fresh = await request(upload, 'PUT', next);
@@ -504,11 +503,11 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     const root = 'tenants/' + owner;
     const issued = await request(root + '/credentials', 'POST', '{}');
     assert.equal(issued.status, 200);
-    const objectKey = n => root + '/manifest/' + String(n).padStart(20, '0');
+    const objectKey = n => root + '/manifest/' + String(n).padStart(10, '0');
     const base = JSON.parse(objects.get(objectKey(2)));
     const register = (kind, id) => {
       objects.set('namespaces/' + id, Buffer.from(JSON.stringify({ format: 2, namespaceId: id,
-        tenantId: owner, kind, shards: 1024, createdUnixMs: '1' })));
+        tenantId: owner, kind, shards: 1024, createdAtUnixMs: 1 })));
       objects.set('do/' + id + '/data', Buffer.from(kind));
       return { id, createdRevision: '2', status: 'active', shards: 1024 };
     };
@@ -589,18 +588,18 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.ok(!objects.has('tenant-ids/routes.deleted'));
   assert.ok(!objects.has('tenant-ids/default.deleted'));
   assert.ok(!objects.has('tenant-ids/absent.deleted'));
-  const neighbor = objects.get('tenants/generation/current');
+  const neighbor = objects.get('tenants/generation/manifest/0000000002');
   const remaining = prefix => [...objects.keys()].filter(k => k.startsWith(prefix));
   assert.ok(remaining('credentials/routes/').length);
   // Seed a mapped database with both a stored object and an unfinished
   // upload. The control process owns no shards but must publish the mark.
-  const current = path + '/manifest/' + '2'.padStart(20, '0');
+  const current = path + '/manifest/' + '2'.padStart(10, '0');
   const manifest = JSON.parse(objects.get(current));
   manifest.databases.db = { id: namespace, createdRevision: '2', status: 'active', shards: 1024,
     restore: null, restoreReceipt: null, restoredAtUnixMs: null };
   objects.set(current, Buffer.from(JSON.stringify(manifest)));
   objects.set('namespaces/' + namespace, Buffer.from(JSON.stringify({ format: 2, namespaceId: namespace,
-    tenantId: 'routes', kind: 'database', shards: 1024, createdUnixMs: '1' })));
+    tenantId: 'routes', kind: 'database', shards: 1024, createdAtUnixMs: 1 })));
   objects.set(prefix + 'data', Buffer.from('data'));
   multipart = true;
   fault = { kind: 'purge', tenant: 'routes', hits: 0 };
@@ -627,11 +626,11 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     assert.deepEqual(objects.get('tenant-ids/routes.deleted'), mark);
     assert.deepEqual(remaining(path + '/'), []);
     assert.deepEqual(remaining('credentials/routes/'), []);
-    assert.deepEqual(objects.get('tenants/generation/current'), neighbor);
+    assert.deepEqual(objects.get('tenants/generation/manifest/0000000002'), neighbor);
   }
   assert.equal((await request('tenants', 'POST', '{"id":"routes"}')).status, 409);
   // A creator can stop immediately after reserving the id.
-  objects.set('tenant-ids/partial', Buffer.from(JSON.stringify({ format: 2, tenantId: 'partial', createdUnixMs: '1' })));
+  objects.set('tenant-ids/partial', Buffer.from(JSON.stringify({ format: 2, tenantId: 'partial', createdAtUnixMs: 1 })));
   const partial = await request('tenants/partial', 'DELETE');
   assert.equal(partial.status, 200, JSON.stringify(partial));
   assert.ok(objects.has('tenant-ids/partial.deleted'));

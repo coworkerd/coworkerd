@@ -1,7 +1,6 @@
 #pragma once
 
 #include "tenant-store.h"
-#include "state/current-hint.h"
 #include "state/fresh-bucket.h"
 #include "state/tenant-objects.h"
 
@@ -74,19 +73,12 @@ public:
     co_return mark.has_value();
   }
 
-  kj::Promise<std::optional<uint64_t>> current(std::string id) override {
-    state::ManifestKey key{std::move(id), {}};
-    auto hint = co_await candidate(std::move(key));
-    if (!hint) co_return std::nullopt;
-    co_return state::decodeCurrentHint(state::CurrentHint::TENANT, hint->bytes);
-  }
-
   kj::Promise<std::optional<StoredManifest>> read(state::ManifestKey name) override {
-    KJ_REQUIRE(name.revision.value_or(0), "expected numbered manifest");
+    KJ_REQUIRE(name.revision, "expected numbered manifest");
     auto body = co_await candidate(name);
     if (!body) co_return std::nullopt;
     try {
-      auto view = state::decodeManifest(body->bytes, name.tenantId, *name.revision, readBudget);
+      auto view = state::decodeManifest(body->bytes, name.tenantId, name.revision, readBudget);
       co_return StoredManifest{std::move(view), std::move(body->bytes), std::move(body->etag)};
     } catch (const std::invalid_argument&) {
       failStorage("invalid tenant manifest");
@@ -142,21 +134,13 @@ public:
   uint64_t manifestReadBudget() const override { return readBudget; }
 
   kj::Promise<CreatedRevision> createRevision(state::ManifestKey name, std::string bytes) override {
-    KJ_REQUIRE(name.revision.value_or(0), "expected numbered manifest");
+    KJ_REQUIRE(name.revision, "expected numbered manifest");
     co_await checkWriter();
     auto result = co_await objects.createOnce(state::key(name), std::move(bytes));
     // A 409 can be in flight. Even a 412 after read-back or a retry
     // cannot settle the first PUT. TenantStore tracks earlier calls.
     bool rejected = !result.created && result.status == 412 && !result.readBack && !result.retries;
     co_return CreatedRevision{result.created, {}, rejected};
-  }
-
-  kj::Promise<void> publishCurrent(state::ManifestKey name) override {
-    KJ_REQUIRE(name.revision.value_or(0), "missing hint target");
-    auto bytes = state::encodeCurrentHint(state::CurrentHint::TENANT, *name.revision);
-    name.revision.reset();
-    co_await checkWriter();
-    co_await objects.put(state::key(name), std::move(bytes));
   }
 
 private:

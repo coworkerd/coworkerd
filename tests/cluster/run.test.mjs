@@ -794,13 +794,22 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
 
 test('the census checks temporary keys, keeps every writer and only reports gaps', () => {
   const census = bucketCensus();
-  const probe = 'members/node-1/probe/abcd12345678-0';
+  const probes = [
+    'nodes/node-1/probe/abcd12345678-0',
+    'members/node-1/probe/check-000001a292d65f06-20',
+    'check/storage-000001a292d65f06-20/create',
+    'check/storage-000001a292d65f06-20/concurrent-abcd12345678-19',
+  ];
   const alarm = 'alarm-wake/by-owner/node-1/check-1797700366086-20';
-  census.record({ writes: [[probe, ['setup']], [alarm, ['case-a']]], final: [] }, ['setup', 'case-a']);
+  const writes = probes.map(key => [key, ['setup']]);
+  writes.push([alarm, ['case-a']]);
+  census.record({ writes, final: [] }, ['setup', 'case-a']);
   census.record({ writes: [['cluster/bucket', ['case-b']]], final: ['cluster/bucket'] }, ['case-b']);
   const gaps = census.report();
   assert.ok(gaps.includes('members/tool-<id>'));
   assert.ok(!gaps.includes('cluster/bucket'));
+  assert.ok(!gaps.includes('nodes/<node>/probe/<run:12>-<round>'));
+  assert.ok(!gaps.includes('members/<node>/probe/check-<time:16>-<pid>'));
   assert.ok(!gaps.includes('alarm-wake/by-owner/<node>/check-<time>-<pid>'));
   assert.equal(gaps.length, new Set(gaps).size);
 
@@ -810,6 +819,20 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
     assert.match(error.message, /unrecorded final key "stray\/final" in case-a, case-b/);
     return true;
   });
+});
+
+test('the control layouts exclude retired names, zero counters and the old counter width', () => {
+  const census = bucketCensus();
+  const old = [
+    'members/node-1/probe/abcd12345678-0', 'nodes/node-1/check-1797700366086-20',
+    'members/node-1/0000000001.restarting-00000000000000000042',
+    'members/node-1/0000000000', 'tenants/acme/manifest/0000000000', 'hostnames/a.test/0000000000',
+    'tenants/acme/current', 'tenants/acme/manifest/00000000000000000001',
+    'nodes/node-1/usage/2026-01-02T03', 'nodes/node-1/usage-proof/acme/2026-01-02T03',
+  ];
+  census.record({ writes: old.map(key => [key, ['setup']]), final: [] }, ['setup']);
+  assert.throws(() => census.report(), error => old.every(key =>
+    error.message.includes('undocumented key "' + key + '" written by setup')));
 });
 
 test('the layouts supply complete keys and exact field spellings', () => {

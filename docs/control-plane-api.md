@@ -204,7 +204,7 @@ edit its manifest, delete it or issue credentials for it.
 ## 3. Credentials and scopes
 
 - **The admin credential** is the platform's own: configured for the control plane (`control.adminCredential`, or `COWORKERD_ADMIN_CREDENTIAL`), 16 to 4096 visible ASCII characters without spaces; compose's `secrets` step generates one. It is not stored in the object store and has no expiry or revocation: changing it means configuring a new one and restarting the control plane. It can do everything and is never given to tenants.
-- **Tenant credentials** in 0.7 are `cwk_<tenant id>_<keyId>_<secret>`. The key id is 16 lowercase hexadecimal digits and the secret is 64. Save the token at issuance. The credential record stores the hash of the secret.
+- **Tenant credentials** in 0.7 are `cwk_<tenant id>_<keyId>_<secret>`. The key id is 16 lowercase hexadecimal digits and the secret is 64. Save the token at issuance. The credential record stores the hash of the secret. If supplied, `expiresAtUnixMs` must be an integer later than the current Unix time in milliseconds and at most `9007199254740991` (the largest safe integer in JavaScript).
 - Resolve the credential within the tenant named in the token. Check revocation, expiry and the tenant's active state. A note cannot change the scope of a credential.
 - `401 UNAUTHORIZED` answers a missing, malformed, unknown, revoked or expired credential, always with the same reason; only the control plane's log line says which. `403 FORBIDDEN` answers a credential whose scope is not enough: another tenant, or an administrator's endpoint.
 - `cowctl` reads a credential only from `COWCTL_TOKEN` or the credential file its `cowctl.json` names (default `~/.cowctl/token`), never from its command line, where other users could see it.
@@ -493,6 +493,10 @@ A request whose hostname is registered to a tenant is matched against that tenan
 
 ### 0.7 usage replies
 
+For each tenant and UTC hour a node writes its absolute counts to
+`nodes/<node>/usage-rows/<tenant>/<hour>/<revision>`. Only the latest
+revision of each share contributes to the [usage totals](bucket-format.md#usage).
+
 `GET /v1/usage` and `GET /v1/tenants/{t}/usage` return hourly `rows` and a
 range `total`. The same rules apply to the last day's `usageLast24h` total in
 `GET /v1/tenants/{t}`. Check the flags before using the counters.
@@ -523,10 +527,6 @@ tenant and hour again and reads the highest revision, up to twice per request.
 It never substitutes an older revision. After the final retention check, it
 omits an expired contribution. If a retained contribution is still missing,
 the usage endpoint returns `503 STORAGE_UNAVAILABLE` without rows or a total.
-
-### Before the 0.7 cutover
-
-Every node counts, per tenant and UTC hour: requests (each execution of one of the tenant's Workers, Binding calls included), CPU milliseconds, egress bytes, log lines kept and isolate time (resident isolates sampled every second). Every `usage.flushIntervalMs` (one minute) it writes each hour whose counts changed as one object below its own prefix, `nodes/<nodeId>/usage/<hour>`, holding every tenant of that hour, so while the store takes the writes a node that stops loses at most that much (counts whose writes failed stay in memory until a later write takes them; one that cannot read its hour's object at startup defers writing that hour, retries the read before later flushes and adds its new counts to the recovered values); a draining node writes its last counts before it leaves. Each node removes its own objects older than `usage.retentionHours` (31 days), and the control plane removes every node's at its start and once a day, those of departed nodes included. The usage endpoints list `nodes/` and `members/`, read the objects of the hours in range -- each again only when its ETag changed -- and sum them over whole UTC hours of a range of at most a year -- `?from=&to=` in Unix milliseconds, `to` exclusive, the last 24 hours by default, and `by=hour`, the only grouping; the answer's `nodes` are the nodes named in either listing. So the history does not depend on the control plane. When the store cannot be read, the usage endpoints answer `503 STORAGE_UNAVAILABLE`, and a tenant's `usageLast24h` is `null`.
 
 ## 10. Logs
 

@@ -27,9 +27,9 @@ void fails(kj::WaitScope& wait, kj::Promise<T> promise, bool storage = true) {
 
 const std::string registrationKey = key(TenantIdKey{"a", false});
 const std::string mark = key(TenantIdKey{"a", true});
-const std::string current = key(ManifestKey{"a", {}});
+const std::string firstRevision = key(ManifestKey{"a", 1});
 const std::string module = key(CodeKey{"a", CodeKey::MODULE, std::string(64, 'a')});
-const std::string neighbor = key(ManifestKey{"a-b", {}});
+const std::string neighbor = key(ManifestKey{"a-b", 1});
 const std::string ns(64, 'b');
 const std::string nsKey = key(NamespaceKey{ns, false});
 const std::string nsMark = key(NamespaceKey{ns, true});
@@ -321,7 +321,7 @@ void credentials(kj::WaitScope& wait) {
   auto name = key(CredentialKey{"a", token.keyId, false});
   s.page(tenantIdsPrefix(), "", "", {mark});
   s.page(prefix, "", "", {name});
-  s.page(tenantPrefix("a"), "", "", {current});
+  s.page(tenantPrefix("a"), "", "", {firstRevision});
   s.changeAt = prefix;
   fails(wait, r.sweepDeletedTenants(), false);
   check(s.removed.empty(), "removed credentials after marker replacement");
@@ -482,7 +482,7 @@ void restart(kj::WaitScope& wait) {
   s.page(tenantIdsPrefix(), "", "A", {registrationKey});
   s.page(tenantIdsPrefix(), "A", "B");
   s.page(tenantIdsPrefix(), "B", "", {mark});
-  s.page(tenant, "", "A", {current});
+  s.page(tenant, "", "A", {firstRevision});
   s.page(tenant, "A", "B");
   s.page(tenant, "B", "", {module});
   s.page(namespacesPrefix(), "", "A", {nsMark});
@@ -492,7 +492,7 @@ void restart(kj::WaitScope& wait) {
   s.outerLimit = 1;
   for (unsigned pass = 1; pass <= 2; ++pass) {
     // A late write can recreate each object after the first purge.
-    s.data[current] = s.data[module] = "late";
+    s.data[firstRevision] = s.data[module] = "late";
     s.data[credential] = s.data[revoked] = "late";
     if (pass == 2) s.records[ns] = {ns, "a", NamespaceRegistration::CLASS, 1, 3};
     Registry r(s);
@@ -501,7 +501,7 @@ void restart(kj::WaitScope& wait) {
     ids.wait(wait);
     check(!s.data.contains(credential) && !s.data.contains(revoked) && s.data.at(sibling) == "keep",
         "credential purge crossed tenant boundary or missed late keys");
-    check(!s.data.contains(current) && !s.data.contains(module) && s.removed.size() == 4 * pass, "directory purge");
+    check(!s.data.contains(firstRevision) && !s.data.contains(module) && s.removed.size() == 4 * pass, "directory purge");
     check(s.data.contains(registrationKey) && s.data.contains(mark) && s.data.at(neighbor) == "keep",
         "crossed the tenant boundary");
     check(s.namespaceReads.size() == pass && s.visits.size() == pass - 1, "late namespace not revisited");
@@ -537,12 +537,12 @@ void cycles(kj::WaitScope& wait) {
 
     s.data[mark] = encodeDeletion(TenantDeletion{"a", 2});
     s.page(tenantIdsPrefix(), "B", "", {mark});
-    cycle(tenantPrefix("a"), current);
+    cycle(tenantPrefix("a"), firstRevision);
     fails(wait, r.sweepDeletedTenants());
     check(s.lists.size() == 13 && s.removed.empty(), "removed an entry on a repeated page");
-    s.page(tenantPrefix("a"), "B", "", {current});
+    s.page(tenantPrefix("a"), "B", "", {firstRevision});
     r.sweepDeletedTenants().wait(wait);
-    check(s.removed == std::vector{current}, "failed pass poisoned retry");
+    check(s.removed == std::vector{firstRevision}, "failed pass poisoned retry");
   }
 }
 
@@ -552,7 +552,7 @@ void failures(kj::WaitScope& wait) {
   s.page(tenantIdsPrefix(), "", "next");
   s.page(tenantIdsPrefix(), "next", "", {mark});
   s.data[mark] = encodeDeletion(TenantDeletion{"a", 2});
-  s.page(tenantPrefix("a"), "", "", {current});
+  s.page(tenantPrefix("a"), "", "", {firstRevision});
 
   s.local.clusterId.clear();
   bool rejected = false;
@@ -601,13 +601,13 @@ void failures(kj::WaitScope& wait) {
   check(s.removed.empty(), "purged after losing the bucket");
   s.actual = s.expected;
   s.changeAt.clear();
-  s.page(tenantPrefix("a"), "", "", {current, neighbor});
+  s.page(tenantPrefix("a"), "", "", {firstRevision, neighbor});
   fails(wait, r.sweepDeletedTenants());
   check(s.removed.empty(), "removed from a page with a foreign key");
   s.page(tenantPrefix("a"), "", "", {tenantPrefix("a") + "../escape"});
   fails(wait, r.sweepDeletedTenants());
   check(s.removed.empty(), "sent an unsafe name");
-  s.page(tenantPrefix("a"), "", "", {current});
+  s.page(tenantPrefix("a"), "", "", {firstRevision});
   s.deleteReply = ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"};
   fails(wait, r.sweepDeletedTenants());
   s.deleteReply = ObjectResponse{200, "<Error/>"};

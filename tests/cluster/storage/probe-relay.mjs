@@ -3,7 +3,7 @@ import { Agent, createServer, request } from 'node:http';
 // Only the packaged init uses this relay. Preserve the signed Host and complete
 // target on the wire. Never retain URLs, headers, credential files or bodies.
 const agents = new WeakMap();
-const probeTarget = /^\/coworkerd\/check\/storage-(\d+-\d+)\/concurrent-[a-f0-9]{12}-(\d+)(?:\?|$)/;
+const probeTarget = /^\/coworkerd\/check\/storage-([a-f0-9]{16}-\d+)\/concurrent-[a-f0-9]{12}-(\d+)(?:\?|$)/;
 const server = createServer((incoming, outgoing) => {
   const probe = incoming.url.match(probeTarget);
   const { method, socket } = incoming;

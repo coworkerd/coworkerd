@@ -13,7 +13,7 @@ export const seriesSettings = {
   databases: { sizes: [100_000, 1_000_000, 3_000_000], unit: 'database', objects: n => 6 * n,
     steps: { create: 'Create one database', list: 'List one database', delete: 'Delete one database',
       objectsPage: 'First page of objects/' } },
-  tenants: { sizes: [1_000_000, 3_000_000], unit: 'tenant', objects: n => 3 * n + Math.floor(n / 10),
+  tenants: { sizes: [1_000_000, 3_000_000], unit: 'tenant', objects: n => 2 * n + Math.floor(n / 10),
     steps: { get: 'GET by name', page: 'Page of 1,000 flat entries', delete: 'Delete one tenant' } },
 };
 

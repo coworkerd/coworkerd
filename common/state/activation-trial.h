@@ -56,7 +56,7 @@ struct ActivationTrial {
     auto worker = string("workerId");
     auto base = number("revision");
     auto timeout = number("timeoutMs");
-    KJ_REQUIRE(base && base < UINT64_MAX && workerFullName(worker), "invalid trial identity");
+    KJ_REQUIRE(base && base < MAX_COUNTER && workerFullName(worker), "invalid trial identity");
     auto edit = decodeManifest(proposal, tenantOf(worker), base + 1, readBudget);
     // Never attach the compared manifest bytes to an exception.
     const bool canonical = encodeManifest(edit, {readBudget}) == proposal;
@@ -71,7 +71,7 @@ private:
   static VersionPin checkedTarget(const std::string& worker, const std::string& contentHash,
       uint64_t timeout, const Manifest& edit) {
     KJ_REQUIRE(workerFullName(worker) && tenantOf(worker) == edit.tenantId && edit.status == "active" &&
-        !edit.readOnly && edit.revision && edit.revision < UINT64_MAX, "invalid trial base");
+        !edit.readOnly && edit.revision && edit.revision < MAX_COUNTER, "invalid trial base");
     KJ_REQUIRE(timeout >= 1 && timeout <= 60000, "invalid trial timeout");
     KJ_REQUIRE(contentHash.size() == 64 && contentHash.find_first_not_of("0123456789abcdef") == std::string::npos,
         "invalid trial package hash");

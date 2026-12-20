@@ -245,7 +245,7 @@ struct Fixture {
   }
 };
 
-StopPlan plan() { return {self, StopReason::PERMANENT, {}, {}, {}}; }
+StopPlan plan() { return {self, StopReason::PERMANENT, {}, {}}; }
 
 void publication() {
   Fixture f;
@@ -253,7 +253,7 @@ void publication() {
     auto disk = f.scratch.load();
     VoluntaryDepartureController local(self.nodeId, *disk);
     f.wait(local.recover());
-    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+    NodeDeparture io(local, *f.retirement, f.authority, f.work());
     f.publish = false;
     f.rejection(io.run(plan()), "unpublished owner stream");
     KJ_REQUIRE(f.publicationStarted && f.bucket.files.contains(hintKey) && !f.bucket.files.contains(releaseKey) &&
@@ -270,7 +270,7 @@ void publication() {
   f.publish = true;
   f.publicationGate = kj::READY_NOW;
   f.bucket.loseRelease = true;
-  NodeDeparture resumed(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+  NodeDeparture resumed(local, *f.retirement, f.authority, f.work());
   f.rejection(resumed.run(plan()), "unresolved end dispatch");
   KJ_REQUIRE(local.state().pendingLiveUploads.size() == 1 && !local.state().retirementDispatched &&
       f.bucket.files.contains(releaseKey), "uncertain release lost its durable obligation");
@@ -325,7 +325,7 @@ void proposedDeparture() {
     work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
       return kj::Promise<void>(kj::READY_NOW);
     };
-    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+    NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
     f.wait(io.run(plan()));
     auto& files = f.bucket.files;
     auto& puts = f.bucket.puts;
@@ -390,8 +390,8 @@ void dispatchedDeparture() {
     work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
       return kj::Promise<void>(kj::READY_NOW);
     };
-    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
-    auto run = io.run({self, StopReason::MAINTENANCE, {}, {}, {}});
+    NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
+    auto run = io.run({self, StopReason::MAINTENANCE, {}, {}});
     if (result == UNBOUND) f.rejection(kj::mv(run), "unbound term replay");
     else f.wait(kj::mv(run));
     KJ_REQUIRE(std::ranges::count(f.bucket.puts, name) == (result == FIRST || result == LATE ? 1 : 0));
@@ -415,7 +415,7 @@ void retainedInventory() {
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
-  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+  NodeDeparture io(local, *f.retirement, f.authority, f.work());
   f.wait(io.run(plan()));
   auto& puts = f.bucket.puts;
   auto log = std::ranges::find(puts, logKey);
@@ -465,7 +465,7 @@ void selectedDeparture() {
       return OwnerEvidence{db, epoch, true, 1, uint64_t(f.bucket.files.contains(logKey))};
     }, {}};
   };
-  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+  NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
   f.wait(io.run(plan()));
   KJ_REQUIRE(reads == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(retirementKey) &&
       std::ranges::count(f.bucket.puts, releaseKey) == 0, "departure skipped a sibling or released a superseded term");
@@ -482,7 +482,7 @@ void writerFence(Fence fence) {
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
-  DepartureSession io(f.objects, FORMAT, local, *f.retirement);
+  DepartureSession io(local, *f.retirement);
   f.writerGrant = [&](TermRecord term) { return io.authorizePublication(std::move(term)); };
   auto pending = io.run(plan(), f.authority, f.work()).eagerlyEvaluate(nullptr);
   f.wait(kj::mv(started.promise));
@@ -529,7 +529,7 @@ void maintenance() {
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
-  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  DepartureSession session(local, *f.retirement);
   f.writerGrant = [&](TermRecord term) { return session.authorizePublication(std::move(term)); };
   auto work = f.work(false);
   bool released = false;
@@ -537,7 +537,7 @@ void maintenance() {
     KJ_REQUIRE(term == open && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey));
     released = true;
   };
-  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, std::move(work)));
   KJ_REQUIRE(released && local.mayOpenOrOwnShard() && local.mayAcceptPartnerAppend() &&
       !f.bucket.files.contains(retirementKey), "ordinary drain retired the member");
 }
@@ -547,7 +547,7 @@ void maintenanceReplacement() {
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
-  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  DepartureSession session(local, *f.retirement);
   auto work = f.work(false);
   auto next = successor();
   unsigned scans = 0;
@@ -566,7 +566,7 @@ void maintenanceReplacement() {
         std::ranges::count(f.bucket.puts, releaseKey) == 0, "maintenance reused stale writer or inventory");
     co_return co_await inventory();
   };
-  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, std::move(work)));
   KJ_REQUIRE(scans == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
       !f.bucket.files.contains(key(TermKey{shard, next.number, TermKey::END})) &&
       !f.bucket.files.contains(retirementKey), "maintenance lost the old sole holder");
@@ -577,22 +577,16 @@ void changePlan() {
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
-  DepartureAuthority current(f.directory, *f.retirement, registration, f.view,
-      [] { return true; }, [&] { ++f.stops; });
-  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
-  auto restart = f.work();
-  restart.settleAndFreeze = [&]() -> kj::Promise<DepartureWork::Inventory> {
-    KJ_REQUIRE(f.ownersStopped && !f.partnerClosed);
-    return DepartureWork::Inventory{};
-  };
-  f.wait(session.run({self, StopReason::RESTART, 1234, {}, {}}, f.authority, std::move(restart)));
-  auto mark = state::key(state::MemberKey{self.nodeId, self.nodeEpoch, state::MemberKey::RESTARTING, 1234});
-  KJ_REQUIRE(f.bucket.files.contains(mark) && local.mayOpenOrOwnShard() && !f.inventoryTaken);
-  f.wait(session.run(plan(), current, f.work()));
-  KJ_REQUIRE(f.inventoryTaken && f.partnerDrained && local.state().retirementDispatched &&
-      f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
-      f.bucket.files.contains(retirementKey) && std::ranges::count(f.bucket.puts, mark) == 1,
-      "permanent departure reused the restart inventory or deadline");
+  DepartureSession session(local, *f.retirement);
+  f.writerGrant = [&](TermRecord term) { return session.authorizePublication(std::move(term)); };
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}}, f.authority, f.work(false)));
+  auto result = kj::runCatchingExceptions([&] { f.wait(session.run(plan(), f.authority, f.work())); });
+  KJ_IF_SOME(error, result) {
+    KJ_REQUIRE(std::string_view(error.getDescription().cStr()).contains("cannot change a departure"), error);
+  } else {
+    KJ_FAIL_REQUIRE("maintenance session accepted a different stop plan");
+  }
+  KJ_REQUIRE(!local.state().retirementDispatched && !f.bucket.files.contains(retirementKey));
 }
 
 void selfRetirement() {
@@ -604,7 +598,7 @@ void selfRetirement() {
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
-  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+  NodeDeparture io(local, *f.retirement, f.authority, f.work());
   auto work = io.run(plan()).eagerlyEvaluate(nullptr);
   f.wait(kj::mv(started.promise));
   f.bucket.files.emplace(retirementKey, encodeRetirement({self.nodeId, "operator", "operator", 1}, FORMAT));

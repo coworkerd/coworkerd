@@ -107,7 +107,7 @@ std::optional<TenantRefusal> DeploymentVersion::appendTo(
   KJ_REQUIRE(tenantOf(stored.workerId) == base.tenantId, "deployment for a different tenant");
   KJ_REQUIRE(!base.readOnly, "cannot rewrite a tenant with unknown fields");
   if (!base.revision || base.status != "active") failConflict("deployment requires an active tenant");
-  if (base.revision == UINT64_MAX) failConflict("no next tenant revision");
+  if (base.revision >= state::MAX_COUNTER) failConflict("tenant manifest revision exhausted");
 
   const auto& q = base.quotas;
   if (archiveBytes && *archiveBytes > q.packageBytes) return quota("packageBytes", *archiveBytes, q.packageBytes);
