@@ -1,9 +1,8 @@
 # Installing and running Coworkerd
 
-> For release 0.7.1. A 0.7 cluster starts on a fresh bucket: it cannot read or convert a 0.6 bucket (section 9).
-> Keep the two versions' buckets and node directories separate.
-> The layout of the bucket changes once more in a later 0.7 release, which starts on a fresh bucket and does not
-> read a bucket created by 0.7.0 or 0.7.1. Use 0.7.1 for trials; data kept in it does not carry over.
+> For release 0.7.2. A 0.7.2 cluster starts on a fresh bucket with fresh node directories: it cannot read or convert a
+> 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1 (section 9).
+> Keep the buckets and node directories of different versions separate. Data kept in 0.7.0 or 0.7.1 does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
 > and [deployment checks](#checking-a-tenant-deployment-in-07).
@@ -19,19 +18,19 @@ nodes keep recovered SQLite files and an append log. The bucket address, marker 
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.7.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.1).
+Download the files for your architecture from [release v0.7.2](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.2).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.7.1-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.1-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.1-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
+| `coworkerd-0.7.2-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.2-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.2-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.1` in GitHub Container Registry, one index
+The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.2` in GitHub Container Registry, one index
 for `linux/amd64` and `linux/arm64`, and the Compose file pulls it on the first start. Use the version's tag:
 `ghcr.io/coworkerd/coworkerd:latest` moves to each new release. The release page and `image.index` in the release
-record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.1@sha256:<digest>` in `.env`
+record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.2@sha256:<digest>` in `.env`
 (section 2); Docker then pulls the image by its digest.
 
 The package:
@@ -79,10 +78,10 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify and unpack the package (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the lines of files you did not download; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.1-linux-amd64.tar.gz
-cd coworkerd-0.7.1-linux-amd64/docker
+tar -xzf coworkerd-0.7.2-linux-amd64.tar.gz
+cd coworkerd-0.7.2-linux-amd64/docker
 
-# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.1; --wait waits until the ingress is ready (usually 10-30 seconds)
+# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.2; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
@@ -93,7 +92,7 @@ the image into that registry. `--all` copies the index with both architectures, 
 digest or fails:
 
 ```bash
-skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.1 docker://registry.example.com/coworkerd:0.7.1
+skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.2 docker://registry.example.com/coworkerd:0.7.2
 ```
 
 Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
@@ -146,7 +145,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.1 version` |
+| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.2 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -157,7 +156,7 @@ To change the image, ports, tokens or the project directory, copy `.env.example`
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `COWORKERD_IMAGE_REPOSITORY` | `ghcr.io/coworkerd/coworkerd` | The image repository the services start: a registry of your own that holds a copy (section 2, "A host that cannot reach `ghcr.io`") |
-| `COWORKERD_VERSION` | `0.7.1` | The tag the services start, the version; `0.7.1@sha256:<digest>` starts exactly the image of that digest (section 1) |
+| `COWORKERD_VERSION` | `0.7.2` | The tag the services start, the version; `0.7.2@sha256:<digest>` starts exactly the image of that digest (section 1) |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -179,7 +178,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.1}
+    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.2}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -479,7 +478,7 @@ List applies to the indicated directory and the required subdirectories.
 | `cluster/retired-nodes/` | Read | Check retired ids. |
 | `tenant-ids/`, `namespaces/` | Read | Resolve registrations and permanent deletion marks. |
 | `hostnames/` | Read and list | Verify claims under a hostname. |
-| `tenants/` | Read and list | Read a tenant's hint and content and list its manifest revisions. |
+| `tenants/` | Read and list | Read a tenant's content and list its manifest revisions. |
 | `credentials/` | None | Deny reads, listings and writes, including revocations. |
 
 **Permanent retirement** has one narrow exception. A departing node uses its own identity to
@@ -673,14 +672,14 @@ Set `COWORKERD_STORAGE_ENDPOINT` and `COWORKERD_STORAGE_BUCKET` to the reserved 
 Supply the deploy identity through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 Choose an unused `SETUP_FILE` path in a private, persistent directory outside the bucket.
 Let the tool create the file. Discard any provisional bucket, its setup file and
-its node directories together. Never reuse them with the final format.
+its node directories together. Never reuse them with bucket format 2.
 
 ```bash
 coworkerd-apiserver tool init --storage-endpoint "$COWORKERD_STORAGE_ENDPOINT" \
   --storage-bucket "$COWORKERD_STORAGE_BUCKET" --setup-file "$SETUP_FILE"
 ```
 
-The tool saves the proposed bucket format (`1`) and random cluster id. It syncs the file and its directory
+The tool saves the proposed bucket format (`2`) and random cluster id. It syncs the file and its directory
 before dispatch. It checks that both `do/` and `cluster/` are empty before creating
 `cluster/bucket`. The lock on the setup file protects only that file.
 This single marker covers tenant state and object data. Within the same reservation, `init` ensures
@@ -715,7 +714,7 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-No command registers features in 0.7.1. For a future upgrade, first install readers
+No command registers features in 0.7.2. For a future upgrade, first install readers
 on every member, then register the feature. Each writer must observe the registration
 in a complete check, wait **longer than one full check interval** on its monotonic
 clock and recheck the marker and registration before its first incompatible write.
@@ -1408,10 +1407,47 @@ integration buckets before switching to the final format.
 procedure below. A node directory in which 0.7.1 has recorded settlement reason 4 in the local owner recovery
 journal ([durable data format, section 7](../durable-data-format.md#7-local-files)) cannot be started by 0.7.0
 again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && registered <= 1 && basis <= 3 &&
-bool(settled) == bool(basis)`. Start such a directory with 0.7.1 or later. The inter-node generation is unchanged
+bool(settled) == bool(basis)`. Start such a directory with 0.7.1. The inter-node generation is unchanged
 and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
-**Within 0.7** nodes restart and are replaced one at a time by the procedure below. A node that logs
+**From 0.7.0 or 0.7.1 to 0.7.2.** There is no in-place upgrade. 0.7.2 uses bucket format 2: it does not read a bucket
+or a node data directory created by 0.7.0 or 0.7.1, and 0.7.0 and 0.7.1 do not read its bucket. Data kept in 0.7.0
+or 0.7.1 does not carry over: tenants, credentials, secrets and deployments are created again through the new
+control plane.
+
+1. **Stop the cluster**: every node and the control plane. With Compose, `docker compose --profile cluster down`.
+2. **Create a new bucket, or take an empty one, and a new data directory for every node.** 0.7.2 does not use the
+   old bucket and directories; keep them only to go back to the old version. With the bundled Compose files,
+   `docker compose --profile cluster down -v` removes the bundled store's bucket, the node directories and the
+   `secrets` volume, so the next start generates new credentials. Remove the volumes of nodes added with a Compose
+   file of their own as well.
+3. **Apply the storage policy of 0.7.2** (section 4, "Object storage identities" and
+   [tenant storage permissions](#tenant-storage-permissions-in-07)). A node's identity lists and writes
+   `alarm-wake/*`, where 0.7.1 granted `alarm-wake/by-owner/*`. Compose's `secrets` step applies the policy at
+   every start. On a store of your own, check it with `coworkerd check storage` before admitting nodes.
+4. **Start 0.7.2.** With Compose, run `docker compose up -d --wait` (`--profile cluster` for three nodes) in the
+   `docker/` directory of the 0.7.2 package: `init` sets the new bucket up. On bare metal, set the new bucket up by
+   [fresh setup](#fresh-setup-for-07), then start the control plane and the nodes.
+5. **Deploy the Workers again**: create the tenants and their credentials, put the secrets and deploy each Worker
+   ([quickstart](quickstart.md), sections 2 and 3).
+
+A node started on a data directory of 0.7.0 or 0.7.1, with a new bucket, stops at startup and leaves the directory
+unchanged:
+
+```text
+coworkerd failed: expected n == static_cast<ssize_t>(saved.size()) && saved == id; node data directory belongs to another cluster
+```
+
+A node started against a bucket of 0.7.0 or 0.7.1 stops with the first line below, the control plane with the
+second. With the Compose volumes of 0.7.0 or 0.7.1 kept, `init` stops before any node starts, and
+`docker compose logs init` shows `missing, changed or incompatible storage check bucket`.
+
+```text
+coworkerd failed: expected this->proposed.format == FORMAT && sameCluster(this->proposed, this->local) && this->local.role == MemberFeatures::NODE && !this->local.memberId.empty(); unbound node
+coworkerd-apiserver failed: expected !error && !stopped; cannot join control bucket
+```
+
+**Within 0.7.2** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
 show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
@@ -1455,10 +1491,11 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 
 | Symptom | Cause and remedy |
 | --- | --- |
-| `up --wait` reports `init` failed | `docker compose logs init`: object storage did not pass the self-check within two minutes (for example a full disk, or this machine's clock against the store's `Date`), or the cluster's marker could not be written. Preserve the volumes while investigating. For 0.7 follow [setup recovery](#fresh-setup-for-07) |
+| `up --wait` reports `init` failed | `docker compose logs init`: object storage did not pass the self-check within two minutes (for example a full disk, this machine's clock against the store's `Date`, or a bucket of 0.7.0 or 0.7.1, section 9), or the cluster's marker could not be written. Preserve the volumes while investigating. For 0.7 follow [setup recovery](#fresh-setup-for-07) |
 | The control plane refuses to start with `set control.adminCredential or COWORKERD_ADMIN_CREDENTIAL` | No admin credential: compose's `secrets` step generates it; on bare metal see "The control plane" in section 4 |
 | `cowctl` reports `UNAUTHORIZED` / `FORBIDDEN` | The credential is wrong, revoked or expired / its scope is not enough (a tenant credential acts only on its own tenant; `tenant` (except reading its own record), `credential create` and `credential list`, `node` and `usage --all` need the admin credential), see [error codes](errors.md) |
-| A node or the control plane refuses to start on its bucket | The bucket has no `cluster/bucket` yet, holds a 0.6 marker, or belongs to another cluster: compose's `init` writes the marker; on bare metal follow [fresh setup](#fresh-setup-for-07). A 0.6 bucket needs a new bucket |
+| A node or the control plane refuses to start on its bucket | The bucket has no `cluster/bucket` yet, holds a 0.6 marker, belongs to another cluster, or was created by 0.7.0 or 0.7.1 (bucket format 1: `unbound node`, `cannot join control bucket`): compose's `init` writes the marker; on bare metal follow [fresh setup](#fresh-setup-for-07). A bucket of 0.6, 0.7.0 or 0.7.1 needs a new bucket (section 9) |
+| A node refuses to start: `node data directory belongs to another cluster` | The node's data directory was made for another cluster, for example by 0.7.0 or 0.7.1. Give the node a new, empty directory (section 9); the old one is left unchanged |
 | A running node drains with `durable-root-changed` and exits with code 3 | Two full reads confirmed a change to a recognized Durable Object format after startup. This check also applies to nodes using store-backed deployment with Durable Objects disabled. Restart with a node release that supports the bucket's current format. Nodes recheck on the membership heartbeat interval and before taking ownership or publishing recovery history. If the marker cannot be read, those operations can be retried after the store recovers. |
 | A node refuses to start: `old-format Durable Object files without a format marker` | Use a new local data directory. An empty `<stack>/do/` is initialized automatically; existing unmarked files are never migrated or removed. |
 | `init`'s contract line or `check storage` reports `"conditionalPutAtomic":false` | The store's create-if-absent does not hold under concurrency (observed on SeaweedFS 3.97). Use a verified store, such as the pinned 4.48. Until then run one desired-state writer only; Durable Objects are unavailable |

@@ -23,12 +23,13 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.7.1
+## Status: 0.7.2
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
-`coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. Each architecture also has
-a container image and Compose files for one or three nodes. From 0.6.1 a call that waits holds no thread and no
-connection of its own, and a node admits work by memory and descriptors. See the
+`coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. The container image, for both
+architectures, is in GitHub Container Registry, and the package has Compose files for one or three nodes. From
+0.6.1 a call that waits holds no thread and no connection of its own, and a node admits work by memory and
+descriptors. See the
 [0.6.1 release notes](docs/releases/0.6.1.md). 0.6.2 moves the kernel to upstream workerd `v1.20261203.1`
 with V8 15.9 and changes nothing else in the platform. See the [0.6.2 release notes](docs/releases/0.6.2.md).
 In 0.6.3 a Worker's memory limit and CPU limit also end optimized loops, the memory limit counts buffers as they
@@ -39,12 +40,15 @@ loop for each CPU it may use. See the [0.6.4 release notes](docs/releases/0.6.4.
 LTX files per database with shard ownership in terms, and tenant state becomes one directory per tenant that a
 node loads on demand. It starts on a fresh bucket and does not read a 0.6 bucket. See the
 [0.7.0 release notes](docs/releases/0.7.0.md).
-The layout of the bucket changes once more in a later 0.7 release, which starts on a fresh bucket and does not
-read a bucket created by 0.7.0 or 0.7.1. Use 0.7.1 for trials; data kept in it does not carry over.
 0.7.1 fixes data correctness and what blocked outside users on top of 0.7.0: a node restarted in place serves its
 objects again, a paused owner no longer confirms a write that another node has moved past, shards serve again
 after an object store outage without a restart, `deleteAll()` deletes facets before the parent, Durable Objects
 have `ctx.id.name`, and each release publishes an image to GitHub Container Registry. See the [0.7.1 release notes](docs/releases/0.7.1.md).
+0.7.2 changes the layout of the bucket once more, to bucket format 2, the layout later releases build on: a shard's
+ownership is one chain of term records and end marks, data file names carry no generation, and the control keys
+spell each number one way. It starts on a fresh bucket and fresh node directories, and does not read those of
+0.7.0 or 0.7.1; data kept in them does not carry over. The container image now comes only from GitHub Container
+Registry. See the [0.7.2 release notes](docs/releases/0.7.2.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 
@@ -74,11 +78,11 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.7.1 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.2 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.7.1-linux-arm64.tar.gz
-cd coworkerd-0.7.1-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.2-linux-arm64.tar.gz
+cd coworkerd-0.7.2-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 

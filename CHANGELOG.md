@@ -2,12 +2,47 @@
 
 ## Unreleased
 
+## 0.7.2 (2026-12-20)
+
+0.7.2 changes the layout of the bucket once more, to bucket format 2, the layout later releases build on. It starts
+on a fresh bucket and fresh node directories: it does not read a bucket or a node directory created by 0.7.0 or
+0.7.1, and they do not read its bucket. Data kept in 0.7.0 or 0.7.1 does not carry over. Besides format 2, the
+container image comes only from GitHub Container Registry. See the [0.7.2 release notes](docs/releases/0.7.2.md).
+
+- A shard's ownership is one chain under `do/<namespace>/shards/<shard>/terms/`: term records `<term>` and end marks
+  `<term>.end` (`released`, `continued` or `taken`), each created once, in strict alternation. The start record,
+  which could leave a term number void, the release marker and the shard's `owner` hint are gone. A node that stops
+  for maintenance ends its terms with `released`, and the next node creates the next term without asking the
+  partners. A node that takes over a lost owner writes `taken` and collects the partners' `finish` answers before it
+  creates the next term. `finish` no longer names a successor: inter-node generation 3.
+  [#914](https://github.com/coworkerd/coworkerd/issues/914), [#922](https://github.com/coworkerd/coworkerd/pull/922)
+- A stop or a departure that hands over a term whose local journal holds a reason-four settlement (records that a
+  returning owner removed because its successor had selected a shorter history) completes when a later term of the
+  shard is in the bucket. Before, it failed with "different deletion settlement".
+  [#900](https://github.com/coworkerd/coworkerd/issues/900)
+- Data file names carry no generation and spell the term in eight hexadecimal digits (`snapshot-<end>-<term>.ltx`,
+  `log1-` and `log0-<start>-<end>-<term>.ltx`, `cut-<start>-<term>-<previous term>`), and so do alarm hints and
+  facet deletion requests. The alarm locator moves from `alarm-wake/by-owner/` to
+  `alarm-wake/<node>/<epoch>/<namespace>/<shard>/<term>-<nonce>`: a node's storage identity lists and writes
+  `alarm-wake/*`. [#916](https://github.com/coworkerd/coworkerd/issues/916), [#930](https://github.com/coworkerd/coworkerd/pull/930)
+- Counters in keys outside `do/` (manifest revisions, change-list and hostname-claim sequences, membership epochs,
+  usage-row revisions) have ten decimal digits instead of twenty, and a time in a key has sixteen hexadecimal digits
+  of Unix milliseconds. `tenants/<tenant>/current`, the restart mark and the 0.6 hourly usage keys are gone, and a
+  node's start-up measurement moves from `members/<node>/probe/` to `nodes/<node>/probe/`. Records gain no fields:
+  times become JSON integers named `...AtUnixMs`, and epochs and counters become numbers. A counter that would not
+  fit is refused and shown in `storage.lastCounterError` (`/v1/status`), `usage.lastCounterError` or the membership
+  error. A credential request with `expiresAtUnixMs` above 9007199254740991 is refused with `400`.
+  [#917](https://github.com/coworkerd/coworkerd/issues/917), [#921](https://github.com/coworkerd/coworkerd/pull/921)
 - The container image is distributed only through GitHub Container Registry: the Compose file starts
   `ghcr.io/coworkerd/coworkerd:<version>` and pulls it. A release no longer attaches an image archive
   (`coworkerd-<version>-linux-<arch>-image.tar.gz`), and none is needed. A host that cannot reach `ghcr.io` starts
   the image from a registry of its own that holds a copy (`COWORKERD_IMAGE_REPOSITORY`). The release page and
   `image.index` in the release records give the image's digest.
   [#909](https://github.com/coworkerd/coworkerd/issues/909), [#920](https://github.com/coworkerd/coworkerd/issues/920)
+- The node's 0.6 shard ownership path, unused since 0.7.0, is removed.
+  [#913](https://github.com/coworkerd/coworkerd/issues/913), [#924](https://github.com/coworkerd/coworkerd/pull/924)
+- The cluster suite checks every key it writes to the bucket against the three format documents.
+  [#918](https://github.com/coworkerd/coworkerd/issues/918), [#923](https://github.com/coworkerd/coworkerd/pull/923)
 
 ## 0.7.1 (2026-12-19)
 

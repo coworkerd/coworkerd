@@ -1526,9 +1526,18 @@ from the file alone. Logs need the resulting database as in section 3, rule 5.
 
 ## 9. How the format stays stable
 
-### 9.1 Frozen with 0.7
+Bucket format 2 is the layout that 0.7.2 creates: the marker `cluster/bucket` and every record that carries a
+`format` hold 2, the names are those of section 2, of the [bucket layout](bucket-format.md#4-layout) and of the
+[cluster state table](cluster-state.md#2-the-layout-and-who-writes-it), and a shard's ownership is the chain of
+section 6.1. It replaced format 1 of 0.7.0 and 0.7.1 without a conversion: each refuses the other's bucket, and a node
+refuses a data directory of another cluster ([bucket format](bucket-format.md#11-the-marker-the-cluster-id-features),
+section 11). Later releases build on format 2. An addition arrives as a feature registered under
+`cluster/features/` beside the marker (9.4), with readers installed first, not as a new format number. Existing
+files stay as they are.
 
-Changing any of these needs a migration, so they are fixed now:
+### 9.1 Fixed in format 2
+
+Changing any of these needs a new format number, so they are fixed in format 2:
 
 - The identities in paths: namespace id, object id, database number (never reused).
 - The meaning of commit numbers: per database, from 1, without gaps, never going back.
@@ -1573,7 +1582,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
   A rollback may change support until the final registration check begins. While the create is
   unresolved keep membership and feature support fixed. Once registered, the feature precludes
   rollback to a version that cannot read it.
-- Code that reads an older format stays. Old files are not rewritten: active databases move on with merges and snapshots, cold ones stay readable as they are.
+- Within format 2, code that reads older files stays. Old files are not rewritten: active databases move on with merges and snapshots, cold ones stay readable as they are.
 
 ### 9.5 What can be added later, and how
 
