@@ -128,7 +128,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     { signal: cluster.signal, processes: fixtureProcesses(cluster) });
   const options = {
     nodeComposeResources: { cpus: 2 },
-    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
     composeOverlay: fileURLToPath(new URL('./takeover-store.yml', import.meta.url)),
     configureNode: node => ({ storage: { endpoint: 'http://takeover-store:' + (8334 + Number(node.at(-1))),
       credentialsFile: '/var/lib/coworkerd-secrets/server.json' } }),

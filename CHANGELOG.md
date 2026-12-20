@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Nodes now require a liveness grace more than 2,150 ms above the heartbeat interval.
+  This fixes the short-lease limit in 0.7.2. The defaults are unchanged. [#942](https://github.com/coworkerd/coworkerd/issues/942)
+
 ## 0.7.2 (2026-12-20)
 
 0.7.2 changes the layout of the bucket once more, to bucket format 2. It starts on a fresh bucket and fresh node

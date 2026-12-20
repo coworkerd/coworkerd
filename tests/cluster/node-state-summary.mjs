@@ -110,7 +110,7 @@ export async function nodeStateSummary(cluster) {
   assert.equal(directState.nodeId, cluster.nodes[0]);
 
   // 3. Store unavailable: nodes keep last control-plane addresses, /v1/status & /v1/nodes advance summaryAgeMs,
-  //    and once heartbeat age passes TTL + grace (4 s + 2.5 s = 6.5 s), reachable flips from true to false with
+  //    and once heartbeat age passes TTL + grace (4 s + 3.5 s = 7.5 s), reachable flips from true to false with
   //    problem naming since when the store could not be read while last known fields + age stay (and cowctl prints them).
   const adminCliDir = join(cluster.directory, 'summary-admin-cli');
   await mkdir(adminCliDir, { recursive: true });
@@ -136,7 +136,7 @@ export async function nodeStateSummary(cluster) {
     // Tenant code still cannot reach control plane while store is down.
     await probeAll('while store is unavailable');
 
-    // Past TTL + grace (6.5 s): reachable flips to false on every node, problem names since when store could not be read,
+    // Past TTL + grace (7.5 s): reachable flips to false on every node, problem names since when store could not be read,
     // and last known fields + advancing summaryAgeMs remain in /v1/status and /v1/nodes.
     await eventually('reachable flips to false during store outage while keeping last known fields and age', async () => {
       const status = await cluster.api('/v1/status');
@@ -147,7 +147,7 @@ export async function nodeStateSummary(cluster) {
           assert.equal(node.reachable, false, `${node.nodeId}: ${JSON.stringify(node)}`);
           assert.match(node.problem, /object store could not be read since \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/);
           assert.ok(node.summaryAgeMs > beforeAgeByNode[node.nodeId] + 5000, `${node.nodeId} summaryAgeMs=${node.summaryAgeMs}`);
-          assert.ok(node.lastHeartbeatAgeMs > 6500, `${node.nodeId} lastHeartbeatAgeMs=${node.lastHeartbeatAgeMs}`);
+          assert.ok(node.lastHeartbeatAgeMs > 7500, `${node.nodeId} lastHeartbeatAgeMs=${node.lastHeartbeatAgeMs}`);
           assert.ok(node.version?.server, `${node.nodeId} missing last known version`);
           assertReportedPosition(node, writer, sequence);
           assert.ok(Array.isArray(node.processes) && node.processes.length > 0, `${node.nodeId} missing last known processes`);

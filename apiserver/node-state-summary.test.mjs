@@ -255,7 +255,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     },
     secrets: { keyFile: secretsKeyFile },
     management: { token: 'summary-test-mgmt-token' },
-    membership: { ttlSeconds: 2, heartbeatIntervalMs: 500, livenessGraceMs: 1700 },
+    membership: { ttlSeconds: 2, heartbeatIntervalMs: 500, livenessGraceMs: 3000 },
     control: {
       listenAddress: `127.0.0.1:${apiPort}`,
       adminCredential: adminToken,
@@ -357,20 +357,20 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     assert.equal(getCounts.get(summaryKey1), sumGetsAfterFirst, 'unchanged .summary must hit ETag cache');
     assert.equal(getCounts.get(suspectsKey1), susGetsAfterFirst, 'unchanged .suspects must hit ETag cache');
 
-    // Store outage: refresh heartbeat timestamp first so we know exact start of TTL+grace (4 s).
+    // Store outage: refresh heartbeat timestamp first so we know exact start of TTL+grace (5 s).
     putObject(hbKey1, objects.get(hbKey1).bytes, Date.now());
     const freshBeforeOutage = await api('/v1/status');
     const ageBeforeOutage = freshBeforeOutage.nodes.find(n => n.nodeId === 'node-1').summaryAgeMs;
     failListings = true;
 
-    // Right after outage starts (< 4 s): reachable stays true while summaryAgeMs advances.
+    // Right after outage starts (< 5 s): reachable stays true while summaryAgeMs advances.
     await new Promise(done => setTimeout(done, 400));
     const earlyOutage = await api('/v1/status');
     const earlyNode1 = earlyOutage.nodes.find(n => n.nodeId === 'node-1');
     assert.equal(earlyNode1.reachable, true, `expected reachable=true within TTL+grace: ${JSON.stringify(earlyNode1)}`);
     assert.ok(earlyNode1.summaryAgeMs > ageBeforeOutage, `expected summaryAgeMs to advance: ${earlyNode1.summaryAgeMs} vs ${ageBeforeOutage}`);
 
-    // Past TTL + grace (4 s): reachable transitions to false with problem naming since when the store could not be read,
+    // Past TTL + grace (5 s): reachable transitions to false with problem naming since when the store could not be read,
     // while last-known fields and advancing summaryAgeMs stay in both /v1/status and /v1/nodes.
     await eventually('reachable flips to false during store outage while keeping last known fields', async () => {
       const lateOutage = await api('/v1/nodes');
@@ -378,7 +378,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
       assert.equal(lateNode1.reachable, false, JSON.stringify(lateNode1));
       assert.match(lateNode1.problem, /object store could not be read since \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/);
       assert.ok(lateNode1.summaryAgeMs > earlyNode1.summaryAgeMs);
-      assert.ok(lateNode1.lastHeartbeatAgeMs > 3700);
+      assert.ok(lateNode1.lastHeartbeatAgeMs > 5000);
       assert.equal(lateNode1.storage.appliedTenantsRevision, '4');
       assert.equal(lateNode1.processes.length, 1);
       assert.equal(lateNode1.usage, null);
@@ -481,7 +481,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     secrets: { keyFile: secretsKeyFile },
     management: { token: 'summary-test-mgmt-token' },
     storage: { endpoint, bucket: 'coworkerd', max503Retries: 0 },
-    membership: { ttlSeconds: 4, heartbeatIntervalMs: 500, livenessGraceMs: 1700, listIntervalMs: 500, createSettleMs: 0 },
+    membership: { ttlSeconds: 4, heartbeatIntervalMs: 500, livenessGraceMs: 3000, listIntervalMs: 500, createSettleMs: 0 },
     desiredState: { pollIntervalMs: 250 },
     egress: { clusterAddresses: [] },
     sandbox: { mode: 'off', syscalls: { mode: 'off' } },

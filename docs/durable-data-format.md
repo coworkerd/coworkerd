@@ -1079,8 +1079,9 @@ An owner can stall as a whole (a virtual machine its hypervisor paused) and wake
   heartbeat's time names, for the expiry check and for differences between the
   store's own clocks: in the worst case 2 s while the lease is held and the
   interval plus 2 s while the heartbeat on the TTL is waited for. The
-  configuration check asks for more than the interval plus 1,150 ms, which
-  does not count the second of the `Date` yet; the defaults leave 5 s. A partner's acknowledgement is judged by the partner's
+  node requires a grace greater than the heartbeat interval plus 2,150 ms.
+  This covers both whole seconds, the 100 ms expiry check and the 50 ms
+  ownership watcher. The defaults leave 5 s. A partner's acknowledgement is judged by the partner's
   lease clock as it stands; a partner that was paused learns of it with its own
   first answer of the store after the pause.
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.

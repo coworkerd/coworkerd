@@ -289,7 +289,7 @@ test('control plane registers, prunes stale registrations, and removes its regis
       },
       durableObjects: { processes: 0, peers: 0 },
       membership: {
-        ttlSeconds: 10, heartbeatIntervalMs: 1000, livenessGraceMs: 2500,
+        ttlSeconds: 10, heartbeatIntervalMs: 1000, livenessGraceMs: 3500,
         listIntervalMs: 300, createSettleMs: 50,
       },
     }));
