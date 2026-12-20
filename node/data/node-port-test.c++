@@ -3260,6 +3260,18 @@ void nodePortTest(std::string_view mode) {
       } else {
         KJ_REQUIRE(owner.epoch == 1 && joined.kind == ShardRoute::Kind::LOCAL &&
             joined.epoch == 1 && joined.dataEpoch == 1);
+        // The admitted invocation still has its local OPEN. Even a
+        // matching forward is a new dispatch once drain has started.
+        maintaining = true;
+        KJ_DEFER(maintaining = false);
+        auto held = shards.route(cold.namespaceId, cold.number).wait(wait);
+        KJ_REQUIRE(held.kind == ShardRoute::Kind::LOCAL && held.epoch == 1);
+        KJ_REQUIRE(accept(1).wait(wait).status == 409 && accept(0).wait(wait).status == 409);
+        Shard unused{cold.namespaceId, cold.number + 2};
+        auto route = shards.route(unused.namespaceId, unused.number).wait(wait);
+        KJ_REQUIRE(route.kind == ShardRoute::Kind::REFUSE &&
+            !objects.exists(key(TermKey{unused, 1, TermKey::TERM})).wait(wait),
+            "drain started a new term");
       }
     }
     // O4. Neither term came from this process's pending dispatch map.
