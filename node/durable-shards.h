@@ -116,6 +116,8 @@ public:
   // A kernel home can outlive a partner change. Resolve its physical
   // epochs to the current local term before checking the exact WAL open.
   uint64_t heldHomeTerm(const std::string& ns, uint32_t shard, uint64_t dataEpoch, uint64_t homeEpoch) const;
+  // Only for a local relay. Never resolve a new owner for this home.
+  kj::Promise<ShardRoute> acceptHome(const std::string& ns, uint32_t shard, uint64_t dataEpoch);
   size_t heldCount() const { return held.size(); }
   std::string json() const;
 
@@ -150,7 +152,7 @@ private:
   static ShardRoute mismatch() {
     return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected shard is no longer held");
   }
-  kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming);
+  kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming, uint64_t home = 0);
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
     std::string reason;

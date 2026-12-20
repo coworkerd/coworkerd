@@ -262,7 +262,10 @@ struct WriterHost::Writer final: OwnerIO {
       }
       auto source = host.streams.at(databasePrefix({handle->database.object, handle->binding->parent}));
       KJ_REQUIRE(&source->root() == this && source->accepting() && source->handle()->local == handle->parent);
-      co_await host.openFacet(source->opening, handle);
+      // A cancelled restore can leave CONTROL serving this exact pin
+      // before bind() publishes the handle. Rejoin only that installation.
+      if (home->pendingFacets.empty() || !host.streams.contains(databasePrefix(handle->database)))
+        co_await host.openFacet(source->opening, handle);
       auto writer = host.streams.at(databasePrefix(handle->database));
       KJ_REQUIRE(writer->parent == source && writer->opening->process.facet == handle && writer->accepting(),
           "unrelated facet installation");
@@ -316,8 +319,16 @@ struct WriterHost::Writer final: OwnerIO {
     owner.selecting = true;
     KJ_DEFER(owner.selecting = false);
     KJ_REQUIRE(co_await latest(opening->term()) && accepting(), "expired facet parent");
+    FacetRef installed;
+    if (prior) {
+      auto it = host.streams.find(databasePrefix(prior->database));
+      if (it != host.streams.end()) {
+        KJ_REQUIRE(it->second->parent.get() == this && it->second->accepting(), "unrelated facet restore");
+        installed = it->second->handle();
+      }
+    }
     auto selected = co_await owner.tree->bind(handle(), slot, std::move(name),
-        prior ? FacetAccess::LOOKUP : FacetAccess::CREATE);
+        prior ? FacetAccess::LOOKUP : FacetAccess::CREATE, std::move(installed));
     KJ_REQUIRE(!prior || (selected && selected->database == prior->database), "continued facet changed");
     KJ_REQUIRE(accepting() && owner.tree->current(selected), "facet selection expired");
   }
@@ -803,7 +814,8 @@ kj::Maybe<kj::Promise<void>> WriterHost::pendingOpen(const DurableLog::ObjectIde
   KJ_IF_SOME(closing, child->connection->pendingClose(writer.opening->route(), parkedOpen)) {
     return timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS, kj::mv(closing));
   }
-  if (!writer.installing && writer.accepting() && !writer.home->pendingFacets.empty())
+  if (!writer.installing && writer.accepting() && !writer.home->pendingFacets.empty() &&
+      child->connection->available(writer.opening->route()))
     return restoreFacets(key, it->second);
   return kj::none;
 }
@@ -1056,7 +1068,7 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing) {
   // at the root, before preserving any open, then recheck each child.
   bool keep = continuing && eligible(writer);
   if (writer.parent) {
-    keep = keep && writer.root().preserving;
+    keep = keep && writer.root().preserving && eligible(writer.root());
   } else if (keep) {
     for (auto it = streams.upper_bound(key); it != streams.end(); ++it) {
       auto& member = *it->second;
@@ -1069,29 +1081,34 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing) {
       writer.home->pendingFacets[handle->database.number] = handle;
     }
   }
-  if (!keep) {
-    // A retired or unsettled tree cannot move. Its relay may itself
-    // need the child's CLOSE to finish. Ask first, then join both the
-    // relay release and the ordered close before retiring the ledger.
-    if (continuing && !writer.parent && child && !child->ending && writer.home->relays.use_count() != 1)
-      child->connection->close(expected->route());
-    while (writer.home->relays.use_count() != 1 && timer.now() < until && writer.leased())
+  auto retire = [&](Writer& member) -> kj::Promise<void> {
+    auto process = member.child.lock();
+    auto input = member.opening;
+    // A relay can itself need the child's CLOSE to finish.
+    if (continuing && !member.parent && process && !process->ending && member.home->relays.use_count() != 1)
+      process->connection->close(input->route());
+    while (member.home->relays.use_count() != 1 && timer.now() < until && writer.leased())
       co_await timer.afterDelay(5 * kj::MILLISECONDS);
-    KJ_REQUIRE(writer.leased() && writer.home->relays.use_count() == 1, "owner is still in use");
-  }
-  if (auto process = child; process && !keep) {
-    // A partner change closes the root in place. Each numbered stream
-    // still needs its own ordered CLOSE before its ledger can retire.
-    KJ_REQUIRE(!process->ending && (!writer.parent ||
-        writer.root().opening->detached->load(std::memory_order_acquire)), "owner still bound or unavailable");
-    // Reaping may drop the process table's reference while CLOSE is
-    // queued. Keep this channel alive through its retirement check.
-    auto connection = process->connection;
-    co_await timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS,
-        connection->retire(expected->route()));
-    KJ_REQUIRE(writer.leased() && !writer.holds->count && writer.home->relays.use_count() == 1);
-    writer.child.reset();
-    expected->detached->store(true, std::memory_order_release);
+    KJ_REQUIRE(writer.leased() && member.home->relays.use_count() == 1, "owner is still in use");
+    if (process) {
+      KJ_REQUIRE(!process->ending && (!member.parent ||
+          member.root().opening->detached->load(std::memory_order_acquire)), "owner still bound or unavailable");
+      auto connection = process->connection;
+      co_await timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS,
+          connection->retire(input->route()));
+      member.child.reset();
+      input->detached->store(true, std::memory_order_release);
+      KJ_REQUIRE(writer.leased() && !member.holds->count && member.home->relays.use_count() == 1);
+    }
+    member.preserving = false;
+  };
+  if (!keep) {
+    // The root's pin may already be retired when a child closes.
+    // Undo the keep, including previously preserved siblings, before
+    // draining this and the remaining pins cold. The current facet
+    // still owns its ledger even though the root no longer owns one.
+    if (writer.parent && writer.root().preserving) co_await retire(writer.root());
+    co_await retire(writer);
   }
   // Eviction cannot discard an unresolved clear or let a replacement
   // process reuse a name while permanent marks remain outstanding.

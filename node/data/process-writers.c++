@@ -520,6 +520,16 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
       !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
   auto lane = running->deliveries.find(slot.open);
   if (lane == running->deliveries.end() || !lane->second.closed) return false;
+  // A root can retire before all preserved facets have rebound. Those
+  // slots have no current pin to detach them. Leave live pins to their
+  // own ordered drain, and release the rest before reusing the root.
+  if (!route.facet) {
+    for (auto child = std::next(it); child != routes.end() &&
+        child->second->route.objectName == route.objectName;) {
+      auto& facet = *child++->second;
+      if (facet.preserved && !detachClosed(facet.route)) return false;
+    }
+  }
   running->deliveries.erase(lane);
   routes.erase(it);
   return true;
@@ -682,16 +692,6 @@ const ProcessWriters::Continuation* ProcessWriters::preserved(const WriterRoute&
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end() || !it->second->preserved) return nullptr;
   if (it->second->closed) {
-    // Idle retirement can finish while the preserved tree has no
-    // dispatchable ledger. A cold root must not inherit the old local
-    // facet slots. Require the ordered close of each one before reuse.
-    if (!route.facet) {
-      for (auto child = std::next(it); child != routes.end() &&
-          child->second->route.objectName == route.objectName;) {
-        auto& slot = *child++->second;
-        KJ_REQUIRE(slot.preserved.has_value() && detachClosed(slot.route), "continued facet still in use");
-      }
-    }
     KJ_REQUIRE(detachClosed(route), "continued writer still in use");
     return nullptr;
   }

@@ -55,6 +55,8 @@ public:
     bool budgetWorkerReceive = false;
     bool preserveHandoffReads = false;
     bool clientReceiveBudgeted = false;
+    // A non-null gate owns only this frame. Recheck in the send turn.
+    std::function<kj::Maybe<kj::Promise<bool>>()> beforeFrame;
   };
   struct State {
     bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
@@ -281,6 +283,17 @@ private:
         auto& close = message.get<kj::WebSocket::Close>();
         co_await closeFrom(towardWorker, close.code, std::string(close.reason.begin(), close.reason.size()));
         co_return;
+      }
+      if (hooks.beforeFrame) {
+        for (;;) {
+          KJ_IF_SOME(wait, hooks.beforeFrame()) {
+            if (!co_await kj::mv(wait)) {
+              goAway("owner-expired");
+              co_return;
+            }
+            if (progress.closing) co_return;
+          } else break;
+        }
       }
       ++(towardWorker ? progress.toWorker : progress.toClient);
       handoffProgress.beganWrite();

@@ -82,7 +82,8 @@ public:
     return true;
   }
 
-  kj::Promise<FacetRef> bind(FacetRef parent, uint32_t local, std::string name, FacetAccess access) {
+  kj::Promise<FacetRef> bind(FacetRef parent, uint32_t local, std::string name, FacetAccess access,
+      FacetRef installed = {}) {
     KJ_REQUIRE(!busy && current(parent) && local, "inactive facet parent or slot");
     busy = true;
     KJ_DEFER(busy = false);
@@ -103,7 +104,14 @@ public:
     for (auto& [slot, active]: handles) {
       KJ_REQUIRE(active->database != *db, "database already attached to another slot");
     }
-    auto handle = std::make_shared<FacetHandle>(FacetHandle{*db, term, local, parent->local, wanted});
+    auto handle = std::move(installed);
+    if (handle) {
+      KJ_REQUIRE(access == FacetAccess::LOOKUP && handle->database == *db && handle->term == term &&
+          handle->local == local && handle->parent == parent->local && handle->binding == wanted,
+          "unrelated installed facet");
+    } else {
+      handle = std::make_shared<FacetHandle>(FacetHandle{*db, term, local, parent->local, wanted});
+    }
     sizes.bindingChanged();
     std::optional<kj::Exception> failure;
     try {

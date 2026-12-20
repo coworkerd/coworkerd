@@ -303,7 +303,7 @@ struct OpenedShard {
     }
   }
 
-  kj::Promise<void> drainOwners(bool continuing = false) {
+  kj::Promise<void> drainOwners(bool continuing = false, const RouteInputs* inputs = nullptr) {
     KJ_REQUIRE(draining, "owner drain before fence");
     // No new owner or eviction can complete once the fence is set.
     // Keep each pin alive even if its installation is cancelled.
@@ -312,6 +312,7 @@ struct OpenedShard {
       auto key = it->first;
       auto pin = it->second;
       if (continuing) mayHavePreserved = true;
+      if (key.second && inputs && inputs->beforeFacetDrain) inputs->beforeFacetDrain(pin->opening->db());
       co_await pin->finish(continuing);
       writers.erase(key);
     }
@@ -889,7 +890,7 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         // confirmations. Keep the lease and answered cuts for publication.
         held->stopOwners();
       }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); },
-          [this] { return held->drainOwners(true); }),
+          [this] { return held->drainOwners(true, grant->node->routes.get()); }),
       coverage(original.shard, grant->record.shards, original.owner,
           [this](const TermRecord& old) { return !active() || store().fenced(old); },
           [this](const TermRecord&) {
@@ -1546,6 +1547,35 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
 }  // namespace coworkerd::data
 
 namespace coworkerd {
+
+bool DurableLogPort::socketFrameCurrent(const DurableLog::ObjectIdentity& object, const std::string& process,
+    uint64_t generation, uint64_t verifiedTerm) const {
+  if (!writerChannels || !dataControl || !verifiedTerm || verifiedTerm != object.shardEpoch ||
+      dataControl->shards.heldHomeTerm(object.namespaceId, object.shard, object.dataEpoch, object.dataEpoch)
+          != verifiedTerm) return false;
+  auto& held = *dataControl->openings.at({object.namespaceId, object.shard});
+  if (auto partners = held.partners.lock(); partners && partners->switching()) return false;
+  auto it = held.writers.find({object.objectId, 0});
+  if (it == held.writers.end()) return false;
+  auto& pin = *it->second;
+  auto& input = *pin.opening;
+  return input.term() == verifiedTerm && pin.current() && pin.admission && pin.served->load() &&
+      !input.detached->load() && input.space.tenantId == object.tenant && input.process.processId == process &&
+      input.process.generation == generation && input.process.dataEpoch == object.dataEpoch;
+}
+
+kj::Promise<uint64_t> DurableLogPort::resumeSocket(DurableLog::ObjectIdentity object, std::string process,
+    uint64_t generation, std::string definition) {
+  if (!writerChannels || !dataControl) co_return 0;
+  auto route = co_await dataControl->shards.acceptHome(object.namespaceId, object.shard, object.dataEpoch);
+  if (route.kind != ShardRoute::Kind::LOCAL) co_return 0;
+  object.shardEpoch = route.epoch;
+  // Do the normal verified install, including pending facets, even if
+  // this socket is the only source of events. Never hold up a drain on
+  // a slow client. The caller checks the live pin again before sending.
+  auto place = co_await reserveObject(object, route.nodeEpoch, std::move(process), generation, std::move(definition));
+  co_return place.ready ? route.epoch : 0;
+}
 
 uint32_t DurableLogPort::socketFacetDatabase(const DurableLog::ObjectIdentity& object, uint64_t nodeEpoch,
     const std::string& process, uint64_t generation, uint32_t slot) const {

@@ -49,6 +49,8 @@ struct RouteInputs {
   std::shared_ptr<state::NodeDirectory> directory = {};
   std::shared_ptr<VoluntaryDepartureController> departure = {};
   std::function<kj::Promise<void>()> refreshMembers = {};
+  // Isolated fixture only. Advance a child-side retirement between pins.
+  std::function<void(const Database&)> beforeFacetDrain = {};
 };
 
 }  // namespace coworkerd::data

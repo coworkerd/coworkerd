@@ -195,7 +195,14 @@ export async function continuation(cluster) {
           const [client, socket] = Object.values(new WebSocketPair());
           if (new URL(request.url).searchParams.has('active')) {
             socket.accept();
-            socket.addEventListener('message', e => socket.send(this.instance + ':' + e.data));
+            socket.addEventListener('message', async e => {
+              if (e.data === 'commit') {
+                await this.ctx.storage.put('socket', this.instance);
+                socket.send('stored:' + await this.ctx.storage.get('socket'));
+              } else {
+                socket.send(this.instance + ':' + e.data);
+              }
+            });
           } else {
             this.ctx.acceptWebSocket(socket);
             socket.serializeAttachment('retained');
@@ -280,9 +287,16 @@ async function liveTree(cluster, { open, call, view, path }) {
     await check(true);
     await check(false);
     assert.equal(await managed('joined'), instance + ':retained:joined');
-    await change(pair, () => stop(cluster, partner), false, check);
+    const alone = await change(pair, () => stop(cluster, partner), false, check);
     await check(true);
     assert.equal(await managed('left'), instance + ':retained:left');
+    // Neither HTTP nor a managed wake can reinstall the tree here.
+    await change(alone, () => start(cluster, partner), true, async () => {
+      assert.equal(await active('only'), instance + ':only');
+    });
+    assert.equal(await active('commit'), 'stored:' + instance);
+    await check(false);
+    assert.equal(await managed('again'), instance + ':retained:again');
     console.log('partner changes preserved both sockets and the live tree through', writes, 'writes');
   } finally {
     for (const socket of sockets) socket.terminate();
