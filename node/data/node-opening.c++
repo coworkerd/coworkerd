@@ -545,6 +545,12 @@ static kj::Promise<DurableLog::ObjectReady> checkRootSelection(std::shared_ptr<N
       held.draining || held.term != target.shardEpoch || held.registration.tenantId != target.tenant ||
       held.winner.owner.nodeEpoch != epoch || !node->peers.ready(held.winner.owner) ||
       node->revocations->isRevoked(held.winner.shard, held.term) || !held.cuts.owns(db, held.term)) co_return stale;
+  // A caller can resolve its route before O2, then reserve on LOG
+  // after quiescence has already seen zero holds. Check the same
+  // foreground barrier again before letting that event start.
+  if (requireWriter) {
+    if (auto partners = held.partners.lock(); partners && partners->switching()) co_return stale;
+  }
   auto pin = held.writers.find({target.objectId, 0});
   if (pin == held.writers.end() || !pin->second->served->load()) {
     if (requireWriter) co_return stale;

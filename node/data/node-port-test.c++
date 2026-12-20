@@ -3400,6 +3400,10 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(!pending.poll(wait), "new dispatch crossed the required stop");
     timer.afterDelay(20 * kj::MILLISECONDS).wait(wait);
     KJ_REQUIRE(!stopped.poll(wait), "partner left before the live request settled");
+    // This caller already resolved the old route, but has not started
+    // an event. It must not enter behind the quiescence check.
+    auto late = port.reserveObject(writer.root, 1, "empty", 12, "v1").wait(wait);
+    KJ_REQUIRE(!late.ready && late.status == 409, "late reservation crossed the partner barrier");
     place.hold.finish();
     timer.timeoutAfter(kj::SECONDS, kj::mv(stopped)).wait(wait);
     auto switched = [&]() -> kj::Promise<ShardRoute> {
