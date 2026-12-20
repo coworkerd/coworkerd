@@ -1070,6 +1070,11 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing) {
     }
   }
   if (!keep) {
+    // A retired or unsettled tree cannot move. Its relay may itself
+    // need the child's CLOSE to finish. Ask first, then join both the
+    // relay release and the ordered close before retiring the ledger.
+    if (continuing && !writer.parent && child && !child->ending && writer.home->relays.use_count() != 1)
+      child->connection->close(expected->route());
     while (writer.home->relays.use_count() != 1 && timer.now() < until && writer.leased())
       co_await timer.afterDelay(5 * kj::MILLISECONDS);
     KJ_REQUIRE(writer.leased() && writer.home->relays.use_count() == 1, "owner is still in use");

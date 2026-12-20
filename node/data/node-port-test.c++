@@ -3371,6 +3371,20 @@ void nodePortTest(std::string_view mode) {
     idlePlace.hold.sent();
     idle.attach(false);
     idlePlace.hold.finish();
+    // A committed park cannot continue the SQLite open. The relay
+    // may still be waiting for the child to finish closing that open.
+    EmptyWriter retiring{io, port, *channel};
+    retiring.root = writer.root;
+    retiring.root.objectId.back() = 'd';
+    retiring.launch(14);
+    auto retiringPlace = retiring.reserve(1, 14);
+    retiringPlace.hold.sent();
+    retiring.attach(false);
+    auto lastRelay = port.holdConnection(retiring.root, "empty", 14);
+    auto parking = port.authorizeSocketOpen(retiring.root, 14, 1).wait(wait);
+    KJ_REQUIRE(parking.has_value());
+    parking->transitions->parkedOpen.store(1, std::memory_order_release);
+    retiringPlace.hold.finish();
     refused(append(), wait);  // The immutable end for term 1 still fences the old sender.
     bool sawContinuation = false;
     shards.onShardTaken([&](const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t data) {
@@ -3395,6 +3409,14 @@ void nodePortTest(std::string_view mode) {
         co_await timer.afterDelay(5 * kj::MILLISECONDS);
       }
     };
+    char asked[13];
+    timer.timeoutAfter(3 * kj::SECONDS, retiring.peer->read(kj::arrayPtr(asked, sizeof(asked)).asBytes())).wait(wait);
+    KJ_REQUIRE(std::string_view(asked, sizeof(asked)) == little(9, 4) + little(6, 1) + little(1, 8));
+    auto closingKey = durableHostName(rolling.namespaceId, retiring.root.objectId, routed.dataEpoch) + "/0";
+    auto body = little(7, 1) + little(1, 8) + little(closingKey.size(), 2) + closingKey + std::string(16, 0);
+    auto closed = little(body.size(), 4) + body;
+    retiring.peer->write(kj::arrayPtr(closed.data(), closed.size()).asBytes()).wait(wait);
+    lastRelay = nullptr;
     auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
     shards.onShardTaken({});
     KJ_REQUIRE(sawContinuation && warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
@@ -3437,6 +3459,8 @@ void nodePortTest(std::string_view mode) {
     shards.fenceOwner(rolling.namespaceId, rolling.number, warm.epoch);
     timer.timeoutAfter(kj::SECONDS, kj::mv(close)).wait(wait);
     KJ_REQUIRE(std::string_view(request, sizeof(request)) == little(9, 4) + little(6, 1) + little(1, 8));
+    retiring.peer = nullptr;
+    channel->ended("empty-14").wait(wait);
     idle.peer = nullptr;
     channel->ended("empty-13").wait(wait);
     writer.peer = nullptr;
