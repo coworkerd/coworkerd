@@ -7,6 +7,17 @@ import { deploy, place } from './takeover-live.mjs';
 
 const hash = body => createHash('sha256').update(body).digest('hex');
 
+// Read the daemon's file without editing the volume. The sentinel keeps
+// compose's stdout trimming from hiding a trailing newline in the receipt.
+export async function receipt(cluster, node, key) {
+  const path = '/var/lib/coworkerd/owner-records/' + key.replaceAll('/', '-') + '.holder';
+  const out = await cluster.compose(['exec', '-T', node, 'sh', '-ec',
+    'test -r /var/lib/coworkerd/owner-records; if test -e "$1"; then test -s "$1"; cat "$1"; fi; printf .',
+    'receipt', path]);
+  assert.ok(out.endsWith('.'));
+  return out.slice(0, -1);
+}
+
 // The relay holds the original reply and any retry on this key until the
 // daemon has died. An empty-shard GET creates a receipt without user data.
 export function checkReplay(snapshot, root, old, current, other, outcome, boundary) {
@@ -45,9 +56,9 @@ export function checkReplay(snapshot, root, old, current, other, outcome, bounda
     [old.nodeId, current.epoch, current.instance], 'R1: served under a dead epoch');
 }
 
-async function run(cluster, barriers) {
+export async function soleHolder(cluster, barriers, name) {
   const [owner, other] = cluster.nodes;
-  const base = await deploy(cluster, 'receipts');
+  const base = await deploy(cluster, name);
   const command = (...args) => cluster.compose(['exec', '-T', 'takeover-store', 'node',
     '/takeover-store.mjs', ...args]);
   const snapshot = async () => JSON.parse(await command('snapshot'));
@@ -71,7 +82,7 @@ async function run(cluster, barriers) {
   }
 
   await cluster.compose(['stop', '--timeout', '45', other], { timeout: 70000 });
-  for (const outcome of ['landed', 'absent', 'other']) {
+  async function crash(outcome) {
     const old = await active(owner, [owner]);
     let root;
     for (let i = 0; i < 1000; ++i) {
@@ -90,6 +101,9 @@ async function run(cluster, barriers) {
       return put;
     });
     const step = barriers.step(owner, 'receipt', outcome, 1);
+    const saved = await receipt(cluster, owner, one);
+    assert.equal(saved[0], '0', 'R1: no unconsumed receipt before kill');
+    assert.equal(hash(saved.slice(1)), held.digest, 'R1: disk proposal differs from the held PUT');
     const gate = barriers.hold(step);
     const reach = barriers.reach(step, { digest: held.digest });
     await gate.reached;
@@ -102,6 +116,26 @@ async function run(cluster, barriers) {
     }
     const unconfirmed = await pending;
     assert.ok(!unconfirmed || unconfirmed.status === 503, 'R1: service before receipt resolution');
+    return { root, old, held, gate, saved };
+  }
+  async function restart({ root, old, gate, saved }, expected) {
+    await gate.restore();
+    const current = await active(owner, expected);
+    assert.notEqual(current.instance, old.instance);
+    assert.ok(BigInt(current.epoch) > BigInt(old.epoch));
+    assert.equal(await receipt(cluster, owner, termName(root, 1)), saved, 'R1: receipt lost across restart');
+    return current;
+  }
+  return { owner, other, crash, restart, command, snapshot, active, serve };
+}
+
+async function run(cluster, barriers) {
+  const { owner, other, crash, restart, snapshot, active, serve } = await soleHolder(cluster, barriers, 'receipts');
+  const stale = [];
+  for (const outcome of ['landed', 'absent', 'other']) {
+    const stopped = await crash(outcome);
+    const { root, old } = stopped;
+    const one = termName(root, 1);
     if (outcome === 'other') {
       await cluster.compose(['start', other]);
       await cluster.refreshUrl(other);
@@ -112,13 +146,27 @@ async function run(cluster, barriers) {
     const onDisk = prior.entries.find(e => e.key === one);
     if (outcome === 'absent') assert.equal(onDisk, undefined, 'R1: the absent create landed');
     else assert.equal(JSON.parse(onDisk.body).nodeId, outcome === 'other' ? other : owner);
-    await gate.restore();
-    const current = await active(owner, outcome === 'other' ? [owner, other] : [owner]);
-    assert.notEqual(current.instance, old.instance);
-    assert.ok(BigInt(current.epoch) > BigInt(old.epoch));
+    const current = await restart(stopped, outcome === 'other' ? [owner, other] : [owner]);
     await serve(owner, root);
-    checkReplay(await snapshot(), root, old, current, other, outcome, prior.traffic.seq);
+    const after = await snapshot();
+    checkReplay(after, root, old, current, other, outcome, prior.traffic.seq);
+    if (outcome !== 'other') {
+      assert.ok(after.traffic.events.some(e => e.node === owner && e.start > prior.traffic.seq &&
+        e.method === 'GET' && e.status === 200 && e.key === termName(root, 2)),
+        'R1: no successor read by the returning node');
+    }
+    // Allow asynchronous cleanup, but check before another restart or
+    // graceful departure can replay the old receipt a second time.
+    const deadline = performance.now() + 5000;
+    while (await receipt(cluster, owner, one)) {
+      if (performance.now() >= deadline) {
+        stale.push(outcome);
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
   }
+  assert.deepEqual(stale, [], 'R1: obsolete receipts after resolving the winner');
 }
 
 export default { name: 'ownership-receipts', options: lookup.options, run, timeoutMs: 360000 };

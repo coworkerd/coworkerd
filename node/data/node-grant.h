@@ -88,6 +88,7 @@ public:
   }
 
   BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
+    checks.replayedReceipt = &replayedReceipt;
     checks.receipt = [this](const TermRecord& term, bool install) {
       return receipt(term, install);
     };
@@ -300,6 +301,7 @@ private:
   state::NamespaceRegistration record;
   NamespaceRevocations::Proof observation = node->revocations->watch(shard.namespaceId);
   std::shared_ptr<RestoreGrant> restore;
+  mutable std::optional<TermRecord> replayedReceipt;
 };
 
 }  // namespace coworkerd::data

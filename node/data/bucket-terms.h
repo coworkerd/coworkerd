@@ -87,6 +87,8 @@ struct TermChecks {
   std::function<kj::Promise<bool>(std::string)> present = {};
   // true syncs the exact proposal, false removes it and syncs the directory.
   std::function<kj::Promise<void>(const TermRecord&, bool)> receipt = {};
+  // R1. Shared by the short-lived stores of one returning shard grant.
+  std::optional<TermRecord>* replayedReceipt = nullptr;
 };
 
 // Owned by a single partner transition, across short-lived store adapters.
@@ -171,6 +173,15 @@ public:
         result.damaged = proof == EndProof::INVALID ||
             (proof == EndProof::RETIREMENT_REQUIRED && !(co_await declaredLost(result.term->owner.nodeId)));
       }
+    }
+    // A successful PUT or the predecessor's end alone cannot retire the
+    // empty-roster proof. Wait for an actual read of a valid later term.
+    auto pendingReceipt = checks.replayedReceipt;
+    if (result.term && !result.damaged && pendingReceipt && *pendingReceipt &&
+        result.term->number > (*pendingReceipt)->number) {
+      auto old = **pendingReceipt;
+      co_await checks.receipt(old, false);
+      if (*pendingReceipt == old) pendingReceipt->reset();
     }
     KJ_REQUIRE(co_await active(scope), "namespace withdrawn during listing");
     if (result.term && !result.damaged) {
@@ -436,6 +447,8 @@ public:
     if (*result != Creation::MATCH) {
       if (sole) co_await checks.receipt(proposal, false);
       if (sent && checks.sending) checks.sending(proposal, false);
+    } else if (previousEpoch && checks.replayedReceipt) {
+      *checks.replayedReceipt = proposal;
     }
     checkLive();
     if (change && *result == Creation::CONFLICT) change->lost();
