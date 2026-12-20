@@ -160,6 +160,8 @@ struct Store {
   unsigned presenceReads = 0;
   unsigned syncs = 0;
   std::optional<TermRecord> receipt;
+  std::optional<TermRecord> replayedReceipt;
+  bool failDiscard = false;
   std::optional<TermTip> observed;
   RetirementView retirements;
   std::function<kj::Promise<bool>(std::string)> retired =
@@ -189,9 +191,11 @@ struct Store {
       [this] { return queued(); }, grant, afterCreate
     };
     hooks.retirements = retirements;
+    hooks.replayedReceipt = &replayedReceipt;
     hooks.receipt = [this](const TermRecord& term, bool install) -> kj::Promise<void> {
       ++syncs;
       KJ_REQUIRE((install ? !receipt : receipt == term));
+      KJ_REQUIRE(install || !failDiscard, "receipt sync failed");
       if (install) receipt = term;
       else receipt.reset();
       return kj::READY_NOW;
@@ -202,6 +206,35 @@ struct Store {
     return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, std::move(hooks));
   }
 };
+
+void replayedReceipt(kj::WaitScope& wait) {
+  Store store;
+  TermCodecs codec{37};
+  TermRecord old{shard, 1, {"local", 18}, "instance", std::string(32, 'a'), {}, 0};
+  TermRecord next{shard, 2, self, "instance", std::string(32, 'b'), {}, 0};
+  store.receipt = old;
+  store.bucket[name(1)] = codec.encodeTerm(old);
+  auto replay = store.terms(codec);
+  expect(replay.replayReceipt(old).wait(wait) == Creation::MATCH, "lost old winner");
+  auto returning = store.terms(codec);
+  store.bucket[name(1, TermKey::END)] = codec.encodeEnd({shard, 1, self, EndMark::CONTINUED});
+  expect(returning.tip(shard).wait(wait).end.has_value(), "missing continuation");
+  store.bucket[name(2)] = codec.encodeTerm(next);
+  store.unavailable = true;
+  rejected(returning.tip(shard), wait);
+  expect(store.receipt == old && !store.syncs, "discarded before reading a successor");
+  store.unavailable = false;
+  store.failDiscard = true;
+  rejected(returning.tip(shard), wait);
+  expect(store.syncs == 1, "ignored receipt sync failure");
+  store.failDiscard = false;
+  auto retry = store.terms(codec);
+  expect(retry.tip(shard).wait(wait).term == next && !store.receipt && store.syncs == 2,
+      "did not retry removal of the old receipt");
+  store.receipt = next;
+  expect(retry.tip(shard).wait(wait).term == next && store.receipt == next && store.syncs == 2,
+      "repeated discard after success");
+}
 
 struct SwitchWorker final: LeavingIO {
   unsigned stops = 0, drains = 0;
@@ -1279,6 +1312,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   chainListings(wait);
+  replayedReceipt(wait);
   finishAuthority(wait);
   interruptedFinish(wait);
   finishBeforeOpen(wait);
