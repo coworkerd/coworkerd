@@ -9,7 +9,7 @@ using namespace coworkerd;
 using namespace coworkerd::data;
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 3};
-constexpr Term first{1, 1}, next{1, 2};
+constexpr Term first{1}, next{2};
 const File snapshot{File::SNAPSHOT, 1, 2, first};
 const File overlap{File::SMALL_LOG, 2, 3, first};
 const File last{File::SMALL_LOG, 4, 4, next};

@@ -29,7 +29,7 @@ std::string termKey(const std::string& ns, uint64_t number = 1) {
 }
 std::string logKey(const std::string& ns, uint64_t commit = 1) {
   return data::key(data::FileKey{{{ns, std::string(64, '0')}, 0},
-      {data::File::SMALL_LOG, commit, commit, {1, 1}}});
+      {data::File::SMALL_LOG, commit, commit, 1}});
 }
 
 void check(bool ok, const std::string& message) {

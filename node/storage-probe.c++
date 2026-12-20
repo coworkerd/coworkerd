@@ -1,3 +1,4 @@
+#include "data/keys.h"
 #include "json.h"
 #include "object-store.h"
 #include "object-state.h"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <format>
 #include <iostream>
 #include <set>
 #include <unistd.h>
@@ -180,9 +182,10 @@ int runStorageCheck(int argc, char** argv) {
       item("remove its own members/", kj::HttpMethod::DELETE, "members/" + node + "/probe/" + stamp, true);
       item("write its own nodes/", kj::HttpMethod::PUT, "nodes/" + node + "/" + stamp, true);
       item("remove its own nodes/", kj::HttpMethod::DELETE, "nodes/" + node + "/" + stamp, true);
-      const auto alarmPrefix = "alarm-wake/by-owner/" + node + "/";
-      item("write its own alarm marker", kj::HttpMethod::PUT, alarmPrefix + stamp, true, true);
-      item("remove its own alarm marker", kj::HttpMethod::DELETE, alarmPrefix + stamp, true);
+      const auto alarmPrefix = data::alarmWakePrefix(node);
+      const auto alarmProbe = alarmPrefix + std::format("check-{:016x}-{}", realClockUnixMs(), getpid());
+      item("write its own alarm marker", kj::HttpMethod::PUT, alarmProbe, true, true);
+      item("remove its own alarm marker", kj::HttpMethod::DELETE, alarmProbe, true);
       bool markerListed = true;uint32_t markerListStatus = 200;std::string markerListCode;
       try { reader.listPage(alarmPrefix, 1).wait(io.waitScope); }
       catch (const kj::Exception& error) {

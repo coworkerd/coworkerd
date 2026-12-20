@@ -17,7 +17,7 @@ using namespace coworkerd;
 using namespace coworkerd::data;
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-constexpr Term first{WRITE_GENERATION, 1}, next{WRITE_GENERATION, 2};
+constexpr Term first{1}, next{2};
 
 void expect(bool ok, const char* why) {
   if (!ok) throw std::runtime_error(why);

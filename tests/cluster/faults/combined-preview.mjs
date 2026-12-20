@@ -20,7 +20,7 @@ export function boundary(records, namespaceId) {
     e.parsed.namespaceId === namespaceId && e.parsed.objectId === root(namespaceId) && e.parsed.number === 0);
   assert.ok(first?.file, 'no published initial database image');
   const { file, parsed } = first;
-  assert.equal(parsed.generation, 1);
+  assert.ok(BigInt(parsed.term) > 0n && BigInt(parsed.term) <= 0xffffffffn);
   assert.equal(parsed.first, file.first);
   assert.equal(parsed.last, file.last);
   assert.ok(BigInt(file.time) > 0n);

@@ -28,7 +28,7 @@
       "Resource": ["arn:aws:s3:::coworkerd"],
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["members/*", "cluster/features/*", "cluster/changes/*", "hostnames/*", "tenants/*", "do/*", "nodes/*", "alarm-wake/by-owner/*"]
+          "s3:prefix": ["members/*", "cluster/features/*", "cluster/changes/*", "hostnames/*", "tenants/*", "do/*", "nodes/*", "alarm-wake/*"]
         }
       }
     },
@@ -41,7 +41,7 @@
         "arn:aws:s3:::coworkerd/nodes/NODE_ID/*",
         "arn:aws:s3:::coworkerd/do/*/shards/*",
         "arn:aws:s3:::coworkerd/do/*/objects/*",
-        "arn:aws:s3:::coworkerd/alarm-wake/by-owner/*"
+        "arn:aws:s3:::coworkerd/alarm-wake/*"
       ]
     }
   ]

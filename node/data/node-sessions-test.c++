@@ -23,11 +23,11 @@ void reject(kj::Promise<T> promise, kj::WaitScope& wait) {
 
 const Shard shard{std::string(64, 'a'), 3};
 const Database db{{shard.namespaceId, std::string(64, 'b')}, 4};
-const Term term{1, 9};
-const TermRecord owner{shard, term.number, local, "left", std::string(32, 'd'), {"peer"}, 1};
+const Term term{9};
+const TermRecord owner{shard, term, local, "left", std::string(32, 'd'), {"peer"}, 1};
 
 const std::string cursor("a\0b", 3);
-const Term previous{WRITE_GENERATION, 5};
+const Term previous{5};
 struct Notices {
   AppendReceiver* receiver = nullptr;
   unsigned incomingFinish = 0;
@@ -68,7 +68,7 @@ struct Sink final: rpc::DataLogSink::Server {
   }
   kj::Promise<void> uploaded(UploadedContext context) override {
     auto pos = context.getParams().getThrough();
-    KJ_REQUIRE(pos.getShard().getTerm() == term.number && pos.getShard().getShard() == shard.number &&
+    KJ_REQUIRE(pos.getShard().getTerm() == term && pos.getShard().getShard() == shard.number &&
         pos.getDatabase().getNumber() == db.number);
     notices.uploaded = pos.getCommit();
     if (notices.beforeReply) notices.beforeReply();
@@ -99,9 +99,8 @@ struct Service final: rpc::DataPeer::Server {
         from.getClusterId() == bucket.clusterId.c_str());
     auto call = params.getRequest();
     auto old = call.getPrevious();
-    KJ_REQUIRE(old.getNamespaceId() == shard.namespaceId.c_str() && old.getShard() == shard.number &&
-        old.getGeneration() == WRITE_GENERATION);
-    KJ_REQUIRE(old.getTerm() == previous.number);
+    KJ_REQUIRE(old.getNamespaceId() == shard.namespaceId.c_str() && old.getShard() == shard.number);
+    KJ_REQUIRE(old.getTerm() == previous);
     auto raw = call.getCursor().asChars();
     std::string incoming;
     if (raw.size()) incoming.assign(raw.begin(), raw.size());
@@ -509,8 +508,8 @@ void relay(kj::WaitScope& wait) {
     [&](std::string name, TransferReply::Kind kind, rpc::Position::Reader pos) {
       auto scope = pos.getShard();
       KJ_REQUIRE(name == other.nodeId && scope.getNamespaceId() == shard.namespaceId.c_str() &&
-          scope.getShard() == shard.number && scope.getGeneration() == term.generation &&
-          scope.getTerm() == term.number && pos.getDatabase().getNumber() == db.number &&
+          scope.getShard() == shard.number &&
+          scope.getTerm() == term && pos.getDatabase().getNumber() == db.number &&
           pos.getDatabase().getObjectId() == db.object.objectId.c_str());
       answers.emplace_back(kind, pos.getCommit());
       if (atReply) atReply();
@@ -528,7 +527,7 @@ void relay(kj::WaitScope& wait) {
   ++wrong.database.number;
   reject(delivery.send(other.nodeId, wrong, true), wait);
   wrong = commit;
-  ++wrong.term.number;
+  ++wrong.term;
   reject(delivery.send(other.nodeId, wrong, true), wait);
   wrong = commit;
   ++wrong.shard;
@@ -593,7 +592,7 @@ void relay(kj::WaitScope& wait) {
   };
   refuse(db, term, 0);
   refuse({db.object, db.number + 1}, term, 10);
-  refuse(db, {term.generation, term.number + 1}, 10);
+  refuse(db, term + 1, 10);
   serving = false;
   refuse(db, term, 10);
 }
@@ -627,7 +626,7 @@ void finish(kj::WaitScope& wait) {
     Recovery f;
     auto round = f.round();
     auto old = owner;
-    old.number = previous.number;
+    old.number = previous;
     old.owner = {"prior", 4};
     old.instance = "left-cluster";
     auto hint = kj::newPromiseAndFulfiller<void>();
@@ -705,7 +704,7 @@ void finish(kj::WaitScope& wait) {
   job.cursor.clear();
   reject(call(one), wait);
   job.prior.reset();
-  job.previous.number = owner.number;
+  job.previous = owner.number;
   reject(call(one), wait);
   job.previous = previous;
   job.successor.owner.nodeEpoch++;

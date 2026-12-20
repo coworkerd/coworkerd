@@ -174,11 +174,8 @@ kj::Promise<void> PublicationReceipts::drain() {
 }
 
 PublicationRanges::PublicationRanges(const kj::Directory& ownerRecords, Database database, Term epoch)
-    : directory(ownerRecords), db(std::move(database)), term(epoch), name(databasePrefix(db)) {
-  KJ_REQUIRE(term.generation == WRITE_GENERATION && term.number);
-  std::replace(name.begin(), name.end(), '/', '-');
-  name += std::to_string(term.generation) + "-" + std::to_string(term.number) + ".ranges";
-}
+    : directory(ownerRecords), db(std::move(database)), term(epoch),
+      name(ownerStem(db, term) + ".ranges") {}
 
 std::vector<FileKey> PublicationRanges::read(uint64_t exposed) const {
   std::vector<FileKey> result;

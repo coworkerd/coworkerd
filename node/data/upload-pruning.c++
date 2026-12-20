@@ -276,7 +276,7 @@ kj::Promise<FacetOpening> resolveFacetBeforeCut(FacetOpenStore& store, Database 
   auto check = [&] { KJ_REQUIRE(store.leaseValid(term), "facet lease lost"); };
   auto deletion = [&]() -> std::optional<FacetIntentKey>& {
     auto [firstTerm, slot] = store.facetOwnership(db);
-    KJ_REQUIRE(firstTerm.generation && firstTerm.number && firstTerm <= term,
+    KJ_REQUIRE(validTerm(firstTerm) && firstTerm <= term,
         "invalid start of shard ownership");
     KJ_REQUIRE(!slot || (slot->database == db && slot->term <= term), "unrelated deletion decision");
     // A different owner can have admitted writes while we were away.

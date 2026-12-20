@@ -114,10 +114,10 @@ std::string CachedPosition::boot() {
 
 std::string CachedPosition::scope(const Database& db, std::string_view currentBoot) const {
   KJ_REQUIRE(bucket.format && !bucket.clusterId.empty() && owner.nodeEpoch && nodeIdName(owner.nodeId) &&
-      serving.generation == WRITE_GENERATION && serving.number);
+      validTerm(serving));
   return std::string(currentBoot) + "\n" + std::to_string(bucket.format) + "\n" +
       bucket.clusterId + "\n" + owner.nodeId + "\n" + std::to_string(owner.nodeEpoch) + "\n" +
-      databasePrefix(db) + "\n" + std::to_string(serving.generation) + "\n" + std::to_string(serving.number) + "\n";
+      databasePrefix(db) + "\n" + std::to_string(serving) + "\n";
 }
 
 std::optional<WalCursor> CachedPosition::cursor(const kj::Directory& stack, const Database& db,

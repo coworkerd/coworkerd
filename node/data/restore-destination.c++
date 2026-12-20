@@ -40,7 +40,7 @@ RestoreDestination::RestoreDestination(RestoreCall call, RestoreIO::Reservation 
     : call(std::move(call)), reservation(std::move(reservation)), term(term), epoch(ownerEpoch),
       store(std::move(store)), uploader(checked(this->store), ltx::codec(), ltx::checksums()) {
   auto& db = this->reservation.target;
-  KJ_REQUIRE(term.generation == WRITE_GENERATION && term.number && epoch && !db.number &&
+  KJ_REQUIRE(validTerm(term) && epoch && !db.number &&
       db.object.objectId == state::databaseRootId(db.object.namespaceId) &&
       this->call.source == this->reservation.resolved.database && db != this->call.source,
       "invalid restore destination");

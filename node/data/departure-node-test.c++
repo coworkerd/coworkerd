@@ -24,8 +24,8 @@ const TermRecord open{shard, 1, self, registration.instance, std::string(32, 'a'
 const auto termKey = key(TermKey{shard, open.number, TermKey::TERM});
 const auto releaseKey = key(TermKey{shard, open.number, TermKey::END});
 const auto retirementKey = state::key(state::RetiredNodeKey{self.nodeId});
-const auto logKey = key(FileKey{db, {File::SMALL_LOG, 1, 1, {WRITE_GENERATION, open.number}}});
-const auto hintKey = key(AlarmHint{shard, db.object.objectId, {WRITE_GENERATION, open.number}, 1, 0});
+const auto logKey = key(FileKey{db, {File::SMALL_LOG, 1, 1, open.number}});
+const auto hintKey = key(AlarmHint{shard, db.object.objectId, open.number, 1, 0});
 
 struct Scratch {
   std::string location = (std::filesystem::temp_directory_path() / "node-departure-XXXXXX").string();
@@ -165,7 +165,7 @@ struct Fixture {
         DepartureWork::Inventory state;
         if (includeOwned) state.owned.push_back(open);
         if (includeRetained) {
-          state.retained.streams.push_back({{db, {WRITE_GENERATION, open.number}, true, 1}, shard.number, {512}});
+          state.retained.streams.push_back({{db, open.number, true, 1}, shard.number, {512}});
         }
         co_return state;
       },
@@ -186,7 +186,7 @@ struct Fixture {
         KJ_REQUIRE(term == open && partnerDrained == permanent && confirmedStopped);
         return Handover{1, [](TermRecord term, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
           KJ_REQUIRE(term == open && offset == 0);
-          return std::optional{Handover::Page{1, {{db, {WRITE_GENERATION, open.number}, 1}}}};
+          return std::optional{Handover::Page{1, {{db, open.number, 1}}}};
         }, [this](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
           auto reply = co_await objects.get(logKey);
           co_return OwnerEvidence{std::move(database), epoch, true, 1, uint64_t(reply.status == 200)};
@@ -380,7 +380,7 @@ void selectedDeparture() {
     return Handover{1, [&](TermRecord, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
       KJ_REQUIRE(offset < 2);
       return std::optional{Handover::Page{2, {{offset ? db : excluded,
-          {WRITE_GENERATION, open.number}, 1}}}};
+          open.number, 1}}}};
     }, [&](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
       ++reads;
       if (database == excluded)

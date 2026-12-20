@@ -136,7 +136,7 @@ what the cluster runs.
 Nodes read and list `members/` and `nodes/` across the cluster. Writes there stay under
 `members/<nodeId>/` and `nodes/<nodeId>/`. Keep the final slash so `node-1` cannot write for
 `node-10`. Nodes also need shared write access to shard and object history under `do/`
-and list and write access to `alarm-wake/by-owner/` for alarm locators. They need no read
+and list and write access to `alarm-wake/` for alarm locators. They need no read
 permission for locator bodies. The [ownership and publication rules](durable-data-format.md)
 restrict which node may write. A compromised node identity can alter shared object history.
 

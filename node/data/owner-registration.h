@@ -15,7 +15,7 @@ public:
       Database db, TermRecord record, std::optional<FacetName> name,
       std::function<kj::Promise<bool>(Term)> latest)
       : disk(disk), objects(objects), format(format), holder(holder), db(std::move(db)),
-        term{WRITE_GENERATION, record.number}, record(std::move(record)), name(std::move(name)),
+        term{record.number}, record(std::move(record)), name(std::move(name)),
         latest(std::move(latest)) {
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value() && (!this->name || this->latest),
         "incomplete owner registration");

@@ -24,7 +24,7 @@ export async function oxPartnerRestart(binary, {
   assert.ok(!first.includes('closed'));
   const initial = await list();
   const expected = { namespaceId: database.namespaceId, objectId: database.objectId,
-    generation: 1, term: String(term) };
+    term: String(term) };
   const end = String(commit.number);
   async function addition(previous, key, fields) {
     const current = await list();

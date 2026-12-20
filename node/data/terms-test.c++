@@ -383,7 +383,7 @@ void restartDuringReclamation(kj::WaitScope& wait) {
     auto old = vote ? proposal(A, {"b"}) : proposal(B);
     auto next = proposal(vote ? B : C, {}, &old);
     Object object{SHARD.namespaceId, objectId('a')};
-    Position four{B.nodeId, {object, 7}, {WRITE_GENERATION, old.number}, 4};
+    Position four{B.nodeId, {object, 7}, old.number, 4};
     auto five = four;
     ++five.through;
     Position root{B.nodeId, {object, 0}, four.term, 12};
@@ -413,7 +413,7 @@ void restartDuringReclamation(kj::WaitScope& wait) {
         }
         size_t hints = 0;
         auto sink = [&](Shard shard, Term term, std::vector<Database> databases) {
-          check(shard == SHARD && term.number == next.number && databases == std::vector{root.database},
+          check(shard == SHARD && term == next.number && databases == std::vector{root.database},
               "wrong restart hints");
           ++hints;
           return kj::READY_NOW;
@@ -467,11 +467,11 @@ void restartDuringReclamation(kj::WaitScope& wait) {
       wrong.database.number++;
       foreign(wrong, "evidence from another database");
       wrong = five;
-      wrong.term.number++;
+      wrong.term++;
       foreign(wrong, "evidence from another term");
       wrong = five;
-      wrong.term.generation++;
-      foreign(wrong, "evidence from another generation");
+      wrong.term = uint64_t{UINT32_MAX} + 1;
+      foreign(wrong, "evidence with an overflowing term");
       attempt(settled, FacetKey{{object, 8}, true}, root, Report::WAITING,
           "another mark covered the reclaimed facet");
       attempt(settled, mark, {}, Report::WAITING, "missing live sibling after reclamation");
@@ -487,13 +487,13 @@ struct Pages: PagedTermPartners {
   bool partial = false, wrong = false;
   kj::Promise<std::optional<PartnerPage>> finishPage(
       std::string id, Shard shard, Term previous, Term next, std::string cursor) override {
-    check(id == "b" && shard == SHARD && previous == Term{1, 1} && next == Term{1, 2}, "addressed wrong partner");
+    check(id == "b" && shard == SHARD && previous == Term{1} && next == Term{2}, "addressed wrong partner");
     ++requests;
     if (partial && cursor == "next") co_return std::nullopt;
     check(cursor.empty() || cursor == "next", "wrong continuation");
     auto object = Object{shard.namespaceId, objectId(cursor.empty() ? 'b' : 'c')};
     if (invalid == "shard") ++shard.number;
-    if (invalid == "term") ++previous.number;
+    if (invalid == "term") ++previous;
     if (invalid == "namespace") object.namespaceId[0] = 'f';
     if (invalid == "placement") object.objectId = std::string(64, 'b');
     co_return PartnerPage{wrong ? "e" : id, shard, previous, {{object, 0}, {object, 1}}, cursor.empty() ? "next" : ""};
@@ -512,7 +512,7 @@ void paging(kj::WaitScope& wait) {
     auto barrier = kj::newPromiseAndFulfiller<void>();
     auto last = kj::newPromiseAndFulfiller<void>();
     auto sink = [&](Shard shard, Term target, std::vector<Database> page) -> kj::Promise<void> {
-      check(shard == SHARD && target == Term{1, 2} && page.size() == 2 &&
+      check(shard == SHARD && target == Term{2} && page.size() == 2 &&
           page.front().object.objectId == objectId(delivered == 0 ? 'b' : 'c'), "wrong hint page");
       ++delivered;
       if (delivered == 1) co_await barrier.promise;

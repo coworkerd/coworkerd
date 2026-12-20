@@ -319,9 +319,8 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   std::set<OwnedPosition> debt;
   for (const auto& stream: captured.retained.streams) {
     if (stream.bytes.empty()) continue;
-    KJ_REQUIRE(stream.shard.has_value() && stream.evidence.term.generation == WRITE_GENERATION &&
-        stream.evidence.term.number, "unidentified retained owner suffix");
-    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term.number});
+    KJ_REQUIRE(stream.shard.has_value() && validTerm(stream.evidence.term), "unidentified retained owner suffix");
+    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term});
   }
   auto worklist = debt;
   for (const auto& [where, _]: rosters) worklist.insert(where);

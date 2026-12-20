@@ -21,11 +21,8 @@ uint64_t field(std::string_view& input) {
 }  // namespace
 
 RecoveryJournal::RecoveryJournal(const kj::Directory& directory, Database database, Term term)
-    : directory(directory), database(std::move(database)), term(term), name(databasePrefix(this->database)) {
-  KJ_REQUIRE(term.generation && term.number);
-  std::replace(name.begin(), name.end(), '/', '-');
-  name += std::to_string(term.generation) + "-" + std::to_string(term.number) + ".recovery";
-}
+    : directory(directory), database(std::move(database)), term(term),
+      name(ownerStem(this->database, term) + ".recovery") {}
 
 OwnerEvidence RecoveryJournal::read() const {
   KJ_IF_SOME(file, directory.tryOpenFile(kj::Path::parse(name.c_str()))) {

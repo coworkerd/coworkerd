@@ -51,21 +51,21 @@ children's names cannot select databases under the new parent.
 ```bucket-keys
 do/<namespace>/shards/<shard>/terms/<term:8>  The owner, partners and confirmation count, created once
 do/<namespace>/shards/<shard>/terms/<term:8>.end  How the term ended and who ended it, created once (6.1)
-do/<namespace>/shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>  an alarm hint of the object (section 11)
+do/<namespace>/shards/<shard>/alarms/<object>/<term>-<commit>-<due>  an alarm hint of the object (section 11)
 do/<namespace>/objects/<object>/facets/<db>  One entry per facet with its parent number and name
-do/<namespace>/objects/<object>/facets/<db>.delete-<generation>-<term>  this term's request to delete the facet
+do/<namespace>/objects/<object>/facets/<db>.delete-<term>  this term's request to delete the facet
 do/<namespace>/objects/<object>/facets/<db>.deleted  permanent decision to delete this database number
-do/<namespace>/objects/<object>/<db>/snapshot-<end>-<generation>-<term>.ltx  the whole database up to commit <end>
-do/<namespace>/objects/<object>/<db>/log1-<start>-<end>-<generation>-<term>.ltx  a merged log
-do/<namespace>/objects/<object>/<db>/log0-<start>-<end>-<generation>-<term>.ltx  a small log
-do/<namespace>/objects/<object>/<db>/cut-<start>-<generation>-<term>-<generation>-<term>  First commit of this term and previous cut term (zeros if none)
+do/<namespace>/objects/<object>/<db>/snapshot-<end>-<term>.ltx  the whole database up to commit <end>
+do/<namespace>/objects/<object>/<db>/log1-<start>-<end>-<term>.ltx  a merged log
+do/<namespace>/objects/<object>/<db>/log0-<start>-<end>-<term>.ltx  a small log
+do/<namespace>/objects/<object>/<db>/cut-<start>-<term>-<previous term:8>  First commit of this term and previous cut term (zeros if none)
 ```
 
 - A namespace id is assigned at random, does not change when a class is renamed, and is never used again after the namespace is deleted.
 - A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the owner sends, uploads or confirms the first commit, even on a single node (4.1). The registry entry and a permanent `.deleted` mark stay for the life of the namespace. The deletion request and the mark each carry only the format number in their body.
 - A database is one SQLite database. An object has one of its own, number 0, which has no registry entry; an object that uses facets has one more per facet. Every database has its own directory and its own commit numbers. A database number is assigned when the database is created and never reused: a facet deleted and created again under the same name gets a new number.
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
-- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms in data files and alarm hints, and times (milliseconds) 16 digits, generation, database number and terms under `terms/` 8 digits. Within one database, names with the same kind prefix sort by the first position in the name. A listing under that prefix can start at a given position. Across kinds, section 3 determines replay order. The shard number is decimal without padding, as in 0.6.
+- Commit numbers and times in milliseconds use 16 lowercase hexadecimal digits. Database numbers and terms use eight. The previous term of a cut is `00000000` when there is none. Within one database, names with the same kind prefix sort by the first position in the name. A listing under that prefix can start at a given position. Across kinds, section 3 determines replay order. The shard number is decimal without padding, as in 0.6.
 - An object id is 64 lowercase hexadecimal digits. Its shard is the number its first 16 digits spell, modulo the namespace's number of shards, as in 0.6.
 - D1 uses database number 0 of the root object named `database`. To derive
   its object id, decode the namespace id from hexadecimal to 32 bytes. Append
@@ -74,7 +74,7 @@ do/<namespace>/objects/<object>/<db>/cut-<start>-<generation>-<term>-<generation
   lowercase hexadecimal. For namespace bytes `00` through `1f` in order, it is
   `6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5`.
 - A file holding LTX content ends in `.ltx`. Other content, if it ever comes, gets another ending; a node skips names it does not recognise.
-- The generation is reserved for moving a namespace between clusters and is 1 in 0.7. "A higher term" below always means: compare the generation first, then the term.
+- Compare terms by number. Only numbers from 1 through 4294967295 can identify a term.
 - There is no manifest, no directory per node, and no file that holds data of two databases.
 - The four kinds share the database directory. A reader recognises only files directly under that directory and skips names in subdirectories.
 
@@ -87,12 +87,12 @@ through commit 100, a merged log for 101–164, three small logs for 165–167 a
 a cut at 1. The small log prefix is `log0-`.
 
 ```text
-do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/snapshot-0000000000000064-00000001-0000000000000001.ltx
-do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log1-0000000000000065-00000000000000a4-00000001-0000000000000001.ltx
-do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a5-00000000000000a5-00000001-0000000000000001.ltx
-do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a6-00000000000000a6-00000001-0000000000000001.ltx
-do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a7-00000000000000a7-00000001-0000000000000001.ltx
-do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/cut-0000000000000001-00000001-0000000000000001-00000000-0000000000000000
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/snapshot-0000000000000064-00000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log1-0000000000000065-00000000000000a4-00000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a5-00000000000000a5-00000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a6-00000000000000a6-00000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a7-00000000000000a7-00000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/cut-0000000000000001-00000001-00000000
 ```
 
 ### 2.1 Deleting a facet
@@ -711,7 +711,7 @@ without partners survives an epoch change (6.4).
    Seeing the end closes admission even without a request. Accept `finish`
    from any admitted inter-node session after independently checking the
    marker, active namespace, own non-retirement, inclusion as a partner in
-   the record and existence of the end key. Generation 3 names no successor.
+   the record and existence of the end key. Inter-node protocol generation 3 names no successor.
    Persist refusal for that shard and term, settle admitted writes and meet
    section 6.1 for everything held, including writes that reached disk
    despite a reported failure. Answer only then. A durable refusal survives
@@ -1126,7 +1126,7 @@ Numbers are unsigned decimal with no leading zeros except for zero itself.
 
 | Line | Field | Meaning |
 | --- | --- | --- |
-| 1 | Stream | Database prefix with slashes replaced by hyphens, followed by `<generation>-<term>.recovery`. Must match the file name. |
+| 1 | Stream | Database prefix with slashes replaced by hyphens, followed by the eight lowercase hexadecimal digits of the term and `.recovery`. Must match the file name. |
 | 2 | Registered | One if the owner verified registration of this exact namespace, otherwise zero. |
 | 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
 | 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
@@ -1212,7 +1212,7 @@ commit. Replace the stream name's `.recovery` suffix with
 lives in the same directory. Neither file is a bucket object.
 
 Offsets count bytes from zero. Integers are unsigned little endian unless
-specified otherwise. The header occupies 209 bytes.
+specified otherwise. The header occupies 205 bytes.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
@@ -1221,21 +1221,20 @@ specified otherwise. The header occupies 209 bytes.
 | 72 | 64 | Object id in canonical text |
 | 136 | 4 | Database number |
 | 140 | 4 | Registered shard number |
-| 144 | 4 | Generation |
-| 148 | 8 | Term number |
-| 156 | 8 | Commit number |
-| 164 | 8 | Database checksum before the commit, zero before commit 1 |
-| 172 | 8 | Database checksum after the commit |
-| 180 | 8 | Signed Unix time in milliseconds, two's complement |
-| 188 | 4 | SQLite page size |
-| 192 | 1 | One for an alarm on database zero, otherwise zero |
-| 193 | 8 | Alarm due time in Unix milliseconds, zero if absent or due now |
-| 201 | 8 | Byte length N of the WAL frames |
-| 209 | N | Original WAL frames including their 24-byte headers, without the WAL file header |
-| 209 + N | 32 | Raw SHA-256 digest of the header and frames |
+| 144 | 8 | Term number |
+| 152 | 8 | Commit number |
+| 160 | 8 | Database checksum before the commit, zero before commit 1 |
+| 168 | 8 | Database checksum after the commit |
+| 176 | 8 | Signed Unix time in milliseconds, two's complement |
+| 184 | 4 | SQLite page size |
+| 188 | 1 | One for an alarm on database zero, otherwise zero |
+| 189 | 8 | Alarm due time in Unix milliseconds, zero if absent or due now |
+| 197 | 8 | Byte length N of the WAL frames |
+| 205 | N | Original WAL frames including their 24-byte headers, without the WAL file header |
+| 205 + N | 32 | Raw SHA-256 digest of the header and frames |
 
-The reservation includes all 241 bytes of framing and digest. For example,
-one 4,096-byte page costs 4,361 bytes with its WAL header. The single-log
+The reservation includes all 237 bytes of framing and digest. For example,
+one 4,096-byte page costs 4,357 bytes with its WAL header. The single-log
 request bound in section 8 applies separately to the encoded LTX file.
 
 Prepare the journal from the verified bucket position under the answered
@@ -1274,8 +1273,8 @@ separate suffix proof in section 4.1 before any refund.
 
 The node stores its partner journal in the private `partner-records`
 directory. A stream name is
-`<namespace>-<shard>-<generation>-<term>-<object>-<database>`.
-The namespace and object use their canonical 64-character IDs. Numbers
+`<namespace>-<shard>-<term>-<object>-<database>`.
+The namespace and object use their canonical 64-character IDs. The term uses eight lowercase hexadecimal digits. Other numbers
 are unsigned decimal without leading zeros. The registered shard count
 determines placement. A name alone cannot establish that registration.
 
@@ -1283,14 +1282,14 @@ determines placement. A name alone cannot establish that registration.
 | --- | --- |
 | `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
 | `<stream>.head` | The durable and covered positions of this stream |
-| `<namespace>-<shard>-<generation>-<term>.fence` | Permanent refusal of appends for this shard and term |
+| `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard and term |
 | `closed` | Permanent refusal of all partner appends on the node |
 
 | Record offset | Bytes | Partner field |
 | --- | --- | --- |
 | 0 | 8 | ASCII `COWPRT01` |
-| 192 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
-| 193 | 8 | Zero |
+| 188 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
+| 189 | 8 | Zero |
 
 Each head, fence and closure file starts with the ASCII line `COWPAR01`
 and a line containing its exact file name. Only a head has the following
@@ -1348,7 +1347,7 @@ sync it, replace the old receipt atomically and sync the directory.
 | --- | --- |
 | Magic and boot session | `COWPOS01`, then the current boot UUID |
 | Bucket and owner | Format, cluster id, node id and registration epoch |
-| Serving database | Full database prefix, serving generation and term number |
+| Serving database | Full database prefix, serving term number |
 | Verified endpoint | Relative file name from section 2, exact LIST validator, file length, database checksum, page size and page count |
 | Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
 
@@ -1682,7 +1681,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ## 11. Alarms
 
-The alarm's time is in the object's own database (number 0; a facet database holds no alarm). Hints under the shard, `alarms/<object>/<generation>-<term>-<commit>-<due>`, tell an owner which cold databases to wake. The name is the whole hint. It gives the position its writer speaks for (the term the hint was written under and a commit of the object's own database, where commit 0 is the position before the first commit) and the time the alarm is due, in milliseconds, where 0 means at once. The body carries the format number and nothing a reader depends on. Positions compare like those of section 3, the higher term first and then the commit, and an object's hints sort by name in that order. An object can have several hints. The owner opens the database when the earliest of them is due, and the database decides: it fires the alarm or not. Other names below `alarms/` are skipped.
+The alarm's time is in the object's own database (number 0; a facet database holds no alarm). Hints under the shard, `alarms/<object>/<term>-<commit>-<due>`, tell an owner which cold databases to wake. The name is the whole hint. It gives the position its writer speaks for (the term the hint was written under and a commit of the object's own database, where commit 0 is the position before the first commit) and the time the alarm is due, in milliseconds, where 0 means at once. The body carries the format number and nothing a reader depends on. Positions compare like those of section 3, the higher term first and then the commit, and an object's hints sort by name in that order. An object can have several hints. The owner opens the database when the earliest of them is due, and the database decides: it fires the alarm or not. Other names below `alarms/` are skipped.
 
 A confirmed setter can still be waiting for upload. Until its hint is durable, the
 term's locator leads to the shard and the holders of the outstanding records.
@@ -1695,7 +1694,9 @@ Four rules preserve the evidence needed to wake the object:
 
 **Finding the shard.** After reading back the winning bytes and before the first
 confirmation or send to a partner, confirm a locator for this owner, membership epoch, namespace, shard and term
-under `alarm-wake/by-owner/<node id>/...`. The candidate checks its lease, the winning
+under `alarm-wake/<node id>/<node epoch>/<namespace>/<shard>/<term>-<nonce>`.
+The node epoch uses ten decimal digits. The term uses eight lowercase hexadecimal digits.
+The nonce is the term record’s 32-digit lowercase hexadecimal nonce. Retries name the same locator. The candidate checks its lease, the winning
 term and the live namespace. It may publish this clue before it may serve. Resolve a
 lost reply by confirming the exact name. Keep the locator even with no hints. The
 locator therefore exists before partners can confirm the first alarm in the
@@ -1714,7 +1715,7 @@ hint listing or a pending replacement is insufficient. A locator stays readable
 for as long as it can be the last clue, even across upgrades and long idle periods.
 After verifying namespace deletion under section 10, a scanner can remove even
 the last locator for that namespace. Recheck its exact namespace before removal.
-Repeat the scan under `alarm-wake/by-owner/` to catch late creates outside `do/`.
+Repeat the scan under `alarm-wake/` to catch late creates outside `do/`.
 An inconclusive lookup leaves the locator in place.
 
 ## 12. What the store must do

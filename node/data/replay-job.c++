@@ -145,7 +145,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     return reply;
   }
   if (job.prior) {
-    KJ_REQUIRE(!job.input && !job.staging && job.term.generation == WRITE_GENERATION && job.term.number);
+    KJ_REQUIRE(!job.input && !job.staging && validTerm(job.term));
     auto io = kj::setupAsyncIo();
     ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
     auto prefix = databasePrefix(job.db);

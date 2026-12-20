@@ -10,7 +10,7 @@ const samples = Object.fromEntries(execFileSync(process.argv[2], { encoding: "ut
   return [line.slice(0, i), JSON.parse(line.slice(i + 1))];
 }));
 const a = "a".repeat(64), b = "b".repeat(64);
-const position = { namespaceId: a, shard: 3, generation: 1, openTerm: "18446744073709551613" };
+const position = { namespaceId: a, shard: 3, openTerm: "4294967293" };
 const script = fileURLToPath(new URL("./inspect-state.mjs", import.meta.url));
 function inspect(data, ...args) {
   return spawnSync(process.execPath, [script, ...args], {
@@ -28,7 +28,7 @@ test("idle inspection preserves the sampled fence and shows an incomplete increa
   assert.deepEqual(samples.idle.shortfalls, [first]);
   assert.deepEqual(samples.failed.shortfalls, [{ ...first, localFlushAlone: false, blocker: "uploadFailed" }]);
   assert.deepEqual(samples.partial.shortfalls, [{
-    ...first, openTerm: "18446744073709551614", recordedPartners: 1, localFlushAlone: false,
+    ...first, openTerm: "4294967294", recordedPartners: 1, localFlushAlone: false,
   }]);
   assert.deepEqual(samples.full.shortfalls, []);
   assert.match(output(samples.idle), /partners 0\/3 default  local flush alone yes  no eligible increase/);
@@ -43,7 +43,7 @@ test("only matching pending histories count, including a facet with no shrink", 
   assert.deepEqual(samples.replaced.pending, []);
   assert.deepEqual(samples.newerLog.pending, []);
   assert.deepEqual(samples.currentLog.pending, [{
-    ...position, openTerm: "18446744073709551614", databases: "1", heldBytes: "0",
+    ...position, openTerm: "4294967294", databases: "1", heldBytes: "0",
   }]);
   assert.match(output(samples.pending, "--namespace", a), /databases awaiting confirmation 2  bytes held after shrink 8192$/);
   assert.match(output(samples.replaced), /^No matching/);
@@ -52,9 +52,9 @@ test("only matching pending histories count, including a facet with no shrink", 
 test("filters keep exact terms and distinguish missing holders from a pending create", () => {
   const state = samples.mixed;
   assert.equal(output(state, "--namespace", a, "--shard", "3"),
-      `${a} shard 3  generation 1 open term ${position.openTerm}  partners 0/2 default  local flush alone no  opening the next term`);
+      `${a} shard 3  open term ${position.openTerm}  partners 0/2 default  local flush alone no  opening the next term`);
   assert.match(output(state, "--namespace", b),
-      /candidate 18446744073709551615 after open term 18446744073709551613  answers 1\/2  missing holders two, three$/);
+      /candidate 4294967295 after open term 4294967293  answers 1\/2  missing holders two, three$/);
   assert.equal(output(samples.unavailable, "--shard", "4"),
       `Pending write accounting unavailable\n${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting creation`);
   assert.equal(output(state, "--shard", "4"), `${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting creation`);
@@ -80,7 +80,7 @@ test("each pending database contributes one maximum above its confirmed prefix",
 });
 
 test("a fenced selection can be stale even with an eligible replacement", () => {
-  const prefix = `${a} shard 3  generation 1 open term ${position.openTerm}  partners 0/3 default  local flush alone no  `;
+  const prefix = `${a} shard 3  open term ${position.openTerm}  partners 0/3 default  local flush alone no  `;
   for (const [sample, reason] of [
     ["checking", "checking the partner set"],
     ["membership", "recheck membership and partner connections"],

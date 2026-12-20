@@ -12,7 +12,7 @@
 
 namespace {
 using namespace coworkerd::data;
-constexpr Term t1{1, 1}, t2{1, 2}, t3{1, 3}, nextGeneration{2, 1};
+constexpr Term t1{1}, t2{2}, t3{3}, higherTerm{100};
 
 void check(bool ok, std::string_view what) {
   if (!ok) throw std::runtime_error(std::string(what));
@@ -92,7 +92,7 @@ void choices() {
   auto base = image(3, t2);
   auto longer = small(1, 9, t2);
   auto winner = merge(3, 6, t3);
-  auto later = small(7, 7, nextGeneration);
+  auto later = small(7, 7, higherTerm);
   std::vector<File> files{image(1, t2), base, longer, small(4, 5, t3), winner, later};
   std::array order{0, 1, 2, 3, 4, 5};
   do {
@@ -100,13 +100,13 @@ void choices() {
     for (int i : order) listing.push_back(files[i]);
     auto plan = read(listing);
     check(plan.snapshot == base && plan.through == 9, "largest snapshot or final position");
-    check(plan.logs == std::vector{winner, later, longer}, "term, end, generation or overlapping tail");
+    check(plan.logs == std::vector{winner, later, longer}, "term, end or overlapping tail");
   } while (std::next_permutation(order.begin(), order.end()));
 
   auto plan = read({image(2), small(3, 5), merge(1, 5), image(2, t2), merge(3, 5, t2), small(3, 5, t2)});
   check(plan.snapshot == image(2, t2) && plan.logs == std::vector{merge(3, 5, t2)}, "equal histories");
   check(fileName(plan.logs.front()) ==
-      "log1-0000000000000003-0000000000000005-00000001-0000000000000002.ltx", "exact merge name");
+      "log1-0000000000000003-0000000000000005-00000002.ltx", "exact merge name");
   check(read({merge(1, 2), small(1, 4)}).logs == std::vector{small(1, 4)}, "level before greater end");
   // Match the start across levels, even when the overlap is a merge.
   for (auto overlap : {small(1, 5), merge(1, 5)}) {
@@ -241,7 +241,7 @@ void coverage() {
   check(coveredFiles(replacements, t2, state).empty(), "cover removed itself");
   const ListedFile page[]{{old, 1, 999}, {image(4), 1, 999}, {small(2, 3), 2, 999},
       {merge(1, 4), 3, 999}, {own, 4, 999}, {small(5, 8, t2), 5, 999}, {merge(6, 7, t2), 6, 999},
-      {small(4, 6, t2), 7, 999}, {small(7, 9, t2), 8, 999}, {small(1, 1, nextGeneration), 9, 999}};
+      {small(4, 6, t2), 7, 999}, {small(7, 9, t2), 8, 999}, {small(1, 1, higherTerm), 9, 999}};
   auto pairs = coveredFiles(page, t2, state);
   check(pairs.size() == 5, "coverage kind, range, owner or strictly newer snapshot");
   const File expected[]{old, small(2, 3), merge(1, 4), own, small(5, 8, t2)};
@@ -802,7 +802,7 @@ struct Model {
       if (!writer.mayUpload) continue;
       auto pos = writer.prefix.size() + 1;
       auto pages = i == 0 ? std::string("AB") : writer.prefix + char('B' + i);
-      auto name = fileName(small(pos, pages.size(), {1, i + 1}));
+      auto name = fileName(small(pos, pages.size(), i + 1));
       if (!s.bucket.contains(name)) {
         auto next = s;
         next.bucket.emplace(name, pages);
@@ -829,13 +829,13 @@ struct Model {
       if (prior && prior->start <= s.visible.size() && s.bucket.contains(fileName(*prior)))
         previous = prior->term;
     }
-    owner.sent = cut(s.visible.size() + 1, {1, i + 1}, previous);
+    owner.sent = cut(s.visible.size() + 1, i + 1, previous);
     handoffs(next);
   }
 };
 
 void delayedSnapshotCut() {
-  const Term t4{1, 4}, t5{1, 5};
+  const Term t4{4}, t5{5};
   const auto first = cut(1, t1), delayed = cut(1, t2), log = small(1, 2);
   check(read({first}).through == 0, "second owner did not start empty");
   auto prior = read({first, log});
@@ -1251,18 +1251,18 @@ void repeatedPlanning() {
   capture.clear();
   std::optional<Term> previous;
   for (uint64_t i = 1; i <= n / 2 + 1; ++i) {
-    Term owner{1, i};
+    Term owner{i};
     capture.push_back(cut(i, owner, previous));
     if (i <= n / 2) capture.push_back(image(i, owner));
     previous = owner;
   }
   for (bool split : {true, false}) {
     auto takeover = std::get<ReadPlan>(resolve(split));
-    check(takeover.through == n / 2 && takeover.snapshot == image(n / 2, Term{1, n / 2}) &&
+    check(takeover.through == n / 2 && takeover.snapshot == image(n / 2, Term{n / 2}) &&
         takeover.logs.empty() && takeover.excluded.empty() && takeover.outsideChain.empty() &&
         takeover.cutChain.size() == n / 2 + 1, "paired cuts and snapshots exhausted the planner");
     for (size_t i = 0; i < takeover.cutChain.size(); ++i)
-      check(takeover.cutChain[i].term == Term{1, n / 2 + 1 - i}, "lost cut in takeover chain");
+      check(takeover.cutChain[i].term == Term{n / 2 + 1 - i}, "lost cut in takeover chain");
     if (split) std::cout << "32769 cuts and 32768 snapshots, peak " << takeover.peakWorkingRecords << " records\n";
     std::reverse(capture.begin(), capture.end());
   }
@@ -1270,11 +1270,11 @@ void repeatedPlanning() {
   // Only two cuts. Partner changes advance the term without another
   // cut. The lower window inherits T2's line and predecessor link.
   capture = {cut(1, t1), cut(2, t2, t1)};
-  for (uint64_t i = 1; i <= n; ++i) capture.push_back(image(i, Term{1, i}));
+  for (uint64_t i = 1; i <= n; ++i) capture.push_back(image(i, Term{i}));
   auto full = std::get<ReadPlan>(resolve(true, 1));
-  check(full.snapshot == image(n, Term{1, n}) && full.peakWorkingRecords == n + 3,
+  check(full.snapshot == image(n, Term{n}) && full.peakWorkingRecords == n + 3,
       "last boundary slot or single-window peak");
-  capture.push_back(image(n + 1, Term{1, n + 1}));
+  capture.push_back(image(n + 1, Term{n + 1}));
   auto transfer = std::get<ReadPlan>(resolve(true, 2));
   // Before releasing the first window the planner holds the T2 cut,
   // the winning snapshot and the outgoing line alongside all n terms.
@@ -1286,7 +1286,7 @@ void repeatedPlanning() {
   capture.push_back(small(1, n + 2));
   for (bool split : {false, true}) {
     auto many = std::get<ReadPlan>(resolve(split, 2));
-    check(many.snapshot == image(n + 1, Term{1, n + 1}) && many.logs.empty() &&
+    check(many.snapshot == image(n + 1, Term{n + 1}) && many.logs.empty() &&
         many.peakWorkingRecords == n + 3 &&
         many.cutChain == std::vector{cut(2, t2, t1), cut(1, t1)} && many.outsideChain.empty() &&
         many.excluded.size() == 2, "lost predecessor or replayed a log across term windows");
@@ -1307,10 +1307,10 @@ void repeatedPlanning() {
 
   capture.clear();
   // Cut identities are part of the output, even across input windows.
-  for (uint64_t i = 1; i <= n + 1; ++i) capture.push_back(cut(i, Term{1, i}));
+  for (uint64_t i = 1; i <= n + 1; ++i) capture.push_back(cut(i, Term{i}));
   check(std::get<ReadFailure>(resolve(true)).reason == ReadFailure::LIMIT,
       "cut output exceeded its budget");
-  capture.back() = image(n, Term{1, n});
+  capture.back() = image(n, Term{n});
   auto cuts = std::get<ReadPlan>(resolve(true, 1));
   check(cuts.cutChain.size() + cuts.outsideChain.size() == n, "last cut output slot refused");
 
@@ -1342,7 +1342,7 @@ void manySnapshotTerms() {
   for (bool descending : {false, true}) {
     for (auto [cutPresent, count] : {std::pair{true, n + 1}, std::pair{false, n + 1},
                                     std::pair{false, n + 2}}) {
-      const Term owner{1, count};
+      const Term owner{count};
       CoverageState state{};
       state.replacements = ReplacementFiles::forPage(atom);
       if (cutPresent) state.cutChain = {cut(2, t2, t1), cut(1, t1)};
@@ -1352,7 +1352,7 @@ void manySnapshotTerms() {
         check(++passes <= 4, "snapshot terms made no progress");
         for (uint64_t i = 1; i <= count; ++i) {
           auto k = descending ? count + 1 - i : i;
-          state.replacements.push_back({image(k, Term{1, k}), 10, k == 1 ? 110u : 109u});
+          state.replacements.push_back({image(k, Term{k}), 10, k == 1 ? 110u : 109u});
         }
         // T2 excludes the late T1 image. With one deferred term this
         // needs the inherited line. With two, both the image and the
@@ -1667,7 +1667,7 @@ void boundedHistory() {
   auto compact = std::get<ReadPlan>(irregular->finish());
   check(compact.through == end && compact.logs.empty(), "last snapshot refused after irregular logs");
   auto boundaries = newPlanner();
-  for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS + 1; ++i) add(*boundaries, cut(i, Term{1, i}));
+  for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS + 1; ++i) add(*boundaries, cut(i, Term{i}));
   check(std::get<ReadFailure>(boundaries->finish()).reason == ReadFailure::LIMIT, "input limit ignored");
   check(std::get<ReadFailure>(regular->finish()).reason == ReadFailure::LIMIT, "expansion limit ignored");
 

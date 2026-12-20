@@ -4,7 +4,7 @@ import { withBarriers } from './barriers.mjs';
 import { oxPosition, oxReceiver, oxRestart, oxShardPosition } from './ox.mjs';
 
 const database = { namespaceId: 'ns', objectId: 'obj', number: 7 };
-const shard = { namespaceId: 'ns', shard: 2, generation: 1, term: 18446744073709551615n };
+const shard = { namespaceId: 'ns', shard: 2, term: 4294967295n };
 const work = { requestId: 'tester/3', database };
 
 test('positions preserve the full database, partner, term and range', () => {
@@ -13,10 +13,10 @@ test('positions preserve the full database, partner, term and range', () => {
     '["tester/3","ns","obj",7,"q","a/b"]');
   assert.notEqual(oxPosition({ ...work, partnerId: 'p', part: 'a/b' }),
     oxPosition({ ...work, partnerId: 'p/a', part: 'b' }));
-  assert.equal(oxShardPosition(shard), '["ns",2,1,"18446744073709551615","0","",""]');
+  assert.equal(oxShardPosition(shard), '["ns",2,"4294967295","0","",""]');
   assert.equal(oxShardPosition({ ...shard, term: '12', commit: 9n, partnerId: 'p', part: 'x' }),
-    '["ns",2,1,"12","9","p","x"]');
-  for (const term of [2 ** 60, 1n << 64n, '07', -1, null]) assert.throws(() => oxShardPosition({ ...shard, term }));
+    '["ns",2,"12","9","p","x"]');
+  for (const term of [0, 2 ** 32, 2 ** 60, 1n << 64n, '07', -1, null]) assert.throws(() => oxShardPosition({ ...shard, term }));
   assert.throws(() => oxPosition({ ...work, database: { ...database, number: 2 ** 32 } }));
   assert.throws(() => oxPosition({ ...work, requestId: '' }));
 });

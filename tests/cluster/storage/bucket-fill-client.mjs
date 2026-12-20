@@ -7,7 +7,7 @@ import { requestShape } from './s3-request.mjs';
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
 const hex = (value, width) => value.toString(16).padStart(width, '0');
-const generationTerm = `${hex(1, 8)}-${hex(1, 16)}`;
+const term = hex(1, 8);
 
 // Every database of the series lies in one namespace.
 export const namespaceId = sha256('bucket-fill namespace');
@@ -19,12 +19,12 @@ export const databasePrefix = index => `${objectsPrefix}${sha256(`object/${index
 // One snapshot, one merged log, three small logs and one cut marker.
 export function databaseKeys(index) {
   const prefix = databasePrefix(index);
-  const log = (name, start, end) => `${prefix}${name}${hex(start, 16)}-${hex(end, 16)}-${generationTerm}.ltx`;
+  const log = (name, start, end) => `${prefix}${name}${hex(start, 16)}-${hex(end, 16)}-${term}.ltx`;
   return [
-    `${prefix}snapshot-${hex(100, 16)}-${generationTerm}.ltx`,
+    `${prefix}snapshot-${hex(100, 16)}-${term}.ltx`,
     log('log1-', 101, 164),
     ...[165, 166, 167].map(commit => log('log0-', commit, commit)),
-    `${prefix}cut-${hex(1, 16)}-${generationTerm}-${hex(0, 8)}-${hex(0, 16)}`,
+    `${prefix}cut-${hex(1, 16)}-${term}-${hex(0, 8)}`,
   ];
 }
 

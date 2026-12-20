@@ -73,7 +73,7 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   // A partner binds this particular registration and journal. It does
   // not adopt the successor's shard or pin the tenant on its behalf.
   LocalFinish job{{start, grant->record, registry, input.remote}, input.instance, request.shard, request.previous,
-      {WRITE_GENERATION, request.previous.number + 1}, std::move(input.cursor), input.limit, {},
+      request.previous + 1, std::move(input.cursor), input.limit, {},
       LocalFinish::Origin{input.registrations, input.socket}};
   auto page = co_await node.port.finishLocal(std::move(job));
   KJ_REQUIRE(current() && grant->live(), "expired partner connection");
@@ -115,7 +115,7 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   auto current = [&] {
     return admitted(port, input) && shards.registeredForData() && shards.ownEpoch() == local.nodeEpoch;
   };
-  KJ_REQUIRE(current() && pos.term.generation == WRITE_GENERATION && pos.term.number && pos.through,
+  KJ_REQUIRE(current() && validTerm(pos.term) && pos.through,
       "inactive partner delivery");
   auto grant = co_await NodeGrant::resolve(node, shard, local, *shards.store, current);
   KJ_REQUIRE(current() && grant->node == node && shardOf(pos.database.object.objectId,
@@ -126,7 +126,7 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   co_await store.checkMarker();
   // A coverage notice is bound to its original immutable term. Only
   // appends need to prove that the term is still current.
-  auto term = co_await store.record(shard, pos.term.number);
+  auto term = co_await store.record(shard, pos.term);
   co_await authorizePartnerTerm(store, std::move(term), {id, input.sender.epoch},
       input.instance, local.nodeId, input.notice);
   KJ_REQUIRE(current() && grant->live(), "expired partner delivery");
@@ -151,7 +151,7 @@ kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode
   } else if (mode == HandoverMode::DROPPED) {
     auto stopped = [&] {
       return current() && previous.owner == local && !node->openings.contains({shard.namespaceId, shard.number}) &&
-          node->revocations->isRevoked(shard, {WRITE_GENERATION, previous.number});
+          node->revocations->isRevoked(shard, previous.number);
     };
     KJ_REQUIRE(stopped(), "unfenced dropped owner");
     co_await node->port.settleFencedWriters({node->peers.bucket(), local, ticket},

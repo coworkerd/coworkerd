@@ -54,7 +54,7 @@ struct ProbeSlot final: LocalDatabase {
   void save(LocalPosition value) { position = value; }
   void serve() override {
     KJ_REQUIRE(position.has_value() && position->term <= term && answered && !served);
-    KJ_REQUIRE(position->through ? position->term.number != 0 : position->term == Term{});
+    KJ_REQUIRE(position->through ? validTerm(position->term) : position->term == Term{});
     served = true;
   }
 };

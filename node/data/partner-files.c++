@@ -10,10 +10,9 @@ namespace {
 constexpr uint64_t CHECKSUM_BIT = uint64_t{1} << 63;
 
 std::string scope(const Shard& shard, Term term) {
-  (void)key(TermKey{shard, term.number, TermKey::TERM});
-  KJ_REQUIRE(term.generation == WRITE_GENERATION, "unrecognized partner generation");
+  (void)key(TermKey{shard, term, TermKey::TERM});
   return shard.namespaceId + "-" + std::to_string(shard.number) + "-" +
-      std::to_string(term.generation) + "-" + std::to_string(term.number) + "-";
+      termDigits(term) + "-";
 }
 
 std::string stream(const PartnerPosition& pos) {
@@ -44,8 +43,9 @@ T number(std::string_view text) {
 PartnerScope parseScope(std::string_view& rest) {
   auto ns = take(rest, '-');
   auto shard = number<uint32_t>(take(rest, '-'));
-  Term term{number<uint32_t>(take(rest, '-')), number(take(rest, '-'))};
-  return {{std::string(ns), shard}, term};
+  auto term = parseTermDigits(take(rest, '-'));
+  KJ_REQUIRE(term.has_value(), "invalid partner term");
+  return {{std::string(ns), shard}, *term};
 }
 
 PartnerPosition position(std::string_view id) {

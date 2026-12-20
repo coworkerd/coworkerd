@@ -7,13 +7,13 @@ const objectId = 'fffffffffffffc11' + 'b'.repeat(48);
 const scope = { namespaceId, shard: 17 };
 const root = { namespaceId, objectId, number: 0 };
 const facet = { ...root, number: 26 };
-const term = { generation: 1, term: '175' };
+const term = { term: '175' };
 const shard = 'do/' + namespaceId + '/shards/17/';
 const termKey = shard + 'terms/000000af';
 const db = 'do/' + namespaceId + '/objects/' + objectId + '/';
-const end = '0000000000000010-00000001-00000000000000af.ltx';
+const end = '0000000000000010-000000af.ltx';
 const presence = 'e'.repeat(32);
-const locator = 'alarm-wake/by-owner/node-a/00000000000000000002/' + namespaceId + '/17/00000000000000000175/';
+const locator = 'alarm-wake/node-a/0000000002/' + namespaceId + '/17/000000af-';
 const rows = [
   [termKey, { kind: 'term', ...scope, term: '175' }],
   [termKey + '.end', { kind: 'end', ...scope, term: '175' }],
@@ -23,7 +23,7 @@ const rows = [
   [shard + 'epochs/00000000000000af', null],
   [shard + 'owner', null],
   [locator + presence, { kind: 'locator', ...scope, nodeId: 'node-a', memberEpoch: '2', term: '175', presence }],
-  [shard + 'alarms/' + objectId + '/00000001-00000000000000af-0000000000000000-ffffffffffffffff',
+  [shard + 'alarms/' + objectId + '/000000af-0000000000000000-ffffffffffffffff',
     { kind: 'hint', ...scope, objectId, ...term, commit: '0', dueUnixMs: '18446744073709551615' }],
   [db + 'facets/0000001a', { kind: 'facet', ...facet }],
   [db + 'facets/0000001a.deleted', { kind: 'facet-mark', ...facet }],
@@ -32,14 +32,14 @@ const rows = [
   [db + '0000001a/log1-0000000000000001-' + end,
     { kind: 'merged-log', ...facet, ...term, first: '1', last: '16' }],
   [db + '00000000/snapshot-' + end, { kind: 'snapshot', ...root, ...term, first: '1', last: '16' }],
-  [db + '00000000/cut-0000000000000001-00000002-0000000000000001-00000000-0000000000000000',
-    { kind: 'cut', ...root, generation: 2, term: '1', first: '1', last: '1', previousCut: null }],
-  [db + '0000001a/cut-0000000000000011-00000002-0000000000000001-00000001-00000000000000af',
-    { kind: 'cut', ...facet, generation: 2, term: '1', first: '17', last: '17', previousCut: term }],
+  [db + '00000000/cut-0000000000000001-00000100-00000000',
+    { kind: 'cut', ...root, term: '256', first: '1', last: '1', previousCut: null }],
+  [db + '0000001a/cut-0000000000000011-00000100-000000af',
+    { kind: 'cut', ...facet, term: '256', first: '17', last: '17', previousCut: term }],
   [db + '0000001a/log/0/000000000000000a-' + end, null],
   [db + '0000001a/log/1/0000000000000001-' + end, null],
   [db + '00000000/snapshot/' + end, null],
-  [db + '00000000/cut/0000000000000001-00000002-0000000000000001-00000000-0000000000000000', null],
+  [db + '00000000/cut/0000000000000001-00000100-00000000', null],
   [termKey + '.open', null],
   ['unknown\n' + termKey, null],
   [termKey, { kind: 'term', ...scope, term: '175' }],

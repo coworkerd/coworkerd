@@ -79,10 +79,10 @@ export function checkBucket({ roots, owner, successor, before, after, parsed }) 
       assert.equal(row.confirmations, 1);
       assert.match(row.nonce, /^[a-f0-9]{32}$/);
     }
-    const db = { namespaceId, objectId: object, number: 0, generation: 1 };
+    const db = { namespaceId, objectId: object, number: 0 };
     const cut = take('cut', { ...db, term: '1', first: '1', last: '1', previousCut: null });
-    const nextCut = take('cut', { ...db, term: '2', first: '2', last: '2', previousCut: { generation: 1, term: '1' } });
-    const alarm = { ...scope, objectId: object, generation: 1, dueUnixMs: '0' };
+    const nextCut = take('cut', { ...db, term: '2', first: '2', last: '2', previousCut: { term: '1' } });
+    const alarm = { ...scope, objectId: object, dueUnixMs: '0' };
     const hint = take('hint', { ...alarm, term: '2', commit: '0' });
     const firstHint = take('hint', { ...alarm, term: '1', commit: '1' });
     for (const entry of [cut, nextCut, hint, firstHint]) assert.deepEqual(record(entry), { format });

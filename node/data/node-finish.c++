@@ -31,8 +31,8 @@ kj::Promise<FinishReply> NodeSessions::finish(std::shared_ptr<const FinishTransf
       request->successor.instance == binding->instance, "unrelated takeover candidate");
   auto& next = request->successor;
   auto& prior = request->prior;
-  KJ_REQUIRE(request->previous.generation == WRITE_GENERATION && request->previous.number &&
-      request->previous.number < next.number && prior.has_value() == !request->cursor.empty(),
+  KJ_REQUIRE(validTerm(request->previous) &&
+      request->previous < next.number && prior.has_value() == !request->cursor.empty(),
       "invalid partner page request");
   auto current = [&] { return gate.current() && held() && (!prior || prior->current()); };
   KJ_REQUIRE(current(), "withdrawn partner request");

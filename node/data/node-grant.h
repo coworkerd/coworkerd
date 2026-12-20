@@ -37,7 +37,7 @@ struct NodeClaim {
   NamespaceRevocations::Proof candidate = {};
   void begin(const TermRecord& proposal) {
     KJ_REQUIRE(bool(revocations), "missing candidate registry");
-    if (!candidate) candidate = revocations->begin(proposal.shard, {WRITE_GENERATION, proposal.number});
+    if (!candidate) candidate = revocations->begin(proposal.shard, proposal.number);
   }
   TermChecks checks(NamespaceRevocations::Proof held = {}) const;
 };
@@ -132,7 +132,7 @@ public:
   // cannot renew authority. A conclusive loss revokes paused work too.
   kj::Promise<bool> currentOwner(const TermRecord& winner, Purpose purpose = Purpose::SERVE) const {
     if (winner.shard != shard || winner.owner != local || !live()) co_return false;
-    Term term{WRITE_GENERATION, winner.number};
+    Term term{winner.number};
     auto proof = node->revocations->begin(shard, term);
     auto store = terms({});
     co_await store.checkMarker();
@@ -194,7 +194,7 @@ private:
         std::move(markDue), uploadedSoleTerm, policy);
     if (result.status == Takeover::OPEN) {
       auto current = [&] { return !store.fenced(proposal); };
-      if (!co_await adopt({WRITE_GENERATION, proposal.number}, claim.candidate, current,
+      if (!co_await adopt(proposal.number, claim.candidate, current,
           [&] { rememberOpen(proposal, uploadedSoleTerm); })) result.status = Takeover::SUPERSEDED;
     }
     if (node->waits) {

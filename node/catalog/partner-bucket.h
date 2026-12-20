@@ -49,7 +49,7 @@ public:
 
   kj::Promise<std::optional<data::PartnerImage>> verifyChain(
       data::PartnerPosition position, std::vector<std::string> names) {
-    KJ_REQUIRE(position.through && position.term.generation && position.term.number,
+    KJ_REQUIRE(position.through && data::validTerm(position.term),
         "missing partner predecessor");
     auto plan = select(names);
     // The entire agreed directory decides eligibility. Truncating it to

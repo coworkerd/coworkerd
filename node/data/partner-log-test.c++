@@ -18,7 +18,7 @@ using Message = capnp::MallocMessageBuilder;
 
 const Shard shard{std::string(64, 'a'), 7};
 const Shard tenantB{std::string(64, 'd'), 19};
-const Term old{1, 3}, successor{1, 5};
+const Term old{3}, successor{5};
 Object onShard(uint32_t number, char suffix = 'b') {
   std::string id(16, '0');
   for (int i = 15; i >= 0; --i) {
@@ -67,8 +67,7 @@ struct Record {
     auto pos = part.initPosition();
     auto scope = pos.initShard();
     scope.setNamespaceId(database.object.namespaceId.c_str());
-    scope.setGeneration(term.generation);
-    scope.setTerm(term.number);
+    scope.setTerm(term);
     scope.setShard(shardNumber);
     auto object = pos.initDatabase();
     object.setObjectId(database.object.objectId.c_str());
@@ -841,7 +840,7 @@ void closeAndRetry(kj::WaitScope& wait) {
   }
   PartnerLog reopened("peer", io, 30000, io.limit, io);
   refused(Record{2}.send(reopened).wait(wait), PartnerReply::TERM_OVER);
-  auto answer = reopened.finish(shard, old, Term{1, 6}, {}, 20).wait(wait);
+  auto answer = reopened.finish(shard, old, Term{6}, {}, 20).wait(wait);
   KJ_REQUIRE(answer.databases.size() == 2 && answer.next.empty());
   KJ_REQUIRE(io.attempts.size() == 2);
   confirmed(Record{1, db, successor}.send(reopened).wait(wait), 1, db, successor);
@@ -898,7 +897,7 @@ void permanentDeparture(kj::WaitScope& wait) {
     KJ_REQUIRE(recovered.finish(shard, old, successor, {}, 1).wait(wait).databases == std::vector<Database>{db});
   }
   PartnerLog again("peer", io, 30000, io.limit, io);
-  refused(Record{1, db, Term{2, 1}}.send(again).wait(wait), PartnerReply::ADMISSION_CLOSED);
+  refused(Record{1, db, Term{101}}.send(again).wait(wait), PartnerReply::ADMISSION_CLOSED);
   again.leavePermanently().wait(wait);
   KJ_REQUIRE(io.bucket.size() == 3 && io.appends == 3);
 }
@@ -1074,9 +1073,9 @@ void boundedFences(kj::WaitScope& wait) {
   fails(kj::mv(failed), wait, "failed flush");
   io.failFlush = false;
   io.failFence = true;
-  fails(log.finish(shard, successor, Term{1, 6}, {}, 1), wait, "failed fence");
+  fails(log.finish(shard, successor, Term{6}, {}, 1), wait, "failed fence");
   for (uint64_t n = 7; n < 135; ++n) {
-    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "pending term refusals");
+    fails(log.finish(shard, Term{n}, Term{n + 1}, {}, 1), wait, "pending term refusals");
     KJ_REQUIRE(log.activity().pendingFences == 2);
   }
   refused(Record{1}.send(log).wait(wait), PartnerReply::TERM_OVER);
@@ -1084,8 +1083,8 @@ void boundedFences(kj::WaitScope& wait) {
   io.failFence = false;
   log.finish(shard, old, successor, {}, 1).wait(wait);
   KJ_REQUIRE(log.activity().pendingFences == 1);
-  log.finish(shard, Term{1, 7}, Term{1, 8}, {}, 1).wait(wait);
-  log.finish(shard, successor, Term{1, 6}, {}, 1).wait(wait);
+  log.finish(shard, Term{7}, Term{8}, {}, 1).wait(wait);
+  log.finish(shard, successor, Term{6}, {}, 1).wait(wait);
   KJ_REQUIRE(log.activity().pendingFences == 0 && io.fences.size() == 3);
   refused(Record{1}.send(log).wait(wait), PartnerReply::TERM_OVER);
 }
@@ -1095,13 +1094,13 @@ void autonomousFences(kj::WaitScope& wait) {
   PartnerLog log("peer", io, 30000, io.limit, io);
   io.failFence = true;
   for (uint64_t n = 1; n <= 128; ++n) {
-    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "failed fence");
+    fails(log.finish(shard, Term{n}, Term{n + 1}, {}, 1), wait, "failed fence");
   }
-  Term next{1, 129}, later{1, 130};
+  Term next{129}, later{130};
   fails(log.finish(shard, next, later, {}, 1), wait, "pending term refusals");
   KJ_REQUIRE(io.fenceCalls == 128 && log.activity().pendingFences == 128);
   io.failFence = false;
-  io.stalledFence = Term{1, 1};
+  io.stalledFence = Term{1};
   io.fence.hold = true;
   auto retry = log.tick(1);
   KJ_REQUIRE(!retry.poll(wait) && io.fenceCalls == 144);
@@ -1117,13 +1116,13 @@ void autonomousFences(kj::WaitScope& wait) {
     log.tick(i).wait(wait);
     KJ_REQUIRE(io.fenceCalls == before + 16);
   }
-  KJ_REQUIRE(log.activity().pendingFences == 1 && io.fenced(shard, Term{1, 128}));
+  KJ_REQUIRE(log.activity().pendingFences == 1 && io.fenced(shard, Term{128}));
   io.stalledFence.reset();
   log.tick(9).wait(wait);
   KJ_REQUIRE(log.activity().pendingFences == 0 && io.fences.size() == 129);
   PartnerLog recovered("peer", io, 30000, io.limit, io);
   for (uint64_t n = 1; n <= 129; ++n)
-    refused(Record{1, db, Term{1, n}}.send(recovered).wait(wait), PartnerReply::TERM_OVER);
+    refused(Record{1, db, Term{n}}.send(recovered).wait(wait), PartnerReply::TERM_OVER);
 }
 
 void departureFences(kj::WaitScope& wait) {
@@ -1132,7 +1131,7 @@ void departureFences(kj::WaitScope& wait) {
   confirmed(Record{1}.send(log).wait(wait), 1);
   io.failFence = true;
   for (uint64_t n = 1; n <= 128; ++n)
-    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "failed fence");
+    fails(log.finish(shard, Term{n}, Term{n + 1}, {}, 1), wait, "failed fence");
   io.create.hold = true;
   auto leaving = log.leavePermanently();
   KJ_REQUIRE(!leaving.poll(wait) && io.closed && io.attempts.size() == 1);
@@ -1412,16 +1411,16 @@ void boundedScopes(kj::WaitScope& wait) {
   PartnerLog log("peer", io, 30000, io.limit, io, limits);
   io.create.hold = true;
   for (uint64_t n = 1; n <= 3; ++n) {
-    Term term{1, n};
+    Term term{n};
     for (unsigned i = 1; i <= 32; ++i) {
       Database database{db.object, i};
       confirmed(Record{1, database, term}.send(log).wait(wait), 1, database, term);
     }
-    auto lost = log.finish(shard, term, Term{1, n + 1}, {}, 1);
+    auto lost = log.finish(shard, term, Term{n + 1}, {}, 1);
     KJ_REQUIRE(!lost.poll(wait) && io.fenced(shard, term));
   }
   for (uint64_t n = 4; n < 260; ++n)
-    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "outstanding partner finishes");
+    fails(log.finish(shard, Term{n}, Term{n + 1}, {}, 1), wait, "outstanding partner finishes");
   auto activity = log.activity();
   KJ_REQUIRE(activity.pendingFences == 0 && activity.pendingScopes == 3 && activity.liveStreams == 96);
   // One more page: the first facet append lists the facets held at startup.
@@ -1432,7 +1431,7 @@ void boundedScopes(kj::WaitScope& wait) {
   KJ_REQUIRE(retry.wait(wait).databases.size() == 1);
   wait.poll();
   KJ_REQUIRE(log.activity().pendingScopes == 0 && io.bucket.size() == 96);
-  log.finish(shard, Term{1, 4}, successor, {}, 1).wait(wait);
+  log.finish(shard, Term{4}, successor, {}, 1).wait(wait);
   KJ_REQUIRE(io.fences.size() == 4);
 }
 
@@ -1464,7 +1463,7 @@ void canceledFinish(kj::WaitScope& wait) {
     io.create.release();
     wait.poll();
     KJ_REQUIRE(io.bucket.size() == 1 && io.durable.empty());
-    auto page = log.finish(shard, old, Term{1, 8}, {}, 1).wait(wait);
+    auto page = log.finish(shard, old, Term{8}, {}, 1).wait(wait);
     KJ_REQUIRE(page.databases == std::vector<Database>{db} && io.attempts.size() == 1);
   }
 
@@ -1521,7 +1520,7 @@ void boundedRecovery(kj::WaitScope& wait) {
       io.save({other.database, tenantB.number, old, 1, 0, other.post,
           {100, pageSize, other.frames}}, false, 100);
     }
-    Term term{1, i};
+    Term term{i};
     io.fences.emplace_back(shard, term);
     io.save({db, shard.number, term, 1, 0, checksumBit | 1,
         {100, pageSize, i <= 4 ? large : frame(1, 1, 'b')}}, false, 100);
@@ -1598,7 +1597,7 @@ void queuedFinish(kj::WaitScope& wait) {
     auto a = log.finish(shard, old, successor, {}, 1);
     KJ_REQUIRE(!a.poll(wait) && io.hint.waiting.size() == 1);
     auto b = log.finish(tenantB, old, successor, {}, 1);
-    auto retry = log.finish(tenantB, old, Term{1, 6}, {}, 1);
+    auto retry = log.finish(tenantB, old, Term{6}, {}, 1);
     KJ_REQUIRE(!b.poll(wait) && !retry.poll(wait) && io.attempts.empty());
     if (notice) {
       io.trimReply.hold = true;
@@ -1686,8 +1685,8 @@ void indexedDrains(kj::WaitScope& wait) {
     PartnerLog log("peer", io, 30000, io.limit, io);
     for (uint64_t i = 1; i <= count; ++i) {
       confirmed(Record{i}.send(log).wait(wait), i);
-      Term previous{2, i};
-      KJ_REQUIRE(log.finish(shard, previous, Term{2, i + 1}, {}, 1).wait(wait).databases.empty());
+      Term previous{100 + i};
+      KJ_REQUIRE(log.finish(shard, previous, previous + 1, {}, 1).wait(wait).databases.empty());
       refused(Record{1, db, previous}.send(log).wait(wait), PartnerReply::TERM_OVER);
       Database other{onShard(i + 10), facet.number};
       Record unrelated{1, other, successor, uint32_t(i + 10)};
@@ -1700,7 +1699,7 @@ void indexedDrains(kj::WaitScope& wait) {
     KJ_REQUIRE(page.databases == std::vector<Database>{db});
     KJ_REQUIRE(io.scanVisits == 2 && io.replays == count);
     KJ_REQUIRE(io.bucket.size() == count && io.durable.size() == count);
-    KJ_REQUIRE(log.finish(shard, old, Term{1, 9}, {}, 1).wait(wait).databases == page.databases);
+    KJ_REQUIRE(log.finish(shard, old, Term{9}, {}, 1).wait(wait).databases == page.databases);
     KJ_REQUIRE(io.scanVisits == 2 && io.replays == count);
   }
 }
@@ -1878,7 +1877,7 @@ void databaseSlots(kj::WaitScope& wait) {
   otherTerm.sending.reset();
   refused(otherTerm.send(log, 5, 0, 1).wait(wait), PartnerReply::PENDING);
   refused(retry.send(log, 6, 1).wait(wait), PartnerReply::INVALID);
-  Record third{1, db, Term{2, 1}};
+  Record third{1, db, Term{101}};
   otherDatabase.sending.reset();
   refused(third.send(log, 7, 0, 1).wait(wait), PartnerReply::FULL);
   io.flush.hold = true;
@@ -1891,9 +1890,9 @@ void databaseSlots(kj::WaitScope& wait) {
   refused(third.send(log, 9, 0, 1).wait(wait), PartnerReply::PENDING);
   io.flush.release();
   confirmed(writing.wait(wait), 1);
-  auto close = log.finish(shard, successor, Term{1, 6}, {}, 1);
+  auto close = log.finish(shard, successor, Term{6}, {}, 1);
   refused(otherTerm.send(log, 10, 1).wait(wait), PartnerReply::TERM_OVER);
-  Record fresh{1, db, Term{2, 2}};
+  Record fresh{1, db, Term{102}};
   refused(fresh.send(log, 11, 0, 1).wait(wait), PartnerReply::PENDING);
   close.wait(wait);
   confirmed(third.send(log, 12, 1).wait(wait), 1, db, third.term);
@@ -1978,14 +1977,14 @@ void encoderChange(kj::WaitScope& wait) {
   {
     PartnerLog retry("peer", io, 30000, io.limit, larger);
     refused(Record{2}.send(retry).wait(wait), PartnerReply::TERM_OVER);
-    fails(retry.finish(shard, old, Term{1, 7}, {}, 1), wait, "single partner commit");
+    fails(retry.finish(shard, old, Term{7}, {}, 1), wait, "single partner commit");
     fails(retry.leavePermanently(), wait, "single partner commit");
     KJ_REQUIRE(io.fenced(shard, old) && io.closed && io.durable.size() == 1);
     KJ_REQUIRE(io.streams.front().uploadedThrough == 0 && io.bucket.empty());
   }
   PartnerLog compatible("peer", io, 30000, io.limit, io);
   refused(Record{1}.send(compatible).wait(wait), PartnerReply::ADMISSION_CLOSED);
-  auto page = compatible.finish(shard, old, Term{1, 8}, {}, 1).wait(wait);
+  auto page = compatible.finish(shard, old, Term{8}, {}, 1).wait(wait);
   KJ_REQUIRE(page.databases == std::vector<Database>{db} && io.fenced(shard, old));
   compatible.leavePermanently().wait(wait);
   KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().second.size() == 620 && io.durable.empty());
@@ -2870,7 +2869,7 @@ void finishBeforeQueuedTimer(kj::WaitScope& wait) {
   KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 1 && log.activity().queuedUploads == 1);
   confirmed(Record{1, db, successor}.send(log).wait(wait), 1, db, successor);
   confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
-  auto busy = log.finish(shard, successor, Term{1, 6}, {}, 1);
+  auto busy = log.finish(shard, successor, Term{6}, {}, 1);
   KJ_REQUIRE(!busy.poll(wait) && io.attempts.size() == 2);
   auto answer = log.finish(tenantB, old, successor, {}, 1);
   KJ_REQUIRE(!answer.poll(wait) && log.activity().queuedUploads == 2);
@@ -3251,7 +3250,7 @@ void observedCoverage(kj::WaitScope& wait) {
       log.uploaded({facet, shard.number, old, 1}, 1).wait(wait);
       KJ_REQUIRE(!first.poll(wait));
     }
-    auto retry = log.finish(tenantB, old, Term{1, 6}, {}, 1);
+    auto retry = log.finish(tenantB, old, Term{6}, {}, 1);
     io.trimReply.hold = scenario == DELAYED;
     io.loseTrimReply = scenario == LOST;
     PartnerPosition proof{b, tenantB.number, old, 1};
@@ -3896,7 +3895,7 @@ void continuationAtCapacity(kj::WaitScope& wait) {
   KJ_REQUIRE(next.databases == std::vector<Database>{otherTenant(1)} && !next.next.empty());
   auto last = log.finish(tenantB, old, successor, next.next, 1).wait(wait);
   KJ_REQUIRE(last.databases == std::vector<Database>{otherTenant(2)} && last.next.empty());
-  fails(log.finish(tenantB, Term{1, 4}, successor, {}, 1), wait, "outstanding partner finishes");
+  fails(log.finish(tenantB, Term{4}, successor, {}, 1), wait, "outstanding partner finishes");
   KJ_REQUIRE(!a.poll(wait) && log.activity().pendingScopes == 1);
   io.create.release();
   a.wait(wait);
@@ -3915,7 +3914,7 @@ void pagedRetry(kj::WaitScope& wait) {
     KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 2);
   }
   PartnerLog log("peer", io, 30000, io.limit, io);
-  Term next{1, 8};
+  Term next{8};
   fails(log.finish(shard, old, next, cursor, 1), wait, "wrong finish cursor");
   auto second = log.finish(shard, old, successor, cursor, 1).wait(wait);
   KJ_REQUIRE(second.databases == std::vector<Database>{facet} && second.next.empty());
@@ -4481,17 +4480,17 @@ void isolatedStreams(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
   Shard other{shard.namespaceId, shard.number + 1};
-  Term otherGeneration{old.generation + 1, old.number};
+  Term laterTerm{100 + old};
   Record elsewhere{1, {onShard(other.number), 0}, old, other.number};
   auto reply = elsewhere.send(log).wait(wait);
   KJ_REQUIRE(reply.cumulative.has_value() && reply.cumulative->shard == other.number);
-  confirmed(Record{1, db, otherGeneration}.send(log).wait(wait), 1, db, otherGeneration);
+  confirmed(Record{1, db, laterTerm}.send(log).wait(wait), 1, db, laterTerm);
   log.uploaded({db, shard.number, old, 10}, 1).wait(wait);
   KJ_REQUIRE(io.durable.size() == 2);
   KJ_REQUIRE(log.finish(shard, old, successor, {}, 1).wait(wait).databases.empty());
   KJ_REQUIRE(io.bucket.empty());
   refused(Record{11}.send(log).wait(wait), PartnerReply::TERM_OVER);
-  confirmed(Record{2, db, otherGeneration}.send(log).wait(wait), 2, db, otherGeneration);
+  confirmed(Record{2, db, laterTerm}.send(log).wait(wait), 2, db, laterTerm);
   log.uploaded({elsewhere.database, other.number, old, 1}, 1).wait(wait);
   KJ_REQUIRE(io.durable.size() == 2);
   confirmed(Record{2, elsewhere.database, old, other.number}.send(log).wait(wait), 2, elsewhere.database);
@@ -5361,7 +5360,7 @@ void markAfterVerification(kj::WaitScope& wait) {
   KJ_REQUIRE(!silence.poll(wait) && io.markReads == 1 && io.listed == 1);
   // A partner change opens the next term at 3 with proof. The facet is
   // deleted and this partner settles it there first.
-  const Term next{1, 4};
+  const Term next{4};
   Record opened{3, facet, next};
   opened.proven = true;
   confirmed(opened.send(log).wait(wait), 3, facet, next);
@@ -5875,7 +5874,7 @@ void markReplyAcrossTerms(kj::WaitScope& wait) {
   KJ_REQUIRE(!silence.poll(wait) && io.markReads == 1 && io.attempts.empty());
   // The owner published 1 itself and lost the notice. A partner change
   // opens the next term at 2 with proof, and the facet is deleted.
-  const Term next{1, 4};
+  const Term next{4};
   Record opened{2, facet, next};
   opened.proven = true;
   confirmed(opened.send(log).wait(wait), 2, facet, next);
@@ -6048,7 +6047,7 @@ void ineligibleNames(kj::WaitScope& wait) {
     confirmed(next.send(log).wait(wait), 2);
   }
   io.files.erase("1-1");
-  io.files["earlier"] = {1, 5, checksumBit | 5, pageSize, Term{1, 2}, File::SNAPSHOT};
+  io.files["earlier"] = {1, 5, checksumBit | 5, pageSize, Term{2}, File::SNAPSHOT};
   PartnerLog log("peer", io, 30000, io.limit, io);
   fails(log.finish(shard, old, successor, {}, 1), wait, "unverified partner layout");
   KJ_REQUIRE(io.calls == "LLV" && io.attempts.empty() && io.durable.size() == 1);
@@ -6061,8 +6060,8 @@ void ineligibleNames(kj::WaitScope& wait) {
 
 void listLateFiles(Fake& io, const Record& next) {
   io.files = {
-    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1, 1}}},
-    {"unlinked", {1, 1, 0, 0, Term{1, 2}, File::CUT}},
+    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1}}},
+    {"unlinked", {1, 1, 0, 0, Term{2}, File::CUT}},
     {"cut", {2, 2, 0, 0, successor, File::CUT}},
     {"late", {2, 2, next.pre, pageSize}},
     {"spanning", {1, 3, next.post, pageSize}},
@@ -6119,9 +6118,9 @@ void snapshotBeforeCut(kj::WaitScope& wait) {
   PartnerLog log("peer", io, 30000, io.limit, io);
   confirmed(next.send(log).wait(wait), 3);
   io.files = {
-    {"late", {1, 2, next.pre ^ 1, pageSize, Term{1, 1}}},
-    {"lower", {2, 2, 0, 0, Term{1, 2}, File::CUT}},
-    {"outside", {4, 4, 0, 0, Term{1, 4}, File::CUT}},
+    {"late", {1, 2, next.pre ^ 1, pageSize, Term{1}}},
+    {"lower", {2, 2, 0, 0, Term{2}, File::CUT}},
+    {"outside", {4, 4, 0, 0, Term{4}, File::CUT}},
     {"snapshot", {1, 2, next.pre, pageSize, successor, File::SNAPSHOT}},
   };
   auto answer = log.finish(shard, old, successor, {}, 1).wait(wait);
@@ -6138,11 +6137,11 @@ void linkedPredecessorCut(kj::WaitScope& wait) {
   PartnerLog log("peer", io, 30000, io.limit, io);
   confirmed(next.send(log).wait(wait), 3);
   io.files = {
-    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1, 1}}},
-    {"late", {2, 2, next.pre, pageSize, Term{1, 1}}},
-    {"replacement", {2, 3, next.post, pageSize, Term{1, 2}}},
-    {"lower", {2, 2, 0, 0, Term{1, 2}, File::CUT}},
-    {"head", {4, 4, 0, 0, Term{1, 4}, File::CUT, Term{1, 2}}},
+    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1}}},
+    {"late", {2, 2, next.pre, pageSize, Term{1}}},
+    {"replacement", {2, 3, next.post, pageSize, Term{2}}},
+    {"lower", {2, 2, 0, 0, Term{2}, File::CUT}},
+    {"head", {4, 4, 0, 0, Term{4}, File::CUT, Term{2}}},
   };
   fails(log.finish(shard, old, successor, {}, 1), wait, "unverified partner layout");
   KJ_REQUIRE(io.durable.contains({0, 3}) && io.attempts.empty());

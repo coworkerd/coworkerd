@@ -10,8 +10,7 @@ namespace {
 void setTerm(rpc::ShardTerm::Builder out, const Shard& shard, Term term) {
   out.setNamespaceId(shard.namespaceId.c_str());
   out.setShard(shard.number);
-  out.setGeneration(term.generation);
-  out.setTerm(term.number);
+  out.setTerm(term);
 }
 
 }  // namespace
@@ -36,7 +35,7 @@ kj::Promise<PartnerPage> requestFinishPage(FinishPeer& peer, const std::string& 
   auto scope = page.getPrevious();
   auto ns = scope.getNamespaceId();
   PartnerPage answer{peer.identity.registration.memberId, {{ns.begin(), ns.size()}, scope.getShard()},
-      {scope.getGeneration(), scope.getTerm()}, {}, {}};
+      scope.getTerm(), {}, {}};
   for (auto db : page.getDatabases()) {
     auto id = db.getObjectId();
     answer.databases.push_back({{answer.shard.namespaceId, {id.begin(), id.size()}}, db.getNumber()});
@@ -59,8 +58,8 @@ PartnerRound::PartnerRound(TermRecord successor, state::Bucket expected, uint32_
 kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
     std::string id, Shard shard, Term previous, Term next, std::string cursor) {
   KJ_REQUIRE(shard == successor.shard && shard.number < shardCount &&
-      previous.generation == WRITE_GENERATION && previous.number > 0 && previous < next &&
-      next.generation == WRITE_GENERATION && next.number == successor.number, "invalid finish scope");
+      validTerm(previous) && previous < next &&
+      validTerm(next) && next == successor.number, "invalid finish scope");
   auto check = [&] { KJ_REQUIRE(hooks.current(successor), "takeover no longer current"); };
   check();
 

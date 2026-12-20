@@ -15,7 +15,7 @@ void writeDataPosition(rpc::Position::Builder, const Database&, uint32_t shard, 
 
 // docs/cluster-state.md §3 and docs/durable-data-format.md §9.4.
 // Both values come from the authenticated membership view for this
-// connection, never from the append's shard generation or payload.
+// connection, never from the append's term or payload.
 struct AppendGenerations {
   uint32_t local = INTER_NODE_GENERATION, peer = 0;
 

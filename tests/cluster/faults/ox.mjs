@@ -54,8 +54,10 @@ export function oxPosition({ requestId, database, partnerId, part }) {
   return JSON.stringify([label(requestId), label(namespaceId), label(objectId), u32(number), ...tags(partnerId, part)]);
 }
 
-export function oxShardPosition({ namespaceId, shard, generation, term, commit, partnerId, part }) {
-  return JSON.stringify([label(namespaceId), u32(shard), u32(generation), u64(term), u64(commit ?? 0),
+export function oxShardPosition({ namespaceId, shard, term, commit, partnerId, part }) {
+  const number = u64(term);
+  assert.ok(BigInt(number) > 0n && BigInt(number) <= 0xffffffffn);
+  return JSON.stringify([label(namespaceId), u32(shard), number, u64(commit ?? 0),
     ...tags(partnerId, part)]);
 }
 
@@ -354,8 +356,8 @@ export async function oxTakeover(binary, keys, {
   }
   const records = rows.filter(row => !setup.has(row.key));
   const shard = { namespaceId, shard: 3 };
-  const old = { generation: 1, term: '1' };
-  const next = { generation: 1, term: '2' };
+  const old = { term: '1' };
+  const next = { term: '2' };
   const expected = [];
   expected.push({ kind: 'end', ...shard, term: '1' });
   for (const [term, nodeId, nonce] of [['1', 'prior', 'c'], ['2', 'owner', 'd']]) {
@@ -402,7 +404,7 @@ export async function oxFirstTerm(binary, keys, {
   stop?.throwIfAborted();
   checkBucketInputs(port, bucket, accessKey, secretKey, list);
   const term = { namespaceId: 'a'.repeat(64), shard: 3, term: '1' };
-  const position = oxShardPosition({ ...term, generation: 1 });
+  const position = oxShardPosition(term);
   const operations = ['term-create-before', 'term-create-after'];
   if (race?.adopted) operations.push('namespace-pinned');
   operations.push('namespace-relinquished');
@@ -691,7 +693,7 @@ export async function oxFirstTerm(binary, keys, {
   if (imageDirectory) {
     const database = {
       namespaceId: term.namespaceId, objectId: '0000000000000003' + 'f'.repeat(48),
-      number: 0, generation: 1, term: term.term, first: '1',
+      number: 0, term: term.term, first: '1',
     };
     if (pair) {
       const red = { ...term, namespaceId: 'b'.repeat(64) };
@@ -712,7 +714,7 @@ export async function oxFirstTerm(binary, keys, {
     }
     if (retained) {
       expected.push({ kind: 'small-log', ...database, first: '3', last: '3' },
-        { kind: 'hint', ...term, objectId: database.objectId, generation: 1, commit: '3', dueUnixMs: '0' });
+        { kind: 'hint', ...term, objectId: database.objectId, commit: '3', dueUnixMs: '0' });
     }
     if (resumed) {
       expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
@@ -733,10 +735,10 @@ export async function oxFirstTerm(binary, keys, {
     if (returning === 'reopen') {
       const start = retained ? '4' : '3';
       expected.push({ kind: 'cut', ...database, term: '2', first: start, last: start,
-        previousCut: { generation: 1, term: '1' } });
+        previousCut: { term: '1' } });
     }
     expected.push({ kind: 'cut', ...database, last: '1', previousCut: null });
-    if (alarm) expected.push({ kind: 'hint', ...term, objectId: database.objectId, generation: 1,
+    if (alarm) expected.push({ kind: 'hint', ...term, objectId: database.objectId,
       commit: alarm === 'alarm' ? '2' : '1', dueUnixMs: '1234' });
     if (split) expected.push({ kind: 'small-log', ...database, last: '1' });
     expected.push({ kind: 'small-log', ...database, first: split ? '2' : '1', last: '2' });

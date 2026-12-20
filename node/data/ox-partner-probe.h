@@ -113,8 +113,8 @@ inline void drainPartner(const Database& db, const Shard& shard, Term epoch, con
   checks.live = [] { return true; };
   BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, partner, checks);
   auto term = terms.latest(shard).wait(wait);
-  KJ_REQUIRE(term.has_value() && term->number == epoch.number && term->partners == std::vector{partner.nodeId} &&
-      !terms.ended(shard, epoch.number).wait(wait), "foreign partner term");
+  KJ_REQUIRE(term.has_value() && term->number == epoch && term->partners == std::vector{partner.nodeId} &&
+      !terms.ended(shard, epoch).wait(wait), "foreign partner term");
 
   auto fs = kj::newDiskFilesystem();
   const auto& directory = fs->getCurrent();

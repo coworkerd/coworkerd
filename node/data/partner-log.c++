@@ -38,7 +38,7 @@ StreamId identify(rpc::Position::Reader pos) {
   auto ns = shard.getNamespaceId();
   auto object = db.getObjectId();
   return {{{{ns.begin(), ns.size()}, {object.begin(), object.size()}}, db.getNumber()},
-      shard.getShard(), {shard.getGeneration(), shard.getTerm()}};
+      shard.getShard(), shard.getTerm()};
 }
 
 bool validId(std::string_view id) {
@@ -675,7 +675,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         chunk.empty() || chunk.size() > (4u << 20) || total > std::string().max_size() ||
         offset > total || chunk.size() > total - offset || !io.acceptsRecord(part)) return invalid;
     auto key = identify(p);
-    if (!key.term.number || !key.term.generation || !placed(key.database, key.shard)) return invalid;
+    if (!validTerm(key.term) || !placed(key.database, key.shard)) return invalid;
     auto shard = key.scope();
     if (closing.contains(fence(shard, key.term)) || io.fenced(shard, key.term))
       return PartnerReply{PartnerReply::TERM_OVER, {}};
@@ -1557,11 +1557,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<PartnerPage> finish(Shard shard, Term term, Term successor,
       std::string cursor, uint32_t pageLimit) {
-    KJ_REQUIRE(term < successor && term.number && term.generation && pageLimit);
+    KJ_REQUIRE(term < successor && validTerm(term) && validTerm(successor) && pageLimit);
     KJ_REQUIRE(validId(shard.namespaceId) && live(shard.namespaceId), "inactive namespace");
     auto prefix = shard.namespaceId + "/" + std::to_string(shard.number) + "/" +
-        std::to_string(term.generation) + "/" + std::to_string(term.number) + "/" +
-        std::to_string(successor.generation) + "/" + std::to_string(successor.number) + "/";
+        std::to_string(term) + "/" +
+        std::to_string(successor) + "/";
     if (!cursor.empty()) {
       KJ_REQUIRE(cursor.starts_with(prefix) && cursor.size() > prefix.size(), "wrong finish cursor");
       cursor.erase(0, prefix.size());
@@ -1608,7 +1608,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // A durable refusal frees only the fence slot. Reserve enough space
     // for its page and retry key before accepting the first request.
     if (!unfinished.contains(key) && unfinished.size() >= limits.pendingScopes)
-      KJ_FAIL_REQUIRE("too many outstanding partner finishes", term.number, closing.size(), unfinished.size());
+      KJ_FAIL_REQUIRE("too many outstanding partner finishes", term, closing.size(), unfinished.size());
     auto [it, inserted] = finishing.try_emplace(key, nullptr);
     if (inserted) {
       unfinished.insert(key);

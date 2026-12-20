@@ -69,7 +69,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     return out;
   };
   auto text = [&](const std::string& s) { return le(s.size(), 2) + s; };
-  const Term term{WRITE_GENERATION, 1};
+  const Term term{1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
   enum Order { NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
@@ -421,7 +421,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           return false;
         };
         KJ_REQUIRE(channel.closePreserved(inspect) && parked == 1);
-        Term next{WRITE_GENERATION, 2};
+        Term next{2};
         b.disk.continuing = true;
         b.winner = a.winner;
         b.winner.number = 2;

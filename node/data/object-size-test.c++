@@ -13,7 +13,7 @@ using namespace coworkerd::data;
 const Object object{std::string(64, 'a'), std::string(64, 'b')};
 const Object unrelated{object.namespaceId, std::string(64, 'c')};
 const Database root{object, 0}, hot{object, 1}, cold{object, 2}, fresh{object, 4};
-constexpr Term term{1, 8};
+constexpr Term term{8};
 constexpr uint64_t page = 4096;
 
 void expect(bool ok, const char* reason) {
@@ -305,7 +305,7 @@ void failover(kj::WaitScope& wait, uint32_t rootPages, uint32_t facetPages) {
   Fixture f;
   f.entries = {{hot, false}};
   f.local.clear();
-  Term next{term.generation, term.number + 1};
+  Term next{term + 1};
   auto hooks = f.hooks();
   hooks.current = [&](const Object& id, Term t, std::string_view tenant) {
     return id == object && t == next && tenant == "tenant";
@@ -349,7 +349,7 @@ void shrink(kj::WaitScope& wait) {
   // At this point the successor may see either prefix.
   failover(wait, 3, 1);
   failover(wait, 2, 1);
-  expect(!history.confirmed(hot, term, 4) && !history.confirmed(root, {1, 7}, 4) &&
+  expect(!history.confirmed(hot, term, 4) && !history.confirmed(root, 7, 4) &&
       !history.confirmed(root, term, 5), "foreign or future proof");
   f.sizes.bindingChanged();
   f.sizes.prepare().wait(wait);
@@ -375,7 +375,7 @@ void staleDelivery(kj::WaitScope& wait) {
   f.sizes.prepare().wait(wait);
   auto before = f.committed;
   SizeHistory foreign({{unrelated, 0}, term, 4, 3, page, 1});
-  SizeHistory old({root, {1, 7}, 4, 3, page, 1});
+  SizeHistory old({root, 7, 4, 3, page, 1});
   f.sizes.sizeChanged(foreign);
   f.sizes.sizeChanged(old);
   expect(f.committed == before && f.sizes.prepared(root), "stale stream changed the live account");
@@ -485,7 +485,7 @@ void incomplete(kj::WaitScope& wait) {
     f.alter = [&](DatabaseSize& size) {
       if (fault == 3) size.answeredCut = 0;
       if (fault == 4) size.answeredCut = 2;
-      if (fault == 5) ++size.term.number;
+      if (fault == 5) ++size.term;
       if (fault == 6) size.database.object = unrelated;
       if (fault == 7) size.database.number = 4;
       if (fault == 8) size.pageCount = 1;
@@ -553,7 +553,7 @@ void startupInventory(kj::WaitScope& wait) {
     journal.registered(space);
     journal.published({db, {File::SMALL_LOG, 1, through, epoch}});
   };
-  save(root, {1, 7}, 1);
+  save(root, 7, 1);
   save(root, term, 2);
   save(hot, term, 1);
   save(cold, term, 3);
@@ -613,19 +613,19 @@ void startupSiblings(kj::WaitScope& wait) {
         return std::optional(StartupSizes::Baseline{space, {root, term, 2, 1, page, 1}});
       }, f.hooks().facets, [&](Database db) -> kj::Promise<StartupSizes::Baseline> {
         expect(db == cold, "wrong cold database");
-        return StartupSizes::Baseline{space, {db, {1, 9}, 3, 2, page, 2}};
+        return StartupSizes::Baseline{space, {db, 9, 3, 2, page, 2}};
       }).wait(wait);
   GrowthAccount growth;
   growth.setTenantQuota("tenant", 3 * page);
   restoreDatabaseSizes(growth, rows);
   expect(growth.localTenantBytes("tenant") == 3 * page &&
       std::holds_alternative<Refusal>(growth.hold({unrelated, 0}, page)), "unbilled cold startup sibling");
-  constexpr Term next{1, 9};
+  constexpr Term next{9};
   auto hooks = f.hooks();
-  hooks.current = [](auto& id, Term t, auto tenant) { return id == object && t == Term{1, 9} && tenant == "tenant"; };
+  hooks.current = [](auto& id, Term t, auto tenant) { return id == object && t == Term{9} && tenant == "tenant"; };
   f.local = {{root, next, 2, 1, page, 1}};
   hooks.cold = [](Database db, Term t) -> kj::Promise<DatabaseSize> {
-    expect(db == cold && t == Term{1, 9}, "stale startup cut");
+    expect(db == cold && t == Term{9}, "stale startup cut");
     return DatabaseSize{db, t, 3, 2, page, 2};
   };
   ObjectSize current(object, next, "tenant", bindGrowth(growth, std::move(hooks)));

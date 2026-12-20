@@ -35,18 +35,18 @@ test('the source file identifies the namespace, database zero, time and committe
   assert.equal((await upload(bytes)).status, 200);
   assert.deepEqual(stored, bytes);
   const [put] = state().events;
-  const locatorUrl = url.replace('do/test', 'alarm-wake/by-owner/one/test');
+  const locatorUrl = url.replace('do/test', 'alarm-wake/one/test');
   assert.equal((await fetch(locatorUrl, { method: 'PUT', body: 'ok' })).status, 200);
-  assert.equal(state().events.at(-1).key, 'alarm-wake/by-owner/one/test');
+  assert.equal(state().events.at(-1).key, 'alarm-wake/one/test');
   const namespaceId = 'b'.repeat(64);
   const parsed = { kind: 'snapshot', namespaceId, objectId: root(namespaceId),
-    number: 0, generation: 1, term: '1', first: '1', last: '1' };
+    number: 0, term: '1', first: '1', last: '1' };
   const check = (key = {}, event = {}) => boundary([{ ...put, parsed: { ...parsed, ...key }, ...event }], namespaceId);
   const digest = orderedDigest([Buffer.alloc(512, 'A'), Buffer.alloc(512, 'B')]);
   assert.deepEqual(check().point, { revision: '1', writtenAtUnixMs: '1700000000123',
     bookmark: 'cwk2_' + namespaceId + '.1.12478911493795164979.' + digest });
   for (const change of [{ kind: 'cut' }, { namespaceId: 'a'.repeat(64) }, { objectId: root('a'.repeat(64)) },
-    { number: 1 }, { generation: 2 }, { first: '2' }, { last: '3' }]) assert.throws(() => check(change));
+    { number: 1 }, { term: '0' }, { first: '2' }, { last: '3' }]) assert.throws(() => check(change));
   for (const change of [{ client: 'api' }, { method: 'GET' }, { status: 412 }, { conditional: false },
     { file: { ...put.file, time: '0' } }]) assert.throws(() => check({}, change));
   const damaged = Buffer.from(bytes);
@@ -73,7 +73,7 @@ test('the registered namespace and owner open must precede the conditional file'
     { ...event, client: 'api', key: 'namespaces/' + namespaceId, start: 1, end: 2 },
     { ...event, parsed: { kind: 'term', namespaceId, shard, term: '1' }, start: 3, end: 4 },
     { ...event, parsed: locator, start: 5, end: 6 },
-    { ...event, parsed: { kind: 'small-log', namespaceId, objectId, number: 0, generation: 1, term: '1', first: '1', last: '1' },
+    { ...event, parsed: { kind: 'small-log', namespaceId, objectId, number: 0, term: '1', first: '1', last: '1' },
       file: { first: '1', last: '1', time: '12', checksum: '9223372036854775809', imageSha256: 'f'.repeat(64) },
       start: 7, end: 8 },
   ];

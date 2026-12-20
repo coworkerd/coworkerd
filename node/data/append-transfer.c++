@@ -12,8 +12,7 @@ void writeDataPosition(rpc::Position::Builder out, const Database& database, uin
   auto scope = out.initShard();
   scope.setNamespaceId(database.object.namespaceId.c_str());
   scope.setShard(shard);
-  scope.setGeneration(term.generation);
-  scope.setTerm(term.number);
+  scope.setTerm(term);
   auto db = out.initDatabase();
   db.setObjectId(database.object.objectId.c_str());
   db.setNumber(database.number);
@@ -29,7 +28,7 @@ PartnerPosition readPosition(rpc::Position::Reader position) {
   auto object = db.getObjectId();
   KJ_REQUIRE(ns.size() == 64 && object.size() == 64, "invalid append identity");
   return {{{{ns.begin(), ns.size()}, {object.begin(), object.size()}}, db.getNumber()},
-      scope.getShard(), {scope.getGeneration(), scope.getTerm()}, position.getCommit()};
+      scope.getShard(), scope.getTerm(), position.getCommit()};
 }
 
 bool sameStream(const PartnerPosition& position, const Commit& commit) {
@@ -67,7 +66,7 @@ kj::Promise<AppendSender::Channel> AppendSender::open(const std::string& partner
 
 kj::Promise<void> AppendSender::uploaded(std::string partner, Database db, Term term, uint64_t through) {
   KJ_REQUIRE(through && db.object.namespaceId == owner.shard.namespaceId &&
-      term.generation == WRITE_GENERATION && term.number == owner.number, "unrelated bucket notice");
+      validTerm(term) && term == owner.number, "unrelated bucket notice");
   auto channel = co_await open(partner);
   KJ_REQUIRE(hooks.current(owner, channel.member) && channel.current(), "expired upload notice");
   auto call = channel.sink.uploadedRequest();
@@ -79,7 +78,7 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
   auto& payload = commit.payload;
   KJ_REQUIRE(commit.number && !payload.frames.empty() && commit.shard == owner.shard.number &&
       owner.shard.namespaceId == commit.database.object.namespaceId &&
-      commit.term.generation == WRITE_GENERATION && commit.term.number == owner.number, "unrelated commit");
+      validTerm(commit.term) && commit.term == owner.number, "unrelated commit");
   auto channel = co_await open(partner);
   auto& member = channel.member;
   auto& sink = channel.sink;

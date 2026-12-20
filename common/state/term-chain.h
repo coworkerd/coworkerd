@@ -8,8 +8,7 @@
 
 namespace coworkerd::state {
 
-// Relative to one shard's terms/ prefix. Data files and alarm hints have
-// their own term widths. Ignore unknown names even between the two keys.
+// Relative to one shard's terms/ prefix. Ignore unknown names even between the two keys.
 struct TermPosition {
   uint32_t number;
   bool ended;

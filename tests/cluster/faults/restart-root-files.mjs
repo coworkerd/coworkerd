@@ -38,7 +38,7 @@ export function position(bytes, { boot, node, epoch, scope, term, endpoint }) {
   assert.match(format, /^[1-9]\d*$/);
   assert.match(cluster, /^[a-f0-9]{32}$/);
   assert.deepEqual(fields, [
-    'COWPOS01', boot, format, cluster, node, epoch, scope, '1', term,
+    'COWPOS01', boot, format, cluster, node, epoch, scope, term,
     endpoint.key.slice(scope.length), endpoint.etag.slice(1, -1), String(endpoint.bytes.length),
     String(endpoint.after), String(endpoint.size), String(endpoint.count), '',
   ], 'position differs from verified endpoint');
@@ -52,7 +52,7 @@ export function history(events, scope, through) {
   for (const event of events) {
     if (!event.key.startsWith(scope) || event.method !== 'PUT' || event.status !== 200) continue;
     const { key, etag } = event;
-    const match = /^log0-([0-9a-f]{16})-([0-9a-f]{16})-00000001-([0-9a-f]{16})\.ltx$/.exec(key.slice(scope.length));
+    const match = /^log0-([0-9a-f]{16})-([0-9a-f]{16})-([0-9a-f]{8})\.ltx$/.exec(key.slice(scope.length));
     assert.ok(match, 'unexpected log key');
     const bytes = Buffer.from(event.bytes, 'base64');
     const file = readLtx(bytes);
@@ -110,7 +110,7 @@ export function servingTerm(events, root, current, original) {
 // Matching receipts alone do not prove that the kernel reopened the file.
 export function cursorState(cursor, receipt, endpoint, storageId) {
   if (!cursor) return 'missing';
-  const scope = receipt.toString().split('\n').slice(1, 9);
+  const scope = receipt.toString().split('\n').slice(1, 8);
   const prefix = Buffer.from(['COWWAL01', ...scope, ''].join('\n'));
   const payload = cursor.subarray(prefix.length, -64);
   if (payload.length !== 112 || !cursor.subarray(0, prefix.length).equals(prefix) ||

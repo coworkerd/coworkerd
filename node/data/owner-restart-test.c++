@@ -121,7 +121,7 @@ void partneredReturn(kj::WaitScope& wait, ObjectStore& objects, uint64_t format,
   KJ_REQUIRE(terms.latest(shard).wait(wait) == candidate && objects.get(name).wait(wait).bytes == bytes &&
       terms.ended(shard, 1).wait(wait), "rewrote the returning proposal");
   std::cout << "ox-partnered " << candidate->nonce << std::endl;
-  grant->release({WRITE_GENERATION, 2});
+  grant->release(2);
   directory.original = false;
 }
 
@@ -138,7 +138,7 @@ struct ReturnedWriter {
 
   kj::Promise<std::optional<PinnedImage>> reopen(Database db, LocalPosition point, WalCursor saved) {
     auto& tip = saved.tip;
-    KJ_REQUIRE(!cursor && point.through == 2 && point.term == (Term{WRITE_GENERATION, 1}) &&
+    KJ_REQUIRE(!cursor && point.through == 2 && point.term == (Term{1}) &&
         tip.storageId == db.object.objectId && tip.openId == 23 &&
         tip.through == point.through && saved.checksum == point.checksum);
     std::array<uint64_t, 5> request{tip.openId, tip.through, tip.pageSize, tip.frames, saved.checksum};
@@ -171,7 +171,7 @@ struct ReturnedWriter {
 bool serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winner,
     const std::filesystem::path& stack, Database db, uint64_t through, ObjectStore& objects,
     kj::LowLevelAsyncIoProvider* writer) {
-  Term term{WRITE_GENERATION, winner.number};
+  Term term{winner.number};
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
   std::optional<ReturnedWriter> resumed;
@@ -195,7 +195,7 @@ bool serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
   auto prepare = [&](NodeImage value, std::span<const ListedObject>) -> kj::Promise<void> {
     auto& recovered = value.image->recovered.database;
     KJ_REQUIRE(!slot->served && !value.writerCurrent() && value.winner == winner &&
-        value.cut.term == term && value.cut.start == through + 1 && value.cut.previousCut == (Term{WRITE_GENERATION, 1}) &&
+        value.cut.term == term && value.cut.start == through + 1 && value.cut.previousCut == (Term{1}) &&
         recovered.through == through && recovered.checksum && recovered.pageCount > 1, "wrong restart prefix");
     reader = value.image->reader();
     auto& file = *KJ_ASSERT_NONNULL(reader);
@@ -248,7 +248,7 @@ bool serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
     reject([](auto& p) { p.prepared.reset(); });
     reject([](auto& p) { p.storageId[0] ^= 1; });
     reject([](auto& p) { ++p.prepared->frames; });
-    reject([](auto& p) { ++p.prepared->position.term.number; });
+    reject([](auto& p) { ++p.prepared->position.term; });
     reject([](auto& p) { ++p.prepared->db.number; });
     if (resumed->cursor->frames) {
       reject([](auto& p) { p.prepared->header[31] ^= 1; });
@@ -402,7 +402,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
         encodeTerm(other, bucket.format)).wait(wait).created);
   }
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
-  Term prior{WRITE_GENERATION, old.number};
+  Term prior{old.number};
   constexpr uint64_t limit = 4ull << 30;
   KJ_REQUIRE(grant.needsLocalSize(db) == retained);
   KJ_REQUIRE(!retained || !grant.uploadBudget()->reserve(db, prior, limit));

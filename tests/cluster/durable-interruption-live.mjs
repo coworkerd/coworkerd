@@ -266,7 +266,7 @@ ${nodes === 2 ? `  node-3:
         }
         const traffic = observed.filter(e => e.key.startsWith(scope) && e.at >= stop);
         events.push(...traffic.filter(e => e.method === 'GET').map(e => ({ ...e, type: 'read' })));
-        const suffix = '-' + BigInt(before.epoch).toString(16).padStart(16, '0') + '.ltx';
+        const suffix = '-' + BigInt(before.epoch).toString(16).padStart(8, '0') + '.ltx';
         events.push(...traffic.filter(e => e.method === 'PUT' && e.status === 200 &&
           before.partners.includes(e.node) && e.key.endsWith(suffix)).map(e => ({ ...e, type: 'partner-upload' })));
         return { targetHistory, controlHistory, traffic,

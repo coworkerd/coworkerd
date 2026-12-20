@@ -9,7 +9,7 @@ namespace {
 using namespace coworkerd::data;
 const Shard shard{std::string(64, 'a'), 3};
 const Database db{{shard.namespaceId, std::string(64, 'b')}, 7};
-const Term term{WRITE_GENERATION, 9};
+const Term term{9};
 constexpr uint64_t bit = uint64_t{1} << 63;
 
 template <typename F>
@@ -67,7 +67,7 @@ void retries(const kj::Directory& dir) {
   other.postChecksum = 42;
   reject([&] { files.append(other, false, 31); });
   auto outside = record(1);
-  outside.term.generation = WRITE_GENERATION + 1;
+  outside.term = uint64_t{UINT32_MAX} + 1;
   reject([&] { files.append(outside, false, 31); });
   reject([&] { files.trim(at(0), true, 31); });
   files.append(record(3), false, 33);
@@ -188,7 +188,7 @@ void deletedFacet(const kj::Directory& dir) {
   reject([&] { files.closeDeleted(at(6)); });
   KJ_REQUIRE(files.uploadedFor(shard, term, "", 2).databases == std::vector{empty});
 
-  auto next = Term{WRITE_GENERATION, term.number + 1};
+  auto next = Term{term + 1};
   Database sibling{db.object, 9};
   files.append(record(3, sibling, next), true, 16);
   files.closeDeleted(at(1, sibling, next));
@@ -280,7 +280,7 @@ void deletedOnFinish(const kj::Directory& dir) {
     bool covered = disk.lookup(at(0, root))->uploadedThrough == 1;
     PartnerLog log("second", disk, 30000, 68u << 20, ltx::codec());
     auto finish = [&] {
-      return log.finish(shard, term, {WRITE_GENERATION, term.number + 1}, {}, 2).wait(wait);
+      return log.finish(shard, term, term + 1, {}, 2).wait(wait);
     };
     if (failure != RestartPeer::NONE) {
       reject([&] { finish(); });
@@ -406,7 +406,7 @@ void interrupted(const kj::Directory& dir) {
   auto one = get(dir, head);
   auto a = find(dir, ".1.record");
   auto first = get(dir, a);
-  KJ_REQUIRE(first.size() == ownerRecordBytes(4120) && first.starts_with("COWPRT01") && first[192] == 1);
+  KJ_REQUIRE(first.size() == ownerRecordBytes(4120) && first.starts_with("COWPRT01") && first[188] == 1);
   // The same path and payload are still the wrong journal kind.
   reject([&] { journal::read(dir, a, db, shard.number, term, 1); });
   bool prefix;
@@ -420,7 +420,7 @@ void interrupted(const kj::Directory& dir) {
   auto two = get(dir, head);
   auto b = find(dir, ".2.record");
   auto second = get(dir, b);
-  KJ_REQUIRE(second[192] == 0);
+  KJ_REQUIRE(second[188] == 0);
   reject([&] { journal::read(dir, b, db, shard.number, term, 2); });
 
   // A lost file or an incomplete flush must not shorten the recovered
@@ -508,7 +508,7 @@ void finish(const kj::Directory& dir) {
   PartnerFiles files(dir);
   auto b = Database{db.object, 8};
   auto c = Database{db.object, 9};
-  auto epoch = Term{WRITE_GENERATION, term.number + 1};
+  auto epoch = Term{term + 1};
   auto old = PartnerScope{shard, term};
   files.append(record(1), true, 10);
   files.append(record(1, b), true, 11);

@@ -817,9 +817,9 @@ kj::Promise<void> DurableLog::prepareWriterImage(
 kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
     PartnerPosition pos, std::vector<PartnerListedFile> files) {
   auto auth = active.at(pos.database.object.namespaceId).authority;
-  KJ_REQUIRE(current(auth) && log.lease && pos.term.generation == WRITE_GENERATION &&
+  KJ_REQUIRE(current(auth) && log.lease && validTerm(pos.term) &&
       pos.shard == shardOf(pos.database.object.objectId, auth.registration.shards));
-  auto tag = "partner/" + databasePrefix(pos.database) + std::to_string(pos.term.number);
+  auto tag = "partner/" + databasePrefix(pos.database) + std::to_string(pos.term);
   if (!log.rebuildFileWorkers)
     log.rebuildFileWorkers = std::make_unique<DurableLog::RebuildFileWorkers>(log.settings.config.rebuildConcurrency);
   auto result = co_await log.runRebuildFileJob(tag, [auth, lease = log.lease, pool = log.rebuildFileWorkers.get(),

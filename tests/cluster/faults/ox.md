@@ -331,14 +331,14 @@ original metadata alongside each result. Only the probe accesses the bucket.
   A locator or owner hint alone grants no authority.
 - `facet`, `facet-mark`, `snapshot`, `small-log`, `merged-log` and `cut`
   identify a database by namespaceId, objectId and number. Files carry
-  first, last, generation and term. A cut includes previousCut, either
-  null or a generation and term. Names alone cannot establish coverage.
+  first, last and term. A cut includes previousCut, either
+  null or a term. Names alone cannot establish coverage.
 - Unsigned 64-bit fields are decimal strings. Convert them with `BigInt`
   for comparisons. Keep the exact key for conditional reads.
 
 Use the case's single `run(cluster, barriers)` scope. Reserve a work id before
 dispatch. `oxPosition({ requestId, database, partnerId, part })` identifies
-database work. `oxShardPosition({ namespaceId, shard, generation, term,
+database work. `oxShardPosition({ namespaceId, shard, term,
 commit, partnerId, part })` identifies shard work. A proposal tag, page
 cursor or append part distinguishes concurrent work at the same position.
 Use a fresh positive attempt for each retry, including after restart.
@@ -466,7 +466,7 @@ measure a restart of the deployed service.
 
 Pass `race: { barriers, node: 'owner', attempt: 1, adopted: false }` to
 `oxFirstTerm`. Hold a step on that node and attempt with
-`oxShardPosition({ namespaceId: 'a'.repeat(64), shard: 3, generation: 1, term: 1 })`.
+`oxShardPosition({ namespaceId: 'a'.repeat(64), shard: 3, term: 1 })`.
 The native process uses a real bucket registration, a fixture tenant view
 and the shared namespace dispatch. Each receipt carries the exact
 `registration`, deletion `mark`, term `key` and proposal `nonce`.

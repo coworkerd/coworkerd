@@ -44,7 +44,7 @@ const Database root{{std::string(64, 'a'), std::string(64, 'b')}, 0};
 const Database facet{root.object, 8};
 constexpr uint32_t testShard = 0xbbbbbbbbbbbbbbbbull % 1024;
 static_assert(testShard == 955);
-constexpr Term first{1, 17}, nextTerm{1, 18};
+constexpr Term first{17}, nextTerm{18};
 constexpr uint32_t pageSize = 512;
 constexpr uint64_t frameSize = 24 + pageSize;
 constexpr uint64_t metadata = 71;
@@ -56,7 +56,7 @@ constexpr auto no = Confirmation::NOT_CONFIRMED;
 TermRecord record(unsigned nodes = 4, Term term = first) {
   TermRecord r{};
   r.shard = {root.object.namespaceId, testShard};
-  r.number = term.number;
+  r.number = term;
   r.owner = {"owner", 3};
   r.partners = {"p", "q", "r", "s", "t"};
   r.partners.resize(nodes - 1);
@@ -104,8 +104,7 @@ void position(OwnerLog& log, std::string peer, uint64_t through, Database db, Te
   capnp::MallocMessageBuilder message;
   auto p = message.initRoot<rpc::Position>();
   auto s = p.initShard();
-  s.setGeneration(term.generation);
-  s.setTerm(term.number);
+  s.setTerm(term);
   s.setNamespaceId(db.object.namespaceId.c_str());
   s.setShard(shard);
   auto d = p.initDatabase();
@@ -309,8 +308,8 @@ void confirmations(kj::WaitScope& wait) {
     if (nodes > 1) {
       ack(log, "unknown", 2);
       ack(log, "p", 2, facet);
-      ack(log, "p", 2, root, {2, first.number});
-      ack(log, "p", 2, root, {1, first.number - 1});
+      ack(log, "p", 2, root, first + 2);
+      ack(log, "p", 2, root, first - 1);
       ack(log, "p", 2, root, first, 8);
       ack(log, "p", 2, {{root.object.namespaceId, "other"}, 0});
       ack(log, "p", 2, {{"other", root.object.objectId}, 0});
@@ -1646,7 +1645,7 @@ void refusalAndProof(kj::WaitScope& wait) {
   auto& proof = disk.proof["p"];
   KJ_REQUIRE(proof == std::vector<bool>({true, false}));
   resume(log, "p", 12, facet);
-  resume(log, "p", 12, root, {2, first.number});
+  resume(log, "p", 12, root, first + 2);
   resume(log, "p", 12, root, first, 8);
   KJ_REQUIRE(proof.size() == 2);
   // The second record reached the partner while the first was flushing.
@@ -2116,7 +2115,7 @@ void restartSuffix(kj::WaitScope& wait) {
   Disk cold;
   cold.recovered = prefix.payload.frames.at(24);
   RecoveredDatabase image{prefix.number, prefix.postChecksum, pageSize, 1, false, disk.retired->term};
-  for (auto stale : {first, Term{first.generation, first.number - 1}}) {
+  for (auto stale : {first, Term{first - 1}}) {
     invalid([&]() {
       OwnerLog closed(root, record(2, stale), image, {}, limits, cold, sums, *cold.budget);
     });

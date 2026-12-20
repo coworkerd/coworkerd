@@ -50,13 +50,13 @@ function rootListing(directory, listing) {
     assert.ok(key.startsWith(directory));
     const name = key.slice(directory.length);
     const hex = value => BigInt('0x' + value);
-    const log = /^log0-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{8})-([a-f0-9]{16})\.ltx$/.exec(name);
+    const log = /^log0-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{8})\.ltx$/.exec(name);
     if (log) return { key, bytes: Buffer.from(body, 'base64'), parsed: { ...db, kind: 'small-log',
-      first: hex(log[1]), last: hex(log[2]), generation: hex(log[3]), term: hex(log[4]) } };
-    const cut = /^cut-([a-f0-9]{16})-([a-f0-9]{8})-([a-f0-9]{16})-([a-f0-9]{8})-([a-f0-9]{16})$/.exec(name);
+      first: hex(log[1]), last: hex(log[2]), term: hex(log[3]) } };
+    const cut = /^cut-([a-f0-9]{16})-([a-f0-9]{8})-([a-f0-9]{8})$/.exec(name);
     if (cut) return { key, parsed: { ...db, kind: 'cut', first: hex(cut[1]),
-      generation: hex(cut[2]), term: hex(cut[3]),
-      previousCut: hex(cut[5]) ? { generation: hex(cut[4]), term: hex(cut[5]) } : null } };
+      term: hex(cut[2]),
+      previousCut: hex(cut[3]) ? { term: hex(cut[3]) } : null } };
     return { key, parsed: null };
   });
   return ownerFiles(rows, db);

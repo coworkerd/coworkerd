@@ -138,8 +138,8 @@ void transport(kj::AsyncIoContext& io) {
   rejects([&] { adapter->facetDeleted({root, true}).wait(wait); });
   wire.status = 200;
   wire.reply.clear();
-  const FacetIntentKey intent{facet, {2, 3}};
-  rejects([&] { adapter->markFacetIntent({root, {2, 3}}).wait(wait); });
+  const FacetIntentKey intent{facet, uint64_t{0xabcdef12}};
+  rejects([&] { adapter->markFacetIntent({root, uint64_t{0xabcdef12}}).wait(wait); });
   KJ_REQUIRE(adapter->markFacetIntent(intent).wait(wait).created);
   KJ_REQUIRE(wire.condition == "*" && wire.path == "/coworkerd/" + key(intent) && wire.body == formatBody);
   KJ_REQUIRE(adapter->facetIntentPresent(intent).wait(wait));
@@ -172,7 +172,7 @@ void transport(kj::AsyncIoContext& io) {
     rejects([&] { adapter->removeFacetObject(facet, bad).wait(wait); });
   rejects([&] { adapter->removeFacetObject(root, databasePrefix(root) + "x").wait(wait); });
   KJ_REQUIRE(wire.requests == count);
-  const FileKey cover{facet, {File::SNAPSHOT, 1, 2, {1, 7}}};
+  const FileKey cover{facet, {File::SNAPSHOT, 1, 2, 7}};
   wire.status = 404;
   wire.reply = "<Error><Code>NoSuchBucket</Code></Error>";
   rejects([&] { adapter->remove(cover).wait(wait); });
@@ -201,7 +201,7 @@ void transport(kj::AsyncIoContext& io) {
 }
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-constexpr Term oldTerm{1, 1}, term{1, 2};
+constexpr Term oldTerm{1}, term{2};
 constexpr uint32_t pageSize = 512;
 using Pages = std::map<uint32_t, std::string>;
 
@@ -1166,12 +1166,12 @@ void manySnapshots(kj::WaitScope& wait, bool distinctTerms) {
   auto p = policy;
   p.retentionMs = 1000;
   constexpr auto end = MAX_PLANNING_RECORDS + 1;
-  Fixture f(p, {1, end + 1});
+  Fixture f(p, end + 1);
   f.rules.passes = 2;
   auto& store = f.store;
   store.pageSizeLimit = 1000;
   auto image = [&](uint64_t i) {
-    return distinctTerms ? File{File::SNAPSHOT, 1, 1, {1, i}} : File{File::SNAPSHOT, 1, i, term};
+    return distinctTerms ? File{File::SNAPSHOT, 1, 1, i} : File{File::SNAPSHOT, 1, i, term};
   };
   const File oldest = image(distinctTerms ? 1 : end / 2), newest = image(end);
   store.objects[name(first)] = "old";
@@ -2248,7 +2248,7 @@ void idleAfterPruning(kj::WaitScope& wait) {
 #endif
 
 void absentOwnerCut(kj::WaitScope& wait) {
-  const Term owner{1, 3};
+  const Term owner{3};
   auto p = policy;
   p.retentionMs = 1000;
   Fixture f(p, owner);
@@ -2267,8 +2267,8 @@ void absentOwnerCut(kj::WaitScope& wait) {
 }
 
 void directoryTies() {
-  const Term top{1, 4};
-  const File head{File::CUT, 1, 1, term}, excluded{File::CUT, 2, 2, {1, 3}};
+  const Term top{4};
+  const File head{File::CUT, 1, 1, term}, excluded{File::CUT, 2, 2, 3};
   const File base{File::SNAPSHOT, 1, 1, top};
   for (auto level : {File::MERGED_LOG, File::SMALL_LOG}) {
     const File exact{level, 2, 3, top};
@@ -3024,7 +3024,7 @@ void retiredHints(kj::WaitScope& wait) {
     // The hint owner has retired the earlier position. If still set, the
     // authoritative alarm is protected at the current position instead.
     source.hints.clear();
-    const Term successor{1, 3};
+    const Term successor{3};
     source.owner = successor;
     if (survives) source.hints.push_back({{db.object.namespaceId, 7}, db.object.objectId, successor, 2, 123});
     const auto protection = source.hints;
@@ -3142,7 +3142,7 @@ void inheritedCut(kj::WaitScope& wait) {
   // The partner set changed without reopening. The first snapshot drops
   // the cut from replay, but the sweep must still pin its listed version.
   const File inherited{File::CUT, 1, 1, oldTerm};
-  const Term owner{1, 3};
+  const Term owner{3};
   for (bool displaced : {false, true}) {
     auto p = policy;
     p.retentionMs = 1;
@@ -3312,7 +3312,7 @@ void expire(kj::WaitScope& wait) {
   Fixture f;
   auto& store = f.store;
   store.abandoned = {{{db, merged}, "live", 1}, {{db, merged}, "old", 2},
-      {{db, snapshot}, "young", f.source.nowUnixMs()}, {{db, {File::SNAPSHOT, 1, 2, {1, 3}}}, "higher", 3},
+      {{db, snapshot}, "young", f.source.nowUnixMs()}, {{db, {File::SNAPSHOT, 1, 2, 3}}, "higher", 3},
       {{db, snapshot}, "older", 4}};
   for (const auto& candidate : store.abandoned) store.uploads[candidate.id] = "upload";
   f.uploader.expire().wait(wait);

@@ -28,7 +28,7 @@ public:
             registered, ltx::checksums(), budget),
         source(image.database(), record, std::move(name), recovered.database, holder, log, registered,
             registered.bind(std::move(hooks))),
-        writer(image.database(), {WRITE_GENERATION, record.number}, policy, *store, source,
+        writer(image.database(), record.number, policy, *store, source,
             ltx::codec(), bucketReadRules(), ltx::checksums()),
         maintenance(source, writer, policy) {
     if (files) source.persistWith([this](const FileKey& file, uint64_t previous) {
@@ -139,7 +139,7 @@ private:
   // partners. The recovered prefix is already entirely in the bucket.
   static DatabaseSize recoveredSize(const Database& db, const TermRecord& record,
       ShardOpenings& holder, const RecoveredDatabase& base) {
-    Term owner{WRITE_GENERATION, record.number};
+    Term owner{record.number};
     auto cut = holder.answeredCut(db);
     KJ_REQUIRE(cut.has_value() && holder.cutAnswered(db, owner), "missing owner cut");
     return {db, owner, cut->start, base.through, base.pageSize, base.pageCount,

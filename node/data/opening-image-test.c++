@@ -15,7 +15,7 @@ namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-constexpr Term term{WRITE_GENERATION, 8}, old{WRITE_GENERATION, 7};
+constexpr Term term{8}, old{7};
 const File cut{File::CUT, 1, 1, term};
 
 struct Source {
@@ -199,7 +199,7 @@ struct Test {
       pause->fulfiller->fulfill();
       co_await kj::Promise<void>(kj::NEVER_DONE);
     }
-    if (expire) slot.term.number++;
+    if (expire) slot.term++;
     if (swap && result->verified) {
       auto copy = std::make_shared<ReplayReply>(*result);
       auto& sums = copy->verified->checksums;
@@ -437,7 +437,7 @@ void testReturn(kj::AsyncIoContext& io, std::string_view check) {
   if (check == "cluster") save.bucket.clusterId[0] = 'b';
   if (check == "epoch") save.owner.nodeEpoch++;
   if (check == "boot") boot[0] ^= 1;
-  if (check == "term") save.serving.number++;
+  if (check == "term") save.serving++;
   if (check == "etag") ++stored.revision;
   if (check == "changed") inputs.files.rbegin()->second.changes = 1;
   save.run(*stack, db, boot, [] {});
@@ -480,7 +480,7 @@ void testReturn(kj::AsyncIoContext& io, std::string_view check) {
     save.save.reset();
     if (check == "wal-owner") save.owner.nodeId = "b";
     if (check == "wal-epoch") ++save.owner.nodeEpoch;
-    if (check == "wal-term") ++save.serving.number;
+    if (check == "wal-term") ++save.serving;
     if (check == "wal-boot") boot[0] ^= 1;
     if (check == "wal-cluster") save.bucket.clusterId[0] = 'b';
     if (check == "wal-format") ++save.bucket.format;

@@ -54,7 +54,7 @@ struct Store {
     };
     auto sum = ltx::databaseChecksum(WIDTH, ltx::buildSidecar(WIDTH, count, pages).checksums);
     auto format = ltx::codec().outputFormat();
-    auto& item = objects[key(FileKey{db, {File::SMALL_LOG, through, through, {1, 2}}})];
+    auto& item = objects[key(FileKey{db, {File::SMALL_LOG, through, through, 2}})];
     ltx::codec().write({format.version, format.flags, WIDTH, count, through, through, post,
           int64_t(through * 100)}, sum ^ corrupt, [&](const ltx::Page& visit) {
       if (through == 1) pages(visit);
@@ -344,7 +344,7 @@ void firstDestination(kj::WaitScope& wait, const kj::Directory& dir) {
   auto id = std::string(64, 'd');
   target.database = {{id, state::databaseRootId(id)}, 0};
   target.objects.clear();
-  Term term{WRITE_GENERATION, 7};
+  Term term{7};
   FileKey file{target.database, {File::SNAPSHOT, 1, point.through, term}};
   RestoreCall call{"tenant", "copy", std::string(16, 'b'), db, int64_t{300}};
   RestoreIO::Reservation reservation{target.database, point};
@@ -393,12 +393,12 @@ void firstDestination(kj::WaitScope& wait, const kj::Directory& dir) {
       target.objects.at(key(file)).reads);
   auto before = source.scans;
   source.objects.clear();
-  RestoreDestination successor(call, reservation, {WRITE_GENERATION, 8}, 6,
+  RestoreDestination successor(call, reservation, 8, 6,
       std::make_unique<TargetStore>(target, file));
   KJ_REQUIRE(copy(successor, {term, point.through, point.checksum}) == 700 &&
       samples == 1 && source.scans == before && target.objects.size() == 1);
   auto error = kj::runCatchingExceptions([&] {
-    RestoreDestination later(call, reservation, {WRITE_GENERATION, 9}, 7,
+    RestoreDestination later(call, reservation, 9, 7,
         std::make_unique<TargetStore>(target, file));
     copy(later, {term, point.through, point.checksum ^ 1});
   });
@@ -418,7 +418,7 @@ void boundCopy(kj::WaitScope& wait, const kj::Directory& dir, bool expired) {
   } saved;
   struct Owner final: RestoreTarget::Attempt {
     State& state;
-    explicit Owner(State& state): Attempt(state.head, {WRITE_GENERATION, 73}), state(state) {}
+    explicit Owner(State& state): Attempt(state.head, 73), state(state) {}
     kj::Promise<std::optional<RestoreTarget::Head>> publish(RestoreTarget::Head expected,
         RestoreTarget::Head next, FileKey first) override {
       KJ_REQUIRE(expected == acquired && first.file.term == term && next.firstTerm == term);
@@ -481,7 +481,7 @@ void boundCopy(kj::WaitScope& wait, const kj::Directory& dir, bool expired) {
   // Leave the original log visible while the owner publishes a newer
   // snapshot. The same request still succeeds just inside retention.
   if (expired) {
-    auto& snapshot = store.objects[key(FileKey{db, {File::SNAPSHOT, 1, 2, {1, 2}}})];
+    auto& snapshot = store.objects[key(FileKey{db, {File::SNAPSHOT, 1, 2, 2}})];
     auto format = ltx::codec().outputFormat();
     ltx::codec().write({format.version, format.flags, WIDTH, PAGES, 1, 2, 0, 200}, store.post,
         [&](const ltx::Page& visit) {
@@ -504,7 +504,7 @@ void boundCopy(kj::WaitScope& wait, const kj::Directory& dir, bool expired) {
   KJ_REQUIRE(lookups == 2, "did not re-read reserved bookmark");
   if (expired) {
     KJ_REQUIRE(store.objects.size() == 2 &&
-        !store.objects.at(key(FileKey{db, {File::SMALL_LOG, 1, 1, {1, 2}}})).bytes.empty(),
+        !store.objects.at(key(FileKey{db, {File::SMALL_LOG, 1, 1, 2}})).bytes.empty(),
         "lost the expired log before pruning");
     Sink unserved;
     refused(copy->readTarget(target, UINT32_MAX, unserved), wait);
@@ -532,7 +532,7 @@ void retainedCopies(kj::WaitScope& wait, const kj::Directory& dir) {
   auto point = Store().lookup(dir, int64_t{100}).wait(wait)->request.resolved;
   Store remote;
   remote.objects.clear();
-  auto& object = remote.objects[key(FileKey{db, {File::SNAPSHOT, 1, 2, {1, 2}}})];
+  auto& object = remote.objects[key(FileKey{db, {File::SNAPSHOT, 1, 2, 2}})];
   auto pages = [](const ltx::Page& visit) {
     std::mt19937 gen(42);
     std::string page(WIDTH, 0);
@@ -701,7 +701,7 @@ void failClosed(kj::WaitScope& wait, const kj::Directory& dir) {
   KJ_REQUIRE(bad.objects.rbegin()->second.heads == 1 &&
       std::next(bad.objects.begin())->second.heads == 2);
   Store renamed;
-  renamed.objects.emplace(key(FileKey{db, {File::SMALL_LOG, 2, 2, {1, 2}}}),
+  renamed.objects.emplace(key(FileKey{db, {File::SMALL_LOG, 2, 2, 2}}),
       renamed.objects.begin()->second);
   refused(renamed.lookup(dir), wait);
 }

@@ -15,7 +15,7 @@ using NodeIds = std::vector<std::string>;
 
 const Shard shard{std::string(64, 'a'), 3};
 const Object object{shard.namespaceId, "0000000000000003" + std::string(48, 'b')};
-const Term from{1, 4}, to{1, 7};
+const Term from{4}, to{7};
 const std::string token("p\0q", 3);
 
 void expect(bool condition, const char* message) {
@@ -27,7 +27,7 @@ TermRecord candidate() {
 }
 
 enum class Fault {
-  NONE, REFUSE_LAST, STALL, WRONG_TERM, WRONG_SHARD, WRONG_GENERATION, STUCK, MISPLACED,
+  NONE, REFUSE_LAST, STALL, WRONG_TERM, WRONG_SHARD, OVERFLOW_TERM, STUCK, MISPLACED,
   WRONG_NODE, NO_EPOCH, OTHER_CLUSTER, TOOL, EMPTY_ID
 };
 
@@ -54,8 +54,7 @@ public:
         sender.getDestinationEpoch() == 93);
     auto request = context.getParams().getRequest();
     auto old = request.getPrevious();
-    KJ_REQUIRE(old.getNamespaceId() == shard.namespaceId.c_str() && old.getShard() == shard.number &&
-        old.getGeneration() == 1);
+    KJ_REQUIRE(old.getNamespaceId() == shard.namespaceId.c_str() && old.getShard() == shard.number);
     KJ_REQUIRE(old.getTerm() == 4);
     auto cursor = request.getCursor().asChars();
     bool last = cursor.size() != 0;
@@ -70,7 +69,7 @@ public:
     auto page = result.initFinished();
     page.setPrevious(old);
     if (trace.fault == Fault::WRONG_TERM) page.getPrevious().setTerm(5);
-    if (trace.fault == Fault::WRONG_GENERATION) page.getPrevious().setGeneration(2);
+    if (trace.fault == Fault::OVERFLOW_TERM) page.getPrevious().setTerm(uint64_t{UINT32_MAX} + 1);
     if (trace.fault == Fault::WRONG_SHARD) page.getPrevious().setShard(4);
     auto db = page.initDatabases(1)[0];
     db.setObjectId(trace.fault == Fault::MISPLACED ? std::string(64, '0').c_str() : object.objectId.c_str());
@@ -140,7 +139,7 @@ void concurrentPages(kj::WaitScope& wait) {
   Case test;
   auto round = test.round();
   auto old = candidate();
-  old.number = from.number;
+  old.number = from;
   old.partners = {"first", "second", "self"};
   auto hold = kj::newPromiseAndFulfiller<void>();
   unsigned facets = 0, roots = 0;
@@ -230,7 +229,7 @@ void invalidPages(kj::WaitScope& wait) {
     reject(round.finishPage(fault == Fault::EMPTY_ID ? "" : "peer", shard, from, to, {}), wait);
     expect(test.trace.calls == 0, "sent finish on an unrelated partner session");
   }
-  for (auto fault : {Fault::WRONG_TERM, Fault::WRONG_GENERATION, Fault::WRONG_SHARD,
+  for (auto fault : {Fault::WRONG_TERM, Fault::OVERFLOW_TERM, Fault::WRONG_SHARD,
             Fault::MISPLACED, Fault::STUCK}) {
     Case test;
     test.trace.fault = fault;
@@ -249,16 +248,16 @@ void invalidPages(kj::WaitScope& wait) {
     auto page = round.finishPage("peer", shard, from, to, {}).wait(wait);
     expect(page && page->next == token, "missing cursor");
     reject(round.finishPage(change == 0 ? "another" : "peer", shard,
-        change == 1 ? Term{1, 3} : from, change == 2 ? Term{1, 8} : to,
+        change == 1 ? Term{3} : from, change == 2 ? Term{8} : to,
         change == 3 ? "p" : token), wait);
     expect(test.trace.calls == 1, "sent a cursor to the wrong session or term");
   }
   Case test;
   auto round = test.round();
   reject(round.finishPage("peer", shard, to, to, {}), wait);
-  reject(round.finishPage("peer", shard, {1, 0}, to, {}), wait);
-  reject(round.finishPage("peer", shard, {0, 4}, to, {}), wait);
-  reject(round.finishPage("peer", shard, from, {2, 7}, {}), wait);
+  reject(round.finishPage("peer", shard, 0, to, {}), wait);
+  reject(round.finishPage("peer", shard, 0, to, {}), wait);
+  reject(round.finishPage("peer", shard, from, uint64_t{UINT32_MAX} + 1, {}), wait);
   reject(round.finishPage("peer", {shard.namespaceId, 4}, from, to, {}), wait);
   expect(test.trace.connections.empty(), "contacted a peer for an ineligible term");
 }

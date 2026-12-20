@@ -30,7 +30,7 @@ void fails(kj::WaitScope& wait, kj::Promise<T> call) {
 }
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 4};
-const Term term{1, 8};
+const Term term{8};
 const PartnerPosition pos{db, 0, term, 2};
 
 struct Store {
@@ -150,7 +150,7 @@ uint64_t sum(const std::string& page) {
 void chain(kj::WaitScope& wait) {
   Fixture f;
   std::string x(4096, 'x'), y(4096, 'y'), z(8192, 'z');
-  File first{File::SNAPSHOT, 1, 1, {1, 7}}, second{File::SMALL_LOG, 2, 2, term};
+  File first{File::SNAPSHOT, 1, 1, 7}, second{File::SMALL_LOG, 2, 2, term};
   auto one = f.put(first, 4096, 1, 0, sum(x), {{1, x}});
   auto two = f.put(second, 4096, 1, sum(x), sum(y), {{1, y}});
   auto three = f.put({File::SMALL_LOG, 3, 3, term}, 8192, 1, sum(y), sum(z), {{1, z}});
@@ -164,7 +164,7 @@ void chain(kj::WaitScope& wait) {
   check(reply && reply->through == 3 && reply->checksum == sum(z) && reply->pageSize == 8192,
       "missed published records of this term");
   auto later = pos;
-  ++later.term.number;
+  ++later.term;
   check(!f.verify({one, longLog}, later).wait(wait), "accepted a covering file from a different term");
   auto cut = fileName({File::CUT, 2, 2, later.term});
   check(!f.verify({one, two, cut}).wait(wait), "replayed behind a cut");
@@ -227,7 +227,7 @@ void applyPages(kj::WaitScope& wait) {
   earlier.through = 1;
   image = f.verify({snapshot}, earlier).wait(wait);
   check(image && image->through == 2 && image->checksum == both, "missed same-term snapshot coverage");
-  ++earlier.term.number;
+  ++earlier.term;
   check(!f.verify({snapshot}, earlier).wait(wait), "used a snapshot from another term as proof of publication");
 }
 }  // namespace

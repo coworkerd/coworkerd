@@ -58,7 +58,7 @@ struct WriterOpening {
   std::shared_ptr<std::atomic<bool>> pending = std::make_shared<std::atomic<bool>>(false);
 
   const Database& db() const { return image->history.database(); }
-  Term term() const { return {WRITE_GENERATION, winner.number}; }
+  Term term() const { return winner.number; }
   bool owns() const;
   WriterRoute route() const;
   void installImage(const std::filesystem::path& stack, const std::weak_ptr<const IdleClose>& idle,

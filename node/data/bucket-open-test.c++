@@ -16,9 +16,9 @@ using namespace coworkerd::data;
 
 const Object object{std::string(64, 'a'), std::string(64, 'b')};
 const Database root{object, 0}, facet{object, 4};
-const Term term{1, 8};
+const Term term{8};
 const Shard shard{object.namespaceId, shardOf(object.objectId, 4)};
-const File first{File::CUT, 1, 1, term}, linked{File::CUT, 9, 9, term, Term{1, 7}};
+const File first{File::CUT, 1, 1, term}, linked{File::CUT, 9, 9, term, Term{7}};
 const state::Bucket expected{9007199254740993ull, std::string(32, 'c')};
 const std::string body = R"({"format":9007199254740993})";
 
@@ -108,7 +108,7 @@ void listing(kj::WaitScope& wait) {
   BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, expected, {}, holder);
   auto prefix = databasePrefix(root);
   auto name = key(FileKey{root, first});
-  auto invalid = prefix + "cut-0000000000000001-00000001-0000000000000008-00000001-0000000000000007";
+  auto invalid = prefix + "cut-0000000000000001-00000008-00000007";
   store.page.objects = {{invalid}, {prefix + "future/file"}};
   store.page.nextToken = "next";
   auto empty = open.list(root, "").wait(wait);
@@ -200,8 +200,8 @@ void cuts(kj::WaitScope& wait) {
   BucketOpenStore<Store> open(store, local, facet, term, expected, {}, holder);
   FileKey cut{facet, linked};
   reject(open.createCutOnce(cut), wait);
-  for (File bad: {File{File::SMALL_LOG, 1, 1, term}, File{File::CUT, 1, 1, {1, 7}},
-                  File{File::CUT, 1, 1, term, Term{1, 7}}}) {
+  for (File bad: {File{File::SMALL_LOG, 1, 1, term}, File{File::CUT, 1, 1, 7},
+                  File{File::CUT, 1, 1, term, Term{7}}}) {
     local.rememberCut(bad);
     reject(open.createCutOnce({facet, bad}), wait);
   }
@@ -220,7 +220,7 @@ void cuts(kj::WaitScope& wait) {
   store.lost = false;
   reject(open.createCutOnce({facet, first}), wait);
   auto different = cut;
-  different.file.previousCut = Term{1, 6};
+  different.file.previousCut = Term{6};
   reject(open.createCutOnce(different), wait);
   for (uint status: {409u, 412u, 200u}) {
     store.status = status;
@@ -244,7 +244,7 @@ void authority(kj::WaitScope& wait) {
     reject(open.facetDeleted({facet, true}), wait);
     reject(open.createCutOnce({facet, first}), wait);
   };
-  local.current = {1, 9};
+  local.current = 9;
   exercise();
   expect(!store.lists && !store.probes && store.writes.empty(), "dispatched after lease loss");
   local.current = term;
@@ -261,7 +261,7 @@ void authority(kj::WaitScope& wait) {
   auto created = open.createCutOnce({facet, first});
   expect(!page.poll(wait) && !deleted.poll(wait) && !created.poll(wait), "accepted before store reply");
   expect(store.lists == 2 && store.probes == 2 && store.writes.size() == 2, "missing request");
-  local.current = {1, 9};
+  local.current = 9;
   gate.fulfiller->fulfill();
   reject(kj::mv(page), wait);
   reject(kj::mv(deleted), wait);
@@ -319,7 +319,7 @@ struct FacetObjects {
 // boundary must not reverse the decision during continuous ownership.
 // After loss, B's confirmed T4 write must instead survive A's return.
 void reacquire(kj::WaitScope& wait) {
-  constexpr Term t1{1, 1}, t2{1, 2}, t3{1, 3}, t4{1, 4}, t5{1, 5};
+  constexpr Term t1{1}, t2{2}, t3{3}, t4{4}, t5{5};
   for (bool continuous: {true, false}) {
     ShardOpenings holder(shard, 4, t3);
     FacetObjects store;
@@ -378,13 +378,13 @@ void reacquire(kj::WaitScope& wait) {
       c.rememberCut(cut.file);
       expect(reopened.createCutOnce(cut).wait(wait).created, "T5 cut did not follow T4");
       holder.answered(cut, t5);
-      holder.partnersChanged(t5, {1, 6});
-      holder.partnersChanged({1, 6}, {1, 7});
-      ShardOpenings tree(shard, 4, {1, 7});
-      tree.attachFacet(holder, facet, {1, 7});
+      holder.partnersChanged(t5, 6);
+      holder.partnersChanged(6, 7);
+      ShardOpenings tree(shard, 4, 7);
+      tree.attachFacet(holder, facet, 7);
       expect(tree.answeredCut(facet) == cut.file, "tree lost the stream's verified original cut");
-      expect(holder.cutAnswered(facet, t5) && holder.cutAnswered(facet, {1, 7}) &&
-          !holder.cutAnswered(facet, t4) && !holder.cutAnswered(facet, {1, 6}) &&
+      expect(holder.cutAnswered(facet, t5) && holder.cutAnswered(facet, 7) &&
+          !holder.cutAnswered(facet, t4) && !holder.cutAnswered(facet, 6) &&
           !holder.cutAnswered(root, t5), "trusted a different or pruned boundary");
       holder.release();
       holder.acquire(term);
@@ -406,10 +406,10 @@ void movingDirectory(kj::WaitScope& wait) {
         if (sends.empty()) {
           auto stop = walks == 1 || scenario == SAME ? 1u : walks == 2 ? 4u : 5u;
           objects.clear();
-          objects.emplace(key(FileKey{root, {File::SNAPSHOT, 1, stop, {1, 7}}}), "snapshot");
+          objects.emplace(key(FileKey{root, {File::SNAPSHOT, 1, stop, 7}}), "snapshot");
           if (walks <= 2) {
             auto later = walks == 1 ? 3u : 6u;
-            objects.emplace(key(FileKey{root, {File::SMALL_LOG, later, later, {1, 7}}}), "witness");
+            objects.emplace(key(FileKey{root, {File::SMALL_LOG, later, later, 7}}), "witness");
           }
         }
       } else if (walks == 2 && scenario == FAILED_PAGE) {
@@ -437,7 +437,7 @@ void movingDirectory(kj::WaitScope& wait) {
       expect(store.walks == 4 && store.sends == std::vector{key(FileKey{root, answer})} &&
           local.ack && local.sent == answer && result.plan.through == 5 &&
           result.objects.size() == 2 && result.plan.logs.empty() &&
-          result.plan.snapshot == File{File::SNAPSHOT, 1, 5, {1, 7}}, "served a partial or combined walk");
+          result.plan.snapshot == File{File::SNAPSHOT, 1, 5, 7}, "served a partial or combined walk");
     } else {
       auto error = kj::runCatchingExceptions([&] { (void)boundary.select(open).wait(wait); });
       expect(error != kj::none && !local.sent && !local.ack && store.sends.empty(),
@@ -510,7 +510,7 @@ void lostOpen(kj::WaitScope& wait) {
   expect(!local.ack && local.sent == first, "lost the first cut intent");
   expect(holder.pendingCut(root, term) == first, "lost shard intent");
   local.sent.reset();  // The local image and its adapter can be evicted.
-  store.objects.emplace(key(FileKey{root, {File::SMALL_LOG, 1, 1, {1, 7}}}), "late");
+  store.objects.emplace(key(FileKey{root, {File::SMALL_LOG, 1, 1, 7}}), "late");
   auto selected = worker.select(open).wait(wait);
   expect(selected.plan.through == 0 && selected.plan.cutChain == std::vector{first} &&
       local.ack && !holder.pendingCut(root, term) && store.sends == std::vector{path} && checks == 2,
@@ -521,7 +521,7 @@ void lostOpen(kj::WaitScope& wait) {
 }
 
 void outstandingCut(kj::WaitScope& wait) {
-  const Term next{1, 9}, later{1, 10};
+  const Term next{9}, later{10};
   const auto name = key(FileKey{facet, first});
   for (bool landed: {false, true}) {
     FacetObjects store;
@@ -548,10 +548,10 @@ void outstandingCut(kj::WaitScope& wait) {
     }
     expect(store.objects.contains(name) == landed && !local.ack && !holder.answeredCut(facet),
         "old grant answered after change");
-    store.objects.emplace(key(FileKey{facet, {File::SMALL_LOG, 1, 1, {1, 7}}}), "late");
+    store.objects.emplace(key(FileKey{facet, {File::SMALL_LOG, 1, 1, 7}}), "late");
     // This older request arrived after the original first-cut check.
     // A second decision would choose deletion in the missing-PUT case.
-    store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+    store.objects.emplace(key(FacetIntentKey{facet, 7}), body);
     Local evicted;
     evicted.current = later;
     BucketOpenStore retry(store, evicted, facet, later, expected, latest, holder);
@@ -564,7 +564,7 @@ void outstandingCut(kj::WaitScope& wait) {
     OpenBoundary current(facet, later, holder, evicted, marker);
     // No second PUT after a landed write. An unlanded write must
     // still retry despite a gap in the excluded suffix.
-    auto gap = key(FileKey{facet, {File::SMALL_LOG, 3, 3, {1, 7}}});
+    auto gap = key(FileKey{facet, {File::SMALL_LOG, 3, 3, 7}});
     store.objects.emplace(gap, "later");
     auto conflict = key(FileKey{facet, linked});
     store.objects.emplace(conflict, body);
@@ -579,7 +579,7 @@ void outstandingCut(kj::WaitScope& wait) {
     store.objects.clear();
     reject(current.select(retry), wait);
     holder.release();
-    local.current = evicted.current = {1, 11};
+    local.current = evicted.current = 11;
     holder.acquire(local.current);
     BucketOpenStore fresh(store, evicted, facet, evicted.current, expected, latest, holder);
     reject(fresh.createCutOnce({facet, first}), wait);
@@ -589,7 +589,7 @@ void outstandingCut(kj::WaitScope& wait) {
 
 void facetGate(kj::WaitScope& wait) {
   using Open = BucketOpenStore<FacetObjects>;
-  const Term oldTerm{1, 7}, nextTerm{1, 9};
+  const Term oldTerm{7}, nextTerm{9};
   const FacetIntentKey old{facet, oldTerm}, own{facet, term};
   const FacetKey mark{facet, true};
   Term highest = oldTerm;
@@ -624,7 +624,7 @@ void facetGate(kj::WaitScope& wait) {
     FacetObjects store;
     Local b, c;
     c.current = nextTerm;
-    Term earlier{1, 6};
+    Term earlier{6};
     ShardOpenings holder(shard, 4, term);
     store.objects.emplace(key(FacetIntentKey{facet, earlier}), body);
     auto gate = kj::newPromiseAndFulfiller<void>();
@@ -961,7 +961,7 @@ void clearSubtree(kj::WaitScope& wait) {
 // Rebuild the next owner's view from each durable prefix of a split
 // clear. Carry over only bucket contents, never handles, cuts or holds.
 void clearPrefixes(kj::WaitScope& wait) {
-  constexpr Term prior{1, 7};
+  constexpr Term prior{7};
   TreeObjects store;
   ShardOpenings holder(shard, 4, prior);
   TreeFixture first(store, holder, prior);
@@ -1091,7 +1091,7 @@ void markedIntermediate(kj::WaitScope& wait) {
   registerAt(6, 5, "leaf");
   Database gone{object, 3}, leaf{object, 4}, sibling{object, 6};
   store.objects.emplace(key(FacetKey{gone, true}), body);
-  store.objects.emplace(key(FacetIntentKey{leaf, {1, 7}}), body);
+  store.objects.emplace(key(FacetIntentKey{leaf, 7}), body);
   store.images = {4, 6};
   f.tree.clear(parent, []() -> kj::Promise<ClearResult> { return ClearResult::CONFIRMED; }).wait(wait);
   expect(store.objects.contains(key(FacetKey{leaf, true})) && !store.objects.contains(key(FacetKey{sibling, true})) &&
@@ -1141,7 +1141,7 @@ void changedPartners(kj::WaitScope& wait) {
   store.delay = key(FacetIntentKey{leaf->database, term});
   auto clear = f.tree.clear(root, []() -> kj::Promise<ClearResult> { return ClearResult::CONFIRMED; });
   expect(!clear.poll(wait) && !f.marked(child) && !f.marked(leaf), "mark overtook a pending request");
-  Term next{1, 9};
+  Term next{9};
   holder.partnersChanged(term, next);
   gate.fulfiller->fulfill();
   reject(kj::mv(clear), wait);
@@ -1163,7 +1163,7 @@ void coldCredit(kj::WaitScope& wait) {
   TreeFixture f(store, holder);
   f.growth.setDatabaseBytes(facet, 4096);
   f.growth.evictDatabase(facet);
-  store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+  store.objects.emplace(key(FacetIntentKey{facet, 7}), body);
   reject(f.tree.reclaim(facet), wait);
   expect(f.growth.localTenantBytes("tenant") == 4096 && f.settled.empty(), "request alone released a charge");
   Local slot;
@@ -1179,7 +1179,7 @@ void coldCredit(kj::WaitScope& wait) {
 }
 
 void successorSubtree(kj::WaitScope& wait) {
-  constexpr Term prior{1, 7};
+  constexpr Term prior{7};
   for (bool alreadyMarked: {false, true}) {
     TreeObjects store;
     ShardOpenings old(shard, 4, prior);
@@ -1217,7 +1217,7 @@ void successorSettlement(kj::WaitScope& wait) {
     TreeFixture f(store, holder);
     auto p = f.tree.root();
     store.objects.emplace(key(FacetKey{facet, false}), encodeFacet({0, "lost"}, expected.format));
-    store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+    store.objects.emplace(key(FacetIntentKey{facet, 7}), body);
     f.growth.loadVerifiedObject(object, {{0, 0}, {facet.number, 4096}});
     if (probe) store.lostProbe = key(FacetKey{facet, true});
     else f.failSettlement = true;
@@ -1242,7 +1242,7 @@ void failedSuccessorPin(kj::WaitScope& wait) {
   TreeFixture f(store, holder);
   auto p = f.tree.root();
   store.objects.emplace(key(FacetKey{facet, false}), encodeFacet({0, "old"}, expected.format));
-  store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+  store.objects.emplace(key(FacetIntentKey{facet, 7}), body);
   f.growth.setDatabaseBytes(facet, 4096);
   f.growth.evictDatabase(facet);
   Object neighbor{object.namespaceId, std::string(64, 'c')};
@@ -1345,7 +1345,7 @@ void leaseDuringLatest(kj::WaitScope& wait) {
 }
 
 void lateDelete(kj::WaitScope& wait) {
-  constexpr Term prior{1, 7};
+  constexpr Term prior{7};
   for (bool mark: {false, true}) {
     TreeObjects store;
     ShardOpenings old(shard, 4, prior);

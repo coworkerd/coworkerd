@@ -27,7 +27,7 @@ struct Delivery final: OwnerIO {
 
   uint64_t recordBytes(const CommitFrames& data) const override { return data.frames.size(); }
   bool openAndLeased(const TermRecord& record) const override {
-    return local.openAndLeased({WRITE_GENERATION, record.number});
+    return local.openAndLeased(record.number);
   }
   uint64_t monotonicMs() const override { return 1; }
   kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }

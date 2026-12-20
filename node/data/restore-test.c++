@@ -24,10 +24,10 @@ constexpr char onePageDigest[] = "76d85d51dae338869d37a7b775deeea03c8de855763bff
 
 void pageOrders() {
   const std::array<KeptFile, 4> files{{
-    {{File::SNAPSHOT, 1, 3, {1, 1}}, 100, 31, onePageDigest},
-    {{File::SMALL_LOG, 4, 5, {1, 1}}, 100, 51, onePageDigest},
-    {{File::CUT, 6, 6, {1, 2}}, 0, 0, {}},
-    {{File::MERGED_LOG, 6, 9, {1, 2}}, 200, 91, onePageDigest},
+    {{File::SNAPSHOT, 1, 3, 1}, 100, 31, onePageDigest},
+    {{File::SMALL_LOG, 4, 5, 1}, 100, 51, onePageDigest},
+    {{File::CUT, 6, 6, 2}, 0, 0, {}},
+    {{File::MERGED_LOG, 6, 9, 2}, 200, 91, onePageDigest},
   }};
   std::array order{0, 1, 2, 3};
   do {
@@ -330,11 +330,11 @@ struct Store final: RestoreSource {
   }
 };
 
-const ListedFile first{{File::SMALL_LOG, 1, 1, {1, 1}}, 1, 0};
-const ListedFile second{{File::SMALL_LOG, 2, 2, {1, 1}}, 2, 0};
-const ListedFile merge{{File::MERGED_LOG, 1, 2, {1, 1}}, 10, 0};
-const ListedFile older{{File::SNAPSHOT, 1, 3, {1, 2}}, 80, 0};
-const ListedFile newer{{File::SNAPSHOT, 1, 4, {1, 2}}, 150, 0};
+const ListedFile first{{File::SMALL_LOG, 1, 1, 1}, 1, 0};
+const ListedFile second{{File::SMALL_LOG, 2, 2, 1}, 2, 0};
+const ListedFile merge{{File::MERGED_LOG, 1, 2, 1}, 10, 0};
+const ListedFile older{{File::SNAPSHOT, 1, 3, 2}, 80, 0};
+const ListedFile newer{{File::SNAPSHOT, 1, 4, 2}, 150, 0};
 
 void retention(kj::WaitScope& wait) {
   auto visible = [&](uint64_t now, std::vector<ListedFile> covers) {
@@ -356,8 +356,8 @@ void retention(kj::WaitScope& wait) {
   // Even subtracting zero would leave this inside the period.
   check(!visible(99, {unknown, older}), "unknown cover age");
 
-  const ListedFile log{{File::SMALL_LOG, 1, 2, {1, 1}}, 1, 0};
-  const ListedFile partial{{File::MERGED_LOG, 1, 1, {1, 1}}, 10, 0};
+  const ListedFile log{{File::SMALL_LOG, 1, 2, 1}, 1, 0};
+  const ListedFile partial{{File::MERGED_LOG, 1, 1, 1}, 10, 0};
   Store overlap;
   for (int i = 0; i < 2; ++i) overlap.page({log, partial}, 110);
   const Bookmark end{database, 2, 2, onePageDigest};
@@ -416,9 +416,9 @@ void competingMerge(kj::WaitScope& wait) {
 void remergedEndpoint(kj::WaitScope& wait) {
   // Section 10 expires point 2. Section 5 still retains [1,2] in
   // the absence of a covering snapshot.
-  const ListedFile left{{File::MERGED_LOG, 1, 2, {1, 1}}, 1, 0};
-  const ListedFile right{{File::MERGED_LOG, 3, 4, {1, 1}}, 2, 0};
-  const ListedFile whole{{File::MERGED_LOG, 1, 4, {1, 1}}, 10, 0};
+  const ListedFile left{{File::MERGED_LOG, 1, 2, 1}, 1, 0};
+  const ListedFile right{{File::MERGED_LOG, 3, 4, 1}, 2, 0};
+  const ListedFile whole{{File::MERGED_LOG, 1, 4, 1}, 10, 0};
   const Bookmark two{database, 2, 2, onePageDigest};
   const Bookmark four{database, 4, 4, onePageDigest};
   for (uint64_t now : {109, 110}) {
@@ -437,10 +437,10 @@ void remergedEndpoint(kj::WaitScope& wait) {
 }
 
 void latePartnerLog(kj::WaitScope& wait) {
-  const ListedFile left{{File::MERGED_LOG, 1, 64, {1, 1}}, 10, 0};
-  ListedFile right{{File::MERGED_LOG, 65, 128, {1, 1}}, 20, 0};
-  const ListedFile single{{File::SMALL_LOG, 65, 65, {1, 1}}, 3, 0};
-  const ListedFile late{{File::SMALL_LOG, 64, 65, {1, 1}}, 121, 0};
+  const ListedFile left{{File::MERGED_LOG, 1, 64, 1}, 10, 0};
+  ListedFile right{{File::MERGED_LOG, 65, 128, 1}, 20, 0};
+  const ListedFile single{{File::SMALL_LOG, 65, 65, 1}, 3, 0};
+  const ListedFile late{{File::SMALL_LOG, 64, 65, 1}, 121, 0};
   auto lookup = [&](std::vector<ListedFile> small, uint64_t firstPage, uint64_t lastPage, bool available) {
     Store store;
     small.push_back(left);
@@ -467,7 +467,7 @@ void latePartnerLog(kj::WaitScope& wait) {
   lookup({split}, 110, 119, true);
 
   // A retained merge at 65 cannot reopen 65 once [65,128] reaches retention.
-  const ListedFile sameEnd{{File::MERGED_LOG, 1, 65, {1, 1}}, 15, 0};
+  const ListedFile sameEnd{{File::MERGED_LOG, 1, 65, 1}, 15, 0};
   lookup({split, sameEnd}, 109, 119, true);
   lookup({split, sameEnd}, 109, 120, false);
 
@@ -483,8 +483,8 @@ void latePartnerLog(kj::WaitScope& wait) {
 }
 
 void delayedFile(kj::WaitScope& wait) {
-  const ListedFile cut{{File::CUT, 129, 129, {1, 2}}, 8, 0};
-  const ListedFile all{{File::MERGED_LOG, 1, 128, {1, 2}}, 20, 0};
+  const ListedFile cut{{File::CUT, 129, 129, 2}, 8, 0};
+  const ListedFile all{{File::MERGED_LOG, 1, 128, 2}, 20, 0};
   auto lookup = [&](std::vector<ListedFile> files, uint64_t now, bool available) {
     Store store;
     for (int i = 0; i < 2; ++i) store.page(files, now);
@@ -499,28 +499,28 @@ void delayedFile(kj::WaitScope& wait) {
     check(latest && timed && latest->resolved == end && timed->resolved == end,
         "the covering merge still supplies its end");
   };
-  std::vector<ListedFile> before{cut, all, {{File::SMALL_LOG, 1, 3, {1, 1}}, 1, 0}};
-  for (uint64_t n = 4; n <= 65; ++n) before.push_back({{File::SMALL_LOG, n, n, {1, 1}}, 2, 0});
-  before.push_back({{File::SMALL_LOG, 66, 128, {1, 1}}, 3, 0});
+  std::vector<ListedFile> before{cut, all, {{File::SMALL_LOG, 1, 3, 1}, 1, 0}};
+  for (uint64_t n = 4; n <= 65; ++n) before.push_back({{File::SMALL_LOG, n, n, 1}, 2, 0});
+  before.push_back({{File::SMALL_LOG, 66, 128, 1}, 3, 0});
   lookup(before, 119, true);
   lookup(before, 120, false);
   lookup({cut, all}, 120, false);
   for (auto type : {File::SNAPSHOT, File::MERGED_LOG}) {
-    const ListedFile late{{type, 1, 65, {1, 1}}, 121, 0};
+    const ListedFile late{{type, 1, 65, 1}, 121, 0};
     lookup({cut, all, late}, 121, false);
     // At 65 the covering merge needs the prefix for replay, but its
     // start still expires 65. At 66 it no longer spans that point.
-    lookup({late, {{File::MERGED_LOG, 65, 128, {1, 1}}, 20, 0}}, 121, false);
-    lookup({late, {{File::MERGED_LOG, 66, 128, {1, 1}}, 20, 0}}, 121, true);
+    lookup({late, {{File::MERGED_LOG, 65, 128, 1}, 20, 0}}, 121, false);
+    lookup({late, {{File::MERGED_LOG, 66, 128, 1}, 20, 0}}, 121, true);
   }
 }
 
 void replayOnly(kj::WaitScope& wait) {
   // The small log still supplies position 1. Its end has aged out under
   // [2,4]. The merge [3,3] survives but cannot supply position 3 either.
-  const ListedFile bridge{{File::SMALL_LOG, 1, 2, {1, 1}}, 1, 0};
-  const ListedFile covering{{File::MERGED_LOG, 2, 4, {1, 1}}, 10, 0};
-  const ListedFile third{{File::MERGED_LOG, 3, 3, {1, 1}}, 5, 0};
+  const ListedFile bridge{{File::SMALL_LOG, 1, 2, 1}, 1, 0};
+  const ListedFile covering{{File::MERGED_LOG, 2, 4, 1}, 10, 0};
+  const ListedFile third{{File::MERGED_LOG, 3, 3, 1}, 5, 0};
   Store store;
   for (int i = 0; i < 2; ++i) store.page({bridge, covering, third}, 110);
   check(!store.lookup(wait, 20) && !store.lookup(wait, Bookmark{database, 2, 2, onePageDigest}),
@@ -536,7 +536,7 @@ void replayOnly(kj::WaitScope& wait) {
   // A covering merge that starts at 2 cannot supply position 1.
   // With no small logs, each of these files is the only possible prefix.
   for (auto type : {File::MERGED_LOG, File::SNAPSHOT}) {
-    const ListedFile prefix{{type, 1, 2, {1, 1}}, 111, 0};
+    const ListedFile prefix{{type, 1, 2, 1}, 111, 0};
     Store kept;
     for (int i = 0; i < 2; ++i) kept.page({prefix, covering}, 111);
     check(!kept.lookup(wait, 20) && !kept.lookup(wait, Bookmark{database, 2, 2, onePageDigest}),
@@ -547,8 +547,8 @@ void replayOnly(kj::WaitScope& wait) {
 
   // A whole-second listing date can precede the merge's modification
   // time within that second. The merge cannot retire the snapshot.
-  const ListedFile snapshot{{File::SNAPSHOT, 1, 2, {1, 1}}, 1, 0};
-  const ListedFile recent{{File::MERGED_LOG, 2, 4, {1, 1}}, 10050, 0};
+  const ListedFile snapshot{{File::SNAPSHOT, 1, 2, 1}, 1, 0};
+  const ListedFile recent{{File::MERGED_LOG, 2, 4, 1}, 10050, 0};
   Store uncertain;
   for (int i = 0; i < 2; ++i) uncertain.page({snapshot, recent}, 10000);
   check(!uncertain.lookup(wait, 20) && !uncertain.lookup(wait, Bookmark{database, 2, 2, onePageDigest}),
@@ -559,7 +559,7 @@ void replayOnly(kj::WaitScope& wait) {
       "an uncertain endpoint must preserve the snapshot for replay through 4");
 
   // Once [1] also expires the entire small log must disappear from replay.
-  const ListedFile prefix{{File::MERGED_LOG, 1, 1, {1, 1}}, 10, 0};
+  const ListedFile prefix{{File::MERGED_LOG, 1, 1, 1}, 10, 0};
   Store expired;
   for (int i = 0; i < 2; ++i) expired.page({bridge, prefix, covering, third}, 110);
   check(!expired.lookup(wait, inside), "a fully expired log cannot bridge a gap");
@@ -612,9 +612,9 @@ void requests(kj::WaitScope& wait) {
 // writes follow its cut, its merge follows the writes, and pruning can
 // remove either small file first after the merge has aged.
 void writerOrders(kj::WaitScope& wait) {
-  const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 3, 0};
-  const ListedFile fresh{{File::SMALL_LOG, 2, 2, {1, 2}}, 4, 0};
-  const ListedFile combined{{File::MERGED_LOG, 1, 3, {1, 2}}, 5, 0};
+  const ListedFile cut{{File::CUT, 2, 2, 2}, 3, 0};
+  const ListedFile fresh{{File::SMALL_LOG, 2, 2, 2}, 4, 0};
+  const ListedFile combined{{File::MERGED_LOG, 1, 3, 2}, 5, 0};
   enum Event { LATE, CUT, WRITE, MERGE, EXPIRE, PRUNE_FIRST, PRUNE_SECOND };
   std::array events{LATE, CUT, WRITE, MERGE, EXPIRE, PRUNE_FIRST, PRUNE_SECOND};
   size_t histories = 0;
@@ -659,7 +659,7 @@ void writerOrders(kj::WaitScope& wait) {
 }
 
 void timestampGap(kj::WaitScope& wait) {
-  const ListedFile third{{File::SMALL_LOG, 3, 3, {1, 1}}, 3, 0};
+  const ListedFile third{{File::SMALL_LOG, 3, 3, 1}, 3, 0};
   Store store;
   for (int i = 0; i < 2; ++i) store.page({first, second, third}, 31);
   store.metadata.at(fileName(second.file)).unixMs = 30;
@@ -674,8 +674,8 @@ void timestampGap(kj::WaitScope& wait) {
   // Reduced history omitting T1's cut and the link to it. T2 cuts at 3
   // and supplies the third log. Change only the snapshot's term. A delayed
   // T1 snapshot cannot bridge the filtered second log.
-  const ListedFile cut{{File::CUT, 3, 3, {1, 2}}, 4, 0};
-  const ListedFile last{{File::SMALL_LOG, 3, 3, {1, 2}}, 5, 0};
+  const ListedFile cut{{File::CUT, 3, 3, 2}, 4, 0};
+  const ListedFile last{{File::SMALL_LOG, 3, 3, 2}, 5, 0};
   const Bookmark expected{database, 3, 3, onePageDigest};
   for (bool eligible : {true, false}) {
     const ListedFile snapshot{{File::SNAPSHOT, 1, 3, eligible ? last.file.term : first.file.term}, 6, 0};
@@ -711,8 +711,8 @@ const Bookmark changed{database, 3, aggregate,
 void checkLateLog(kj::WaitScope& wait, const ListedFile& current, uint64_t date, uint64_t period) {
   // T1's delayed log arrives after T2's cut is pruned. Commit 3 leaves
   // the exchanged pages alone, so the aggregate alone cannot distinguish them.
-  const ListedFile late{{File::SMALL_LOG, 1, 2, {1, 1}}, 10060, 0};
-  const ListedFile third{{File::SMALL_LOG, 3, 3, {1, 2}}, 10070, 0};
+  const ListedFile late{{File::SMALL_LOG, 1, 2, 1}, 10060, 0};
+  const ListedFile third{{File::SMALL_LOG, 3, 3, 2}, 10070, 0};
   Store store;
   for (int i = 0; i < 2; ++i) store.page({late, current, third}, date);
   store.metadata.at(fileName(late.file)) = {10, 0, aggregate};
@@ -729,14 +729,14 @@ void checkLateLog(kj::WaitScope& wait, const ListedFile& current, uint64_t date,
 }
 
 void lateUnconfirmedLog(kj::WaitScope& wait) {
-  const File snapshot{File::SNAPSHOT, 1, 2, {1, 2}};
+  const File snapshot{File::SNAPSHOT, 1, 2, 2};
   for (uint64_t period : {0, 100}) checkLateLog(wait, {snapshot, 10050, 0}, 10000, period);
 
   // Sections 8 and 12. T2's first completion is uncertain. After an
   // unknown upload and an absent object, the retry creates the snapshot.
   // Model the store's create-only rule for a delayed competing completion.
-  const File cut{File::CUT, 1, 1, {1, 2}};
-  const File covered{File::SMALL_LOG, 1, 2, {1, 2}};
+  const File cut{File::CUT, 1, 1, 2};
+  const File covered{File::SMALL_LOG, 1, 2, 2};
   std::map<std::string, ListedFile> directory;
   auto create = [&](File file, uint64_t modified) {
     directory.try_emplace(fileName(file), ListedFile{file, modified, 0});
@@ -754,10 +754,10 @@ void lateUnconfirmedLog(kj::WaitScope& wait) {
 }
 
 void imageIdentity(kj::WaitScope& wait) {
-  const ListedFile t1{{File::SNAPSHOT, 1, 3, {1, 1}}, 1, 0};
-  const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 10, 0};
-  const ListedFile t2{{File::SNAPSHOT, 1, 3, {1, 2}}, 20, 0};
-  const ListedFile tail{{File::SMALL_LOG, 3, 3, {1, 2}}, 130, 0};
+  const ListedFile t1{{File::SNAPSHOT, 1, 3, 1}, 1, 0};
+  const ListedFile cut{{File::CUT, 2, 2, 2}, 10, 0};
+  const ListedFile t2{{File::SNAPSHOT, 1, 3, 2}, 20, 0};
+  const ListedFile tail{{File::SMALL_LOG, 3, 3, 2}, 130, 0};
   auto listing = [&](Store& source, std::vector<ListedFile> files, uint64_t now) {
     source.pages.clear();
     source.images = {{{t1.file}, "HAB"}, {{t2.file}, "HBA"}, {{merge.file, tail.file}, "HBA"}};
@@ -839,8 +839,8 @@ void imagePages() {
 void snapshotTie(kj::WaitScope& wait) {
   // T1's upload completes after T2 cut at 2, replaced the history
   // through 3, published its snapshot and pruned the covered cut.
-  const ListedFile late{{File::SNAPSHOT, 1, 3, {1, 1}}, 121, 0};
-  const ListedFile current{{File::SNAPSHOT, 1, 3, {1, 2}}, 20, 0};
+  const ListedFile late{{File::SNAPSHOT, 1, 3, 1}, 121, 0};
+  const ListedFile current{{File::SNAPSHOT, 1, 3, 2}, 20, 0};
   const Bookmark oldPoint{database, 3, 13, onePageDigest}, winner{database, 3, 23, onePageDigest};
   Store store;
   for (int i = 0; i < 2; ++i) {
@@ -884,8 +884,8 @@ void snapshotTie(kj::WaitScope& wait) {
   Store split;
   std::vector<ListedFile> page;
   for (uint64_t n = 1; n <= restore_detail::PAGE_SIZE; ++n)
-    page.push_back({{File::SNAPSHOT, 1, 3, {1, n}}, 121, 0});
-  const ListedFile last{{File::SNAPSHOT, 1, 3, {2, 1}}, 20, 0};
+    page.push_back({{File::SNAPSHOT, 1, 3, n}, 121, 0});
+  const ListedFile last{{File::SNAPSHOT, 1, 3, uint64_t{UINT32_MAX} + 1}, 20, 0};
   for (int i = 0; i < 2; ++i) {
     split.page(page, 121, "next");
     split.page({last}, 121);
@@ -903,7 +903,7 @@ void snapshotTie(kj::WaitScope& wait) {
 }
 
 void boundaries(kj::WaitScope& wait) {
-  const ListedFile fence{{File::SNAPSHOT, 1, 1, {1, 2}}, 3, 0};
+  const ListedFile fence{{File::SNAPSHOT, 1, 1, 2}, 3, 0};
   Store store;
   for (int i = 0; i < 2; ++i) store.page({first, second, fence}, 10);
   store.metadata[fileName(fence.file)].unixMs = 30;
@@ -912,7 +912,7 @@ void boundaries(kj::WaitScope& wait) {
   check(!store.lookup(wait, Bookmark{database, 2, 2, onePageDigest}), "bookmark on the excluded branch");
 
   Store overlap;
-  const ListedFile tail{{File::MERGED_LOG, 2, 4, {1, 2}}, 100, 0};
+  const ListedFile tail{{File::MERGED_LOG, 2, 4, 2}, 100, 0};
   for (int i = 0; i < 2; ++i) overlap.page({older, tail}, 105);
   overlap.metadata.at(fileName(tail.file)).preChecksum = 999;
   auto joined = overlap.lookup(wait, 40);
@@ -922,7 +922,7 @@ void boundaries(kj::WaitScope& wait) {
   // An exact join wins a term and end tie at either level. A failed
   // pre-check ends the lookup even though the overlap remains usable.
   for (auto kind : {File::SMALL_LOG, File::MERGED_LOG}) {
-    const ListedFile exactTail{{kind, 4, 4, {1, 2}}, 101, 0};
+    const ListedFile exactTail{{kind, 4, 4, 2}, 101, 0};
     Store tied;
     for (int i = 0; i < 2; ++i) tied.page({older, tail, exactTail}, 105);
     const Bookmark four{database, 4, 4, onePageDigest};
@@ -1042,24 +1042,24 @@ void largeHistory(kj::WaitScope& wait) {
     bool interrupted = history == INTERRUPTED;
     Store store;
     const uint64_t last = interrupted ? 131072 : 65536;
-    const ListedFile snapshot{{File::SNAPSHOT, 1, last, {1, 1}}, 10, 0};
+    const ListedFile snapshot{{File::SNAPSHOT, 1, last, 1}, 10, 0};
     // The page split changes between complete scans, including the
     // final snapshot. Interrupted cleanup removed every even log.
     for (size_t width : {997, 1000}) {
       // Together these two victims span all 65,536 merges plus a
       // snapshot. Each alone needs just one merge and the snapshot.
       if (history == DISTANT) {
-        const ListedFile far{{File::SMALL_LOG, last, last, {1, 1}}, 1, 0};
+        const ListedFile far{{File::SMALL_LOG, last, last, 1}, 1, 0};
         store.page({first, far}, 120, "merges");
       } else if (history == WIDE) {
         // One late file alone needs more than a batch of replacements.
-        const ListedFile late{{File::SMALL_LOG, 1, last, {1, 1}}, 119, 0};
+        const ListedFile late{{File::SMALL_LOG, 1, last, 1}, 119, 0};
         store.page({late}, 120, "merges");
       }
       std::vector<ListedFile> page;
       for (uint64_t pos = 1; pos <= last; pos += interrupted ? 2 : 1) {
         auto kind = interrupted ? File::SMALL_LOG : File::MERGED_LOG;
-        page.push_back({{kind, pos, pos, {1, 1}}, 1, 0});
+        page.push_back({{kind, pos, pos, 1}, 1, 0});
         if (page.size() == width) {
           store.page(page, 120, std::to_string(pos));
           page.clear();
@@ -1138,7 +1138,7 @@ void narrowQuery(kj::WaitScope& wait) {
 }
 
 void sameEndSnapshot(kj::WaitScope& wait) {
-  const ListedFile snapshot{{File::SNAPSHOT, 1, 2, {1, 1}}, 10, 0};
+  const ListedFile snapshot{{File::SNAPSHOT, 1, 2, 1}, 10, 0};
   Store store;
   for (int i = 0; i < 2; ++i) store.page({first, second, merge, snapshot}, 110);
   Bookmark exact{database, 2, 2, onePageDigest};
@@ -1169,8 +1169,8 @@ struct SliceRules {
 };
 
 void splitProof(kj::WaitScope& wait) {
-  const ListedFile late{{File::SMALL_LOG, 1, 4, {1, 1}}, 109, 0};
-  const ListedFile tail{{File::MERGED_LOG, 4, 5, {1, 1}}, 10, 0};
+  const ListedFile late{{File::SMALL_LOG, 1, 4, 1}, 109, 0};
+  const ListedFile tail{{File::MERGED_LOG, 4, 5, 1}, 10, 0};
   SliceRules rules;
   auto lookup = [&](Store& store, int64_t time) {
     rules.positions.clear();
@@ -1219,7 +1219,7 @@ void scans(kj::WaitScope& wait) {
   clock.page({merge}, 110);
   check(!clock.lookup(wait, 10), "use the replacement clock from the second complete scan");
 
-  const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 3, 0};
+  const ListedFile cut{{File::CUT, 2, 2, 2}, 3, 0};
   Store store;
   store.page({first}, 10, "a");
   store.page({second}, 11);

@@ -12,8 +12,8 @@ const fields = {
   sequence: counter, revision: counter, epoch: counter,
   shard: decimal, time: decimal, pid: decimal, round: decimal,
   key: '[0-9a-f]{16}', writer: '[0-9a-f]{16}', namespace: '[0-9a-f]{64}',
-  hash: '[0-9a-f]{64}', object: '[0-9a-f]{64}', generation: '[0-9a-f]{8}', db: '[0-9a-f]{8}',
-  term: '[0-9a-f]{16}', start: '[0-9a-f]{16}', end: '[0-9a-f]{16}', commit: '[0-9a-f]{16}', due: '[0-9a-f]{16}',
+  hash: '[0-9a-f]{64}', object: '[0-9a-f]{64}', db: '[0-9a-f]{8}',
+  term: '[0-9a-f]{8}', start: '[0-9a-f]{16}', end: '[0-9a-f]{16}', commit: '[0-9a-f]{16}', due: '[0-9a-f]{16}',
 };
 
 function compile(pattern) {

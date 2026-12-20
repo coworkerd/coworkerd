@@ -119,7 +119,7 @@ struct Handover {
         const auto& db = stream.database;
         KJ_REQUIRE(db.object.namespaceId == old.shard.namespaceId &&
             shardOf(db.object.objectId, shardCount) == old.shard.number &&
-            stream.term.generation == WRITE_GENERATION && stream.term.number == old.number &&
+            validTerm(stream.term) && stream.term == old.number &&
             stream.through, "unrelated handover stream");
         KJ_REQUIRE(!previous || std::tie(db.object.objectId, db.number) <
             std::tie(previous->object.objectId, previous->number), "unordered handover index");

@@ -72,7 +72,7 @@ void coldRestart(kj::WaitScope& wait) {
     if (phase < 3) h.current = first;
     if (phase >= 2) {
       // The partner page has been marked before it can count as an answer.
-      due = AlarmHint{shard, root.object.objectId, {WRITE_GENERATION, second.number}, 0, 0};
+      due = AlarmHint{shard, root.object.objectId, second.number, 0, 0};
       partners.clear();
     }
     if (phase == 4) h.locators.insert(key(next));
@@ -206,7 +206,7 @@ void afterSweep(kj::WaitScope& wait) {
 using coworkerd::ObjectListingPage;
 using Registration = coworkerd::state::NamespaceRegistration;
 const Registration registration{shard.namespaceId, "blue", Registration::CLASS, 1024, 30};
-const Term acquired{WRITE_GENERATION, second.number};
+const Term acquired{second.number};
 const Object sibling{shard.namespaceId, "0000000000000403" + std::string(48, 'b')};
 const ColdWake wake{root.object, shard.number, acquired, "blue", 0};
 
@@ -318,7 +318,7 @@ struct ColdCase {
   ColdAlarms::Schedule scheduler() {
     return [this](const auto& ns, const auto& id, uint32_t index, uint64_t epoch,
         const auto& tenant, uint64_t at) {
-      scheduled.push_back({{ns, id}, index, {WRITE_GENERATION, epoch}, tenant, at});
+      scheduled.push_back({{ns, id}, index, epoch, tenant, at});
     };
   }
 
@@ -355,7 +355,7 @@ void coldSchedule(kj::WaitScope& wait) {
   recovery.follow(termLocator(first)).wait(wait);
   expect(selected, "missed previous owner at restart");
   ColdStore bucket;
-  auto older = AlarmHint{shard, root.object.objectId, {1, 1}, 7, 90};
+  auto older = AlarmHint{shard, root.object.objectId, 1, 7, 90};
   bucket.names.insert(key(older));
   markDue(bucket, shard, acquired, {root, {sibling, 1}}, registration.shards, [] { return true; }).wait(wait);
   h.current = second;
@@ -364,8 +364,8 @@ void coldSchedule(kj::WaitScope& wait) {
 
   ColdCase f;
   f.store.names = bucket.names;
-  f.store.names.insert(key(AlarmHint{shard, sibling.objectId, {1, 1}, 9, 120}));
-  f.store.names.insert(key(AlarmHint{shard, std::string(64, '0'), {1, 1}, 1, 0}));
+  f.store.names.insert(key(AlarmHint{shard, sibling.objectId, 1, 9, 120}));
+  f.store.names.insert(key(AlarmHint{shard, std::string(64, '0'), 1, 1, 0}));
   // Deliberately unrecognized. The scanner must skip future key types.
   f.store.names.insert(alarmsPrefix(shard) + "unknown");
   const auto before = f.store.names;
@@ -430,8 +430,8 @@ void coldBinding(kj::WaitScope& wait) {
       case 1: reg.namespaceId = std::string(64, 'b'); break;
       case 2: reg.tenantId.clear(); break;
       case 3: reg.shards = shard.number; break;
-      case 4: ++term.generation; break;
-      case 5: term.number = 0; break;
+      case 4: term = uint64_t{UINT32_MAX} + 1; break;
+      case 5: term = 0; break;
     }
     rejects([&] { ColdAlarms other(f.store, reg, shard, term); }, "accepted invalid OPEN");
   }
@@ -439,8 +439,8 @@ void coldBinding(kj::WaitScope& wait) {
     auto other = wake;
     switch (i) {
       case 0: ++other.shard; break;
-      case 1: --other.term.number; break;
-      case 2: ++other.term.generation; break;
+      case 1: --other.term; break;
+      case 2: other.term = uint64_t{UINT32_MAX} + 1; break;
       case 3: other.tenant = "red"; break;
       case 4: other.object.namespaceId = std::string(64, 'b'); break;
       case 5: other.object.objectId = std::string(64, '0'); break;

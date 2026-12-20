@@ -18,8 +18,7 @@ struct Sender {
 struct ShardTerm {
   namespaceId @0 :Text;
   shard @1 :UInt32;
-  generation @2 :UInt32;
-  term @3 :UInt64;
+  term @2 :UInt64;
 }
 
 # Relative to the namespace of the enclosing shard.

@@ -19,7 +19,7 @@ using Registration = state::NamespaceRegistration;
 const std::string id(64, 'd'), other(64, 'a');
 const data::Object object{id, std::string(64, 'e')};
 const data::Shard shard{id, data::shardOf(object.objectId, 1024)};
-const data::Term term{1, 3};
+const data::Term term{3};
 bool yes() { return true; }
 
 kj::Promise<OwnerLookup> adopt(NamespaceDispatch& dispatch, data::Shard shard, data::Term term,
@@ -262,8 +262,8 @@ void admissions(kj::WaitScope& wait) {
   check(!d.socket(adopted, shard, term, object, "red", pin), "foreign socket tenant");
   check(!d.alarm(adopted, shard, term, {other, object.objectId}, "blue") &&
       !d.alarm(adopted, shard, term, {id, "bad"}, "blue"), "wrong object identity");
-  check(!d.alarm(adopted, shard, {2, 3}, object, "blue") && !d.alarm(adopted, shard, {1, 2}, object, "blue"),
-      "wrong generation or term");
+  check(!d.alarm(adopted, shard, 4, object, "blue") && !d.alarm(adopted, shard, 2, object, "blue"),
+      "wrong term");
   for (auto member : {&decltype(target)::tenant, &decltype(target)::workerId, &decltype(target)::className,
                       &decltype(target)::database, &decltype(target)::status}) {
     auto wrong = target;
@@ -282,7 +282,7 @@ void admissions(kj::WaitScope& wait) {
   check(data::resolveAlarmTenant(d, id).wait(wait) == "blue" &&
       d.alarm(owner(d.resolve(id).wait(wait)), shard, term, object, "blue") && f.reader.records.calls == reads,
       "pinned ownership continues during bucket outage");
-  check(error(adopt(d, shard, {2, 1}, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE),
+  check(error(adopt(d, shard, 101, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE),
       "a pin cannot authorize a new term during outage");
   f.reader.unavailable = false;
   auto wrongTenant = view();
@@ -330,7 +330,7 @@ void ownership(kj::WaitScope& wait) {
     owner(adopt(d, wrong, term, yes).wait(wait));
     check(catalog.pins == 1 && !d.alarm(first, wrong, term, object, "blue"), "wrong but also held shard");
     check(!first.owns({id, 1024}) && !first.owns({other, 0}), "invalid shard");
-    data::Term replacement{2, 1};
+    data::Term replacement{101};
     owner(adopt(d, shard, replacement, yes).wait(wait));
     check(error(adopt(d, shard, term, yes).wait(wait), LookupError::NOT_FOUND), "late earlier grant");
     d.release(shard, term);
@@ -354,7 +354,7 @@ void grantLifetime(kj::WaitScope& wait) {
   NamespaceDispatch dispatch(reader, catalog, registry);
   check(kj::runCatchingExceptions([&] { NamespaceDispatch duplicate(reader, catalog, registry); }) != kj::none,
       "second holder replaced the observer");
-  for (auto proof: {NamespaceDispatch::Proof{}, foreign.begin(shard, term), registry.begin(shard, {1, 4}),
+  for (auto proof: {NamespaceDispatch::Proof{}, foreign.begin(shard, term), registry.begin(shard, 4),
            registry.begin({other, shard.number}, term)}) {
     check(error(dispatch.adopt(shard, term, proof, yes).wait(wait), LookupError::NOT_FOUND) && !catalog.pins,
         "missing or unrelated proof granted ownership");
@@ -371,12 +371,12 @@ void grantLifetime(kj::WaitScope& wait) {
   for (uint64_t i = 1; i <= 1024; ++i) {
     auto name = std::to_string(i);
     data::Shard next{name, 0};
-    auto temporary = registry.begin(next, {1, i});
-    registry.revokeTerm(next, {1, i});
-    auto released = registry.begin(shard, {2, i});
-    registry.revokeTerm(shard, {2, i});
+    auto temporary = registry.begin(next, i);
+    registry.revokeTerm(next, i);
+    auto released = registry.begin(shard, 100 + i);
+    registry.revokeTerm(shard, 100 + i);
     dispatch.noticeDeletion(name);
-    check(!registry.valid(temporary, next, {1, i}) && !registry.valid(released, shard, {2, i}) &&
+    check(!registry.valid(temporary, next, i) && !registry.valid(released, shard, 100 + i) &&
         registry.tracked() == 2, "unbounded registry");
   }
   auto fresh = dispatch.beginGrant(shard, term);
@@ -385,7 +385,7 @@ void grantLifetime(kj::WaitScope& wait) {
       error(dispatch.adopt(shard, term, late, yes).wait(wait), LookupError::NOT_FOUND) &&
       registry.valid(fresh, shard, term) && !catalog.pins, "retired grant returned on an unconditional callback");
   late.reset();
-  check(registry.valid(fresh, shard, term), "old proof erased the new generation");
+  check(registry.valid(fresh, shard, term), "old proof erased the new term");
   dispatch.noticeDeletion(id);
   check(!registry.valid(fresh, shard, term), "deletion left a candidate eligible");
   fresh.reset();
@@ -470,7 +470,7 @@ void database(kj::WaitScope& wait) {
   check(!f.catalog.pins, "last release unpins the namespace");
   db.status = "restoring";
   db.restore.emplace();
-  check(error(adopt(d, dbShard, {1, 4}, yes).wait(wait), LookupError::NOT_FOUND) && !f.catalog.pins,
+  check(error(adopt(d, dbShard, 4, yes).wait(wait), LookupError::NOT_FOUND) && !f.catalog.pins,
       "inactive restore cannot take over");
   db.status = "active";
   check(error(d.resolve(id).wait(wait), LookupError::NOT_FOUND), "pending restore intent cannot execute");
@@ -523,8 +523,8 @@ void acquisition(kj::WaitScope& wait) {
   auto& grant = local.dispatch;
   check(error(adopt(grant, shard, term, [] { return false; }).wait(wait), LookupError::NOT_FOUND),
       "lease expired at local grant");
-  check(error(adopt(grant, shard, {0, 3}, yes).wait(wait), LookupError::NOT_FOUND) &&
-      error(adopt(grant, shard, {1, 0}, yes).wait(wait), LookupError::NOT_FOUND), "invalid term");
+  check(error(adopt(grant, shard, 0, yes).wait(wait), LookupError::NOT_FOUND) &&
+      error(adopt(grant, shard, 0, yes).wait(wait), LookupError::NOT_FOUND), "invalid term");
   adopt(grant, shard, term, [&] {
     grant.noticeDeletion(id);
     return true;

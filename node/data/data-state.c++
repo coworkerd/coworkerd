@@ -22,8 +22,8 @@ const char* blockerName(PartnerBlocker blocker) {
 void beginRow(std::ostringstream& out, const OpenDataState& entry) {
   if (out.tellp() > 0) out << ',';
   out << "{\"namespaceId\":" << json::quote(entry.shard.namespaceId)
-      << ",\"shard\":" << entry.shard.number << ",\"generation\":" << entry.term.generation
-      << ",\"openTerm\":\"" << entry.term.number << "\"";
+      << ",\"shard\":" << entry.shard.number
+      << ",\"openTerm\":\"" << entry.term << "\"";
 }
 }  // namespace
 
@@ -56,8 +56,8 @@ std::string dataStateJson(std::span<const OpenDataState> open,
   std::ostringstream shortfalls, pending, result;
   for (const auto& entry: open) {
     if (const auto& gap = entry.shortfall) {
-      KJ_REQUIRE(gap->shard == entry.shard && entry.term.generation == WRITE_GENERATION &&
-          gap->openTerm == entry.term.number && gap->recorded < gap->defaultPartners,
+      KJ_REQUIRE(gap->shard == entry.shard && validTerm(entry.term) &&
+          gap->openTerm == entry.term && gap->recorded < gap->defaultPartners,
           "partner shortfall from another OPEN");
       beginRow(shortfalls, entry);
       shortfalls << ",\"recordedPartners\":" << gap->recorded

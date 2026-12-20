@@ -23,7 +23,7 @@
 // docs/durable-data-format.md §§2, 4.1, 6.3 steps 5–6, 11. The database decides
 // whether an alarm fires. A stale hint can only cause an extra wake-up.
 // Resolve cold tenants by registration (docs/bucket-format.md §§7.2, 9).
-// Maintain an alarm-wake/by-owner/ locator for each shard with hints.
+// Maintain an alarm-wake/ locator for each shard with hints.
 // Its successor can discover work without a request. A locator never
 // grants ownership. Check the term before publishing or dispatching.
 namespace coworkerd::catalog { class NamespaceDispatch; }
@@ -299,7 +299,7 @@ struct TermOwner {
   bool operator==(const TermOwner&) const = default;
 };
 
-// Owner-keyed shard alarm locators (alarm-wake/by-owner/..., §11).
+// Owner-keyed shard alarm locators (alarm-wake/..., §11).
 // Locators are clues for discovering a lost or released owner's shards when
 // no request arrives; discovery alone never confers ownership.
 class LocatorStore {
@@ -312,7 +312,7 @@ public:
   virtual kj::Promise<void> removeLocator(AlarmLocator) = 0;
 };
 
-// Uses only List and Write permissions on alarm-wake/by-owner/* (never GET/HEAD),
+// Uses only List and Write permissions on alarm-wake/* (never GET/HEAD),
 // with single-attempt PUT, continuation-following exact-key listing confirmation,
 // and a required non-empty `leaseValid` check before every mutation.
 std::unique_ptr<LocatorStore> makeLocatorStore(ObjectStore&, std::function<bool()> leaseValid);
@@ -328,7 +328,7 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore&,
     std::function<bool(const std::string& nodeId, uint64_t memberEpoch)> shouldScanOwner,
     std::function<void(AlarmLocator)> scheduleTakeover);
 
-// Incrementally scans lost or released owners under alarm-wake/by-owner/
+// Incrementally scans lost or released owners under alarm-wake/
 // (skipping healthy live owners via delimiter listing) and synchronously hands
 // each candidate to `scheduleTakeover` WITHOUT awaiting takeover completion,
 // so a takeover waiting on a missing partner for tenant A (§6.3) never blocks

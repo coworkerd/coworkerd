@@ -6,7 +6,7 @@ import { checkCommits, checkDelete, checkRows, ownerFiles, replayOwner } from '.
 import { checksum } from './restart-replay.mjs';
 
 const db = { namespaceId: 'test', objectId: 'ledger', number: 0 };
-const term = { generation: 1, term: '9' };
+const term = { term: '9' };
 const base = { key: 'base', parsed: { ...db, ...term, kind: 'snapshot', first: '1', last: '1' },
   bytes: readFileSync(new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url)) };
 const tail = { key: 'tail', parsed: { ...db, ...term, kind: 'small-log', first: '2', last: '3' },

@@ -8,15 +8,7 @@
 namespace coworkerd::data {
 
 OwnerFiles::OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uint32_t shard)
-    : directory(parent), db(std::move(db)), epoch(epoch), shard(shard), journal(directory, this->db, epoch) {
-  KJ_REQUIRE(epoch.generation == WRITE_GENERATION && epoch.number);
-}
-
-static std::string ownerStem(const Database& db, Term epoch) {
-  auto name = databasePrefix(db);
-  std::replace(name.begin(), name.end(), '/', '-');
-  return name + std::to_string(epoch.generation) + "-" + std::to_string(epoch.number);
-}
+    : directory(parent), db(std::move(db)), epoch(epoch), shard(shard), journal(directory, this->db, epoch) {}
 
 kj::Path OwnerFiles::path(uint64_t number) const {
   KJ_REQUIRE(number, "missing owner position");
@@ -38,7 +30,7 @@ void OwnerFiles::prepare(const state::NamespaceRegistration& space, const File& 
   journal.reopen(space, {db, cut}, verified);
   // Consume the empty-term proof before any commit can be admitted.
   // A delayed OPEN retry must never recreate it.
-  auto name = roster({db.object.namespaceId, shard}, epoch.number);
+  auto name = roster({db.object.namespaceId, shard}, epoch);
   KJ_IF_SOME(file, directory.tryOpenFile(name)) {
     auto body = file->readAllBytes();
     KJ_REQUIRE(body.size() > 1 && (body[0] == '0' || body[0] == '1'), "damaged owner roster");
