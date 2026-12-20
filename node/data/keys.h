@@ -1,6 +1,5 @@
 #pragma once
 
-#include <compare>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -29,16 +28,14 @@ struct Database {
   bool operator==(const Database&) const = default;
 };
 
-// Use this generation for new 0.7 writes. Preserve the full term when
-// formatting a supplied name, including later generations in listings.
-inline constexpr uint32_t WRITE_GENERATION = 1;
 uint32_t shardOf(std::string_view objectId, uint32_t shardCount);
 
-struct Term {
-  uint32_t generation;
-  uint64_t number;
-  auto operator<=>(const Term&) const = default;  // generation first
-};
+// Keep the input wide so the naming boundary rejects overflow before narrowing.
+using Term = uint64_t;
+constexpr bool validTerm(Term term) { return term > 0 && term <= UINT32_MAX; }
+std::string termDigits(Term);
+std::optional<Term> parseTermDigits(std::string_view);
+std::string ownerStem(const Database&, Term);
 
 struct TermKey {
   enum Kind { TERM, END };
@@ -89,7 +86,7 @@ struct File {
   Kind kind;
   uint64_t start, end;
   Term term;
-  std::optional<Term> previousCut = std::nullopt;  // CUT only, absent encodes the zero pair
+  std::optional<Term> previousCut = std::nullopt;  // CUT only, absent encodes eight zeros
   bool operator==(const File&) const = default;
 };
 
@@ -106,6 +103,7 @@ std::optional<Shard> parseShardPrefix(std::string_view prefix);
 std::string termsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard, std::string_view objectId);
+constexpr bool validMemberEpoch(uint64_t epoch) { return epoch && epoch <= 9999999999ull; }
 std::string alarmWakePrefix();
 std::string alarmWakePrefix(const std::string& nodeId);
 std::optional<std::string> parseAlarmOwnerPrefix(std::string_view);

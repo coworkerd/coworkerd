@@ -51,7 +51,7 @@ struct History final: RestoreSource {
   File file;
   unsigned scans = 0;
 
-  explicit History(Request& r): r(r), file{File::SMALL_LOG, 1, r.image.through, {1, 1}} {}
+  explicit History(Request& r): r(r), file{File::SMALL_LOG, 1, r.image.through, 1} {}
   struct Buffer final: Scratch {
     std::vector<Page> pages;
     kj::Promise<void> append(Page p) override {
@@ -258,7 +258,7 @@ struct Destination {
     }
     if (!head.firstFileMs && u.next.firstFileMs) {
       if (head.ownerEpoch != ownerEpoch || u.next.firstTerm != current) return false;
-      KJ_REQUIRE(!file && current.number);
+      KJ_REQUIRE(!file && current);
       file = FileKey{r.reservation.target, {File::SNAPSHOT, 1, u.next.image->through, current}};
       r.written = u.next.firstFileMs;
       ++uploads;
@@ -330,7 +330,7 @@ struct Destination {
       d.settle();
       if (!d.reserved() || d.head != expected || d.head.firstFileMs) co_return nullptr;
       d.head.ownerEpoch = d.ownerEpoch;
-      d.current = {WRITE_GENERATION, 100 + ++d.acquisitions};
+      d.current = 100 + ++d.acquisitions;
       auto head = d.head;
       auto term = d.current;
       if (d.corrupt) d.corrupt(head, term);
@@ -484,7 +484,7 @@ void lateRestoreTerm(kj::WaitScope& wait) {
     std::unique_ptr<Destination::Owner> old;
     {
       auto pending = port.acquireForRestore(d.head);
-      KJ_REQUIRE(!pending.poll(wait) && d.current.number == 101 && d.head.ownerEpoch == 47);
+      KJ_REQUIRE(!pending.poll(wait) && d.current == 101 && d.head.ownerEpoch == 47);
       old = std::make_unique<Destination::Owner>(d, d.head, d.current);
       if (!cancel) {
         gate.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "lost acquisition reply"));
@@ -497,7 +497,7 @@ void lateRestoreTerm(kj::WaitScope& wait) {
     completed.firstTerm = old->term;
     Destination::Update queued{old->acquired, completed, {}};
     auto next = port.acquireForRestore(old->acquired).wait(wait);
-    KJ_REQUIRE(next.get() != nullptr && next->term.number == 102 && next->acquired == old->acquired);
+    KJ_REQUIRE(next.get() != nullptr && next->term == 102 && next->acquired == old->acquired);
     auto publish = [&](RestoreTarget::Attempt& owner) {
       auto completed = owner.acquired;
       completed.firstFileMs = 300;
@@ -537,7 +537,7 @@ void restoreAuthority(kj::WaitScope& wait) {
     auto grant = copy->fence(db).wait(wait);
     KJ_REQUIRE(copy->stage(db, grant, r.image, 1, r.bytes).wait(wait));
     d.beforePublish = [&] {
-      KJ_REQUIRE(d.current.number == 101 && d.head.ownerEpoch == 47 && d.head.grant == 1);
+      KJ_REQUIRE(d.current == 101 && d.head.ownerEpoch == 47 && d.head.grant == 1);
       std::string_view what = loss;
       if (what == "reservation") tenant.m.databases.at(r.call.name).restore = tenant.b.intent;
       if (what == "grant") ++d.head.grant;
@@ -555,7 +555,7 @@ void restoreAuthority(kj::WaitScope& wait) {
     KJ_REQUIRE(!finish.poll(wait) && d.acquisitions == 1 && !d.uploads && !d.releases &&
         !r.written && !d.file, "publication passed lost authority", loss);
     gate.fulfiller->fulfill();
-    KJ_REQUIRE(!finish.wait(wait) && d.releases == 1 && !d.current.number &&
+    KJ_REQUIRE(!finish.wait(wait) && d.releases == 1 && !d.current &&
         !copy->finish(db, grant, r.image, [] { return 62; }).wait(wait) && d.requests == 1,
         "lost restore term or reused permission", loss);
   }
@@ -578,7 +578,7 @@ void restoreAuthority(kj::WaitScope& wait) {
   grant = second->fence(db).wait(wait);
   KJ_REQUIRE(second->finish(db, grant, r.image, [] { return 60; }).wait(wait));
   gate.fulfiller->fulfill();
-  Term successor{WRITE_GENERATION, 102};
+  Term successor{102};
   FileKey expected{db, {File::SNAPSHOT, 1, r.image.through, successor}};
   KJ_REQUIRE(!late.wait(wait) && d.releases == 1 && d.current == successor && d.file == expected &&
       d.head.firstTerm == successor && d.head.ownerEpoch == 48 && d.head.grant == 2 &&
@@ -586,7 +586,7 @@ void restoreAuthority(kj::WaitScope& wait) {
 }
 
 void malformedAcquisition(kj::WaitScope& wait) {
-  for (auto change : {"epoch", "generation", "number", "grant", "image"}) {
+  for (auto change : {"epoch", "oversized term", "number", "grant", "image"}) {
     Tenant tenant;
     auto& r = tenant.a;
     auto& db = r.reservation.target;
@@ -597,13 +597,13 @@ void malformedAcquisition(kj::WaitScope& wait) {
     d.corrupt = [&](RestoreTarget::Head& head, Term& term) {
       std::string_view what = change;
       if (what == "epoch") head.ownerEpoch = 0;
-      if (what == "generation") ++term.generation;
-      if (what == "number") term.number = 0;
+      if (what == "oversized term") term = uint64_t{UINT32_MAX} + 1;
+      if (what == "number") term = 0;
       if (what == "grant") ++head.grant;
       if (what == "image") ++head.image->checksum;
     };
     KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->finish(db, grant, r.image, [] { return 55; }).wait(wait); }) != kj::none &&
-        !d.offers && !d.file && d.releases == 1 && !d.current.number, "accepted invalid restore acquisition", change);
+        !d.offers && !d.file && d.releases == 1 && !d.current, "accepted invalid restore acquisition", change);
   }
 }
 
@@ -626,7 +626,7 @@ void guardTarget(kj::WaitScope& wait) {
   KJ_REQUIRE(!copy->stage(db, grant, r.image, 1, r.bytes).wait(wait), "duplicate staged page");
   KJ_REQUIRE(!copy->finish(db, grant + 1, r.image, [] { return 42; }).wait(wait), "wrong finish grant");
   KJ_REQUIRE(!copy->finish(db, grant, r.image, [] { return 0; }).wait(wait) &&
-      !d.offers && d.releases == 1 && !d.current.number, "missing first-file time");
+      !d.offers && d.releases == 1 && !d.current, "missing first-file time");
   auto other = d.factory()(r.call, r.reservation);
   auto newer = other->fence(db).wait(wait);
   fail([&] { copy->progress(db).wait(wait); });
@@ -814,16 +814,16 @@ void invalidProgress(kj::WaitScope& wait) {
     KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->fence(db).wait(wait); }) != kj::none &&
         d.head == head, "accepted corrupt progress");
   };
-  reject({1, r.image, 2, 70, 0, {WRITE_GENERATION, 29}});
-  reject({1, r.image, 2, 70, 17, {WRITE_GENERATION, 0}});
-  reject({1, r.image, 2, 70, 17, {WRITE_GENERATION + 1, 29}});
-  reject({1, r.image, 2, 0, 17, {WRITE_GENERATION, 29}});
+  reject({1, r.image, 2, 70, 0, 29});
+  reject({1, r.image, 2, 70, 17, 0});
+  reject({1, r.image, 2, 70, 17, uint64_t{UINT32_MAX} + 1});
+  reject({1, r.image, 2, 0, 17, 29});
   reject({1, {}, 2, 0});
   reject({1, r.image, 1, 0});
   reject({1, r.image, 3, 0});
   auto image = r.image;
   image.pageCount = 2;
-  reject({1, image, 2, 70, 17, {WRITE_GENERATION, 29}});
+  reject({1, image, 2, 70, 17, 29});
   image.pageSize = 513;
   reject({1, image, 2, 0});
   image = r.image;

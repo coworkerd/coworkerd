@@ -35,12 +35,11 @@ void checkSender(rpc::Sender::Reader sender) {
 void setTerm(rpc::ShardTerm::Builder shard, uint64_t number) {
   shard.setNamespaceId("namespace");
   shard.setShard(7);
-  shard.setGeneration(coworkerd::data::WRITE_GENERATION);
   shard.setTerm(number);
 }
 void checkTerm(rpc::ShardTerm::Reader shard, uint64_t number) {
   KJ_REQUIRE(shard.getNamespaceId() == "namespace" && shard.getShard() == 7);
-  KJ_REQUIRE(shard.getGeneration() == 1 && shard.getTerm() == number);
+  KJ_REQUIRE(shard.getTerm() == number);
 }
 void setPosition(rpc::Position::Builder position) {
   setTerm(position.initShard(), UINT64_MAX);

@@ -40,7 +40,7 @@ struct PartnerRefresh {
     view.writesPending = processPending && processPending();
     streams([&](const SizeHistory& history) {
       const auto& size = history.current();
-      KJ_REQUIRE(size.term.generation == WRITE_GENERATION && size.term.number == open.number &&
+      KJ_REQUIRE(validTerm(size.term) && size.term == open.number &&
           placedOn(size.database.object, open.shard, shardCount), "unrelated pending stream");
       if (history.writesPending()) view.writesPending = true;
     });
@@ -131,7 +131,7 @@ public:
 
   std::optional<OpenDataState> snapshot() const {
     if (!opened) return {};
-    return OpenDataState{shard, {WRITE_GENERATION, opened->number}, report()};
+    return OpenDataState{shard, opened->number, report()};
   }
 
   // All facets follow the object's placement. No database enumeration,

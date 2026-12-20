@@ -345,7 +345,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
   if (!co_await current(*owner)) co_return LookupError::STORAGE_UNAVAILABLE;
   if (!entry.available || entry.revision != owner->tenant->manifest.revision ||
       entry.computation != owner->tenant->manifest.computation) co_return LookupError::STORAGE_UNAVAILABLE;
-  if (!term.generation || !term.number || !owner->owns(shard) || !eligible || !eligible() ||
+  if (!data::validTerm(term) || !owner->owns(shard) || !eligible || !eligible() ||
       !revocations.valid(proof, shard, term)) co_return LookupError::NOT_FOUND;
   // No turn has passed since current(). Pin exactly the resident view.
   if (!tenants.isCurrent(owner->tenant)) co_return LookupError::STORAGE_UNAVAILABLE;

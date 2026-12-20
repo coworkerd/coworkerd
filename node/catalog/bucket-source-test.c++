@@ -446,7 +446,7 @@ void namespacePins(kj::WaitScope& wait) {
   check(resolved && resolved->tenantId == "a", "cold alarm attribution");
   auto watching = revoked.watch(id);
   data::Shard first{id, 2}, second{id, 3};
-  data::Term term{1, 3};
+  data::Term term{3};
   for (auto shard: {first, second}) {
     check(dispatch.createTerm(shard, "a", [] { return kj::Promise<bool>(true); }).wait(wait),
         "paused namespace cannot recover");
@@ -1222,7 +1222,7 @@ void deletingTenant(kj::WaitScope& wait) {
   }
   auto watching = n.revoked.watch(cls);
   data::Shard held{cls, 2}, pending{cls, 3};
-  data::Term term{1, 3};
+  data::Term term{3};
   auto owner = std::get<NamespaceOwner>(dispatch.adopt(held, term,
       dispatch.beginGrant(held, term), [] { return true; }).wait(wait));
   check(dispatch.loadedTenant(cls) == "b" && std::get<NamespaceOwner>(dispatch.resolve(db).wait(wait)).active(),
@@ -3635,7 +3635,7 @@ void detachedActorSource(kj::WaitScope& wait) {
     auto& dispatch = n.live.dispatch();
     data::Object object{ns, std::string(64, 'e')};
     data::Shard shard{ns, data::shardOf(object.objectId, 1024)};
-    data::Term term{1, 3};
+    data::Term term{3};
     auto owner = std::get<NamespaceOwner>(dispatch.adopt(shard, term,
         dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
     auto alarm = [&] { return dispatch.alarm(owner, shard, term, object, "a"); };

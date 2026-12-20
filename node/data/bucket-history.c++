@@ -41,7 +41,7 @@ bool validPageJoin(const std::optional<PageBoundary>& previous, const FileKey& i
   if (!validPageSize(image.pageSize) || file.kind == File::CUT || !file.start ||
       file.start > file.end) return false;
   if (previous) {
-    if (previous->database != input.database || !previous->term.generation || !previous->term.number ||
+    if (previous->database != input.database || !validTerm(previous->term) ||
         !previous->through || !validPageSize(previous->pageSize) ||
         previous->through < file.start - 1 || previous->through >= file.end) return false;
   } else if (file.start != 1) {

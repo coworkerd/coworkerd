@@ -22,7 +22,7 @@ function sample() {
   const entries = [], parsed = [], events = [];
   for (const { namespaceId, object, shard } of roots) {
     const scope = { namespaceId, shard };
-    const db = { namespaceId, objectId: object, generation: 1, number: 0 };
+    const db = { namespaceId, objectId: object, number: 0 };
     function add(kind, term, fields, record = {}) {
       const key = ['term', 'end'].includes(kind)
         ? 'do/' + namespaceId + '/shards/' + shard + '/terms/' + term.padStart(8, '0') + (kind === 'end' ? '.end' : '')
@@ -40,8 +40,8 @@ function sample() {
     const taken = add('end', '1', scope, { ...scope, term: 1, kind: 'taken', nodeId: 'b', nodeEpoch: '9' });
     const start = open('2', successor, ['c']);
     add('cut', '1', { ...db, first: '1', last: '1', previousCut: null });
-    add('cut', '2', { ...db, first: '2', last: '2', previousCut: { generation: 1, term: '1' } });
-    const alarm = { ...scope, generation: 1, objectId: object, dueUnixMs: '0' };
+    add('cut', '2', { ...db, first: '2', last: '2', previousCut: { term: '1' } });
+    const alarm = { ...scope, objectId: object, dueUnixMs: '0' };
     const first = add('hint', '1', { ...alarm, commit: '1' });
     const hint = add('hint', '2', { ...alarm, commit: '0' });
     const log = add('small-log', '1', { ...db, first: '1', last: '1' });
@@ -111,7 +111,7 @@ test('I1/E4: refuse old hints, an owner taking its own term or a changed record'
 test('E1: dispatch requires a completed upload of these bytes for this object', () => {
   const root = { namespaceId: 'a'.repeat(64), object: 'b'.repeat(64) };
   const key = 'do/' + root.namespaceId + '/objects/' + root.object + '/00000000/' +
-    'log0-0000000000000001-0000000000000001-00000001-0000000000000001.ltx';
+    'log0-0000000000000001-0000000000000001-00000001.ltx';
   const entries = [{ key, body: bytes.toString('base64') }];
   const put = { key, method: 'PUT', status: 200, digest: hash(bytes), end: 5 };
   const check = edit => checkPublished(root, { entries, traffic: { events: [{ ...put, ...edit }] } }, { start: 6 });

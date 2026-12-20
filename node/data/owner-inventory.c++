@@ -35,14 +35,11 @@ OwnerEvidence identify(const kj::Directory& directory, std::string_view stem) {
   auto objects = take();
   auto object = take();
   auto number = parseNumber<uint32_t>(take(), 16);
-  Term term{parseNumber<uint32_t>(take()), parseNumber<uint64_t>(rest)};
+  auto term = parseTermDigits(rest);
   Database db{{std::string(ns), std::string(object)}, number};
-  auto prefix = databasePrefix(db);
-  std::replace(prefix.begin(), prefix.end(), '/', '-');
-  KJ_REQUIRE(area == "do" && objects == "objects" && term.generation == WRITE_GENERATION && term.number &&
-      stem == prefix + std::to_string(term.generation) + "-" + std::to_string(term.number),
+  KJ_REQUIRE(area == "do" && objects == "objects" && term && stem == ownerStem(db, *term),
       "noncanonical local owner name");
-  return RecoveryJournal(directory, db, term).read();
+  return RecoveryJournal(directory, db, *term).read();
 }
 
 // Recover the shard from the first surviving record. The reader checks
@@ -313,7 +310,7 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
   }
   auto selected = [&](const OwnerEvidence& saved) {
     return saved.database.object.namespaceId == shard.namespaceId &&
-        saved.term == Term{WRITE_GENERATION, holder.number} &&
+        saved.term == Term{holder.number} &&
         shardOf(saved.database.object.objectId, space.shards) == shard.number;
   };
   bool found = false;

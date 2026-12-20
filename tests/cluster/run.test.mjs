@@ -792,6 +792,24 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
   await check();
 });
 
+test('the census requires positive terms and locator epochs but permits an absent cut predecessor', () => {
+  const ns = 'a'.repeat(64), object = 'b'.repeat(64);
+  const shard = `do/${ns}/shards/0`;
+  const db = `do/${ns}/objects/${object}/00000000`;
+  const locator = epoch => `alarm-wake/node-1/${epoch}/${ns}/0/ffffffff-${'0'.repeat(32)}`;
+  const census = bucketCensus();
+  const good = [locator('0000000001'), `${shard}/terms/ffffffff`, `${shard}/terms/ffffffff.end`,
+    `${shard}/alarms/${object}/00000001-0000000000000000-0000000000000000`,
+    `${db}/cut-0000000000000001-00000001-00000000`];
+  census.record({ writes: good.map(key => [key, ['good']]), final: good }, ['good']);
+  census.report();
+  const bad = [locator('0000000000'), `${shard}/terms/00000000`, `${shard}/terms/00000000.end`,
+    `${db}/cut-0000000000000001-00000000-00000000`, `${db}/snapshot-0000000000000001-00000000.ltx`];
+  census.record({ writes: bad.map(key => [key, ['bad']]), final: [] }, ['bad']);
+  assert.throws(() => census.report(), error =>
+    bad.every(key => error.message.includes(`undocumented key "${key}"`)));
+});
+
 test('the census checks temporary keys, keeps every writer and only reports gaps', () => {
   const census = bucketCensus();
   const probes = [
@@ -800,7 +818,7 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
     'check/storage-000001a292d65f06-20/create',
     'check/storage-000001a292d65f06-20/concurrent-abcd12345678-19',
   ];
-  const alarm = 'alarm-wake/by-owner/node-1/check-1797700366086-20';
+  const alarm = 'alarm-wake/node-1/check-000001a28f4aaf06-20';
   const writes = probes.map(key => [key, ['setup']]);
   writes.push([alarm, ['case-a']]);
   census.record({ writes, final: [] }, ['setup', 'case-a']);
@@ -810,7 +828,7 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
   assert.ok(!gaps.includes('cluster/bucket'));
   assert.ok(!gaps.includes('nodes/<node>/probe/<run:12>-<round>'));
   assert.ok(!gaps.includes('members/<node>/probe/check-<time:16>-<pid>'));
-  assert.ok(!gaps.includes('alarm-wake/by-owner/<node>/check-<time>-<pid>'));
+  assert.ok(!gaps.includes('alarm-wake/<node>/check-<time:16>-<pid>'));
   assert.equal(gaps.length, new Set(gaps).size);
 
   census.record({ writes: [['stray/tmp', ['case-a', 'case-b']]], final: ['stray/final'] }, ['case-a', 'case-b']);

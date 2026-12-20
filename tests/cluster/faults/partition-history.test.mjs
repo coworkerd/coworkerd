@@ -12,7 +12,7 @@ function fixture() {
   };
   const cut = {
     kind: 'cut', namespaceId: root.namespaceId, objectId: root.objectId,
-    number: 0, first: '1', generation: 1, term: '1', previousCut: null,
+    number: 0, first: '1', term: '1', previousCut: null,
   };
   const rows = [{ key: 'term', parsed: { ...scope, kind: 'term', term: '1' } }];
   rows.push({ parsed: cut });

@@ -22,7 +22,7 @@ std::string databaseFields(const Database& db) {
 }
 
 std::string termFields(Term term) {
-  return std::format(R"("generation":{},"term":"{}")", term.generation, term.number);
+  return std::format(R"("term":"{}")", term);
 }
 
 std::string describe(const auto& value) {

@@ -38,7 +38,7 @@
 #                               any of them can be withdrawn without a restart: it reads what a node reads (the
 #                               cluster's marker, the tenant records, manifests and code, the members)
 #                               and writes its own members/<id>/ and nodes/<id>/ prefixes, shared DO metadata and
-#                               alarm-wake/by-owner/* across owners (successor marker cleanup) -- never another node's
+#                               alarm-wake/* across owners (successor marker cleanup) -- never another node's
 #                               members/ or nodes/ prefix,
 #                               never cluster/, tenant code or credentials (SeaweedFS's prefix actions, bucket
 #                               COWORKERD_STORAGE_BUCKET, default coworkerd)
@@ -311,8 +311,8 @@ secrets() {
     out+="\"Write:$b/do/*/shards/*\","
     out+="\"Write:$b/do/*/objects/*\","
     # Alarm locators are auxiliary. A successor removes its predecessor's marker, so writes span owners.
-    out+="\"List:$b/alarm-wake/by-owner/*\","
-    out+="\"Write:$b/alarm-wake/by-owner/*\","
+    out+="\"List:$b/alarm-wake/*\","
+    out+="\"Write:$b/alarm-wake/*\","
     printf '%s' "${out%,}"
   }
   local id

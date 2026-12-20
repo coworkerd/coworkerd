@@ -151,7 +151,7 @@ void rootInstallFailures(kj::TimePoint now) {
 
 void facetDispatch() {
   Object object{scope.namespaceId, std::string(64, 'e')};
-  Term term{WRITE_GENERATION, 4};
+  Term term{4};
   WriterDispatch target{"durable", 7, 1, {}};
   auto root = target.route({object, 0}, term);
   KJ_REQUIRE(!root.facet && !root.parent && root.name.empty());
@@ -164,7 +164,7 @@ void facetDispatch() {
   KJ_REQUIRE(child.objectName == root.objectName && child.uniqueKey == root.uniqueKey &&
       child.storageId == root.storageId && child.facet == 3 && child.parent == 2 && child.name == "page");
   KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route({object, 3}, term); }) != kj::none);
-  KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route(db, {WRITE_GENERATION, 5}); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route(db, 5); }) != kj::none);
 }
 
 void writerQuotas() {
@@ -213,7 +213,7 @@ void databaseReadmission(kj::WaitScope& wait) {
   catalog::NamespaceDispatch dispatch(reader, tenants, revocations);
   Object root{scope.namespaceId, state::databaseRootId(scope.namespaceId)};
   Shard shard{root.namespaceId, shardOf(root.objectId, 1024)};
-  Term term{WRITE_GENERATION, 1};
+  Term term{1};
   auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term,
       dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
   auto target = owner.deployment();
@@ -350,7 +350,7 @@ struct Receipts {
     auto id = std::to_string(++sequence);
     auto& ns = scope.namespaceId;
     std::cout << "ox-term " << "{\"operation\":\"" << operation << "\",\"receiptId\":\"" << id
-        << "\",\"detail\":{\"namespaceId\":\"" << ns << "\",\"shard\":3,\"generation\":1,\"term\":\"1\""
+        << "\",\"detail\":{\"namespaceId\":\"" << ns << "\",\"shard\":3,\"term\":\"1\""
         << ",\"clusterId\":\"" << expected.clusterId << "\""
         << ",\"registration\":\"" << state::key(state::NamespaceKey{ns, false})
         << "\",\"mark\":\"" << state::key(state::NamespaceKey{ns, true})
@@ -492,7 +492,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   const auto& old = initial.winner;
   const auto& db = history.current().database;
   const auto format = initial.expected.format;
-  Term prior{WRITE_GENERATION, 1}, next{WRITE_GENERATION, 2};
+  Term prior{1}, next{2};
   // Hold a second object's cut before dispatch. Its old waiter stays
   // alive across the switch and must not join or erase the next grant.
   const Database pending{{scope.namespaceId, "0000000000000003" + std::string(48, 'e')}, 0};
@@ -504,7 +504,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
     auto slot = std::make_shared<ProbeSlot>();
     slot->term = grantTerm;
     auto prepare = [&](NodeImage image, std::span<const ListedObject> listing) -> kj::Promise<void> {
-      KJ_REQUIRE(image.holder == initial.holder && image.cut == sent && image.winner.number == next.number &&
+      KJ_REQUIRE(image.holder == initial.holder && image.cut == sent && image.winner.number == next &&
           !image.image->history.plan().through && listing.empty());
       co_return;
     };
@@ -561,7 +561,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   };
   Hold locator;
   claim.beforeLocator = [&](const AlarmLocator& clue) -> kj::Promise<void> {
-    KJ_REQUIRE(clue.shardEpoch == next.number && clue.presence == std::string(32, 'd'));
+    KJ_REQUIRE(clue.shardEpoch == next && clue.presence == std::string(32, 'd'));
     ++observed;
     locator.entered.fulfiller->fulfill();
     co_await kj::mv(locator.gate.promise);
@@ -803,7 +803,7 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   KJ_REQUIRE(attempt.addBranch().wait(wait).status == Takeover::SUPERSEDED);
   KJ_REQUIRE(dispatches == 1 && worker.uploads == 1 && worker.stops == 1 &&
       !binding->active() && !binding->reportFor(db) && !reopened.writerCurrent() &&
-      !reopened.holder->owns(db, {WRITE_GENERATION, 2}) && !reopened.holder->answeredCut(db));
+      !reopened.holder->owns(db, 2) && !reopened.holder->answeredCut(db));
   refused(binding->change(), wait);
   refused(binding->refresh(), wait);
   auto bytes = objects.get(key(TermKey{scope, 3, TermKey::TERM})).wait(wait);
@@ -1316,7 +1316,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   std::getline(std::cin, line);
   auto pid = uint32_t(std::stoul(line));
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
-  const Term term{WRITE_GENERATION, 1};
+  const Term term{1};
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
   KJ_REQUIRE(bool(channel.spawned) && channel.ended && channel.drain);
@@ -1722,7 +1722,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     std::shared_ptr<NamespaceRevocations> rotate, std::string_view mode,
     const std::string& stack, kj::Timer& timer) {
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
-  const Term term{WRITE_GENERATION, 1};
+  const Term term{1};
   const File cut{File::CUT, 1, 1, term};
   Term serving = term;
   unsigned attempts = 0, preparations = 0, serves = 0;
@@ -1778,7 +1778,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     auto& result = opening.image;
     auto& meta = result->recovered.database;
     auto file = result->reader();
-    KJ_REQUIRE(opening.cut == cut && opening.winner.number == serving.number && result->history.database() == db &&
+    KJ_REQUIRE(opening.cut == cut && opening.winner.number == serving && result->history.database() == db &&
         result->history.plan().through == meta.through && result->history.checksum() == meta.checksum &&
         result->recovered.sidecar.checksums.size() == meta.pageCount &&
         file->stat().size == uint64_t(meta.pageCount) * meta.pageSize);
@@ -1923,7 +1923,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
         auto tail = stream->owner().unuploaded(0, 2);
         auto pending = stream->owner().pending();
         KJ_REQUIRE(tail.size() == 2 && pending.count == 2 &&
-            pending.bytes == tail[0].payload.frames.size() + tail[1].payload.frames.size() + 2 * 241,
+            pending.bytes == tail[0].payload.frames.size() + tail[1].payload.frames.size() + 2 * 237,
             "pending batch lost owner framing");
         refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
         initial->evictOwner().wait(wait);
@@ -2165,7 +2165,7 @@ void previousBoot(const std::string& root, const state::Bucket& bucket, const Sh
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
   auto boot = CachedPosition::boot();
   KJ_REQUIRE(!boot.empty());
-  CachedPosition receipt{bucket, {"owner", 1}, {WRITE_GENERATION, 1}};
+  CachedPosition receipt{bucket, {"owner", 1}, 1};
   auto saved = receipt.run(*stack, db, boot, [] {});
   KJ_REQUIRE(saved.has_value() && saved->position.through == 2 && saved->endpoint.has_value());
   auto old = boot;
@@ -2217,7 +2217,7 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   dir->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE)->writeAll(kj::str(bucket.clusterId.c_str()));
   auto files = dir->openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
   Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'a')}, 0};
-  PartnerPosition position{db, scope.number, {WRITE_GENERATION, 1}, 1};
+  PartnerPosition position{db, scope.number, 1, 1};
   PartnerFiles(*files).append({db, scope.number, position.term, 1, 0, uint64_t{1} << 63,
       {12, 4096, std::string(4120, 'x')}}, true, 0);
   auto disk = makeDepartureStore(KJ_SYSCALL_FD(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)),
@@ -2291,7 +2291,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
   auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(files.c_str()), kj::WriteMode::MODIFY);
   auto position = [](char id, uint64_t term) {
     Database db{{std::string(64, id), "0000000000000003" + std::string(48, 'c')}, 0};
-    return PartnerPosition{db, 3, {WRITE_GENERATION, term}, 1};
+    return PartnerPosition{db, 3, term, 1};
   };
   {
     PartnerFiles disk(*dir);
@@ -2547,7 +2547,7 @@ struct Holder final: kj::HttpService {
       auto& count = owner.pages;
       KJ_REQUIRE(request.shard == scope && request.partner == holder.nodeId &&
           request.sender == self && request.instance == "one" && cursor.empty() == !count);
-      if (request.previous.number == 1 && owner.withdrawing()) {
+      if (request.previous == 1 && owner.withdrawing()) {
         // The sender was current when the term reader ran. Withdraw it
         // during LOG's last round trip to CONTROL, just before acceptance.
         owner.beforeCheck = [this] {
@@ -2570,7 +2570,7 @@ struct Holder final: kj::HttpService {
           page.databases.front().object.objectId.back() == (count ? 'd' : 'b'));
       if (++count == 2) {
         auto first = "0000000000000003" + std::string(48, 'b');
-        auto hint = co_await owner.objects.get(key(AlarmHint{scope, first, {WRITE_GENERATION, 2}, 0, 0}));
+        auto hint = co_await owner.objects.get(key(AlarmHint{scope, first, 2, 0, 0}));
         KJ_REQUIRE(hint.status == 200 && hint.bytes == state::formatOnlyBody(owner.bucket.format));
         if (owner.phase == "lost") KJ_FAIL_REQUIRE("lost last remote page");
       }
@@ -2599,7 +2599,7 @@ struct Holder final: kj::HttpService {
       "one", {INTER_NODE_GENERATION, INTER_NODE_GENERATION}, 1, [] { return true; }, {}, {},
       [this](FinishRequest proof) -> kj::Promise<bool> {
         KJ_REQUIRE(proof.sender == self && proof.partner == holder.nodeId);
-        if (proof.previous.number == 2) ++denied;
+        if (proof.previous == 2) ++denied;
         return true;
       }, {}, [] {}};
     auto receiver = kj::heap<Receiver>(*this, std::move(connection));
@@ -2623,7 +2623,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
     auto files = kj::newDiskFilesystem();
     auto dir = files->getCurrent().openSubdir(kj::Path({"holder", "partner-records"}), kj::WriteMode::MODIFY);
     PartnerFiles journal(*dir);
-    KJ_REQUIRE(!journal.fenced(scope, {WRITE_GENERATION, 1}), "withdrawn sender fenced the old term");
+    KJ_REQUIRE(!journal.fenced(scope, 1), "withdrawn sender fenced the old term");
     if (phase != "seed") checkTakeoverHistory(journal);
   }
   Holder* active = nullptr;
@@ -3064,7 +3064,7 @@ void nodePortTest(std::string_view mode) {
       auto path = fs->getCurrentPath().evalNative(root.c_str()).eval("partner-records");
       auto dir = fs->getRoot().openSubdir(path, kj::WriteMode::MODIFY);
       Database other{{std::string(64, '1'), "0000000000000003" + std::string(48, 'b')}, 0};
-      PartnerFiles(*dir).trim({other, 3, {WRITE_GENERATION, 1}, 1}, true, 1);
+      PartnerFiles(*dir).trim({other, 3, 1, 1}, true, 1);
     }
     {
       DurableShards unattended({"owner"}, config, network, timer, membership, [] { return false; });
@@ -3104,7 +3104,7 @@ void nodePortTest(std::string_view mode) {
     PartnerFiles files(*child);
     auto disk = std::filesystem::path(root) / "partner-records";
     Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'e')}, 0};
-    Term term{WRITE_GENERATION, 7};
+    Term term{7};
     files.append({db, scope.number, term, 1, 0, uint64_t{1} << 63, {123, 4096, std::string(4120, 'x')}}, true, 0);
     for (auto& item: std::filesystem::directory_iterator(disk)) {
       if (item.path().extension() == ".record") covered = item.path();
@@ -3176,7 +3176,7 @@ void nodePortTest(std::string_view mode) {
   denied.live = [] { return false; };
   auto withdrawn = grant->terms(std::move(denied));
   refused(withdrawn.checkMarker(), wait);
-  Term term{WRITE_GENERATION, 1};
+  Term term{1};
   KJ_REQUIRE(!grant->adopt(term, registry->begin(scope, term), [] { return false; }).wait(wait) && !catalog.pins);
   if (!bucket) {
     NodeClaim claim{registry, [](const TermRecord&) { return false; }};
@@ -3205,7 +3205,7 @@ void nodePortTest(std::string_view mode) {
     auto other = std::make_shared<const Member>(self);
     PartnerAuthority wrong{{expected, self, other}, grant->registration(), registry};
     auto foreign = kj::runCatchingExceptions([&] {
-      port.finishLocal({wrong, "one", scope, term, {WRITE_GENERATION, 2}, {}, 1, {}}).wait(wait);
+      port.finishLocal({wrong, "one", scope, term, 2, {}, 1, {}}).wait(wait);
     });
     KJ_REQUIRE(KJ_ASSERT_NONNULL(foreign).getDescription().contains("inactive local partner"));
     // Deliver one page request to LOG with a current epoch pair, but
@@ -3282,7 +3282,7 @@ void nodePortTest(std::string_view mode) {
     auto notice = partnerNotice(port, self, peer, socket);
     auto append = [&] {
       PartnerPosition position{{{rolling.namespaceId, "0000000000000005" + std::string(48, 'b')}, 0},
-          rolling.number, {WRITE_GENERATION, 1}, 1};
+          rolling.number, 1, 1};
       return NodeFinishReceiver::authorizeWrite(port,
           {notice.start, notice.sender, "other", notice.registrations, socket, position, false});
     };
@@ -3355,7 +3355,7 @@ void nodePortTest(std::string_view mode) {
     resumed.hold.sent();
     auto current = shards.dataGrant(rolling).wait(wait);
     Database db{{rolling.namespaceId, writer.root.objectId}, 0};
-    timer.timeoutAfter(kj::SECONDS, current->writerAttached(db, {WRITE_GENERATION, 3})).wait(wait);
+    timer.timeoutAfter(kj::SECONDS, current->writerAttached(db, 3)).wait(wait);
     KJ_REQUIRE(!port.authorizeSocketOpen(previous, 12, 1).wait(wait) &&
         !port.authorizeSocketOpen(writer.root, 12, 2).wait(wait) &&
         !port.authorizeSocketOpen(writer.root, 13, 1).wait(wait) &&
@@ -3549,7 +3549,7 @@ void nodePortTest(std::string_view mode) {
           Database emptyDb{{shard.namespaceId, writer.root.objectId}, 0};
           auto account = prior;
           auto freeBudget = [&] {
-            return bool(account->reserve(emptyDb, {WRITE_GENERATION, writer.root.shardEpoch}, 4ull << 30));
+            return bool(account->reserve(emptyDb, writer.root.shardEpoch, 4ull << 30));
           };
           KJ_REQUIRE(freeBudget());
           if (!exitAfterRotation) {
@@ -3620,12 +3620,12 @@ void nodePortTest(std::string_view mode) {
           live.hold.finish();
           writer.peer = nullptr;
           channel->ended("empty-13").wait(wait);
-          refused(current->drainWriter(emptyDb, {WRITE_GENERATION, 2}), wait);
+          refused(current->drainWriter(emptyDb, 2), wait);
           KJ_REQUIRE(!freeBudget(), "skipped grant lost before live drain");
           activeRelay = nullptr;
-          KJ_REQUIRE(current->drainWriter(emptyDb, {WRITE_GENERATION, 2}).wait(wait) == 0 &&
+          KJ_REQUIRE(current->drainWriter(emptyDb, 2).wait(wait) == 0 &&
               freeBudget(), "live drain retained the skipped grant");
-          current->release({WRITE_GENERATION, 2});
+          current->release(2);
           std::cout << "ox-rotated " << old.nonce << " " << winner.nonce << std::endl;
           KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
           return;

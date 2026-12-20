@@ -24,8 +24,8 @@ using coworkerd::data::Member;
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 7};
 const FacetName binding{2, "child"};
 const Shard shard{db.object.namespaceId, shardOf(db.object.objectId, 4)};
-const Term term{WRITE_GENERATION, 3};
-const TermRecord record{shard, term.number, {"owner", 3}, "instance", std::string(32, 'e'), {}, 0};
+const Term term{3};
+const TermRecord record{shard, term, {"owner", 3}, "instance", std::string(32, 'e'), {}, 0};
 const File cut{File::CUT, 1, 1, term};
 const FileKey one{db, {File::SMALL_LOG, 1, 1, term}}, two{db, {File::SMALL_LOG, 2, 2, term}};
 
@@ -164,7 +164,7 @@ struct Entries {
 };
 
 void verifyRegistration(kj::WaitScope& wait) {
-  constexpr Term prior{WRITE_GENERATION, 2};
+  constexpr Term prior{2};
   for (std::string_view fault: {"parent", "name", "deleted", "late-mark", "pending", "newer", "wrong-format",
       "unavailable", "no-bucket", "grouped", "stalled", "expired", "superseded", "excluded", "ok"}) {
     Disk disk;
@@ -176,8 +176,8 @@ void verifyRegistration(kj::WaitScope& wait) {
     if (fault == "name") objects.entry.bytes = encodeFacet({binding.parent, "other"}, objects.format);
     if (fault == "deleted") objects.mark = {200, ""};
     if (fault == "pending" || fault == "deleted") objects.request = prior;
-    if (fault == "newer") objects.request = Term{WRITE_GENERATION, 4};
-    if (fault == "excluded") objects.request = Term{WRITE_GENERATION, 1};
+    if (fault == "newer") objects.request = Term{4};
+    if (fault == "excluded") objects.request = Term{1};
     if (fault == "wrong-format") objects.entry.bytes = encodeFacet(binding, objects.format + 1);
     if (fault == "unavailable") objects.entry = {503, {}};
     if (fault == "no-bucket") objects.mark.bytes = "<Error><Code>NoSuchBucket</Code></Error>";
@@ -923,7 +923,7 @@ void reopen() {
   auto ready = [&] { return source.prefixInBucket(db, term, 8); };
   expect(!ready(), "reopen skipped registration");
   reject(snapshot);
-  for (auto proof: {LiveFacet{{db.object, 8}, term, binding}, LiveFacet{db, {1, 2}, binding},
+  for (auto proof: {LiveFacet{{db.object, 8}, term, binding}, LiveFacet{db, 2, binding},
                     LiveFacet{db, term, {1, binding.name}}, LiveFacet{db, term, {binding.parent, "other"}}}) {
     s.disk.registration = proof;
     reject(snapshot);
@@ -939,7 +939,7 @@ void reopen() {
 }
 
 void survivingCut() {
-  Term first{WRITE_GENERATION, 1}, prior{WRITE_GENERATION, 2};
+  Term first{1}, prior{2};
   Stream s(8, {File::CUT, 4, 4, prior, first});
   ReadPlan plan{};
   plan.through = 8;
@@ -984,7 +984,7 @@ void released(kj::WaitScope& wait) {
   expect(s.source.chainPageSize(db, 1) == 512 &&
       s.source.chainChecksum(db, 1) == s.disk.points.at(1).checksum &&
       s.owner.unuploaded(0, 2).size() == 1, "lost metadata after retiring the first record");
-  ++s.disk.points.at(1).image.term.number;
+  ++s.disk.points.at(1).image.term;
   reject([&] { s.source.chainPageSize(db, 1); });
   s.owner.stopConfirming();
   s.disk.live = false;
@@ -1010,9 +1010,9 @@ void listedSnapshot(kj::WaitScope& wait) {
   expect(first.wait(wait) == Confirmation::CONFIRMED && !room(1), "wrong initial charge");
   FileKey answer{db, {File::SNAPSHOT, 1, 2, term}};
   reject([&] { s.source.published({db, {File::SNAPSHOT, 1, 3, term}}); });
-  ++s.disk.points.at(2).image.term.number;
+  ++s.disk.points.at(2).image.term;
   reject([&] { s.source.published(answer); });
-  --s.disk.points.at(2).image.term.number;
+  --s.disk.points.at(2).image.term;
   s.disk.registration.reset();
   reject([&] { s.source.published(answer); });
   s.disk.registration = LiveFacet{db, term, binding};
@@ -1850,7 +1850,7 @@ struct Receipts {
   kj::PromiseFulfillerPair<void> listing = kj::newPromiseAndFulfiller<void>();
 
   VerifiedHistory history() {
-    Term prior{WRITE_GENERATION, term.number - 1};
+    Term prior{term - 1};
     std::vector<ListedObject> names{
       {key(FileKey{db, {File::CUT, 1, 1, prior}})},
       {key(FileKey{db, {File::CUT, 2, 2, term, prior}})},
@@ -2257,7 +2257,7 @@ void pendingFlush(kj::WaitScope& wait) {
 // Evict the publisher but keep the same shard grant. The snapshot
 // replaces the listed cut, never the holder's original answer.
 void prunedOpening(kj::WaitScope& wait) {
-  const Term prior{WRITE_GENERATION, 2};
+  const Term prior{2};
   const File answered{File::CUT, 4, 4, term, prior};
   const File snapshot{File::SNAPSHOT, 1, 8, term};
   {
@@ -2305,7 +2305,7 @@ void prunedOpening(kj::WaitScope& wait) {
   candidate.snapshot = snapshot;
   candidate.snapshot->term = prior;
   invalid(candidate);
-  candidate.snapshot->term = {WRITE_GENERATION, 4};
+  candidate.snapshot->term = 4;
   invalid(candidate);
   candidate.snapshot = snapshot;
   candidate.snapshot->end = 3;
@@ -2315,7 +2315,7 @@ void prunedOpening(kj::WaitScope& wait) {
   candidate.snapshot = snapshot;
   candidate.cutChain = {{File::CUT, 5, 5, term, prior}};
   invalid(candidate);
-  candidate.cutChain = {{File::CUT, 9, 9, {WRITE_GENERATION, 4}, term}};
+  candidate.cutChain = {{File::CUT, 9, 9, 4, term}};
   invalid(candidate);
   source.firstOpen(writer, {}, plan);
   expect(source.cutAnswered(db, term) && s.holder.answeredCut(db) == answered &&

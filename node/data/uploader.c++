@@ -477,7 +477,7 @@ kj::Promise<void> RestoreUploader::publish(FileKey first, ltx::Header h, uint64_
       "restore upload unavailable");
   const auto& file = first.file;
   KJ_REQUIRE(!first.database.number && file.kind == File::SNAPSHOT && file.start == 1 &&
-      file.term.generation == WRITE_GENERATION && file.term.number && file.end &&
+      validTerm(file.term) && file.end &&
       h.first == 1 && h.last == file.end && !h.preChecksum && h.timestampMs > 0 &&
       h.pageSize >= 512 && h.pageSize <= 65536 && !(h.pageSize & (h.pageSize - 1)) &&
       h.pageCount < UINT32_MAX && pages, "invalid first snapshot");

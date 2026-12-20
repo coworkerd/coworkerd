@@ -122,7 +122,7 @@ bool matches(rpc::Position::Reader pos, const Database& db, uint32_t shard, Term
   auto d = pos.getDatabase();
   auto ns = s.getNamespaceId();
   auto id = d.getObjectId();
-  return s.getGeneration() == term.generation && s.getTerm() == term.number &&
+  return s.getTerm() == term &&
       s.getShard() == shard && std::string_view(ns.begin(), ns.size()) == db.object.namespaceId &&
       d.getNumber() == db.number && std::string_view(id.begin(), id.size()) == db.object.objectId;
 }
@@ -761,13 +761,13 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   State(Database database, TermRecord r, RecoveredDatabase recovered, ltx::Sidecar sidecar,
       PendingLimits bound, OwnerIO& io, const ltx::Checksums& sums, NodeUploadBudget& node)
-      : db(std::move(database)), shard(r.shard.number), term{WRITE_GENERATION, r.number}, record(std::move(r)),
+      : db(std::move(database)), shard(r.shard.number), term{r.number}, record(std::move(r)),
         sums(sums), io(io), node(node), limits(bound),
         cache(recover(recovered, term, std::move(sidecar), io, sums)),
         checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
         flushed(bucket), covered(bucket), bindingVerified(db.number == 0 || recovered.facetBindingVerified),
         facetReady(db.number == 0) {
-    if (term.number == 0 || record.shard.namespaceId != db.object.namespaceId ||
+    if (term == 0 || record.shard.namespaceId != db.object.namespaceId ||
         record.confirmations > record.partners.size() ||
         (record.confirmations == 0) != record.partners.empty()) {
       throw std::invalid_argument("invalid owner term");

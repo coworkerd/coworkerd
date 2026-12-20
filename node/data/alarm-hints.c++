@@ -17,16 +17,11 @@ namespace coworkerd::data {
 namespace {
 
 void validateReadTerm(Term term) {
-  if (term.generation == 0 || term.number == 0) {
+  if (!validTerm(term)) {
     throw std::invalid_argument("invalid alarm hint term");
   }
 }
 
-void validateWriteTerm(Term term) {
-  if (term.generation != WRITE_GENERATION || term.number == 0) {
-    throw std::invalid_argument("new 0.7 alarm writes require generation 1 and nonzero term");
-  }
-}
 
 void validateShard(const Shard& shard) {
   (void)alarmsPrefix(shard);
@@ -65,7 +60,7 @@ void validateObjectOnShard(const Shard& shard, const Object& object, uint32_t sh
 }
 
 void validateWriteHint(const AlarmHint& hint, uint32_t shardCount) {
-  validateWriteTerm(hint.term);
+  validateReadTerm(hint.term);
   (void)key(hint);
   validateObjectOnShard(hint.shard, Object{hint.shard.namespaceId, hint.objectId}, shardCount);
 }
@@ -194,11 +189,11 @@ public:
     requireStorage(mark.status == 404 && objectErrorCode(mark.bytes) == "NoSuchKey",
         "could not verify namespace deletion mark");
     auto proof = revocations->begin(shard, term);
-    auto chain = co_await listTerms(store, shard, term.number);
-    if (!currentTerm(chain, term.number, chain.validator) ||
+    auto chain = co_await listTerms(store, shard, term);
+    if (!currentTerm(chain, term, chain.validator) ||
         !revocations->confirmValidator(proof, chain.validator)) {
       // A not-yet-created candidate is the sole non-revoking miss.
-      if (revokeIfOwnTermAbsent || chain.damaged || chain.number >= term.number) {
+      if (revokeIfOwnTermAbsent || chain.damaged || chain.number >= term) {
         loseAuthority(shard, term, false, observer);
       }
       co_return false;
@@ -257,7 +252,7 @@ public:
       failStorage("lease expired before alarm locator write");
     }
     const auto locKey = key(locator);
-    // alarm-wake/by-owner/* grants only List and Write (no GET/HEAD).
+    // alarm-wake/* grants only List and Write (no GET/HEAD).
     // ObjectStore::put on a non-content key is strictly single-attempt (never
     // retries on 503 or transport failure, never issues GET/HEAD). On an
     // ambiguous write failure, confirm presence by continuation-following exact listing.
@@ -331,7 +326,7 @@ private:
 kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shard shard,
     Object object, Term term, AlarmState state, uint32_t shardCount) {
   validateShard(shard);
-  validateWriteTerm(term);
+  validateReadTerm(term);
   validateObjectOnShard(shard, object, shardCount);
   requireSharedRevocations(store, source);
 
@@ -379,7 +374,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
       } else if (atOrBelowPosition(*hint, term, state.commit)) {
         pageDeletes.push_back(*hint);
       }
-      // Leave hints strictly above (term, state.commit) — including later generations — alone.
+      // Leave hints strictly above (term, state.commit) alone.
     }
 
     if (!pageDeletes.empty()) {
@@ -519,7 +514,7 @@ kj::Promise<void> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard s
     Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor& cursor, size_t maxPages,
     kj::Maybe<kj::Exception>& sharedError, const ScheduleHint* schedule, bool resumable) {
   validateShard(shard);
-  validateWriteTerm(term);
+  validateReadTerm(term);
   validateShardCount(shardCount);
   requireSharedRevocations(store, source);
   if (maxPages == 0) {
@@ -699,7 +694,7 @@ NamespaceRevocations::Proof NamespaceRevocations::watch(const std::string& id) {
 }
 
 NamespaceRevocations::Proof NamespaceRevocations::begin(const Shard& shard, Term term) {
-  if (!term.number || !term.generation) return {};
+  if (!validTerm(term)) return {};
   return std::make_shared<Ticket>(records, Records::Key{shard.namespaceId, shard.number, term},
       watch(shard.namespaceId), false);
 }
@@ -821,7 +816,7 @@ kj::Promise<bool> publishOwnerHint(HintStore& store, const AlarmSource& source, 
 kj::Promise<void> publishPartnerHint(HintStore& store, Shard shard, Database database,
     Term recordsTerm, uint64_t lastCommit, uint32_t shardCount, std::function<bool()> leaseValid) {
   validateShard(shard);
-  validateWriteTerm(recordsTerm);
+  validateReadTerm(recordsTerm);
   validateShardCount(shardCount);
   validateLeaseCallback(leaseValid);
   if (database.number != 0) co_return;
@@ -836,7 +831,7 @@ kj::Promise<bool> publishHintsBeforeUpload(HintStore& store, const AlarmSource& 
     std::function<uint64_t()> publishedThrough,
     std::vector<AlarmCommit> alarmSets, uint32_t shardCount) {
   validateShard(shard);
-  validateWriteTerm(ownerTerm);
+  validateReadTerm(ownerTerm);
   validateShardCount(shardCount);
   requireSharedRevocations(store, source);
   if (!publishedThrough) {
@@ -853,14 +848,14 @@ kj::Promise<bool> publishHintsBeforeUpload(HintStore& store, const AlarmSource& 
   // and subsequent cancellation reconciliation) are never freshly created after
   // retirement (§11).
   const std::string objectId = database.object.objectId;
-  std::set<std::tuple<uint32_t, uint64_t, uint64_t, uint64_t>> published;
+  std::set<std::tuple<Term, uint64_t, uint64_t>> published;
   for (const auto& set : alarmSets) {
     if (set.commit > fileEndCommit) continue;
-    validateWriteTerm(set.term);
+    validateReadTerm(set.term);
     if (set.term > ownerTerm) {
       throw std::invalid_argument("alarm commit term exceeds owner term");
     }
-    const auto identity = std::make_tuple(set.term.generation, set.term.number, set.commit, set.dueUnixMs);
+    const auto identity = std::make_tuple(set.term, set.commit, set.dueUnixMs);
     if (!published.insert(identity).second) continue;
     if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, ownerTerm)) {
       co_return false;
@@ -877,7 +872,7 @@ kj::Promise<void> markDue(HintStore& store, Shard shard, Term successor,
     std::vector<Database> page, uint32_t shardCount, std::function<bool()> leaseValid,
     size_t maxInFlight) {
   validateShard(shard);
-  validateWriteTerm(successor);
+  validateReadTerm(successor);
   validateShardCount(shardCount);
   validateLeaseCallback(leaseValid);
 
@@ -959,8 +954,8 @@ kj::Promise<bool> publishLocator(LocatorStore& locStore, HintStore& hintStore,
   if (!readTermOwner) {
     throw std::invalid_argument("publishLocator requires readTermOwner callback");
   }
-  const Term term{WRITE_GENERATION, locator.shardEpoch};
-  validateWriteTerm(term);
+  const Term term{locator.shardEpoch};
+  validateReadTerm(term);
   requireSharedRevocations(hintStore, source);
   if (hintStore.namespaceDeleted(locator.shard.namespaceId) ||
       !source.stillOwner(locator.shard, term)) {
@@ -1096,7 +1091,7 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
     std::function<kj::Promise<std::optional<TermOwner>>(Shard, Term)> readTermOwner,
     std::vector<AlarmLocator> previous) {
   validateShard(shard);
-  validateWriteTerm(currentTerm);
+  validateReadTerm(currentTerm);
   requireSharedRevocations(hintStore, source);
   if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
     co_return;
@@ -1110,7 +1105,7 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
   // (d) live namespace and latest term confirmed via `hintStore.latest`.
   if (!confirmedReplacement || !confirmTermOpen || !readTermOwner) co_return;
   if (confirmedReplacement->shard != shard ||
-      confirmedReplacement->shardEpoch != currentTerm.number) {
+      confirmedReplacement->shardEpoch != currentTerm) {
     co_return;
   }
   (void)key(*confirmedReplacement);
@@ -1143,7 +1138,7 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
 
   for (const auto& locator : previous) {
     if (locator.shard != shard) continue;
-    if (locator.shardEpoch >= currentTerm.number) continue;  // Never remove equal or higher term.
+    if (locator.shardEpoch >= currentTerm) continue;  // Never remove equal or higher term.
     if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
       co_return;
     }

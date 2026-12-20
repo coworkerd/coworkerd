@@ -29,7 +29,7 @@ void validate(Quorum q) {
 }
 
 void validate(const Member& member) {
-  require(nodeIdName(member.nodeId) && member.nodeEpoch);
+  require(nodeIdName(member.nodeId) && validMemberEpoch(member.nodeEpoch));
 }
 
 void validate(const TermRecord& term) {
@@ -488,8 +488,8 @@ kj::Promise<void> PagedTermPartners::finish(TermRecord old, TermRecord successor
     DatabaseSink markDue, Answer answer) {
   kj::Vector<kj::Promise<void>> requests;
   for (auto& id : old.partners) {
-    requests.add(finishOne(id, old.shard, {WRITE_GENERATION, old.number},
-        {WRITE_GENERATION, successor.number}, markDue).then([&answer, id](bool complete) {
+    requests.add(finishOne(id, old.shard, old.number,
+        successor.number, markDue).then([&answer, id](bool complete) {
       answer(id, complete);
     }));
   }

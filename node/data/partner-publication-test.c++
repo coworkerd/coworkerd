@@ -4,7 +4,7 @@ namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-const Term term{WRITE_GENERATION, 7};
+const Term term{7};
 const Shard shard{db.object.namespaceId, 0};
 const AlarmHint due{shard, db.object.objectId, term, 3, 0};
 const FileKey file{db, {File::SMALL_LOG, 2, 3, term}};
@@ -142,11 +142,11 @@ void boundaries(kj::WaitScope& wait) {
     auto bad = due;
     switch (i) {
       case 0: bad.dueUnixMs = 1; break;
-      case 1: ++bad.term.number; break;
+      case 1: ++bad.term; break;
       case 2: ++bad.shard.number; break;
       case 3: bad.commit = 0; break;
       case 4: bad.objectId[0] = 'e'; break;
-      case 5: ++bad.term.generation; break;
+      case 5: bad.term = uint64_t{UINT32_MAX} + 1; break;
     }
     reject([&] { writer.ensureHint(bad).wait(wait); });
   }
@@ -167,7 +167,7 @@ void boundaries(kj::WaitScope& wait) {
     std::string bytes = "wal";
     switch (i) {
       case 0: ++bad.database.number; break;
-      case 1: ++bad.file.term.number; break;
+      case 1: ++bad.file.term; break;
       case 2: bad.file.kind = File::MERGED_LOG; break;
       case 3: bad.file.start = 4; break;
       case 4: bytes += '4'; break;
@@ -188,8 +188,7 @@ void boundaries(kj::WaitScope& wait) {
   auto outside = shard;
   outside.number = 1;
   reject([&] { Writer wrong(store.reads, store, db, outside, term, 3, store.access()); });
-  auto future = term;
-  ++future.generation;
+  const Term future = uint64_t{UINT32_MAX} + 1;
   reject([&] { Writer wrong(store.reads, store, db, shard, future, 3, store.access()); });
 }
 
@@ -269,7 +268,7 @@ void overlapping(kj::WaitScope& wait) {
     // Another term, or a finish answer, checks the exact name while
     // the older NoSuchKey is already served but not yet delivered.
     auto other = target;
-    ++other.file.term.number;
+    ++other.file.term;
     if (i == 1) ++other.database.number;
     if (i == 2) other.database.object.objectId.front() = 'd';
     if (i == 3) other.database.object.namespaceId.front() = 'c';

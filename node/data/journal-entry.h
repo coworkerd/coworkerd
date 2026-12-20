@@ -11,7 +11,7 @@ namespace coworkerd::data {
 
 // Both journals include the same framing and digest in the
 // reservation before SQLite can commit. The payload is the original WAL.
-constexpr uint64_t OWNER_HEADER = 8 + 2 * 64 + 3 * 4 + 5 * 8 + 4 + 1 + 2 * 8;
+constexpr uint64_t OWNER_HEADER = 8 + 2 * 64 + 2 * 4 + 5 * 8 + 4 + 1 + 2 * 8;
 constexpr uint64_t OWNER_DIGEST = 32;
 inline uint64_t ownerRecordBytes(uint64_t frames) {
   KJ_REQUIRE(frames <= UINT64_MAX - OWNER_HEADER - OWNER_DIGEST);

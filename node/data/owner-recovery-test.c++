@@ -19,14 +19,14 @@ using namespace coworkerd::data;
 
 const Database facet{{std::string(64, 'a'), std::string(64, 'b')}, 3};
 const Database root{facet.object, 0};
-const Term term{1, 7};
+const Term term{7};
 
 void expect(bool value, const char* reason) {
   if (!value) throw std::runtime_error(reason);
 }
 
-void readLegacyJournals() {
-  // Literal 0.7.0 bytes keep this check independent of the current writer
+void readJournalFixtures() {
+  // Literal format 2 bytes keep this check independent of the current writer
   // and of the enum's numeric values. The six lines include the file name.
   auto check = [](const char* suffix, const char* fields, OwnerEvidence expected) {
     auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
@@ -36,16 +36,16 @@ void readLegacyJournals() {
     auto bytes = kj::str(name, "\n", fields);
     dir->openFile(path, kj::WriteMode::CREATE)->writeAll(bytes.asBytes());
     auto actual = RecoveryJournal(*dir, expected.database, term).read();
-    expect(actual == expected, "changed interpretation of a 0.7.0 owner journal");
-    expect(dir->openFile(path)->readAllText() == bytes, "reading rewrote a 0.7.0 owner journal");
+    expect(actual == expected, "changed interpretation of a format 2 owner journal");
+    expect(dir->openFile(path)->readAllText() == bytes, "reading rewrote a format 2 owner journal");
   };
-  check("-00000000-1-7.recovery", "1\n9\n7\n0\n0\n",
+  check("-00000000-00000007.recovery", "1\n9\n7\n0\n0\n",
       {root, term, true, 9, 7, 0, DeletionBasis::NONE});
-  check("-00000003-1-7.recovery", "1\n9\n7\n9\n1\n",
+  check("-00000003-00000007.recovery", "1\n9\n7\n9\n1\n",
       {facet, term, true, 9, 7, 9, DeletionBasis::FACET});
-  check("-00000000-1-7.recovery", "0\n0\n7\n7\n2\n",
+  check("-00000000-00000007.recovery", "0\n0\n7\n7\n2\n",
       {root, term, false, 0, 7, 7, DeletionBasis::NAMESPACE});
-  check("-00000000-1-7.recovery", "1\n9\n7\n9\n3\n",
+  check("-00000000-00000007.recovery", "1\n9\n7\n9\n3\n",
       {root, term, true, 9, 7, 9, DeletionBasis::REGISTRATION_GONE});
 }
 
@@ -126,7 +126,7 @@ void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
     auto held = borrows.borrow();
     auto recovery = f.bind(borrows);
     reject([&] { recovery.prove(target).wait(wait); });
-    Term other{term.generation, term.number + 1};
+    Term other{term + 1};
     Database sibling{db.object, 6};
     reject([&] { recovery.fence(sibling, term).wait(wait); });
     reject([&] { recovery.fence(db, other).wait(wait); });
@@ -243,7 +243,7 @@ void records(const kj::Directory& dir) {
     std::vector<ListedObject> names{{key(FileKey{db, cut})}};
     return std::get<VerifiedHistory>(VerifiedHistory::resolve(db, names, {}));
   };
-  Term epoch{1, 20};
+  Term epoch{20};
   File cut{File::CUT, 1, 1, epoch};
   OwnerFiles records(dir, root, epoch, shard);
   auto base = at(root, cut);
@@ -255,7 +255,7 @@ void records(const kj::Directory& dir) {
   reject([&] { records.prepare(space, cut, at(facet, cut)); });
   reject([&] { OwnerFiles(dir, root, epoch, shard + 1).prepare(space, cut, base); });
   auto different = cut;
-  --different.term.number;
+  --different.term;
   reject([&] { records.prepare(space, different, base); });
   reject([&] { OwnerFiles(dir, root, different.term, shard).prepare(space, cut, base); });
   records.prepare(space, cut, base);
@@ -270,7 +270,7 @@ void records(const kj::Directory& dir) {
   for (int i = 0; i < 5; ++i) {
     auto bad = first;
     if (i == 0) bad.database = facet;
-    if (i == 1) ++bad.term.number;
+    if (i == 1) ++bad.term;
     if (i == 2) ++bad.shard;
     if (i == 3) bad.payload.frames.pop_back();
     if (i == 4) ++bad.preChecksum;
@@ -300,7 +300,7 @@ void records(const kj::Directory& dir) {
   auto path = findRecord();
   auto file = dir.openFile(path, kj::WriteMode::MODIFY);
   auto original = file->readAllBytes();
-  expect(original.size() == ownerRecordBytes(536) && original.size() == 777, "wrong journal reservation");
+  expect(original.size() == ownerRecordBytes(536) && original.size() == 773, "wrong journal reservation");
   reject([&] { (void)ownerRecordBytes(UINT64_MAX); });
   // The file sync can win a race with a crash before exposure is saved.
   auto lost = dir.openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE);
@@ -311,7 +311,7 @@ void records(const kj::Directory& dir) {
   expect(!uncertain.evidence().exposed, "invented exposure after restart");
   uncertain.append(first);
   expect(uncertain.evidence().exposed == 1, "exact append retry did not resync exposure");
-  for (auto position: {0u, 136u, 165u, 208u, 209u, 776u}) {
+  for (auto position: {0u, 136u, 161u, 204u, 205u, 772u}) {
     original[position] ^= 1;
     file->writeAll(original);
     reject([&] { restarted.read(1); });
@@ -386,7 +386,7 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   RecoveryJournal journal(dir, root, term);
   journal.registered(space);
   reject([&] { inspect({}); });
-  for (auto record: {UploadRecord{facet, term, 1, bytes}, UploadRecord{root, {1, 8}, 1, bytes},
+  for (auto record: {UploadRecord{facet, term, 1, bytes}, UploadRecord{root, 8, 1, bytes},
       UploadRecord{root, term, 0, bytes}, UploadRecord{root, term, 1, 1}}) {
     reject([&] { inspect(std::make_shared<const UploadRecord>(record)); });
   }
@@ -456,7 +456,7 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   hole.evidence.database = facet;
   inconsistent(hole);
   hole = absent;
-  ++hole.evidence.term.number;
+  ++hole.evidence.term;
   inconsistent(hole);
   hole = absent;
   hole.evidence.deletion = DeletionBasis::NAMESPACE;
@@ -610,7 +610,7 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   job.registration = ticket;
   start();
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
-  Term first{WRITE_GENERATION, 1};
+  Term first{1};
   File cut{File::CUT, 1, 1, first};
   std::vector<ListedObject> names{{key(FileKey{root, cut})}};
   OwnerFiles owner(*dir, root, first, shard);
@@ -676,7 +676,7 @@ void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) 
   auto shard = shardOf(root.object.objectId, space.shards);
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   for (unsigned step = 0; step < 3; ++step) {
-    Term epoch{term.generation, term.number + step};
+    Term epoch{term + step};
     pid_t pid;
     KJ_SYSCALL(pid = fork());
     if (!pid) {
@@ -751,7 +751,7 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
   journal.expose(4);
   auto stem = databasePrefix(facet);
   std::replace(stem.begin(), stem.end(), '/', '-');
-  auto name = stem + std::to_string(term.generation) + "-" + std::to_string(term.number) + "-5.commit";
+  auto name = stem + termDigits(term) + "-5.commit";
   pid_t pid;
   KJ_SYSCALL(pid = fork());
   if (!pid) {
@@ -773,7 +773,7 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
       "lost unexposed installed record");
   journal.settle(5, DeletionBasis::FACET);
   OwnerFiles files(*dir, facet, term, shard);
-  TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
+  TermRecord old{{space.namespaceId, shard}, term, {"owner", 1}, "original",
       std::string(32, 'c'), {}, 0};
   auto ticket = std::make_shared<const Member>(Member{"owner", 2});
   OwnerIndexJob job{*ticket, ticket, space, old, {}};
@@ -855,7 +855,7 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
       if (mode == 2) keys.push_back({facet, later.file});
       if (mode == 3) keys.push_back({root, {File::SMALL_LOG, 2, 3, term}});
       if (mode == 4) keys.push_back({root, {File::CUT, 2, 2, term}});
-      if (mode == 5) keys.push_back({root, {File::SMALL_LOG, 2, 2, {term.generation, term.number + 1}}});
+      if (mode == 5) keys.push_back({root, {File::SMALL_LOG, 2, 2, term + 1}});
       if (mode == 6) keys.push_back(later);
       return keys;
     });
@@ -885,7 +885,7 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   expect(load().streams.empty(), "new stack owes owner bytes");
   auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
-  TermRecord previous{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
+  TermRecord previous{{space.namespaceId, shard}, term, {"owner", 1}, "original",
       std::string(32, 'a'), {}, 0};
   auto ticket = std::make_shared<const Member>(previous.owner);
   auto capture = [&] { return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}); };
@@ -1014,7 +1014,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
-  TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
+  TermRecord old{{space.namespaceId, shard}, term, {"owner", 1}, "original",
       std::string(32, 'c'), {}, 0};
   // The root owes a publication. All but one of its facets were evicted
   // after publication. Close the last one with an independent position.
@@ -1036,7 +1036,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   // A registration without a first write and an older term with the
   // same database numbers do not extend this roster.
   RecoveryJournal(*dir, {root.object, 35}, term).registered(space);
-  Term prior{term.generation, term.number - 1};
+  Term prior{term - 1};
   RecoveryJournal earlier(*dir, root, prior);
   earlier.registered(space);
   earlier.published({root, {File::SMALL_LOG, 1, 9, prior}});
@@ -1107,7 +1107,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   journal.settle(4, DeletionBasis::FACET);
   auto stem = databasePrefix(torn);
   std::replace(stem.begin(), stem.end(), '/', '-');
-  auto name = stem + std::to_string(term.generation) + "-" + std::to_string(term.number) + "-5.commit";
+  auto name = stem + termDigits(term) + "-5.commit";
   journal::install(*dir, kj::Path::parse(name.c_str()),
       {torn, shard, term, 5, 4, 5, {0, 512, std::string(536, 'b')}}, {}, true);
   reject([&] { run(); });
@@ -1119,9 +1119,9 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
 void laterTerm(const kj::Directory& dir) {
   Database db{facet.object, 10};
   FileKey cut{db, {File::CUT, 10, 10, term}};
-  File snapshot{File::SNAPSHOT, 1, 7, {1, 4}};
-  File log{File::SMALL_LOG, 7, 9, {1, 6}};
-  File late{File::SMALL_LOG, 9, 11, {1, 6}};
+  File snapshot{File::SNAPSHOT, 1, 7, 4};
+  File log{File::SMALL_LOG, 7, 9, 6};
+  File late{File::SMALL_LOG, 9, 11, 6};
   auto recover = [&](Database scope, std::vector<File> files) {
     std::vector<ListedObject> capture;
     for (const auto& file: files) {
@@ -1145,11 +1145,11 @@ void laterTerm(const kj::Directory& dir) {
   };
   gap({cut.file});
   gap({cut.file, snapshot});
-  gap({cut.file, snapshot, {File::SMALL_LOG, 9, 9, {1, 6}}});
+  gap({cut.file, snapshot, {File::SMALL_LOG, 9, 9, 6}});
   rejectPlan(recover(root, {cut.file, snapshot, log}));
   rejectPlan(recover(db, {snapshot, log}));
   auto wrong = cut.file;
-  wrong.previousCut = Term{1, 3};
+  wrong.previousCut = Term{3};
   rejectPlan(recover(db, {wrong, snapshot, log}));
   rejectPlan(recover(db, {cut.file, snapshot, log, {File::SMALL_LOG, 10, 10, term}}));
   auto future = log;
@@ -1177,7 +1177,7 @@ void publishedPrefix(const kj::Directory& dir) {
   journal.expose(1);
   expect(!journal.retained(suffix, deleted).alreadyCovered, "exposure proved publication");
   reject([&] { journal.published({root, {File::SMALL_LOG, 1, 1, term}}); });
-  reject([&] { journal.published({db, {File::SMALL_LOG, 1, 1, {1, 6}}}); });
+  reject([&] { journal.published({db, {File::SMALL_LOG, 1, 1, 6}}); });
   reject([&] { journal.published({db, {File::SMALL_LOG, 2, 2, term}}); });
   reject([&] { journal.published({db, {File::CUT, 1, 1, term}}); });
   journal.published({db, {File::SMALL_LOG, 1, 1, term}});
@@ -1185,8 +1185,8 @@ void publishedPrefix(const kj::Directory& dir) {
   expect(!reopened.retained(suffix, Prefix{}).alreadyCovered, "live coverage used a deletion shortcut");
   expect(!reopened.retained(suffix, Prefix{FacetKey{db, false}}).alreadyCovered, "registration as deletion");
   expect(!reopened.retained(suffix, Prefix{FacetKey{facet, true}}).alreadyCovered, "wrong deleted number");
-  RecoveryJournal beforeFirst(dir, root, Term{1, 10});
-  expect(!beforeFirst.retained(Suffix{root, {1, 10}, 1, 1}, Prefix{FacetKey{root, true}}).alreadyCovered,
+  RecoveryJournal beforeFirst(dir, root, Term{10});
+  expect(!beforeFirst.retained(Suffix{root, 10, 1, 1}, Prefix{FacetKey{root, true}}).alreadyCovered,
       "root has no facet mark");
   expect(reopened.retained(suffix, deleted).alreadyCovered, "lost partner publication after sweep");
   reopened.expose(2);
@@ -1281,7 +1281,7 @@ void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
     Stream endpoint{db, term, 2};
     auto pending = recovery.prove(endpoint);
     expect(!pending.poll(wait) && f.facets == 1, "missing mark lookup");
-    for (FileKey wrong: {FileKey{facet, last.file}, FileKey{db, {File::SMALL_LOG, 2, 2, {1, 8}}},
+    for (FileKey wrong: {FileKey{facet, last.file}, FileKey{db, {File::SMALL_LOG, 2, 2, 8}},
                          FileKey{db, {File::CUT, 2, 2, term}}}) {
       reject([&] { recovery.covered(budget, wrong).wait(wait); });
     }
@@ -1299,7 +1299,7 @@ void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
   // A crossed worker callback may have the right terminal position and
   // permanent mark basis while referring to a different stream.
   for (auto other: {RecoveryJournal(dir, Database{db.object, 16}, term),
-                    RecoveryJournal(dir, db, Term{term.generation, term.number + 1})}) {
+                    RecoveryJournal(dir, db, Term{term + 1})}) {
     other.settle(2, DeletionBasis::FACET);
     restarted.redirected = other.read();
     reject([&] { recovery.restoreDeletion(empty).wait(wait); });
@@ -1318,7 +1318,7 @@ void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
-  readLegacyJournals();
+  readJournalFixtures();
   auto temp = (std::filesystem::temp_directory_path() / "owner-recovery-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });

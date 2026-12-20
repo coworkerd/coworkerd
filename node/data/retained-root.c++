@@ -69,7 +69,7 @@ kj::Promise<void> RetainedPublisher::publishRoot(Handover::Stream stream,
   auto term = stream.term;
   KJ_REQUIRE(!db.number && db.object.namespaceId == old.shard.namespaceId &&
       shardOf(db.object.objectId, grant.record.shards) == old.shard.number &&
-      term == (Term{WRITE_GENERATION, old.number}) && stream.through, "wrong root at handover");
+      term == (Term{old.number}) && stream.through, "wrong root at handover");
   auto epoch = grant.node->peers.ticket(grant.local);
   auto live = [&] {
     return !epoch.expired() && grant.live() && !grant.node->revocations->isNamespaceDeleted(old.shard.namespaceId);
@@ -116,7 +116,7 @@ kj::Promise<void> RetainedPublisher::publishRoots(const OwnerInventory& inventor
     if (db.number || record.bytes.empty() || db.object.namespaceId != old.shard.namespaceId ||
         shardOf(db.object.objectId, grant.record.shards) != old.shard.number) continue;
     auto& due = roots[databasePrefix(db)];
-    if (record.evidence.term == Term{WRITE_GENERATION, old.number}) {
+    if (record.evidence.term == Term{old.number}) {
       KJ_REQUIRE(!due.retained && record.shard == old.shard.number, "misplaced retained root");
       due.retained = &record;
     } else {

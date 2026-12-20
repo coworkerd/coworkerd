@@ -137,7 +137,7 @@ void allocation(kj::WaitScope& wait) {
   expect(registry.resolve({0, "Room"}, create).wait(wait) == Database{object, 3}, "ignored exact name");
   // A term's request is not a permanent mark. Keep the name occupied
   // until the separate first-open or deletion protocol settles it.
-  store.bucket[path(1) + ".delete-00000001-0000000000000008"] = "pending";
+  store.bucket[path(1) + ".delete-00000008"] = "pending";
   expect(registry.resolve(room, create).wait(wait) == first && store.writes.size() == 3,
       "reused name on a deletion request");
   store.mark(1);
@@ -145,7 +145,7 @@ void allocation(kj::WaitScope& wait) {
   store.mark(10);
   store.bucket[path(10)] = "unreadable marked entry";
   store.bucket[facetsPrefix(object) + "ffffffff.future"] = "unknown";
-  store.bucket[key(FileKey{{object, 1}, {File::SMALL_LOG, 1, 1, {1, 2}}})] = "late";
+  store.bucket[key(FileKey{{object, 1}, {File::SMALL_LOG, 1, 1, 2}})] = "late";
   store.reads.clear();
   reject(registry.resolve({1, "room"}, create), wait);
   reject(registry.resolve({1, "new"}, create), wait);

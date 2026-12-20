@@ -111,7 +111,7 @@ bool ObjectStore::stateKey(const std::string& key, bool prefix) {
   if (!key.starts_with("members/") && !key.starts_with("check/") && !key.starts_with("cluster/") &&
       !key.starts_with("tenants/") && !key.starts_with("tenant-ids/") && !key.starts_with("hostnames/") &&
       !key.starts_with("credentials/") && !key.starts_with("namespaces/") && !key.starts_with("nodes/") &&
-      !key.starts_with("do/") && !key.starts_with("alarm-wake/by-owner/"))
+      !key.starts_with("do/") && !key.starts_with("alarm-wake/"))
     return false;
   const std::string_view rest(key);
   size_t start = 0;

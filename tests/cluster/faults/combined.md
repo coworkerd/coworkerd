@@ -18,10 +18,11 @@ values at row ID 1. Each write must succeed and return the expected row before
 stopping the node. Reuse its original directory and check for a new
 member epoch and a cold catalog before reading either tenant.
 
-For each registered namespace the relay observes the owner locator,
-conditional term start and conditional first file in order. A file can
-reach the bucket on either side of the stop. The native reader parses
-the keys. Check that the generation is 1. The independent reader checks
+For each registered namespace the relay observes the conditional term
+start, owner locator and conditional first file. Check that the term
+precedes the locator and both precede the first file. A file can reach
+the bucket on either side of the stop. The native reader parses the keys
+and checks the eight-digit term. The independent reader checks
 the LTX file and page checksums and replays the pages.
 Compute the image digest in page order and derive
 the expected D1 bookmark and timestamp before consulting the API.

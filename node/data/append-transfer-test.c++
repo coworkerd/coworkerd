@@ -17,8 +17,8 @@ constexpr uint32_t pieceBytes = 4u << 20;
 constexpr AppendGenerations compatible{2, 2};
 const Shard shard{std::string(64, 'a'), 3};
 const Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 4};
-const Term term{1, 9};
-const TermRecord owner{shard, term.number, {"owner", 15}, "instance", std::string(32, 'd'), {"peer"}, 1};
+const Term term{9};
+const TermRecord owner{shard, term, {"owner", 15}, "instance", std::string(32, 'd'), {"peer"}, 1};
 
 void expect(bool ok, const char* why) {
   if (!ok) throw std::runtime_error(why);
@@ -58,7 +58,7 @@ Commit record(bool split, bool reverse = false) {
 }
 
 enum class Fault { NONE, REFUSE, RESUME, PENDING, COVERED, WRONG_DB, WRONG_OBJECT, WRONG_NS,
-    WRONG_SHARD, WRONG_GENERATION, WRONG_TERM, LOW, STALE, WRONG_PEER, WRONG_EPOCH, OPEN_EXPIRED,
+    WRONG_SHARD, OVERFLOW_TERM, WRONG_TERM, LOW, STALE, WRONG_PEER, WRONG_EPOCH, OPEN_EXPIRED,
     HIGH_RESUME, FOREIGN_RESUME, STALE_RESUME, OTHER_CLUSTER, TOOL };
 
 struct State {
@@ -83,8 +83,8 @@ public:
     auto scope = pos.getShard();
     auto database = pos.getDatabase();
     KJ_REQUIRE(state.received[id].empty() && scope.getNamespaceId() == shard.namespaceId.c_str() &&
-        scope.getShard() == shard.number && scope.getGeneration() == term.generation &&
-        scope.getTerm() == term.number && database.getObjectId() == db.object.objectId.c_str() &&
+        scope.getShard() == shard.number &&
+        scope.getTerm() == term && database.getObjectId() == db.object.objectId.c_str() &&
         database.getNumber() == db.number && pos.getCommit() == 2);
     ++state.notices;
     return kj::READY_NOW;
@@ -96,7 +96,7 @@ public:
     auto scope = pos.getShard();
     auto database = pos.getDatabase();
     KJ_REQUIRE(scope.getNamespaceId() == shard.namespaceId.c_str() && scope.getShard() == shard.number &&
-        scope.getGeneration() == term.generation && scope.getTerm() == term.number &&
+         scope.getTerm() == term &&
         database.getObjectId() == db.object.objectId.c_str() && database.getNumber() == db.number &&
         pos.getCommit() == 2);
     KJ_REQUIRE(part.getUnixMs() == 123 && part.getPageSize() == 4096 &&
@@ -129,7 +129,7 @@ public:
         case Fault::WRONG_OBJECT: ack.getDatabase().setObjectId(std::string(64, 'e').c_str()); break;
         case Fault::WRONG_NS: ack.getShard().setNamespaceId(std::string(64, 'e').c_str()); break;
         case Fault::WRONG_SHARD: ack.getShard().setShard(8); break;
-        case Fault::WRONG_GENERATION: ack.getShard().setGeneration(2); break;
+        case Fault::OVERFLOW_TERM: ack.getShard().setTerm(uint64_t{UINT32_MAX} + 1); break;
         case Fault::WRONG_TERM: ack.getShard().setTerm(8); break;
         case Fault::LOW: ack.setCommit(1); break;
         case Fault::STALE: state.live = false; break;
@@ -228,8 +228,8 @@ void uploadNotices(kj::WaitScope& wait) {
   other.object.namespaceId[0] = 'd';
   reject(test.transport.uploaded("peer", other, term, 2), wait);
   reject(test.transport.uploaded("peer", db, term, 0), wait);
-  reject(test.transport.uploaded("peer", db, {2, 9}, 2), wait);
-  reject(test.transport.uploaded("peer", db, {1, 8}, 2), wait);
+  reject(test.transport.uploaded("peer", db, uint64_t{UINT32_MAX} + 1, 2), wait);
+  reject(test.transport.uploaded("peer", db, 8, 2), wait);
   reject(test.transport.uploaded("another", db, term, 2), wait);
   test.state.fault = Fault::OPEN_EXPIRED;
   reject(test.transport.uploaded("peer", db, term, 2), wait);
@@ -337,7 +337,7 @@ void replies(kj::WaitScope& wait) {
         "wrong reply route");
   }
   for (auto fault: {Fault::WRONG_DB, Fault::WRONG_OBJECT, Fault::WRONG_NS, Fault::WRONG_SHARD,
-           Fault::WRONG_GENERATION, Fault::WRONG_TERM, Fault::LOW, Fault::STALE, Fault::WRONG_PEER,
+           Fault::OVERFLOW_TERM, Fault::WRONG_TERM, Fault::LOW, Fault::STALE, Fault::WRONG_PEER,
            Fault::WRONG_EPOCH, Fault::OPEN_EXPIRED, Fault::HIGH_RESUME, Fault::FOREIGN_RESUME, Fault::STALE_RESUME}) {
     Case test;
     test.state.fault = fault;
@@ -354,7 +354,7 @@ void replies(kj::WaitScope& wait) {
   }
   Case test;
   reject(test.transport.send("other", commit, true), wait);
-  ++commit.term.number;
+  ++commit.term;
   reject(test.transport.send("peer", commit, true), wait);
   expect(!test.state.opens, "unrelated send opened a sink");
   auto split = record(true);
@@ -406,7 +406,7 @@ struct Partner {
     KJ_REQUIRE(attempt != nullptr && !attempt->abandoned && now == 27 && (!hold || calls == 1));
     auto chunk = part.getFrames().asChars();
     auto pos = part.getPosition();
-    KJ_REQUIRE(pos.getShard().getTerm() == term.number && pos.getDatabase().getNumber() == db.number &&
+    KJ_REQUIRE(pos.getShard().getTerm() == term && pos.getDatabase().getNumber() == db.number &&
         pos.getCommit() == 2 && chunk.size() == 1);
     inputs.push_back(reinterpret_cast<uintptr_t>(attempt));
     if (!part.getOffset()) {
@@ -449,8 +449,7 @@ void setPosition(rpc::Position::Builder out, uint32_t number) {
   auto scope = out.initShard();
   scope.setNamespaceId(shard.namespaceId.c_str());
   scope.setShard(shard.number);
-  scope.setGeneration(term.generation);
-  scope.setTerm(term.number);
+  scope.setTerm(term);
   auto database = out.initDatabase();
   database.setObjectId(db.object.objectId.c_str());
   database.setNumber(number);
@@ -710,7 +709,7 @@ void partnerReplies(kj::WaitScope& wait) {
   invalid({PartnerReply::FLUSHED, pos});
   pos.through = 2;
   invalid({PartnerReply::OUT_OF_ORDER, {}, pos});
-  ++pos.term.number;
+  ++pos.term;
   invalid({PartnerReply::FLUSHED, pos});
   auto notice = open(receiver).uploadedRequest();
   setPosition(notice.initThrough(), 5);

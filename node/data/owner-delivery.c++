@@ -7,7 +7,7 @@
 namespace coworkerd::data {
 
 OwnerDelivery::OwnerDelivery(Database db, TermRecord owner, state::Bucket expected, Hooks hooks)
-    : db(std::move(db)), owner(std::move(owner)), term{WRITE_GENERATION, this->owner.number},
+    : db(std::move(db)), owner(std::move(owner)), term{this->owner.number},
       expected(std::move(expected)), hooks(std::move(hooks)) {
   KJ_REQUIRE(this->db.object.namespaceId == this->owner.shard.namespaceId &&
       this->hooks.resolve && this->hooks.current && this->hooks.submit && this->hooks.reply && this->hooks.retry);

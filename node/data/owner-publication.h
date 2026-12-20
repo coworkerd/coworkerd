@@ -116,7 +116,7 @@ public:
   OwnerPublication(Database db, TermRecord record, std::optional<FacetName> name,
       const RecoveredDatabase& recovered, ShardOpenings& holder, OwnerLog& log, OwnerIO& io,
       PublicationHooks hooks)
-      : db(std::move(db)), term{WRITE_GENERATION, record.number}, record(std::move(record)),
+      : db(std::move(db)), term{record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
         through(recovered.through), end{recovered.pageSize, recovered.checksum} {
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");

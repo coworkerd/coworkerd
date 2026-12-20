@@ -238,13 +238,13 @@ public:
 
   kj::Promise<bool> latest(Shard shard, Term term) override {
     ++latestCalls;
-    const auto tag = shard.namespaceId + "/" + std::to_string(shard.number) + "@" + std::to_string(term.number);
+    const auto tag = shard.namespaceId + "/" + std::to_string(shard.number) + "@" + std::to_string(term);
     if (onBeforeLatest) onBeforeLatest(tag);
     if (recordEvents) events.push_back({"latest", tag});
     const bool deleted = deletedNamespaces.contains(shard.namespaceId);
     if (deleted) observedDeletedNamespaces.insert(shard.namespaceId);
     const auto it = latestTerms.find({shard.namespaceId, shard.number});
-    const bool ok = !deleted && it != latestTerms.end() && it->second == term.number;
+    const bool ok = !deleted && it != latestTerms.end() && it->second == term;
     if (onAfterLatest) onAfterLatest(tag);
     co_return ok;
   }
@@ -333,7 +333,7 @@ struct AuthoritativeDb {
 class FakeAlarmSource final: public AlarmSource {
 public:
   Shard shard = SHARD_A;
-  Term ownedTerm{WRITE_GENERATION, 1};
+  Term ownedTerm{1};
   bool owner = true;
   bool respectAuthorityLoss = true;
   std::shared_ptr<NamespaceRevocations> revocations;
@@ -432,8 +432,8 @@ public:
 void testHintFormattingGenerationLeaseAndPlacement(kj::WaitScope& wait) {
   FakeHintStore store;
   store.setLatest(SHARD_A, 3);
-  const Term t3{WRITE_GENERATION, 3};
-  const Term gen2{2, 1};
+  const Term t3{3};
+  const Term overflow = uint64_t{UINT32_MAX} + 1;
   const Database db0{Object{NS_A, OBJ_1}, 0};
   const Database dbFacet{Object{NS_A, OBJ_1}, 1};
   const Database dbWrongShard{Object{NS_A, OBJ_WRONG_SHARD}, 0};
@@ -525,21 +525,18 @@ void testHintFormattingGenerationLeaseAndPlacement(kj::WaitScope& wait) {
         AlarmState{1, std::nullopt}, SHARD_COUNT).wait(wait);
   }));
 
-  // Invalid terms, generation != 1 on new writes, malformed ids rejected.
+  // Reject zero and overflowing terms and malformed ids.
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    publishHint(store, AlarmHint{SHARD_A, OBJ_1, {0, 1}, 0, 0}, SHARD_COUNT, alwaysValidLease()).wait(wait);
+    publishHint(store, AlarmHint{SHARD_A, OBJ_1, overflow, 1, 100}, SHARD_COUNT, alwaysValidLease()).wait(wait);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    publishHint(store, AlarmHint{SHARD_A, OBJ_1, gen2, 1, 100}, SHARD_COUNT, alwaysValidLease()).wait(wait);
-  }));
-  KJ_REQUIRE(throwsInvalidArgument([&] {
-    publishHint(store, AlarmHint{SHARD_A, OBJ_1, {1, 0}, 0, 0}, SHARD_COUNT, alwaysValidLease()).wait(wait);
+    publishHint(store, AlarmHint{SHARD_A, OBJ_1, 0, 0, 0}, SHARD_COUNT, alwaysValidLease()).wait(wait);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
     publishHint(store, AlarmHint{SHARD_A, "not-hex", t3, 1, 100}, SHARD_COUNT, alwaysValidLease()).wait(wait);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    markDue(store, SHARD_A, gen2, {db0}, SHARD_COUNT, alwaysValidLease()).wait(wait);
+    markDue(store, SHARD_A, overflow, {db0}, SHARD_COUNT, alwaysValidLease()).wait(wait);
   }));
 
   // Immutable create-if-absent: second write to same name succeeds and preserves format-only body.
@@ -553,10 +550,9 @@ void testHintFormattingGenerationLeaseAndPlacement(kj::WaitScope& wait) {
   const AlarmHint misplaced{SHARD_A, OBJ_WRONG_SHARD, t3, 1, 0};
   store.objects[key(misplaced)] = FORMAT_BODY;
 
-  // Later-generation hint in the bucket (from a future migration) must be
-  // preserved in listings and NEVER deleted by a generation-1 reconciliation.
-  const AlarmHint futureGenHint{SHARD_A, OBJ_1, gen2, 1, 1500};
-  store.objects[key(futureGenHint)] = FORMAT_BODY;
+  // Reconciliation must preserve hints from a later term.
+  const AlarmHint futureHint{SHARD_A, OBJ_1, 100, 1, 1500};
+  store.objects[key(futureHint)] = FORMAT_BODY;
 
   // Unknown names below alarms/ must be skipped (never parsed, never deleted).
   const std::string unknown1 = alarmsPrefix(SHARD_A) + "future-entry";
@@ -572,7 +568,7 @@ void testHintFormattingGenerationLeaseAndPlacement(kj::WaitScope& wait) {
   KJ_REQUIRE(source.dbs[OBJ_1].firedCount == 1);
   KJ_REQUIRE(source.dbs[OBJ_WRONG_SHARD].opens == 0, "misplaced shard-0 hint must be skipped by shard-1 scan");
   KJ_REQUIRE(!store.objects.contains(key(h)));
-  KJ_REQUIRE(store.objects.contains(key(futureGenHint)), "generation-2 hint must be preserved");
+  KJ_REQUIRE(store.objects.contains(key(futureHint)), "later hint must be preserved");
   KJ_REQUIRE(store.objects.contains(unknown1), "unknown shard key must be untouched");
   KJ_REQUIRE(store.objects.contains(unknown2), "unknown object key must be untouched");
 
@@ -587,8 +583,8 @@ void testEarliestDueAcrossPagesSplitObjectsAndColdObjects(kj::WaitScope& wait) {
   FakeHintStore store;
   store.pageSize = 2;  // Splits single objects across page boundaries in both orders!
   store.setLatest(SHARD_A, 2);
-  const Term t1{WRITE_GENERATION, 1};
-  const Term t2{WRITE_GENERATION, 2};
+  const Term t1{1};
+  const Term t2{2};
 
   // Total 9 keys across 5 pages (pageSize=2), with EVERY (term, commit) holding one unique
   // consistent alarm time AND every uploaded setter carrying §11 hint protection in the bucket:
@@ -668,8 +664,8 @@ void testEarliestDueAcrossPagesSplitObjectsAndColdObjects(kj::WaitScope& wait) {
 }
 
 void testMarkDueTakeoverBoundedCountsLeaseExpiryAndFacets(kj::WaitScope& wait) {
-  const Term t1{WRITE_GENERATION, 1};
-  const Term t2{WRITE_GENERATION, 2};
+  const Term t1{1};
+  const Term t2{2};
 
   // 1. Bounded concurrency, exact create call counts, distinct facet-only objects skipped.
   {
@@ -772,7 +768,7 @@ void testMarkDueTakeoverBoundedCountsLeaseExpiryAndFacets(kj::WaitScope& wait) {
 }
 
 void testPublishHintsBeforeUploadBorrowAndReplacement(kj::WaitScope& wait) {
-  const Term t1{WRITE_GENERATION, 1};
+  const Term t1{1};
 
   // 1. Caller mutating Database variable while first create is suspended must NOT
   //    corrupt the second hint (identity copied by value before awaiting).
@@ -950,9 +946,9 @@ void testPublishHintsBeforeUploadBorrowAndReplacement(kj::WaitScope& wait) {
 }
 
 void testReconcileOrderingLocalVsUploadedNamespaceDeletionAndErrors(kj::WaitScope& wait) {
-  const Term t1{WRITE_GENERATION, 1};
-  const Term t2{WRITE_GENERATION, 2};
-  const Term t3{WRITE_GENERATION, 3};
+  const Term t1{1};
+  const Term t2{2};
+  const Term t3{3};
   const Object obj1{NS_A, OBJ_1};
 
   // 1. Cut not answered -> zero mutations, zero removes.
@@ -1339,7 +1335,7 @@ struct BucketDataFile {
   File::Kind kind;
   uint64_t startCommit = 0;
   uint64_t endCommit = 0;
-  Term term{WRITE_GENERATION, 1};
+  Term term{1};
   std::optional<uint64_t> alarmAtEnd;
 };
 
@@ -1419,8 +1415,8 @@ struct BucketUploadModel {
 };
 
 void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
-  const Term t1{WRITE_GENERATION, 1};
-  const Term t2{WRITE_GENERATION, 2};
+  const Term t1{1};
+  const Term t2{2};
   const Database db0{Object{NS_A, OBJ_1}, 0};
 
   // 1. Snapshot path.
@@ -1550,8 +1546,8 @@ void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
 }
 
 void testCancelReconcileTakeoverAndReplacement(kj::WaitScope& wait) {
-  const Term t1{WRITE_GENERATION, 1};
-  const Term t2{WRITE_GENERATION, 2};
+  const Term t1{1};
+  const Term t2{2};
   const Object obj1{NS_A, OBJ_1};
   const Database db0{obj1, 0};
 
@@ -1603,9 +1599,9 @@ void testCancelReconcileTakeoverAndReplacement(kj::WaitScope& wait) {
 //   * delayed delete removes ONLY a superseded hint that term 1's removal rule
 //     was actually permitted to delete (never deleting SET_ONLY's sole exact hint!).
 void testExhaustiveInterleavings(kj::WaitScope& wait) {
-  const Term t1{WRITE_GENERATION, 1};
-  const Term t2{WRITE_GENERATION, 2};
-  const Term t3{WRITE_GENERATION, 3};
+  const Term t1{1};
+  const Term t2{2};
+  const Term t3{3};
   const Object obj1{NS_A, OBJ_1};
   const Database db0{obj1, 0};
   const Database dbFacet{obj1, 1};
@@ -1889,7 +1885,7 @@ void testScaleAndStreamingReconcile(kj::WaitScope& wait) {
     store.recordEvents = false;
     store.pageSize = 1000;
     store.setLatest(SHARD_A, 1);
-    const Term t1{WRITE_GENERATION, 1};
+    const Term t1{1};
 
     FakeAlarmSource source;
     source.ownedTerm = t1;
@@ -1920,8 +1916,8 @@ void testScaleAndStreamingReconcile(kj::WaitScope& wait) {
     store.recordEvents = false;
     store.pageSize = 500;
     store.setLatest(SHARD_A, 2);
-    const Term t1{WRITE_GENERATION, 1};
-    const Term t2{WRITE_GENERATION, 2};
+    const Term t1{1};
+    const Term t2{2};
 
     for (uint64_t c = 1; c <= 2500; ++c) {
       store.objects.emplace(key(AlarmHint{SHARD_A, OBJ_1, t1, c, 1000}), FORMAT_BODY);
@@ -1961,7 +1957,7 @@ void testScaleAndStreamingReconcile(kj::WaitScope& wait) {
 class SparseUnknownHintStore final: public HintStore {
 public:
   uint64_t unknownPages = 100001;
-  AlarmHint finalDueHint{SHARD_A, OBJ_1, Term{WRITE_GENERATION, 1}, 1, 1000};
+  AlarmHint finalDueHint{SHARD_A, OBJ_1, Term{1}, 1, 1000};
   uint64_t listCalls = 0;
   bool hintRemoved = false;
 
@@ -2050,7 +2046,7 @@ public:
 };
 
 void testSparseScanResumptionAndCycleDetection(kj::WaitScope& wait) {
-  const Term t1{WRITE_GENERATION, 1};
+  const Term t1{1};
 
   // 1. 100,001 nonfinal pages of unknown names followed by due alarm on page 100,002 via wakeDue()!
   {
@@ -2351,19 +2347,19 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
   {
     FakeHintStore hintStore;
     FakeLocatorStore locStore;
-    const Term t5{WRITE_GENERATION, 5};
-    const Term t6{WRITE_GENERATION, 6};
-    const Term t7{WRITE_GENERATION, 7};
+    const Term t5{5};
+    const Term t6{6};
+    const Term t7{7};
     const std::string p5(32, '5'), p6(32, '6'), p7(32, '7'), p9(32, '9'), pOther(32, 'e');
 
     std::map<std::tuple<std::string, uint32_t, uint64_t>, TermOwner> termOwners;
     auto readTermOwner = [&](Shard s, Term t) -> kj::Promise<std::optional<TermOwner>> {
-      const auto it = termOwners.find({s.namespaceId, s.number, t.number});
+      const auto it = termOwners.find({s.namespaceId, s.number, t});
       if (it == termOwners.end()) co_return std::nullopt;
       co_return it->second;
     };
     auto confirmOpen = [&](Shard s, Term t) -> kj::Promise<bool> {
-      co_return hintStore.isOpenInBucket(s, t.number);
+      co_return hintStore.isOpenInBucket(s, t);
     };
     auto discoverFor = [&](const std::set<std::pair<std::string, uint64_t>>& scanOwners) {
       std::vector<AlarmLocator> found;
@@ -2626,7 +2622,7 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
     locStore.createLocator(tenantBLive1).wait(wait);
     locStore.createLocator(releasedOwner).wait(wait);
 
-    const std::string liveEpochPrefix = alarmWakePrefix("live-node-b") + "00000000000000000002/";
+    const std::string liveEpochPrefix = alarmWakePrefix("live-node-b") + "0000000002/";
     locStore.failOnPrefixAndToken.insert({liveEpochPrefix, ""});
 
     std::vector<AlarmLocator> delivered;
@@ -2643,7 +2639,7 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
     KJ_REQUIRE(delivered[1] == tenantALost2);
     KJ_REQUIRE(delivered[2] == releasedOwner);
 
-    const std::string deadEpochPrefix = alarmWakePrefix("dead-node-a") + "00000000000000000001/";
+    const std::string deadEpochPrefix = alarmWakePrefix("dead-node-a") + "0000000001/";
     locStore.failOnPrefixAndToken.insert({deadEpochPrefix, "1"});
 
     std::vector<AlarmLocator> incrementalDelivered;
@@ -2666,7 +2662,7 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
 // over genuine sockets:
 // - Closes TCP connections with ZERO reply bytes on `dropReplyOnceKey` (producing a real
 //   DISCONNECTED transport error with status == 0 rather than kj::HttpServer's HTTP 500!).
-// - Enforces List + Write only (HTTP 403 on GET/HEAD) under `alarm-wake/by-owner/`.
+// - Enforces List + Write only (HTTP 403 on GET/HEAD) under `alarm-wake/`.
 // - Supports empty page 1 + NextContinuationToken -> page 2 exact-key listings (Item 18).
 // - Supports A->B->A cycling epoch listings with a higher epoch on page 3 (Item 12).
 class RawLoopbackS3Server final: private kj::TaskSet::ErrorHandler {
@@ -2941,7 +2937,7 @@ private:
       co_return;
     }
 
-    // Deny ALL GET/HEAD under alarm-wake/by-owner/ (List + Write only!).
+    // Deny ALL GET/HEAD under alarm-wake/ (List + Write only!).
     if ((method == "GET" || method == "HEAD") &&
         denyReadsUnderAlarmWake && objKey.starts_with(alarmWakePrefix())) {
       ++deniedReadCalls;
@@ -3370,9 +3366,9 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 
   // Items 3, 4 & 15: Empty leaseValid, empty formatBody, shardCount == 0, rejected!
   auto mainRevocations = std::make_shared<NamespaceRevocations>();
-  auto second = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 2});
-  auto third = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 3});
-  auto fourth = mainRevocations->hold(SHARD_A, {WRITE_GENERATION, 4});
+  auto second = mainRevocations->hold(SHARD_A, 2);
+  auto third = mainRevocations->hold(SHARD_A, 3);
+  auto fourth = mainRevocations->hold(SHARD_A, 4);
   KJ_REQUIRE(throwsInvalidArgument([&] {
     (void)mainRevocations->makeHintStore(objectStore, NS_A, "", alwaysValidLease(), SHARD_COUNT);
   }));
@@ -3391,7 +3387,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     bool leaseAlive = true;
     auto hintStore = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseAlive; },
         SHARD_COUNT);
-    const Term t2{WRITE_GENERATION, 2};
+    const Term t2{2};
     const AlarmHint h1{SHARD_A, OBJ_1, t2, 1, 1000};
     const AlarmHint h2{SHARD_A, OBJ_1, t2, 2, 2000};
     const AlarmHint h3{SHARD_A, OBJ_2, t2, 1, 3000};
@@ -3581,14 +3577,14 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     KJ_REQUIRE(!hintStore->latest(SHARD_A, t2).wait(wait));
     KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t2),
         "observing higher term 3 must permanently revoke superseded term 2");
-    KJ_REQUIRE(hintStore->latest(SHARD_A, Term{WRITE_GENERATION, 3}).wait(wait));
+    KJ_REQUIRE(hintStore->latest(SHARD_A, Term{3}).wait(wait));
 
     // Item 26 (b): Direct `latest()` on an acquired term whose `.deleted` mark is created
     // and term removed RIGHT BETWEEN the `.deleted` GET (sees no mark) and the own-term
     // LIST (sees no term) MUST revoke the term on the shared registry (§10), stopping a
     // paused dispatch for that acquired term!
     {
-      const Term t4{WRITE_GENERATION, 4};
+      const Term t4{4};
       auto store26 = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY,
           [&]() { return leaseAlive; }, SHARD_COUNT);
       const std::string t4TermKey = key(TermKey{SHARD_A, 4, TermKey::TERM});
@@ -3660,7 +3656,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     // Acquired-authority revocation: if an already-owned term 3 vanishes from bucket during
     // reconcileHints, reconcileHints revokes term 3 on the shared registry and notifies source!
     {
-      const Term t3{WRITE_GENERATION, 3};
+      const Term t3{3};
       hintStore->createOnce(AlarmHint{SHARD_A, OBJ_2, t3, 1, 100}).wait(wait);
       s3.objects.erase(key(TermKey{SHARD_A, 3, TermKey::TERM}));
       FakeAlarmSource vanishedSrc;
@@ -3688,7 +3684,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
           SHARD_COUNT);
       auto adapterB = mainRevocations->makeHintStore(objectStore, NS_A, FORMAT_BODY, [&]() { return leaseB; },
           SHARD_COUNT);
-      const Term t1{WRITE_GENERATION, 1};
+      const Term t1{1};
       s3.objects[key(TermKey{SHARD_A, 1, TermKey::TERM})] = FORMAT_BODY;
       s3.objects[key(TermKey{SHARD_A2, 1, TermKey::TERM})] = FORMAT_BODY;
       adapterA->createOnce(AlarmHint{SHARD_A, OBJ_1, t1, 0, 0}).wait(wait);
@@ -3787,7 +3783,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
   }
 
   // 2. Real ObjectLocatorStore over RawLoopbackS3Server with ALL GET/HEAD denied (403)
-  //    under alarm-wake/by-owner/ (Items 14 & 18)!
+  //    under alarm-wake/ (Items 14 & 18)!
   {
     s3.objects.clear();
     s3.deniedReadCalls = 0;

@@ -24,14 +24,14 @@ std::string fileName(const File& f) {
   auto prior = f.previousCut.value_or(Term{});
   // cut-, log0-, log1-, snapshot-. Keep every numeric field fixed-width.
   constexpr std::array kinds{'s', 'm', 'l', 'c'};
-  return std::format("{}{:016x}{:016x}{:08x}{:016x}{:08x}{:016x}", kinds.at(f.kind),
-      f.start, f.end, f.term.generation, f.term.number, prior.generation, prior.number);
+  return std::format("{}{:016x}{:016x}{:08x}{:08x}", kinds.at(f.kind),
+      f.start, f.end, f.term, prior);
 }
 
 std::string key(const FileKey& k) { return databasePrefix(k.database) + fileName(k.file); }
 
 std::optional<File> parseFileName(std::string_view name) {
-  if (name.size() != 81) return {};
+  if (name.size() != 49) return {};
   auto kind = std::string_view("smlc").find(name.front());
   if (kind == std::string_view::npos) return {};
   name.remove_prefix(1);
@@ -43,10 +43,10 @@ std::optional<File> parseFileName(std::string_view name) {
   };
   File f{};
   f.kind = File::Kind(kind);
-  Term prior{};
-  if (!take(f.start) || !take(f.end) || !take(f.term.generation) || !take(f.term.number) ||
-      !take(prior.generation) || !take(prior.number)) return {};
-  if (prior != Term{}) f.previousCut = prior;
+  uint32_t term, prior;
+  if (!take(f.start) || !take(f.end) || !take(term) || !take(prior)) return {};
+  f.term = term;
+  if (prior) f.previousCut = prior;
   return f;
 }
 }  // namespace coworkerd::data
@@ -56,7 +56,7 @@ using namespace coworkerd;
 using namespace coworkerd::data;
 
 const Database root{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-constexpr Term t1{1, 1}, t2{1, 2}, t3{1, 3};
+constexpr Term t1{1}, t2{2}, t3{3};
 constexpr uint64_t empty = uint64_t{1} << 63;
 constexpr File first{File::SMALL_LOG, 1, 1, t1};
 
@@ -424,7 +424,7 @@ struct Generated final: Fixture {
   kj::Promise<ObjectListingPage> list(Database scope, std::string token) override {
     expect(scope == db && token == (lists ? std::to_string(next) : ""), "unexpected rescan");
     ++lists;
-    if (lists == 6 && nextPage) co_await nextPage();
+    if (lists == 8 && nextPage) co_await nextPage();
     if (lists % 64 == 0) expect(peakBytes() < budget, "unbounded listing capture");
     ObjectListingPage page;
     page.dateUnixMs = 100 + lists;
@@ -464,7 +464,9 @@ void sharedScratch(kj::WaitScope& wait) {
     }
     return std::tmpfile();
   });
-  Generated a(5000, true, 'a'), same(5000, true, 'b'), b(5000, true, 'c'), c(5000, true, 'd');
+  // Seven pages of compact log names cross the first spill threshold.
+  constexpr size_t count = 7000;
+  Generated a(count, true, 'a'), same(count, true, 'b'), b(count, true, 'c'), c(count, true, 'd');
   for (auto f : {&a, &same, &b, &c}) f->scratch = &pool;
   a.tenant = same.tenant = "A";
   b.tenant = "B";
@@ -504,7 +506,7 @@ void sharedScratch(kj::WaitScope& wait) {
   while (pool.reserved() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
   expect(!pool.reserved() && !a.serves, "cancelled capture leaked space");
 
-  Generated tooBig(10000, true);
+  Generated tooBig(2 * count, true);
   tooBig.scratch = &pool;
   expect(rejected(tooBig.open(), wait).getType() == kj::Exception::Type::OVERLOADED &&
       !tooBig.installs && !tooBig.serves, "accepted an over-budget second block");
@@ -750,7 +752,7 @@ void cutFirst(kj::WaitScope& wait) {
   f.put({File::SNAPSHOT, 1, 1, t3}, {512, 1, 0, fake.sum("x"), {{1, 'x'}}});
   f.open(Handoff::SAME_PROCESS).wait(wait);
   expect(f.image == "x" && f.creates.size() == 2, "lost compacted answer");
-  f.term = f.acquired = Term{1, 4};
+  f.term = f.acquired = Term{4};
   f.answer.reset();
   f.cleanup();
   f.open(Handoff::RELEASED).wait(wait);
@@ -771,12 +773,12 @@ void reacquisition(kj::WaitScope& wait) {
     f.stall = false;
     f.put({File::CUT, 1, 1, t2});
     if (!continuous) {
-      Term other{1, 4};
+      Term other{4};
       f.put({File::CUT, 1, 1, other});
       f.put({File::SMALL_LOG, 1, 1, other}, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
       f.request(t3);
     }
-    f.term = {1, 5};
+    f.term = 5;
     if (continuous) {
       rejected(f.open(Handoff::SAME_PROCESS), wait);
       expect(!f.serves && f.creates.empty() && f.requests.back().term == f.term,
@@ -938,11 +940,11 @@ void emptyPositions(kj::WaitScope& wait) {
   auto zero = f.open().wait(wait);
   expect(zero == LocalPosition{} && f.position->position == zero && !f.position->endpoint,
       "nonzero position before the first commit");
-  f.restart({1, 4});
+  f.restart(4);
   f.position->position.checksum = empty;
   expect(!f.open(Handoff::PROCESS_RESTART).wait(wait).checksum && f.resets == 1,
       "accepted committed-empty sum at zero");
-  f.restart({1, 5});
+  f.restart(5);
   f.open(Handoff::PROCESS_RESTART).wait(wait);
   expect(!f.repairs && f.resets == 1, "reused position zero without a proving file");
   Fixture g;
@@ -950,10 +952,10 @@ void emptyPositions(kj::WaitScope& wait) {
   g.put({File::SMALL_LOG, 2, 2, t1}, {512, 0, fake.sum("ab"), empty, {}});
   auto pos = g.open().wait(wait);
   expect(pos.checksum == empty && pos.through == 2 && g.image.empty(), "lost truncation position");
-  g.restart({1, 4});
+  g.restart(4);
   g.open(Handoff::PROCESS_RESTART).wait(wait);
   expect(!g.resets && g.reads.empty() && g.width == 512, "lost cleared image size");
-  g.restart({1, 5});
+  g.restart(5);
   g.position->position.checksum = g.position->endpoint->checksum = 0;
   expect(g.open(Handoff::PROCESS_RESTART).wait(wait).checksum == empty && g.resets == 1,
       "accepted initial checksum after truncation");
@@ -998,7 +1000,7 @@ void checkpointOrder(kj::WaitScope& wait) {
     expect(f.position->position.through == (stop ? 1 : 2), "checkpoint crossed authority change");
     f.flush = [] { return kj::READY_NOW; };
     f.live = true;
-    f.restart({1, 4});
+    f.restart(4);
     f.open(Handoff::PROCESS_RESTART).wait(wait);
     expect(f.image == "a" && f.reads.size() == unsigned(stop), "wrong checkpoint restored");
   }
@@ -1150,9 +1152,9 @@ void listingRaces(kj::WaitScope& wait) {
     expect(isStorageFailure(rejected(bad.open(), wait)) && bad.creates.empty(), "partial listing admitted");
   }
   Fixture future;
-  future.put({File::CUT, 1, 1, {2, 1}});
+  future.put({File::CUT, 1, 1, 100});
   rejected(future.open(), wait);
-  expect(future.creates.empty(), "ignored later generation");
+  expect(future.creates.empty(), "ignored later term");
   Fixture unknown;
   unknown.bucket[databasePrefix(root) + "future"] = {};
   expect(!unknown.open().wait(wait).through && unknown.window.empty(), "counted unknown file");
@@ -1403,7 +1405,7 @@ void slowPin(kj::WaitScope& wait) {
   hold.fulfiller->fulfill();
   expect(restart.wait(wait).through == 1 && renewed && f.batches == 3 && f.reads.empty() &&
       f.installed.checksums.size() == 1025, "did not verify in bounded batches");
-  f.restart({1, 4});
+  f.restart(4);
   f.batch = [] { return kj::READY_NOW; };
   f.afterPin = [&] { f.live = false; };
   rejected(f.open(Handoff::PROCESS_RESTART), wait);
@@ -1435,7 +1437,7 @@ void selection(kj::WaitScope& wait) {
   }
   expect(databasePrefix({root.object, 2}) < databasePrefix({root.object, 10}),
       "lexical database order diverged from numeric order");
-  expect(fileName({File::SMALL_LOG, 1, 1, t2}) < fileName({File::SMALL_LOG, 1, 1, {1, 10}}),
+  expect(fileName({File::SMALL_LOG, 1, 1, t2}) < fileName({File::SMALL_LOG, 1, 1, 10}),
       "lexical term order diverged from numeric order");
 
   Fixture linked;
@@ -1661,7 +1663,7 @@ void schedules(kj::WaitScope& wait) {
     };
     for (auto event : order) {
       auto& f = active->local;
-      auto next = Term{1, f.term.number + 1};
+      auto next = Term{f.term + 1};
       switch (event) {
         case REQUEST: case ALARM: start(); break;
         case CHECKPOINT:

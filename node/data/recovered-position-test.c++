@@ -31,7 +31,7 @@ void reject(Term endpoint, uint64_t through, uint64_t checksum, uint32_t count) 
 int main() {
   for (auto input : {RecoveredDatabase{0, 0, 4096, 0}, RecoveredDatabase{15, empty, 4096, 0},
            RecoveredDatabase{16, empty + 1, 8192, 2}}) {
-    auto endpoint = input.through ? Term{1, 4} : Term{};
+    auto endpoint = input.through ? Term{4} : Term{};
     auto result = recoverPosition({endpoint, input.through, input.checksum}, input.pageSize, input.pageCount, Checks{});
     if (result.through != input.through || result.checksum != input.checksum ||
         result.pageSize != input.pageSize || result.pageCount != input.pageCount) {
@@ -40,9 +40,9 @@ int main() {
   }
   reject({}, 0, empty, 0);
   reject({}, 0, 0, 1);
-  reject({1, 4}, 0, 0, 0);
-  reject({1, 0}, 15, empty, 0);
-  reject({0, 4}, 15, empty, 0);
-  reject({1, 4}, 15, 0, 0);
-  reject({1, 4}, 15, empty + 1, 0);
+  reject(4, 0, 0, 0);
+  reject(0, 15, empty, 0);
+  reject(0, 15, empty, 0);
+  reject(4, 15, 0, 0);
+  reject(4, 15, empty + 1, 0);
 }

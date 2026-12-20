@@ -62,12 +62,12 @@ public:
     batches.clear();
   }
   void acquire(Term next) {
-    KJ_REQUIRE(!active && next.generation && next.number && next > current, "invalid acquisition");
+    KJ_REQUIRE(!active && validTerm(next) && next > current, "invalid acquisition");
     current = first = next;
     active = true;
   }
   void partnersChanged(Term old, Term next) {
-    KJ_REQUIRE(active && current == old && next.generation && next.number && next > old);
+    KJ_REQUIRE(active && current == old && validTerm(next) && next > old);
     current = next;
   }
   bool owns(const Database& db, Term epoch) const {

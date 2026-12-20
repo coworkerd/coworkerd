@@ -184,7 +184,7 @@ void pendingAtFence() {
   } live;
   Database root{{shard.namespaceId, std::string(64, '3')}, 0};
   Database facet{root.object, 7};
-  Term term{WRITE_GENERATION, first.number};
+  Term term{first.number};
   SizeHistory a({root, term, 2, 1, 4096, 2}), b({facet, term, 1, 0, 4096, 0});
   const SizeHistory* second = &b;
   PartnerRefresh<View> owner{first, 4, [&]() -> View& { return live; }, [&](const auto& visit) {
@@ -213,7 +213,7 @@ void pendingAtFence() {
   bool failed = false;
   try { owner.refreshPartners(wrong, decision); } catch (const kj::Exception&) { failed = true; }
   expect(failed, "used a different owner");
-  SizeHistory previous({facet, {WRITE_GENERATION, first.number + 1}, 1, 0, 4096, 0});
+  SizeHistory previous({facet, first.number + 1, 1, 0, 4096, 0});
   second = &previous;
   failed = false;
   try { sample(); } catch (const kj::Exception&) { failed = true; }

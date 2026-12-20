@@ -38,7 +38,7 @@ test('the last committed WAL frame determines the result of the local write', ()
 // Use the independent two-page reference bytes for the first transaction.
 const bytes = readFileSync(new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url));
 const scope = 'do/test/objects/one/00000000/';
-const key = scope + 'log0-0000000000000001-0000000000000001-00000001-0000000000000001.ltx';
+const key = scope + 'log0-0000000000000001-0000000000000001-00000001.ltx';
 const put = { key, method: 'PUT', status: 200, etag: '"tag"', bytes: bytes.toString('base64') };
 
 test('a refused restart records only its shard and root without the captured bytes', async () => {
@@ -122,14 +122,14 @@ test('replay uses only confirmed files and checks actual conditional bytes', () 
 test('a recomputed digest cannot hide the wrong identity or endpoint', () => {
   const { endpoint } = history([put], scope, 1);
   const expected = { node: 'a', epoch: '2', term: '7', scope, boot: 'boot', endpoint };
-  const fields = ['COWPOS01', 'boot', '1', 'a'.repeat(32), 'a', '2', scope, '1', '7',
+  const fields = ['COWPOS01', 'boot', '1', 'a'.repeat(32), 'a', '2', scope, '7',
     key.slice(scope.length), 'tag', String(bytes.length), String(endpoint.after), '512', '2', ''];
   function receipt(lines) {
     const body = lines.join('\n');
     return Buffer.from(body + digest(body));
   }
   position(receipt(fields), expected);
-  for (const index of [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) {
+  for (const index of [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
     assert.throws(() => position(receipt(fields.with(index, fields[index] + '0')), expected), /verified endpoint/);
   }
   const bad = receipt(fields);
@@ -163,7 +163,7 @@ test('a node returning at member epoch 9 can open shard term 2', () => {
 test('a cursor for the old matching main must agree with its verified receipt', () => {
   const { endpoint } = history([put], scope, 1);
   const id = 'e'.repeat(64);
-  const fields = ['boot', '1', 'a'.repeat(32), 'node-2', '9', scope, '1', '2'];
+  const fields = ['boot', '1', 'a'.repeat(32), 'node-2', '9', scope, '2'];
   const receipt = Buffer.from(['COWPOS01', ...fields, ''].join('\n'));
   const payload = Buffer.alloc(112);
   payload.write(id);

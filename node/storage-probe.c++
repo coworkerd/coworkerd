@@ -1,3 +1,4 @@
+#include "data/keys.h"
 #include "json.h"
 #include "object-store.h"
 #include "object-state.h"
@@ -190,8 +191,8 @@ int runStorageCheck(int argc, char** argv) {
       item("remove its own members/", kj::HttpMethod::DELETE, memberProbe, true);
       item("write its own nodes/", kj::HttpMethod::PUT, nodeProbe, true);
       item("remove its own nodes/", kj::HttpMethod::DELETE, nodeProbe, true);
-      const auto alarmPrefix = "alarm-wake/by-owner/" + node + "/";
-      const auto alarmProbe = alarmPrefix + "check-" + std::to_string(realClockUnixMs()) + "-" + std::to_string(getpid());
+      const auto alarmPrefix = data::alarmWakePrefix(node);
+      const auto alarmProbe = alarmPrefix + stamp;
       item("write its own alarm marker", kj::HttpMethod::PUT, alarmProbe, true, true);
       item("remove its own alarm marker", kj::HttpMethod::DELETE, alarmProbe, true);
       bool markerListed = true;uint32_t markerListStatus = 200;std::string markerListCode;

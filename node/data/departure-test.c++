@@ -254,7 +254,7 @@ void retained(kj::WaitScope& wait) {
 
 void wrongProof(kj::WaitScope& wait) {
   Database root{{old.shard.namespaceId, std::string(64, '2')}, 0};
-  Term term{WRITE_GENERATION, old.number};
+  Term term{old.number};
   OwnerEvidence response{root, term};
   response.published = 2;
   Handover handover{4,
@@ -267,7 +267,7 @@ void wrongProof(kj::WaitScope& wait) {
   ++response.database.number;
   reject([&] { handover.verify(old).wait(wait); });
   response.database = root;
-  ++response.term.generation;
+  response.term = uint64_t{UINT32_MAX} + 1;
   reject([&] { handover.verify(old).wait(wait); });
 }
 
@@ -351,7 +351,7 @@ void handover(kj::WaitScope& wait) {
   };
   Database root{{old.shard.namespaceId, std::string(64, '2')}, 0};
   Database facet{root.object, 3};
-  Term term{WRITE_GENERATION, old.number};
+  Term term{old.number};
   {
     auto disk = reopen();
     RecoveryJournal(*disk, root, term).expose(2);
@@ -457,10 +457,10 @@ void handover(kj::WaitScope& wait) {
   ++first.through;
   reject(release);
   --first.through;
-  ++last.term.number;
+  ++last.term;
   RecoveryJournal(*reopen(), root, last.term).published({root, {File::SMALL_LOG, 1, 2, last.term}});
   reject(release);
-  --last.term.number;
+  --last.term;
   last.database.object.objectId.back() = '1';
   reject(release);  // Same shard, no evidence for the other root.
   last.database = root;

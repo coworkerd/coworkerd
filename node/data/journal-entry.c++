@@ -34,8 +34,7 @@ std::string header(const Commit& entry, std::optional<bool> prefix) {
   };
   put(entry.database.number);
   put(entry.shard);
-  put(entry.term.generation);
-  put(entry.term.number);
+  put(entry.term);
   put(entry.number);
   put(entry.preChecksum);
   put(entry.postChecksum);
@@ -80,7 +79,7 @@ std::optional<Commit> read(const kj::Directory& directory, const kj::Path& name,
     std::string bytes(OWNER_HEADER, 0);
     KJ_REQUIRE(file->read(0, kj::arrayPtr(bytes.data(), bytes.size()).asBytes()) == bytes.size(),
         "short journal header");
-    size_t at = 8 + 2 * 64 + 3 * 4 + 2 * 8;
+    size_t at = 8 + 2 * 64 + 2 * 4 + 2 * 8;
     auto get = [&](size_t n) {
       KJ_REQUIRE(n <= 8 && at + n <= bytes.size());
       uint64_t value = 0;

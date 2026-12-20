@@ -999,7 +999,7 @@ async function threadedDatabasePlacement(cluster) {
 const sqlWalFrames = 254;
 const sqlWalFrameBytes = 4096 + 24;
 // Owner record header and SHA-256 digest (durable-data-format.md).
-const sqlWalRecordBytes = sqlWalFrames * sqlWalFrameBytes + 209 + 32;
+const sqlWalRecordBytes = sqlWalFrames * sqlWalFrameBytes + 205 + 32;
 const sqlWalPeerBufferBytes = sqlWalRecordBytes + 4096; // Peer RPC headroom.
 
 async function threadedSqlTransactionLimit(cluster) {
@@ -4971,7 +4971,7 @@ async function durableThreadedFence(cluster) {
       // This write did not shrink the database. It still counts until a
       // partner confirms it, under exactly the OPEN that served the write.
       assert.deepEqual(durableLog.data.pending, [{
-        namespaceId, shard: old.shard, generation: 1, openTerm: String(old.epoch),
+        namespaceId, shard: old.shard, openTerm: String(old.epoch),
         databases: '1', heldBytes: '0',
       }]);
     }, { timeout: 3000, interval: 25 });

@@ -245,7 +245,7 @@ void handover(kj::WaitScope& wait) {
     unsigned calls = 0;
     kj::Promise<void> finish(TermRecord old, TermRecord next, DatabaseSink sink, Answer answer) override {
       ++calls;
-      co_await sink(old.shard, {WRITE_GENERATION, next.number}, {});
+      co_await sink(old.shard, next.number, {});
       answer(old.partners.front(), true);
     }
   } round;
@@ -259,7 +259,7 @@ void handover(kj::WaitScope& wait) {
   auto gate = kj::newPromiseAndFulfiller<void>();
   auto acquiring = takeOver(successor, round, next, store.current,
       [&](Shard scope, Term term, std::vector<Database>) {
-    expect(scope == shard && term.number == 2 && store.bucket.contains(end) &&
+    expect(scope == shard && term == 2 && store.bucket.contains(end) &&
         !store.receipt && !store.bucket.contains(second), "premature successor");
     return kj::mv(gate.promise);
   });

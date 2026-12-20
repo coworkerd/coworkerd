@@ -135,7 +135,7 @@ struct StartupSizes {
 inline void restoreDatabaseSizes(GrowthAccount& account, std::span<const StartupSize> inventory) {
   std::set<std::string> seen;
   for (auto& [tenant, size]: inventory) {
-    KJ_REQUIRE(!tenant.empty() && size.term.generation && size.term.number &&
+    KJ_REQUIRE(!tenant.empty() && validTerm(size.term) &&
         seen.insert(databasePrefix(size.database)).second && size.charge().has_value(),
         "missing or duplicate startup size");
   }

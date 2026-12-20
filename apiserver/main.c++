@@ -21,6 +21,7 @@
 #include "state/namespace-requests.h"
 #include "state/record-json.h"
 #include "state/term-chain.h"
+#include "../node/data/keys.h"
 #include "state/fresh-bucket.h"
 #include "state/restore-requests.h"
 #include "state/tenant-patch.h"
@@ -1125,8 +1126,8 @@ private:
           problem = "incomplete shard ownership chain";
           continue;
         }
-        auto answer = co_await storage.get(std::format("do/{}/shards/{}/terms/{:08x}",
-            namespaceId, shard, tip.number));
+        auto answer = co_await storage.get(coworkerd::data::key(
+            coworkerd::data::TermKey{{namespaceId, shard}, tip.number, coworkerd::data::TermKey::TERM}));
         if (answer.status != 200) continue;
         capnp::MallocMessageBuilder message;
         auto value = message.initRoot<capnp::JsonValue>();

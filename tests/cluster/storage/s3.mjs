@@ -131,10 +131,10 @@ async function checkIdentities(hosts, backend, deploy, denials) {
         ++checks;
       };
       const shared = [`do/storage-acceptance/shards/0/probe-${node}`,
-        `do/storage-acceptance/objects/probe-${node}`, `alarm-wake/by-owner/${peer}/probe-${node}`];
+        `do/storage-acceptance/objects/probe-${node}`, `alarm-wake/${peer}/probe-${node}`];
       await check(s3(host, 'GET', moduleKey, { credential }), [200], `${node} reads tenant modules`);
       await check(s3(host, 'GET', 'cluster/bucket', { credential }), [200], `${node} reads format`);
-      for (const listPrefix of ['members/', 'cluster/features/', 'cluster/changes/', 'hostnames/', 'tenants/', 'do/', 'nodes/', 'alarm-wake/by-owner/']) {
+      for (const listPrefix of ['members/', 'cluster/features/', 'cluster/changes/', 'hostnames/', 'tenants/', 'do/', 'nodes/', 'alarm-wake/']) {
         await check(list(host, listPrefix, credential), [200], `${node} lists ${listPrefix}`);
       }
       for (const own of [`members/${node}/probe/storage-acceptance`, `nodes/${node}/probe/storage-acceptance`, ...shared]) {

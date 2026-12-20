@@ -9597,7 +9597,7 @@ public:
     if (space.status != coworkerd::AlarmNamespace::Status::ACTIVE) co_return space;
     auto& owner = std::get<coworkerd::catalog::NamespaceOwner>(lookup);
     if (!namespaces->alarm(owner, {alarm.namespaceId, alarm.shard},
-        {coworkerd::data::WRITE_GENERATION, alarm.shardEpoch}, {alarm.namespaceId, alarm.objectId}, alarm.tenant))
+        alarm.shardEpoch, {alarm.namespaceId, alarm.objectId}, alarm.tenant))
       co_return coworkerd::AlarmNamespace{coworkerd::AlarmNamespace::Status::UNKNOWN, {}};
     request.selectedOwner = std::move(owner);
     co_return space;
@@ -9625,7 +9625,7 @@ public:
       auto lookup = co_await namespaces->resolve(object.namespaceId);
       auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup);
       if (!owner || !event.pin || !namespaces->socket(*owner, {object.namespaceId, object.shard},
-          {coworkerd::data::WRITE_GENERATION, object.shardEpoch}, {object.namespaceId, object.objectId},
+          object.shardEpoch, {object.namespaceId, object.objectId},
           object.tenant, *event.pin))
         co_return LocalEventResult{server.refusal("DO_NAMESPACE_UNAVAILABLE", "the socket binding is unavailable", 409)};
       request.workerId = owner->worker;
@@ -9672,7 +9672,7 @@ public:
       const auto shard = coworkerd::durableShardOf(id, owner->shards);
       const auto shardEpoch = shards.heldHomeTerm(ns, shard, open.getDataEpoch(), homeEpoch);
       if (!shardEpoch) return std::nullopt;
-      if (selected && !namespaces->alarm(*selected, {ns, shard}, {coworkerd::data::WRITE_GENERATION, shardEpoch},
+      if (selected && !namespaces->alarm(*selected, {ns, shard}, shardEpoch,
           {ns, id}, owner->tenant)) return std::nullopt;
       return coworkerd::DurableLog::ObjectIdentity{ns, id, owner->tenant, open.getDataEpoch(), shardEpoch, shard};
     };
@@ -9970,7 +9970,7 @@ private:
         return server.refusal("DO_ALARM_STALE", "the alarm lost its dispatch authority", 409);
       if (!held) return server.refusal("DO_SHARD_EPOCH_MISMATCH", "the object's shard changed before dispatch", 409);
       if (request.selectedOwner && !namespaces->forwarded(*request.selectedOwner,
-          {target.namespaceId, target.shard}, {coworkerd::data::WRITE_GENERATION, target.shardEpoch},
+          {target.namespaceId, target.shard}, target.shardEpoch,
           {target.namespaceId, target.objectId},
           {object.tenant, requestedVersion->workerId, target.className, target.database, "active",
               request.selectedOwner->registration.shards, target.isDatabase() ? target.platformClass : std::nullopt},

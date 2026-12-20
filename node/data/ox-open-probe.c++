@@ -64,7 +64,7 @@ void run() {
   Database db{{ns, object}, 0};
   Shard shard{ns, shardOf(object, 1)};
   auto instance = line();
-  Term epoch{WRITE_GENERATION, std::stoull(line())};
+  Term epoch{std::stoull(line())};
   auto action = line();
   bool orphan = action == "orphan";
   bool paired = action == "paired" || orphan;
@@ -93,7 +93,7 @@ void run() {
     auto id = std::to_string(++next);
     std::cout << "{\"operation\":\"" << event.operation << "\",\"receiptId\":\"" << id
               << "\",\"detail\":{\"instance\":\"" << jsonEscape(instance) << "\",\"term\":\""
-              << epoch.number << "\",\"key\":\"" << jsonEscape(event.name) << "\",\"etag\":\""
+              << epoch << "\",\"key\":\"" << jsonEscape(event.name) << "\",\"etag\":\""
               << jsonEscape(event.validator) << "\",\"offset\":\"" << event.offset
               << "\",\"size\":\"" << event.size << "\",\"through\":\"" << event.through
               << "\",\"preChecksum\":\"" << event.preChecksum << "\",\"postChecksum\":\""
@@ -128,9 +128,9 @@ void run() {
   BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, {"owner", 1}, checks);
   auto latest = [&](Term candidate) -> kj::Promise<bool> {
     auto latest = co_await terms.latest(shard);
-    if (!latest || latest->number != candidate.number || latest->instance != instance ||
+    if (!latest || latest->number != candidate || latest->instance != instance ||
         latest->owner.nodeId != "owner" || latest->owner.nodeEpoch != 1) co_return false;
-    co_return !(co_await terms.ended(shard, candidate.number));
+    co_return !(co_await terms.ended(shard, candidate));
   };
   KJ_REQUIRE(latest(epoch).wait(wait), "missing OPEN grant");
   BucketOpenStore store(listing, local, db, epoch, expected, latest, holder);

@@ -110,7 +110,7 @@ public:
     KJ_REQUIRE(this->registration.kind == state::NamespaceRegistration::CLASS &&
         this->registration.namespaceId == this->shard.namespaceId &&
         !this->registration.tenantId.empty() && this->shard.number < this->registration.shards &&
-        term.generation == WRITE_GENERATION && term.number != 0, "invalid cold alarm binding");
+        validTerm(term), "invalid cold alarm binding");
     (void)alarmsPrefix(this->shard);
     if (auto registry = store.sharedRevocations()) proof = registry->hold(this->shard, term);
   }
@@ -169,7 +169,7 @@ private:
     auto error = co_await scheduleHintPage(store, source, shard, term, registration.shards,
         cursor, maxPages, [&](const Object& object, uint64_t due) {
       if (current(source)) {
-        schedule(object.namespaceId, object.objectId, shard.number, term.number, registration.tenantId, due);
+        schedule(object.namespaceId, object.objectId, shard.number, term, registration.tenantId, due);
       }
     });
     const bool done = cursor.done;

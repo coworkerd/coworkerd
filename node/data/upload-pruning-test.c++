@@ -13,7 +13,7 @@ using namespace coworkerd;
 using namespace coworkerd::data;
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-constexpr Term t1{1, 1}, t2{1, 2}, t3{1, 3};
+constexpr Term t1{1}, t2{2}, t3{3};
 constexpr File first{File::SMALL_LOG, 1, 1, t1};
 constexpr File second{File::SMALL_LOG, 2, 2, t1};
 constexpr File merged{File::MERGED_LOG, 1, 2, t2};
@@ -1268,7 +1268,7 @@ void delayedCutAfterDeletionChoice(kj::WaitScope& wait) {
       // A loses the shard. B sees only T1's request, excluded by T2.
       f.leased = f.current = false;
       Fixture b;
-      constexpr Term t4{1, 4}, t5{1, 5};
+      constexpr Term t4{4}, t5{5};
       b.firstTerm = b.owner = t4;
       b.database = f.database;
       b.cut = false;
@@ -1322,7 +1322,7 @@ void delayedCutAfterDeletionChoice(kj::WaitScope& wait) {
     next.database = f.database;
     // Use the same term distance as REACQUIRE. Here the holder kept
     // the shard through both changes of partners.
-    next.owner = retry == PARTNER_CHANGE ? Term{1, 5} : t3;
+    next.owner = retry == PARTNER_CHANGE ? Term{5} : t3;
     next.cut = false;
     next.firstTerm = t3;
     next.decision = &decision;
@@ -1334,7 +1334,7 @@ void delayedCutAfterDeletionChoice(kj::WaitScope& wait) {
     rejects([&] { resumed.write(); });
     // The original T3 PUT can still land after a partner change.
     KJ_REQUIRE(next.intents.insert(late).second == (retry == PARTNER_CHANGE));
-    next.owner = {1, next.owner.number + 1};
+    next.owner = next.owner + 1;
     next.firstTerm = next.owner;
     next.decision = &next.localDecision;
     Opening fourthOwner{next};
@@ -1347,7 +1347,7 @@ void ownershipEvidence(kj::WaitScope& wait) {
   f.database.number = 5;
   f.cut = false;
   Opening opening{f};
-  for (auto invalid : {Term{0, 1}, Term{1, 0}, t3}) {
+  for (auto invalid : {Term{0}, Term{0}, t3}) {
     f.firstTerm = invalid;
     rejects([&] { opening.open().wait(wait); });
   }
@@ -1395,7 +1395,7 @@ void openingEvidence(kj::WaitScope& wait) {
   for (auto c : {PENDING, REQUEST_CYCLE, DIRECTORY_CYCLE, GROUPED, FOREIGN, FUTURE,
            LOOKUP_ERROR, LIST_ERROR, LOST_TERM, LOST_LEASE, LATE_LEASE, LOST_MARK, LIVE, MARKED}) {
     Fixture f;
-    f.firstTerm = f.owner = {1, 4};
+    f.firstTerm = f.owner = 4;
     f.database.number = 3;
     f.cut = false;
     const File line{File::CUT, 1, 1, t2};
@@ -1407,7 +1407,7 @@ void openingEvidence(kj::WaitScope& wait) {
     if (c == DIRECTORY_CYCLE) f.fault = Fixture::CYCLE;
     if (c == GROUPED) f.groupedRequests = true;
     if (c == FOREIGN) f.intents.insert(key(FacetIntentKey{{db.object, 4}, t1}));
-    if (c == FUTURE) f.intents.insert(key(FacetIntentKey{f.database, {1, 5}}));
+    if (c == FUTURE) f.intents.insert(key(FacetIntentKey{f.database, 5}));
     if (c == LOOKUP_ERROR) f.probeFailed = true;
     if (c == LIST_ERROR) f.fault = Fixture::LIST;
     if (c == LOST_TERM || c == LATE_LEASE || c == LIVE) {
@@ -1500,7 +1500,7 @@ void delayedCuts(kj::WaitScope& wait) {
     f.prune({f.item(f.name(conflicting))}, carry).wait(wait);
     KJ_REQUIRE(objects.contains(f.name(conflicting)));
     objects.erase(f.name(conflicting));
-    File wrongPredecessor{File::CUT, a, a, {1, 4}};
+    File wrongPredecessor{File::CUT, a, a, 4};
     carry.cutChain = {own, wrongPredecessor};
     f.prune(both, carry).wait(wait);
     KJ_REQUIRE(objects.contains(f.name(outside)));
@@ -1617,7 +1617,7 @@ void restoredLinks(kj::WaitScope& wait) {
 }
 
 void impossibleAncestor(kj::WaitScope& wait) {
-  constexpr Term t4{1, 4}, t5{1, 5};
+  constexpr Term t4{4}, t5{5};
   const File own{File::CUT, 2, 2, t5, t4};
   // T4 at position 1 disappeared after T5 linked it. Even if T4 is
   // restored, T3 has no possible start strictly below its position.
@@ -1644,12 +1644,12 @@ void impossibleAncestor(kj::WaitScope& wait) {
 
 void manyCuts(kj::WaitScope& wait) {
   Fixture f;
-  f.owner = {1, 20000};
+  f.owner = 20000;
   f.allOutside = true;
   CoverageState carry{};
   for (uint64_t i = 10000; i; --i) {
-    File cut{File::CUT, i, i, {1, 2 * i}};
-    if (i > 1) cut.previousCut = Term{1, 2 * i - 2};
+    File cut{File::CUT, i, i, 2 * i};
+    if (i > 1) cut.previousCut = Term{2 * i - 2};
     carry.cutChain.push_back(cut);
   }
   carry.ownCut = ListedFile{carry.cutChain.front()};
@@ -1660,7 +1660,7 @@ void manyCuts(kj::WaitScope& wait) {
   for (uint64_t start = 1; start <= 10000; start += 1000) {
     std::vector<ListedObject> page;
     for (uint64_t i = start; i < start + 1000; ++i)
-      page.push_back(f.item(f.name({File::CUT, i, i, {1, i * 2 - 1}})));
+      page.push_back(f.item(f.name({File::CUT, i, i, i * 2 - 1})));
     f.prune(std::move(page), carry).wait(wait);
   }
   KJ_REQUIRE(f.events.size() == 30000 && progress.cutComparisons <= 150000);
@@ -1670,7 +1670,7 @@ void blockedCovers(kj::WaitScope& wait) {
   Fixture f;
   const File cut{File::CUT, 2, 2, t2}, later{File::SMALL_LOG, 2, 2, t2};
   const File stale{File::SNAPSHOT, 1, 2, t1};
-  const File future{File::SNAPSHOT, 1, 2, {2, 1}}, higher{File::SMALL_LOG, 1, 1, {2, 1}};
+  const File future{File::SNAPSHOT, 1, 2, UINT32_MAX}, higher{File::SMALL_LOG, 1, 1, UINT32_MAX};
   CoverageState carry{ListedFile{stale}, {}, {cut}, ListedFile{cut}};
   for (auto file : {cut, later, stale, future, higher}) f.objects[f.name(file)] = "x";
   f.prune({f.item(f.name(later))}, carry).wait(wait);
@@ -1699,25 +1699,25 @@ void blockedCovers(kj::WaitScope& wait) {
 
 void snapshotWindows(kj::WaitScope& wait) {
   Fixture f;
-  f.owner = {1, 16};
+  f.owner = 16;
   PruningProgress progress;
   f.progress = &progress;
   CoverageState state;
   for (auto term : {2u, 5u, 9u, 12u}) {
-    File candidate{File::MERGED_LOG, 1, 8, {1, term}};
+    File candidate{File::MERGED_LOG, 1, 8, term};
     state.replacements.push_back({candidate, f.modified, f.date});
     f.objects[f.name(candidate)] = "merge";
   }
   progress.startPage(state.replacements);
   for (auto [term, end] : {std::pair{15u, 11u}, {2u, 1u}, {9u, 9u}, {4u, 3u},
                            {3u, 4u}, {5u, 8u}, {10u, 7u}})
-    progress.noteBoundary({File::SNAPSHOT, 1, end, {1, term}});
+    progress.noteBoundary({File::SNAPSHOT, 1, end, term});
   progress.finishPage();
   // T2's own line does not constrain T2. The limit for T5 is in the
   // next window after T9, and T12 is fenced beyond the last candidate.
-  KJ_REQUIRE(progress.snapshotEnds.size() == 4 && progress.snapshotLimit({1, 2}) == 3 &&
-      progress.snapshotLimit({1, 5}) == 7 && progress.snapshotLimit({1, 9}) == 7 &&
-      progress.snapshotLimit({1, 12}) == 11);
+  KJ_REQUIRE(progress.snapshotEnds.size() == 4 && progress.snapshotLimit(2) == 3 &&
+      progress.snapshotLimit(5) == 7 && progress.snapshotLimit(9) == 7 &&
+      progress.snapshotLimit(12) == 11);
   f.objects[f.name(first)] = "old";
   f.forced = state.replacements[1].file;
   f.prune({f.item(f.name(first))}, state).wait(wait);

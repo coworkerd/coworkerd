@@ -9,7 +9,7 @@ using Reason = PartnerBlocker;
 const Shard shard{std::string(64, 'a'), 3};
 const Shard other{std::string(64, 'b'), 3};
 const Member self{"owner", 2};
-const Term term{WRITE_GENERATION, UINT64_MAX - 2};
+const Term term{UINT32_MAX - 2};
 const Object root{shard.namespaceId, "0000000000000403" + std::string(48, 'f')};
 
 void emit(const char* name, std::span<const OpenDataState> open,
@@ -29,7 +29,7 @@ void idle() {
   const std::vector<Member> members{self, {"a", 1}, {"b", 1}, {"c", 1}};
   view.membership(members);
   KJ_REQUIRE(!view.snapshot());
-  TermRecord opened{shard, term.number, self, "instance", std::string(32, 'b'), {}, 0};
+  TermRecord opened{shard, term, self, "instance", std::string(32, 'b'), {}, 0};
   view.adopted(opened);
   auto read = [&] {
     reading = true;
@@ -38,16 +38,16 @@ void idle() {
   };
   auto before = read();
   stopped = true;
-  view.progress(term.number, Reason::UPLOAD_FAILED);
+  view.progress(term, Reason::UPLOAD_FAILED);
   view.membership(std::nullopt);
   emit("failed", std::array{read()}, std::nullopt);
-  view.progress(term.number, Reason::ELIGIBILITY);
+  view.progress(term, Reason::ELIGIBILITY);
   view.eligibilityChanged();
   emit("reselect", std::array{read()}, DataAccounting{});
   for (const auto& [name, reason]: std::array{
       std::pair{"checking", Reason::CHECKING}, std::pair{"membership", Reason::MEMBERSHIP},
       std::pair{"policy", Reason::POLICY}, std::pair{"uploading", Reason::UPLOADING}}) {
-    view.progress(term.number, reason);
+    view.progress(term, reason);
     emit(name, std::array{read()}, DataAccounting{});
   }
   emit("idle", std::array{before}, DataAccounting{});
@@ -72,8 +72,8 @@ void accounting() {
   };
   add(root, 0, term, 3);
   add(root, 7, term, 1);
-  add(root, 9, {term.generation + 1, term.number}, 2);
-  add(root, 10, {term.generation, term.number - 1}, 2);
+  add(root, 9, term + 2, 2);  // Neither the current term nor its replacement.
+  add(root, 10, term - 1, 2);
   add({other.namespaceId, root.objectId}, 0, term, 4);
   add({shard.namespaceId, std::string(64, '0')}, 0, term, 2);
 
@@ -85,7 +85,7 @@ void accounting() {
   log.addRetained(history, 1024, 1);
   emit("pending", open, log);
   auto changed = open.front();
-  ++changed.term.number;
+  ++changed.term;
   emit("replaced", std::array{changed}, log);
   auto inherited = history.current();
   inherited.term = changed.term;
@@ -126,17 +126,17 @@ void siblings() {
 
 void takeover() {
   const std::array waits{
-    WaitingShard{other, UINT64_MAX, term.number, 2, 1, {"two", "three"}},
+    WaitingShard{other, UINT32_MAX, term, 2, 1, {"two", "three"}},
     WaitingShard{{shard.namespaceId, 4}, 9, 8, 1, 1, {"spare"}}
   };
   const std::array open{
-    OpenDataState{shard, term, PartnerShortfall{shard, term.number, 0, 2, false, Reason::OPENING}},
-    OpenDataState{other, {WRITE_GENERATION, 1}, PartnerShortfall{other, 1, 1, 2, false, Reason::POLICY}}
+    OpenDataState{shard, term, PartnerShortfall{shard, term, 0, 2, false, Reason::OPENING}},
+    OpenDataState{other, 1, PartnerShortfall{other, 1, 1, 2, false, Reason::POLICY}}
   };
   emit("mixed", open, DataAccounting{}, waits);
   emit("unavailable", {}, std::nullopt, waits);
   auto stale = open.front();
-  ++stale.term.number;
+  ++stale.term;
   KJ_REQUIRE(kj::runCatchingExceptions([&] {
     (void)dataStateJson(std::array{stale}, {}, {});
   }) != kj::none, "accepted a stale shortfall");

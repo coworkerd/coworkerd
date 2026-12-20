@@ -251,7 +251,7 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
       for (auto& name: names) page.objects.push_back({name});
       return page;
     }
-    kj::Promise<bool> latest(Shard scope, Term t) override { return scope == shard && t.number == 2; }
+    kj::Promise<bool> latest(Shard scope, Term t) override { return scope == shard && t == 2; }
     kj::Promise<void> remove(AlarmHint) override { KJ_FAIL_REQUIRE("removed pending alarm"); }
   } hints;
 
@@ -270,7 +270,7 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
   bool adopted = false;
   unsigned wakes = 0;
   bool stillOwner(const Shard& s, Term t) const override {
-    return adopted && s == shard && t == Term{WRITE_GENERATION, next.number} &&
+    return adopted && s == shard && t == Term{next.number} &&
         winner == next && opened && !stopped;
   }
   kj::Promise<AlarmState> readAlarm(Object object, Term t) override {
@@ -314,7 +314,7 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
     ++attempts;
     if (!winner) {
       check(mark && answers &&
-          hints.names.contains(key(AlarmHint{shard, alarm.object.objectId, {WRITE_GENERATION, 2}, 0, 0})),
+          hints.names.contains(key(AlarmHint{shard, alarm.object.objectId, 2, 0, 0})),
           "created before finish and alarm");
       ++creates;
       winner = t;
@@ -343,8 +343,8 @@ struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
   bool retirementSeen(const std::string&) const override { return false; }
   kj::Promise<std::optional<PartnerPage>> finishPage(std::string id, Shard scope, Term prior,
       Term successor, std::string cursor) override {
-    check(id == before.partners.front() && scope == shard && prior.number == 1 &&
-        successor.number == 2 && cursor.empty(), "wrong partner round");
+    check(id == before.partners.front() && scope == shard && prior == 1 &&
+        successor == 2 && cursor.empty(), "wrong partner round");
     if (!answering) return std::optional<PartnerPage>{};
     ++answers;
     return std::optional(PartnerPage{id, scope, prior, {alarm}, {}});
@@ -384,7 +384,7 @@ void pendingAndReturn(kj::WaitScope& wait) {
     d.timer->fulfill();
     check(!run.poll(wait) && d.errors == 1 && bucket.opened && bucket.creates == 1 &&
         bucket.answers == 1 && d.dispatch->localPending && d.timer->isWaiting(), "lost OPEN not retained");
-    Term successor{WRITE_GENERATION, bucket.next.number};
+    Term successor{bucket.next.number};
     wakeDue(bucket.hints, bucket, shard, successor, 20, 4).wait(wait);
     check(!bucket.wakes, "used unverified OPEN");
     bucket.loseOpen = false;
@@ -846,7 +846,7 @@ struct Chain {
   bool live = true, error = false, changeBehind = false, substitute = false;
   unsigned attempts = 0;
   std::function<void(PartnerListedFile&)> onList;
-  PartnerPosition position{{{shard.namespaceId, std::string(64, 'b')}, 0}, 3, {1, 8}, 2};
+  PartnerPosition position{{{shard.namespaceId, std::string(64, 'b')}, 0}, 3, 8, 2};
   unsigned tags[2] = {1, 1};
 
   FileKey file(uint64_t n) const { return {position.database, {File::SMALL_LOG, n, n, position.term}}; }

@@ -344,13 +344,13 @@ private:
     bool fenced(uint64_t number) const {
       auto it = routes.service.ownerFenceThrough.find(key);
       return (it != routes.service.ownerFenceThrough.end() && number <= it->second) ||
-          (!claim.revocations->valid(servingProof, {key.first, key.second}, {data::WRITE_GENERATION, number}) &&
-           !claim.revocations->valid(claim.candidate, {key.first, key.second}, {data::WRITE_GENERATION, number}));
+          (!claim.revocations->valid(servingProof, {key.first, key.second}, number) &&
+           !claim.revocations->valid(claim.candidate, {key.first, key.second}, number));
     }
     void adopt(const data::TermRecord& open) {
-      servingProof = claim.revocations->begin(open.shard, {data::WRITE_GENERATION, open.number});
+      servingProof = claim.revocations->begin(open.shard, open.number);
       claim.candidate = open.number >= UINT32_MAX ? nullptr :
-          claim.revocations->begin(open.shard, {data::WRITE_GENERATION, open.number + 1});
+          claim.revocations->begin(open.shard, open.number + 1);
       binding = data::NodePartners::bind(*grant, *members, claim, links);
       schedule.adopt(open, links, binding);
     }
@@ -418,7 +418,7 @@ private:
   kj::Promise<void> scanHints(data::Shard shard, uint64_t epoch) {
     auto grant = co_await service.dataGrant(shard);
     if (current({shard.namespaceId, shard.number}) == epoch)
-      co_await grant->scanAlarmHints({data::WRITE_GENERATION, epoch});
+      co_await grant->scanAlarmHints(epoch);
   }
 
   kj::Promise<void> follow(data::AlarmLocator clue, data::Member self, data::LocatorStore& locators) {
@@ -610,7 +610,7 @@ private:
     auto terms = grant->terms(members->bind(shard, claim.checks()));
     // R1. Never select fresh bytes while a sole-holder PUT may land.
     for (auto& receipt: co_await grant->proposals()) {
-      auto proof = control->revocations->begin(shard, {data::WRITE_GENERATION, receipt.number});
+      auto proof = control->revocations->begin(shard, receipt.number);
       auto replay = grant->terms(claim.checks(proof));
       auto outcome = co_await replay.propose(receipt, {});
       if (outcome == data::TermStore::Creation::MATCH && receipt.owner == self) {
@@ -704,7 +704,7 @@ private:
       if (latest && !tip.end && latest->owner == self) {
         // O4. A dropped term in this process must not reopen from memory.
         KJ_REQUIRE(!control->openings.contains(key) && latest->instance == instance, "unrelated dropped owner");
-        data::Term prior{data::WRITE_GENERATION, latest->number};
+        data::Term prior{latest->number};
         auto fence = control->revocations->hold(shard, prior);
         control->revocations->revokeTerm(shard, prior);
         auto proof = co_await grant->handover(*latest, data::NodeGrant::HandoverMode::DROPPED);
@@ -821,7 +821,7 @@ kj::Promise<std::optional<int64_t>> DurableShards::restoreDatabase(catalog::Cata
   }
   KJ_REQUIRE(number && live() && routes->current(key) == number, "lost restore route");
   auto owner = data::NodeGrant::forRestore(control, local, *store, live, std::move(grant));
-  co_return co_await owner->copyRestore(workers, {data::WRITE_GENERATION, number});
+  co_return co_await owner->copyRestore(workers, number);
 }
 
 void DurableShards::monitorRestored(std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) {

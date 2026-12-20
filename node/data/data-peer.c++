@@ -8,8 +8,7 @@ namespace {
 bool scopeValid(const Shard& shard, Term previous) {
   return shard.namespaceId.size() == 64 &&
       shard.namespaceId.find_first_not_of("0123456789abcdef") == std::string::npos &&
-      previous.generation == WRITE_GENERATION &&
-      previous.number != 0 && previous.number <= UINT32_MAX;
+      validTerm(previous);
 }
 
 bool equal(kj::StringPtr field, const std::string& value) {
@@ -54,7 +53,7 @@ private:
 
   kj::Promise<PartnerPage> readPage(FinishRequest proof, std::string cursor, uint32_t limit) override {
     return log.finish(std::move(proof.shard), proof.previous,
-        {WRITE_GENERATION, proof.previous.number + 1}, std::move(cursor), limit);
+        proof.previous + 1, std::move(cursor), limit);
   }
 };
 
@@ -90,7 +89,7 @@ kj::Promise<void> FinishReceiver::finishTerm(FinishTermContext context) {
   auto ns = old.getNamespaceId();
   KJ_REQUIRE(ns.size() == 64, "invalid namespace");
   Shard shard{{ns.begin(), ns.size()}, old.getShard()};
-  Term previous{old.getGeneration(), old.getTerm()};
+  Term previous{old.getTerm()};
   KJ_REQUIRE(scopeValid(shard, previous), "invalid finish scope");
   auto bytes = request.getCursor().asChars();
   std::string cursor;
@@ -111,8 +110,7 @@ kj::Promise<void> FinishReceiver::finishTerm(FinishTermContext context) {
   auto term = result.initPrevious();
   term.setNamespaceId(shard.namespaceId.c_str());
   term.setShard(shard.number);
-  term.setGeneration(previous.generation);
-  term.setTerm(previous.number);
+  term.setTerm(previous);
   auto entries = result.initDatabases(page.databases.size());
   for (uint32_t i = 0; i < entries.size(); ++i) {
     entries[i].setObjectId(page.databases[i].object.objectId.c_str());

@@ -552,7 +552,7 @@ void backoffSafety() {
   auto config = fake.config();
   config.retryInitialBackoffMs = config.retryMaxBackoffMs = 4;
   ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
-  for (const auto& key : {"members/a/heartbeat", "tenants/app/current", "alarm-wake/by-owner/a/marker"}) {
+  for (const auto& key : {"members/a/heartbeat", "tenants/app/current", "alarm-wake/a/marker"}) {
     fake.decide = [](const Seen&) { return Act::UNAVAILABLE; };
     const auto before = fake.seen.size();
     KJ_REQUIRE(fails(io, store.put(key, "mutable")));
@@ -818,8 +818,8 @@ void deleteReplacement() {
   auto& timer = io.provider->getTimer();
   ObjectStore remover(config, network, timer);
   ObjectStore publisher(config, network, timer);
-  const std::string key = "alarm-wake/by-owner/node-a/00000000000000000001/" + std::string(64, 'a') +
-      "/0/00000000000000000001/" + std::string(32, 'b');
+  const std::string key = "alarm-wake/node-a/0000000001/" + std::string(64, 'a') +
+      "/0/00000001-" + std::string(32, 'b');
   for (auto fault : {Act::HOLD_UNAVAILABLE, Act::HOLD_DROP}) {
     bool present = true;
     bool first = true;

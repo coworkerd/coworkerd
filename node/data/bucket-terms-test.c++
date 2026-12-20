@@ -449,7 +449,7 @@ void liveDrain(kj::WaitScope& wait) {
     store.bucket[name(1)] = codecs.encodeTerm(old);
     PartnerView view{store.current, {{"peer", false, false, 101}}, false, 100};
     Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
-    Term term{WRITE_GENERATION, old.number};
+    Term term{old.number};
     SizeHistory history({db, term, 1, 0, 4096, 0});
     PartnerSwitch owner(worker, {old, 4, [&]() -> PartnerView& { return view; },
         [&](const auto& visit) { visit(history); }}, [] { return false; }, codecs.format);
@@ -821,7 +821,7 @@ void membershipAtUpload(kj::WaitScope& wait) {
 // substitutes. The bucket checks and the term adapter are the real ones.
 struct FinishDisk final: PartnerIO {
   Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
-  Term epoch{WRITE_GENERATION, 1};
+  Term epoch{1};
   bool closed = false, pageSent = false, hint = false, uploaded = false;
   unsigned writes = 0, pages = 0;
   bool includeFacet = false;
@@ -927,12 +927,12 @@ struct Transfer {
 
 void finishAuthority(kj::WaitScope& wait) {
   for (std::string_view kind: {"none", "other-sender", "stranger", "missing-end", "inactive",
-                              "generation", "retired", "later", "malformed-end", "withdrawn"}) {
+                              "oversized term", "retired", "later", "malformed-end", "withdrawn"}) {
     Transfer f;
     auto terms = f.store.terms(f.codec);
     auto end = key(TermKey{shard, 1, TermKey::END});
     f.store.bucket[end] = f.codec.encodeEnd({shard, 1, f.next.owner, EndMark::TAKEN});
-    FinishRequest proof{shard, {1, 1}, f.next.owner, f.next.instance, self.nodeId};
+    FinishRequest proof{shard, 1, f.next.owner, f.next.instance, self.nodeId};
     if (kind == "other-sender") {
       proof.sender = {"unrelated", 100};
       proof.instance = "other";
@@ -941,7 +941,7 @@ void finishAuthority(kj::WaitScope& wait) {
     if (kind == "missing-end") f.store.bucket.erase(end);
     if (kind == "malformed-end") f.store.bucket[end] = "invalid";
     if (kind == "inactive") f.store.active = false;
-    if (kind == "generation") ++proof.previous.generation;
+    if (kind == "oversized term") proof.previous = uint64_t{UINT32_MAX} + 1;
     if (kind == "retired") {
       f.store.retired = [](std::string) -> kj::Promise<bool> { return true; };
       rejected(proof.verify(terms), wait);
@@ -999,7 +999,6 @@ void interruptedFinish(kj::WaitScope& wait) {
     auto request = call.initRequest();
     auto setScope = [&](rpc::ShardTerm::Builder output) {
       output.setNamespaceId(shard.namespaceId.c_str());
-      output.setGeneration(WRITE_GENERATION);
       output.setShard(shard.number);
     };
     setScope(request.initPrevious());
@@ -1118,7 +1117,7 @@ void ownerProcess(int owner, int candidate) {
   unsigned pages = 0;
   auto pending = takeOver(terms, round, f.next, f.store.current,
       [&](Shard scope, Term term, std::vector<Database> dbs) -> kj::Promise<void> {
-        expect(scope == shard && term == Term{1, 2} && dbs.size() == 1 && dbs[0].object == disk.db.object &&
+        expect(scope == shard && term == Term{2} && dbs.size() == 1 && dbs[0].object == disk.db.object &&
             dbs[0].number == (pages ? 19u : 0u), "unrelated partner hint");
         if (++pages == 2) {
           arrived.fulfiller->fulfill();
@@ -1195,8 +1194,7 @@ void finishBeforeOpen(kj::WaitScope& wait) {
     auto pos = part.initPosition();
     auto scope = pos.initShard();
     scope.setNamespaceId(shard.namespaceId.c_str());
-    scope.setGeneration(disk.epoch.generation);
-    scope.setTerm(disk.epoch.number);
+    scope.setTerm(disk.epoch);
     scope.setShard(shard.number);
     auto db = pos.initDatabase();
     db.setObjectId(disk.db.object.objectId.c_str());
@@ -1226,7 +1224,7 @@ void finishBeforeOpen(kj::WaitScope& wait) {
   };
   auto takeover = takeOver(terms, pages, next, store.current,
       [&](Shard scope, Term t, std::vector<Database> dbs) -> kj::Promise<void> {
-        due = disk.pageSent && scope == shard && t.number == next.number && dbs == std::vector{disk.db};
+        due = disk.pageSent && scope == shard && t == next.number && dbs == std::vector{disk.db};
         return kj::READY_NOW;
       });
   expect(!takeover.poll(wait) && due && atOpen && store.bucket.contains(name(2)),

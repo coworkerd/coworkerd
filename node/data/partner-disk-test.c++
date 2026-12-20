@@ -17,7 +17,7 @@ namespace coworkerd::data {
 namespace {
 const Shard shard{std::string(64, 'a'), 3};
 const Database db{{shard.namespaceId, std::string(64, 'b')}, 0};
-const Term term{WRITE_GENERATION, 7};
+const Term term{7};
 constexpr uint64_t bit = uint64_t{1} << 63;
 
 PartnerPosition at(uint64_t n, uint32_t number = 0) {
@@ -56,7 +56,7 @@ void reject(F f) {
 // namespace consuming the only slot. Keep the raw page cursor from
 // before the restart and retire the earlier answer twice.
 const Shard other{std::string(64, 'e'), shard.number};
-const Term successor{WRITE_GENERATION, term.number + 1};
+const Term successor{term + 1};
 constexpr uint64_t limit = 68u << 20;
 
 struct Store final: HintStore {
@@ -113,7 +113,7 @@ struct Peer final: Disk {
 void overlap(kj::WaitScope& wait, Peer& peer) {
   PartnerLog log("receiver", peer, 30000, limit, ltx::codec());
   auto entry = record(1, 6);
-  entry.term.number = 12;
+  entry.term = 12;
   auto& bytes = entry.payload.frames;
   bytes.replace(0, 24, 24, '\0');
   bytes[3] = bytes[7] = 1;
@@ -127,17 +127,17 @@ void overlap(kj::WaitScope& wait, Peer& peer) {
   KJ_REQUIRE(!stale.poll(wait) && !peer.publication && !peer.store.hold &&
       peer.store.reads == std::vector<std::string>({path, path}));
   // O6's own mark check has returned. Only the final GET is outstanding.
-  entry.term.number++;
+  entry.term++;
   entry.number++;
   entry.preChecksum = entry.postChecksum;
   peer.appendAndFlush(entry, true, 2).wait(wait);
   peer.store.permanent = path;
-  auto answer = log.finish(shard, entry.term, {WRITE_GENERATION, 14}, "", 1).wait(wait);
+  auto answer = log.finish(shard, entry.term, 14, "", 1).wait(wait);
   KJ_REQUIRE(answer.databases == std::vector{entry.database} && peer.store.reads.size() >= 4 &&
       peer.store.reads.back() == path && peer.lookup({entry.database, shard.number, entry.term, 0})->settledThrough == 2);
   gate.fulfiller->fulfill();
   reject([&] { stale.wait(wait); });
-  PartnerPosition before{entry.database, shard.number, {WRITE_GENERATION, 12}, 1};
+  PartnerPosition before{entry.database, shard.number, 12, 1};
   KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->firstRetained == 1);
   log.tick(90002).wait(wait);
   KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->settledThrough == 1);
@@ -186,7 +186,7 @@ void continuation(kj::WaitScope& wait, Peer& peer, std::string& cursor) {
 
 void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
   auto pos = at(4, 2);
-  ++pos.term.number;
+  ++pos.term;
   auto entry = record(3, 2);
   entry.term = pos.term;
   if (!round) {
@@ -387,7 +387,7 @@ namespace {
 const Member local{"owner", 1};
 const TermRecord old{shard, 1, {"prior", 1}, "left", std::string(32, 'c'), {"owner"}, 1};
 const TermRecord next{shard, 2, local, "one", std::string(32, 'd'), {}, 0};
-const Term previous{WRITE_GENERATION, old.number}, nextTerm{WRITE_GENERATION, next.number};
+const Term previous{old.number}, nextTerm{next.number};
 
 // Give position one a different SQLite user_version. The retained
 // position two rewrites the same page with the original frame.
@@ -536,7 +536,7 @@ void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior, ObjectStore
   source.partners = {"peer"};
   auto append = [&](Commit record, bool prefix) {
     auto owner = source;
-    owner.number = record.term.number;
+    owner.number = record.term;
     return prior.transfer(std::make_shared<const OwnerTransfer>(OwnerTransfer{
         owner, target, OwnerTransfer::Append{std::make_shared<const Commit>(std::move(record)), prefix}}));
   };
@@ -557,7 +557,7 @@ void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior, ObjectStore
       auto sent = disk.sent.promise.wait(wait);
       KJ_REQUIRE(sent.number == 2 && sent.payload.unixMs == 10 && sent.postChecksum == entry.postChecksum);
       auto wrong = sent;
-      ++wrong.term.number;
+      ++wrong.term;
       reject([&] { append(wrong, true).wait(wait); });
       auto gap = append(sent, false).wait(wait);
       KJ_REQUIRE(gap.kind == TransferReply::RESUME && !gap.through && gap.current());
@@ -658,7 +658,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     // insufficient. A failed deletion read cannot authorize the page.
     KJ_DEFER(probe.beforeMarker = {});
     for (auto fault: {FinishProbe::CHANGED, FinishProbe::UNKNOWN}) {
-      const unsigned admission = terms.ended(shard, previous.number).wait(wait) ? 1 : 2;
+      const unsigned admission = terms.ended(shard, previous).wait(wait) ? 1 : 2;
       unsigned checks = 0;
       probe.beforeMarker = [&]() -> kj::Promise<void> {
         if (++checks == admission) probe.fault = fault;

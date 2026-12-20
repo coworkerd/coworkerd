@@ -3,6 +3,7 @@
 #include "state/term-chain.h"
 #include "support.h"
 
+#include <algorithm>
 #include <charconv>
 #include <format>
 #include <stdexcept>
@@ -80,16 +81,31 @@ View kindPrefix(File::Kind kind) {
   throw std::invalid_argument("unknown durable file kind");
 }
 
-bool valid(Term term) { return term.generation && term.number; }
-
 bool valid(const File& file) {
-  return file.start && file.start <= file.end && valid(file.term) &&
+  return file.start && file.start <= file.end && validTerm(file.term) &&
       (!file.previousCut || (file.kind == File::CUT && file.start > 1 &&
-          valid(*file.previousCut) && *file.previousCut < file.term)) &&
+          validTerm(*file.previousCut) && *file.previousCut < file.term)) &&
       (file.kind != File::SNAPSHOT || file.start == 1) &&
       (file.kind != File::CUT || file.start == file.end);
 }
 }  // namespace
+
+std::string termDigits(Term term) {
+  require(validTerm(term));
+  return std::format("{:08x}", term);
+}
+
+std::optional<Term> parseTermDigits(View name) {
+  auto position = state::parseTermPosition(name);
+  if (!position || position->ended) return std::nullopt;
+  return position->number;
+}
+
+std::string ownerStem(const Database& db, Term term) {
+  auto name = databasePrefix(db);
+  std::replace(name.begin(), name.end(), '/', '-');
+  return name + termDigits(term);
+}
 
 uint32_t shardOf(View objectId, uint32_t shardCount) {
   uint64_t high = 0;
@@ -105,7 +121,7 @@ std::string alarmsPrefix(const Shard& shard) { return shardPrefix(shard) + "alar
 std::string alarmsPrefix(const Shard& shard, View objectId) {
   return alarmsPrefix(shard) + id(objectId) + '/';
 }
-std::string alarmWakePrefix() { return "alarm-wake/by-owner/"; }
+std::string alarmWakePrefix() { return "alarm-wake/"; }
 std::string alarmWakePrefix(const std::string& nodeId) {
   require(nodeIdName(nodeId));
   return alarmWakePrefix() + nodeId + '/';
@@ -120,15 +136,15 @@ std::optional<std::string> parseAlarmOwnerPrefix(View name) {
 std::optional<uint64_t> parseAlarmEpochPrefix(View name, const std::string& nodeId) {
   uint64_t epoch;
   if (!consume(name, alarmWakePrefix()) || take(name) != nodeId ||
-      !readDecimal(take(name), epoch, 20) || !epoch || !name.empty()) return std::nullopt;
+      !readDecimal(take(name), epoch, 10) || !epoch || !name.empty()) return std::nullopt;
   return epoch;
 }
 
 std::string alarmWakePrefix(const std::string& nodeId, uint64_t memberEpoch, const Shard& shard,
     uint64_t shardEpoch) {
-  require(memberEpoch && shardEpoch);
-  return alarmWakePrefix(nodeId) + std::format("{:020}/{}/{}/{:020}/",
-      memberEpoch, id(shard.namespaceId), shard.number, shardEpoch);
+  require(validMemberEpoch(memberEpoch));
+  return alarmWakePrefix(nodeId) + std::format("{:010}/{}/{}/{}-",
+      memberEpoch, id(shard.namespaceId), shard.number, termDigits(shardEpoch));
 }
 std::string facetsPrefix(const Object& object) { return objectPrefix(object) + "facets/"; }
 std::string databasePrefix(const Database& db) {
@@ -139,8 +155,7 @@ std::string filePrefix(const Database& db, File::Kind kind) {
 }
 
 std::string key(const TermKey& term) {
-  require(term.number && term.number <= UINT32_MAX);
-  auto base = termsPrefix(term.shard) + std::format("{:08x}", term.number);
+  auto base = termsPrefix(term.shard) + termDigits(term.number);
   switch (term.kind) {
     case TermKey::TERM: return base;
     case TermKey::END: return base + ".end";
@@ -149,9 +164,8 @@ std::string key(const TermKey& term) {
 }
 
 std::string key(const AlarmHint& hint) {
-  require(valid(hint.term));
-  return alarmsPrefix(hint.shard, hint.objectId) + std::format("{:08x}-{:016x}-{:016x}-{:016x}",
-      hint.term.generation, hint.term.number, hint.commit, hint.dueUnixMs);
+  return alarmsPrefix(hint.shard, hint.objectId) + std::format("{}-{:016x}-{:016x}",
+      termDigits(hint.term), hint.commit, hint.dueUnixMs);
 }
 
 std::string key(const AlarmLocator& locator) {
@@ -170,9 +184,7 @@ std::string facetIntentPrefix(const Database& db) {
 }
 
 std::string key(const FacetIntentKey& intent) {
-  require(valid(intent.term));
-  return facetIntentPrefix(intent.database) +
-      std::format("{:08x}-{:016x}", intent.term.generation, intent.term.number);
+  return facetIntentPrefix(intent.database) + termDigits(intent.term);
 }
 
 std::string key(const FileKey& entry) { return databasePrefix(entry.database) + fileName(entry.file); }
@@ -182,10 +194,10 @@ std::string fileName(const File& file) {
   std::string name(kindPrefix(file.kind));
   if (file.kind == File::MERGED_LOG || file.kind == File::SMALL_LOG)
     name += std::format("{:016x}-", file.start);
-  name += std::format("{:016x}-{:08x}-{:016x}", file.end, file.term.generation, file.term.number);
+  name += std::format("{:016x}-{}", file.end, termDigits(file.term));
   if (file.kind == File::CUT) {
-    auto previous = file.previousCut.value_or(Term{});
-    name += std::format("-{:08x}-{:016x}", previous.generation, previous.number);
+    name += '-';
+    name += file.previousCut ? termDigits(*file.previousCut) : "00000000";
   } else {
     name += ".ltx";
   }
@@ -200,14 +212,17 @@ std::optional<File> parseFileName(View name) {
     if (kind != File::CUT && !strip(name, ".ltx")) return std::nullopt;
     if ((kind == File::MERGED_LOG || kind == File::SMALL_LOG) && !readHex(take(name, '-'), file.start))
       return std::nullopt;
-    if (!readHex(take(name, '-'), file.end) || !readHex(take(name, '-'), file.term.generation) ||
-        !readHex(kind == File::CUT ? take(name, '-') : name, file.term.number)) return std::nullopt;
+    if (!readHex(take(name, '-'), file.end)) return std::nullopt;
+    auto term = parseTermDigits(kind == File::CUT ? take(name, '-') : name);
+    if (!term) return std::nullopt;
+    file.term = *term;
     if (kind == File::SNAPSHOT) file.start = 1;
     if (kind == File::CUT) {
       file.start = file.end;
-      Term previous;
-      if (!readHex(take(name, '-'), previous.generation) || !readHex(name, previous.number)) return std::nullopt;
-      if (previous != Term{}) file.previousCut = previous;
+      if (name != "00000000") {
+        file.previousCut = parseTermDigits(name);
+        if (!file.previousCut) return std::nullopt;
+      }
     }
     if (valid(file)) return file;
     return std::nullopt;
@@ -228,12 +243,14 @@ std::optional<Key> parseKey(View name) {
   if (consume(name, alarmWakePrefix())) {
     AlarmLocator locator{};
     locator.nodeId = take(name);
-    if (!nodeIdName(locator.nodeId) || !readDecimal(take(name), locator.memberEpoch, 20) || !locator.memberEpoch)
+    if (!nodeIdName(locator.nodeId) || !readDecimal(take(name), locator.memberEpoch, 10) || !locator.memberEpoch)
       return std::nullopt;
     locator.shard.namespaceId = take(name);
-    if (!lowerHex(locator.shard.namespaceId, 64) || !readDecimal(take(name), locator.shard.number) ||
-        !readDecimal(take(name), locator.shardEpoch, 20) || !locator.shardEpoch || !lowerHex(name, 32))
+    if (!lowerHex(locator.shard.namespaceId, 64) || !readDecimal(take(name), locator.shard.number))
       return std::nullopt;
+    auto term = parseTermDigits(take(name, '-'));
+    if (!term || !lowerHex(name, 32)) return std::nullopt;
+    locator.shardEpoch = *term;
     locator.presence = name;
     return locator;
   }
@@ -246,9 +263,10 @@ std::optional<Key> parseKey(View name) {
     if (consume(name, "alarms/")) {
       auto object = take(name);
       if (!lowerHex(object, 64)) return std::nullopt;
-      AlarmHint hint{shard, std::string(object), {}, 0, 0};
-      if (!readHex(take(name, '-'), hint.term.generation) || !readHex(take(name, '-'), hint.term.number) ||
-          !valid(hint.term) || !readHex(take(name, '-'), hint.commit) || !readHex(name, hint.dueUnixMs))
+      auto term = parseTermDigits(take(name, '-'));
+      if (!term) return std::nullopt;
+      AlarmHint hint{shard, std::string(object), *term, 0, 0};
+      if (!readHex(take(name, '-'), hint.commit) || !readHex(name, hint.dueUnixMs))
         return std::nullopt;
       return hint;
     }
@@ -267,10 +285,10 @@ std::optional<Key> parseKey(View name) {
     if (!readHex(name.substr(0, 8), db.number) || !db.number) return std::nullopt;
     name.remove_prefix(8);
     if (name.empty() || name == ".deleted") return FacetKey{db, !name.empty()};
-    Term term{};
-    if (!consume(name, ".delete-") || !readHex(take(name, '-'), term.generation) ||
-        !readHex(name, term.number) || !valid(term)) return std::nullopt;
-    return FacetIntentKey{db, term};
+    if (!consume(name, ".delete-")) return std::nullopt;
+    auto term = parseTermDigits(name);
+    if (!term) return std::nullopt;
+    return FacetIntentKey{db, *term};
   }
   if (!readHex(take(name), db.number)) return std::nullopt;
   if (auto file = parseFileName(name)) return FileKey{db, *file};

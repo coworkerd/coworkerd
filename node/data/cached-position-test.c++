@@ -7,7 +7,7 @@ using namespace coworkerd;
 using namespace coworkerd::data;
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-constexpr Term term{WRITE_GENERATION, 3};
+constexpr Term term{3};
 const Member owner{"owner", 2};
 const state::Bucket bucket{1, std::string(32, 'a')};
 

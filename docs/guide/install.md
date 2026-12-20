@@ -436,7 +436,7 @@ can write the desired state. The store enforces each node's grants below. What e
 | Identity | Actions | For |
 | --- | --- | --- |
 | `deploy` | Create the bucket (the self-check's first request), and read, write and list it -- compose gives it SeaweedFS's `Admin`, `Read`, `Write` and `List` | The control plane and the operations tool |
-| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (an object's manifests and snapshots, written by whichever node owns its shard). List and write `alarm-wake/by-owner/` across owners (empty alarm locators, including predecessor cleanup); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
+| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (an object's manifests and snapshots, written by whichever node owns its shard). List and write `alarm-wake/` across owners (empty alarm locators, including predecessor cleanup); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
 
 Every prefix ends with `/`, so that `node-1`'s policy does not cover `node-10`; a node's identity cannot read the credentials under `credentials/`, and cannot write another node's `members/` or `nodes/` entries, `cluster/` or `tenants/`.
 In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in its identities (`s3.json`, or the filer's, which `s3.configure` writes); for the bucket `coworkerd` and the node `node-1`:
@@ -451,13 +451,13 @@ In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in it
    "List:coworkerd/tenants/*", "List:coworkerd/do/*", "List:coworkerd/nodes/*", "Read:coworkerd/members/node-1/*",
    "Write:coworkerd/members/node-1/*", "List:coworkerd/members/node-1/*", "Read:coworkerd/nodes/node-1/*",
    "Write:coworkerd/nodes/node-1/*", "List:coworkerd/nodes/node-1/*", "Write:coworkerd/do/*/shards/*",
-   "Write:coworkerd/do/*/objects/*", "List:coworkerd/alarm-wake/by-owner/*",
-   "Write:coworkerd/alarm-wake/by-owner/*"]}
+   "Write:coworkerd/do/*/objects/*", "List:coworkerd/alarm-wake/*",
+   "Write:coworkerd/alarm-wake/*"]}
 ```
 
 A running SeaweedFS takes a new identity at once with `weed shell`'s `s3.configure -user=... -access_key=... -secret_key=... -actions=... -apply` (what compose's `secrets` hands its store for every node), kept in its filer, and withdraws one the same way with `-delete`; it reads `s3.json` again only when it starts, and an identity read from it stays in force until then -- so compose keeps only the deploy identity there.
 `coworkerd check storage` with `COWORKERD_READ_NODE_ID` reports whether a node's identity is held to the policy: the `policy` part of its last line, where writes below another node's `members/` and `nodes/` and below `cluster/`,
-and reads of a credential and a revocation below `credentials/`, must be refused with `AccessDenied`, while the node's own prefixes take a write and a removal, and reads of `cluster/bucket` and both 0.6 markers and a listing of `members/` succeed. It also writes and removes an empty marker under its own `alarm-wake/by-owner/<nodeId>/` prefix and lists that prefix. These three policy items are reported, not required for the storage contract. The items try no write below `tenants/` or the code's prefixes, so an identity that may write those still reports `policy.ok: true`.
+and reads of a credential and a revocation below `credentials/`, must be refused with `AccessDenied`, while the node's own prefixes take a write and a removal, and reads of `cluster/bucket` and both 0.6 markers and a listing of `members/` succeed. It also writes and removes an empty marker under its own `alarm-wake/<nodeId>/` prefix and lists that prefix. These three policy items are reported, not required for the storage contract. The items try no write below `tenants/` or the code's prefixes, so an identity that may write those still reports `policy.ok: true`.
 
 #### Tenant storage permissions in 0.7
 
@@ -1121,7 +1121,7 @@ Use a fresh bucket and a separate writable stack directory per node. Follow the
 shared shard records, alarms, facet registrations and database files under `do/`.
 Support conditional creation, complete listings with validators, conditional range
 reads, multipart upload including listing and abort, and cleanup. Keep list and write
-access to `alarm-wake/by-owner/` across owners. See the
+access to `alarm-wake/` across owners. See the
 [store requirements](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md#12-what-the-store-must-do).
 
 **Size the disks for unuploaded writes.** Keep the original directory with its node ID.

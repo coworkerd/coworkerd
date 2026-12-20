@@ -34,7 +34,7 @@ struct Removal {
 
 std::string snapshot(const std::string& id) {
   const data::Database actor{{id, databaseRootId(id)}, 0};
-  return data::key(data::FileKey{actor, {data::File::SNAPSHOT, 1, 3, {1, 1}}});
+  return data::key(data::FileKey{actor, {data::File::SNAPSHOT, 1, 3, 1}});
 }
 
 void recoverMapping(kj::WaitScope& wait) {
@@ -156,8 +156,8 @@ void quotaAfterPurge(kj::WaitScope& wait) {
     o.seed(full);
     const data::Database source{{db, databaseRootId(db)}, 0};
     const data::Database actor{{cls, other}, 0};
-    const auto bytes = data::key(data::FileKey{actor, {data::File::SNAPSHOT, 1, 3, {1, 1}}});
-    const auto part = data::key(data::FileKey{actor, {data::File::SMALL_LOG, 4, 4, {1, 1}}});
+    const auto bytes = data::key(data::FileKey{actor, {data::File::SNAPSHOT, 1, 3, 1}});
+    const auto part = data::key(data::FileKey{actor, {data::File::SMALL_LOG, 4, 4, 1}});
     o.data[snapshot(db)] = "neighbor";
     o.data[bytes] = "stored";
     o.uploads[part] = "part";

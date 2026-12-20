@@ -1225,7 +1225,7 @@ kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) co
     return live() && previous.shard == shard && previous.owner.nodeId == local.nodeId &&
         previous.owner.nodeEpoch < local.nodeEpoch && previous.partners.empty() &&
         !node->openings.contains(key) && node->revocations &&
-        node->revocations->isRevoked(shard, {WRITE_GENERATION, previous.number});
+        node->revocations->isRevoked(shard, previous.number);
   };
   // The inventory of this registration was built after every writer of
   // the earlier ones had ended (LogSide::restoreOwners).

@@ -27,7 +27,7 @@ inline RecoveredDatabase recoverPosition(const LocalPosition& position, uint32_t
     }
     return {0, 0, pageSize, 0};
   }
-  if (!position.term.generation || !position.term.number) {
+  if (!validTerm(position.term)) {
     throw std::invalid_argument("missing endpoint term");
   }
   // The first LTX file starts with pre-checksum zero. An empty image

@@ -12,8 +12,8 @@ const fields = {
   sequence: counter, revision: counter, epoch: counter,
   shard: decimal, time: decimal, pid: decimal, round: decimal,
   key: '[0-9a-f]{16}', writer: '[0-9a-f]{16}', namespace: '[0-9a-f]{64}',
-  hash: '[0-9a-f]{64}', object: '[0-9a-f]{64}', generation: '[0-9a-f]{8}', db: '[0-9a-f]{8}',
-  term: '[0-9a-f]{16}', start: '[0-9a-f]{16}', end: '[0-9a-f]{16}', commit: '[0-9a-f]{16}', due: '[0-9a-f]{16}',
+  hash: '[0-9a-f]{64}', object: '[0-9a-f]{64}', db: '[0-9a-f]{8}',
+  term: '[0-9a-f]{8}', start: '[0-9a-f]{16}', end: '[0-9a-f]{16}', commit: '[0-9a-f]{16}', due: '[0-9a-f]{16}',
 };
 
 function compile(pattern) {
@@ -27,7 +27,9 @@ function compile(pattern) {
     const width = /^[a-zA-Z][a-zA-Z0-9 ]*:([1-9][0-9]?)( decimal)?$/.exec(part);
     assert.ok(width || Object.hasOwn(fields, part), `unknown field <${part}> in ${pattern}`);
     const spelling = width ? `${width[2] ? '[0-9]' : '[0-9a-f]'}{${width[1]}}` : fields[part];
-    if (part === 'hour') {
+    if (part === 'term' || part === 'term:8') {
+      checks.push(value => value !== '00000000');
+    } else if (part === 'hour') {
       checks.push(hour => {
         const date = new Date(hour + ':00:00Z');
         return date.getTime() >= 0 && date.toISOString().startsWith(hour);

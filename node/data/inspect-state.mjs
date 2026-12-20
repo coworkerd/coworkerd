@@ -35,8 +35,8 @@ function describe(data, filter) {
     lines.push(`${item.namespaceId} shard ${item.shard}  ${text}`);
   }
   function position(item) {
-    check(count(item.generation) && item.generation > 0 && decimal(item.openTerm) && item.openTerm !== "0");
-    return `generation ${item.generation} open term ${item.openTerm}`;
+    check(decimal(item.openTerm) && item.openTerm !== "0");
+    return `open term ${item.openTerm}`;
   }
   for (const kind of ["damaged", "exhausted"]) {
     if (data[kind] === undefined) continue;

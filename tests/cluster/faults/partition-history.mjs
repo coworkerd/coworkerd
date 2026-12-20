@@ -14,12 +14,11 @@ export function checkPartitionHistory(rows, bodies, root, format) {
     if (p.shard !== undefined) assert.equal(p.shard, shard);
     if (p.objectId !== undefined) assert.equal(p.objectId, objectId);
     if (p.number !== undefined) assert.equal(p.number, 0);
-    if (p.generation !== undefined) assert.equal(p.generation, 1);
     if (p.term !== undefined) assert.equal(p.term, '1');
     assert.ok(!['end', 'start', 'owner-hint', 'release'].includes(p.kind), 'I1: unexpected ownership transition');
   }
   const { parsed: cut } = only('cut');
-  assert.deepEqual([cut.number, cut.generation, cut.term, cut.first, cut.previousCut], [0, 1, '1', '1', null]);
+  assert.deepEqual([cut.number, cut.term, cut.first, cut.previousCut], [0, '1', '1', null]);
   const term = bodies.get(only('term').key);
   assert.equal(format, 2);
   assert.deepEqual([term.format, term.namespaceId, term.shard, term.term], [format, namespaceId, shard, 1]);

@@ -43,8 +43,7 @@ class DestinationCopy final: public RestoreCopy {
 
   void validate(const Head& head) const {
     if (head.firstFileMs) {
-      KJ_REQUIRE(head.ownerEpoch && head.firstTerm.generation == WRITE_GENERATION &&
-          head.firstTerm.number, "missing restore owner or file term");
+      KJ_REQUIRE(head.ownerEpoch && validTerm(head.firstTerm), "missing restore owner or file term");
     } else {
       KJ_REQUIRE(head.firstTerm == Term{}, "file term without a snapshot");
     }
@@ -153,7 +152,7 @@ private:
       expected.ownerEpoch = attempt->acquired.ownerEpoch;
       auto term = attempt->term;
       KJ_REQUIRE(expected.ownerEpoch && attempt->acquired == expected &&
-          term.generation == WRITE_GENERATION && term.number, "invalid restore acquisition");
+          validTerm(term), "invalid restore acquisition");
       auto complete = expected;
       complete.image = image;
       complete.firstTerm = term;

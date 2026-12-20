@@ -905,9 +905,9 @@ struct Rules final: ReadRules {
 // Same two images as imageIdentity in the selector tests. The checksum
 // and end do not distinguish the exchanged pages. The digest must.
 struct History final: RestoreSource {
-  const File original{File::SNAPSHOT, 1, 3, {1, 1}};
-  const File replacement{File::SNAPSHOT, 1, 3, {1, 2}};
-  const File cut{File::CUT, 2, 2, {1, 2}};
+  const File original{File::SNAPSHOT, 1, 3, 1};
+  const File replacement{File::SNAPSHOT, 1, 3, 2};
+  const File cut{File::CUT, 2, 2, 2};
   uint64_t now = 5;
   unsigned streams = 0;
   std::function<void()> onInspect;

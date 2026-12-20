@@ -17,7 +17,7 @@ using namespace coworkerd;
 using namespace coworkerd::data;
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-const Term term{WRITE_GENERATION, 7};
+const Term term{7};
 const FileKey cut{db, {File::CUT, 1, 1, term}};
 const FileKey first{db, {File::SMALL_LOG, 1, 1, term}};
 
@@ -381,7 +381,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
   auto budget = makeNodeUploadBudget(total);
   startup.restore(*budget);
   auto& saved = startup.streams.at(0);
-  TermRecord old{{space.namespaceId, 0}, term.number, {"owner", 1}, "original",
+  TermRecord old{{space.namespaceId, 0}, term, {"owner", 1}, "original",
       std::string(32, 'a'), {}, 0};
   OwnerIndexJob index{*f.epoch, f.epoch, space, old, {}};
   auto roster = OwnerIndexReply::run(temp, index).index;
@@ -475,7 +475,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
     std::vector<ReplayedFile> files{{first.file, {512, 1, sumOf(initial)}},
         {range, {512, 1, verified->history.checksum()}}};
     auto settle = [&] {
-      settleReplayedOwner(saved, {term.generation, term.number + 1}, cut.file, verified->history,
+      settleReplayedOwner(saved, term + 1, cut.file, verified->history,
           files, *budget, worker.local, worker.live).wait(wait);
     };
     files.back().second.checksum ^= 1;
@@ -542,7 +542,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
   if (which == Case::PACK) {
     // Compare the actual request path independently of key() and parseKey().
     auto prefix = "do/" + std::string(64, 'a') + "/objects/" + std::string(64, 'b') + "/00000000/";
-    auto suffix = "0000000000000002-0000000000000005-00000001-0000000000000007.ltx";
+    auto suffix = "0000000000000002-0000000000000005-00000007.ltx";
     KJ_REQUIRE(bucket.files.contains(prefix + "log0-" + suffix) &&
         !bucket.files.contains(prefix + "log/0/" + suffix), "wrong retained log key");
   }
@@ -584,7 +584,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
 
 // Construct the complete listing in memory. No network or prior owner
 // publisher participates in a later grant's replay.
-const Term serving{WRITE_GENERATION, 8};
+const Term serving{8};
 
 VerifiedHistory selected(std::vector<File> files, std::vector<ReplayedFile>& replay) {
   std::vector<ListedObject> listing;
@@ -672,7 +672,7 @@ void partnerPrefix(kj::WaitScope& wait) {
 void firstHigherLine() {
   // The answered head stays at 4. Its predecessor at 2 is the first
   // higher-term line for the term-7 owner, even after term 8 wrote 2–3.
-  Term current{WRITE_GENERATION, 9};
+  Term current{9};
   File head{File::CUT, 4, 4, current, serving};
   File line{File::CUT, 2, 2, serving, term};
   std::vector<ReplayedFile> replay;
@@ -707,7 +707,7 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   journal.registered(space);
   auto stem = databasePrefix(db);
   std::replace(stem.begin(), stem.end(), '/', '-');
-  stem += std::to_string(term.generation) + "-" + std::to_string(term.number);
+  stem += termDigits(term);
   auto last = kj::Path::parse(kj::str(stem.c_str(), "-3.commit"));
   auto ranges = kj::Path::parse(kj::str(stem.c_str(), ".ranges"));
   auto body = stem + ".ranges\n" + fileName(first.file) + "\n";
@@ -817,10 +817,10 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   RecoveryJournal cold(*dir, sibling, term);
   cold.registered(space);
   cold.expose(1);
-  TermRecord old{{space.namespaceId, 0}, term.number, {epoch->nodeId, 1}, "original",
+  TermRecord old{{space.namespaceId, 0}, term, {epoch->nodeId, 1}, "original",
       std::string(32, 'a'), {"peer"}, 1};
   TermRecord next = old;
-  next.number = serving.number;
+  next.number = serving;
   next.owner = *epoch;
   OwnerIndexJob job{*epoch, epoch, space, old, {}};
   unsigned reads = 0;

@@ -19,12 +19,12 @@ struct FinishRequest {
   // node need not be the eventual winner, or present in a shard view.
   template <class Store>
   kj::Promise<bool> verify(Store& store) const {
-    if (previous.generation != WRITE_GENERATION || !previous.number || previous.number > UINT32_MAX ||
+    if (!validTerm(previous) ||
         !(co_await store.active(shard))) co_return false;
     co_await store.checkMarker();
-    auto old = co_await store.record(shard, previous.number);
+    auto old = co_await store.record(shard, previous);
     co_return std::ranges::find(old.partners, partner) != old.partners.end() &&
-        (co_await store.ended(shard, previous.number)) &&
+        (co_await store.ended(shard, previous)) &&
         !(co_await store.declaredLost(partner)) && (co_await store.active(shard));
   }
 };

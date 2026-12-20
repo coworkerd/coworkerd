@@ -46,12 +46,12 @@ Stateless placement tolerates an inaccurate membership view because rerouting re
 
 ## 2. The layout and who writes it
 
-The [bucket layout](bucket-format.md#4-layout) defines fixed widths. A probe timestamp
-under `check/` or `members/` uses 16 lowercase hexadecimal digits of Unix milliseconds.
-Process ids and round numbers use unpadded decimal digits. The alarm policy check
-uses an unpadded decimal timestamp. The two epochs in an alarm locator are the
-membership epoch and the shard epoch, both 20 decimal digits. Its presence id is
-32 lowercase hexadecimal digits.
+The [bucket layout](bucket-format.md#4-layout) defines fixed widths. Probe timestamps
+under `check/`, `members/` and `alarm-wake/` use 16 lowercase hexadecimal digits of
+Unix milliseconds. Process ids and round numbers use unpadded decimal digits.
+An alarm locator uses a positive membership epoch in ten decimal digits, an unpadded
+decimal shard number, a positive term in eight lowercase hexadecimal digits and the
+term record's nonce in 32 lowercase hexadecimal digits.
 
 <!-- bucket-keys -->
 
@@ -73,15 +73,15 @@ membership epoch and the shard epoch, both 20 decimal digits. Its presence id is
 | `members/control-plane-<id>` | A control plane's own addresses (`instance` and `addresses`), renewed every 10 s and removed on clean shutdown; single-segment so no node's `members/<nodeId>/` write policy covers it, while nodes read it in their existing listing of `members/` | That control plane (`deploy` identity) |
 | `do/<namespace>/shards/<shard>/terms/<term:8>` | Immutable owner and membership epoch, partners and confirmation count | The winner of a conditional create |
 | `do/<namespace>/shards/<shard>/terms/<term:8>.end` | Immutable end of this term, its kind and writer | The owner or a node taking over under section 11 |
-| `do/<namespace>/shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
-| `alarm-wake/by-owner/<node>/<epoch>/<namespace>/<shard>/<epoch>/<presence:32>` | Empty locator for discovery, present before the first confirmation even on a shard with no alarms | The opening owner |
+| `do/<namespace>/shards/<shard>/alarms/<object>/<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
+| `alarm-wake/<node>/<nodeEpoch:10 decimal>/<namespace>/<shard>/<term>-<nonce:32>` | Empty locator for discovery, present before the first confirmation even on a shard with no alarms | The opening owner |
 | `do/<namespace>/objects/<object>/facets/<db>` | Permanent number, parent and exact name. Deletion adds a term-specific request and then a permanent `.deleted` mark | The shard owner |
 | [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts, logs and snapshots. Partners can publish small logs. Restore writes a new target |
 | `nodes/<node>/durable-usage` | What that node's Durable Objects of each tenant hold, as it last published them (the `durableObjectBytes` quota, section 12) | The node itself |
 | `nodes/<node>/usage-rows/<tenant>/<hour>/<revision:10 decimal>` | Absolute counts for one tenant on that node | That node under the writer fence |
 | `nodes/<node>/usage-retention/<hour>` | The first retained hour ([bucket format §12](bucket-format.md#12-what-nodes-write-about-themselves)) | A writer holding the node fence |
 | `check/storage-<time:16>-<pid>/create`, `check/storage-<time:16>-<pid>/concurrent-<run:12>-<round>` | Temporary conditional creates. The signed content check uses the tenant module layout in [bucket format §4](bucket-format.md#4-layout). | The storage check with the deploy identity |
-| `members/<node>/probe/check-<time:16>-<pid>`, `alarm-wake/by-owner/<node>/check-<time>-<pid>` | Temporary policy checks | The storage check with the configured node identity |
+| `members/<node>/probe/check-<time:16>-<pid>`, `alarm-wake/<node>/check-<time:16>-<pid>` | Temporary policy checks | The storage check with the configured node identity |
 
 Create a tenant revision only if absent, one after the last. A reader lists the
 tenant's manifest directory, reads the largest revision and checks again for
@@ -92,7 +92,7 @@ claims have a `current` hint. It supplies a starting sequence, never ownership.
 
 | Identity | May | For |
 | --- | --- | --- |
-| `node-<nodeId>` | Read the bucket marker and registered features, change hints, tenant and namespace registrations, hostname claims, manifests and tenant code ([bucket format §4](bucket-format.md#4-layout)). List the prefixes needed for discovery. Read and list `members/`, `nodes/` and `do/`. Write and delete its own `members/<nodeId>/*` (including `probe/check-…`), `nodes/<nodeId>/probe/*`, `nodes/<nodeId>/usage-rows/*`, `nodes/<nodeId>/usage-retention/*` and `nodes/<nodeId>/durable-usage`. Write `do/*/shards/*` and `do/*/objects/*` for ownership, alarm hints, facet registrations, cuts and LTX files. Allow conditional reads, multipart upload, completion, listing and abort for database files. Across owners, list and write `alarm-wake/by-owner/*` for empty alarm locators and predecessor cleanup without read access. See [the durable data format](durable-data-format.md) | That node |
+| `node-<nodeId>` | Read the bucket marker and registered features, change hints, tenant and namespace registrations, hostname claims, manifests and tenant code ([bucket format §4](bucket-format.md#4-layout)). List the prefixes needed for discovery. Read and list `members/`, `nodes/` and `do/`. Write and delete its own `members/<nodeId>/*` (including `probe/check-…`), `nodes/<nodeId>/probe/*`, `nodes/<nodeId>/usage-rows/*`, `nodes/<nodeId>/usage-retention/*` and `nodes/<nodeId>/durable-usage`. Write `do/*/shards/*` and `do/*/objects/*` for ownership, alarm hints, facet registrations, cuts and LTX files. Allow conditional reads, multipart upload, completion, listing and abort for database files. Across owners, list and write `alarm-wake/*` for empty alarm locators and predecessor cleanup without read access. See [the durable data format](durable-data-format.md) | That node |
 | `deploy` | Everything | The control plane and its operations tool |
 
 A node therefore cannot change what is deployed, cannot read tenant credentials, and cannot write another node's membership, suspects or usage; the Durable Object shards' objects are every node's to write, since any node may take a shard over, and ownership rests on create-if-absent and data publication on epoch fencing; the policy does not protect Durable Object data against a compromised node. Every prefix in the policy ends with `/`, so that `node-1` cannot write below `node-10`. On bare metal the store's identities are configured by hand to the same effect; `coworkerd check storage` reports whether a node's identity is held to it ([installing and running](guide/install.md), section 4). [Egress and authentication](egress-and-auth.md) describes the identities and how requests are signed.

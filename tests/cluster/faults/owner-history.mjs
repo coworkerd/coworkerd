@@ -3,8 +3,8 @@ import { checksum, readLtx } from './restart-replay.mjs';
 
 // One complete, stable listing of one database. Keep the original keys for
 // comparisons with the next probe, including names the native parser skipped.
-function epoch({ generation, term }) {
-  return (BigInt(generation) << 64n) | BigInt(term);
+function epoch({ term }) {
+  return BigInt(term);
 }
 
 export function ownerFiles(listing, database) {
