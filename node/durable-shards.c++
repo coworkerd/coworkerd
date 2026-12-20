@@ -133,9 +133,6 @@ kj::Promise<ShardRoute> DurableShards::waitForAtomic() {
 std::string DurableShards::termNonce() { return randomHex(16); }
 
 kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<uint64_t> incoming) {
-  const auto mismatch = [] {
-    return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected shard is no longer held");
-  };
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     // A partner change owns this OPEN until it succeeds or loses its
@@ -157,7 +154,6 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       co_await timer.afterDelay(10 * kj::MILLISECONDS);
     }
     auto current = routes->current(key);
-    if (!current && incoming && *incoming) co_return mismatch();
     if (current) {
       ShardRoute local;
       local.kind = ShardRoute::Kind::LOCAL;
@@ -174,13 +170,18 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
         co_return mismatch();
       co_return local;
     }
-    if (!eligible()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "shard service unavailable");
+    if (!eligible()) {
+      if (incoming && *incoming) co_return mismatch();
+      co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "shard service unavailable");
+    }
 
     // Local requests, designated forwards and idle takeover share one
     // proposal. A cancelled first waiter must not erase a later waiter.
-    auto route = co_await routes->resolve(key);
+    auto expected = incoming.value_or(0);
+    auto route = co_await routes->resolve(key, expected);
     if (route.kind == ShardRoute::Kind::LOCAL) {
-      if (!route.epoch || route.nodeEpoch != ownEpoch() || route.epoch != routes->current(key))
+      if (!route.epoch || (expected && expected != route.epoch) ||
+          route.nodeEpoch != ownEpoch() || route.epoch != routes->current(key))
         co_return mismatch();
     } else if ((incoming || !eligible()) && route.kind == ShardRoute::Kind::FORWARD) {
       co_return mismatch();
