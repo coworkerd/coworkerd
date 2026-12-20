@@ -732,6 +732,7 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   auto result = co_await port.departureInventory(local);
   KJ_REQUIRE(openings == captured, "ownership changed during departure");
   for (auto& [_, held]: captured) result.owned.push_back(held->winner);
+  for (const auto& [_, sent]: partnered) result.partnered.push_back(*sent);
   co_return std::move(result);
 }
 

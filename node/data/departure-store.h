@@ -50,6 +50,7 @@ struct DepartureInventory {
   std::vector<TermRecord> owned;
   OwnerInventory retained;
   std::vector<OwnerReceipt> rosters;
+  std::vector<TermRecord> partnered = {};  // Sent before the ownership fence, possibly never installed.
 };
 
 // The node supplies the loop-bound operations. Inventory comes from the

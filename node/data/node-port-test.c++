@@ -1,4 +1,5 @@
 #include "inter-node-generation.h"
+#include "support.h"
 #include "active-root.h"
 #include "node-partners.h"
 #include "node-finish.h"
@@ -2990,13 +2991,36 @@ void nodePortTest(std::string_view mode) {
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   RouteProbe routeProbe;
+  std::unique_ptr<VoluntaryDepartureStore> maintenanceDisk;
   if (mode == "data-port-log" || dropped) {
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
     routeProbe.afterDispatch = &namespaces.probe;
-    hooks.routes = std::make_shared<const RouteInputs>(RouteInputs{
+    auto inputs = std::make_shared<RouteInputs>(RouteInputs{
         2 * kj::SECONDS, {}, [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
+    if (dropped) {
+      struct Directory final: state::NodeDirectory {
+        state::NodeRegistration entry{"owner", "one", 1};
+        std::optional<std::string> boundNodeId() const override { return entry.nodeId; }
+        bool recorded(const state::NodeRegistration& value) const override { return value == entry; }
+        kj::Promise<std::optional<state::NodeRegistration>> newest(std::string) override { return std::optional{entry}; }
+        kj::Promise<bool> retired(std::string) override { return false; }
+        kj::Promise<bool> bindAndFlush(state::NodeRegistration) override { KJ_UNREACHABLE; }
+        bool activateIfCurrent(const state::NodeRegistration&) override { KJ_UNREACHABLE; }
+      };
+      auto fs = kj::newDiskFilesystem();
+      auto identity = fs->getCurrentPath().evalNative(root.c_str()).eval("identity");
+      auto dir = fs->getRoot().openSubdir(identity, kj::WriteMode::CREATE);
+      dir->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE)->writeAll(kj::str(expected.clusterId.c_str()));
+      auto path = std::filesystem::path(root) / "identity";
+      maintenanceDisk = makeDepartureStore(KJ_SYSCALL_FD(::open(path.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)),
+          expected, self.nodeId, [] { return true; });
+      inputs->directory = std::make_shared<Directory>();
+      inputs->departure = std::make_shared<VoluntaryDepartureController>(self.nodeId, *maintenanceDisk);
+      inputs->departure->recover().wait(wait);
+    }
+    hooks.routes = inputs;
   }
   auto lookup = admittedPeer(expected, {holder.nodeId, "two", holder.nodeEpoch});
   if (!bucket || remote || dropped) {
@@ -3367,7 +3391,37 @@ void nodePortTest(std::string_view mode) {
     auto updated = fresh->terms({});
     auto next = updated.tip(changing).wait(wait);
     KJ_REQUIRE(next.term.has_value() && next.term->number == 2 && next.term->partners.size() == 2);
+    // Maintenance can outlive both the partner monitor and the foreground
+    // grant. With no installed openings, release the partnered winners
+    // retained by CONTROL, including a create cancelled before adoption.
+    Shard unserved{scope.namespaceId, scope.number + 4};
+    TermRecord sent{unserved, 1, self, "one", std::string(32, 'e'), {peer.nodeId, "third"}, 1};
+    {
+      auto writer = shards.dataGrant(unserved).wait(wait);
+      auto members = BucketMembers(objects, expected.format, self, 60, 1000,
+          [] { return BucketMembers::Recovery{}; }, {});
+      auto snapshot = members.read(unserved).wait(wait);
+      NodeClaim claim{registry, [](const TermRecord&) { return false; }};
+      claim.begin(sent);
+      Hold hold;
+      claim.afterCreate = [&](const TermRecord& term) -> kj::Promise<void> {
+        KJ_REQUIRE(term == sent);
+        hold.entered.fulfiller->fulfill();
+        co_await kj::mv(hold.gate.promise);
+      };
+      auto terms = writer->terms(members.bind(unserved, claim.checks()));
+      auto inFlight = terms.propose(sent, snapshot).eagerlyEvaluate(nullptr);
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(hold.entered.promise)).wait(wait);
+    }
     shards.dropAll("maintenance probe");
+    membership.members.erase(peer.nodeId);
+    maintaining = true;
+    shards.releaseAll(monotonicTimeMs() + 10000).wait(wait);
+    for (const auto& winner: {sent, *next.term}) {
+      auto end = objects.get(key(TermKey{winner.shard, winner.number, TermKey::END})).wait(wait);
+      KJ_REQUIRE(end.status == 200 && end.bytes == encodeEnd(
+          {winner.shard, winner.number, self, EndMark::RELEASED}, expected.format), "missed partnered winner");
+    }
     KJ_REQUIRE(port.stop(0).wait(wait));
     return;
   }

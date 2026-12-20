@@ -91,9 +91,25 @@ public:
     checks.receipt = [this](const TermRecord& term, bool install) {
       return receipt(term, install);
     };
+    checks.sending = [this, notify = std::move(checks.sending)](const TermRecord& term, bool sending) {
+      if (notify) notify(term, sending);
+      // Both selection and partner changes reach this point after the
+      // final eligibility check, immediately before the first PUT.
+      if (sending && !term.partners.empty()) {
+        node->partnered[{shard.namespaceId, shard.number}] = std::make_shared<const TermRecord>(term);
+      }
+    };
     checks.retirements = node->retirements;
     checks.ending = &node->ending[{shard.namespaceId, shard.number}];
     checks.observed = [this](const TermTip& tip) {
+      // A later term or an end makes a delayed PUT harmless. Do not
+      // make maintenance revisit every shard ever held by this process.
+      if (tip.term && !tip.damaged) {
+        auto it = node->partnered.find({shard.namespaceId, shard.number});
+        if (it != node->partnered.end() && (tip.term->number > it->second->number ||
+            (tip.term->number == it->second->number && (tip.end || tip.term->owner.nodeId != local.nodeId))))
+          node->partnered.erase(it);
+      }
       using Chain = ShardWaitTracker::Chain;
       if (node->waits) node->waits->observeChain(shard, tip.damaged ? Chain::DAMAGED :
           tip.exhausted() ? Chain::EXHAUSTED : Chain::HEALTHY);

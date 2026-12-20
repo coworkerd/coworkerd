@@ -1018,6 +1018,16 @@ fence outstanding changes of ownership and partners. Include every term that gai
 authority before the fence, even if it opened after departure began. Process that
 stable set in pages. Check each release against the highest term. If a term changed
 or a reply was lost, establish what still needs draining and releasing before proceeding.
+
+Keep the last partnered proposal sent for each shard in the process, including
+partner changes. Cancelling a request or replacing a registration cannot
+cancel a create already sent to the bucket. At the fence, resolve a proposal
+from the current registration by its exact bytes under 6.2 before classifying
+the preceding opening. Include a winning term even when it never opened or
+wrote a journal. Never resend a partnered proposal from a prior registration.
+If its term is still current, the returning node writes `taken` under 6.1
+even if it has no local records. This does not waive any upload obligation.
+
 Every permanent departure follows the order below, including after a restart.
 Include retained owner logs even when another node now holds the highest
 term. An empty ownership page cannot discharge them. Before dispatching
