@@ -350,7 +350,7 @@ struct Receipts {
     auto id = std::to_string(++sequence);
     auto& ns = scope.namespaceId;
     std::cout << "ox-term " << "{\"operation\":\"" << operation << "\",\"receiptId\":\"" << id
-        << "\",\"detail\":{\"namespaceId\":\"" << ns << "\",\"shard\":3,\"generation\":1,\"term\":\"1\""
+        << "\",\"detail\":{\"namespaceId\":\"" << ns << "\",\"shard\":3,\"term\":\"1\""
         << ",\"clusterId\":\"" << expected.clusterId << "\""
         << ",\"registration\":\"" << state::key(state::NamespaceKey{ns, false})
         << "\",\"mark\":\"" << state::key(state::NamespaceKey{ns, true})
