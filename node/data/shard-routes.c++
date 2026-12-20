@@ -283,13 +283,13 @@ struct DurableShards::Registered final: Routes {
     auto terms = grant->terms(members->bind(shard, {}));
     co_await terms.checkMarker();
     auto tip = co_await terms.tip(shard);
-    auto snapshot = co_await members->readView(shard);
+    auto snapshot = co_await members->routingView(shard);
     // The local fence can precede the drain announcement in the bucket.
     if (!data::includesOwner(snapshot.draining, self)) snapshot.draining.push_back(self);
     co_await data::awaitRelease(tip, snapshot, [&](unsigned ms) -> kj::Promise<void> {
       co_await service.timer.afterDelay(ms * kj::MILLISECONDS);
       tip = co_await terms.tip(shard);
-      snapshot = co_await members->readView(shard);
+      snapshot = co_await members->routingView(shard);
       if (!data::includesOwner(snapshot.draining, self)) snapshot.draining.push_back(self);
     });
     std::erase(snapshot.able, self);
@@ -677,7 +677,7 @@ private:
         latest = tip.term;
       }
     }
-    auto snapshot = co_await members->readView(shard);
+    auto snapshot = co_await members->routingView(shard);
     if (latest && latest->owner != self) {
       // The drain marker can precede the release by the time it takes
       // to finish calls and publish their writes. No event has been sent.
@@ -685,7 +685,7 @@ private:
         co_await service.timer.afterDelay(ms * kj::MILLISECONDS);
         KJ_REQUIRE(live() && grant->live(), "expired during maintenance");
         tip = co_await terms.tip(shard);
-        snapshot = co_await members->readView(shard);
+        snapshot = co_await members->routingView(shard);
         KJ_REQUIRE(live() && grant->live(), "expired maintenance view");
       });
       latest = tip.term;

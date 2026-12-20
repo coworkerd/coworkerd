@@ -1,5 +1,6 @@
 #include "departure-store.h"
-#include "bucket-terms.h"
+#include "bucket-members.h"
+#include "inter-node-generation.h"
 #include "state/fresh-bucket.h"
 
 #include <kj/compat/http.h>
@@ -53,7 +54,7 @@ struct Bucket final: kj::HttpService {
   };
   std::vector<std::string> puts;
   bool loseRelease = false, hideReleaseRead = false;
-  std::string conflict;
+  std::string conflict, unavailable;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& in,
       kj::AsyncInputStream& input, Response& response) override {
@@ -66,7 +67,7 @@ struct Bucket final: kj::HttpService {
     };
     if (path.find("list-type=2") != path.npos) {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
-      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId)
+      auto prefix = path.find("members%2F") != path.npos ? std::string(MEMBERS_PREFIX)
           : termsPrefix({shard.namespaceId, path.find("shards%2F1%2F") != path.npos ? 1u : 0u});
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (const auto& [name, bytes]: files) {
@@ -104,6 +105,10 @@ struct Bucket final: kj::HttpService {
       co_await send(204, "No Content", {});
     } else {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
+      if (name == unavailable) {
+        co_await send(503, "Service Unavailable", "<Error><Code>SlowDown</Code></Error>");
+        co_return;
+      }
       auto file = files.find(name);
       if (file == files.end() || (name == releaseKey && std::exchange(hideReleaseRead, false)))
         co_await send(404, "Not Found", "<Error><Code>NoSuchKey</Code></Error>");
@@ -533,6 +538,56 @@ void writerFence(Fence fence) {
   }
 }
 
+// Remove the heartbeat after LIST, before its GET. A second complete
+// observation must pick up a replacement epoch and its drain marker.
+void memberExit() {
+  enum Scenario { RETURN, REPEATED, DISPATCH, STORE_ERROR };
+  for (auto scenario: {RETURN, REPEATED, DISPATCH, STORE_ERROR}) {
+    Fixture f;
+    auto heartbeat = [&](Member member) {
+      f.bucket.files[memberHeartbeatKey(member.nodeId, member.nodeEpoch)] = memberRecordJson({
+        member.nodeId, "127.0.0.1:1234", "active", "current", member.nodeEpoch, 1, 1, 1, 0,
+        INTER_NODE_GENERATION});
+    };
+    heartbeat(self);
+    heartbeat({"peer", 1});
+    unsigned lists = 0;
+    BucketMembers members(f.objects, FORMAT, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
+        [&](const ObjectListing&) -> kj::Promise<void> {
+      ++lists;
+      if (scenario == STORE_ERROR) {
+        f.bucket.unavailable = memberHeartbeatKey("peer", 1);
+      } else if (lists == 1) {
+        f.bucket.files.erase(memberHeartbeatKey("peer", 1));
+        heartbeat({"peer", 2});
+        f.bucket.files[memberDrainKey("peer", 2)] = "";
+      } else if (scenario == REPEATED) {
+        f.bucket.files.erase(memberHeartbeatKey("peer", 2));
+      }
+      co_return;
+    });
+    if (scenario == STORE_ERROR) {
+      f.rejection(members.routingView(shard).ignoreResult(), "heartbeat HTTP 503");
+      KJ_REQUIRE(lists == 1, "relisted after a store error");
+      continue;
+    }
+    if (scenario == DISPATCH) {
+      f.rejection(members.read(shard).ignoreResult(), "heartbeat HTTP 404");
+      KJ_REQUIRE(lists == 1, "retried a dispatch check");
+      continue;
+    }
+    if (scenario == REPEATED) {
+      f.rejection(members.routingView(shard).ignoreResult(), "heartbeat HTTP 404");
+    } else {
+      auto view = members.routingView(shard).wait(f.io.waitScope);
+      KJ_REQUIRE(view.present.size() == 2 && includesOwner(view.present, {"peer", 2}) &&
+          view.able == std::vector<Member>{self} && includesOwner(view.draining, {"peer", 2}),
+          "used an incomplete or stale membership");
+    }
+    KJ_REQUIRE(lists == 2, "expected one complete reread");
+  }
+}
+
 // The failed shard sorts before the healthy one. An incomplete drain
 // must still report failure, even after the second end has landed.
 void independentRelease() {
@@ -723,6 +778,7 @@ int main(int argc, char** argv) try {
   if (selected == "publication") publication();
   else if (selected == "dispatched") dispatchedDeparture();
   else if (selected == "proposed") proposedDeparture();
+  else if (selected == "member-exit") memberExit();
   else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
