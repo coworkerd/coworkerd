@@ -678,13 +678,12 @@ void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state)
   slot.preserved = std::move(state);
 }
 
-bool ProcessWriters::preserved(const WriterRoute& route, std::optional<std::string>& definition) {
+const ProcessWriters::Continuation* ProcessWriters::preserved(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
-  if (it == routes.end() || !it->second->preserved) return false;
-  if (it->second->closed && detachClosed(route)) return false;
+  if (it == routes.end() || !it->second->preserved) return nullptr;
+  if (it->second->closed && detachClosed(route)) return nullptr;
   KJ_REQUIRE(canContinue(route), "previous attachment is still in use");
-  definition = it->second->preserved->definition;
-  return true;
+  return &*it->second->preserved;
 }
 
 void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,

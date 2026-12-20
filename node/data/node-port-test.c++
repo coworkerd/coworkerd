@@ -3346,6 +3346,10 @@ void nodePortTest(std::string_view mode) {
     auto place = writer.reserve(1, 12);
     place.hold.sent();
     writer.attach(false);
+    auto relay = port.holdConnection(writer.root, "empty", 12);
+    auto control = port.authorizeSocketOpen(writer.root, 12, 1).wait(wait);
+    KJ_REQUIRE(control.has_value());
+    control->transitions->adopt = {7, true};
     // Leave a second open idle even after the next term wins.
     EmptyWriter idle{io, port, *channel};
     idle.root = writer.root;
@@ -3401,6 +3405,10 @@ void nodePortTest(std::string_view mode) {
         !port.authorizeSocketOpen(writer.root, 12, 2).wait(wait) &&
         !port.authorizeSocketOpen(writer.root, 13, 1).wait(wait) &&
         port.authorizeSocketOpen(writer.root, 12, 1).wait(wait).has_value());
+    auto continued = port.authorizeSocketOpen(writer.root, 12, 1).wait(wait);
+    KJ_REQUIRE(continued.has_value() && continued->transitions == control->transitions &&
+        continued->transitions->adopt.attempt == 7 && continued->transitions->adopt.accepted);
+    relay = nullptr;
     resumed.hold.finish();
     // A late fence cannot close a continued home. Losing the current
     // grant must ask the idle actor to close without another dispatch.

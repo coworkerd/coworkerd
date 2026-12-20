@@ -26,6 +26,8 @@ struct IdleClose {
 // ticket without opening the files. Other uncertain writes stay charged.
 kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
 
+struct WriterHome;
+
 class ProcessWriters {
 public:
   ProcessWriters(uint32_t pid, uint64_t generation);
@@ -78,9 +80,10 @@ public:
     std::shared_ptr<void> ledger;
     uint64_t checksum;
     std::optional<std::string> definition;
+    std::shared_ptr<WriterHome> home = {};
   };
   void preserve(const WriterRoute&, Continuation);
-  bool preserved(const WriterRoute&, std::optional<std::string>& definition);
+  const Continuation* preserved(const WriterRoute&);
   void cancelInstall(const WriterRoute&, Continuation);
   // Retained SQLite opens remain visible to maintenance even when
   // there is no dispatchable stream between two terms.

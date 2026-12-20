@@ -86,7 +86,7 @@ public:
   kj::Promise<void> reaped(std::string channel);
   std::optional<uint32_t> cutForTest(const std::string& channel);
   kj::Promise<void> rotate(const std::string& channel);
-  kj::Maybe<kj::Promise<void>> pendingClose(const DurableLog::ObjectIdentity&,
+  kj::Maybe<kj::Promise<void>> pendingOpen(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
@@ -111,6 +111,7 @@ public:
 
 private:
   struct Writer;
+  kj::Promise<void> restoreFacets(std::string key, std::shared_ptr<Writer> root);
   struct Process;
   Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);
   // An idle CLOSE ends a SQLite binding, not the requests already

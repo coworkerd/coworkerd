@@ -488,11 +488,11 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(
       if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
       // A reset can reach LOG before SQLite releases the old binding. Do
       // not dispatch another SELECT into that slot or retire a shared child.
-      KJ_IF_SOME(closing, side.writerHost().pendingClose(object, processId, generation)) {
+      KJ_IF_SOME(pending, side.writerHost().pendingOpen(object, processId, generation)) {
         try {
-          co_await kj::mv(closing);
+          co_await kj::mv(pending);
         } catch (const kj::Exception&) {
-          co_return ObjectReservation{{false, 503, "DO_UNAVAILABLE", "the previous writer has not closed"}, {}};
+          co_return ObjectReservation{{false, 503, "DO_UNAVAILABLE", "the writer transition has not completed"}, {}};
         }
         if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
       }
