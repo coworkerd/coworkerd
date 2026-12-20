@@ -33,9 +33,9 @@ const digest = value => hash(JSON.stringify(value));
 // The same v2 input produces three content-addressed objects (bucket format 4.1).
 function content(workerId, pkg) {
   const directory = JSON.parse(pkg);
-  const packageHash = digest({ format: 1, directory });
+  const packageHash = digest({ format: 2, directory });
   const definition = digest({
-    format: 1, workerId, versionId: 'v1', compatibilityDate: '2026-10-01', compatibilityFlags: [],
+    format: 2, workerId, versionId: 'v1', compatibilityDate: '2026-10-01', compatibilityFlags: [],
     mainModule: 'index.js', package: packageHash, bindings: [], variables: [], assets: false,
     assetsNotFoundHandling: '', assetsRunWorkerFirst: false, assetsRunWorkerFirstRules: [], secrets: [],
     durableObjects: [], declaredClasses: [], deletedClasses: [], renamedClasses: [], subrequestLimit: null,
@@ -70,7 +70,7 @@ export function publication(events, { tenant, revision, change, code }) {
   const prefix = 'tenants/' + tenant + '/';
   const manifest = put(keys.manifest(revision, tenant));
   const position = put(keys.position(change.writer, change.sequence), digest({
-    format: 1, revisions: { [tenant]: revision }, deletedNamespaces: [], claimedHostnames: [],
+    format: 2, revisions: { [tenant]: revision }, deletedNamespaces: [], claimedHostnames: [],
   }));
   assert.ok(manifest.conditional && position.conditional, 'unconditional publication');
   assert.ok(manifest.end < position.start, 'out of order publication');

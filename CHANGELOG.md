@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- The container image is distributed only through GitHub Container Registry. A release no longer attaches
-  `coworkerd-<version>-linux-<arch>-image.tar.gz`; the Compose file starts `ghcr.io/coworkerd/coworkerd:<version>`
-  and pulls it, and the install guide keeps `docker save` and `docker load` for a host without registry access. The
-  published index is assembled from the image archives the release workflow tested; the release page and
-  `image.index` in the release records give its digest. [#909](https://github.com/coworkerd/coworkerd/issues/909)
+- The container image is distributed only through GitHub Container Registry: the Compose file starts
+  `ghcr.io/coworkerd/coworkerd:<version>` and pulls it. A release no longer attaches an image archive
+  (`coworkerd-<version>-linux-<arch>-image.tar.gz`), and none is needed. A host that cannot reach `ghcr.io` starts
+  the image from a registry of its own that holds a copy (`COWORKERD_IMAGE_REPOSITORY`). The release page and
+  `image.index` in the release records give the image's digest.
+  [#909](https://github.com/coworkerd/coworkerd/issues/909), [#920](https://github.com/coworkerd/coworkerd/issues/920)
 
 ## 0.7.1 (2026-12-19)
 

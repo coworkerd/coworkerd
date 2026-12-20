@@ -18,8 +18,7 @@ constexpr AppendGenerations compatible{2, 2};
 const Shard shard{std::string(64, 'a'), 3};
 const Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 4};
 const Term term{1, 9};
-const TermRecord owner{shard, term.number, {"owner", 15}, "instance", std::string(32, 'd'),
-    "test", 11, {}, 0, {"peer"}, 1};
+const TermRecord owner{shard, term.number, {"owner", 15}, "instance", std::string(32, 'd'), {"peer"}, 1};
 
 void expect(bool ok, const char* why) {
   if (!ok) throw std::runtime_error(why);

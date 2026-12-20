@@ -5,11 +5,11 @@
 namespace coworkerd::data {
 namespace {
 
-bool scopeValid(const Shard& shard, Term previous, Term successor) {
+bool scopeValid(const Shard& shard, Term previous) {
   return shard.namespaceId.size() == 64 &&
       shard.namespaceId.find_first_not_of("0123456789abcdef") == std::string::npos &&
-      previous.generation == WRITE_GENERATION && successor.generation == WRITE_GENERATION &&
-      previous.number != 0 && previous.number < successor.number;
+      previous.generation == WRITE_GENERATION &&
+      previous.number != 0 && previous.number <= UINT32_MAX;
 }
 
 bool equal(kj::StringPtr field, const std::string& value) {
@@ -53,7 +53,8 @@ private:
   }
 
   kj::Promise<PartnerPage> readPage(FinishRequest proof, std::string cursor, uint32_t limit) override {
-    return log.finish(std::move(proof.shard), proof.previous, proof.successor, std::move(cursor), limit);
+    return log.finish(std::move(proof.shard), proof.previous,
+        {WRITE_GENERATION, proof.previous.number + 1}, std::move(cursor), limit);
   }
 };
 
@@ -85,19 +86,18 @@ kj::Promise<void> FinishReceiver::finishTerm(FinishTermContext context) {
   auto params = context.getParams();
   KJ_REQUIRE(accepts(params.getSender()) && binding.authorize, "unrelated finish sender");
   auto request = params.getRequest();
-  auto old = request.getPrevious(), next = request.getSuccessor();
+  auto old = request.getPrevious();
   auto ns = old.getNamespaceId();
   KJ_REQUIRE(ns.size() == 64, "invalid namespace");
   Shard shard{{ns.begin(), ns.size()}, old.getShard()};
-  Term previous{old.getGeneration(), old.getTerm()}, successor{next.getGeneration(), next.getTerm()};
-  KJ_REQUIRE(equal(next.getNamespaceId(), shard.namespaceId) && next.getShard() == shard.number &&
-      scopeValid(shard, previous, successor), "invalid finish scope");
+  Term previous{old.getGeneration(), old.getTerm()};
+  KJ_REQUIRE(scopeValid(shard, previous), "invalid finish scope");
   auto bytes = request.getCursor().asChars();
   std::string cursor;
   if (bytes.size()) cursor.assign(bytes.begin(), bytes.size());
   context.releaseParams();
 
-  FinishRequest proof{shard, previous, successor, remote(), binding.instance, binding.local.nodeId};
+  FinishRequest proof{shard, previous, remote(), binding.instance, binding.local.nodeId};
   if (!(co_await binding.authorize(proof)) || !current()) {
     context.getResults().initResult().setRefused("inactive finish request");
     co_return;
@@ -119,28 +119,6 @@ kj::Promise<void> FinishReceiver::finishTerm(FinishTermContext context) {
     entries[i].setNumber(page.databases[i].number);
   }
   result.setNext(kj::arrayPtr(page.next.data(), page.next.size()).asBytes());
-}
-
-kj::Promise<bool> FinishRequest::verify(TermStore& store) const {
-  if (!scopeValid(shard, previous, successor) || !(co_await store.active(shard))) co_return false;
-  auto highest = co_await store.latest(shard);
-  if (!highest || highest->shard != shard || highest->number != successor.number ||
-      highest->owner != sender || highest->instance != instance) co_return false;
-  // previous need not be the immediate predecessor. Only VOID terms may
-  // intervene between the candidate and the last OPEN.
-  for (uint64_t n = successor.number - 1; n > previous.number; --n) {
-    if ((co_await store.start(shard, n)) != Start::VOID) co_return false;
-  }
-  auto old = co_await store.previous(shard, previous.number + 1);
-  if (!old || old->shard != shard || old->number != previous.number ||
-      std::ranges::find(old->partners, partner) == old->partners.end()) co_return false;
-  if ((co_await store.start(shard, previous.number)) != Start::OPEN ||
-      (co_await store.release(shard, previous.number)) ||
-      (co_await store.declaredLost(partner)) || (co_await store.declaredLost(sender.nodeId)) ||
-      (co_await store.release(shard, successor.number)) ||
-      (co_await store.start(shard, successor.number)) == Start::VOID ||
-      !(co_await store.active(shard))) co_return false;
-  co_return (co_await store.latest(shard)) == highest;
 }
 
 kj::Promise<void> serveDataPeer(kj::AsyncIoStream& stream, RpcMessageCounts& messages,

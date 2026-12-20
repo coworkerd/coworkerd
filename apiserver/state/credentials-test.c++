@@ -155,7 +155,7 @@ void codecs() {
   check(read && read->description == key.description && read->createdUnixMs == key.createdUnixMs &&
       read->expiresUnixMs == UINT64_MAX && encodeCredential(*read) == bytes, "key round trip");
   check(decodeCredential(replace(bytes, "{", "{\"extra\":[1],")).has_value(), "optional field");
-  check(!decodeCredential(replace(bytes, "\"format\":1", "\"format\":2")), "unknown credential format");
+  check(!decodeCredential(replace(bytes, "\"format\":2", "\"format\":1")), "unknown credential format");
   // Both orders matter. A first-field reader would accept the valid scope first.
   check(!decodeCredential(replace(bytes, "}", ",\"scope\":\"admin\"}")), "duplicate scope after valid scope");
   for (auto bad : {replace(bytes, "{", "{\"scope\":\"ignored\","), replace(bytes, SCOPE, "admin"),
@@ -170,13 +170,13 @@ void codecs() {
   // Section 10: the version token before rounding. Unknown fields may
   // repeat, a defined field may not, even with an equal value.
   auto format = [](std::string_view record, std::string spelling) {
-    return replace(std::string(record), R"("format":1)", R"("format":)" + spelling);
+    return replace(std::string(record), R"("format":2)", R"("format":)" + spelling);
   };
-  for (auto one : {"1.0", "1e0", "10e-1"}) {
+  for (auto one : {"2.0", "2e0", "20e-1"}) {
     auto spelled = decodeCredential(format(bytes, one));
-    check(spelled && encodeCredential(*spelled) == bytes, "format 1 in another spelling");
+    check(spelled && encodeCredential(*spelled) == bytes, "format 2 in another spelling");
   }
-  for (auto other : {"1.00000000000000001", "1."}) check(!decodeCredential(format(bytes, other)), "rounded format");
+  for (auto other : {"2.00000000000000001", "2."}) check(!decodeCredential(format(bytes, other)), "rounded format");
   auto extended = decodeCredential(replace(bytes, "{", R"({"extra":1,"extra":[2],)"));
   check(extended && encodeCredential(*extended) == bytes, "repeated unknown field");
   // Each defined field, repeated with an equal value before or after the
@@ -200,11 +200,11 @@ void codecs() {
   // A skipped field is still JSON: the decoder alone would accept "1.".
   check(!decodeCredential(replace(bytes, "{", R"({"extra":1.,"extra":2,)")), "malformed number in a skipped field");
   auto revoked = encodeRevocation(mark(token, UINT64_MAX));
-  for (auto one : {"1.0", "1e0"}) {
+  for (auto one : {"2.0", "2e0"}) {
     auto spelled = decodeRevocation(format(revoked, one));
-    check(spelled && encodeRevocation(*spelled) == revoked, "revocation format 1 in another spelling");
+    check(spelled && encodeRevocation(*spelled) == revoked, "revocation format 2 in another spelling");
   }
-  check(!decodeRevocation(format(revoked, "1.00000000000000001")), "rounded revocation format");
+  check(!decodeRevocation(format(revoked, "2.00000000000000001")), "rounded revocation format");
   auto repeated = decodeRevocation(replace(revoked, "{", R"({"extra":1,"extra":2,)"));
   check(repeated && encodeRevocation(*repeated) == revoked, "repeated unknown revocation field");
   check(!decodeRevocation(replace(revoked, "}", ",\"revokedAtUnixMs\":\"1\"}")), "duplicate revocation time");
@@ -215,7 +215,7 @@ void codecs() {
   auto decoded = decodeRevocation(revoked);
   check(decoded && decoded->revokedUnixMs == UINT64_MAX && encodeRevocation(*decoded) == revoked,
       "mark round trip");
-  check(!decodeRevocation(replace(revoked, "\"format\":1", "\"format\":2")) && !decodeRevocation(bytes) &&
+  check(!decodeRevocation(replace(revoked, "\"format\":2", "\"format\":1")) && !decodeRevocation(bytes) &&
       !decodeCredential(revoked) && !decodeRevocation(replace(revoked, TENANT, "A")) &&
       !decodeRevocation(replace(revoked, token.keyId, "bad")), "bad revocation decoded");
   key.secretHash = encoded;

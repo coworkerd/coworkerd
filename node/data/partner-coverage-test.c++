@@ -23,7 +23,7 @@ using Reason = PartnerBlocker;
 const Shard shard{std::string(64, 'a'), 3};
 const Member self{"owner", 2};
 const std::vector<Member> all{self, {"one", 3}, {"two", 4}, {"three", 5}, {"four", 6}};
-const TermRecord first{shard, 1, self, "instance", std::string(32, 'a'), "first", 1, {}, 0, {}, 0};
+const TermRecord first{shard, 1, self, "instance", std::string(32, 'a'), {}, 0};
 
 void expect(bool ok, const char* reason) {
   if (!ok) throw std::runtime_error(reason);
@@ -86,9 +86,7 @@ void idleShard() {
   eligible = false;
   auto next = first;
   for (uint32_t count = 1; count <= 3; ++count) {
-    next.previousTerm = next.number;
     ++next.number;
-    next.previousOwner = self;
     next.partners.push_back(all[count].nodeId);
     next.confirmations = (count + 1) / 2;
     next.nonce[0]++;

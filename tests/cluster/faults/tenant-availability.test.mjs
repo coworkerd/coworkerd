@@ -239,7 +239,7 @@ test('confirmed tenant objects keep their keys and bytes through cold readback',
   const cold = put('tenants/cold/modules/' + hash('cold'), 'cold', 1);
   const manifest = put('tenants/cold/manifest/0000000003', 'cold manifest', 3);
   const position = put('cluster/changes/0123456789abcdef/0000000007',
-    '{"format":1,"revisions":{"cold":"3"},"deletedNamespaces":[],"claimedHostnames":[]}', 7);
+    '{"format":2,"revisions":{"cold":"3"},"deletedNamespaces":[],"claimedHostnames":[]}', 7);
   const confirm = object => publication([object, manifest, position],
     { tenant: 'cold', revision: '3', change, code: { modules: hash('cold') } });
   const result = confirm(cold);

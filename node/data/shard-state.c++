@@ -1583,6 +1583,7 @@ void ShardWaitTracker::observeNamespaceDeleted(std::string_view namespaceId) {
       else ++it;
     }
   };
+  eraseNamespace(problems);
   eraseNamespace(pending);
   eraseNamespace(opened);
   eraseNamespace(highestTerm);
@@ -1624,7 +1625,7 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     if (auto it = pending.find(shard); it != pending.end() && it->second.candidate <= closed) pending.erase(it);
     if (auto it = opened.find(shard); it != opened.end() && it->second <= closed) opened.erase(it);
   };
-  // The bucket can prove replacement, VOID or release even when the
+  // The bucket can prove replacement or an end even when the
   // reporting lease has expired. Local authority never crosses epochs.
   if (takeover.closedThrough) closeThrough(clearedThrough, takeover.closedThrough);
   // A delayed result may be stale for this term but its verified
@@ -1871,6 +1872,20 @@ std::optional<WaitingShard> ShardWaitTracker::waitingFor(const Shard& shard) con
   return it->second.snapshot();
 }
 
+void ShardWaitTracker::observeChain(const Shard& shard, Chain state) {
+  validateShard(shard);
+  if (state == Chain::HEALTHY || deletedNamespaces.contains(shard.namespaceId)) problems.erase(shard);
+  else problems[shard] = state;
+}
+
+std::vector<Shard> ShardWaitTracker::affected(Chain state) const {
+  std::vector<Shard> shards;
+  for (const auto& [shard, problem]: problems) {
+    if (problem == state) shards.push_back(shard);
+  }
+  return shards;
+}
+
 std::vector<WaitingShard> ShardWaitTracker::allWaiting() const {
   std::vector<WaitingShard> result;
   result.reserve(pending.size());
@@ -1894,6 +1909,7 @@ std::string ShardWaitTracker::statusJson() const {
 }
 
 ShardRequestDecision ShardWaitTracker::checkRequest(const Shard& shard) const {
+  if (problems.contains(shard)) return ShardRequestDecision{};
   if (!recovered || retiredSelf || departing || deletedNamespaces.contains(shard.namespaceId)) {
     return ShardRequestDecision{};
   }

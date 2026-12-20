@@ -14,7 +14,7 @@ for (let i = 1; i <= 4; ++i) {
     const { method, url, headers } = client;
     const prefix = new URL(url, 'http://storage').searchParams.get('prefix');
     const key = prefix ?? decodeURIComponent(url.split('?')[0].replace(/^\/coworkerd\//, ''));
-    const metadata = method === 'PUT' && key.includes('/epochs/');
+    const metadata = method === 'PUT' && key.includes('/terms/');
     const trace = observer && key.startsWith('do/') && (metadata || key.includes('/objects/'));
     const id = ++serial;
     const emit = fields => trace && observer.write(JSON.stringify({ id, ...fields }) + '\n');

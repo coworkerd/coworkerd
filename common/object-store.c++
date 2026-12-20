@@ -1481,7 +1481,8 @@ kj::Promise<ObjectListingPage> ObjectStore::readListPage(std::string prefix, uin
   KJ_REQUIRE(!prefix.empty() && stateKey(prefix, true), "a page needs an explicit valid prefix");
   KJ_REQUIRE(maxKeys >= 1 && maxKeys <= 1000, "a listing page holds 1 to 1000 keys");
   KJ_REQUIRE(delimiter.empty() || delimiter == "/", "the supported delimiter is a path separator");
-  KJ_REQUIRE(startAfter.empty() || (token.empty() && startAfter.starts_with(prefix) && stateKey(startAfter, false)),
+  KJ_REQUIRE(startAfter.empty() || (token.empty() && startAfter.starts_with(prefix) &&
+      stateKey(startAfter, startAfter.ends_with('/'))),
       "a listing starts after a valid key in its prefix, or continues with a token");
   Call call{kj::HttpMethod::GET, "", "", true,
       {{"list-type", "2"}, {"max-keys", std::to_string(maxKeys)}, {"prefix", prefix}}};

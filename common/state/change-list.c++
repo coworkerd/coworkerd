@@ -66,7 +66,7 @@ std::optional<ChangeKey> position(const std::string& name) {
 
 std::string encodeChange(const Change& change) {
   validate(change);
-  std::string out = R"({"format":1,"revisions":{)";
+  std::string out = R"({"format":2,"revisions":{)";
   for (auto& [tenant, revision] : change.revisions) {
     if (out.back() != '{') out += ',';
     out += json::quote(tenant) + ":\"" + std::to_string(revision) + '"';
@@ -190,11 +190,11 @@ std::optional<std::string_view> versionToken(std::string_view text) {
 std::optional<Change> decode(std::string_view bytes, bool& unsupported, bool& damaged) {
   // A later version may use any JSON, nested deeper than this reader
   // decodes. Read the version first, whatever the size. Unless it is
-  // exactly 1, discard the body unread and recover the position. A
+  // exactly 2, discard the body unread and recover the position. A
   // version that is not a positive integer also marks the entry as
   // damaged (§7.1), independently of the size policy below.
   auto token = versionToken(bytes);
-  if (token && exactInteger(*token) != 1) {
+  if (token && exactInteger(*token) != 2) {
     unsupported = true;
     damaged = !positiveInteger(*token);
     return std::nullopt;
@@ -213,8 +213,8 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported, bool& da
     if (!object.isObject()) return std::nullopt;
     auto format = json::field(object, "format");
     if (!format.isNumber()) return std::nullopt;
-    // Compare the token, not the rounded value: 1.00000000000000001 is not
-    // version 1. Any other positive integer, however large, is a version
+    // Compare the token, not the rounded value: 2.00000000000000001 is not
+    // version 2. Any other positive integer, however large, is a version
     // this reader does not know. A token outside the JSON grammar, such as
     // "01", leaves an entry that does not decode (§7.1).
     auto token = NumberTokens(bytes, object)(format);
@@ -222,12 +222,12 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported, bool& da
     std::set<std::string> names;
     for (auto field : object.getObject()) {
       auto name = field.getName();
-      if (name == "format" || (version == 1 && (name == "revisions" || name == "deletedNamespaces" ||
+      if (name == "format" || (version == 2 && (name == "revisions" || name == "deletedNamespaces" ||
           name == "claimedHostnames"))) {
         if (!names.emplace(name.begin(), name.size()).second) return std::nullopt;
       }
     }
-    if (version != 1) {
+    if (version != 2) {
       if (jsonNumber(token)) {
         unsupported = true;
         damaged = !positiveInteger(token);

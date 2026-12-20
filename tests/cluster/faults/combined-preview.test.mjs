@@ -71,8 +71,8 @@ test('the registered namespace and owner open must precede the conditional file'
   const locator = { kind: 'locator', namespaceId, shard, term: '1', nodeId: 'one', memberEpoch: '2' };
   const records = [
     { ...event, client: 'api', key: 'namespaces/' + namespaceId, start: 1, end: 2 },
-    { ...event, parsed: locator, start: 3, end: 4 },
-    { ...event, parsed: { kind: 'start', namespaceId, shard, term: '1' }, start: 5, end: 6 },
+    { ...event, parsed: { kind: 'term', namespaceId, shard, term: '1' }, start: 3, end: 4 },
+    { ...event, parsed: locator, start: 5, end: 6 },
     { ...event, parsed: { kind: 'small-log', namespaceId, objectId, number: 0, generation: 1, term: '1', first: '1', last: '1' },
       file: { first: '1', last: '1', time: '12', checksum: '9223372036854775809', imageSha256: 'f'.repeat(64) },
       start: 7, end: 8 },
@@ -83,9 +83,9 @@ test('the registered namespace and owner open must precede the conditional file'
     assert.throws(() => check(records.with(i, { ...records[i], status: 412 })));
     assert.throws(() => check(records.with(i, { ...records[i], end: records[i + 1].start })));
   }
-  for (const i of [0, 2]) assert.throws(() => check(records.with(i, { ...records[i], conditional: false })));
+  for (const i of [0, 1]) assert.throws(() => check(records.with(i, { ...records[i], conditional: false })));
   for (const change of [{ nodeId: 'other' }, { memberEpoch: '1' }, { term: '2' }, { shard: shard + 1 }]) {
-    assert.throws(() => check(records.with(1, { ...records[1], parsed: { ...locator, ...change } })));
+    assert.throws(() => check(records.with(2, { ...records[2], parsed: { ...locator, ...change } })));
   }
 });
 

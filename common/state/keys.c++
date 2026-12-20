@@ -88,7 +88,6 @@ std::string build(const RetiredNodeKey& retired) {
   return retiredNodesPrefix() + retired.nodeId;
 }
 std::string build(const MemberKey& member) {
-  require((member.kind == MemberKey::RESTARTING) == (member.backByUnixMs != 0));
   auto base = number(member.kind == MemberKey::REGISTRATION ? memberEpochsPrefix(member.nodeId)
                                                             : memberPrefix(member.nodeId), member.epoch);
   switch (member.kind) {
@@ -97,7 +96,6 @@ std::string build(const MemberKey& member) {
     case MemberKey::DRAINING: return base + ".draining";
     case MemberKey::SUSPECTS: return base + ".suspects";
     case MemberKey::SUMMARY: return base + ".summary";
-    case MemberKey::RESTARTING: return base + std::format(".restarting-{:020}", member.backByUnixMs);
   }
   throw std::invalid_argument("unknown member key kind");
 }
@@ -165,8 +163,8 @@ std::string component(View& text) {
   text.remove_prefix(at + 1);
   return part;
 }
-std::optional<uint64_t> decimal(View digits, size_t width = DECIMAL_WIDTH) {
-  if (digits.size() != width) return std::nullopt;
+std::optional<uint64_t> decimal(View digits) {
+  if (digits.size() != DECIMAL_WIDTH) return std::nullopt;
   uint64_t value;
   auto end = digits.data() + digits.size();
   auto result = std::from_chars(digits.data(), end, value);
@@ -332,14 +330,6 @@ std::optional<Key> parseKey(View name) {
     else if (strip(name, ".draining")) kind = MemberKey::DRAINING;
     else if (strip(name, ".suspects")) kind = MemberKey::SUSPECTS;
     else if (strip(name, ".summary")) kind = MemberKey::SUMMARY;
-    else if (name.size() > DECIMAL_WIDTH) {
-      auto epoch = decimal(name.substr(0, DECIMAL_WIDTH));
-      name.remove_prefix(DECIMAL_WIDTH);
-      if (!epoch || !*epoch || !consume(name, ".restarting-")) return std::nullopt;
-      if (auto deadline = decimal(name, 20); deadline && *deadline)
-        return MemberKey{node, *epoch, MemberKey::RESTARTING, *deadline};
-      return std::nullopt;
-    }
     if (auto epoch = decimal(name); epoch && *epoch) return MemberKey{node, *epoch, kind};
   } else if (consume(name, nodesPrefix())) {
     auto node = component(name);

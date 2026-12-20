@@ -14,7 +14,7 @@ if (process.argv[2] === 'read') {
       const event = { node: 'node-' + index, method, key, begin: ++sequence,
         range: headers.range, match: headers['if-match'] };
       const log = key.startsWith('do/') && key.endsWith('.ltx');
-      const metadata = method === 'PUT' && key.startsWith('do/') && key.includes('/epochs/');
+      const metadata = method === 'PUT' && key.startsWith('do/') && key.includes('/terms/');
       const capture = log || metadata;
       if (capture) {
         if (events.length < 128) events.push(event);

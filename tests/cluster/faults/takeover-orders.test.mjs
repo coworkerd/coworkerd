@@ -3,7 +3,7 @@ import test from 'node:test';
 import { checkOpening, covers } from './takeover.mjs';
 
 const partners = ['a', 'b', 'c'];
-const term = { number: 1, owner: 'old', partners, confirmations: 2, start: 'open' };
+const term = { number: 1, owner: 'old', partners, confirmations: 2 };
 
 // One independently confirmed root per minimum disk set. Each partner
 // uploads its own actual records, even if its reply never arrives.
@@ -18,14 +18,14 @@ function proposal(owner, number, shrink) {
 }
 
 function attempt(owner, number) {
-  return { owner, number, op: 'term', cursor: number - 1, uploaded: [], delivered: [], replies: [] };
+  return { owner, number, op: 'end', cursor: number - 1, uploaded: [], delivered: [], replies: [] };
 }
 
 // The scheduler records delivery on the original request. The active
 // successor may see a delayed reply from a different pair of terms.
-function countReply(s, { node, term, candidate }) {
+function countReply(s, { node, term, candidate, requester }) {
   const lane = s.lanes.at(-1);
-  if (lane.op !== 'finish' || lane.asked !== term || lane.number !== candidate) return;
+  if (lane.owner !== requester || lane.op !== 'finish' || lane.asked !== term || lane.number !== candidate) return;
   const old = s.terms[term - 1];
   insert(lane.replies, node);
   if (lane.replies.length === old.partners.length - old.confirmations + 1) lane.op = 'hints';
@@ -77,7 +77,7 @@ function* moves(s, i) {
       else if (!lane.delivered.some(r => r.node === id)) yield ['reply', id];
     }
   }
-  if (['term', 'void', 'hints', 'open'].includes(lane.op)) {
+  if (['end', 'hints', 'term'].includes(lane.op)) {
     yield [lane.op];
   }
 }
@@ -88,30 +88,24 @@ function advance(s, i, op, id, seen) {
   if (late) seen.add('late ' + op);
   const old = s.terms[lane.cursor - 1];
   switch (op) {
-    case 'term': {
-      const winner = s.terms[lane.number - 1] ??= proposal(lane.owner, lane.number, s.shrink);
-      if (winner.owner !== lane.owner) {
-        seen.add('term conflict');
+    case 'end':
+      old.end ??= { kind: 'taken', nodeId: lane.owner };
+      if (old.end.nodeId !== lane.owner) seen.add('end conflict');
+      if (s.terms.length >= lane.number) {
         if (late) lane.op = 'done';
         else s.lanes[i] = attempt(lane.owner, s.terms.length + 1);
         return;
       }
-      lane.op = 'void';
-      break;
-    }
-    case 'void':
-      old.start ??= 'void';
-      if (old.start === 'open') {
-        lane.op = 'finish';
-        if (!late) lane.asked = lane.cursor;
-      } else --lane.cursor;
-      break;
+      if (late) break;
+      lane.op = 'finish';
+      lane.asked = lane.cursor;
+      return;
     case 'upload':
       insert(s.bucket, ...records(s, old.number, id));
       insert(lane.uploaded, id);
       return;
     case 'reply': {
-      const receipt = { node: id, term: old.number, candidate: lane.number };
+      const receipt = { node: id, requester: lane.owner, term: old.number, candidate: lane.number };
       lane.delivered.push({ ...receipt });
       lane.delivered.sort((a, b) => a.node.localeCompare(b.node));
       for (const write of records(s, old.number, id)) {
@@ -127,55 +121,41 @@ function advance(s, i, op, id, seen) {
           s.hints.push({ object, term: lane.number, commit: 0, due: 0 });
         }
       }
-      lane.op = 'open';
+      lane.op = 'term';
       break;
-    case 'open': {
-      const mine = s.terms[lane.number - 1];
-      mine.start ??= 'open';
-      if (mine.start === 'open') {
-        verify(s, lane);
-        seen.add('recovered ' + lane.cursor);
-      } else {
-        seen.add('open lost');
+    case 'term': {
+      const winner = s.terms[lane.number - 1] ??= proposal(lane.owner, lane.number, s.shrink);
+      if (winner.owner !== lane.owner) {
+        seen.add('term conflict');
+        if (late) lane.op = 'done';
+        else s.lanes[i] = attempt(lane.owner, s.terms.length + 1);
+        return;
       }
-      // Deliver the delayed result to a resuming process. A stopped
-      // owner cannot serve even when its request won before the VOID.
-      lane.op = mine.start === 'void' ? 'superseded' : late ? 'done' : 'served';
+      verify(s, lane);
+      seen.add('recovered ' + lane.cursor);
+      if (late) seen.add('late term won');
+      lane.op = late ? 'done' : 'served';
+      if (i === 1 && lane.number === 3) {
+        assert.equal(lane.asked, 2, 'wrong predecessor after late create');
+        assert.ok(s.hints.some(h => h.object === 'ab' && h.term === 2 &&
+          h.commit === 0 && h.due === 0), 'lost cold alarm on next term');
+        if (s.lanes[0].op === 'served') {
+          seen.add(s.confirmed.length > confirmed.length ? 'stop after write' : 'stop after create');
+        }
+      }
       return;
     }
   }
   if (late) lane.op = 'done';
 }
 
-function checkStart(next, i, seen) {
-  const lane = next.lanes[i];
-  const winner = next.terms[lane.number - 1].start;
-  assert.ok(winner === 'open' || winner === 'void');
-  if (winner === 'void') {
-    assert.equal(lane.op, 'superseded', 'ignored VOID');
-  } else if (i === 0 && next.lanes.length === 2) {
-    assert.equal(lane.op, 'done', 'stopped successor served after delayed OPEN');
-    seen.add('late open won');
-  }
-  if (i === 1 && next.terms[2].owner === 'x' && next.terms[2].start === 'open') {
-    assert.equal(lane.asked, 3, 'walk lost the winning OPEN');
-    // No new answer names ab. Its alarm must still be discoverable
-    // from the first successor's persisted hint after the next OPEN.
-    assert.ok(next.hints.some(h => h.object === 'ab' && h.term === 3 &&
-      h.commit === 0 && h.due === 0), 'lost cold alarm after OPEN');
-    if (next.lanes[0].op === 'served') {
-      seen.add(next.confirmed.length > confirmed.length ? 'stop after write' : 'stop after open');
-    }
-  }
-}
-
-test('two successors, three independent uploads and replies, late term, VOID and OPEN', t => {
+test('two successors race the same end and term, with late uploads and answers', t => {
   const visited = new Set();
   const seen = new Set();
   let edges = 0;
   function visit(s) {
     // Equal prefixes have the same durable files, process state and pending
-    // operations. Check every OPEN edge before merging equivalent states.
+    // operations. Check every create before merging equivalent states.
     const key = JSON.stringify(s);
     if (visited.has(key)) return;
     visited.add(key);
@@ -184,7 +164,7 @@ test('two successors, three independent uploads and replies, late term, VOID and
       next.lanes.push(attempt('y', s.terms.length + 1));
       if (s.lanes[0].op === 'served') {
         ++edges;
-        visit(structuredClone(next)); // stopped immediately after OPEN
+        visit(structuredClone(next)); // stopped immediately after term creation
         next.confirmed.push(s.shrink ? 'b-new' : 'bc-new');
       }
       ++edges;
@@ -196,7 +176,6 @@ test('two successors, three independent uploads and replies, late term, VOID and
         const next = structuredClone(s);
         advance(next, i, op, id, seen);
         verifyVotes(next);
-        if (op === 'open') checkStart(next, i, seen);
         enabled = true;
         ++edges;
         visit(next);
@@ -205,66 +184,41 @@ test('two successors, three independent uploads and replies, late term, VOID and
     if (!enabled && s.lanes.length === 2) {
       const winner = s.terms.at(-1);
       assert.equal(winner.owner, 'y');
-      assert.equal(winner.start, 'open');
+      assert.equal(winner.end, undefined);
       assert.equal(s.lanes[1].op, 'served', 'second successor never served');
     }
   }
   for (const shrink of [false, true]) {
-    visit({ shrink, terms: [term, proposal('abandoned', 2)], lanes: [attempt('x', 3)],
+    visit({ shrink, terms: [term], lanes: [attempt('x', 2)],
       bucket: [], hints: [], confirmed });
   }
-  for (const event of ['late term', 'late void', 'late open', 'late upload', 'late reply',
-    'open lost', 'late open won', 'term conflict', 'recovered 1', 'recovered 3',
-    'stop after write', 'stop after open']) assert.ok(seen.has(event), event);
+  for (const event of ['late term', 'late end', 'late hints', 'late upload', 'late reply',
+    'end conflict', 'late term won', 'term conflict', 'recovered 1', 'recovered 2',
+    'stop after write', 'stop after create']) assert.ok(seen.has(event), event);
   t.diagnostic(visited.size + ' states, ' + edges + ' transitions');
 });
 
-test('uploads and delayed replies from another finish cannot supply a vote', () => {
+test('a delayed reply for the same slot cannot supply another proposer with a vote', () => {
+  const s = { shrink: true, terms: [structuredClone(term)], lanes: [attempt('x', 2)],
+    bucket: [], hints: [], confirmed };
   const seen = new Set();
-  for (const opened of [false, true]) {
-    const s = { shrink: true, terms: [term, proposal('abandoned', 2)], lanes: [attempt('x', 3)],
-      bucket: [], hints: [], confirmed };
-    const step = (i, op, id) => {
-      assert.ok([...moves(s, i)].some(([move, node]) => move === op && node === id));
-      advance(s, i, op, id, seen);
-      verifyVotes(s);
-    };
-    step(0, 'term');
-    step(0, 'void');
-    step(0, 'void');
-    step(0, 'upload', 'b');
-    if (opened) {
-      for (const node of ['a', 'c']) {
-        step(0, 'upload', node);
-        step(0, 'reply', node);
-      }
-      step(0, 'hints');
-      step(0, 'open');
-    }
-    s.lanes.push(attempt('y', 4));
-    step(1, 'term');
-    step(1, 'void');
-    if (!opened) {
-      assert.equal(s.terms[2].start, 'void');
-      step(1, 'void');
-      step(1, 'void');
-      step(1, 'upload', 'a');
-      step(1, 'upload', 'b');
-      assert.deepEqual(s.bucket, confirmed);
-    }
-    const y = s.lanes[1];
-    assert.equal(y.asked, opened ? 3 : 1);
-    assert.deepEqual(y.delivered, []);
-    step(0, 'reply', 'b'); // (1, 3), never (1, 4) or (3, 4)
-    if (opened) countReply(s, { node: 'b', term: 1, candidate: 4 });
-    assert.deepEqual(y.replies, []);
-    assert.equal(y.op, 'finish');
-    assert.equal(s.terms[3].start, undefined);
-    if (opened) step(1, 'upload', 'b');
-    else step(1, 'reply', 'a');
-    step(1, 'reply', 'b');
-    assert.equal(y.op, 'hints');
-  }
+  const step = (i, op, id) => advance(s, i, op, id, seen);
+  step(0, 'end');
+  step(0, 'upload', 'b');
+  s.lanes.push(attempt('y', 2));
+  step(1, 'end');
+  step(1, 'upload', 'a');
+  step(1, 'reply', 'a');
+  step(0, 'reply', 'b');
+  countReply(s, { requester: 'y', node: 'b', term: 1, candidate: 3 });
+  countReply(s, { requester: 'y', node: 'b', term: 2, candidate: 2 });
+  const y = s.lanes[1];
+  assert.deepEqual(y.replies, ['a']);
+  assert.equal(y.op, 'finish');
+  assert.equal(s.terms.length, 1);
+  step(1, 'upload', 'b');
+  step(1, 'reply', 'b');
+  assert.equal(y.op, 'hints');
 });
 
 test('all recorded partner subsets, including a local answer, a duplicate and an outsider', () => {

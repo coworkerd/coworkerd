@@ -14,16 +14,12 @@
 #include <string>
 #include <vector>
 
-// docs/durable-data-format.md §§6.1, 6.3–6.5. A planned restart keeps
-// ownership until its deadline (five minutes by default). Return with new
-// terms, partner uploads and cuts. After expiry use the ordinary loss rules.
 namespace coworkerd::data {
 
-enum class StopReason { RESTART, MAINTENANCE, PERMANENT };
+enum class StopReason { MAINTENANCE, PERMANENT };
 struct StopPlan {
   Member member;
   StopReason reason;
-  std::optional<uint64_t> backByUnixMs;
   std::vector<TermRecord> owned;
   std::vector<Member> ownersToNotify;
 };
@@ -51,12 +47,9 @@ public:
   PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const override;
 
   virtual kj::Promise<void> notify(Member owner, rpc::Stopping::Reader notice) = 0;
-  // Publish the deadline in membership. It protects shard ownership only.
-  virtual kj::Promise<void> markRestart(Member, uint64_t backByUnixMs) = 0;
   virtual kj::Promise<bool> releaseIfHighest(Release) = 0;
   // On return, consult the bucket even if no peer can be reached.
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
-  virtual kj::Promise<void> releasePrevious(Release) = 0;
   virtual kj::Promise<void> uploadPartnerRecords() = 0;
   virtual kj::Promise<void> retire(Member) = 0;
 
@@ -65,10 +58,6 @@ public:
   virtual std::optional<Member> selfMember() const;
   virtual kj::Promise<bool> isRetired(std::string nodeId);
   virtual bool leaseValid() const;
-
-  // Wall-clock milliseconds used to compute the default 5-minute restart
-  // deadline when StopPlan::backByUnixMs is omitted (§6.4).
-  virtual uint64_t currentUnixMs() const;
 
   // Namespace activity, local reclamation of proven-deleted namespaces (§10),
   // and pre-upload alarm hint publication (§§4.1, 6.3, 11). Every hook fails
@@ -112,18 +101,12 @@ public:
 enum class ReturnAction { RELEASED, REOPEN };
 kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO&, TermRecord previous);
 
-// Starting a restart does not release. For a long absence stop confirmation and upload
+// For a long absence stop confirmation and upload
 // everything before writing a release on the highest term of each shard.
 // Permanent departure also closes partner append admission durably, settles
 // admitted appends, excludes new ownership, drains all owned and partner
 // records, and only then retires. Temporary maintenance leaves the id reusable.
 kj::Promise<void> leave(LeavingIO&, StopPlan);
-bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs);
-
-// Default planned-restart protection window (5 minutes). Ordinary traffic
-// reaches this bound when requests continue during an upgrade that stalls for
-// five minutes.
-inline constexpr uint64_t DEFAULT_RESTART_WINDOW_MS = 5ull * 60 * 1000;
 
 // Explicit identity- and retirement-checked overload of recoverSoleHolder.
 // Also enforces LeavingIO::selfMember() / isRetired() so no entry point can
@@ -239,16 +222,13 @@ private:
   std::map<std::string, uint64_t> unobservedSinceMs;
 };
 
-// Authority, OPEN-predecessor, and proposal-revalidation guards required before
-// switching partners without a release marker (§§4.1, 6.1, 6.3, 6.5).
+// Authority and proposal checks for a warm continuation (§§4.1, 6.1, 6.3, 6.5).
 struct PartnerSwitchGuards {
   // Must return true only while this owner's membership epoch has not expired
   // on its lease clock (§6.5). Checked before every write and before returning OPEN.
   std::function<bool()> leaseValid;
   // Must return true if this node locally released or stepped down from the shard.
   std::function<bool()> locallyReleased;
-  // Read-only bucket check confirming `termNumber` holds an OPEN start record (§6.1).
-  std::function<kj::Promise<bool>(Shard, uint64_t termNumber)> isTermOpen;
   // Revalidate the proposal after upload, before the final membership read.
   std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
   // Samples pending writes and partner eligibility without waiting and
@@ -265,12 +245,8 @@ struct PartnerSwitchGuards {
   TermStore::CheckPartners checkPartners;
 };
 
-// Keep ownership continuously across a partner change (§6.1): confirm `oldTerm`
-// is open, latest, and unreleased; stop old confirmations; upload everything
-// held of `old`; revalidate the proposal and lease; create precisely `old+1`
-// (handling exact-proposal retry on lost reply); and open it immediately
-// without writing a release marker. Stepping back on replacement, expiry, local
-// release, or VOID leaves the shard cleanly.
+// Only an uninterrupted owner that reads back both its own continued
+// mark and the exact successor can keep an open database (§6.5).
 struct PartnerSwitchResult {
   enum Status { OPEN, SUPERSEDED };
   Status status = SUPERSEDED;

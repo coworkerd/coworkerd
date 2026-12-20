@@ -74,15 +74,14 @@ interface DataLogSink {
 
 struct FinishTerm {
   previous @0 :ShardTerm;
-  successor @1 :ShardTerm;
-  # Empty on the first call. A continuation stays bound to both terms.
-  cursor @2 :Data;
+  # Empty on the first call. A continuation is bound to the ended term.
+  cursor @1 :Data;
 }
 
 struct Finished {
   previous @0 :ShardTerm;
   # The partner has durably stopped accepting this term and uploaded its
-  # records. Each page names databases held or uploaded for hints before OPEN (§11).
+  # records. Each page names databases held or uploaded for hints before the next term (§11).
   databases @1 :List(Database);
   next @2 :Data;  # empty after the last page
 }

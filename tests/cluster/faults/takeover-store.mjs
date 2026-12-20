@@ -1,8 +1,8 @@
 // Runs only in the backend of an isolated three-node case.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { ownershipRelay } from './ownership-relay.mjs';
 import { readFile } from 'node:fs/promises';
-import { createServer, request } from 'node:http';
+import { createServer } from 'node:http';
 import { parseListing } from './storage/bucket-fill-client.mjs';
 import { requestShape } from './storage/s3-request.mjs';
 
@@ -17,7 +17,7 @@ async function snapshot() {
   }
   const marker = JSON.parse(await read('cluster/bucket'), (key, value, token) =>
     key === 'format' ? token.source : value);
-  assert.equal(marker.format, '1', 'expected the shared 0.7 bucket format');
+  assert.equal(marker.format, '2', 'I1: expected bucket format 2');
   const { keys, truncated } = parseListing(await read('', { prefix: 'do/', 'list-type': '2' }));
   assert.ok(!truncated, 'two roots exceeded a page');
   const entries = [];
@@ -27,41 +27,30 @@ async function snapshot() {
   console.log(JSON.stringify({ entries, traffic }));
 }
 
-function relay() {
-  let seq = 0;
-  let overflow = false;
-  const events = [];
+if (process.argv[2] === 'trace') {
+  const response = await fetch('http://127.0.0.1:8765');
+  console.log(await response.text());
+} else if (process.argv[2] === 'snapshot') await snapshot();
+else if (process.argv[2] === 'seed') {
+  // Seed only a fresh ownership key in this isolated backend. The relay
+  // records product traffic separately from these fixture writes.
+  const [, , , key, body] = process.argv;
+  assert.match(key, /^do\/[0-9a-f]{64}\/shards\/\d+\/terms\/[0-9a-f]{8}(\.end)?$/);
+  const credential = JSON.parse(await readFile('/store/server.json', 'utf8'));
+  const { path, headers } = requestShape('storage', 'PUT', key, { credential, body,
+    condition: { name: 'if-none-match', value: '*' } });
+  const reply = await fetch('http://storage:8333' + path, { method: 'PUT', headers, body,
+    signal: AbortSignal.timeout(5000) });
+  assert.equal(reply.status, 200, 'seed ' + key);
+} else if (process.argv[2] === 'arm') {
+  const query = new URLSearchParams({ key: process.argv[3], fault: process.argv[4] });
+  if (process.argv[5]) query.set('body', process.argv[5]);
+  const reply = await fetch('http://127.0.0.1:8765/?' + query, { method: 'POST' });
+  assert.equal(reply.status, 204, 'failed to arm ownership fault');
+} else {
+  const relay = ownershipRelay({ host: 'storage', port: 8333 });
   for (const index of [1, 2, 3]) {
-    createServer((incoming, outgoing) => {
-      const { headers, method, url } = incoming;
-      const [path, query] = url.split('?', 2);
-      const params = new URLSearchParams(query);
-      const key = params.get('prefix') ?? decodeURIComponent(path.replace(/^\/coworkerd\//, ''));
-      const event = { node: 'node-' + index, method: params.has('list-type') ? 'LIST' : method, key, start: ++seq };
-      const keep = key.startsWith('do/');
-      if (keep) {
-        if (events.length < 4096) events.push(event);
-        else overflow = true;
-      }
-      function digest(stream) {
-        const hash = createHash('sha256');
-        stream.on('data', part => hash.update(part));
-        stream.on('end', () => { event.digest = hash.digest('hex'); });
-      }
-      const upstream = request({ host: 'storage', port: 8333, method, path: url, headers }, reply => {
-        event.status = reply.statusCode;
-        if (keep && method === 'GET') digest(reply);
-        reply.on('end', () => { event.end = ++seq; });
-        outgoing.writeHead(reply.statusCode, reply.headers);
-        reply.pipe(outgoing);
-      });
-      if (keep && method === 'PUT') digest(incoming);
-      upstream.on('error', () => outgoing.destroy());
-      incoming.pipe(upstream);
-    }).listen(8334 + index);
+    createServer(relay.listener('node-' + index)).listen(8334 + index);
   }
-  createServer((_, res) => res.end(JSON.stringify({ events, overflow, seq }))).listen(8765, '127.0.0.1');
+  createServer(relay.control).listen(8765, '127.0.0.1');
 }
-
-if (process.argv[2] === 'snapshot') await snapshot();
-else relay();

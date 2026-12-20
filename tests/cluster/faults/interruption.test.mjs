@@ -72,13 +72,14 @@ test('a quick first success can precede a longer interruption', () => {
 });
 
 const before = {
-  namespaceId: 'ns', shard: 7, epoch: '9007199254740992', start: 'open',
+  namespaceId: 'ns', shard: 7, epoch: '9007199254740992', type: 'term',
   nodeId: 'a', instance: 'old', partners: ['b'],
 };
 const winner = {
-  ...before, type: 'open', at: 30, nodeId: 'b', instance: 'new', epoch: '9007199254740993', partners: [],
+  ...before, at: 30, nodeId: 'b', instance: 'new', epoch: '9007199254740993', partners: [],
 };
 const old = (type, at) => ({ type, at, nodeId: before.nodeId, epoch: before.epoch });
+const release = at => ({ ...old('end', at), kind: 'released' });
 const loss = [old('exit', 11), old('membership-lost', 15), { type: 'finish-request', at: 17 },
   { type: 'partner-upload', at: 18 }, { type: 'answers-ready', at: 21 }];
 const open = [
@@ -102,11 +103,11 @@ test('takeover needs removal and the actual winning OPEN, including a one-copy i
   const rejoined = { ...winner, at: 48, epoch: '9007199254740994', partners: ['a'] };
   assert.deepEqual(transition({ ...trace, events: [rejoined, ...trace.events] }).singleCopy,
     [{ from: 30, ms: 18, ongoing: false }]);
-  for (const invalid of [{ nodeId: 'a' }, { start: 'void' }, { shard: 6 }, { namespaceId: 'other' }]) {
+  for (const invalid of [{ nodeId: 'a' }, { instance: '' }, { shard: 6 }, { namespaceId: 'other' }]) {
     assert.throws(() => transition({ ...trace, events: [...loss, { ...winner, ...invalid }] }));
   }
   assert.throws(() => transition({ ...trace, events: [old('exit', 11), winner] }), /membership/);
-  assert.throws(() => transition({ ...trace, events: [...trace.events, old('release', 19)] }), /release/);
+  assert.throws(() => transition({ ...trace, events: [...trace.events, release(19)] }), /release/);
   for (const event of [{ ...winner, type: 'term-create' }, { ...winner, epoch: before.epoch }]) {
     const waiting = transition({ ...trace, events: [...loss, event] });
     assert.equal(waiting.ready, null);
@@ -115,10 +116,10 @@ test('takeover needs removal and the actual winning OPEN, including a one-copy i
 });
 
 test('departure requires the old term release and restart needs a new instance of the same owner', () => {
-  const departure = { ...trace, mode: 'departure', events: [old('release', 12), winner] };
+  const departure = { ...trace, mode: 'departure', events: [release(12), winner] };
   assert.equal(transition(departure).releaseMs, 2);
   assert.throws(() => transition({ ...trace, mode: 'departure' }), /release/);
-  assert.throws(() => transition({ ...departure, events: [old('release', 35), winner] }), /reversed/);
+  assert.throws(() => transition({ ...departure, events: [release(35), winner] }), /reversed/);
   const events = [old('restarting', 11), old('exit', 14), { type: 'launch', at: 16 },
     { type: 'process-ready', at: 21 }];
   const restart = { ...trace, mode: 'restart' };
@@ -127,7 +128,7 @@ test('departure requires the old term release and restart needs a new instance o
   for (const bad of [winner, { ...returned, instance: 'old' }]) {
     assert.throws(() => transition({ ...restart, events: [...events, bad] }));
   }
-  assert.throws(() => transition({ ...restart, events: [...events, old('release', 13), returned] }), /released/);
+  assert.throws(() => transition({ ...restart, events: [...events, release(13), returned] }), /released/);
 });
 
 test('prompt unannounced return verifies the directory, daemon and winning member separately', () => {
@@ -136,18 +137,25 @@ test('prompt unannounced return verifies the directory, daemon and winning membe
   const process = { type: 'process-ready', nodeId: 'a', instance: 'new', nodeEpoch: '6', at: 24 };
   const directory = { type: 'directory', nodeId: 'a', identity: stopped.identity, at: 26 };
   const member = { ...old('membership-returned', 35), nodeEpoch: '6' };
-  const returned = { ...winner, nodeId: 'a', nodeEpoch: '6', instance: 'new', partners: ['b'], reason: 'restart' };
-  const events = [stopped, launch, process, directory, member, returned];
+  const returned = { ...winner, nodeId: 'a', nodeEpoch: '6', instance: 'new', partners: ['b'], priorEnd: 'taken' };
+  const end = { ...old('end', 28), nodeEpoch: '6', kind: 'taken' };
+  const events = [stopped, launch, process, directory, member, returned, end];
   const run = { ...trace, mode: 'return', before: { ...before, nodeEpoch: '5' }, events };
   const report = transition(run);
   assert.equal(report.startupMs, 12);
   assert.equal(report.membershipReturnMs, 23);
+  assert.equal(liveOpening({ ...run, probes: [] }, 30).endToTermMs, 2);
+  for (const change of [{ nodeId: 'b' }, { nodeEpoch: '7' }]) {
+    const other = { ...run, probes: [], events: events.with(6, { ...end, ...change }) };
+    assert.throws(() => transition(other), /another node|different returning epoch/);
+    assert.throws(() => liveOpening(other, 30), /another node|different returning epoch/);
+  }
   assert.equal(report.ready, 30);
   assert.equal(report.releaseMs, null);
   const waiting = transition({ ...run, events: events.slice(0, 4) });
   assert.equal(waiting.waitingMs, 50);
   assert.equal(waiting.membershipReturnMs, null);
-  for (const [index, changes] of [[3, { identity: 'other' }], [2, { nodeId: 'b' }], [5, { reason: 'timeout' }],
+  for (const [index, changes] of [[3, { identity: 'other' }], [2, { nodeId: 'b' }], [5, { priorEnd: 'released' }],
     [5, { nodeId: 'c' }], [5, { instance: 'third' }], [5, { nodeEpoch: '7' }]]) {
     assert.throws(() => transition({ ...run, events: events.with(index, { ...events[index], ...changes }) }));
   }
@@ -155,8 +163,8 @@ test('prompt unannounced return verifies the directory, daemon and winning membe
     assert.throws(() => transition({ ...run, events: events.with(2, { ...process, ...edit })
       .with(5, { ...returned, ...edit }) }));
   }
-  for (const type of ['release', 'restarting']) {
-    assert.throws(() => transition({ ...run, events: [...events, old(type, 11)] }));
+  for (const marker of [release(11), old('restarting', 11)]) {
+    assert.throws(() => transition({ ...run, events: [...events, marker] }));
   }
   assert.throws(() => transition({ ...run, mode: 'restart' }), /missing restart/);
 });
@@ -261,19 +269,18 @@ test('0.6 restart releases even with an intact directory and loss requires membe
 });
 
 test('live first use needs a new incarnation and separates LIST, log and partner bytes', () => {
-  const previous = { epoch: before.epoch, nodeId: 'a', nodeEpoch: '5' };
-  const next = { ...winner, reason: 'timeout', previous };
-  const term = { ...next, type: 'term', at: 22 };
+  const next = { ...winner, priorEnd: 'taken' };
+  const end = { type: 'end', epoch: before.epoch, at: 22, kind: 'taken', nodeId: 'b' };
   const get = { type: 'read', key: 'x.ltx', start: 31, at: 34, status: 206, bytes: 95, node: 'b' };
-  const events = [term, next, { ...get, node: 'c' }, get, { ...get, list: true, bytes: 8, at: 35 },
-    { ...get, at: 45 }, { type: 'waiting', candidateTerm: term.epoch, at: 27 }];
+  const events = [end, next, { ...get, node: 'c' }, get, { ...get, list: true, bytes: 8, at: 35 },
+    { ...get, at: 45 }, { type: 'waiting', candidateTerm: next.epoch, at: 27 }];
   const first = { first: true, id: 'read', kind: 'read', lane: 'target', incarnation: 'new',
     start: 29, end: 36, expected: 'v', returned: 'v' };
   const old = { ...first, incarnation: 'old', start: 2, end: 8 };
   const run = { ...trace, before: { ...before, nodeEpoch: '5', confirmations: 1 }, events,
     probes: [old, { ...old, start: 12, end: 32 }, first] };
   const result = liveOpening(run, 30);
-  assert.equal(result.createToOpenMs, 8);
+  assert.equal(result.endToTermMs, 8);
   assert.equal(result.waiting.length, 1);
   assert.equal(result.answerCountRequired, 1);
   assert.deepEqual(result.firstUse, { id: 'read', at: 36, openToReplyMs: 6, firstStoreRequest: 31,
@@ -282,7 +289,7 @@ test('live first use needs a new incarnation and separates LIST, log and partner
   for (const edit of [{ first: false }, { start: 9 }, { kind: 'write', confirmed: false }]) {
     assert.equal(liveOpening({ ...run, probes: [old, { ...first, ...edit }] }, 30).firstUse, null);
   }
-  assert.throws(() => liveOpening({ ...run, events: [{ ...term, previous: {} }, next] }, 30));
+  assert.throws(() => liveOpening({ ...run, events: [{ ...end, kind: 'released' }, next] }, 30));
   assert.equal(transition({ ...trace, events: [loss[0], next, { ...loss[1], at: 36 }] }).detectionMs, 25);
 });
 
@@ -444,20 +451,20 @@ test('baseline fixture scopes service records and follows a real held row instea
   assert.deepEqual(commands.map(args => args[0]), ['stop', 'stop', 'start', 'kill']);
 });
 
-test('store observation joins a winning term, OPEN and release on the measured shard', async () => {
+test('I1/E4: store observation joins the winning term and end on the measured shard', async () => {
   const { history } = await import('../durable-interruption-live.mjs');
   const shard = { namespaceId: 'ns', shard: 2 };
-  const record = { ...shard, epoch: '1', nodeId: 'a', nodeEpoch: '7' };
+  const fields = { ...shard, term: 1, nodeId: 'a', nodeEpoch: '7', format: 2 };
+  const record = { ...fields, instance: 'first', partners: ['b'], confirmations: 1, nonce: 'a'.repeat(32) };
   const put = (suffix, body) => ({ method: 'PUT', node: 'a', status: 200,
-    key: 'do/ns/shards/2/epochs/0000000000000001' + suffix, body: JSON.stringify(body) });
-  const won = put('', record), start = put('.start', { start: 'open' });
-  const release = put('.released', record);
-  const rows = [{ ...won, status: 412 }, won, start, release];
-  assert.deepEqual(history(rows, shard).map(e => e.type), ['term', 'open', 'release']);
+    key: 'do/ns/shards/2/terms/00000001' + suffix, body: JSON.stringify(body) });
+  const won = put('', record), end = put('.end', { ...fields, kind: 'released' });
+  const rows = [{ ...won, status: 412 }, won, end];
+  assert.deepEqual(history(rows, shard).map(e => e.kind ?? e.type), ['term', 'released']);
   assert.deepEqual(history(rows, { ...shard, shard: 1 }), []);
   assert.deepEqual(history([won], shard).map(e => e.type), ['term']);
-  assert.throws(() => history([won, { ...start, node: 'b' }], shard), /Expected/);
-  assert.throws(() => history([won, start, put('.released', { ...record, nodeEpoch: '8' })], shard), /Expected/);
+  assert.throws(() => history([won, { ...end, node: 'b' }], shard), /wrong writer/);
+  assert.throws(() => history([won, put('.end', { ...fields, kind: 'released', nodeEpoch: '8' })], shard), /E4/);
 });
 
 test('the sole installed holder agrees with the stored owner and its process', async () => {

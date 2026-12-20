@@ -9,16 +9,19 @@ const root = { namespaceId, objectId, number: 0 };
 const facet = { ...root, number: 26 };
 const term = { generation: 1, term: '175' };
 const shard = 'do/' + namespaceId + '/shards/17/';
-const epoch = shard + 'epochs/00000000000000af';
+const termKey = shard + 'terms/000000af';
 const db = 'do/' + namespaceId + '/objects/' + objectId + '/';
 const end = '0000000000000010-00000001-00000000000000af.ltx';
 const presence = 'e'.repeat(32);
 const locator = 'alarm-wake/by-owner/node-a/00000000000000000002/' + namespaceId + '/17/00000000000000000175/';
 const rows = [
-  [epoch, { kind: 'term', ...scope, term: '175' }],
-  [epoch + '.start', { kind: 'start', ...scope, term: '175' }],
-  [epoch + '.released', { kind: 'release', ...scope, term: '175' }],
-  [shard + 'owner', { kind: 'owner-hint', ...scope }],
+  [termKey, { kind: 'term', ...scope, term: '175' }],
+  [termKey + '.end', { kind: 'end', ...scope, term: '175' }],
+  [shard + 'terms/ffffffff.end', { kind: 'end', ...scope, term: '4294967295' }],
+  [termKey + '.start', null],
+  [termKey + '.released', null],
+  [shard + 'epochs/00000000000000af', null],
+  [shard + 'owner', null],
   [locator + presence, { kind: 'locator', ...scope, nodeId: 'node-a', memberEpoch: '2', term: '175', presence }],
   [shard + 'alarms/' + objectId + '/00000001-00000000000000af-0000000000000000-ffffffffffffffff',
     { kind: 'hint', ...scope, objectId, ...term, commit: '0', dueUnixMs: '18446744073709551615' }],
@@ -37,14 +40,14 @@ const rows = [
   [db + '0000001a/log/1/0000000000000001-' + end, null],
   [db + '00000000/snapshot/' + end, null],
   [db + '00000000/cut/0000000000000001-00000002-0000000000000001-00000000-0000000000000000', null],
-  [epoch + '.open', null],
-  ['unknown\n' + epoch, null],
-  [epoch, { kind: 'term', ...scope, term: '175' }],
+  [termKey + '.open', null],
+  ['unknown\n' + termKey, null],
+  [termKey, { kind: 'term', ...scope, term: '175' }],
 ];
 
 assert.deepEqual(await oxKeys(binary, []), []);
 const names = rows.map(([key]) => key);
 assert.deepEqual(await oxKeys(binary, names), rows.map(([key, parsed]) => ({ key, parsed })));
-await assert.rejects(oxKeys(binary, [epoch + '\0' + epoch]));
+await assert.rejects(oxKeys(binary, [termKey + '\0' + termKey]));
 await assert.rejects(oxKeys(binary, names, { signal: AbortSignal.abort() }));
 await assert.rejects(oxKeys(binary + '.missing', names));

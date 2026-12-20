@@ -138,7 +138,7 @@ public:
     expect('}');
     space();
     KJ_REQUIRE(input.empty() && fields.size() == required.size(), "incomplete namespace record");
-    KJ_REQUIRE(fields.at("format") == "1", "unknown namespace format");
+    KJ_REQUIRE(fields.at("format") == "2", "unknown namespace format");
   }
   std::string text(const char* name) const { return unquote(fields.at(name)); }
   uint64_t timestamp(const char* name) const {
@@ -186,7 +186,7 @@ kj::Promise<void> finishDeletion(NamespaceStore& store, Registration record) {
 std::string encodeRegistration(const Registration& record) {
   validate(record);
   std::string kind = record.kind == Registration::CLASS ? "class" : "database";
-  return "{\"format\":1,\"namespaceId\":\"" + record.namespaceId + "\",\"tenantId\":\"" + record.tenantId +
+  return "{\"format\":2,\"namespaceId\":\"" + record.namespaceId + "\",\"tenantId\":\"" + record.tenantId +
       "\",\"kind\":\"" + kind + "\",\"shards\":" + std::to_string(record.shards) +
       ",\"createdAtUnixMs\":" + std::to_string(record.createdUnixMs) + "}";
 }
@@ -210,7 +210,7 @@ std::optional<Registration> decodeNamespaceRegistration(std::string_view bytes) 
 
 std::string encodeDeletion(const NamespaceDeletion& mark) {
   dataPrefix(mark.namespaceId);
-  return "{\"format\":1,\"namespaceId\":\"" + mark.namespaceId +
+  return "{\"format\":2,\"namespaceId\":\"" + mark.namespaceId +
       "\",\"deletedAtUnixMs\":" + std::to_string(mark.deletedUnixMs) + "}";
 }
 

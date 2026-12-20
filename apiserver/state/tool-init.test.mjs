@@ -207,7 +207,7 @@ test('settle competing proposals before control admission and serve only the sco
   const lose = () => init('--setup-file', competing);
   await assert.rejects(lose(), reserved);
   const proposal = JSON.parse(delayed);
-  assert.equal(proposal.format, 1);
+  assert.equal(proposal.format, 2);
   assert.match(proposal.clusterId, /^[a-f0-9]{32}$/);
   assert.deepEqual(objects.get(marker), delayed);
   const other = JSON.parse(await readFile(competing, 'utf8'));
@@ -296,6 +296,7 @@ test('settle competing proposals before control admission and serve only the sco
     ['cluster/format/1', Buffer.alloc(0)],
     ['cluster/format/do-root-1', Buffer.alloc(0)],
     ['cluster/features/future', json({ format: proposal.format, name: 'future', kind: 'must-understand' })],
+    [marker, json({ ...proposal, format: 1 })],
     [marker, json({ ...proposal, format: 0x70000001 })], // Disposable integration buckets.
     [marker, json({ ...proposal, format: proposal.format + 1 })],
     [marker, undefined],
@@ -441,7 +442,7 @@ test('settle competing proposals before control admission and serve only the sco
     function row(back, revision, requests) {
       const hour = at(back);
       const name = 'nodes/fixture/usage-rows/a/' + hour + '/' + String(revision).padStart(10, '0');
-      objects.set(name, Buffer.from(JSON.stringify({ format: 1, nodeId, tenantId, hour,
+      objects.set(name, Buffer.from(JSON.stringify({ format: 2, nodeId, tenantId, hour,
         revision, requests: String(requests), cpuMs: 0, isolateMs: 0, logLines: '0', egressBytes: '0' })));
       return name;
     }
@@ -757,9 +758,22 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
     const address = '127.0.0.1:' + reservation.address().port;
     await new Promise(resolve => reservation.close(resolve));
     await new Promise(resolve => peer.close(resolve));
+    // A format-1 directory carries only its old cluster id. Startup
+    // must explain the mismatch without replacing that binding.
+    const args = root => [join(root, 'workers/manifest.json'), '/usr/bin/false',
+      address, 'unused', 'unused', config];
+    const foreign = join(stack, 'old');
+    await mkdir(foreign);
+    const previous = randomBytes(16).toString('hex');
+    await writeFile(join(foreign, 'cluster-id'), previous);
+    await assert.rejects(run(process.argv[3], args(foreign), { env, timeout: 5000 }), error => {
+      assert.match(error.stderr, /node data directory belongs to another cluster/);
+      assert.doesNotMatch(error.stdout, /\[server\] ready/);
+      return error.code !== 0 && !error.killed;
+    });
+    assert.equal(await readFile(join(foreign, 'cluster-id'), 'utf8'), previous);
     requests.length = 0;
-    const node = spawn(process.argv[3], [join(stack, 'workers/manifest.json'), '/usr/bin/false',
-      address, 'unused', 'unused', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const node = spawn(process.argv[3], args(stack), { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const stopped = once(node, 'close');
     const kill = setTimeout(() => node.kill('SIGKILL'), 15000);
     let output = '';

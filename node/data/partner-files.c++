@@ -10,7 +10,7 @@ namespace {
 constexpr uint64_t CHECKSUM_BIT = uint64_t{1} << 63;
 
 std::string scope(const Shard& shard, Term term) {
-  (void)key(EpochKey{shard, term.number, EpochKey::TERM});
+  (void)key(TermKey{shard, term.number, TermKey::TERM});
   KJ_REQUIRE(term.generation == WRITE_GENERATION, "unrecognized partner generation");
   return shard.namespaceId + "-" + std::to_string(shard.number) + "-" +
       std::to_string(term.generation) + "-" + std::to_string(term.number) + "-";

@@ -38,7 +38,7 @@ void codec() {
   auto body = encodeUsageRecord(row, counts);
   check(body.find(R"("revision":9999999999)") != body.npos, "wrong revision field");
   verify(row, body);
-  verify(row, R"({"extra":{"format":2},"extra":null,)" + body.substr(1));
+  verify(row, R"({"extra":{"format":1},"extra":null,)" + body.substr(1));
   fails([&] { decodeUsageRecord(first, body); });
   for (auto other: {UsageRowKey{"m", "x", row.hour, MAX_COUNTER}, UsageRowKey{"n", "y", row.hour, MAX_COUNTER},
            UsageRowKey{"n", "x", "2026-01-02T04", MAX_COUNTER}})
@@ -48,14 +48,14 @@ void codec() {
     auto start = body.find("\"" + field + "\":") + field.size() + 3;
     return std::string(body).replace(start, body.find_first_of(",}", start) - start, value);
   };
-  verify(row, edit("format", "10e-1"));
+  verify(row, edit("format", "20e-1"));
   for (auto value: {R"("9999999999")", "9999999999.00000001", "10000000000"})
     fails([&] { decodeUsageRecord(row, edit("revision", value)); });
-  verify(row, R"({"more":[1e400,{"format":2}],"more":"\n\"1.",)" + body.substr(1));
+  verify(row, R"({"more":[1e400,{"format":1}],"more":"\n\"1.",)" + body.substr(1));
   fails([&] { decodeUsageRecord(row, R"({"extra":[0.],)" + body.substr(1)); });
   fails([&] { decodeUsageRecord(row, "{\"extra\":\"\n\"," + body.substr(1)); });
   fails([&] { decodeUsageRecord(row, body + '\0'); });
-  fails([&] { decodeUsageRecord(row, R"({"extra":[1],)" + edit("format", "1.00000000000000001").substr(1)); });
+  fails([&] { decodeUsageRecord(row, R"({"extra":[1],)" + edit("format", "2.00000000000000001").substr(1)); });
   // Read the version first even when the time tokens precede it.
   auto reordered = [&](std::string cpu, std::string isolate) {
     return R"({"cpuMs":)" + cpu + R"(,"isolateMs":)" + isolate + "," +
@@ -68,7 +68,7 @@ void codec() {
   for (auto name: {"cpuMs", "isolateMs"}) {
     fails([&] { decodeUsageRecord(row, edit(name, "-1e-400")); });
   }
-  for (auto bad: {"2", "1.00000000000000001", "\"1\"", "1e1", "true"})
+  for (auto bad: {"1", "2.00000000000000001", "\"1\"", "1e1", "true"})
     fails([&] { decodeUsageRecord(row, edit("format", bad)); });
   for (auto name: {"format", "nodeId", "tenantId", "hour", "revision", "requests", "logLines", "egressBytes",
            "cpuMs", "isolateMs"}) {

@@ -250,7 +250,7 @@ private:
 };
 
 // Executes actual bucket uploads of live records, local reclamation of deleted
-// databases (never uploaded), and shard release markers during voluntary departure.
+// databases (never uploaded), and shard end marks during voluntary departure.
 class VoluntaryDepartureIO {
 public:
   virtual ~VoluntaryDepartureIO() = default;
@@ -445,6 +445,11 @@ public:
 
   std::optional<WaitingShard> waitingFor(const Shard&) const;
   std::vector<WaitingShard> allWaiting() const;
+  enum class Chain { HEALTHY, DAMAGED, EXHAUSTED };
+  // A complete read replaces the previous diagnosis. Never update on a
+  // failed page, uncertain retirement lookup or partial owner probe.
+  void observeChain(const Shard&, Chain);
+  std::vector<Shard> affected(Chain) const;
   std::string statusJson() const;
   ShardRequestDecision checkRequest(const Shard&) const;
 
@@ -470,6 +475,7 @@ private:
   bool departing = false;
   std::set<std::string> deletedNamespaces;
   void observeRetirement(const std::string& nodeId);
+  std::map<Shard, Chain, ShardLess> problems;
   std::map<Shard, Entry, ShardLess> pending;
   std::map<Shard, uint64_t, ShardLess> opened;
   std::map<Shard, uint64_t, ShardLess> highestTerm;

@@ -357,8 +357,9 @@ export async function oxTakeover(binary, keys, {
   const old = { generation: 1, term: '1' };
   const next = { generation: 1, term: '2' };
   const expected = [];
+  expected.push({ kind: 'end', ...shard, term: '1' });
   for (const [term, nodeId, nonce] of [['1', 'prior', 'c'], ['2', 'owner', 'd']]) {
-    expected.push({ kind: 'term', ...shard, term }, { kind: 'start', ...shard, term },
+    expected.push({ kind: 'term', ...shard, term },
       { kind: 'locator', ...shard, term, nodeId, memberEpoch: '1', presence: nonce.repeat(32) });
   }
   for (const [id] of cases) {
@@ -450,8 +451,8 @@ export async function oxFirstTerm(binary, keys, {
       'owner return requires an independent restart');
   }
   const contest = writerSockets?.contest;
-  if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
-  const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
+  if (contest !== undefined) assert.ok(rotate && ['term', 'end'].includes(contest));
+  const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'end' ? 'data-port-end' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
   let winner, second, partnered, returned, rotated;
   const logWriter = typeof processWriter?.waitForExit === 'function';
@@ -670,31 +671,22 @@ export async function oxFirstTerm(binary, keys, {
   const authority = records.filter(({ parsed }) =>
     !(race && parsed?.namespaceId === term.namespaceId && files.includes(parsed.kind)));
   const expected = [{ kind: 'term', ...term }];
-  // Only a registered route publishes the public namespace owner hint.
-  const ownerHint = (shard, namespaceId = term.namespaceId) => ({ kind: 'owner-hint', namespaceId, shard });
-  if (logWriter || resumed) expected.push(ownerHint(term.shard));
-  if (pair) expected.push(ownerHint(term.shard, 'b'.repeat(64)));
-  if (resumed) expected.push(ownerHint(4), ownerHint(5));
   if (!race || race.adopted) {
-    expected.push({ kind: 'start', ...term },
-      { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: logWriter ? winner : 'b'.repeat(32) });
+    expected.push({ kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1',
+      presence: logWriter ? winner : 'b'.repeat(32) });
   }
+  if (rotate || returning) expected.push({ kind: 'end', ...term });
   if (rotate) {
     const next = { ...term, term: '2' };
-    expected.push({ kind: 'term', ...next }, { kind: 'start', ...next },
+    expected.push({ kind: 'term', ...next },
       { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '1', presence: 'd'.repeat(32) });
-    if (contest) expected.push({ kind: 'term', ...term, term: '3' });
-    if (contest === 'void') expected.push({ kind: 'start', ...term, term: '3' });
+    if (contest) expected.push({ kind: 'end', ...next }, { kind: 'term', ...term, term: '3' });
+    if (contest === 'end') expected.push({ kind: 'end', ...term, term: '3' });
   }
-  if (returning) {
+  if (returning && returning !== 'release') {
     const next = { ...term, term: '2' };
-    expected.push({ kind: 'term', ...next });
-    if (returning === 'release') {
-      expected.push({ kind: 'release', ...term });
-    } else {
-      expected.push({ kind: 'start', ...next },
-        { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '2', presence: resumed ? returned : 'c'.repeat(32) });
-    }
+    expected.push({ kind: 'term', ...next },
+      { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '2', presence: resumed ? returned : 'c'.repeat(32) });
   }
   if (imageDirectory) {
     const database = {
@@ -703,7 +695,7 @@ export async function oxFirstTerm(binary, keys, {
     };
     if (pair) {
       const red = { ...term, namespaceId: 'b'.repeat(64) };
-      expected.push({ kind: 'term', ...red }, { kind: 'start', ...red },
+      expected.push({ kind: 'term', ...red },
         { kind: 'locator', ...red, nodeId: 'owner', memberEpoch: '1', presence: second },
         { kind: 'cut', ...database, namespaceId: red.namespaceId, last: '1', previousCut: null },
         { kind: 'facet', namespaceId: database.namespaceId, objectId: database.objectId, number: 1 },
@@ -726,11 +718,12 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
       for (const number of [1, 2]) {
         const prior = { ...term, shard: 5, term: String(number) };
-        expected.push({ kind: 'term', ...prior }, { kind: 'start', ...prior });
+        expected.push({ kind: 'term', ...prior });
         if (number === 2) expected.push({ kind: 'locator', ...prior,
           nodeId: 'owner', memberEpoch: '2', presence: partnered });
         const root = { ...term, shard: 4, term: String(number) };
-        expected.push({ kind: 'term', ...root }, { kind: 'start', ...root },
+        if (number === 1) expected.push({ kind: 'end', ...prior }, { kind: 'end', ...root });
+        expected.push({ kind: 'term', ...root },
           { kind: 'locator', ...root, nodeId: 'owner', memberEpoch: String(number + 1), presence: rotated[number] },
           { kind: 'cut', ...database, objectId: '0000000000000004' + 'b'.repeat(48), last: '1',
             // Both cuts start at 1. The higher term excludes the older cut.

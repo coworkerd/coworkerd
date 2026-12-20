@@ -80,14 +80,7 @@ int main(int argc, char** argv) {
   roundTrip(MemberKey{node, 3, MemberKey::DRAINING}, "members/node.2/" + epoch + ".draining");
   roundTrip(MemberKey{node, 3, MemberKey::SUSPECTS}, "members/node.2/" + epoch + ".suspects");
   roundTrip(MemberKey{node, 3, MemberKey::SUMMARY}, "members/node.2/" + epoch + ".summary");
-  auto restart = "members/node.2/" + epoch + ".restarting-";
-  roundTrip(MemberKey{node, 3, MemberKey::RESTARTING, 42}, restart + "00000000000000000042");
-  invalid(MemberKey{node, 3, MemberKey::RESTARTING});
-  invalid(MemberKey{node, 3, MemberKey::DRAINING, 42});
-  for (auto bad: {"", "42", "0000000000", "18446744073709551616", "000000003a"})
-    check(!parseKey(restart + bad), "invalid restart deadline");
-  check(!parseKey("members/node.2/3.restarting-" + epoch), "unpadded restart epoch");
-  check(!parseKey("members/node.2/epochs/" + epoch + ".restarting-" + epoch), "restart inside registrations");
+  check(!parseKey("members/node.2/" + epoch + ".restarting-00000000000000000042"), "retired restart mark");
   roundTrip(MemberKey{"control-plane-a", 3, MemberKey::HEARTBEAT}, "members/control-plane-a/" + epoch);
   roundTrip(ControlPlaneKey{"a_1"}, "members/control-plane-a_1");
   roundTrip(ToolKey{"a_1"}, "members/tool-a_1");

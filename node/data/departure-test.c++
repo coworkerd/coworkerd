@@ -26,8 +26,7 @@ void reject(Action action) {
   throw std::runtime_error("unsafe departure");
 }
 
-const TermRecord old{{std::string(64, 'a'), 2}, 7, {"holder", 1}, "original", "first",
-    "restart", 1, {}, 0, {}, 0};
+const TermRecord old{{std::string(64, 'a'), 2}, 7, {"holder", 1}, "original", "first", {}, 0};
 
 // Substitute for leaving's two permanent callers. In either case a plan
 // made before the admission fence cannot be the list used to retire.
@@ -119,7 +118,6 @@ struct Directory final: state::NodeDirectory {
 
 struct Store {
   TermRecord highest = old, recorded = old;
-  std::optional<Start> started = Start::OPEN;
   std::optional<Release> released;
   bool exists = true;
   std::function<kj::Promise<void>()> beforeRelease;
@@ -129,14 +127,10 @@ struct Store {
     expect(shard == old.shard && before == old.number + 1, "read another predecessor");
     return std::optional{recorded};
   }
-  kj::Promise<std::optional<Start>> start(Shard shard, uint64_t number) {
-    expect(shard == old.shard && number == old.number, "read another start");
-    return started;
-  }
-  kj::Promise<std::optional<Release>> release(Shard shard, uint64_t number) {
+  kj::Promise<bool> ended(Shard shard, uint64_t number) {
     expect(shard == old.shard && number == old.number, "read another release");
     if (beforeRelease) co_await beforeRelease();
-    co_return released;
+    co_return released.has_value();
   }
 };
 
@@ -338,11 +332,6 @@ void returning(kj::WaitScope& wait) {
     store.recorded.partners.push_back("peer");
     blocked(op);
     store.recorded = old;
-    store.started.reset();
-    blocked(op);
-    store.started = Start::VOID;
-    blocked(op);
-    store.started = Start::OPEN;
     store.released = Release{old.shard, old.number, old.owner};
     blocked(op);
     store.released.reset();

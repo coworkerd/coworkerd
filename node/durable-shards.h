@@ -54,7 +54,7 @@ public:
     std::string nodeId;
     // This node's durable processes: none, and it takes no shard and is no shard's default owner.
     uint32_t processes = 1;
-    // The membership is on the object store (a shard's epochs need it).
+    // The membership is on the object store (a shard's terms need it).
     bool objectStore = true;
     uint32_t ttlSeconds = 15, livenessGraceMs = 10000;
   };
@@ -63,7 +63,7 @@ public:
   ~DurableShards() noexcept(false);
 
   // A node without durable children can only ask a hosting node to
-  // serve the current OPEN or to complete an acquisition.
+  // serve the current term or to complete an acquisition.
   void useReadOnlyRoutes(uint64_t format);
 
   // Resolve on CONTROL before opening a term store. The grant and its
@@ -110,11 +110,15 @@ public:
   uint64_t heldShardEpoch(const std::string& ns, uint32_t shard) const {
     return routes ? routes->current({ns, shard}) : 0;
   }
+  // A kernel home can outlive a partner change. Resolve its physical
+  // epochs to the current local term before checking the exact WAL open.
+  uint64_t heldHomeTerm(const std::string& ns, uint32_t shard, uint64_t dataEpoch, uint64_t homeEpoch) const;
   size_t heldCount() const { return held.size(); }
   std::string json() const;
 
 private:
   friend class DurableLogPort;
+  friend class data::NodeFinishReceiver;
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   std::weak_ptr<data::NodeControl> dataControl;
   using Key = std::pair<std::string, uint32_t>;
@@ -125,6 +129,7 @@ private:
     virtual kj::Promise<ShardRoute> resolve(Key) = 0;
     virtual kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant>) = 0;
     virtual uint64_t current(const Key&) const = 0;
+    virtual bool switching(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
     virtual kj::Promise<void> maintain(double deadline, Released&) = 0;
@@ -147,9 +152,8 @@ private:
   bool storeAtomic() const;
   // This node may take a shard now.
   bool eligible() const;
+  bool registeredForData() const;
   uint64_t ownEpoch() const;
-  // Hosts in rendezvous order for a read-only caller.
-  std::vector<std::string> candidates(const std::string& namespaceId, uint32_t shard) const;
   kj::Promise<ShardRoute> waitForAtomic();
   void log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields);
 
@@ -166,9 +170,8 @@ private:
   std::function<void(const std::string&, uint32_t, uint64_t)> shardTaken;
   uint64_t acquireFailures = 0;
   uint64_t releases = 0, releaseFailures = 0, dropped = 0, drops = 0;
-  uint64_t hintsWritten = 0, hintFailures = 0, waits = 0;
+  uint64_t waits = 0;
   std::string lastRelease = "null", lastDrop = "null";
-  kj::TaskSet tasks{*this};
 };
 
 }  // namespace coworkerd

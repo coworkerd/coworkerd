@@ -3,6 +3,7 @@
 #include "departure.h"
 #include "leaving.h"
 #include "owner-files.h"
+#include "owner-receipt.h"
 #include "retirement-view.h"
 #include "shard-state.h"
 
@@ -17,8 +18,8 @@ std::unique_ptr<VoluntaryDepartureStore> makeDepartureStore(kj::AutoCloseFd dire
     state::Bucket expected, std::string nodeId, std::function<bool()> owns);
 
 // Read on the owner file worker. An idle sole holder may have a roster but
-// no database journal. The caller still has to prove OPEN in the bucket.
-std::vector<TermRecord> readDepartureRosters(const kj::Directory& ownerRecords, uint64_t format);
+// no database journal. State 0 still needs an exact read-back.
+std::vector<OwnerReceipt> readDepartureRosters(const kj::Directory& ownerRecords, uint64_t format);
 
 class DepartureAuthority {
 public:
@@ -48,7 +49,8 @@ private:
 struct DepartureInventory {
   std::vector<TermRecord> owned;
   OwnerInventory retained;
-  std::vector<TermRecord> rosters;
+  std::vector<OwnerReceipt> rosters;
+  std::vector<TermRecord> partnered = {};  // Sent before the ownership fence, possibly never installed.
 };
 
 // The node supplies the loop-bound operations. Inventory comes from the
@@ -80,11 +82,10 @@ struct DepartureWork {
 // remain usable after closing new ownership and writer admission.
 class NodeDeparture final: private LeavingIO {
 public:
-  NodeDeparture(ObjectStore&, uint64_t format, VoluntaryDepartureController&, RetirementStore&,
+  NodeDeparture(VoluntaryDepartureController&, RetirementStore&,
       DepartureAuthority&, DepartureWork);
   KJ_DISALLOW_COPY_AND_MOVE(NodeDeparture);
   kj::Promise<void> run(StopPlan);
-  bool restarting() const { return reason == StopReason::RESTART; }
   // CONTROL uses this in the final upload grant for an existing writer.
   // The immutable writer opening and its LOG-side lease must still match.
   kj::Promise<void> authorizePublication(TermRecord);
@@ -96,18 +97,15 @@ private:
     Handover handover;
     bool verified = false;
   };
-  ObjectStore& objects;
-  uint64_t format;
   VoluntaryDepartureController& local;
   RetirementStore& retirement;
   DepartureAuthority& authority;
   DepartureWork work;
   std::optional<StopReason> reason;
-  std::optional<uint64_t> restartBy;
   std::optional<Retirement> retirementRequest;
   std::optional<DepartureWork::Inventory> inventory;
   DepartureTerms::Index owned, retained, superseded;
-  std::set<OwnedPosition> published;
+  std::set<OwnedPosition> published, proposals;
   std::set<std::string> reclaimed;
   std::optional<Publication> publication;
   bool running = false, ownersStopped = false, partnersClosed = false, partnersSettled = false;
@@ -115,7 +113,6 @@ private:
   void closeOwners();
   kj::Promise<void> freeze(bool durable);
   kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest);
-  kj::Promise<bool> releaseVerified(Release, bool previous);
   kj::Promise<void> clear(const OwnedPosition&);
   kj::Promise<void> completeRetirement();
   kj::Promise<void> sendOwned(TermRecord, std::weak_ptr<const bool>, std::function<kj::Promise<void>()>);
@@ -123,16 +120,13 @@ private:
   std::optional<Member> selfMember() const override;
   bool leaseValid() const override;
   kj::Promise<bool> isRetired(std::string) override;
-  uint64_t currentUnixMs() const override;
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override;
-  kj::Promise<void> markRestart(Member, uint64_t) override;
   kj::Promise<bool> namespaceActive(std::string) override;
   kj::Promise<void> reclaimDeletedNamespace(std::string) override;
   void stopConfirming(const TermRecord&) override;
   kj::Promise<void> publishHintsBeforeUpload(TermRecord) override;
   kj::Promise<void> uploadAll(TermRecord) override;
   kj::Promise<bool> releaseIfHighest(Release) override;
-  kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
   kj::Promise<void> uploadPartnerRecords() override;
   kj::Promise<void> drainPartnersForDeparture(const Member&) override;
@@ -148,22 +142,17 @@ private:
   kj::Promise<void> retire(Member) override;
 };
 
-// CONTROL keeps this with the registration. A restart can turn into a
-// permanent stop. Only the durable controller survives that change of
-// plan, never the restart deadline or its snapshot of the writers.
+// CONTROL keeps one attempt with the registration across retries.
 class DepartureSession {
 public:
-  DepartureSession(ObjectStore& objects, uint64_t format, VoluntaryDepartureController& local,
-      RetirementStore& retirement)
-      : objects(objects), format(format), local(local), retirement(retirement) {}
+  DepartureSession(VoluntaryDepartureController& local, RetirementStore& retirement)
+      : local(local), retirement(retirement) {}
   KJ_DISALLOW_COPY_AND_MOVE(DepartureSession);
   kj::Promise<void> run(StopPlan, DepartureAuthority&, DepartureWork);
   kj::Promise<void> authorizePublication(TermRecord);
   bool superseded(const TermRecord&) const;
 
 private:
-  ObjectStore& objects;
-  uint64_t format;
   VoluntaryDepartureController& local;
   RetirementStore& retirement;
   std::optional<NodeDeparture> attempt;

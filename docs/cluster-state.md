@@ -14,7 +14,7 @@ The bucket holds the cluster's desired state, code, membership, shard ownership 
 | Code packages, modules, static assets | `tenants/<tenant id>/packages/<hash>` and `tenants/<tenant id>/modules/<hash>` | The tenant owns its immutable objects. Readers verify each content hash |
 | Suspects | `members/<nodeId>/<epoch>.suspects`, one object per node | Written by the node that identified them, beside its heartbeat, so that the other nodes find them in the listing they make anyway |
 | State summary | `members/<nodeId>/<epoch>.summary`, one bounded object per node | Written on change (applied revision, drain state, deployment counts, process set/state) and refreshed every 30 s for moving numbers, so control planes answer `/v1/status` and `/v1/nodes` without calling each node |
-| Durable Object shards | `do/<namespace>/shards/<shard>/` | A term records the owner, partners and confirmation count. The start record says whether that term opened. See [section 11](#11-durable-object-shards) |
+| Durable Object shards | `do/<namespace>/shards/<shard>/` | A term records the owner, partners and confirmation count. An end mark closes the term. See [section 11](#11-durable-object-shards) |
 | Durable Object and D1 data | `do/<namespace>/objects/<object>/` and the current holders' disks | Each database has its own commit numbers, files and verified recovery position |
 | Usage | `nodes/<node>/usage-rows/<tenant>/<hour>/<revision>` | Each node writes its own absolute counts. The control plane sums the latest retained rows. |
 | Whether a peer can be reached now, load, which isolates are warm | Each node, in memory | Soft and fast-changing; under a partial partition a single cluster-wide answer would be wrong |
@@ -69,15 +69,12 @@ membership epoch and the shard epoch, both 20 decimal digits. Its presence id is
 | `members/<node>/<epoch:10 decimal>.draining` | Empty marker for the draining epoch | That node |
 | `members/<node>/<epoch:10 decimal>.suspects` | The suspects this node identified (section 9) | That node |
 | `members/<node>/<epoch:10 decimal>.summary` | Bounded node state summary (version, deployment progress, drain state, deployment counts, processes, configuration, sandbox, rotation; no per-tenant maps), written on change and refreshed every 30 s | That node |
-| `members/<node>/<epoch:10 decimal>.restarting-<backByUnixMs:20 decimal>` | End of protection for a planned restart | That node |
 | `nodes/<node>/probe/<run:12>-<round>` | Startup measurement of create-if-absent and node policy check (round 0), removed afterwards | That node |
 | `members/control-plane-<id>` | A control plane's own addresses (`instance` and `addresses`), renewed every 10 s and removed on clean shutdown; single-segment so no node's `members/<nodeId>/` write policy covers it, while nodes read it in their existing listing of `members/` | That control plane (`deploy` identity) |
-| `do/<namespace>/shards/<shard>/epochs/<term>` | Immutable owner and membership epoch, partners and confirmation count | The winner of a conditional create |
-| `do/<namespace>/shards/<shard>/epochs/<term>.start` | Immutable decision to open or void that term | The owner opening its term or a successor closing an undecided term |
-| `do/<namespace>/shards/<shard>/epochs/<term>.released` | Release after settlement | The recorded owner |
-| `do/<namespace>/shards/<shard>/owner` | Hint to locate the latest term | A node resolving the shard |
+| `do/<namespace>/shards/<shard>/terms/<term:8>` | Immutable owner and membership epoch, partners and confirmation count | The winner of a conditional create |
+| `do/<namespace>/shards/<shard>/terms/<term:8>.end` | Immutable end of this term, its kind and writer | The owner or a node taking over under section 11 |
 | `do/<namespace>/shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
-| `alarm-wake/by-owner/<node>/<epoch>/<namespace>/<shard>/<epoch>/<presence:32>` | Empty locator for discovery, present before the term opens even on a shard with no alarms | The opening owner |
+| `alarm-wake/by-owner/<node>/<epoch>/<namespace>/<shard>/<epoch>/<presence:32>` | Empty locator for discovery, present before the first confirmation even on a shard with no alarms | The opening owner |
 | `do/<namespace>/objects/<object>/facets/<db>` | Permanent number, parent and exact name. Deletion adds a term-specific request and then a permanent `.deleted` mark | The shard owner |
 | [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts, logs and snapshots. Partners can publish small logs. Restore writes a new target |
 | `nodes/<node>/durable-usage` | What that node's Durable Objects of each tenant hold, as it last published them (the `durableObjectBytes` quota, section 12) | The node itself |
@@ -110,7 +107,8 @@ change sequences. Suspects remain a bare map keyed by tenant id.
 **Inter-node compatibility.** Object-store membership records carry the unsigned integer
 `interNodeGeneration`. A record without the field is generation 0 (versions through 0.6.3);
 generation 1 introduced the durable log's dedicated peer sessions. Generation 2 uses a
-separate data log sink for each partner send. Incompatible protocol changes must raise
+separate data log sink for each partner send. Generation 3 lets a partner finish a term after observing
+its end, without a successor identity in the request. Incompatible protocol changes must raise
 `INTER_NODE_GENERATION` in `common/inter-node-generation.h` manually.
 An explicitly malformed value is not treated as an old version.
 
@@ -391,17 +389,36 @@ conditional create. The winning term fixes the owner, its membership epoch, the 
 and the number of confirmations required. A lost reply requires reading back that proposal.
 Retries preserve its exact bytes. A membership change can affect the next proposal.
 
-Creating a term reserves the shard. Service requires an **open** start record for that
-term and continued authority. A successor can permanently void an undecided term. Before
-opening, the owner confirms a locator for the exact membership epoch and term, even if
-the shard has no alarms. A locator or an owner hint alone cannot authorize service.
+A term starts when created and ends as soon as its end key exists.
+The owner checks its term and validator are still at the tip and confirms
+a locator before its first send or confirmation, even without alarms.
+A gap or invalid final mark blocks service and appears as damage in node
+state. Exhaustion of the eight-digit hexadecimal term number also stops
+new terms. The namespace view uses the term object's modification time.
 A node that detects a store without atomic conditional creation refuses object requests
 with `503 DO_UNSUPPORTED_STORE`.
 
 ### What can block takeover
 
-Find the last **open** term, skipping voids. A release records completed settlement.
-Without release, use the partners and confirmation count from that open term. Joining or
+A valid `released` or `continued` mark proves handover. On release, skip
+the releaser until all other able members have been tried in shard order.
+On `continued` or `taken` prefer the writer if able. A present but unable
+owner of a current term blocks requests until it ends the term or can serve.
+When a remote owner is draining, route lookup can wait for its release before
+dispatch. It checks the chain and membership again after each delay, up to
+1.875 seconds of delays plus storage time. If the owner is still present and
+draining without an end mark, requests get `503 DO_SHARD_WAITING`.
+
+If membership changes before a successor sends its create after a release,
+it may select again up to twice. During a local change of partners, new
+requests wait up to five seconds for the new term before dispatch. An
+unfinished change returns `503 DO_SHARD_WAITING`. A forward matching the
+held term on arrival can cross that wait only if the same node epoch
+and the same open databases continue. A forward arriving with an obsolete
+epoch gets `409 DO_SHARD_EPOCH_MISMATCH`. Neither wait repeats a dispatched
+request.
+
+For `taken`, use the partners and confirmation count from that term. Joining or
 leaving the live member list does not change that term's confirmation count.
 
 - Each answering partner stops appends for the old term, persists that refusal, settles
@@ -419,9 +436,10 @@ An owner can lose its lease without its process ending, for example while the ob
 store is unreachable for longer than the lease, and then register a new epoch in the same
 process. The new epoch is installed only once every owner writer of the earlier epoch has
 ended and the node has rebuilt its owner inventory and upload account from its local
-journals, as a process start does. A shard whose last open term is the node's own term
-from the earlier epoch then returns through the same `restart` term and partner answers
-as after a process restart. This holds when every node lost its lease and also when only
+journals, as a process start does. A shard whose current term belongs to the node's
+earlier epoch returns cold, as after a process restart. With partners it
+writes `taken` and collects answers. Without partners it must prove local
+continuity and settlement before writing `continued`. This holds when every node lost its lease and also when only
 this one did. A lost lease resets the node's durable processes and tells their WebSockets
 to go away, so the earlier writers end without a client's help. While the node waits for
 them, its `durableLog.writersEnding` shows what is still in use, and after five seconds the

@@ -5,7 +5,7 @@ object holds, and the rules for reading and writing them. Object data (everythin
 [durable-data-format.md](durable-data-format.md). The two documents together are the format of 0.7: a name or a
 field that is not in them is not part of the format.
 
-Status: the format of 0.7.0. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
+Status: the format of 0.7.2. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
 `definitions/`, `packages/` and `modules/`); a 0.6 bucket is not read and not converted.
 
 ## 1. Scope
@@ -154,8 +154,8 @@ the first write.
 
 ### 4.1 Tenant manifests and content
 
-These JSON objects have numeric `format` 1 for this encoding. Here `1.0` and `1e0`
-equal 1, while `1.00000000000000001` does not.
+These JSON objects have numeric `format` 2 for this encoding. Here `2.0` and `2e0`
+equal 2, while `2.00000000000000001` does not.
 Check the exact value of each protocol number before conversion can round it.
 For example, a namespace with `shards` equal to `1024.00000000000001`
 is invalid even if conversion to binary64 would give 1024. Section 4 gives the
@@ -256,9 +256,9 @@ JSON reader's binary64 numbers exactly. The reader rejects a count that would ro
 and an asset total that would overflow 64 bits.
 
 The key `hostnames/<hostname>/current` supplies the hostname. Its hint holds numeric
-`format` 1 and the claim's `sequence` as a JSON integer from 1 to 9,999,999,999.
+`format` 2 and the claim's `sequence` as a JSON integer from 1 to 9,999,999,999.
 
-Compare the version by exact decimal value. Both `1.0` and `1e0` equal 1. Readers ignore unknown
+Compare the version by exact decimal value. Both `2.0` and `2e0` equal 2. Readers ignore unknown
 fields even when repeated. A repeated known field, an unknown version or the old numeric `rev`
 shape makes the hint unusable. As with a missing or oversized hint, list the whole directory
 for that hostname under section 5. An unknown hint version never stops that read.
@@ -374,7 +374,7 @@ refusal with a correctly configured read budget.
    rule and is rejected outside Restore in defined manifest records (4.1).
    The stricter rule for hash-addressed objects still applies (4.1).
 
-   For example, if a delayed writer sets a hostname hint to `{"format":1,"sequence":7}`
+   For example, if a delayed writer sets a hostname hint to `{"format":2,"sequence":7}`
    after claim 8 commits, listing after 7 finds 8. An unknown hint version starts a full
    listing. An unknown format in claim 8 itself stops the reader. Never fall back to 7.
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
@@ -525,7 +525,7 @@ The hostname and sequence come from the key. The claim body has these JSON field
 
 | Field | Value |
 | --- | --- |
-| `format` | Number 1 for this claim encoding |
+| `format` | Number 2 for this claim encoding |
 | `tenantId` | The tenant id string of section 8 |
 | `number` | A nonempty string carrying the random claim number, identical to the one in the manifest |
 
@@ -572,7 +572,7 @@ the record, so they need not be in commit order and never decide which writer wo
 
 | Record | Required field | Value |
 | --- | --- | --- |
-| Both | `format` | JSON integer token `1` (record version) |
+| Both | `format` | JSON integer token `2` (record version) |
 | Both | `tenantId` | String, one label as in section 8 |
 | Registration | `createdAtUnixMs` | Start of the request that reserved the id |
 | Deleted mark | `deletedAtUnixMs` | Start of the request that wrote the permanent mark |
@@ -683,14 +683,14 @@ Thus once a node sees a later position, it can recover any gap before it from cu
 - A node reports the position processed for each writer and any pending tenant
   refreshes. Deployment confirmation uses both.
 
-Compare the hint's version exactly before rounding. `1`, `1.0` and `1e0` all mean version 1.
+Compare the hint's version exactly before rounding. `2`, `2.0` and `2e0` all mean version 2.
 For an unknown version or one that is not an exact positive integer, discard the body
 and recover the position as a gap. Advance that writer's cursor after recovery from
 current facts. Other writers and periodic rechecks continue. For a version that is not
-an exact positive integer, such as `0`, `2.5` or `1.00000000000000001`, also log the
+an exact positive integer, such as `0`, `2.5` or `2.00000000000000001`, also log the
 damaged entry and increment a counter.
 
-For example, if A's second entry uses version 1 and B's second entry uses version
+For example, if A's second entry uses version 2 and B's second entry uses version
 `18446744073709551616`, deliver A's entry and recover B's position. The hint's version
 can exceed the range of the bucket marker. Skip the unknown version's fields without
 decoding them. A failed store read remains an error. It establishes neither
@@ -709,7 +709,7 @@ come from the key. Empty maps and arrays are present.
 
 | Field | Content |
 | --- | --- |
-| `format` | Number `1` |
+| `format` | Number `2` |
 | `revisions` | Object mapping tenant ids to revision numbers from 1 to 9,999,999,999 as unpadded decimal strings |
 | `deletedNamespaces` | Array of namespace ids whose deleted marks were created |
 | `claimedHostnames` | Array of hostnames whose conditional claim creates were confirmed |
@@ -933,11 +933,11 @@ to detect a repeat.
 ## 9. Namespaces
 
 All readers, including cleanup, check the `format` field as in section 6.3.
-They reject `1.0`, `1e0` and `"1"` in either record.
+They reject `2.0`, `2e0` and `"2"` in either record.
 
 | Record | Required field | Value |
 | --- | --- | --- |
-| Namespace registration and deletion mark | `format` | JSON integer token `1` |
+| Namespace registration and deletion mark | `format` | JSON integer token `2` |
 
 A namespace is the home of one Durable Object class or one database. `namespaces/<namespace id>` is created
 before the manifest revision that first refers to it and never changes: namespace id, tenant id, kind (class or
@@ -950,8 +950,8 @@ Both records are JSON objects. All fields listed for a record are required.
 
 | Record | Field | Value |
 | --- | --- | --- |
-| Registration | `format` | Literal JSON integer token `1` |
-| Deleted mark | `format` | Literal JSON integer token `1` |
+| Registration | `format` | Literal JSON integer token `2` |
+| Deleted mark | `format` | Literal JSON integer token `2` |
 | Both | `namespaceId` | The 64 lowercase hexadecimal digits in the key |
 | Registration | `tenantId` | Tenant id (section 8) |
 | Registration | `kind` | `"class"` or `"database"` |
@@ -966,8 +966,8 @@ Deleting a class, a database or a tenant uses one flow:
    proceeds directly to step 2. In an active tenant each namespace needs its own mark.
 2. `namespaces/<namespace id>.deleted` is created, and a change-list entry names it.
 3. Nodes that see the mark stop serving and let their shards go. A candidate checks the registration and mark
-   before and after creating a term. A delayed `open` can land after the mark. The record alone grants no
-   authority. After resolving `open`, even on retry, the candidate must again find the same registration and
+   before and after creating a term or end mark. A delayed create can land after the mark. The record alone grants no
+   authority. After resolving the create, even on retry, the candidate must again find the same registration and
    no mark. Read the registration, check the mark, then verify the same registration still exists
    in case both records retired during the check. Missing or mismatched registration, deletion or
    an inconclusive read prevents acquisition. The mark lookup orders the check against deletion.
@@ -1127,13 +1127,13 @@ times, so offering it later changes no object.
 
 The key and its revocation are JSON objects. Each listed field is required
 exactly once on the indicated object. As in section 4.1, compare the version
-before rounding. Both `1.0` and `1e0` equal 1, but `1.00000000000000001` does
+before rounding. Both `2.0` and `2e0` equal 2, but `2.00000000000000001` does
 not. On a read, ignore repeated unknown fields under section 5, rule 6.
 Repeating a defined field is invalid even if the values agree.
 
 | Object | Field | Value |
 | --- | --- | --- |
-| Both | `format` | JSON number `1` (record version) |
+| Both | `format` | JSON number `2` (record version) |
 | Both | `tenantId`, `keyId` | Strings matching the two ids in the name |
 | Key | `scope` | The string `tenant:<tenant id>` for that tenant |
 | Key | `secretHash` | SHA-256 of the 64 ASCII hex digits of the secret, as 64 lowercase hexadecimal digits |
@@ -1216,8 +1216,11 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. Coworkerd 0.7.0 uses **format 1** for the shared marker
-and every feature. The old key `cluster/format/1` belongs to a different layout.
+Both objects are JSON. Coworkerd 0.7.2 uses **format 2** for the shared marker
+and every record carrying a format. Versions 0.7.0 and 0.7.1 require format 1.
+Each refuses the other's bucket. Start with a fresh bucket and fresh node
+directories. A node refuses a directory whose `cluster-id` differs from the
+cluster id in the marker. The old key `cluster/format/1` belongs to a different layout.
 Discard provisional buckets (format `1879048193`) and their setup files and node
 directories before creating a fresh cluster. Never edit the marker in place.
 
@@ -1233,8 +1236,8 @@ The marker can represent zero. An initializer must reject a proposed format
 of zero before sending the create, even when another initializer is racing
 to create the marker. If a marker already contains zero, refuse it and leave
 it in place. Never replace or delete it. Before enabling object data, require
-a supported positive format. Reject zero in every term, start and release
-record (durable data section 6.1).
+a supported positive format. Reject zero in every term
+record and end mark (durable data section 6.1).
 
 Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
 and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
@@ -1386,34 +1389,6 @@ In the summary, `deployment.progress.through` maps each writer to a JSON integer
 change sequence. The public deployment API continues to use decimal strings.
 The presence of `.draining` suffices to announce a drain.
 
-### Planned restarts
-
-Before withdrawing its heartbeat for a planned restart, a node
-conditionally creates an empty marker. The full key is
-`members/<node id>/<epoch>.restarting-<backByUnixMs>`. For example,
-`members/node.2/0000000003.restarting-00000001800000000000`
-protects epoch 3 of node.2 until Unix millisecond 1800000000000.
-
-| Key component | Value |
-| --- | --- |
-| `node id` | The member's node id |
-| `epoch` | Its nonzero membership epoch |
-| `backByUnixMs` | The first Unix millisecond without restart protection |
-
-The epoch uses ten decimal digits. The existing restart reader expects the deadline as 20 decimal digits
-with leading zeros. Fix the deadline before sending and retry the same
-key. After an uncertain create the writer must confirm that key exists.
-
-Use the same complete membership listing for selection and cleanup.
-The names supply all three fields even after the heartbeat disappears.
-Read no bodies. A malformed restart name or missing listing clock
-blocks the decision. Keep the registration for every epoch with any
-mark whose deadline exceeds the first page's date, even across later
-restarts. Remove each expired mark by its own key before collecting
-the registration. A mark keeps the member in the shard election and
-gives it no authority to serve requests. See
-[durable data §6.4](durable-data-format.md).
-
 ### Durable Object usage estimates
 
 Each node overwrites `nodes/<node id>/durable-usage` with a JSON object
@@ -1500,7 +1475,7 @@ revisions together.
 
 | JSON field | Value |
 | --- | --- |
-| `format` | The number 1 |
+| `format` | The number 2 |
 | `nodeId`, `tenantId`, `hour` | Strings equal to their key components |
 | `revision` | The positive revision from the key as a JSON integer |
 | `requests`, `logLines`, `egressBytes` | Unsigned 64-bit counts as unpadded decimal strings, including `"0"` |
@@ -1618,7 +1593,7 @@ The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic
 reaches that bound.
 
-Heartbeats, drain and restart marks, suspicion records, status summaries and usage are written
+Heartbeats, drain marks, suspicion records, status summaries and usage are written
 by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until
 a later registration of the same node replaces it or its id is retired (rule 2 below; section 11). They are not
 part of the fixed format; when their form changes, readers accept both forms for the retention time (at most 31

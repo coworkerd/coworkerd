@@ -403,7 +403,9 @@ no matching conditions were reported in this sample. It says nothing about other
 | --- | --- |
 | `shortfalls` | Each entry covers every database on that namespace and shard, even a cold facet. `recordedPartners` 0 and `defaultPartners` 2 (`partners 0/2 default` in the source checkout's script) mean the open term recorded zero partners and current membership calls for two. `localFlushAlone` true means the term still allows confirmation without a partner, subject to the ordinary write checks. `blocker` names what holds the change. |
 | `pending` | `databases` counts local databases with commits awaiting confirmation in that exact `generation` and `openTerm`. A reservation alone does not count. `heldBytes`, the bytes held after shrink, are the excess still protected for recovery, separate from log upload debt. An unavailable sample appears as `null`. |
-| `waiting` | Compare the candidate and last open terms (`candidateTerm`, `lastOpenTerm`), answers received and required (`receivedAnswers`, `requiredAnswers`), and missing holders (`missingPartners`). Restore contact with the holders and check their uploads. Once enough answers arrive the candidate can still be waiting for OPEN. |
+| `waiting` | Compare the candidate and last open terms (`candidateTerm`, `lastOpenTerm`), answers received and required (`receivedAnswers`, `requiredAnswers`), and missing holders (`missingPartners`). Restore contact with the holders and check their uploads. The candidate number describes a local attempt. No new term exists while the successor waits for handover. |
+| `damaged` | A complete listing showed a gap, an out-of-order key or an invalid end at the tip. The node stops serving the shard and adding keys. Check the store and the listing before retrying. A later complete scan judges the chain again. |
+| `exhausted` | A successor would need a term number greater than 4294967295. The node refuses the create. |
 
 The blocker describes the partner change. Check peer reachability and the latest complete
 membership read if a selection needs revalidation. A stopped term can need a fresh partner

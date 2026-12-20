@@ -1,3 +1,4 @@
+import { historyOf, readChains, termName } from './ownership-chain.mjs';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { eventually, json, request } from '../cluster.mjs';
@@ -10,24 +11,19 @@ const reader = 'node-3';
 export function checkOwnerLookup(root, before, after) {
   const [first, next] = root.order;
   assert.notEqual(first, next);
-  const prefix = 'do/' + root.namespaceId + '/shards/' + root.shard + '/epochs/';
-  const prior = prefix + '0000000000000001';
-  const current = prefix + '0000000000000002';
+  const current = termName(root, 2);
   for (const snap of [before, after]) {
     assert.equal(snap.traffic.overflow, false);
-    const entries = new Map(snap.entries.filter(e => e.key.startsWith(prefix)).map(e => [e.key, JSON.parse(e.body)]));
-    assert.equal(entries.get(prior).nodeId, first);
-    assert.equal(entries.get(prior + '.start').start, 'open');
-    assert.equal(entries.get(prior + '.released').nodeId, first);
-    assert.equal(entries.get(current).nodeId, next);
-    assert.equal(entries.get(current).previous.epoch, '1');
-    assert.equal(entries.get(current).previous.nodeId, first);
-    assert.equal(entries.get(current + '.start').start, 'open');
-    assert.equal(entries.size, 5, 'unexpected release or change of term');
+    const chain = historyOf(readChains(snap.entries), root);
+    assert.equal(chain.length, 2, 'S2: unexpected change of term');
+    assert.equal(chain[0].record.nodeId, first, 'S2: wrong first owner');
+    assert.equal(chain[0].end?.kind, 'released', 'E1: maintenance must release');
+    assert.equal(chain[1].record.nodeId, next, 'S2: wrong successor');
+    assert.equal(chain[1].end, undefined, 'S3: incumbent must stay current');
   }
   const events = after.traffic.events.filter(e => e.node === reader);
   for (const event of events) {
-    assert.doesNotMatch(event.key, /\/epochs\/\d{20}(?:\.|$)/, 'legacy epoch lookup');
+    assert.doesNotMatch(event.key, /\/shards\/\d+\/(?:epochs\/|owner$)/, 'legacy epoch lookup');
     assert.ok(['GET', 'LIST', 'HEAD'].includes(event.method), 'non-hosting node wrote ' + event.key);
   }
   assert.ok(events.some(e => e.start > before.traffic.seq && e.method === 'GET' &&

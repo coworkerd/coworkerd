@@ -15,12 +15,11 @@ OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim c
   const auto& next = this->proposal;
   KJ_REQUIRE(prior.shard == grant.shard && prior.owner.nodeId == grant.local.nodeId &&
       prior.owner.nodeEpoch && prior.owner.nodeEpoch < grant.local.nodeEpoch &&
-      prior.number && prior.number < UINT64_MAX && prior.partners.empty() && !prior.confirmations &&
+      prior.number && prior.number < UINT32_MAX && prior.partners.empty() && !prior.confirmations &&
       this->current.nodeId == grant.local.nodeId && this->current.epoch == grant.local.nodeEpoch,
       "unrelated owner return");
   if (next) {
     KJ_REQUIRE(next->shard == grant.shard && next->owner == grant.local && next->number == prior.number + 1 &&
-        next->previousTerm == prior.number && next->previousOwner == prior.owner &&
         this->current.instance == next->instance, "unrelated restart proposal");
   }
   KJ_REQUIRE(bool(this->work.stop) && this->work.settle &&
@@ -96,28 +95,6 @@ kj::Promise<std::optional<TermRecord>> OwnerRestart::latest(Shard shard) {
   co_return newest;
 }
 
-kj::Promise<void> OwnerRestart::releasePrevious(Release release) {
-  KJ_REQUIRE(holder.has_value() && release.shard == old.shard &&
-      release.number == old.number && release.owner == old.owner, "wrong holder release");
-  auto name = key(EpochKey{old.shard, old.number, EpochKey::RELEASED});
-  auto body = encodeRelease(release, grant.node->peers.bucket().format);
-  co_await holder->dispatch(old, Holder::Operation::RELEASE, [&](TermRecord record) -> kj::Promise<void> {
-    KJ_REQUIRE(record == old && leaseValid(), "wrong owner at release dispatch");
-    releasing = true;
-    try {
-      auto result = co_await grant.objects.createOnce(name, body);
-      requireStorage(result.created || result.status == 409 || result.status == 412, "release rejected");
-    } catch (const kj::Exception& e) {
-      if (!isWriteOutcomeUnknown(e)) throw;
-    }
-    // In particular a conflict is not a receipt. Read the original
-    // bytes even after losing the reply to a successful conditional PUT.
-    auto response = co_await grant.objects.get(name);
-    requireStorage(response.status == 200 && response.bytes == body, "unconfirmed holder release");
-    KJ_REQUIRE(leaseValid(), "expired during holder release");
-  });
-}
-
 kj::Promise<Takeover> OwnerRestart::acquire() {
   KJ_REQUIRE(proven && proposal.has_value() && leaseValid() && admission.mayOpenOrOwnShard(),
       "no authenticated sole-holder return");
@@ -133,21 +110,20 @@ kj::Promise<std::optional<Takeover>> OwnerRestart::run() {
   running = true;
   KJ_DEFER(running = false);
   co_await store.checkMarker();
-  if (releasing && co_await store.release(old.shard, old.number)) co_return std::nullopt;
 
-  if (proven && co_await store.latest(old.shard) == proposal) {
+  if (proven) {
     // A lost answer to our own term PUT must not turn our exact retry
     // into a release to a foreign successor. Keep the original nonce.
     state::NodeRegistration before{old.owner.nodeId, old.instance, old.owner.nodeEpoch};
     KJ_REQUIRE(co_await directory.newest(current.nodeId) == current &&
         !(co_await isRetired(current.nodeId)) && co_await store.active(old.shard) &&
-        !(co_await store.release(old.shard, old.number)) && directory.boundNodeId() == current.nodeId &&
+        directory.boundNodeId() == current.nodeId &&
         directory.recorded(before) && directory.recorded(current), "obsolete owner retry");
     co_return co_await acquire();
   }
   auto action = co_await recoverSoleHolder(*this, old);
   if (action == ReturnAction::RELEASED) co_return std::nullopt;
-  KJ_REQUIRE(action == ReturnAction::REOPEN && proposal.has_value() && !releasing, "unresolved previous release");
+  KJ_REQUIRE(action == ReturnAction::REOPEN && proposal.has_value(), "unresolved previous release");
   ProtectedReturn<Store> gate{directory, current, store, [this] { return leaseValid(); }, admission};
   std::optional<Takeover> result;
   co_await gate.propose(*proposal, [&](TermRecord next) -> kj::Promise<void> {

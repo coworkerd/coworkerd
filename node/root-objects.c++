@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ostream>
 #include <string_view>
 #include <fcntl.h>
 #include <unistd.h>
@@ -56,6 +57,14 @@ RootStorageRef makeRootStorageRef(const std::string& namespaceId, const std::str
   ref.uniqueKey = rootNamespaceUniqueKey(namespaceId);
   ref.storageId = durableHostId(ref.uniqueKey, durableHostName(namespaceId, objectId, dataEpoch));
   return ref;
+}
+
+void RootStorageRef::writeHomeFields(std::ostream& out, uint64_t term) const {
+  KJ_REQUIRE(dataEpoch && dataEpoch <= term, "invalid local data epoch");
+  // Both fields belong to the kernel's immutable Open. Only the node
+  // uses the current term to authorize dispatch and replication.
+  out << "\"dataEpoch\":\"" << dataEpoch << "\",\"shardEpoch\":\"" << dataEpoch
+      << "\",\"openId\":\"1\",\"uniqueKey\":\"" << uniqueKey << "\",\"storageId\":\"" << storageId << '"';
 }
 
 std::filesystem::path RootStorageRef::directory(const std::filesystem::path& stack) const {

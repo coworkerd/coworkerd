@@ -77,7 +77,7 @@ private:
   Store store;
   std::optional<Handover> frozen;
   std::optional<Holder> holder;
-  bool running = false, stopped = false, proven = false, releasing = false;
+  bool running = false, stopped = false, proven = false;
 
   std::optional<Member> selfMember() const override;
   bool leaseValid() const override;
@@ -87,12 +87,10 @@ private:
   kj::Promise<void> publishHintsBeforeUpload(TermRecord) override;
   kj::Promise<void> uploadAll(TermRecord) override;
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
-  kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<Takeover> acquire();
 
   // Only recoverSoleHolder receives this interface.
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }
-  kj::Promise<void> markRestart(Member, uint64_t) override { KJ_UNREACHABLE; }
   kj::Promise<bool> releaseIfHighest(Release) override { KJ_UNREACHABLE; }
   kj::Promise<void> uploadPartnerRecords() override { KJ_UNREACHABLE; }
   kj::Promise<void> retire(Member) override { KJ_UNREACHABLE; }

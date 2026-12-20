@@ -161,7 +161,7 @@ private:
     context.releaseParams();
     auto charge = side.peers->holdDataCall(selected, 0);
     co_await side.end.ask<void>(side.shared.toControl, [](DurableLogPort& port, IncomingStop stop) {
-      NodeFinishReceiver::stopping(port, std::move(stop));
+      return NodeFinishReceiver::stopping(port, std::move(stop));
     }, std::move(stop));
     KJ_REQUIRE(current(), "obsolete stopping peer");
   }

@@ -17,7 +17,7 @@ namespace coworkerd::state {
 namespace {
 std::string encode(const std::string& id, const char* field, uint64_t time) {
   if (!validTenantId(id)) throw std::invalid_argument("invalid tenant id");
-  return "{\"format\":1,\"tenantId\":" + json::quote(id) +
+  return "{\"format\":2,\"tenantId\":" + json::quote(id) +
       ",\"" + field + "\":" + std::to_string(time) + "}";
 }
 
@@ -137,7 +137,7 @@ public:
     do {
       if (!member(name)) return std::nullopt;
       if (name == "format") {
-        if (version || !take('1')) return std::nullopt;
+        if (version || !take('2')) return std::nullopt;
         version = true;
       } else if (name == "tenantId") {
         if (!id.empty() || !text(id) || !validTenantId(id)) return std::nullopt;

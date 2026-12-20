@@ -223,19 +223,19 @@ void codec() {
   Change original{{{"z", 1}, {"a", MAX_COUNTER}}, {ns}, {"a.example", "b.example"}};
   auto bytes = encodeChange(original);
   check(decodeChange(bytes) == original, "change codec lost data");
-  check(bytes.starts_with(R"({"format":1,"revisions":{"a":"9999999999","z":"1"})"),
+  check(bytes.starts_with(R"({"format":2,"revisions":{"a":"9999999999","z":"1"})"),
       "noncanonical change");
   check(decodeChange(bytes.substr(0, bytes.size() - 1) + R"(,"future":false,"future":true})") == original,
       "unknown field rejected");
-  for (auto bad : {"", "{}", "[]", "null", "{\"format\":1}"})
+  for (auto bad : {"", "{}", "[]", "null", "{\"format\":2}"})
     check(!decodeChange(bad), "accepted incomplete change");
   auto replace = [&](std::string from, std::string to) {
     auto invalid = bytes;
     invalid.replace(invalid.find(from), from.size(), to);
     check(!decodeChange(invalid), "accepted invalid change field");
   };
-  replace("\"format\":1", "\"format\":2");
-  replace("\"format\":1", "\"format\":1,\"format\":1");
+  replace("\"format\":2", "\"format\":1");
+  replace("\"format\":2", "\"format\":2,\"format\":2");
   replace("\"z\"", "\"a\"");
   replace("\"z\"", "\"A\"");
   replace("\"z\"", "\"z\\u0000bad\"");
@@ -701,8 +701,8 @@ void bounds(kj::WaitScope& wait) {
   for (bool swap : {false, true}) {
     olderPolicy(wait, padded, swap);
     olderPolicy(wait, R"({"format":18446744073709551616})", swap);
-    olderPolicy(wait, R"({"format":2,"extension":)" + nested + "}", swap);
-    olderPolicy(wait, R"({"extension":)" + nested + R"(,"f\u006frmat" : 2e0 })", swap);
+    olderPolicy(wait, R"({"format":1,"extension":)" + nested + "}", swap);
+    olderPolicy(wait, R"({"extension":)" + nested + R"(,"f\u006frmat" : 3e0 })", swap);
   }
 
   Cursor heads;
@@ -1003,7 +1003,7 @@ void futureHint(kj::WaitScope& wait) {
   check(!load.poll(wait), "missing first load");
   catalog.facts["new"] = catalog.facts["left"] = catalog.facts["right"] = 2;
   auto future = encodeChange(edit(999, "new"));
-  future.replace(future.find(":1,"), 3, ":2,");
+  future.replace(future.find(":2,"), 3, ":3,");
   bucket.objects[key(ChangeKey{a, 1})] = {future, bucket.now};
   bucket.put({b, 1}, edit(2, "right"));
   rejects([&] { reader.poll(2, true, false).wait(wait); }, "hid failed future hint recovery");
@@ -1046,7 +1046,7 @@ struct Errors final: kj::ExceptionCallback {
 };
 
 // Section 7.1: the hint's version is compared by its token before rounding.
-// Any version but 1 is recovered past. One that is not a positive integer
+// Any version but 2 is recovered past. One that is not a positive integer
 // is also logged and counted as damaged.
 void versionTokens(kj::WaitScope& wait) {
   Bucket bucket;
@@ -1056,15 +1056,15 @@ void versionTokens(kj::WaitScope& wait) {
   const auto name = key(ChangeKey{a, 1});
   auto lookup = [&](std::string format) {
     auto copy = bytes;
-    copy.replace(copy.find(R"("format":1)"), 10, R"("format":)" + format);
+    copy.replace(copy.find(R"("format":2)"), 10, R"("format":)" + format);
     bucket.objects[name] = {copy, bucket.now};
     return store.lookup({a, 1}).wait(wait);
   };
-  for (auto one : {"1.0", "1e0", "10e-1"}) {
+  for (auto one : {"2.0", "2e0", "20e-1"}) {
     auto hint = lookup(one);
-    check(hint.change == decodeChange(bytes) && !hint.unsupported && !hint.damaged, "version 1 in another spelling");
+    check(hint.change == decodeChange(bytes) && !hint.unsupported && !hint.damaged, "version 2 in another spelling");
   }
-  for (auto later : {"2.0", "2e0", "0.5e1", "9999999999", "18446744073709551616", "1e400"}) {
+  for (auto later : {"3.0", "3e0", "0.5e1", "9999999999", "18446744073709551616", "1e400"}) {
     auto hint = lookup(later);
     check(hint.unsupported && !hint.change && !hint.damaged, "later version not recovered as a gap");
   }
@@ -1080,7 +1080,7 @@ void versionTokens(kj::WaitScope& wait) {
   auto deep = lookup(R"(0,"extension":)" + std::string(80, '[') + std::string(80, ']'));
   check(deep.unsupported && deep.damaged && store.damagedEntries() == ++count, "decoded a damaged body");
   // The version is checked whatever the size: past the size limit, zero
-  // is still damaged, while version 1 or a later version is only a gap.
+  // is still damaged, while version 2 or a later version is only a gap.
   auto padded = [&](std::string head) {
     bucket.objects[name] = {head + std::string(MAX_CHANGE_BYTES, ' '), bucket.now};
     return store.lookup({a, 1}).wait(wait);
@@ -1089,16 +1089,16 @@ void versionTokens(kj::WaitScope& wait) {
   check(oversized.unsupported && !oversized.change && oversized.damaged && store.damagedEntries() == ++count &&
       errors.messages.size() == count && errors.messages.back().contains(name),
       "an oversized damaged version was not logged and counted");
-  for (auto head : {bytes, std::string(R"({"format":2})")}) {
+  for (auto head : {bytes, std::string(R"({"format":1})")}) {
     auto gap = padded(head);
     check(gap.unsupported && !gap.change && !gap.damaged && store.damagedEntries() == count &&
         errors.messages.size() == count, "an oversized hint was reported as damaged");
   }
   // Spellings outside the JSON grammar leave an entry that does not decode.
   for (auto invalid : {"1.", "01"}) rejects([&] { lookup(invalid); }, "read an invalid version");
-  // Version 1 keeps the depth bound, and a repeated version is invalid.
-  rejects([&] { lookup(R"(1,"extension":)" + std::string(80, '[') + std::string(80, ']')); }, "version 1 too deep");
-  rejects([&] { lookup(R"(2,"format":2)"); }, "repeated version");
+  // Version 2 keeps the depth bound, and a repeated version is invalid.
+  rejects([&] { lookup(R"(2,"extension":)" + std::string(80, '[') + std::string(80, ']')); }, "version 2 too deep");
+  rejects([&] { lookup(R"(2,"format":1)"); }, "repeated version");
   // A failed GET stays an error, never a gap or a damaged entry.
   lookup("0");
   ++count;
@@ -1131,7 +1131,7 @@ void damagedHint(kj::WaitScope& wait) {
   });
   catalog.facts = {{"left", 2}, {"right", 2}};
   auto damaged = encodeChange(edit(2, "right"));
-  damaged.replace(damaged.find(R"("format":1)"), 10, R"("format":2.5)");
+  damaged.replace(damaged.find(R"("format":2)"), 10, R"("format":2.5)");
   bucket.objects[key(ChangeKey{b, 2})] = {damaged, bucket.now};
   bucket.put({a, 2}, edit(2, "left"));
   rejects([&] { reader.poll(2, false, false).wait(wait); }, "hid the failed recovery of a damaged entry");

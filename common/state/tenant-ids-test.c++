@@ -71,31 +71,31 @@ void storageFailure(kj::Promise<T> promise, kj::WaitScope& wait, bool unknown,
 void records() {
   auto start = encodeRegistration(TenantRegistration{"a-1", UINT64_MAX});
   auto end = encodeDeletion(TenantDeletion{"a-1", 0});
-  check(start == R"({"format":1,"tenantId":"a-1","createdAtUnixMs":18446744073709551615})", "registration bytes");
-  check(end == R"({"format":1,"tenantId":"a-1","deletedAtUnixMs":0})", "mark bytes");
+  check(start == R"({"format":2,"tenantId":"a-1","createdAtUnixMs":18446744073709551615})", "registration bytes");
+  check(end == R"({"format":2,"tenantId":"a-1","deletedAtUnixMs":0})", "mark bytes");
   auto r = decodeTenantRegistration(start);
   auto d = decodeTenantDeletion(end);
   check(r && r->tenantId == "a-1" && r->createdUnixMs == UINT64_MAX, "registration round trip");
   check(d && d->tenantId == "a-1" && d->deletedUnixMs == 0, "deletion round trip");
   check(!decodeTenantRegistration(end) && !decodeTenantDeletion(start), "wrong record type");
-  check(decodeTenantRegistration(R"({"optional":[],"tenantId":"default","createdAtUnixMs":1,"format":1})")
+  check(decodeTenantRegistration(R"({"optional":[],"tenantId":"default","createdAtUnixMs":1,"format":2})")
       .has_value(), "optional field or storage id");
   for (auto bytes: {"", "[", "[]", "{}", R"({"tenantId":"a","createdAtUnixMs":1})",
-           R"({"format":2,"tenantId":"a","createdAtUnixMs":1})",
-           R"({"format":1,"format":1,"tenantId":"a","createdAtUnixMs":1})",
-           R"({"format":1,"tenantId":"a","tenantId":"b","createdAtUnixMs":1})",
-           R"({"format":1,"tenantId":"a","createdAtUnixMs":1,"createdAtUnixMs":2})",
-           R"({"format":1,"tenantId":"a"})", R"({"format":1,"createdAtUnixMs":1})",
-           R"({"format":1,"tenantId":"a\u0000b","createdAtUnixMs":1})",
-           R"({"format":1,"tenantId":"A","createdAtUnixMs":1})",
-           R"({"format":1,"tenantId":"a","createdAtUnixMs":"1"})",
-           R"({"format":1,"tenantId":"a","createdAtUnixMs":18446744073709551616})",
-           R"({"format":1,"tenantId":"a","createdAtUnixMs":"1x"})"}) {
+           R"({"format":1,"tenantId":"a","createdAtUnixMs":1})",
+           R"({"format":2,"format":2,"tenantId":"a","createdAtUnixMs":1})",
+           R"({"format":2,"tenantId":"a","tenantId":"b","createdAtUnixMs":1})",
+           R"({"format":2,"tenantId":"a","createdAtUnixMs":1,"createdAtUnixMs":2})",
+           R"({"format":2,"tenantId":"a"})", R"({"format":2,"createdAtUnixMs":1})",
+           R"({"format":2,"tenantId":"a\u0000b","createdAtUnixMs":1})",
+           R"({"format":2,"tenantId":"A","createdAtUnixMs":1})",
+           R"({"format":2,"tenantId":"a","createdAtUnixMs":"1"})",
+           R"({"format":2,"tenantId":"a","createdAtUnixMs":18446744073709551616})",
+           R"({"format":2,"tenantId":"a","createdAtUnixMs":"1x"})"}) {
     check(!decodeTenantRegistration(bytes), "accepted malformed registration");
   }
-  check(!decodeTenantDeletion(R"({"format":1,"tenantId":"a","deletedAtUnixMs":-1})"), "negative time");
+  check(!decodeTenantDeletion(R"({"format":2,"tenantId":"a","deletedAtUnixMs":-1})"), "negative time");
   check(!decodeTenantRegistration(start + '\0' + "garbage"), "ignored bytes after NUL");
-  for (auto format: {"1.0000000000000001", "1.", "1e0", "01", "1e", "10"})
+  for (auto format: {"2.0000000000000001", "2.", "2e0", "02", "2e", "20"})
     check(!decodeTenantDeletion(std::string(R"({"tenantId":"a","deletedAtUnixMs":1,"format":)") + format + "}"),
         "rounded or malformed version");
   auto extra = [&](std::string value) {
@@ -106,7 +106,7 @@ void records() {
   for (auto bad: {"[1,]", "[1 2]", "[1}", "{\"a\" 1}", "1.", "1e+", "01", "-", "\"a\tb\"", "\"\\x\""})
     check(!extra(bad), "malformed optional value");
   check(!extra(std::string("\"") + char(0xff) + "\""), "invalid UTF-8");
-  auto escaped = decodeTenantRegistration(R"({"for\u006dat":1,"tenantId":"\u0061","createdAtUnixMs":0})");
+  auto escaped = decodeTenantRegistration(R"({"for\u006dat":2,"tenantId":"\u0061","createdAtUnixMs":0})");
   check(escaped && escaped->tenantId == "a" && !escaped->createdUnixMs, "escaped record fields");
   try {
     encodeDeletion(TenantDeletion{"a/b", 0});

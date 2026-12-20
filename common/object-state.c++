@@ -75,7 +75,7 @@ std::map<std::string, ListedNode> readMemberListing(const ObjectListing& listing
     if (parsed && (std::holds_alternative<state::ControlPlaneKey>(*parsed) ||
         std::holds_alternative<state::ToolKey>(*parsed))) continue;
     auto member = parsed ? std::get_if<state::MemberKey>(&*parsed) : nullptr;
-    if (!member || member->kind == RESTARTING) {
+    if (!member) {
       if (ignored) ++*ignored;
       continue;
     }

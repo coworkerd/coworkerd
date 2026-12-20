@@ -3,7 +3,7 @@ import test from 'node:test';
 import { checkOpening, checkWaiting, checkRetirement } from './takeover.mjs';
 
 const old = { namespaceId: 'a'.repeat(64), shard: 7, number: 1, owner: 'lost',
-  partners: ['a', 'b'], confirmations: 1, start: 'open' };
+  partners: ['a', 'b'], confirmations: 1, end: { kind: 'taken', nodeId: 'a' } };
 const candidate = { number: 2, owner: 'a', partners: ['other'], confirmations: 1 };
 const view = { namespaceId: old.namespaceId, shard: 7, candidateTerm: '2', lastOpenTerm: '1',
   requiredAnswers: 2, receivedAnswers: 1, missingPartners: ['b'] };
@@ -26,7 +26,7 @@ test('reject stale waiting evidence, writes during a wait and opening on timeout
     assert.throws(() => checkWaiting({ ...waiting, response: { ...response, ...change } }), assert.AssertionError);
   }
   assert.throws(() => checkWaiting({ ...waiting, writes: ['refused'] }), /write while waiting/);
-  assert.throws(() => checkWaiting({ ...waiting, candidate: { ...candidate, start: 'open' } }), /opened on timeout/);
+  assert.throws(() => checkWaiting({ ...waiting, candidate: { ...candidate, created: true } }), /opened on timeout/);
   assert.throws(() => checkOpening(opening), /uncovered/);
   assert.throws(() => checkOpening({ ...opening, answers: [...opening.answers, ...opening.answers] }), /uncovered/);
   assert.throws(() => checkOpening({ ...opening, retired: ['a', 'other'] }), /uncovered/);
@@ -126,21 +126,18 @@ test('a recorded permanent loss is distinct from a missing reply', () => {
   }
 });
 
-test('a delayed release does not invalidate an earlier partner round', () => {
-  const late = { ...opening, history: [{ ...old, released: true }], releasedAtCheck: false,
-    answers: [...opening.answers, { node: 'b', databases: [] }] };
-  checkOpening(late);
-  assert.throws(() => checkOpening({ ...late, releasedAtCheck: true }), /unexpected partner round/);
-  // A answered. B hasn't. A release seen by Y before OPEN suffices,
-  // even though Y had already asked both partners.
-  const partial = { ...late, answers: opening.answers, releaseSeenByOpen: true };
-  checkOpening(partial);
-  checkOpening({ ...partial, answers: [] });
-  assert.throws(() => checkOpening({ ...partial, asked: undefined }), /wrong finish term/);
-  assert.throws(() => checkOpening({ ...partial, releaseSeenByOpen: false }), /uncovered/);
-  assert.throws(() => checkOpening({ ...opening, history: late.history }), /uncovered/);
-  assert.throws(() => checkOpening({ ...partial, history: [old] }), /release disappeared/);
-  assert.throws(() => checkOpening({ ...partial, bucket: new Set() }), /missing confirmed write/);
+test('the winning end of the immediate predecessor determines the finish round', () => {
+  for (const kind of ['continued', 'released']) {
+    const published = { ...old, end: { kind, nodeId: old.owner } };
+    const ready = { ...opening, history: [published], asked: undefined, answers: [] };
+    checkOpening(ready);
+    assert.throws(() => checkOpening({ ...ready, asked: 1 }), /unexpected partner round/);
+    assert.throws(() => checkOpening({ ...ready, bucket: new Set() }), /missing confirmed write/);
+    const later = { ...old, number: 2 };
+    const next = { ...opening, history: [published, later], candidate: { ...candidate, number: 3 }, asked: 2 };
+    assert.throws(() => checkOpening(next), /uncovered/);
+    assert.throws(() => checkOpening({ ...next, history: [published, { ...later, end: null }] }), /predecessor/);
+  }
 });
 
 test('require the sole holder and reject partner calls on a released term', () => {
@@ -153,23 +150,17 @@ test('require the sole holder and reject partner calls on a released term', () =
   const retired = [sole.owner];
   checkOpening({ ...alone, retired });
   const returningHolder = { node: sole.owner, uploadedTerm: sole.number };
-  // Term 2 exists in either order. Only its winning record tells us
-  // whether the original holder can proceed on its own upload.
-  const own = { ...alone, returningHolder, candidate: { ...candidate, owner: sole.owner } };
+  const own = { ...alone, returningHolder, candidate: { ...candidate, owner: sole.owner },
+    history: [{ ...sole, end: { kind: 'continued', nodeId: sole.owner } }] };
   checkOpening(own);
   assert.throws(() => checkOpening({ ...own, retired }), /retired holder/);
   assert.throws(() => checkOpening({ ...own, candidate: { ...own.candidate, number: 3 } }), /intervening term/);
-  const other = { ...alone, returningHolder, candidate, releasedAtCheck: false };
-  assert.throws(() => checkOpening(other), /uncovered/);
-  const released = { ...other, history: [{ ...sole, released: true }] };
-  assert.throws(() => checkOpening(released), /uncovered/);
-  checkOpening({ ...released, releaseSeenByOpen: true });
   for (const change of [{ node: 'other' }, { uploadedTerm: 2 }]) {
     assert.throws(() => checkOpening({ ...own, returningHolder: { ...returningHolder, ...change } }),
       assert.AssertionError);
   }
   for (const term of [sole, old]) {
-    const released = { ...alone, history: [{ ...term, released: true }], releasedAtCheck: true };
+    const released = { ...alone, history: [{ ...term, end: { kind: 'released', nodeId: term.owner } }] };
     checkOpening(released);
     assert.throws(() => checkOpening({ ...released, bucket: new Set() }), /missing confirmed write/);
     assert.throws(() => checkOpening({ ...released, asked: 1 }), /unexpected partner round/);

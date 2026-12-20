@@ -22,7 +22,7 @@ bool utf8(std::string_view bytes) {
 // The only numeric field we consume is the version. Compare the decimal
 // literal to one before JsonValue rounds it to binary64. The mantissa must
 // have just one nonzero digit and the exponent must move it to the units place.
-bool exactlyOne(std::string_view token) {
+bool exactlyTwo(std::string_view token) {
   auto e = token.find_first_of("eE");
   auto mantissa = token.substr(0, e);
   auto dot = mantissa.find('.');
@@ -34,7 +34,7 @@ bool exactlyOne(std::string_view token) {
     digits += mantissa.substr(dot + 1);
   }
   auto one = digits.find_first_not_of('0');
-  if (one == digits.npos || digits[one] != '1' || digits.find_first_not_of('0', one + 1) != digits.npos)
+  if (one == digits.npos || digits[one] != '2' || digits.find_first_not_of('0', one + 1) != digits.npos)
     return false;
   auto shift = static_cast<int64_t>(one + 1) - static_cast<int64_t>(whole.size());
   if (e == token.npos) return shift == 0;
@@ -221,7 +221,7 @@ std::string freshClaimNumber() {
 
 std::string encodeClaim(const Claim& claim) {
   KJ_REQUIRE(valid(claim) && utf8(claim.number), "invalid hostname claim");
-  return "{\"format\":1,\"tenantId\":" + json::quote(claim.tenantId) +
+  return "{\"format\":2,\"tenantId\":" + json::quote(claim.tenantId) +
       ",\"number\":" + json::quote(claim.number) + "}";
 }
 
@@ -246,7 +246,7 @@ std::optional<Claim> decodeClaim(const HostnameKey& name, std::string_view bytes
         literal = *token++;
       }
       if (key == "format") {
-        if (format || !exactlyOne(literal)) return std::nullopt;
+        if (format || !exactlyTwo(literal)) return std::nullopt;
         format = true;
       } else if (key == "tenantId" || key == "number") {
         auto& part = key == "tenantId" ? result.tenantId : result.number;

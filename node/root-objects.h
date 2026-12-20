@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <map>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@ struct RootStorageRef {
   std::string uniqueKey;
   std::string storageId;
 
+  void writeHomeFields(std::ostream& out, uint64_t term) const;
   std::filesystem::path directory(const std::filesystem::path& stack) const;
   std::filesystem::path databasePath(const std::filesystem::path& stack, uint32_t facetId,
       const char* suffix = "", const std::string& staging = "") const;

@@ -30,15 +30,41 @@ struct TermRecord {
   Shard shard;
   uint64_t number;
   Member owner;
-  std::string instance, nonce, reason;  // fresh nonce per create, preserved on read-back
-  uint64_t acquiredAtUnixMs;
-  std::optional<Member> previousOwner;
-  uint64_t previousTerm;
+  std::string instance, nonce;
   std::vector<std::string> partners;
   uint32_t confirmations;
   bool operator==(const TermRecord&) const = default;
 };
-enum class Start { OPEN, VOID };
+struct EndMark {
+  enum Kind { RELEASED, CONTINUED, TAKEN };
+  Shard shard;
+  uint64_t number;
+  Member writer;
+  Kind kind;
+  bool operator==(const EndMark&) const = default;
+};
+std::string encodeEnd(const EndMark&, uint64_t format);
+std::optional<EndMark> decodeEnd(std::string_view, uint64_t format);
+// The reader must establish retirement for a foreign TAKEN on a sole
+// holder. An inconclusive read leaves the decision pending.
+enum class EndProof { INVALID, OWNER, PARTNERS, RETIREMENT_REQUIRED };
+EndProof endProof(const TermRecord&, const EndMark&);
+
+struct TermTip {
+  std::optional<TermRecord> term;
+  std::optional<EndMark> end;
+  std::string validator;
+  uint64_t acquiredAtUnixMs = 0;
+  bool damaged = false;
+  bool exhausted() const { return !damaged && end && end->number == UINT32_MAX; }
+};
+
+// Keep this at the node, across cancellation, adapters and registrations.
+// A retry runs under today's lease but never rewrites the writer epoch.
+struct EndDispatch {
+  std::optional<std::string> pending;
+};
+
 // The owner gave up this term after meeting the handover obligations.
 // A successor can skip this term's partner round (§§6.1, 6.3).
 // For release, partner answers and drains after restart, verify the
@@ -56,11 +82,7 @@ struct Release {
 // invalid_argument for invalid records. Decoders reject unknown formats,
 // skip additional fields and return nullopt for invalid records.
 std::string encodeTerm(const TermRecord&, uint64_t format);
-std::string encodeStart(Start, uint64_t format);
-std::string encodeRelease(const Release&, uint64_t format);
 std::optional<TermRecord> decodeTerm(std::string_view, uint64_t format);
-std::optional<Start> decodeStart(std::string_view, uint64_t format);
-std::optional<Release> decodeRelease(std::string_view, uint64_t format);
 
 // 1, 2, 3, 4+ members give 0/0, 1/1, 2/1, 3/2. With P partners the
 // minimum for a new term is ceil(P/2), including a larger configured P.
@@ -172,22 +194,23 @@ struct Takeover {
   // Scope of the local authority decision. A different epoch may reuse
   // a number that was never created. Bucket facts survive that change.
   uint64_t localEpoch;
-  uint64_t closedThrough = 0;  // a later term exists, or a release/VOID won
+  uint64_t closedThrough = 0;  // an end or a later term was observed
   // Neither missing nor answered. Preserve identities across WAITING updates.
   std::set<std::string> retiredPartners = {};
 };
 
-// The store fake schedules late creates and races. Creation is conditional.
-// createStart returns the actual winner. Check the bucket marker and features
-// at term creation, and active registration for the expected tenant on
-// both sides of the create. A late OPEN can land after deletion but
-// grants nothing. Stop serving on observing a mark after acquisition.
-// Resolve a lost create reply against the exact proposal, including its nonce.
+// Only the validated tip authorizes the next transition. A separate
+// existence check suffices to fence service and authorize finish.
 class TermStore {
 public:
   virtual ~TermStore() = default;
   virtual kj::Promise<bool> active(Shard) = 0;
   virtual kj::Promise<void> checkMarker() = 0;
+  virtual kj::Promise<TermTip> tip(Shard) = 0;
+  virtual kj::Promise<bool> ended(Shard, uint64_t number) = 0;
+  virtual kj::Promise<TermTip> end(TermRecord, EndMark::Kind, bool published) = 0;
+  virtual kj::Promise<bool> confirm(TermRecord) = 0;
+  virtual bool dispatched(const TermRecord&) const = 0;
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
   virtual kj::Promise<std::optional<TermRecord>> previous(Shard, uint64_t before) = 0;
   // After queueing, compare the last complete bucket read immediately
@@ -203,25 +226,11 @@ public:
   // read and return STALE_PARTNERS on false. No callback after dispatch.
   // A later membership change does not invalidate a dispatched winner,
   // even if the change precedes acceptance. Compare exact bytes after a
-  // lost reply. With no expected snapshot this is a read-back only and
-  // must not recreate a purged key.
+  // lost reply. An absent snapshot permits only an exact replay
+  // of the proposal retained by this epoch or by a synced receipt.
   virtual kj::Promise<Creation> createTerm(TermRecord,
       std::optional<std::span<const Member>> expected, CheckPartners checkPartners) = 0;
-  // Before sending OPEN, the adapter confirms the exact locator for
-  // the winning owner, epoch, namespace, shard and term, even when
-  // changing partners. Recheck the lease, term and live registration
-  // after waits. A locator grants no authority. VOID and read-back of
-  // a decided start need no new locator.
-  // If provided, call checkOpen immediately before OPEN dispatch, after
-  // any queue or locator wait. Return nullopt only when it vetoes the
-  // write. An already decided start always returns its actual winner.
-  using CheckOpen = std::function<bool()>;
-  virtual kj::Promise<std::optional<Start>> createStart(
-      Shard, uint64_t term, Start, CheckOpen checkOpen = {}) = 0;
-  // Reads return nullopt only for a confirmed absence. A malformed
-  // known record or an uncertain read must reject the promise.
-  virtual kj::Promise<std::optional<Start>> start(Shard, uint64_t term) = 0;
-  virtual kj::Promise<std::optional<Release>> release(Shard, uint64_t term) = 0;
+  virtual kj::Promise<Creation> replayReceipt(TermRecord) = 0;
   // Local, synchronous and shared by simultaneous attempts. Fence all
   // outstanding attempts before starting a release or losing the lease.
   // Also fence a superseded process identity and each term for which
@@ -239,6 +248,11 @@ public:
   // Neither a later absence nor a timeout may undo that observation.
   virtual bool retirementSeen(const std::string& nodeId) const = 0;
 };
+// After reading the immutable term, check the sender and both retirement
+// records. An append also requires this exact term to remain open.
+kj::Promise<void> authorizePartnerTerm(TermStore& store, TermRecord term, Member sender,
+    std::string instance, std::string localId, bool notice);
+
 class TermPartners {
 public:
   virtual ~TermPartners() = default;
@@ -296,6 +310,7 @@ public:
   // closed and exposure evidence intact. Live siblings still require
   // publication. A resumed drain waits for the same proof.
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
+  virtual void openingSuccessor() {}
 };
 
 struct PartnerGrowth {
@@ -312,30 +327,15 @@ struct PartnerGrowth {
 // the open shard and term until a sufficient OPEN or lower default (§6.3).
 PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open, const PartnerView&);
 
-// The highest term alone invites a successor by release or membership
-// loss. Keep planned restarts protected until their deadline. Walk back
-// creating VOID until OPEN. Unless released, wait for its partners' uploads.
-// With no partners, wait for the returning holder's release through the
-// bucket or its retirement.
-// Pass every page to markDue before creating OPEN. For database zero use
-// the successor's term, commit 0 and due time 0. Skip facets. A failed hint write
-// cannot count as success. Open no databases. Losing OPEN to VOID fences
-// the successor.
-// The caller selects the candidate with successor(), supplies membership
-// including protected restarts but excluding retired ids, and checks the
-// live lease at each store mutation. A restart mark keeps the holder
-// listed but grants no authority. A returning holder needs the original
-// id and directory, a new live lease and epoch, no retirement and an
-// unreleased highest term of its own. As the only member it also takes
-// back its own released highest term, without asking partners (§6.2).
-// Only the returning owner supplies uploadedSoleTerm after
-// recoverSoleHolder returned REOPEN (§6.4)
-// with the same publication and settlement proof as uploadAll (§6.1).
+// The caller selects an able candidate and supplies the same complete
+// membership view used to choose its partners. Only an authenticated
+// sole-holder return can supply uploadedSoleTerm. Finish pages and hints
+// precede the create. A visible winner still needs its locator to serve.
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::vector<Member> bucketMembers, DatabaseSink markDue,
     std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy policy = {});
-// Stop confirmations, finish uploads, create precisely old+1, then OPEN.
-// No release is written. Losing either create means the owner steps back.
+// Stop confirmations, finish uploads, write continued, then old+1.
+// Losing either create means the owner steps back.
 // After its reads the plan may no longer ask for this proposal, for
 // example because bucket coverage settled the pending writes. Nothing
 // was written and the old term is still the owner's open, unreleased

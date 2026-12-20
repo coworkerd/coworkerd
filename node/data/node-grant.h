@@ -30,6 +30,7 @@ struct NodeClaim {
   std::function<kj::Promise<void>(const AlarmLocator&)> beforeLocator = {};
 
   std::function<void(const TermRecord&, bool)> sending = {};
+  std::function<bool(const TermRecord&)> dispatched = {};
   // A route's successor and partners must use the same complete view.
   // The term module repeats that read immediately before a fresh PUT.
   std::optional<std::vector<Member>> selection = {};
@@ -87,7 +88,32 @@ public:
   }
 
   BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
+    checks.receipt = [this](const TermRecord& term, bool install) {
+      return receipt(term, install);
+    };
+    checks.sending = [this, notify = std::move(checks.sending)](const TermRecord& term, bool sending) {
+      if (notify) notify(term, sending);
+      // Both selection and partner changes reach this point after the
+      // final eligibility check, immediately before the first PUT.
+      if (sending && !term.partners.empty()) {
+        node->partnered[{shard.namespaceId, shard.number}] = std::make_shared<const TermRecord>(term);
+      }
+    };
     checks.retirements = node->retirements;
+    checks.ending = &node->ending[{shard.namespaceId, shard.number}];
+    checks.observed = [this](const TermTip& tip) {
+      // A later term or an end makes a delayed PUT harmless. Do not
+      // make maintenance revisit every shard ever held by this process.
+      if (tip.term && !tip.damaged) {
+        auto it = node->partnered.find({shard.namespaceId, shard.number});
+        if (it != node->partnered.end() && (tip.term->number > it->second->number ||
+            (tip.term->number == it->second->number && (tip.end || tip.term->owner.nodeId != local.nodeId))))
+          node->partnered.erase(it);
+      }
+      using Chain = ShardWaitTracker::Chain;
+      if (node->waits) node->waits->observeChain(shard, tip.damaged ? Chain::DAMAGED :
+          tip.exhausted() ? Chain::EXHAUSTED : Chain::HEALTHY);
+    };
     if (!checks.retired) {
       checks.retired = [this](std::string id) -> kj::Promise<bool> {
         co_return (co_await readRetirement(objects, std::move(id), node->peers.bucket().format)).has_value();
@@ -115,9 +141,35 @@ public:
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
 
+  enum class Purpose { SERVE, PUBLISH };
+
+  // O1. Keep the candidate's original validator in the same shared
+  // registry used by the writer and alarm loops. A truncated listing
+  // cannot renew authority. A conclusive loss revokes paused work too.
+  kj::Promise<bool> currentOwner(const TermRecord& winner, Purpose purpose = Purpose::SERVE) const {
+    if (winner.shard != shard || winner.owner != local || !live()) co_return false;
+    Term term{WRITE_GENERATION, winner.number};
+    auto proof = node->revocations->begin(shard, term);
+    auto store = terms({});
+    co_await store.checkMarker();
+    if (!co_await store.active(shard) || co_await store.declaredLost(local.nodeId)) co_return false;
+    auto chain = co_await listTerms(objects, shard, winner.number);
+    if (!currentTerm(chain, winner.number, chain.validator) ||
+        !node->revocations->confirmValidator(proof, chain.validator)) {
+      node->revocations->revokeTerm(shard, term);
+      co_return false;
+    }
+    co_return live() && !stopped(winner, purpose);
+  }
+
+  kj::Promise<void> receipt(const TermRecord&, bool install) const;
+  kj::Promise<std::vector<TermRecord>> proposals() const;
+
   // Only after stopping the old stream and settling outstanding I/O.
   // A snapshot proves what was held. It grants no right to publish.
-  kj::Promise<Handover> handover(TermRecord previous) const;
+  enum class HandoverMode { STANDARD, DROPPED, DEPARTURE };
+  kj::Promise<Handover> handover(TermRecord previous, HandoverMode = HandoverMode::STANDARD,
+      std::string departureInstance = {}) const;
   kj::Promise<void> settlePreviousWriters(TermRecord previous) const;
 
   // Keep the paged partner round and the due-hint sink on CONTROL.
@@ -226,10 +278,11 @@ private:
   friend class NodeFinishReceiver;
   friend struct RetainedPublisher;
   friend class NodePartners;
+  kj::Promise<void> quiesceWriters(const TermRecord& term);
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
       std::function<void()> displaced = {}) const;
   bool canAcquire(const TermRecord&) const;
-  bool stopped(const TermRecord&) const;
+  bool stopped(const TermRecord&, Purpose = Purpose::SERVE) const;
   void rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom);
   kj::Promise<OpenedDatabase> joinOpening(NodeOpen request);
   kj::Promise<OpenedDatabase> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);

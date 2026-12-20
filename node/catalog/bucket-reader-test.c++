@@ -102,7 +102,7 @@ void failure(Store& s, kj::WaitScope& wait, std::string expected = {}) {
 }
 
 void successors(kj::WaitScope& wait) {
-  for (auto current: std::vector<std::string>{large, "", R"({"format":1,"revision":"1"})"}) {
+  for (auto current: std::vector<std::string>{large, "", R"({"format":2,"revision":"1"})"}) {
     Store s;
     if (!current.empty()) s.data[hint] = current;
     s.data[revision(1)] = large;

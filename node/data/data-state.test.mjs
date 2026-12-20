@@ -49,18 +49,18 @@ test("only matching pending histories count, including a facet with no shrink", 
   assert.match(output(samples.replaced), /^No matching/);
 });
 
-test("filters keep exact terms and distinguish missing holders from a pending OPEN", () => {
+test("filters keep exact terms and distinguish missing holders from a pending create", () => {
   const state = samples.mixed;
   assert.equal(output(state, "--namespace", a, "--shard", "3"),
       `${a} shard 3  generation 1 open term ${position.openTerm}  partners 0/2 default  local flush alone no  opening the next term`);
   assert.match(output(state, "--namespace", b),
       /candidate 18446744073709551615 after open term 18446744073709551613  answers 1\/2  missing holders two, three$/);
   assert.equal(output(samples.unavailable, "--shard", "4"),
-      `Pending write accounting unavailable\n${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting OPEN`);
-  assert.equal(output(state, "--shard", "4"), `${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting OPEN`);
+      `Pending write accounting unavailable\n${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting creation`);
+  assert.equal(output(state, "--shard", "4"), `${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting creation`);
   const retired = { ...state.waiting[1], receivedAnswers: 0, requiredAnswers: 0, missingPartners: [] };
   assert.equal(output({ ...state, waiting: [retired] }, "--shard", "4"),
-      `${a} shard 4  candidate 9 after open term 8  answers 0/0  awaiting OPEN`);
+      `${a} shard 4  candidate 9 after open term 8  answers 0/0  awaiting creation`);
 });
 
 test("missing state, rounded terms and invalid filters cannot produce a clean report", () => {
@@ -102,4 +102,12 @@ test("a filter cannot hide an impossible saved row", () => {
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
   }
+});
+
+test("damage and exhaustion identify shards even across namespaces", () => {
+  assert.deepEqual(samples.problems.damaged, [{ namespaceId: a, shard: 3 }, { namespaceId: a, shard: 4 }]);
+  assert.deepEqual(samples.problems.exhausted, [{ namespaceId: b, shard: 3 }]);
+  assert.equal(output(samples.problems, "--shard", "3"),
+      `${a} shard 3  damaged ownership chain\n${b} shard 3  term numbers exhausted`);
+  assert.equal(inspect({ ...samples.problems, damaged: [{ namespaceId: a, shard: -1 }] }).status, 1);
 });
