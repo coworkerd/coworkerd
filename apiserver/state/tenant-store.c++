@@ -69,20 +69,20 @@ kj::Promise<Head> latest(TenantStorage& storage, const std::string& id) {
         if (!oversized(error)) throw;
         sizeError.emplace(error.clone());
       }
-      if (!head && !sizeError) {
-        if (co_await storage.deleted(id)) co_return Head{true};
-        KJ_FAIL_REQUIRE("listed manifest disappeared");
-      }
     }
     // A pruned position may have been recreated, even with oversized
     // bytes. Only the listing after this GET can establish its position.
+    // Pruning can remove the selected revision between LIST and GET.
+    // Relist from the start, but never retreat to a late, lower revision.
+    const bool missing = after && !head && !sizeError;
     uint64_t largest = after;
-    co_await revisions(storage, id, after, [&](uint64_t n) {
+    co_await revisions(storage, id, missing ? 0 : after, [&](uint64_t n) {
       largest = std::max(largest, n);
       return true;
     });
     if (largest == after) {
       if (co_await storage.deleted(id)) co_return Head{true};
+      KJ_REQUIRE(!missing, "listed manifest disappeared without a successor");
       if (sizeError) kj::throwFatalException(kj::mv(*sizeError));
       co_return Head{false, std::move(head)};
     }

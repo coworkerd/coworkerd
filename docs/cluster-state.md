@@ -100,6 +100,7 @@ claims have a `current` hint. It supplies a starting sequence, never ownership.
 
 A node therefore cannot change what is deployed, cannot read tenant credentials, and cannot write another node's membership, suspects or usage; the Durable Object shards' objects are every node's to write, since any node may take a shard over, and ownership rests on create-if-absent and data publication on epoch fencing; the policy does not protect Durable Object data against a compromised node. Every prefix in the policy ends with `/`, so that `node-1` cannot write below `node-10`. On bare metal the store's identities are configured by hand to the same effect; `coworkerd check storage` reports whether a node's identity is held to it ([installing and running](guide/install.md), section 4). [Egress and authentication](egress-and-auth.md) describes the identities and how requests are signed.
 
+## 3. Membership
 
 The registration, heartbeat and summary carry a numeric `epoch`. Timestamps
 `startedAtUnixMs` and `writtenAtUnixMs` are integers. The drain marker has

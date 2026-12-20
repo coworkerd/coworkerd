@@ -15,20 +15,11 @@
 #include <vector>
 
 // The cluster's state on the object store, above the client (docs/s3-truth-and-durable-objects.md, sections 1 and 2):
-// revision sequences of immutable objects, the clock check that liveness by the store's own clock relies on, the
+// the clock check that liveness by the store's own clock relies on, the
 // membership's objects and how a listing of them reads, and the measurement of whether the store's create-if-absent
 // holds under concurrency.
 namespace coworkerd {
 namespace state { struct ChangeKey; }
-
-// A revision sequence: immutable objects <prefix>/<n>, n = 1, 2, ..., the number 20 decimal digits wide so that key
-// order is revision order, each written only if absent -- whoever creates <prefix>/<n> is its n-th writer.
-constexpr size_t REVISION_DIGITS = 20;
-std::string revisionKey(const std::string& prefix, uint64_t revision);
-// The revision of <prefix>/<n> (exactly 20 digits, n > 0); none for any other key.
-std::optional<uint64_t> parseRevision(const std::string& key, const std::string& prefix);
-// The largest revision of the prefix in a listing; 0 when it has none.
-uint64_t latestRevision(const ObjectListing& listing, const std::string& prefix);
 
 // This machine's real clock, as Unix milliseconds: never the test offset (clockOffsetMsForTest).
 uint64_t realClockUnixMs();
@@ -65,7 +56,6 @@ ClockCheck checkClock(const ClockSample& sample, uint32_t toleranceMs);
 //                                       covers it while every node reads it in its existing listing of members/
 // <epoch> is written 10 digits wide in keys; the epoch is the positive integer (in call ids, `<nodeId>.<epoch>-...`).
 constexpr const char* MEMBERS_PREFIX = "members/";
-constexpr const char* CONTROL_PLANE_KEY_PREFIX = "members/control-plane-";
 constexpr uint64_t CONTROL_PLANE_EXPIRY_MS = 10 * 60 * 1000;
 constexpr uint64_t CONTROL_PLANE_DROP_GRACE_MS = 30 * 1000;
 constexpr uint64_t CONTROL_PLANE_PRUNE_AGE_MS = 24ULL * 60 * 60 * 1000;

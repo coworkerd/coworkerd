@@ -821,10 +821,11 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
   });
 });
 
-test('the control layouts exclude retired names and the old counter width', () => {
+test('the control layouts exclude retired names, zero counters and the old counter width', () => {
   const census = bucketCensus();
   const old = [
     'members/node-1/probe/abcd12345678-0', 'nodes/node-1/check-1797700366086-20',
+    'members/node-1/0000000000', 'tenants/acme/manifest/0000000000', 'hostnames/a.test/0000000000',
     'tenants/acme/current', 'tenants/acme/manifest/00000000000000000001',
     'nodes/node-1/usage/2026-01-02T03', 'nodes/node-1/usage-proof/acme/2026-01-02T03',
   ];

@@ -457,17 +457,4 @@ uint64_t usageHourStartMs(const std::string& hour) {
   return uint64_t(seconds) * 1000;
 }
 
-std::string nodeUsagePrefix(const std::string& nodeId) { return std::string(NODES_OBJECT_PREFIX) + nodeId + "/usage/"; }
-std::string nodeUsageKey(const std::string& nodeId, const std::string& hour) { return nodeUsagePrefix(nodeId) + hour; }
-std::optional<std::pair<std::string, std::string>> parseNodeUsageKey(const std::string& key) {
-  const std::string_view root(NODES_OBJECT_PREFIX);
-  if (!key.starts_with(root)) return std::nullopt;
-  const auto slash = key.find('/', root.size());
-  if (slash == std::string::npos || key.compare(slash, 7, "/usage/") != 0) return std::nullopt;
-  std::string node = key.substr(root.size(), slash - root.size()), hour = key.substr(slash + 7);
-  if (!safeName(node)) return std::nullopt;
-  try { usageHourStartMs(hour); } catch (const kj::Exception&) { return std::nullopt; }
-  return std::pair{std::move(node), std::move(hour)};
-}
-
 }  // namespace coworkerd

@@ -110,7 +110,7 @@ before any explanation. In the [cluster state table](../../docs/cluster-state.md
 place `<!-- bucket-keys -->` above the table and put each full key in backticks in the first column,
 separated by commas. Link to other layouts for directories. Identical patterns count once.
 Use a named field for an established spelling or specify a width, such as `<term:8>` for
-eight lowercase hexadecimal digits or `<epoch:10 decimal>` for ten decimal digits.
+eight lowercase hexadecimal digits or `<epoch:10 decimal>` for a positive counter padded to ten decimal digits.
 An unknown field fails the check.
 
 ### Regular project

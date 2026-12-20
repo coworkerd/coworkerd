@@ -528,6 +528,29 @@ void replacementDuringRead(kj::WaitScope& wait) {
 }
 
 void listedReadAndDeletion(kj::WaitScope& wait) {
+  for (bool advanced: {true, false}) {
+    BucketFacts b;
+    b.seed(initial("a", 2));
+    Client c(b);
+    c.io.before = [&](const Step& op) {
+      if (op.name != key(ManifestKey{"a", 2})) return;
+      if (advanced) {
+        b.seed(initial("a", 3));
+        b.seed(initial("a", 4));
+      }
+      b.history.at("a").erase(2);
+      b.seed(initial("a", 1));  // A late writer recreated an older position.
+    };
+    if (advanced) {
+      auto head = c.store.read("a").wait(wait);
+      check(head && head->revision == 4 && c.storage.starts == std::vector<uint64_t>{0, 0, 4},
+          "did not relist after pruning between LIST and GET");
+    } else {
+      fails(c.store.read("a"), wait);
+      check(c.storage.starts == std::vector<uint64_t>{0, 0}, "retried without a successor");
+    }
+  }
+
   for (bool deleted: {true, false}) {
     BucketFacts b;
     b.seed(initial("a", 2));

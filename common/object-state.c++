@@ -16,51 +16,12 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cctype>
 #include <ctime>
 #include <set>
 #include <sstream>
 #include <variant>
 
 namespace coworkerd {
-namespace {
-std::string padded(uint64_t value) {
-  const auto digits = std::to_string(value);
-  return std::string(REVISION_DIGITS - digits.size(), '0') + digits;
-}
-// Only the older shard layout uses these 20-digit revision helpers.
-std::optional<uint64_t> epochSegment(std::string_view text) {
-  if (text.size() != REVISION_DIGITS) return std::nullopt;
-  uint64_t value = 0;
-  for (char c : text) {
-    if (!std::isdigit(static_cast<unsigned char>(c))) return std::nullopt;
-    const uint64_t digit = c - '0';
-    if (value > (UINT64_MAX - digit) / 10) return std::nullopt;
-    value = value * 10 + digit;
-  }
-  if (value == 0) return std::nullopt;
-  return value;
-}
-}  // namespace
-
-std::string revisionKey(const std::string& prefix, uint64_t revision) {
-  return prefix + '/' + padded(revision);
-}
-
-std::optional<uint64_t> parseRevision(const std::string& key, const std::string& prefix) {
-  if (key.size() != prefix.size() + 1 + REVISION_DIGITS || !key.starts_with(prefix) || key[prefix.size()] != '/')
-    return std::nullopt;
-  return epochSegment(std::string_view(key).substr(prefix.size() + 1));
-}
-
-uint64_t latestRevision(const ObjectListing& listing, const std::string& prefix) {
-  uint64_t latest = 0;
-  for (const auto& object : listing.objects) {
-    if (auto revision = parseRevision(object.key, prefix)) latest = std::max(latest, *revision);
-  }
-  return latest;
-}
-
 uint64_t realClockUnixMs() {
   timespec now{};
   KJ_REQUIRE(clock_gettime(CLOCK_REALTIME, &now) == 0, "cannot read the real-time clock");

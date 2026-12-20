@@ -413,6 +413,19 @@ const std::string X = nsid('d'), Y = nsid('e');
 // §7.2: every page is admitted by its own check of the tenant. A deleting
 // revision stops ordinary pages, and the deletion cleanup still runs.
 void admission(kj::WaitScope& wait) {
+  {
+    World w;
+    w.b.commit("a", 1);
+    w.io.on["read a/1"] = [&] {
+      w.b.commit("a", 2);
+      w.b.commit("a", 3).status = "deleting";
+      w.b.history.at("a").erase(1);
+    };
+    w.job->sweep("a", "", 1).wait(wait);
+    check(w.io.count("list a>0") == 2 && w.io.count("read a/3") == 1 && !w.io.count("scan a"),
+        "maintenance missed deletion after pruning between LIST and GET");
+  }
+
   for (bool duringPage: {true, false}) {
     World w;
     auto v = version("a", "one", "v");
