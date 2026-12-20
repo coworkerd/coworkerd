@@ -103,10 +103,10 @@ jobs:
           compare_daemons
           cmake -S /repo -B "$tree" -DCOWORKERD_TEST_WORKERD="$package/bin/workerd" \
             -DCOWORKERD_TEST_JUNIT="$tree/test-results.xml"
-          cmake --build "$tree" --target check --parallel "$2"
+          cmake --build "$tree" --target check coworkerd-data-ox-keys --parallel "$2"
           compare_daemons
           SH
-      - name: Check the unit test report and collect the cluster fixture
+      - name: Check the unit test report and collect the cluster fixtures
         run: |
           docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/test-results.xml" "$RUNNER_TEMP/test-results.xml"
           python3 - "$RUNNER_TEMP/test-results.xml" <<'PY'
@@ -123,8 +123,9 @@ jobs:
               print(f'CTest: {len(cases)} passed', file=summary)
           PY
           mkdir -p "$RUNNER_TEMP/cluster-fixtures"
-          docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/coworkerd-platform-test" \
-            "$RUNNER_TEMP/cluster-fixtures/"
+          for fixture in coworkerd-platform-test coworkerd-data-ox-keys; do
+            docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/$fixture" "$RUNNER_TEMP/cluster-fixtures/"
+          done
       - name: Run the cluster suite against the saved release image
         id: cluster
         env:
