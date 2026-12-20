@@ -818,8 +818,8 @@ void deleteReplacement() {
   auto& timer = io.provider->getTimer();
   ObjectStore remover(config, network, timer);
   ObjectStore publisher(config, network, timer);
-  const std::string key = "alarm-wake/node-a/00000000000000000001/" + std::string(64, 'a') +
-      "/0/00000000000000000001/" + std::string(32, 'b');
+  const std::string key = "alarm-wake/node-a/0000000001/" + std::string(64, 'a') +
+      "/0/00000001-" + std::string(32, 'b');
   for (auto fault : {Act::HOLD_UNAVAILABLE, Act::HOLD_DROP}) {
     bool present = true;
     bool first = true;

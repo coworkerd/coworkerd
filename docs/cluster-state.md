@@ -46,9 +46,11 @@ Stateless placement tolerates an inaccurate membership view because rerouting re
 
 ## 2. The layout and who writes it
 
-Probe times (Unix milliseconds), process ids and round numbers are unpadded decimal.
-The two epochs in an alarm locator are the membership epoch and the shard epoch, both
-20 decimal digits. Its presence id is 32 lowercase hexadecimal digits.
+An alarm probe timestamp uses 16 lowercase hexadecimal digits of Unix milliseconds.
+Other probe timestamps, process ids and round numbers use unpadded decimal digits.
+An alarm locator uses a positive membership epoch in ten decimal digits, an unpadded
+decimal shard number, a positive term in eight lowercase hexadecimal digits and the
+term record's nonce in 32 lowercase hexadecimal digits.
 
 <!-- bucket-keys -->
 
@@ -82,7 +84,7 @@ The two epochs in an alarm locator are the membership epoch and the shard epoch,
 | `check/storage-<time>-<pid>/create`, `check/storage-<time>-<pid>/concurrent-<run:12>-<round>` | Temporary conditional creates. The signed content check uses the tenant module layout in [bucket format §4](bucket-format.md#4-layout). | The storage check with the deploy identity |
 | `members/<node>/probe/check-<time>-<pid>`, `nodes/<node>/check-<time>-<pid>`, `alarm-wake/<node>/check-<time:16>-<pid>` | Temporary policy checks | The storage check with the configured node identity |
 
-Tenant revisions and membership epochs in their own keys use 20 decimal digits. Shard terms use eight lowercase hexadecimal digits. Alarm locators use ten decimal digits for the node epoch and the nonce of the term record. A database number uses eight lowercase hexadecimal digits. A sequence of revisions is created only if absent, `rev + 1` after the last; its hint `current` holds `{"rev":n}` and only says which revision is current. A reader always reads the revision a hint names, and lists the sequence for its largest revision when the hint is missing or behind what the reader already knows. Each revision object, the cluster's marker included, names its writer: the writing process's instance, the time and a random value of that write. The control plane keeps the latest 20 revisions of each sequence and removes older ones.
+Tenant revisions and membership epochs in their own keys use 20 decimal digits. Shard terms use eight lowercase hexadecimal digits. A database number uses eight lowercase hexadecimal digits. A sequence of revisions is created only if absent, `rev + 1` after the last; its hint `current` holds `{"rev":n}` and only says which revision is current. A reader always reads the revision a hint names, and lists the sequence for its largest revision when the hint is missing or behind what the reader already knows. Each revision object, the cluster's marker included, names its writer: the writing process's instance, the time and a random value of that write. The control plane keeps the latest 20 revisions of each sequence and removes older ones.
 
 **Desired and observed state.** The control plane and operations tool publish desired state, including code under each tenant’s prefix. Nodes publish observed state under `members/` and `nodes/`. Each node has its own storage identity. The policy separates the two kinds of state.
 

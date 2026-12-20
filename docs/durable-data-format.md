@@ -538,8 +538,8 @@ The reader accepts 64 nested levels counting the record itself.
 | Term | `partners`, `confirmations` | Distinct node ids in shard order excluding the owner, and a count from 1 through the list length (0 for an empty list) |
 | End | `kind` | `released`, `continued` or `taken` |
 
-Node ids follow bucket-format.md section 4. Write `nodeEpoch` as a positive
-unsigned 64-bit decimal string without leading zeros. Other numbers are
+Node ids follow bucket-format.md section 4. Write `nodeEpoch` as a decimal
+string from 1 to 9999999999 without leading zeros. Other numbers are
 unsigned JSON integer tokens without fractions or exponents. Read the time
 of acquisition from the term object's modification time.
 
@@ -1375,7 +1375,7 @@ sequence. The kernel waits for the node's receipt before allowing a checkpoint.
 
 | Fields in order | Representation |
 | --- | --- |
-| Scope | The first nine LF-terminated lines above, with magic `COWWAL01` |
+| Scope | The first eight LF-terminated lines above, with magic `COWWAL01` |
 | Storage id | 64 lowercase hexadecimal digits from the registered open |
 | Writer open id, last confirmed commit, database checksum | Three unsigned 64-bit big-endian words |
 | Page size and last frame number | Two unsigned 32-bit big-endian words |

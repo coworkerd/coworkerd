@@ -103,6 +103,7 @@ std::optional<Shard> parseShardPrefix(std::string_view prefix);
 std::string termsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard, std::string_view objectId);
+constexpr bool validMemberEpoch(uint64_t epoch) { return epoch && epoch <= 9999999999ull; }
 std::string alarmWakePrefix();
 std::string alarmWakePrefix(const std::string& nodeId);
 std::optional<std::string> parseAlarmOwnerPrefix(std::string_view);

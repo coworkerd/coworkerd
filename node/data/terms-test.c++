@@ -80,7 +80,9 @@ void codecs() {
   }
   auto first = proposal(A);
   auto term = proposal(B, {"a", "c", "d"}, &first);
-  term.owner.nodeEpoch = UINT64_MAX;
+  term.owner.nodeEpoch = 10000000000ull;
+  invalid([&] { encodeTerm(term, FORMAT); });
+  term.owner.nodeEpoch = 9999999999ull;
   term.number = UINT32_MAX;
   auto bytes = encodeTerm(term, FORMAT);
   check(bytes == encodeTerm(term, FORMAT) && bytes.find("dataEpoch") == std::string::npos, "unstable term");
@@ -96,7 +98,7 @@ void codecs() {
   check(!decodeTerm(replace(bytes, R"(["a","c","d"])", R"(["a","b","d"])"), FORMAT), "owner partner");
   check(!decodeTerm(replace(bytes, R"("confirmations":2)", R"("confirmations":1.5)"), FORMAT), "fraction");
   check(!decodeTerm(replace(bytes, R"("shard":4)", R"("shard":4294967296)"), FORMAT), "shard overflow");
-  check(!decodeTerm(replace(bytes, "18446744073709551615", "18446744073709551616"), FORMAT), "epoch overflow");
+  check(!decodeTerm(replace(bytes, "9999999999", "10000000000"), FORMAT), "epoch overflow");
   check(!decodeTerm(replace(bytes, std::string(32, 'b'), "bad"), FORMAT), "invalid nonce");
   term.confirmations = 0;
   invalid([&] { encodeTerm(term, FORMAT); });

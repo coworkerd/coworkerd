@@ -792,6 +792,24 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
   await check();
 });
 
+test('the census requires positive terms and locator epochs but permits an absent cut predecessor', () => {
+  const ns = 'a'.repeat(64), object = 'b'.repeat(64);
+  const shard = `do/${ns}/shards/0`;
+  const db = `do/${ns}/objects/${object}/00000000`;
+  const locator = epoch => `alarm-wake/node-1/${epoch}/${ns}/0/ffffffff-${'0'.repeat(32)}`;
+  const census = bucketCensus();
+  const good = [locator('0000000001'), `${shard}/terms/ffffffff`, `${shard}/terms/ffffffff.end`,
+    `${shard}/alarms/${object}/00000001-0000000000000000-0000000000000000`,
+    `${db}/cut-0000000000000001-00000001-00000000`];
+  census.record({ writes: good.map(key => [key, ['good']]), final: good }, ['good']);
+  census.report();
+  const bad = [locator('0000000000'), `${shard}/terms/00000000`, `${shard}/terms/00000000.end`,
+    `${db}/cut-0000000000000001-00000000-00000000`, `${db}/snapshot-0000000000000001-00000000.ltx`];
+  census.record({ writes: bad.map(key => [key, ['bad']]), final: [] }, ['bad']);
+  assert.throws(() => census.report(), error =>
+    bad.every(key => error.message.includes(`undocumented key "${key}"`)));
+});
+
 test('the census checks temporary keys, keeps every writer and only reports gaps', () => {
   const census = bucketCensus();
   const probe = 'members/node-1/probe/abcd12345678-0';

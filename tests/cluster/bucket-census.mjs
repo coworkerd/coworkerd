@@ -27,11 +27,15 @@ function compile(pattern) {
     const width = /^[a-zA-Z][a-zA-Z0-9 ]*:([1-9][0-9]?)( decimal)?$/.exec(part);
     assert.ok(width || Object.hasOwn(fields, part), `unknown field <${part}> in ${pattern}`);
     const spelling = width ? `${width[2] ? '[0-9]' : '[0-9a-f]'}{${width[1]}}` : fields[part];
-    if (part === 'hour') {
+    if (part === 'term' || part === 'term:8') {
+      checks.push(value => value !== '00000000');
+    } else if (part === 'hour') {
       checks.push(hour => {
         const date = new Date(hour + ':00:00Z');
         return date.getTime() >= 0 && date.toISOString().startsWith(hour);
       });
+    } else if (width?.[1] === '10' && width[2]) {
+      checks.push(value => value !== '0000000000');
     } else if (width?.[2] || spelling === decimal || spelling === counter) {
       checks.push(value => BigInt(value) < 2n ** 64n);
     } else return spelling;

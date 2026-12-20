@@ -142,7 +142,7 @@ std::optional<uint64_t> parseAlarmEpochPrefix(View name, const std::string& node
 
 std::string alarmWakePrefix(const std::string& nodeId, uint64_t memberEpoch, const Shard& shard,
     uint64_t shardEpoch) {
-  require(memberEpoch && memberEpoch <= 9999999999ull);
+  require(validMemberEpoch(memberEpoch));
   return alarmWakePrefix(nodeId) + std::format("{:010}/{}/{}/{}-",
       memberEpoch, id(shard.namespaceId), shard.number, termDigits(shardEpoch));
 }

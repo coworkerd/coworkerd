@@ -1,4 +1,5 @@
 target_sources(coworkerd-node PRIVATE node/data/keys.c++)
+target_sources(coworkerd-apiserver PRIVATE node/data/keys.c++)
 
 # Compare placement with the running node for a fixed set of object ids.
 add_executable(coworkerd-data-keys-test EXCLUDE_FROM_ALL node/data/keys-test.c++ node/data/keys.c++

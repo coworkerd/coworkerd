@@ -29,7 +29,7 @@ void validate(Quorum q) {
 }
 
 void validate(const Member& member) {
-  require(nodeIdName(member.nodeId) && member.nodeEpoch);
+  require(nodeIdName(member.nodeId) && validMemberEpoch(member.nodeEpoch));
 }
 
 void validate(const TermRecord& term) {
