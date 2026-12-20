@@ -70,10 +70,11 @@ public:
     return disconnect;
   }
 
-  kj::Promise<void> run() override {
+  kj::Promise<void> run() override { return run(kj::NEVER_DONE); }
+  kj::Promise<void> run(kj::Promise<void> draining) {
     // Process up to one ordinary page of changes across all writers. A larger
     // backlog continues from the processed cursor on later polls.
-    return catalog().run(timer, settings.pollIntervalMs, 1000);
+    return catalog().run(timer, settings.pollIntervalMs, 1000, kj::mv(draining));
   }
   bool watchConnected() const override { return live.get() && live->watchConnected(); }
   kj::Promise<void> watchPackageOwner() override { return kj::NEVER_DONE; }

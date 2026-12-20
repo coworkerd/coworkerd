@@ -14332,14 +14332,6 @@ public:
   ~DrainController() noexcept(false) { server.onDrainRequested({}); }
   kj::Promise<int> done() { return finished.addBranch(); }
   kj::Promise<void> started() { return start.addBranch(); }
-  kj::Promise<void> catalogFinished() {
-    co_await started();
-    // Cancelling the catalog driver also revokes marker checks. Keep it
-    // alive through the final registered handover and no longer.
-    if (shards.registeredOwners()) {
-      KJ_IF_SOME(release, shardRelease) co_await release.addBranch();
-    }
-  }
   // Resolves when the ingress listener is to close (new connections are refused from then on).
   kj::Promise<void> ingressClosed() { return ingress.addBranch(); }
 
@@ -14377,6 +14369,9 @@ public:
     }
     startedAt = monotonicTimeMs();
     server.beginDrain(trigger, runtime.drainState(startedAt, timeoutMs).json);
+    // A held shard can serve admitted calls, but an alarm would start
+    // a new invocation. Fence scheduling and pending dispatches now.
+    alarmSchedule.stop();
     runtime.beginShutdown();
     startFulfiller->fulfill();
     tasks.add(announce());
@@ -14441,17 +14436,18 @@ private:
       while (runtime.durableInFlight() > 0 && monotonicTimeMs() < deadline) co_await timer.afterDelay(5 * kj::MILLISECONDS);
       const auto inFlightLeft = runtime.durableInFlight();
       const auto waitedMs = monotonicTimeMs() - startedAt;
+      shards.closeLocalRoutes();
       auto closed = co_await runtime.closeDurable(deadline);
       const auto closedMs = monotonicTimeMs() - startedAt;
-      alarmSchedule.stop();
       // Registered publication needs the original LOG epoch and membership
       // lease. The drain deadline bounds both settlement and release.
       auto registered = shards.registeredOwners();
       coworkerd::DurableShards::Released released;
       if (registered) released = co_await shards.releaseAll(deadline);
-      const bool stopped = co_await durableLog.stop(std::max(deadline, monotonicTimeMs()) + 10000);
-      KJ_REQUIRE(stopped, "the Durable Object log has not stopped in time");
-      if (!registered) released = co_await shards.releaseAll(std::max(deadline, monotonicTimeMs()) + 10000);
+      if (!registered) {
+        co_await stopLog(deadline);
+        released = co_await shards.releaseAll(std::max(deadline, monotonicTimeMs()) + 10000);
+      }
       std::ostringstream record;
       record << std::setprecision(17) << "{\"shards\":" << held << ",\"inFlightAtStart\":" << inFlightAtStart << ",\"inFlightLeft\":"
              << inFlightLeft << ",\"waitedMs\":" << waitedMs << ",\"processesClosedMs\":" << closedMs << ",\"close\":" << closed
@@ -14461,6 +14457,11 @@ private:
     } catch (const kj::Exception& error) {
       server.drainStep("shards-release-failed", "\"error\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
     }
+  }
+
+  kj::Promise<void> stopLog(double deadline) {
+    const bool stopped = co_await durableLog.stop(std::max(deadline, monotonicTimeMs()) + 10000);
+    KJ_REQUIRE(stopped, "the Durable Object log has not stopped in time");
   }
 
   kj::Promise<void> sequence() {
@@ -14517,6 +14518,16 @@ private:
     //    which nothing it counted is lost.
     r.usage = co_await server.flushUsage();
     server.drainStep("usage-flushed", "\"usage\":" + r.usage);
+    // The registered log also serves finish and keeps the registration
+    // for outgoing object calls. Retain it until local work has drained.
+    if (shards.registeredOwners()) {
+      try {
+        co_await stopLog(deadline);
+      } catch (const kj::Exception& error) {
+        // A failed stop must not strand the lease or the drain waiters.
+        server.drainStep("log-stop-failed", "\"error\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
+      }
+    }
     // 5. Leave: the lease is revoked and the member key disappears at once.
     co_await membership.stop();
     r.phase = "closing-ingress";
@@ -16330,8 +16341,10 @@ int run(Launch launch) {
       .exclusiveJoin(coworkerd::eventLoopTrace::runTimer(timer))
       // New calls have already stopped when the final shard checks run.
       .exclusiveJoin(desiredState->watchPackageOwner())
-      .exclusiveJoin(desiredState->run().exclusiveJoin(drain.catalogFinished())
-          .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
+      .exclusiveJoin(deployment && shards.registeredOwners()
+          ? deployment->run(drain.started())
+          : desiredState->run().exclusiveJoin(drain.started())
+              .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))
       .exclusiveJoin(drain.done().then([&exitCode](int code) { exitCode = code; }))
       .wait(waitScope);

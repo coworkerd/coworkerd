@@ -419,7 +419,7 @@ kj::Promise<void> installProcess(NodeGrant& grant, std::shared_ptr<OpenedShard> 
 kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr<OpenedShard> held,
     Database db, Term term, std::shared_ptr<const WriterDispatch> target,
     std::shared_ptr<ProcessPin> previous) {
-  auto grant = co_await node->shards.dataGrant(held->winner.shard);
+  auto grant = co_await node->shards.dataGrant(held->winner.shard, held->winner.number);
   auto current = [&] {
     auto entry = node->openings.find({db.object.namespaceId, held->winner.shard.number});
     return grant->live() && entry != node->openings.end() && entry->second == held && !held->draining &&
@@ -712,7 +712,7 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   auto captured = openings;
   auto session = departure.lock();
   KJ_REQUIRE(bool(session), "departure ended before inventory");
-  for (auto& [key, held]: captured) {
+  for (auto& [key, held]: captured) try {
     KJ_REQUIRE(held->winner.owner == local && held->draining && held->pending.empty() &&
         openings.at(key) == held && peers.ready(local), "unsettled departure opening");
     if (!session->superseded(held->winner)) {
@@ -733,6 +733,8 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
     } else {
       KJ_REQUIRE(held->owners.empty(), "unsettled displaced owner");
     }
+  } catch (const kj::Exception&) {
+    session->ownerFailed(held->winner.shard, std::current_exception());
   }
   auto result = co_await port.departureInventory(local);
   KJ_REQUIRE(openings == captured, "ownership changed during departure");

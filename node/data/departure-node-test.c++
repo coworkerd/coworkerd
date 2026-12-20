@@ -1,5 +1,6 @@
 #include "departure-store.h"
-#include "bucket-terms.h"
+#include "bucket-members.h"
+#include "inter-node-generation.h"
 #include "state/fresh-bucket.h"
 
 #include <kj/compat/http.h>
@@ -53,6 +54,7 @@ struct Bucket final: kj::HttpService {
   };
   std::vector<std::string> puts;
   bool loseRelease = false, hideReleaseRead = false;
+  std::string conflict, unavailable;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& in,
       kj::AsyncInputStream& input, Response& response) override {
@@ -65,7 +67,8 @@ struct Bucket final: kj::HttpService {
     };
     if (path.find("list-type=2") != path.npos) {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
-      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId) : termsPrefix(shard);
+      auto prefix = path.find("members%2F") != path.npos ? std::string(MEMBERS_PREFIX)
+          : termsPrefix({shard.namespaceId, path.find("shards%2F1%2F") != path.npos ? 1u : 0u});
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (const auto& [name, bytes]: files) {
         if (!name.starts_with(prefix)) continue;
@@ -87,7 +90,9 @@ struct Bucket final: kj::HttpService {
       KJ_REQUIRE(conditional);
       auto bytes = co_await input.readAllText();
       puts.push_back(name);
-      if (!files.emplace(name, std::string(bytes.begin(), bytes.size())).second) {
+      if (name == conflict) {
+        co_await send(409, "Conflict", "<Error><Code>ConditionalRequestConflict</Code></Error>");
+      } else if (!files.emplace(name, std::string(bytes.begin(), bytes.size())).second) {
         co_await send(412, "Precondition Failed", "<Error><Code>PreconditionFailed</Code></Error>");
       } else if (name == releaseKey && std::exchange(loseRelease, false)) {
         hideReleaseRead = true;
@@ -100,6 +105,10 @@ struct Bucket final: kj::HttpService {
       co_await send(204, "No Content", {});
     } else {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
+      if (name == unavailable) {
+        co_await send(503, "Service Unavailable", "<Error><Code>SlowDown</Code></Error>");
+        co_return;
+      }
       auto file = files.find(name);
       if (file == files.end() || (name == releaseKey && std::exchange(hideReleaseRead, false)))
         co_await send(404, "Not Found", "<Error><Code>NoSuchKey</Code></Error>");
@@ -344,8 +353,8 @@ void proposedDeparture() {
 // The route or partner monitor can be gone before the conditional PUT
 // returns. The bucket and the real departure reader decide who won.
 void dispatchedDeparture() {
-  enum Outcome { FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND };
-  for (auto result: {FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND}) {
+  enum Outcome { FIRST, CONTINUATION, LATE, RIVAL, PRIOR, RESTART, EXPIRED, UNBOUND };
+  for (auto result: {FIRST, CONTINUATION, LATE, RIVAL, PRIOR, RESTART, EXPIRED, UNBOUND}) {
     Fixture f;
     auto sent = open;
     sent.partners = {"peer"};
@@ -358,10 +367,10 @@ void dispatchedDeparture() {
     } else {
       f.bucket.files.clear();
     }
-    if (result == PRIOR || result == EXPIRED) sent.owner.nodeEpoch = 1;
+    if (result == PRIOR || result == RESTART || result == EXPIRED) sent.owner.nodeEpoch = 1;
     auto name = key(TermKey{shard, sent.number, TermKey::TERM});
     auto end = key(TermKey{shard, sent.number, TermKey::END});
-    if (result == PRIOR || result == CONTINUATION) f.bucket.files[name] = encodeTerm(sent, FORMAT);
+    if (result == PRIOR || result == RESTART || result == CONTINUATION) f.bucket.files[name] = encodeTerm(sent, FORMAT);
     if (result == RIVAL) {
       auto rival = sent;
       rival.owner = {"other", 1};
@@ -370,15 +379,20 @@ void dispatchedDeparture() {
     auto disk = f.scratch.load();
     VoluntaryDepartureController local(self.nodeId, *disk);
     f.wait(local.recover());
-    if (result != UNBOUND) f.dispatched = sent;
+    if (result != UNBOUND && result != RESTART) f.dispatched = sent;
     auto work = f.work(false);
     work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
       KJ_REQUIRE(f.ownersStopped);
       DepartureInventory inventory;
       if (changing) inventory.owned.push_back(open);
-      inventory.partnered.push_back(sent);
+      if (result != RESTART) inventory.partnered.push_back(sent);
       co_return inventory;
     };
+    if (result == RESTART) {
+      // After a process restart no dispatch, OPEN or unuploaded bytes
+      // remain. Only the bucket can identify the prior partnered term.
+      work.discover = [](DepartureWork::Visit visit) -> kj::Promise<void> { co_await visit(shard); };
+    }
     work.stopConfirming = [&](const TermRecord& term) { KJ_REQUIRE(term == open || term == sent); };
     work.handover = [&](TermRecord term) -> kj::Promise<Handover> {
       KJ_REQUIRE(term == open || (term == sent && term.owner == self));
@@ -398,9 +412,9 @@ void dispatchedDeparture() {
     if (result == RIVAL || result == EXPIRED || result == UNBOUND) {
       KJ_REQUIRE(!f.bucket.files.contains(end));
     } else {
-      KJ_REQUIRE(f.bucket.files.at(name) == encodeTerm(sent, FORMAT) &&
+      KJ_REQUIRE(f.bucket.files.contains(end) && f.bucket.files.at(name) == encodeTerm(sent, FORMAT) &&
           f.bucket.files.at(end) == encodeEnd({shard, sent.number, self,
-              result == PRIOR ? EndMark::TAKEN : EndMark::RELEASED}, FORMAT));
+              result == PRIOR || result == RESTART ? EndMark::TAKEN : EndMark::RELEASED}, FORMAT));
     }
   }
 }
@@ -521,6 +535,114 @@ void writerFence(Fence fence) {
         !f.bucket.files.contains(key(TermKey{shard, successor().number, TermKey::END})) &&
         local.state().pendingLiveUploads.empty() && f.bucket.files.contains(retirementKey),
         "superseded OPEN lost its retained upload or release");
+  }
+}
+
+// Remove the heartbeat after LIST, before its GET. A second complete
+// observation must pick up a replacement epoch and its drain marker.
+void memberExit() {
+  enum Scenario { RETURN, REPEATED, DISPATCH, STORE_ERROR };
+  for (auto scenario: {RETURN, REPEATED, DISPATCH, STORE_ERROR}) {
+    Fixture f;
+    auto heartbeat = [&](Member member) {
+      f.bucket.files[memberHeartbeatKey(member.nodeId, member.nodeEpoch)] = memberRecordJson({
+        member.nodeId, "127.0.0.1:1234", "active", "current", member.nodeEpoch, 1, 1, 1, 0,
+        INTER_NODE_GENERATION});
+    };
+    heartbeat(self);
+    heartbeat({"peer", 1});
+    unsigned lists = 0;
+    BucketMembers members(f.objects, FORMAT, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
+        [&](const ObjectListing&) -> kj::Promise<void> {
+      ++lists;
+      if (scenario == STORE_ERROR) {
+        f.bucket.unavailable = memberHeartbeatKey("peer", 1);
+      } else if (lists == 1) {
+        f.bucket.files.erase(memberHeartbeatKey("peer", 1));
+        heartbeat({"peer", 2});
+        f.bucket.files[memberDrainKey("peer", 2)] = "";
+      } else if (scenario == REPEATED) {
+        f.bucket.files.erase(memberHeartbeatKey("peer", 2));
+      }
+      co_return;
+    });
+    if (scenario == STORE_ERROR) {
+      f.rejection(members.routingView(shard).ignoreResult(), "heartbeat HTTP 503");
+      KJ_REQUIRE(lists == 1, "relisted after a store error");
+      continue;
+    }
+    if (scenario == DISPATCH) {
+      f.rejection(members.read(shard).ignoreResult(), "heartbeat HTTP 404");
+      KJ_REQUIRE(lists == 1, "retried a dispatch check");
+      continue;
+    }
+    if (scenario == REPEATED) {
+      f.rejection(members.routingView(shard).ignoreResult(), "heartbeat HTTP 404");
+    } else {
+      auto view = members.routingView(shard).wait(f.io.waitScope);
+      KJ_REQUIRE(view.present.size() == 2 && includesOwner(view.present, {"peer", 2}) &&
+          view.able == std::vector<Member>{self} && includesOwner(view.draining, {"peer", 2}),
+          "used an incomplete or stale membership");
+    }
+    KJ_REQUIRE(lists == 2, "expected one complete reread");
+  }
+}
+
+// The failed shard sorts before the healthy one. An incomplete drain
+// must still report failure, even after the second end has landed.
+void independentRelease() {
+  enum Failure { DAMAGED, PUBLICATION, RESEND, TAKEN };
+  for (auto failure: {DAMAGED, PUBLICATION, RESEND, TAKEN}) {
+    Fixture f;
+    auto good = open;
+    good.shard.number = 1;
+    auto name = key(TermKey{good.shard, good.number, TermKey::TERM});
+    auto end = key(TermKey{good.shard, good.number, TermKey::END});
+    f.bucket.files[name] = encodeTerm(good, FORMAT);
+    if (failure == DAMAGED) f.bucket.files[key(TermKey{shard, 2, TermKey::TERM})] = "gap";
+    auto pending = open;
+    if (failure == RESEND || failure == TAKEN) {
+      pending.partners = {"peer"};
+      pending.confirmations = 1;
+      if (failure == RESEND) {
+        f.bucket.files.erase(termKey);
+        f.dispatched = pending;
+        f.bucket.conflict = termKey;
+      } else {
+        pending.owner.nodeEpoch = 1;
+        f.bucket.files[termKey] = encodeTerm(pending, FORMAT);
+        f.bucket.conflict = releaseKey;
+      }
+    }
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    auto work = f.work(false);
+    work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+      DepartureInventory inventory;
+      if (failure == RESEND || failure == TAKEN) inventory.partnered.push_back(pending);
+      else inventory.owned.push_back(open);
+      inventory.owned.push_back(good);
+      co_return inventory;
+    };
+    work.stopConfirming = [](const TermRecord&) {};
+    work.handover = [](TermRecord term) -> kj::Promise<Handover> {
+      KJ_REQUIRE(term != open, "publication failed");
+      return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{Handover::Page{0, {}}};
+      }, {}, {}};
+    };
+    work.hints = {};
+    work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+      return kj::Promise<void>(kj::READY_NOW);
+    };
+    NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
+    f.rejection(io.run({self, StopReason::MAINTENANCE, {}, {}}),
+        failure == DAMAGED ? "damaged shard history" : failure == PUBLICATION ? "publication failed" :
+        failure == RESEND ? "unresolved term dispatch" : "unresolved end dispatch");
+    KJ_REQUIRE(!f.bucket.files.contains(releaseKey) && f.bucket.files.contains(end) &&
+        f.bucket.files.at(end) == encodeEnd({good.shard, good.number, self, EndMark::RELEASED}, FORMAT),
+        "a failed shard blocked its healthy neighbor");
   }
 }
 
@@ -656,6 +778,8 @@ int main(int argc, char** argv) try {
   if (selected == "publication") publication();
   else if (selected == "dispatched") dispatchedDeparture();
   else if (selected == "proposed") proposedDeparture();
+  else if (selected == "member-exit") memberExit();
+  else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();

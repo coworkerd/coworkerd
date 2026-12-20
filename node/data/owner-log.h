@@ -365,6 +365,9 @@ public:
   // Consume this log's live ticket exactly once at commit, before awaiting.
   kj::Promise<Confirmation> append(Ticket, CommitFrames, uint64_t deadlineMs);
   void confirm(std::string partner, rpc::Position::Reader);
+  // A stop is not a vote. While the term can still confirm, give its
+  // other partners the outstanding suffix without waiting for the timer.
+  void partnerStopping(const std::string& partner);
   // A store answer for the right database and term while this epoch is
   // still leased confirms only the file's actual contiguous range. Reject
   // gaps, future positions and late answers from expired epochs. Settle

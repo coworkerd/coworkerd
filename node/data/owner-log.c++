@@ -713,7 +713,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   };
   using Sends = std::map<uint64_t, Attempt>;
   struct Partner {
-    uint64_t durable, sent, notified = 0;
+    // sent is the replay cursor. A stop, refusal or timer can rewind
+    // it while earlier sends still have cumulative answers in flight.
+    uint64_t durable, sent, highestSent = 0, notified = 0;
     std::optional<uint64_t> refused;
     Sends sends, retries;
 
@@ -906,9 +908,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     notify();
   }
 
-  void acknowledge(Partner& peer, uint64_t through) {
-    if (through <= peer.durable || through > peer.sent) return;
+  void acknowledge(const std::string& name, Partner& peer, uint64_t through) {
+    if (through <= peer.durable || through > peer.highestSent) return;
     peer.durable = through;
+    peer.sent = std::max(peer.sent, through);
     // This partner contributes once at every position in its prefix.
     // Once a position lacks support, no later position can have it.
     auto prefix = confirmed;
@@ -920,11 +923,17 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       ++prefix;
     }
     advance(prefix);
+    if (!draining && peer.sent < local) send(name, peer, peer.sends);
   }
 
   void send(const std::string& name, Partner& peer, Sends& operations, bool timer = false) {
-    peer.sent = std::max(peer.sent, bucket);
-    while (peer.sent < local && active()) {
+    // Keep each destination moving independently. A returning partner
+    // can be thousands of positions behind. Replaying that entire suffix
+    // on every tick starves the live peer on the shared event loops.
+    constexpr uint64_t window = 8;
+    auto base = std::max({peer.durable, bucket, peer.refused.value_or(0)});
+    peer.sent = std::max(peer.sent, base);
+    while (peer.sent < local && (base >= confirmed || peer.sent - base < window) && active()) {
       auto commit = at(++peer.sent).commit;
       auto* flight = &operations[peer.sent];
       if (flight->running) {
@@ -943,6 +952,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       // The transport borrows the immutable bytes until completion or
       // cancellation. Cancel covered operations before returning capacity.
       // Evidence changes between attempts, the commit itself never does.
+      peer.highestSent = std::max(peer.highestSent, commit->number);
       auto sending = kj::evalNow([&]() { return io.send(name, *commit, commit->number - 1 == bucket); });
       auto attempt = sending.attach(std::move(commit)).catch_([](kj::Exception&&) {
         // A disconnect contributes no vote. Retry from the durable prefix.
@@ -1144,7 +1154,20 @@ void OwnerLog::confirm(std::string name, rpc::Position::Reader pos) {
   auto& s = *state;
   if (!matches(pos, s.db, s.shard, s.term) || !s.active()) return;
   auto it = s.partners.find(name);
-  if (it != s.partners.end()) s.acknowledge(it->second, pos.getCommit());
+  if (it != s.partners.end()) s.acknowledge(name, it->second, pos.getCommit());
+}
+
+void OwnerLog::partnerStopping(const std::string& partner) {
+  auto& s = *state;
+  if (!s.partners.contains(partner) || s.partners.size() <= s.record.confirmations ||
+      s.confirmed >= s.local || !s.active()) return;
+  for (auto& [name, peer]: s.partners) {
+    if (name == partner) continue;
+    // Only the partner's durable prefix or a bucket upload covers a
+    // position. Reuse the bounded retry slot and keep live sends intact.
+    peer.sent = std::max(peer.durable, s.bucket);
+    s.send(name, peer, peer.retries);
+  }
 }
 
 void OwnerLog::uploaded(const FileKey& key) {

@@ -64,7 +64,13 @@ public:
     co_return std::move(snapshot.participants);
   }
 
-  kj::Promise<Snapshot> readView(Shard shard) const {
+  // Only a routing lookup can start over. The checks at term and end
+  // dispatch still reject an incomplete observation immediately.
+  kj::Promise<Snapshot> routingView(Shard shard) const {
+    return readView(std::move(shard), true);
+  }
+
+  kj::Promise<Snapshot> readView(Shard shard, bool refreshOnExit = false) const {
     // ObjectStore::list drains the pages with ListingProgress. Preserve
     // each heartbeat's own page date for the membership TTL calculation.
     auto listing = co_await store.list(MEMBERS_PREFIX);
@@ -79,7 +85,18 @@ public:
       // Even a missing heartbeat after LIST is uncertainty, never a
       // reason to assume fewer members or reduce the confirmation count.
       auto response = co_await store.get(candidate.recordKey());
-      requireStorage(response.status == 200, "cannot verify listed member");
+      if (response.status != 200) {
+        // A departing node removes its heartbeat. Discard every result
+        // from this LIST, including earlier members and the recovery
+        // anchor. A second missing object still fails closed.
+        if (refreshOnExit && candidate.heartbeat && response.status == 404 &&
+            objectErrorCode(response.bytes) == "NoSuchKey") {
+          co_return co_await readView(std::move(shard));
+        }
+        failStorage(std::string("cannot verify listed member (") +
+            (candidate.heartbeat ? "heartbeat" : "registration") + " HTTP " +
+            std::to_string(response.status) + ")");
+      }
       auto expected = member == self ? std::string_view(instance) : std::string_view{};
       result.present.push_back(member);
       if (!participates(member, response.bytes, expected)) continue;

@@ -1007,6 +1007,11 @@ kj::Promise<void> WriterHost::attached(Opening expected) {
 // Bound the wait: a write that needs a missing vote must still drain.
 kj::Promise<void> WriterHost::quiesce(std::shared_ptr<const TermRecord> term, std::string partner) {
   KJ_REQUIRE(bool(term) == partner.empty());
+  if (!term) {
+    for (auto& [_, writer]: streams) {
+      if (writer->stream) writer->stream->owner().partnerStopping(partner);
+    }
+  }
   auto until = timer.now() + 250 * kj::MILLISECONDS;
   while (timer.now() < until) {
     bool busy = false;
@@ -1353,7 +1358,7 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
           co_await control.authorizeDeparture(opening);
           co_return current() && !control.departure.expired();
         }
-        auto grant = co_await control.shards.dataGrant(term.shard);
+        auto grant = co_await control.shards.dataGrant(term.shard, term.number);
         if (!current() || grant->registration() != opening->space) co_return false;
         using Purpose = data::NodeGrant::Purpose;
         co_return co_await grant->currentOwner(term, publishing ? Purpose::PUBLISH : Purpose::SERVE) && current();
@@ -1364,7 +1369,7 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
               -> kj::Promise<data::DatabaseSize> {
         auto& control = *port.dataControl;
         KJ_REQUIRE(root->owns() && control.peers.owns(root->start), "expired root during size scan");
-        auto grant = co_await control.shards.dataGrant(root->winner.shard);
+        auto grant = co_await control.shards.dataGrant(root->winner.shard, root->winner.number);
         data::Database sibling{root->db().object, number};
         co_return co_await grant->measureSibling(std::move(root), std::move(sibling));
       }, std::move(input), db.number);
@@ -1373,7 +1378,7 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
           data::FacetRef handle) -> kj::Promise<void> {
         auto& control = *port.dataControl;
         KJ_REQUIRE(input->owns() && control.peers.owns(input->start), "expired facet dispatch");
-        auto grant = co_await control.shards.dataGrant(input->winner.shard);
+        auto grant = co_await control.shards.dataGrant(input->winner.shard, input->winner.number);
         co_await grant->openFacet(std::move(input), std::move(handle));
       }, std::move(parent), std::move(handle));
     }, [this](data::WriterHost::Opening child) {
@@ -1381,7 +1386,7 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
           -> kj::Promise<void> {
         auto& control = *port.dataControl;
         KJ_REQUIRE(input->owns() && control.peers.owns(input->start), "expired facet drain");
-        auto grant = co_await control.shards.dataGrant(input->winner.shard);
+        auto grant = co_await control.shards.dataGrant(input->winner.shard, input->winner.number);
         co_await grant->drainWriter(input->db(), input->term(), input);
       }, std::move(child));
     }, [this](data::WriterHost::Opening input) {

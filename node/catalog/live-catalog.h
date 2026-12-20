@@ -329,13 +329,19 @@ public:
   // One control-loop timer. Each tick rechecks the marker even during a
   // long change read. Discovery keeps its cursor across ticks. A blocked
   // poll cannot defer resident verification or consume a full recheck.
-  kj::Promise<void> run(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries) {
+  kj::Promise<void> run(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries,
+      kj::Promise<void> draining = kj::NEVER_DONE) {
     KJ_REQUIRE(running() && !driving && intervalMs && maxEntries, "invalid catalog driver");
     driving = true;
     auto stop = kj::newPromiseAndFulfiller<void>();
     driverStop = kj::mv(stop.fulfiller);
     KJ_DEFER(assets.forget(DEFAULT_TENANT); ready = false; driverStop = nullptr);
-    co_await drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(stop.promise));
+    // Drain cancels polling and any outstanding refresh. Keep the
+    // registration and marker checks for admitted work and partner RPCs
+    // until shutdown cancels run(). An incompatible bucket still stops us.
+    auto updates = drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(draining));
+    co_await updates.then([]() -> kj::Promise<void> { return kj::NEVER_DONE; })
+        .exclusiveJoin(kj::mv(stop.promise));
   }
 
   // Use at the accepting loop before selecting an asset or dispatching

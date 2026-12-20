@@ -120,8 +120,7 @@ database cases. It uses the default peer settings and checks the pinned executab
 dispatch for its own tenant and namespace. `durable-takeover` runs last because it kills the owner.
 Selecting the release case by name still starts a fresh project for that case alone.
 
-Custom runners can request at most one shard per project. Sharing the regular project reduces
-the default maximum from 153 to 152. CI still runs seven shards.
+Custom runners can request at most one shard per project. CI runs seven shards.
 
 ### Node.js module guide
 
@@ -925,6 +924,8 @@ design, because the syscall tables come only with a published archive.
 | `log-quota` | A node keeps too many log lines per second, discards another tenant's lines, keeps an older line over the tenant's byte budget, or returns a shortened line without `truncated: true`. |
 | `tenant-log-delivery` | A stateless Worker's last `waitUntil()` log survives a delayed POST. An unanswered POST closes within the response drain limit, and a CPU abort releases another in-flight POST on the same process generation. |
 | `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
+| `durable-drain-traffic` | Issue a read and a write every 500 ms through the third node across five stops and returns of a non-owner partner. Check every first response, a pair while offline, the exact counter, an admitted call on the draining node, lease removal and the unchanged term. On machines with spare capacity, run `durable-drain-traffic-50ms` by name for the same checks every 50 ms. |
+| `durable-drain-finish` | In the isolated project, kill the owner after a partner announces drain. Require a takeover and a confirmed increment while that partner still drains. |
 | `durable-rolling-release` | Stop each node for maintenance while another node serves the same object. Count and print retries, up to three per request explicitly refused before execution. Check the owner's release, the successor and the absence of a takeover mark. |
 | `durable-change-partners` | Stop and restart a partner. Count and print retries under the same rule as rolling release. Check a continuation by the same owner and registration, the same live object instance and the same cut. |
 | `durable-continuation` | Change partners while a hibernatable WebSocket is parked and answering auto-responses. Wake the same socket and check its attachment. Add an ordinary WebSocket and change partners twice under facet reads and writes. Check both instance IDs, both connections, the owner registration and all cuts. Count retries as in rolling release. |
