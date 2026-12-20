@@ -30,6 +30,17 @@ public:
 
   bool requiredStop() const { return blocked; }
 
+  // Growth fences synchronously at the stability deadline, before
+  // change() can wait for writers. Give existing events the same
+  // head start as a planned drain. Never advance or defer the fence.
+  static constexpr uint64_t QUIESCE_MS = 250;
+  bool growthImminent() const {
+    if (!growthDelay) return false;
+    auto time = now();
+    auto elapsed = time > sampledAt ? time - sampledAt : 0;
+    return *growthDelay <= elapsed || *growthDelay - elapsed <= QUIESCE_MS;
+  }
+
   // Reachability qualifies at the boundary. Unannounced silence must
   // exceed it. Account for time spent awaiting a change or a failed read.
   std::optional<uint64_t> nextCheckMs() const { return remaining(now()); }
@@ -146,6 +157,7 @@ private:
   Coverage coverage;
   bool blocked = false;
   uint64_t sampledAt = 0;
+  std::optional<uint64_t> growthDelay;
   PartnerTracker tracker;
   PartnerView view;
   std::map<std::string, Peer> peers;
@@ -225,6 +237,17 @@ private:
       links.push_back({id, false, false, time > since ? time - since : 0, false, true});
     view.links = std::move(links);
     view.rememberStops(open);
+    // Only an OPEN below its target can grow. An incumbent stabilizing or a
+    // silent link timing out does not trigger the growth fence.
+    growthDelay.reset();
+    if (!view.members.empty() && open.partners.size() < quorum(view.members.size()).partners) {
+      for (auto& link: view.links) {
+        if (!link.reachable || link.announcedStop || link.unchangedMs >= view.membershipLossMs ||
+            std::ranges::find(open.partners, link.nodeId) != open.partners.end()) continue;
+        auto delay = view.membershipLossMs - link.unchangedMs;
+        if (!growthDelay || delay < *growthDelay) growthDelay = delay;
+      }
+    }
     // Foreground dispatch reads this between the synchronous notice
     // and the scheduled change. Avoid walking every link per request.
     blocked = std::ranges::any_of(view.links, [&](const auto& link) {

@@ -103,8 +103,10 @@ public:
   using ShardGone = std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       const std::string& reason)>;
   void onShardGone(ShardGone callback) { shardGone = std::move(callback); }
-  // Start scanning for alarms when a local term opens.
-  void onShardTaken(std::function<void(const std::string&, uint32_t, uint64_t)> callback);
+  // Only a local O2 opening carries a previous term and its home.
+  using ShardTaken = std::function<void(const std::string& ns, uint32_t shard, uint64_t term,
+      uint64_t continuedFrom, uint64_t dataEpoch)>;
+  void onShardTaken(ShardTaken callback);
 
   // Whether this node may hold shards ("" when it may): processes, the store's create-if-absent, the membership.
   std::string unavailable() const;
@@ -114,6 +116,8 @@ public:
   // A kernel home can outlive a partner change. Resolve its physical
   // epochs to the current local term before checking the exact WAL open.
   uint64_t heldHomeTerm(const std::string& ns, uint32_t shard, uint64_t dataEpoch, uint64_t homeEpoch) const;
+  // Only for a local relay. Never resolve a new owner for this home.
+  kj::Promise<ShardRoute> acceptHome(const std::string& ns, uint32_t shard, uint64_t dataEpoch);
   size_t heldCount() const { return held.size(); }
   std::string json() const;
 
@@ -148,7 +152,7 @@ private:
   static ShardRoute mismatch() {
     return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected shard is no longer held");
   }
-  kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming);
+  kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming, uint64_t home = 0);
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
     std::string reason;
@@ -174,7 +178,7 @@ private:
   std::map<Key, uint64_t> ownerFenceThrough;
   std::map<std::string, uint64_t> takeovers, refusals, forwards;
   ShardGone shardGone;
-  std::function<void(const std::string&, uint32_t, uint64_t)> shardTaken;
+  ShardTaken shardTaken;
   uint64_t acquireFailures = 0;
   uint64_t releases = 0, releaseFailures = 0, dropped = 0, drops = 0;
   uint64_t waits = 0;

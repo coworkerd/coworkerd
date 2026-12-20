@@ -585,7 +585,7 @@ private:
     }
     service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason};
     ++service.takeovers[reason];
-    if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number);
+    if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, continuedFrom, dataEpoch);
     ShardRoute route;
     route.kind = ShardRoute::Kind::LOCAL;
     route.nodeId = self.nodeId;

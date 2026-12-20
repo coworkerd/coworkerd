@@ -55,6 +55,8 @@ public:
     bool budgetWorkerReceive = false;
     bool preserveHandoffReads = false;
     bool clientReceiveBudgeted = false;
+    // A non-null gate owns only this frame. Recheck in the send turn.
+    std::function<kj::Maybe<kj::Promise<bool>>()> beforeFrame;
   };
   struct State {
     bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
@@ -91,7 +93,8 @@ public:
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
         : why == "facet-deleted" ? "the Durable Object facet was deleted"
-        : why == "facet-aborted" ? "the Durable Object facet was aborted" : "the process is being replaced", why);
+        : why == "facet-aborted" ? "the Durable Object facet was aborted"
+        : why == "actor-reset" ? "Durable Object reset" : "the process is being replaced", why);
   }
   void innerSettled(bool failed) {
     progress.innerFailed = failed;
@@ -281,6 +284,17 @@ private:
         auto& close = message.get<kj::WebSocket::Close>();
         co_await closeFrom(towardWorker, close.code, std::string(close.reason.begin(), close.reason.size()));
         co_return;
+      }
+      if (hooks.beforeFrame) {
+        for (;;) {
+          KJ_IF_SOME(wait, hooks.beforeFrame()) {
+            if (!co_await kj::mv(wait)) {
+              goAway("owner-expired");
+              co_return;
+            }
+            if (progress.closing) co_return;
+          } else break;
+        }
       }
       ++(towardWorker ? progress.toWorker : progress.toClient);
       handoffProgress.beganWrite();

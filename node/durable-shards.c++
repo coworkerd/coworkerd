@@ -132,7 +132,12 @@ kj::Promise<ShardRoute> DurableShards::waitForAtomic() {
 
 std::string DurableShards::termNonce() { return randomHex(16); }
 
-kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<uint64_t> incoming) {
+kj::Promise<ShardRoute> DurableShards::acceptHome(const std::string& ns, uint32_t shard, uint64_t dataEpoch) {
+  if (!routes || !dataEpoch) return mismatch();
+  return registeredRoute({ns, shard}, 0, dataEpoch);
+}
+
+kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<uint64_t> incoming, uint64_t home) {
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     // A partner change owns this OPEN until it succeeds or loses its
@@ -155,6 +160,9 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
     }
     if (incoming && draining()) co_return mismatch();
     auto current = routes->current(key);
+    // A managed delivery can have been prepared before an O2 relay
+    // advance. Resolve the physical home after joining the barrier.
+    if (home && (!current || heldHomeTerm(key.first, key.second, home, home) != current)) co_return mismatch();
     if (current) {
       ShardRoute local;
       local.kind = ShardRoute::Kind::LOCAL;
@@ -260,8 +268,7 @@ void DurableShards::fenceOwner(const std::string& namespaceId, uint32_t shard, u
   if (gone && shardGone) shardGone(key.first, shard, gone, "fenced");
 }
 
-void DurableShards::onShardTaken(
-    std::function<void(const std::string&, uint32_t, uint64_t)> callback) {
+void DurableShards::onShardTaken(ShardTaken callback) {
   shardTaken = std::move(callback);
 }
 

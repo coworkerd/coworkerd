@@ -68,6 +68,10 @@ public:
     std::function<void(uint64_t epoch)> epochWritten = [](uint64_t) {};
     // At most one of these waits for each object at one ownership of it. It may name a shard that has left since.
     std::function<void(const ObjectNews&)> objectChanged = [](const ObjectNews&) {};
+    // An O2 drain could not keep the open. Release only live relays
+    // attached to that exact object, term and process generation.
+    std::function<void(const DurableLog::ObjectIdentity&, const std::string&, uint64_t)> retireSockets =
+        [](const auto&, const auto&, uint64_t) {};
     // The store's format marker is not the one that was accepted (guardRoot()).
     std::function<void()> rootChanged = []() {};
   };
@@ -180,6 +184,12 @@ public:
   // Reserve one request against the registered writer for this generation.
   kj::Promise<ObjectReservation> reserveObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       std::string processId, uint64_t generation, std::string definition);
+  // A relay can outlive its term. The common path checks the pin in
+  // this turn. Only a switch needs to join the barrier and reinstall.
+  bool socketFrameCurrent(const DurableLog::ObjectIdentity&, const std::string& process, uint64_t generation,
+      uint64_t verifiedTerm) const;
+  kj::Promise<uint64_t> resumeSocket(DurableLog::ObjectIdentity, std::string process, uint64_t generation,
+      std::string definition);
   // Keeps the object with the process that serves one of its WebSockets, until it is dropped.
   kj::Own<void> holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation);
   // SQLite must reject a transaction too large for its journal before commit.

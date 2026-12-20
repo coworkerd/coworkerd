@@ -690,6 +690,7 @@ public:
   public:
     virtual void goAway(const std::string& cause) = 0;
     virtual const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const = 0;
+    virtual void continueHome(uint64_t term) {}
     virtual std::string_view managedId() const { return {}; }
     virtual const char* managedRoute() const { return "managed"; }
     virtual std::string_view peerNode() const = 0;
@@ -958,10 +959,26 @@ public:
       return relay.role == Role::EXECUTION && relay.processId == processId && relay.generation == generation;
     });
   }
+  void continueShard(const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t dataEpoch) {
+    for (auto* relay: relays) {
+      auto* object = relay->durableIdentity();
+      if (object && object->namespaceId == ns && object->shard == shard &&
+          object->shardEpoch == prior && object->dataEpoch == dataEpoch) relay->continueHome(term);
+    }
+  }
   uint32_t goAwayShard(const std::string& namespaceId, uint32_t shard) {
     return goAwayWhere("owner-expired", [&](const Relay& relay) {
       const auto* object = relay.durableIdentity();
       return object && object->namespaceId == namespaceId && object->shard == shard;
+    });
+  }
+  void retireSockets(const coworkerd::DurableLog::ObjectIdentity& root,
+      const std::string& process, uint64_t generation) {
+    goAwayWhere("actor-reset", [&](const Relay& relay) {
+      auto* object = relay.durableIdentity();
+      return object && !relay.parked() && relay.processId == process && relay.generation == generation &&
+          object->namespaceId == root.namespaceId && object->objectId == root.objectId &&
+          object->dataEpoch == root.dataEpoch && object->shardEpoch == root.shardEpoch;
     });
   }
   uint32_t goAwayObject(const DurableTarget& target) {
@@ -5387,14 +5404,19 @@ public:
   }
   void setPlace(std::string processId, uint64_t generation) { this->processId = std::move(processId); this->generation = generation; }
   void holdObject(coworkerd::DurableLogPort& log, coworkerd::DurableLog::ObjectIdentity object,
-      std::string processId, uint64_t generation) {
+      std::string processId, uint64_t generation, std::string definition) {
+    socketDefinition = std::move(definition);
     durableObject = std::move(object); durableGeneration = generation;
+    verifiedTerm = durableObject.shardEpoch;
     objectHold = log.holdConnection(durableObject, std::move(processId), generation);
     durableLog = &log;
   }
   const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const override {
     return durableLog ? &durableObject : nullptr;
   }
+  // The pump and kernel keep the original home identity. Only
+  // delivery to the local ledger moves to the continued term.
+  void continueHome(uint64_t term) override { durableObject.shardEpoch = term; }
   std::string_view managedId() const override {
     return managed ? std::string_view(identity.invocationId) : std::string_view();
   }
@@ -5458,21 +5480,20 @@ public:
       bool closeReply = false) const {
     return managed && (!closing || (closeReply && syntheticClose != SyntheticClose::NONE)) &&
         authority.getDataEpoch() == durableObject.dataEpoch && authority.getShardEpoch() == durableObject.dataEpoch &&
-        managed->authorized({nodeEpoch, durableObject.shardEpoch},
+        managed->authorized({nodeEpoch, durableObject.dataEpoch},
             {authority.getInvocationId().cStr(), authority.getGeneration()});
   }
   bool matchesDurableDefinition(const DurableTarget& target, std::string_view definition) const override {
-    return managed && managed->alive(managedOwner) && managedDefinition == definition &&
+    return managed && managed->alive(managedOwner) && socketDefinition == definition &&
         target.dataEpoch == durableObject.dataEpoch && target.shardEpoch == durableObject.shardEpoch;
   }
   std::shared_ptr<ManagedInput> useNodeTransport(
-      uint64_t nodeEpoch, DurableSocketDispatch dispatch, std::string definition,
+      uint64_t nodeEpoch, DurableSocketDispatch dispatch,
       const VersionPin* pin, uint32_t facet) {
     KJ_REQUIRE(durableLog != nullptr && dispatch);
-    managedOwner = {nodeEpoch, durableObject.shardEpoch};
+    managedOwner = {nodeEpoch, durableObject.dataEpoch};
     managed.emplace(managedOwner, ManagedSocket::Home{identity.invocationId, generation});
     dispatchManaged = std::move(dispatch);
-    managedDefinition = std::move(definition);
     // Keep the original pin without retaining the Worker source for the life of the socket.
     if (pin) managedPin = *pin;
     managedFacet = facet;
@@ -5693,6 +5714,16 @@ public:
       if (!handoffProgress.writePending()) parkWriteTimeout = kj::none;
     });
   }
+  kj::Maybe<kj::Promise<bool>> beforeFrame() {
+    if (!durableLog || durableLog->socketFrameCurrent(durableObject, processId, durableGeneration, verifiedTerm))
+      return kj::none;
+    return durableLog->resumeSocket(durableObject, processId, durableGeneration, socketDefinition)
+        .then([this](uint64_t term) {
+      if (!term || closing || term != durableObject.shardEpoch) return false;
+      verifiedTerm = term;
+      return true;
+    }, [](kj::Exception&&) { return false; });
+  }
   kj::Promise<void> managedSend(kj::WebSocket::Message message) {
     if (managedInput->switching) {
       return managedCommands.wrap(managedInput->switching->ready.addBranch().then(
@@ -5703,7 +5734,6 @@ public:
       return managedCommands.wrap(closeFrom(false, close.code,
           std::string(close.reason.begin(), close.reason.size())).attach(kj::mv(writing)));
     }
-    ++toClient;
     return managedCommands.wrap(writeManaged(kj::mv(message)));
   }
   bool belongsTo(const coworkerd::DurableLog::ObjectIdentity& object) const {
@@ -5753,7 +5783,7 @@ public:
   void adopt(ManagedSocket::Home home, std::string process) {
     if (!this->parked()) return;
     setPlace(process, home.generation);
-    holdObject(*durableLog, durableObject, process, home.generation);
+    holdObject(*durableLog, durableObject, process, home.generation, socketDefinition);
     managed->adopt(managedOwner, std::move(home));
     notifyHandoffProgress();
   }
@@ -5761,7 +5791,7 @@ public:
   bool configureManaged(uint64_t nodeEpoch, rpc::ThreadedSocketAuthority::Reader authority,
       std::optional<std::pair<std::string, std::string>> response) {
     if (!managedAuthority(nodeEpoch, authority)) return false;
-    const auto configured = managed->configure({nodeEpoch, durableObject.shardEpoch},
+    const auto configured = managed->configure({nodeEpoch, durableObject.dataEpoch},
         {authority.getInvocationId().cStr(), authority.getGeneration()}, std::move(response));
     if (configured && attached.fulfiller->isWaiting()) {
       // The HTTP-over-Cap'n-Proto response still owns one end of the unused
@@ -5802,6 +5832,7 @@ public:
         .message = hooks.message, .limitCode = hooks.limitCode, .propagateAbruptClose = hooks.propagateAbruptClose,
         .clientReceiveBudgeted = hooks.clientReceiveBudgeted,
       };
+      if (durableLog) transportHooks.beforeFrame = [this] { return beforeFrame(); };
       ordinaryTransport = std::make_unique<coworkerd::OrdinaryWebSocketTransport>(timer, *outer, *inner,
           role == WebSocketRegistry::Role::EXECUTION, identity.forwarded,
           std::move(transportHooks));
@@ -5826,7 +5857,8 @@ public:
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
         : why == "facet-deleted" ? "the Durable Object facet was deleted"
-        : why == "facet-aborted" ? "the Durable Object facet was aborted" : "the process is being replaced", why);
+        : why == "facet-aborted" ? "the Durable Object facet was aborted"
+        : why == "actor-reset" ? "Durable Object reset" : "the process is being replaced", why);
   }
   // The executing node: the request toward workerd ended -- its failure, if it failed.
   void innerSettled(kj::Maybe<kj::Exception> failure) {
@@ -5875,7 +5907,7 @@ private:
       home.setNodeEpoch(managedOwner.nodeEpoch);
       home.setNamespaceId(durableObject.namespaceId.c_str());
       home.setObjectId(durableObject.objectId.c_str());
-      home.setDefinition(managedDefinition.c_str());
+      home.setDefinition(socketDefinition.c_str());
       home.setFacet(managedFacet);
       auto authority = home.initAuthority();
       authority.setSocketId(identity.invocationId.c_str());
@@ -5907,6 +5939,15 @@ private:
         co_await waitForSocketTestGate(timer, gate);
       }
     }
+    for (;;) {
+      KJ_IF_SOME(wait, beforeFrame()) {
+        if (!co_await kj::mv(wait)) {
+          goAway("owner-expired");
+          KJ_FAIL_REQUIRE("socket home expired");
+        }
+      } else break;
+    }
+    ++toClient;
     co_await outerWriter.send(*outer, kj::mv(message), kj::mv(writing));
   }
 
@@ -6071,10 +6112,18 @@ private:
         co_await closeFrom(towardWorker, close.code, std::string(close.reason.begin(), close.reason.size()));
         co_return;
       }
-      ++(towardWorker ? toWorker : toClient);
-      if (towardWorker && hooks.message) hooks.message({toWorker, timer.now()});
       handoffProgress.beganWrite();
       KJ_DEFER(handoffProgress.finishedWrite());
+      for (;;) {
+        KJ_IF_SOME(wait, beforeFrame()) {
+          if (!co_await kj::mv(wait)) {
+            goAway("owner-expired");
+            co_return;
+          }
+        } else break;
+      }
+      ++(towardWorker ? toWorker : toClient);
+      if (towardWorker && hooks.message) hooks.message({toWorker, timer.now()});
       bool sent = true;
       try {
         if (handoffRead && std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
@@ -6261,7 +6310,7 @@ private:
   Hooks hooks;
   coworkerd::DurableLogPort* durableLog = nullptr;
   coworkerd::DurableLog::ObjectIdentity durableObject;
-  uint64_t durableGeneration = 0;
+  uint64_t durableGeneration = 0, verifiedTerm = 0;
   kj::Own<void> objectHold;  // of the connection, while a process serves it
   kj::Own<kj::WebSocket> outer, inner;
   std::unique_ptr<coworkerd::OrdinaryWebSocketTransport> ordinaryTransport;
@@ -6285,7 +6334,7 @@ private:
   kj::Maybe<rpc::ManagedSocketOutput::Client> acceptingInput;
   std::optional<PeerSocketHandoffOffer> peerHandoffOffer;
   kj::PromiseFulfillerPair<void> attached = kj::newPromiseAndFulfiller<void>();
-  std::string managedDefinition;
+  std::string socketDefinition;
   std::optional<VersionPin> managedPin;
   kj::Canceler managedCommands;
   struct Errors final: public kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
@@ -6557,10 +6606,11 @@ private:
       relay->awaitLocalHandoff();
     }
     if (slot->durable && slot->durableLog != nullptr)
-      relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
+      relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation,
+          slot->durableDefinition);
     if (nodeTransport) {
       managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
-          server.socketDispatch(), slot->durableDefinition, slot->durablePin.get(), *decision.managedFacet);
+          server.socketDispatch(), slot->durablePin.get(), *decision.managedFacet);
       managedInput->binding = kj::mv(bindingInput);
       relay->setManagedOutput(kj::mv(slot->socketOutput));
       relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
@@ -9617,8 +9667,14 @@ public:
   }
 
   kj::Promise<LocalEventResult> dispatchLocalSocket(DurableSocketEvent event, BindingDispatch::LocalOpen open) {
-    const auto& object = event.object;
+    auto& object = event.object;
     const auto deadline = server.rootDeadline();
+    // Join a switch already in progress, exactly as a matching forward
+    // would. Never send a pending socket event to a replacement home.
+    auto route = co_await shards.acceptHome(object.namespaceId, object.shard, object.dataEpoch);
+    if (route.kind != coworkerd::ShardRoute::Kind::LOCAL || route.dataEpoch != object.dataEpoch)
+      co_return LocalEventResult{server.refusal("DO_SHARD_EPOCH_MISMATCH", "the socket home has changed", 409)};
+    object.shardEpoch = route.epoch;
     Request request;
     std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
     if (namespaces) {
@@ -15943,6 +15999,9 @@ int run(Launch launch) {
         if (news.alarmAtUnixMs) alarmSchedule.alarmReported(news.object, 0, *news.alarmAtUnixMs);
         if (news.local) alarmSchedule.objectLocal(news.object, *news.local);
       },
+      .retireSockets = [&server](const auto& root, const auto& process, uint64_t generation) {
+        server.webSockets().retireSockets(root, process, generation);
+      },
       .rootChanged = [&rootGuard]() { if (rootGuard) rootGuard->fence(); }});
   runtime.setDurableChannel(kj::mv(durableChannel), server.placementConfig().durableLog);
   shards.onShardGone([&server, &logPort, &alarmSchedule](const std::string& namespaceId, uint32_t shard,
@@ -15962,7 +16021,9 @@ int run(Launch launch) {
     if (lost) loseShards();
     else logPort.leaseSettled();
   });
-  shards.onShardTaken([&alarmSchedule](const std::string& ns, uint32_t shard, uint64_t term) {
+  shards.onShardTaken([&alarmSchedule, &server](const std::string& ns, uint32_t shard, uint64_t term,
+                          uint64_t prior, uint64_t dataEpoch) {
+    if (prior) server.webSockets().continueShard(ns, shard, term, prior, dataEpoch);
     alarmSchedule.shardTaken(ns, shard, term);
   });
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable,

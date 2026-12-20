@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { drainFinish, drainTraffic } from './drain-continuity.mjs';
-import { changePartners, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
+import { changePartners, continuation, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
 import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
@@ -6683,16 +6683,19 @@ const ownershipOptions = {
   nodes: ['node-1', 'node-2', 'node-3'], membership: shortLeaseMembership, holdPeerAcks: false,
 };
 
+// Two hosts give the owner one indispensable partner. Keep the
+// third node live for forwarding, without a durable process.
+const partnerOptions = {
+  ...ownershipOptions,
+  configureNode: node => node === 'node-3' ? { durableObjects: { processes: 0 } } : {},
+};
+
 export const durableGatedCases = {
   'durable-drain-traffic': { test: drainTraffic, weight: 2, ...ownershipOptions },
   'durable-drain-finish': { test: drainFinish, ...ownershipOptions },
   'durable-rolling-release': { test: rollingRelease, ...ownershipOptions },
-  'durable-change-partners': {
-    test: changePartners, ...ownershipOptions,
-    // Two hosts give the owner one indispensable partner. Keep the
-    // third node live for forwarding, without a durable process.
-    configureNode: node => node === 'node-3' ? { durableObjects: { processes: 0 } } : {},
-  },
+  'durable-change-partners': { test: changePartners, ...partnerOptions },
+  'durable-continuation': { test: continuation, ...partnerOptions },
   'durable-sole-return': { test: soleReturn, ...ownershipOptions },
   'durable-old-directory': { test: oldDirectory, ...ownershipOptions },
   // Both variants create budget-lifetime, but only the first changes its D1 limit.

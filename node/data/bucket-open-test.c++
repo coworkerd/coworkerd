@@ -905,6 +905,12 @@ void liveHandles(kj::WaitScope& wait) {
       child->database.number == 2 && old->database.number == 1, "used local IDs in registry");
   reject(f.tree.bind(root, 42, "different", FacetAccess::CREATE), wait);
   reject(f.tree.bind(root, 3, "room", FacetAccess::LOOKUP), wait);
+  // The first lookup may lose its waiter after serving the pin.
+  // Resume only the exact handle on the same parent and term.
+  f.tree.evict(child);
+  reject(f.tree.bind(old, 8, "room", FacetAccess::LOOKUP, child), wait);
+  auto restored = f.tree.bind(old, 7, "room", FacetAccess::LOOKUP, child).wait(wait);
+  expect(restored == child && f.tree.current(child), "changed installed handle on restore");
   f.put(child);
   f.tree.evict(child);
   f.growth.evictDatabase(child->database);

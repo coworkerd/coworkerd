@@ -520,6 +520,16 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
       !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
   auto lane = running->deliveries.find(slot.open);
   if (lane == running->deliveries.end() || !lane->second.closed) return false;
+  // A root can retire before all preserved facets have rebound. Those
+  // slots have no current pin to detach them. Leave live pins to their
+  // own ordered drain, and release the rest before reusing the root.
+  if (!route.facet) {
+    for (auto child = std::next(it); child != routes.end() &&
+        child->second->route.objectName == route.objectName;) {
+      auto& facet = *child++->second;
+      if (facet.preserved && !detachClosed(facet.route)) return false;
+    }
+  }
   running->deliveries.erase(lane);
   routes.erase(it);
   return true;
@@ -678,13 +688,15 @@ void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state)
   slot.preserved = std::move(state);
 }
 
-bool ProcessWriters::preserved(const WriterRoute& route, std::optional<std::string>& definition) {
+const ProcessWriters::Continuation* ProcessWriters::preserved(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
-  if (it == routes.end() || !it->second->preserved) return false;
-  if (it->second->closed && detachClosed(route)) return false;
+  if (it == routes.end() || !it->second->preserved) return nullptr;
+  if (it->second->closed) {
+    KJ_REQUIRE(detachClosed(route), "continued writer still in use");
+    return nullptr;
+  }
   KJ_REQUIRE(canContinue(route), "previous attachment is still in use");
-  definition = it->second->preserved->definition;
-  return true;
+  return &*it->second->preserved;
 }
 
 void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,

@@ -1140,30 +1140,31 @@ struct EmptyWriter {
   // Finish the empty open. Stop reading before the ATTACH reply, leaving
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
-  void attach(bool skipGrant) {
+  void attach(bool skipGrant, uint32_t facet = 0) {
+    auto id = little(1 + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
     auto write = [&](std::string bytes) {
       peer->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes()).wait(io.waitScope);
     };
     auto action = [&](uint8_t n, std::string payload) {
-      return frame(little(12, 1) + little(n, 8) + little(1, 8) + little(n, 1) + payload);
+      return frame(little(12, 1) + little(n + facet * 10, 8) + id + little(n, 1) + payload);
     };
     auto ref = makeRootStorageRef(root.namespaceId, root.objectId, root.dataEpoch);
     auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
-    auto storage = text(ref.storageId) + little(0, 8) + text("");
+    auto storage = text(ref.storageId) + little(facet, 4) + little(0, 4) + text(facet ? "room" : "");
     write(action(1, text(name) + text(ref.uniqueKey) + storage));
     char selected[4 + 19 + 176];
     peer->read(kj::arrayPtr(selected, sizeof(selected)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(!selected[4 + 18]);
     auto page = std::string(selected + 4 + 19 + 128 + 4 + 16, 4);
-    write(action(3, {}) + frame(little(3, 1) + little(1, 8) + text(name + "/0") +
+    write(action(3, {}) + frame(little(3, 1) + id + text(name + "/" + std::to_string(facet)) +
         text(name) + storage + std::string(44, 0)));
     char replies[4 + 19 + 4 + 10];
     peer->read(kj::arrayPtr(replies, sizeof(replies)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(!replies[4 + 18] && !replies[sizeof(replies) - 1]);
     if (!skipGrant) {
-      write(action(4, little(1, 8) + little(0, 4)));
+      write(action(4, id + little(0, 4)));
       char attached[4 + 19];
       peer->read(kj::arrayPtr(attached, sizeof(attached)).asBytes()).wait(io.waitScope);
       KJ_REQUIRE(!attached[4 + 18]);
@@ -2990,6 +2991,7 @@ void nodePortTest(std::string_view mode) {
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   RouteProbe routeProbe;
+  std::function<void(const Database&)> beforeFacetDrain;
   std::unique_ptr<VoluntaryDepartureStore> maintenanceDisk;
   if (mode == "data-port-log" || dropped) {
     membership.instance = "one";
@@ -2999,6 +3001,9 @@ void nodePortTest(std::string_view mode) {
     auto inputs = std::make_shared<RouteInputs>(RouteInputs{
         2 * kj::SECONDS, {}, [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
     if (dropped) {
+      inputs->beforeFacetDrain = [&](const Database& db) {
+        if (beforeFacetDrain) beforeFacetDrain(db);
+      };
       struct Directory final: state::NodeDirectory {
         state::NodeRegistration entry{"owner", "one", 1};
         std::optional<std::string> boundNodeId() const override { return entry.nodeId; }
@@ -3154,7 +3159,12 @@ void nodePortTest(std::string_view mode) {
   }
   KJ_REQUIRE(kj::runCatchingExceptions([&] { bindDataHooks(shards, port, alarms, hooks); }) != kj::none);
   auto next = kj::newPromiseAndFulfiller<void>();
-  port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
+  auto retiringSocket = kj::newPromiseAndFulfiller<DurableLog::ObjectIdentity>();
+  port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); },
+      .retireSockets = [&](const auto& root, const auto& process, uint64_t generation) {
+        KJ_REQUIRE(dropped && process == "empty" && generation == 14 && retiringSocket.fulfiller->isWaiting());
+        retiringSocket.fulfiller->fulfill(kj::cp(root));
+      }});
   refused(shards.dataGrant(scope), wait);
   port.start(1).wait(wait);
   if (boundary) {
@@ -3358,6 +3368,12 @@ void nodePortTest(std::string_view mode) {
     auto place = writer.reserve(1, 12);
     place.hold.sent();
     writer.attach(false);
+    writer.attach(false, 7);
+    KJ_REQUIRE(port.socketFacetDatabase(writer.root, 1, "empty", 12, 7) == 1);
+    auto relay = port.holdConnection(writer.root, "empty", 12);
+    auto control = port.authorizeSocketOpen(writer.root, 12, 1).wait(wait);
+    KJ_REQUIRE(control.has_value());
+    control->transitions->adopt = {7, true};
     // Leave a second open idle even after the next term wins.
     EmptyWriter idle{io, port, *channel};
     idle.root = writer.root;
@@ -3367,7 +3383,36 @@ void nodePortTest(std::string_view mode) {
     idlePlace.hold.sent();
     idle.attach(false);
     idlePlace.hold.finish();
+    // A committed park cannot continue the SQLite open. The relay
+    // may still be waiting for the child to finish closing that open.
+    EmptyWriter retiring{io, port, *channel};
+    retiring.root = writer.root;
+    retiring.root.objectId.back() = 'd';
+    retiring.launch(14);
+    auto retiringPlace = retiring.reserve(1, 14);
+    retiringPlace.hold.sent();
+    retiring.attach(false);
+    retiring.attach(false, 7);
+    auto lastRelay = port.holdConnection(retiring.root, "empty", 14);
+    auto parking = port.authorizeSocketOpen(retiring.root, 14, 1).wait(wait);
+    KJ_REQUIRE(parking.has_value());
+    // Commit the park only after the root was kept. Its facet cannot
+    // follow it. The cold path must still request the root's CLOSE.
+    beforeFacetDrain = [&](const Database& db) {
+      if (db.object.objectId == retiring.root.objectId)
+        parking->transitions->parkedOpen.store(1, std::memory_order_release);
+    };
+    retiringPlace.hold.finish();
     refused(append(), wait);  // The immutable end for term 1 still fences the old sender.
+    bool sawContinuation = false;
+    shards.onShardTaken([&](const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t data) {
+      if (ns == rolling.namespaceId && shard == rolling.number)
+        sawContinuation = prior == routed.epoch && term == 3 && data == routed.dataEpoch;
+    });
+    auto frameReady = [&](uint64_t verified) {
+      return port.socketFrameCurrent(writer.root, "empty", 12, verified);
+    };
+    KJ_REQUIRE(frameReady(2) && !frameReady(1) && !port.socketFrameCurrent(writer.root, "empty", 13, 2));
     auto stopped = NodeFinishReceiver::stopping(port, notice);
     // Wait for the real pre-dispatch barrier while holding the old
     // request. A forward that matches at entry can cross this exact
@@ -3377,6 +3422,12 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(!pending.poll(wait), "new dispatch crossed the required stop");
     timer.afterDelay(20 * kj::MILLISECONDS).wait(wait);
     KJ_REQUIRE(!stopped.poll(wait), "partner left before the live request settled");
+    // This caller already resolved the old route, but has not started
+    // an event. It must not enter behind the quiescence check.
+    auto late = port.reserveObject(writer.root, 1, "empty", 12, "v1").wait(wait);
+    KJ_REQUIRE(!late.ready && late.status == 409, "late reservation crossed the partner barrier");
+    auto frame = port.resumeSocket(writer.root, "empty", 12, "v1");
+    KJ_REQUIRE(!frameReady(2) && !frame.poll(wait), "ordinary frame crossed the partner barrier");
     place.hold.finish();
     timer.timeoutAfter(kj::SECONDS, kj::mv(stopped)).wait(wait);
     auto switched = [&]() -> kj::Promise<ShardRoute> {
@@ -3386,8 +3437,27 @@ void nodePortTest(std::string_view mode) {
         co_await timer.afterDelay(5 * kj::MILLISECONDS);
       }
     };
+    char asked[13];
+    timer.timeoutAfter(3 * kj::SECONDS, retiring.peer->read(kj::arrayPtr(asked, sizeof(asked)).asBytes())).wait(wait);
+    KJ_REQUIRE(std::string_view(asked, sizeof(asked)) == little(9, 4) + little(6, 1) + little(1, 8));
+    KJ_REQUIRE(parking->transitions->parkedOpen.load() == 1);
+    beforeFacetDrain = {};
+    auto closeSlot = [&](uint32_t facet) {
+      auto name = durableHostName(rolling.namespaceId, retiring.root.objectId, routed.dataEpoch) +
+          "/" + std::to_string(facet);
+      auto body = little(7, 1) + little(1 + facet, 8) + little(name.size(), 2) + name + std::string(16, 0);
+      return little(body.size(), 4) + body;
+    };
+    auto closed = closeSlot(7) + closeSlot(0);
+    retiring.peer->write(kj::arrayPtr(closed.data(), closed.size()).asBytes()).wait(wait);
+    auto retiringHome = timer.timeoutAfter(kj::SECONDS, kj::mv(retiringSocket.promise)).wait(wait);
+    KJ_REQUIRE(retiringHome.namespaceId == rolling.namespaceId && retiringHome.shard == rolling.number &&
+        retiringHome.objectId == retiring.root.objectId && retiringHome.tenant == retiring.root.tenant &&
+        retiringHome.dataEpoch == routed.dataEpoch && retiringHome.shardEpoch == routed.epoch);
+    lastRelay = nullptr;
     auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
-    KJ_REQUIRE(warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
+    shards.onShardTaken({});
+    KJ_REQUIRE(sawContinuation && warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
         "partner switch broke the live route", warm.status, warm.reason.c_str(), warm.epoch, warm.dataEpoch);
     auto accepted = pending.wait(wait);
     KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&
@@ -3404,6 +3474,11 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(homeTerm(2, 2) == 3 && !homeTerm(2, 3) && !homeTerm(1, 1) && !homeTerm(3, 3));
     auto previous = writer.root;
     writer.root.shardEpoch = warm.epoch;
+    // A socket alone must reinstall the writer before any HTTP request.
+    KJ_REQUIRE(!frameReady(2) && frame.wait(wait) == 3 && frameReady(3));
+    KJ_REQUIRE(port.socketFacetDatabase(writer.root, 1, "empty", 12, 7) == 1);
+    KJ_REQUIRE(shards.acceptHome(rolling.namespaceId, rolling.number, previous.dataEpoch).wait(wait).epoch == 3 &&
+        shards.acceptHome(rolling.namespaceId, rolling.number, 1).wait(wait).status == 409);
     auto resumed = writer.reserve(1, 12);
     resumed.hold.sent();
     auto current = shards.dataGrant(rolling).wait(wait);
@@ -3413,6 +3488,10 @@ void nodePortTest(std::string_view mode) {
         !port.authorizeSocketOpen(writer.root, 12, 2).wait(wait) &&
         !port.authorizeSocketOpen(writer.root, 13, 1).wait(wait) &&
         port.authorizeSocketOpen(writer.root, 12, 1).wait(wait).has_value());
+    auto continued = port.authorizeSocketOpen(writer.root, 12, 1).wait(wait);
+    KJ_REQUIRE(continued.has_value() && continued->transitions == control->transitions &&
+        continued->transitions->adopt.attempt == 7 && continued->transitions->adopt.accepted);
+    relay = nullptr;
     resumed.hold.finish();
     // A late fence cannot close a continued home. Losing the current
     // grant must ask the idle actor to close without another dispatch.
@@ -3421,8 +3500,12 @@ void nodePortTest(std::string_view mode) {
     shards.fenceOwner(rolling.namespaceId, rolling.number, routed.epoch);
     KJ_REQUIRE(!close.poll(wait));
     shards.fenceOwner(rolling.namespaceId, rolling.number, warm.epoch);
+    KJ_REQUIRE(!frameReady(3) && !port.resumeSocket(writer.root, "empty", 12, "v1").wait(wait),
+        "socket followed a lost term");
     timer.timeoutAfter(kj::SECONDS, kj::mv(close)).wait(wait);
     KJ_REQUIRE(std::string_view(request, sizeof(request)) == little(9, 4) + little(6, 1) + little(1, 8));
+    retiring.peer = nullptr;
+    channel->ended("empty-14").wait(wait);
     idle.peer = nullptr;
     channel->ended("empty-13").wait(wait);
     writer.peer = nullptr;

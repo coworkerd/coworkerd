@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { ownership, transition } from './ownership-chain.mjs';
 
 // Only an explicit pre-start refusal is safe to replay, especially on POST.
-async function duringTransition(cluster, name, run) {
+async function duringTransition(cluster, name, run, worker) {
   let retries = 0;
   const send = async (...args) => {
     for (let attempt = 0; ; ++attempt) {
@@ -17,15 +19,15 @@ async function duringTransition(cluster, name, run) {
     }
   };
   try {
-    await run(cluster, await fixture(cluster, send));
+    await run(cluster, await fixture(cluster, send, worker));
   } finally {
     console.log(name, 'retries', retries);
   }
 }
 
-async function fixture(cluster, send) {
+async function fixture(cluster, send, worker) {
   const tenant = await cluster.tenant('ownership');
-  const change = await cluster.deploy(tenant, 'worker', `
+  const change = await cluster.deploy(tenant, 'worker', worker ?? `
     import { DurableObject } from 'cloudflare:workers';
     export class Ledger extends DurableObject {
       instance = crypto.randomUUID();
@@ -62,7 +64,7 @@ async function fixture(cluster, send) {
     const listing = () => ownership(cluster, namespaceId, owner.shard);
     return { owner, instance, listing };
   };
-  return { read, call, open, view };
+  return { read, call, open, view, path: '/' + tenant.name + '/worker' };
 }
 
 const stop = (cluster, ...nodes) => cluster.compose(['stop', '--timeout', '45', ...nodes], { timeout: 75000 });
@@ -138,7 +140,14 @@ async function changePartnersWithTraffic(cluster, { open, call, view }) {
     assert.equal(result.value, value);
     assert.equal(result.instance, instance, 'object evicted during continuation');
   };
-  const change = async (from, action, joining) => {
+  const change = partnerChange(owner, listing, view, before, partner);
+  const solo = await change(first, () => stop(cluster, partner), false, check);
+  await change(solo, () => start(cluster, partner), true, check);
+  console.log('partner changes preserved the object through', writes, 'writes');
+}
+
+function partnerChange(owner, listing, view, before, partner) {
+  return async (from, action, joining, check) => {
     let changing = true;
     const transitionDone = (async () => {
       await action();
@@ -155,7 +164,7 @@ async function changePartnersWithTraffic(cluster, { open, call, view }) {
         await check(false);
       } while (changing);
     })();
-    for (const result of await Promise.allSettled([transitionDone, traffic])) {
+    for (const result of await Promise.allSettled([traffic, transitionDone])) {
       if (result.status === 'rejected') throw result.reason;
     }
     await check(false);
@@ -167,9 +176,131 @@ async function changePartnersWithTraffic(cluster, { open, call, view }) {
     assert.deepEqual(cuts, before.cuts, 'second cut on warm continuation');
     return next;
   };
-  const solo = await change(first, () => stop(cluster, partner), false);
-  await change(solo, () => start(cluster, partner), true);
-  console.log('partner changes preserved the object through', writes, 'writes');
+}
+
+export async function continuation(cluster) {
+  return duringTransition(cluster, 'durable-continuation', liveTree, `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Child extends DurableObject {
+      instance = crypto.randomUUID();
+      async fetch(request) {
+        if (request.method === 'POST') await this.ctx.storage.put('value', await request.json());
+        return Response.json({ facet: this.instance, value: await this.ctx.storage.get('value') });
+      }
+    }
+    export class Ledger extends DurableObject {
+      instance = crypto.randomUUID();
+      async fetch(request) {
+        if (request.headers.has('Upgrade')) {
+          const [client, socket] = Object.values(new WebSocketPair());
+          if (new URL(request.url).searchParams.has('active')) {
+            socket.accept();
+            socket.addEventListener('message', async e => {
+              if (e.data === 'commit') {
+                await this.ctx.storage.put('socket', this.instance);
+                socket.send('stored:' + await this.ctx.storage.get('socket'));
+              } else {
+                socket.send(this.instance + ':' + e.data);
+              }
+            });
+          } else {
+            this.ctx.acceptWebSocket(socket);
+            socket.serializeAttachment('retained');
+            this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('tick', 'tock'));
+          }
+          return new Response(null, { status: 101, webSocket: client });
+        }
+        const child = this.ctx.facets.get('child', () => ({ class: this.ctx.exports.Child }));
+        const result = await (await child.fetch(request)).json();
+        return Response.json({ instance: this.instance, ...result });
+      }
+      webSocketMessage(socket, data) {
+        socket.send(this.instance + ':' + socket.deserializeAttachment() + ':' + data);
+      }
+    }
+    export default { fetch(request, env) { return env.LEDGER.getByName('one').fetch(request); } };
+  `);
+}
+
+async function liveTree(cluster, { open, call, view, path }) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const { owner, listing } = await open(cluster.nodes[0]);
+  const before = await listing();
+  const first = before.chain.at(-1);
+  assert.equal(first.partners.length, 1);
+  const [partner] = first.partners;
+  const change = partnerChange(owner, listing, view, before, partner);
+  const sockets = [];
+  const connect = async kind => {
+    const url = new URL(path + '/?' + kind, cluster.urls[owner.nodeId]);
+    url.protocol = 'ws:';
+    const ws = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+    sockets.push(ws);
+    ws.on('error', () => {});
+    const closed = new AbortController();
+    ws.once('close', (code, reason) => closed.abort(new Error(kind + ' closed ' + code + ': ' + reason)));
+    const next = async event => {
+      const signal = AbortSignal.any([closed.signal, cluster.signal, AbortSignal.timeout(10000)]);
+      try {
+        return await once(ws, event, { signal });
+      } catch (error) {
+        throw signal.reason ?? error;
+      }
+    };
+    await next('open');
+    return async text => {
+      assert.equal(ws.readyState, WebSocket.OPEN);
+      const reply = next('message');
+      ws.send(text);
+      return (await reply)[0].toString();
+    };
+  };
+  try {
+    // Parking retires the entire tree. Keep the same connection through
+    // a sleeping continuation, its first wake and two live continuations.
+    const managed = await connect('managed');
+    const parked = async () => assert.equal((await cluster.state(owner.nodeId)).webSockets.parked, 1);
+    await eventually('tree parked', parked, { timeout: 30000 });
+    const solo = await change(first, () => stop(cluster, partner), false, async () => {
+      assert.equal(await managed('tick'), 'tock');
+    });
+    await parked();
+    const wake = await managed('wake');
+    const { instance, facet, value } = json(await call(owner.nodeId), 200, 'adopt socket');
+    assert.equal(wake, instance + ':retained:wake');
+    assert.equal(value, 'original');
+    assert.ok(instance && facet);
+    const active = await connect('active');
+    let writes = 0;
+    let expected = value;
+    const check = async write => {
+      if (write) expected = 'value-' + ++writes;
+      const result = json(await call(owner.nodeId, write ? expected : undefined), 200, 'live facet');
+      assert.deepEqual(result, { instance, facet, value: expected });
+      assert.equal(await active(expected), instance + ':' + expected);
+      assert.equal(await managed('tick'), 'tock');
+    };
+    await check(false);
+    const pair = await change(solo, () => start(cluster, partner), true, check);
+    // Exercise the first confirmed facet write with the returning
+    // partner while it is still up, then keep writing through its stop.
+    await check(true);
+    await check(false);
+    assert.equal(await managed('joined'), instance + ':retained:joined');
+    const alone = await change(pair, () => stop(cluster, partner), false, check);
+    await check(true);
+    assert.equal(await managed('left'), instance + ':retained:left');
+    // Neither HTTP nor a managed wake can reinstall the tree here.
+    await change(alone, () => start(cluster, partner), true, async () => {
+      assert.equal(await active('only'), instance + ':only');
+    });
+    assert.equal(await active('commit'), 'stored:' + instance);
+    await check(false);
+    assert.equal(await managed('again'), instance + ':retained:again');
+    console.log('partner changes preserved both sockets and the live tree through', writes, 'writes');
+  } finally {
+    for (const socket of sockets) socket.terminate();
+  }
 }
 
 export async function soleReturn(cluster) {

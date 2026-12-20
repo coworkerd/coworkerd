@@ -326,6 +326,34 @@ void detach(kj::WaitScope& wait) {
 }
 
 void relayDuplex(kj::WaitScope& wait) {
+  for (bool keep: {true, false}) {
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    auto ready = kj::newPromiseAndFulfiller<bool>();
+    auto gate = kj::mv(ready.promise).fork();
+    bool switching = true;
+    OrdinaryWebSocketTransport relay(clock, *client.ends[1], *worker.ends[0], true, false,
+        {.beforeFrame = [&]() -> kj::Maybe<kj::Promise<bool>> {
+      if (switching) return gate.addBranch();
+      return kj::none;
+    }});
+    auto running = relay.run();
+    auto request = client.ends[0]->send(kj::StringPtr("request"));
+    auto reply = worker.ends[1]->send(kj::StringPtr("reply"));
+    auto in = worker.ends[1]->receive(), out = client.ends[0]->receive();
+    KJ_REQUIRE(!running.poll(wait) && !in.poll(wait) && !out.poll(wait) &&
+        !relay.state().toWorker && !relay.state().toClient, "relayed a frame before verification");
+    switching = false;
+    ready.fulfiller->fulfill(bool(keep));
+    if (keep) {
+      KJ_REQUIRE(in.wait(wait).get<kj::String>() == "request" && out.wait(wait).get<kj::String>() == "reply");
+    } else {
+      KJ_REQUIRE(in.wait(wait).get<kj::WebSocket::Close>().code == 1001 &&
+          out.wait(wait).get<kj::WebSocket::Close>().code == 1001, "lost home sent stale data");
+    }
+    request.wait(wait);
+    reply.wait(wait);
+  }
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
   auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
   unsigned messages = 0;
