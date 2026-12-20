@@ -51,17 +51,13 @@ public:
   kj::Promise<void> follow(AlarmLocator clue, std::optional<Member> local = {}) {
     auto latest = co_await resolve(clue);
     if (!latest) co_return;
-    auto release = co_await terms.release(clue.shard, latest->number);
+    auto ended = co_await terms.ended(clue.shard, latest->number);
     if (!(co_await terms.active(clue.shard))) co_return;
     // A returning owner is still a member. Only that node may try its
     // normal directory-checked restart while the member is protected.
     bool returning = local && local->nodeId == latest->owner.nodeId &&
         local->nodeEpoch > latest->owner.nodeEpoch;
-    // A live successor may itself be waiting for this node's older
-    // OPEN to publish. The route checks the chain and both receipts.
-    bool priorLocal = local && local->nodeId == clue.nodeId && clue.memberEpoch < local->nodeEpoch &&
-        clue.shardEpoch < latest->number && !(co_await terms.start(clue.shard, latest->number));
-    if (release || returning || priorLocal || hooks.lost(latest->owner))
+    if (ended || returning || hooks.lost(latest->owner))
       co_await hooks.consider(std::move(*latest));
   }
 
@@ -70,7 +66,6 @@ public:
   kj::Promise<std::optional<AlarmLocator>> replacement(AlarmLocator old) {
     auto latest = co_await resolve(old);
     if (!latest || latest->number <= old.shardEpoch) co_return std::nullopt;
-    if ((co_await terms.start(old.shard, latest->number)) != Start::OPEN) co_return std::nullopt;
     auto next = termLocator(*latest);
     if (!(co_await hooks.present(next))) co_return std::nullopt;
     if (!(co_await terms.active(old.shard))) co_return std::nullopt;

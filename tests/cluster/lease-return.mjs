@@ -6,10 +6,12 @@
 // paused: it alone returns in place, after a successor took the shard over.
 // On a single node the owner's term has no partners. With `webSocket` a
 // client holds a hibernating WebSocket to the object across the pause.
+import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { ownership, transition } from './ownership-chain.mjs';
 
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 
@@ -133,4 +135,12 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
   await readAll('read the new write', after);
   const view = await cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token });
   console.log(`  owner before ${JSON.stringify(owners[0])}, after ${JSON.stringify(view.owners)}`);
+  const { chain } = await ownership(cluster, view.namespaceId, owners[0].shard);
+  const solo = cluster.nodes.length === 1;
+  const { old, end } = transition(chain, owners[0], solo ? 'continued' : 'taken');
+  assert.equal(old.partners.length === 0, solo);
+  if (pause === 'storage') {
+    assert.equal(end.nodeId, old.nodeId);
+    assert.ok(BigInt(end.nodeEpoch) > BigInt(old.nodeEpoch));
+  }
 }

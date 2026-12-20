@@ -66,7 +66,7 @@ Manifest base() {
 // Fixed examples, independent of the encoder's field lists.
 void fixtures() {
   const std::string revision =
-      R"({"format":1,"tenantId":"org","revision":"1","writer":"aaaaaaaaaaaaaaaa",)"
+      R"({"format":2,"tenantId":"org","revision":"1","writer":"aaaaaaaaaaaaaaaa",)"
       R"("computation":"120000000000000000000000000000ab",)"
       R"("createdAtUnixMs":"10","updatedAtUnixMs":"15","status":"active","note":null,)"
       R"("quotas":{"workers":"100","versionsPerWorker":"50","packageBytes":"167772160",)"
@@ -88,13 +88,13 @@ void fixtures() {
 
   auto leaf = module("org", "");
   const std::string directory =
-      R"({"format":1,"directory":{"modules":[{"bytes":0,"name":"index.js",)"
+      R"({"format":2,"directory":{"modules":[{"bytes":0,"name":"index.js",)"
       R"("sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","type":"esm"}]}})";
   auto dir = package("org", {{{"index.js", "esm", leaf.key.hash, 0}}});
   check(dir.bytes == directory && readDirectory(dir).modules.at(0).name == "index.js", "package fixture");
 
   const auto definitionFixture =
-      R"({"format":1,"workerId":"org/site","versionId":"v1","compatibilityDate":"2025-01-01",)"
+      R"({"format":2,"workerId":"org/site","versionId":"v1","compatibilityDate":"2025-01-01",)"
       R"("compatibilityFlags":[],"mainModule":"index.js","package":")" + sha256Hex(directory) +
       R"(","bindings":[],"variables":[],"assets":false,"assetsNotFoundHandling":"",)"
       R"("assetsRunWorkerFirst":false,"assetsRunWorkerFirstRules":[],"secrets":[],"durableObjects":[],)"
@@ -144,8 +144,8 @@ void identities() {
     auto bytes = replace(first, from, to);
     refuses([&] { decodeManifest(bytes, "org", 1); }, "malformed revision accepted");
   };
-  bad("\"format\":1", "\"format\":8");
-  bad("\"format\":1", "\"format\":1,\"format\":1");
+  bad("\"format\":2", "\"format\":8");
+  bad("\"format\":2", "\"format\":2,\"format\":2");
   bad("\"revision\":\"1\"", "\"revision\":1");
   bad("\"revision\":\"1\"", "\"revision\":\"01\"");
   bad("\"computation\":\"12", "\"computation\":\"x");
@@ -328,11 +328,11 @@ void tokensAndRepeats() {
     auto changed = replace(bytes, from, to);
     refuses([&] { decodeManifest(changed, "org", 1); }, why);
   };
-  for (auto one: {"1.0", "1e0", "10e-1", "0.1E+1"}) {
-    check(read(R"("format":1,)", std::string(R"("format":)") + one + ',') == m, "format 1 in another spelling");
+  for (auto one: {"2.0", "2e0", "20e-1", "0.2E+1"}) {
+    check(read(R"("format":2,)", std::string(R"("format":)") + one + ',') == m, "format 2 in another spelling");
   }
-  for (auto other: {"1.00000000000000001", "0.99999999999999999", "1.", "-1"}) {
-    refused(R"("format":1,)", std::string(R"("format":)") + other + ',', "read another format as 1");
+  for (auto other: {"2.00000000000000001", "1.99999999999999999", "2.", "-1"}) {
+    refused(R"("format":2,)", std::string(R"("format":)") + other + ',', "read another format as 2");
   }
   check(read(R"("shards":1024)", R"("shards":1.024e3)") == m && read(R"("database":0)", R"("database":-0)") == m &&
       read(R"("d1Queries":4294967295)", R"("d1Queries":4.294967295e9)") == m, "32-bit field in another spelling");
@@ -779,7 +779,7 @@ void content() {
   v.subrequestLimit = 11;
   auto def = definition("org", "site", v);
   const auto expected =
-      R"({"format":1,"workerId":"org/site","versionId":"v","compatibilityDate":"2025-01-01",)"
+      R"({"format":2,"workerId":"org/site","versionId":"v","compatibilityDate":"2025-01-01",)"
       R"("compatibilityFlags":["global_fetch_strictly_public","nodejs_compat"],"mainModule":"main.js",)"
       R"("package":")" + dir.key.hash + R"(","bindings":[)"
       R"({"name":"ASSETS","workerId":"","entrypoint":"","assets":true},)"
@@ -863,18 +863,18 @@ void content() {
       check(!verifyContent(obj), "ignored unknown or repeated unknown hashed field");
     }
   }
-  for (auto [obj, field]: {std::pair{def, "\"workerId\":\"org/site\","}, {dir, "\"format\":1,"}}) {
+  for (auto [obj, field]: {std::pair{def, "\"workerId\":\"org/site\","}, {dir, "\"format\":2,"}}) {
     obj.bytes.insert(1, field);
     obj.key.hash = sha256Hex(obj.bytes);
     check(!verifyContent(obj), "repeated defined hashed field");
   }
   for (auto obj: {def, dir}) {
-    obj.bytes = replace(obj.bytes, "\"format\":1", "\"format\":1.00000000000000001");
+    obj.bytes = replace(obj.bytes, "\"format\":2", "\"format\":2.00000000000000001");
     obj.key.hash = sha256Hex(obj.bytes);
     check(!verifyContent(obj), "rounded hashed format");
   }
   for (auto obj: {def, dir}) {
-    obj.bytes = replace(obj.bytes, "\"format\":1", "\"format\":2");
+    obj.bytes = replace(obj.bytes, "\"format\":2", "\"format\":1");
     obj.key.hash = sha256Hex(obj.bytes);
     check(!verifyContent(obj), "unknown hashed format");
   }
@@ -1037,10 +1037,10 @@ void publication() {
   auto initial = package("org", contents);
   contents.assets.push_back({"/index", asset.key.hash, "text/plain", asset.bytes.size()});
   auto late = package("org", contents);
-  // A retained directory can use another numeric spelling of format 1.
-  late.bytes = replace(late.bytes, R"("format":1)", R"("format":1.0)");
+  // A retained directory can use another numeric spelling of format 2.
+  late.bytes = replace(late.bytes, R"("format":2)", R"("format":2.0)");
   late.key.hash = sha256Hex(late.bytes);
-  check(verifyContent(late), "rejected numeric directory format 1.0");
+  check(verifyContent(late), "rejected numeric directory format 2.0");
   VersionDefinition v;
   v.versionId = "first";
   v.mainModule = "main.js";

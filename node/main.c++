@@ -4772,9 +4772,9 @@ private:
                 << "\",\"objectId\":\"" << jsonEscape(durable->objectId) << "\",\"className\":\""
                 << jsonEscape(className) << "\",\"definition\":\"" << jsonEscape(root->fingerprint)
                 << "\",\"invocationId\":\"" << jsonEscape(invocationId) << "\",\"generation\":\"" << process.generation
-                << "\",\"dataEpoch\":\"" << durable->dataEpoch << "\",\"shardEpoch\":\"" << durable->shardEpoch
-                << "\",\"openId\":\"1\",\"uniqueKey\":\"" << storage.uniqueKey << "\",\"storageId\":\"" << storage.storageId
-                << "\",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0)
+                << "\",";
+          storage.writeHomeFields(route, durable->shardEpoch);
+          route << ",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0)
                 << "\",\"expiresMonotonicNs\":\""
                 << uint64_t(expiresAtMonotonicMs * 1000000) << "\"}}";
           encoded.pop_back();
@@ -5457,8 +5457,8 @@ public:
   bool managedAuthority(uint64_t nodeEpoch, rpc::ThreadedSocketAuthority::Reader authority,
       bool closeReply = false) const {
     return managed && (!closing || (closeReply && syntheticClose != SyntheticClose::NONE)) &&
-        authority.getDataEpoch() == durableObject.dataEpoch &&
-        managed->authorized({nodeEpoch, authority.getShardEpoch()},
+        authority.getDataEpoch() == durableObject.dataEpoch && authority.getShardEpoch() == durableObject.dataEpoch &&
+        managed->authorized({nodeEpoch, durableObject.shardEpoch},
             {authority.getInvocationId().cStr(), authority.getGeneration()});
   }
   bool matchesDurableDefinition(const DurableTarget& target, std::string_view definition) const override {
@@ -5761,7 +5761,7 @@ public:
   bool configureManaged(uint64_t nodeEpoch, rpc::ThreadedSocketAuthority::Reader authority,
       std::optional<std::pair<std::string, std::string>> response) {
     if (!managedAuthority(nodeEpoch, authority)) return false;
-    const auto configured = managed->configure({nodeEpoch, authority.getShardEpoch()},
+    const auto configured = managed->configure({nodeEpoch, durableObject.shardEpoch},
         {authority.getInvocationId().cStr(), authority.getGeneration()}, std::move(response));
     if (configured && attached.fulfiller->isWaiting()) {
       // The HTTP-over-Cap'n-Proto response still owns one end of the unused
@@ -9658,7 +9658,7 @@ public:
   kj::Promise<std::optional<SocketOpen>> authorizeSocketOpen(rpc::ThreadedSocketOpen::Reader open) {
     const std::string ns = open.getNamespaceId().cStr();
     const std::string id = open.getObjectId().cStr();
-    const auto shardEpoch = open.getShardEpoch();
+    const auto homeEpoch = open.getShardEpoch();
     std::optional<coworkerd::catalog::NamespaceOwner> selected;
     if (namespaces) {
       auto lookup = co_await namespaces->resolve(ns);
@@ -9670,7 +9670,8 @@ public:
       const auto owner = selected ? std::optional{selected->deployment()} : server.namespaceOwner(ns);
       if (!owner || !owner->active() || owner->isDatabase()) return std::nullopt;
       const auto shard = coworkerd::durableShardOf(id, owner->shards);
-      if (shards.heldShardEpoch(ns, shard) != shardEpoch) return std::nullopt;
+      const auto shardEpoch = shards.heldHomeTerm(ns, shard, open.getDataEpoch(), homeEpoch);
+      if (!shardEpoch) return std::nullopt;
       if (selected && !namespaces->alarm(*selected, {ns, shard}, {coworkerd::data::WRITE_GENERATION, shardEpoch},
           {ns, id}, owner->tenant)) return std::nullopt;
       return coworkerd::DurableLog::ObjectIdentity{ns, id, owner->tenant, open.getDataEpoch(), shardEpoch, shard};
@@ -9679,7 +9680,8 @@ public:
     if (!object) co_return std::nullopt;
     auto authority = co_await logPort.authorizeSocketOpen(*object, open.getGeneration(), open.getWalOpenId());
     // The shard or the selected view can have left in the meantime.
-    if (!authority || !held()) co_return std::nullopt;
+    auto current = held();
+    if (!authority || !current || current->shardEpoch != object->shardEpoch) co_return std::nullopt;
     co_return SocketOpen{std::move(*object), std::move(*authority)};
   }
 

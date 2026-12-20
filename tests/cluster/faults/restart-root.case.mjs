@@ -122,7 +122,7 @@ async function capture(cluster, root, term) {
 // These are observations after a refusal. An empty waiting list can follow
 // a completed handoff. Keep the original 503 even if a diagnostic fails.
 export async function afterRefusal(cluster, { node, namespaceId, shard, scope }, trace) {
-  const terms = 'do/' + namespaceId + '/shards/' + shard + '/epochs/';
+  const terms = 'do/' + namespaceId + '/shards/' + shard + '/terms/';
   const [owner, bucket] = await Promise.all([
     cluster.state(node).then(({ membership, durableLog }) => ({
       instance: membership.instance, epoch: membership.epoch,
@@ -156,10 +156,10 @@ export function checkUnopened(response, { owner, bucket }, root, current) {
   assert.equal(wait.missingPartners.length, 2 - wait.receivedAnswers);
   assert.equal(new Set(wait.missingPartners).size, wait.missingPartners.length);
   assert.ok(!wait.missingPartners.includes(root.node));
-  const prefix = 'do/' + root.namespaceId + '/shards/' + root.shard + '/epochs/';
+  const prefix = 'do/' + root.namespaceId + '/shards/' + root.shard + '/terms/';
   const created = bucket.filter(e => e.key.startsWith(prefix) && e.method === 'PUT' && e.status === 200);
-  assert.deepEqual(created.map(e => [e.node, e.key]), [[root.node, prefix + '0000000000000002']]);
-  assert.ok(!bucket.some(e => e.method === 'GET' && e.key.startsWith(root.scope)), 'read before OPEN');
+  assert.deepEqual(created.map(e => [e.node, e.key]), [[root.node, prefix + '00000001.end']]);
+  assert.ok(!bucket.some(e => e.method === 'GET' && e.key.startsWith(root.scope)), 'T1: read before term 2');
 }
 
 // Discovery can dial before a partner sees the returning epoch. Inbound

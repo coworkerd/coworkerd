@@ -20,9 +20,9 @@ const Shard shard{std::string(64, 'a'), 0};
 const Database db{{shard.namespaceId, std::string(64, 'b')}, 0};
 const Member self{"departing", 2};
 const state::NodeRegistration registration{self.nodeId, "current", self.nodeEpoch};
-const TermRecord open{shard, 1, self, registration.instance, std::string(32, 'a'), "initial", 1, {}, 0, {}, 0};
-const auto termKey = key(EpochKey{shard, open.number, EpochKey::TERM});
-const auto releaseKey = key(EpochKey{shard, open.number, EpochKey::RELEASED});
+const TermRecord open{shard, 1, self, registration.instance, std::string(32, 'a'), {}, 0};
+const auto termKey = key(TermKey{shard, open.number, TermKey::TERM});
+const auto releaseKey = key(TermKey{shard, open.number, TermKey::END});
 const auto retirementKey = state::key(state::RetiredNodeKey{self.nodeId});
 const auto logKey = key(FileKey{db, {File::SMALL_LOG, 1, 1, {WRITE_GENERATION, open.number}}});
 const auto hintKey = key(AlarmHint{shard, db.object.objectId, {WRITE_GENERATION, open.number}, 1, 0});
@@ -50,7 +50,6 @@ struct Bucket final: kj::HttpService {
   kj::HttpHeaderTable headers;
   std::map<std::string, std::string> files{
     {termKey, encodeTerm(open, FORMAT)},
-    {key(EpochKey{shard, open.number, EpochKey::START}), encodeStart(Start::OPEN, FORMAT)}
   };
   std::vector<std::string> puts;
   bool loseRelease = false, hideReleaseRead = false;
@@ -66,7 +65,7 @@ struct Bucket final: kj::HttpService {
     };
     if (path.find("list-type=2") != path.npos) {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
-      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId) : epochsPrefix(shard);
+      auto prefix = path.find("members%2F") != path.npos ? state::memberPrefix(self.nodeId) : termsPrefix(shard);
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (const auto& [name, bytes]: files) {
         if (!name.starts_with(prefix)) continue;
@@ -112,7 +111,9 @@ struct Bucket final: kj::HttpService {
 struct Directory final: state::NodeDirectory {
   state::NodeRegistration newestRegistration = registration;
   std::optional<std::string> boundNodeId() const override { return self.nodeId; }
-  bool recorded(const state::NodeRegistration& value) const override { return value == registration; }
+  bool recorded(const state::NodeRegistration& value) const override {
+    return value == registration || value == state::NodeRegistration{self.nodeId, registration.instance, 1};
+  }
   kj::Promise<std::optional<state::NodeRegistration>> newest(std::string id) override {
     KJ_REQUIRE(id == self.nodeId);
     return std::optional{newestRegistration};
@@ -146,6 +147,8 @@ struct Fixture {
   DepartureAuthority authority{directory, *retirement, registration, view, [] { return true; }, [this] { ++stops; }};
   bool ownersStopped = false, partnerClosed = false, partnerSettled = false, inventoryTaken = false;
   bool partnerDrained = false, confirmedStopped = false;
+  unsigned discarded = 0;
+  std::optional<TermRecord> dispatched;
   bool includeOwned = true, includeRetained = false, publish = true;
   kj::Promise<void> publicationGate{kj::READY_NOW};
   kj::Own<kj::PromiseFulfiller<void>> entered;
@@ -208,7 +211,16 @@ struct Fixture {
       .notify = [](Member, std::optional<uint64_t>) -> kj::Promise<void> { KJ_UNREACHABLE; },
       .terms = [this](const Shard& scope) -> std::unique_ptr<TermStore> {
         TermChecks checks{};
+        checks.dispatched = [this](const TermRecord& term) { return dispatched == term; };
         checks.live = [this] { return authority.live(); };
+        checks.grant = [](TermChecks::Attempt attempt) { return attempt(); };
+        checks.retired = [](std::string) -> kj::Promise<bool> { return false; };
+        checks.fenced = [](const TermRecord&) { return false; };
+        checks.receipt = [this](const TermRecord& term, bool install) -> kj::Promise<void> {
+          KJ_REQUIRE(!install && term == open && bucket.files.contains(termKey));
+          ++discarded;
+          return kj::READY_NOW;
+        };
         checks.marker = [] { return kj::Promise<void>(kj::READY_NOW); };
         checks.active = [] { return kj::Promise<bool>(true); };
         return std::make_unique<BucketTerms<ObjectStore, TermCodecs>>(objects, TermCodecs{FORMAT}, scope, self,
@@ -259,7 +271,7 @@ void publication() {
   f.publicationGate = kj::READY_NOW;
   f.bucket.loseRelease = true;
   NodeDeparture resumed(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
-  f.rejection(resumed.run(plan()), "unconfirmed departure release");
+  f.rejection(resumed.run(plan()), "unresolved end dispatch");
   KJ_REQUIRE(local.state().pendingLiveUploads.size() == 1 && !local.state().retirementDispatched &&
       f.bucket.files.contains(releaseKey), "uncertain release lost its durable obligation");
   f.wait(resumed.run(plan()));
@@ -276,12 +288,121 @@ void publication() {
 TermRecord successor() {
   auto next = open;
   ++next.number;
-  next.previousOwner = open.owner;
-  next.previousTerm = open.number;
   next.owner = {"successor", 1};
   next.instance = "successor";
   next.nonce = std::string(32, 'b');
   return next;
+}
+
+// R2. A crash can leave a synced state-0 receipt with no request,
+// a winning PUT, or a competing winner. No database has been opened.
+void proposedDeparture() {
+  enum Outcome { ABSENT, OWN, OTHER };
+  for (auto result: {ABSENT, OWN, OTHER}) {
+    Fixture f;
+    if (result == ABSENT) f.bucket.files.clear();
+    if (result == OTHER) {
+      auto rival = successor();
+      rival.number = open.number;
+      f.bucket.files[termKey] = encodeTerm(rival, FORMAT);
+    }
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    auto work = f.work();
+    work.settleAndFreeze = [&]() -> kj::Promise<DepartureWork::Inventory> {
+      KJ_REQUIRE(f.ownersStopped && f.partnerClosed && f.partnerSettled);
+      f.inventoryTaken = true;
+      co_return DepartureWork::Inventory{{}, {}, {{open, true}}};
+    };
+    work.handover = [](TermRecord term) -> kj::Promise<Handover> {
+      KJ_REQUIRE(term == open);
+      return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{Handover::Page{0, {}}};
+      }, {}, {}};
+    };
+    work.hints = {};
+    work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+      return kj::Promise<void>(kj::READY_NOW);
+    };
+    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+    f.wait(io.run(plan()));
+    auto& files = f.bucket.files;
+    auto& puts = f.bucket.puts;
+    KJ_REQUIRE(f.discarded == 1 && files.contains(retirementKey));
+    KJ_REQUIRE(std::ranges::count(puts, termKey) == (result == ABSENT ? 1 : 0));
+    if (result == OTHER) {
+      KJ_REQUIRE(!files.contains(releaseKey), "released another owner's term");
+    } else {
+      KJ_REQUIRE(files.at(termKey) == encodeTerm(open, FORMAT));
+      KJ_REQUIRE(files.at(releaseKey) == encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT));
+      KJ_REQUIRE(std::ranges::find(puts, releaseKey) < std::ranges::find(puts, retirementKey));
+    }
+  }
+}
+
+// The route or partner monitor can be gone before the conditional PUT
+// returns. The bucket and the real departure reader decide who won.
+void dispatchedDeparture() {
+  enum Outcome { FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND };
+  for (auto result: {FIRST, CONTINUATION, LATE, RIVAL, PRIOR, EXPIRED, UNBOUND}) {
+    Fixture f;
+    auto sent = open;
+    sent.partners = {"peer"};
+    sent.confirmations = 1;
+    const bool changing = result == CONTINUATION || result == LATE;
+    if (changing) {
+      f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+      ++sent.number;
+      sent.nonce.assign(32, 'd');
+    } else {
+      f.bucket.files.clear();
+    }
+    if (result == PRIOR || result == EXPIRED) sent.owner.nodeEpoch = 1;
+    auto name = key(TermKey{shard, sent.number, TermKey::TERM});
+    auto end = key(TermKey{shard, sent.number, TermKey::END});
+    if (result == PRIOR || result == CONTINUATION) f.bucket.files[name] = encodeTerm(sent, FORMAT);
+    if (result == RIVAL) {
+      auto rival = sent;
+      rival.owner = {"other", 1};
+      f.bucket.files[name] = encodeTerm(rival, FORMAT);
+    }
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    if (result != UNBOUND) f.dispatched = sent;
+    auto work = f.work(false);
+    work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+      KJ_REQUIRE(f.ownersStopped);
+      DepartureInventory inventory;
+      if (changing) inventory.owned.push_back(open);
+      inventory.partnered.push_back(sent);
+      co_return inventory;
+    };
+    work.stopConfirming = [&](const TermRecord& term) { KJ_REQUIRE(term == open || term == sent); };
+    work.handover = [&](TermRecord term) -> kj::Promise<Handover> {
+      KJ_REQUIRE(term == open || (term == sent && term.owner == self));
+      return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{Handover::Page{0, {}}};
+      }, {}, {}};
+    };
+    work.hints = {};
+    work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+      return kj::Promise<void>(kj::READY_NOW);
+    };
+    NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+    auto run = io.run({self, StopReason::MAINTENANCE, {}, {}, {}});
+    if (result == UNBOUND) f.rejection(kj::mv(run), "unbound term replay");
+    else f.wait(kj::mv(run));
+    KJ_REQUIRE(std::ranges::count(f.bucket.puts, name) == (result == FIRST || result == LATE ? 1 : 0));
+    if (result == RIVAL || result == EXPIRED || result == UNBOUND) {
+      KJ_REQUIRE(!f.bucket.files.contains(end));
+    } else {
+      KJ_REQUIRE(f.bucket.files.at(name) == encodeTerm(sent, FORMAT) &&
+          f.bucket.files.at(end) == encodeEnd({shard, sent.number, self,
+              result == PRIOR ? EndMark::TAKEN : EndMark::RELEASED}, FORMAT));
+    }
+  }
 }
 
 void retainedInventory() {
@@ -289,7 +410,8 @@ void retainedInventory() {
   f.includeOwned = false;
   f.includeRetained = true;
   auto next = successor();
-  f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+  f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+  f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
@@ -299,9 +421,54 @@ void retainedInventory() {
   auto log = std::ranges::find(puts, logKey);
   auto release = std::ranges::find(puts, releaseKey);
   auto retired = std::ranges::find(puts, retirementKey);
-  KJ_REQUIRE(log < release && release < retired && retired != puts.end() &&
-      !f.bucket.files.contains(key(EpochKey{shard, next.number, EpochKey::RELEASED})),
+  KJ_REQUIRE(log < retired && retired != puts.end() && release == puts.end() &&
+      !f.bucket.files.contains(key(TermKey{shard, next.number, TermKey::END})),
       "retained suffix missed or released the successor");
+}
+
+// The returning owner opened one database in the new term and settled
+// its excluded suffix. Its sibling still owes a log and has no new handle.
+void selectedDeparture() {
+  Fixture f;
+  f.includeOwned = false;
+  f.includeRetained = true;
+  // The prior registration lost a partnered term. A continued end
+  // would already prove publication of the entire predecessor.
+  auto prior = open;
+  prior.owner.nodeEpoch = 1;
+  prior.partners = {"peer"};
+  prior.confirmations = 1;
+  f.bucket.files[termKey] = encodeTerm(prior, FORMAT);
+  auto next = successor();
+  next.owner = open.owner;
+  next.instance = open.instance;
+  f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::TAKEN}, FORMAT));
+  f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  const Database excluded{{shard.namespaceId, std::string(64, 'c')}, 0};
+  unsigned reads = 0;
+  auto work = f.work();
+  work.stopConfirming = [&](const TermRecord& term) { KJ_REQUIRE(term == prior); };
+  work.handover = [&](TermRecord previous) -> kj::Promise<Handover> {
+    KJ_REQUIRE(previous == prior);
+    return Handover{1, [&](TermRecord, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+      KJ_REQUIRE(offset < 2);
+      return std::optional{Handover::Page{2, {{offset ? db : excluded,
+          {WRITE_GENERATION, open.number}, 1}}}};
+    }, [&](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
+      ++reads;
+      if (database == excluded)
+        return OwnerEvidence{database, epoch, true, 1, 0, 1, DeletionBasis::SUPERSEDED};
+      KJ_REQUIRE(database == db);
+      return OwnerEvidence{db, epoch, true, 1, uint64_t(f.bucket.files.contains(logKey))};
+    }, {}};
+  };
+  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, std::move(work));
+  f.wait(io.run(plan()));
+  KJ_REQUIRE(reads == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(retirementKey) &&
+      std::ranges::count(f.bucket.puts, releaseKey) == 0, "departure skipped a sibling or released a superseded term");
 }
 
 enum class Fence { TERM, EPOCH, RELEASE };
@@ -325,14 +492,14 @@ void writerFence(Fence fence) {
   std::string_view failure;
   if (fence == Fence::TERM) {
     auto next = successor();
-    f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
-    f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::START}), encodeStart(Start::OPEN, FORMAT));
+    f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+    f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
     failure = "departure writer replaced";
   } else if (fence == Fence::EPOCH) {
     ++f.directory.newestRegistration.epoch;
     failure = "departure registration replaced";
   } else {
-    f.bucket.files.emplace(releaseKey, encodeRelease({shard, open.number, self}, FORMAT));
+    f.bucket.files.emplace(releaseKey, encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT));
     failure = "closed departure publication";
   }
   publish.fulfiller->fulfill();
@@ -351,7 +518,7 @@ void writerFence(Fence fence) {
     f.publicationGate = kj::READY_NOW;
     f.wait(io.run(plan(), f.authority, f.work()));
     KJ_REQUIRE(f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
-        !f.bucket.files.contains(key(EpochKey{shard, successor().number, EpochKey::RELEASED})) &&
+        !f.bucket.files.contains(key(TermKey{shard, successor().number, TermKey::END})) &&
         local.state().pendingLiveUploads.empty() && f.bucket.files.contains(retirementKey),
         "superseded OPEN lost its retained upload or release");
   }
@@ -390,18 +557,18 @@ void maintenanceReplacement() {
     KJ_REQUIRE(f.ownersStopped);
     if (++scans == 1) {
       KJ_REQUIRE(!session.superseded(open));
-      f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
-      // A successor waiting for our release has no START yet.
+      f.bucket.files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+      f.bucket.files.emplace(key(TermKey{shard, next.number, TermKey::TERM}), encodeTerm(next, FORMAT));
       co_await session.authorizePublication(open);
       KJ_FAIL_REQUIRE("displaced live writer authorized");
     }
     KJ_REQUIRE(scans == 2 && session.superseded(open) && !f.bucket.files.contains(logKey) &&
-        !f.bucket.files.contains(releaseKey), "maintenance reused stale writer or inventory");
+        std::ranges::count(f.bucket.puts, releaseKey) == 0, "maintenance reused stale writer or inventory");
     co_return co_await inventory();
   };
   f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
   KJ_REQUIRE(scans == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
-      !f.bucket.files.contains(key(EpochKey{shard, next.number, EpochKey::RELEASED})) &&
+      !f.bucket.files.contains(key(TermKey{shard, next.number, TermKey::END})) &&
       !f.bucket.files.contains(retirementKey), "maintenance lost the old sole holder");
 }
 
@@ -477,12 +644,10 @@ void inventory() {
 void roster() {
   Scratch scratch;
   auto directory = kj::newDiskDirectory(scratch.duplicate());
-  auto name = termKey;
-  std::ranges::replace(name, '/', '-');
-  name += ".holder";
+  auto name = receiptName(open.shard, open.number);
   auto bytes = "0" + encodeTerm(open, FORMAT);
   directory->openFile(kj::Path({name.c_str()}), kj::WriteMode::CREATE)->writeAll(kj::str(bytes.c_str()));
-  KJ_REQUIRE(readDepartureRosters(*directory, FORMAT) == std::vector<TermRecord>{open});
+  KJ_REQUIRE(readDepartureRosters(*directory, FORMAT) == (std::vector<OwnerReceipt>{{open, true}}));
   directory->remove(kj::Path({name.c_str()}));
   directory->openFile(kj::Path({"unrelated.holder"}), kj::WriteMode::CREATE)->writeAll(kj::str(bytes.c_str()));
   auto result = kj::runCatchingExceptions([&] { (void)readDepartureRosters(*directory, FORMAT); });
@@ -495,9 +660,12 @@ int main(int argc, char** argv) try {
   KJ_REQUIRE(argc == 2);
   std::string_view selected = argv[1];
   if (selected == "publication") publication();
+  else if (selected == "dispatched") dispatchedDeparture();
+  else if (selected == "proposed") proposedDeparture();
   else if (selected == "maintenance") maintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
+  else if (selected == "selected-suffix") selectedDeparture();
   else if (selected == "retained-inventory") retainedInventory();
   else if (selected == "self-retirement") selfRetirement();
   else if (selected == "writer-replaced") writerFence(Fence::TERM);

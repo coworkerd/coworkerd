@@ -25,8 +25,7 @@ const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 7};
 const FacetName binding{2, "child"};
 const Shard shard{db.object.namespaceId, shardOf(db.object.objectId, 4)};
 const Term term{WRITE_GENERATION, 3};
-const TermRecord record{shard, term.number, {"owner", 3}, "instance", std::string(32, 'e'),
-    "first", 1, Member{"old", 1}, 2, {}, 0};
+const TermRecord record{shard, term.number, {"owner", 3}, "instance", std::string(32, 'e'), {}, 0};
 const File cut{File::CUT, 1, 1, term};
 const FileKey one{db, {File::SMALL_LOG, 1, 1, term}}, two{db, {File::SMALL_LOG, 2, 2, term}};
 

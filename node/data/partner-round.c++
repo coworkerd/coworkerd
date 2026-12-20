@@ -27,7 +27,6 @@ kj::Promise<PartnerPage> requestFinishPage(FinishPeer& peer, const std::string& 
   sender.setDestinationEpoch(peer.identity.epoch);
   auto request = call.initRequest();
   setTerm(request.initPrevious(), successor.shard, previous);
-  setTerm(request.initSuccessor(), successor.shard, {WRITE_GENERATION, successor.number});
   request.setCursor(kj::arrayPtr(cursor.data(), cursor.size()).asBytes());
 
   auto response = co_await call.send();

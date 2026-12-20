@@ -16,6 +16,11 @@ services:
         read_only: true
         bind: {create_host_path: false}
       - type: bind
+        source: ../tests/cluster/faults/ownership-relay.mjs
+        target: /ownership-relay.mjs
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
         source: ../tests/cluster/storage
         target: /storage
         read_only: true

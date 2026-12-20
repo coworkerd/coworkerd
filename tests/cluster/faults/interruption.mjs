@@ -77,13 +77,22 @@ function epoch(value) {
 
 function owner(term) {
   assert.ok(Number.isSafeInteger(term.shard) && term.shard >= 0 && term.namespaceId);
-  assert.ok(term.nodeId && term.instance && term.start === 'open', 'need an open term');
+  assert.ok(term.nodeId && term.instance && term.type === 'term', 'need an open term');
   epoch(term.epoch);
   assert.ok(Array.isArray(term.partners) && !term.partners.includes(term.nodeId));
 }
 
-// Events are scoped to the measured shard by the fixture. Only a verified
-// OPEN winner can end the wait. A successful create of a term cannot.
+function checkReturn(events, before, winner) {
+  const mark = events.find(e => e.type === 'end' && e.epoch === before.epoch);
+  assert.equal(mark?.kind, 'taken', 'missing return end');
+  assert.equal(mark.nodeId, before.nodeId, 'another node took the term');
+  assert.equal(mark.nodeId, winner.nodeId, 'different returning owner');
+  assert.equal(mark.nodeEpoch, winner.nodeEpoch, 'different returning epoch');
+  assert.equal(epoch(winner.epoch), epoch(before.epoch) + 1n, 'intervening term');
+  interval(mark.at, winner.at);
+}
+
+// The observer emits a term event only for the conditional winner.
 export function transition({ mode, before, stop, until, events }) {
   owner(before);
   interval(time(stop), time(until));
@@ -95,11 +104,12 @@ export function transition({ mode, before, stop, until, events }) {
   const find = name => ordered.find(event => event.type === name);
   const previous = type => ordered.find(e => e.type === type &&
     e.nodeId === before.nodeId && e.epoch === before.epoch)?.at ?? null;
-  const release = previous('release');
+  const release = ordered.find(e => e.type === 'end' && e.kind === 'released' &&
+    e.nodeId === before.nodeId && e.epoch === before.epoch)?.at ?? null;
   const lost = previous('membership-lost');
   const exit = previous('exit');
   const launch = find('launch')?.at;
-  const opened = ordered.filter(e => e.type === 'open' && epoch(e.epoch) > epoch(before.epoch));
+  const opened = ordered.filter(e => e.type === 'term' && epoch(e.epoch) > epoch(before.epoch));
   const winner = opened[0];
   const ready = winner?.at ?? null;
   if (mode === 'return') {
@@ -118,7 +128,8 @@ export function transition({ mode, before, stop, until, events }) {
       assert.equal(winner.nodeId, process.nodeId, 'different returning owner');
       assert.equal(winner.nodeEpoch, process.nodeEpoch);
       assert.equal(winner.instance, process.instance);
-      assert.equal(winner.reason, 'restart');
+      assert.equal(winner.priorEnd, 'taken');
+      checkReturn(events, before, winner);
       interval(launch, ready);
     }
   } else if (winner) {
@@ -141,7 +152,7 @@ export function transition({ mode, before, stop, until, events }) {
         interval(exit, lost);
         // Bucket membership can exclude the old owner before every
         // survivor's periodic membership listing has caught up.
-        if (winner.reason !== 'timeout') interval(lost, ready);
+        if (winner.priorEnd !== 'taken') interval(lost, ready);
       }
     }
   }
@@ -225,18 +236,19 @@ function transferTime(reads) {
 }
 
 // A live daemon exposes the waiting snapshot, not timestamps for private
-// peer RPCs. Keep the entire term-to-OPEN envelope distinct from those RPCs.
+// peer RPCs. Keep the entire end-to-term envelope distinct from those RPCs.
 // Likewise the first observed use includes the client response trip.
 export function liveOpening({ events, probes, before, stop, mode }, ready) {
-  const winner = events.find(e => e.type === 'open' && e.at === ready);
+  const winner = events.find(e => e.type === 'term' && e.at === ready);
   if (!winner) return null;
-  const create = events.find(e => e.type === 'term' && e.epoch === winner.epoch);
-  assert.ok(create && create.nodeId === winner.nodeId && create.instance === winner.instance);
-  assert.equal(winner.reason, mode === 'return' ? 'restart' : mode === 'departure' ? 'released' : 'timeout');
-  assert.deepEqual(create.previous, { epoch: before.epoch, nodeId: before.nodeId, nodeEpoch: before.nodeEpoch });
+  const end = events.find(e => e.type === 'end' && e.epoch === before.epoch);
+  assert.equal(end?.kind, mode === 'departure' ? 'released' : 'taken', 'E1/E2: unexpected predecessor end');
+  assert.equal(winner.priorEnd, end.kind);
+  if (mode === 'return') checkReturn(events, before, winner);
+  assert.equal(epoch(winner.epoch), epoch(before.epoch) + 1n, 'I1: skipped successor');
   const waiting = events.filter(e => e.type === 'waiting' && e.candidateTerm === winner.epoch);
   const result = {
-    createToOpenMs: interval(create.at, ready), waiting,
+    endToTermMs: interval(end.at, ready), waiting,
     answerCountRequired: mode === 'departure' ? 0 : before.partners.length - before.confirmations + 1,
     firstUse: null,
   };

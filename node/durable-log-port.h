@@ -226,7 +226,8 @@ private:
   kj::Promise<void> settleFencedWriters(data::SessionStart, std::shared_ptr<const data::TermRecord>);
   kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
-  kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>);
+  kj::Promise<void> quiesceWriters(std::shared_ptr<const data::TermRecord>, std::string partner = {});
+  kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>, bool continuing = false);
   void forgetWriter(std::shared_ptr<const data::WriterOpening>);
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   friend struct DurableLogChannelTest;

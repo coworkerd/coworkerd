@@ -1,4 +1,5 @@
 // Manual Linux measurement of the registered shard routes.
+import { historyOf, readChains, termsPrefix } from './faults/ownership-chain.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -37,43 +38,24 @@ async function listen(cluster, controller) {
   };
 }
 
-// A create alone is insufficient. Join the conditional winner to its
-// matching start record, retaining the actual predecessor and partner set.
-export function history(rows, { namespaceId, shard }) {
-  const prefix = 'do/' + namespaceId + '/shards/' + shard + '/epochs/';
-  const terms = new Map(), events = [];
-  let previous;
-  for (const row of rows) {
-    if (row.method !== 'PUT' || row.status !== 200 || !row.key.startsWith(prefix)) continue;
-    const [number, suffix] = row.key.slice(prefix.length).split('.');
-    const epoch = BigInt('0x' + number).toString();
-    const record = JSON.parse(row.body);
-    const at = row.at;
-    const term = terms.get(epoch);
-    if (!suffix) {
-      assert.ok(!term && record.nodeId === row.node && record.epoch === epoch);
-      assert.equal(record.namespaceId, namespaceId);
-      assert.equal(record.shard, shard);
-      assert.deepEqual(record.previous, previous);
-      previous = { epoch, nodeId: row.node, nodeEpoch: record.nodeEpoch };
-      terms.set(epoch, record);
-      events.push({ ...record, type: 'term', at });
-    } else if (suffix === 'start') {
-      assert.equal(row.node, term.nodeId);
-      assert.ok(['open', 'void'].includes(record.start));
-      events.push({ ...term, ...record, type: record.start, at });
-    } else {
-      assert.equal(suffix, 'released');
-      for (const k of ['epoch', 'nodeId', 'nodeEpoch', 'namespaceId', 'shard']) assert.equal(record[k], term[k]);
-      assert.equal(row.node, term.nodeId);
-      events.push({ ...record, type: 'release', at });
-    }
-  }
-  return events;
+// I1 and E4 are checked on successful PUTs, before reducing them to
+// measurement events. The measurement uses decimal strings for counters.
+export function history(rows, root) {
+  const prefix = termsPrefix(root);
+  const puts = rows.filter(row => row.method === 'PUT' && row.status === 200 && row.key.startsWith(prefix));
+  if (!puts.length) return [];
+  const chain = historyOf(readChains(puts), root);
+  return puts.map(({ node, at }, index) => {
+    const i = Math.floor(index / 2);
+    const ending = index % 2 === 1;
+    const record = ending ? chain[i].end : chain[i].record;
+    assert.equal(node, record.nodeId, 'I1: wrong writer for ' + (i + 1));
+    return { ...record, type: ending ? 'end' : 'term', epoch: String(record.term), at,
+      priorEnd: !ending && i ? chain[i - 1].end.kind : undefined };
+  });
 }
 
-// Confirm the node installed the stored winner. An owner hint and a
-// successful proposal do not imply it is serving requests.
+// Confirm that the recorded winner actually installed the term.
 export function checkHolder(views, term) {
   const held = [];
   for (const [nodeId, { durableShards, membership }] of views) {
@@ -184,7 +166,8 @@ ${nodes === 2 ? `  node-3:
     const control = selectObject(space, cluster.nodes, [ingress], target.shard);
     const urls = { target: url(ingress, target), control: url(ingress, control) };
     const current = (object, node) => {
-      const open = history(rows(), object).findLast(e => e.type === 'open');
+      const open = history(rows(), object).at(-1);
+      assert.equal(open?.type, 'term', 'I1: expected a current term');
       assert.equal(open?.nodeId, node, 'unexpected OPEN for ' + object.name);
       return open;
     };
@@ -196,7 +179,7 @@ ${nodes === 2 ? `  node-3:
         await stopNode(cluster, from);
         await readSeed(url(to, target), seed.value);
         const next = current(target, to);
-        assert.ok(history(rows(), target).some(e => e.type === 'release' &&
+        assert.ok(history(rows(), target).some(e => e.type === 'end' && e.kind === 'released' &&
           e.nodeId === from && e.epoch === prior.epoch && e.at < next.at));
         await cluster.compose(['start', from]);
         await cluster.refreshUrl(from);
@@ -260,7 +243,7 @@ ${nodes === 2 ? `  node-3:
               }
             }
           }
-          if (detected && history(rows(), target).some(e => e.type === 'open' && e.at > before.at)) break;
+          if (detected && history(rows(), target).some(e => e.type === 'term' && e.at > before.at)) break;
           await delay(200, undefined, { signal });
         }
       },
@@ -271,15 +254,15 @@ ${nodes === 2 ? `  node-3:
         // before the analyser can append the sample.
         await writeFile(report + '.store.json', JSON.stringify(observed));
         const targetHistory = history(observed, target);
-        assert.equal(targetHistory.findLast(e => e.type === 'open' && e.at < stop).epoch, before.epoch);
+        assert.equal(targetHistory.findLast(e => e.type === 'term' && e.at < stop).epoch, before.epoch);
         events.push(...targetHistory.filter(e => e.at >= stop));
         const final = await views(cluster, monitoring);
         const controlHistory = history(observed, control);
-        checkHolder(final, controlHistory.findLast(e => e.type === 'open'));
-        const successor = events.find(e => e.type === 'open');
+        checkHolder(final, controlHistory.at(-1));
+        const successor = events.find(e => e.type === 'term');
         if (successor) {
           assert.equal(successor.nodeId, returning ? owner : ingress, 'unexpected successor history');
-          checkHolder(final, targetHistory.findLast(e => e.type === 'open'));
+          checkHolder(final, targetHistory.at(-1));
         }
         const traffic = observed.filter(e => e.key.startsWith(scope) && e.at >= stop);
         events.push(...traffic.filter(e => e.method === 'GET').map(e => ({ ...e, type: 'read' })));
@@ -290,7 +273,7 @@ ${nodes === 2 ? `  node-3:
           controlBytes: controlSeed.databaseBytes };
       },
       async prepareAudit(events) {
-        if (!returning && !events.some(e => e.type === 'open')) await cluster.compose(['start', owner]);
+        if (!returning && !events.some(e => e.type === 'term')) await cluster.compose(['start', owner]);
         return urls;
       },
       checkSeed: lane => readSeed(urls[lane], lane === 'target' ? seed.value : controlSeed.value),

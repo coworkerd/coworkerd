@@ -64,13 +64,12 @@ public:
   // A different eligible plan gets a fresh nonce.
   std::optional<Proposal> propose(std::string nonce, uint64_t now) const {
     auto& old = refresh.open;
-    if (!authorized() || old.number == UINT64_MAX) return {};
+    if (!authorized() || old.number >= UINT32_MAX) return {};
     auto view = sample();
     if (!includesOwner(view.members, old.owner)) return {};
     auto plan = selection(view);
     if (!plan) return {};
-    TermRecord next{old.shard, old.number + 1, old.owner, old.instance, std::move(nonce),
-        "partners", now, old.owner, old.number, std::move(plan->partners), plan->confirmations};
+    TermRecord next{old.shard, old.number + 1, old.owner, old.instance, std::move(nonce), std::move(plan->partners), plan->confirmations};
     (void)encodeTerm(next, format);  // Validate before a synchronous stop.
     // A fresh selection must check the latest term before it can drain.
     // NodePartners reuses its saved proposal on retry, preserving progress.
@@ -93,8 +92,7 @@ public:
     busy = true;
     KJ_DEFER(busy = false);
     const auto& old = refresh.open;
-    // A new store adapter has no matched-proposal cache. On retry pin the
-    // original bytes before asking it to create the missing start record.
+    // A new store adapter verifies the recorded winner before resuming.
     if (decision && (co_await store.latest(old.shard)) == proposal.next) {
       if (co_await store.createTerm(proposal.next, std::nullopt, {}) !=
           TermStore::Creation::MATCH) co_return PartnerSwitchResult{};
@@ -105,9 +103,6 @@ public:
       return authorized() && (decision || !store.fenced(old));
     };
     guards.locallyReleased = released;
-    guards.isTermOpen = [&store](Shard shard, uint64_t term) -> kj::Promise<bool> {
-      co_return (co_await store.start(shard, term)) == Start::OPEN;
-    };
     guards.expectedMembers = proposal.decision.members;
     // A pending commit can become covered during the last release read.
     // Sample again in the same turn that records a fresh fence.
@@ -139,8 +134,8 @@ private:
   void check(const Proposal& p) const {
     auto& old = refresh.open;
     (void)encodeTerm(p.next, format);
-    KJ_REQUIRE(p.next.shard == old.shard && p.next.previousTerm == old.number &&
-        p.next.previousOwner == old.owner && p.next.owner == old.owner && p.next.instance == old.instance &&
+    KJ_REQUIRE(p.next.shard == old.shard && p.next.number == old.number + 1 &&
+        p.next.owner == old.owner && p.next.instance == old.instance &&
         includesOwner(p.decision.members, old.owner), "unrelated partner switch");
   }
 
@@ -209,6 +204,8 @@ private:
       throw;
     }
     KJ_REQUIRE(authorized(), "owner lost during drain");
+  }
+  void openingSuccessor() override {
     if (progress) progress(PartnerBlocker::OPENING);
   }
 };

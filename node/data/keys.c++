@@ -1,5 +1,6 @@
 #include "keys.h"
 #include "state/keys.h"
+#include "state/term-chain.h"
 #include "support.h"
 
 #include <charconv>
@@ -99,7 +100,7 @@ uint32_t shardOf(View objectId, uint32_t shardCount) {
 std::string namespacePrefix(View ns) { return state::dataPrefix(ns); }
 std::string shardsPrefix(View ns) { return namespacePrefix(ns) + "shards/"; }
 std::string objectsPrefix(View ns) { return namespacePrefix(ns) + "objects/"; }
-std::string epochsPrefix(const Shard& shard) { return shardPrefix(shard) + "epochs/"; }
+std::string termsPrefix(const Shard& shard) { return shardPrefix(shard) + "terms/"; }
 std::string alarmsPrefix(const Shard& shard) { return shardPrefix(shard) + "alarms/"; }
 std::string alarmsPrefix(const Shard& shard, View objectId) {
   return alarmsPrefix(shard) + id(objectId) + '/';
@@ -137,18 +138,15 @@ std::string filePrefix(const Database& db, File::Kind kind) {
   return databasePrefix(db) + std::string(kindPrefix(kind));
 }
 
-std::string key(const EpochKey& epoch) {
-  require(epoch.number != 0);
-  auto base = epochsPrefix(epoch.shard) + std::format("{:016x}", epoch.number);
-  switch (epoch.kind) {
-    case EpochKey::TERM: return base;
-    case EpochKey::START: return base + ".start";
-    case EpochKey::RELEASED: return base + ".released";
+std::string key(const TermKey& term) {
+  require(term.number && term.number <= UINT32_MAX);
+  auto base = termsPrefix(term.shard) + std::format("{:08x}", term.number);
+  switch (term.kind) {
+    case TermKey::TERM: return base;
+    case TermKey::END: return base + ".end";
   }
-  throw std::invalid_argument("unknown epoch key kind");
+  throw std::invalid_argument("unknown term key kind");
 }
-
-std::string key(const OwnerHint& hint) { return shardPrefix(hint.shard) + "owner"; }
 
 std::string key(const AlarmHint& hint) {
   require(valid(hint.term));
@@ -245,7 +243,6 @@ std::optional<Key> parseKey(View name) {
   if (consume(name, "shards/")) {
     Shard shard{std::string(ns), 0};
     if (!readDecimal(take(name), shard.number)) return std::nullopt;
-    if (name == "owner") return OwnerHint{shard};
     if (consume(name, "alarms/")) {
       auto object = take(name);
       if (!lowerHex(object, 64)) return std::nullopt;
@@ -255,12 +252,12 @@ std::optional<Key> parseKey(View name) {
         return std::nullopt;
       return hint;
     }
-    if (!consume(name, "epochs/")) return std::nullopt;
-    EpochKey epoch{shard, 0, EpochKey::TERM};
-    if (strip(name, ".start")) epoch.kind = EpochKey::START;
-    else if (strip(name, ".released")) epoch.kind = EpochKey::RELEASED;
-    if (!readHex(name, epoch.number) || !epoch.number) return std::nullopt;
-    return epoch;
+    if (consume(name, "terms/")) {
+      auto position = state::parseTermPosition(name);
+      if (!position) return std::nullopt;
+      return TermKey{shard, position->number, position->ended ? TermKey::END : TermKey::TERM};
+    }
+    return std::nullopt;
   }
   if (!consume(name, "objects/")) return std::nullopt;
   auto object = take(name);

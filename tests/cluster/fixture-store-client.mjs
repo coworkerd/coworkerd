@@ -1,0 +1,53 @@
+// Fixture-only store access. Credentials stay inside the service's secret mount.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { request } from 'node:http';
+import { requestShape } from './s3-request.mjs';
+const credential = JSON.parse(await readFile('/var/lib/coworkerd-secrets/deploy.json', 'utf8'));
+const [action, prefix, host] = process.argv.slice(2);
+
+async function send(key, query = {}, body = '') {
+  const method = body ? 'PUT' : 'GET';
+  const shape = requestShape(host, method, key, { credential, body, query });
+  return new Promise((resolve, reject) => {
+    const req = request({ host, port: 8333, method, ...shape, signal: AbortSignal.timeout(10000) }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('error', reject);
+      res.on('end', () => {
+        if (res.statusCode !== 200) reject(new Error(`${action} fixture: HTTP ${res.statusCode}`));
+        else resolve(Buffer.concat(chunks).toString());
+      });
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+if (action === 'seed') {
+  const key = 'members/legacy-generation/00000000000000000001';
+  // Deliberately omit interNodeGeneration: this is a real legacy membership value.
+  await send(key, {}, JSON.stringify({ nodeId: 'legacy-generation', epoch: '1', address: 'legacy-generation:8934',
+    instance: 'generation-fixture', state: 'active', startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now() }));
+  console.log(JSON.stringify({ key }));
+} else {
+  assert.ok(action === 'list' || action === 'chains');
+  const keys = [], records = {};
+  const query = { 'list-type': '2', prefix };
+  for (;;) {
+    const xml = await send('', query);
+    for (const [, name] of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) {
+      if (action === 'list' || /\/cut-|\/shards\/\d+\/(?:terms\/|epochs\/|owner$)/.test(name)) keys.push(name);
+    }
+    if (xml.includes('<IsTruncated>false</IsTruncated>')) break;
+    const token = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/)?.[1];
+    assert.ok(token && token !== query['continuation-token'], 'incomplete fixture listing');
+    query['continuation-token'] = token.replaceAll('&amp;', '&');
+  }
+  if (action === 'chains') {
+    for (const key of keys) {
+      if (/\/terms\/[0-9a-f]{8}(\.end)?$/.test(key)) records[key] = JSON.parse(await send(key));
+    }
+  }
+  console.log(JSON.stringify({ keys, records }));
+}

@@ -17,7 +17,7 @@ std::string encode(const Id& id, const UsageCounts& c) {
   key(id);
   requireStorage(std::isfinite(c.cpuMs) && c.cpuMs >= 0 && std::isfinite(c.isolateMs) && c.isolateMs >= 0,
       "invalid usage time");
-  std::string out = "{\"format\":1,\"nodeId\":" + json::quote(id.nodeId) + ",\"tenantId\":" +
+  std::string out = "{\"format\":2,\"nodeId\":" + json::quote(id.nodeId) + ",\"tenantId\":" +
       json::quote(id.tenantId) + ",\"hour\":" + json::quote(id.hour);
   if constexpr (requires { id.revision; }) out += ",\"revision\":\"" + std::to_string(id.revision) + "\"";
   return out + ",\"requests\":\"" + std::to_string(c.requests) + "\",\"logLines\":\"" +
@@ -73,7 +73,7 @@ UsageCounts decode(const Id& id, std::string_view bytes) {
   };
   auto get = [&](std::string_view name) { return fields[index(name)].getValue(); };
   auto version = get("format");
-  requireStorage(version.isNumber() && exactInteger((*tokens)(version)) == 1, "unsupported usage format");
+  requireStorage(version.isNumber() && exactInteger((*tokens)(version)) == 2, "unsupported usage format");
   requireStorage(text(get("nodeId")) == id.nodeId && text(get("tenantId")) == id.tenantId &&
       text(get("hour")) == id.hour, "wrong usage identity");
   if constexpr (requires { id.revision; }) {

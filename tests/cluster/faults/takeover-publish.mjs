@@ -1,9 +1,10 @@
+import { historyOf, readChains } from './ownership-chain.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { checksum, readLtx } from './restart-replay.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const format = 1;
+const format = 2;
 
 export function checkReads(roots) {
   assert.equal(roots.length, 2);
@@ -34,18 +35,6 @@ export function checkLog(bytes) {
   assert.equal(checksum([...log.changes.values()]), log.after, 'wrong database checksum');
 }
 
-// The owner pointer may lag or be rewritten. Validate the registration
-// it names, but derive both OPENs from the immutable term records below.
-function checkOwnerHint(entry, owner, successor) {
-  const hint = JSON.parse(entry.body);
-  const member = hint.epoch === '1' ? owner : hint.epoch === '2' ? successor : undefined;
-  assert.ok(member, 'owner hint outside the observed history');
-  assert.equal(hint.nodeId, member.nodeId);
-  assert.equal(hint.nodeEpoch, member.epoch);
-  assert.equal(hint.released, false);
-  assert.ok(Number.isSafeInteger(hint.writtenAtUnixMs) && hint.writtenAtUnixMs >= 0);
-}
-
 // Consume the entire two-root listing. Each lookup requires a unique key
 // decoded by the native parser and a separate GET of the stored bytes.
 export function checkBucket({ roots, owner, successor, before, after, parsed }) {
@@ -53,18 +42,9 @@ export function checkBucket({ roots, owner, successor, before, after, parsed }) 
   assert.deepEqual(parsed.map(row => row.key), after.entries.map(row => row.key));
   const remaining = new Map(after.entries.map(row => [row.key, row]));
   assert.equal(remaining.size, parsed.length);
-  const hints = new Map(roots.map(({ namespaceId, shard }) => [
-    'do/' + namespaceId + '/shards/' + shard + '/owner', { kind: 'owner-hint', namespaceId, shard },
-  ]));
+  const chains = readChains(after.entries);
   for (const entry of before.entries) {
-    if (hints.has(entry.key)) checkOwnerHint(entry, owner);
-    else assert.deepEqual(remaining.get(entry.key), entry, 'changed prior record');
-  }
-  for (const { key, parsed: fields } of parsed) {
-    if (!hints.has(key)) continue;
-    assert.deepEqual(fields, hints.get(key));
-    checkOwnerHint(remaining.get(key), owner, successor);
-    remaining.delete(key);
+    assert.deepEqual(remaining.get(entry.key), entry, 'changed prior record');
   }
   const events = after.traffic.events.filter(e => e.end > e.start && e.end <= after.traffic.seq);
   for (const root of roots) {
@@ -79,28 +59,26 @@ export function checkBucket({ roots, owner, successor, before, after, parsed }) 
       assert.ok(remaining.delete(entry.key));
       return entry;
     }
+    const chain = historyOf(chains, root);
+    assert.equal(chain.length, 2, 'I1: expected one takeover');
+    assert.equal(chain[1].end, undefined, 'I1: expected a current term');
     const term = take('term', { ...scope, term: '1' });
-    const prior = take('start', { ...scope, term: '1' });
+    const taken = take('end', { ...scope, term: '1' });
     const proposal = take('term', { ...scope, term: '2' });
-    const start = take('start', { ...scope, term: '2' });
     assert.ok(before.entries.some(row => row.key === term.key));
-    assert.ok(before.entries.some(row => row.key === prior.key));
-    for (const [entry, epoch, member, partners, previous] of [
-      [term, '1', owner, order.slice(1), undefined],
-      [proposal, '2', successor, order.slice(2), { epoch: '1', nodeId: owner.nodeId, nodeEpoch: owner.epoch }],
+    const mark = chain[0].end;
+    assert.deepEqual([mark.kind, mark.nodeId, mark.nodeEpoch],
+      ['taken', successor.nodeId, successor.epoch], 'E2: wrong takeover writer');
+    for (const [{ record: row }, member, partners] of [
+      [chain[0], owner, order.slice(1)],
+      [chain[1], successor, order.slice(2)],
     ]) {
-      const row = record(entry);
-      assert.equal(row.namespaceId, namespaceId);
-      assert.equal(row.shard, shard);
-      assert.equal(row.epoch, epoch);
       assert.equal(row.nodeId, member.nodeId);
       assert.equal(row.nodeEpoch, member.epoch);
-      assert.deepEqual(row.previous, previous);
       assert.deepEqual(row.partners, partners);
       assert.equal(row.confirmations, 1);
       assert.match(row.nonce, /^[a-f0-9]{32}$/);
     }
-    for (const entry of [prior, start]) assert.deepEqual(record(entry), { format, start: 'open' });
     const db = { namespaceId, objectId: object, number: 0, generation: 1 };
     const cut = take('cut', { ...db, term: '1', first: '1', last: '1', previousCut: null });
     const nextCut = take('cut', { ...db, term: '2', first: '2', last: '2', previousCut: { generation: 1, term: '1' } });
@@ -118,12 +96,13 @@ export function checkBucket({ roots, owner, successor, before, after, parsed }) 
       assert.ok(event, 'missing successful publication ' + entry.key);
       return event;
     }
-    const open = put(start, [successor.nodeId]);
-    assert.ok(before.traffic.seq < open.start, 'successor already open before loss');
-    assert.ok(put(hint, [successor.nodeId]).end < open.start, 'OPEN before successor hint');
+    const end = put(taken, [successor.nodeId]);
+    const open = put(proposal, [successor.nodeId]);
+    assert.ok(before.traffic.seq < end.start && end.end < open.start, 'I2: expected taken after loss and before next term');
+    assert.ok(put(hint, [successor.nodeId]).end < open.start, 'T2: term before successor hint');
     const upload = put(log, order.slice(1), bytes);
     assert.ok(put(firstHint, order.slice(1)).end < upload.start, 'partner upload before hint');
-    assert.ok(upload.end < open.start, 'OPEN before partner upload');
+    assert.ok(upload.end < open.start, 'T1: term before partner upload');
     assert.ok(events.some(e => e.method === 'GET' && [200, 206].includes(e.status) && e.node === successor.nodeId &&
       e.key === log.key && e.start > open.end && e.digest === upload.digest), 'missing successor log read');
   }

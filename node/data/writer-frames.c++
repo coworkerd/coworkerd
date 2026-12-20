@@ -42,6 +42,22 @@ kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, Own
   return receiver;
 }
 
+kj::Own<WriterFrames> WriterFrames::continueOpen(WriterFrames& old, NodeImage& next,
+    OwnerWrites& writes, SizeHistory& history, ObjectSize& sizes, OwnerLog& owner) {
+  KJ_REQUIRE(old.ready && !old.current() && old.writes.drainable() &&
+      old.position() == history.current().through && !next.image->physical,
+      "unsettled or unrelated SQLite continuation");
+  auto open = old.open;
+  open.prepared.reset();
+  auto stream = bind(next, std::move(open), writes, history, sizes, owner);
+  stream->wal = old.wal;
+  stream->generation = old.generation;
+  stream->lastRequest = old.lastRequest;
+  stream->delivered.tip = old.delivered.tip;
+  writes.last = old.writes.last;
+  return stream;
+}
+
 kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites& writes,
     SizeHistory& history, ObjectSize& sizes, OwnerLog& owner, kj::Own<kj::AsyncIoStream> admission,
     kj::Own<kj::AsyncIoStream> frames, std::function<uint64_t()> deadline) {

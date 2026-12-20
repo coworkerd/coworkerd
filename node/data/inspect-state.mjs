@@ -38,6 +38,11 @@ function describe(data, filter) {
     check(count(item.generation) && item.generation > 0 && decimal(item.openTerm) && item.openTerm !== "0");
     return `generation ${item.generation} open term ${item.openTerm}`;
   }
+  for (const kind of ["damaged", "exhausted"]) {
+    if (data[kind] === undefined) continue;
+    check(Array.isArray(data[kind]));
+    for (const item of data[kind]) row(item, kind === "damaged" ? "damaged ownership chain" : "term numbers exhausted");
+  }
   for (const gap of data.shortfalls) {
     check(count(gap.recordedPartners) && count(gap.defaultPartners) && gap.recordedPartners < gap.defaultPartners &&
         typeof gap.localFlushAlone === "boolean" && blockers.has(gap.blocker));
@@ -61,9 +66,9 @@ function describe(data, filter) {
     check(ready || wait.missingPartners.length > 0);
     row(wait, `candidate ${wait.candidateTerm} after open term ${wait.lastOpenTerm}` +
         `  answers ${wait.receivedAnswers}/${wait.requiredAnswers}  ` +
-        (ready ? "awaiting OPEN" : `missing holders ${wait.missingPartners.join(", ")}`));
+        (ready ? "awaiting creation" : `missing holders ${wait.missingPartners.join(", ")}`));
   }
-  return lines.length ? lines.join("\n") : "No matching shortfalls, pending writes or waits reported by this node";
+  return lines.length ? lines.join("\n") : "No matching shard issues reported by this node";
 }
 
 try {

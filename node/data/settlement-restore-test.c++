@@ -62,7 +62,7 @@ void settlementRestoreTest(kj::WaitScope& wait, ObjectStore& objects, const stat
   const std::string ns(64, 'e');
   Database db{{ns, state::databaseRootId(ns)}, 0};
   const Term term{WRITE_GENERATION, 1};
-  TermRecord owner{{ns, 0}, 1, {"owner", 1}, "one", std::string(32, 'd'), "first", 1, {}, 0, {}, 0};
+  TermRecord owner{{ns, 0}, 1, {"owner", 1}, "one", std::string(32, 'd'), {}, 0};
   ShardOpenings holder(owner.shard, 1, term);
   FileKey cut{db, {File::CUT, 1, 1, term}};
   auto marker = state::formatOnlyBody(bucket.format);

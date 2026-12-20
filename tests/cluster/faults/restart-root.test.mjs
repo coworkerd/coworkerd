@@ -51,7 +51,7 @@ test('a refused restart records only its shard and root without the captured byt
     assert.equal(node, 'a');
     return { membership, durableLog: { data: { waiting } } };
   } };
-  const term = { key: 'do/test/shards/7/epochs/0000000000000002', method: 'PUT', status: 200 };
+  const term = { key: 'do/test/shards/7/terms/00000001.end', method: 'PUT', status: 200 };
   const partner = { key, node: 'c', method: 'PUT', status: 412 };
   const trace = async () => [term, { ...partner, bytes: put.bytes }, { ...put, key: 'do/other' }];
   const owner = { ...membership, waiting: [row] };
@@ -71,7 +71,7 @@ test('only a proven wait before the new OPEN permits one more read', () => {
     reason: 'waiting for the previous term to finish' };
   const waiting = { namespaceId: 'test', shard: 7, lastOpenTerm: '1', candidateTerm: '2',
     requiredAnswers: 2, receivedAnswers: 1, missingPartners: ['c'] };
-  const term = { node: 'a', key: 'do/test/shards/7/epochs/0000000000000002', method: 'PUT', status: 200 };
+  const term = { node: 'a', key: 'do/test/shards/7/terms/00000001.end', method: 'PUT', status: 200 };
   const check = ({ reply, owner, wait, bucket = [term] } = {}) => checkUnopened(
     { status: 503, text: JSON.stringify({ ...body, ...reply }) },
     { owner: { ...current, waiting: [{ ...waiting, ...wait }], ...owner }, bucket }, root, current);
@@ -81,7 +81,7 @@ test('only a proven wait before the new OPEN permits one more read', () => {
     { reply: { reason: 'owner recovery is pending' } }, { owner: { instance: 'old' } },
     { owner: { waiting: [] } }, { wait: { shard: 8 } }, { wait: { candidateTerm: '3' } },
     { wait: { receivedAnswers: 2 } }, { bucket: null }, { bucket: [] },
-    { bucket: [term, { ...term, key: term.key + '.start' }] },
+    { bucket: [term, { ...term, key: term.key.replace('1.end', '2') }] },
     { bucket: [term, { key, method: 'GET' }] },
   ]) assert.throws(() => check(bad));
 });
@@ -142,19 +142,21 @@ test('a node returning at member epoch 9 can open shard term 2', () => {
   const old = { epoch: '8', instance: 'old' };
   const current = { epoch: '9', instance: 'new' };
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
+  const scope = { namespaceId: 'space', shard: 3, format: 2, nodeId: 'a' };
   const events = [old, current].flatMap((owner, i) => {
-    const key = 'do/space/shards/3/epochs/' + String(i + 1).padStart(16, '0');
+    const key = 'do/space/shards/3/terms/' + String(i + 1).padStart(8, '0');
     const common = { method: 'PUT', status: 200, node: root.node };
-    const record = { namespaceId: 'space', shard: 3, epoch: String(i + 1), nodeId: 'a',
-      nodeEpoch: owner.epoch, instance: owner.instance, reason: i ? 'restart' : 'first',
-      previous: i ? { epoch: '1', nodeId: 'a', nodeEpoch: '8' } : undefined };
-    return [{ ...common, key, end: i * 4 + 2, bytes: encode(record) },
-      { ...common, key: key + '.start', begin: i * 4 + 3, bytes: encode({ start: 'open' }) }];
+    const record = { ...scope, term: i + 1, nodeEpoch: owner.epoch, instance: owner.instance,
+      nonce: String(i).repeat(32), partners: ['b', 'c'], confirmations: 1 };
+    const put = { ...common, key, begin: i * 4 + 1, end: i * 4 + 2, bytes: encode(record) };
+    if (i) return [put];
+    return [put, { ...common, key: key + '.end', begin: 3, end: 4,
+      bytes: encode({ ...scope, term: 1, nodeEpoch: current.epoch, kind: 'taken' }) }];
   });
   assert.equal(servingTerm(events, root, current, old), '2');
   assert.throws(() => servingTerm(events.slice(0, -1), root, current, old), /unexpected term/);
   assert.throws(() => servingTerm(events, root, { ...current, epoch: '10' }, old));
-  events[3].bytes = encode({ start: 'void' });
+  events[1].bytes = encode({ ...scope, term: 1, nodeEpoch: current.epoch, kind: 'continued' });
   assert.throws(() => servingTerm(events, root, current, old));
 });
 

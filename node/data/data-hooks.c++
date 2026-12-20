@@ -69,23 +69,26 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   TermChecks checks;
   checks.live = [&] { return current() && !registry->isNamespaceDeleted(request.shard.namespaceId); };
   auto store = grant->terms(std::move(checks));
-  co_await store.checkMarker();
   KJ_REQUIRE((co_await request.verify(store)) && current(), "unverified finish candidate");
   // A partner binds this particular registration and journal. It does
   // not adopt the successor's shard or pin the tenant on its behalf.
   LocalFinish job{{start, grant->record, registry, input.remote}, input.instance, request.shard, request.previous,
-      request.successor, std::move(input.cursor), input.limit, {},
+      {WRITE_GENERATION, request.previous.number + 1}, std::move(input.cursor), input.limit, {},
       LocalFinish::Origin{input.registrations, input.socket}};
   auto page = co_await node.port.finishLocal(std::move(job));
   KJ_REQUIRE(current() && grant->live(), "expired partner connection");
   co_return page;
 }
 
-void NodeFinishReceiver::stopping(DurableLogPort& port, IncomingStop input) {
+kj::Promise<void> NodeFinishReceiver::stopping(DurableLogPort& port, IncomingStop input) {
   auto& id = input.sender.registration.memberId;
   KJ_REQUIRE(!input.socket.expired() && input.registrations.current() && port.dataPeer(id) == input.sender,
       "withdrawn stopping peer");
+  // Installing a required stop closes the foreground gate in this
+  // turn. Give already dispatched requests time to finish while this
+  // partner can still answer their appends.
   port.dataControl->peers.stopping(input.start, {id, input.sender.epoch}, input.restartBy);
+  return port.quiesceWriters(nullptr, id);
 }
 
 bool NodeFinishReceiver::admitted(DurableLogPort& port, const IncomingWrite& input) {
@@ -104,38 +107,34 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   const auto& id = input.sender.registration.memberId;
   const auto& local = input.start.local;
   Shard shard{pos.database.object.namespaceId, pos.shard};
-  auto current = [&] { return admitted(port, input); };
+  // Maintenance excludes new ownership immediately. The old term's
+  // partner must still be able to finish a write until admission is
+  // actually closed. This grant never leaves the append check.
+  KJ_REQUIRE(bool(node), "withdrawn partner registration");
+  auto& shards = node->shards;
+  auto current = [&] {
+    return admitted(port, input) && shards.registeredForData() && shards.ownEpoch() == local.nodeEpoch;
+  };
   KJ_REQUIRE(current() && pos.term.generation == WRITE_GENERATION && pos.term.number && pos.through,
       "inactive partner delivery");
-  auto grant = co_await node->shards.dataGrant(shard);
+  auto grant = co_await NodeGrant::resolve(node, shard, local, *shards.store, current);
   KJ_REQUIRE(current() && grant->node == node && shardOf(pos.database.object.objectId,
       grant->registration().shards) == shard.number, "misplaced partner delivery");
   TermChecks checks;
   checks.live = current;
   auto store = grant->terms(std::move(checks));
   co_await store.checkMarker();
-  auto term = co_await store.latest(shard);
-  // A delayed coverage notice names its own immutable term. It cannot
-  // cover the new owner's stream. Only the current OPEN may append.
-  if (input.notice && term && term->number > pos.term.number) {
-    term = co_await store.previous(shard, pos.term.number + 1);
-  }
-  KJ_REQUIRE(term.has_value() && term->shard == shard && term->number == pos.term.number &&
-      term->owner.nodeId == id && term->owner.nodeEpoch == input.sender.epoch &&
-      term->instance == input.instance && std::ranges::find(term->partners, local.nodeId) != term->partners.end(),
-      "unrelated partner term");
-  KJ_REQUIRE((co_await store.start(shard, pos.term.number)) == Start::OPEN &&
-      !(co_await store.declaredLost(id)) && !(co_await store.declaredLost(local.nodeId)) &&
-      (co_await store.active(shard)), "unavailable partner term");
-  if (!input.notice) {
-    KJ_REQUIRE(!(co_await store.release(shard, pos.term.number)) && (co_await store.latest(shard)) == term,
-        "superseded partner term");
-  }
+  // A coverage notice is bound to its original immutable term. Only
+  // appends need to prove that the term is still current.
+  auto term = co_await store.record(shard, pos.term.number);
+  co_await authorizePartnerTerm(store, std::move(term), {id, input.sender.epoch},
+      input.instance, local.nodeId, input.notice);
   KJ_REQUIRE(current() && grant->live(), "expired partner delivery");
   co_return PartnerAuthority{input.start, grant->registration(), node->revocations};
 }
 
-kj::Promise<Handover> NodeGrant::handover(TermRecord previous) const {
+kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode,
+    std::string departureInstance) const {
   KJ_REQUIRE(live() && previous.shard == shard && previous.owner.nodeId == local.nodeId,
       "foreign owner handover");
   auto ticket = node->peers.ticket(local);
@@ -144,6 +143,22 @@ kj::Promise<Handover> NodeGrant::handover(TermRecord previous) const {
         control->peers.ready(local) && eligible();
   };
   OwnerIndexJob request{local, ticket, record, previous, {}, node->peers.bucket().format};
+  if (mode == HandoverMode::DEPARTURE) {
+    // NodeDeparture requests this page only after settleAndFreeze.
+    // Earlier epochs still require positive evidence in the directory.
+    KJ_REQUIRE(!node->departure.expired(), "departure inventory outside drain");
+    request.afterDepartureFreeze(departureInstance);
+  } else if (mode == HandoverMode::DROPPED) {
+    auto stopped = [&] {
+      return current() && previous.owner == local && !node->openings.contains({shard.namespaceId, shard.number}) &&
+          node->revocations->isRevoked(shard, {WRITE_GENERATION, previous.number});
+    };
+    KJ_REQUIRE(stopped(), "unfenced dropped owner");
+    co_await node->port.settleFencedWriters({node->peers.bucket(), local, ticket},
+        std::make_shared<const TermRecord>(previous));
+    KJ_REQUIRE(stopped(), "expired dropped owner");
+    request.frozenHere = true;
+  }
   auto frozen = co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(request));
   KJ_REQUIRE(current(), "obsolete owner inventory");
   auto index = frozen->index;
@@ -540,7 +555,7 @@ kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLogPort::ownerI
       [](LogSide& side, std::shared_ptr<const data::OwnerIndexJob> job) {
     return side.log.ownerIndex(std::move(job));
   }, job);
-  KJ_REQUIRE(current() && answer && bool(answer->index) == !job->begin &&
+  KJ_REQUIRE(current() && answer && bool(answer->index) == (job->action == data::OwnerIndexJob::INDEX) &&
       bool(job->read) == bool(answer->evidence),
       "expired owner inventory reply");
   if (job->read) {

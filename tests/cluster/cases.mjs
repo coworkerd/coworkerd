@@ -9,6 +9,8 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { changePartners, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
+import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
@@ -4148,6 +4150,7 @@ async function durableTakeover(cluster, platformTenant) {
   const concurrency = 16;
   const warm = Promise.withResolvers();
   const acknowledged = new Set();
+  const refused = new Set();
   let sent = 0;
   let pending = 0;
   let interrupted = 0;
@@ -4166,7 +4169,8 @@ async function durableTakeover(cluster, platformTenant) {
         } finally {
           --pending;
         }
-        if (killing && (!response || response.status >= 500)) {
+        if (killing && (!response || response.status >= 500 || refusedWrite(response))) {
+          if (refusedWrite(response)) refused.add(id);
           ++interrupted;
           writing = false;
           return;
@@ -4209,7 +4213,7 @@ async function durableTakeover(cluster, platformTenant) {
     if (result.status === 'rejected') throw result.reason;
   }
   console.log(`Durable writes through ${survivor} to ${original.nodeId}: ${acknowledged.size}/${sent} acknowledged, ` +
-    `${inFlightAtKill} pending at kill request, ${interrupted} interrupted`);
+    `${inFlightAtKill} pending at kill request, ${interrupted} interrupted, ${refused.size} refused`);
   assert.ok(interrupted > 0, 'the owner loss interrupted at least one write');
 
   const recovered = await eventually('a surviving node serves a read after owner loss', async () => {
@@ -4226,6 +4230,13 @@ async function durableTakeover(cluster, platformTenant) {
     assert.ok(owner && !owner.released && owner.nodeId !== original.nodeId && cluster.nodes.includes(owner.nodeId));
     assert.ok(BigInt(owner.epoch) > BigInt(original.epoch));
   });
+  for (const id of refused) assert.ok(!stored.has(id), 'stored a refused write ' + id);
+  const { namespaceId } = await namespace();
+  const { chain } = await ownership(cluster, namespaceId, original.shard);
+  const { old, end, next } = transition(chain, original, 'taken');
+  assert.ok(old.partners.length);
+  assert.notEqual(end.nodeId, old.nodeId);
+  assert.equal(next.nodeId, end.nodeId);
 }
 
 async function threadedPlatformDefinition(cluster) {
@@ -6667,7 +6678,20 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'tri
 export const webSocketCases = { 'websocket-admission': webSocketAdmission };
 export const webSocketAdmissionAccounting = cluster => webSocketAdmission(cluster, { handshakesOnly: true });
 
+const ownershipOptions = {
+  nodes: ['node-1', 'node-2', 'node-3'], membership: shortLeaseMembership, holdPeerAcks: false,
+};
+
 export const durableGatedCases = {
+  'durable-rolling-release': { test: rollingRelease, ...ownershipOptions },
+  'durable-change-partners': {
+    test: changePartners, ...ownershipOptions,
+    // Two hosts give the owner one indispensable partner. Keep the
+    // third node live for forwarding, without a durable process.
+    configureNode: node => node === 'node-3' ? { durableObjects: { processes: 0 } } : {},
+  },
+  'durable-sole-return': { test: soleReturn, ...ownershipOptions },
+  'durable-old-directory': { test: oldDirectory, ...ownershipOptions },
   // Both variants create budget-lifetime, but only the first changes its D1 limit.
   'invocation-budget-lifetime': { test: cluster => invocationBudgetLifetime(cluster, true), budgetLifetime },
   'invocation-budget-threaded-background': {
