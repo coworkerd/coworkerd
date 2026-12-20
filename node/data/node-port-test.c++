@@ -3159,7 +3159,12 @@ void nodePortTest(std::string_view mode) {
   }
   KJ_REQUIRE(kj::runCatchingExceptions([&] { bindDataHooks(shards, port, alarms, hooks); }) != kj::none);
   auto next = kj::newPromiseAndFulfiller<void>();
-  port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
+  auto retiringSocket = kj::newPromiseAndFulfiller<DurableLog::ObjectIdentity>();
+  port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); },
+      .retireSockets = [&](const auto& root, const auto& process, uint64_t generation) {
+        KJ_REQUIRE(dropped && process == "empty" && generation == 14 && retiringSocket.fulfiller->isWaiting());
+        retiringSocket.fulfiller->fulfill(kj::cp(root));
+      }});
   refused(shards.dataGrant(scope), wait);
   port.start(1).wait(wait);
   if (boundary) {
@@ -3445,6 +3450,10 @@ void nodePortTest(std::string_view mode) {
     };
     auto closed = closeSlot(7) + closeSlot(0);
     retiring.peer->write(kj::arrayPtr(closed.data(), closed.size()).asBytes()).wait(wait);
+    auto retiringHome = timer.timeoutAfter(kj::SECONDS, kj::mv(retiringSocket.promise)).wait(wait);
+    KJ_REQUIRE(retiringHome.namespaceId == rolling.namespaceId && retiringHome.shard == rolling.number &&
+        retiringHome.objectId == retiring.root.objectId && retiringHome.tenant == retiring.root.tenant &&
+        retiringHome.dataEpoch == routed.dataEpoch && retiringHome.shardEpoch == routed.epoch);
     lastRelay = nullptr;
     auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
     shards.onShardTaken({});

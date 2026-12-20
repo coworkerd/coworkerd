@@ -93,7 +93,8 @@ public:
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
         : why == "facet-deleted" ? "the Durable Object facet was deleted"
-        : why == "facet-aborted" ? "the Durable Object facet was aborted" : "the process is being replaced", why);
+        : why == "facet-aborted" ? "the Durable Object facet was aborted"
+        : why == "actor-reset" ? "Durable Object reset" : "the process is being replaced", why);
   }
   void innerSettled(bool failed) {
     progress.innerFailed = failed;

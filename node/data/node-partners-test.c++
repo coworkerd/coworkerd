@@ -565,6 +565,10 @@ void peers(kj::WaitScope& wait) {
   s.connection(1, false);
   check(!run.poll(wait) && s.binding->plans == 3 && s.links->nextCheckMs() == 510,
       "late disconnect or incorrect timer");
+  s.time = 1610;
+  check(!s.links->growthImminent(), "disconnect kept the previous growth deadline");
+  s.time = 1660;
+  check(s.links->growthImminent(), "missing rejoin barrier");
   s.time = 1910;
   s.timer->fulfill();
   check(!run.poll(wait) && s.binding->plans == 4 && !s.timer->isWaiting(), "stability required traffic");
@@ -592,6 +596,11 @@ void suspendedRefresh(kj::WaitScope& wait) {
   check(!run.poll(wait), "owner stopped");
   s.connection(1, true);
   check(!run.poll(wait) && !fenced && s.deadline == 1010, "return fenced too early");
+  s.time = 759;
+  check(!s.links->growthImminent(), "growth blocked too early");
+  ++s.time;
+  check(s.links->growthImminent() && !fenced && coverage.report()->localFlushAlone,
+      "stop new events before fencing existing writes");
   auto gate = kj::newPromiseAndFulfiller<void>();
   s.binding->deliver = [&]() -> kj::Promise<void> {
     co_await gate.promise;
@@ -602,8 +611,10 @@ void suspendedRefresh(kj::WaitScope& wait) {
   check(!run.poll(wait) && !fenced && s.deadline == 10 && s.timer->isWaiting(),
       "membership read cancelled peer deadline");
   s.time = 1010;
+  check(s.links->growthImminent(), "admission gap before the timer fires");
   s.timer->fulfill();
-  check(!run.poll(wait) && fenced && coverage.report(), "missed fence during membership read");
+  check(!run.poll(wait) && fenced && coverage.report() && !s.links->growthImminent(),
+      "missed fence during membership read");
   s.time = 1100;
   check(!coverage.report()->localFlushAlone, "late local flush could confirm");
   s.time = 2000;

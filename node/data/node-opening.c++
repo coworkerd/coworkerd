@@ -902,7 +902,7 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
           }) {}
 
 bool NodePartners::switching() const {
-  return (changing || held->draining || links.requiredStop()) && active();
+  return (changing || held->draining || links.requiredStop() || links.growthImminent()) && active();
 }
 
 bool NodePartners::active() const {

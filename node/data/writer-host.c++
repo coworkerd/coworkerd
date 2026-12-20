@@ -1024,7 +1024,7 @@ kj::Promise<void> WriterHost::quiesce(std::shared_ptr<const TermRecord> term, st
       if (writer->stream) writer->stream->owner().partnerStopping(partner);
     }
   }
-  auto until = timer.now() + 250 * kj::MILLISECONDS;
+  auto until = timer.now() + PartnerLinks::QUIESCE_MS * kj::MILLISECONDS;
   while (timer.now() < until) {
     bool busy = false;
     for (auto& [_, writer]: streams) {
@@ -1040,7 +1040,8 @@ kj::Promise<void> WriterHost::quiesce(std::shared_ptr<const TermRecord> term, st
   }
 }
 
-kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing) {
+kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
+    std::function<void(Opening)> retireSockets) {
   auto key = databasePrefix(expected->db());
   auto& writer = *streams.at(key);
   KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
@@ -1084,9 +1085,13 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing) {
   auto retire = [&](Writer& member) -> kj::Promise<void> {
     auto process = member.child.lock();
     auto input = member.opening;
-    // A relay can itself need the child's CLOSE to finish.
-    if (continuing && !member.parent && process && !process->ending && member.home->relays.use_count() != 1)
-      process->connection->close(input->route());
+    // The child may need CLOSE to finish. Conversely an idle relay
+    // can outlive a failed child write and never send another frame.
+    // Ask both ends to close before waiting for their actual releases.
+    if (continuing && !member.parent && member.home->relays.use_count() != 1) {
+      retireSockets(input);
+      if (process && !process->ending) process->connection->close(input->route());
+    }
     while (member.home->relays.use_count() != 1 && timer.now() < until && writer.leased())
       co_await timer.afterDelay(5 * kj::MILLISECONDS);
     KJ_REQUIRE(writer.leased() && member.home->relays.use_count() == 1, "owner is still in use");
@@ -1504,7 +1509,14 @@ kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::Wr
     bool continuing) {
   return end.ask<uint64_t>(shared.toLog, [](LogSide& side, data::WriterHost::Opening input, bool keep) {
     KJ_REQUIRE(bool(side.writers));
-    return side.writers->drain(std::move(input), keep);
+    return side.writers->drain(std::move(input), keep, [&side](data::WriterHost::Opening root) {
+      side.shared.toControl->send([](DurableLogPort& port, data::WriterHost::Opening root) {
+        const auto& object = root->db().object;
+        const auto& process = root->process;
+        port.events.retireSockets({object.namespaceId, object.objectId, root->space.tenantId,
+            process.dataEpoch, root->term(), root->winner.shard.number}, process.processId, process.generation);
+      }, std::move(root));
+    });
   }, std::move(opening), continuing);
 }
 

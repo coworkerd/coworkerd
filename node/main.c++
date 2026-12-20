@@ -972,6 +972,15 @@ public:
       return object && object->namespaceId == namespaceId && object->shard == shard;
     });
   }
+  void retireSockets(const coworkerd::DurableLog::ObjectIdentity& root,
+      const std::string& process, uint64_t generation) {
+    goAwayWhere("actor-reset", [&](const Relay& relay) {
+      auto* object = relay.durableIdentity();
+      return object && !relay.parked() && relay.processId == process && relay.generation == generation &&
+          object->namespaceId == root.namespaceId && object->objectId == root.objectId &&
+          object->dataEpoch == root.dataEpoch && object->shardEpoch == root.shardEpoch;
+    });
+  }
   uint32_t goAwayObject(const DurableTarget& target) {
     return goAwayWhere("definition-changed", [&](const Relay& relay) {
       const auto* object = relay.durableIdentity();
@@ -5848,7 +5857,8 @@ public:
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
         : why == "facet-deleted" ? "the Durable Object facet was deleted"
-        : why == "facet-aborted" ? "the Durable Object facet was aborted" : "the process is being replaced", why);
+        : why == "facet-aborted" ? "the Durable Object facet was aborted"
+        : why == "actor-reset" ? "Durable Object reset" : "the process is being replaced", why);
   }
   // The executing node: the request toward workerd ended -- its failure, if it failed.
   void innerSettled(kj::Maybe<kj::Exception> failure) {
@@ -15988,6 +15998,9 @@ int run(Launch launch) {
         }
         if (news.alarmAtUnixMs) alarmSchedule.alarmReported(news.object, 0, *news.alarmAtUnixMs);
         if (news.local) alarmSchedule.objectLocal(news.object, *news.local);
+      },
+      .retireSockets = [&server](const auto& root, const auto& process, uint64_t generation) {
+        server.webSockets().retireSockets(root, process, generation);
       },
       .rootChanged = [&rootGuard]() { if (rootGuard) rootGuard->fence(); }});
   runtime.setDurableChannel(kj::mv(durableChannel), server.placementConfig().durableLog);

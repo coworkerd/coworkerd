@@ -68,6 +68,10 @@ public:
     std::function<void(uint64_t epoch)> epochWritten = [](uint64_t) {};
     // At most one of these waits for each object at one ownership of it. It may name a shard that has left since.
     std::function<void(const ObjectNews&)> objectChanged = [](const ObjectNews&) {};
+    // An O2 drain could not keep the open. Release only live relays
+    // attached to that exact object, term and process generation.
+    std::function<void(const DurableLog::ObjectIdentity&, const std::string&, uint64_t)> retireSockets =
+        [](const auto&, const auto&, uint64_t) {};
     // The store's format marker is not the one that was accepted (guardRoot()).
     std::function<void()> rootChanged = []() {};
   };
