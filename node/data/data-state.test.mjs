@@ -3,8 +3,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// Parse the C++ formatter's output independently, including positions beyond
-// JavaScript's safe integer range. The tool gets only the saved response.
+// Parse the C++ formatter's output independently, including the highest
+// format 2 term. The tool gets only the saved response.
 const samples = Object.fromEntries(execFileSync(process.argv[2], { encoding: "utf8" }).trim().split("\n").map(line => {
   const i = line.indexOf(" ");
   return [line.slice(0, i), JSON.parse(line.slice(i + 1))];
@@ -63,7 +63,7 @@ test("filters keep exact terms and distinguish missing holders from a pending cr
       `${a} shard 4  candidate 9 after open term 8  answers 0/0  awaiting creation`);
 });
 
-test("missing state, rounded terms and invalid filters cannot produce a clean report", () => {
+test("missing state, non-string terms and invalid filters cannot produce a clean report", () => {
   const bad = structuredClone(samples.idle);
   bad.shortfalls[0].openTerm = Number(position.openTerm);
   for (const result of [inspect(undefined), inspect(bad), inspect(samples.idle, "--shard", "1024")]) {

@@ -300,7 +300,7 @@ void records(const kj::Directory& dir) {
   auto path = findRecord();
   auto file = dir.openFile(path, kj::WriteMode::MODIFY);
   auto original = file->readAllBytes();
-  expect(original.size() == ownerRecordBytes(536) && original.size() == 777, "wrong journal reservation");
+  expect(original.size() == ownerRecordBytes(536) && original.size() == 773, "wrong journal reservation");
   reject([&] { (void)ownerRecordBytes(UINT64_MAX); });
   // The file sync can win a race with a crash before exposure is saved.
   auto lost = dir.openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE);
@@ -311,7 +311,7 @@ void records(const kj::Directory& dir) {
   expect(!uncertain.evidence().exposed, "invented exposure after restart");
   uncertain.append(first);
   expect(uncertain.evidence().exposed == 1, "exact append retry did not resync exposure");
-  for (auto position: {0u, 136u, 165u, 208u, 209u, 776u}) {
+  for (auto position: {0u, 136u, 161u, 204u, 205u, 772u}) {
     original[position] ^= 1;
     file->writeAll(original);
     reject([&] { restarted.read(1); });

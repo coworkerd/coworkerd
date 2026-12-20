@@ -424,7 +424,7 @@ struct Generated final: Fixture {
   kj::Promise<ObjectListingPage> list(Database scope, std::string token) override {
     expect(scope == db && token == (lists ? std::to_string(next) : ""), "unexpected rescan");
     ++lists;
-    if (lists == 6 && nextPage) co_await nextPage();
+    if (lists == 8 && nextPage) co_await nextPage();
     if (lists % 64 == 0) expect(peakBytes() < budget, "unbounded listing capture");
     ObjectListingPage page;
     page.dateUnixMs = 100 + lists;
@@ -464,7 +464,9 @@ void sharedScratch(kj::WaitScope& wait) {
     }
     return std::tmpfile();
   });
-  Generated a(5000, true, 'a'), same(5000, true, 'b'), b(5000, true, 'c'), c(5000, true, 'd');
+  // Seven pages of compact log names cross the first spill threshold.
+  constexpr size_t count = 7000;
+  Generated a(count, true, 'a'), same(count, true, 'b'), b(count, true, 'c'), c(count, true, 'd');
   for (auto f : {&a, &same, &b, &c}) f->scratch = &pool;
   a.tenant = same.tenant = "A";
   b.tenant = "B";
@@ -504,7 +506,7 @@ void sharedScratch(kj::WaitScope& wait) {
   while (pool.reserved() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
   expect(!pool.reserved() && !a.serves, "cancelled capture leaked space");
 
-  Generated tooBig(10000, true);
+  Generated tooBig(2 * count, true);
   tooBig.scratch = &pool;
   expect(rejected(tooBig.open(), wait).getType() == kj::Exception::Type::OVERLOADED &&
       !tooBig.installs && !tooBig.serves, "accepted an over-budget second block");

@@ -569,7 +569,7 @@ read the commit back through the owner record reader. Check the registered
 shard, stream identity, checksums, page size and digest. The possible
 exposure watermark must cover the position while publication is still
 zero. In the fenced batch, check both pending charges including the two
-241-byte envelopes. After retirement, read the stream again. Both records
+237-byte envelopes. After retirement, read the stream again. Both records
 must be gone, with exposure and publication through 2. A same-term reopen
 retains both values. After a partner change the new term starts with the
 same verified publication and zero local exposure. These checks use the

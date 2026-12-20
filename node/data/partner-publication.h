@@ -87,7 +87,7 @@ public:
       : marks(marks), objects(marks.objects), hints(hints), db(std::move(db)), shard(std::move(shard)), term(term),
         limit(singleRequestBytes), access(std::move(access)) {
     (void)databasePrefix(this->db);
-    (void)key(TermKey{this->shard, term, TermKey::TERM});
+    (void)termsPrefix(this->shard);
     KJ_REQUIRE(validTerm(term) && this->shard.namespaceId == this->db.object.namespaceId &&
         limit && this->access.check && this->access.registered && this->access.placement);
     auto placement = this->access.placement();

@@ -72,7 +72,7 @@ void accounting() {
   };
   add(root, 0, term, 3);
   add(root, 7, term, 1);
-  add(root, 9, term + 1, 2);
+  add(root, 9, term + 2, 2);  // Neither the current term nor its replacement.
   add(root, 10, term - 1, 2);
   add({other.namespaceId, root.objectId}, 0, term, 4);
   add({shard.namespaceId, std::string(64, '0')}, 0, term, 2);

@@ -111,7 +111,7 @@ async function run(cluster, b) {
   async function inspect(db, stage) {
     const list = await control('probe', db.directory);
     const files = rootListing(db.directory, list);
-    const firstTerm = (1n << 64n) | 1n;
+    const firstTerm = 1n;
     assert.ok(files.some(f => f.kind === 'cut' && f.term === firstTerm && f.first === 1n));
     const log = files.find(f => f.kind === 'small-log' && f.term === firstTerm);
     assert.equal(log?.first, 1n);

@@ -880,12 +880,12 @@ void snapshotTie(kj::WaitScope& wait) {
     std::reverse(order.begin(), order.end());
   }
 
-  // The winner can be on the next scratch page and in a new generation.
+  // The highest valid term can be on the next scratch page.
   Store split;
   std::vector<ListedFile> page;
   for (uint64_t n = 1; n <= restore_detail::PAGE_SIZE; ++n)
     page.push_back({{File::SNAPSHOT, 1, 3, n}, 121, 0});
-  const ListedFile last{{File::SNAPSHOT, 1, 3, uint64_t{UINT32_MAX} + 1}, 20, 0};
+  const ListedFile last{{File::SNAPSHOT, 1, 3, UINT32_MAX}, 20, 0};
   for (int i = 0; i < 2; ++i) {
     split.page(page, 121, "next");
     split.page({last}, 121);

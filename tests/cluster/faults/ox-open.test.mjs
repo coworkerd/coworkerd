@@ -71,7 +71,7 @@ for (const operation of ops) {
 process.exit(0);
 `, { mode: 0o700 });
   return { worker, options: { ...work, bucket, node: 'owner', attempt: 1,
-    instance: 'live', term: 18446744073709551615n, directory } };
+    instance: 'live', term: 0xffffffffn, directory } };
 }
 
 test('an isolated worker waits for the exact receipt and keeps ranges scoped to the open', async t => {
