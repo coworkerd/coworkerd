@@ -1401,7 +1401,7 @@ in-place upgrade or conversion of a 0.6 bucket: a 0.7.0 node or control plane re
 holds a 0.6 marker. Keep the 0.6.4 cluster's bucket and node directories as they are, and start 0.7.0
 by [fresh setup](#fresh-setup-for-07) on a new bucket with new node directories. Tenants, credentials,
 secrets and deployments are created again through the new control plane. Discard provisional
-integration buckets before switching to the final format.
+integration buckets before switching to a released format.
 
 **From 0.7.0 to 0.7.1** keep the bucket and the node directories, and restart the nodes one at a time by the
 procedure below. A node directory in which 0.7.1 has recorded settlement reason 4 in the local owner recovery

@@ -44,11 +44,11 @@ node loads on demand. It starts on a fresh bucket and does not read a 0.6 bucket
 objects again, a paused owner no longer confirms a write that another node has moved past, shards serve again
 after an object store outage without a restart, `deleteAll()` deletes facets before the parent, Durable Objects
 have `ctx.id.name`, and each release publishes an image to GitHub Container Registry. See the [0.7.1 release notes](docs/releases/0.7.1.md).
-0.7.2 changes the layout of the bucket once more, to bucket format 2, the layout later releases build on: a shard's
-ownership is one chain of term records and end marks, data file names carry no generation, and the control keys
-spell each number one way. It starts on a fresh bucket and fresh node directories, and does not read those of
-0.7.0 or 0.7.1; data kept in them does not carry over. The container image now comes only from GitHub Container
-Registry. See the [0.7.2 release notes](docs/releases/0.7.2.md).
+0.7.2 changes the layout of the bucket once more, to bucket format 2: a shard's ownership is one chain of term
+records and end marks, data file names carry no generation, and the control keys spell each number one way. It
+starts on a fresh bucket and fresh node directories, and does not read those of 0.7.0 or 0.7.1; data kept in them
+does not carry over. The container image now comes only from GitHub Container Registry. See the
+[0.7.2 release notes](docs/releases/0.7.2.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 

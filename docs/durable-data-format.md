@@ -1531,9 +1531,8 @@ Bucket format 2 is the layout that 0.7.2 creates: the marker `cluster/bucket` an
 [cluster state table](cluster-state.md#2-the-layout-and-who-writes-it), and a shard's ownership is the chain of
 section 6.1. It replaced format 1 of 0.7.0 and 0.7.1 without a conversion: each refuses the other's bucket, and a node
 refuses a data directory of another cluster ([bucket format](bucket-format.md#11-the-marker-the-cluster-id-features),
-section 11). Later releases build on format 2. An addition arrives as a feature registered under
-`cluster/features/` beside the marker (9.4), with readers installed first, not as a new format number. Existing
-files stay as they are.
+section 11). An addition is planned as a feature registered under `cluster/features/` beside the marker (9.4),
+with readers installed first, rather than as a new format number. Existing files stay as they are.
 
 ### 9.1 Fixed in format 2
 

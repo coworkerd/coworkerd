@@ -4,10 +4,10 @@
 
 ## 0.7.2 (2026-12-20)
 
-0.7.2 changes the layout of the bucket once more, to bucket format 2, the layout later releases build on. It starts
-on a fresh bucket and fresh node directories: it does not read a bucket or a node directory created by 0.7.0 or
-0.7.1, and they do not read its bucket. Data kept in 0.7.0 or 0.7.1 does not carry over. Besides format 2, the
-container image comes only from GitHub Container Registry. See the [0.7.2 release notes](docs/releases/0.7.2.md).
+0.7.2 changes the layout of the bucket once more, to bucket format 2. It starts on a fresh bucket and fresh node
+directories: it does not read a bucket or a node directory created by 0.7.0 or 0.7.1, and they do not read its
+bucket. Data kept in 0.7.0 or 0.7.1 does not carry over. Besides format 2, the container image comes only from
+GitHub Container Registry. See the [0.7.2 release notes](docs/releases/0.7.2.md).
 
 - A shard's ownership is one chain under `do/<namespace>/shards/<shard>/terms/`: term records `<term>` and end marks
   `<term>.end` (`released`, `continued` or `taken`), each created once, in strict alternation. The start record,
