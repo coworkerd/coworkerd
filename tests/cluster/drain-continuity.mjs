@@ -104,11 +104,23 @@ export async function drainTraffic(cluster) {
       }
       assert.equal(body.split('\n')[0], partner);
       await drain(cluster, partner);
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        body += value;
-      }
+      // Register a waiter while the probe keeps the node draining.
+      const [record] = await Promise.all([
+        request(cluster.urls[partner], '/__coworkerd/drain?wait=1', {
+          token: cluster.management, timeout: 45000,
+        }),
+        (async () => {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            body += value;
+          }
+        })(),
+      ]);
+      const departed = json(record, 200, 'drain waiter');
+      assert.equal(departed.revokeStatus, 'removed');
+      assert.ok(departed.steps.some(entry => entry.step === 'revoked'));
+      assert.equal(departed.exitCode, 0);
       const [status, text] = JSON.parse(body.split('\n')[1]);
       assert.equal(status, 200, text);
       assert.ok(Number.isSafeInteger(JSON.parse(text)));

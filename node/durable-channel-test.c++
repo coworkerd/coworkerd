@@ -660,8 +660,28 @@ struct DurableLogChannelTest {
     const auto& wake = attempts.back().alarm;
     KJ_REQUIRE(wake.objectId == "hinted" && wake.shardEpoch == 8 && !wake.dataEpoch &&
         schedule.alarmFireIsCurrent(wake) && !schedule.reportedAlarms.contains(hintedName));
+    // Opening from a hint can report no scheduled alarm before the
+    // dispatch itself returns. Clearing the hint must not fire it.
+    schedule.alarmReported(later, 0, 0);
+    auto fired = schedule.alarmsFired;
     complete(AlarmOutcome::NOT_DUE);
-    KJ_REQUIRE(schedule.alarms.empty());
+    KJ_REQUIRE(schedule.alarms.empty() && schedule.alarmsFired == fired);
+
+    schedule.adoptHint("namespace", "hinted", 0, 8, "tenant", 0);
+    flush();
+    const auto pending = attempts.back().alarm;
+    KJ_REQUIRE(schedule.alarmFireIsCurrent(pending));
+    const auto beforeDrain = attempts.size();
+    schedule.adoptHint("namespace", "queued", 0, 8, "tenant", 0);
+    schedule.pumpAlarmFires();
+    KJ_REQUIRE(schedule.alarms.at("namespace/queued/0").firing);
+    schedule.stop();
+    KJ_REQUIRE(!schedule.alarmFireIsCurrent(pending), "pending alarm survived drain admission fence");
+    complete(AlarmOutcome::UNAVAILABLE);
+    now += 10000;
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeDrain && schedule.alarms.contains(hintedKey),
+        "drain re-fired or cleared a pending alarm");
   }
 
   // A shard that leaves names the epoch it was held at, and what that epoch had on this node goes with it: its alarms,

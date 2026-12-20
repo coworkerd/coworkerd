@@ -14348,6 +14348,9 @@ public:
     }
     startedAt = monotonicTimeMs();
     server.beginDrain(trigger, runtime.drainState(startedAt, timeoutMs).json);
+    // A held shard can serve admitted calls, but an alarm would start
+    // a new invocation. Fence scheduling and pending dispatches now.
+    alarmSchedule.stop();
     runtime.beginShutdown();
     startFulfiller->fulfill();
     tasks.add(announce());
@@ -14415,7 +14418,6 @@ private:
       shards.closeLocalRoutes();
       auto closed = co_await runtime.closeDurable(deadline);
       const auto closedMs = monotonicTimeMs() - startedAt;
-      alarmSchedule.stop();
       // Registered publication needs the original LOG epoch and membership
       // lease. The drain deadline bounds both settlement and release.
       auto registered = shards.registeredOwners();
@@ -14497,7 +14499,14 @@ private:
     server.drainStep("usage-flushed", "\"usage\":" + r.usage);
     // The registered log also serves finish and keeps the registration
     // for outgoing object calls. Retain it until local work has drained.
-    if (shards.registeredOwners()) co_await stopLog(deadline);
+    if (shards.registeredOwners()) {
+      try {
+        co_await stopLog(deadline);
+      } catch (const kj::Exception& error) {
+        // A failed stop must not strand the lease or the drain waiters.
+        server.drainStep("log-stop-failed", "\"error\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
+      }
+    }
     // 5. Leave: the lease is revoked and the member key disappears at once.
     co_await membership.stop();
     r.phase = "closing-ingress";
