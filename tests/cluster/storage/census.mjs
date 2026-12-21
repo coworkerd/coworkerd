@@ -13,6 +13,12 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
   const writes = new Map();
   const pending = new Set();
   let active = firstCase;
+  // Only this isolated project pauses a successful first part. The
+  // original S3 request and stored bytes reach the backend unchanged.
+  const interrupt = firstCase === 'publication-interrupt';
+  const fault = { part: null, lists: 0, agedLists: 0, deletes: 0 };
+  let held;
+  let advance = false;
   const relay = createServer((incoming, outgoing) => {
     const { method, url, headers } = incoming;
     const name = active;
@@ -20,7 +26,45 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
     const upload = new URLSearchParams(query).has('uploadId');
     const create = path.startsWith('/coworkerd/') && path !== '/coworkerd/' &&
       ((method === 'PUT' && !upload) || (method === 'POST' && upload));
+    if (interrupt && method === 'DELETE' && path.includes('/objects/')) ++fault.deletes;
     const upstream = request({ ...store, method, headers, path: url }, reply => {
+      if (interrupt && reply.statusCode === 200) {
+        const params = new URLSearchParams(query);
+        if (!fault.part && method === 'PUT' && path.includes('/snapshot-') &&
+            params.get('partNumber') === '1' && upload) {
+          fault.part = { key: decodeURIComponent(path.slice('/coworkerd/'.length)),
+            id: params.get('uploadId'), bytes: Number(headers['content-length']) };
+          held = outgoing;
+          outgoing.on('close', () => { held = undefined; });
+          reply.resume();
+          return;
+        }
+        if (advance && method === 'GET' && params.has('uploads') &&
+            fault.part.key.startsWith(params.get('prefix'))) {
+          // Date is also an input to the lease clock. Backdate only the
+          // matching upload's Initiated time and preserve every other field.
+          ++fault.lists;
+          let xml = '';
+          reply.setEncoding('utf8');
+          reply.on('data', chunk => { xml += chunk; });
+          reply.on('error', () => outgoing.destroy());
+          reply.on('end', () => {
+            const aged = xml.replace(/<Upload>[\s\S]*?<\/Upload>/g, entry => {
+              if (!entry.includes('<Key>' + fault.part.key + '</Key>') ||
+                  !entry.includes('<UploadId>' + fault.part.id + '</UploadId>')) return entry;
+              return entry.replace(/<Initiated>([^<]+)<\/Initiated>/, (field, start) => {
+                ++fault.agedLists;
+                return '<Initiated>' + new Date(Date.parse(start) - 25 * 3600000).toISOString() + '</Initiated>';
+              });
+            });
+            const headers = { ...reply.headers, 'content-length': Buffer.byteLength(aged) };
+            delete headers['transfer-encoding'];
+            outgoing.writeHead(reply.statusCode, headers);
+            outgoing.end(aged);
+          });
+          return;
+        }
+      }
       const accepted = () => {
         const key = decodeURIComponent(path.slice('/coworkerd/'.length));
         if (!writes.has(key)) writes.set(key, new Set());
@@ -55,7 +99,16 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
   return {
     relay,
     select(name) { active = name; },
+    snapshotState(age) {
+      assert.ok(interrupt);
+      if (age) {
+        assert.ok(fault.part);
+        advance = true;
+      }
+      return fault;
+    },
     async finish() {
+      held?.destroy();
       await new Promise(resolve => relay.close(resolve));
       await Promise.all(pending);
       return [...writes].map(([key, names]) => [key, [...names]]);
@@ -68,7 +121,9 @@ function serve() {
   recording.relay.listen(8333);
   createServer(async (request, response) => {
     if (request.url === '/finish') response.end(JSON.stringify(await recording.finish()));
-    else {
+    else if (request.url === '/snapshot-state' || request.url === '/snapshot-age') {
+      response.end(JSON.stringify(recording.snapshotState(request.url === '/snapshot-age')));
+    } else {
       recording.select(request.url.slice(1));
       response.end('ok');
     }
@@ -109,5 +164,6 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
 async function control() {
   const result = await fetch('http://127.0.0.1:9000/' + process.argv[2]);
   if (process.argv[2] === 'finish') console.log(JSON.stringify({ writes: await result.json(), final: await list() }));
+  else if (['snapshot-state', 'snapshot-age'].includes(process.argv[2])) console.log(await result.text());
   else assert.equal(await result.text(), 'ok');
 }
