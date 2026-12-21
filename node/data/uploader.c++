@@ -1654,7 +1654,7 @@ kj::Promise<void> Uploader::expire() {
       auto name = fileName(file);
       auto& mode = s.source.cleanup;
       auto abandoned = [&] {
-        if (mode.recordOnly && mode.reported->uploads.contains({name, candidate.id})) return false;
+        if (mode.recordOnly && mode.reported.uploads.contains({name, candidate.id})) return false;
         candidate.stoppedBeforeComplete = s.transfer.stoppedBeforeComplete(name, candidate.id);
         return !active(candidate) && s.source.abandoned(candidate);
       };
@@ -1665,7 +1665,7 @@ kj::Promise<void> Uploader::expire() {
       if (mode.recordOnly) {
         if (mode.expire) {
           mode.expire(candidate);
-          mode.reported->uploads.emplace(name, candidate.id);
+          mode.reported.uploads.emplace(name, candidate.id);
         }
         continue;
       }

@@ -53,15 +53,14 @@ struct MultipartCandidates {
 // and an explicit facet deletion still removes its marked directory.
 struct UploadCleanup {
   bool recordOnly = true;
-  // One database in one owner term. LOG retains only completed reports,
-  // never partial proofs, and never consults them for real deletion.
+  // Only this open stream remembers completed reports. Eviction releases
+  // both sets. Reopening can report the same names once again.
   struct Reports {
     std::set<std::string> files;
     std::set<std::pair<std::string, std::string>> uploads;  // file name and upload ID
-  };
-  std::shared_ptr<Reports> reported = std::make_shared<Reports>();
+  } reported;
   bool reportedFile(const File& file) const {
-    return recordOnly && !reported->files.empty() && reported->files.contains(fileName(file));
+    return recordOnly && !reported.files.empty() && reported.files.contains(fileName(file));
   }
 
   // Emit proofs incrementally for wide ranges. Only the final call (null

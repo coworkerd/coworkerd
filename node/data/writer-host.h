@@ -51,7 +51,6 @@ struct WriterOpening {
   std::weak_ptr<const uint8_t> owner, admission;
   std::shared_ptr<const std::atomic<bool>> served;
   std::shared_ptr<const std::atomic<uint64_t>> tenantQuota;
-  std::shared_ptr<UploadCleanup::Reports> cleanupReports;
   // LOG has observed either process exit or a confirmed database
   // close, and every hold has returned. The stream still needs draining.
   std::shared_ptr<std::atomic<bool>> detached = std::make_shared<std::atomic<bool>>(false);
