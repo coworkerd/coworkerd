@@ -1329,7 +1329,8 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
 
 // Re-plan the raw store, including every superseded log. Verify the
 // selected chain from the encoded bytes, without the live owner's index.
-VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uint64_t expected) {
+VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uint64_t expected,
+    bool snapshot = false) {
   std::vector<ListedObject> listing;
   for (auto& [path, bytes]: files) listing.push_back({path, 1000, "\"v\"", bytes.size(), 2000});
   auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing,
@@ -1345,10 +1346,11 @@ VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uin
     auto& h = decoded.header;
     expect(h.first == id.file.start && h.last == id.file.end && h.pageCount == 1, "wrong merge range");
     return AppliedFile{{true, h.preChecksum, decoded.trailer.postChecksum,
-        ltx::databaseChecksum(h.pageSize, pages)}, h.pageSize, h.pageCount, decoded.index.size()};
+        ltx::databaseChecksum(h.pageSize, pages)}, h.pageSize, h.pageCount, decoded.index.size(), h.timestampMs};
   }));
   auto& plan = history.plan();
-  expect(plan.through == expected && !plan.snapshot && history.fileEnds().size() == plan.logs.size(),
+  expect(plan.through == expected && plan.snapshot.has_value() == snapshot &&
+      history.fileEnds().size() == plan.logs.size() + unsigned(snapshot),
       "incomplete replay boundaries");
   fprintf(stderr, "cold through=%llu selected=%zu excluded=%zu cuts=%zu listed=%zu peak=%zu\n",
       (unsigned long long)expected, plan.logs.size(), plan.excluded.size(), plan.cutChain.size(),
@@ -1409,7 +1411,7 @@ void sustainedMerges(kj::WaitScope& wait, unsigned commits) {
 }
 
 void idleReopen(kj::WaitScope& wait) {
-  constexpr unsigned count = 384;
+  static constexpr unsigned count = 384;
   Disk disk;
   Registry objects;
   ShardOpenings holder(shard, 4, term);
@@ -1458,6 +1460,46 @@ void idleReopen(kj::WaitScope& wait) {
     source.prepareMerge(count - 2, tail).wait(wait);
     KJ_REQUIRE(reads == 2 && source.chainChecksum(db, count - 2) == chain[count - 2] &&
         source.chainChecksum(db, count - 1) == chain[count - 1]);
+  }
+  // A receipt-only reopen has a verified checksum but no commit time.
+  // Resolve it from the selected files before staging a live image.
+  for (bool tipOnly: {false, true}) {
+    Stream local(count);
+    local.disk.registration = LiveFacet{db, term, binding};
+    auto hooks = local.disk.hooks();
+    hooks.point = {};
+    hooks.cleanup.recordOnly = true;
+    unsigned reports = 0;
+    hooks.cleanup.prune = [&](const FileKey& victim, const File* cover) {
+      if (!cover && victim.file.kind == File::SMALL_LOG) ++reports;
+    };
+    unsigned reads = 0;
+    hooks.verifyHistory = [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
+      ++reads;
+      co_return std::make_shared<const PriorHistory>(PriorHistory{image, listing});
+    };
+    hooks.prepareSnapshot = [](uint64_t position) -> kj::Promise<UploadSource::Snapshot> {
+      KJ_REQUIRE(position == count);
+      co_return [](const UploadSource::Visit& visit) {
+        visit({3, 0, 512, 1, 1, count, 0, 0}, [](const ltx::Page& emit) {
+          emit(1, Stream::payload(count).frames.substr(24));
+        });
+      };
+    };
+    RecoveredDatabase tip{count, chain.back(), 512, 1};
+    OwnerPublication source(db, record, binding, tip, local.holder, local.owner, local.disk, hooks);
+    Answers answers;
+    LiveStore store(answers);
+    store.files = objects.initial;
+    Uploader writer(db, term, livePolicy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+    source.firstOpen(writer, listing, image.plan(), tipOnly ? FileEnds{} : image.fileEnds());
+    FileKey atTip{db, {File::SNAPSHOT, 1, count, term}};
+    writer.upload(atTip, {}).wait(wait);
+    KJ_REQUIRE(reads == unsigned(tipOnly) && store.files.size() == count + 2 && reports == count,
+        reads, tipOnly, store.files.size(), reports);
+    auto replay = coldHistory(store.files, count, true);
+    KJ_REQUIRE(replay.plan().logs.empty() && replay.plan().snapshot == atTip.file &&
+        replay.fileEnds().at(count).unixMs == 1000 + count && replay.checksum() == chain.back());
   }
   auto budget = makeNodeUploadBudget();
   auto hooks = disk.hooks();

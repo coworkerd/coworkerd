@@ -1796,11 +1796,16 @@ kj::Promise<void> Uploader::State::compact(
   UploadSource::Snapshot pinned;
   if (file.file.kind == File::SNAPSHOT) {
     KJ_REQUIRE(inputs.empty(), "snapshot does not take log inputs");
-    // A failed acquisition leaves the next interval for a merge too.
-    // Surface validation errors to the caller, with the same backoff.
-    retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
-    pinned = co_await source.prepareSnapshot(db, file.file.end);
+    // A successful pin below the threshold has a separate eligibility
+    // check. Let the very next log make that image eligible.
+    try {
+      pinned = co_await source.prepareSnapshot(db, file.file.end);
+    } catch (...) {
+      retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
+      throw;
+    }
     if (!pinned) {
+      retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
       KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
       co_return;
     }

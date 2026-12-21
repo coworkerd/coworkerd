@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { eventually } from '../cluster.mjs';
+import { eventually, waitForDurableMembership } from '../cluster.mjs';
 import { publicationFixture } from './publication-merges.case.mjs';
 
 // A 96 KiB value is below the per-key limit. Its database plus SQLite
@@ -35,7 +35,7 @@ async function run(cluster) {
     });
   }
   const contents = () => sql('SELECT value, hex(body) AS bytes FROM ledger');
-  for (let n = 1; n <= 6; ++n) {
+  async function publish(n) {
     await write(n);
     if (n % 3 === 0) {
       await eventually('published snapshots through write ' + n, async () => {
@@ -47,15 +47,30 @@ async function run(cluster) {
       });
     }
   }
-  // One committed suffix has to survive loss of the writer. No retries
-  // after a successful response with the wrong contents.
-  await write(7);
+  // Do not retry a successful response with the wrong contents.
+  async function verify(stage) {
+    const read = (name, probe) => eventually(name, probe, { timeout: 90000 });
+    assert.deepEqual(await read(stage + ' root and facet', () => call()), [body, body]);
+    assert.deepEqual(await read(stage + ' D1', contents), rows);
+  }
+
+  for (let n = 1; n <= 4; ++n) await publish(n);
+  const previous = (await cluster.state(owner)).membership;
+  await daemon.stop('kill');
+  await daemon.restore('kill');
+  await eventually('same writer restarted', async () => {
+    const now = (await cluster.state(owner)).membership;
+    assert.notEqual(now.instance, previous.instance);
+    assert.ok(BigInt(now.epoch) > BigInt(previous.epoch));
+  });
+  await waitForDurableMembership(cluster);
+  await verify('restart');
+  for (let n = 5; n <= 7; ++n) await publish(n);
+
   const before = await list();
   await daemon.stop('kill');
   try {
-    const read = (name, probe) => eventually(name, probe, { timeout: 90000 });
-    assert.deepEqual(await read('takeover root and facet', () => call()), [body, body]);
-    assert.deepEqual(await read('takeover D1', contents), rows);
+    await verify('takeover');
     const trace = await cluster.compose(['logs', '--no-color', ...cluster.nodes.filter(n => n !== owner)],
       { maxBuffer: 16 << 20 });
     const opens = trace.split('\n').filter(line => line.includes('publication-open-snapshot'))
@@ -71,10 +86,21 @@ async function run(cluster) {
       assert.equal(opened.logs, 1);
       console.log('publication-snapshots', name, opened, 'listed', before.filter(k => k.startsWith(dir)).length);
     }
+    // Both successors must publish their own next image, with the
+    // inherited log and two new logs contributing to eligibility.
+    await publish(8);
+    await publish(9);
+    await verify('successor');
     const final = new Set(await list());
     for (const key of retained) assert.ok(final.has(key), 'record-only lost ' + key);
   } finally {
     await daemon.restore('kill');
+  }
+  const trace = await cluster.compose(['logs', '--no-color', ...cluster.nodes], { maxBuffer: 16 << 20 });
+  for (const line of trace.split('\n')) {
+    if (/task-failed|object-operation-failed|error/i.test(line)) {
+      assert.doesNotMatch(line, /checksum|chain|plan exceeds|record limit|planning (limit|capacity)|publication boundary|too many (files|records)|snapshot read failed|different pinned image/i);
+    }
   }
 }
 
