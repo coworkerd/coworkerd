@@ -3,6 +3,7 @@
 #include "object-store.h"
 #include "read-rules.h"
 
+#include <map>
 #include <utility>
 
 namespace coworkerd::data {
@@ -21,6 +22,15 @@ struct PageBoundary {
 
   uint32_t sizeAt(const Database&, Term, uint64_t position) const;
 };
+
+// Compact by file end, without retaining WAL frames or a database
+// identifier per entry. The containing history supplies the identity.
+struct ChainEnd {
+  uint32_t pageSize;
+  uint64_t checksum;
+  bool operator==(const ChainEnd&) const = default;
+};
+using FileEnds = std::map<uint64_t, ChainEnd>;
 
 struct AppliedFile {
   Verification checks;
@@ -50,16 +60,20 @@ public:
   const Database& database() const { return db; }
   const ReadPlan& plan() const { return selected; }
   uint64_t checksum() const { return sum; }
+  const FileEnds& fileEnds() const { return ends; }
   const std::optional<PageBoundary>& boundary() const { return last; }
 
 private:
   friend class OpeningImage;
-  VerifiedHistory(Database db, ReadPlan plan, uint64_t checksum, std::optional<PageBoundary> last)
-      : db(std::move(db)), selected(std::move(plan)), sum(checksum), last(std::move(last)) {}
+  VerifiedHistory(Database db, ReadPlan plan, uint64_t checksum, std::optional<PageBoundary> last,
+      FileEnds ends)
+      : db(std::move(db)), selected(std::move(plan)), sum(checksum), last(std::move(last)),
+        ends(std::move(ends)) {}
   Database db;
   ReadPlan selected;
   uint64_t sum;
   std::optional<PageBoundary> last;
+  FileEnds ends;
 };
 
 }  // namespace coworkerd::data

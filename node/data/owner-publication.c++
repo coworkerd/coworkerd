@@ -5,6 +5,29 @@
 
 namespace coworkerd::data {
 
+kj::Promise<void> OwnerPublication::prepareMerge(uint64_t predecessor, std::span<const File> inputs) {
+  KJ_REQUIRE(ready(), "inactive owner before merge");
+  auto complete = [&] {
+    return (!predecessor || ends.contains(predecessor)) &&
+        std::ranges::all_of(inputs, [&](const File& file) { return ends.contains(file.end); });
+  };
+  if (hooks.point || complete()) co_return;
+  // A reused local image proves only its own end. Reuse the recovery
+  // worker's ETag-pinned replay for skipped files or a changed selection.
+  // Fail closed if the reselected plan no longer verifies an input.
+  KJ_REQUIRE(bool(hooks.verifyHistory), "missing merge history provider");
+  auto prior = co_await hooks.verifyHistory();
+  KJ_REQUIRE(ready() && prior && prior->history.database() == db, "lost owner during merge replay");
+  const auto& verified = prior->history.fileEnds();
+  for (auto& [position, value] : verified) {
+    if (position > through) break;
+    auto it = ends.find(position);
+    KJ_REQUIRE(it == ends.end() || it->second == value, "different verified history");
+  }
+  ends.insert(verified.begin(), verified.upper_bound(through));
+  KJ_REQUIRE(complete(), "changed merge inputs");
+}
+
 kj::Promise<void> OwnerPublication::packLogs(std::function<void()> work) {
   // Packing must progress while all compaction slots wait on scratch.
   static StagingWorkers encoders(2);

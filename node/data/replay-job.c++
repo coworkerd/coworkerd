@@ -159,7 +159,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
       return std::move(listing.objects);
     };
     capture.objects = scan();
-    for (;;) {
+    while (!job.liveMerge) {
       auto next = scan();
       bool stable = std::ranges::equal(capture.objects, next, {}, &ListedObject::key, &ListedObject::key);
       capture.objects = std::move(next);

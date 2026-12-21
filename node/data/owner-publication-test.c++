@@ -1,5 +1,6 @@
 #include "owner-registration.h"
 #include "upload-scratch.h"
+#include "upload-test-policy.h"
 #include "small-logs.h"
 #include "owner-stream.h"
 #include "commit-publication.h"
@@ -55,7 +56,8 @@ struct Disk final: OwnerIO {
   bool openAndLeased(const TermRecord& r) const override { return live && nowMs < leaseEnd && r.number == record.number; }
   std::string recoveredPage;
   std::string oldPage(uint64_t through, uint32_t page) override {
-    KJ_REQUIRE(through == 64 && page == 1 && recoveredPage.size() == 512, "unverified recovery");
+    KJ_REQUIRE(!points.empty() && through == points.rbegin()->first && page == 1 &&
+        recoveredPage.size() == 512, "unverified recovery");
     return recoveredPage;
   }
   uint64_t nowMs = 1;
@@ -1325,7 +1327,87 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
   task.join().wait(wait);
 }
 
+// Re-plan the raw store, including every superseded log. Verify the
+// selected chain from the encoded bytes, without the live owner's index.
+VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uint64_t expected) {
+  std::vector<ListedObject> listing;
+  for (auto& [path, bytes]: files) listing.push_back({path, 1000, "\"v\"", bytes.size(), 2000});
+  auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing,
+      [&](const FileKey& id, auto&) {
+    const auto& body = files.at(key(id));
+    std::array<uint64_t, 1> pages{};
+    auto decoded = ltx::read(body.size(), [&](uint64_t offset, uint64_t count) {
+      return body.substr(offset, count);
+    }, [&](uint32_t page, std::string_view bytes) {
+      expect(page == 1 && bytes == Stream::payload(id.file.end).frames.substr(24), "wrong replayed page");
+      pages[0] = ltx::pageChecksum(page, bytes);
+    });
+    auto& h = decoded.header;
+    expect(h.first == id.file.start && h.last == id.file.end && h.pageCount == 1, "wrong merge range");
+    return AppliedFile{{true, h.preChecksum, decoded.trailer.postChecksum,
+        ltx::databaseChecksum(h.pageSize, pages)}, h.pageSize, h.pageCount, decoded.index.size()};
+  }));
+  auto& plan = history.plan();
+  expect(plan.through == expected && !plan.snapshot && history.fileEnds().size() == plan.logs.size(),
+      "incomplete replay boundaries");
+  fprintf(stderr, "cold through=%llu selected=%zu excluded=%zu cuts=%zu listed=%zu peak=%zu\n",
+      (unsigned long long)expected, plan.logs.size(), plan.excluded.size(), plan.cutChain.size(),
+      listing.size(), plan.peakWorkingRecords);
+  return history;
+}
+
+void testSettings() {
+  KJ_REQUIRE(!testUploadPolicy(nullptr));
+  auto p = testUploadPolicy("1000,3,4096,1,5000,0");
+  KJ_REQUIRE(p.has_value() && p->intervalMs == 1000 && p->mergeCount == 3 && p->mergeBytes == 4096 &&
+      p->snapshotFloorBytes == 1 && p->idleMs == 5000 && p->retentionMs == 0);
+  for (auto raw: {"", "1,2,3,4,5", "1,2,3,4,5,6,", "1,2,3,4,5,-1", "0,2,3,4,5,6",
+       "1,1,3,4,5,6", "1,2,0,4,5,6", "18446744073709551615,2,3,4,5,6"}) {
+    reject([&] { testUploadPolicy(raw); });
+  }
+}
+
+void sustainedMerges(kj::WaitScope& wait, unsigned commits) {
+  Stream s;
+  auto hooks = s.disk.hooks();
+  hooks.point = {};
+  hooks.cleanup.recordOnly = true;
+  hooks.cleanup.prune = [](auto&, auto*) {};
+  OwnerPublication source{db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks};
+  Answers answers;
+  LiveStore store(answers);
+  answers.first.fulfiller->fulfill();
+  answers.second.fulfiller->fulfill();
+  auto policy = livePolicy;
+  policy.snapshotFloorBytes = 1;
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  for (unsigned n = 1; n <= commits; ++n) {
+    auto input = Stream::payload(n);
+    input.frames[3] = input.frames[7] = 1;
+    auto ticket = std::get<Ticket>(s.owner.reserve(s.disk.recordBytes(input)));
+    auto result = s.owner.append(std::move(ticket), std::move(input), s.disk.nowMs + 999);
+    s.disk.flushes.back()->fulfill();
+    expect(result.wait(wait) == Confirmation::CONFIRMED, "unconfirmed overwrite");
+    s.disk.nowMs += policy.intervalMs;
+    writer.tick(512, n, s.disk.nowMs, Uploader::Trigger::INTERVAL).wait(wait);
+    if (n % policy.mergeCount == 0 || n == policy.mergeCount * policy.mergeCount + 2) {
+      auto history = coldHistory(store.files, n);
+      expect(answers.sent.size() == n && store.files.size() == n + store.parts + 1,
+          "missed a small log or lost record-only history");
+      // After the first 64 merges the uploader can recombine level one
+      // with a short suffix, shifting subsequent merge boundaries.
+      if (n <= policy.mergeCount * policy.mergeCount) {
+        expect(history.plan().logs.back().kind == File::MERGED_LOG, "unavailable pin starved a merge");
+      }
+    }
+  }
+}
+
 void idleReopen(kj::WaitScope& wait) {
+  constexpr unsigned count = 384;
   Disk disk;
   Registry objects;
   ShardOpenings holder(shard, 4, term);
@@ -1336,7 +1418,7 @@ void idleReopen(kj::WaitScope& wait) {
   auto& sums = ltx::checksums();
   std::vector<uint64_t> pages(1);
   std::vector<uint64_t> chain{0};
-  for (unsigned n = 1; n <= 64; ++n) {
+  for (unsigned n = 1; n <= count; ++n) {
     auto path = key(FileKey{db, {File::SMALL_LOG, n, n, term}});
     auto& body = objects.initial[path];
     auto page = Stream::payload(n).frames.substr(24);
@@ -1349,15 +1431,39 @@ void idleReopen(kj::WaitScope& wait) {
     disk.points.emplace(n, PublicationPoint{{db, term, n, 512, 1}, chain[n]});
   }
   std::ranges::sort(listing, {}, &ListedObject::key);
-  auto image = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing,
-      [&](const FileKey& file, auto&) {
-    auto n = file.file.end;
-    return AppliedFile{{true, chain[n - 1], chain[n], chain[n]}, 512, 1, 1};
-  }));
+  objects.initial.emplace(key(FileKey{db, cut}), "cut");
+  auto image = coldHistory(objects.initial, count);
+  // Local reuse at the tip skipped all earlier files. The endpoint alone
+  // suffices to append. A merge also needs its predecessor and input ends.
+  {
+    Stream local(count);
+    local.disk.registration = LiveFacet{db, term, binding};
+    auto hooks = local.disk.hooks();
+    hooks.point = {};
+    unsigned reads = 0;
+    hooks.verifyHistory = [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
+      if (++reads == 1) co_return nullptr;
+      co_return std::make_shared<const PriorHistory>(PriorHistory{image, listing});
+    };
+    RecoveredDatabase tip{count, chain.back(), 512, 1};
+    OwnerPublication source(db, record, binding, tip, local.holder, local.owner, local.disk, hooks);
+    source.firstOpen(local.writer, listing, image.plan());
+    KJ_REQUIRE(source.chainChecksum(db, count) == chain.back() && reads == 0);
+    auto tail = std::span(image.plan().logs).last(2);
+    reject([&] { source.prepareMerge(count - 2, tail).wait(wait); });
+    reject([&] { source.chainChecksum(db, count - 1); });
+    source.prepareMerge(count - 2, tail).wait(wait);
+    source.prepareMerge(count - 2, tail).wait(wait);
+    KJ_REQUIRE(reads == 2 && source.chainChecksum(db, count - 2) == chain[count - 2] &&
+        source.chainChecksum(db, count - 1) == chain[count - 1]);
+  }
   auto budget = makeNodeUploadBudget();
+  auto hooks = disk.hooks();
+  hooks.point = {};
+  hooks.cleanup.recordOnly = true;
   OwnerStreamFor<Registry> stream(image, record, binding, holder, objects,
       {objects.format, std::string(32, 'b')}, disk, *budget, defaultPendingLimits(1000),
-      livePolicy, disk.hooks(), {{64, chain.back(), 512, 1}, {512, pages}}, listing);
+      livePolicy, hooks, {{count, chain.back(), 512, 1}, {512, pages}}, listing);
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
   unsigned errors = 0;
   auto& task = stream.startMaintenance(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
@@ -1366,9 +1472,11 @@ void idleReopen(kj::WaitScope& wait) {
   wait.poll();
   stream.stop();
   task.join().wait(wait);
-  FileKey merged{db, {File::MERGED_LOG, 1, 64, term}};
+  FileKey merged{db, {File::MERGED_LOG, 1, count, term}};
   expect(!errors && disk.flushes.empty() && objects.reads == 1 && objects.store->scans >= 2 &&
       objects.store->files.contains(key(merged)), "unwritten facet skipped registration or merge");
+  auto cold = coldHistory(objects.store->files, count);
+  expect(cold.plan().logs == std::vector{merged.file}, "merged history not selected");
 }
 
 uint64_t peakBytes() {
@@ -1383,6 +1491,9 @@ uint64_t peakBytes() {
 
 void periodicPacking(kj::WaitScope& wait, bool rewrites, bool large = false) {
   Stream s;
+  auto hooks = s.disk.hooks();
+  hooks.point = {};
+  OwnerPublication source{db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks};
   Answers answers;
   LiveStore store(answers);
   auto policy = livePolicy;
@@ -1390,10 +1501,10 @@ void periodicPacking(kj::WaitScope& wait, bool rewrites, bool large = false) {
   // pages fit 400 KiB after compression and indexing, but four do not.
   if (!rewrites) policy.singleRequestBytes = large ? 400 << 10 : 1800;
   store.limit = policy.singleRequestBytes;
-  Uploader writer(db, term, policy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
   ReadPlan plan{};
   plan.cutChain = {cut};
-  s.source.firstOpen(writer, {}, plan);
+  source.firstOpen(writer, {}, plan);
   const unsigned end = rewrites ? 4 : 16;
   for (unsigned n = 1; n <= end; ++n) {
     auto input = Stream::payload(n);
@@ -2829,6 +2940,8 @@ void splitPredecessor(kj::WaitScope& wait) {
   s.disk.flushes.at(1)->fulfill();
   expect(first.wait(wait) == Confirmation::CONFIRMED && second.wait(wait) == Confirmation::CONFIRMED,
       "missing confirmed split writes");
+  expect(source.chainChecksum(db, 1) == s.disk.points.at(1).checksum && source.chainPageSize(db, 2) == 512,
+      "released tail unavailable before publication");
   s.owner.stopConfirming();
   {
     auto drain = source.drain(writer, 2);
@@ -2844,7 +2957,7 @@ void splitPredecessor(kj::WaitScope& wait) {
   source.published(one);
   expect(source.chainPageSize(db, 2) == 512 && source.chainChecksum(db, 2) == s.disk.points.at(2).checksum,
       "duplicate moved the covered endpoint");
-  reject([&] { source.chainChecksum(db, 1); });
+  expect(source.chainChecksum(db, 1) == s.disk.points.at(1).checksum, "retired a live file boundary");
   reject([&] { source.chainPageSize(db, 3); });
   reject([&] { source.chainChecksum({db.object, 0}, 2); });
   s.disk.live = false;
@@ -2872,6 +2985,10 @@ int main(int argc, char** argv) {
     ownerTiming(wait, std::string_view(argv[1]) == "outage");
     return 0;
   }
+  if (argc == 2 && std::string_view(argv[1]) == "history") {
+    sustainedMerges(wait, 66 * 64);
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "peak") {
     periodicPacking(wait, false, true);
     return 0;
@@ -2897,6 +3014,8 @@ int main(int argc, char** argv) {
   periodicOwner(wait, true);
   periodicOwner(wait, false);
   idleReopen(wait);
+  testSettings();
+  sustainedMerges(wait, 256);
   overlappingTurns(wait);
   liveUploads(wait);
   clearThenWrite(wait);

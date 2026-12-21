@@ -499,6 +499,15 @@ struct WriterHost::Writer final: OwnerIO {
         [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     PublicationHooks hooks;
     hooks.tenantId = first.space.tenantId;
+    hooks.verifyHistory = [this]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
+      auto attempt = std::make_shared<const Database>(opening->db());
+      ReplayJob job{*attempt, opening->term(), opening->start.local, opening->start.epoch, attempt};
+      job.prior = true;
+      job.liveMerge = true;
+      auto reply = co_await host.log.stageDatabase(std::make_shared<const ReplayJob>(std::move(job)), opening);
+      KJ_REQUIRE(leased() && reply, "obsolete merge history");
+      co_return reply->prior;
+    };
     hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
       return expiredOwnerUpload(term, candidate);
     };

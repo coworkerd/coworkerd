@@ -1,5 +1,6 @@
 #include "durable-log.h"
 #include "data/replay-job.h"
+#include "data/upload-test-policy.h"
 #include "data/writer-host.h"
 #include "data/owner-files.h"
 #include "data/departure-store.h"
@@ -392,6 +393,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
       growth(std::make_unique<data::GrowthAccount>(data::GrowthLimits{.objectBytes = settings.config.objectBytes})),
       hooks(std::move(hooksParam)) {
   settings.config.validate();
+  (void)data::testUploadPolicy();
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
   if (const auto* v = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); v != nullptr) cutChannelForTest = v;
   if (enabled(settings, storeConfig)) {
@@ -772,11 +774,13 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
       "expired or unrelated database recovery");
-  // A term can be revoked within a still live registration. Publication
-  // receipts also check the exact opening on the worker before saving.
-  KJ_REQUIRE(job->publishedCursor.has_value() == bool(publisher) &&
+  // A term can be revoked within a still live registration. Both receipt
+  // writes and read-only merge replays must retain the exact opening.
+  KJ_REQUIRE(!job->liveMerge || (job->prior && !job->position && !job->publishedCursor &&
+      !job->seed && !job->input && !job->staging), "unrelated live merge replay");
+  KJ_REQUIRE((job->publishedCursor.has_value() || job->liveMerge) == bool(publisher) &&
       (!publisher || (publisher->db() == job->db && publisher->term() == job->term &&
-          publisher->start.local == job->owner && publisher->owns())), "unrelated receipt producer");
+          publisher->start.local == job->owner && publisher->owns())), "unrelated publication producer");
   auto name = data::databasePrefix(job->db);
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);

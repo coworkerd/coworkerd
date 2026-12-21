@@ -1242,6 +1242,8 @@ struct Uploader::State {
       std::shared_ptr<StagingPermit> permit) {
     auto state = std::make_shared<Merge>();
     auto& log = state->log;
+    co_await source.prepareMerge(target.start - 1, inputs);
+    checkWrite();
     log.header.pageSize = precedingSize(target.start);
     auto through = target.start - 1;
     for (const auto& file : inputs) {
@@ -1728,6 +1730,7 @@ kj::Promise<void> Uploader::State::compact(
     auto pinned = co_await source.prepareSnapshot(db, file.file.end);
     if (!pinned) {
       KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
+      retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
       co_return;
     }
     checkWrite();

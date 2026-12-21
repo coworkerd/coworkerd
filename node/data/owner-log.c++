@@ -1227,6 +1227,17 @@ std::vector<std::weak_ptr<const Commit>> OwnerLog::uploadIndex(uint64_t first, u
   return result;
 }
 
+OwnerLog::ReleasedEnd OwnerLog::releasedEnd(const Database& db, Term term, uint64_t position) const {
+  auto& s = *state;
+  if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");
+  if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
+  KJ_REQUIRE(position > s.bucket && position <= s.local, "unreleased publication boundary");
+  auto& item = *s.at(position).commit;
+  KJ_REQUIRE(item.database == db && item.term == term && item.number == position,
+      "unrelated publication boundary");
+  return {item.payload.pageSize, item.postChecksum};
+}
+
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
   auto& s = *state;
   if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");

@@ -583,7 +583,7 @@ async function sqlAtomicity(cluster) {
 
 // The namespace's random id decides the owner, so `limit` has to leave chance no say: with 36 databases on three nodes,
 // one run in 450 found fewer than five for one of them. A tenant's quota has to allow the limit.
-async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candidates = cluster.nodes } = {}) {
+export async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candidates = cluster.nodes } = {}) {
   const databases = new Map([...counts.keys()].map(node => [node, []]));
   let change;
   for (let i = 0; i < limit && [...counts].some(([node, count]) => databases.get(node).length < count); i++) {
@@ -632,7 +632,7 @@ export async function threadedDatabaseRelease(cluster) {
   });
 }
 
-function shardOwnerOrder(nodes, namespaceId, shard) {
+export function shardOwnerOrder(nodes, namespaceId, shard) {
   const scores = nodes.map(node => [node, createHash('sha256')
     .update(`${namespaceId}/${shard}\0${node}`).digest().readBigUInt64BE()]);
   scores.sort((a, b) => a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : a[0].localeCompare(b[0]));

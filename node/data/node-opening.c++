@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "upload-test-policy.h"
 #include "active-root.h"
 #include "restore-destination.h"
 #include "writer-host.h"
@@ -588,6 +589,10 @@ kj::Promise<void> waitForRoot(const NodeControl& node, const DurableLog::ObjectI
 // The live writer and retained publisher use the same single-request
 // limit as admission (format sections 4.2, 10 and 12).
 UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
+  if (auto test = testUploadPolicy()) {
+    test->singleRequestBytes = DEFAULT_ENCODED_SMALL_LOG_LIMIT;
+    return *test;
+  }
   auto retention = space.kind == state::NamespaceRegistration::DATABASE
       ? D1_RETENTION_MS : 0ull;
   return {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT};

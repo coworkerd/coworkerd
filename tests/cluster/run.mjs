@@ -843,7 +843,7 @@ export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
   let suites = defaultSuites();
   const namedOnly = [
-    'first-smoke', 'partition-quorum', 'durable-drain-traffic-50ms',
+    'first-smoke', 'publication-merges', 'partition-quorum', 'durable-drain-traffic-50ms',
     'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
     'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting', 'live-request-lease-capacity',
     'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-measure',
@@ -889,6 +889,9 @@ export async function main(args, executeSuite = runSuite) {
   } else if (args.length === 2 && !list && selection === 'partition-quorum') {
     const { partitionOptions, runPartition } = await import('./faults/partition.mjs');
     suites = [{ selected: [[selection, runPartition]], options: partitionOptions() }];
+  } else if (args.length === 2 && !list && selection === 'publication-merges') {
+    const { options, run } = await import('./faults/publication-merges.mjs');
+    suites = [{ selected: [[selection, run]], options }];
   } else if (args.length === 2 && !list && selection === 'first-smoke') {
     const { firstSmokeOptions, runFirstSmoke } = await import('./faults/first-smoke.mjs');
     suites = [{ selected: [[selection, runFirstSmoke]], options: firstSmokeOptions }];

@@ -51,7 +51,7 @@ public:
         logs.push_back(item);
       }
     }
-    source.firstOpen(writer, logs, image.plan());
+    source.firstOpen(writer, logs, image.plan(), image.fileEnds());
     registered.requireAuthority(std::move(authority));
     registered.persistWith(files);
     if (outbound) registered.routeTo({
