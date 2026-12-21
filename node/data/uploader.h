@@ -53,15 +53,14 @@ struct MultipartCandidates {
 // and an explicit facet deletion still removes its marked directory.
 struct UploadCleanup {
   bool recordOnly = true;
-  // One database in one owner term. LOG retains only completed reports,
-  // never partial proofs, and never consults them for real deletion.
+  // Only this open stream remembers completed reports. Eviction releases
+  // both sets. Reopening can report the same names once again.
   struct Reports {
     std::set<std::string> files;
     std::set<std::pair<std::string, std::string>> uploads;  // file name and upload ID
-  };
-  std::shared_ptr<Reports> reported = std::make_shared<Reports>();
+  } reported;
   bool reportedFile(const File& file) const {
-    return recordOnly && !reported->files.empty() && reported->files.contains(fileName(file));
+    return recordOnly && !reported.files.empty() && reported.files.contains(fileName(file));
   }
 
   // Emit proofs incrementally for wide ranges. Only the final call (null
@@ -97,6 +96,9 @@ public:
   virtual std::optional<std::string> localLog(const FileKey&) = 0;
   virtual void cacheLog(const FileKey&, std::string bytes) = 0;
   virtual void evictLog(const FileKey&) = 0;
+  // A local restart can skip decoding a selected prefix. Resolve any
+  // missing ends before the first merge that needs them.
+  virtual kj::Promise<void> prepareMerge(uint64_t, std::span<const File>) { return kj::READY_NOW; }
   virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
   // Same verified chain as chainChecksum, after a nonzero commit, even
   // for an empty database. Fail if unavailable. The WAL may be retired.

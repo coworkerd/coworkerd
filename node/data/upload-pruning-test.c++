@@ -359,11 +359,16 @@ void reportLifetime(kj::WaitScope& wait) {
   pass(original);
   KJ_REQUIRE(reports == 1 && original.objects.contains(original.name(first)));
 
+  auto lookups = original.lookups;
+  pass(original);
+  KJ_REQUIRE(reports == 1 && original.events.empty() && original.lookups == lookups);
+
   Fixture reopened;
   reopened.cleanup.recordOnly = true;
-  reopened.cleanup.reported = original.cleanup.reported;
   pass(reopened);
-  KJ_REQUIRE(reports == 1 && reopened.events.empty() && !reopened.lookups);
+  KJ_REQUIRE(reports == 2);
+  pass(reopened);
+  KJ_REQUIRE(reports == 2 && reopened.events.empty());
   reopened.cleanup.recordOnly = false;
   pass(reopened);
   KJ_REQUIRE(!reopened.objects.contains(reopened.name(first)));
@@ -372,7 +377,7 @@ void reportLifetime(kj::WaitScope& wait) {
   successor.owner = t3;
   successor.cleanup.recordOnly = true;
   pass(successor);
-  KJ_REQUIRE(reports == 2);
+  KJ_REQUIRE(reports == 3);
 }
 
 void retentionAndOrder(kj::WaitScope& wait) {

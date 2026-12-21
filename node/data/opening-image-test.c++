@@ -246,6 +246,12 @@ struct Test {
     KJ_REQUIRE(bytes.size() == source.expected.size() &&
         std::string_view(bytes.asChars().begin(), bytes.size()) == source.expected);
     KJ_REQUIRE(result->history.checksum() == source.post && result->history.plan().through == 2);
+    auto& ends = result->history.fileEnds();
+    KJ_REQUIRE(ends.at(2).pageSize == 4096 && ends.at(2).checksum == source.post);
+    if (!reused || reused->through == 1) {
+      KJ_REQUIRE(ends.at(1).pageSize == 4096);
+      if (source.returning) KJ_REQUIRE(ends.at(1).checksum == source.firstSum);
+    }
     if (source.returning) co_await image.persist(bucket);
     image.publish();
     slot.serve();

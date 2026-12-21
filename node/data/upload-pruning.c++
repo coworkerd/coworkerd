@@ -406,7 +406,7 @@ static kj::Promise<void> removeCovered(const PruningContext& s, FileKey victim) 
     s.store.previewRemoval(victim.file);
     if (mode.prune) {
       mode.prune(victim, nullptr);
-      mode.reported->files.insert(fileName(victim.file));
+      mode.reported.files.insert(fileName(victim.file));
     }
     co_return;
   }

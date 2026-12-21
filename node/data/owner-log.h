@@ -389,6 +389,13 @@ public:
   // already uploaded history. Never expose an unregistered facet.
   std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
 
+  // Read the released position without copying or retaining its WAL payload.
+  struct ReleasedEnd {
+    uint32_t pageSize;
+    uint64_t checksum;
+  };
+  ReleasedEnd releasedEnd(const Database&, Term, uint64_t position) const;
+
   // A large periodic batch may be measured on a worker. Weak handles
   // let a snapshot retire the suffix without pinning the whole backlog.
   // An empty index selects inline packing for a small range.

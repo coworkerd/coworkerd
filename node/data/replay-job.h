@@ -36,6 +36,9 @@ struct ReplayJob {
   // A returning holder verifies the existing chain without making
   // any cut or preparing an image for service.
   bool prior = false;
+  // A current owner already has an answered cut. Do not wait for
+  // concurrent small publications to stop changing the directory.
+  bool liveMerge = false;
   std::optional<CachedPosition> position = {};
   std::optional<WalCursor> storeCursor = {};
   // One bounded batch of verified, recovered pages. The kernel's

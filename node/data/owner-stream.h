@@ -6,6 +6,7 @@
 #include "object-size.h"
 #include "open-boundary.h"
 #include "recovered-position.h"
+#include "upload-test-policy.h"
 
 namespace coworkerd::data {
 
@@ -51,7 +52,13 @@ public:
         logs.push_back(item);
       }
     }
-    source.firstOpen(writer, logs, image.plan());
+    // Exercise the same boundary miss as local reuse after a real process
+    // restart. Only discard cache entries, never bypass image verification.
+    if (testUploadTipOnly()) {
+      source.firstOpen(writer, logs, image.plan());
+    } else {
+      source.firstOpen(writer, logs, image.plan(), image.fileEnds());
+    }
     registered.requireAuthority(std::move(authority));
     registered.persistWith(files);
     if (outbound) registered.routeTo({

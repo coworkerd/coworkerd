@@ -86,6 +86,7 @@ public:
     if (!pin || !pin->pages || pin->pageSize != candidate->endpoint->pageSize ||
         pin->pageCount != candidate->endpoint->pageCount) co_return std::nullopt;
     endpoint = candidate->endpoint;
+    ends.emplace(position.through, ChainEnd{pin->pageSize, position.checksum});
     job.point = position;
     job.pageSize = pin->pageSize;
     job.pageCount = pin->pageCount;
@@ -123,6 +124,7 @@ public:
     job.pageSize = emptyPageSize;
     job.pageCount = 0;
     endpoint.reset();
+    ends.clear();
     pending = false;
     pages = 0;
   }
@@ -152,6 +154,8 @@ public:
     KJ_REQUIRE(pending && endpoint && endpoint->pageSize == size && endpoint->pageCount == count);
     auto& file = endpoint->key.file;
     job.point = {file.term, file.end, endpoint->checksum};
+    // O8 calls finishFile only after checking the resulting page checksums.
+    ends.emplace(file.end, ChainEnd{size, endpoint->checksum});
     job.pageSize = size;
     job.pageCount = count;
     pending = false;
@@ -196,7 +200,7 @@ public:
       KJ_REQUIRE(end && *end == endpoint->key.file, "unselected checkpoint");
       boundary = PageBoundary{job.db, job.point.term, job.point.through, job.pageSize, job.pageCount};
     }
-    VerifiedHistory history(job.db, plan, job.point.checksum, std::move(boundary));
+    VerifiedHistory history(job.db, plan, job.point.checksum, std::move(boundary), std::move(ends));
     auto recovered = recoverPosition(job.point, job.pageSize, job.pageCount, ltx::checksums());
     image = std::make_shared<const ReplayResult>(std::move(history),
         RecoveredImage{recovered, std::move(sidecar)}, synced->staging,
@@ -243,6 +247,7 @@ private:
   bool pending = false, prepared = false;
   size_t pages = 0;
   std::optional<VerifiedEndpoint> endpoint;
+  FileEnds ends;
   std::shared_ptr<const ReplayReply> synced;
   std::optional<LocalCheckpoint> saved, candidate;
   ltx::Sidecar sidecar{};

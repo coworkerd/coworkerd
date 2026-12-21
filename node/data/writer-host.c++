@@ -499,10 +499,21 @@ struct WriterHost::Writer final: OwnerIO {
         [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     PublicationHooks hooks;
     hooks.tenantId = first.space.tenantId;
+    hooks.verifyHistory = [this]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
+      auto attempt = std::make_shared<const Database>(opening->db());
+      ReplayJob job{*attempt, opening->term(), opening->start.local, opening->start.epoch, attempt};
+      job.prior = true;
+      job.liveMerge = true;
+      auto reply = co_await host.log.stageDatabase(std::make_shared<const ReplayJob>(std::move(job)), opening);
+      KJ_REQUIRE(leased() && reply && reply->prior, "obsolete merge history");
+      host.log.log("publication-merge-replay", "\"database\":" + json::quote(databasePrefix(opening->db())) +
+          ",\"openedThrough\":" + std::to_string(opening->image->history.plan().through) +
+          ",\"verifiedThrough\":" + std::to_string(reply->prior->history.plan().through));
+      co_return reply->prior;
+    };
     hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
       return expiredOwnerUpload(term, candidate);
     };
-    hooks.cleanup.reported = first.cleanupReports;
     hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
       auto fields = "\"key\":" + json::quote(key(victim));
       if (cover) fields += ",\"cover\":" + json::quote(key(FileKey{victim.database, *cover}));

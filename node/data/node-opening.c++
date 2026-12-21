@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "upload-test-policy.h"
 #include "active-root.h"
 #include "restore-destination.h"
 #include "writer-host.h"
@@ -277,9 +278,6 @@ struct OpenedShard {
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
   std::map<OpeningKey, std::shared_ptr<ProcessPin>> writers;
-  // Survive idle eviction and process replacement. CONTROL only passes
-  // the handle to LOG, which alone reads or changes the report sets.
-  std::map<OpeningKey, std::shared_ptr<UploadCleanup::Reports>> cleanupReports;
   bool mayHavePreserved = false;
   void release(DurableLogPort& port) {
     stopOwners();
@@ -591,6 +589,10 @@ kj::Promise<void> waitForRoot(const NodeControl& node, const DurableLog::ObjectI
 // The live writer and retained publisher use the same single-request
 // limit as admission (format sections 4.2, 10 and 12).
 UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
+  if (auto test = testUploadPolicy()) {
+    test->singleRequestBytes = DEFAULT_ENCODED_SMALL_LOG_LIMIT;
+    return *test;
+  }
   auto retention = space.kind == state::NamespaceRegistration::DATABASE
       ? D1_RETENTION_MS : 0ull;
   return {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT};
@@ -1013,7 +1015,6 @@ kj::Promise<Takeover> NodePartners::change() {
     held->routing.clear();
     held->failures = {};
     held->owners.clear();
-    held->cleanupReports.clear();
     held->returningFrom.reset();
     held->winner = std::move(next);
     held->term = term;
@@ -1525,12 +1526,10 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     pin->slot = request.slot;
     pin->current = [heldSlot] { return heldSlot(true); };
     auto window = privateImage.window();
-    auto& reports = held->cleanupReports[key];
-    if (!reports) reports = std::make_shared<UploadCleanup::Reports>();
     pin->opening = std::make_shared<const WriterOpening>(WriterOpening{
         {node->peers.bucket(), local, node->peers.ticket(local)}, record, held->winner, *cut, staged,
         {window->begin(), window->end()}, *request.process, node->revocations, node->uploads,
-        pin->owner, pin->admission, pin->served, node->quotas->bind(owner->tenant, record.tenantId), reports});
+        pin->owner, pin->admission, pin->served, node->quotas->bind(owner->tenant, record.tenantId)});
     pin->drain = [&port = node->port, input = pin->opening](bool continuing) {
       return port.drainWriter(input, continuing);
     };

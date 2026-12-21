@@ -434,6 +434,12 @@ struct Source final: UploadSource {
   std::vector<File> publishedFiles;
   unsigned snapshots = 0, preparations = 0;
   kj::Promise<void>* pin = nullptr;
+  kj::Promise<void>* replay = nullptr;
+  unsigned mergeAttempts = 0;
+  kj::Promise<void> prepareMerge(uint64_t, std::span<const File>) override {
+    ++mergeAttempts;
+    if (replay) co_await *std::exchange(replay, nullptr);
+  }
   std::optional<uint64_t> pinned;
   kj::Promise<Snapshot> prepareSnapshot(const Database& database, uint64_t minimum) override {
     ++preparations;
@@ -864,6 +870,64 @@ constexpr File merged{File::MERGED_LOG, 1, 2, term};
 constexpr File snapshot{File::SNAPSHOT, 1, 2, term};
 
 std::string name(File file) { return key(FileKey{db, file}); }
+
+void boundedMerges(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  p.retentionMs = 1000;
+  Fixture f(p);
+  auto& source = f.source;
+  for (unsigned n = 1; n <= 6; ++n) {
+    source.history.add(term, 1, char(n), 1);
+    source.now += policy.intervalMs;
+    f.uploader.tick(256 * MiB, n, source.now).wait(wait);
+  }
+  source.now += p.idleMs;
+  f.uploader.tick(256 * MiB, 6, 0).wait(wait);
+  const std::vector<File> expected{merged, {File::MERGED_LOG, 3, 4, term}, {File::MERGED_LOG, 5, 6, term}};
+  KJ_REQUIRE(f.store.begins == 3 && f.read().logs == expected);
+}
+
+void deferredMerge(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  Fixture f(p);
+  auto& source = f.source;
+  source.history.add(term, 1, 'a', 1);
+  source.history.add(term, 1, 'b', 1);
+  f.uploader.upload({db, first}, {}).wait(wait);
+  f.uploader.upload({db, second}, {}).wait(wait);
+  auto replay = kj::newPromiseAndFulfiller<void>();
+  source.replay = &replay.promise;
+  auto tick = [&] { return f.uploader.tick(128 * MiB, 2, source.now); };
+  auto initial = tick().eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!initial.poll(wait) && source.mergeAttempts == 1 && !source.replay);
+  // Both tenant slots must be available while the boundary read is blocked.
+  Fixture a, b;
+  auto pinA = kj::newPromiseAndFulfiller<void>();
+  auto pinB = kj::newPromiseAndFulfiller<void>();
+  auto hold = [&](Fixture& other, kj::Promise<void>& pin) {
+    other.source.history.add(term, 1, 'a', 1);
+    other.uploader.upload({db, first}, {}).wait(wait);
+    other.source.pin = &pin;
+    return other.uploader.upload({db, {File::SNAPSHOT, 1, 1, term}}, {}).eagerlyEvaluate(nullptr);
+  };
+  auto left = hold(a, pinA.promise);
+  auto right = hold(b, pinB.promise);
+  KJ_REQUIRE(!left.poll(wait) && !right.poll(wait) && !a.source.pin && !b.source.pin);
+  pinA.fulfiller->fulfill();
+  pinB.fulfiller->fulfill();
+  left.wait(wait);
+  right.wait(wait);
+  replay.fulfiller->reject(KJ_EXCEPTION(FAILED, "history unavailable"));
+  rejects([&] { initial.wait(wait); });
+  source.now += 2 * p.intervalMs - 1;
+  tick().wait(wait);
+  KJ_REQUIRE(source.mergeAttempts == 1 && !f.store.begins && !f.uploader.due(128 * MiB, 2, source.now));
+  ++source.now;
+  tick().wait(wait);
+  KJ_REQUIRE(source.mergeAttempts == 2 && f.store.objects.contains(name(merged)));
+}
 
 void restoreFirstFile(kj::WaitScope& wait) {
   Fixture f;
@@ -3569,6 +3633,8 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  boundedMerges(io.waitScope);
+  deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
   restoreFirstFile(io.waitScope);
   coveredRetry(io.waitScope);
