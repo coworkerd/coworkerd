@@ -1089,7 +1089,7 @@ struct ConditionalStore: UploadStore {
   kj::Promise<void> removeFacetObject(Database, std::string) override { KJ_UNREACHABLE; }
 };
 
-struct LiveStore final: ConditionalStore {
+struct LiveStore: ConditionalStore {
   using ConditionalStore::ConditionalStore;
   std::map<std::string, std::string> files{{key(FileKey{db, cut}), "cut"}};
   std::vector<File> refetched;
@@ -1487,6 +1487,117 @@ uint64_t peakBytes() {
 #else
   return uint64_t(usage.ru_maxrss) * 1024;
 #endif
+}
+
+// Opt-in, one process per run. Keep the bucket on disk so its retained
+// copies do not count toward the uploader's peak resident set.
+void largeMerges(kj::WaitScope& wait, bool compressible) {
+  Answers answers;
+  struct Bucket final: LiveStore {
+    using LiveStore::LiveStore;
+    std::unique_ptr<FILE, decltype(&fclose)> file{std::tmpfile(), fclose};
+    struct Extent { uint64_t offset, size; };
+    std::map<std::string, Extent> index{{key(FileKey{db, cut}), {0, 3}}};
+    uint64_t offset = 0, small = 0, merged = 0, beginAt = 0;
+    void append(const std::string& bytes) {
+      KJ_REQUIRE(file.get() != nullptr && !fseeko(file.get(), offset, SEEK_SET));
+      KJ_REQUIRE(fwrite(bytes.data(), 1, bytes.size(), file.get()) == bytes.size());
+      offset += bytes.size();
+    }
+    kj::Promise<CreateResult> createSmallLog(FileKey id, std::string bytes) override {
+      KJ_REQUIRE(index.emplace(key(id), Extent{offset, bytes.size()}).second);
+      small += bytes.size();
+      append(bytes);
+      return CreateResult{true, 200};
+    }
+    ListedObject listed(const std::string& path) {
+      return {path, 1000, "\"v\"", index.at(path).size, 2000};
+    }
+    kj::Promise<ObjectListingPage> list(Database, std::string cursor) override {
+      KJ_REQUIRE(cursor.empty());
+      ObjectListingPage page;
+      for (auto& [path, extent]: index) page.objects.push_back(listed(path));
+      co_return page;
+    }
+    kj::Promise<std::optional<ListedObject>> probe(FileKey id) override {
+      if (!index.contains(key(id))) co_return std::nullopt;
+      co_return listed(key(id));
+    }
+    kj::Promise<std::string> range(FileKey id, uint64_t from, uint64_t size, std::string tag) override {
+      auto loc = index.at(key(id));
+      KJ_REQUIRE(tag == "\"v\"" && from + size <= loc.size && !fseeko(file.get(), loc.offset + from, SEEK_SET));
+      std::string bytes(size, 0);
+      KJ_REQUIRE(fread(bytes.data(), 1, size, file.get()) == size);
+      co_return bytes;
+    }
+    kj::Promise<std::string> begin(FileKey) override {
+      beginAt = offset;
+      co_return std::string("id");
+    }
+    kj::Promise<std::string> part(FileKey, std::string, uint32_t, std::string bytes) override {
+      append(bytes);
+      co_return std::string("tag");
+    }
+    kj::Promise<void> complete(FileKey id, std::string, std::vector<std::string>) override {
+      auto size = offset - beginAt;
+      KJ_REQUIRE(index.emplace(key(id), Extent{beginAt, size}).second);
+      KJ_REQUIRE(id.file.kind == File::MERGED_LOG && id.file.start > 1 && size <= 33 * 1024 * 1024);
+      merged += size;
+      fprintf(stderr, "%s bytes=%llu peak=%llu\n", fileName(id.file).c_str(),
+          (unsigned long long)size, (unsigned long long)peakBytes());
+      return kj::READY_NOW;
+    }
+  } bucket(answers);
+  Disk disk;
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  auto budget = makeNodeUploadBudget();
+  RecoveredDatabase empty{0, 0, 4096, 0};
+  OwnerLog log(db, record, empty, {4096, {}}, defaultPendingLimits(1000), disk, ltx::checksums(), *budget);
+  auto hooks = disk.hooks();
+  hooks.point = {};
+  hooks.cleanup.recordOnly = true;
+  hooks.cleanup.prune = [](auto&, auto*) {};
+  OwnerPublication source(db, record, binding, empty, holder, log, disk, hooks);
+  auto policy = livePolicy;
+  policy.singleRequestBytes = 68u << 20;
+  Uploader writer(db, term, policy, bucket, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  std::mt19937 generator(949);
+  uint32_t count = 0;
+  for (unsigned n = 1; n <= 196; ++n) {
+    // Pre-existing 64 x 4 MiB log history, then one page every 30 s.
+    CommitFrames input{int64_t(1000 + n * policy.intervalMs), 4096, {}};
+    auto frames = n <= 64 ? 1024u : 1u;
+    input.frames.reserve(frames * 4120);
+    for (unsigned i = 0; i < frames; ++i) {
+      ++count;
+      std::string frame(24, 0);
+      frame[1] = char(count >> 16);
+      frame[2] = char(count >> 8);
+      frame[3] = char(count);
+      if (i + 1 == frames) frame.replace(4, 4, frame, 0, 4);
+      input.frames += frame;
+      for (unsigned j = 0; j < 1024; ++j) {
+        uint32_t word = compressible ? count : generator();
+        input.frames.append(reinterpret_cast<const char*>(&word), sizeof(word));
+      }
+    }
+    auto ticket = std::get<Ticket>(log.reserve(disk.recordBytes(input)));
+    auto answer = log.append(std::move(ticket), std::move(input), disk.nowMs + 1000);
+    disk.flushes.back()->fulfill();
+    KJ_REQUIRE(answer.wait(wait) == Confirmation::CONFIRMED);
+    disk.nowMs += policy.intervalMs;
+    if (n <= 64) writer.uploadDue(n, Uploader::Trigger::INTERVAL).wait(wait);
+    if (n == 64) fprintf(stderr, "before merges peak=%llu\n", (unsigned long long)peakBytes());
+    if (n >= 64) writer.tick(count * 4096, n, disk.nowMs, Uploader::Trigger::INTERVAL).wait(wait);
+  }
+  KJ_REQUIRE(bucket.merged > 0 && bucket.merged < (34ull << 20));
+  fprintf(stderr, "bytes small=%llu merged=%llu total=%llu peak=%llu\n",
+      (unsigned long long)bucket.small, (unsigned long long)bucket.merged,
+      (unsigned long long)bucket.offset, (unsigned long long)peakBytes());
 }
 
 void periodicPacking(kj::WaitScope& wait, bool rewrites, bool large = false) {
@@ -2983,6 +3094,11 @@ int main(int argc, char** argv) {
   auto& wait = io.waitScope;
   if (argc == 2 && (std::string_view(argv[1]) == "hot" || std::string_view(argv[1]) == "outage")) {
     ownerTiming(wait, std::string_view(argv[1]) == "outage");
+    return 0;
+  }
+  if (argc == 2 && (std::string_view(argv[1]) == "large-merges" ||
+      std::string_view(argv[1]) == "compressed-merges")) {
+    largeMerges(wait, std::string_view(argv[1]) == "compressed-merges");
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "history") {
