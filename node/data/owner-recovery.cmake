@@ -22,3 +22,4 @@ target_link_libraries(coworkerd-data-owner-handover-test PRIVATE coworkerd-data-
 add_test(NAME data-owner-handover COMMAND coworkerd-data-owner-handover-test)
 add_test(NAME data-owner-selected-replay COMMAND coworkerd-data-owner-handover-test selected-replay)
 add_dependencies(check coworkerd-data-owner-handover-test)
+add_test(NAME data-owner-handover-noise COMMAND coworkerd-data-owner-handover-test noise)

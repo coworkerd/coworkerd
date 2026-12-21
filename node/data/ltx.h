@@ -65,6 +65,7 @@ public:
   void put(uint32_t page, uint32_t blockBytes);
   void truncate(uint32_t pageCount);
   bool fits(uint64_t limit) const;
+  size_t pageCount() const { return blocks.size(); }
 private:
   std::map<uint32_t, uint32_t> blocks;
   uint64_t bytes = 0;
@@ -84,6 +85,9 @@ struct Format {
 class Codec {
 public:
   virtual ~Codec() = default;
+  virtual bool logFits(const LogSize& size, uint32_t pageSize, uint64_t limit) const {
+    return size.fits(limit);
+  }
   virtual Format outputFormat() const = 0;
   virtual Metadata read(uint64_t size, const ReadRange&, const Page&) const = 0;
   virtual Trailer write(const Header&, uint64_t postChecksum, const Pages&, const Chunk&) const = 0;

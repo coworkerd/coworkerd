@@ -1042,11 +1042,12 @@ struct Answers {
 struct ConditionalStore: UploadStore {
   Answers& answers;
   explicit ConditionalStore(Answers& answers): answers(answers) {}
+  uint64_t limit = 696;
   uint64_t secondSize = 0;
   unsigned probes = 0;
 
   kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
-    expect(bytes.size() <= 696, "conditional request exceeded the old limit");
+    expect(bytes.size() <= limit, "conditional request exceeded the old limit");
     auto decoded = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t size) {
       return bytes.substr(offset, size);
     }, [](uint32_t, std::string_view) {});
@@ -1082,6 +1083,7 @@ struct ConditionalStore: UploadStore {
 struct LiveStore final: ConditionalStore {
   using ConditionalStore::ConditionalStore;
   std::map<std::string, std::string> files{{key(FileKey{db, cut}), "cut"}};
+  std::vector<File> refetched;
   unsigned scans = 0;
   std::function<kj::Promise<void>()> beforeList;
   Database listed = db;
@@ -1113,6 +1115,7 @@ struct LiveStore final: ConditionalStore {
     return probe(file);
   }
   kj::Promise<std::string> range(FileKey file, uint64_t start, uint64_t size, std::string tag) override {
+    if (!start) refetched.push_back(file.file);
     expect(tag == "\"v\"", "unpinned merge");
     co_return files.at(key(file)).substr(start, size);
   }
@@ -1272,6 +1275,77 @@ void idleReopen(kj::WaitScope& wait) {
   FileKey merged{db, {File::MERGED_LOG, 1, 64, term}};
   expect(!errors && disk.flushes.empty() && objects.reads == 1 && objects.store->scans >= 2 &&
       objects.store->files.contains(key(merged)), "unwritten facet skipped registration or merge");
+}
+
+uint64_t peakBytes() {
+  rusage usage{};
+  KJ_SYSCALL(getrusage(RUSAGE_SELF, &usage));
+#ifdef __APPLE__
+  return usage.ru_maxrss;
+#else
+  return uint64_t(usage.ru_maxrss) * 1024;
+#endif
+}
+
+void periodicPacking(kj::WaitScope& wait, bool rewrites, bool large = false) {
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  auto policy = livePolicy;
+  // One random page fits 696 bytes. Three 2 MiB commits of repeated
+  // pages fit 400 KiB after compression and indexing, but four do not.
+  if (!rewrites) policy.singleRequestBytes = large ? 400 << 10 : 1800;
+  store.limit = policy.singleRequestBytes;
+  Uploader writer(db, term, policy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  s.source.firstOpen(writer, {}, plan);
+  const unsigned end = rewrites ? 4 : 16;
+  for (unsigned n = 1; n <= end; ++n) {
+    auto input = Stream::payload(n);
+    unsigned count = n;
+    if (rewrites) {
+      count = n == 4 ? 2 : 1;
+      input.frames[3] = input.frames[7] = char(count);
+    } else if (large) {
+      input.frames.clear();
+      count = n * 4096;
+      for (auto page = count - 4095; page <= count; ++page) {
+        std::string frame(24, 0);
+        frame[1] = char(page >> 16);
+        frame[2] = char(page >> 8);
+        frame[3] = char(page);
+        if (page == count) frame.replace(4, 4, frame, 0, 4);
+        input.frames += frame;
+        input.frames.append(512, char(n));
+      }
+    }
+    auto ticket = std::get<Ticket>(s.owner.reserve(s.disk.recordBytes(input)));
+    auto answer = s.owner.append(std::move(ticket), std::move(input), s.disk.nowMs + 999);
+    s.disk.points.at(n).image.pageCount = count;
+    s.disk.flushes.back()->fulfill();
+    expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing periodic commit");
+  }
+  auto before = peakBytes();
+  answers.first.fulfiller->fulfill();
+  answers.second.fulfiller->fulfill();
+  writer.uploadDue(end, Uploader::Trigger::INTERVAL).wait(wait);
+  auto growth = peakBytes() - before;
+  auto puts = answers.sent.size();
+  fprintf(stderr, "periodic commits=%u peak growth=%llu PUTs=%zu\n", end,
+      static_cast<unsigned long long>(growth), puts);
+  KJ_REQUIRE(growth < (24u << 20), growth, "retained raw waiting pages");
+  KJ_REQUIRE(puts == (rewrites ? 2 : 6), puts, "non-minimal periodic split");
+  std::vector<File> inputs;
+  unsigned start = 1;
+  for (auto& sent: answers.sent) {
+    KJ_REQUIRE(sent.file.start == start && sent.file.end == std::min(start + 2, end));
+    inputs.push_back(sent.file);
+    start = sent.file.end + 1;
+  }
+  writer.upload({db, {File::MERGED_LOG, 1, end, term}}, inputs).wait(wait);
+  fprintf(stderr, "merge refetched %zu of %zu small logs\n", store.refetched.size(), puts);
+  KJ_REQUIRE(store.refetched == inputs);
 }
 
 void overlappingTurns(kj::WaitScope& wait) {
@@ -2393,6 +2467,9 @@ void splitPredecessor(kj::WaitScope& wait) {
 int main() {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  periodicPacking(wait, false, true);
+  periodicPacking(wait, false);
+  periodicPacking(wait, true);
   failedPrune();
   visibleIndex();
   visibleJournal(wait);

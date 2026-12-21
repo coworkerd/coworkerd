@@ -1,8 +1,8 @@
 #include "owner-handover.h"
 #include "replay-job.h"
+#include "small-logs.h"
 
 #include <ranges>
-#include <set>
 
 namespace coworkerd::data {
 namespace {
@@ -49,7 +49,7 @@ public:
     auto& plan = prefix.history.plan();
     KJ_REQUIRE(plan.logs.size() + plan.excluded.size() <= MAX_PLANNING_RECORDS);
     auto slots = MAX_PLANNING_RECORDS - plan.logs.size() - plan.excluded.size();
-    for (auto end: partition(slots)) {
+    for (auto end: logs.partition(ltx::codec(), slots)) {
       FileKey range{db, {File::SMALL_LOG, sent + 1, end, term}};
       co_await writer.upload(range, {}, [&](auto visit) { return pack(range.file, visit); });
       KJ_REQUIRE(sent == end && owner.live(), "unanswered retained split");
@@ -128,11 +128,7 @@ private:
   uint64_t prepared = base;
   Record current;
 
-  struct Frame {
-    uint32_t page, bytes;
-  };
-  std::vector<std::vector<Frame>> lengths;
-  std::map<uint32_t, std::string> packed;
+  SmallLogs logs{base, owner.policy.singleRequestBytes};
 
   kj::Promise<void> measure() {
     // Keep two integers per frame. Neither WAL contents nor encoded
@@ -146,104 +142,23 @@ private:
       UploadRecord charge{stream.database, stream.term, n, ownerRecordBytes(entry.payload.frames.size())};
       KJ_REQUIRE(co_await owner.budget.prepareExposure(charge, *this), "recovered record unavailable");
       prepared = n;
-      auto size = entry.payload.pageSize;
-      auto& row = lengths.emplace_back();
-      std::string_view frames(entry.payload.frames);
-      row.reserve(frames.size() / (size + 24));
-      while (!frames.empty()) {
-        auto p = reinterpret_cast<const unsigned char*>(frames.data());
-        auto page = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
-        auto block = ltx::compressPage(frames.substr(24, size));
-        row.push_back({page, uint32_t(block.size())});
-        frames.remove_prefix(size + 24);
-      }
+      logs.measure(entry);
       if (n == stream.through) break;
     }
   }
 
-  // Adding a commit can shrink a log. Find the furthest fitting end
-  // within each page-size run, including after an oversized prefix.
-  // Starting the next log later can only remove pages from it, so this
-  // uses no more slots than any other partition. Decide before any PUT.
-  std::vector<uint64_t> partition(size_t slots) const {
-    // A page never rewritten or truncated in the rest of its size run
-    // contributes at least its compressed bytes to every later end. Stop
-    // there instead of scanning a large disjoint suffix for every split.
-    std::vector<uint64_t> fixed(lengths.size());
-    std::set<uint32_t> later;
-    uint32_t through = UINT32_MAX;
-    for (auto n = stream.through; n > base; --n) {
-      if (n < stream.through && image(n).pageSize != image(n + 1).pageSize) {
-        later.clear();
-        through = UINT32_MAX;
-      }
-      through = std::min(through, image(n).pageCount);
-      auto i = n - base - 1;
-      for (auto& frame: std::views::reverse(lengths[i])) {
-        if (frame.page <= through && later.insert(frame.page).second) fixed[i] += frame.bytes;
-      }
-    }
-    later.clear();
-    std::vector<uint64_t> ends;
-    auto start = base;
-    while (start < stream.through) {
-      auto end = start;
-      auto width = image(start + 1).pageSize;
-      ltx::LogSize layout;
-      uint64_t minimum = 0;
-      for (auto n = start + 1;; ++n) {
-        if (image(n).pageSize != width) break;
-        minimum += fixed[n - base - 1];
-        if (minimum > owner.policy.singleRequestBytes) break;
-        for (auto frame: lengths[n - base - 1]) layout.put(frame.page, frame.bytes);
-        layout.truncate(image(n).pageCount);
-        if (layout.fits(owner.policy.singleRequestBytes)) end = n;
-        if (n == stream.through) break;
-      }
-      if (end == start || ends.size() == slots)
-        kj::throwFatalException(storageFailure(kj::Exception::Type::OVERLOADED,
-            kj::str("retained logs exceed request or replay limit")));
-      ends.push_back(end);
-      start = end;
-    }
-    return ends;
-  }
-
   kj::Promise<ltx::Pages> pack(const File& file, std::function<void(const Commit&)> consume) {
-    KJ_REQUIRE(file.start == sent + 1 && file.end <= prepared && packed.empty());
-    std::map<uint32_t, const Frame*> winners;
-    for (auto n = file.start;; ++n) {
-      for (auto& frame: lengths[n - base - 1]) winners[frame.page] = &frame;
-      winners.erase(winners.upper_bound(image(n).pageCount), winners.end());
-      if (n == file.end) break;
-    }
-    auto remaining = owner.policy.singleRequestBytes;
-    auto width = image(file.start).pageSize;
+    KJ_REQUIRE(file.start == sent + 1 && file.end <= prepared);
+    SmallLogs::Request request(logs, file);
     for (auto n = file.start;; ++n) {
       auto reply = co_await owner.local(RetainedCommit{n, false});
       auto& entry = checkRecord(reply, stream, startup, n);
-      KJ_REQUIRE(owner.live() && entry.payload.pageSize == width);
+      KJ_REQUIRE(owner.live());
       consume(entry);
-      std::string_view data(entry.payload.frames);
-      for (auto& frame: lengths[n - base - 1]) {
-        auto found = winners.find(frame.page);
-        if (found != winners.end() && found->second == &frame) {
-          auto block = ltx::compressPage(data.substr(24, width));
-          KJ_REQUIRE(block.size() == frame.bytes && frame.bytes <= remaining, "changed retained block");
-          remaining -= frame.bytes;
-          packed.emplace(frame.page, std::move(block));
-        }
-        data.remove_prefix(width + 24);
-      }
+      request.add(entry);
       if (n == file.end) break;
     }
-    co_return ltx::Pages([this, width](const ltx::Page& sink) {
-      // Release each compressed block as the writer produces its output.
-      while (!packed.empty()) {
-        auto page = packed.extract(packed.begin());
-        sink(page.key(), ltx::expandPage(page.mapped(), width));
-      }
-    });
+    co_return request.pages();
   }
 
   const OwnerInventory::Retained::Image& image(uint64_t number) const {

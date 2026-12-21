@@ -379,6 +379,9 @@ struct History {
 
 struct Codec final: ltx::Codec {
   mutable Files files;
+  bool logFits(const ltx::LogSize& size, uint32_t width, uint64_t limit) const override {
+    return 64 + size.pageCount() * width <= limit;
+  }
   ltx::Format outputFormat() const override { return {91, 17}; }
   ltx::Trailer write(const ltx::Header& h, uint64_t post, const ltx::Pages& pages,
       const ltx::Chunk& chunk) const override {
@@ -987,7 +990,7 @@ void pendingPolicy(kj::WaitScope& wait) {
   successor.firstOpen(logs, f.read());
   f.source.history.add(term, 1, 'c', 2);
   rejects([&] { successor.upload({db, {File::SMALL_LOG, 3, 3, term}}, {}).wait(wait); });
-  KJ_REQUIRE(!next.files.images.empty() && f.store.creates == 2 && f.source.uploadedThrough == 2);
+  KJ_REQUIRE(next.files.images.empty() && f.store.creates == 2 && f.source.uploadedThrough == 2);
 }
 
 void unverifiedConflict(kj::WaitScope& wait) {

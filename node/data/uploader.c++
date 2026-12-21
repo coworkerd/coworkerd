@@ -1,4 +1,5 @@
 #include "uploader.h"
+#include "small-logs.h"
 #include "upload-pruning.h"
 
 #include <kj/debug.h>
@@ -60,7 +61,7 @@ struct Log {
         pages.size() == count - (count >= lock), "incomplete log image");
   }
 
-  bool append(const FileKey& target, const Commit& commit, bool retainBytes) {
+  bool append(const FileKey& target, const Commit& commit) {
     const auto& payload = commit.payload;
     KJ_REQUIRE(commit.database == target.database && commit.term == target.file.term,
         "commit belongs to another database or term");
@@ -86,8 +87,7 @@ struct Log {
       auto count = bigEndian(frames.data() + 4);
       KJ_REQUIRE(number != 0 && number != 1 + 0x40000000u / size, "invalid SQLite page");
       KJ_REQUIRE((count != 0) == (frames.size() == stride), "invalid commit boundary");
-      if (retainBytes) pages[number] = frames.substr(24, size);
-      else pages.try_emplace(number);  // only membership for requireImage()
+      pages.try_emplace(number);  // only membership for requireImage()
       if (count) truncate(count);
       frames.remove_prefix(stride);
     }
@@ -813,35 +813,6 @@ struct Uploader::State {
     return size;
   }
 
-  kj::Promise<std::optional<std::string>> pack(const FileKey& file, std::vector<AlarmHint>& hints,
-      std::vector<uint64_t>& boundaries, const RetainedPack* retained) {
-    Log log;
-    log.header.pageSize = precedingSize(file.file.start);
-    auto visit = [&](const Commit& commit) {
-      if (log.append(file, commit, !retained) && commit.number != file.file.start)
-        boundaries.push_back(commit.number);
-      if (commit.number > plan.through) addHint(hints, commit);
-    };
-    ltx::Pages pages;
-    if (retained) {
-      pages = co_await (*retained)(visit);
-      KJ_REQUIRE(bool(pages), "missing retained pages");
-    } else {
-      source.commits(file, visit);
-    }
-    KJ_REQUIRE(log.header.last == file.file.end, "missing last commit");
-    KJ_REQUIRE(file.file.start == 1 || log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
-        "bad small log pre-checksum");
-    if (!boundaries.empty()) co_return std::nullopt;
-    std::optional<std::string> bytes(std::in_place);
-    encode(log, [&](std::string_view chunk) {
-      if (!bytes) return;
-      if (chunk.size() > policy.singleRequestBytes - bytes->size()) bytes.reset();
-      else bytes->append(chunk);
-    }, pages);
-    co_return bytes;
-  }
-
   kj::Promise<void> sendSmall(bool retry) {
     const auto file = pendingSmall->file;
     std::optional<ListedObject> present;
@@ -891,37 +862,55 @@ struct Uploader::State {
     // may overlap the prefix, even when all of it has already landed.
     if (file.file.end <= plan.through) co_return;
     file.file.start = std::max(file.file.start, plan.through + 1);
-    // Compression and page reuse make the encoded size non-monotone. Split
-    // an oversized range only between whole commits, in prefix order.
+    if (retained) {
+      co_await putSmall(file, *retained);
+      co_return;
+    }
+
+    SmallLogs logs(file.file.start - 1, policy.singleRequestBytes);
+    {
+      Log check;
+      check.header.pageSize = precedingSize(file.file.start);
+      source.commits(file, [&](const Commit& commit) {
+        check.append(file, commit);
+        logs.measure(commit);
+      });
+      KJ_REQUIRE(check.header.last == file.file.end, "missing last commit");
+    }
+    for (auto end: logs.partition(codec)) {
+      // A concurrent snapshot can retire part or all of the next request.
+      if (paused || deleted || plan.through >= file.file.end) co_return;
+      if (end <= plan.through) continue;
+      FileKey part{db, {File::SMALL_LOG, plan.through + 1, end, term}};
+      co_await putSmall(part, [&](auto visit) -> kj::Promise<ltx::Pages> {
+        SmallLogs::Request request(logs, part.file);
+        source.commits(part, [&](const Commit& commit) {
+          visit(commit);
+          request.add(commit);
+        });
+        return request.pages();
+      });
+    }
+  }
+
+  kj::Promise<void> putSmall(FileKey file, RetainedPack pack) {
     std::vector<AlarmHint> hints;
-    std::vector<uint64_t> boundaries;
-    auto bytes = co_await pack(file, hints, boundaries, retained);
-    KJ_REQUIRE(!retained || (bytes.has_value() && boundaries.empty()), "retained partition changed");
+    Log log;
+    log.header.pageSize = precedingSize(file.file.start);
+    auto pages = co_await pack([&](const Commit& commit) {
+      bool resized = log.append(file, commit);
+      KJ_REQUIRE(!resized || commit.number == file.file.start, "small log partition changed");
+      if (commit.number > plan.through) addHint(hints, commit);
+    });
+    KJ_REQUIRE(bool(pages) && log.header.last == file.file.end, "incomplete small log");
+    KJ_REQUIRE(file.file.start == 1 || log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
+        "bad small log pre-checksum");
+    std::string bytes;
+    encode(log, [&](std::string_view chunk) {
+      requireCapacity(chunk.size() <= policy.singleRequestBytes - bytes.size(), "small log exceeds request limit");
+      bytes.append(chunk);
+    }, pages);
     if (paused || deleted) co_return;
-    if (!boundaries.empty()) {
-      // Each size run is packed independently. Apply the encoded byte
-      // limit within that run and confirm each prefix before its suffix.
-      hints.clear();
-      for (auto start : boundaries) {
-        FileKey run = file;
-        run.file.end = start - 1;
-        co_await small(std::move(run));
-        if (paused || deleted) co_return;
-        file.file.start = start;
-      }
-      co_await small(std::move(file));
-      co_return;
-    }
-    if (!bytes) {
-      const auto start = file.file.start, end = file.file.end;
-      KJ_REQUIRE(start < end, "one commit exceeds conditional PUT limit");
-      FileKey left = file;
-      left.file.end = start + (end - start) / 2;
-      file.file.start = left.file.end + 1;
-      co_await small(std::move(left));
-      if (!paused && !deleted) co_await small(std::move(file));
-      co_return;
-    }
     KJ_REQUIRE(source.prefixInBucket(db, term, file.file.start - 1), "preceding log not confirmed");
     co_await ensureHints(std::move(hints));
     if (file.file.end <= plan.through) co_return;
@@ -929,7 +918,7 @@ struct Uploader::State {
     // A DELETE can have reserved the last slot during a hint or an
     // earlier part of this split upload. Check each new PUT at admission.
     requireCapacity(canAppend(), "small upload exceeds replay record limit");
-    pendingSmall.emplace(std::move(file), std::move(*bytes));
+    pendingSmall.emplace(std::move(file), std::move(bytes));
     co_await sendSmall(false);
   }
 
