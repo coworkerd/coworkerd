@@ -90,6 +90,7 @@ public:
   kj::HttpHeaderTable::Builder builder;
   kj::HttpHeaderId absent = builder.add("If-None-Match");
   kj::HttpHeaderId etag = builder.add("ETag");
+  kj::HttpHeaderId date = builder.add("Date");
   kj::Own<kj::HttpHeaderTable> table = builder.build();
   uint status = 200;
   std::string reply;
@@ -107,6 +108,7 @@ public:
     body = (co_await input.readAllText()).cStr();
     if (method == kj::HttpMethod::PUT) storedSize = body.size();
     kj::HttpHeaders out(*table);
+    out.setPtr(date, "Mon, 02 Mar 2026 12:34:00 GMT");
     out.setPtr(etag, "\"version\"");
     auto stream = response.send(status == 404 && method == kj::HttpMethod::GET ? 200 : status,
         "test", out, method == kj::HttpMethod::HEAD && status == 200 ? storedSize : reply.size());
@@ -186,6 +188,12 @@ void transport(kj::AsyncIoContext& io) {
   adapter->complete(cover, "two", {"\"part\""}).wait(wait);
   KJ_REQUIRE(wire.verb == HttpMethod::POST && wire.condition == "*" &&
       wire.path == "/coworkerd/" + key(cover) + "?uploadId=two");
+  wire.reply = "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload><Key>" +
+      key(cover) + "</Key><UploadId>test</UploadId><Initiated>2026-03-01T12:34:00.001Z</Initiated>"
+      "</Upload></ListMultipartUploadsResult>";
+  auto uploads = adapter->multipart(facet, {}, {}).wait(wait).uploads;
+  KJ_REQUIRE(uploads.size() == 1 && uploads[0].key == cover &&
+      uploads[0].pageDateUnixMs == uploads[0].initiatedUnixMs + 86399999);
   auto listing = [&](std::string suffix) {
     wire.status = 200;
     wire.reply = "<ListBucketResult><Contents><Key>" + key(cover) + suffix +
@@ -414,6 +422,7 @@ struct Codec final: ltx::Codec {
 
 struct Store;
 struct Source final: UploadSource {
+  Source() { cleanup.recordOnly = false; }
   Store* backend = nullptr;
   Database assigned = db;
   Term owner = term;
@@ -462,7 +471,9 @@ struct Source final: UploadSource {
     hints.push_back(std::move(hint));
     if (holdHintReply) co_await kj::mv(*std::exchange(holdHintReply, nullptr));
   }
+  bool localOnly = false;
   bool abandoned(const MultipartCandidate& item) const override {
+    if (localOnly) return item.stoppedBeforeComplete;
     return item.id != "live" && item.initiatedUnixMs < nowUnixMs();
   }
 
@@ -1984,17 +1995,24 @@ void delayedSnapshot(kj::WaitScope& wait) {
 }
 
 void replayCapacity(kj::WaitScope& wait) {
-  enum Case { OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE };
-  for (auto test : {OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE}) {
+  enum Case { OVERFLOW, PREVIEW_OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE };
+  for (auto test : {OVERFLOW, PREVIEW_OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE}) {
+    const bool overflow = test == OVERFLOW || test == PREVIEW_OVERFLOW;
     auto p = policy;
     // Inspect the survivors before any new merge.
-    if (test != OVERFLOW) p.mergeCount = MAX_PLANNING_RECORDS + 1;
+    if (!overflow) p.mergeCount = MAX_PLANNING_RECORDS + 1;
     Fixture f(p);
+    if (test == PREVIEW_OVERFLOW) {
+      f.source.cleanup.recordOnly = true;
+      f.source.cleanup.prune = [](const FileKey&, const File* witness) {
+        KJ_REQUIRE(witness != nullptr, "unsafe candidate reported");
+      };
+    }
     auto& store = f.store;
     store.pageSizeLimit = 1000;
     const File partner{File::SMALL_LOG, 1, 4, term}, other{File::MERGED_LOG, 3, 4, term};
     for (auto file : {partner, merged, other}) store.objects[name(file)] = "file";
-    auto end = MAX_PLANNING_RECORDS + 2 + (test == OVERFLOW) - (test == SPARE);
+    auto end = MAX_PLANNING_RECORDS + 2 + overflow - (test == SPARE);
     for (uint64_t i = 5; i <= end; ++i) store.objects[name({File::SMALL_LOG, i, i, term})] = "x";
     std::vector<coworkerd::ListedObject> listing;
     for (const auto& [path, bytes] : store.objects) listing.push_back(store.metadata(path));
@@ -2017,7 +2035,7 @@ void replayCapacity(kj::WaitScope& wait) {
       KJ_REQUIRE(coworkerd::isStorageFailure(error) && error.getType() == kj::Exception::Type::OVERLOADED);
       KJ_REQUIRE(store.objects.contains(name(partner)) && store.objects.size() == listing.size());
     };
-    if (test == OVERFLOW) {
+    if (overflow) {
       expectLimit();
       // A subsequent tick can compact the intact plan instead of
       // retrying the same unsafe deletion before every merge.
@@ -2082,7 +2100,7 @@ void replayCapacity(kj::WaitScope& wait) {
       }
     }
     auto fresh = read();
-    bool retained = test == OVERFLOW || test == PUT_FIRST;
+    bool retained = overflow || test == PUT_FIRST;
     KJ_REQUIRE(store.objects.contains(name(partner)) == retained && fresh.through == end);
     KJ_REQUIRE(fresh.logs.size() == MAX_PLANNING_RECORDS && fresh.logs.front() == (retained ? partner : merged));
   }
@@ -3369,6 +3387,36 @@ void rejectedContinuation(kj::WaitScope& wait) {
   }
 }
 
+void interruptedExpiry(kj::WaitScope& wait) {
+  for (bool completing : {false, true}) {
+    Fixture f;
+    auto& store = f.store;
+    f.source.localOnly = true;
+    f.source.cleanup.recordOnly = true;
+    unsigned reports = 0;
+    f.source.cleanup.expire = [&](const MultipartCandidate& candidate) {
+      KJ_REQUIRE(candidate.id == "1" && candidate.stoppedBeforeComplete);
+      ++reports;
+    };
+    f.source.history.add(term, 1, 'x', 1);
+    const File image{File::SNAPSHOT, 1, 1, term};
+    store.abandoned = {{{db, image}, "1", 1}, {{db, image}, "2", 1}};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    if (completing) store.completions["1"] = &gate.promise;
+    else store.hold = &gate.promise;
+    {
+      auto work = f.uploader.upload({db, image}, {}).eagerlyEvaluate(nullptr);
+      KJ_REQUIRE(!work.poll(wait) && store.completes == unsigned(completing));
+      f.uploader.expire().wait(wait);
+      KJ_REQUIRE(!reports);
+    }
+    for (unsigned pass = 1; pass <= 2; ++pass) {
+      f.uploader.expire().wait(wait);
+      KJ_REQUIRE(reports == (completing ? 0u : 1u) && !store.aborts && store.uploads.contains("1"));
+    }
+  }
+}
+
 void expire(kj::WaitScope& wait) {
   Fixture f;
   auto& store = f.store;
@@ -3601,6 +3649,7 @@ int main() {
   pagedGap(io.waitScope);
   lateReplies(io.waitScope);
   expiredReplies(io.waitScope);
+  interruptedExpiry(io.waitScope);
   expire(io.waitScope);
   histories(io.waitScope);
 #endif

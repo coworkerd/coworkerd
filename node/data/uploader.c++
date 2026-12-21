@@ -157,7 +157,7 @@ public:
       if (!parsed) continue;
       auto file = std::get_if<FileKey>(&*parsed);
       if (file && file->database == db)
-        result.uploads.push_back({*file, std::move(item.uploadId), item.initiatedUnixMs});
+        result.uploads.push_back({*file, std::move(item.uploadId), item.initiatedUnixMs, page.dateUnixMs});
     }
     co_return result;
   }
@@ -484,7 +484,11 @@ public:
 // completion, abort and exact-name resolution after an uncertain PUT.
 struct Multipart {
   UploadStore& store;
-  std::map<std::string, std::string> outstanding;
+  struct Attempt {
+    std::string id;
+    bool completionSent = false;
+  };
+  std::map<std::string, Attempt> outstanding;
   std::optional<std::pair<FileKey, std::string>> transferring;
 
   // Publication is settled by an exact lookup. Keep the discard alive
@@ -499,8 +503,13 @@ struct Multipart {
   // Expiry and a retry may both be waiting for the same abort. Never
   // hold an iterator across either request or erase a successor's id.
   std::optional<std::string> pending(const std::string& name) const {
-    if (auto it = outstanding.find(name); it != outstanding.end()) return it->second;
+    if (auto it = outstanding.find(name); it != outstanding.end()) return it->second.id;
     return std::nullopt;
+  }
+
+  bool stoppedBeforeComplete(const std::string& name, const std::string& id) const {
+    auto it = outstanding.find(name);
+    return it != outstanding.end() && it->second.id == id && !it->second.completionSent;
   }
 
   void settled(const std::string& name, const std::string& id) {
@@ -550,7 +559,7 @@ struct Multipart {
       if (confirm) co_await confirm();
       checkWrite();
       auto id = co_await store.begin(file);
-      outstanding[name] = id;
+      outstanding[name] = {id};
       transferring.emplace(file, id);
       KJ_DEFER(transferring.reset());
       std::vector<std::string> tags;
@@ -582,6 +591,7 @@ struct Multipart {
       if (confirm) co_await confirm();
       checkWrite();
       try {
+        outstanding.at(name).completionSent = true;
         co_await store.complete(file, id, std::move(tags));
       } catch (const kj::Exception& error) {
         if (!isWriteOutcomeUnknown(error) && !isWriteConflict(error)) throw;
@@ -714,8 +724,13 @@ struct Uploader::State {
     State& owner;
     UploadStore& inner;
     explicit PruningStore(State& owner): owner(owner), inner(owner.store) {}
+    // A rejected preview also yields the next tick to compaction. Never
+    // reserve survivor capacity or install a hypothetical replay plan.
+    void previewRemoval(const File& file) override {
+      owner.beforeRemoval(file, false);
+    }
     kj::Promise<void> remove(FileKey file) override {
-      auto proposed = owner.beforeRemoval(file.file);
+      auto proposed = owner.beforeRemoval(file.file, true);
       // An interrupted DELETE might already have removed the object.
       // Leave a fresh scan pending even if this coroutine is cancelled.
       auto prior = owner.openingSweep;
@@ -834,18 +849,18 @@ struct Uploader::State {
   // A wide partner log can hide several shorter merges. Reserve the
   // expanded output before issuing DELETE. If neither names nor positions
   // leave a spare slot for a concurrent PUT, plan the survivors exactly.
-  std::optional<ReadPlan> beforeRemoval(const File& file) {
+  std::optional<ReadPlan> beforeRemoval(const File& file, bool reserve) {
     if (file.kind != File::SMALL_LOG) return {};
     auto it = std::lower_bound(plan.logs.begin(), plan.logs.end(), file.end,
         [](const File& log, uint64_t end) { return log.end < end; });
     if (it == plan.logs.end() || *it != file) return {};
     if (files.size() <= MAX_PLANNING_RECORDS) {
-      postDeleteRecords = files.size() - 1;
+      if (reserve) postDeleteRecords = files.size() - 1;
       return {};
     }
     auto base = plan.snapshot ? plan.snapshot->end : 0;
     if (plan.through - base < MAX_PLANNING_RECORDS - plan.excluded.size()) {
-      postDeleteRecords = plan.through - base + plan.excluded.size();
+      if (reserve) postDeleteRecords = plan.through - base + plan.excluded.size();
       return {};
     }
     auto result = replay(files, fileName(file));
@@ -856,7 +871,7 @@ struct Uploader::State {
       openingSweep = false;
       requireCapacity(false, "pending upload needs the last replay record");
     }
-    postDeleteRecords = records(*surviving);
+    if (reserve) postDeleteRecords = records(*surviving);
     return std::move(*surviving);
   }
 
@@ -1374,6 +1389,9 @@ struct Uploader::State {
     captured.rewind();
     std::vector<Capture::Item> victims;
     while (co_await captured.read()) for (auto& item: captured.batch) {
+      // Skip only as a victim. Its bytes still exist and the full capture
+      // must still feed replay selection and proofs for other files.
+      if (source.cleanup.reportedFile(item.ref.file)) continue;
       victims.push_back(std::move(item));
       if (victims.size() == 1000) {
         co_await prunePage(victims, covers, boundaries, progress);
@@ -1628,13 +1646,29 @@ kj::Promise<void> Uploader::expire() {
     s.checkLease();
     auto page = co_await s.store.multipart(s.db, keyMarker, idMarker);
     listing.advance(page.nextKeyMarker, page.nextUploadIdMarker);
-    for (const auto& candidate : page.uploads) {
+    for (auto& candidate : page.uploads) {
       const auto& file = candidate.key.file;
       if (candidate.key.database != s.db || file.term > s.term ||
           (file.kind != File::MERGED_LOG && file.kind != File::SNAPSHOT) ||
-          candidate.id.empty() || active(candidate) || !s.source.abandoned(candidate)) continue;
+          candidate.id.empty()) continue;
       auto name = fileName(file);
-      s.checkLease();
+      auto& mode = s.source.cleanup;
+      auto abandoned = [&] {
+        if (mode.recordOnly && mode.reported->uploads.contains({name, candidate.id})) return false;
+        candidate.stoppedBeforeComplete = s.transfer.stoppedBeforeComplete(name, candidate.id);
+        return !active(candidate) && s.source.abandoned(candidate);
+      };
+      if (!abandoned()) continue;
+      if (!(co_await s.source.latest(s.term))) co_return;
+      s.checkWrite();
+      if (!abandoned()) continue;
+      if (mode.recordOnly) {
+        if (mode.expire) {
+          mode.expire(candidate);
+          mode.reported->uploads.emplace(name, candidate.id);
+        }
+        continue;
+      }
       bool aborted = co_await s.store.abort(candidate.key, candidate.id);
       if (!aborted) co_await s.store.probe(candidate.key);
       s.transfer.settled(name, candidate.id);

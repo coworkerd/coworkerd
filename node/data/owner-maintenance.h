@@ -97,6 +97,9 @@ private:
     auto state = source.publication();
     bool cleanup = !smallOnly &&
         started - std::min(started, cleaned) >= std::max(policy.intervalMs, policy.idleMs);
+    // Charge the attempt even if a listing fails. Ordinary upload ticks
+    // must not become full cleanup retries until the next idle interval.
+    if (cleanup) cleaned = started;
     if (!cleanup && !writer.due(state.databaseBytes, state.released, state.lastWriteMs)) co_return;
     KJ_REQUIRE(co_await source.current(), "superseded owner before maintenance");
     if (stopped || !source.ready()) co_return;
@@ -114,7 +117,6 @@ private:
     // idle stream. A monotonic deadline starts a pass. Only the store
     // timestamps in a fresh listing can establish retention or expiry.
     if (source.cleanupEnabled()) co_await writer.expire();
-    cleaned = started;
   }
 };
 

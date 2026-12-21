@@ -107,7 +107,18 @@ struct PublicationHooks {
   // own its immutable pin through the last worker read, even on cancel.
   std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
   std::string tenantId = {};
+  UploadCleanup cleanup = {};
 };
+
+// A current, verified owner has fenced earlier terms. In the same term
+// require evidence from this uploader. A quiet connection proves nothing.
+inline bool expiredOwnerUpload(Term current, const MultipartCandidate& item) {
+  constexpr uint64_t day = 24 * 60 * 60 * 1000;
+  auto term = item.key.file.term;
+  return validTerm(term) && (term < current || (term == current && item.stoppedBeforeComplete)) &&
+      item.initiatedUnixMs && item.pageDateUnixMs >= item.initiatedUnixMs &&
+      item.pageDateUnixMs - item.initiatedUnixMs >= day;
+}
 
 // One source per open owner log. The holder, log and local I/O outlive
 // the source. Stop publication on lease loss even during a listing.
@@ -119,6 +130,7 @@ public:
       : db(std::move(db)), term{record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
         through(recovered.through), end{recovered.pageSize, recovered.checksum} {
+    cleanup = std::move(this->hooks.cleanup);
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
 

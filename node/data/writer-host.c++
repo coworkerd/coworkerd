@@ -499,6 +499,20 @@ struct WriterHost::Writer final: OwnerIO {
         [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     PublicationHooks hooks;
     hooks.tenantId = first.space.tenantId;
+    hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
+      return expiredOwnerUpload(term, candidate);
+    };
+    hooks.cleanup.reported = first.cleanupReports;
+    hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
+      auto fields = "\"key\":" + json::quote(key(victim));
+      if (cover) fields += ",\"cover\":" + json::quote(key(FileKey{victim.database, *cover}));
+      host.log.log(cover ? "publication-prune-proof" : "publication-would-remove", fields);
+    };
+    hooks.cleanup.expire = [this](const MultipartCandidate& item) {
+      host.log.log("publication-would-abort", "\"key\":" + json::quote(key(item.key)) +
+          ",\"uploadId\":" + json::quote(item.id) + ",\"ageMs\":" +
+          std::to_string(item.pageDateUnixMs - item.initiatedUnixMs));
+    };
     hooks.latest = [this](Term term) { return latest(term, true); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
     auto& base = first.image->recovered.database;
