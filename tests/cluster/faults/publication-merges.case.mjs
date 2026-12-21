@@ -8,8 +8,13 @@ import { fixtureProcesses } from './register.mjs';
 
 // No pin is installed. Keep the snapshot threshold low so an attempted
 // snapshot has to yield to the pending merge on the next turn.
-export const options = {
-  nodeEnvironment: () => ({ COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1,300000,0' }),
+const options = {
+  nodeEnvironment: () => ({
+    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1,300000,0',
+    // The partnered restart rebuilds from the bucket. Give publication
+    // only the verified tip, as it would receive from a reused image.
+    COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST: '1',
+  }),
 };
 
 const worker = `
@@ -39,7 +44,7 @@ function logs(keys, prefix, level) {
   });
 }
 
-export async function run(cluster) {
+async function run(cluster) {
   await waitForDurableMembership(cluster);
   const tenant = await cluster.tenant('publication');
   await cluster.deploy(tenant, 'probe', worker, { wrangler: {
@@ -66,10 +71,14 @@ export async function run(cluster) {
   const rootTerms = termsPrefix({ namespaceId, shard });
   const databaseTerms = termsPrefix({ namespaceId: db.namespaceId,
     shard: Number(object(db.namespaceId, 'database').readBigUInt64BE() % BigInt(db.shards)) });
-  const list = async () => (await fixtureStore(cluster, 'list', 'do/')).keys;
+  const retained = new Set();
+  const list = async () => {
+    const { keys } = await fixtureStore(cluster, 'list', 'do/');
+    for (const k of keys) if (Object.values(scopes).some(dir => k.startsWith(dir))) retained.add(k);
+    return keys;
+  };
   const daemon = fixtureProcesses(cluster).get(owner);
   let value = 0;
-  const retained = new Set();
   async function verify(recovery) {
     // Retry routing during a transition, never an incorrect successful read.
     const read = (target, probe) => recovery ? eventually(recovery + ' ' + target, probe, { timeout: 90000 }) : probe();
@@ -101,9 +110,7 @@ export async function run(cluster) {
           small.filter(g => !before.includes(g.key) && g.start >= f.start && g.end <= f.end).length >= 2);
         assert.ok(merged, name + ': ' + keys.filter(k => k.startsWith(dir)).join(' '));
         result[name] = { small: small.length, merged };
-        for (const f of small) retained.add(f.key);
       }
-      for (const k of retained) assert.ok(keys.includes(k), 'record-only lost ' + k);
       return result;
     });
     await verify();
@@ -136,6 +143,11 @@ export async function run(cluster) {
   await waitForDurableMembership(cluster);
   await verify('restart');
   await phase('restart', 3);
+  const restart = await cluster.compose(['logs', '--no-color', owner], { maxBuffer: 16 << 20 });
+  for (const dir of Object.values(scopes)) {
+    assert.ok(restart.split('\n').some(line => line.includes('publication-merge-replay') && line.includes(dir) &&
+      line.includes('"openedThrough":4,') && /"verifiedThrough":[6-9]/.test(line)), 'no restart replay for ' + dir);
+  }
   await daemon.stop('kill');
   try {
     await verify('takeover');
@@ -143,7 +155,16 @@ export async function run(cluster) {
   } finally {
     await daemon.restore('kill');
   }
+  const final = new Set(await list());
+  for (const key of retained) assert.ok(final.has(key), 'record-only lost ' + key);
   const trace = await cluster.compose(['logs', '--no-color', ...cluster.nodes], { maxBuffer: 16 << 20 });
+  for (const line of trace.split('\n')) {
+    if (/task-failed|object-operation-failed|error/i.test(line)) {
+      assert.doesNotMatch(line, /checksum|chain|plan exceeds|record limit|planning (limit|capacity)|publication boundary|too many (files|records)|merge history|merge input|file job already active/i);
+    }
+  }
   for (const dir of Object.values(scopes)) assert.ok(trace.split('\n').some(line =>
     line.includes('publication-would-remove') && line.includes(dir)), 'missing prune report for ' + dir);
 }
+
+export default { name: 'publication-merges', options, run, timeoutMs: 300000 };

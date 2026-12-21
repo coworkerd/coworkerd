@@ -505,7 +505,10 @@ struct WriterHost::Writer final: OwnerIO {
       job.prior = true;
       job.liveMerge = true;
       auto reply = co_await host.log.stageDatabase(std::make_shared<const ReplayJob>(std::move(job)), opening);
-      KJ_REQUIRE(leased() && reply, "obsolete merge history");
+      KJ_REQUIRE(leased() && reply && reply->prior, "obsolete merge history");
+      host.log.log("publication-merge-replay", "\"database\":" + json::quote(databasePrefix(opening->db())) +
+          ",\"openedThrough\":" + std::to_string(opening->image->history.plan().through) +
+          ",\"verifiedThrough\":" + std::to_string(reply->prior->history.plan().through));
       co_return reply->prior;
     };
     hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {

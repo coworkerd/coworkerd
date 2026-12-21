@@ -782,6 +782,9 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
       (!publisher || (publisher->db() == job->db && publisher->term() == job->term &&
           publisher->start.local == job->owner && publisher->owns())), "unrelated publication producer");
   auto name = data::databasePrefix(job->db);
+  // This replay only reads the bucket. Keep the database gate available
+  // to RECORD while the worker verifies the inherited files.
+  if (job->liveMerge) name = "merge-history:" + name;
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
