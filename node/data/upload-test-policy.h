@@ -7,6 +7,12 @@
 
 namespace coworkerd::data {
 
+inline bool testUploadTipOnly(const char* raw = std::getenv("COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST")) {
+  if (!raw || std::string_view(raw) == "0") return false;
+  KJ_REQUIRE(std::string_view(raw) == "1", "invalid COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST");
+  return true;
+}
+
 // Test-only milliseconds, count, bytes, bytes, milliseconds, milliseconds.
 // Keep the deployment's encoded request limit and planning budget fixed.
 inline std::optional<UploadPolicy> testUploadPolicy(

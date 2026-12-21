@@ -8,12 +8,14 @@ import { fixtureProcesses } from './register.mjs';
 
 // No pin is installed. Keep the snapshot threshold low so an attempted
 // snapshot has to yield to the pending merge on the next turn.
+const restartOwner = 'node-1';
 const options = {
-  nodeEnvironment: () => ({
+  nodeEnvironment: node => ({
     COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1,300000,0',
     // The partnered restart rebuilds from the bucket. Give publication
     // only the verified tip, as it would receive from a reused image.
-    COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST: '1',
+    // The two possible takeover nodes keep the full cold-open index.
+    COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST: node === restartOwner ? '1' : '0',
   }),
 };
 
@@ -34,7 +36,7 @@ const worker = `
       return Response.json([await this.ctx.storage.get('value'), await response.json()]);
     }
   }
-  export default { fetch(req, env) { return env.DB.getByName('primary').fetch(req); } };
+  export default { fetch(req, env) { return env.DB.getByName(new URL(req.url).searchParams.get('name')).fetch(req); } };
 `;
 
 function logs(keys, prefix, level) {
@@ -54,9 +56,17 @@ async function run(cluster) {
   const { namespaceId, shards } = await cluster.api(tenant.path + '/workers/probe/namespaces/Ledger',
     { token: tenant.token });
   const object = (id, name) => createHash('sha256').update(Buffer.from(id, 'hex')).update('name').update(name).digest();
-  const root = object(namespaceId, 'primary');
-  const shard = Number(root.readBigUInt64BE() % BigInt(shards));
-  const [owner, client] = shardOwnerOrder(cluster.nodes, namespaceId, shard);
+  // Put both roots on the node whose restart exercises the tip-only path.
+  const placement = name => {
+    const root = object(namespaceId, name);
+    const shard = Number(root.readBigUInt64BE() % BigInt(shards));
+    const [owner, client] = shardOwnerOrder(cluster.nodes, namespaceId, shard);
+    return { root, shard, owner, client, name };
+  };
+  let home = placement('primary');
+  for (let i = 0; home.owner !== restartOwner && i < 256; ++i) home = placement('primary-' + i);
+  const { root, shard, owner, client } = home;
+  assert.equal(owner, restartOwner);
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
   const prefix = 'do/' + namespaceId + '/objects/' + root.toString('hex') + '/';
@@ -66,7 +76,7 @@ async function run(cluster) {
   };
   const sql = async sql => json(await request(cluster.urls.apiserver, db.path + '/query',
     { method: 'POST', token: tenant.token, body: { sql }, timeout: 20000 }), 200, sql).results;
-  const call = async value => json(await request(cluster.urls[client], '/publication/probe',
+  const call = async value => json(await request(cluster.urls[client], '/publication/probe?name=' + home.name,
     { timeout: 20000, ...(value && { method: 'POST', body: value }) }), 200, 'root and child');
   const rootTerms = termsPrefix({ namespaceId, shard });
   const databaseTerms = termsPrefix({ namespaceId: db.namespaceId,
@@ -115,6 +125,9 @@ async function run(cluster) {
     });
     await verify();
     const { records } = await fixtureStore(cluster, 'chains', 'do/');
+    const replay = stage === 'restart'
+      ? (await cluster.compose(['logs', '--no-color', owner], { maxBuffer: 16 << 20 })).split('\n')
+      : [];
     for (const [name, { small, merged }] of Object.entries(result)) {
       const record = records[(name === 'd1' ? databaseTerms : rootTerms) + merged.term];
       if (stage === 'takeover') assert.notEqual(record.nodeId, owner);
@@ -123,6 +136,14 @@ async function run(cluster) {
         assert.ok(merged.term > previousTerm[name], 'same term after restart or takeover');
         assert.ok(logs(before, scopes[name], 0).some(f => f.term === previousTerm[name] &&
           f.start >= merged.start && f.end <= merged.end), 'merge omitted inherited log');
+      }
+      if (stage === 'restart') {
+        const tip = Math.max(...logs(before, scopes[name], 0).map(f => f.end));
+        assert.ok(replay.some(line => {
+          if (!line.includes('publication-merge-replay') || !line.includes(scopes[name])) return false;
+          const event = JSON.parse(line.slice(line.indexOf('{')));
+          return event.openedThrough === tip && event.verifiedThrough >= merged.end;
+        }), 'missing restart replay for ' + name);
       }
       previousTerm[name] = merged.term;
       console.log('publication-merges', stage, name, record.nodeId, small, merged.key.slice(scopes[name].length));
@@ -143,11 +164,6 @@ async function run(cluster) {
   await waitForDurableMembership(cluster);
   await verify('restart');
   await phase('restart', 3);
-  const restart = await cluster.compose(['logs', '--no-color', owner], { maxBuffer: 16 << 20 });
-  for (const dir of Object.values(scopes)) {
-    assert.ok(restart.split('\n').some(line => line.includes('publication-merge-replay') && line.includes(dir) &&
-      line.includes('"openedThrough":4,') && /"verifiedThrough":[6-9]/.test(line)), 'no restart replay for ' + dir);
-  }
   await daemon.stop('kill');
   try {
     await verify('takeover');
@@ -159,6 +175,9 @@ async function run(cluster) {
   for (const key of retained) assert.ok(final.has(key), 'record-only lost ' + key);
   const trace = await cluster.compose(['logs', '--no-color', ...cluster.nodes], { maxBuffer: 16 << 20 });
   for (const line of trace.split('\n')) {
+    if (line.includes('publication-merge-replay')) {
+      assert.equal(JSON.parse(line.slice(line.indexOf('{'))).nodeId, owner, 'cold index missed an inherited end');
+    }
     if (/task-failed|object-operation-failed|error/i.test(line)) {
       assert.doesNotMatch(line, /checksum|chain|plan exceeds|record limit|planning (limit|capacity)|publication boundary|too many (files|records)|merge history|merge input|file job already active/i);
     }

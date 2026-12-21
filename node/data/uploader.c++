@@ -714,7 +714,11 @@ struct Uploader::State {
   static constexpr uint64_t MAX_MERGE_PAGES_BYTES = 32ull << 20;
   // Allow a final small log to cross the default 32 MiB byte trigger.
   static constexpr uint64_t MAX_MERGE_INPUT = 64ull << 20;
-  uint64_t skipMergeThrough = 0;
+  uint64_t mergeAfter = 0;
+  void skipOversized(const File& file, const char* limit) {
+    mergeAfter = file.end;
+    KJ_LOG(WARNING, "skipping oversized merge input", key(FileKey{db, file}).c_str(), file.start, file.end, limit);
+  }
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
   bool openingSweep = false;
@@ -1205,24 +1209,26 @@ struct Uploader::State {
     uint32_t size = 0, lastPage = 0;
     void decode(const ltx::Codec& codec, uint64_t length, const ltx::ReadRange& read) try {
       size = lastPage = 0;
+      // Keep the current file separate until its last page and trailer
+      // fit. Even a resize or an overwrite cannot change the prefix on
+      // overflow. Both maps share the same decoded byte budget.
+      decltype(log.pages) pending;
       meta = codec.read(length, read, [&](uint32_t page, std::string_view bytes) {
-        // The codec streams pages before returning the header. Reset on
-        // the first new-width page and verify that width against the header.
         if (!size) {
           KJ_REQUIRE(bytes.size() >= 512 && bytes.size() <= 65536, "invalid merge page size");
           size = bytes.size();
-          if (log.header.pageSize && size != log.header.pageSize) log.pages.clear();
         }
         KJ_REQUIRE(page > lastPage && bytes.size() == size && page != 1 + 0x40000000u / size,
             "invalid merge page");
         if (bytes.size() > remaining) throw WindowFull{};
         remaining -= bytes.size();
         lastPage = page;
-        log.pages[page] = bytes;
+        pending.emplace(page, bytes);
       });
+      if (log.header.pageSize && meta.header.pageSize != log.header.pageSize) log.pages.clear();
+      for (const auto& entry: pending) log.pages.erase(entry.first);
+      log.pages.merge(pending);
     } catch (const WindowFull&) {
-      // Stop the streaming decoder here, before it builds the rest of
-      // the page index. No partial result can be published.
       full = true;
     }
   };
@@ -1253,7 +1259,7 @@ struct Uploader::State {
     });
   }
 
-  kj::Promise<bool> merge(File target, const std::vector<File>& inputs, std::shared_ptr<Staged> output,
+  kj::Promise<uint64_t> merge(File target, const std::vector<File>& inputs, std::shared_ptr<Staged> output,
       std::shared_ptr<StagingPermit> permit, bool scheduled) {
     auto state = std::make_shared<Merge>();
     if (scheduled) state->remaining = MAX_MERGE_PAGES_BYTES;
@@ -1267,10 +1273,18 @@ struct Uploader::State {
           "invalid merge span");
       co_await input({db, file}, state, permit);
       if (state->full) {
-        // A compressed image can fit on disk but exceed the page budget.
-        // Leave that prefix for a snapshot. Later small logs can still merge.
-        skipMergeThrough = file.end;
-        co_return false;
+        if (!log.header.first) {
+          skipOversized(file, "decoded pages");
+          co_return 0;
+        }
+        // The crossing file is still eligible for the next window. Never
+        // republish an unchanged level-one input under its own name.
+        if (through == inputs.front().end && inputs.front().kind == File::MERGED_LOG) {
+          mergeAfter = through;
+          co_return 0;
+        }
+        target.end = through;
+        break;
       }
       const auto& meta = state->meta;
       auto size = state->size, lastPage = state->lastPage;
@@ -1279,7 +1293,6 @@ struct Uploader::State {
           h.pageSize <= 65536 && (h.pageSize & (h.pageSize - 1)) == 0 &&
           (!size || size == h.pageSize) && lastPage <= h.pageCount, "merge header mismatch");
       bool resized = log.header.pageSize && h.pageSize != log.header.pageSize;
-      if (resized && !size) log.pages.clear();
       if (file.start == through + 1) {
         KJ_REQUIRE(h.preChecksum == source.chainChecksum(db, through), "bad merge pre-checksum");
       }
@@ -1298,7 +1311,7 @@ struct Uploader::State {
       encode(codec, state->log, [&](std::string_view bytes) { output->append(bytes); });
       output->flush();
     });
-    co_return true;
+    co_return through;
   }
 
   enum class SnapshotEnd { EXACT, AT_LEAST };
@@ -1617,7 +1630,7 @@ struct Uploader::State {
       // Keep cheap idle consolidation for small databases. Without a
       // snapshot, large databases only merge the trailing small logs:
       // never rewrite their level-one image on the next threshold.
-      if (file.end <= skipMergeThrough || size > MAX_MERGE_INPUT ||
+      if (file.end <= mergeAfter ||
           (!plan.snapshot && databaseBytes >= (4ull << 20) && file.kind != File::SMALL_LOG)) {
         st.smallCount = st.mergedCount = 0;
         st.smallBytes = st.mergedBytes = 0;
@@ -1789,7 +1802,10 @@ kj::Promise<void> Uploader::State::compact(
     }
     checkWrite();
   } else {
-    if (!co_await merge(file.file, inputs, output, permit, mode == SnapshotEnd::AT_LEAST)) co_return;
+    auto end = co_await merge(file.file, inputs, output, permit, mode == SnapshotEnd::AT_LEAST);
+    if (!end) co_return;
+    file.file.end = end;
+    while (inputs.back().end > end) inputs.pop_back();
   }
   co_await ensureTailHints(file.file.end);
   auto size = co_await transfer.publish(file, output, [this] { return source.leaseValid(term); },
@@ -1867,22 +1883,31 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     FileKey target{s.db, {File::SNAPSHOT, 1, std::max(committed, s.plan.through), s.term}};
     co_await s.compact(std::move(target), {}, State::SnapshotEnd::AT_LEAST);
   } else if (action == UploadAction::MERGE) {
-    auto first = s.plan.logs.end();
-    auto remaining = State::MAX_MERGE_INPUT;
-    auto count = st.smallCount + st.mergedCount;
+    // Start at the oldest eligible input so that repeated byte-limited
+    // passes never strand a small-log prefix behind a newer merge.
+    auto first = s.plan.logs.end() - (st.smallCount + st.mergedCount);
     bool smallOnly = (st.dirty || st.idleMs < s.policy.idleMs) && st.smallCount &&
         (st.mergedCount < 2 || (st.mergedCount < s.policy.mergeCount && st.mergedBytes < s.policy.mergeBytes));
-    for (; count; --count) {
-      const auto& file = *std::prev(first);
-      if (smallOnly && file.kind != File::SMALL_LOG) break;
-      auto size = s.files.at(fileName(file)).size;
+    if (smallOnly) {
+      first = std::find_if(first, s.plan.logs.end(), [](const File& f) { return f.kind == File::SMALL_LOG; });
+    }
+    auto last = first;
+    auto remaining = State::MAX_MERGE_INPUT;
+    for (; last != s.plan.logs.end(); ++last) {
+      if (smallOnly && last->kind != File::SMALL_LOG) break;
+      auto size = s.files.at(fileName(*last)).size;
       if (size > remaining) break;
       remaining -= size;
-      --first;
     }
-    if (first == s.plan.logs.end() ||
-        (first->kind == File::MERGED_LOG && std::next(first) == s.plan.logs.end())) co_return;
-    std::vector<File> inputs(first, s.plan.logs.end());
+    if (first == last) {
+      s.skipOversized(*first, "encoded bytes");
+      co_return;
+    }
+    if (first->kind == File::MERGED_LOG && std::next(first) == last) {
+      s.mergeAfter = first->end;
+      co_return;
+    }
+    std::vector<File> inputs(first, last);
     FileKey target{s.db, {File::MERGED_LOG, inputs.front().start, inputs.back().end, s.term}};
     co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST);
   }

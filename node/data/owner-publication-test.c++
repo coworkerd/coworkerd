@@ -1357,6 +1357,8 @@ VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uin
 }
 
 void testSettings() {
+  KJ_REQUIRE(!testUploadTipOnly(nullptr) && !testUploadTipOnly("0") && testUploadTipOnly("1"));
+  for (auto raw: {"", "true", "01", "1 ", "2"}) reject([&] { testUploadTipOnly(raw); });
   KJ_REQUIRE(!testUploadPolicy(nullptr));
   auto p = testUploadPolicy("1000,3,4096,1,5000,0");
   KJ_REQUIRE(p.has_value() && p->intervalMs == 1000 && p->mergeCount == 3 && p->mergeBytes == 4096 &&
@@ -1489,16 +1491,27 @@ uint64_t peakBytes() {
 #endif
 }
 
-// Opt-in, one process per run. Keep the bucket on disk so its retained
-// copies do not count toward the uploader's peak resident set.
-void largeMerges(kj::WaitScope& wait, bool compressible) {
+// Keep the bucket on disk so its retained copies do not count toward
+// the uploader's peak resident set. Run the benchmarks in fresh processes.
+enum class Load { BUSY, OVERSIZED, RANDOM_HISTORY, COMPRESSED_HISTORY };
+void largeMerges(kj::WaitScope& wait, Load load) {
   Answers answers;
   struct Bucket final: LiveStore {
     using LiveStore::LiveStore;
     std::unique_ptr<FILE, decltype(&fclose)> file{std::tmpfile(), fclose};
     struct Extent { uint64_t offset, size; };
     std::map<std::string, Extent> index{{key(FileKey{db, cut}), {0, 3}}};
-    uint64_t offset = 0, small = 0, merged = 0, beginAt = 0;
+    uint64_t offset = 0, small = 0, merged = 0, beginAt = 0, mergedThrough = 0;
+    ReadPlan selected() const {
+      auto planner = bucketReadRules().newPlanner();
+      do {
+        for (const auto& [path, extent]: index) {
+          auto name = std::string_view(path).substr(databasePrefix(db).size());
+          planner->add({&name, 1});
+        }
+      } while (planner->repeat());
+      return std::get<ReadPlan>(planner->finish());
+    }
     void append(const std::string& bytes) {
       KJ_REQUIRE(file.get() != nullptr && !fseeko(file.get(), offset, SEEK_SET));
       KJ_REQUIRE(fwrite(bytes.data(), 1, bytes.size(), file.get()) == bytes.size());
@@ -1541,7 +1554,9 @@ void largeMerges(kj::WaitScope& wait, bool compressible) {
     kj::Promise<void> complete(FileKey id, std::string, std::vector<std::string>) override {
       auto size = offset - beginAt;
       KJ_REQUIRE(index.emplace(key(id), Extent{beginAt, size}).second);
-      KJ_REQUIRE(id.file.kind == File::MERGED_LOG && id.file.start > 1 && size <= 33 * 1024 * 1024);
+      KJ_REQUIRE(id.file.kind == File::MERGED_LOG && size <= 33 * 1024 * 1024);
+      KJ_REQUIRE(id.file.start == mergedThrough + 1, "repeated or missing input range");
+      mergedThrough = id.file.end;
       merged += size;
       fprintf(stderr, "%s bytes=%llu peak=%llu\n", fileName(id.file).c_str(),
           (unsigned long long)size, (unsigned long long)peakBytes());
@@ -1561,16 +1576,26 @@ void largeMerges(kj::WaitScope& wait, bool compressible) {
   OwnerPublication source(db, record, binding, empty, holder, log, disk, hooks);
   auto policy = livePolicy;
   policy.singleRequestBytes = 68u << 20;
+  if (load == Load::OVERSIZED) {
+    policy.mergeCount = 2;
+    bucket.mergedThrough = 1;  // Only [1,1] is too large on its own.
+  }
   Uploader writer(db, term, policy, bucket, source, ltx::codec(), bucketReadRules(), ltx::checksums());
   ReadPlan plan{};
   plan.cutChain = {cut};
   source.firstOpen(writer, {}, plan);
   std::mt19937 generator(949);
   uint32_t count = 0;
-  for (unsigned n = 1; n <= 196; ++n) {
-    // Pre-existing 64 x 4 MiB log history, then one page every 30 s.
+  const bool busy = load == Load::BUSY, oversized = load == Load::OVERSIZED;
+  const bool compressible = load != Load::RANDOM_HISTORY;
+  const unsigned commits = busy ? 256 : oversized ? 3 : 196;
+  size_t peakSelected = 0;
+  for (unsigned n = 1; n <= commits; ++n) {
     CommitFrames input{int64_t(1000 + n * policy.intervalMs), 4096, {}};
-    auto frames = n <= 64 ? 1024u : 1u;
+    // Leave room for one page of the crossing file. Its partially
+    // decoded pages must never leak into the preceding merge.
+    auto frames = busy ? (n == 1 ? 255u : 256u) :
+        oversized ? (n == 1 ? 8193u : 256u) : (n <= 64 ? 1024u : 1u);
     input.frames.reserve(frames * 4120);
     for (unsigned i = 0; i < frames; ++i) {
       ++count;
@@ -1590,11 +1615,60 @@ void largeMerges(kj::WaitScope& wait, bool compressible) {
     disk.flushes.back()->fulfill();
     KJ_REQUIRE(answer.wait(wait) == Confirmation::CONFIRMED);
     disk.nowMs += policy.intervalMs;
-    if (n <= 64) writer.uploadDue(n, Uploader::Trigger::INTERVAL).wait(wait);
-    if (n == 64) fprintf(stderr, "before merges peak=%llu\n", (unsigned long long)peakBytes());
-    if (n >= 64) writer.tick(count * 4096, n, disk.nowMs, Uploader::Trigger::INTERVAL).wait(wait);
+    if (!busy && !oversized) {
+      // Pre-existing 64 x 4 MiB history, then one page every 30 s.
+      if (n <= 64) writer.uploadDue(n, Uploader::Trigger::INTERVAL).wait(wait);
+      if (n == 64) fprintf(stderr, "before merges peak=%llu\n", (unsigned long long)peakBytes());
+      if (n < 64) continue;
+    }
+    writer.tick(count * 4096, n, disk.nowMs, Uploader::Trigger::INTERVAL).wait(wait);
+    if (busy) {
+      auto selected = bucket.selected();
+      peakSelected = std::max(peakSelected, selected.logs.size());
+      const auto groups = n < 64 ? 0u : n / 32 - 1;
+      KJ_REQUIRE(selected.through == n && selected.logs.size() == n - groups * 31 &&
+          selected.logs.size() <= 69, n, selected.logs.size());
+      for (unsigned i = 0; i < groups; ++i) {
+        const File expected{File::MERGED_LOG, 32 * i + 1, 32 * i + 32, term};
+        KJ_REQUIRE(selected.logs[i] == expected);
+      }
+    }
   }
-  KJ_REQUIRE(bucket.merged > 0 && bucket.merged < (34ull << 20));
+  if (oversized) {
+    const std::vector<File> expected{{File::SMALL_LOG, 1, 1, term}, {File::MERGED_LOG, 2, 3, term}};
+    KJ_REQUIRE(bucket.selected().logs == expected);
+  }
+  if (busy) {
+    auto final = bucket.selected();
+    fprintf(stderr, "busy selected peak=%zu final=%zu\n", peakSelected, final.logs.size());
+    // Decode the actual bytes of each shortened merge. The header, pages
+    // and trailer must agree with its name and the last complete input.
+    uint32_t page = 0;
+    uint64_t checksum = 0;
+    for (const auto& file: final.logs) {
+      if (file.kind != File::MERGED_LOG) break;
+      const auto before = checksum;
+      auto size = bucket.index.at(key(FileKey{db, file})).size;
+      auto body = bucket.range({db, file}, 0, size, "\"v\"").wait(wait);
+      auto meta = ltx::read(size, [&](uint64_t offset, uint64_t length) {
+        return body.substr(offset, length);
+      }, [&](uint32_t number, std::string_view bytes) {
+        ++page;
+        KJ_REQUIRE(number == page && bytes.size() == 4096);
+        checksum = ltx::replacePage(checksum, 0, ltx::pageChecksum(number, bytes));
+      });
+      KJ_REQUIRE(meta.header.first == file.start && meta.header.last == file.end &&
+          meta.header.preChecksum == before &&
+          meta.header.pageCount == file.end * 256 - 1 && page == meta.header.pageCount &&
+          meta.trailer.postChecksum == checksum);
+    }
+  }
+  if (!busy && !oversized) {
+    // All 64 original logs compact once. Allow for the extra 132 pages
+    // and encoding overhead, but never a second copy of the 256 MiB image.
+    KJ_REQUIRE(bucket.mergedThrough >= 64 && bucket.merged <= (264ull << 20));
+  }
+  KJ_REQUIRE(bucket.merged > 0);
   fprintf(stderr, "bytes small=%llu merged=%llu total=%llu peak=%llu\n",
       (unsigned long long)bucket.small, (unsigned long long)bucket.merged,
       (unsigned long long)bucket.offset, (unsigned long long)peakBytes());
@@ -3098,7 +3172,7 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && (std::string_view(argv[1]) == "large-merges" ||
       std::string_view(argv[1]) == "compressed-merges")) {
-    largeMerges(wait, std::string_view(argv[1]) == "compressed-merges");
+    largeMerges(wait, std::string_view(argv[1]) == "compressed-merges" ? Load::COMPRESSED_HISTORY : Load::RANDOM_HISTORY);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "history") {
@@ -3131,6 +3205,8 @@ int main(int argc, char** argv) {
   periodicOwner(wait, false);
   idleReopen(wait);
   testSettings();
+  largeMerges(wait, Load::BUSY);
+  largeMerges(wait, Load::OVERSIZED);
   sustainedMerges(wait, 256);
   overlappingTurns(wait);
   liveUploads(wait);

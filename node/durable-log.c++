@@ -394,6 +394,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
       hooks(std::move(hooksParam)) {
   settings.config.validate();
   (void)data::testUploadPolicy();
+  (void)data::testUploadTipOnly();
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
   if (const auto* v = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); v != nullptr) cutChannelForTest = v;
   if (enabled(settings, storeConfig)) {
