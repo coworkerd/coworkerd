@@ -1330,7 +1330,7 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
 // Re-plan the raw store, including every superseded log. Verify the
 // selected chain from the encoded bytes, without the live owner's index.
 VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uint64_t expected,
-    bool snapshot = false) {
+    bool snapshot = false, bool report = true) {
   std::vector<ListedObject> listing;
   for (auto& [path, bytes]: files) listing.push_back({path, 1000, "\"v\"", bytes.size(), 2000});
   auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing,
@@ -1352,7 +1352,7 @@ VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uin
   expect(plan.through == expected && plan.snapshot.has_value() == snapshot &&
       history.fileEnds().size() == plan.logs.size() + unsigned(snapshot),
       "incomplete replay boundaries");
-  fprintf(stderr, "cold through=%llu selected=%zu excluded=%zu cuts=%zu listed=%zu peak=%zu\n",
+  if (report) fprintf(stderr, "cold through=%llu selected=%zu excluded=%zu cuts=%zu listed=%zu peak=%zu\n",
       (unsigned long long)expected, plan.logs.size(), plan.excluded.size(), plan.cutChain.size(),
       listing.size(), plan.peakWorkingRecords);
   return history;
@@ -1371,19 +1371,29 @@ void testSettings() {
   }
 }
 
-void sustainedMerges(kj::WaitScope& wait, unsigned commits) {
+void sustainedPublication(kj::WaitScope& wait, unsigned commits, bool snapshots) {
   Stream s;
   auto hooks = s.disk.hooks();
   hooks.point = {};
   hooks.cleanup.recordOnly = true;
   hooks.cleanup.prune = [](auto&, auto*) {};
+  if (snapshots) {
+    hooks.prepareSnapshot = [](uint64_t n) -> kj::Promise<UploadSource::Snapshot> {
+      co_return [n](const UploadSource::Visit& visit) {
+        visit({3, 0, 512, 1, 1, n, 0, 0}, [n](const ltx::Page& emit) {
+          emit(1, Stream::payload(n).frames.substr(24));
+        });
+      };
+    };
+  }
   OwnerPublication source{db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks};
   Answers answers;
   LiveStore store(answers);
   answers.first.fulfiller->fulfill();
   answers.second.fulfiller->fulfill();
   auto policy = livePolicy;
-  policy.snapshotFloorBytes = 1;
+  // Any two of these one-page logs fit below the floor, any three exceed it.
+  policy.snapshotFloorBytes = snapshots ? 2 * policy.singleRequestBytes + 1 : 1;
   Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
   ReadPlan plan{};
   plan.cutChain = {cut};
@@ -1397,7 +1407,17 @@ void sustainedMerges(kj::WaitScope& wait, unsigned commits) {
     expect(result.wait(wait) == Confirmation::CONFIRMED, "unconfirmed overwrite");
     s.disk.nowMs += policy.intervalMs;
     writer.tick(512, n, s.disk.nowMs, Uploader::Trigger::INTERVAL).wait(wait);
-    if (n % policy.mergeCount == 0 || n == policy.mergeCount * policy.mergeCount + 2) {
+    if (snapshots) {
+      // Resolve the retained bucket at every cutoff, including immediately
+      // before the next snapshot. Replay and validate the actual file bytes.
+      auto history = coldHistory(store.files, n, n >= 3, n + 3 > commits);
+      const auto& selected = history.plan();
+      KJ_REQUIRE(selected.logs.size() == n % 3 && store.files.size() == 1 + n + n / 3, n);
+      if (n >= 3) {
+        const auto end = n - n % 3;
+        KJ_REQUIRE(selected.snapshot->end == end && history.fileEnds().at(end).unixMs == 1000 + end, n);
+      }
+    } else if (n % policy.mergeCount == 0 || n == policy.mergeCount * policy.mergeCount + 2) {
       auto history = coldHistory(store.files, n);
       expect(answers.sent.size() == n && store.files.size() == n + store.parts + 1,
           "missed a small log or lost record-only history");
@@ -1407,6 +1427,12 @@ void sustainedMerges(kj::WaitScope& wait, unsigned commits) {
         expect(history.plan().logs.back().kind == File::MERGED_LOG, "unavailable pin starved a merge");
       }
     }
+  }
+  if (snapshots) {
+    size_t bytes = 0;
+    const auto marker = key(FileKey{db, cut});
+    for (const auto& [name, body]: store.files) if (name != marker) bytes += body.size();
+    fprintf(stderr, "sustained snapshot run commits=%u images=%u LTX bytes=%zu\n", commits, store.parts, bytes);
   }
 }
 
@@ -3220,7 +3246,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "history") {
-    sustainedMerges(wait, 66 * 64);
+    sustainedPublication(wait, 66 * 64, false);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "peak") {
@@ -3252,7 +3278,8 @@ int main(int argc, char** argv) {
   largeMerges(wait, Load::BUSY);
   largeMerges(wait, Load::OVERSIZED);
   largeMerges(wait, Load::SINGLE_FIT);
-  sustainedMerges(wait, 256);
+  sustainedPublication(wait, 256, false);
+  sustainedPublication(wait, 384, true);
   overlappingTurns(wait);
   liveUploads(wait);
   clearThenWrite(wait, false);
