@@ -497,8 +497,44 @@ struct WriterHost::Writer final: OwnerIO {
         first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
         [this](std::string name) { return objects().listPage(std::move(name), 1); },
         [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
+    const auto& plan = first.image->history.plan();
+    if (plan.snapshot) {
+      host.log.log("publication-open-snapshot", "\"database\":" + json::quote(databasePrefix(first.db())) +
+          ",\"snapshotThrough\":" + std::to_string(plan.snapshot->end) +
+          ",\"through\":" + std::to_string(plan.through) +
+          ",\"logs\":" + std::to_string(plan.logs.size()) +
+          ",\"excluded\":" + std::to_string(plan.excluded.size()) +
+          ",\"peakRecords\":" + std::to_string(plan.peakWorkingRecords));
+    }
     PublicationHooks hooks;
     hooks.tenantId = first.space.tenantId;
+    hooks.prepareSnapshot = [this](uint64_t minimum) -> kj::Promise<UploadSource::Snapshot> {
+      auto process = child.lock();
+      if (!process || !process->connection || process->ending || !accepting())
+        co_return UploadSource::Snapshot{};
+      auto timeout = host.log.settings.config.confirmTimeoutMs * kj::MILLISECONDS;
+      auto until = host.timer.now() + timeout;
+      auto stage = "handoff";
+      try {
+        auto& owner = stream->owner();
+        auto pin = co_await host.timer.timeoutAt(until,
+            process->connection->pin(opening->route(), owner, host.timer, timeout));
+        if (!pin) co_return UploadSource::Snapshot{};
+        uint64_t through = 0;
+        pin([&](const ltx::Header& h, const ltx::Pages&) { through = h.last; });
+        KJ_REQUIRE(through && through >= minimum && accepting(), "wrong live writer position");
+        stage = "confirmation";
+        co_await host.timer.timeoutAt(until, owner.reached(opening->db(), opening->term(), through));
+        KJ_REQUIRE(accepting() && child.lock() == process, "obsolete snapshot owner");
+        co_return pin;
+      } catch (const kj::Exception& e) {
+        if (e.getType() != kj::Exception::Type::OVERLOADED) throw;
+        host.log.log("publication-snapshot-timeout",
+            "\"database\":" + json::quote(databasePrefix(opening->db())) +
+            ",\"stage\":" + json::quote(stage));
+        co_return UploadSource::Snapshot{};
+      }
+    };
     hooks.verifyHistory = [this]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
       auto attempt = std::make_shared<const Database>(opening->db());
       ReplayJob job{*attempt, opening->term(), opening->start.local, opening->start.epoch, attempt};

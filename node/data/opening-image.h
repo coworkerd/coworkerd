@@ -140,6 +140,7 @@ public:
       KJ_REQUIRE(bool(job.staging) && pages == result->index.size(), "incomplete page delivery");
       endpoint = VerifiedEndpoint{file, std::move(item.etag), item.size,
           result->trailer.postChecksum, h.pageSize, h.pageCount};
+      fileTime = h.timestampMs;
       pending = true;
     }
     co_return result;
@@ -155,7 +156,7 @@ public:
     auto& file = endpoint->key.file;
     job.point = {file.term, file.end, endpoint->checksum};
     // O8 calls finishFile only after checking the resulting page checksums.
-    ends.emplace(file.end, ChainEnd{size, endpoint->checksum});
+    ends.emplace(file.end, ChainEnd{size, endpoint->checksum, count, fileTime});
     job.pageSize = size;
     job.pageCount = count;
     pending = false;
@@ -248,6 +249,7 @@ private:
   size_t pages = 0;
   std::optional<VerifiedEndpoint> endpoint;
   FileEnds ends;
+  int64_t fileTime = 0;
   std::shared_ptr<const ReplayReply> synced;
   std::optional<LocalCheckpoint> saved, candidate;
   ltx::Sidecar sidecar{};

@@ -393,6 +393,8 @@ public:
   struct ReleasedEnd {
     uint32_t pageSize;
     uint64_t checksum;
+    uint32_t pageCount;
+    int64_t unixMs;
   };
   ReleasedEnd releasedEnd(const Database&, Term, uint64_t position) const;
 
