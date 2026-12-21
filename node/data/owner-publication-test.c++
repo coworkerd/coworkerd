@@ -1,5 +1,6 @@
 #include "owner-registration.h"
 #include "upload-scratch.h"
+#include "small-logs.h"
 #include <atomic>
 #include "owner-stream.h"
 #include "commit-publication.h"
@@ -1329,6 +1330,7 @@ void periodicPacking(kj::WaitScope& wait, bool rewrites, bool large = false) {
     s.disk.flushes.back()->fulfill();
     expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing periodic commit");
   }
+  uploadPages = {};
   auto before = peakBytes();
   answers.first.fulfiller->fulfill();
   answers.second.fulfiller->fulfill();
@@ -1337,6 +1339,11 @@ void periodicPacking(kj::WaitScope& wait, bool rewrites, bool large = false) {
   auto puts = answers.sent.size();
   fprintf(stderr, "periodic commits=%u peak growth=%llu PUTs=%zu\n", end,
       static_cast<unsigned long long>(growth), puts);
+  uint64_t commit = large ? 2u << 20 : 512;
+  auto bound = policy.singleRequestBytes + commit;
+  fprintf(stderr, "peak page bytes=%llu bound=%llu\n", static_cast<unsigned long long>(uploadPages.peak),
+      static_cast<unsigned long long>(bound));
+  KJ_REQUIRE(uploadPages.peak > commit && uploadPages.peak <= bound, uploadPages.peak, bound);
   KJ_REQUIRE(growth < (24u << 20), growth, "retained raw waiting pages");
   KJ_REQUIRE(puts == (rewrites ? 2 : 6), puts, "non-minimal periodic split");
   std::vector<File> inputs;

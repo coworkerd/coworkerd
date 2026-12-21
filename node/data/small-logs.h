@@ -10,6 +10,26 @@
 
 namespace coworkerd::data {
 
+#ifdef MEASURE_UPLOAD_PAGES
+// Sample the payloads at the end of each borrow, and as encoded output
+// replaces winning blocks. The test runs one periodic pack on this loop.
+struct UploadPagePeak {
+  uint64_t peak = 0, blocks = 0;
+
+  void borrow(const Commit& commit, const std::map<uint32_t, std::string>& pages) {
+    uint64_t bytes = 0;
+    for (const auto& [number, data]: pages) bytes += data.size();
+    auto width = commit.payload.pageSize;
+    peak = std::max(peak, bytes + commit.payload.frames.size() / (width + 24) * width);
+  }
+  void output(uint64_t encoded, uint32_t width) {
+    // Include one expanded page even during header and trailer emission.
+    peak = std::max(peak, blocks + encoded + width);
+  }
+};
+inline thread_local UploadPagePeak uploadPages;
+#endif
+
 // Both live and recovered owners lend one validated commit at a time.
 // Keep lengths for partitioning, then reread only the chosen request.
 class SmallLogs {
@@ -117,6 +137,10 @@ public:
         }
         data.remove_prefix(width + 24);
       }
+#ifdef MEASURE_UPLOAD_PAGES
+      uploadPages.borrow(entry, packed);
+      uploadPages.blocks = batch.limit - remaining;
+#endif
     }
 
     ltx::Pages pages() {
@@ -124,7 +148,13 @@ public:
       return [blocks = std::move(packed), width = width](const ltx::Page& sink) mutable {
         while (!blocks.empty()) {
           auto page = blocks.extract(blocks.begin());
-          sink(page.key(), ltx::expandPage(page.mapped(), width));
+          auto bytes = ltx::expandPage(page.mapped(), width);
+#ifdef MEASURE_UPLOAD_PAGES
+          uploadPages.blocks -= page.mapped().size();
+#endif
+          auto key = page.key();
+          page = {};
+          sink(key, bytes);
         }
       };
     }

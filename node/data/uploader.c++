@@ -935,6 +935,9 @@ struct Uploader::State {
       check.header.pageSize = precedingSize(file.file.start);
       source.commits(file, [&](const Commit& commit) {
         check.append(file, commit);
+#ifdef MEASURE_UPLOAD_PAGES
+        uploadPages.borrow(commit, check.pages);
+#endif
         logs.measure(commit);
       });
       KJ_REQUIRE(check.header.last == file.file.end, "missing last commit");
@@ -971,6 +974,9 @@ struct Uploader::State {
     encode(codec, log, [&](std::string_view chunk) {
       requireCapacity(chunk.size() <= policy.singleRequestBytes - bytes.size(), "small log exceeds request limit");
       bytes.append(chunk);
+#ifdef MEASURE_UPLOAD_PAGES
+      uploadPages.output(bytes.size(), log.header.pageSize);
+#endif
     }, pages);
     if (paused || deleted) co_return;
     KJ_REQUIRE(source.prefixInBucket(db, term, file.file.start - 1), "preceding log not confirmed");
