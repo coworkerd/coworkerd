@@ -79,7 +79,7 @@ struct Disk final: OwnerIO {
   kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_FAIL_REQUIRE("no peers"); }
   void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_FAIL_REQUIRE("no peers"); }
   PublicationHooks hooks() {
-    return {[&] { return registration; }, [&](uint64_t n) {
+    PublicationHooks result{[&] { return registration; }, [&](uint64_t n) {
       KJ_REQUIRE(points.contains(n), "not admitted by the owner");
       return points.at(n);
     },
@@ -87,6 +87,8 @@ struct Disk final: OwnerIO {
         if (onLatest) onLatest();
         return highest && epoch == term;
       }, {}};
+    result.cleanup.recordOnly = false;
+    return result;
   }
 };
 
@@ -2140,7 +2142,7 @@ void failedTransfer(kj::WaitScope& wait) {
   walk.wait(wait);
 }
 
-void idleCleanup(kj::WaitScope& wait) {
+void idleCleanup(kj::WaitScope& wait, bool recordOnly) {
   Stream s;
   Answers answers;
   LiveStore store(answers);
@@ -2151,6 +2153,23 @@ void idleCleanup(kj::WaitScope& wait) {
   };
   store.abandoned = {{merged, "old", 1}, {merged, "unknown", 1}};
   expect(!s.source.abandoned(store.abandoned[0]), "missing evidence authorized expiry");
+  std::vector<std::string> events;
+  if (recordOnly) {
+    hooks.cleanup = {};
+    hooks.cleanup.prune = [&](const FileKey& victim, const File* witness) {
+      KJ_REQUIRE(victim == one);
+      if (witness) { KJ_REQUIRE(*witness == merged.file); }
+      events.push_back(witness ? "witness" : "candidate");
+    };
+    hooks.cleanup.expire = [&](const MultipartCandidate& item) { events.push_back(item.id); };
+    hooks.abandoned = [](const MultipartCandidate& item) { return expiredOwnerUpload(term, item); };
+    auto previous = merged;
+    --previous.file.term;
+    constexpr uint64_t day = 86400000;
+    store.abandoned = {{previous, "old", 10, 10 + day}, {previous, "young", 10, 9 + day},
+        {previous, "no-date", 10}, {previous, "no-start", 0, day}, {previous, "future", 11, 10},
+        {merged, "no-proof", 10, 10 + day}};
+  }
   auto policy = livePolicy;
   policy.idleMs = 60000;
   policy.retentionMs = 10000;
@@ -2181,15 +2200,23 @@ void idleCleanup(kj::WaitScope& wait) {
   expect(!active && store.files.contains(key(one)), "early merge");
   tick();
   expect(active && !task.active({merged, "active", 0}) && store.files.contains(key(merged)) &&
-      store.files.contains(key(one)) && store.aborted == std::vector<std::string>{"old"},
+      store.files.contains(key(one)) && (recordOnly ? store.aborted.empty() :
+          store.aborted == std::vector<std::string>{"old"}),
       "idle compaction, retention or multipart proof missing");
+  if (recordOnly) { KJ_REQUIRE(events == std::vector<std::string>{"old"}); }
   store.abandoned.clear();
   store.date = 15000;
   tick();
   tick();
   task.stop();
   task.join().wait(wait);
-  expect(!errors && !store.files.contains(key(one)) && store.files.contains(key(merged)) &&
+  if (recordOnly) {
+    // Repeat the listing to detect a simulated deletion in the local plan.
+    writer.sweep().wait(wait);
+    const std::vector<std::string> expected{"old", "witness", "candidate", "witness", "candidate"};
+    KJ_REQUIRE(events == expected && store.aborted.empty() && !store.files.at(key(one)).empty());
+  }
+  expect(!errors && store.files.contains(key(one)) == recordOnly && store.files.contains(key(merged)) &&
       store.files.contains(key(FileKey{db, cut})), "idle sweep lost the replay chain");
 }
 
@@ -2852,7 +2879,8 @@ int main(int argc, char** argv) {
   heldScratch(wait, UploadScratch::Operation::READ);
   failedTransfer(wait);
   deferMovingGap(wait);
-  idleCleanup(wait);
+  idleCleanup(wait, false);
+  idleCleanup(wait, true);
   verifyRegistration(wait);
   retryRegistration(wait);
   pendingFlush(wait);

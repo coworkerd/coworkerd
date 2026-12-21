@@ -39,14 +39,28 @@ struct MultipartCandidate {
   FileKey key;
   std::string id;
   uint64_t initiatedUnixMs;
+  uint64_t pageDateUnixMs = 0;
+  // Set only for the exact local attempt after it stopped before Complete.
+  bool stoppedBeforeComplete = false;
 };
 struct MultipartCandidates {
   std::vector<MultipartCandidate> uploads;
   std::string nextKeyMarker, nextUploadIdMarker;
 };
 
+// Background cleanup only. A writer still resolves its own uncertain PUT,
+// and an explicit facet deletion still removes its marked directory.
+struct UploadCleanup {
+  bool recordOnly = true;
+  // Emit proofs incrementally for wide ranges. Only the final call (null
+  // witness) identifies a candidate that passed every check.
+  std::function<void(const FileKey&, const File*)> prune;
+  std::function<void(const MultipartCandidate&)> expire;
+};
+
 class UploadSource {
 public:
+  UploadCleanup cleanup;
   virtual ~UploadSource() = default;
   virtual uint64_t monotonicMs() const = 0;
   // Confirm the opening cut and all commits preceding the proposed small
@@ -133,6 +147,8 @@ public:
   virtual kj::Promise<bool> abort(FileKey, std::string id) = 0;  // false only for NoSuchUpload
   virtual kj::Promise<MultipartCandidates> multipart(Database, std::string keyMarker,
       std::string uploadIdMarker) = 0;
+  // Check the hypothetical survivors without reserving a DELETE.
+  virtual void previewRemoval(const File&) {}
   virtual kj::Promise<void> remove(FileKey) = 0;
 
   // A request is scoped to one numbered facet and one term (§2.1).

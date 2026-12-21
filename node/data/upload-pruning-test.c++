@@ -33,6 +33,7 @@ void storageError(F run, bool uncertain = false) {
 }
 
 struct Fixture final: UploadStore, UploadSource, ReadRules, FacetOpenStore {
+  Fixture() { cleanup.recordOnly = false; }
   enum Fault { NONE, HEAD, LATEST, DELETE_FILE, LIST, DELETE_FACET, CYCLE } fault = NONE;
   std::optional<File> forced;
   bool offerSegments = false, omitProof = false;
@@ -643,9 +644,9 @@ void zeroRetentionVersions(kj::WaitScope& wait) {
 void wideLog(kj::WaitScope& wait) {
   // Use one record per query to force two levels of subdivision. Every
   // replay sees the original capture, even when the store has changed.
-  enum Case { ALL, PREFLIGHT, TOO_MANY, GAP, FIRST_GONE, LAST_GONE, NEW_VERSION,
+  enum Case { ALL, REPORT, REPORT_GAP, PREFLIGHT, TOO_MANY, GAP, FIRST_GONE, LAST_GONE, NEW_VERSION,
     YOUNG, LOST_TERM, LOST_LEASE, LOST_CUT, BROKEN_CHAIN };
-  for (auto c : {ALL, PREFLIGHT, TOO_MANY, GAP, FIRST_GONE, LAST_GONE, NEW_VERSION,
+  for (auto c : {ALL, REPORT, REPORT_GAP, PREFLIGHT, TOO_MANY, GAP, FIRST_GONE, LAST_GONE, NEW_VERSION,
         YOUNG, LOST_TERM, LOST_LEASE, LOST_CUT, BROKEN_CHAIN}) {
     Fixture f;
     PruningProgress progress;
@@ -655,10 +656,20 @@ void wideLog(kj::WaitScope& wait) {
     f.retention = week;
     const File old{File::SMALL_LOG, 45, 48, t1};
     f.objects[f.name(old)] = "original";
+    std::vector<uint64_t> witnesses;
+    unsigned reported = 0;
+    if (c == REPORT || c == REPORT_GAP) {
+      f.cleanup.recordOnly = true;
+      f.cleanup.prune = [&](const FileKey& victim, const File* cover) {
+        KJ_REQUIRE(victim.file == old && !reported);
+        if (cover) witnesses.push_back(cover->end);
+        else ++reported;
+      };
+    }
     std::vector<ListedFile> capture;
     std::vector<std::string> expected;
     for (uint64_t i = old.start; i <= old.end; ++i) {
-      if (c == GAP && i == 46) continue;
+      if ((c == GAP && i == 46) || (c == REPORT_GAP && i == 48)) continue;
       File cover{File::MERGED_LOG, i, i, t2};
       auto name = f.name(cover);
       f.objects[name] = "replacement";
@@ -690,7 +701,13 @@ void wideLog(kj::WaitScope& wait) {
       KJ_REQUIRE(isStorageFailure(failure) && failure.getType() == kj::Exception::Type::OVERLOADED);
     } else run();
     KJ_REQUIRE(f.objects.contains(f.name(old)) == (c != ALL) && !f.forbidden, static_cast<int>(c));
-    if (c == ALL || c == LOST_TERM || c == LOST_LEASE || c == LOST_CUT) {
+    if (c == REPORT || c == REPORT_GAP) {
+      // With 48 missing, [47,48] fits in a single query but has no
+      // complete proof. Only the first half supplies witnesses.
+      const std::vector<uint64_t> full{45, 46, 47, 48}, partial{45, 46};
+      KJ_REQUIRE(witnesses == (c == REPORT ? full : partial) && reported == (c == REPORT ? 1u : 0u));
+    }
+    if (c == ALL || c == REPORT || c == LOST_TERM || c == LOST_LEASE || c == LOST_CUT) {
       expected.push_back("latest");
       if (c == ALL) expected.push_back("delete " + fileName(old));
       KJ_REQUIRE(f.events == expected && passes == 7);
