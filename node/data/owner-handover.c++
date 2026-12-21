@@ -131,7 +131,7 @@ private:
   SmallLogs logs{base, owner.policy.singleRequestBytes};
 
   kj::Promise<void> measure() {
-    // Keep two integers per frame. Neither WAL contents nor encoded
+    // Keep only frame metadata. Neither WAL contents nor encoded
     // blocks survive this pass, even if the tail spans many requests.
     for (auto n = base + 1;; ++n) {
       current = co_await owner.local(RetainedCommit{n, false});

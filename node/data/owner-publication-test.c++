@@ -1,7 +1,6 @@
 #include "owner-registration.h"
 #include "upload-scratch.h"
 #include "small-logs.h"
-#include <atomic>
 #include "owner-stream.h"
 #include "commit-publication.h"
 #include "owner-writes.h"
@@ -10,6 +9,8 @@
 #include "support.h"
 
 #include <kj/async-io.h>
+#include <atomic>
+#include <ctime>
 #include <future>
 #include <thread>
 #include <sys/resource.h>
@@ -1154,6 +1155,80 @@ struct LiveStore final: ConditionalStore {
 
 constexpr UploadPolicy livePolicy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 696};
 
+// Opt-in measurements. Build the entire confirmed backlog before starting
+// either clock. Immediate store replies exclude network and storage latency.
+void ownerTiming(kj::WaitScope& wait, bool outage) {
+  Answers answers;
+  struct Sink final: ConditionalStore {
+    using ConditionalStore::ConditionalStore;
+    uint64_t puts = 0, through = 0, sent = 0;
+    kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
+      KJ_REQUIRE(file.file.start == through + 1 && bytes.size() <= (68u << 20));
+      through = file.file.end;
+      sent += bytes.size();
+      ++puts;
+      return CreateResult{true, 200};
+    }
+  } store(answers);
+  Disk disk;
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  auto budget = makeNodeUploadBudget();
+  RecoveredDatabase empty{0, 0, 4096, 0};
+  OwnerLog log(db, record, empty, {4096, {}}, defaultPendingLimits(1000), disk, ltx::checksums(), *budget);
+  OwnerPublication source(db, record, binding, empty, holder, log, disk, disk.hooks());
+  auto policy = livePolicy;
+  policy.singleRequestBytes = 68u << 20;
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  uint32_t pages = outage ? 20480 : 2560, frames = outage ? 64 : 3;
+  uint64_t recordBytes = frames * (4096 + 24) + 64;
+  uint64_t commits = outage ? (4ull << 30) / recordBytes : 30000;
+  std::mt19937 generator(948);
+  uint32_t count = 0;
+  for (uint64_t n = 0; n < commits; ++n) {
+    CommitFrames input{int64_t(1001 + n), 4096, {}};
+    input.frames.reserve(recordBytes);
+    for (unsigned i = 0; i < frames; ++i) {
+      auto page = uint32_t(1 + (n * frames + i) % pages);
+      count = std::max(page, count);
+      std::string frame(24, 0);
+      frame[2] = char(page >> 8);
+      frame[3] = char(page);
+      if (i + 1 == frames) {
+        frame[6] = char(count >> 8);
+        frame[7] = char(count);
+      }
+      input.frames += frame;
+      for (unsigned j = 0; j < 1024; ++j) {
+        uint32_t word = generator();
+        input.frames.append(reinterpret_cast<const char*>(&word), sizeof(word));
+      }
+    }
+    auto ticket = std::get<Ticket>(log.reserve(recordBytes));
+    auto answer = log.append(std::move(ticket), std::move(input), disk.nowMs + 999);
+    disk.points.at(n + 1).image.pageSize = 4096;
+    disk.points.at(n + 1).image.pageCount = count;
+    disk.flushes.back()->fulfill();
+    KJ_REQUIRE(answer.wait(wait) == Confirmation::CONFIRMED);
+  }
+  auto ns = [](clockid_t clock) {
+    timespec t{};
+    KJ_SYSCALL(clock_gettime(clock, &t));
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+  };
+  auto start = ns(CLOCK_MONOTONIC), cpu = ns(CLOCK_THREAD_CPUTIME_ID);
+  writer.uploadDue(commits, Uploader::Trigger::INTERVAL).wait(wait);
+  auto used = ns(CLOCK_THREAD_CPUTIME_ID) - cpu, elapsed = ns(CLOCK_MONOTONIC) - start;
+  KJ_REQUIRE(store.through == commits);
+  fprintf(stderr, "commits=%llu charged=%llu pages=%u PUTs=%llu sent=%llu owner_ms=%.3f elapsed_ms=%.3f\n",
+      (unsigned long long)commits, (unsigned long long)(commits * recordBytes), pages,
+      (unsigned long long)store.puts, (unsigned long long)store.sent, used / 1e6, elapsed / 1e6);
+}
+
+
 // Exercise the production registration and persistence adapters together.
 struct Registry: Entries {
   Answers replies;
@@ -1331,6 +1406,7 @@ void periodicPacking(kj::WaitScope& wait, bool rewrites, bool large = false) {
     expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing periodic commit");
   }
   uploadPages = {};
+  uploadPages.enabled = true;
   auto before = peakBytes();
   answers.first.fulfiller->fulfill();
   answers.second.fulfiller->fulfill();
@@ -1711,7 +1787,15 @@ void boundedSweeps(kj::WaitScope& wait) {
 
 struct PausedCodec final: ltx::Codec {
   std::thread::id loop = std::this_thread::get_id();
-  bool pause = false;
+  bool pause = false, background = false;
+  mutable unsigned candidates = 0;
+  bool logFits(const ltx::LogSize& size, uint32_t, uint64_t limit) const override {
+    if (background) {
+      KJ_REQUIRE(std::this_thread::get_id() != loop, "partition ran on owner");
+      ++candidates;
+    }
+    return size.fits(limit);
+  }
   mutable std::promise<void> writing;
   std::promise<void> resume;
   std::shared_future<void> gate = resume.get_future();
@@ -1721,6 +1805,7 @@ struct PausedCodec final: ltx::Codec {
   }
   ltx::Trailer write(const ltx::Header& h, uint64_t sum, const ltx::Pages& pages,
       const ltx::Chunk& output) const override {
+    if (background) KJ_REQUIRE(std::this_thread::get_id() != loop, "encoder ran on owner");
     bool first = pause;
     return ltx::codec().write(h, sum, pages, [&](std::string_view bytes) {
       output(bytes);
@@ -1733,6 +1818,36 @@ struct PausedCodec final: ltx::Codec {
     });
   }
 };
+
+void cyclingWrites(kj::WaitScope& wait) {
+  // Four incompressible pages in rotation. Every three commits fit.
+  Stream s;
+  Answers answers;
+  ConditionalStore store(answers);
+  auto policy = livePolicy;
+  policy.singleRequestBytes = store.limit = 1800;
+  PausedCodec codec;
+  codec.background = true;
+  Uploader writer(db, term, policy, store, s.source, codec, bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  s.source.firstOpen(writer, {}, plan);
+  constexpr unsigned count = 192;
+  for (unsigned n = 1; n <= count; ++n) {
+    auto input = Stream::payload(n);
+    input.frames[3] = char(1 + (n - 1) % 4);
+    input.frames[7] = char(std::min(n, 4u));
+    auto ticket = std::get<Ticket>(s.owner.reserve(s.disk.recordBytes(input)));
+    auto answer = s.owner.append(std::move(ticket), std::move(input), s.disk.nowMs + 999);
+    s.disk.points.at(n).image.pageCount = std::min(n, 4u);
+    s.disk.flushes.back()->fulfill();
+    KJ_REQUIRE(answer.wait(wait) == Confirmation::CONFIRMED);
+  }
+  answers.first.fulfiller->fulfill();
+  answers.second.fulfiller->fulfill();
+  writer.uploadDue(count, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(answers.sent.size() == count / 3 && codec.candidates == count, codec.candidates);
+}
 
 void flushDuringSnapshot(kj::WaitScope& wait) {
   Stream a;
@@ -2547,6 +2662,10 @@ void splitPredecessor(kj::WaitScope& wait) {
 int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  if (argc == 2 && (std::string_view(argv[1]) == "hot" || std::string_view(argv[1]) == "outage")) {
+    ownerTiming(wait, std::string_view(argv[1]) == "outage");
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "peak") {
     periodicPacking(wait, false, true);
     return 0;
@@ -2576,6 +2695,7 @@ int main(int argc, char** argv) {
   liveUploads(wait);
   clearThenWrite(wait);
   boundedSweeps(wait);
+  cyclingWrites(wait);
   flushDuringSnapshot(wait);
   heldScratch(wait, UploadScratch::Operation::WRITE);
   heldScratch(wait, UploadScratch::Operation::READ);

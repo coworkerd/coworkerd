@@ -15,8 +15,10 @@ namespace coworkerd::data {
 // replaces winning blocks. The test runs one periodic pack on this loop.
 struct UploadPagePeak {
   uint64_t peak = 0, blocks = 0;
+  bool enabled = false;
 
   void borrow(const Commit& commit, const std::map<uint32_t, std::string>& pages) {
+    if (!enabled) return;
     uint64_t bytes = 0;
     for (const auto& [number, data]: pages) bytes += data.size();
     auto width = commit.payload.pageSize;
@@ -33,7 +35,7 @@ inline thread_local UploadPagePeak uploadPages;
 // Both live and recovered owners lend one validated commit at a time.
 // Keep lengths for partitioning, then reread only the chosen request.
 class SmallLogs {
-  struct Frame { uint32_t page, bytes; };
+  struct Frame { uint32_t page, bytes, minimum = 0; };
   struct Row {
     uint32_t width, count;
     std::vector<Frame> frames;
@@ -66,11 +68,11 @@ public:
   // Adding a commit can shrink a log. Find the furthest fitting end
   // within each page-size run, including after an oversized prefix.
   // Starting the next log later can only remove pages from it.
-  std::vector<uint64_t> partition(const ltx::Codec& codec, size_t slots = SIZE_MAX) const {
-    // Blocks never overwritten or truncated in the rest of their run
-    // bound all later ends. Stop early on long disjoint suffixes.
-    std::vector<uint64_t> fixed(rows.size());
-    std::set<uint32_t> later;
+  std::vector<uint64_t> partition(const ltx::Codec& codec, size_t slots = SIZE_MAX) {
+    // For each page that cannot be truncated again, record the
+    // smallest block any remaining rewrite can leave. Charge it once
+    // per candidate log. This also bounds scans of cycling hot sets.
+    std::map<uint32_t, uint32_t> later;
     uint32_t through = UINT32_MAX;
     for (size_t i = rows.size(); i-- > 0;) {
       if (i + 1 < rows.size() && rows[i].width != rows[i + 1].width) {
@@ -79,7 +81,10 @@ public:
       }
       through = std::min(through, rows[i].count);
       for (auto& frame: std::views::reverse(rows[i].frames)) {
-        if (frame.page <= through && later.insert(frame.page).second) fixed[i] += frame.bytes;
+        if (frame.page > through) continue;
+        auto& least = later[frame.page];
+        if (!least || frame.bytes < least) least = frame.bytes;
+        frame.minimum = least;
       }
     }
     later.clear();
@@ -89,9 +94,11 @@ public:
       ltx::LogSize layout;
       uint64_t minimum = 0;
       for (auto i = start; i < rows.size() && rows[i].width == rows[start].width; ++i) {
-        minimum += fixed[i];
+        for (auto frame: rows[i].frames) {
+          if (frame.minimum && !layout.contains(frame.page)) minimum += frame.minimum;
+          layout.put(frame.page, frame.bytes);
+        }
         if (minimum > limit) break;
-        for (auto frame: rows[i].frames) layout.put(frame.page, frame.bytes);
         layout.truncate(rows[i].count);
         if (codec.logFits(layout, rows[i].width, limit)) end = i + 1;
       }

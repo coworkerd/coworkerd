@@ -65,6 +65,7 @@ public:
   void put(uint32_t page, uint32_t blockBytes);
   void truncate(uint32_t pageCount);
   bool fits(uint64_t limit) const;
+  bool contains(uint32_t page) const { return blocks.contains(page); }
   size_t pageCount() const { return blocks.size(); }
 private:
   std::map<uint32_t, uint32_t> blocks;

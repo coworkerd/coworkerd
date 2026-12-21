@@ -63,6 +63,9 @@ public:
   // Expose only a contiguous publishable prefix. A facet's records stay
   // unavailable until its exact registration is confirmed.
   virtual void commits(const FileKey&, const std::function<void(const Commit&)>&) = 0;
+  using Index = std::vector<std::weak_ptr<const Commit>>;
+  virtual Index uploadIndex(const FileKey&) { return {}; }
+  virtual kj::Promise<void> packLogs(std::function<void()> work) { return stage(std::move(work)); }
   // Budget pressure evicts local logs before databases. Fetch misses from
   // the bucket. Cache eviction cannot invalidate the unmerged file list.
   virtual std::optional<std::string> localLog(const FileKey&) = 0;

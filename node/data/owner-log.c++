@@ -1210,6 +1210,23 @@ OwnerLog::Publication OwnerLog::publication() const {
   return {s.local, s.confirmed, s.lastWriteMs, uint64_t{s.cache.pageSize} * s.cache.checksums.size()};
 }
 
+std::vector<std::weak_ptr<const Commit>> OwnerLog::uploadIndex(uint64_t first, uint64_t last) const {
+  auto& s = *state;
+  if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");
+  if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
+  KJ_REQUIRE(first > s.bucket && last >= first && last <= s.local, "unreleased owner range");
+  uint64_t bytes = 0;
+  for (auto n = first - 1; n < last;) {
+    bytes += s.at(++n).commit->payload.frames.size();
+    if (bytes > 65536) break;
+  }
+  if (bytes <= 65536) return {};
+  std::vector<std::weak_ptr<const Commit>> result;
+  result.reserve(last - first + 1);
+  for (auto n = first - 1; n < last;) result.emplace_back(s.at(++n).commit);
+  return result;
+}
+
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
   auto& s = *state;
   if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");

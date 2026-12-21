@@ -64,7 +64,7 @@ struct Log {
         pages.size() == count - (count >= lock), "incomplete log image");
   }
 
-  bool append(const FileKey& target, const Commit& commit) {
+  bool append(const FileKey& target, const Commit& commit, bool measuring = false) {
     const auto& payload = commit.payload;
     KJ_REQUIRE(commit.database == target.database && commit.term == target.file.term,
         "commit belongs to another database or term");
@@ -90,7 +90,7 @@ struct Log {
       auto count = bigEndian(frames.data() + 4);
       KJ_REQUIRE(number != 0 && number != 1 + 0x40000000u / size, "invalid SQLite page");
       KJ_REQUIRE((count != 0) == (frames.size() == stride), "invalid commit boundary");
-      pages.try_emplace(number);  // only membership for requireImage()
+      if (!measuring || resized || commit.number == 1) pages.try_emplace(number);
       if (count) truncate(count);
       frames.remove_prefix(stride);
     }
@@ -98,7 +98,10 @@ struct Log {
     header.last = commit.number;
     post = commit.postChecksum;
     // Check this commit now. A later rewrite cannot fill a missing page.
-    if (resized || commit.number == 1) requireImage();
+    if (resized || commit.number == 1) {
+      requireImage();
+      if (measuring) pages.clear();
+    }
     return resized;
   }
 
@@ -827,7 +830,8 @@ struct Uploader::State {
     KJ_REQUIRE(trailer.postChecksum == log.post, "encoded log checksum mismatch");
   }
 
-  void addHint(std::vector<AlarmHint>& hints, const Commit& commit) const {
+  static void addHint(std::vector<AlarmHint>& hints, const Commit& commit) {
+    const auto& db = commit.database;
     if (auto due = commit.payload.alarmDueUnixMs) {
       KJ_REQUIRE(db.number == 0, "facet cannot set an alarm");
       hints.push_back({{db.object.namespaceId, commit.shard}, db.object.objectId, commit.term, commit.number, *due});
@@ -911,6 +915,87 @@ struct Uploader::State {
     co_await source.saveCoverage();
   }
 
+  struct Packed {
+    Log log;
+    std::vector<AlarmHint> hints;
+    std::string bytes;
+
+    void add(const FileKey& file, const Commit& commit) {
+      bool resized = log.append(file, commit);
+      KJ_REQUIRE(!resized || commit.number == file.file.start, "small log partition changed");
+      addHint(hints, commit);
+    }
+
+    void finish(const FileKey& file, const ltx::Codec& codec, uint64_t limit, ltx::Pages pages) {
+      KJ_REQUIRE(bool(pages) && log.header.last == file.file.end, "incomplete small log");
+      encode(codec, log, [&](std::string_view chunk) {
+        requireCapacity(chunk.size() <= limit - bytes.size(), "small log exceeds request limit");
+        bytes.append(chunk);
+#ifdef MEASURE_UPLOAD_PAGES
+        uploadPages.output(bytes.size(), log.header.pageSize);
+#endif
+      }, pages);
+    }
+  };
+
+  // Only immutable released records cross the loop boundary. A worker
+  // locks one weak reference at a time, so retirement and cancellation
+  // never leave the waiting range pinned by the encoder.
+  struct Batch {
+    uint64_t first, limit;
+    UploadSource::Index index;
+    SmallLogs logs{first - 1, limit};
+    std::vector<uint64_t> ends;
+    bool retired = false;
+#ifdef MEASURE_UPLOAD_PAGES
+    UploadPagePeak usage = uploadPages;
+#endif
+
+    void visit(const FileKey& file, UploadSource* local, const std::function<void(const Commit&)>& sink) {
+      if (local) return local->commits(file, sink);
+      for (auto n = file.file.start;; ++n) {
+        auto commit = index.at(n - first).lock();
+        if (!commit) {
+          retired = true;
+          return;
+        }
+        sink(*commit);
+        if (n == file.file.end) break;
+      }
+    }
+
+    void measure(const FileKey& file, uint32_t width, const ltx::Codec& codec, UploadSource* local) {
+      Log check;
+      check.header.pageSize = width;
+      visit(file, local, [&](const Commit& commit) {
+        check.append(file, commit, true);
+#ifdef MEASURE_UPLOAD_PAGES
+        usage.borrow(commit, check.pages);
+#endif
+        logs.measure(commit);
+      });
+      if (retired) return;
+      KJ_REQUIRE(check.header.last == file.file.end, "missing last commit");
+      ends = logs.partition(codec);
+    }
+
+    void pack(const FileKey& file, Packed& result, const ltx::Codec& codec, UploadSource* local) {
+#ifdef MEASURE_UPLOAD_PAGES
+      uploadPages = usage;
+#endif
+      SmallLogs::Request request(logs, file.file);
+      visit(file, local, [&](const Commit& commit) {
+        result.add(file, commit);
+        request.add(commit);
+      });
+      if (retired) return;
+      result.finish(file, codec, limit, request.pages());
+#ifdef MEASURE_UPLOAD_PAGES
+      usage = uploadPages;
+#endif
+    }
+  };
+
   kj::Promise<void> small(FileKey file, const RetainedPack* retained = nullptr) {
     if (pendingSmall && plan.through >= pendingSmall->file.file.end) pendingSmall.reset();
     if (pendingSmall && file.file.end > plan.through) {
@@ -925,68 +1010,66 @@ struct Uploader::State {
     if (file.file.end <= plan.through) co_return;
     file.file.start = std::max(file.file.start, plan.through + 1);
     if (retained) {
-      co_await putSmall(file, *retained);
+      Packed result;
+      result.log.header.pageSize = precedingSize(file.file.start);
+      auto pages = co_await (*retained)([&](const Commit& commit) { result.add(file, commit); });
+      result.finish(file, codec, policy.singleRequestBytes, std::move(pages));
+      co_await putSmall(file, std::move(result));
       co_return;
     }
 
-    SmallLogs logs(file.file.start - 1, policy.singleRequestBytes);
-    {
-      Log check;
-      check.header.pageSize = precedingSize(file.file.start);
-      source.commits(file, [&](const Commit& commit) {
-        check.append(file, commit);
-#ifdef MEASURE_UPLOAD_PAGES
-        uploadPages.borrow(commit, check.pages);
-#endif
-        logs.measure(commit);
+    auto batch = std::make_shared<Batch>(file.file.start, policy.singleRequestBytes, source.uploadIndex(file));
+    auto width = precedingSize(file.file.start);
+    if (batch->index.empty()) {
+      batch->measure(file, width, codec, &source);
+    } else {
+      co_await source.packLogs([batch, file, width, &codec = codec] {
+        batch->measure(file, width, codec, nullptr);
       });
-      KJ_REQUIRE(check.header.last == file.file.end, "missing last commit");
     }
-    for (auto end: logs.partition(codec)) {
+    if (batch->retired) {
+      KJ_REQUIRE(plan.through >= file.file.start, "unconfirmed records retired");
+      co_return;
+    }
+    for (auto end: batch->ends) {
       // A concurrent snapshot can retire part or all of the next request.
       if (paused || deleted || plan.through >= file.file.end) co_return;
       if (end <= plan.through) continue;
+      checkWrite();
       FileKey part{db, {File::SMALL_LOG, plan.through + 1, end, term}};
-      co_await putSmall(part, [&](auto visit) -> kj::Promise<ltx::Pages> {
-        SmallLogs::Request request(logs, part.file);
-        source.commits(part, [&](const Commit& commit) {
-          visit(commit);
-          request.add(commit);
+      auto result = std::make_shared<Packed>();
+      result->log.header.pageSize = precedingSize(part.file.start);
+      if (batch->index.empty()) {
+        batch->pack(part, *result, codec, &source);
+      } else {
+        co_await source.packLogs([batch, part, result, &codec = codec] {
+          batch->pack(part, *result, codec, nullptr);
         });
-        return request.pages();
-      });
+        if (part.file.start <= plan.through) {
+          if (batch->retired) co_return;
+          if (end <= plan.through) continue;
+        }
+        KJ_REQUIRE(!batch->retired, "unconfirmed records retired");
+      }
+#ifdef MEASURE_UPLOAD_PAGES
+      uploadPages = batch->usage;
+#endif
+      co_await putSmall(part, std::move(*result));
     }
   }
 
-  kj::Promise<void> putSmall(FileKey file, RetainedPack pack) {
-    std::vector<AlarmHint> hints;
-    Log log;
-    log.header.pageSize = precedingSize(file.file.start);
-    auto pages = co_await pack([&](const Commit& commit) {
-      bool resized = log.append(file, commit);
-      KJ_REQUIRE(!resized || commit.number == file.file.start, "small log partition changed");
-      if (commit.number > plan.through) addHint(hints, commit);
-    });
-    KJ_REQUIRE(bool(pages) && log.header.last == file.file.end, "incomplete small log");
-    KJ_REQUIRE(file.file.start == 1 || log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
+  kj::Promise<void> putSmall(FileKey file, Packed result) {
+    if (paused || deleted || file.file.end <= plan.through) co_return;
+    KJ_REQUIRE(file.file.start == 1 || result.log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
         "bad small log pre-checksum");
-    std::string bytes;
-    encode(codec, log, [&](std::string_view chunk) {
-      requireCapacity(chunk.size() <= policy.singleRequestBytes - bytes.size(), "small log exceeds request limit");
-      bytes.append(chunk);
-#ifdef MEASURE_UPLOAD_PAGES
-      uploadPages.output(bytes.size(), log.header.pageSize);
-#endif
-    }, pages);
-    if (paused || deleted) co_return;
     KJ_REQUIRE(source.prefixInBucket(db, term, file.file.start - 1), "preceding log not confirmed");
-    co_await ensureHints(std::move(hints));
+    co_await ensureHints(std::move(result.hints));
     if (file.file.end <= plan.through) co_return;
     checkWrite();
     // A DELETE can have reserved the last slot during a hint or an
     // earlier part of this split upload. Check each new PUT at admission.
     requireCapacity(canAppend(), "small upload exceeds replay record limit");
-    pendingSmall.emplace(std::move(file), std::move(bytes));
+    pendingSmall.emplace(std::move(file), std::move(result.bytes));
     co_await sendSmall(false);
   }
 

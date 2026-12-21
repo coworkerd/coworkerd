@@ -14,9 +14,9 @@ namespace {
 // finish with its permit still held, without touching the LOG owner.
 class StagingWorkers {
 public:
-  StagingWorkers() {
+  explicit StagingWorkers(unsigned count) {
     try {
-      for (unsigned i = 0; i < 3; ++i) threads.emplace_back([this] { run(); });
+      for (unsigned i = 0; i < count; ++i) threads.emplace_back([this] { run(); });
     } catch (...) {
       stop();
       throw;
@@ -25,14 +25,19 @@ public:
   ~StagingWorkers() { stop(); }
 
   static StagingWorkers& instance() {
-    static StagingWorkers workers;
+    // Each active scratch permit can have one job in flight.
+    static StagingWorkers workers(4);
     return workers;
   }
 
   void dispose(std::function<void()> work) {
     {
       std::lock_guard guard(lock);
-      queue.emplace_back(std::move(work));
+      queue.emplace_front([work = std::move(work)] {
+        KJ_IF_SOME(error, kj::runCatchingExceptions([&] { work(); })) {
+          KJ_LOG(ERROR, "failed to dispose cancelled upload scratch", error);
+        }
+      });
     }
     changed.notify_one();
   }
@@ -86,6 +91,12 @@ private:
 };
 
 }  // namespace
+
+kj::Promise<void> OwnerPublication::packLogs(std::function<void()> work) {
+  // Packing must progress while all compaction slots wait on scratch.
+  static StagingWorkers encoders(2);
+  return encoders.submit(std::move(work));
+}
 
 kj::Promise<void> OwnerPublication::stage(std::function<void()> work) {
   return StagingWorkers::instance().submit(std::move(work));
