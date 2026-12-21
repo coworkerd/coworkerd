@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -52,6 +53,17 @@ struct MultipartCandidates {
 // and an explicit facet deletion still removes its marked directory.
 struct UploadCleanup {
   bool recordOnly = true;
+  // One database in one owner term. LOG retains only completed reports,
+  // never partial proofs, and never consults them for real deletion.
+  struct Reports {
+    std::set<std::string> files;
+    std::set<std::pair<std::string, std::string>> uploads;  // file name and upload ID
+  };
+  std::shared_ptr<Reports> reported = std::make_shared<Reports>();
+  bool reportedFile(const File& file) const {
+    return recordOnly && !reported->files.empty() && reported->files.contains(fileName(file));
+  }
+
   // Emit proofs incrementally for wide ranges. Only the final call (null
   // witness) identifies a candidate that passed every check.
   std::function<void(const FileKey&, const File*)> prune;

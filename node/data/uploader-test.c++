@@ -3412,7 +3412,7 @@ void interruptedExpiry(kj::WaitScope& wait) {
     }
     for (unsigned pass = 1; pass <= 2; ++pass) {
       f.uploader.expire().wait(wait);
-      KJ_REQUIRE(reports == (completing ? 0u : pass) && !store.aborts && store.uploads.contains("1"));
+      KJ_REQUIRE(reports == (completing ? 0u : 1u) && !store.aborts && store.uploads.contains("1"));
     }
   }
 }

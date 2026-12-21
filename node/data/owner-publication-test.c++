@@ -1099,6 +1099,8 @@ struct LiveStore final: ConditionalStore {
   unsigned parts = 0, currentPart = 0;
   std::function<void(FileKey)> onPart;
   bool stallPart = false;
+  unsigned heads = 0, expiryLists = 0;
+  bool failExpiry = false;
   std::vector<MultipartCandidate> abandoned;
   std::vector<std::string> aborted;
 
@@ -1116,6 +1118,7 @@ struct LiveStore final: ConditionalStore {
     co_return page;
   }
   kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
+    ++heads;
     auto path = key(file);
     if (!files.contains(path)) co_return std::nullopt;
     co_return ListedObject{path, 1000, "\"v\"", files.at(path).size(), date};
@@ -1151,6 +1154,8 @@ struct LiveStore final: ConditionalStore {
   }
   kj::Promise<MultipartCandidates> multipart(Database scope, std::string name, std::string id) override {
     expect(scope == db && name.empty() && id.empty(), "unrelated multipart lookup");
+    ++expiryLists;
+    if (failExpiry) KJ_FAIL_REQUIRE("multipart listing denied");
     co_return MultipartCandidates{abandoned, {}, {}};
   }
   kj::Promise<bool> abort(FileKey file, std::string id) override {
@@ -2142,7 +2147,7 @@ void failedTransfer(kj::WaitScope& wait) {
   walk.wait(wait);
 }
 
-void idleCleanup(kj::WaitScope& wait, bool recordOnly) {
+void idleCleanup(kj::WaitScope& wait, bool recordOnly, bool failExpiry = false) {
   Stream s;
   Answers answers;
   LiveStore store(answers);
@@ -2185,7 +2190,11 @@ void idleCleanup(kj::WaitScope& wait, bool recordOnly) {
     active = file == merged && task.active({file, "active", 0}) && !task.active({file, "other", 0});
   };
   unsigned errors = 0;
-  task.start(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
+  store.failExpiry = failExpiry;
+  task.start(timer, [&](kj::Exception&& e) {
+    ++errors;
+    expect(failExpiry && e.getDescription().contains("multipart listing denied"), "unexpected sweep error");
+  });
   auto tick = [&] {
     s.disk.nowMs += 30000;
     timer.advanceTo(timer.now() + 30 * kj::SECONDS);
@@ -2203,17 +2212,38 @@ void idleCleanup(kj::WaitScope& wait, bool recordOnly) {
       store.files.contains(key(one)) && (recordOnly ? store.aborted.empty() :
           store.aborted == std::vector<std::string>{"old"}),
       "idle compaction, retention or multipart proof missing");
-  if (recordOnly) { KJ_REQUIRE(events == std::vector<std::string>{"old"}); }
-  store.abandoned.clear();
+  if (failExpiry) {
+    auto scans = store.scans;
+    KJ_REQUIRE(errors == 1 && store.expiryLists == 1 && scans);
+    tick();  // 30 s after the failed pass, still short of the 60 s deadline.
+    KJ_REQUIRE(errors == 1 && store.expiryLists == 1 && store.scans == scans);
+    tick();
+    KJ_REQUIRE(errors == 2 && store.expiryLists == 2 && store.scans == scans + 1);
+    task.stop();
+    task.join().wait(wait);
+    return;
+  }
+  if (recordOnly) {
+    KJ_REQUIRE(events == std::vector<std::string>{"old"});
+    // A second ID on the same key ages into eligibility independently.
+    ++store.abandoned[1].pageDateUnixMs;
+  } else {
+    store.abandoned.clear();
+  }
   store.date = 15000;
   tick();
   tick();
   task.stop();
   task.join().wait(wait);
   if (recordOnly) {
-    // Repeat the listing to detect a simulated deletion in the local plan.
+    const std::vector<std::string> expected{"old", "witness", "candidate", "young"};
+    KJ_REQUIRE(events == expected && store.heads);
+    auto heads = store.heads;
+    unsigned checks = 0;
+    s.disk.onLatest = [&] { ++checks; };
     writer.sweep().wait(wait);
-    const std::vector<std::string> expected{"old", "witness", "candidate", "witness", "candidate"};
+    writer.expire().wait(wait);
+    KJ_REQUIRE(store.heads == heads && checks == 0);
     KJ_REQUIRE(events == expected && store.aborted.empty() && !store.files.at(key(one)).empty());
   }
   expect(!errors && store.files.contains(key(one)) == recordOnly && store.files.contains(key(merged)) &&
@@ -2880,6 +2910,7 @@ int main(int argc, char** argv) {
   failedTransfer(wait);
   deferMovingGap(wait);
   idleCleanup(wait, false);
+  idleCleanup(wait, true, true);
   idleCleanup(wait, true);
   verifyRegistration(wait);
   retryRegistration(wait);

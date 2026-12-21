@@ -502,6 +502,7 @@ struct WriterHost::Writer final: OwnerIO {
     hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
       return expiredOwnerUpload(term, candidate);
     };
+    hooks.cleanup.reported = first.cleanupReports;
     hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
       auto fields = "\"key\":" + json::quote(key(victim));
       if (cover) fields += ",\"cover\":" + json::quote(key(FileKey{victim.database, *cover}));

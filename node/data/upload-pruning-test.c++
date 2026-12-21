@@ -337,6 +337,44 @@ void covers(kj::WaitScope& wait) {
   KJ_REQUIRE(f.events.empty() && objects.at(archived) == "archived");
 }
 
+void reportLifetime(kj::WaitScope& wait) {
+  unsigned reports = 0;
+  auto pass = [&](Fixture& f) {
+    f.events.clear();
+    f.cleanup.prune = [&](const FileKey& victim, const File* witness) {
+      KJ_REQUIRE(victim.file == first);
+      if (!witness) ++reports;
+    };
+    f.objects[f.name(first)] = "a";
+    f.objects[f.name(merged)] = "ab";
+    CoverageState carry{{}, ListedFile{merged}};
+    f.prune({f.item(f.name(first))}, carry).wait(wait);
+  };
+  Fixture original;
+  original.cleanup.recordOnly = true;
+  original.current = false;
+  pass(original);
+  KJ_REQUIRE(!reports);
+  original.current = true;
+  pass(original);
+  KJ_REQUIRE(reports == 1 && original.objects.contains(original.name(first)));
+
+  Fixture reopened;
+  reopened.cleanup.recordOnly = true;
+  reopened.cleanup.reported = original.cleanup.reported;
+  pass(reopened);
+  KJ_REQUIRE(reports == 1 && reopened.events.empty() && !reopened.lookups);
+  reopened.cleanup.recordOnly = false;
+  pass(reopened);
+  KJ_REQUIRE(!reopened.objects.contains(reopened.name(first)));
+
+  Fixture successor;
+  successor.owner = t3;
+  successor.cleanup.recordOnly = true;
+  pass(successor);
+  KJ_REQUIRE(reports == 2);
+}
+
 void retentionAndOrder(kj::WaitScope& wait) {
   Fixture f;
   f.retention = week;
@@ -711,6 +749,10 @@ void wideLog(kj::WaitScope& wait) {
       expected.push_back("latest");
       if (c == ALL) expected.push_back("delete " + fileName(old));
       KJ_REQUIRE(f.events == expected && passes == 7);
+      if (c == REPORT) {
+        run();
+        KJ_REQUIRE(f.events == expected && passes == 7 && reported == 1);
+      }
     } else if (c == PREFLIGHT || c == TOO_MANY) {
       KJ_REQUIRE(f.events.empty() && !f.lookups && passes == (c == PREFLIGHT ? 7u : 3u));
     } else {
@@ -1919,6 +1961,7 @@ void histories(kj::WaitScope& wait) {
 int main() {
   auto io = kj::setupAsyncIo();
   covers(io.waitScope);
+  reportLifetime(io.waitScope);
   retentionAndOrder(io.waitScope);
   acrossPages(io.waitScope);
   successiveCovers(io.waitScope);

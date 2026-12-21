@@ -1389,6 +1389,9 @@ struct Uploader::State {
     captured.rewind();
     std::vector<Capture::Item> victims;
     while (co_await captured.read()) for (auto& item: captured.batch) {
+      // Skip only as a victim. Its bytes still exist and the full capture
+      // must still feed replay selection and proofs for other files.
+      if (source.cleanup.reportedFile(item.ref.file)) continue;
       victims.push_back(std::move(item));
       if (victims.size() == 1000) {
         co_await prunePage(victims, covers, boundaries, progress);
@@ -1649,7 +1652,9 @@ kj::Promise<void> Uploader::expire() {
           (file.kind != File::MERGED_LOG && file.kind != File::SNAPSHOT) ||
           candidate.id.empty()) continue;
       auto name = fileName(file);
+      auto& mode = s.source.cleanup;
       auto abandoned = [&] {
+        if (mode.recordOnly && mode.reported->uploads.contains({name, candidate.id})) return false;
         candidate.stoppedBeforeComplete = s.transfer.stoppedBeforeComplete(name, candidate.id);
         return !active(candidate) && s.source.abandoned(candidate);
       };
@@ -1657,9 +1662,11 @@ kj::Promise<void> Uploader::expire() {
       if (!(co_await s.source.latest(s.term))) co_return;
       s.checkWrite();
       if (!abandoned()) continue;
-      auto& mode = s.source.cleanup;
       if (mode.recordOnly) {
-        if (mode.expire) mode.expire(candidate);
+        if (mode.expire) {
+          mode.expire(candidate);
+          mode.reported->uploads.emplace(name, candidate.id);
+        }
         continue;
       }
       bool aborted = co_await s.store.abort(candidate.key, candidate.id);

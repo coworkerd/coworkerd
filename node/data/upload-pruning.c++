@@ -404,7 +404,10 @@ static kj::Promise<void> removeCovered(const PruningContext& s, FileKey victim) 
   auto& mode = s.source.cleanup;
   if (mode.recordOnly) {
     s.store.previewRemoval(victim.file);
-    if (mode.prune) mode.prune(victim, nullptr);
+    if (mode.prune) {
+      mode.prune(victim, nullptr);
+      mode.reported->files.insert(fileName(victim.file));
+    }
     co_return;
   }
   co_await s.store.remove(victim);
@@ -414,6 +417,7 @@ kj::Promise<void> pruneWideLog(PruningContext s, ListedFile victim, const Covera
     ReplayCovers replay) {
   checkWrite(s);
   KJ_REQUIRE(victim.file.kind == File::SMALL_LOG, "only small logs can combine covers");
+  if (s.source.cleanup.reportedFile(victim.file)) co_return;
   CoverageState::Slices parts(victim);
   while (!parts.page().empty()) {
     const auto page = parts.page();
@@ -483,6 +487,7 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
     KJ_REQUIRE(candidates.size() <= remaining.size(), "too many pruning candidates");
     bool restart = false;
     for (auto& pair : candidates) {
+      if (s.source.cleanup.reportedFile(pair.obsolete)) continue;
       auto evidence = co_await checkProof(s, progress, pair, carry);
       if (evidence == Evidence::DEFER) continue;
       if (evidence == Evidence::RESELECT) {
