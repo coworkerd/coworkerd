@@ -1493,7 +1493,7 @@ uint64_t peakBytes() {
 
 // Keep the bucket on disk so its retained copies do not count toward
 // the uploader's peak resident set. Run the benchmarks in fresh processes.
-enum class Load { BUSY, OVERSIZED, RANDOM_HISTORY, COMPRESSED_HISTORY };
+enum class Load { BUSY, OVERSIZED, SINGLE_FIT, RANDOM_HISTORY, COMPRESSED_HISTORY };
 void largeMerges(kj::WaitScope& wait, Load load) {
   Answers answers;
   struct Bucket final: LiveStore {
@@ -1576,7 +1576,7 @@ void largeMerges(kj::WaitScope& wait, Load load) {
   OwnerPublication source(db, record, binding, empty, holder, log, disk, hooks);
   auto policy = livePolicy;
   policy.singleRequestBytes = 68u << 20;
-  if (load == Load::OVERSIZED) {
+  if (load == Load::OVERSIZED || load == Load::SINGLE_FIT) {
     policy.mergeCount = 2;
     bucket.mergedThrough = 1;  // Only [1,1] is too large on its own.
   }
@@ -1586,7 +1586,8 @@ void largeMerges(kj::WaitScope& wait, Load load) {
   source.firstOpen(writer, {}, plan);
   std::mt19937 generator(949);
   uint32_t count = 0;
-  const bool busy = load == Load::BUSY, oversized = load == Load::OVERSIZED;
+  const bool busy = load == Load::BUSY;
+  const bool oversized = load == Load::OVERSIZED || load == Load::SINGLE_FIT;
   const bool compressible = load != Load::RANDOM_HISTORY;
   const unsigned commits = busy ? 256 : oversized ? 3 : 196;
   size_t peakSelected = 0;
@@ -1595,7 +1596,7 @@ void largeMerges(kj::WaitScope& wait, Load load) {
     // Leave room for one page of the crossing file. Its partially
     // decoded pages must never leak into the preceding merge.
     auto frames = busy ? (n == 1 ? 255u : 256u) :
-        oversized ? (n == 1 ? 8193u : 256u) : (n <= 64 ? 1024u : 1u);
+        oversized ? (n == 1 ? (load == Load::SINGLE_FIT ? 8192u : 8193u) : 256u) : (n <= 64 ? 1024u : 1u);
     input.frames.reserve(frames * 4120);
     for (unsigned i = 0; i < frames; ++i) {
       ++count;
@@ -1843,7 +1844,7 @@ void liveUploads(kj::WaitScope& wait) {
 // A logical clear can retain a schema page. Model that ordinary WAL
 // rewrite, followed by another commit while a pinned read is being
 // prepared. The read's actual page count and position decide eligibility.
-void clearThenWrite(kj::WaitScope& wait) {
+void clearThenWrite(kj::WaitScope& wait, bool live) {
   enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR };
   for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR}) {
     Stream s;
@@ -1853,6 +1854,7 @@ void clearThenWrite(kj::WaitScope& wait) {
     if (mode != BELOW_FLOOR) policy.snapshotFloorBytes = 1;
     policy.retentionMs = 10000;
     auto hooks = s.disk.hooks();
+    if (live) hooks.point = {};
     auto pin = kj::newPromiseAndFulfiller<void>();
     bool requested = false;
     auto cleared = Stream::payload(1);
@@ -3207,10 +3209,12 @@ int main(int argc, char** argv) {
   testSettings();
   largeMerges(wait, Load::BUSY);
   largeMerges(wait, Load::OVERSIZED);
+  largeMerges(wait, Load::SINGLE_FIT);
   sustainedMerges(wait, 256);
   overlappingTurns(wait);
   liveUploads(wait);
-  clearThenWrite(wait);
+  clearThenWrite(wait, false);
+  clearThenWrite(wait, true);
   boundedSweeps(wait);
   cyclingWrites(wait);
   oversizedImage(wait);
