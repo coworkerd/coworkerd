@@ -20,6 +20,8 @@
 // delay defaults to five minutes. Retention defaults to zero or 7 days for D1.
 namespace coworkerd::data {
 
+class UploadScratch;
+
 struct UploadPolicy {
   uint64_t intervalMs, mergeCount, mergeBytes, snapshotFloorBytes, idleMs, retentionMs;
   uint64_t singleRequestBytes;  // encoded small log, split only between commits
@@ -92,6 +94,10 @@ public:
   // Live owners share staging limits across streams. Offline sources
   // can consume a borrowed page visitor inline.
   virtual std::string_view stagingTenant() const { return {}; }
+  // A cancelled operation may drop the last reference between jobs.
+  // Its close dispatcher must outlive the source and accept no borrowed state.
+  using Dispose = void (*)(std::function<void()>);
+  virtual Dispose disposeScratch() const { return nullptr; }
   virtual kj::Promise<void> stage(std::function<void()> work) {
     work();
     return kj::READY_NOW;
@@ -191,7 +197,7 @@ private:
 class Uploader {
 public:
   Uploader(Database, Term, UploadPolicy, UploadStore&, UploadSource&, const ltx::Codec&,
-      const ReadRules&, const ltx::Checksums&);
+      const ReadRules&, const ltx::Checksums&, std::shared_ptr<UploadScratch> = {});
   ~Uploader();
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
   // Include late partner files by listing again after a merge or snapshot.

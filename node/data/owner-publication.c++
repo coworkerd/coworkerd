@@ -12,9 +12,9 @@ namespace {
 // One job per staging permit. Workers receive immutable pins and owned
 // scratch only. Cancellation drops a queued job or lets a running read
 // finish with its permit still held, without touching the LOG owner.
-class SnapshotWorkers {
+class StagingWorkers {
 public:
-  SnapshotWorkers() {
+  StagingWorkers() {
     try {
       for (unsigned i = 0; i < 3; ++i) threads.emplace_back([this] { run(); });
     } catch (...) {
@@ -22,7 +22,20 @@ public:
       throw;
     }
   }
-  ~SnapshotWorkers() { stop(); }
+  ~StagingWorkers() { stop(); }
+
+  static StagingWorkers& instance() {
+    static StagingWorkers workers;
+    return workers;
+  }
+
+  void dispose(std::function<void()> work) {
+    {
+      std::lock_guard guard(lock);
+      queue.emplace_back(std::move(work));
+    }
+    changed.notify_one();
+  }
 
   kj::Promise<void> submit(std::function<void()> work) {
     auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
@@ -75,8 +88,11 @@ private:
 }  // namespace
 
 kj::Promise<void> OwnerPublication::stage(std::function<void()> work) {
-  static SnapshotWorkers workers;
-  return workers.submit(std::move(work));
+  return StagingWorkers::instance().submit(std::move(work));
+}
+
+UploadSource::Dispose OwnerPublication::disposeScratch() const {
+  return [](std::function<void()> work) { StagingWorkers::instance().dispose(std::move(work)); };
 }
 
 PublicationReceipts::PublicationReceipts(const VerifiedHistory& history, Term serving,

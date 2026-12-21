@@ -169,6 +169,7 @@ public:
   }
   std::string_view stagingTenant() const override { return hooks.tenantId; }
   kj::Promise<void> stage(std::function<void()> work) override;
+  Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }
   // An idle reopened facet has no flush to initiate this verification.
   kj::Promise<bool> ensureReady() {

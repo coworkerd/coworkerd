@@ -11,3 +11,4 @@ target_link_libraries(coworkerd-data-owner-publication-test PRIVATE
   coworkerd-data-bucket-history-tests coworkerd-ltx)
 add_test(NAME data-owner-publication COMMAND coworkerd-data-owner-publication-test)
 add_dependencies(check coworkerd-data-owner-publication-test)
+add_test(NAME data-owner-periodic-peak COMMAND coworkerd-data-owner-publication-test peak)

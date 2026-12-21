@@ -1,4 +1,6 @@
 #include "owner-registration.h"
+#include "upload-scratch.h"
+#include <atomic>
 #include "owner-stream.h"
 #include "commit-publication.h"
 #include "owner-writes.h"
@@ -47,7 +49,8 @@ struct Disk final: OwnerIO {
   std::function<kj::Promise<void>()> check = [] { return kj::READY_NOW; };
 
   uint64_t recordBytes(const CommitFrames& c) const override { return c.frames.size() + 64; }
-  bool openAndLeased(const TermRecord& r) const override { return live && r.number == record.number; }
+  uint64_t leaseEnd = UINT64_MAX;
+  bool openAndLeased(const TermRecord& r) const override { return live && nowMs < leaseEnd && r.number == record.number; }
   std::string recoveredPage;
   std::string oldPage(uint64_t through, uint32_t page) override {
     KJ_REQUIRE(through == 64 && page == 1 && recoveredPage.size() == 512, "unverified recovery");
@@ -1596,6 +1599,7 @@ void deferMovingGap(kj::WaitScope& wait) {
     s.disk.nowMs += policy.intervalMs;
     timer.advanceTo(timer.now() + 30 * kj::SECONDS);
     wait.poll();
+    task.exclusive([] { return kj::READY_NOW; }).wait(wait);
   };
   tick();
   expect(!errors && store.scans == 2 && store.files.contains(key(one)), "third walk in one timer pass");
@@ -1680,6 +1684,9 @@ void boundedSweeps(kj::WaitScope& wait) {
   roots.push_back(std::make_unique<WaitingRoot>(16, "tenant B", timer, false));
   advance();
   expect(a() == 2 && roots.back()->store.scans == 1, "second tenant could not sweep");
+  // Finish B's asynchronous scratch replay before counting free slots.
+  roots.back()->task.stop();
+  roots.back()->task.join().wait(wait);
   // Two other tenants can fill the node allowance. A fifth scan waits.
   for (unsigned i = 17; i <= 19; ++i) {
     roots.push_back(std::make_unique<WaitingRoot>(i, std::to_string(i), timer, true));
@@ -1772,6 +1779,71 @@ void flushDuringSnapshot(kj::WaitScope& wait) {
       "staged snapshot blocked unrelated confirmation");
 }
 
+// Hold actual file operations inside a remote merge. The other database
+// must renew on the same loop and finish its PUT before the gate opens.
+void heldScratch(kj::WaitScope& wait, UploadScratch::Operation hold) {
+  Stream a;
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  WaitingRoot b(21, "tenant B", timer, false);
+  Answers answers;
+  LiveStore store(answers);
+  auto hooks = a.disk.hooks();
+  hooks.tenantId = "tenant A";
+  OwnerPublication source(db, record, binding, a.recovered, a.holder, a.owner, a.disk, hooks);
+  auto entered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  const auto loop = std::this_thread::get_id();
+  constexpr uint64_t unit = 65536;
+  std::atomic<bool> armed = true;
+  auto pool = std::make_shared<UploadScratch>(4 * unit, 2 * unit, [&](auto op, uint64_t) {
+    KJ_REQUIRE(std::this_thread::get_id() != loop, "scratch on owner loop");
+    if (op == hold && armed.exchange(false)) {
+      entered.fulfiller->fulfill();
+      KJ_REQUIRE(gate.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "blocked loop");
+    }
+  });
+  Uploader writer(db, term, livePolicy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums(), pool);
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  auto first = a.append(1);
+  a.disk.flushes[0]->fulfill();
+  expect(first.wait(wait) == Confirmation::CONFIRMED, "missing merge input");
+  answers.first.fulfiller->fulfill();
+  writer.upload(one, {}).wait(wait);
+  FileKey merged{db, {File::MERGED_LOG, 1, 1, term}};
+  auto slow = writer.upload(merged, {one.file}).fork();
+  entered.promise.exclusiveJoin(slow.addBranch().then([] { KJ_FAIL_REQUIRE("missed gate"); })).wait(wait);
+  expect(pool->reserved() == unit, "unreserved scratch I/O");
+
+  auto input = Stream::payload(1);
+  auto ticket = std::get<Ticket>(b.log.reserve(b.disk.recordBytes(input)));
+  auto other = b.log.append(std::move(ticket), std::move(input), b.disk.nowMs + 999);
+  b.disk.flushes[0]->fulfill();
+  expect(other.wait(wait) == Confirmation::CONFIRMED, "second database failed to confirm");
+  b.replies.first.fulfiller->fulfill();
+  b.disk.leaseEnd = b.disk.nowMs + 100;
+  auto renewal = kj::evalLater([&] {
+    b.disk.leaseEnd = b.disk.nowMs + 1000;
+    return b.source.current();
+  });
+  expect(renewal.wait(wait), "second database could not renew");
+  b.disk.nowMs += 500;
+  b.writer.uploadDue(1, Uploader::Trigger::INTERVAL).wait(wait);
+  expect(b.store.files.contains(key(FileKey{b.scope, one.file})) && !slow.addBranch().poll(wait),
+      "slow scratch prevented another upload");
+
+  slow = nullptr;
+  expect(pool->reserved() == unit && !store.files.contains(key(merged)), "cancel released a live file");
+  release.set_value();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pool->reserved() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  expect(!pool->reserved(), "cancelled scratch charge leaked");
+  writer.upload(merged, {one.file}).wait(wait);
+  expect(store.files.contains(key(merged)) && !pool->reserved(), "could not reuse released bytes");
+}
+
 void failedTransfer(kj::WaitScope& wait) {
   Stream s;
   Answers answers;
@@ -1828,6 +1900,7 @@ void idleCleanup(kj::WaitScope& wait) {
     s.disk.nowMs += 30000;
     timer.advanceTo(timer.now() + 30 * kj::SECONDS);
     wait.poll();
+    task.exclusive([] { return kj::READY_NOW; }).wait(wait);
   };
   auto answer = s.append(1);
   s.disk.flushes.front()->fulfill();
@@ -2464,10 +2537,14 @@ void splitPredecessor(kj::WaitScope& wait) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
-  periodicPacking(wait, false, true);
+  if (argc == 2 && std::string_view(argv[1]) == "peak") {
+    periodicPacking(wait, false, true);
+    return 0;
+  }
+  KJ_REQUIRE(argc == 1);
   periodicPacking(wait, false);
   periodicPacking(wait, true);
   failedPrune();
@@ -2493,6 +2570,8 @@ int main() {
   clearThenWrite(wait);
   boundedSweeps(wait);
   flushDuringSnapshot(wait);
+  heldScratch(wait, UploadScratch::Operation::WRITE);
+  heldScratch(wait, UploadScratch::Operation::READ);
   failedTransfer(wait);
   deferMovingGap(wait);
   idleCleanup(wait);

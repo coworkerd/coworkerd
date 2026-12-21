@@ -680,7 +680,7 @@ void wideLog(kj::WaitScope& wait) {
       auto& selected = state.replacements;
       KJ_REQUIRE(++passes <= 7 && !selected.forAllFiles());
       for (const auto& cover : capture) selected.push_back(cover);
-      if (selected.size() > 1 || c == TOO_MANY) throw std::length_error("query full");
+      return kj::Promise<bool>(selected.size() <= 1 && c != TOO_MANY);
     };
     auto run = [&] { pruneWideLog(f.context(), {old}, boundaries, replay).wait(wait); };
     if (c == LOST_LEASE || c == LOST_CUT) rejects(run);
