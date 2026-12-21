@@ -527,6 +527,9 @@ foreach(case clean non-atomic http disconnect partial-http read-back recovered r
     "$<TARGET_FILE:coworkerd-apiserver>")
   set_tests_properties(node-storage-check-${case} PROPERTIES TIMEOUT 30)
 endforeach()
+add_test(NAME apiserver-restart-arm COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/restart-arm.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-restart-arm PROPERTIES TIMEOUT 30)
 add_test(NAME apiserver-deployment-outcome COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/deployment-outcome.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-deployment-outcome PROPERTIES TIMEOUT 65)

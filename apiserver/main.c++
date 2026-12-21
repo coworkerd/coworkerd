@@ -115,23 +115,26 @@ using coworkerd::wallTimeMsForTest;
 // and no longer answers. Prints the Server's JSON answers, then a summary line; exits 0 once
 // the Server is gone, 1 when it did not start draining or vanished before reporting its end,
 // 2 on timeout.
-int runDrainTool(int argc, char** argv) {
-  constexpr auto USAGE = "usage: coworkerd-apiserver tool drain --server URL [--wait] [--timeout-ms N] [--token TOKEN]";
+int runDrainTool(int argc, char** argv, bool restart = false) {
+  const auto USAGE = restart
+      ? "usage: coworkerd-apiserver tool restart --arm --server URL [--token TOKEN]"
+      : "usage: coworkerd-apiserver tool drain --server URL [--wait] [--timeout-ms N] [--token TOKEN]";
   std::string server;
-  bool wait = false;
+  bool wait = false, arm = false;
   uint64_t timeoutMs = 600000;
   // The management token: --token, else COWORKERD_MANAGEMENT_TOKEN.
   std::string token;
   if (const char* value = std::getenv("COWORKERD_MANAGEMENT_TOKEN")) token = value;
   for (int i = 0; i < argc; ++i) {
     std::string flag = argv[i];
-    if (flag == "--wait") wait = true;
+    if (restart && flag == "--arm" && !arm) arm = true;
+    else if (!restart && flag == "--wait") wait = true;
     else if (flag == "--server" && i + 1 < argc) server = argv[++i];
-    else if (flag == "--timeout-ms" && i + 1 < argc) timeoutMs = std::stoull(argv[++i]);
+    else if (!restart && flag == "--timeout-ms" && i + 1 < argc) timeoutMs = std::stoull(argv[++i]);
     else if (flag == "--token" && i + 1 < argc) token = argv[++i];
     else KJ_FAIL_REQUIRE(USAGE, flag.c_str());
   }
-  KJ_REQUIRE(!server.empty() && timeoutMs > 0, USAGE);
+  KJ_REQUIRE(!server.empty() && timeoutMs > 0 && (!restart || (arm && !token.empty())), USAGE);
   while (server.ends_with('/')) server.pop_back();
   auto io = kj::setupAsyncIo();
   auto table = kj::HttpHeaderTable::Builder().build();
@@ -148,6 +151,21 @@ int runDrainTool(int argc, char** argv) {
     auto text = timer.timeoutAfter(limitMs * kj::MILLISECONDS, response.body->readAllText(64 << 20)).wait(io.waitScope);
     return std::pair<unsigned, std::string>(response.statusCode, text.cStr());
   };
+  if (restart) {
+    auto [status, body] = send(kj::HttpMethod::POST, "/__coworkerd/restart", 10000);
+    std::cout << body << std::endl;
+    if (status != 200) return 1;
+    // An older server or a proxy can return success on an unknown URL.
+    capnp::MallocMessageBuilder message;
+    auto value = message.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), value);
+    auto reply = value.asReader();
+    auto expiration = coworkerd::json::field(reply, "expiresAtUnixMs");
+    KJ_REQUIRE(expiration.isNumber() && expiration.getNumber() > 0 &&
+        coworkerd::json::boolean(reply, "armed") && !coworkerd::json::text(reply, "nodeId").empty() &&
+        coworkerd::json::integer(reply, "epoch") > 0, "restart arm was not confirmed");
+    return 0;
+  }
   const auto started = monotonicTimeMs();
   auto [status, body] = send(kj::HttpMethod::POST, "/__coworkerd/drain", 30000);
   std::cout << body << std::endl;
@@ -1636,7 +1654,7 @@ int runControlPlane(const std::vector<std::string>& args) {
 constexpr const char* USAGE =
     "usage: coworkerd-apiserver --config FILE  (the control plane's API, default 0.0.0.0:8940)\n"
     "       coworkerd-apiserver --version\n"
-    "       coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|rotate|drain> ...\n";
+    "       coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|rotate|drain|restart> ...\n";
 
 }  // namespace
 
@@ -1662,6 +1680,7 @@ int main(int argc, char** argv) {
     kj::UnixEventPort::captureSignal(SIGTERM);
     kj::UnixEventPort::captureSignal(SIGINT);
     if (args.size() >= 2 && args[1] == "rotate") return coworkerd::runRotationTool(argc - 3, argv + 3);
+    if (args.size() >= 2 && args[1] == "restart") return runDrainTool(argc - 3, argv + 3, true);
     if (args.size() >= 2 && args[1] == "drain") return runDrainTool(argc - 3, argv + 3);
     if (args.size() >= 2) return coworkerd::runDeploymentTool(argc - 2, argv + 2);
     std::cerr << USAGE;

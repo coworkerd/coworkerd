@@ -21,6 +21,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(RegistrationFence);
 
   bool owns() const;
+  bool settledForExit() const { return owns() && !outstanding; }
   // Share this open file description with the departure store. Close the
   // duplicate normally: unlocking it would release the registration lock.
   kj::AutoCloseFd duplicateDirectory() const;

@@ -154,6 +154,7 @@ void launcher(kj::WaitScope& wait) {
     Fence owner(f.store, f.dir, f.bucket, "n", owns);
     owner.open(now, 1).wait(wait);
   }, "empty directory established fresh history");
+  kj::AutoCloseFd exiting;
   {
     Fence owner(f.store, f.dir, f.bucket, "n", owns, true);
     auto usage = owner.open(now, 1).wait(wait);
@@ -163,7 +164,10 @@ void launcher(kj::WaitScope& wait) {
     usage->ledger().charge("x", hour, {5});
     check(flushUsageBatch(usage->ledger(), 1).wait(wait), "fresh launcher blocked");
     f.store.inspect = {};
+    exiting = owner.keepLockForExit();
   }
+  refuses([&] { Fence other(f.store, f.dir, f.bucket, "n", owns); }, "usage lock lost during teardown");
+  exiting = kj::AutoCloseFd();
   {
     Fence owner(f.store, f.dir, f.bucket, "n", owns);
     auto usage = owner.open(now, 1).wait(wait);
@@ -261,6 +265,7 @@ void cancelled(kj::WaitScope& wait) {
               decodeUsageRecord(secondRow, s.data.at(key(secondRow))).requests == 7, "pruned before successor");
         }
         check(reserved, "mutation dispatched before disk intent");
+        refuses([&] { owner.keepLockForExit(); }, "outstanding usage mutation allowed clean stop");
       }
       s.inspect = {};
       check(!owner.held("n"), "cancelled request released writer");

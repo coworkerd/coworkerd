@@ -297,11 +297,11 @@ uint32_t DurableShards::dropAll(const std::string& reason) {
 std::string DurableShards::Released::json() const {
   std::ostringstream out;
   out << std::setprecision(6) << "{\"shards\":" << shards << ",\"written\":" << written << ",\"failed\":" << failed
-      << ",\"elapsedMs\":" << elapsedMs << ",\"atUnixMs\":" << atUnixMs << "}";
+      << ",\"kept\":" << kept << ",\"elapsedMs\":" << elapsedMs << ",\"atUnixMs\":" << atUnixMs << "}";
   return out.str();
 }
 
-kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMonotonicMs) {
+kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMonotonicMs, bool restart) {
   Released result;
   const auto started = monotonicMs(timer);
   // A node whose id another process took, or whose membership expired, writes nothing: its shards are given up as they
@@ -320,15 +320,16 @@ kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMo
     if (remaining > 0) {
       try {
         co_await timer.timeoutAfter(int64_t(remaining * 1000) * kj::MICROSECONDS,
-            routes->maintain(deadlineMonotonicMs, result));
+            routes->maintain(deadlineMonotonicMs, result, restart));
+        result.prepared = restart && result.shards == result.written + result.kept;
       } catch (const kj::Exception& e) {
         KJ_LOG(WARNING, "registered shard departure incomplete", e);
       }
     }
-    result.failed = result.shards - result.written;
+    result.failed = result.shards - result.written - result.kept;
     releases += result.written;
     releaseFailures += result.failed;
-    dropAll("maintenance");
+    if (!restart || result.prepared) dropAll(result.prepared ? "protected-restart" : "maintenance");
   }
   result.elapsedMs = monotonicMs(timer) - started;
   result.atUnixMs = realClockUnixMs();

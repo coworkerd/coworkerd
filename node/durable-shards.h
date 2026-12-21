@@ -88,12 +88,13 @@ public:
   uint32_t dropAll(const std::string& reason);
   // On drain, settle registered owners while the membership lease is still live.
   struct Released {
-    uint32_t shards = 0, written = 0, failed = 0;
+    uint32_t shards = 0, written = 0, failed = 0, kept = 0;
+    bool prepared = false;
     double elapsedMs = 0;
     uint64_t atUnixMs = 0;
     std::string json() const;
   };
-  kj::Promise<Released> releaseAll(double deadlineMonotonicMs);
+  kj::Promise<Released> releaseAll(double deadlineMonotonicMs, bool restart = false);
   bool registeredOwners() const { return bool(routes); }
 
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through);
@@ -138,7 +139,7 @@ private:
     virtual bool switching(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
-    virtual kj::Promise<void> maintain(double deadline, Released&) = 0;
+    virtual kj::Promise<void> maintain(double deadline, Released&, bool restart) = 0;
     virtual void membersChanged() = 0;
     virtual void monitor(const Key&, std::unique_ptr<data::NodeGrant>, const data::TermRecord&) = 0;
     virtual void pendingWrite(const data::Shard&, uint64_t term) = 0;

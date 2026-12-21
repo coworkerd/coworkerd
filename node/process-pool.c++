@@ -3369,7 +3369,7 @@ public:
   // tracked (the next one joins `retiring`) and are closed with all the others.
   // The close of every generation of the slots `which` picks: the Server's connections first, then SIGTERM, then SIGKILL
   // after the termination grace (closeAll(), closeDurable()); resolves with the record once all exited.
-  kj::Promise<std::string> closeGenerations(std::function<bool(const Slot&)> which, double deadline = 0);
+  kj::Promise<std::string> closeGenerations(std::function<bool(const Slot&)> which, double deadline, bool* clean = nullptr);
 
   static std::string durableChannelId(const ProcessGeneration& process) {
     return process.id + "-" + std::to_string(process.generation);
@@ -4750,11 +4750,11 @@ ProcessPool::Killed ProcessPool::killBusy(double since, uint32_t periodMs, const
   return killed;
 }
 
-kj::Promise<std::string> ProcessPool::closeAll() {
+kj::Promise<std::string> ProcessPool::closeAll(double deadline, bool* clean) {
   impl->refresh();
   impl->shuttingDown = impl->closingAll = true;
   if (impl->rotation) impl->abortRotation(mono());
-  return impl->closeGenerations([](const Impl::Slot&) { return true; });
+  return impl->closeGenerations([](const Impl::Slot&) { return true; }, deadline, clean);
 }
 
 kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
@@ -4802,7 +4802,7 @@ kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
   co_return closed + ",\"drain\":" + remaining.str() + '}';
 }
 
-kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(const Slot&)> which, double deadline) {
+kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(const Slot&)> which, double deadline, bool* clean) {
   auto* impl = this;
   const auto started = mono();
   const auto startedAtUnixMs = wall();
@@ -4856,6 +4856,12 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
   std::ostringstream out;
   out << std::setprecision(17) << "{\"startedAtUnixMs\":" << startedAtUnixMs << ",\"finishedAtUnixMs\":" << wall()
       << ",\"durationMs\":" << mono() - started << ",\"generations\":[";
+  if (clean) {
+    *clean = mono() < deadline && std::ranges::all_of(closing, [](const Closing& c) {
+      return c.signalled && !c.sigkill && (!c.p->logged || c.p->storageDrained) &&
+          (c.p->exitStatus == "exit 0" || c.p->exitStatus == "signal " + std::to_string(SIGTERM));
+    });
+  }
   for (size_t i = 0; i < closing.size(); ++i) {
     const auto& c = closing[i];
     out << (i ? "," : "") << "{\"processId\":\"" << c.p->id << "\",\"processClass\":\"" << processClass(*c.p)

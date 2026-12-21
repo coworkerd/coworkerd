@@ -1,6 +1,7 @@
 #pragma once
 
 #include "node-usage.h"
+#include <kj/io.h>
 
 #include <filesystem>
 #include <functional>
@@ -48,6 +49,7 @@ public:
   const state::Bucket bucket;
   const std::string node;
   bool provisioned() const;
+  kj::AutoCloseFd keepLock() const;
   void provision(UsageOrigin);
   const std::optional<UsageIntent>& pending() const;
   void begin(bool deleting, const std::string& name, const std::string& cutoff,
@@ -87,6 +89,10 @@ public:
   }
 
   const state::Bucket& bucket() const { return journal.bucket; }
+  kj::AutoCloseFd keepLockForExit() const {
+    requireStorage(held(journal.node) && !busy && !sealing && !journal.pending(), "usage still unsettled");
+    return journal.keepLock();
+  }
 
   kj::Promise<void> excludePrior(std::string node) {
     requireStorage(node == journal.node && !std::exchange(started, true) && owned(),

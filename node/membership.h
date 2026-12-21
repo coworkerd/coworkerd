@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include "object-state.h"
+#include "restart.h"
 #include "support.h"
 
 #include <kj/async-io.h>
@@ -201,6 +202,7 @@ struct MembershipView: MemberTable {
   bool watchConnected = false;
   uint64_t registrations = 0;
   uint64_t startupCollisionWaitMs = 0;
+  std::string restartAdmission = "ordinary";
   std::string lastError;
   // This Server announced its exit; its member value says so once
   // `drainAnnounce` is "announced". No new epoch is registered while draining.
@@ -306,6 +308,7 @@ public:
     std::function<bool(const MemberRecord&)> current;
     // A settled replay has no heartbeat and is never a service epoch.
     std::function<bool(uint64_t)> replayed = {};
+    std::optional<StoppedEpoch> predecessor = {};
   };
   virtual void installEpochAdmission(EpochAdmission) {
     KJ_FAIL_REQUIRE("epoch admission requires object store membership");
@@ -316,6 +319,7 @@ public:
   // Removes this epoch's heartbeat and drain marker; retains live suspicions for the next epoch. Idempotent.
   // Heartbeats and registration end here, so the removed objects never come back from this process.
   virtual kj::Promise<void> stop() = 0;
+  virtual kj::Promise<bool> stopForRestart() { co_return false; }
   // Marks this Server's membership draining, under its current epoch and only
   // if the epoch is still held by it. Heartbeats continue. Throws when the store did
   // not take it; the caller may retry.

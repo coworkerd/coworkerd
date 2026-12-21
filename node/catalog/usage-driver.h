@@ -30,6 +30,7 @@ public:
   // Called after the pool closes. Stop both timers, join any outstanding
   // work, take the last sample and try every dirty identity.
   kj::Promise<std::string> flushNow();
+  bool settledForExit() const { return closing && !lost && !dirtyCount(); }
   // Identity loss is terminal. The external writer fence also guards the
   // individual operations inside a suspended flush or sweep.
   void stop();

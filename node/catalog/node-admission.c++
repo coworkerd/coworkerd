@@ -129,6 +129,11 @@ public:
   }
 
   int directory() const { return root.get(); }
+  kj::AutoCloseFd keepLock() const {
+    int fd;
+    KJ_SYSCALL(fd = ::fcntl(lock, F_DUPFD_CLOEXEC, 0));
+    return kj::AutoCloseFd(fd);
+  }
   std::vector<Registration> saved;
 
 private:
@@ -210,6 +215,17 @@ public:
     }
   }
 
+  std::optional<StoppedEpoch> consumeRestart(const std::string& boot) {
+    StoppedEpoch prior{};
+    if (!history->saved.empty()) {
+      const auto& row = history->saved.back();
+      prior = {expected.clusterId, row.nodeId, row.instance, row.epoch};
+    }
+    if (RestartExit::consume(history->directory(), prior.bytes(boot))) return prior;
+    return {};
+  }
+
+  kj::AutoCloseFd keepLock() const { return history->keepLock(); }
   bool skip(uint64_t epoch) const { return epoch && epoch == replayed; }
 
   bool current(const MemberRecord& record) const {
@@ -396,7 +412,7 @@ private:
 
 NodeAdmission nodeAdmission(std::filesystem::path directory, state::Bucket expected,
     state::MemberFeatures local, std::string instance, data::VoluntaryDepartureStore& departures,
-    RegistrationWindow<ObjectStore>& window, std::function<bool()> owns, std::function<void()> stop) {
+    RegistrationWindow<ObjectStore>& window, std::function<bool()> owns, std::function<void()> stop, std::string boot) {
   auto session = std::make_shared<Session>(directory, std::move(expected), std::move(local),
       std::move(instance), departures, window, std::move(owns), std::move(stop));
   Membership::EpochAdmission hooks{
@@ -404,9 +420,10 @@ NodeAdmission nodeAdmission(std::filesystem::path directory, state::Bucket expec
       return session->activate(client, std::move(record), timer, delay).attach(kj::cp(session));
     },
     [session](const MemberRecord& record) { return session->current(record); },
-    [session](uint64_t epoch) { return session->skip(epoch); }
+    [session](uint64_t epoch) { return session->skip(epoch); },
+    session->consumeRestart(boot)
   };
-  return {std::move(hooks), std::make_shared<Evidence>(std::move(session))};
+  return {std::move(hooks), std::make_shared<Evidence>(session), [session] { return session->keepLock(); }};
 }
 
 }  // namespace coworkerd::catalog

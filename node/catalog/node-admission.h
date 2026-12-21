@@ -13,6 +13,7 @@ namespace coworkerd::catalog {
 struct NodeAdmission {
   Membership::EpochAdmission membership;
   std::shared_ptr<state::NodeDirectory> directory;
+  std::function<kj::AutoCloseFd()> keepIdentityLock;
 };
 
 // Install on CONTROL after NodeBucket has verified and flushed cluster-id.
@@ -24,6 +25,6 @@ struct NodeAdmission {
 NodeAdmission nodeAdmission(std::filesystem::path directory,
     state::Bucket expected, state::MemberFeatures local, std::string instance,
     data::VoluntaryDepartureStore& departures, RegistrationWindow<ObjectStore>& window,
-    std::function<bool()> owns, std::function<void()> stop);
+    std::function<bool()> owns, std::function<void()> stop, std::string boot = {});
 
 }  // namespace coworkerd::catalog

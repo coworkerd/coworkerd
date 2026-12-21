@@ -164,20 +164,21 @@ struct Fixture {
   std::function<kj::Promise<void>(TermRecord)> writerGrant;
   bool publicationStarted = false;
 
+  TermRecord opening = open;
   DepartureWork work(bool permanent = true) {
     return {
       .stopOwners = [this] { ownersStopped = true; },
       .stopConfirming = [this](const TermRecord& term) {
-        KJ_REQUIRE(ownersStopped && term == open);
+        KJ_REQUIRE(ownersStopped && term == opening);
         confirmedStopped = true;
       },
       .settleAndFreeze = [this, permanent]() -> kj::Promise<DepartureWork::Inventory> {
         KJ_REQUIRE(ownersStopped && partnerClosed == permanent && partnerSettled == permanent);
         inventoryTaken = true;
         DepartureWork::Inventory state;
-        if (includeOwned) state.owned.push_back(open);
+        if (includeOwned) state.owned.push_back(opening);
         if (includeRetained) {
-          state.retained.streams.push_back({{db, open.number, true, 1}, shard.number, {512}});
+          state.retained.streams.push_back({{db, opening.number, true, 1}, shard.number, {512}});
         }
         co_return state;
       },
@@ -195,10 +196,10 @@ struct Fixture {
       .active = [](std::string) -> kj::Promise<bool> { return true; },
       .reclaim = [](std::string) -> kj::Promise<void> { KJ_UNREACHABLE; },
       .handover = [this, permanent](TermRecord term) -> kj::Promise<Handover> {
-        KJ_REQUIRE(term == open && partnerDrained == permanent && confirmedStopped);
-        return Handover{1, [](TermRecord term, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
-          KJ_REQUIRE(term == open && offset == 0);
-          return std::optional{Handover::Page{1, {{db, open.number, 1}}}};
+        KJ_REQUIRE(term == opening && partnerDrained == permanent && confirmedStopped);
+        return Handover{1, [this](TermRecord term, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+          KJ_REQUIRE(term == opening && offset == 0);
+          return std::optional{Handover::Page{1, {{db, opening.number, 1}}}};
         }, [this](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
           auto reply = co_await objects.get(logKey);
           co_return OwnerEvidence{std::move(database), epoch, true, 1, uint64_t(reply.status == 200)};
@@ -213,7 +214,7 @@ struct Fixture {
         if (entered && entered->isWaiting()) entered->fulfill();
         co_await kj::mv(publicationGate);
         if (publish) {
-          if (writerGrant) co_await writerGrant(open);
+          if (writerGrant) co_await writerGrant(opening);
           co_await send([this]() -> kj::Promise<void> { (void)co_await objects.createOnce(logKey, "log"); });
         }
       },
@@ -226,7 +227,7 @@ struct Fixture {
         checks.retired = [](std::string) -> kj::Promise<bool> { return false; };
         checks.fenced = [](const TermRecord&) { return false; };
         checks.receipt = [this](const TermRecord& term, bool install) -> kj::Promise<void> {
-          KJ_REQUIRE(!install && term == open && bucket.files.contains(termKey));
+          KJ_REQUIRE(!install && term == opening && bucket.files.contains(termKey));
           ++discarded;
           return kj::READY_NOW;
         };
@@ -664,6 +665,34 @@ void maintenance() {
       !f.bucket.files.contains(retirementKey), "ordinary drain retired the member");
 }
 
+void protectedMaintenance() {
+  for (bool partnered: {false, true}) for (bool eligible: {false, true}) {
+    Fixture f;
+    if (partnered) {
+      f.opening.partners = {"peer"};
+      f.opening.confirmations = 1;
+      f.bucket.files[termKey] = encodeTerm(f.opening, FORMAT);
+    }
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    DepartureSession session(local, *f.retirement);
+    f.writerGrant = [&](TermRecord term) { return session.authorizePublication(std::move(term)); };
+    auto work = f.work(false);
+    unsigned offers = 0;
+    work.keepForRestart = [&](const TermRecord& term) {
+      KJ_REQUIRE(term == f.opening && f.confirmedStopped && f.bucket.files.contains(logKey) &&
+          f.bucket.files.contains(hintKey) && !f.bucket.files.contains(releaseKey));
+      ++offers;
+      return eligible;
+    };
+    f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, std::move(work)));
+    KJ_REQUIRE(offers == unsigned(partnered) && f.bucket.files.contains(logKey) &&
+        f.bucket.files.contains(releaseKey) == !(partnered && eligible) &&
+        !f.bucket.files.contains(retirementKey), "wrong protected term disposition");
+  }
+}
+
 void maintenanceReplacement() {
   Fixture f;
   auto disk = f.scratch.load();
@@ -781,6 +810,7 @@ int main(int argc, char** argv) try {
   else if (selected == "member-exit") memberExit();
   else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
+  else if (selected == "protected-maintenance") protectedMaintenance();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
   else if (selected == "selected-suffix") selectedDeparture();

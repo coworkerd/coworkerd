@@ -669,11 +669,11 @@ struct PublicationSite final: data::VoluntaryDepartureStore {
     admission = {};
     fence.reset();
   }
-  void open(const std::string& instance) {
+  void open(const std::string& instance, std::string boot = {}) {
     fence = std::make_unique<catalog::RegistrationFence>(path, bucket, local, instance,
         [&] { return exclusive && !(interrupt && std::filesystem::exists(pending)); });
     admission = catalog::nodeAdmission(path, bucket, local, instance, *this, *fence,
-        [&] { return fence->owns(); }, [&] { ++stops; });
+        [&] { return fence->owns(); }, [&] { ++stops; }, std::move(boot));
   }
   kj::Promise<std::optional<data::VoluntaryDepartureState>> load(std::string node) override {
     KJ_REQUIRE(node == local.memberId, "wrong departure check");
@@ -709,17 +709,97 @@ struct PublicationSite final: data::VoluntaryDepartureStore {
     interrupt = false;
     stops = 0;
   }
-  auto membership() {
+  auto membership(std::string boot = {}) {
     auto config = testMembershipConfig("127.0.0.1:19601");
     config.heartbeatIntervalMs = 150;
     config.createSettleMs = 5;
     auto result = newMembership(config, "west", config.advertisedAddress, {},
         io.provider->getNetwork(), timer, *headers, store.storeConfig());
-    open(result->view().instance);
+    open(result->view().instance, std::move(boot));
     result->installEpochAdmission(admission.membership);
     return result;
   }
 };
+
+void testProtectedRestart() {
+  RestartArm arm;
+  arm.arm("1", 0);
+  KJ_REQUIRE(!arm.consume("1", 60000, true));
+  arm.arm("1", 100);
+  KJ_REQUIRE(!arm.consume("2", 101, true));
+  arm.arm("1", 100);
+  KJ_REQUIRE(!arm.consume("1", 101, false) && !arm.consume("1", 102, true));
+  arm.arm("1", 100);
+  KJ_REQUIRE(arm.consume("1", 101, true) && !arm.consume("1", 102, true));
+
+  PublicationSite s;
+  auto& wait = s.io.waitScope;
+  const std::string boot = "same-boot";
+  const auto heartbeat = memberHeartbeatKey("west", 1);
+  const auto marker = memberDrainKey("west", 1);
+  {
+    RestartExit exit;
+    {
+      auto old = s.membership(boot);
+      old->start().wait(wait);
+      KJ_REQUIRE(!old->stopForRestart().wait(wait), "missing drain");
+      old->announceDraining().wait(wait);
+      KJ_REQUIRE(old->stopForRestart().wait(wait));
+      old->stop().wait(wait);
+      KJ_REQUIRE(s.store.objects.contains(marker) &&
+          parseMemberRecord(s.store.objects.at(heartbeat).bytes)->state == "draining");
+      exit.root = s.fence->duplicateDirectory();
+      exit.identity = s.admission.keepIdentityLock();
+      exit.usage = s.fence->duplicateDirectory();
+      exit.record = StoppedEpoch{s.bucket.clusterId, "west", old->view().instance, 1}.bytes(boot);
+    }
+    s.close();
+    for (auto path: {s.path, s.path / "cluster-id"}) {
+      auto contender = KJ_SYSCALL_FD(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+      KJ_REQUIRE(::flock(contender, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK,
+          "lock lost during teardown");
+    }
+    exit.publish();
+    KJ_REQUIRE(!std::filesystem::exists(s.path / "node-clean-stop"), "past deadline");
+    exit.deadline = monotonicTimeMs() + 10000;
+    exit.publish();
+    KJ_REQUIRE(!RestartExit::consume(exit.root, "other boot"));
+    exit.publish();
+    KJ_REQUIRE(RestartExit::consume(exit.root, exit.record));
+    KJ_REQUIRE(!RestartExit::consume(exit.root, exit.record), "record reused");
+    exit.publish();
+    std::filesystem::create_hard_link(s.file, s.pending);
+    KJ_REQUIRE(!RestartExit::consume(exit.root, exit.record), "pending create allowed supersede");
+    std::filesystem::remove(s.pending);
+    exit.publish();
+  }
+  auto original = s.store.objects.at(heartbeat).bytes;
+  auto other = *parseMemberRecord(original);
+  other.instance = "other";
+  s.store.put(heartbeat, memberRecordJson(other));
+  {
+    auto blocked = s.membership(boot);
+    auto starting = blocked->start().eagerlyEvaluate(nullptr);
+    pumpUntil(s.io, [&] { return blocked->view().identityWaits > 0; }, 2000, "ordinary identity check");
+    KJ_REQUIRE(blocked->view().restartAdmission == "fallback" && s.creates.size() == 1);
+  }
+  s.close();
+  s.store.put(heartbeat, original);
+  // Recreate the original evidence in this fixture for the positive case.
+  std::ofstream(s.path / "node-clean-stop") <<
+      StoppedEpoch{s.bucket.clusterId, "west", parseMemberRecord(original)->instance, 1}.bytes(boot);
+  auto live = s.membership(boot);
+  KJ_REQUIRE(!std::filesystem::exists(s.path / "node-clean-stop"));
+  s.store.onDelete = [&](const std::string& key) {
+    if (key == heartbeat) { KJ_REQUIRE(s.store.objects.contains(memberHeartbeatKey("west", 2))); }
+  };
+  live->start().wait(wait);
+  KJ_REQUIRE(live->view().epoch == "2" && live->view().identityWaits == 0 &&
+      live->view().restartAdmission == "superseded" && s.creates.size() == 2 &&
+      !s.store.objects.contains(heartbeat) && !s.store.objects.contains(marker), "failed protected return");
+  live->stop().wait(wait);
+  KJ_REQUIRE(!s.store.objects.contains(memberHeartbeatKey("west", 2)));
+}
 
 void testRegistrationRestart() {
   PublicationSite s;
@@ -1838,6 +1918,7 @@ int main(int argc, char** argv) {
     KJ_REQUIRE(argc == 2, "select a membership test case");
     const std::string_view label = argv[1];
     if (label == "directory") testRegistrationDirectory();
+    else if (label == "protected-restart") testProtectedRestart();
     else if (label == "registration-restart") testRegistrationRestart();
     else if (label == "registration-lost-reply") testRegistrationLostReply();
     else if (label == "registration-competition") testRegistrationCompetition();

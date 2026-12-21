@@ -138,7 +138,7 @@ struct DurableShards::Registered final: Routes {
     if (auto control = service.dataControl.lock()) control->releaseOpenings();
   }
 
-  kj::Promise<void> maintain(double deadline, Released& result) override {
+  kj::Promise<void> maintain(double deadline, Released& result, bool restart) override {
     auto node = service.dataControl.lock();
     KJ_REQUIRE(bool(node) && service.draining() && service.store && node->routes &&
         node->routes->directory && node->routes->departure && node->revocations &&
@@ -252,6 +252,15 @@ struct DurableShards::Registered final: Routes {
         // the held route to its new number. Count that shard only once.
         if (entry != service.held.end() && term.owner == self && entry->second.epoch <= term.number &&
             confirmed.insert(key).second) ++result.written;
+      },
+      .keepForRestart = [&](const data::TermRecord& term) {
+        if (!restart) return false;
+        Key key{term.shard.namespaceId, term.shard.number};
+        auto entry = service.held.find(key);
+        if (entry == service.held.end() || entry->second.epoch != term.number ||
+            entry->second.nodeEpoch != self.nodeEpoch || node->ending[key].pending) return false;
+        if (confirmed.insert(key).second) ++result.kept;
+        return true;
       },
       .discover = [&](data::DepartureWork::Visit visit) -> kj::Promise<void> {
         co_await data::visitShardGroups(objects, leased,

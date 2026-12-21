@@ -1459,7 +1459,7 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   If the lease or time runs out, successors use the normal recovery procedure for unreleased shards. The node writes usage, removes its heartbeat and drain marker, and exits. Its node ID remains reusable.
   A second SIGTERM exits immediately. Compose allows 45 seconds (`stop_grace_period`).
 - **Upgrading nodes** uses the same maintenance procedure. Set `COWORKERD_VERSION` to the new version and pull the image (`docker compose pull node-1`), run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
-  Shards can move during the upgrade. This release offers no operator command for protected restart or permanent retirement.
+  Shards can move during the upgrade. There is no operator command for permanent retirement.
   Keep at least two nodes in membership. Have the front load balancer remove a node when readiness turns 503. Clients should retry `503 SERVER_DRAINING` and connection failures on another node.
 - To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.
   `coworkerd-apiserver tool rotate --server ... --all` rotates by hand as well.
@@ -1468,6 +1468,58 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   `processes.sandbox.pendingRestart` says the new one is used only after a restart; so replace it together with the node, then restart the node. When the prerequisites are met through an AppArmor profile (section 4),
   which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
 - **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, product source revision, full workerd fork commit and launcher SHA-256. The release JSON record includes the matching kernel archive tag and digest. The state endpoint reports the fork commit as `version.workerdCommit`.
+
+### Protected restart of one node
+
+Use this only for a compatible process replacement on the same host boot, with the same node ID
+and its original, exclusively held data directory. Keep the default release for routine stops,
+especially for small databases. A protected stop can pause every retained shard together.
+It gives the same node a chance to keep its partnered shards. It cannot promise a cache hit
+or an uninterrupted request. A host reboot, a copied directory or a change that requires the
+whole cluster to stop cannot use this procedure.
+
+Stage both binaries first. Remove one node from the load balancer. The authenticated
+`tool restart --arm` tells that node to protect its next SIGTERM within 60 seconds in
+the returned epoch. It prints `armed`, `nodeId`, `epoch` and `expiresAtUnixMs` and leaves
+the process running. A failed or ambiguous reply is a reason to stop the procedure.
+With the wrong node or uncertain timing, let the arm expire before sending SIGTERM.
+An explicit drain or SIGINT still releases shards. Zero `drainTimeoutMs` disables arming.
+
+**Compose.** Set `COWORKERD_VERSION` in `.env` and run `docker compose pull node-1 tool`.
+The following command skips `secrets` and `init` because it uses `--no-deps`. If the release
+changes storage policy, complete those services successfully first. Keep the node volume.
+
+```sh
+docker compose run --rm --no-deps tool restart --arm --server http://node-1:8930 && docker compose up -d --no-deps --force-recreate --wait node-1
+```
+
+**systemd.** Stage the entire package as `/opt/coworkerd.next` on the same filesystem.
+Use a root shell. The transient unit reads the service's management token from the same
+protected environment file. Keep `/opt/coworkerd.old` absent and leave the state directory in place.
+
+```sh
+test ! -e /opt/coworkerd.old &&
+  systemd-run --wait --pipe --collect -p User=coworkerd -p EnvironmentFile=/etc/coworkerd/env /opt/coworkerd/bin/coworkerd-apiserver tool restart --arm --server http://127.0.0.1:8930 &&
+  systemctl stop coworkerd &&
+  mv -T /opt/coworkerd /opt/coworkerd.old &&
+  mv -T /opt/coworkerd.next /opt/coworkerd &&
+  systemctl start coworkerd
+```
+
+**Check before continuing.** On the authenticated `/__coworkerd/state` endpoint,
+`restartArmed` shows a live arm. After replacement, check the new `membership.epoch`.
+`membership.restartAdmission` is `superseded` when the predecessor passed the checks,
+`fallback` when the node rejected the predecessor at registration, and `ordinary` when it
+had no usable local proof. This reports registration only. Confirm readiness, ownership,
+partner health and application writes before restoring traffic and moving to the next node.
+
+Preparation has at most 30 seconds or the configured drain timeout, whichever is shorter.
+The node reserves another 10 seconds for fallback and shutdown, leaving 5 seconds of
+the supervisor's 45 seconds for exit. Uncertain preparation cannot supply a clean-stop
+record. Shards that can safely be released are released while the node still holds its lease.
+Other nodes wait for an unended shard while its owner is present and draining. With the
+defaults a missed return can cost 15 seconds of TTL plus 10 seconds of grace since the last
+heartbeat, then detection, takeover and recovery. Store and partner outages can extend that wait.
 
 ### Recovery limits
 

@@ -76,6 +76,8 @@ struct DepartureWork {
   std::function<std::unique_ptr<TermStore>(const Shard&)> terms;
   std::function<uint64_t()> clock;
   std::function<void(const TermRecord&)> released = {};
+  // Opt in only for a settled, current partnered OPEN on a process restart.
+  std::function<bool(const TermRecord&)> keepForRestart = {};
   using Visit = std::function<kj::Promise<void>(Shard)>;
   std::function<kj::Promise<void>(Visit)> discover = {};
 };
@@ -97,7 +99,7 @@ private:
   struct Publication {
     TermRecord term;
     Handover handover;
-    bool verified = false;
+    bool verified = false, kept = false;
   };
   VoluntaryDepartureController& local;
   RetirementStore& retirement;

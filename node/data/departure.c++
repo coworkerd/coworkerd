@@ -579,6 +579,15 @@ kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
   co_await authority.check();
   KJ_REQUIRE(co_await store->active(release.shard), "release namespace changed during publication proof");
   KJ_REQUIRE(authority.live() && authority.recorded(term), "unrelated departure release");
+  // A planned pause changes only the decision to end a current OPEN.
+  // Earlier registrations, uninstalled winners and receipt replays still
+  // follow ordinary departure, even when they belong to the same id.
+  if (reason == StopReason::MAINTENANCE && work.keepForRestart && term.owner == authority.member() &&
+      !term.partners.empty() && owned.contains(position(term)) && !proposals.contains(position(term)) &&
+      tip.term == term && work.keepForRestart(term)) {
+    publication->kept = true;
+    co_return true;
+  }
   // On returning to a protected term, local publication alone says
   // nothing about the partners. A draining return must still write taken.
   auto kind = term.owner != authority.member() && !term.partners.empty()
@@ -605,8 +614,10 @@ kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
     KJ_REQUIRE(store != nullptr, "missing departure completion reader");
     co_await store->checkMarker();
     auto tip = co_await store->tip(where.shard);
+    const bool kept = publication && publication->kept && publication->term == term;
     KJ_REQUIRE(!tip.damaged && tip.term &&
-        ((tip.term == term && tip.end) || (tip.term->number > where.number && published.contains(where))),
+        (kept ? tip.term == term && !tip.end :
+         (tip.term == term && tip.end) || (tip.term->number > where.number && published.contains(where))),
         "departure completion lacks an end or settled predecessor");
     if (proposals.contains(where)) {
       // Now that a later key is visible, R1 removes the state-0 receipt.

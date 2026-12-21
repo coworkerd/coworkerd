@@ -8,6 +8,7 @@
 #include "catalog/trial-input.h"
 #include "catalog/worker-loads.h"
 #include "data/active-root.h"
+#include "data/cached-position.h"
 #include "data/restore-point.h"
 #include "data/node-opening.h"
 #include "data/departure-store.h"
@@ -1507,6 +1508,8 @@ public:
     return usage->flushNow();
   }
 
+  bool usageSettled() const { return usage && usage->settledForExit(); }
+
   // ---- The effective configuration and the management token ----
   void setConfiguration(std::string json, std::string launchJson) { configuration = std::move(json); launch = std::move(launchJson); }
   const std::string& configurationJson() const { return configuration; }
@@ -2155,7 +2158,23 @@ public:
     KJ_REQUIRE(body.view().size() <= coworkerd::NODE_SUMMARY_MAX_BYTES, "node summary exceeds size limit");
     co_return coworkerd::BuiltNodeSummary{std::move(fp), std::move(body).str()};
   }
-  // POST /__coworkerd/drain: the same as the first SIGTERM.
+  std::optional<std::string> armRestart() {
+    const auto& view = membership.view();
+    if (!managementTokenSet() || !runtime.durableProcesses() || usesDisposableDurableStorage() ||
+        !drainTimeoutMs() || draining() || !processesReady() ||
+        view.backend != "objectStore" || view.selfExpired || view.identityTaken || view.draining ||
+        view.leaseStatus != "active" || view.epoch.empty() || view.heartbeatFailures ||
+        coworkerd::data::CachedPosition::boot().empty()) return {};
+    restartArm.arm(view.epoch, monotonicTimeMs());
+    return "{\"armed\":true,\"nodeId\":\"" + jsonEscape(serverConfig.serverId) +
+        "\",\"epoch\":\"" + view.epoch + "\",\"expiresAtUnixMs\":" +
+        std::to_string(coworkerd::realClockUnixMs() + coworkerd::RestartArm::LIFETIME_MS) + "}";
+  }
+  bool consumeRestart(const std::string& trigger) {
+    return restartArm.consume(epoch(), monotonicTimeMs(), trigger == "SIGTERM");
+  }
+
+  // Explicit drain always releases.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
   uint64_t ingressInFlight() const {
     return ingressRequests + runtime.invocationSocketBudget()->forwardingIngressInFlight();
@@ -4274,6 +4293,7 @@ public:
            << "\",\"membership\":" << membership.view().json()
            << ",\"server\":" << serverJson() << ",\"version\":" << versionJson()
            << ",\"launch\":" << launch << ",\"configuration\":" << configuration << ",\"management\":" << managementJson()
+           << ",\"restartArmed\":" << (restartArm.armed(epoch(), monotonicTimeMs()) ? "true" : "false")
            << ",\"drain\":" << drainJson()
            << ",\"tenants\":" << tenantsJson()
            << ",\"usage\":" << usageJson();
@@ -5031,6 +5051,7 @@ private:
   // The Server's exit.
   static constexpr const char* DRAIN_CUT = "coworkerd server drain deadline: request cut";
   DrainRecord drain;
+  coworkerd::RestartArm restartArm;
   std::function<void(std::string)> drainRequested;
   std::function<void()> summaryChangeCallback;
   uint32_t ingressRequests = 0;
@@ -14009,6 +14030,14 @@ private:
       co_return co_await sendText(response, ready ? 200 : 503, ready ? "OK" : "Service Unavailable",
           server.draining() ? "draining\n" : "ready\n", "text/plain");
     }
+    if (url == "/__coworkerd/restart") {
+      if (method != kj::HttpMethod::POST)
+        co_return co_await sendText(response, 405, "Method Not Allowed", "POST required", "text/plain");
+      auto armed = server.armRestart();
+      if (!armed) co_return co_await sendText(response, 409, "Conflict",
+          "{\"code\":\"RESTART_UNAVAILABLE\"}", "application/json");
+      co_return co_await sendText(response, 200, "OK", *armed, "application/json");
+    }
     if (url == "/__coworkerd/drain" || url == "/__coworkerd/drain?wait=1") {
       // POST starts the exit, as the first SIGTERM does (idempotent); GET shows its progress;
       // GET ?wait=1 answers once the lease is revoked, just before the process exits.
@@ -14366,6 +14395,7 @@ public:
     server.onDrainRequested([this](std::string trigger) { begin(std::move(trigger)); });
   }
   ~DrainController() noexcept(false) { server.onDrainRequested({}); }
+  double protectedUntil() const { return emergencyBegun || invalidated ? 0 : restartDeadline; }
   kj::Promise<int> done() { return finished.addBranch(); }
   kj::Promise<void> started() { return start.addBranch(); }
   // Resolves when the ingress listener is to close (new connections are refused from then on).
@@ -14373,7 +14403,8 @@ public:
 
   // The first signal starts the exit (or joins one already started); the next one is the emergency.
   kj::Promise<void> signals(kj::Promise<int> first, coworkerd::ShutdownSignals& received, kj::UnixEventPort& port) {
-    begin(signalName(co_await first));
+    auto signal = co_await first;
+    begin(signal ? signalName(signal) : "admission-lost");
     emergency(signalName(co_await received.next(port)));
     co_await kj::Promise<void>(kj::NEVER_DONE);
   }
@@ -14381,12 +14412,14 @@ public:
   // (objectStore) Another process holds this node's id: the same drain, ending with exit code 3 (the supervisor
   // restarts it, as a new epoch).
   void identityTaken(std::string reason) {
+    invalidated = true;
     if (!begun) exitCode = 3;
     server.drainStep("identity-taken", "\"reason\":\"" + jsonEscape(cleanReason(reason)) + "\"");
     begin("identity-taken");
   }
 
   void rootFormatChanged(std::string reason) {
+    invalidated = true;
     if (!begun) exitCode = 3;
     server.drainStep("durable-root-changed", "\"reason\":\"" + jsonEscape(reason) + "\"");
     begin("durable-root-changed");
@@ -14395,6 +14428,8 @@ public:
   void begin(std::string trigger) {
     if (begun) return;
     begun = true;
+    armed = server.consumeRestart(trigger) && shards.registeredOwners();
+    if (armed) timeoutMs = std::min(timeoutMs, 30000u);
     if (timeoutMs == 0) {
       // The drain is off: stop serving, revoke the lease and exit.
       auto& r = server.drainRecord();
@@ -14411,7 +14446,12 @@ public:
     runtime.beginShutdown();
     startFulfiller->fulfill();
     tasks.add(announce());
-    shardRelease = releaseShards().fork();
+    // A protected pause must know the outcome of the drain before
+    // deciding which terms can remain unended.
+    if (!armed) shardRelease = releaseShards().fork();
+    else tasks.add(timer.afterDelay((timeoutMs + 10000) * kj::MILLISECONDS).then([this] {
+      emergency("restart-deadline");
+    }));
     tasks.add(sequence());
   }
 
@@ -14472,14 +14512,31 @@ private:
       while (runtime.durableInFlight() > 0 && monotonicTimeMs() < deadline) co_await timer.afterDelay(5 * kj::MILLISECONDS);
       const auto inFlightLeft = runtime.durableInFlight();
       const auto waitedMs = monotonicTimeMs() - startedAt;
-      shards.closeLocalRoutes();
-      auto closed = co_await runtime.closeDurable(deadline);
+      std::string closed;
+      if (armed) closed = server.drainRecord().close;
+      else {
+        shards.closeLocalRoutes();
+        closed = co_await runtime.closeDurable(deadline);
+      }
       const auto closedMs = monotonicTimeMs() - startedAt;
       // Registered publication needs the original LOG epoch and membership
       // lease. The drain deadline bounds both settlement and release.
       auto registered = shards.registeredOwners();
       coworkerd::DurableShards::Released released;
-      if (registered) released = co_await shards.releaseAll(deadline);
+      if (registered) {
+        if (armed) {
+          const auto& view = membership.view();
+          while (view.drainAnnounce != "announced" && !view.identityTaken && !view.selfExpired &&
+              monotonicTimeMs() < deadline) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+          if (view.drainAnnounce == "announced" && !view.heartbeatFailures && !inFlightLeft &&
+              server.drainRecord().outcome != "timeout" && server.usageSettled() && !emergencyBegun && !invalidated &&
+              monotonicTimeMs() < deadline) {
+            released = co_await shards.releaseAll(deadline, true);
+            prepared = released.prepared;
+          }
+        }
+        if (!prepared) released = co_await shards.releaseAll(armed ? deadline + 10000 : deadline);
+      }
       if (!registered) {
         co_await stopLog(deadline);
         released = co_await shards.releaseAll(std::max(deadline, monotonicTimeMs()) + 10000);
@@ -14496,7 +14553,7 @@ private:
   }
 
   kj::Promise<void> stopLog(double deadline) {
-    const bool stopped = co_await durableLog.stop(std::max(deadline, monotonicTimeMs()) + 10000);
+    const bool stopped = co_await durableLog.stop((armed ? deadline : std::max(deadline, monotonicTimeMs())) + 10000);
     KJ_REQUIRE(stopped, "the Durable Object log has not stopped in time");
   }
 
@@ -14543,7 +14600,14 @@ private:
     server.drainStep("drained", "\"outcome\":\"" + r.outcome + "\",\"killedCalls\":" + std::to_string(r.killedCalls) +
         ",\"cutIngress\":" + std::to_string(server.cutIngressCount()) + ",\"inFlight\":" + server.inFlightJson(r.progress));
     // 3. Close every slot's processes; nothing new is started.
-    r.close = co_await runtime.closeAll();
+    if (armed) {
+      bool clean = false;
+      shards.closeLocalRoutes();
+      r.close = co_await runtime.closeAll(deadline, &clean);
+      if (!clean) invalidated = true;
+    } else {
+      r.close = co_await runtime.closeAll();
+    }
     r.processesClosedAtUnixMs = wallTimeMsForTest();
     r.phase = "leaving";
     server.drainStep("closed", "\"close\":" + r.close);
@@ -14552,20 +14616,42 @@ private:
     // 4. The last minute of usage: every process is closed, so each execution's row has been read and
     //    counted; this is the last point at which this node may write to its own prefix, and the only one at
     //    which nothing it counted is lost.
-    r.usage = co_await server.flushUsage();
+    if (armed) {
+      // A stalled usage writer must leave time for ordinary shard release.
+      // flushNow keeps its own operation alive after this waiter times out.
+      auto remaining = std::max(1., deadline - monotonicTimeMs());
+      r.usage = co_await server.flushUsage().exclusiveJoin(
+          timer.afterDelay(int64_t(remaining) * kj::MILLISECONDS).then([this] {
+        invalidated = true;
+        return std::string(R"({"settled":false})");
+      }));
+    } else {
+      r.usage = co_await server.flushUsage();
+    }
     server.drainStep("usage-flushed", "\"usage\":" + r.usage);
+    if (armed) co_await releaseShards();
     // The registered log also serves finish and keeps the registration
     // for outgoing object calls. Retain it until local work has drained.
     if (shards.registeredOwners()) {
       try {
         co_await stopLog(deadline);
       } catch (const kj::Exception& error) {
+        prepared = false;
         // A failed stop must not strand the lease or the drain waiters.
         server.drainStep("log-stop-failed", "\"error\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
       }
     }
-    // 5. Leave: the lease is revoked and the member key disappears at once.
-    co_await membership.stop();
+    // Leave an actual draining heartbeat only after successful settlement.
+    if (prepared && !emergencyBegun && !invalidated && monotonicTimeMs() < deadline + 10000) {
+      try {
+        const auto remaining = std::max(1., deadline + 10000 - monotonicTimeMs());
+        if (co_await timer.timeoutAfter(int64_t(remaining) * kj::MILLISECONDS, membership.stopForRestart()))
+          restartDeadline = deadline + 10000;
+      } catch (const kj::Exception& error) {
+        server.drainStep("restart-fallback", "\"error\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
+      }
+    }
+    if (!restartDeadline) co_await membership.stop();
     r.phase = "closing-ingress";
     r.exitCode = exitCode;
     server.drainStep("revoked", "\"revokeStatus\":\"" + jsonEscape(membership.view().revokeStatus) + "\"");
@@ -14606,7 +14692,10 @@ private:
   coworkerd::DurableLogPort& durableLog;
   coworkerd::AlarmSchedule& alarmSchedule;
   kj::Timer& timer;
-  const uint32_t timeoutMs, announceDelayMs;
+  uint32_t timeoutMs;
+  const uint32_t announceDelayMs;
+  bool armed = false, prepared = false, invalidated = false;
+  double restartDeadline = 0;
   std::function<kj::Promise<void>()> drainConnections;
   std::function<void()> cutForwardedAssets;
   static constexpr uint32_t CONNECTION_GRACE_MS = 100;
@@ -15659,7 +15748,7 @@ public:
   ServerCore* server = nullptr;
 };
 
-int run(Launch launch) {
+int run(Launch launch, coworkerd::RestartExit& restart) {
   KJ_REQUIRE(shutdownSignals != nullptr);
   auto io = kj::setupAsyncIo();
   const auto joinBackgroundValues = kj::defer([]() { coworkerd::backgroundValues.join(); });
@@ -15874,8 +15963,8 @@ int run(Launch launch) {
       if (shuttingDown) return 0;
       admission.emplace(catalog::nodeAdmission(stackDirectory, bucket, local, view.instance,
           *departures, *registration, owns, [&admissionStop]() {
-        if (admissionStop.fulfiller->isWaiting()) admissionStop.fulfiller->fulfill(int(SIGTERM));
-      }));
+        if (admissionStop.fulfiller->isWaiting()) admissionStop.fulfiller->fulfill(int(0));
+      }, coworkerd::data::CachedPosition::boot()));
       membership->installEpochAdmission(admission->membership);
 
       // This format has no legacy hourly totals. The journal still has to
@@ -16392,12 +16481,24 @@ int run(Launch launch) {
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))
       .exclusiveJoin(drain.done().then([&exitCode](int code) { exitCode = code; }))
       .wait(waitScope);
+  restart.deadline = drain.protectedUntil();
   } catch (...) {
     membership->stop().wait(waitScope);
     throw;
   }
   if (deployment) deployment->catalog().drain().wait(waitScope);
   membership->stop().wait(waitScope);
+  if (!exitCode && restart.deadline && registration && admission && usageFence &&
+      !membership->view().identityTaken && !membership->view().selfExpired && registration->settledForExit()) {
+    // Keep all three open file descriptions locked until _exit(). The
+    // caller publishes only after this frame, its event loop, the log
+    // workers and the process pool have all been destroyed.
+    restart.root = registration->duplicateDirectory();
+    restart.identity = admission->keepIdentityLock();
+    restart.usage = usageFence->keepLockForExit();
+    restart.record = coworkerd::StoppedEpoch{usageFence->bucket().clusterId, binding->member().memberId,
+        membership->view().instance, std::stoull(membership->view().epoch)}.bytes(coworkerd::data::CachedPosition::boot());
+  }
   return exitCode;
 }
 
@@ -16652,8 +16753,21 @@ int main(int argc, char** argv) {
     workerdOutput = std::make_unique<coworkerd::WorkerdOutput>((stack / "logs" / "workerd.log").string(), logs);
     coworkerd::ShutdownSignals signals;
     shutdownSignals = &signals;
-    AsyncLogCallback logCallback;
-    return run(std::move(*launch));
+    coworkerd::RestartExit restart;
+    int result;
+    {
+      AsyncLogCallback logCallback;
+      result = run(std::move(*launch), restart);
+    }
+    if (result == 0 && !restart.record.empty() && !durableTestStack) {
+      workerdOutput.reset();
+      logging.reset();
+      if (monotonicTimeMs() < restart.deadline) {
+        restart.publish();
+        _exit(0);
+      }
+    }
+    return result;
   } catch (const kj::Exception& error) {
     std::cerr << "coworkerd failed: " << error.getDescription().cStr() << std::endl;
     return 1;

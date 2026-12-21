@@ -315,7 +315,9 @@ public:
   DrainState drainState(double sinceMonotonicMs, uint32_t periodMs);
   struct Killed { uint32_t calls = 0; size_t contexts = 0; uint32_t processes = 0; };
   Killed killBusy(double sinceMonotonicMs, uint32_t periodMs, const std::string& reason);
-  kj::Promise<std::string> closeAll();
+  // A protected stop also waits for durable storage and needs to know
+  // whether every generation acknowledged its drain and exited cleanly.
+  kj::Promise<std::string> closeAll(double deadline = 0, bool* clean = nullptr);
   Killed killAll(const std::string& reason);
 private:
   void beginExecutionTracking(const std::shared_ptr<ProcessCall>& call, const std::string& definitionHash);

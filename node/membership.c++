@@ -2,6 +2,7 @@
 #include "json.h"
 #include "object-state.h"
 #include "state/keys.h"
+#include "state/node-registration.h"
 #include "tenancy.h"
 #include "support.h"
 
@@ -184,7 +185,7 @@ public:
   void setPeerCapabilities(PeerCapabilities capabilities) override { peerCapabilities = capabilities; }
 
   kj::Promise<void> writeSummary(std::string bytes) override {
-    KJ_REQUIRE(epoch && !state.stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the summary object for",
+    KJ_REQUIRE(epoch && !sealing && !state.stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the summary object for",
         serverId.c_str());
     const auto number = epoch;
     ++writing;
@@ -200,7 +201,7 @@ public:
   }
 
   kj::Promise<void> writeSuspects(std::string bytes) override {
-    KJ_REQUIRE(epoch && !state.stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the suspects object for",
+    KJ_REQUIRE(epoch && !sealing && !state.stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the suspects object for",
         serverId.c_str());
     const auto number = epoch;
     const bool removing = bytes.empty();
@@ -262,6 +263,26 @@ public:
       return loop.exclusiveJoin(listings()).exclusiveJoin(watchExpiry());
     }
     return heartbeats().exclusiveJoin(listings()).exclusiveJoin(watchExpiry());
+  }
+
+  kj::Promise<bool> stopForRestart() override {
+    if (!admission || state.stopping || state.identityTaken || state.selfExpired ||
+        !state.draining || state.drainAnnounce != "announced" || state.heartbeatFailures) co_return false;
+    // Finish older PUTs before sending the final draining heartbeat. A
+    // timed-out heartbeat could still overwrite it, so decline on doubt.
+    sealing = true;
+    while (writing) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+    if (state.heartbeatFailures || neededLoopIsSilent()) co_return false;
+    requireLiveEpoch();
+    co_await writeHeartbeat();
+    requireLiveEpoch();
+    state.stopping = true;
+    nodeLease->close(epoch, "protected process restart");
+    if (membersCallback) membersCallback();
+    state.revokeStatus = "retained draining heartbeat";
+    state.revokedAtUnixMs = nowUnixMs();
+    state.leaseStatus = "stopped";
+    co_return true;
   }
 
   kj::Promise<void> stop() override {
@@ -362,6 +383,7 @@ private:
   bool fatal = false, collisionAllowanceUsed = false;
   // Writes of this epoch's objects in flight (the heartbeats, the suspects object): stop() waits for them.
   uint32_t writing = 0;
+  bool sealing = false;
   // The heartbeats sent and the newest of them that finished: heartbeatConnected follows that one alone.
   uint64_t heartbeatsSent = 0, heartbeatsSettled = 0;
   // The heartbeats' loop from start()'s first heartbeat on, which run() joins; and whether run() began (only then can
@@ -591,6 +613,29 @@ private:
     gatedCandidate.reset();
   }
 
+  kj::Promise<bool> matchesPredecessor(const ListedNode& self, uint64_t date, StoppedEpoch old) {
+    if (old.node != serverId || !old.epoch || old.epoch != self.latest() || !date) co_return false;
+    const auto& entry = self.epochs.at(old.epoch);
+    if (!entry.registered || !entry.draining || !entry.heartbeat || !entry.heartbeatUnixMs ||
+        !entry.pageDateUnixMs || entry.pageDateUnixMs > entry.heartbeatUnixMs +
+            uint64_t(config.ttlSeconds) * 1000 + config.livenessGraceMs) co_return false;
+    // The exception is for exactly one predecessor. An older fresh
+    // heartbeat still requires the normal collision check.
+    for (const auto& [n, e]: self.epochs) {
+      if (n != old.epoch && e.heartbeat && date < e.heartbeatUnixMs + uint64_t(config.ttlSeconds) * 1000)
+        co_return false;
+    }
+    auto registration = co_await bounded(store.get(memberRegistrationKey(serverId, old.epoch)));
+    if (registration.status != 200) co_return false;
+    auto member = state::decodeNodeRegistration(registration.bytes, {serverId, old.instance, old.epoch});
+    if (!member || member->clusterId != old.cluster) co_return false;
+    auto heartbeat = co_await bounded(store.get(memberHeartbeatKey(serverId, old.epoch)));
+    if (heartbeat.status != 200) co_return false;
+    auto record = parseMemberRecord(heartbeat.bytes);
+    co_return record && record->nodeId == serverId && record->epoch == old.epoch &&
+        record->instance == old.instance && record->state == "draining";
+  }
+
   // A new epoch: max + 1 of every epoch this id has, once the id is not in use, created only if absent and read back
   // after createSettleMs -- the read-back decides, so that a store whose create-if-absent does not hold under
   // concurrency still gives an epoch to one process at most.
@@ -633,7 +678,13 @@ private:
         conflict(false, "epoch " + std::to_string(self.latest()) + " of this id was registered by another process");
       }
       auto use = identityUse(self, listing.dateUnixMs, config.ttlSeconds);
-      if (use.inUse) {
+      bool supersede = false;
+      if (starting && !epoch && admission && admission->predecessor) {
+        auto old = std::exchange(admission->predecessor, {});
+        state.restartAdmission = "fallback";
+        if (!replayed) supersede = co_await matchesPredecessor(self, listing.dateUnixMs, *old);
+      }
+      if (use.inUse && !supersede) {
         co_await waitForIdentity(use, starting);
         continue;
       }
@@ -645,6 +696,7 @@ private:
       if (admission) {
         if (!gatedCandidate || gatedCandidate->epoch != next) gatedCandidate = std::move(record);
         co_await activateCandidate(starting, attempt);
+        if (supersede) state.restartAdmission = "superseded";
         co_return;
       }
       auto result = co_await bounded(store.create(key, memberRecordJson(record)));
@@ -1042,12 +1094,12 @@ private:
       co_await timer.atTime(next);
       // After stop(), or once the id is another process's, nothing is written; the promise stays pending (it is joined
       // with the Server's other loops).
-      if (state.stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
+      if (sealing || state.stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
       if (neededLoopIsSilent()) {
         const auto since = monotonicTimeMs();
         noteHeartbeat("withheld", "silentMs", neededLoop.silentMs());
         do co_await timer.afterDelay(EXPIRY_CHECK_MS * kj::MILLISECONDS); while (neededLoopIsSilent());
-        if (state.stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
+        if (sealing || state.stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
         noteHeartbeat("resumed", "withheldMs", monotonicTimeMs() - since);
       }
       // Woken late (a stalled loop): the heartbeat goes out for the latest slot that has come, not for one whose own
@@ -1367,6 +1419,7 @@ std::string MembershipView::json() const {
   if (backend == "objectStore") {
     output << "{\"backend\":" << quote(backend) << ",\"epoch\":" << quote(epoch) << ",\"instance\":" << quote(instance)
            << ",\"interNodeGeneration\":" << interNodeGeneration
+           << ",\"restartAdmission\":" << quote(restartAdmission)
            << ",\"leaseStatus\":" << quote(leaseStatus) << ",\"grantedTtlSeconds\":" << grantedTtlSeconds
            << ",\"storeConnected\":" << (leaseConnected && watchConnected ? "true" : "false")
            << ",\"heartbeatConnected\":" << (leaseConnected ? "true" : "false")

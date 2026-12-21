@@ -158,6 +158,12 @@ Journal::Journal(const std::filesystem::path& directory, state::Bucket bucket, s
 
 Journal::~Journal() noexcept(false) = default;
 
+kj::AutoCloseFd Journal::keepLock() const {
+  int fd;
+  KJ_SYSCALL(fd = ::fcntl(files->lock, F_DUPFD_CLOEXEC, 0));
+  return kj::AutoCloseFd(fd);
+}
+
 bool Journal::provisioned() const { return !files->generation.empty(); }
 
 void Journal::provision(UsageOrigin origin) {
