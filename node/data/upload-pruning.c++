@@ -401,10 +401,15 @@ kj::Promise<void> pruneWideLog(PruningContext s, ListedFile victim, const Covera
     CoverageState carry = boundaries;
     carry.retentionMs = s.retentionMs;
     std::vector<Covered> proofs;
-    try {
-      replay(carry, page);
-      proofs = s.rules.coveredFiles(page, s.term, carry);
-    } catch (const std::length_error&) {
+    bool fits = co_await replay(carry, page);
+    if (fits) {
+      try {
+        proofs = s.rules.coveredFiles(page, s.term, carry);
+      } catch (const std::length_error&) {
+        fits = false;
+      }
+    }
+    if (!fits) {
       if (page.front().file.start == page.front().file.end)
         kj::throwFatalException(storageFailure(kj::Exception::Type::OVERLOADED,
             kj::str("upload evidence exceeds single-position capacity")));

@@ -12,6 +12,7 @@
 #include "data/node-opening.h"
 #include "data/departure-store.h"
 #include "data/lazy-open.h"
+#include "data/upload-scratch.h"
 #include "data/writer-channels.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
@@ -15968,11 +15969,15 @@ int run(Launch launch) {
   if (logPort.enabled()) {
     KJ_REQUIRE(deployment && admission && departure && departure->recovered(),
         "durable storage requires an admitted catalog and recovered directory");
-    // Listing streams spool to anonymous temporary files on the recovery
-    // workers. Leave half the free volume for other users and split the
-    // remaining budget so one tenant cannot consume the entire pool.
-    const auto budget = std::filesystem::space(P_tmpdir).available / 2;
+    const auto budget = coworkerd::data::scratchPoolBytes();
     scratch.emplace(budget, budget / 2);
+    auto objectBytes = std::min<uint64_t>(server.placementConfig().durableLog.objectBytes,
+        uint64_t(UINT32_MAX) * 65536);
+    auto imageBytes = coworkerd::data::imageScratchBytes(512, (objectBytes + 511) / 512);
+    if (budget / 2 < imageBytes) {
+      KJ_LOG(WARNING, "upload scratch per tenant may not fit the largest snapshot or restore, "
+          "larger images will stream directly to multipart uploads", budget / 2, objectBytes, imageBytes);
+    }
     auto finishTimeout = server.placementConfig().durableLog.confirmTimeoutMs * kj::MILLISECONDS;
     durableChannel = coworkerd::data::bindWriterChannels(shards, logPort, alarmSchedule,
         binding->checked(), deployment->catalog(), {*io.lowLevelProvider, *scratch},

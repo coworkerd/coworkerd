@@ -1,82 +1,22 @@
 #include "owner-publication.h"
 #include "owner-files.h"
 #include "support.h"
-
-#include <condition_variable>
-#include <mutex>
-#include <thread>
+#include "upload-workers.h"
 
 namespace coworkerd::data {
-namespace {
 
-// One job per staging permit. Workers receive immutable pins and owned
-// scratch only. Cancellation drops a queued job or lets a running read
-// finish with its permit still held, without touching the LOG owner.
-class SnapshotWorkers {
-public:
-  SnapshotWorkers() {
-    try {
-      for (unsigned i = 0; i < 3; ++i) threads.emplace_back([this] { run(); });
-    } catch (...) {
-      stop();
-      throw;
-    }
-  }
-  ~SnapshotWorkers() { stop(); }
-
-  kj::Promise<void> submit(std::function<void()> work) {
-    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
-    {
-      std::lock_guard guard(lock);
-      queue.emplace_back([work = std::move(work), done = kj::mv(pair.fulfiller)]() mutable {
-        if (!done->isWaiting()) return;
-        auto failure = kj::runCatchingExceptions([&] { work(); });
-        work = {};
-        KJ_IF_SOME(error, failure) {
-          done->reject(kj::mv(error));
-        } else {
-          done->fulfill();
-        }
-      });
-    }
-    changed.notify_one();
-    return kj::mv(pair.promise);
-  }
-
-private:
-  std::mutex lock;
-  std::condition_variable changed;
-  bool stopping = false;
-  std::deque<kj::Function<void()>> queue;
-  std::vector<std::thread> threads;
-
-  void run() {
-    for (;;) {
-      std::unique_lock guard(lock);
-      changed.wait(guard, [&] { return stopping || !queue.empty(); });
-      if (queue.empty()) return;
-      auto job = kj::mv(queue.front());
-      queue.pop_front();
-      guard.unlock();
-      job();
-    }
-  }
-
-  void stop() {
-    {
-      std::lock_guard guard(lock);
-      stopping = true;
-    }
-    changed.notify_all();
-    for (auto& worker: threads) worker.join();
-  }
-};
-
-}  // namespace
+kj::Promise<void> OwnerPublication::packLogs(std::function<void()> work) {
+  // Packing must progress while all compaction slots wait on scratch.
+  static StagingWorkers encoders(2);
+  return encoders.submit(std::move(work));
+}
 
 kj::Promise<void> OwnerPublication::stage(std::function<void()> work) {
-  static SnapshotWorkers workers;
-  return workers.submit(std::move(work));
+  return StagingWorkers::instance().submit(std::move(work));
+}
+
+UploadSource::Dispose OwnerPublication::disposeScratch() const {
+  return [](std::function<void()> work) { StagingWorkers::instance().dispose(std::move(work)); };
 }
 
 PublicationReceipts::PublicationReceipts(const VerifiedHistory& history, Term serving,

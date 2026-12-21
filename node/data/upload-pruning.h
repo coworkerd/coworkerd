@@ -81,7 +81,8 @@ kj::Promise<void> pruneUploads(PruningContext, std::vector<ListedObject> page, C
 // covers and their versions into each scoped query. With null progress
 // only check capacity, without probes or deletes. A logical subrange is
 // never used as an object name.
-using ReplayCovers = std::function<void(CoverageState&, std::span<const ListedFile>)>;
+// False requests a narrower slice. I/O failures reject the entire pass.
+using ReplayCovers = std::function<kj::Promise<bool>(CoverageState&, std::span<const ListedFile>)>;
 kj::Promise<void> pruneWideLog(PruningContext, ListedFile, const CoverageState& boundaries, ReplayCovers);
 
 // The caller serializes opening and deletion, drains admitted work and

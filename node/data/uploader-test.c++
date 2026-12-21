@@ -1,4 +1,5 @@
 #include "uploader.h"
+#include "upload-scratch.h"
 #include "upload-pruning.h"
 #include "object-store.h"
 
@@ -379,6 +380,9 @@ struct History {
 
 struct Codec final: ltx::Codec {
   mutable Files files;
+  bool logFits(const ltx::LogSize& size, uint32_t width, uint64_t limit) const override {
+    return 64 + size.pageCount() * width <= limit;
+  }
   ltx::Format outputFormat() const override { return {91, 17}; }
   ltx::Trailer write(const ltx::Header& h, uint64_t post, const ltx::Pages& pages,
       const ltx::Chunk& chunk) const override {
@@ -536,7 +540,7 @@ struct Store final: UploadStore {
   bool loseDelete = false;
   kj::Promise<void>* holdDelete = nullptr;
   kj::Promise<void>* holdCreate = nullptr;
-  std::function<void(PruningContext, ListedFile, const CoverageState&, const ReplayCovers&)> onWide;
+  std::function<kj::Promise<void>(PruningContext, ListedFile, const CoverageState&, const ReplayCovers&)> onWide;
   std::map<std::string, std::pair<uint64_t, uint64_t>> clocks;
   std::map<std::string, uint64_t> encodedSizes;
   bool interrupted = false;
@@ -821,8 +825,8 @@ struct Fixture {
   Rules rules;
   Sums sums;
   Uploader uploader;
-  explicit Fixture(UploadPolicy p = policy, Term owner = term)
-      : uploader(db, owner, p, store, source, codec, rules, sums) { source.owner = owner; }
+  explicit Fixture(UploadPolicy p = policy, Term owner = term, std::shared_ptr<UploadScratch> pool = {})
+      : uploader(db, owner, p, store, source, codec, rules, sums, std::move(pool)) { source.owner = owner; }
 
   const Image& image(File file) const {
     return codec.files.images.at(store.objects.at(key(FileKey{db, file})));
@@ -987,7 +991,7 @@ void pendingPolicy(kj::WaitScope& wait) {
   successor.firstOpen(logs, f.read());
   f.source.history.add(term, 1, 'c', 2);
   rejects([&] { successor.upload({db, {File::SMALL_LOG, 3, 3, term}}, {}).wait(wait); });
-  KJ_REQUIRE(!next.files.images.empty() && f.store.creates == 2 && f.source.uploadedThrough == 2);
+  KJ_REQUIRE(next.files.images.empty() && f.store.creates == 2 && f.source.uploadedThrough == 2);
 }
 
 void unverifiedConflict(kj::WaitScope& wait) {
@@ -1047,6 +1051,63 @@ void prepare(Fixture& f, kj::WaitScope& wait) {
   f.uploader.upload({db, first}, {}).wait(wait);
   f.uploader.upload({db, second}, {}).wait(wait);
   KJ_REQUIRE(f.source.cache.size() == 2 && f.read().through == 2);
+}
+
+void scratchBudget(kj::WaitScope& wait) {
+  constexpr uint64_t unit = 65536;
+  unsigned writes = 0;
+  auto pool = std::make_shared<UploadScratch>(8 * unit, 4 * unit, [&](auto op, uint64_t) {
+    if (op == UploadScratch::Operation::WRITE) ++writes;
+  });
+  auto overloaded = [&](auto run) {
+    auto failure = kj::runCatchingExceptions(run);
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED && coworkerd::isStorageFailure(error));
+  };
+
+  for (bool image: {true, false}) {
+    Fixture f(policy, term, pool);
+    prepare(f, wait);
+    f.source.cache.clear();
+    auto run = [&] {
+      if (image) f.uploader.upload({db, snapshot}, {}).wait(wait);
+      else f.uploader.upload({db, merged}, {first, second}).wait(wait);
+    };
+    // Saturate just this tenant for the snapshot, the node for the
+    // remote input. No file write or multipart initiation is allowed.
+    writes = 0;
+    pool->acquire(image ? "" : "B", 4 * unit);
+    if (!image) pool->acquire("C", 4 * unit);
+    overloaded(run);
+    KJ_REQUIRE(!writes && !f.store.begins && f.source.publishedFiles.size() == 2 &&
+        f.store.objects.size() == 2 && f.store.reads == unsigned(!image));
+    pool->release(image ? "" : "B", 4 * unit);
+    if (!image) pool->release("C", 4 * unit);
+    run();
+    KJ_REQUIRE(!pool->reserved() && f.store.completes == 1 && f.read().through == 2);
+  }
+
+  Fixture f(policy, term, pool);
+  prepare(f, wait);
+  auto& store = f.store;
+  store.objects[name(snapshot)] = "replacement";
+  store.etag = "\"" + std::string(34000, 'a') + "\"";
+  auto before = store.objects;
+  auto sweep = [&] { f.uploader.sweep().wait(wait); };
+  // Page two crosses a block boundary. The first eight bytes fit,
+  // but the payload would consume a second allocation unit.
+  writes = 0;
+  pool->acquire("", 3 * unit);
+  overloaded(sweep);
+  KJ_REQUIRE(writes == 1 && store.lists == 2 && store.objects == before && pool->reserved() == 3 * unit);
+  pool->release("", 3 * unit);
+  // Both blocks fit this time, but the independent cover file does not.
+  pool->acquire("", 2 * unit);
+  overloaded(sweep);
+  KJ_REQUIRE(store.objects == before && pool->reserved() == 2 * unit);
+  pool->release("", 2 * unit);
+  sweep();
+  KJ_REQUIRE(!pool->reserved() && store.objects.size() == 1 && store.objects.contains(name(snapshot)));
 }
 
 void pendingSmallLog(kj::WaitScope& wait) {
@@ -1245,7 +1306,7 @@ void planningLimit(kj::WaitScope& wait) {
   for (uint64_t i = 1001; i <= end; ++i) store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
   unsigned replays = 0;
   store.onWide = [&](PruningContext ctx, ListedFile victim, const CoverageState& boundaries,
-                     const ReplayCovers& replay) {
+                     const ReplayCovers& replay) -> kj::Promise<void> {
     KJ_REQUIRE(victim.file == wide && boundaries.snapshot && boundaries.snapshot->file == base);
     KJ_REQUIRE(bool(ctx.progress) == (replays == 1) && !attempts);
     ++replays;
@@ -1254,7 +1315,7 @@ void planningLimit(kj::WaitScope& wait) {
       store.objects.erase(name(witness));
       ListedFile slice{{File::SMALL_LOG, pos, pos, term}};
       auto carry = boundaries;
-      replay(carry, {&slice, 1});
+      KJ_REQUIRE(co_await replay(carry, {&slice, 1}));
       const auto& selected = carry.replacements;
       KJ_REQUIRE(selected.size() == 2 && selected[0].file == witness && selected[1].file == base);
       if (ctx.progress) {
@@ -3441,7 +3502,7 @@ kj::Promise<void> pruneWideLog(PruningContext s, ListedFile victim, const Covera
     ReplayCovers replay) {
   auto& store = *static_cast<::Source&>(s.source).backend;
   KJ_REQUIRE(store.onWide != nullptr);
-  store.onWide(s, victim, boundaries, replay);
+  co_await store.onWide(s, victim, boundaries, replay);
   co_return;
 }
 
@@ -3460,6 +3521,7 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  scratchBudget(io.waitScope);
   restoreFirstFile(io.waitScope);
   coveredRetry(io.waitScope);
   coveredFacet(io.waitScope);

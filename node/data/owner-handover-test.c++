@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <fstream>
 #include <map>
 #include <random>
 #include <sys/resource.h>
@@ -31,6 +32,7 @@ struct Bucket final: kj::HttpService {
   unsigned omitOnList = 0;
   std::string noSize, noTag;
   bool delay = false;
+  std::filesystem::path spool;
   unsigned publishAfter = 0, misses = 0, probes = 0;
   std::map<std::string, std::string> pending;
   std::vector<uint64_t> hints;
@@ -79,7 +81,16 @@ struct Bucket final: kj::HttpService {
           id.file.kind == File::SMALL_LOG && !hints.empty() && hints.back() >= id.file.end,
           "repeated upload or missing hint");
       auto& destination = delay ? pending : files;
-      destination.emplace(name, std::string(reinterpret_cast<const char*>(body.begin()), body.size()));
+      if (spool.empty()) {
+        destination.emplace(name, std::string(reinterpret_cast<const char*>(body.begin()), body.size()));
+      } else {
+        auto& path = pending[name];
+        path = (spool / std::to_string(puts)).string();
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(body.begin()), body.size());
+        file.close();
+        KJ_REQUIRE(file.good());
+      }
       if (delay) kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "lost PUT response"));
       response.send(200, "OK", out, uint64_t(0));
       co_return;
@@ -294,7 +305,7 @@ uint64_t peakBytes() {
 }
 
 enum class Case {
-  EARLIER, BOUNDED, PACK, SPLIT, REWRITE, SHRINK, DISTINCT, RETRY, LONGER, PARTIAL, MISMATCH, LAST_SLOT, TWO_SLOTS, NO_ROOM
+  EARLIER, BOUNDED, NOISE, PACK, SPLIT, REWRITE, SHRINK, DISTINCT, RETRY, LONGER, PARTIAL, MISMATCH, LAST_SLOT, TWO_SLOTS, NO_ROOM
 };
 
 void recover(kj::AsyncIoContext& io, Case which) {
@@ -311,11 +322,13 @@ void recover(kj::AsyncIoContext& io, Case which) {
   RecoveryJournal journal(*dir, db, term);
   OwnerFiles records(*dir, db, term, 0);
   journal.registered(space);
-  bool bounded = which == Case::BOUNDED;
+  bool random = which == Case::NOISE;
+  if (random) bucket.spool = temp;
+  bool bounded = which == Case::BOUNDED || random;
   bool twoSlots = which == Case::TWO_SLOTS || which == Case::NO_ROOM;
   const uint64_t base = (which == Case::LAST_SLOT || which == Case::NO_ROOM) ? MAX_PLANNING_RECORDS - 1 :
       (twoSlots ? MAX_PLANNING_RECORDS - 2 : 1);
-  const uint64_t end = base + (bounded ? 16 : which == Case::LAST_SLOT || which == Case::PARTIAL ? 3 :
+  const uint64_t end = base + (random ? 32 : bounded ? 16 : which == Case::LAST_SLOT || which == Case::PARTIAL ? 3 :
       (which == Case::LONGER || which == Case::DISTINCT ? 2 : 4));
   journal.published({db, {File::SMALL_LOG, 1, base, term}});
   std::string initial(512, 'a');
@@ -332,18 +345,20 @@ void recover(kj::AsyncIoContext& io, Case which) {
   std::vector<uint64_t> sums;
   for (uint64_t n = base + 1; n <= end; ++n) {
     if (bounded) {
-      // Sixteen disjoint 2 MiB commits. Compressible pages fit in one
-      // request, but copying the raw winning pages would retain 32 MiB.
+      // Keep 32 MiB disjoint in both cases. Halve the commit and request
+      // widths for noise so the in-process HTTP copies also fit.
+      unsigned pages = random ? 256 : 512;
       std::string frames;
-      frames.reserve(512 * (4096 + 24));
-      for (uint32_t i = 0; i < 512; ++i) {
+      frames.reserve(pages * (4096 + 24));
+      for (uint32_t i = 0; i < pages; ++i) {
         uint32_t number = sums.size() + 1;
         std::string page(4096, char(n));
+        if (random) for (auto& byte: page) byte = char(noise());
         sums.push_back(ltx::pageChecksum(number, page));
         std::string header(24, 0);
         header[2] = char(number >> 8);
         header[3] = char(number);
-        if (i == 511) header.replace(4, 4, header, 0, 4);
+        if (i + 1 == pages) header.replace(4, 4, header, 0, 4);
         frames += header;
         frames += page;
       }
@@ -399,7 +414,8 @@ void recover(kj::AsyncIoContext& io, Case which) {
   auto store = makeUploadStore(objects, "unit");
   // Check the peak before storing any HTTP request body. Scale the
   // 512:384 MiB case by 16 and include the encoder's private page copies.
-  auto ceiling = peakBytes() + (24u << 20);
+  auto baseline = peakBytes();
+  auto ceiling = baseline + (24u << 20);
   bool partial = which == Case::PARTIAL;
   bool loseSave = which == Case::RETRY || which == Case::LONGER || partial;
   std::vector<OwnerCoverage> trims;
@@ -438,6 +454,22 @@ void recover(kj::AsyncIoContext& io, Case which) {
     },
     [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
       ++captures;
+      if (random && captures == 2) {
+        // The HTTP fixture shares the process. Only load its saved PUT
+        // bodies for verification after measuring the entire upload.
+        auto peak = peakBytes();
+        fprintf(stderr, "recovered peak=%llu growth=%llu PUTs=%u\n",
+            static_cast<unsigned long long>(peak), static_cast<unsigned long long>(peak - baseline), bucket.puts);
+        KJ_REQUIRE(bucket.puts == 32 && peak < ceiling, peak, ceiling);
+        for (auto& [name, path]: bucket.pending) {
+          std::ifstream file(path, std::ios::binary);
+          auto& data = bucket.files[name];
+          data.resize(std::filesystem::file_size(path));
+          file.read(data.data(), data.size());
+          KJ_REQUIRE(file.good());
+        }
+        bucket.pending.clear();
+      }
       if (base != 1) co_return fullPlan(bucket, bucket.reads, base);
       if ((which == Case::MISMATCH && captures == 2) || (which == Case::RETRY && captures == 3)) {
         // A self-consistent LTX can still describe another owner image.
@@ -491,7 +523,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
     worker.policy.singleRequestBytes = 1024;
   if (which == Case::LAST_SLOT) worker.policy.singleRequestBytes = 696;
   if (twoSlots) worker.policy.singleRequestBytes = 1100;
-  if (bounded) worker.policy.singleRequestBytes = (68u << 20) / 16;
+  if (bounded) worker.policy.singleRequestBytes = (68u << 20) / (random ? 64 : 16);
   auto run = [&] { worker.recover(stream, saved, frozen).wait(wait); };
   auto blocked = [&] {
     KJ_REQUIRE(kj::runCatchingExceptions(run) != kj::none && records.read(end).has_value() &&
@@ -559,7 +591,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
   KJ_REQUIRE(journal.read().published == end && !records.read(base + 1) && !records.read(end) &&
       budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
   KJ_REQUIRE(borrowed.expired() && exposures == end - base, "repeated exposure during split");
-  auto logs = twoSlots || which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
+  auto logs = random ? 32u : twoSlots || which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
   KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == end - base, "lost upload batching");
   for (auto& [name, bytes]: bucket.files) {
     if (name == key(cut) || name == key(first)) continue;
@@ -878,6 +910,10 @@ void selectedReplay(kj::WaitScope& wait) {
 
 int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
+  if (argc == 2 && std::string_view(argv[1]) == "noise") {
+    recover(io, Case::NOISE);
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "selected-replay") {
     selectedReplay(io.waitScope);
     partnerPrefix(io.waitScope);

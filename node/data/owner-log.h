@@ -389,6 +389,11 @@ public:
   // already uploaded history. Never expose an unregistered facet.
   std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
 
+  // A large periodic batch may be measured on a worker. Weak handles
+  // let a snapshot retire the suffix without pinning the whole backlog.
+  // An empty index selects inline packing for a small range.
+  std::vector<std::weak_ptr<const Commit>> uploadIndex(uint64_t first, uint64_t last) const;
+
   // A timer needs a prefix, not copies of all its WAL frames. The newest
   // admission sets the idle clock, but only contiguous released commits
   // can be packed. A pinned read has the stricter confirmation boundary.

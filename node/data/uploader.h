@@ -20,6 +20,8 @@
 // delay defaults to five minutes. Retention defaults to zero or 7 days for D1.
 namespace coworkerd::data {
 
+class UploadScratch;
+
 struct UploadPolicy {
   uint64_t intervalMs, mergeCount, mergeBytes, snapshotFloorBytes, idleMs, retentionMs;
   uint64_t singleRequestBytes;  // encoded small log, split only between commits
@@ -61,6 +63,9 @@ public:
   // Expose only a contiguous publishable prefix. A facet's records stay
   // unavailable until its exact registration is confirmed.
   virtual void commits(const FileKey&, const std::function<void(const Commit&)>&) = 0;
+  using Index = std::vector<std::weak_ptr<const Commit>>;
+  virtual Index uploadIndex(const FileKey&) { return {}; }
+  virtual kj::Promise<void> packLogs(std::function<void()> work) { return stage(std::move(work)); }
   // Budget pressure evicts local logs before databases. Fetch misses from
   // the bucket. Cache eviction cannot invalidate the unmerged file list.
   virtual std::optional<std::string> localLog(const FileKey&) = 0;
@@ -92,6 +97,10 @@ public:
   // Live owners share staging limits across streams. Offline sources
   // can consume a borrowed page visitor inline.
   virtual std::string_view stagingTenant() const { return {}; }
+  // A cancelled operation may drop the last reference between jobs.
+  // Its close dispatcher must outlive the source and accept no borrowed state.
+  using Dispose = void (*)(std::function<void()>);
+  virtual Dispose disposeScratch() const { return nullptr; }
   virtual kj::Promise<void> stage(std::function<void()> work) {
     work();
     return kj::READY_NOW;
@@ -166,6 +175,7 @@ public:
     std::function<bool()> current;
     std::function<kj::Promise<void>()> confirm;
     Stage stage;
+    std::shared_ptr<UploadScratch> scratch = {};
   };
   kj::Promise<void> publish(FileKey, ltx::Header, uint64_t checksum, ltx::Pages, Access);
   // Before releasing this term, resolve an interrupted multipart attempt.
@@ -191,7 +201,7 @@ private:
 class Uploader {
 public:
   Uploader(Database, Term, UploadPolicy, UploadStore&, UploadSource&, const ltx::Codec&,
-      const ReadRules&, const ltx::Checksums&);
+      const ReadRules&, const ltx::Checksums&, std::shared_ptr<UploadScratch> = {});
   ~Uploader();
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
   // Include late partner files by listing again after a merge or snapshot.

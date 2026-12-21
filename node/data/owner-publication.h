@@ -169,6 +169,7 @@ public:
   }
   std::string_view stagingTenant() const override { return hooks.tenantId; }
   kj::Promise<void> stage(std::function<void()> work) override;
+  Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }
   // An idle reopened facet has no flush to initiate this verification.
   kj::Promise<bool> ensureReady() {
@@ -204,6 +205,13 @@ public:
     KJ_REQUIRE(!db.number && leaseValid(term));
     return hooks.hint(std::move(hint));
   }
+  Index uploadIndex(const FileKey& file) override {
+    const auto& f = file.file;
+    KJ_REQUIRE(f.kind == File::SMALL_LOG && f.start > through && f.end >= f.start &&
+        prefixInBucket(file.database, f.term, f.start - 1), "unreleased owner range");
+    return log.uploadIndex(f.start, f.end);
+  }
+  kj::Promise<void> packLogs(std::function<void()> work) override;
   void commits(const FileKey& file, const std::function<void(const Commit&)>& visit) override {
     auto& f = file.file;
     KJ_REQUIRE(f.kind == File::SMALL_LOG && f.start > through && f.end >= f.start &&
