@@ -2,6 +2,7 @@
 #include "small-logs.h"
 #include "upload-pruning.h"
 #include "upload-scratch.h"
+#include "upload-workers.h"
 
 #include <cstring>
 
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <semaphore>
 #include <set>
 #include <tuple>
 #include <type_traits>
@@ -224,8 +226,13 @@ public:
     if (!held) return;
     auto& p = pool();
     std::lock_guard guard(p.lock);
+    auto entry = p.tenants.find(tenant);
+    if (entry == p.tenants.end() || !entry->second || !p.active) {
+      KJ_LOG(ERROR, "invalid staging permit release");
+      return;
+    }
     --p.active;
-    if (--p.tenants.at(tenant) == 0) p.tenants.erase(tenant);
+    if (--entry->second == 0) p.tenants.erase(entry);
   }
   explicit operator bool() const { return held; }
 };
@@ -251,10 +258,36 @@ public:
         std::fclose(handle);
         permit->space->release(permit->tenant, charged);
       });
-    } else close();
+    } else {
+      KJ_IF_SOME(error, kj::runCatchingExceptions([&] { close(); })) {
+        KJ_LOG(ERROR, "failed to release upload scratch", error);
+      }
+    }
+  }
+
+  using Encode = std::function<void(const ltx::Chunk&)>;
+  Encode stream;
+  uint64_t bound = 0;
+
+  void image(ltx::Header h, Encode encode) {
+    // Only live sources supply immutable pins that outlive the visitor.
+    // A permanently undersized share needs no temporary file. Contention
+    // for a fitting share still refuses the pass before encoding starts.
+    if (permit->dispose && h.version == 3 && !h.flags) {
+      bound = imageScratchBytes(h.pageSize, h.pageCount);
+      if (bound > permit->space->tenantLimit()) {
+        stream = std::move(encode);
+        return;
+      }
+      permit->space->acquire(permit->tenant, bound);
+      charged = bound;
+    }
+    encode([&](std::string_view bytes) { append(bytes); });
+    flush();
   }
 
   void close() {
+    stream = {};
     file.reset();
     if (charged) permit->space->release(permit->tenant, std::exchange(charged, 0));
   }
@@ -382,7 +415,7 @@ public:
   }
 };
 
-void encodeSnapshot(ltx::Header h, uint64_t expected, const ltx::Pages& pages, Staged& output,
+void encodeSnapshot(ltx::Header h, uint64_t expected, const ltx::Pages& pages, const ltx::Chunk& output,
     const ltx::Codec& codec, const ltx::Checksums& checksums) {
   const auto lock = 1 + 0x40000000u / h.pageSize;
   std::vector<uint64_t> sums;
@@ -395,12 +428,57 @@ void encodeSnapshot(ltx::Header h, uint64_t expected, const ltx::Pages& pages, S
       sums.push_back(checksums.pageChecksum(number, bytes));
       sink(number, bytes);
     });
-  }, [&](std::string_view bytes) { output.append(bytes); });
+  }, output);
   if (sums.size() + 1 == lock && h.pageCount == lock) sums.push_back(0);
   KJ_REQUIRE(sums.size() == h.pageCount && checksums.databaseChecksum(h.pageSize, sums) == expected &&
       trailer.postChecksum == expected, "snapshot does not match the chain");
-  output.flush();
 }
+
+// The synchronous LTX encoder and the upload loop alternate ownership
+// of one part. Only the loop talks to the store. The last partial part
+// and completion wait for both the page chain and trailer checks.
+class ImageStream {
+  std::counting_semaphore<2> resume{0};
+  kj::Own<kj::CrossThreadPromiseFulfiller<void>> ready;
+  struct Cancelled {};
+
+public:
+  std::string bytes;
+  bool done = false;
+
+  kj::Promise<void> next() {
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+    ready = kj::mv(pair.fulfiller);
+    resume.release();
+    return kj::mv(pair.promise);
+  }
+  // Wake a paused worker even if the owner disappears during a PUT.
+  void cancel() { resume.release(); }
+
+  void run(const Staged::Encode& encode, size_t partSize) {
+    resume.acquire();
+    if (!ready || !ready->isWaiting()) return;
+    try {
+      encode([&](std::string_view chunk) {
+        while (!chunk.empty()) {
+          if (bytes.empty()) bytes.reserve(partSize);
+          auto n = std::min(partSize - bytes.size(), chunk.size());
+          bytes.append(chunk.substr(0, n));
+          chunk.remove_prefix(n);
+          if (bytes.size() == partSize) {
+            auto signal = kj::mv(ready);
+            signal->fulfill();
+            resume.acquire();
+            if (!ready || !ready->isWaiting()) throw Cancelled{};
+          }
+        }
+      });
+      done = true;
+    } catch (const Cancelled&) {
+      return;
+    }
+  }
+};
 
 // Ordinary compaction and a restore both require the same conditional
 // completion, abort and exact-name resolution after an uncertain PUT.
@@ -445,7 +523,8 @@ struct Multipart {
     // Preserve the upload id across cancellation and failed probes. A new
     // attempt must settle the old one before starting another upload.
     auto name = fileName(file.file);
-    const auto partSize = std::max<uint64_t>(8 * 1024 * 1024, (output.size() + 9999) / 10000);
+    const auto maxBytes = output.stream ? output.bound : output.size();
+    const auto partSize = std::max<uint64_t>(8 * 1024 * 1024, (maxBytes + 9999) / 10000);
     for (unsigned attempt = 0;; ++attempt) {
       // An expiry sweep can finish while this lookup is in flight. Keep
       // the id we saw before it so an older negative cannot justify retry.
@@ -475,13 +554,30 @@ struct Multipart {
       transferring.emplace(file, id);
       KJ_DEFER(transferring.reset());
       std::vector<std::string> tags;
-      for (uint64_t offset = 0; offset < output.size(); offset += partSize) {
-        auto count = std::min(output.size() - offset, partSize);
-        auto bytes = std::make_shared<std::string>();
-        co_await stage([scratch, bytes, offset, count] { *bytes = scratch->read(offset, count); });
+      uint64_t sent = 0;
+      auto send = [&](std::string bytes) -> kj::Promise<void> {
         if (confirm) co_await confirm();
         checkWrite();
-        tags.push_back(co_await store.part(file, id, tags.size() + 1, std::move(*bytes)));
+        sent += bytes.size();
+        tags.push_back(co_await store.part(file, id, tags.size() + 1, std::move(bytes)));
+      };
+      if (output.stream) {
+        auto pipe = std::make_shared<ImageStream>();
+        auto worker = StagingWorkers::instance().submit([pipe, scratch, partSize] {
+          pipe->run(scratch->stream, partSize);
+        }).fork();
+        KJ_DEFER(pipe->cancel());
+        do {
+          co_await pipe->next().exclusiveJoin(worker.addBranch());
+          if (!pipe->bytes.empty()) co_await send(std::exchange(pipe->bytes, {}));
+        } while (!pipe->done);
+      } else {
+        while (sent < output.size()) {
+          auto count = std::min(output.size() - sent, partSize);
+          auto bytes = std::make_shared<std::string>();
+          co_await stage([scratch, bytes, sent, count] { *bytes = scratch->read(sent, count); });
+          co_await send(std::move(*bytes));
+        }
       }
       if (confirm) co_await confirm();
       checkWrite();
@@ -492,7 +588,7 @@ struct Multipart {
         continue;
       }
       settled(name, id);
-      co_return output.size();
+      co_return sent;
     }
   }
 };
@@ -546,14 +642,18 @@ kj::Promise<void> RestoreUploader::publish(FileKey first, ltx::Header h, uint64_
   KJ_DEFER(s.busy = false);
   auto check = [&] { KJ_REQUIRE(access.current(), "restore grant lost"); };
   check();
-  auto permit = std::make_shared<StagingPermit>(access.tenant, nodeUploadScratch());
+  auto permit = std::make_shared<StagingPermit>(access.tenant,
+      access.scratch ? access.scratch : nodeUploadScratch(),
+      [](std::function<void()> work) { StagingWorkers::instance().dispose(std::move(work)); });
   requireCapacity(bool(*permit), "no restore staging slot");
   auto output = std::make_shared<Staged>(permit);
   auto format = s.codec.outputFormat();
   h.version = format.version;
   h.flags = format.flags;
   co_await access.stage([h, checksum, pages = std::move(pages), output, &codec = s.codec, &sums = s.sums] {
-    encodeSnapshot(h, checksum, pages, *output, codec, sums);
+    output->image(h, [h, checksum, pages, &codec, &sums](const ltx::Chunk& emit) {
+      encodeSnapshot(h, checksum, pages, emit, codec, sums);
+    });
   });
   check();
   co_await s.transfer.publish(std::move(first), output, access.current, check,
@@ -598,7 +698,7 @@ struct Uploader::State {
   bool canAppend() const {
     return records(plan) < MAX_PLANNING_RECORDS && postDeleteRecords < MAX_PLANNING_RECORDS;
   }
-  uint64_t lastUpload = source.monotonicMs();
+  uint64_t lastUpload = source.monotonicMs(), retryImageAt = 0;
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
   bool openingSweep = false;
@@ -1448,7 +1548,9 @@ struct Uploader::State {
       // Resolve ownership, history and the key on the event loop. Only
       // immutable pages, the process codecs and scratch cross threads.
       staged = source.stage([h, expected, pages, output, &codec = codec, &checksums = checksums] {
-        encodeSnapshot(h, expected, pages, *output, codec, checksums);
+        output->image(h, [h, expected, pages, &codec, &checksums](const ltx::Chunk& emit) {
+          encodeSnapshot(h, expected, pages, emit, codec, checksums);
+        });
       });
     });
     KJ_REQUIRE(read, "snapshot transaction missing");
@@ -1479,6 +1581,7 @@ struct Uploader::State {
         add(st.mergedBytes, size);
       }
     }
+    if (!pinned && now < retryImageAt) st.selectedLogBytes = 0;
     if (!pinned && deferred && std::max(committed, plan.through) <= deferred->through &&
         st.selectedLogBytes == deferred->logBytes) st.selectedLogBytes = 0;
     return st;
@@ -1594,7 +1697,16 @@ kj::Promise<void> Uploader::State::compact(
       co_return;
     }
     checkWrite();
-    if (!co_await snapshot(file.file, output, mode, pinned)) co_return;
+    try {
+      if (!co_await snapshot(file.file, output, mode, pinned)) co_return;
+      retryImageAt = 0;
+    } catch (const kj::Exception& error) {
+      if (error.getType() == kj::Exception::Type::OVERLOADED && isStorageFailure(error)) {
+        // Leave the next periodic pass available for ordinary merges.
+        retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
+      }
+      throw;
+    }
     checkWrite();
   } else {
     KJ_REQUIRE(file.file.start - 1 <= plan.through, "merge would leave a gap");

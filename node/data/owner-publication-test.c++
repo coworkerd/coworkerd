@@ -1094,7 +1094,9 @@ struct LiveStore final: ConditionalStore {
   Database listed = db;
   uint64_t date = 2000;
   std::string staged;
+  unsigned parts = 0, currentPart = 0;
   std::function<void(FileKey)> onPart;
+  bool stallPart = false;
   std::vector<MultipartCandidate> abandoned;
   std::vector<std::string> aborted;
 
@@ -1129,13 +1131,15 @@ struct LiveStore final: ConditionalStore {
     co_return std::string("active");
   }
   kj::Promise<std::string> part(FileKey file, std::string id, uint32_t n, std::string body) override {
-    expect(n == 1 && id == "active", "unknown part");
+    expect(n == ++currentPart && id == "active", "unknown part");
+    ++parts;
     if (onPart) onPart(file);
-    staged = std::move(body);
+    if (stallPart) co_await kj::Promise<void>(kj::NEVER_DONE);
+    staged += body;
     co_return std::string("etag");
   }
   kj::Promise<void> complete(FileKey file, std::string id, std::vector<std::string> tags) override {
-    expect(id == "active" && tags == std::vector<std::string>{"etag"} &&
+    expect(id == "active" && tags == std::vector<std::string>(std::exchange(currentPart, 0), "etag") &&
         files.emplace(key(file), std::exchange(staged, {})).second, "wrong completed upload");
     co_return;
   }
@@ -1149,6 +1153,10 @@ struct LiveStore final: ConditionalStore {
   }
   kj::Promise<bool> abort(FileKey file, std::string id) override {
     aborted.push_back(id);
+    if (id == "active") {
+      staged.clear();
+      currentPart = 0;
+    }
     co_return true;
   }
 };
@@ -1805,7 +1813,7 @@ struct PausedCodec final: ltx::Codec {
   }
   ltx::Trailer write(const ltx::Header& h, uint64_t sum, const ltx::Pages& pages,
       const ltx::Chunk& output) const override {
-    if (background) KJ_REQUIRE(std::this_thread::get_id() != loop, "encoder ran on owner");
+    if (background) { KJ_REQUIRE(std::this_thread::get_id() != loop, "encoder ran on owner"); }
     bool first = pause;
     return ltx::codec().write(h, sum, pages, [&](std::string_view bytes) {
       output(bytes);
@@ -1847,6 +1855,147 @@ void cyclingWrites(kj::WaitScope& wait) {
   answers.second.fulfiller->fulfill();
   writer.uploadDue(count, Uploader::Trigger::INTERVAL).wait(wait);
   KJ_REQUIRE(answers.sent.size() == count / 3 && codec.candidates == count, codec.candidates);
+}
+
+// A legal image may be much larger than its tenant's fixed share.
+// Both live publication and restore must still complete, with no staging
+// file and no visible object before the last page has been checked.
+void oversizedImage(kj::WaitScope& wait) {
+  constexpr unsigned count = 16384;
+  constexpr uint64_t unit = 65536;
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  auto pool = std::make_shared<UploadScratch>(4 * unit, 2 * unit);
+  auto image = std::make_shared<std::string>();
+  std::mt19937 generator(737);
+  CommitFrames input{1001, 512, {}};
+  for (unsigned n = 1; n <= count; ++n) {
+    std::string frame(24, 0);
+    frame[2] = char(n >> 8);
+    frame[3] = char(n);
+    if (n == count) frame[6] = char(n >> 8);
+    for (unsigned j = 0; j < 128; ++j) {
+      uint32_t word = generator();
+      frame.append(reinterpret_cast<const char*>(&word), sizeof(word));
+    }
+    image->append(frame, 24);
+    input.frames += frame;
+  }
+  ltx::Header h{3, 0, 512, count, 1, 1, 0, 1001};
+  auto loop = std::this_thread::get_id();
+  ltx::Pages pages = [image, loop](const ltx::Page& emit) {
+    KJ_REQUIRE(std::this_thread::get_id() != loop, "image encoded on loop");
+    for (unsigned n = 1; n <= count; ++n)
+      emit(n, std::string_view(*image).substr((n - 1) * 512, 512));
+  };
+  auto hooks = s.disk.hooks();
+  hooks.tenantId = "large";
+  hooks.snapshot = [h, pages](const UploadSource::Visit& visit) { visit(h, pages); };
+  OwnerPublication source(db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks);
+  auto policy = livePolicy;
+  policy.singleRequestBytes = store.limit = 16 << 20;
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums(), pool);
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  auto ticket = std::get<Ticket>(s.owner.reserve(s.disk.recordBytes(input)));
+  auto answer = s.owner.append(std::move(ticket), std::move(input), s.disk.nowMs + 999);
+  auto& point = s.disk.points.at(1);
+  point.image.pageCount = count;
+  s.disk.flushes.back()->fulfill();
+  KJ_REQUIRE(answer.wait(wait) == Confirmation::CONFIRMED);
+  answers.first.fulfiller->fulfill();
+  store.onPart = [&](FileKey file) {
+    KJ_REQUIRE(!pool->reserved() && !store.files.contains(key(file)));
+  };
+  auto tick = [&] { writer.tick(image->size(), 1, 1, Uploader::Trigger::INTERVAL).wait(wait); };
+  tick();
+  FileKey snapshot{db, {File::SNAPSHOT, 1, 1, term}};
+  auto bytes = store.files.at(key(snapshot));
+  KJ_REQUIRE(bytes.size() > 8u << 20 && store.parts == 2 && !pool->reserved());
+  auto meta = ltx::codec().read(bytes.size(), [&](uint64_t at, uint64_t n) {
+    return bytes.substr(at, n);
+  }, [&](uint32_t n, std::string_view page) {
+    KJ_REQUIRE(page == std::string_view(*image).substr((n - 1) * 512, 512));
+  });
+  KJ_REQUIRE(meta.trailer.postChecksum == point.checksum && meta.index.size() == count);
+  tick();
+  KJ_REQUIRE(store.parts == 2 && !pool->reserved());
+
+  RestoreUploader restore(store, ltx::codec(), ltx::checksums());
+  RestoreUploader::Access access{"large", [] { return true; }, [] { return kj::READY_NOW; },
+      [&](auto work) { return source.stage(std::move(work)); }, pool};
+  snapshot.database.number = 0;
+  auto publish = [&](uint64_t checksum) { return restore.publish(snapshot, h, checksum, pages, access); };
+  reject([&] { publish(point.checksum ^ 1).wait(wait); });
+  KJ_REQUIRE(store.parts == 3 && !store.files.contains(key(snapshot)));
+  auto entered = kj::newPromiseAndFulfiller<void>();
+  store.stallPart = true;
+  store.onPart = [&](FileKey) { entered.fulfiller->fulfill(); };
+  {
+    auto interrupted = publish(point.checksum).eagerlyEvaluate(nullptr);
+    entered.promise.wait(wait);
+  }
+  store.stallPart = false;
+  store.onPart = {};
+  KJ_REQUIRE(store.parts == 4 && !store.files.contains(key(snapshot)));
+  publish(point.checksum).wait(wait);
+  KJ_REQUIRE(store.aborted.size() == 2 && store.parts == 6 &&
+      store.files.at(key(snapshot)) == bytes && !pool->reserved());
+}
+
+void imageContention(kj::WaitScope& wait) {
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  constexpr uint64_t unit = 65536;
+  auto pool = std::make_shared<UploadScratch>(8 * unit, 4 * unit);
+  auto hooks = s.disk.hooks();
+  hooks.tenantId = "busy";
+  unsigned pins = 0;
+  std::atomic<unsigned> encodes = 0;
+  hooks.snapshot = [&](const UploadSource::Visit& visit) {
+    auto count = uint32_t(s.disk.points.size());
+    ++pins;
+    visit({3, 0, 512, count, 1, count, 0, 1000 + count}, [count, &encodes](const ltx::Page& emit) {
+      ++encodes;
+      for (unsigned n = 1; n <= count; ++n) emit(n, Stream::payload(n).frames.substr(24));
+    });
+  };
+  OwnerPublication source(db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks);
+  auto policy = livePolicy;
+  policy.snapshotFloorBytes = 1;
+  policy.mergeCount = 2;
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums(), pool);
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  answers.first.fulfiller->fulfill();
+  answers.second.fulfiller->fulfill();
+  auto append = [&](unsigned n) {
+    auto answer = s.append(n);
+    s.disk.flushes.back()->fulfill();
+    KJ_REQUIRE(answer.wait(wait) == Confirmation::CONFIRMED);
+  };
+  auto tick = [&] { writer.tick(0, 0, 0, Uploader::Trigger::INTERVAL).wait(wait); };
+  append(1);
+  writer.upload(one, {}).wait(wait);
+  pool->acquire("busy", 4 * unit);
+  auto failure = kj::runCatchingExceptions(tick);
+  auto& error = KJ_REQUIRE_NONNULL(failure);
+  KJ_REQUIRE(isStorageFailure(error) && error.getType() == kj::Exception::Type::OVERLOADED &&
+      pins == 1 && !encodes.load() && !store.parts);
+  pool->release("busy", 4 * unit);
+  append(2);
+  s.disk.nowMs += policy.intervalMs;
+  tick();
+  KJ_REQUIRE(answers.sent.size() == 2 && pins == 1 && !encodes.load() &&
+      store.files.contains(key(FileKey{db, {File::MERGED_LOG, 1, 2, term}})));
+  s.disk.nowMs += policy.intervalMs;
+  tick();
+  KJ_REQUIRE(pins == 2 && encodes.load() == 1 && !pool->reserved() &&
+      store.files.contains(key(FileKey{db, {File::SNAPSHOT, 1, 2, term}})));
 }
 
 void flushDuringSnapshot(kj::WaitScope& wait) {
@@ -2696,6 +2845,8 @@ int main(int argc, char** argv) {
   clearThenWrite(wait);
   boundedSweeps(wait);
   cyclingWrites(wait);
+  oversizedImage(wait);
+  imageContention(wait);
   flushDuringSnapshot(wait);
   heldScratch(wait, UploadScratch::Operation::WRITE);
   heldScratch(wait, UploadScratch::Operation::READ);

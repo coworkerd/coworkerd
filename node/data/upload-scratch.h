@@ -1,5 +1,6 @@
 #pragma once
 
+#include "commit-publication.h"
 #include "object-store.h"
 
 #include <kj/debug.h>
@@ -18,6 +19,14 @@ inline uint64_t scratchPoolBytes() {
   return bytes;
 }
 
+// Preflight the entire v3 snapshot before touching the pinned pages.
+// At startup, use 512-byte pages for the worst framing overhead.
+inline uint64_t imageScratchBytes(uint32_t pageSize, uint64_t pages) {
+  auto bound = ltxBlockEncoder({3, 0}, UINT64_MAX).bound(pageSize, pages);
+  KJ_REQUIRE(bound.has_value() && *bound <= UINT64_MAX - 65535);
+  return (*bound + 65535) / 65536 * 65536;
+}
+
 class UploadScratch {
 public:
   enum class Operation { WRITE, READ };
@@ -26,6 +35,8 @@ public:
       : before(std::move(before)), limit(bytes), perTenant(perTenant) {
     KJ_REQUIRE(perTenant && perTenant <= bytes / 2);
   }
+
+  uint64_t tenantLimit() const { return perTenant; }
 
   uint64_t reserved() const {
     std::lock_guard guard(lock);
@@ -43,8 +54,11 @@ public:
 
   void release(const std::string& tenant, uint64_t bytes) {
     std::lock_guard guard(lock);
+    auto entry = tenants.find(tenant);
+    KJ_REQUIRE(entry != tenants.end() && bytes <= entry->second && bytes <= used,
+        "invalid upload scratch release");
     used -= bytes;
-    if (!(tenants.at(tenant) -= bytes)) tenants.erase(tenant);
+    if (!(entry->second -= bytes)) tenants.erase(entry);
   }
 
   const BeforeIO before;

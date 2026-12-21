@@ -15971,6 +15971,13 @@ int run(Launch launch) {
         "durable storage requires an admitted catalog and recovered directory");
     const auto budget = coworkerd::data::scratchPoolBytes();
     scratch.emplace(budget, budget / 2);
+    auto objectBytes = std::min<uint64_t>(server.placementConfig().durableLog.objectBytes,
+        uint64_t(UINT32_MAX) * 65536);
+    auto imageBytes = coworkerd::data::imageScratchBytes(512, (objectBytes + 511) / 512);
+    if (budget / 2 < imageBytes) {
+      KJ_LOG(WARNING, "upload scratch per tenant may not fit the largest snapshot or restore, "
+          "larger images will stream directly to multipart uploads", budget / 2, objectBytes, imageBytes);
+    }
     auto finishTimeout = server.placementConfig().durableLog.confirmTimeoutMs * kj::MILLISECONDS;
     durableChannel = coworkerd::data::bindWriterChannels(shards, logPort, alarmSchedule,
         binding->checked(), deployment->catalog(), {*io.lowLevelProvider, *scratch},

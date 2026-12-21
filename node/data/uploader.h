@@ -175,6 +175,7 @@ public:
     std::function<bool()> current;
     std::function<kj::Promise<void>()> confirm;
     Stage stage;
+    std::shared_ptr<UploadScratch> scratch = {};
   };
   kj::Promise<void> publish(FileKey, ltx::Header, uint64_t checksum, ltx::Pages, Access);
   // Before releasing this term, resolve an interrupted multipart attempt.
