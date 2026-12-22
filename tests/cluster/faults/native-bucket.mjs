@@ -18,7 +18,7 @@ import { withObservedBucket } from './observed-bucket.mjs';
 import { oxFirstTerm, oxKeys, oxPosition, oxShardPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
 import { termName } from './ownership-chain.mjs';
-import { checkBroken } from './restart-evidence.mjs';
+import { checkBroken, checkPersistedReads } from './restart-evidence.mjs';
 import { checkBucketRecovery, checkOpening, checkPages, checkWaiting } from './takeover.mjs';
 
 const binaries = process.argv[2];
@@ -158,7 +158,7 @@ try {
         assert.equal(status, 200, 'independent log metadata ' + entry.key);
         const size = Number(headers['content-length']);
         assert.ok(Number.isSafeInteger(size) && size > 0 && headers.etag);
-        files.set(entry.key, { size, etag: headers.etag });
+        files.set(entry.key, { key: entry.key, size, bytes: size, etag: headers.etag, last: BigInt(entry.parsed.last) });
       }
       assert.equal(files.size, 2, 'expected both predecessor logs');
       const directory = await mkdtemp(join(tmpdir(), 'coworkerd-ox-open-'));
@@ -167,9 +167,11 @@ try {
           const bucket = { port: wire.port, name: options.bucket, ...credential, format, clusterId };
           const work = { requestId: suffix, database };
           const open = { case: 'takeover-open', node: 'owner', attempt: 1, term: 2n, instance, position: oxPosition(work) };
+          barriers.observe(barriers.step(open.node, 'term-open', next.key, 1), candidate);
+          const owner = { ...open, caseName: open.case, sequence: barriers.events.at(-1).sequence };
           const pages = new Map();
           await oxOpen(binary('coworkerd-data-ox-open'), barriers, {
-            ...open, ...work, directory, bucket, shards, onListing: page => pages.set(page.pageId, page),
+            ...open, ...work, directory, bucket, shards, persist: true, onListing: page => pages.set(page.pageId, page),
           });
           assert.ok(wire.lists.length && wire.ranges.length, 'cold open did not reach the observed store');
           const events = barriers.events.map(event => {
@@ -197,6 +199,13 @@ try {
             return event;
           });
           checkBucketRecovery(events, open, { prefix, files, cut: { key: cut.key, start: 3n }, through: 2n });
+          const saved = events.find(event => event.action === 'reach' && event.step.operation === 'position-saved');
+          assert.equal(saved?.detail.through, 2n, 'the persisted position must include the old term');
+          const endpoint = files.get(saved.detail.key);
+          assert.equal(saved.detail.etag, endpoint.etag);
+          assert.equal(saved.detail.bytes, endpoint.bytes);
+          checkPersistedReads(events.filter(event => event.sequence <= saved.sequence), owner,
+            open.position, [...files.values()], 0n);
         }, { signal: options.signal }));
         const databaseImage = new DatabaseSync(join(directory, 'opened.sqlite'), { readOnly: true });
         try {

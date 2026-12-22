@@ -12,7 +12,7 @@ namespace coworkerd::data::probe {
 using Disk = ProbeSlot;
 
 inline OpenEvent commitEvent(std::string operation, const Commit& commit, std::string partner = {}) {
-  return {std::move(operation), std::move(partner), {}, commit.payload.unixMs,
+  return {std::move(operation), std::move(partner), {}, static_cast<uint64_t>(commit.payload.unixMs),
       commit.payload.frames.size(), commit.number, commit.preChecksum, commit.postChecksum,
       commit.payload.pageSize};
 }

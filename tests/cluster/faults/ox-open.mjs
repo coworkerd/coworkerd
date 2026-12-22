@@ -51,11 +51,12 @@ async function runWorker(binary, barriers, {
 
 // A replacement process always gets a different attempt.
 export async function oxOpen(binary, barriers, options) {
-  const { node, requestId, database, attempt, instance, write = false, broken = false } = options;
+  const { node, requestId, database, attempt, instance, write = false, broken = false, persist = false } = options;
   const guarded = ['guarded', 'paired', 'orphan'].includes(write);
   assert.ok(write === true || write === false || guarded, 'unknown write mode');
-  assert.ok(!broken || !write, 'broken fixture is a read');
-  const action = broken ? 'broken' : guarded ? write : write ? 'write' : 'open';
+  assert.ok(Number(Boolean(broken)) + Number(Boolean(persist)) + Number(Boolean(write)) <= 1,
+    'choose one first-open fixture');
+  const action = broken ? 'broken' : persist ? 'persist' : guarded ? write : write ? 'write' : 'open';
   const work = { requestId, database };
   const parent = oxPosition(work);
   let served = false, answered = false, cut;
@@ -137,6 +138,12 @@ export async function oxOpen(binary, barriers, options) {
         refused = true;
         barriers.clientResult(barriers.step(node, 'result', parent, attempt), { error: detail.key });
         break;
+      case 'position-saved':
+        assert.ok(persist && answered && !served && detail.key && detail.etag, 'unexpected position save');
+        value.through = BigInt(detail.through);
+        value.etag = detail.etag;
+        value.bytes = Number(detail.size);
+        break;
       case 'admission-before':
       case 'admission-granted':
       case 'admission-live':
@@ -168,7 +175,7 @@ export async function oxOpen(binary, barriers, options) {
       const partner = operation.startsWith('partner-') ? detail.key : undefined;
       const record = { term: BigInt(detail.term), number: BigInt(detail.through),
         before: BigInt(detail.preChecksum), after: BigInt(detail.postChecksum),
-        size: detail.pageSize, time: BigInt(detail.offset), bytes: Number(detail.size) };
+        size: detail.pageSize, time: BigInt.asIntN(64, BigInt(detail.offset)), bytes: Number(detail.size) };
       await options.onCommitObservation?.({ op: operation, partner, record, live: true });
     }
     return { step, value };
