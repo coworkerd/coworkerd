@@ -275,6 +275,7 @@ struct ServerConfig {
   } ingressKeepalive;
   // durableObjects: how the node replicates and stores its objects' data (processes is in processPool).
   DurableLogConfig durableLog;
+  std::string ineffectiveDurableSettings;  // Explicit names only, for the node's startup warning.
   uint64_t durableSocketFrameBytesPerNode = 128ull << 20;
   // The positional test form takes its stack and listen address from the command line.
   std::string stackDirectory, listenAddress;

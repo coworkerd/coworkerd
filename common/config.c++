@@ -247,6 +247,12 @@ ServerConfig ServerConfig::load(const fs::path& path) {
       "COWORKERD_MEMORY_LIMIT_MIB=0 asks for it deliberately)");
   result.processPool.quarantineProcesses = root.getQuarantineProcesses();
   auto durable = root.getDurableObjects();
+  for (auto name : {"recoverTimeoutMs", "segmentBytes", "snapshotBytes", "snapshotIntervalMs",
+                    "snapshotPartBytes", "idleCheckpointMs", "uploadRetryMs", "uploadRetryMaxMs"}) {
+    if (!given({"durableObjects", name})) continue;
+    if (!result.ineffectiveDurableSettings.empty()) result.ineffectiveDurableSettings += ", ";
+    result.ineffectiveDurableSettings += name;
+  }
   result.processPool.durableProcesses = durable.getProcesses();
   result.processPool.durableMaxHomes = durable.getMaxHomes();
   result.durableSocketFrameBytesPerNode = durable.getSocketFrameBytesPerNode();
