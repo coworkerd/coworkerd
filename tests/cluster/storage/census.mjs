@@ -13,11 +13,12 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
   const writes = new Map();
   const pending = new Set();
   let active = firstCase;
-  // Only this isolated project pauses a successful first part. The
+  // Only the two multipart fixtures pause a successful first part. The
   // original S3 request and stored bytes reach the backend unchanged.
-  const interrupt = firstCase === 'publication-interrupt';
+  const slow = firstCase === 'publication-slow-part';
+  const interrupt = firstCase === 'publication-interrupt' || slow;
   const fault = { part: null, lists: 0, agedLists: 0, deletes: 0 };
-  let held;
+  let held, releaseLookup;
   let advance = false;
   const relay = createServer((incoming, outgoing) => {
     const { method, url, headers } = incoming;
@@ -28,12 +29,42 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
       ((method === 'PUT' && !upload) || (method === 'POST' && upload));
     if (interrupt && method === 'DELETE' && path.includes('/objects/')) ++fault.deletes;
     const upstream = request({ ...store, method, headers, path: url }, reply => {
+      // Keep verification of the first publication in flight across the
+      // next WAL receipt. Release it once the second log reaches storage.
+      if (slow && path.includes('/log0-') && (reply.statusCode === 200 || reply.statusCode === 206)) {
+        if (method === 'GET' && !fault.lookup) {
+          fault.lookup = path;
+          reply.on('error', () => outgoing.destroy());
+          const deadline = setTimeout(() => releaseLookup(false), 10000);
+          releaseLookup = overlapped => {
+            clearTimeout(deadline);
+            releaseLookup = undefined;
+            fault.overlapped = overlapped;
+            if (outgoing.destroyed) return reply.resume();
+            outgoing.writeHead(reply.statusCode, reply.headers);
+            reply.pipe(outgoing);
+          };
+          return;
+        }
+        if (method === 'PUT' && path !== fault.lookup) releaseLookup?.(true);
+      }
       if (interrupt && reply.statusCode === 200) {
         const params = new URLSearchParams(query);
         if (!fault.part && method === 'PUT' && path.includes('/snapshot-') &&
             params.get('partNumber') === '1' && upload) {
           fault.part = { key: decodeURIComponent(path.slice('/coworkerd/'.length)),
             id: params.get('uploadId'), bytes: Number(headers['content-length']) };
+          if (slow) {
+            const start = performance.now();
+            reply.on('error', () => outgoing.destroy());
+            const pause = setTimeout(() => {
+              fault.delayMs = performance.now() - start;
+              outgoing.writeHead(reply.statusCode, reply.headers);
+              reply.pipe(outgoing);
+            }, 6500);
+            outgoing.on('close', () => { clearTimeout(pause); reply.resume(); });
+            return;
+          }
           held = outgoing;
           outgoing.on('close', () => { held = undefined; });
           reply.resume();
@@ -76,7 +107,12 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
           let xml = '';
           reply.on('data', chunk => { xml += chunk; });
           reply.on('end', () => {
-            if (xml.includes('</CompleteMultipartUploadResult>')) accepted();
+            if (xml.includes('</CompleteMultipartUploadResult>')) {
+              if (slow && fault.part?.key === decodeURIComponent(path.slice('/coworkerd/'.length))) {
+                fault.completed = new URLSearchParams(query).get('uploadId');
+              }
+              accepted();
+            }
           });
         } else accepted();
       }
@@ -108,6 +144,7 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
       return fault;
     },
     async finish() {
+      releaseLookup?.(false);
       held?.destroy();
       await new Promise(resolve => relay.close(resolve));
       await Promise.all(pending);

@@ -537,6 +537,9 @@ struct ProcessWriters::Reader {
   uint64_t open, pin;
   kj::Timer& timer;
   kj::Duration timeout;
+  kj::TimePoint nextRefresh = timer.now() + timeout / 3;
+  std::optional<kj::ForkedPromise<void>> refreshing = {};
+  kj::Promise<void> heartbeat{nullptr};
 
   ~Reader() noexcept {
     // The visitor is destroyed on LOG, including on timeout or cancellation.
@@ -553,6 +556,26 @@ struct ProcessWriters::Reader {
     }
   }
 
+  // Confirmation, hint writes and multipart replies can each outlast
+  // the child's idle limit. Only a live visitor renews the pin. This
+  // task runs on LOG and is cancelled with the reader, even mid-request.
+  kj::Promise<void> keepAlive() {
+    for (;;) {
+      co_await timer.atTime(nextRefresh);
+      if (timer.now() < nextRefresh) continue;  // A real batch renewed it.
+      auto owner = process.lock();
+      if (!owner || !owner->running || registration.expired()) co_return;
+      if (owner->running->reads.contains(open)) {
+        nextRefresh = timer.now() + timeout / 3;
+        continue;
+      }
+      owner.reset();
+      refreshing.emplace(request(1, 1).ignoreResult().fork());
+      co_await refreshing->addBranch();
+      refreshing.reset();
+    }
+  }
+
   kj::Promise<std::string> request(uint32_t first, uint32_t length) {
     auto owner = process.lock();
     KJ_REQUIRE(bool(owner) && !registration.expired() && owner->attached(route, open) &&
@@ -561,6 +584,7 @@ struct ProcessWriters::Reader {
     auto pair = kj::newPromiseAndFulfiller<std::string>();
     KJ_REQUIRE(channel.reads.emplace(open, Channel::PendingRead{
         pin, first, length, kj::mv(pair.fulfiller)}).second, "concurrent snapshot read");
+    nextRefresh = timer.now() + timeout / 3;
     channel.snapshotRequest(open, pin, first, length);
     return timer.timeoutAfter(timeout, kj::mv(pair.promise));
   }
@@ -589,6 +613,7 @@ kj::Promise<UploadSource::Snapshot> ProcessWriters::pin(
   if (reader->registration.expired() || !attached(reader->route, reader->open))
     co_return UploadSource::Snapshot{};
 
+  if (header.pageCount) reader->heartbeat = reader->keepAlive().eagerlyEvaluate(nullptr);
   auto executor = std::make_shared<kj::Own<const kj::Executor>>(kj::getCurrentThreadExecutor().addRef());
   ltx::Pages pages = [weak = std::weak_ptr(reader), executor, header](const ltx::Page& visit) {
     const uint32_t width = header.pageSize;
@@ -600,7 +625,14 @@ kj::Promise<UploadSource::Snapshot> ProcessWriters::pin(
       auto chunk = (*executor)->executeSync([weak, first = uint32_t(start), length] {
         auto active = weak.lock();
         KJ_REQUIRE(bool(active), "cancelled snapshot");
-        return active->request(first, length);
+        if (!active->refreshing) return active->request(first, length);
+        // The wire permits one outstanding batch per open. Wait only
+        // for an overlapping refresh and do not prolong a cancelled pin.
+        return active->refreshing->addBranch().then([weak, first, length] {
+          auto live = weak.lock();
+          KJ_REQUIRE(bool(live), "cancelled snapshot");
+          return live->request(first, length);
+        });
       });
       std::string_view rest(chunk);
       for (auto end = start + length; start < end; ++start) {

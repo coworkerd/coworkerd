@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { eventually } from '../cluster.mjs';
 import { publicationFixture } from './publication-merges.case.mjs';
 
-const options = {
+export const options = {
   // The first owner's share is at most 8 MiB (one eighth of /tmp).
   // Keep normal space on both cold-open nodes.
   nodeComposeResources: node => node === 'node-1' ? { tmpfs: ['/tmp:size=64m,mode=1777'] } : {},
@@ -11,7 +11,7 @@ const options = {
   }),
 };
 
-async function run(cluster) {
+export async function firstPart(cluster, overlap = false) {
   const { owner, sql, scopes: { d1 }, daemon, list, retained } = await publicationFixture(cluster);
   const probe = async (mode = 'state') => JSON.parse(await cluster.census('snapshot-' + mode));
   const rows = () => sql('SELECT i, hex(substr(bytes, 1, 32)) AS sample FROM ledger ORDER BY i');
@@ -21,8 +21,16 @@ async function run(cluster) {
   await sql('CREATE TABLE ledger AS WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<18) ' +
     'SELECT i, randomblob(524288) AS bytes FROM n');
   await logs(1);
+  if (overlap) await eventually('first log under verification', async () => {
+    assert.ok((await probe()).lookup);
+  });
   await sql('UPDATE ledger SET bytes=randomblob(524288) WHERE i<=8');
   await logs(2);
+  if (overlap) {
+    assert.equal((await probe()).overlapped, true);
+    const trace = await cluster.compose(['logs', '--no-color', owner], { maxBuffer: 16 << 20 });
+    assert.doesNotMatch(trace, /database file job already active|delivery-failed/);
+  }
   const part = await eventually('first multipart part reached the store', async () => {
     const { part } = await probe();
     assert.ok(part);
@@ -31,6 +39,11 @@ async function run(cluster) {
   assert.ok(part.key.startsWith(d1 + 'snapshot-') && part.id);
   assert.equal(part.bytes, 8 << 20);
 
+  return { owner, sql, daemon, list, retained, probe, rows, logs, part };
+}
+
+async function run(cluster) {
+  const { owner, sql, daemon, list, retained, probe, rows, logs, part } = await firstPart(cluster);
   // The relay still holds the acknowledgement of part one. Prove a new
   // WAL commit and its small log can finish before losing this writer.
   await sql('UPDATE ledger SET i=19 WHERE i=18');

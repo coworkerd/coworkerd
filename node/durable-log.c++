@@ -786,6 +786,11 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   // This replay only reads the bucket. Keep the database gate available
   // to RECORD while the worker verifies the inherited files.
   if (job->liveMerge) name = "merge-history:" + name;
+  // Background verification reads the bucket and replaces "position".
+  // It must not occupy the gate needed by the next WAL RECORD, which
+  // replaces "wal-cursor". CachedPosition serializes the final cursor
+  // comparison and rename with RECORD under the same database lock.
+  if (job->publishedCursor) name = "publication-receipt:" + name;
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
