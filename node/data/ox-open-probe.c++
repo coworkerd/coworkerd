@@ -119,7 +119,7 @@ void run(uint32_t shardCount) {
 
   Disk local;
   local.term = epoch;
-  ShardOpenings holder(shard, 1, epoch);
+  ShardOpenings holder(shard, shardCount, epoch);
   TermChecks checks{};
   checks.marker = check;
   checks.active = []() -> kj::Promise<bool> { return true; };
