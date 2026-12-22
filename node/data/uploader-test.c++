@@ -906,6 +906,38 @@ void unavailableSnapshot(kj::WaitScope& wait) {
       "an unavailable snapshot must not consume the merge turn");
 }
 
+void steadyWrites(kj::WaitScope& wait) {
+  constexpr unsigned rounds = 384;
+  for (bool image: {true, false}) {
+    auto p = policy;
+    if (image) p.snapshotFloorBytes = 8 * (64 + pageSize);
+    Fixture f(p);
+    auto& source = f.source;
+    source.liveBytes = pageSize;
+    f.store.pageSizeLimit = rounds;
+    f.store.onCreate = [&](const File& file, const std::string&) {
+      // A confirmed write lands after packing each small log, before its PUT returns.
+      source.history.add(term, 1, char(file.end + 1), 1);
+    };
+    for (unsigned n = 1; n <= rounds; ++n) {
+      source.history.add(term, 1, char(n), 1);
+      auto end = source.history.commits.size();
+      source.now += p.intervalMs;
+      KJ_REQUIRE(f.uploader.due(pageSize, end, source.now));
+      f.uploader.tick(pageSize, end, source.now, Uploader::Trigger::INTERVAL).wait(wait);
+      auto plan = f.read();
+      KJ_REQUIRE(f.store.creates == n && source.history.commits.size() == end + 1);
+      if (image) {
+        KJ_REQUIRE(source.preparations == n / 8 && !source.mergeAttempts &&
+            plan.logs.size() == n % 8 && plan.through == end + (n % 8 == 0), n, plan.logs.size());
+      } else {
+        KJ_REQUIRE(!source.preparations && source.mergeAttempts == n / p.mergeCount &&
+            plan.logs.size() == n / p.mergeCount + n % p.mergeCount && plan.through == end, n, plan.logs.size());
+      }
+    }
+  }
+}
+
 void openingThreshold(kj::WaitScope& wait) {
   Fixture f;
   constexpr auto opening = Uploader::Trigger::COMPACTION_ONLY;
@@ -3306,16 +3338,17 @@ void shrinkDuringListing(kj::WaitScope& wait) {
     if (store.scan == 1) co_await gate.promise;
   };
   f.source.liveBytes = 128 * MiB;
-  auto pass = f.uploader.tick(*f.source.liveBytes, 63, 0);
+  auto pass = f.uploader.tick(*f.source.liveBytes, 63, 0, Uploader::Trigger::INTERVAL);
   KJ_REQUIRE(!pass.poll(wait) && store.scan == 1);
   f.source.liveBytes = 4 * MiB;
   f.source.history.add(term, 1, 'b', 1);
   f.source.now += policy.intervalMs;
   f.uploader.uploadDue(64, Uploader::Trigger::INTERVAL).wait(wait);
   KJ_REQUIRE(f.source.uploadedThrough == 64 && !store.begins);
+  f.source.history.add(term, 1, 'c', 1);
   gate.fulfiller->fulfill();
   pass.wait(wait);
-  File chosen{File::SNAPSHOT, 1, 64, term};
+  File chosen{File::SNAPSHOT, 1, 65, term};
   KJ_REQUIRE(f.source.snapshots == 1 && store.begins == 1 && store.objects.contains(name(chosen)),
       "stale size selected a merge after LIST");
 }
@@ -3330,12 +3363,15 @@ void scheduledSnapshot(kj::WaitScope& wait) {
   KJ_REQUIRE(!stale.store.begins && stale.source.uploadedThrough == 1);
   for (bool failHint : {false, true}) {
     Fixture f(p);
+    f.uploader.firstOpen({}, {});
+    f.source.liveBytes = pageSize;
+    f.store.onBegin = [&] { KJ_REQUIRE(!f.store.lists, "sweep preceded a due snapshot"); };
     auto& h = f.source.history;
     h.add(term, 1, 'a', 1);
     f.source.now = p.intervalMs;
     auto gate = kj::newPromiseAndFulfiller<void>();
     f.store.holdReply = &gate.promise;
-    auto ticking = f.uploader.tick(pageSize, 1, 0).eagerlyEvaluate(nullptr);
+    auto ticking = f.uploader.tick(pageSize, 1, 0, Uploader::Trigger::INTERVAL).eagerlyEvaluate(nullptr);
     KJ_REQUIRE(!ticking.poll(wait) && f.store.creates == 1 && !f.source.snapshots);
     h.add(term, 1, 'b', 1);
     h.commits.back().payload.alarmDueUnixMs = 27;
@@ -3739,6 +3775,7 @@ int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
   boundedMerges(io.waitScope);
+  steadyWrites(io.waitScope);
   unavailableSnapshot(io.waitScope);
   openingThreshold(io.waitScope);
   brokenSnapshotOnEveryWake(io.waitScope);
