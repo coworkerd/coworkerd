@@ -433,6 +433,7 @@ struct Source final: UploadSource {
   std::map<std::string, std::string> cache;
   std::vector<File> publishedFiles;
   unsigned snapshots = 0, preparations = 0;
+  bool unavailable = false;
   kj::Promise<void>* pin = nullptr;
   kj::Promise<void>* replay = nullptr;
   unsigned mergeAttempts = 0;
@@ -444,6 +445,7 @@ struct Source final: UploadSource {
   kj::Promise<Snapshot> prepareSnapshot(const Database& database, uint64_t minimum) override {
     ++preparations;
     if (pin) co_await *std::exchange(pin, nullptr);
+    if (unavailable) co_return Snapshot{};
     co_return co_await UploadSource::prepareSnapshot(database, minimum);
   }
   uint64_t snapshotPre = 0;
@@ -886,6 +888,22 @@ void boundedMerges(kj::WaitScope& wait) {
   f.uploader.tick(256 * MiB, 6, 0).wait(wait);
   const std::vector<File> expected{merged, {File::MERGED_LOG, 3, 4, term}, {File::MERGED_LOG, 5, 6, term}};
   KJ_REQUIRE(f.store.begins == 3 && f.read().logs == expected);
+}
+
+void unavailableSnapshot(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  p.snapshotFloorBytes = 1;
+  Fixture f(p);
+  for (auto file: {first, second}) {
+    f.source.history.add(term, 1, char(file.end), 1);
+    f.uploader.upload({db, file}, {}).wait(wait);
+  }
+  f.source.unavailable = true;
+  f.uploader.tick(1, 2, 0, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(f.source.preparations == 1 && f.source.mergeAttempts == 1 &&
+      f.store.objects.contains(name(merged)) && !f.store.objects.contains(name(snapshot)),
+      "an unavailable snapshot must not consume the merge turn");
 }
 
 void deferredMerge(kj::WaitScope& wait) {
@@ -3634,6 +3652,7 @@ int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
   boundedMerges(io.waitScope);
+  unavailableSnapshot(io.waitScope);
   deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
   restoreFirstFile(io.waitScope);

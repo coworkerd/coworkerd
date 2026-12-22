@@ -77,17 +77,29 @@ private:
 
   kj::Promise<void> run(kj::Timer& timer) {
     auto interval = int64_t(policy.intervalMs) * kj::MILLISECONDS;
+    auto next = timer.now() + interval;
+    // A short-lived SQLite open can close before its first upload tick.
+    // Use only the verified opening index and keep that tick's deadline.
+    auto state = source.publication();
+    if (interval > kj::SECONDS &&
+        writer.due(state.databaseBytes, state.released, state.lastWriteMs, Uploader::Trigger::COMPACTION_ONLY)) {
+      co_await timer.afterDelay(kj::SECONDS);
+      if (!stopped && !explicitDone && timer.now() < next) jobs.add(pass(Pass::COMPACTION_ONLY));
+    }
     while (!stopped) {
-      co_await timer.afterDelay(interval);
+      if (timer.now() < next) co_await timer.atTime(next);
+      next = timer.now() + interval;
       if (stopped || explicitDone || uploading) continue;
       if (jobs.isEmpty()) waiting.reset();
       // While a snapshot, listing or expiry is waiting on I/O the
       // uploader still allows one small PUT. Never queue missed ticks.
-      jobs.add(pass(maintaining));
+      jobs.add(pass(maintaining ? Pass::SMALL_ONLY : Pass::REGULAR));
     }
   }
 
-  kj::Promise<void> pass(bool smallOnly) {
+  enum class Pass { REGULAR, SMALL_ONLY, COMPACTION_ONLY };
+  kj::Promise<void> pass(Pass mode) {
+    const bool smallOnly = mode == Pass::SMALL_ONLY;
     auto& busy = smallOnly ? uploading : maintaining;
     busy = true;
     KJ_DEFER(busy = false);
@@ -96,26 +108,27 @@ private:
     if (stopped) co_return;
     if (!co_await source.ensureReady() || stopped) co_return;
     auto state = source.publication();
-    bool cleanup = !smallOnly &&
+    bool cleanup = mode == Pass::REGULAR &&
         started - std::min(started, cleaned) >= std::max(policy.intervalMs, policy.idleMs);
     // Charge the attempt even if a listing fails. Ordinary upload ticks
     // must not become full cleanup retries until the next idle interval.
     if (cleanup) cleaned = started;
-    if (!cleanup && !writer.due(state.databaseBytes, state.released, state.lastWriteMs)) {
-      if (!smallOnly) co_await source.reconcileAlarms();
+    auto trigger = mode == Pass::COMPACTION_ONLY ? Uploader::Trigger::COMPACTION_ONLY :
+        cleanup ? Uploader::Trigger::CLEANUP : Uploader::Trigger::INTERVAL;
+    if (!cleanup && !writer.due(state.databaseBytes, state.released, state.lastWriteMs, trigger)) {
+      if (mode == Pass::REGULAR) co_await source.reconcileAlarms();
       co_return;
     }
     KJ_REQUIRE(co_await source.current(), "superseded owner before maintenance");
     if (stopped || !source.ready()) co_return;
     state = source.publication();
-    auto trigger = cleanup ? Uploader::Trigger::CLEANUP : Uploader::Trigger::INTERVAL;
     if (smallOnly) {
       co_await writer.uploadDue(state.released, trigger);
     } else {
       co_await writer.tick(state.databaseBytes, state.released, state.lastWriteMs, trigger);
     }
     co_await source.saveCoverage();
-    if (!smallOnly && !stopped) co_await source.reconcileAlarms();
+    if (mode == Pass::REGULAR && !stopped) co_await source.reconcileAlarms();
     if (!cleanup || stopped || !source.ready()) co_return;
 
     // Revisit aged replacements and late partner objects even on an
