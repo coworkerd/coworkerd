@@ -43,8 +43,8 @@ node tests/cluster/run.mjs --help
 
 ### First deployment on a fresh bucket
 
-Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
-This named-only case uses one fresh project, the packaged init command and one node. It creates
+The CI suite runs `first-smoke` in a fresh project with the packaged init command and one node.
+Run it by name with `node tests/cluster/run.mjs "$kernel" first-smoke`. It creates
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
 Both clients run inside the private relay. Compose passes the archive and credential through
 the upload process environment. Upload, trial, ingress and storage share one event clock.
@@ -351,9 +351,10 @@ To measure the transport cost of 10,000 idle, open HTTP requests across two exec
 node tests/cluster/run.mjs "$kernel" live-request-lease-capacity
 ```
 
-Run the capacity case explicitly on a Linux Docker host that can sustain 5,000 concurrent invocations on each
-execution node. It verifies both the forwarded and executing counts, then compares peer RPC messages per second
-and Linux main-thread CPU for each node before and during the held requests.
+The Linux CI shards also run the capacity case. A named run needs a Linux Docker host that can sustain 5,000
+concurrent invocations on each execution node. The case verifies both the forwarded and executing counts, then
+compares peer RPC messages per second and Linux main-thread CPU before and during the held requests. Both sample
+windows start after request setup traffic settles.
 
 ### Expected failures with threaded durable storage
 

@@ -184,7 +184,7 @@ function defaultSuites() {
       placements: [{ workerId: placementStreamWorker, nodeId: 'node-3' }],
     },
   };
-  return [
+  const suites = [
     // The generation check stops and restarts a member under short membership timeouts.
     { selected: [['membership-generation', membershipGeneration]], options: {
       membership: { ttlSeconds: 8, heartbeatIntervalMs: 1000, livenessGraceMs: 3500,
@@ -456,7 +456,7 @@ function defaultSuites() {
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       } },
     // Cases that hold peer acknowledgements need a fresh project because the gate affects every node.
-    ...Object.entries(durableGatedCases).flatMap(([name, { test, weight, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
+    ...Object.entries(durableGatedCases).map(([name, { test, weight, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
       publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode, holdPeerAcks = true }]) => {
       const options = {
@@ -464,9 +464,7 @@ function defaultSuites() {
         controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
         publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode,
       };
-      const suite = { selected: [[name, test]], weight, options };
-      if (name !== 'durable-drain-traffic') return [suite];
-      return [suite, { selected: [['durable-drain-traffic-50ms', cluster => test(cluster, 50)]], weight, options }];
+      return { selected: [[name, test]], weight, options };
     }),
     ...Object.entries(placementCases).map(([name, { test, cpuPermilleOnThird, placements, fourNodes }]) => ({
       selected: [[name, test]],
@@ -851,6 +849,10 @@ function defaultSuites() {
       }),
     } },
   ];
+  const drain = suites.find(({ selected }) => selected[0][0] === 'durable-drain-traffic');
+  const [[, runDrain]] = drain.selected;
+  suites.push({ ...drain, selected: [['durable-drain-traffic-50ms', cluster => runDrain(cluster, 50)]] });
+  return suites;
 }
 
 export async function main(args, executeSuite = runSuite) {

@@ -90,7 +90,7 @@ export async function outboundWorkerMeasure(cluster) {
     return {elapsedMs: performance.now() - started, latenciesMs, failures, statuses};
   };
   const report = {protocol: {widths: [1, 8], order: ['direct', 'policy', 'policy', 'direct'],
-    warmMs: 1500, timedMs: 5000, responseBytes: body.length,
+    serialPrimingRequests: 1, warmMs: 1500, timedMs: 5000, responseBytes: body.length,
     cpuScope: 'node cgroup including child runtimes; fixture origin, client and control plane excluded',
     cpuBoundary: 'cgroup snapshots surround the timed client calls, including snapshot execution overhead',
     counting: 'requests started before deadline, all responses drained; elapsed includes final responses',
@@ -106,7 +106,17 @@ export async function outboundWorkerMeasure(cluster) {
         const row = {width, mode, revision, before: await identity(), tcpBefore: await nodeTcp()};
         report.windows.push(row);
         await save();
+        // A policy revision fences the previous shared execution route.
+        // Establish the new route with one checked request before driving
+        // the concurrent warm-up and measuring the steady traffic.
+        const primeOrigin = await received();
+        row.prime = {response: await request(cluster.urls[node], url, {timeout: 10_000})};
         const warmOrigin = await received();
+        row.prime.originDelta = warmOrigin - primeOrigin;
+        await save();
+        assert.equal(row.prime.response.status, 200);
+        assert.equal(row.prime.response.text, body);
+        assert.equal(row.prime.originDelta, 1);
         row.warm = await sample(width, report.protocol.warmMs);
         row.warm.originDelta = await received() - warmOrigin;
         await save();
