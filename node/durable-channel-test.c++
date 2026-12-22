@@ -789,6 +789,24 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
         std::filesystem::file_size(cache / "cache.json") + 8192);
 
+    // A fault before or after the walk must not hide new bytes from FULL.
+    for (int failAt: {1, 2}) {
+      std::ofstream(cache / "test.sqlite", std::ios::app) << "test";
+      duringLog(port, [failAt](DurableLog& log) -> kj::Promise<void> {
+        auto original = std::move(log.hooks.idleImages);
+        KJ_DEFER(log.hooks.idleImages = std::move(original));
+        int calls = 0;
+        log.hooks.idleImages = [&] {
+          KJ_REQUIRE(++calls != failAt, "simulated cache inventory failure");
+          return data::CacheInventory{{"do/test.sqlite", {"test", 1, 1, 0}}};
+        };
+        co_await log.sampleDiskUsage();
+        KJ_REQUIRE(calls == failAt && log.reportedImages.empty());
+      }).wait(io.waitScope);
+      KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
+          std::filesystem::file_size(cache / "cache.json") + 8192 + 4 * failAt);
+    }
+
     KJ_REQUIRE(!running.poll(io.waitScope));
     onLog(port, [](DurableLog& log) {
       log.setNodeEpochHook([](uint64_t) { KJ_FAIL_REQUIRE("epoch installation failed"); });

@@ -40,6 +40,7 @@ public:
     co_await idle();
   }
 
+  bool busy() const { return maintaining || uploading || explicitDone.has_value(); }
   bool settled() { return stopped && !explicitDone && jobs.isEmpty(); }
   bool active(const MultipartCandidate& candidate) const { return writer.active(candidate); }
 

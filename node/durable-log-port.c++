@@ -129,6 +129,7 @@ kj::Promise<void> LogSide::countTurns() {
 
 DurableLog::Hooks LogSide::asking() {
   DurableLog::Hooks hooks;
+  hooks.idleImages = [this] { return writers ? writers->idleImages() : data::CacheInventory{}; };
   hooks.cutWriterForTest = [this](const std::string& channel) {
     return writers ? writers->cutForTest(channel) : std::nullopt;
   };

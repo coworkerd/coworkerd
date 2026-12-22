@@ -326,6 +326,7 @@ public:
   OwnerLog(Database, TermRecord, RecoveredDatabase, ltx::Sidecar, PendingLimits, OwnerIO&,
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
+  uint64_t monotonicMs() const;
   Pending pending() const;
   // Numbered commits beyond the confirmed prefix, without unused admission
   // tickets. A client timeout does not release the underlying charge.
