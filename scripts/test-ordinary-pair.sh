@@ -2,13 +2,6 @@
 # Check stateless admission, owner handoff and rotation in the selected product checkout.
 set -euo pipefail
 
-cases=(websocket-admission-accounting stateless-placement-receipt stateless-owner-handoff
-  stateless-thread-rotation stateless-cold-wait stateless-cold-cancel outbound-worker-cold-cancel)
-if [[ ${1-} == --list ]]; then
-  printf '%s\n' "${cases[@]}"
-  exit 0
-fi
-
 # This file was introduced with the stateless owner handoff fixture. Keep the
 # skip for older product checkouts until the product pin includes the test child.
 if [[ ! -f tests/cluster/stateless-placement-receipt.mjs ]]; then
@@ -26,6 +19,7 @@ fi
 export COWORKERD_CLUSTER_ORDINARY_TEST_BINARY="$test_binary"
 # The receipt fixture injects named refusals and withholds receipts in the
 # test child to exercise peer rerouting and timeout without stopping services.
-for test_case in "${cases[@]}"; do
+for test_case in websocket-admission-accounting stateless-placement-receipt stateless-owner-handoff \
+    stateless-thread-rotation stateless-cold-wait stateless-cold-cancel outbound-worker-cold-cancel; do
   node tests/cluster/run.mjs "$kernel" "$test_case"
 done

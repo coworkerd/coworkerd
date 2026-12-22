@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const require = createRequire(new URL('../cli/package.json', import.meta.url));
@@ -89,7 +90,21 @@ for (const line of reachableCommands) {
   }
 }
 if (shellScripts.has(ordinaryPair)) {
-  for (const name of list('bash', ordinaryPair, '--list')) named.add(name);
+  // Run the selector with an isolated PATH. The recording Node command
+  // cannot start the cluster, and only the selector's actual calls count.
+  const path = mkdtempSync(join(tmpdir(), 'cluster-coverage-'));
+  try {
+    const record = join(path, 'cases');
+    writeFileSync(record, '');
+    writeFileSync(join(path, 'node'), '#!/bin/bash\n' +
+      '[[ $# == 3 && $1 == tests/cluster/run.mjs && $2 == coverage-kernel ]] || exit 1\n' +
+      'printf "%s\\n" "$3" >> "$COWORKERD_LINT_CASE_RECORD"\n', { mode: 0o700 });
+    execFileSync('/bin/bash', [ordinaryPair, 'coverage-kernel', process.execPath],
+      { cwd: root, env: { PATH: path, COWORKERD_LINT_CASE_RECORD: record }, timeout: 5000 });
+    for (const name of readFileSync(record, 'utf8').split('\n').filter(Boolean)) named.add(name);
+  } finally {
+    rmSync(path, { recursive: true });
+  }
 }
 
 const defaults = list(process.execPath, runner, '--list');
