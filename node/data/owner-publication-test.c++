@@ -988,8 +988,17 @@ void released(kj::WaitScope& wait) {
   s.disk.registration.reset();
   reject([&] { read(one); });
   s.disk.registration = LiveFacet{db, term, binding};
+  bool retry = false;
+  s.source.persistWith([&](const FileKey&, uint64_t) -> kj::Promise<void> {
+    KJ_REQUIRE(std::exchange(retry, true), "coverage sync failed");
+    co_return;
+  });
   s.source.published(one);
   s.source.published(one);
+  reject([&] { s.source.saveCoverage().wait(wait); });
+  expect(!s.source.settledAt(1), "failed coverage sync offered for eviction");
+  s.source.saveCoverage().wait(wait);
+  expect(s.source.settledAt(1) && !s.source.settledAt(2), "wrong synced prefix");
   expect(s.source.chainPageSize(db, 1) == 512 &&
       s.source.chainChecksum(db, 1) == s.disk.points.at(1).checksum &&
       s.owner.unuploaded(0, 2).size() == 1, "lost metadata after retiring the first record");
@@ -1002,7 +1011,10 @@ void released(kj::WaitScope& wait) {
   expect(!s.owner.drained(), "late receipt crossed the lease");
   // The completed listing supplies the exact second file after a lost PUT.
   s.source.published(two);
-  expect(s.owner.drained() && s.source.prefixInBucket(db, term, 2), "listing did not release owner debt");
+  expect(!s.source.settledAt(2), "pending sync offered for eviction");
+  s.source.saveCoverage().wait(wait);
+  expect(s.owner.drained() && s.source.settledAt(2) && !s.source.settledAt(1),
+      "listing did not release owner debt");
 }
 
 void listedSnapshot(kj::WaitScope& wait) {
@@ -1307,7 +1319,7 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
         "credit returned before directory sync");
     sync.fulfiller->reject(KJ_EXCEPTION(FAILED, "coverage sync failed"));
     wait.poll();
-    expect(errors == 1 && !room(1), "failed sync released credit");
+    expect(!stream.cacheReady() && errors == 1 && !room(1), "failed sync released credit or cache");
     advance(30);
     expect(saves == 2 && errors == 1 && replies.sent == std::vector{one} &&
         room(bytes) && !room(bytes + 1), "coverage retry lost credit or repeated PUT");
@@ -1325,7 +1337,9 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
     expect(!errors && saves == 3 && replies.sent == std::vector{one, two, third},
         "lost off-cycle publication boundary");
   }
-  expect(stream.cacheReady(), "settled publication missing from cache preview");
+  // This fixture appends directly to OwnerLog, bypassing the writer's
+  // size history. Even a completed upload cannot prove a different tip.
+  expect(!stream.cacheReady(), "mismatched owner and image offered for eviction");
   stream.stop();
   expect(!stream.cacheReady(), "stopped writer still offered for eviction");
   task.join().wait(wait);

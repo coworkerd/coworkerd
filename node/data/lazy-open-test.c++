@@ -1024,15 +1024,16 @@ void evictionPreview() {
   sample.observe("do/link.sqlite-wal", 0, false);
   inventory.erase("do/open.sqlite");
   ++inventory.at("do/changed.sqlite").term;
-  auto preview = [&](uint64_t now, uint64_t used) {
+  auto preview = [&](uint64_t now, uint64_t used, uint64_t limit = 100) {
     std::string result;
-    sample.preview(inventory, now, used, 100, [&](const auto& path, const IdleImage& image,
+    sample.preview(inventory, now, used, limit, [&](const auto& path, const IdleImage& image,
         uint64_t age, uint64_t bytes, const char* why) {
       expect(inventory.at(path) == image && age == now - image.sinceMs, "wrong eviction identity");
       result += image.database + ":" + why + ":" + std::to_string(bytes) + " ";
     });
     return result;
   };
+  expect(preview(101, 100, 0).empty(), "disabled pressure limit");
   expect(preview(300089, 99).empty(), "early expiry");
   expect(preview(300090, 99) == "older:idle:19 ", "idle boundary");
   expect(preview(101, 100) == "older:pressure:19 ", "FULL includes equality");

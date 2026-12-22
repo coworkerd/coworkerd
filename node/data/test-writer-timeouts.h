@@ -260,6 +260,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(!running.poll(wait) && !channel.available(a.route) && channel.attached(b.route, b.id));
       auto wrong = a.route;
       wrong.storageId = b.route.storageId;
+      KJ_REQUIRE(!channel.idleSinceMs(wrong) && channel.idleSinceMs(a.route).has_value() &&
+          !channel.idleSinceMs(b.route) && channel.attached(b.route, b.id));
       KJ_REQUIRE(!channel.detachClosed(wrong) && channel.detachClosed(a.route) &&
           !channel.detachClosed(a.route) && channel.attached(b.route, b.id));
 
@@ -271,7 +273,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       b.id = 23;
       auto body = text(r.objectName) + text(r.storageId) + le(0, 8) + text("");
       action(b, 1, text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(0, 8) + text(""));
-      KJ_REQUIRE(!channel.attached(r, prior) && !channel.attached(r, b.id));
+      KJ_REQUIRE(!channel.idleSinceMs(r) && !channel.attached(r, prior) && !channel.attached(r, b.id));
       action(b, 3, {});
       send(le(3, 1) + le(b.id, 8) + text(r.objectName + "/0") + body + std::string(44, 0));
       read(le(7, 1) + le(b.id, 8) + le(0, 1));

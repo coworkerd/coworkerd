@@ -79,7 +79,7 @@ public:
   bool cacheReady() const {
     const auto& last = history.current();
     return !stopped && !publishing && !maintenance.busy() && !history.writesPending() &&
-        !log.pending().count && source.prefixInBucket(last.database, last.term, last.through);
+        !log.pending().count && log.publication().released == last.through && source.settledAt(last.through);
   }
   bool accepting() const { return !stopped; }
   uint64_t checksumAt(uint64_t through) const { return registered.checksumAt(through); }

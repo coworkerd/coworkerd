@@ -61,7 +61,7 @@ struct CacheSample {
     for (auto entry: eligible) {
       auto& [path, sample] = *entry;
       auto age = now - sample.image.sinceMs;
-      if (age < idleMs && used < limit) break;
+      if (age < idleMs && (!limit || used < limit)) break;
       report(path, sample.image, age, sample.bytes, age >= idleMs ? "idle" : "pressure");
       used -= std::min(used, sample.bytes);
     }
