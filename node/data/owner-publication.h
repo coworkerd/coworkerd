@@ -110,6 +110,7 @@ struct PublicationHooks {
   UploadCleanup cleanup = {};
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
   std::function<kj::Promise<void>(uint64_t)> reconcile = {};
+  std::function<void(SmallLogWarning)> warnSmallLogs = {};
 };
 
 // A current, verified owner has fenced earlier terms. In the same term
@@ -188,6 +189,9 @@ public:
     written = state.lastWriteMs;
   }
   std::string_view stagingTenant() const override { return hooks.tenantId; }
+  void warnSmallLogs(SmallLogWarning warning) override {
+    if (hooks.warnSmallLogs) hooks.warnSmallLogs(warning);
+  }
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }

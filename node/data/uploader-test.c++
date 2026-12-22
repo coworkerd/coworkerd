@@ -432,6 +432,8 @@ struct Source final: UploadSource {
   std::vector<std::string> events;
   std::map<std::string, std::string> cache;
   std::vector<File> publishedFiles;
+  std::vector<SmallLogWarning> warnings;
+  void warnSmallLogs(SmallLogWarning warning) override { warnings.push_back(warning); }
   unsigned snapshots = 0, preparations = 0;
   bool unavailable = false;
   kj::Promise<void>* pin = nullptr;
@@ -927,6 +929,7 @@ void steadyWrites(kj::WaitScope& wait) {
       f.uploader.tick(pageSize, end, source.now, Uploader::Trigger::INTERVAL).wait(wait);
       auto plan = f.read();
       KJ_REQUIRE(f.store.creates == n && source.history.commits.size() == end + 1);
+      KJ_REQUIRE(f.uploader.smallLogs() == n % (image ? 8 : p.mergeCount));
       if (image) {
         KJ_REQUIRE(source.preparations == n / 8 && !source.mergeAttempts &&
             plan.logs.size() == n % 8 && plan.through == end + (n % 8 == 0), n, plan.logs.size());
@@ -991,6 +994,58 @@ void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
   KJ_REQUIRE(failed > 300 && source.mergeAttempts >= 20 && f.read().through == 384);
 }
 
+void pendingMerge(kj::WaitScope& wait) {
+  Fixture f;
+  auto& source = f.source;
+  f.store.pageSizeLimit = 1024;
+  for (unsigned n = 1; n <= 512; ++n) {
+    source.history.add(term, 1, char(n), 1);
+    f.uploader.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+  }
+  auto replay = kj::newPromiseAndFulfiller<void>();
+  source.replay = &replay.promise;
+  auto pass = f.uploader.tick(pageSize, 512, 0, Uploader::Trigger::INTERVAL);
+  KJ_REQUIRE(!pass.poll(wait) && !source.replay && source.warnings.empty());
+  // The timer may still upload a small log while merge history is unavailable.
+  source.history.add(term, 1, 'x', 1);
+  f.uploader.uploadDue(513, Uploader::Trigger::INTERVAL).wait(wait);
+  f.uploader.checkSmallLogs();
+  KJ_REQUIRE(source.warnings.size() == 1 && source.warnings[0].count == 513 &&
+      std::string_view(source.warnings[0].decision) == "merge" &&
+      std::string_view(source.warnings[0].reason) == "in-progress");
+  replay.fulfiller->fulfill();
+  pass.wait(wait);
+  KJ_REQUIRE(source.warnings.size() == 1 && f.uploader.smallLogs() == 1 && f.read().through == 513);
+}
+
+void deniedStaging(kj::WaitScope& wait) {
+  Fixture f;
+  auto& source = f.source;
+  f.store.pageSizeLimit = 1024;
+  // Both tenant permits are held by the two snapshot pins in deferredMerge.
+  for (unsigned n = 1; n <= 1024; ++n) {
+    source.history.add(term, 1, char(n), 1);
+    source.now += policy.intervalMs;
+    f.uploader.tick(pageSize, n, source.now, Uploader::Trigger::INTERVAL).wait(wait);
+    KJ_REQUIRE(f.uploader.smallLogs() == n && !f.store.begins);
+    KJ_REQUIRE(source.warnings.size() == (n <= 512 ? 0u : n < 1024 ? 1u : 2u));
+  }
+  KJ_REQUIRE(source.warnings[0].count == 513 && source.warnings[1].count == 1024);
+  for (auto warning: source.warnings) {
+    KJ_REQUIRE(std::string_view(warning.decision) == "merge" &&
+        std::string_view(warning.reason) == "staging-slot-denied");
+  }
+  // An inherited backlog is reported once, even if it crossed many levels.
+  auto plan = f.read();
+  std::vector<coworkerd::ListedObject> listing;
+  for (const auto& file: plan.logs) listing.push_back(f.store.metadata(name(file)));
+  Uploader reopened(db, term, policy, f.store, source, f.codec, f.rules, f.sums);
+  reopened.firstOpen(listing, plan);
+  reopened.checkSmallLogs();
+  KJ_REQUIRE(source.warnings.size() == 3 && source.warnings.back().count == 1024 &&
+      std::string_view(source.warnings.back().reason) == "inherited");
+}
+
 void deferredMerge(kj::WaitScope& wait) {
   auto p = policy;
   p.mergeCount = 2;
@@ -1018,6 +1073,7 @@ void deferredMerge(kj::WaitScope& wait) {
   auto left = hold(a, pinA.promise);
   auto right = hold(b, pinB.promise);
   KJ_REQUIRE(!left.poll(wait) && !right.poll(wait) && !a.source.pin && !b.source.pin);
+  deniedStaging(wait);
   pinA.fulfiller->fulfill();
   pinB.fulfiller->fulfill();
   left.wait(wait);
@@ -3776,6 +3832,7 @@ int main() {
   auto io = kj::setupAsyncIo();
   boundedMerges(io.waitScope);
   steadyWrites(io.waitScope);
+  pendingMerge(io.waitScope);
   unavailableSnapshot(io.waitScope);
   openingThreshold(io.waitScope);
   brokenSnapshotOnEveryWake(io.waitScope);

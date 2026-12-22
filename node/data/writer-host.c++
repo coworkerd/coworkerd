@@ -553,6 +553,12 @@ struct WriterHost::Writer final: OwnerIO {
           ",\"peakRecords\":" + std::to_string(plan.peakWorkingRecords));
     }
     PublicationHooks hooks;
+    hooks.warnSmallLogs = [this](SmallLogWarning warning) {
+      host.log.log("publication-small-log-backlog",
+          "\"warning\":\"cold open would replay many small logs\",\"database\":" +
+          json::quote(databasePrefix(opening->db())) + ",\"smallLogs\":" + std::to_string(warning.count) +
+          ",\"decision\":" + json::quote(warning.decision) + ",\"reason\":" + json::quote(warning.reason));
+    };
     hooks.tenantId = first.space.tenantId;
     hooks.prepareSnapshot = [this](uint64_t minimum) -> kj::Promise<UploadSource::Snapshot> {
       auto process = child.lock();
@@ -1135,6 +1141,7 @@ Pending WriterHost::unconfirmed(DataAccounting& accounting) const {
     // appears once, even when a facet shares the root's size account.
     auto& stream = *writer->stream;
     accounting.add(stream.sizes(), writer->opening->space.shards, stream.owner());
+    accounting.observeSmallLogs(writer->opening->db(), stream.smallLogs());
     auto pending = stream.owner().unconfirmed();
     total.count += pending.count;
     total.bytes += pending.bytes;
