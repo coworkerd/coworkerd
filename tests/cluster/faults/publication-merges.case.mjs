@@ -68,23 +68,26 @@ export async function publicationFixture(cluster) {
     const root = object(namespaceId, name);
     const shard = Number(root.readBigUInt64BE() % BigInt(shards));
     const [owner, client] = shardOwnerOrder(cluster.nodes, namespaceId, shard);
-    return { root, shard, owner, client, name };
+    const prefix = 'do/' + namespaceId + '/objects/' + root.toString('hex') + '/';
+    return { prefix, shard, owner, client, name };
   };
   let home = placement('primary');
   for (let i = 0; home.owner !== restartOwner && i < 256; ++i) home = placement('primary-' + i);
-  const { root, shard, owner, client } = home;
+  const { prefix, shard, owner, client } = home;
   assert.equal(owner, restartOwner);
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
-  const prefix = 'do/' + namespaceId + '/objects/' + root.toString('hex') + '/';
   const scopes = {
     root: prefix + '00000000/', facet: prefix + '00000001/',
     d1: 'do/' + db.namespaceId + '/objects/' + object(db.namespaceId, 'database').toString('hex') + '/00000000/',
   };
   const sql = async sql => json(await request(cluster.urls.apiserver, db.path + '/query',
     { method: 'POST', token: tenant.token, body: { sql }, timeout: 20000 }), 200, sql).results;
-  const call = async value => json(await request(cluster.urls[client], '/publication/probe?name=' + home.name,
-    { timeout: 20000, ...(value && { method: 'POST', body: value }) }), 200, 'root and child');
+  const call = async (value, target = home) => {
+    const path = '/publication/probe?name=' + target.name;
+    return json(await request(cluster.urls[target.client], path,
+      { timeout: 20000, ...(value && { method: 'POST', body: value }) }), 200, 'root and child');
+  };
   const rootTerms = termsPrefix({ namespaceId, shard });
   const databaseTerms = termsPrefix({ namespaceId: db.namespaceId,
     shard: Number(object(db.namespaceId, 'database').readBigUInt64BE() % BigInt(db.shards)) });
@@ -99,7 +102,7 @@ export async function publicationFixture(cluster) {
   const scratch = async (name, method) => json(await request(cluster.urls[client],
     '/publication/probe?name=' + name + (method === 'POST' ? '&alarm' : ''),
     { method, timeout: 20000, ...(method === 'POST' && { body: { name } }) }), 200, method);
-  return { owner, scopes, rootTerms, databaseTerms, call, sql, daemon, list, retained, scratch, tenant };
+  return { owner, scopes, rootTerms, databaseTerms, call, sql, daemon, list, retained, scratch, tenant, placement };
 }
 
 async function run(cluster) {
