@@ -1158,16 +1158,21 @@ The node that owns a database writes its history to the bucket. These thresholds
 
 | File | Written when |
 | --- | --- |
-| Small log | Every 30 seconds while the database is written. A database that was not written gets none. Several files when the changes do not fit one 68 MiB request |
-| Merged log | A cold open would read 64 small logs, or 32 MiB of them, or small logs are left after five minutes without a write |
-| Snapshot | The files a cold open would read after the last snapshot reach the size of the database, and at least 4 MiB. If a snapshot and a merge are both due, the snapshot goes first |
+| Small log | Every 30 seconds while the database is written, or once for each use if the object goes idle in between. A database that was not written gets none. Several files when the changes do not fit one 68 MiB request |
+| Merged log | A cold open would read 64 small logs, or 32 MiB of them, or small logs are left after five minutes without a write. In the step right after an open, 16 small logs are enough |
+| Snapshot | The files a cold open would read after the last snapshot reach the size of the database, and at least 4 MiB |
 
-- **Compaction starts when the owner opens a database.** The first pass comes about 30 seconds later, and passes go on
-  while the node keeps the database, also after the object has gone idle. A database that nobody has used since its
+- **Compaction starts when the owner opens a database.** About one second later the owner takes one step, if one is due:
+  a merge first, otherwise a snapshot. Regular passes follow every 30 seconds while the node keeps the database, also
+  after the object has gone idle. In a regular pass a snapshot goes first. A database that nobody has used since its
   owner started stays as it is until its next request or alarm.
 - **A snapshot is read from the running object.** An idle object closes its database after about ten seconds. If it is
-  closed when a pass comes, the pass merges files and leaves the snapshot for a later one. An object that is active only
-  in short bursts can go without a snapshot.
+  closed when a pass comes, the pass merges files that are due and leaves the snapshot for later. The step after an open
+  gives objects that are active only in short bursts their merges and snapshots.
+- **A large database that is used only in short bursts can go without a snapshot.** The snapshot must finish before the
+  object closes its database. By calculation, at 10 MB/s to the store that is no longer possible from about 90 MiB. The
+  node then tries again at nearly every use, and each try uploads a part of the snapshot
+  ([#997](https://github.com/coworkerd/coworkerd/issues/997)).
 - **Work per pass.** A merge takes at most 64 MiB of files and 32 MiB of database pages. A long history needs several
   passes, 30 seconds apart. A snapshot is one compressed copy of the whole database, uploaded in parts of 8 MiB or
   more. Writes continue meanwhile. A node runs at most four merges or snapshots at once, and two per tenant.
@@ -1180,8 +1185,13 @@ The node that owns a database writes its history to the bucket. These thresholds
   Plan for a bucket that grows.
 
 The keys `segmentBytes`, `snapshotBytes`, `snapshotIntervalMs`, `snapshotPartBytes`, `uploadRetryMs` and
-`uploadRetryMaxMs` look as if they set these thresholds. They have no effect: the node accepts them and nothing reads
-them ([#989](https://github.com/coworkerd/coworkerd/issues/989)).
+`uploadRetryMaxMs` look as if they set these thresholds. They have no effect, and neither do `recoverTimeoutMs` and
+`idleCheckpointMs`. If your configuration sets any of these eight, even to its default, the node logs one warning when it
+starts and names them ([#989](https://github.com/coworkerd/coworkerd/issues/989)):
+
+```text
+[server] {"event":"warning","subject":"durableObjects","reason":"These settings have no effect in this release: segmentBytes, snapshotBytes"}
+```
 
 ### Durable Objects and local storage
 
@@ -1457,9 +1467,14 @@ again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && r
 bool(settled) == bool(basis)`. Start such a directory with 0.7.1. The inter-node generation is unchanged
 and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
-**From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Do it before any
-database has been written for about 23 days: 0.7.2 then stops uploading it, and 0.7.3 cannot open it either
-([#949](https://github.com/coworkerd/coworkerd/issues/949), [#988](https://github.com/coworkerd/coworkerd/issues/988)).
+**From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Do it before a
+database has 65,536 small files: 0.7.2 then stops uploading it and can no longer open it
+([#949](https://github.com/coworkerd/coworkerd/issues/949)). A database that is written all the time gets there in about
+23 days. An object that goes idle between uses gets there in about 8 days with one write every 11 seconds, and in about 45
+days with one every 60 seconds. The release notes have
+[a command that counts the files](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#see-how-far-your-databases-are).
+0.7.3 can open a database with up to 262,144 small files. The first open then takes long, because it reads every file once
+([#988](https://github.com/coworkerd/coworkerd/issues/988)).
 
 1. **Check `membership.livenessGraceMs`** on every node. It must be more than `membership.heartbeatIntervalMs` plus
    2,150 ms, or the 0.7.3 node refuses to start and names the smallest accepted value. The defaults are fine. If you
@@ -1469,8 +1484,9 @@ database has been written for about 23 days: 0.7.2 then stops uploading it, and 
    Objects on the 0.7.3 kernel, and a 0.7.3 node on the 0.7.2 kernel never writes a snapshot.
 3. **Upgrade node by node** by the procedure below, and wait for readiness each time. Then upgrade the control plane
    (`docker compose up -d apiserver`).
-4. **Finish the upgrade, and do not start 0.7.2 on this bucket again.** Nodes of both versions accept each other: the
-   inter-node generation is still 3. But a 0.7.2 node removes files that a merge or a snapshot replaced, and 0.7.3
+4. **Upgrade every node, and do not start 0.7.2 on this bucket again.** Nodes of both versions accept each other: the
+   inter-node generation is still 3. But a partner that still runs 0.7.2 can refuse to read a database past 65,536 files,
+   and the database then stays closed. And a 0.7.2 node removes files that a merge or a snapshot replaced, and 0.7.3
    keeps them until that removal has been tested on real nodes ([#987](https://github.com/coworkerd/coworkerd/issues/987)).
    This happens when a 0.7.2 node takes a database over from a 0.7.3 node. A node keeps its databases until it stops
    or is lost, so an upgrade that goes from node to node without a pause avoids it.

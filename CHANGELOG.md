@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-## 0.7.3 (2026-12-24)
+## 0.7.3 (2026-12-25)
 
 0.7.3 compacts databases in the bucket. In 0.7.0 to 0.7.2 no merge of several logs and no snapshot by a running owner
-ever happened: a database written continuously for about 23 days stops uploading, and it can no longer be opened after a
-restart or a takeover. Upgrade from 0.7.2 before that, in place and one node at a time. 0.7.3 cannot reopen a database
-that is already past the limit. See the [0.7.3 release notes](docs/releases/0.7.3.md).
+ever happened. At 65,536 small files a database stops uploading, and it can no longer be opened after it closes, after a
+restart or after a takeover. A database written all the time gets there in about 23 days, an object used once every 11 to
+60 seconds in about 8 to 45 days. Upgrade every node from 0.7.2, in place and one node at a time, and do not start 0.7.2 on
+the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 
 - Owners merge the logs of a database: at 64 small logs, at 32 MiB of them, or after five minutes without a write.
   [#949](https://github.com/coworkerd/coworkerd/issues/949), [#964](https://github.com/coworkerd/coworkerd/pull/964)
@@ -15,6 +16,14 @@ that is already past the limit. See the [0.7.3 release notes](docs/releases/0.7.
   reach the size of the database and at least 4 MiB. The kernel is `kernel-aac9933f6ad2-run-50990675102-1`.
   [#949](https://github.com/coworkerd/coworkerd/issues/949), [#965](https://github.com/coworkerd/coworkerd/pull/965),
   [coworkerd/workerd#97](https://github.com/coworkerd/workerd/pull/97)
+- Objects used in short bursts get merges and snapshots too. The owner takes one step about one second after a database is
+  opened, and merges at 16 small logs in that step.
+  [#996](https://github.com/coworkerd/coworkerd/issues/996), [#999](https://github.com/coworkerd/coworkerd/pull/999)
+- A database with up to 262,144 small files can be opened. Before, the limit was 65,536. Regular uploads still pause at
+  65,536 files, and compaction goes first.
+  [#988](https://github.com/coworkerd/coworkerd/issues/988), [#1000](https://github.com/coworkerd/coworkerd/pull/1000)
+- Opening a large database from the bucket is faster: a node reads each file in steps that grow from 64 KiB to 8 MiB.
+  [#995](https://github.com/coworkerd/coworkerd/issues/995), [#998](https://github.com/coworkerd/coworkerd/pull/998)
 - Cleanup logs which replaced files and unfinished uploads it would remove, and removes none. The bucket grows until
   removal is turned on. [#963](https://github.com/coworkerd/coworkerd/pull/963),
   [#987](https://github.com/coworkerd/coworkerd/issues/987)
@@ -42,8 +51,12 @@ that is already past the limit. See the [0.7.3 release notes](docs/releases/0.7.
   [#954](https://github.com/coworkerd/coworkerd/issues/954), [#969](https://github.com/coworkerd/coworkerd/pull/969),
   [#952](https://github.com/coworkerd/coworkerd/issues/952), [#972](https://github.com/coworkerd/coworkerd/pull/972),
   [#978](https://github.com/coworkerd/coworkerd/pull/978)
-- The installation guide lists the thresholds that apply to uploads, merges and snapshots, and marks the eight
-  `durableObjects` settings that have no effect. [#989](https://github.com/coworkerd/coworkerd/issues/989)
+- The bytes of a deleted namespace no longer count against the tenant's storage limit. Before, they counted until each
+  node that had opened the namespace was restarted.
+  [#953](https://github.com/coworkerd/coworkerd/issues/953), [#982](https://github.com/coworkerd/coworkerd/pull/982)
+- A node logs one warning when it starts if its configuration sets any of the eight `durableObjects` settings that have no
+  effect. The installation guide marks them and lists the thresholds that apply to uploads, merges and snapshots.
+  [#989](https://github.com/coworkerd/coworkerd/issues/989), [#1003](https://github.com/coworkerd/coworkerd/pull/1003)
 
 ## 0.7.2 (2026-12-20)
 

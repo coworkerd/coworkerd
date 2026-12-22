@@ -320,7 +320,11 @@ With lowered thresholds [`publication-merges`](../tests/cluster/faults/publicati
 checks merges on fresh opens, restart and takeover, and [`publication-snapshots`](../tests/cluster/faults/publication-snapshots.case.mjs)
 checks snapshots, restart and takeover, each for a root, a facet and D1.
 A snapshot needs the database open in its process. If it is closed, or the pin or its confirmation
-times out, the owner defers the snapshot for two intervals so a later pass can merge.
+times out, the owner defers the snapshot for two intervals and takes a due merge in the same pass.
+An idle process closes its database after about ten seconds, before the first regular pass. So about one second
+after an open the owner takes one extra step ([#999](https://github.com/coworkerd/coworkerd/pull/999)). It takes a due
+merge first, already at 16 small logs, and otherwise a due snapshot. It uploads no small log and lists no directory.
+[`publication-short-bursts`](../tests/cluster/faults/publication-short-bursts.case.mjs) checks this step.
 A scheduled merge takes at most 64 MiB of encoded input and 32 MiB of decoded pages. For a database of
 4 MiB or more without a snapshot it takes only the small logs after the last merged log.
 Owner cleanup is [record-only](#5-deleting): where the rules below say prune, 0.7.3 records the file and keeps it.
@@ -334,6 +338,8 @@ The following rules describe the default policy.
 | Snapshot | At the final check for position P, selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
+  The extra step after an open takes the merge first, because a
+  large snapshot may not finish before an idle process closes the database.
   Verify it before publication. After publishing it, recompute what is
   due from the remaining replay inputs. Never build a merge for logs
   the snapshot already covers. Keep each input until sections 5 and 10
@@ -367,7 +373,7 @@ The following rules describe the default policy.
 - The snapshot threshold measures eligible replay bytes at the pinned position. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
-- The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to identify covered files, including small logs uploaded by partners.
+- The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to identify covered files, including small logs uploaded by partners. A snapshot from the extra step after an open leaves that listing to a regular pass.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
 - The snapshot rule bounds each owner's upload. For a snapshot through P,
   count each selected log ending at or before P at its full encoded size.
@@ -403,9 +409,9 @@ and contributors per result batch. A directory can contain more names. These lim
 to the reader. The bucket keys and file contents are unchanged.
 
 At 65,536 selected logs plus exclusions the owner pauses periodic small-log uploads and gives
-compaction priority. This can take about 23 days at one new log every 30 seconds without
-compaction. Check each part of a split batch and reserve room for the plan that could survive
-a pending deletion. Closing an owner and uploading waiting commits after a restart use the
+compaction priority. Without compaction this takes about 23 days at one new log every 30 seconds.
+A database that closes between uses gets one log for each use and can get there in about 8 days.
+Check each part of a split batch and reserve room for the plan that could survive a pending deletion. Closing an owner and uploading waiting commits after a restart use the
 larger planning limit. This leaves room to reopen and compact a history from 0.7.0 through
 0.7.2 even if partners have added logs beyond the old limit.
 
