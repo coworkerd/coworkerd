@@ -67,7 +67,19 @@ kj::Promise<void> UsageDriver::samplesLoop() {
 kj::Promise<void> UsageDriver::writerLoop() {
   bool first = true;
   while (!closing) {
-    if (!first) {
+    const bool resuming = recovering();
+    if (resuming) {
+      try {
+        co_await recovery.settle().exclusiveJoin(closingSignal.addBranch());
+      } catch (const kj::Exception&) {
+        ++flushFailures;
+      }
+      if (closing) break;
+      if (recovering()) {
+        co_await timer.afterDelay(kj::SECONDS).exclusiveJoin(closingSignal.addBranch());
+        continue;
+      }
+    } else if (!first) {
       co_await timer.afterDelay(settings.flushIntervalMs * kj::MILLISECONDS).exclusiveJoin(closingSignal.addBranch());
       if (closing) break;
     }
@@ -82,12 +94,12 @@ kj::Promise<void> UsageDriver::writerLoop() {
         ++sweepFailures;
       }
     }
-    if (!first && !closing) co_await write(false);
+    if ((!first || resuming) && !closing && !recovering()) co_await write(resuming);
     first = false;
   }
 }
 
-kj::Promise<void> UsageDriver::write(bool final) {
+kj::Promise<void> UsageDriver::write(bool catchUp) {
   // Only this loop consumes batches. Finish exactly one pass. At 1,001
   // tenant-hours the second batch follows immediately in the same pass.
   auto remaining = ledger->dirtyCount();
@@ -97,12 +109,12 @@ kj::Promise<void> UsageDriver::write(bool final) {
     KJ_REQUIRE(!ids.empty(), "usage pass lost pending rows");
     remaining -= ids.size();
     for (const auto& id: ids) {
-      if (lost) co_return;
+      if (lost || recovering()) co_return;
       try {
         bool ok = co_await ledger->flush(id);
         // An uncertain replacement has frozen bytes. Its confirmation can
-        // leave the final sample queued for the next revision of this row.
-        if (ok && final && !lost && ledger->isDirty(id)) ok = co_await ledger->flush(id);
+        // leave newer charges queued for the next revision of this row.
+        if (ok && catchUp && !lost && ledger->isDirty(id)) ok = co_await ledger->flush(id);
         if (!ok) failed = true;
       } catch (const kj::Exception&) {
         failed = true;
@@ -127,7 +139,7 @@ kj::Promise<std::string> UsageDriver::finish() {
   if (joined) co_await joined->addBranch();
   const auto before = sampleFailures;
   if (!lost) co_await sample();
-  if (!lost && ledger) co_await write(true);
+  if (!lost && ledger && !recovering()) co_await write(true);
   co_return "{\"backend\":\"" + backend() + "\",\"stopped\":" + (lost ? "true" : "false") +
       ",\"sampled\":" + (!lost && before == sampleFailures ? "true" : "false") +
       ",\"unwrittenRows\":" + std::to_string(dirtyCount()) +
