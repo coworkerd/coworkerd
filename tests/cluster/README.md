@@ -107,7 +107,8 @@ Marked and unknown writers count as fixtures. Their writes still undergo layout 
 
 A named run or shard reports coverage by pattern, writer and case. Set
 `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. Only the required Linux job
-enforces coverage across all shards. Run `node tests/cluster/merge-census.mjs census`
+enforces coverage across all shards. Each successful shard replaces its own report on
+a partial rerun. The full set is still required. Run `node tests/cluster/merge-census.mjs census`
 with the reports in `census/`, `GITHUB_REPOSITORY` set and an authenticated `gh`.
 A pattern without a node or API server write fails with its source documents unless
 `bucket-exceptions.txt` lists the exact pattern and one open issue number (`#123`) on a
