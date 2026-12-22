@@ -621,6 +621,13 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   };
 
   size_t page = 0;
+  unsigned proposals = 0;
+  claim.waitToDispatch = [&]() -> kj::Promise<void> {
+    KJ_REQUIRE(retry && (remote || page == records.size()) && ++proposals == 1,
+        "sent an opening before collecting all local finish pages");
+    KJ_REQUIRE((co_await terms.latest(shard)) != next, "candidate was already published");
+    for (size_t i = 0; i < records.size(); ++i) co_await checkHint(i, nextTerm, 0, true);
+  };
   NodeFinish finish{io.provider->getTimer(), 2 * kj::SECONDS,
     [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }, 1,
     [&](const PartnerPage& answer) -> kj::Promise<void> {
@@ -706,7 +713,8 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   }
   auto result = grant.acquire(members, claim, finish, next).wait(wait);
   KJ_REQUIRE(page == (remote ? 0 : 2) && result.required == 1 && result.received == unsigned(retry) &&
-      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry));
+      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry) &&
+      proposals == unsigned(retry));
   auto created = terms.latest(shard).wait(wait) == next;
   if (!retry) {
     KJ_REQUIRE(result.status == Takeover::WAITING && !created);
