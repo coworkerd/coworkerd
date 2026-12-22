@@ -100,9 +100,19 @@ background work that outlives a case. Storage faults still target the store itse
 After stopping the nodes and API server, the runner drains the relay and lists every page
 of the bucket. A final key missing from the write record fails the check. The last step
 reports each undocumented key and its writing cases and exits unsuccessfully if any were
-found. Unwritten patterns are informational. A named run or shard reports its own gaps.
-Set `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. CI takes the intersection
-of all shard reports in the required Linux job.
+found. The relay uses the signing access key to identify a node or the API server. The
+native storage check and initialization use those same identities. JS fixtures that borrow
+either identity set an unsigned marker in `storage/s3-request.mjs` which the relay strips.
+Marked and unknown writers count as fixtures. Their writes still undergo layout checks.
+
+A named run or shard reports coverage by pattern, writer and case. Set
+`COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. Only the required Linux job
+enforces coverage across all shards. Run `node tests/cluster/merge-census.mjs census`
+with the reports in `census/`, `GITHUB_REPOSITORY` set and an authenticated `gh`.
+A pattern without a node or API server write fails with its source documents unless
+`bucket-exceptions.txt` lists the exact pattern and one open issue number (`#123`) on a
+line. Delete the entry when a daemon writes the pattern or the layout removes it.
+The merge rejects obsolete, duplicate and closed exceptions.
 
 The [bucket layout](../../docs/bucket-format.md#4-layout) and [database layout](../../docs/durable-data-format.md#2-layout)
 use fenced `bucket-keys` listings. Give each full key its own line, with at least two spaces

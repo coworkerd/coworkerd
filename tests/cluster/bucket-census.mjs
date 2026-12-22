@@ -83,7 +83,8 @@ export function addWriters(coverage, pattern, writers) {
     assert.ok(['node', 'apiserver', 'fixture'].includes(writer), 'invalid census writer');
     assert.ok(Array.isArray(cases) && cases.length && cases.every(name => typeof name === 'string' && name.length),
       'missing census case');
-    all[writer] = [...new Set([...(all[writer] ?? []), ...cases])].sort();
+    const names = all[writer] ??= [];
+    for (const name of cases) if (!names.includes(name)) names.push(name);
   }
 }
 
@@ -91,7 +92,7 @@ export function reportCoverage(patterns, coverage, selection) {
   const missing = [];
   for (const pattern of [...patterns].sort()) {
     const writers = coverage[pattern] ?? {};
-    for (const [writer, cases] of Object.entries(writers)) console.log(`${pattern} ${writer}: ${cases.join(', ')}`);
+    for (const [writer, cases] of Object.entries(writers)) console.log(`${pattern} ${writer}: ${cases.sort().join(', ')}`);
     if (!writers.node && !writers.apiserver) missing.push(pattern);
   }
   console.log(`${missing.length} unwritten bucket patterns ${selection}`);

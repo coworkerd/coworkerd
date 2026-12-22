@@ -14,6 +14,7 @@ import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
 import { bucketCensus, readPatterns } from './bucket-census.mjs';
+import { mergeCensus } from './merge-census.mjs';
 import { requestShape } from './storage/s3-request.mjs';
 import { listPages, recorder } from './storage/census.mjs';
 import { createServer } from 'node:http';
@@ -887,6 +888,7 @@ test('overlapping writes keep their original case and multipart counts only on s
   const held = Promise.withResolvers();
   const origin = createServer((request, response) => {
     request.resume();
+    assert.ok(!('x-census-fixture' in request.headers));
     if (request.url.endsWith('?slow')) return held.resolve(response);
     if (request.url.endsWith('?lost')) response.statusCode = 412;
     response.end(request.url.includes('good') ? '<CompleteMultipartUploadResult></CompleteMultipartUploadResult>' :
@@ -908,13 +910,40 @@ test('overlapping writes keep their original case and multipart counts only on s
       credential: { accessKey: 'control', secretKey: 'unused' },
     }).headers), send('conflict?lost'), send('pending?uploads', 'POST'),
     send('part?partNumber=1&uploadId=one'), send('bad?uploadId=one', 'POST'),
-    send('good?uploadId=two', 'POST'), send('deleted', 'DELETE')]);
+    send('good?uploadId=two', 'POST', signed('unknown')), send('deleted', 'DELETE')]);
   reply.end();
   await first;
   const entries = new Map(await capture.finish());
   assert.deepEqual([...entries.keys()].sort(), ['good', 'same/key']);
   assert.deepEqual(entries.get('same/key'), { node: ['before'], apiserver: ['after'], fixture: ['after'] });
   assert.deepEqual(entries.get('good'), { fixture: ['after'] });
+});
+
+test('only daemon writes cover a pattern and the merge retains every case by role', () => {
+  const docs = new Map([['fixed', ['one.md']], ['item/<id>', ['one.md', 'two.md']]]);
+  const first = bucketCensus([...docs.keys()]);
+  first.record({ writes: [['fixed', { node: ['start'] }], ['item/test', { fixture: ['seed'] }]], final: [] },
+    ['start', 'seed']);
+  assert.deepEqual(first.report(), ['item/<id>']);
+  const reports = [
+    { shard: '1/2', coverage: first.coverage },
+    { shard: '2/2', coverage: { fixed: { node: ['start', 'later'] } } },
+  ];
+  const merge = exceptions => mergeCensus(reports, exceptions, docs, number => number === '12');
+  assert.throws(() => merge(''), /unwritten: item\/<id> \(one.md, two.md\)/);
+  assert.throws(() => merge('item/<id> #14'), /#14 is not an open issue/);
+  assert.throws(() => merge('removed #12'), /obsolete bucket exception/);
+  assert.throws(() => merge('item/<id> #12\nitem/<id> #12'), /duplicate bucket exception/);
+  assert.throws(() => merge('item/<id> #12 #13'), /obsolete bucket exception/);
+  assert.throws(() => merge('item/<id>'), /expected a bucket pattern and #issue/);
+  assert.deepEqual(merge('item/<id> #12').fixed.node, ['later', 'start']);
+  reports[1].coverage['item/<id>'] = { apiserver: ['revoke'] };
+  assert.deepEqual(merge('')['item/<id>'], { fixture: ['seed'], apiserver: ['revoke'] });
+  assert.throws(() => merge('item/<id> #12'), /stale exception: item\/<id> .*#12/);
+  reports[1].shard = '1/2';
+  assert.throws(() => merge(''), /incomplete bucket reports/);
+  reports.pop();
+  assert.throws(() => merge(''), /incomplete bucket reports/);
 });
 
 test('the final listing follows every page and rejects an incomplete scan', async () => {
