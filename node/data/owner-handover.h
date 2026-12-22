@@ -32,6 +32,9 @@ struct RetainedOwner {
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> capture;
   std::function<kj::Promise<void>(AlarmHint)> hint;
   std::function<bool()> live;
+  // Verify the immutable binding and resolve deletion against the
+  // replayed boundary before exposing any retained facet records.
+  std::function<kj::Promise<void>(const Database&, const ReadPlan&)> verifyFacet = {};
 
   kj::Promise<void> recover(const Handover::Stream&, const OwnerInventory::Retained&,
       const Handover&) const;

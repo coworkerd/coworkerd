@@ -1,6 +1,7 @@
 #pragma once
 
 #include "node-opening.h"
+#include "confirmed-alarm.h"
 #include "writer-frames.h"
 #include "writer-admission.h"
 
@@ -28,7 +29,7 @@ kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::functi
 
 struct WriterHome;
 
-class ProcessWriters {
+class ProcessWriters: public std::enable_shared_from_this<ProcessWriters> {
 public:
   ProcessWriters(uint32_t pid, uint64_t generation);
   ~ProcessWriters() noexcept;
@@ -40,6 +41,7 @@ public:
   using FinishClear = std::function<kj::Promise<void>(bool)>;
   struct Reports {
     std::function<void(uint64_t)> alarm;
+    std::shared_ptr<ConfirmedAlarm> observedAlarm;
     std::function<void(std::string_view)> reset;
     // Only after actual exit and the last captured command. A started
     // socket write has an unknown outcome even on a transport error.
@@ -95,6 +97,10 @@ public:
   // writer remain in wire order. Retain this table through cancellation.
   kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
   kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
+  // Open a single reader on this exact process, registration and open.
+  // Only the returned visitor owns the reader on LOG. Its Pages callback
+  // may be copied to a staging worker and reads bounded batches on demand.
+  kj::Promise<UploadSource::Snapshot> pin(const WriterRoute&, OwnerLog&, kj::Timer&, kj::Duration);
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
@@ -103,6 +109,7 @@ public:
   kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
   // Release only the exact binding whose ordered MSG_CLOSED reached
   // the end of its delivery lane. Other opens stay on the channel.
+  std::optional<uint64_t> idleSinceMs(const WriterRoute&) const;
   bool detachClosed(const WriterRoute&);
   // Only a fenced owner can retire a timed-out binding. The caller
   // still has to settle its ledger and publish the unconfirmed tail.
@@ -129,6 +136,9 @@ public:
 private:
   struct Slot;
   struct Channel;
+  struct Reader;
+  uint64_t nextPin = 0;
+  bool canPin = false;
   kj::Promise<std::shared_ptr<bool>> reopenIdle(const std::string& key, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;

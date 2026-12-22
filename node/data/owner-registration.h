@@ -5,6 +5,32 @@
 
 namespace coworkerd::data {
 
+// The live writer and retained publisher both need the whole listing.
+// Only a verified, strictly newer boundary rules out a deletion request.
+template <class Objects, class Check>
+kj::Promise<bool> pendingFacetRequest(Objects& objects, const Database& db, Term boundary, Check check) {
+  auto prefix = facetIntentPrefix(db);
+  bool pending = false;
+  ListingProgress progress;
+  std::string cursor;
+  do {
+    auto page = co_await objects.listPage(prefix, 1000, cursor);
+    check();
+    progress.advance(page.nextToken);
+    requireStorage(page.commonPrefixes.empty(), "incomplete facet request listing");
+    for (auto& item: page.objects) {
+      requireStorage(item.key.starts_with(prefix), "unrelated facet request prefix");
+      auto parsed = parseKey(item.key);
+      auto intent = parsed ? std::get_if<FacetIntentKey>(&*parsed) : nullptr;
+      if (!intent) continue;
+      requireStorage(intent->database == db, "unrelated facet request");
+      if (intent->term >= boundary) pending = true;
+    }
+    cursor = std::move(page.nextToken);
+  } while (!cursor.empty());
+  co_return pending;
+}
+
 // FacetRegistry allocates the immutable entry before first open. On
 // flush, verify that exact number. A retry cannot allocate a new number,
 // recreate an absent entry or change the original cut decision.
@@ -69,26 +95,7 @@ private:
     };
     // Only the cut already answered for this holder can exclude a
     // delayed request. Its term can predate a change of partners.
-    auto prefix = facetIntentPrefix(db);
-    bool pending = false;
-    ListingProgress progress;
-    std::string cursor;
-    do {
-      auto page = co_await objects.listPage(prefix, 1000, cursor);
-      check();
-      progress.advance(page.nextToken);
-      requireStorage(page.commonPrefixes.empty(), "incomplete facet request listing");
-      for (auto& item: page.objects) {
-        requireStorage(item.key.starts_with(prefix), "unrelated facet request prefix");
-        auto parsed = parseKey(item.key);
-        auto intent = parsed ? std::get_if<FacetIntentKey>(&*parsed) : nullptr;
-        if (!intent) continue;
-        requireStorage(intent->database == db, "unrelated facet request");
-        if (intent->term >= cut->term) pending = true;
-      }
-      cursor = std::move(page.nextToken);
-    } while (!cursor.empty());
-
+    bool pending = co_await pendingFacetRequest(objects, db, cut->term, check);
     auto deleted = co_await facetMarkerPresent(objects, key(FacetKey{db, true}));
     check();
     if (deleted) mismatch();

@@ -226,8 +226,9 @@ This holds for every node, `node-1` to `node-3` included: `s3.json`, which the s
 The bundled SeaweedFS store uses 1024 MiB volumes and automatically sets its volume count from the free space of
 Docker's data disk (`-volume.max=0 -master.volumeSizeLimitMB=1024`). It has no fixed 1.28 GB cap; available disk space,
 SeaweedFS's free-space reserve and metadata limit capacity. Reserve enough space for at least one 10 GiB object's
-history plus log segments, snapshots and the cluster's other data. Retained history can exceed the object's current
-SQLite size. For production, use your own object storage with capacity planning and the required consistency properties.
+history plus the cluster's other data. Accumulated small logs can far exceed the object's current SQLite size.
+Since [#964](https://github.com/coworkerd/coworkerd/pull/964), each merge adds a file alongside the original small logs.
+Budget for both. For production, use your own object storage with capacity planning and the required consistency properties.
 
 ## 3. Option two: compose, three nodes
 
@@ -435,7 +436,7 @@ can write the desired state. The store enforces each node's grants below. What e
 | Identity | Actions | For |
 | --- | --- | --- |
 | `deploy` | Create the bucket (the self-check's first request), and read, write and list it -- compose gives it SeaweedFS's `Admin`, `Read`, `Write` and `List` | The control plane and the operations tool |
-| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (an object's manifests and snapshots, written by whichever node owns its shard). List and write `alarm-wake/` across owners (empty alarm locators, including predecessor cleanup); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
+| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (database logs, snapshots written by restore, cuts and facet registrations). List and write `alarm-wake/` across owners (empty alarm locators); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
 
 Every prefix ends with `/`, so that `node-1`'s policy does not cover `node-10`; a node's identity cannot read the credentials under `credentials/`, and cannot write another node's `members/` or `nodes/` entries, `cluster/` or `tenants/`.
 In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in its identities (`s3.json`, or the filer's, which `s3.configure` writes); for the bucket `coworkerd` and the node `node-1`:
@@ -649,11 +650,10 @@ Each control plane keeps up to 256 tenant ids from authorized requests to
 tenants can fill the rotation. A new id replaces the earliest entry. The next request for
 an evicted id can add it again. Restart clears the rotation. No startup scan fills it.
 
-Each interval allows one step for one id. A visit can take several intervals. It repairs
-the current hint, prunes old revisions while keeping at least the latest two, reports
-unreferenced content and resumes interrupted deletion. The rotation revisits permanent
-marks to remove late tenant objects and credentials. Reporting never deletes code.
-The timer never lists a prefix shared by all tenants.
+Each interval allows one step for one id. A visit can take several intervals.
+A visit reads the tenant manifest and can resume interrupted deletion. It can prune old
+revisions, keeping at least the latest two ([`tenant-availability`](https://github.com/coworkerd/coworkerd/blob/v0.7.2/tests/cluster/faults/tenant-availability.case.mjs)).
+Reporting unreferenced content does not delete code. The timer works one tenant at a time.
 
 **A new cluster's bucket** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed.
 Set the bucket up as [Fresh setup for 0.7](#fresh-setup-for-07), right below, describes: `coworkerd-apiserver tool init` writes the marker `cluster/bucket`.
@@ -1125,9 +1125,9 @@ access to `alarm-wake/` across owners. See the
 
 **Size the disks for unuploaded writes.** Keep the original directory with its node ID.
 Leave space for SQLite databases, WAL files, owner and partner logs, and temporary files
-for recovery and publication. A cache eviction target cannot cap the space needed by
-active databases or an upload backlog. Disk exhaustion can prevent a first open or
-a write. Deleting a log can destroy the only confirmed copy.
+for recovery and publication. Include idle databases and files left after ownership changes.
+The node does not evict them to make room ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
+Disk exhaustion can prevent a first open or a write. Deleting a log can destroy the only confirmed copy.
 
 **Check the term before diagnosing a delay.** Inspect `durableLog.data` on the
 owner and successor with the [shard inspection tool](durable-objects.md#inspect-a-shard-without-opening-its-databases).
@@ -1144,12 +1144,12 @@ after a write can leave the outcome unknown. Use [an operation ID for safe retri
 Split a bulk import into smaller transactions when one transaction changes too many pages.
 CPU, memory, object and tenant limits also apply. The default owner upload interval is
 30 seconds. A partner missing coverage notices can upload after three intervals.
-Checkpoints and LTX snapshots run independently. See
-[storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
-
-A restarted process may reuse an image only at a verified position after discarding
-later changes. A machine restart requires rebuilding the image. Preserve the logs in
-either case.
+Folding the WAL into the SQLite database file does not shorten bucket history.
+Live owners gained multi-log merges after 0.7.2 ([#964](https://github.com/coworkerd/coworkerd/pull/964)).
+They do not yet write snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+Allow time to replay the full history on a cold open. A restart can require downloading
+that history again even if local files remain ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+Preserve the logs across restarts. See [storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
 
 ### Durable Objects and local storage
 
@@ -1204,7 +1204,18 @@ For threaded platform database tests, allow `durableObjects.processes ×` the ef
 committed WAL, database images, logs, and recovery. Each threaded platform database opens its
 SQLite temporary files under the durable storage directory in either launch mode.
 
-The stack directory holds `cache/` for verified code and assets, `do/` for object databases and facet indexes, and `do/log/` for append logs and local recovery metadata, alongside `run/` and `logs/`. Each namespace stores object files by their hashed storage ids under `do/coworkerd-do-root-v1-<namespace>/`; facet zero is the root database. Keep the volume writable and leave room for SQLite WAL, logs and snapshot staging. `diskBytes` is an eviction target, not a limit on all disk use. Active, incomplete and power-loss-crossed logs can exceed it after every eligible cache has been evicted; filesystem capacity is the ultimate limit, and a full disk refuses writes. Complete, released predecessor logs can be replaced by small `.closed` summaries after their recovery state is carried forward. Do not manually remove a cache or log that may hold the only surviving tail.
+The stack directory holds `cache/` for verified code and assets, `do/` for database files,
+`owner-records/` and `partner-records/` for the two journals, `run/` for sockets and
+`logs/` for logs. Keep the volume writable
+and leave room for the WAL, recovery and uploads. Never remove files that could hold the
+only surviving copy of a confirmed write.
+
+**Watch `durableLog.disk.usedBytes` against `durableLog.disk.limitBytes`.** When sampled usage
+across `do/` and both journals reaches the effective `diskBytes` limit, the node answers
+`FULL` to incoming partner records even if the filesystem still has free space.
+Writes that need a partner acknowledgement can stall when every partner is full.
+Neither idle time nor disk pressure triggers database file eviction
+([#952](https://github.com/coworkerd/coworkerd/issues/952)).
 
 **Tenants** are the platform's users: the administrator (the platform) creates a tenant with the admin credential, registers hostnames for it, sets its quota, and then issues it a tenant credential; the tenant deploys its own Workers with its own credential.
 `cowctl tenant create|list|get|update|delete` and `cowctl credential create|list|revoke` are the administrator's subcommands (see sections 2 and 11 of the [quickstart](quickstart.md));
@@ -1219,7 +1230,7 @@ the API is `/v1/tenants/...` (the control plane, compose's `apiserver` service, 
 | `logLinesPerSecond`, `logBufferBytes` | 100, 1 MiB | On each node, per tenant (lines over the limit are counted in `[dropped]`; requests are not affected) |
 | `maxWorkerCpuMs`, `maxWorkerMemoryMiB` | 30000, 512 | In the control plane when Worker-level limits are set (the limits themselves: see the end of section 5) |
 
-`durableObjectNamespaces` defaults to 16, counting class namespaces, databases and retained deleting namespaces. `durableObjectBytes` defaults to 10 GiB (10,737,418,240 bytes), enforced at durable confirmation using lagging node summaries; it can overshoot. Deleting namespaces / databases stop counting bytes. Over the object cap a write gets `413 DO_OBJECT_TOO_LARGE`; over the tenant byte estimate it gets `422 QUOTA_EXCEEDED`. Reads continue; a refused transaction can remain locally visible until reopen repairs it. [Durable Objects](durable-objects.md) and [databases](databases.md) give the usage model.
+`durableObjectNamespaces` defaults to 16, counting class namespaces, databases and retained deleting namespaces. `durableObjectBytes` defaults to 10 GiB (10,737,418,240 bytes), enforced at durable confirmation using lagging node summaries; it can overshoot. Deleted namespaces and databases can still count against this limit ([#953](https://github.com/coworkerd/coworkerd/issues/953)). Over the object cap a write gets `413 DO_OBJECT_TOO_LARGE`; over the tenant byte estimate it gets `422 QUOTA_EXCEEDED`. Reads continue; a refused transaction can remain locally visible until reopen repairs it. [Durable Objects](durable-objects.md) and [databases](databases.md) give the usage model.
 
 Over a quota gives `422 QUOTA_EXCEEDED`, with a `reason` that starts with the quota's name (`defaultLimits` when a tenant's default limits exceed its ceilings; [error codes](errors.md)). A package may be as large as the smaller of `packageBytes` and the control plane's `control.maxUploadBytes`: a larger one gets `422 QUOTA_EXCEEDED` while `packageBytes` is the smaller, otherwise -- as with the defaults, both 160 MiB -- `413 PACKAGE_TOO_LARGE`. **Hostnames**: a hostname belongs to one tenant only (`cowctl tenant update T --hostname H` sets the tenant's whole list: repeat `--hostname` for every one it keeps);
 a tenant's routes may use only the hostnames registered to it, or paths starting with `/<tenant>/` under the cluster's default host `*` (not the latter when `control.pathRouting` is `false`), otherwise `403 HOSTNAME_NOT_OWNED`. A request whose hostname is registered to a tenant is matched against that tenant's routes only, and a path prefix matches whole path segments (`/acme` does not take `/acme-corp/...`).

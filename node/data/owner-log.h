@@ -326,6 +326,7 @@ public:
   OwnerLog(Database, TermRecord, RecoveredDatabase, ltx::Sidecar, PendingLimits, OwnerIO&,
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
+  uint64_t monotonicMs() const;
   Pending pending() const;
   // Numbered commits beyond the confirmed prefix, without unused admission
   // tickets. A client timeout does not release the underlying charge.
@@ -393,6 +394,8 @@ public:
   struct ReleasedEnd {
     uint32_t pageSize;
     uint64_t checksum;
+    uint32_t pageCount;
+    int64_t unixMs;
   };
   ReleasedEnd releasedEnd(const Database&, Term, uint64_t position) const;
 

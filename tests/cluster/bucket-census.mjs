@@ -88,12 +88,20 @@ export function addWriters(coverage, pattern, writers) {
   }
 }
 
+// Restore also writes snapshots. Only the dedicated live-owner cases
+// establish that the background publisher produced each kind of file.
+export function publicationCase(pattern) {
+  if (pattern.includes('/log1-')) return 'publication-merges';
+  if (pattern.includes('/snapshot-')) return 'publication-snapshots';
+}
+
 export function reportCoverage(patterns, coverage, selection) {
   const missing = [];
   for (const pattern of [...patterns].sort()) {
     const writers = coverage[pattern] ?? {};
     for (const [writer, cases] of Object.entries(writers)) console.log(`${pattern} ${writer}: ${cases.sort().join(', ')}`);
-    if (!writers.node && !writers.apiserver) missing.push(pattern);
+    const required = publicationCase(pattern);
+    if (required ? !writers.node?.includes(required) : !writers.node && !writers.apiserver) missing.push(pattern);
   }
   console.log(`${missing.length} unwritten bucket patterns ${selection}`);
   return missing;

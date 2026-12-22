@@ -13,7 +13,7 @@ import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
-import { bucketCensus, readPatterns } from './bucket-census.mjs';
+import { bucketCensus, layouts, readPatterns } from './bucket-census.mjs';
 import { mergeCensus } from './merge-census.mjs';
 import { requestShape } from './storage/s3-request.mjs';
 import { listPages, recorder } from './storage/census.mjs';
@@ -665,7 +665,7 @@ test('busy project recovery preserves all outcomes and requires successful teard
 test('every shard count partitions whole projects by load in registration order', async () => {
   const weights = new Map([
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
-    ['outbound-worker', 4], ['live-request-lease', 9],
+    ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
     ['durable-drain-traffic', 2], ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
   ]);
   const all = (await projects()).map(p => p.names);
@@ -805,6 +805,32 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
   await check();
 });
 
+test('the merged census requires each live publication even when restore wrote a snapshot', () => {
+  const dir = 'do/' + 'a'.repeat(64) + '/objects/' + 'b'.repeat(64) + '/00000000/';
+  const end = '0000000000000003-00000001.ltx';
+  const docs = new Map([...layouts()].filter(([key]) => /\/(log1|snapshot)-/.test(key)));
+  assert.equal(docs.size, 2);
+  const first = bucketCensus();
+  const snapshot = dir + 'snapshot-' + end;
+  const merged = dir + 'log1-0000000000000001-' + end;
+  first.record({ writes: [
+    [snapshot, { node: ['threaded-sql-cli-parity'], fixture: ['publication-snapshots'] }],
+    [merged, { node: ['other'], apiserver: ['publication-merges'] }],
+  ], final: [] }, ['threaded-sql-cli-parity', 'publication-snapshots', 'other', 'publication-merges']);
+  const gaps = first.report();
+  for (const pattern of docs.keys()) assert.ok(gaps.includes(pattern));
+
+  const second = bucketCensus();
+  const reports = [{ shard: '1/2', coverage: first.coverage }, { shard: '2/2', coverage: second.coverage }];
+  const check = () => mergeCensus(reports, '', docs);
+  assert.throws(check, error => ['publication-merges', 'publication-snapshots', 'docs/durable-data-format.md']
+    .every(name => error.message.includes(name)));
+  second.record({ writes: [[merged, { node: ['publication-merges'] }]], final: [] }, ['publication-merges']);
+  assert.throws(check, /missing node write in publication-snapshots/);
+  second.record({ writes: [[snapshot, { node: ['publication-snapshots'] }]], final: [] }, ['publication-snapshots']);
+  check();
+});
+
 test('the census requires positive terms and locator epochs but permits an absent cut predecessor', () => {
   const ns = 'a'.repeat(64), object = 'b'.repeat(64);
   const shard = `do/${ns}/shards/0`;
@@ -941,9 +967,9 @@ test('only daemon writes cover a pattern and the merge retains every case by rol
   assert.deepEqual(merge('')['item/<id>'], { fixture: ['seed'], apiserver: ['revoke'] });
   assert.throws(() => merge('item/<id> #12'), /stale exception: item\/<id> .*#12/);
   reports[1].shard = '1/2';
-  assert.throws(() => merge(''), /incomplete bucket reports/);
+  assert.throws(() => merge(''), /expected 1\/2, 2\/2, found 1\/2, 1\/2/);
   reports.pop();
-  assert.throws(() => merge(''), /incomplete bucket reports/);
+  assert.throws(() => merge(''), /expected 1\/1, found 1\/2/);
 });
 
 test('the final listing follows every page and rejects an incomplete scan', async () => {

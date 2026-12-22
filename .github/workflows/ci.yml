@@ -347,7 +347,7 @@ jobs:
           docker version --format 'Docker Engine {{.Server.Version}}'
           docker compose version
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
-      - name: Save unwritten bucket patterns
+      - name: Save bucket coverage by writer and case
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bucket-census-${{ matrix.shard }}-${{ github.run_attempt }}
@@ -406,6 +406,7 @@ jobs:
         with:
           persist-credentials: false
         if: needs.changes.outputs.code == 'true'
+      - *setup-node
       - name: Collect bucket reports
         if: needs.changes.outputs.code == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

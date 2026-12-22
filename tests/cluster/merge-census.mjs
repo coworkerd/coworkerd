@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { addWriters, layouts, reportCoverage } from './bucket-census.mjs';
+import { addWriters, layouts, publicationCase, reportCoverage } from './bucket-census.mjs';
 
 function openIssue(number) {
   const result = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/issues/${number}`,
@@ -14,11 +14,13 @@ function openIssue(number) {
 export function mergeCensus(reports, exceptions, documents = layouts(), isOpen = openIssue) {
   const count = reports.length;
   assert.ok(count, 'no bucket reports');
-  const shards = new Set(reports.map(report => report.shard));
+  const expected = reports.map((_, i) => `${i + 1}/${count}`);
+  const found = reports.map(report => report.shard);
+  assert.ok(expected.every(id => found.includes(id)),
+    `incomplete bucket reports: expected ${expected.join(', ')}, found ${found.join(', ')}`);
   const coverage = Object.create(null);
-  for (let i = 0; i < count; i++) {
-    assert.ok(shards.has(`${i + 1}/${count}`), 'incomplete bucket reports');
-    for (const [pattern, writers] of Object.entries(reports[i].coverage)) {
+  for (const report of reports) {
+    for (const [pattern, writers] of Object.entries(report.coverage)) {
       assert.ok(documents.has(pattern), 'unknown bucket pattern in report');
       addWriters(coverage, pattern, writers);
     }
@@ -41,7 +43,9 @@ export function mergeCensus(reports, exceptions, documents = layouts(), isOpen =
     const issue = allowed.get(pattern);
     const location = `${pattern} (${files.join(', ')})`;
     if (missing.includes(pattern)) {
-      if (issue) console.log(`  ${location} #${issue}`);
+      const required = publicationCase(pattern);
+      if (required) errors.push(`missing node write in ${required}: ${location}`);
+      else if (issue) console.log(`  ${location} #${issue}`);
       else errors.push(`unwritten: ${location}`);
     } else if (issue) errors.push(`stale exception: ${location} #${issue}`);
   }

@@ -12,6 +12,33 @@
 
 namespace coworkerd::data {
 
+// Locator publication and hint scans only consult shard authority.
+// Neither can authorize a SQL read or fire an alarm.
+struct HintAuthority final: AlarmSource {
+  const TermRecord& proposal;
+  std::shared_ptr<NamespaceRevocations> registry;
+  std::function<bool()> current;
+  std::function<void()> displaced;
+
+  HintAuthority(const TermRecord& proposal, std::shared_ptr<NamespaceRevocations> registry,
+      std::function<bool()> current, std::function<void()> displaced)
+      : proposal(proposal), registry(std::move(registry)),
+        current(std::move(current)), displaced(std::move(displaced)) {}
+
+  kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("hint access cannot read SQL"); }
+  std::function<bool(const Object&, Term)> cut;
+  bool cutAnswered(const Object& db, Term term) const override { return cut && cut(db, term); }
+  bool stillOwner(const Shard& shard, Term term) const override {
+    return shard == proposal.shard && term == Term{proposal.number} &&
+        !registry->isRevoked(shard, term) && current();
+  }
+  void noteAuthorityLost(const Shard& shard, Term term, bool deleted) override {
+    if (!deleted) registry->revokeTerm(shard, term);
+    if (displaced) displaced();
+  }
+  std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return registry; }
+};
+
 // The immutable proposal nonce gives every retry the same exact name.
 inline AlarmLocator termLocator(const TermRecord& term) {
   return {term.owner.nodeId, term.owner.nodeEpoch, term.shard, term.number, term.nonce};
