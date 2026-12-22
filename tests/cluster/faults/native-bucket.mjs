@@ -83,11 +83,12 @@ try {
       const stored = JSON.parse(marker.text);
       assert.equal(stored.clusterId, clusterId);
       assert.ok(Number.isSafeInteger(stored.format) && stored.format > 0);
-      const removed = await send(options.bucket, 'PUT', {}, mark, JSON.stringify({ format: stored.format }));
+      const deletion = { format: stored.format, namespaceId, deletedAtUnixMs: Date.now() };
+      const removed = await send(options.bucket, 'PUT', {}, mark, JSON.stringify(deletion));
       assert.equal(removed.status, 200);
       const durable = await send(options.bucket, 'GET', {}, mark);
       assert.equal(durable.status, 200);
-      assert.deepEqual(JSON.parse(durable.text), { format: stored.format });
+      assert.deepEqual(JSON.parse(durable.text), deletion);
       gate.release();
       assert.ok((await acquisition).every(({ parsed }) => ['term', 'locator'].includes(parsed.kind)),
         'database files appeared during the first-term race');
@@ -318,6 +319,7 @@ try {
     ['takeover-remote', options => oxTakeover(channel, keys, { ...options, remote: true })],
     ['takeover-autonomous', options => oxTakeover(channel, keys, { ...options, autonomous: true })],
   ];
+  const failures = [];
   for (const [scenario, run] of scenarios) {
     const bucket = 'ox-' + scenario + '-' + randomBytes(6).toString('hex');
     await eventually('create disposable bucket', async () => {
@@ -334,9 +336,15 @@ try {
     };
     assert.deepEqual(await list(), [], 'new bucket already contains keys');
     const signal = AbortSignal.any([control.signal, AbortSignal.timeout(90_000)]);
-    await run({ port, bucket, ...credential, list, signal });
-    console.log('PASS native bucket ' + scenario);
+    try {
+      await run({ port, bucket, ...credential, list, signal });
+      console.log('PASS native bucket ' + scenario);
+    } catch (error) {
+      failures.push(scenario);
+      console.error('FAIL native bucket ' + scenario, error);
+    }
   }
+  assert.deepEqual(failures, [], 'failed native bucket scenarios');
 } finally {
   await engine(['rm', '-f', '-v', id]);
 }
