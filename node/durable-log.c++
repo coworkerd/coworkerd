@@ -645,22 +645,45 @@ kj::Promise<void> DurableLog::waitForPeerAckGateForTest() {
 // Account for both journals and the database cache without delaying
 // journal writes. A sample is never authority to discard a file.
 kj::Promise<void> DurableLog::sampleDiskUsage() {
-  diskUsedBytes = co_await backgroundValue([root = settings.stackDirectory] {
+  auto inventory = [&] { return hooks.idleImages ? hooks.idleImages() : data::CacheInventory{}; };
+  auto sample = co_await backgroundValue([root = settings.stackDirectory,
+      cache = data::CacheSample(inventory())]() mutable {
     uint64_t total = 0;
     for (auto name: {"do", "owner-records", "partner-records"}) {
       auto directory = root / name;
       if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory))) continue;
       for (auto& file: std::filesystem::recursive_directory_iterator(directory)) {
-        if (!std::filesystem::is_regular_file(file.symlink_status())) continue;
+        bool regular = std::filesystem::is_regular_file(file.symlink_status());
+        if (!regular) {
+          if (!cache.files.empty()) cache.observe(file.path().lexically_relative(root), 0, false);
+          continue;
+        }
         std::error_code code;
         auto size = file.file_size(code);
         if (code == std::errc::no_such_file_or_directory) continue;
         KJ_REQUIRE(!code, "could not measure a database file", code.message().c_str());
         total += size;
+        if (!cache.files.empty() && directory == root / "do")
+          cache.observe(file.path().lexically_relative(root), size, true);
       }
     }
-    return total;
+    return std::pair(total, std::move(cache));
   });
+  diskUsedBytes = sample.first;
+  data::CacheInventory reported;
+  auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+  sample.second.preview(inventory(), now, diskUsedBytes, diskLimitBytes,
+      [&](const auto& path, const auto& image, uint64_t age, uint64_t bytes, const char* reason) {
+    reported.emplace(path, image);
+    auto old = reportedImages.find(path);
+    if (old != reportedImages.end() && old->second == image) return;
+    log("database-would-evict", "\"database\":" + quote(image.database) + ",\"path\":" + quote(path.string()) +
+        ",\"term\":\"" + std::to_string(image.term) + "\",\"through\":\"" + std::to_string(image.through) +
+        "\",\"idleMs\":" + std::to_string(age) + ",\"reason\":" + quote(reason) +
+        ",\"usedBytes\":\"" + std::to_string(diskUsedBytes) + "\",\"diskBytes\":\"" +
+        std::to_string(diskLimitBytes) + "\",\"estimatedBytes\":\"" + std::to_string(bytes) + "\"");
+  });
+  reportedImages = std::move(reported);
 }
 
 kj::Promise<void> DurableLog::diskUsageLoop() {

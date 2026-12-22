@@ -103,6 +103,7 @@ public:
   kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
   // Release only the exact binding whose ordered MSG_CLOSED reached
   // the end of its delivery lane. Other opens stay on the channel.
+  std::optional<uint64_t> idleSinceMs(const WriterRoute&) const;
   bool detachClosed(const WriterRoute&);
   // Only a fenced owner can retire a timed-out binding. The caller
   // still has to settle its ledger and publish the unconfirmed tail.

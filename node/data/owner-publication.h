@@ -38,6 +38,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
 
   void published(const OwnerCoverage&, const OwnerEvidence&);
+  bool busy() const { return running || closing; }
   void recorded(WalCursor, PublicationPoint);
   // Stop both producers first. Losing the drain waiter does not abandon
   // the worker. A retry joins it, and destruction revokes its attempt.

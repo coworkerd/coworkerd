@@ -1298,9 +1298,11 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
   replies.first.fulfiller->fulfill();
   replies.second.fulfiller->fulfill();
   append(1);
+  expect(!stream.cacheReady(), "unuploaded append offered for eviction");
   if (delay) {
     auto room = [&](uint64_t n) { return bool(budget->reserve({db.object, 0}, term, n)); };
     advance(30);
+    expect(!stream.cacheReady(), "pending coverage sync offered for eviction");
     expect(saves == 1 && replies.sent == std::vector{one} && !room(1),
         "credit returned before directory sync");
     sync.fulfiller->reject(KJ_EXCEPTION(FAILED, "coverage sync failed"));
@@ -1323,7 +1325,9 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
     expect(!errors && saves == 3 && replies.sent == std::vector{one, two, third},
         "lost off-cycle publication boundary");
   }
+  expect(stream.cacheReady(), "settled publication missing from cache preview");
   stream.stop();
+  expect(!stream.cacheReady(), "stopped writer still offered for eviction");
   task.join().wait(wait);
 }
 
@@ -1472,7 +1476,9 @@ void idleReopen(kj::WaitScope& wait) {
   disk.nowMs += livePolicy.intervalMs;
   timer.advanceTo(timer.now() + 30 * kj::SECONDS);
   wait.poll();
+  expect(stream.cacheReady(), "settled publication missing from cache preview");
   stream.stop();
+  expect(!stream.cacheReady(), "stopped writer still offered for eviction");
   task.join().wait(wait);
   FileKey merged{db, {File::MERGED_LOG, 1, count, term}};
   expect(!errors && disk.flushes.empty() && objects.reads == 1 && objects.store->scans >= 2 &&

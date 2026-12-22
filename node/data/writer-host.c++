@@ -602,6 +602,35 @@ struct WriterHost::Writer final: OwnerIO {
   }
 };
 
+namespace {
+std::filesystem::path cachePath(const WriterOpening& input) {
+  auto& object = input.db().object;
+  return makeRootStorageRef(object.namespaceId, object.objectId, input.process.dataEpoch)
+      .databasePath({}, input.route().facet);
+}
+}  // namespace
+
+CacheInventory WriterHost::idleImages() const {
+  auto result = retiredImages;
+  for (const auto& [key, slot]: streams) {
+    auto& writer = *slot;
+    auto& root = writer.root();
+    auto child = writer.child.lock();
+    if (!child || !child->connection || child->draining || child->ending ||
+        writer.installing || !writer.accepting() || writer.preserving ||
+        writer.holds->count || writer.checkpoint->saving || writer.receipts->busy() ||
+        writer.opening->detached->load() || !writer.stream->cacheReady() ||
+        root.selecting || root.holds->count || root.definitionDeadline ||
+        root.home->relays.use_count() != 1 || root.home->sockets || !root.home->pendingFacets.empty() ||
+        root.awaitingClear() || reopening.contains(key)) continue;
+    auto since = child->connection->idleSinceMs(writer.opening->route());
+    if (!since) continue;
+    auto& end = writer.stream->sizes().current();
+    result.emplace(cachePath(*writer.opening), IdleImage{key, end.term, end.through, *since});
+  }
+  return result;
+}
+
 WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
     OpenFacet openFacet, StopFacet stopFacet, Reinstall reinstall, OwnerDelivery::Lookup lookup,
     OwnerDelivery::Submit submit, std::function<void(Opening)> reconsider)
@@ -628,6 +657,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
   KJ_REQUIRE(!child.draining && !child.ending && child.generation == target.generation,
       "writer generation not active");
   KJ_REQUIRE(streams.emplace(key, std::move(slot)).second, "database already has an owner");
+  retiredImages.erase(cachePath(*input));
   bool installed = false;
   KJ_DEFER(if (!installed) {
     if (writer.parent) writer.sizes->bindingChanged();
@@ -1165,6 +1195,13 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
     writer.preserving = true;
   }
   growth.evictDatabase(expected->db());
+  // A continued binding still owns its files. Only remember cold drains
+  // after the writer, its contiguous publication and receipts have settled.
+  // Bound retained evidence independently of the number of past owners.
+  if (!keep && retiredImages.size() < 16384) {
+    retiredImages.insert_or_assign(cachePath(*expected),
+        IdleImage{key, expected->term(), through, writer.monotonicMs()});
+  }
   writer.retired = through;
   co_return through;
 }

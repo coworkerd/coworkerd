@@ -1,4 +1,5 @@
 #include "lazy-open.h"
+#include "cache-preview.h"
 #include "upload-pruning.h"
 
 #include <kj/debug.h>
@@ -1006,6 +1007,41 @@ void checkpointOrder(kj::WaitScope& wait) {
   }
 }
 
+void evictionPreview() {
+  CacheInventory inventory{
+    {"do/a.sqlite", {"newer", 3, 7, 100}}, {"do/b.sqlite", {"older", 4, 8, 90}},
+    {"do/changed.sqlite", {"changed", 2, 1, 0}}, {"do/open.sqlite", {"open", 2, 1, 0}},
+    {"do/wal.sqlite", {"pending", 2, 1, 0}}, {"do/link.sqlite", {"link", 2, 1, 0}},
+    {"do/future.sqlite", {"future", 2, 1, 400000}}};
+  CacheSample sample(inventory);
+  for (auto& [path, _]: inventory) sample.observe(path, 10, true);
+  sample.observe("do/b.sqlite-wal", 6, true);
+  sample.observe("do/b.sqlite-shm", 2, true);
+  sample.observe("do/b.sqlite-journal", 1, true);
+  sample.observe("do/b.sqlite.tmp", 50, true);
+  sample.observe("do/untracked.sqlite", 100, true);
+  sample.observe("do/wal.sqlite-wal-pending", 0, true);
+  sample.observe("do/link.sqlite-wal", 0, false);
+  inventory.erase("do/open.sqlite");
+  ++inventory.at("do/changed.sqlite").term;
+  auto preview = [&](uint64_t now, uint64_t used) {
+    std::string result;
+    sample.preview(inventory, now, used, 100, [&](const auto& path, const IdleImage& image,
+        uint64_t age, uint64_t bytes, const char* why) {
+      expect(inventory.at(path) == image && age == now - image.sinceMs, "wrong eviction identity");
+      result += image.database + ":" + why + ":" + std::to_string(bytes) + " ";
+    });
+    return result;
+  };
+  expect(preview(300089, 99).empty(), "early expiry");
+  expect(preview(300090, 99) == "older:idle:19 ", "idle boundary");
+  expect(preview(101, 100) == "older:pressure:19 ", "FULL includes equality");
+  expect(preview(101, 118) == "older:pressure:19 ", "pressure overshoot");
+  expect(preview(300090, 119) == "older:idle:19 newer:pressure:10 ", "still full after expiry");
+  expect(preview(101, 500) == "older:pressure:19 newer:pressure:10 ", "unsafe pressure candidate");
+  expect(preview(101, 100) == "older:pressure:19 ", "preview consumed an image");
+}
+
 void eviction(kj::WaitScope& wait) {
   LocalPosition last{t1, 4, 10};
   Fixture older, newer, active, dirty, wrong, unknown, opening;
@@ -1752,6 +1788,7 @@ int main(int argc, char** argv) {
   pendingPartnerChange(wait);
   staleSlots(wait);
   checkpointOrder(wait);
+  evictionPreview();
   eviction(wait);
   changedPages(wait);
   listingRaces(wait);
