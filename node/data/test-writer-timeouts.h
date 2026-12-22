@@ -260,7 +260,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(!running.poll(wait) && !channel.available(a.route) && channel.attached(b.route, b.id));
       auto wrong = a.route;
       wrong.storageId = b.route.storageId;
-      KJ_REQUIRE(!channel.idleSinceMs(wrong) && channel.idleSinceMs(a.route).has_value() &&
+      KJ_REQUIRE(!channel.idleSinceMs(wrong) && channel.idleSinceMs(a.route).value_or(0) == a.disk.now &&
           !channel.idleSinceMs(b.route) && channel.attached(b.route, b.id));
       KJ_REQUIRE(!channel.detachClosed(wrong) && channel.detachClosed(a.route) &&
           !channel.detachClosed(a.route) && channel.attached(b.route, b.id));

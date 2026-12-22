@@ -1437,6 +1437,12 @@ async function durableCachePreview(cluster) {
     `/${tenant.name}/cache/?name=${name}`, { method, timeout: 15000 }), 200, name);
   const written = new Map();
   for (const name of ['a', 'b', 'c', 'd']) {
+    await Promise.all(cluster.nodes.map(async node => {
+      const { disk } = (await cluster.state(node)).durableLog;
+      assert.ok(Number(disk.usedBytes) < previewLimit,
+        `${node} already FULL before writing ${name} (${disk.usedBytes} >= ${previewLimit}). ` +
+        'Seed all four images before the first 60 s disk sample.');
+    }));
     const { id, intact } = await call(name, 'POST');
     assert.equal(intact, true);
     written.set(id, name);
@@ -1456,10 +1462,12 @@ async function durableCachePreview(cluster) {
     return rows;
   }, { timeout: 145000, interval: 3000 });
 
+  assert.equal(reports.length, written.size, JSON.stringify(reports));
   const seen = new Set();
   for (const row of reports) {
     const id = row.database.match(/\/objects\/([a-f0-9]{64})\/00000000\/$/)[1];
     assert.ok(written.has(id));
+    assert.ok(!seen.has(id), `duplicate cache preview for ${id}`);
     seen.add(id);
     assert.equal(row.reason, 'pressure');
     assert.equal(Number(row.diskBytes), previewLimit);
@@ -6755,7 +6763,7 @@ const partnerOptions = {
 };
 
 export const durableGatedCases = {
-  'durable-cache-preview': { test: durableCachePreview, holdPeerAcks: false,
+  'durable-cache-preview': { test: durableCachePreview, weight: 2, holdPeerAcks: false,
     configureNode: () => ({ durableObjects: { processes: 1, peers: 2, diskBytes: previewLimit } }) },
   'durable-drain-traffic': { test: drainTraffic, weight: 2, ...ownershipOptions },
   'durable-drain-finish': { test: drainFinish, ...ownershipOptions },

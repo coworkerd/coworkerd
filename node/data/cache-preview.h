@@ -46,7 +46,7 @@ struct CacheSample {
   // term during the walk invalidates the measurement for this candidate.
   template <typename Report>
   void preview(const CacheInventory& current, uint64_t now, uint64_t used, uint64_t limit,
-      Report report) const {
+      CacheInventory& reported, Report report) const {
     constexpr uint64_t idleMs = 5 * 60 * 1000;
     std::vector<const decltype(files)::value_type*> eligible;
     for (const auto& entry: files) {
@@ -62,7 +62,13 @@ struct CacheSample {
       auto& [path, sample] = *entry;
       auto age = now - sample.image.sinceMs;
       if (age < idleMs && (!limit || used < limit)) break;
-      report(path, sample.image, age, sample.bytes, age >= idleMs ? "idle" : "pressure");
+      // A maintenance pass or a moving pressure cutoff must not reset
+      // the record. Already reported images still count in this estimate.
+      auto old = reported.find(path);
+      if (old == reported.end() || old->second != sample.image) {
+        report(path, sample.image, age, sample.bytes, age >= idleMs ? "idle" : "pressure");
+        reported.insert_or_assign(path, sample.image);
+      }
       used -= std::min(used, sample.bytes);
     }
   }

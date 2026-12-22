@@ -1138,7 +1138,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     in.take(16);
     in.end();
     slot.closed = true;
-    slot.closedAt = (kj::systemPreciseMonotonicClock().now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+    slot.closedAt = slot.owner.monotonicMs();
     slot.gate.disconnect();
     opens.erase(id);
     bindings.erase(slot.binding);

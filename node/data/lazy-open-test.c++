@@ -1026,7 +1026,8 @@ void evictionPreview() {
   ++inventory.at("do/changed.sqlite").term;
   auto preview = [&](uint64_t now, uint64_t used, uint64_t limit = 100) {
     std::string result;
-    sample.preview(inventory, now, used, limit, [&](const auto& path, const IdleImage& image,
+    CacheInventory reported;
+    sample.preview(inventory, now, used, limit, reported, [&](const auto& path, const IdleImage& image,
         uint64_t age, uint64_t bytes, const char* why) {
       expect(inventory.at(path) == image && age == now - image.sinceMs, "wrong eviction identity");
       result += image.database + ":" + why + ":" + std::to_string(bytes) + " ";
@@ -1040,7 +1041,25 @@ void evictionPreview() {
   expect(preview(101, 118) == "older:pressure:19 ", "pressure overshoot");
   expect(preview(300090, 119) == "older:idle:19 newer:pressure:10 ", "still full after expiry");
   expect(preview(101, 500) == "older:pressure:19 newer:pressure:10 ", "unsafe pressure candidate");
-  expect(preview(101, 100) == "older:pressure:19 ", "preview consumed an image");
+  CacheInventory reported;
+  auto pass = [&](uint64_t used) {
+    std::string rows;
+    sample.preview(inventory, 101, used, 100, reported, [&](auto&, const auto& image, auto...) {
+      rows += image.database;
+    });
+    return rows;
+  };
+  expect(pass(100) == "older" && pass(100).empty(), "repeat pressure report");
+  expect(pass(99).empty() && pass(100).empty(), "pressure cutoff reset the report");
+  auto absent = inventory.extract("do/b.sqlite");
+  expect(pass(100) == "newer", "missing older image blocked a new report");
+  inventory.insert(std::move(absent));
+  expect(pass(119).empty(), "temporary absence reset the report");
+  ++inventory.at("do/b.sqlite").term;
+  ++sample.files.at("do/b.sqlite").image.term;
+  expect(pass(100) == "older", "changed image suppressed");
+  reported.erase("do/b.sqlite");
+  expect(pass(100) == "older", "reinstalled image suppressed");
 }
 
 void eviction(kj::WaitScope& wait) {
