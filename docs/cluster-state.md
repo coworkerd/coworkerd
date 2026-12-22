@@ -455,6 +455,18 @@ The node's `durableLog.data.waiting` identifies missing answers. `shortfalls` co
 recorded partners with the current default. A shortfall alone does not mean writes have
 stopped. `pending` reports databases awaiting confirmation under an open term.
 
+`durableLog.data.maxSmallLogs` reports the largest number of small logs selected for
+replay after the latest snapshot or merge among this node's live and retained writer
+streams. `count` is a number and `database` is the corresponding bucket prefix. A tie
+uses the first prefix in lexical order. A zero count has a null database. The whole
+field is null when the writer sample is unavailable. Reading state does no bucket I/O.
+
+Above 512 small logs the node emits `publication-small-log-backlog` with `database`,
+`smallLogs`, `decision` and `reason`. An inherited backlog produces one warning at
+open. The next warnings come at 1,024, 2,048 and further powers of two until the
+count falls back to 512 or below. For example, `staging-slot-denied` means that a
+tenant or node staging limit deferred work. An unfinished pass reports `in-progress`.
+
 Keep each node ID with exactly one data directory. Never start a second process with
 a copy of the directory, even after its registration expires. Follow the
 [handover rules](durable-data-format.md#63-after-the-owner-is-lost) before retiring a
@@ -515,13 +527,21 @@ It does not require a snapshot. See [facet deletion](durable-data-format.md#21-d
 | Owner upload | Every 30 seconds for changed databases | Create one or more small LTX logs. Split only between commits. A single encoded request is limited to 68 MiB |
 | Partner upload | Missing coverage notice for three partner intervals (90 seconds by default) | Publish records still owed to the bucket. The manual [`takeover-core`](../tests/cluster/faults/takeover-live.mjs) case checks partner publication during takeover |
 | Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs | Since [#964](https://github.com/coworkerd/coworkerd/pull/964), the owner can combine multiple logs even if it must defer a snapshot |
-| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Policy only. Live owners do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)) |
+| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Publish the confirmed image when the owner can pin it |
 
 **0.7.2** has neither multi-log merges nor live owner snapshots. A store outage
 can leave more than one interval of writes on disk. Readers check range requests
 against the listed validator.
 
-**Owner cleanup is record-only** since [#963](https://github.com/coworkerd/coworkerd/pull/963). [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+On the first compaction turn after open, a due snapshot takes priority up to
+and including 32 MiB. Above that size a due merge goes first. Each scheduled
+merge takes at most 512 inputs. Closing an owner stops the merge before the
+next input and discards the unfinished output.
+
+**Owner cleanup is off by default.** Opening and publication still refresh
+the directory and replay plan. Tests that check cleanup records set
+`COWORKERD_RECORD_CLEANUP_FOR_TEST=1` at node startup.
+[`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
 lowers the thresholds on three nodes and checks merges for a root, a facet and D1
 on first open, after restart and after takeover. It checks `publication-would-remove`
 and that the original keys remain. Allow space for both the inputs and the merged log.

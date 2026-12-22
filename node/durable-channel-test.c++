@@ -2205,7 +2205,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
   else if (mode == "process-end" || mode == "object-boundary" || mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
-      mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-process" || mode == "data-port-log" || mode == "data-port-fenced" ||
+      mode == "data-port-lifetime" || mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-process" || mode == "data-port-log" || mode == "data-port-fenced" ||
       mode == "data-port-cold" || mode == "data-port-switch" || mode == "data-port-finish" ||
       mode == "data-port-resume" || mode == "data-port-tail-return" || mode == "data-port-tail-release" ||
       mode == "data-port-recover" || mode == "data-port-return" || mode == "data-port-release" ||

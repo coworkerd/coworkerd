@@ -316,9 +316,8 @@ database of this object. The check needs no scan of other objects.
 **Implementation since 0.7.2.** [#964](https://github.com/coworkerd/coworkerd/pull/964)
 enables multi-log merges. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
 checks fresh opens, restart and takeover for a root, a facet and D1 with lowered thresholds.
-Live owners do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
-They defer a due snapshot so a later pass can merge.
-Owner cleanup is [record-only](#5-deleting).
+Live owners can publish a confirmed snapshot. [Owner cleanup](#5-deleting)
+is off by default.
 
 The following rules describe the default policy, including the requirements for
 a writer that supports snapshots.
@@ -330,6 +329,10 @@ a writer that supports snapshots.
 | Snapshot | At the final check for position P, selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
+  The early turn after opening a database larger than 32 MiB gives the merge
+  priority because the copy can lose its reader on every idle close.
+  Each scheduled merge reads at most 512 inputs. Closing the owner stops it
+  before the next input and leaves the unfinished merge unpublished.
   Verify it before publication. After publishing it, recompute what is
   due from the remaining replay inputs. Never build a merge for logs
   the snapshot already covers. Keep each input until sections 5 and 10
@@ -475,8 +478,11 @@ obligations are settled. Section 7 covers local database files.
 
 ## 5. Deleting
 
-These rules establish eligibility. Since [#963](https://github.com/coworkerd/coworkerd/pull/963),
-owner pruning records candidates without deleting them. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+These rules establish eligibility. In 0.7.3 the owner keeps covered files
+and skips the per-file checks by default. It still refreshes the directory and
+replay plan to include late partner writes. With `COWORKERD_RECORD_CLEANUP_FOR_TEST=1`
+at startup, pruning records candidates without deleting them.
+[`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
 checks for `publication-would-remove` and the continued presence of the input files.
 This guard applies to covered history. Explicit facet deletion (section 2.1) and
 namespace deletion (section 10) still remove their respective directories.
@@ -1504,8 +1510,8 @@ transition whenever they encounter it.
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
   requests a discard of the parts for that key and upload id alone. Success or `NoSuchUpload` settles only
   that id. Confirmation does not depend on the discard reply. This immediate discard is separate from
-  background expiry. In 0.7.2 no owner expiry scan runs. Since [#963](https://github.com/coworkerd/coworkerd/pull/963)
-  the scan is record-only. A `publication-would-abort` entry requires at least 24 hours
+  background expiry. In 0.7.3 the owner runs the expiry scan only with
+  `COWORKERD_RECORD_CLEANUP_FOR_TEST=1`. A `publication-would-abort` entry requires at least 24 hours
   by the store clock and either a fenced earlier term or evidence that this uploader
   stopped before completion in the current term. The scan leaves the parts in place.
 - A repeat completion cannot change the retention clock of an existing replacement, even between its final check and deletion of the covered file (section 12). If the check lacks the precision to establish expiry, obtain fresh listing evidence for that exact name or defer deletion.

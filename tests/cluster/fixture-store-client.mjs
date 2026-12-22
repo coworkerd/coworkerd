@@ -36,11 +36,17 @@ if (action === 'seed') {
   assert.ok(prefix);
   console.log(JSON.stringify(await send(prefix, {}, '', true)));
 } else {
-  assert.ok(action === 'list' || action === 'chains');
+  assert.ok(action === 'list' || action === 'chains' || action === 'sizes');
   const keys = [], records = {};
   const query = { 'list-type': '2', prefix };
   for (;;) {
     const xml = await send('', query);
+    if (action === 'sizes') {
+      for (const [, entry] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+        const [, name] = entry.match(/<Key>([^<]+)<\/Key>/);
+        records[name] = Number(entry.match(/<Size>(\d+)<\/Size>/)[1]);
+      }
+    }
     for (const [, name] of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) {
       if (action === 'list' || /\/cut-|\/shards\/\d+\/(?:terms\/|epochs\/|owner$)/.test(name)) keys.push(name);
     }
