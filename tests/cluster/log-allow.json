@@ -1,23 +1,5 @@
 [
   {
-    "issue": 973,
-    "case": "durable-store-pause-lease-return",
-    "max": 2,
-    "pattern": "node [do-log] {\"event\":\"delivery-failed\",\"nodeId\":\"<node>\",\"reason\":\"expected start.current() && log.holdsDataEpoch(start.local.nodeEpoch)\"}"
-  },
-  {
-    "issue": 973,
-    "case": "durable-store-pause-lease-return-websocket",
-    "max": 2,
-    "pattern": "node [do-log] {\"event\":\"delivery-failed\",\"nodeId\":\"<node>\",\"reason\":\"expected start.current() && log.holdsDataEpoch(start.local.nodeEpoch)\"}"
-  },
-  {
-    "issue": 973,
-    "case": "durable-rolling-release",
-    "max": 2,
-    "pattern": "node [do-log] {\"event\":\"delivery-failed\",\"nodeId\":\"<node>\",\"reason\":\"::read(fd, buffer, maxBytes): Connection reset by peer\"}"
-  },
-  {
     "issue": 979,
     "case": "threaded-sql-cli-parity",
     "max": 30,
@@ -81,7 +63,7 @@
     "issue": 980,
     "case": "durable-threaded-rotation-recovery",
     "max": 1,
-    "pattern": "node/workerd.log workerd/server/factory/coworkerd-threaded-wal.c++:1096: error: threaded WAL channel closed; error = workerd/server/factory/coworkerd-wal-wire.h:120: disconnected: the node's replicator closed the Durable Object log channel"
+    "pattern": "node/workerd.log workerd/server/factory/coworkerd-threaded-wal.c++:1216: error: threaded WAL channel closed; error = workerd/server/factory/coworkerd-wal-wire.h:126: disconnected: the node's replicator closed the Durable Object log channel"
   },
   {
     "issue": 980,
