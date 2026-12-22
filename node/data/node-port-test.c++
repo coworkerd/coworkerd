@@ -1210,7 +1210,7 @@ struct EmptyWriter {
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
   void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {},
-      bool rejected = false, bool closeChannel = false) {
+      bool rejected = false, bool closeChannel = false, bool reload = false) {
     auto id = little(1 + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
@@ -1228,6 +1228,12 @@ struct EmptyWriter {
     if (closeChannel) {
       peer->shutdownWrite();
       return;
+    }
+    if (reload) {
+      char close[4 + 9];
+      peer->read(kj::arrayPtr(close, sizeof(close)).asBytes()).wait(io.waitScope);
+      KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(6, 1) + little(1, 8)));
+      write(frame(little(7, 1) + little(1, 8) + text(name + "/0") + std::string(16, 0)));
     }
     if (rejected) {
       char failure[4 + 19];
@@ -3389,7 +3395,7 @@ void nodePortTest(std::string_view mode) {
       channel->ended("empty-8").wait(wait);
     } else if (slowFacet) {
       auto start = timer.now();
-      writer.attach(false, 7, waitForRead, true);
+      writer.attach(false, 7, waitForRead, true, false, true);
       auto elapsed = timer.now() - start;
       KJ_REQUIRE(elapsed >= 850 * kj::MILLISECONDS && elapsed < 1400 * kj::MILLISECONDS);
       first.hold.finish();
@@ -3404,6 +3410,7 @@ void nodePortTest(std::string_view mode) {
         auto result = joined.wait(wait);
         KJ_REQUIRE(result.ready, result.reason.c_str());
         result.hold.sent();
+        writer.attach(false);
         writer.attach(false, 7, [] {});
         KJ_REQUIRE(port.socketFacetDatabase(object, 1, "empty", 7, 7) == 1);
       } else {

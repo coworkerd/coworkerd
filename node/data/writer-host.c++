@@ -58,7 +58,8 @@ void WriterOpening::installImage(const std::filesystem::path& stack,
     KJ_REQUIRE(held() && owns() && !admission.expired() && !detached->load(), "expired database installation");
     if (served->load()) {
       auto receipt = idle.lock();
-      KJ_REQUIRE(bool(receipt) && receipt->image == image && !db().number, "no matching idle close");
+      KJ_REQUIRE(bool(receipt) && receipt->image == image && (receipt->tree || !db().number),
+          "no matching idle close");
     }
   };
   live();
@@ -361,6 +362,12 @@ struct WriterHost::Writer final: OwnerIO {
     KJ_REQUIRE(!prior || (selected && selected->database == prior->database), "continued facet changed");
     KJ_REQUIRE(accepting() && owner.tree->current(selected), "facet selection expired");
     published = true;
+    if (!prior) {
+      auto process = owner.child.lock();
+      KJ_REQUIRE(bool(process) && !process->ending && !process->draining);
+      auto channel = process->connection;
+      co_await channel->reloadTree(owner.opening->route());
+    }
   }
   kj::Promise<void> removeFacet(std::string name) {
     KJ_REQUIRE(accepting() && root().tree && co_await latest(opening->term()));
@@ -688,8 +695,10 @@ struct WriterHost::Writer final: OwnerIO {
     return tree && tree->clearing();
   }
 
-  bool canReopen() const {
-    return holds->count && !parent && !home->sockets && home->relays.use_count() == 1 && !definitionDeadline && accepting();
+  bool canReopen(bool tree = false) {
+    auto& owner = root();
+    return (tree ? owner.selecting : holds->count && !parent) && !owner.home->sockets &&
+        owner.home->relays.use_count() == 1 && !owner.definitionDeadline && accepting();
   }
 
   NodeImage binding() {
@@ -859,10 +868,11 @@ kj::Promise<void> WriterHost::install(Opening input) {
         .reopen = [this, weak = std::weak_ptr<Writer>(streams.at(key))](std::weak_ptr<const IdleClose> idle)
             -> kj::Promise<std::optional<NodeImage>> {
           auto current = weak.lock();
-          if (!current || !current->canReopen()) return std::optional<NodeImage>{};
-          return log.prepareWriterImage(current->opening, idle).then([weak]() -> std::optional<NodeImage> {
+          auto receipt = idle.lock();
+          if (!current || !receipt || !current->canReopen(receipt->tree)) return std::optional<NodeImage>{};
+          return log.prepareWriterImage(current->opening, idle).then([weak, tree = receipt->tree]() -> std::optional<NodeImage> {
             auto writer = weak.lock();
-            if (!writer || !writer->canReopen()) return std::nullopt;
+            if (!writer || !writer->canReopen(tree)) return std::nullopt;
             return writer->binding();
           });
         },

@@ -88,7 +88,7 @@ struct ProcessWriters::Slot {
     kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
     kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
   };
-  std::optional<Retirement> retirement;
+  std::optional<Retirement> retirement, reload;
   struct Clear {
     uint64_t ticket;
     FinishClear finish;
@@ -412,6 +412,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       lane.closed = true;
       asked.erase(slot.open);
       if (slot.retirement) slot.retirement->done.fulfiller->fulfill();
+      if (slot.reload) slot.reload->done.fulfiller->fulfill();
       checkDrained();
       co_return;
     }
@@ -758,7 +759,14 @@ kj::Promise<void> ProcessWriters::retire(WriterRoute route) {
 kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {
   KJ_REQUIRE(route.facet && running && ready());
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
-  KJ_REQUIRE(slot.route == route && !slot.clear && slot.open);
+  KJ_REQUIRE(slot.route == route && !slot.clear);
+  // A deferred selection can finish before any request uses its binding.
+  // DELETE or CLEAR may be the first operation after the join.
+  if (!slot.binding) {
+    discardUnused(route);
+    co_return;
+  }
+  KJ_REQUIRE(slot.open);
   auto& lane = running->deliveries.at(slot.open);
   KJ_REQUIRE(lane.closing, "facet is still in use");
   co_await lane.tail.addBranch();
@@ -965,6 +973,28 @@ uint64_t ProcessWriters::pendingBytes() const {
   return total;
 }
 
+// Wait for the ordered CLOSE before replacing any files. An unbound
+// facet is already installed. Verify unchanged images of previously
+// attached ancestors again, root last so a failure takes the cold path.
+kj::Promise<void> ProcessWriters::reloadTree(WriterRoute route) {
+  auto key = route.objectName + "/0";
+  auto& root = *routes.at(key);
+  if (!root.reload) co_return;
+  co_await root.reload->closed.addBranch();
+  std::vector<std::string> closed;
+  for (auto i = routes.lower_bound(key); i != routes.end() && i->second->route.objectName == route.objectName; ++i) {
+    if (i->second->binding) closed.push_back(i->first);
+  }
+  for (auto i = closed.rbegin(); i != closed.rend(); ++i) {
+    auto& member = *routes.at(*i);
+    if (!member.closed) {
+      if (!member.reload) member.reload.emplace(Slot::Retirement{});
+      co_await member.reload->closed.addBranch();
+    }
+    KJ_REQUIRE(co_await reopenIdle(*i, 0) != nullptr, "could not reuse closed read-only image", i->c_str());
+  }
+}
+
 // The process can evict an idle home after reserve() but before the
 // event reaches it. Never give a new open the old receiver or its proof.
 // A read-only binding has not changed the selected prefix. With a live
@@ -976,7 +1006,7 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
         !bindings.contains(binding);
   };
   if (!live() || !old.closed || !old.receiver.get() || old.binding == binding || old.retirement ||
-      old.route.facet || old.openingFacet || old.clear || old.unconfirmed || old.reopening ||
+      (binding && old.route.facet) || old.openingFacet || old.clear || old.unconfirmed || old.reopening ||
       old.image.image->physical) co_return nullptr;
   auto lane = running->deliveries.find(old.open);
   if (lane == running->deliveries.end() || !lane->second.closed) co_return nullptr;
@@ -986,6 +1016,7 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
   if (through != old.image.image->history.plan().through) {
     // The callback detaches and destroys this slot. Only a fresh writer
     // installed for this dispatch can answer the outstanding SELECT.
+    if (!binding) co_return nullptr;
     auto reinstall = old.reports.reinstall;
     auto route = old.route;
     if (!reinstall || !co_await reinstall() || !live()) co_return nullptr;
@@ -997,7 +1028,7 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
     co_return next.image.writerBound;
   }
   if (!old.reports.reopen || !old.receiver->retireReadOnly()) co_return nullptr;
-  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image});
+  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image, !binding});
   auto next = co_await old.reports.reopen(receipt);
   auto found = routes.find(key);
   if (!next || !live() || found == routes.end() || found->second->image.writerBound != token ||
@@ -1078,6 +1109,15 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         KJ_DEFER(parent.openingFacet = false);
         try {
           if (!co_await wait(parent.reports.openFacet(route.facet, route.name))) {
+            // LocalFacet retains a failed initialization on the actor tree.
+            // Discard only that tree, leaving every other home running.
+            if (live()) {
+              auto& root = *routes.at(route.objectName + "/0");
+              if (!root.closed && !root.reload) {
+                root.reload.emplace(Slot::Retirement{});
+                running->askClose(root);
+              }
+            }
             out.bytes.back() = 1;
             co_return std::move(out.bytes);
           }

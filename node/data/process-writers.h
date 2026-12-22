@@ -17,10 +17,11 @@ struct WriterRoute {
   bool operator==(const WriterRoute&) const = default;
 };
 
-// Only an ordered CLOSE of a root with no proposals permits a new
+// Only an ordered CLOSE of an open with no proposals permits a new
 // installation on a served stream. The selecting task owns this proof.
 struct IdleClose {
   std::shared_ptr<const ReplayResult> image;
+  bool tree = false;
 };
 
 // After process exit, the one skipped reply can settle its original
@@ -105,6 +106,7 @@ public:
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
+  kj::Promise<void> reloadTree(WriterRoute route);
   // An actor reset or an accepted socket park starts retirement. Only the
   // ordered CLOSE can end it.
   kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
