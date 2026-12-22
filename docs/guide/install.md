@@ -226,8 +226,9 @@ This holds for every node, `node-1` to `node-3` included: `s3.json`, which the s
 The bundled SeaweedFS store uses 1024 MiB volumes and automatically sets its volume count from the free space of
 Docker's data disk (`-volume.max=0 -master.volumeSizeLimitMB=1024`). It has no fixed 1.28 GB cap; available disk space,
 SeaweedFS's free-space reserve and metadata limit capacity. Reserve enough space for at least one 10 GiB object's
-history plus the cluster's other data. In 0.7.2, accumulated small logs can far exceed the object's current
-SQLite size. For production, use your own object storage with capacity planning and the required consistency properties.
+history plus the cluster's other data. Accumulated small logs can far exceed the object's current SQLite size.
+Since [#964](https://github.com/coworkerd/coworkerd/pull/964), each merge adds a file alongside the original small logs.
+Budget for both. For production, use your own object storage with capacity planning and the required consistency properties.
 
 ## 3. Option two: compose, three nodes
 
@@ -435,7 +436,7 @@ can write the desired state. The store enforces each node's grants below. What e
 | Identity | Actions | For |
 | --- | --- | --- |
 | `deploy` | Create the bucket (the self-check's first request), and read, write and list it -- compose gives it SeaweedFS's `Admin`, `Read`, `Write` and `List` | The control plane and the operations tool |
-| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (database logs, cuts and facet registrations). List and write `alarm-wake/` across owners (empty alarm locators); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
+| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (database logs, snapshots written by restore, cuts and facet registrations). List and write `alarm-wake/` across owners (empty alarm locators); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
 
 Every prefix ends with `/`, so that `node-1`'s policy does not cover `node-10`; a node's identity cannot read the credentials under `credentials/`, and cannot write another node's `members/` or `nodes/` entries, `cluster/` or `tenants/`.
 In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in its identities (`s3.json`, or the filer's, which `s3.configure` writes); for the bucket `coworkerd` and the node `node-1`:
@@ -650,8 +651,8 @@ tenants can fill the rotation. A new id replaces the earliest entry. The next re
 an evicted id can add it again. Restart clears the rotation. No startup scan fills it.
 
 Each interval allows one step for one id. A visit can take several intervals.
-A visit reads the tenant manifest and can resume interrupted deletion. Pruning must
-keep at least the latest two revisions ([`tenant-availability`](https://github.com/coworkerd/coworkerd/blob/v0.7.2/tests/cluster/faults/tenant-availability.case.mjs)).
+A visit reads the tenant manifest and can resume interrupted deletion. It can prune old
+revisions, keeping at least the latest two ([`tenant-availability`](https://github.com/coworkerd/coworkerd/blob/v0.7.2/tests/cluster/faults/tenant-availability.case.mjs)).
 Reporting unreferenced content does not delete code. The timer works one tenant at a time.
 
 **A new cluster's bucket** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed.
@@ -1143,8 +1144,9 @@ after a write can leave the outcome unknown. Use [an operation ID for safe retri
 Split a bulk import into smaller transactions when one transaction changes too many pages.
 CPU, memory, object and tenant limits also apply. The default owner upload interval is
 30 seconds. A partner missing coverage notices can upload after three intervals.
-A local SQLite checkpoint does not shorten bucket history. In 0.7.2 live owners cannot
-merge multiple logs or publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+Folding the WAL into the SQLite database file does not shorten bucket history.
+Live owners gained multi-log merges after 0.7.2 ([#964](https://github.com/coworkerd/coworkerd/pull/964)).
+They do not yet write snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
 Allow time to replay the full history on a cold open. A restart can require downloading
 that history again even if local files remain ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 Preserve the logs across restarts. See [storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
@@ -1203,7 +1205,8 @@ committed WAL, database images, logs, and recovery. Each threaded platform datab
 SQLite temporary files under the durable storage directory in either launch mode.
 
 The stack directory holds `cache/` for verified code and assets, `do/` for database files,
-and `owner-records/` and `partner-records/` for the two journals. Keep the volume writable
+`owner-records/` and `partner-records/` for the two journals, `run/` for sockets and
+`logs/` for logs. Keep the volume writable
 and leave room for the WAL, recovery and uploads. Never remove files that could hold the
 only surviving copy of a confirmed write.
 

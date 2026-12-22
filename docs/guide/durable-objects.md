@@ -451,8 +451,9 @@ The owner uploads per-database LTX logs, normally every 30 seconds. A partner th
 upload notices can upload independently. An outage can leave more than one interval of writes
 on disk. A `deleteAll()` clear is an ordinary write. It does not guarantee a snapshot.
 
-**In 0.7.2**, live owners cannot combine multiple logs or publish snapshots
-([#949](https://github.com/coworkerd/coworkerd/issues/949)). Without an eligible snapshot,
+Live owners can merge multiple logs on builds that include [#964](https://github.com/coworkerd/coworkerd/pull/964).
+This excludes 0.7.2 and earlier releases.
+They do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)). Without an eligible snapshot,
 a cold open must replay the log chain from commit 1. Allow for that cost even after a
 process restart. Local files can remain on disk without being reused
 ([#359](https://github.com/coworkerd/coworkerd/issues/359)).

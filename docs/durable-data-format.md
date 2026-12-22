@@ -14,10 +14,10 @@ eligible snapshot, if any, then apply the selected logs. Without a snapshot, sta
 at commit 1. The [six keys from the fill test](#database-keys-for-the-fill-test)
 show the layout.
 
-**What live owners publish.** In 0.7.2 they upload small logs but cannot merge two
-or more logs or write snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
-[Section 4.2](#42-upload-merge-snapshot) distinguishes the policy from the work
-enabled since that release.
+**What live owners publish.** In 0.7.2 they upload small logs. Since
+[#964](https://github.com/coworkerd/coworkerd/pull/964) they can merge multiple logs.
+They do not yet write snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+See [section 4.2](#42-upload-merge-snapshot) for the policy.
 
 Four things keep the format stable:
 
@@ -316,8 +316,8 @@ database of this object. The check needs no scan of other objects.
 **Implementation since 0.7.2.** [#964](https://github.com/coworkerd/coworkerd/pull/964)
 enables multi-log merges. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
 checks fresh opens, restart and takeover for a root, a facet and D1 with lowered thresholds.
-Live snapshots remain pending ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
-A missing snapshot reader defers the attempt so a later pass can merge.
+Live owners do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+They defer a due snapshot so a later pass can merge.
 Owner cleanup is [record-only](#5-deleting).
 
 The following rules describe the default policy, including the requirements for
@@ -326,8 +326,8 @@ a writer that supports snapshots.
 | Rule | When | What |
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
-| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and checks which files qualify for removal under sections 5 and 10 |
-| Snapshot | At the final check for position P, selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes | A snapshot must pass the checks below before publication |
+| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
+| Snapshot | At the final check for position P, selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
   Verify it before publication. After publishing it, recompute what is
@@ -471,7 +471,8 @@ obligations are settled. Section 7 covers local database files.
 These rules establish eligibility. Since [#963](https://github.com/coworkerd/coworkerd/pull/963),
 owner pruning records candidates without deleting them. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
 checks for `publication-would-remove` and the continued presence of the input files.
-This guard applies to covered history. Namespace deletion is separate (section 10).
+This guard applies to covered history. Explicit facet deletion (section 2.1) and
+namespace deletion (section 10) still remove their respective directories.
 
 - **Create only.** Every file is created only if absent, including at completion of an upload in parts (section 8). One name has one logical content (4.3). The owner and a partner can create the same small log. Only the owner creates merged logs, snapshots and cut markers.
 - **Replacement first, then confirm, then delete.** Before removing a file, verify every replacement used to justify removal (the node's own cut marker for a cut outside the chain). If any has disappeared or changed, establish coverage again or defer. Then confirm in the bucket that the node's term is still the shard's latest and check its lease before deleting.
@@ -1406,6 +1407,8 @@ verify the trimmed WAL again before accepting the writer's next frame.
 Local database files can persist across a process restart and after a change of owner.
 Nodes do not evict them by idle time or size ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
 A retained file does not guarantee reuse on restart ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+After an unclean machine restart, the node drops its local database files and
+rebuilds them from the bucket.
 Reuse requires a verified term, commit number and database checksum. Discard changes
 beyond that position before applying later logs. Rebuild an untrusted image from
 the verified history. Local files are outside the bucket format.
@@ -1500,9 +1503,6 @@ transition whenever they encounter it.
   the scan is record-only. A `publication-would-abort` entry requires at least 24 hours
   by the store clock and either a fenced earlier term or evidence that this uploader
   stopped before completion in the current term. The scan leaves the parts in place.
-  [`publication-interrupt`](https://github.com/coworkerd/coworkerd/pull/965#issuecomment-7929236500)
-  observed this with a backdated upload on the paired snapshot branch of
-  [#949](https://github.com/coworkerd/coworkerd/issues/949).
 - A repeat completion cannot change the retention clock of an existing replacement, even between its final check and deletion of the covered file (section 12). If the check lacks the precision to establish expiry, obtain fresh listing evidence for that exact name or defer deletion.
 - Between owner and partners, commits stay SQLite frames with the term, the commit number, the commit time and both checksums; they become LTX at upload.
 - The term is in the name only; the LTX header is not changed.
