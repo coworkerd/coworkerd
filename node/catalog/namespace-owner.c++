@@ -212,7 +212,10 @@ NamespaceDispatch::NamespaceDispatch(state::NamespaceReader& reader, TenantAcces
     data::NamespaceRevocations& revocations)
     : reader(*this, reader), tenants(tenants), revocations(revocations) {
   KJ_REQUIRE(!revocations.deleted, "alarm registry already bound to a namespace holder");
-  revocations.deleted = [this](const std::string& id) { this->reader.withdraw(id); };
+  revocations.deleted = [this](const std::string& id) {
+    this->reader.withdraw(id);
+    if (onDeletion) onDeletion(id);
+  };
 }
 
 NamespaceDispatch::~NamespaceDispatch() {
