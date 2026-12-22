@@ -57,7 +57,7 @@ export async function checkColdFacets({ url, namespaceId, admin, restart, getObj
   assert.match(namespaceId, /^[0-9a-f]{64}$/);
   const opened = new Map();
   async function call(name, action, expected) {
-    const response = await fetch(`${url}/${name}/${action}`, {
+    const response = await fetch(`${url()}/${name}/${action}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000),
     });
     const text = await response.text();

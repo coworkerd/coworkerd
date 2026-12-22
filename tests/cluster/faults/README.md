@@ -93,8 +93,8 @@ them. No production code calls the fixture.
 
 ## Peer partition with a remaining partner
 
-Build the local bucket key reader from the same source as the daemons.
-Run this case by name in its own three-node project.
+The CI suite runs `partition-quorum` in its own three-node project. To run it by name,
+build the local bucket key reader from the same source as the daemons.
 
 ```sh
 cmake --build build --target coworkerd-data-ox-keys

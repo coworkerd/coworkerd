@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+
+const objects = new Map();
+let reads, heads, child, lines, scenario, left;
+const seen = new Set();
+const store = createServer(async (req, res) => {
+  const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+  const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
+  const reply = (status, body = '') => {
+    res.writeHead(status, { 'content-length': Buffer.byteLength(body) });
+    res.end(body);
+  };
+  const tag = bytes => '"' + createHash('sha256').update(bytes).digest('hex') + '"';
+  if (searchParams.has('list-type')) {
+    const prefix = searchParams.get('prefix') ?? '';
+    const after = searchParams.get('start-after') ?? '';
+    const items = [...objects.keys()].filter(k => k.startsWith(prefix) && k > after).sort().map(k =>
+      `<Contents><Key>${k}</Key><LastModified>${new Date().toISOString()}</LastModified>` +
+      `<ETag>${tag(objects.get(k))}</ETag><Size>${objects.get(k).length}</Size></Contents>`).join('');
+    return reply(200, `<ListBucketResult><IsTruncated>false</IsTruncated>${items}</ListBucketResult>`);
+  }
+  if (req.method === 'PUT') {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.headers['if-none-match'] === '*' && objects.has(key)) return reply(412);
+    objects.set(key, Buffer.concat(chunks));
+    return reply(200);
+  }
+  const bytes = objects.get(key);
+  if (!bytes) return reply(404, '<Error><Code>NoSuchKey</Code></Error>');
+  res.setHeader('etag', tag(bytes));
+  res.setHeader('last-modified', new Date().toUTCString());
+  if (key.includes('/log0-') && req.method === 'HEAD') ++heads;
+  if (req.headers.range) {
+    if (key.includes('/log0-')) {
+      if (scenario === 'burst') assert.ok(!seen.has(key), key);
+      seen.add(key);
+      if (++reads === 1 && !scenario.startsWith('late')) {
+        child.stdin.write('!');
+        left = (async () => {
+          for (;;) {
+            const line = await lines.next();
+            assert.ok(!line.done);
+            if (line.value === 'waiter-left') return;
+            console.log(line.value);
+          }
+        })();
+        await left;
+      } else if (scenario === 'burst') {
+        await left;
+      }
+    }
+    assert.equal(req.headers['if-match'], tag(bytes));
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
+    res.setHeader('content-range', `bytes ${start}-${end}/${bytes.length}`);
+    const range = bytes.subarray(Number(start), Number(end) + 1);
+    // Deliver a complete but corrupt log to fail the installation itself.
+    if (scenario === 'failure' && reads === 1) return reply(206, Buffer.alloc(range.length));
+    return reply(206, range);
+  }
+  return reply(200, bytes);
+});
+store.listen(0, '127.0.0.1');
+await once(store, 'listening');
+try {
+  for (scenario of ['late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'burst', 'failure',
+    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
+    console.log(scenario);
+    objects.clear();
+    seen.clear();
+    reads = heads = 0;
+    const late = scenario.startsWith('late');
+    child = spawn(process.argv[2], ['data-port-lifetime'], {
+      stdio: ['pipe', 'pipe', scenario === 'failure' || late ? 'pipe' : 'inherit'], timeout: 20000,
+    });
+    let errors = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { errors += chunk; });
+    lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    child.stdin.write([store.address().port, 'ox-lifetime', 'fixture', 'fixture', scenario, ''].join('\n'));
+    const closed = once(child, 'close');
+    if (late) {
+      for await (const line of lines) {
+        if (line !== 'successor-ready') continue;
+        assert.equal(heads, 0, 'retired generation attempted a small-log HEAD');
+        assert.equal(reads, 0, 'retired generation attempted a small-log GET');
+        child.stdin.write('!');
+        break;
+      }
+    }
+    assert.deepEqual(await closed, [0, null], errors);
+    if (late) assert.doesNotMatch(errors, /database installation failed/);
+    if (scenario === 'failure') assert.equal(errors.match(/database installation failed/g)?.length, 1, errors);
+    // The replacement generation and the explicit retry after failure read again.
+    assert.equal(reads, ({ replace: 2, failure: 2, burst: 6 })[scenario] ?? 1);
+    assert.equal(heads, reads);
+  }
+} finally {
+  store.close();
+}

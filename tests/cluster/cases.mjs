@@ -53,9 +53,14 @@ async function versionProvenance(cluster) {
     }
   }
 
-  const { token } = await cluster.tenant('version-test');
+  const { path, token } = await cluster.tenant('version-test');
   const tenantStatus = await cluster.api('/v1/status', { token });
   for (const node of tenantStatus.nodes) assert.deepEqual(Object.keys(node.version), ['server']);
+  // Exercise the API's revocation marker and check that the same status request loses access.
+  const { credentials } = await cluster.api(`${path}/credentials`);
+  assert.equal(credentials.length, 1);
+  await cluster.api(`${path}/credentials/${credentials[0].keyId}`, { method: 'DELETE', token });
+  assert.equal((await request(cluster.urls.apiserver, '/v1/status', { token })).status, 401);
 }
 
 async function deployment(cluster) {

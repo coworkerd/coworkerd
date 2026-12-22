@@ -35,6 +35,13 @@ test("idle inspection preserves the sampled fence and shows an incomplete increa
   assert.match(output(samples.failed), /local flush alone no  old term upload failed\nPending write accounting unavailable/);
 });
 
+test("the largest live small-log tail names one database even on a tie", () => {
+  const database = `do/${a}/objects/0000000000000403${"f".repeat(48)}/00000007/`;
+  assert.deepEqual(samples.pending.maxSmallLogs, { count: 1024, database });
+  assert.deepEqual(samples.full.maxSmallLogs, { count: 0, database: null });
+  assert.equal(samples.failed.maxSmallLogs, null);
+});
+
 test("only matching pending histories count, including a facet with no shrink", () => {
   assert.deepEqual(samples.pending.pending, [
     { ...position, databases: "2", heldBytes: "8192" },

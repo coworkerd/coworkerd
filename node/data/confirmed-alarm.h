@@ -1,6 +1,7 @@
 #pragma once
 
 #include "alarm-hints.h"
+#include "cleanup-test-policy.h"
 
 namespace coworkerd::data {
 
@@ -10,6 +11,12 @@ namespace coworkerd::data {
 // confirmed. Never interpret an untagged write as a cancellation.
 class ConfirmedAlarm {
 public:
+  // These observations only drive the comparison with old hints.
+  // Publication ensures the new hint independently from the commit.
+  static std::shared_ptr<ConfirmedAlarm> forCleanup() {
+    return testAlarmCleanup() ? std::make_shared<ConfirmedAlarm>() : nullptr;
+  }
+
   void attach(uint64_t base) {
     *this = {};
     through = base;

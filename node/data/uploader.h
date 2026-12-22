@@ -36,6 +36,12 @@ struct UploadState {
 enum class UploadAction { NONE, SMALL_LOG, MERGE, SNAPSHOT };
 UploadAction nextUpload(const UploadPolicy&, const UploadState&);
 
+struct SmallLogWarning {
+  uint64_t count;
+  const char* decision;
+  const char* reason;
+};
+
 struct MultipartCandidate {
   FileKey key;
   std::string id;
@@ -67,11 +73,14 @@ struct UploadCleanup {
   // witness) identifies a candidate that passed every check.
   std::function<void(const FileKey&, const File*)> prune;
   std::function<void(const MultipartCandidate&)> expire;
+  // A record-only stream without reporters has no proof work.
+  bool enabled() const { return !recordOnly || prune || expire; }
 };
 
 class UploadSource {
 public:
   UploadCleanup cleanup;
+  bool maintenanceStopped = false;
   virtual ~UploadSource() = default;
   virtual uint64_t monotonicMs() const = 0;
   // Confirm the opening cut and all commits preceding the proposed small
@@ -135,6 +144,7 @@ public:
     return kj::READY_NOW;
   }
   virtual kj::Promise<void> saveCoverage() { return kj::READY_NOW; }
+  virtual void warnSmallLogs(SmallLogWarning) {}
   // Require positive evidence of expiry and inactivity for this exact id.
   virtual bool abandoned(const MultipartCandidate&) const = 0;
 };
@@ -237,6 +247,9 @@ public:
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
   // The opening turn leaves the directory sweep to the regular timer.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
+  // Selected small logs after the most recent snapshot or merge.
+  uint64_t smallLogs() const;
+  void checkSmallLogs();
   // Use the monotonic clock, the last write and the maintained log window.
   // A second merge combines accumulated merged logs under the log1- prefix.
   enum class Trigger { ON_DEMAND, INTERVAL, CLEANUP, COMPACTION_ONLY };
