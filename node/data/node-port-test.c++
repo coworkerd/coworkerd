@@ -2868,6 +2868,7 @@ void nodePortTest(std::string_view mode) {
   const bool boundary = mode == "object-boundary";
   bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
+  bool lifetime = mode == "data-port-lifetime";
   bool dropped = mode == "data-port-dropped";
   bool loss = mode == "data-port-contest" || mode == "data-port-end";
   bool rotate = mode == "data-port-switch" || loss;
@@ -2993,7 +2994,7 @@ void nodePortTest(std::string_view mode) {
   RouteProbe routeProbe;
   std::function<void(const Database&)> beforeFacetDrain;
   std::unique_ptr<VoluntaryDepartureStore> maintenanceDisk;
-  if (mode == "data-port-log" || dropped) {
+  if (mode == "data-port-log" || dropped || lifetime) {
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
@@ -3152,7 +3153,7 @@ void nodePortTest(std::string_view mode) {
       config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
   std::optional<ProcessPool::DurableChannel> channel;
-  if (mode == "data-port-log" || dropped) {
+  if (mode == "data-port-log" || dropped || lifetime) {
     channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, *hooks.routes);
   } else {
     bindDataHooks(shards, port, alarms, hooks);
@@ -3237,6 +3238,44 @@ void nodePortTest(std::string_view mode) {
     proposal.instance = "one";
     auto removed = kj::runCatchingExceptions([&] { ask().wait(wait); });
     KJ_REQUIRE(KJ_ASSERT_NONNULL(removed).getDescription().contains("unregistered finish destination"));
+  }
+  if (lifetime) {
+    registerOwner(wait, objects, expected.format);
+    EmptyWriter writer{io, port, *channel};
+    auto& object = writer.root;
+    auto route = shards.route(object.namespaceId, object.shard).wait(wait);
+    KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.reason.c_str());
+    writer.launch(7);
+    Database db{{object.namespaceId, object.objectId}, 0};
+    Term term{1};
+    objects.put(key(FileKey{db, {File::CUT, 1, 1, term}}), state::formatOnlyBody(expected.format)).wait(wait);
+    auto format = ltx::codec().outputFormat();
+    std::string page(4096, 'p'), log;
+    ltx::codec().write({format.version, format.flags, 4096, 1, 1, 1, 0, 1000},
+        ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
+        [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
+    objects.put(key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), log).wait(wait);
+    {
+      auto gate = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
+      auto request = port.reserveObject(object, 1, "empty", 7, "v1");
+      char signal;
+      timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
+      KJ_REQUIRE(!request.poll(wait));
+    }
+    std::cout << "waiter-left" << std::endl;
+    // Check the served pin without starting or joining another install.
+    auto until = timer.now() + 5 * kj::SECONDS;
+    while (!port.socketFrameCurrent(object, "empty", 7, route.epoch)) {
+      KJ_REQUIRE(timer.now() < until, "open did not finish without a request");
+      timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    }
+    auto nextRequest = writer.reserve(1, 7);
+    nextRequest.hold.neverSent();
+    writer.peer = nullptr;
+    channel->ended("empty-7").wait(wait);
+    shards.dropAll("finished serving open");
+    KJ_REQUIRE(port.stop(0).wait(wait));
+    return;
   }
   if (dropped) {
     registerOwner(wait, objects, expected.format);

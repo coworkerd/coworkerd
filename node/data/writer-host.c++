@@ -1,3 +1,4 @@
+#include "serving-opens.h"
 #include "writer-host.h"
 #include "data-state.h"
 #include "facet-registry-owner.h"
@@ -1722,6 +1723,7 @@ void DurableLogPort::useWriterChannels() {
 
 void DurableLogPort::writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd) {
   KJ_REQUIRE(writerChannels);
+  dataControl->serving->started(channel, generation);
   shared.toLog->send([](LogSide& side, std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd fd) {
     KJ_REQUIRE(side.stopping == kj::none);
     side.commands.add(side.writerHost().launch(std::move(channel), generation, pid, kj::mv(fd)));

@@ -1,3 +1,4 @@
+#include "data/serving-opens.h"
 #include "durable-log-port.h"
 
 #include "event-loop.h"
@@ -548,12 +549,14 @@ kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vecto
 }
 
 kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
+  if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
     return side.processEnded(processId);
   }, processId);
 }
 
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
+  if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
     return side.writerHost().rotate(processId);
   }, processId);

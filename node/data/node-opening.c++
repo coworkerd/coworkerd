@@ -1,3 +1,4 @@
+#include "serving-opens.h"
 #include "node-opening.h"
 #include "upload-test-policy.h"
 #include "active-root.h"
@@ -240,6 +241,7 @@ struct OpenedShard {
   TermRecord winner;
   state::NamespaceRegistration registration;
   std::map<OpeningKey, std::weak_ptr<RootRoute>> routing;
+  kj::Canceler installs;
   RootInstallFailures failures;
   Term term;
   NamespaceRevocations::Proof proof;
@@ -266,6 +268,7 @@ struct OpenedShard {
 
   void stopOwners() {
     draining = true;
+    installs.cancel("shard no longer accepting database opens");
     for (auto& [_, pin]: writers) pin->admission.reset();
     for (auto& [_, link]: owners) {
       if (auto owner = link.lock()) owner->stop();
@@ -608,7 +611,10 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
         processId, generation, target.dataEpoch, writerPolicy(held->registration)});
     Database db{{target.namespaceId, target.objectId}, 0};
     // Record once per install, before the fork fans out to requests and alarms.
-    auto work = installRoot(node, held, db, held->term, spec, std::move(previous)).catch_(
+    auto work = installRoot(node, held, db, held->term, spec, std::move(previous)).then(
+        [held, key, term = held->term] {
+      if (held->term == term) held->failures.succeeded(key.first);
+    }).catch_(
         [held, db, term = held->term, node, tenant = selected.tenant](kj::Exception&& error) {
       KJ_LOG(ERROR, "database installation failed", held->winner.shard.number, term,
           db.object.objectId.c_str(), error);
@@ -617,14 +623,13 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
         held->failures.failed(db.object.objectId, kj::systemPreciseMonotonicClock().now());
       return kj::Promise<void>(kj::mv(error));
     });
-    route = std::make_shared<RootRoute>(RootRoute{spec, work.fork()});
+    auto install = held->installs.wrap(kj::mv(work)).attach(kj::defer([held, key, term = held->term] {
+      if (held->term == term) held->routing.erase(key);
+    }));
+    route = std::make_shared<RootRoute>(RootRoute{spec, install.fork()});
+    node->serving->keep(route, target.tenant, target.namespaceId, processId, generation);
     weak = route;
   }
-  KJ_DEFER({
-    auto entry = held->routing.find(key);
-    if (entry != held->routing.end() && route.use_count() == 1 && entry->second.lock() == route)
-      held->routing.erase(entry);
-  });
   auto installed = co_await route->opening.addBranch().then(
       [] { return true; }, [](kj::Exception&&) { return false; });
   if (!installed) {
@@ -632,7 +637,6 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
         held->winner.shard, held->term, {target.namespaceId, target.objectId});
     co_return failed;
   }
-  if (held->term == target.shardEpoch) held->failures.succeeded(target.objectId);
   co_return co_await checkRoot(node, target, epoch, true);
 }
 
