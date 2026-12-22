@@ -15,7 +15,7 @@ import { rustfsImage } from '../storage/topology.mjs';
 import { withBarriers } from './barriers.mjs';
 import { checkPartnerRestart } from './native-partner-restart.mjs';
 import { withObservedBucket } from './observed-bucket.mjs';
-import { oxFirstTerm, oxKeys, oxPosition, oxTakeover } from './ox.mjs';
+import { oxFirstTerm, oxKeys, oxPosition, oxShardPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
 import { termName } from './ownership-chain.mjs';
 import { checkBroken } from './restart-evidence.mjs';
@@ -64,6 +64,34 @@ try {
       req.on('error', reject);
       req.end(body);
     });
+  }
+
+  async function revokeFirstTerm(options, operation) {
+    const namespaceId = 'a'.repeat(64);
+    const position = oxShardPosition({ namespaceId, shard: 3, term: 1 });
+    await withBarriers('first-term-deletion', async barriers => {
+      const node = 'owner';
+      const gate = barriers.hold(barriers.step(node, operation, position, 1));
+      const race = { barriers, node, attempt: 1, adopted: operation === 'namespace-pinned' };
+      const acquisition = oxFirstTerm(channel, keys, { ...options, race });
+      const { mark, registration, clusterId } = await Promise.race([gate.reached,
+        acquisition.then(() => assert.fail('acquisition exited before the deletion barrier'))]);
+      assert.equal(registration, 'namespaces/' + namespaceId);
+      assert.equal(mark, registration + '.deleted');
+      const marker = await send(options.bucket, 'GET', {}, 'cluster/bucket');
+      assert.equal(marker.status, 200);
+      const stored = JSON.parse(marker.text);
+      assert.equal(stored.clusterId, clusterId);
+      assert.ok(Number.isSafeInteger(stored.format) && stored.format > 0);
+      const removed = await send(options.bucket, 'PUT', {}, mark, JSON.stringify({ format: stored.format }));
+      assert.equal(removed.status, 200);
+      const durable = await send(options.bucket, 'GET', {}, mark);
+      assert.equal(durable.status, 200);
+      assert.deepEqual(JSON.parse(durable.text), { format: stored.format });
+      gate.release();
+      assert.ok((await acquisition).every(({ parsed }) => ['term', 'locator'].includes(parsed.kind)),
+        'database files appeared during the first-term race');
+    }, { signal: options.signal });
   }
   async function reopenTakenRoots(options) {
     const pages = [];
@@ -275,6 +303,11 @@ try {
   const scenarios = [
     ['first-term', options => oxFirstTerm(channel, keys, options)],
     ['takeover', reopenTakenRoots],
+    ['first-term-revoke-before', options => revokeFirstTerm(options, 'term-create-before')],
+    ['first-term-revoke-after', options => revokeFirstTerm(options, 'term-create-after')],
+    ['first-term-revoke-pinned', options => revokeFirstTerm(options, 'namespace-pinned')],
+    ['takeover-remote', options => oxTakeover(channel, keys, { ...options, remote: true })],
+    ['takeover-autonomous', options => oxTakeover(channel, keys, { ...options, autonomous: true })],
   ];
   for (const [scenario, run] of scenarios) {
     const bucket = 'ox-' + scenario + '-' + randomBytes(6).toString('hex');
