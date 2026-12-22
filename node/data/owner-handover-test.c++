@@ -274,8 +274,8 @@ uint64_t sumOf(std::string_view page) {
   return ltx::databaseChecksum(page.size(), {&sum, 1});
 }
 
-// Exercise the last free planning slot without making 131,071 HTTP
-// requests. Resolve every selected predecessor with the real planner,
+// Exercise the last free planning slot without making two HTTP
+// requests per log. Resolve every selected predecessor with the real planner,
 // checking the actual uploaded LTX against its independent page checksum.
 std::shared_ptr<const PriorHistory> fullPlan(const Bucket& bucket, unsigned& reads, uint64_t base) {
   std::vector<ListedObject> listing{{key(cut), 0, "\"cut\"", 3}};
@@ -319,6 +319,7 @@ uint64_t peakBytes() {
 }
 
 enum class Case {
+  PRESSURE,
   EARLIER, BOUNDED, NOISE, PACK, SPLIT, REWRITE, SHRINK, DISTINCT, RETRY, LONGER, PARTIAL, MISMATCH, LAST_SLOT, TWO_SLOTS, NO_ROOM
 };
 
@@ -357,7 +358,8 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
   if (random) bucket.spool = temp;
   bool bounded = which == Case::BOUNDED || random;
   bool twoSlots = which == Case::TWO_SLOTS || which == Case::NO_ROOM;
-  const uint64_t base = (which == Case::LAST_SLOT || which == Case::NO_ROOM) ? MAX_PLANNING_RECORDS - 1 :
+  const uint64_t base = which == Case::PRESSURE ? 65'536 :
+      (which == Case::LAST_SLOT || which == Case::NO_ROOM) ? MAX_PLANNING_RECORDS - 1 :
       (twoSlots ? MAX_PLANNING_RECORDS - 2 : 1);
   const uint64_t end = base + (random ? 32 : bounded ? 16 : which == Case::LAST_SLOT || which == Case::PARTIAL ? 3 :
       (which == Case::LONGER || which == Case::DISTINCT ? 2 : 4));
@@ -533,7 +535,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
         KJ_REQUIRE(peakBytes() < ceiling, peakBytes(), ceiling, "unbounded retained page storage");
       }
       bucket.hints.push_back(hint.commit);
-      // Unlike a real worker, the synthetic 65k-log planner runs on this
+      // Unlike a real worker, the synthetic large plan runs on this
       // loop. Poll through its elapsed time before starting the PUT timer.
       co_await io.provider->getTimer().atTime(kj::systemPreciseMonotonicClock().now());
     }, [] { return true; }, [&](const Database& target, const ReadPlan& plan) {
@@ -982,9 +984,9 @@ int main(int argc, char** argv) {
   }
   boundedReplay(io);
   movingListing(io);
-  for (auto which: {Case::EARLIER, Case::TWO_SLOTS, Case::NO_ROOM, Case::PACK, Case::SPLIT, Case::LAST_SLOT,
-           Case::REWRITE, Case::SHRINK, Case::DISTINCT, Case::RETRY, Case::LONGER, Case::PARTIAL,
-           Case::MISMATCH}) {
+  for (auto which: {Case::EARLIER, Case::PRESSURE, Case::TWO_SLOTS, Case::NO_ROOM, Case::PACK, Case::SPLIT,
+           Case::LAST_SLOT, Case::REWRITE, Case::SHRINK, Case::DISTINCT, Case::RETRY, Case::LONGER,
+           Case::PARTIAL, Case::MISMATCH}) {
     recover(io, which);
   }
 }

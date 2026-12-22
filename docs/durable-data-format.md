@@ -393,10 +393,17 @@ a writer that supports snapshots.
   covers them and sections 5 and 10 permit deletion.
 - Merging previously merged logs also produces a `log1-` file. Listings are paged.
 
-**Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
-applies a working limit of 65,536 records separately to compact input, expanded logs plus
-exclusions, replacement candidates per query and contributors per result batch. Ordinary traffic
-reaches the input bound after about 23 days of one irregular log every 30 seconds without cleanup.
+**Planning a large directory.** In 0.7.3 the planner applies a working limit of 262,144 records
+separately to compact input, expanded logs plus exclusions, replacement candidates per query
+and contributors per result batch. A directory can contain more names. These limits are local
+to the reader. The bucket keys and file contents are unchanged.
+
+At 65,536 selected logs plus exclusions the owner pauses periodic small-log uploads and gives
+compaction priority. This can take about 23 days at one new log every 30 seconds without
+compaction. Check each part of a split batch and reserve room for the plan that could survive
+a pending deletion. Closing an owner and uploading waiting commits after a restart use the
+larger planning limit. This leaves room to reopen and compact a history from 0.7.0 through
+0.7.2 even if partners have added logs beyond the old limit.
 
 The caller owns the listing and any temporary storage. The planner does no I/O. For a large
 directory the caller can feed cuts and snapshots first, then logs from the same complete listing.
@@ -1192,11 +1199,9 @@ journal's `.recovery` suffix with `.ranges` for this index.
 | Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes, without LF |
 
 Sync the replacement, install it atomically and sync the directory before
-returning credit. The index uses the existing limit of 65,536 file records
-per coverage query. Ordinary traffic reaches this bound when a missing
-first reply outlasts 65,536 distinct later files, about 23 days at one per
-30 seconds. A further distinct file stays charged. Keep every existing
-entry.
+returning credit. The index uses the planning limit of 262,144 file records
+per coverage query. If a missing first reply outlasts that many distinct
+later files, a further distinct file stays charged. Keep every existing entry.
 
 Only independent contiguous proof advances Published. Sync that journal
 advance first, then drop entries ending at or below Published. Repeat this
@@ -1426,8 +1431,8 @@ the same verified database position, or rebuild from those pages. If that image 
 discard the cache and recover the image first.
 
 In the owner's local coverage index, a log name from section 2 takes
-69 bytes including LF. For 65,536 log entries the names and line endings
-take 4,521,984 bytes, excluding the stream line and digest.
+52 bytes including LF. For 262,144 log entries the names and line endings
+take 13,631,488 bytes, excluding the stream line and digest.
 
 ## 8. File contents
 
