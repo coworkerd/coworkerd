@@ -154,7 +154,7 @@ void run(uint32_t shardCount) {
   auto point = verifiedPosition(image);
   if (persist) {
     const auto& plan = image.plan();
-    KJ_REQUIRE(!plan.logs.empty() && image.boundary(), "missing verified persisted endpoint");
+    KJ_REQUIRE(!plan.logs.empty() && image.boundary().has_value(), "missing verified persisted endpoint");
     FileKey file{db, plan.logs.back()};
     auto name = key(file);
     auto listed = std::ranges::find(directory.objects, name, &ListedObject::key);
@@ -168,7 +168,7 @@ void run(uint32_t shardCount) {
     cache.run(fs->getCurrent(), db, boot, live);
     cache.save.reset();
     auto readBack = cache.run(fs->getCurrent(), db, boot, live);
-    KJ_REQUIRE(readBack && readBack->position == point && readBack->endpoint &&
+    KJ_REQUIRE(readBack.has_value() && readBack->position == point && readBack->endpoint.has_value() &&
         readBack->endpoint->key == file && readBack->endpoint->etag == listed->etag);
     boundary.emit({"position-saved", name, listed->etag, 0, listed->size, point.through}).wait(wait);
   }
@@ -301,7 +301,7 @@ void run(uint32_t shardCount) {
       guard->sizes.sizeChanged(guard->history);
     }
     if (orphan) {
-      KJ_REQUIRE(orphaned && orphaned->number == delivery.number);
+      KJ_REQUIRE(bool(orphaned) && orphaned->number == delivery.number);
       boundary.emit(probe::commitEvent("confirmed", *orphaned)).wait(wait);
     } else {
       boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
