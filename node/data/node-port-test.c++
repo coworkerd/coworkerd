@@ -16,6 +16,7 @@
 #include "facet-registry-owner.h"
 #include "writer-channels.h"
 #include "shard-routes.h"
+#include "restore-source.h"
 #include "ox-write-probe.h"
 #include "test-writer-timeouts.h"
 #include "test-owner-recovery.h"
@@ -261,10 +262,11 @@ void idleShardListing(kj::WaitScope& wait) {
       seen.back().namespaceId == scope.namespaceId && seen.back().number == 8);
 }
 
-void restoreAdmission(kj::WaitScope& wait) {
-  Reader reader;
+// The ordinary port test checks the reservation and receipt. The isolated
+// bucket variant also takes the actual private route and admits its root.
+void restoreAdmission(kj::WaitScope& wait, Reader& reader, Catalog& tenants,
+    DurableShards* shards = nullptr, DurableLogPort* port = nullptr) {
   reader.record.kind = state::NamespaceRegistration::DATABASE;
-  Catalog tenants;
   auto ticket = std::make_shared<catalog::LoadedTenant>();
   auto& m = ticket->manifest;
   m.status = "active";
@@ -279,9 +281,11 @@ void restoreAdmission(kj::WaitScope& wait) {
   tenants.loaded = ticket;
   struct Live final: catalog::CatalogSource {
     state::Manifest manifest;
+    DurableShards* routes = nullptr;
     uint64_t monotonicMs() const override { return 1; }
     kj::Promise<std::optional<state::Manifest>> read(std::string tenant) override {
       KJ_REQUIRE(tenant == manifest.tenantId);
+      KJ_REQUIRE(!routes || !routes->heldCount(), "stop at the first copy check");
       return std::optional(manifest);
     }
     kj::Promise<std::optional<state::Claim>> latest(std::string) override { KJ_UNREACHABLE; }
@@ -298,6 +302,29 @@ void restoreAdmission(kj::WaitScope& wait) {
   KJ_REQUIRE(tenants.pins == 1 && grant->shard().number == shardOf(state::databaseRootId(id), 1024));
   tenants.replace(std::make_shared<catalog::LoadedTenant>(*ticket));
   KJ_REQUIRE(!tenants.isCurrent(ticket) && grant->current() && grant->create(send).wait(wait));
+  auto shard = grant->shard();
+  unsigned taken = 0;
+  KJ_DEFER(if (shards) shards->onShardTaken({}));
+  if (shards) {
+    live.routes = shards;
+    shards->onShardTaken([&](const std::string& ns, uint32_t number, uint64_t term, uint64_t prior, uint64_t data) {
+      KJ_REQUIRE(ns == id && number == shard.number && term == 1 && !prior && data == term);
+      ++taken;
+    });
+    // Stop after OPEN and inject the activation receipt below. No source
+    // page should be requested in this routing test.
+    RestoreWorkers workers(1, {1, 1, 1 << 20, 1 << 20},
+        [](Database, RestoreAddress, auto, RestoreSize) -> RestoreSelection { KJ_UNREACHABLE; });
+    auto stopped = kj::runCatchingExceptions([&] {
+      shards->restoreDatabase(live, workers, "blue", "copy", id, operation).wait(wait);
+    });
+    const auto& error = KJ_ASSERT_NONNULL(stopped);
+    KJ_REQUIRE(error.getDescription().contains("stop at the first copy check"), error);
+    KJ_REQUIRE(shards->heldShardEpoch(id, shard.number) == 1 && !taken, "private restore announced as active");
+    auto denied = kj::runCatchingExceptions([&] { shards->dataGrant(shard).wait(wait); });
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(denied).getDescription().contains("shard tenant not found"));
+    live.routes = nullptr;
+  }
   auto& target = live.manifest.databases.at("copy");
   target.status = "active";
   target.restoreReceipt = std::exchange(target.restore, {});
@@ -305,8 +332,15 @@ void restoreAdmission(kj::WaitScope& wait) {
   KJ_REQUIRE(!grant->create(send).wait(wait) && sent == 1);
   auto active = std::make_shared<catalog::LoadedTenant>();
   active->manifest = live.manifest;
+  ++active->manifest.revision;
   tenants.replace(active);
   KJ_REQUIRE(!grant->current() && grant->activated({active, reader.record, {}, "copy", {}}));
+  if (shards) {
+    DurableLog::ObjectIdentity root{id, state::databaseRootId(id), "blue", 1, 1, shard.number};
+    KJ_REQUIRE(port->openObject(root, 1).wait(wait).ready && taken == 1, "missing activation notification");
+    KJ_REQUIRE(port->openObject(root, 1).wait(wait).ready && taken == 1, "repeated activation notification");
+    shards->dropAll("restore test complete");
+  }
   tenants.replace(ticket);
   KJ_REQUIRE(!grant->current(), "a stale replacement restored a withdrawn grant");
   grant.reset();
@@ -2869,6 +2903,8 @@ void nodePortTest(std::string_view mode) {
   bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
   bool dropped = mode == "data-port-dropped";
+  bool restore = mode == "data-port-restore";
+  bool writerRoutes = mode == "data-port-log" || dropped || restore;
   bool loss = mode == "data-port-contest" || mode == "data-port-end";
   bool rotate = mode == "data-port-switch" || loss;
   bool retained = mode == "data-port-tail-return" || mode == "data-port-tail-release";
@@ -2923,11 +2959,14 @@ void nodePortTest(std::string_view mode) {
     writerQuotas();
     reportTenantBytes();
     databaseReadmission(wait);
-    restoreAdmission(wait);
+    Reader destination;
+    Catalog tenant;
+    restoreAdmission(wait, destination, tenant);
     idleShardListing(wait);
     probe::writerTimeouts(io, objects, expected);
   }
   Reader namespaces;
+  if (restore) namespaces.record.kind = state::NamespaceRegistration::DATABASE;
   Catalog catalog;
   auto registry = std::make_shared<NamespaceRevocations>();
   auto observation = registry->watch(scope.namespaceId);
@@ -2993,7 +3032,7 @@ void nodePortTest(std::string_view mode) {
   RouteProbe routeProbe;
   std::function<void(const Database&)> beforeFacetDrain;
   std::unique_ptr<VoluntaryDepartureStore> maintenanceDisk;
-  if (mode == "data-port-log" || dropped) {
+  if (writerRoutes) {
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
@@ -3152,7 +3191,7 @@ void nodePortTest(std::string_view mode) {
       config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
   std::optional<ProcessPool::DurableChannel> channel;
-  if (mode == "data-port-log" || dropped) {
+  if (writerRoutes) {
     channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, *hooks.routes);
   } else {
     bindDataHooks(shards, port, alarms, hooks);
@@ -3173,7 +3212,14 @@ void nodePortTest(std::string_view mode) {
   }
   KJ_REQUIRE(reads == 2 && std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
   KJ_REQUIRE(bucket || !std::filesystem::exists(covered), "unreconciled partner startup");
-  refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
+  if (restore) {
+    registerOwner(wait, objects, expected.format);
+    restoreAdmission(wait, namespaces, catalog, &shards, &port);
+    KJ_REQUIRE(port.stop(0).wait(wait));
+    return;
+  }
+  auto outside = kj::runCatchingExceptions([&] { shards.dataGrant({scope.namespaceId, 1024}).wait(wait); });
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(outside).getDescription().contains("namespace does not own shard"));
   auto grant = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(grant->registration().tenantId == "blue" && grant->registration().shards == 1024);
   auto terms = grant->terms({});
@@ -3857,7 +3903,8 @@ void nodePortTest(std::string_view mode) {
     auto observing = red->terms({});
     refused(observing.declaredLost(self.nodeId), wait);
     KJ_REQUIRE(!red->live() && !fresh->live(), "retired node retained a grant");
-    refused(shards.dataGrant(otherScope), wait);
+    auto retired = kj::runCatchingExceptions([&] { shards.dataGrant(otherScope).wait(wait); });
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(retired).getDescription().contains("local shard owner retired"));
   }
   KJ_REQUIRE(port.stop(0).wait(wait) && !fresh->live());
 }

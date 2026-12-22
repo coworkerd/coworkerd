@@ -49,14 +49,27 @@ class NodeGrant {
 public:
   static kj::Promise<std::unique_ptr<NodeGrant>> resolve(std::shared_ptr<NodeControl> node, Shard shard,
       Member local, ObjectStore& objects, std::function<bool()> eligible) {
-    KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible(), "inactive shard registration");
+    KJ_REQUIRE(bool(node) && node->uploads, "inactive shard registration");
+    KJ_REQUIRE(node->peers.ready(local), "shard peers not ready");
+    KJ_REQUIRE(eligible(), "ineligible shard registration");
     auto watch = node->revocations->watch(shard.namespaceId);
     auto result = co_await node->dispatch.resolve(shard.namespaceId);
+    if (auto error = std::get_if<catalog::LookupError>(&result)) {
+      switch (*error) {
+        case catalog::LookupError::NOT_FOUND: KJ_FAIL_REQUIRE("shard tenant not found");
+        case catalog::LookupError::MISS_LIMIT: KJ_FAIL_REQUIRE("shard tenant lookup budget exhausted");
+        case catalog::LookupError::CACHE_FULL: KJ_FAIL_REQUIRE("shard tenant cache full");
+        case catalog::LookupError::STORAGE_UNAVAILABLE: KJ_FAIL_REQUIRE("shard tenant storage unavailable");
+      }
+    }
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
-    bool current = owner && owner->owns(shard) && co_await node->dispatch.current(*owner);
-    KJ_REQUIRE(current && !node->revocations->isNamespaceDeleted(shard.namespaceId) &&
-        !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
-        "no current tenant for this shard");
+    KJ_REQUIRE(owner != nullptr, "shard namespace deleted");
+    KJ_REQUIRE(owner->owns(shard), "namespace does not own shard");
+    KJ_REQUIRE(co_await node->dispatch.current(*owner), "shard tenant changed during lookup");
+    KJ_REQUIRE(!node->revocations->isNamespaceDeleted(shard.namespaceId), "shard namespace revoked");
+    KJ_REQUIRE(!node->retirements.seen(local.nodeId), "local shard owner retired");
+    KJ_REQUIRE(node->peers.ready(local), "shard peers no longer ready");
+    KJ_REQUIRE(eligible(), "shard registration no longer eligible");
     co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
         std::move(local), objects, std::move(eligible), std::move(owner->registration)));
   }

@@ -2209,7 +2209,7 @@ int main(int argc, char* argv[]) {
       mode == "data-port-cold" || mode == "data-port-switch" || mode == "data-port-finish" ||
       mode == "data-port-resume" || mode == "data-port-tail-return" || mode == "data-port-tail-release" ||
       mode == "data-port-recover" || mode == "data-port-return" || mode == "data-port-release" ||
-      mode == "data-port-remote" || mode == "data-port-holder" || mode == "data-port-dropped" ||
+      mode == "data-port-restore" || mode == "data-port-remote" || mode == "data-port-holder" || mode == "data-port-dropped" ||
       mode == "data-port-contest" || mode == "data-port-end") {
     coworkerd::data::nodePortTest(mode);
   }
