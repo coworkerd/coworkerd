@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from '../cluster.mjs';
 import lookup from './owner-lookup.case.mjs';
 import { coldFacetWorker } from './ox-facets.mjs';
 import { active, place, stop } from './takeover-live.mjs';
 
+const { WebSocket } = createRequire(new URL('../../../cli/package.json', import.meta.url))('ws');
 const values = ['root', 'left', 'right'];
 
 async function run(cluster, barriers) {
@@ -31,7 +34,7 @@ async function run(cluster, barriers) {
     return { generation, pid };
   }
   await active(cluster, node, [node]);
-  for (const name of ['background', 'installed', 'delete', 'clear']) {
+  for (const name of ['background', 'installed', 'write', 'delete', 'clear']) {
     assert.deepEqual(await read(name, 'seed'), values);
   }
   // Cold SQLite slots on the same disk and bucket. Open the root and a
@@ -41,15 +44,46 @@ async function run(cluster, barriers) {
   await cluster.refreshUrl(node);
   await active(cluster, node, [node]);
 
-  async function cold(name, action = 'read') {
+  function connect(name, kind) {
+    const url = new URL('/' + tenant.name + '/probe/' + name + '/' + kind, cluster.urls[node]);
+    url.protocol = 'ws:';
+    const ws = new WebSocket(url, { handshakeTimeout: 15000, perMessageDeflate: false });
+    ws.on('error', () => {});  // once() reports errors to the current assertion.
+    return ws;
+  }
+  async function echo(ws) {
+    if (ws.readyState === WebSocket.CONNECTING) await once(ws, 'open', { signal: AbortSignal.timeout(15000) });
+    assert.equal(ws.readyState, WebSocket.OPEN);
+    const reply = once(ws, 'message', { signal: AbortSignal.timeout(5000) });
+    ws.send('check');
+    assert.equal((await reply)[0].toString(), 'check');
+  }
+
+  async function cold(name, action = 'read', socket) {
     const { object } = place({ namespaceId, shards }, name, [node]);
     const prefix = 'do/' + namespaceId + '/objects/' + object + '/00000001/';
     await eventually('warm root', async () => assert.equal(await read(name, 'root'), 'root'));
     assert.equal(await read('neighbor', 'root'), null);
     const before = await durable();
-    await store('arm', prefix, 'hold-list');
-    let released = false, gate;
+    let heldList = false, gate, affected, neighbor, closed;
     try {
+      if (socket) {
+        neighbor = connect('neighbor', 'ordinary');
+        affected = connect(name, socket);
+        await Promise.all([echo(affected), echo(neighbor)]);
+        closed = once(affected, 'close').then(([code]) => code, () => -1);
+        if (socket === 'park') {
+          await eventually('socket parked', async () => {
+            assert.ok((await cluster.state(node)).webSockets.parked >= 1);
+          }, { timeout: 60000, interval: 1000 });
+          // Parking evicts the home. Wake it before delaying the facet,
+          // otherwise the hold can catch the root's own cold size scan.
+          await eventually('wake parked home', async () => assert.equal(await read(name, 'root'), 'root'));
+        }
+      }
+      if (name === 'write') assert.equal(await read(name, 'commit'), 'committed');
+      await store('arm', prefix, 'hold-list');
+      heldList = true;
       const start = performance.now();
       const caught = name === 'installed';
       const first = call(name, caught ? 'catch' : 'read');
@@ -86,19 +120,26 @@ async function run(cluster, barriers) {
       if (name === 'background') {
         gate = await stop(barriers, node, 'opening', prefix, held);
       } else {
+        if (socket) {
+          assert.equal(await Promise.race([closed, delay(5000, 0)]), 1001);
+          await echo(neighbor);
+          affected = connect(name, socket);
+        }
         let answered = false;
         // Keep the caller outside the durable process until the same open
         // installs. A retry that sees the failed startup again must fail here.
         const next = call(name, action).then(
           result => ({ result }), error => ({ error })).finally(() => { answered = true; });
         await delay(250);
+        if (socket) assert.equal(affected.readyState, WebSocket.CONNECTING);
         assert.equal(answered, false, 'another request entered the process during the open');
         assert.equal(await read('neighbor', 'root'), null);
         await store('arm', prefix, 'release-list');
-        released = true;
+        heldList = false;
         const response = await next;
         if (response.error) throw response.error;
         const joined = json(response.result, 200, name + '/' + action);
+        if (socket) await Promise.all([echo(affected), echo(neighbor)]);
         if (caught) assert.notEqual(joined.opened, opened, 'failed initialization was cached');
         const value = joined.values;
         assert.deepEqual(await durable(), before);
@@ -107,8 +148,10 @@ async function run(cluster, barriers) {
         gate = await stop(barriers, node, 'installed', prefix, before);
       }
     } finally {
+      affected?.terminate();
+      neighbor?.terminate();
       try {
-        if (!released) await store('arm', prefix, 'release-list');
+        if (heldList) await store('arm', prefix, 'release-list');
       } finally {
         if (gate) await gate.restore();
       }
@@ -118,8 +161,9 @@ async function run(cluster, barriers) {
   }
 
   await cold('background');
-  await cold('installed');
-  assert.equal(await cold('delete', 'delete'), 'deleted');
+  await cold('installed', 'read', 'ordinary');
+  assert.deepEqual(await cold('write'), ['committed', 'left', 'right']);
+  assert.equal(await cold('delete', 'delete', 'park'), 'deleted');
   assert.deepEqual(await read('delete', 'read'), ['root', null, 'right']);
   assert.equal(await cold('clear', 'clear'), 'cleared');
   assert.deepEqual(await read('clear', 'read'), [null, null, null]);
