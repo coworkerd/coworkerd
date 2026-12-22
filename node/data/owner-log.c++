@@ -452,6 +452,24 @@ public:
     account.charges.clear();
   }
 
+  void reclaimed(const OwnerEvidence& saved) override {
+    KJ_REQUIRE(saved.registered && saved.settled && saved.settled >= saved.published &&
+        saved.settled >= saved.exposed && (saved.deletion == DeletionBasis::NAMESPACE ||
+        saved.deletion == DeletionBasis::REGISTRATION_GONE), "missing namespace settlement");
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(saved.database, saved.term));
+    if (it == accounts.end()) return;  // All records already covered.
+    auto& account = it->second;
+    KJ_REQUIRE(!account.reservations && !account.checking() && !account.fencePending &&
+        account.highWater <= saved.settled && account.deletion != Deletion::SUPERSEDED,
+        "unsettled namespace upload");
+    // No exposure or publication is implied by a durable discard.
+    account.highWater = saved.settled;
+    account.deletion = Deletion::SETTLED;
+    for (auto& [number, debit]: account.charges) used -= debit.bytes;
+    account.charges.clear();
+  }
+
   void recoverDeletion(const DeletedStream& target) override {
     if (!target.through) throw std::invalid_argument("missing deletion endpoint");
     std::lock_guard lock(mutex);

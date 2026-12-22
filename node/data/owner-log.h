@@ -254,6 +254,9 @@ public:
   // Only after durable cut settlement and reclamation, including at
   // startup. Close the stream without manufacturing bucket coverage.
   virtual void recoverSuperseded(const OwnerEvidence&) = 0;
+  // After all local writers have stopped and the file worker has
+  // persisted the terminal namespace decision for this exact stream.
+  virtual void reclaimed(const OwnerEvidence&) = 0;
   // Terminal accounting after verified deletion (§§2, 10). This grants
   // no upload, confirmation, withdrawal or reuse of a number. The budget
   // and recovery adapter must outlive the operation.

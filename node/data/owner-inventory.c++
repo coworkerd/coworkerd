@@ -128,7 +128,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
 
   // A stop may leave a journal rename visible before the directory
   // sync. Finish it before either range pruning or physical trim.
-  if (mode == Scan::STARTUP) directory->sync();
+  if (mode == Scan::STARTUP || mode == Scan::RECLAIM) directory->sync();
   for (auto& [stem, group]: groups) {
     KJ_REQUIRE(group.journal, "owner record without its recovery journal");
     auto saved = identify(*directory, stem);
@@ -263,22 +263,30 @@ OwnerInventory OwnerInventory::departing(const std::filesystem::path& stack) {
   return result;
 }
 
-void OwnerInventory::reclaimNamespace(const std::filesystem::path& stack, const std::string& id,
-    DeletionBasis basis) {
+std::vector<OwnerEvidence> OwnerInventory::reclaimNamespace(const std::filesystem::path& stack,
+    const std::string& id, DeletionBasis basis) {
   KJ_REQUIRE(basis == DeletionBasis::NAMESPACE || basis == DeletionBasis::REGISTRATION_GONE);
+  std::vector<OwnerEvidence> settled;
   scan(stack, Scan::RECLAIM, [&](const OwnerEvidence& saved) {
     return saved.database.object.namespaceId == id;
-  }, [&](const kj::Directory& directory, const Retained& stream, uint64_t through) {
+  }, [&](const kj::Directory& directory, Retained stream, uint64_t through) {
     auto& saved = stream.evidence;
-    if (!through || saved.settled) return;
-    KJ_REQUIRE(saved.registered, "missing original namespace registration");
-    RecoveryJournal journal(directory, saved.database, saved.term);
-    journal.settle(through, basis);
-    if (through > std::max(saved.exposed, saved.published)) journal.preserveAdmission(through);
+    KJ_REQUIRE(!saved.settled || saved.settled == through, "missing terminal admission");
+    if (!through) return;
+    if (!saved.settled) {
+      KJ_REQUIRE(saved.registered, "missing original namespace registration");
+      RecoveryJournal journal(directory, saved.database, saved.term);
+      journal.settle(through, basis);
+      if (through > std::max(saved.exposed, saved.published)) journal.preserveAdmission(through);
+      saved = journal.read();
+    }
+    // Include earlier decisions on retry, even after the records were trimmed.
+    if (saved.deletion == DeletionBasis::NAMESPACE || saved.deletion == DeletionBasis::REGISTRATION_GONE)
+      settled.push_back(std::move(saved));
   });
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
   auto path = kj::Path({"owner-records"});
-  if (!root->exists(path)) return;
+  if (!root->exists(path)) return settled;
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
   auto prefix = shardsPrefix(id);
   std::replace(prefix.begin(), prefix.end(), '/', '-');
@@ -293,6 +301,7 @@ void OwnerInventory::reclaimNamespace(const std::filesystem::path& stack, const 
         receiptName(term->shard, term->number) == name) directory->remove(kj::Path({entry}));
   }
   directory->sync();
+  return settled;
 }
 
 FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerIndexJob& job)

@@ -41,6 +41,7 @@ struct ReplayReply;
 struct OwnerFileJob;
 struct OwnerFileReply;
 struct OwnerInventory;
+class NodeUploadBudget;
 struct OwnerIndexJob;
 struct OwnerIndexReply;
 struct SessionStart;
@@ -136,7 +137,8 @@ public:
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   kj::Promise<data::DepartureInventory> departureInventory(data::SessionStart);
-  kj::Promise<void> reclaimOwners(data::SessionStart, std::string, data::DeletionBasis);
+  kj::Promise<void> reclaimOwners(data::SessionStart, std::string, data::DeletionBasis,
+      std::shared_ptr<data::NodeUploadBudget> uploads = {});
   // Establish local disk and log state before admission.
   kj::Promise<void> start();
   // Start background work on the log loop.
@@ -254,6 +256,7 @@ private:
 
   // ---- Durable Object storage per tenant ----
   kj::Promise<void> usageLoop();
+  kj::Own<kj::PromiseFulfiller<void>> usageWake;
   kj::Promise<void> publishUsage();
   kj::Promise<void> readUsage();
   template <typename Function>

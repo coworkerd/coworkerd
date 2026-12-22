@@ -101,6 +101,8 @@ public:
   kj::Promise<void> quiesce(std::shared_ptr<const TermRecord>, std::string partner);
   kj::Promise<uint64_t> drain(Opening, bool continuing, std::function<void(Opening)> retireSockets);
   void closePreserved(const TermRecord&);
+  bool charged(const std::string& id) const { return registrations.contains(id); }
+  kj::Promise<void> releaseDeleted(SessionStart start, std::string id);
   void forget(Opening);
   kj::Promise<void> settleFenced(SessionStart, std::shared_ptr<const TermRecord>, std::function<bool()> current);
   // Before a later registration of this daemon scans the journals. False
@@ -147,6 +149,8 @@ private:
   OwnerDelivery::Submit submit;
   std::function<void(Opening)> reconsider;
   GrowthAccount& growth;
+  // Keep the verified identity after the last writer has been evicted.
+  std::map<std::string, state::NamespaceRegistration> registrations;
   CacheInventory retiredImages;
   std::map<std::string, std::shared_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from

@@ -794,16 +794,18 @@ kj::Promise<data::DepartureInventory> DurableLog::departureInventory(data::Sessi
   });
 }
 
-kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::string id, data::DeletionBasis basis) {
+kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::string id, data::DeletionBasis basis,
+    std::shared_ptr<data::NodeUploadBudget> uploads) {
   KJ_REQUIRE(start.current() && start.local.nodeId == settings.nodeId && start.local.nodeEpoch == nodeEpoch &&
       registeredAt(nodeEpoch) && lease && enabled() && !stopped && logWorker, "inactive departure");
-  return logWorker->submit([start = std::move(start), lease = lease, stack = settings.stackDirectory,
+  auto settled = co_await logWorker->submit([start, lease = lease, stack = settings.stackDirectory,
       id = std::move(id), basis] {
     KJ_REQUIRE(start.current() && lease->judge(start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "expired namespace reclamation");
-    data::OwnerInventory::reclaimNamespace(stack, id, basis);
-    return true;
-  }).ignoreResult();
+    return data::OwnerInventory::reclaimNamespace(stack, id, basis);
+  });
+  KJ_REQUIRE(start.current() && holdsDataEpoch(start.local.nodeEpoch), "expired namespace settlement");
+  if (uploads) for (auto& row: settled) uploads->reclaimed(row);
 }
 
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
@@ -922,14 +924,23 @@ uint64_t DurableLog::tenantBytes(const std::string& tenant) const {
 }
 
 kj::Promise<void> DurableLog::usageLoop() {
+  auto interval = std::max<uint32_t>(settings.config.usagePublishMs, 1000) * kj::MILLISECONDS;
+  auto next = timer.now();
   for (;;) {
+    bool periodic = timer.now() >= next;
+    // Arm before taking the snapshot. A release during a PUT or peer GET
+    // must wake the same publisher without racing the older snapshot.
+    auto wake = kj::newPromiseAndFulfiller<void>();
+    usageWake = kj::mv(wake.fulfiller);
     try {
       co_await publishUsage();
       co_await readUsage();
     } catch (const kj::Exception& error) {
       log("usage-failed", "\"error\":" + quote(std::string(error.getDescription().cStr())));
     }
-    co_await timer.afterDelay(std::max<uint32_t>(settings.config.usagePublishMs, 1000) * kj::MILLISECONDS);
+    // An extra publication must not postpone the scheduled peer read.
+    if (periodic) next = timer.now() + interval;
+    co_await timer.atTime(next).exclusiveJoin(kj::mv(wake.promise));
   }
 }
 

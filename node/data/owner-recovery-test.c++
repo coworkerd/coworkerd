@@ -874,10 +874,37 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
   }
   reject([&] { OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NONE); });
   expect(records.read(2).has_value(), "unproven namespace removal lost a record");
-  OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE);
+  auto budget = makeNodeUploadBudget(first + second + 1);
+  auto hold = budget->reserve(root, term, second);
+  hold->commit(2);
+  hold->flushed();
+  hold->expose();
+  hold.reset();
+  auto other = root;
+  other.object.namespaceId = std::string(64, 'f');
+  budget->recover(other, term, 1, first, false);
+  auto pending = budget->reserve(root, term, 1);
+  auto settled = OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE);
   auto closed = journal.read();
+  expect(settled == std::vector<OwnerEvidence>{closed}, "wrong terminal receipt");
+  reject([&] { budget->reclaimed(saved); });
+  reject([&] { budget->reclaimed(closed); });
+  pending.reset();
+  expect(!budget->reserve(other, term, second), "premature upload credit");
+  budget->reclaimed(closed);
+  auto retry = OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::REGISTRATION_GONE);
+  expect(retry == settled, "lost receipt after trimming");
+  budget->reclaimed(retry.front());
+  expect(budget->reserve(other, term, second + 1) && !budget->reserve(root, term, 1),
+      "deleted stream still charged or accepting");
+  expect(!budget->reserve(other, term, second + 2), "released a neighbor's upload charge");
   expect(closed.deletion == DeletionBasis::NAMESPACE && closed.settled == 2 &&
       !records.read(1) && !records.read(2), "deleted namespace retained owner debt");
+  // A terminal watermark alone cannot cover a missing final facet admission.
+  RecoveryJournal child(*dir, facet, term);
+  child.registered(space);
+  child.settle(1, DeletionBasis::NAMESPACE);
+  reject([&] { OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE); });
 }
 
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
