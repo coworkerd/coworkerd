@@ -4,6 +4,7 @@
 
 #include <kj/timer.h>
 #include <list>
+#include <map>
 #include <memory>
 
 namespace coworkerd::data {
@@ -43,8 +44,9 @@ public:
   // caller. It needs the same retirement signals but no extra branch.
   kj::Promise<void> bind(kj::Promise<void> work, std::string tenant, std::string space,
       std::string object, std::string process, uint64_t generation, Open* open = nullptr) {
+    KJ_REQUIRE(current(process, generation), "retired database process");
     auto e = std::make_shared<Entry>(*this, std::move(tenant), std::move(space), std::move(object),
-        std::move(process), generation);
+        std::move(process));
     auto it = running.insert(running.end(), e);
     if (open) open->entry = e;
     // Deletion can be observed inside a catalog call. Release the branch
@@ -62,14 +64,28 @@ public:
     tasks.add(done.attach(std::move(route)));
   }
 
+  // LOG may already have answered needsRoot when a channel retires.
+  // Remember the latest generation per process, as WriterHost::launch
+  // does, so a late answer cannot register new work after the sweep.
+  bool current(const std::string& process, uint64_t generation) const {
+    auto it = processes.find(process);
+    return it != processes.end() && it->second.active && it->second.generation == generation;
+  }
   void ended(const std::string& channel) {
-    for (auto& e: running)
-      if (e->process + "-" + std::to_string(e->generation) == channel) e->cancel();
+    auto process = channel.substr(0, channel.rfind('-'));
+    auto it = processes.find(process);
+    if (it == processes.end() || channel != process + "-" + std::to_string(it->second.generation)) return;
+    it->second.active = false;
+    for (auto& e: running) if (e->process == process) e->cancel();
   }
   void started(const std::string& channel, uint64_t generation) {
-    for (auto& e: running)
-      if (e->generation < generation && e->process + "-" + std::to_string(generation) == channel)
-        e->cancel();
+    auto suffix = "-" + std::to_string(generation);
+    if (channel.size() <= suffix.size() || !channel.ends_with(suffix)) return;
+    auto process = channel.substr(0, channel.size() - suffix.size());
+    auto& latest = processes[process];
+    if (generation <= latest.generation) return;
+    latest = {generation, true};
+    for (auto& e: running) if (e->process == process) e->cancel();
   }
   void deleted(const std::string& space) {
     for (auto& e: running) if (e->space == space) e->cancel();
@@ -79,7 +95,6 @@ private:
   struct Entry {
     ServingOpens& owner;
     std::string tenant, space, object, process;
-    uint64_t generation;
     kj::PromiseFulfillerPair<void> stop = kj::newPromiseAndFulfiller<void>();
     size_t waiters = 0, filesStarted = 0;
     bool retained = false;
@@ -110,6 +125,11 @@ private:
       }).eagerlyEvaluate(nullptr);
     }
   };
+  struct Process {
+    uint64_t generation = 0;
+    bool active = false;
+  };
+  std::map<std::string, Process> processes;
   std::list<std::shared_ptr<Entry>> running;
   kj::TaskSet& tasks;
   kj::Timer& timer;

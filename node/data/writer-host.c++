@@ -1681,9 +1681,17 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
           data::FacetRef handle) -> kj::Promise<void> {
         auto& control = *port.dataControl;
         KJ_REQUIRE(input->owns() && control.peers.owns(input->start), "expired facet dispatch");
-        auto grant = co_await control.shards.dataGrant(input->winner.shard, input->winner.number);
-        co_await control.serving->bind(grant->openFacet(input, std::move(handle)), input->space.tenantId,
-            input->space.namespaceId, input->db().object.objectId, input->process.processId, input->process.generation);
+        // Register before the grant lookup. Reaping waits for the SELECT
+        // reader, so it must be able to interrupt that lookup too.
+        auto select = [&]() -> kj::Promise<void> {
+          auto grant = co_await control.shards.dataGrant(input->winner.shard, input->winner.number);
+          KJ_REQUIRE(control.serving->current(input->process.processId, input->process.generation),
+              "retired facet generation");
+          co_await grant->openFacet(input, std::move(handle));
+        };
+        co_await control.serving->bind(kj::evalLater([&] { return select(); }),
+            input->space.tenantId, input->space.namespaceId,
+            input->db().object.objectId, input->process.processId, input->process.generation);
       }, std::move(parent), std::move(handle));
     }, [this](data::WriterHost::Opening child) {
       return end.ask<void>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening input)

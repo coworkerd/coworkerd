@@ -115,9 +115,11 @@ struct Catalog final: catalog::TenantAccess {
     loaded = std::move(next);
     notifyReplacement(loaded->manifest);
   }
+  std::function<kj::Promise<void>()> beforeLookup;
   kj::Promise<catalog::Lookup> byId(std::string id) override {
     if (other && id == other->manifest.tenantId) return catalog::Lookup{other};
     KJ_REQUIRE(id == "blue");
+    if (beforeLookup) return beforeLookup().then([this] { return catalog::Lookup{loaded}; });
     return catalog::Lookup{loaded};
   }
   bool isCurrent(const catalog::Tenant& tenant) const override {
@@ -162,6 +164,7 @@ void openLimits(kj::WaitScope& wait) {
   kj::TimerImpl clock(kj::origin<kj::TimePoint>());
   kj::TaskSet tasks(errors);
   ServingOpens serving(catalog, tasks, clock);
+  serving.started("child-1", 1);
   struct Route { ServingOpens::Open opening; };
   auto start = [&](const char* tenant) {
     auto work = kj::newPromiseAndFulfiller<void>();
@@ -1187,11 +1190,13 @@ struct EmptyWriter {
       "blue", 1, 1, shard.number};
   kj::Own<kj::AsyncIoStream> peer;
 
+  std::string process = "empty";
+
   void launch(uint64_t generation) {
     int fd[2];
     KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
     peer = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[1]));
-    KJ_REQUIRE(channel.launch("empty-" + std::to_string(generation), generation, 123, kj::OwnFd(fd[0])) == "3");
+    KJ_REQUIRE(channel.launch(process + "-" + std::to_string(generation), generation, 123, kj::OwnFd(fd[0])) == "3");
     auto hello = little(25, 4) + little(1, 1) + little(123, 4) + little(11, 8) +
         little(5, 4) + little(generation, 8);
     peer->write(kj::arrayPtr(hello.data(), hello.size()).asBytes()).wait(io.waitScope);
@@ -1204,7 +1209,8 @@ struct EmptyWriter {
   // Finish the empty open. Stop reading before the ATTACH reply, leaving
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
-  void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {}) {
+  void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {},
+      bool rejected = false) {
     auto id = little(1 + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
@@ -1219,6 +1225,12 @@ struct EmptyWriter {
     auto storage = text(ref.storageId) + little(facet, 4) + little(0, 4) + text(facet ? "room" : "");
     write(action(1, text(name) + text(ref.uniqueKey) + storage));
     if (afterSelect) afterSelect();
+    if (rejected) {
+      char failure[4 + 19];
+      peer->read(kj::arrayPtr(failure, sizeof(failure)).asBytes()).wait(io.waitScope);
+      KJ_REQUIRE(failure[4 + 18]);
+      return;
+    }
     char selected[4 + 19 + 176];
     peer->read(kj::arrayPtr(selected, sizeof(selected)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(!selected[4 + 18]);
@@ -1244,7 +1256,7 @@ struct EmptyWriter {
 
   auto reserve(uint64_t epoch, uint64_t generation) {
     KJ_REQUIRE(port.openObject(root, epoch).wait(io.waitScope).ready);
-    auto place = port.reserveObject(root, epoch, "empty", generation, "v1").wait(io.waitScope);
+    auto place = port.reserveObject(root, epoch, process, generation, "v1").wait(io.waitScope);
     KJ_REQUIRE(place.ready, place.code.c_str(), place.reason.c_str());
     return place;
   }
@@ -3003,7 +3015,7 @@ void nodePortTest(std::string_view mode) {
   auto registry = std::make_shared<NamespaceRevocations>();
   auto observation = registry->watch(scope.namespaceId);
   catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
-  if (scenario == "d1") {
+  if (scenario == "d1" || scenario == "late-d1") {
     namespaces.record.kind = state::NamespaceRegistration::DATABASE;
     auto loaded = std::make_shared<catalog::LoadedTenant>(*catalog.loaded);
     loaded->manifest.workers.clear();
@@ -3240,7 +3252,7 @@ void nodePortTest(std::string_view mode) {
   auto retiringSocket = kj::newPromiseAndFulfiller<DurableLog::ObjectIdentity>();
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); },
       .retireSockets = [&](const auto& root, const auto& process, uint64_t generation) {
-        KJ_REQUIRE(dropped && process == "empty" && generation == 14 && retiringSocket.fulfiller->isWaiting());
+        KJ_REQUIRE(dropped && process == "retiring" && generation == 14 && retiringSocket.fulfiller->isWaiting());
         retiringSocket.fulfiller->fulfill(kj::cp(root));
       }});
   refused(shards.dataGrant(scope), wait);
@@ -3253,7 +3265,7 @@ void nodePortTest(std::string_view mode) {
     registerOwner(wait, objects, expected.format);
     EmptyWriter writer{io, port, *channel};
     auto& object = writer.root;
-    if (scenario == "d1") {
+    if (scenario == "d1" || scenario == "late-d1") {
       object.objectId = state::databaseRootId(object.namespaceId);
       object.shard = shardOf(object.objectId, 1024);
     }
@@ -3263,7 +3275,7 @@ void nodePortTest(std::string_view mode) {
     Database db{{object.namespaceId, object.objectId}, 0};
     Term term{1};
     DurableLogPort::ObjectReservation first;
-    if (scenario == "facet") {
+    if (scenario == "facet" || scenario == "late-facet") {
       first = writer.reserve(1, 7);
       first.hold.sent();
       writer.attach(false);
@@ -3298,13 +3310,51 @@ void nodePortTest(std::string_view mode) {
       for (auto& id: batch) requests.push_back(port.reserveObject(id, 1, "empty", 7, "v1"));
       return requests;
     };
-    if (scenario != "facet") {
+    if (scenario != "facet" && !scenario.starts_with("late")) {
       auto requests = reserveAll();
       waitForRead();
       for (auto& request: requests) KJ_REQUIRE(!request.poll(wait));
       for (auto& id: batch) KJ_REQUIRE(!port.waitForAlarmRebuild(id).poll(wait));
     }
-    if (scenario == "facet") {
+    if (scenario.starts_with("late")) {
+      // In a root reservation the first lookup is checkRootSelection,
+      // after needsRoot. SELECT checks the parent first (its grant and
+      // currentOwner), then asks for the new facet's grant.
+      Hold lookup;
+      bool facet = scenario == "late-facet";
+      unsigned skip = facet ? 2 : 0;
+      catalog.beforeLookup = [&]() -> kj::Promise<void> {
+        if (skip) { --skip; return kj::READY_NOW; }
+        lookup.entered.fulfiller->fulfill();
+        return kj::mv(lookup.gate.promise);
+      };
+      EmptyWriter successor{io, port, *channel};
+      successor.root = object;
+      auto replace = [&] {
+        timer.timeoutAfter(2 * kj::SECONDS, kj::mv(lookup.entered.promise)).wait(wait);
+        catalog.beforeLookup = {};
+        if (facet) first.hold.finish();
+        successor.launch(8);
+        if (lookup.gate.fulfiller->isWaiting()) lookup.gate.fulfiller->fulfill();
+      };
+      if (facet) {
+        writer.attach(false, 7, replace, true);
+      } else {
+        auto old = port.reserveObject(object, 1, "empty", 7, "v1");
+        replace();
+        auto result = old.wait(wait);
+        KJ_REQUIRE(!result.ready && result.channelMissing, result.reason.c_str());
+      }
+      finish(7);
+      // A fresh generation can measure cold siblings. Count those reads
+      // separately from any attempt to install into the retired process.
+      std::cout << "successor-ready" << std::endl;
+      waitForRead();
+      auto nextRequest = successor.reserve(1, 8);
+      nextRequest.hold.neverSent();
+      successor.peer = nullptr;
+      channel->ended("empty-8").wait(wait);
+    } else if (scenario == "facet") {
       writer.attach(false, 7, [&] {
         waitForRead();
         first.hold.finish();
@@ -3367,7 +3417,7 @@ void nodePortTest(std::string_view mode) {
       }
       std::cout << "waiter-left" << std::endl;
     }
-    if (scenario != "exit") finish(7);
+    if (scenario != "exit" && !scenario.starts_with("late")) finish(7);
     shards.dropAll("finished serving open");
     KJ_REQUIRE(port.stop(0).wait(wait));
     return;
@@ -3577,6 +3627,7 @@ void nodePortTest(std::string_view mode) {
     control->transitions->adopt = {7, true};
     // Leave a second open idle even after the next term wins.
     EmptyWriter idle{io, port, *channel};
+    idle.process = "idle";
     idle.root = writer.root;
     idle.root.objectId.back() = 'c';
     idle.launch(13);
@@ -3587,6 +3638,7 @@ void nodePortTest(std::string_view mode) {
     // A committed park cannot continue the SQLite open. The relay
     // may still be waiting for the child to finish closing that open.
     EmptyWriter retiring{io, port, *channel};
+    retiring.process = "retiring";
     retiring.root = writer.root;
     retiring.root.objectId.back() = 'd';
     retiring.launch(14);
@@ -3594,7 +3646,7 @@ void nodePortTest(std::string_view mode) {
     retiringPlace.hold.sent();
     retiring.attach(false);
     retiring.attach(false, 7);
-    auto lastRelay = port.holdConnection(retiring.root, "empty", 14);
+    auto lastRelay = port.holdConnection(retiring.root, "retiring", 14);
     auto parking = port.authorizeSocketOpen(retiring.root, 14, 1).wait(wait);
     KJ_REQUIRE(parking.has_value());
     // Commit the park only after the root was kept. Its facet cannot
@@ -3706,9 +3758,9 @@ void nodePortTest(std::string_view mode) {
     timer.timeoutAfter(kj::SECONDS, kj::mv(close)).wait(wait);
     KJ_REQUIRE(std::string_view(request, sizeof(request)) == little(9, 4) + little(6, 1) + little(1, 8));
     retiring.peer = nullptr;
-    channel->ended("empty-14").wait(wait);
+    channel->ended("retiring-14").wait(wait);
     idle.peer = nullptr;
-    channel->ended("empty-13").wait(wait);
+    channel->ended("idle-13").wait(wait);
     writer.peer = nullptr;
     channel->ended("empty-12").wait(wait);
 
