@@ -1490,6 +1490,9 @@ void idleReopen(kj::WaitScope& wait) {
   disk.nowMs += livePolicy.intervalMs;
   timer.advanceTo(timer.now() + 30 * kj::SECONDS);
   wait.poll();
+  // A poll can leave the merge on a staging worker. Join the ongoing
+  // pass before checking the still-live stream.
+  task.exclusive([]() -> kj::Promise<void> { return kj::READY_NOW; }).wait(wait);
   expect(stream.cacheReady(), "settled publication missing from cache preview");
   stream.stop();
   expect(!stream.cacheReady(), "stopped writer still offered for eviction");
