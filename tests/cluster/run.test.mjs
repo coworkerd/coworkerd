@@ -665,6 +665,7 @@ test('every shard count partitions whole projects by load in registration order'
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9],
     ['durable-drain-traffic', 2], ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
+    ['lifetime-database', 2], ['lifetime-node', 2], ['lifetime-tenant', 2],
   ]);
   const all = (await projects()).map(p => p.names);
   const order = new Map(all.map((names, i) => [names[0], i]));
