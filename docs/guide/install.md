@@ -1407,6 +1407,8 @@ For `CACHE_FULL` wait for capacity or try another node. See
 
 ## 9. Upgrades and draining
 
+Before restarting a 0.7.2 node, [check for an unfinished usage write](usage-recovery.md).
+
 **From 0.6.4 to 0.7.0.** Export any usage you need from the existing cluster first. There is no
 in-place upgrade or conversion of a 0.6 bucket: a 0.7.0 node or control plane refuses a bucket that
 holds a 0.6 marker. Keep the 0.6.4 cluster's bucket and node directories as they are, and start 0.7.0
