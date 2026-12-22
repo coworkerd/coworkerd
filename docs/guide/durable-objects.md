@@ -229,7 +229,7 @@ appears late, check whether the shard is waiting for takeover before retrying wo
 | Resident objects | 4,096 resident object trees per durable process by default. `durableObjects.residentObjects: 0` removes the configured process-wide count limit |
 | Object bytes | 10 GiB (10,737,418,240 bytes), configurable with `durableObjects.objectBytes`. Includes the root, live facets (even when closed) and reserved growth |
 | Tenant namespaces | 16 by default (`durableObjectNamespaces`), counting DO class namespaces, D1 databases and deleting namespaces |
-| Tenant bytes | 10 GiB by default (`durableObjectBytes`), using lagging per-node summaries; deleting namespaces / databases stop counting |
+| Tenant bytes | 10 GiB by default (`durableObjectBytes`), using lagging per-node summaries; deleted namespaces and databases can still count ([#953](https://github.com/coworkerd/coworkerd/issues/953)) |
 | Logs | 256 KiB per event before truncation; the tenant's line rate, line size and buffer limits also apply |
 
 A threaded durable process starts home threads as placements need them. Each home owns
@@ -448,17 +448,19 @@ A retry also removes new data and facets added between attempts.
 ### What recovery reads
 
 The owner uploads per-database LTX logs, normally every 30 seconds. A partner that misses
-upload notices can upload independently. Large histories are merged or replaced by verified
-snapshots. `deleteAll()` is a write that leaves a small snapshot. The upload interval is
-not a bound on the amount of data awaiting upload during an outage.
+upload notices can upload independently. An outage can leave more than one interval of writes
+on disk. A `deleteAll()` clear is an ordinary write. It does not guarantee a snapshot.
 
-A new owner opens a database on demand. It verifies the selected snapshot and continuous log
-history, then fixes the point where its own history begins with a cut marker. Late files from
-the previous owner cannot extend that prefix. After a process restart, the node can reuse a
-cached image that matches the recorded term, commit and checksum. It discards any later
-local changes and replays subsequent logs. A mismatch requires rebuilding from the bucket.
-After a machine restart or power loss, the node rebuilds from the bucket even if that same
-image is still on disk. The class constructor runs again and volatile fields are lost.
+Live owners can merge multiple logs on builds that include [#964](https://github.com/coworkerd/coworkerd/pull/964).
+This excludes 0.7.2 and earlier releases.
+They do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)). Without an eligible snapshot,
+a cold open must replay the log chain from commit 1. Allow for that cost even after a
+process restart. Local files can remain on disk without being reused
+([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+
+A new owner verifies the selected snapshot, if any, and the continuous log history that
+follows it. A cut marker fixes where its own history begins. Late files from the previous
+owner cannot extend that prefix. The class constructor runs again and volatile fields are lost.
 
 Upload frequency, merge and snapshot thresholds, cache management and retention are policies.
 The [reading rules](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md)
