@@ -801,9 +801,8 @@ struct Uploader::State {
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
   bool openingSweep = false;
-  // Avoid preparing the same growing image on every timer when neither
-  // its position nor the selected log bytes have advanced.
-  struct DeferredImage { uint64_t through, logBytes; };
+  // A late partner file can change the count at the same position and size.
+  struct DeferredImage { uint64_t through, logBytes, smallLogs; };
   std::optional<DeferredImage> deferred;
 
   // Only the pruning module knows which proofs passed the final probes,
@@ -1703,7 +1702,7 @@ struct Uploader::State {
         const uint64_t bytes = uint64_t{h.pageCount} * h.pageSize;
         auto eligible = measure(bytes, h.last, 0, h.last);
         if (!snapshotDue(policy, eligible)) {
-          deferred = DeferredImage{h.last, eligible.selectedLogBytes};
+          deferred = DeferredImage{h.last, eligible.selectedLogBytes, eligible.selectedSmallLogs};
           due = false;
           return;
         }
@@ -1767,7 +1766,8 @@ struct Uploader::State {
       st.smallBytes = st.mergedBytes = 0;
     }
     if (!pinned && (now < retryImageAt || (deferred &&
-        std::max(committed, plan.through) <= deferred->through && st.selectedLogBytes == deferred->logBytes))) {
+        std::max(committed, plan.through) <= deferred->through &&
+        st.selectedLogBytes == deferred->logBytes && st.selectedSmallLogs == deferred->smallLogs))) {
       st.selectedLogBytes = st.selectedSmallLogs = 0;
     }
     return st;
@@ -2104,10 +2104,11 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     bool skipped = false;
     for (; first != s.plan.logs.end(); ++first) {
       if (smallOnly && first->kind != File::SMALL_LOG) continue;
-      // The opening turn above the snapshot limit must make progress
-      // without fetching large files or copying an isolated small file.
-      if (shortRun && (!fits(*first) || std::next(first) == s.plan.logs.end() || !fits(*std::next(first))))
-        continue;
+      // A singleton before a large file must not consume the opening
+      // turn. Keep looking for a useful run in the same forward scan.
+      auto second = std::next(first);
+      if (shortRun && (!fits(*first) || second == s.plan.logs.end())) continue;
+      if (compactOnly && second != s.plan.logs.end() && !fits(*second)) continue;
       if (!s.skipOversized(*first, sizeOf(*first) > State::MAX_MERGE_PAGES_BYTES ? "encoded bytes" : nullptr))
         break;
       skipped = true;

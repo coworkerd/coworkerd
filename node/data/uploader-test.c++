@@ -2456,6 +2456,70 @@ void putImageFile(Fixture& f, File file) {
   });
 }
 
+void deferredPartnerCount(kj::WaitScope& wait) {
+  constexpr unsigned width = 32768;
+  Fixture fixture;
+  fixture.source.cleanup.recordOnly = true;
+  auto& h = fixture.source.history;
+  for (unsigned n = 1; n <= 132; ++n) h.add(term, 1, char(n), 1, width);
+  putImageFile(fixture, merged);
+  putImageFile(fixture, {File::MERGED_LOG, 3, 4, term});
+  for (unsigned n = 5; n <= 132; ++n) putImageFile(fixture, {File::SMALL_LOG, n, n, term});
+  fixture.source.uploadedThrough = 132;
+  std::vector<coworkerd::ListedObject> listing;
+  for (auto& [path, _]: fixture.store.objects) listing.push_back(fixture.store.metadata(path));
+  fixture.uploader.firstOpen(listing, fixture.read());
+  // The selected files reach 4 MiB. While the pin waits the database
+  // grows to 8 MiB and the 128 small logs alone do not trigger a copy.
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  fixture.source.pin = &gate.promise;
+  auto preparing = fixture.uploader.tick(width, 132, 0);
+  KJ_REQUIRE(!preparing.poll(wait) && fixture.source.preparations == 1);
+  h.add(term, 1, 'x', 256, width);
+  for (unsigned n = 2; n <= 256; ++n) h.states.back()[n] = std::string(width, char(n));
+  h.commits.back().postChecksum = checksum(h.states.back());
+  gate.fulfiller->fulfill();
+  preparing.wait(wait);
+  KJ_REQUIRE(!fixture.store.begins);
+
+  // A partner's [1,3] replaces [1,2] at the same encoded size and
+  // leaves [3,4] in the plan. Only the selected small log count changes.
+  const File late{File::SMALL_LOG, 1, 3, term};
+  putImageFile(fixture, late);
+  auto plan = fixture.read();
+  KJ_REQUIRE(fixture.store.objects.at(name(late)).size() == fixture.store.objects.at(name(merged)).size() &&
+      plan.logs.size() == 130 && plan.logs.front() == late && plan.through == 132);
+  fixture.uploader.tick(256 * width, 133, 0).wait(wait);
+  const File image{File::SNAPSHOT, 1, 133, term};
+  KJ_REQUIRE(fixture.source.preparations == 2 && fixture.read().snapshot == image,
+      fixture.source.preparations, fixture.source.mergeAttempts);
+}
+
+void openingSingleton(kj::WaitScope& wait) {
+  Fixture fixture;
+  std::vector<coworkerd::ListedObject> listing;
+  for (unsigned n = 1; n <= 129; ++n) {
+    File file{File::SMALL_LOG, n, n, term};
+    fixture.source.history.add(term, 1, char(n), 1);
+    putImageFile(fixture, file);
+    listing.push_back(fixture.store.metadata(name(file)));
+    if (n == 1 || n == 3) listing.back().size = 33 * MiB;
+  }
+  fixture.source.uploadedThrough = 129;
+  fixture.source.onSnapshot = [] { throw KJ_EXCEPTION(DISCONNECTED, "idle close during copy"); };
+  auto open = [&] {
+    Uploader writer(db, term, policy, fixture.store, fixture.source, fixture.codec, fixture.rules, fixture.sums);
+    writer.firstOpen(listing, fixture.read());
+    writer.tick(72 * MiB, 129, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+  };
+  rejects(open);
+  open();
+  const File combined{File::MERGED_LOG, 4, 129, term};
+  KJ_REQUIRE(fixture.source.preparations == 1 && fixture.store.readFiles.size() == 126 &&
+      fixture.store.readFiles.front().start == 4 && fixture.read().logs.back() == combined,
+      fixture.source.preparations, fixture.source.mergeAttempts, fixture.store.readFiles.size());
+}
+
 // Feed both listing orders to the reader and the opening handoff. Only
 // the winning log is corrupt in the failure case. Never try the loser.
 ReadPlan replayChoice(Fixture& f, const std::vector<coworkerd::ListedObject>& listing, File winner) {
@@ -3934,6 +3998,8 @@ int main() {
     sweepGaps(io.waitScope, moved, false);
   }
 #ifdef UPLOADER_REPLAY_TEST
+  deferredPartnerCount(io.waitScope);
+  openingSingleton(io.waitScope);
   delayedSnapshot(io.waitScope);
   uploadPressure(io.waitScope);
   replayCapacity(io.waitScope);
