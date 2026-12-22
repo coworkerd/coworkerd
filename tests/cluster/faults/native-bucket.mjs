@@ -18,6 +18,7 @@ import { withObservedBucket } from './observed-bucket.mjs';
 import { oxFirstTerm, oxKeys, oxPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
 import { termName } from './ownership-chain.mjs';
+import { checkBroken } from './restart-evidence.mjs';
 import { checkBucketRecovery, checkOpening, checkPages, checkWaiting } from './takeover.mjs';
 
 const binaries = process.argv[2];
@@ -77,6 +78,12 @@ try {
       const { status, text } = await send(options.bucket, 'GET', {}, key);
       assert.equal(status, 200, 'independent record read ' + key);
       return JSON.parse(text);
+    };
+    const copyObject = async (key, to) => {
+      const from = await send(options.bucket, 'GET', {}, key);
+      assert.equal(from.status, 200, 'independent predecessor read ' + key);
+      const copied = await send(options.bucket, 'PUT', {}, to, from.bytes);
+      assert.equal(copied.status, 200, 'isolated predecessor copy ' + to);
     };
     const { format, clusterId } = await readRecord('cluster/bucket');
     const term = (kind, number) => records.find(({ parsed }) => parsed.kind === kind && parsed.term === number);
@@ -197,15 +204,13 @@ try {
     const database = { namespaceId: next.parsed.namespaceId, objectId: '0'.repeat(16) + 'e'.repeat(48), number: 0 };
     const pairedTerm = { ...candidate, shard: 0, term: 1, instance: 'owner-fixture', nonce: randomBytes(16).toString('hex'),
       partners: ['second'], confirmations: 1 };
-    const created = await send(options.bucket, 'PUT', {}, termName({ ...database, shard: 0 }, 1), JSON.stringify(pairedTerm));
+    const pairedKey = termName({ ...database, shard: 0 }, 1);
+    const created = await send(options.bucket, 'PUT', {}, pairedKey, JSON.stringify(pairedTerm));
     assert.equal(created.status, 200, 'isolated paired term');
     const predecessor = records.filter(({ parsed }) => parsed.objectId === confirmed[0] && parsed.term === '1');
     for (const { key, parsed } of predecessor) {
       if (parsed.kind !== 'cut' && parsed.kind !== 'small-log') continue;
-      const from = await send(options.bucket, 'GET', {}, key);
-      assert.equal(from.status, 200, 'independent predecessor read ' + key);
-      const to = key.replace(confirmed[0], database.objectId);
-      assert.equal((await send(options.bucket, 'PUT', {}, to, from.bytes)).status, 200, 'seed ' + to);
+      await copyObject(key, key.replace(confirmed[0], database.objectId));
     }
     const listMetadata = async () => Promise.all((await options.list()).map(async key => {
       const { status, headers } = await send(options.bucket, 'HEAD', {}, key);
@@ -214,8 +219,57 @@ try {
     }));
     await checkPartnerRestart({ binary: binary('coworkerd-data-ox-open'), keys, database, shards,
       bucket: { port, name: options.bucket, ...credential, format, clusterId },
-      image: predecessorImage, list: listMetadata, signal: options.signal });
+      image: predecessorImage, list: listMetadata, signal: options.signal, owner: await readRecord(pairedKey) });
     console.log('PASS native bucket partner restart');
+
+    // Use actual logs on either side of the missing commit.
+    const damaged = { ...database, objectId: '0000000000000001' + 'f'.repeat(48) };
+    const brokenTerm = { ...pairedTerm, shard: 1, nonce: randomBytes(16).toString('hex'), partners: [], confirmations: 0 };
+    const brokenKey = termName({ ...damaged, shard: 1 }, 1);
+    const opened = await send(options.bucket, 'PUT', {}, brokenKey, JSON.stringify(brokenTerm));
+    assert.equal(opened.status, 200, 'isolated broken-root term');
+    const roots = await oxKeys(keys, await options.list(), { signal: options.signal });
+    for (const number of ['1', '3']) {
+      const matching = roots.filter(({ parsed }) => parsed?.objectId === database.objectId &&
+        parsed.kind === 'small-log' && parsed.first === number && parsed.last === number);
+      assert.equal(matching.length, 1, 'missing or ambiguous log for the gap fixture');
+      const [{ key }] = matching;
+      await copyObject(key, key.replace(database.objectId, damaged.objectId));
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'coworkerd-ox-gap-'));
+    try {
+      const active = await readRecord(brokenKey);
+      const work = { requestId: 'broken', database: damaged, node: active.nodeId, attempt: 1,
+        instance: active.instance, term: BigInt(active.term) };
+      const position = oxPosition(work);
+      const prefix = 'do/' + damaged.namespaceId + '/objects/' + damaged.objectId + '/00000000/';
+      await withObservedBucket(port, wire => withBarriers('broken-history', async barriers => {
+        barriers.observe(barriers.step(work.node, 'term-open', brokenKey, 1), active);
+        const owner = { ...work, caseName: 'broken-history', sequence: barriers.events.at(-1).sequence };
+        const bucket = { port: wire.port, name: options.bucket, ...credential, format, clusterId };
+        await oxOpen(binary('coworkerd-data-ox-open'), barriers,
+          { ...work, directory: dir, bucket, shards, broken: true });
+        const visits = wire.lists.filter(row => row.key === prefix);
+        let page = 0, scan = 1;
+        const events = await Promise.all(barriers.events.map(async event => {
+          if (event.step.operation !== 'listing') return event;
+          const reply = visits[page++];
+          assert.ok(reply, 'missing independent bucket reply');
+          const pass = scan;
+          if (!reply.next) ++scan;
+          const listed = await oxKeys(keys, reply.names, { signal: options.signal });
+          const ranges = listed.map(({ parsed }) => [BigInt(parsed.first), BigInt(parsed.last)]);
+          return { ...event, detail: { ...event.detail, scan: pass, ok: true,
+            cursor: reply.cursor, next: reply.next, ranges } };
+        }));
+        assert.equal(page, visits.length, 'missing native listing observation');
+        assert.deepEqual(wire.puts, [], 'broken open changed the bucket');
+        checkBroken(events, owner, position, 'cannot resolve database history');
+      }, { signal: options.signal }));
+      console.log('PASS native bucket broken history');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 
   const scenarios = [

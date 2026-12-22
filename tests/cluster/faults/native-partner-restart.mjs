@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { withBarriers } from './barriers.mjs';
 import { oxOpen } from './ox-open.mjs';
 import { oxPartnerRestart } from './ox-partner.mjs';
+import { checkCommits } from './owner-history.mjs';
 
 async function writeFixture(directory, image, database) {
   const writer = join(directory, 'writer.sqlite');
@@ -34,7 +35,7 @@ async function writeFixture(directory, image, database) {
   }
 }
 
-export async function checkPartnerRestart({ binary, keys, image, database, bucket, list, shards, signal }) {
+export async function checkPartnerRestart({ binary, keys, image, database, bucket, list, shards, signal, owner }) {
   const ownerDirectory = await mkdtemp(join(tmpdir(), 'coworkerd-ox-owner-'));
   const partnerDirectory = await mkdtemp(join(tmpdir(), 'coworkerd-ox-partner-'));
   const verifyDirectory = await mkdtemp(join(tmpdir(), 'coworkerd-ox-restored-'));
@@ -43,7 +44,28 @@ export async function checkPartnerRestart({ binary, keys, image, database, bucke
   try {
     const frames = await writeFixture(ownerDirectory, image, database);
     const commit = await withBarriers('partner-restart-orphan', async barriers => {
-      await oxOpen(binary, barriers, { ...work, directory: ownerDirectory, write: 'orphan' });
+      const commits = [];
+      await oxOpen(binary, barriers, { ...work, directory: ownerDirectory, write: 'orphan',
+        async onCommitObservation({ op, partner, record, live }) {
+          const file = op === 'commit' ? 'next.frames'
+            : ['flush', 'partner-send'].includes(op) ? 'delivered.frames' : 'partner.frames';
+          const actual = await readFile(join(ownerDirectory, file));
+          assert.deepEqual(actual, frames, 'different WAL frames at ' + op);
+          assert.equal(record.size, 4096);
+          assert.equal(record.bytes, actual.length);
+          const stride = 24 + record.size;
+          const changes = new Map();
+          for (let i = 0; i < actual.length; i += stride) {
+            changes.set(actual.readUInt32BE(i), actual.subarray(i + 24, i + stride));
+          }
+          const count = actual.readUInt32BE(actual.length - stride + 4);
+          commits.push({ op, partner, live, record: { ...record, database, count, changes } });
+        },
+      });
+      const served = barriers.events.find(event => event.action === 'reach' && event.step.operation === 'serve');
+      assert.equal(served.detail.through, 2n);
+      checkCommits({ term: BigInt(owner.term), partners: owner.partners, required: owner.confirmations,
+        start: served.detail.through + 1n }, commits);
       const flushed = barriers.events.filter(event => event.action === 'reach' && event.step.operation === 'commit');
       const confirmed = barriers.events.filter(event => event.action === 'reach' && event.step.operation === 'confirmed');
       assert.equal(flushed.length, 1);

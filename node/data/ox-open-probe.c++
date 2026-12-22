@@ -69,7 +69,8 @@ void run(uint32_t shardCount) {
   bool orphan = action == "orphan";
   bool paired = action == "paired" || orphan;
   bool drain = action == "partner-drain";
-  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain);
+  bool broken = action == "broken";
+  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain || broken);
   std::optional<probe::PartnerProcess> partner;
   if (paired) partner.emplace(expected, db, instance, epoch, orphan);
   auto io = kj::setupAsyncIo();
@@ -136,6 +137,13 @@ void run(uint32_t shardCount) {
   BucketOpenStore store(listing, local, db, epoch, expected, latest, holder);
 
   OpenBoundary boundary(db, epoch, holder, local, check, observe);
+  if (broken) {
+    auto failure = kj::runCatchingExceptions([&] { boundary.select(store).wait(wait); });
+    auto description = KJ_ASSERT_NONNULL(failure, "served a broken history").getDescription();
+    KJ_REQUIRE(description.contains("cannot resolve database history"), "unexpected recovery failure");
+    boundary.emit({"recovery-error", "cannot resolve database history"}).wait(wait);
+    return;
+  }
   auto directory = boundary.select(store).wait(wait);
   auto fs = kj::newDiskFilesystem();
   auto nextImage = fs->getCurrent().replaceFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
@@ -152,7 +160,7 @@ void run(uint32_t shardCount) {
     auto prefix = *image.boundary();
     prefix.term = epoch;
     Delivery delivery(local, fs->getCurrent(), nextImage->get(),
-        [&](OpenEvent event) { return boundary.emit(std::move(event)); }, {prefix, image.checksum()});
+        [&](OpenEvent event) { return boundary.emit(std::move(event)); }, {prefix, image.checksum()}, orphan);
     auto pinned = [&](const ltx::Page& visit) {
       auto lock = 0x40000000u / prefix.pageSize + 1;
       for (uint64_t n = 1; n <= prefix.pageCount; ++n) {
@@ -173,6 +181,7 @@ void run(uint32_t shardCount) {
     auto notification = kj::newPromiseAndFulfiller<void>();
     auto inherited = kj::newPromiseAndFulfiller<void>();
     std::shared_ptr<OwnerDelivery> outbound;
+    std::shared_ptr<const Commit> orphaned;
     OwnerLog* log = nullptr;
     if (paired) {
       link.emplace(io, partner->takeSocket(), expected, *record);
@@ -182,14 +191,28 @@ void run(uint32_t shardCount) {
         },
         [&](bool) { return delivery.openAndLeased(*record); },
         [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
+          const auto* append = std::get_if<OwnerTransfer::Append>(&job->message);
+          if (orphan && append) {
+            KJ_REQUIRE(!orphaned);
+            orphaned = append->record;
+            co_await boundary.emit(probe::commitEvent("partner-send", *orphaned, job->target.registration.memberId));
+          }
           auto reply = co_await link->transfer(job, [&] { return delivery.openAndLeased(*record); })
               .catch_([&](kj::Exception&& error) -> kj::Promise<TransferReply> {
             if (failed.fulfiller->isWaiting()) failed.fulfiller->reject(error.clone());
             return kj::mv(error);
           });
-          if (std::holds_alternative<OwnerTransfer::Append>(job->message) &&
-              reply.kind != TransferReply::CONFIRMED && failed.fulfiller->isWaiting()) {
-            failed.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired append did not confirm"));
+          if (append) {
+            if (reply.kind != TransferReply::CONFIRMED && failed.fulfiller->isWaiting()) {
+              failed.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired append did not confirm"));
+            }
+            if (orphan) {
+              KJ_REQUIRE(reply.kind == TransferReply::CONFIRMED && reply.through == orphaned->number && reply.current());
+              auto id = job->target.registration.memberId;
+              // The parent reads the peer's independently reopened journal bytes at this receipt.
+              co_await boundary.emit(probe::commitEvent("partner-flush", *orphaned, id));
+              co_await boundary.emit(probe::commitEvent("partner-ack", *orphaned, id));
+            }
           }
           if (auto notice = std::get_if<PartnerPosition>(&job->message)) {
             KJ_REQUIRE(reply.kind == TransferReply::NONE);
@@ -253,7 +276,12 @@ void run(uint32_t shardCount) {
       KJ_REQUIRE(guard->history.confirmed(db, epoch, delivery.number));
       guard->sizes.sizeChanged(guard->history);
     }
-    boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
+    if (orphan) {
+      KJ_REQUIRE(orphaned && orphaned->number == delivery.number);
+      boundary.emit(probe::commitEvent("confirmed", *orphaned)).wait(wait);
+    } else {
+      boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
+    }
     if (orphan) {
       // End this owner and the peer after the client's confirmation.
       // Only the inherited prefix may have been advertised.

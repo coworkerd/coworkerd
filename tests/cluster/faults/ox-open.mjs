@@ -33,7 +33,7 @@ async function runWorker(binary, barriers, {
       assert.equal(receiptId, String(++sequence), 'out-of-order open event');
       assert.equal(detail.instance, instance, 'foreign worker');
       assert.equal(detail.term, String(term), 'foreign term');
-      const { step, value } = onEvent(operation, receiptId, detail, sequence);
+      const { step, value } = await onEvent(operation, receiptId, detail, sequence);
       const reply = await channel.receive({ step, receiptId, detail: value });
       assert.ok(reply && !child.stdin.destroyed, 'closed open channel');
       child.stdin.write(reply.receiptId + '\n');
@@ -51,23 +51,28 @@ async function runWorker(binary, barriers, {
 
 // A replacement process always gets a different attempt.
 export async function oxOpen(binary, barriers, options) {
-  const { node, requestId, database, attempt, instance, write = false } = options;
+  const { node, requestId, database, attempt, instance, write = false, broken = false } = options;
   const guarded = ['guarded', 'paired', 'orphan'].includes(write);
   assert.ok(write === true || write === false || guarded, 'unknown write mode');
-  const action = guarded ? write : write ? 'write' : 'open';
+  assert.ok(!broken || !write, 'broken fixture is a read');
+  const action = broken ? 'broken' : guarded ? write : write ? 'write' : 'open';
   const work = { requestId, database };
   const parent = oxPosition(work);
   let served = false, answered = false, cut;
+  let refused = false;
   const publication = ['commit', 'confirmed', 'small-log-before', 'small-log-after'];
+  const orphanHistory = ['commit', 'flush', 'partner-send', 'partner-flush', 'partner-ack', 'confirmed'];
   const admission = ['admission-before', 'admission-granted', 'admission-live', 'local-commit'];
-  const after = write === 'orphan' ? publication.slice(0, 2) : publication;
+  const after = write === 'orphan' ? orphanHistory : publication;
   const tail = guarded ? [...admission, ...after] : write ? [...after] : [];
   let wal, cursor = '';
   const tokens = new Set();
-  await runWorker(binary, barriers, options, action, (operation, receiptId, detail, sequence) => {
+  await runWorker(binary, barriers, options, action, async (operation, receiptId, detail, sequence) => {
+    assert.ok(!refused, 'open continued after refusal');
     if (sequence === 1) assert.equal(operation, 'first-open', 'missing open trigger');
     if (served) assert.equal(operation, tail.shift(), 'invalid post-open sequence');
-    else assert.ok(!publication.includes(operation) && !admission.includes(operation), 'write before service');
+    else assert.ok(!publication.includes(operation) && !admission.includes(operation) &&
+      !orphanHistory.includes(operation), 'write before service');
     if (operation !== 'listing') assert.equal(cursor, '', 'unfinished listing');
     if (operation === 'cut-before') cut = detail.key;
     if (operation === 'cut-after' || (operation === 'cut-answer' && cut)) {
@@ -123,8 +128,14 @@ export async function oxOpen(binary, barriers, options) {
         value.start = BigInt(detail.through);
         break;
       case 'serve':
+        assert.equal(broken, false, 'served a broken history');
         value.through = BigInt(detail.through);
         served = true;
+        break;
+      case 'recovery-error':
+        assert.ok(broken && !served && !answered && detail.key, 'unexpected recovery error');
+        refused = true;
+        barriers.clientResult(barriers.step(node, 'result', parent, attempt), { error: detail.key });
         break;
       case 'admission-before':
       case 'admission-granted':
@@ -134,6 +145,10 @@ export async function oxOpen(binary, barriers, options) {
         value.number = BigInt(detail.through);
         break;
       case 'commit':
+      case 'flush':
+      case 'partner-send':
+      case 'partner-flush':
+      case 'partner-ack':
         value.preChecksum = BigInt(detail.preChecksum);
         value.postChecksum = BigInt(detail.postChecksum);
         value.pageSize = detail.pageSize;
@@ -149,9 +164,16 @@ export async function oxOpen(binary, barriers, options) {
         break;
       default: throw new Error('unexpected open event');
     }
+    if (write === 'orphan' && orphanHistory.includes(operation)) {
+      const partner = operation.startsWith('partner-') ? detail.key : undefined;
+      const record = { term: BigInt(detail.term), number: BigInt(detail.through),
+        before: BigInt(detail.preChecksum), after: BigInt(detail.postChecksum),
+        size: detail.pageSize, time: BigInt(detail.offset), bytes: Number(detail.size) };
+      await options.onCommitObservation?.({ op: operation, partner, record, live: true });
+    }
     return { step, value };
   });
-  assert.ok(served && !tail.length, 'worker exited before completing the open');
+  assert.ok((broken ? refused : served) && !tail.length, 'worker exited before completing the open');
 }
 
 // Start a new partner process after both producers have exited. A caller
