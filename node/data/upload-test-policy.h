@@ -7,6 +7,13 @@
 
 namespace coworkerd::data {
 
+// Production only reports alarm cleanup. Only the isolated removal
+// fixture opts into bucket mutations. Fail closed for any other value.
+inline bool testDeleteAlarmCandidates(
+    const char* raw = std::getenv("COWORKERD_ALARM_CLEANUP_DELETE_FOR_TEST")) {
+  return raw && std::string_view(raw) == "1";
+}
+
 inline bool testUploadTipOnly(const char* raw = std::getenv("COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST")) {
   if (!raw || std::string_view(raw) == "0") return false;
   KJ_REQUIRE(std::string_view(raw) == "1", "invalid COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST");
