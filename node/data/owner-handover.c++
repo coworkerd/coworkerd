@@ -12,7 +12,7 @@ using Record = std::shared_ptr<const OwnerFileReply>;
 void checkJournal(const Handover::Stream& stream, const OwnerEvidence& saved) {
   saved.requireStream(stream.database, stream.term);
   KJ_REQUIRE(saved.registered && !saved.settled && saved.published <= stream.through &&
-      saved.exposed <= stream.through, "unexpected root settlement");
+      saved.exposed <= stream.through, "unexpected owner settlement");
 }
 
 const Commit& checkRecord(const Record& reply, const Handover::Stream& stream,
@@ -45,6 +45,12 @@ public:
     Uploader writer(db, term, owner.policy, owner.store, *this,
         ltx::codec(), bucketReadRules(), ltx::checksums());
     writer.firstOpen(prefix.listing, prefix.history.plan());
+    if (db.number) {
+      KJ_REQUIRE(bool(owner.verifyFacet), "missing retained facet check");
+      co_await owner.verifyFacet(db, prefix.history.plan());
+      KJ_REQUIRE(owner.live());
+      bindingVerified = true;
+    }
     co_await measure();
     auto& plan = prefix.history.plan();
     KJ_REQUIRE(plan.logs.size() + plan.excluded.size() <= MAX_PLANNING_RECORDS);
@@ -61,7 +67,7 @@ public:
     auto& entry = checkRecord(current, stream, startup, record.number);
     KJ_REQUIRE(owner.live() && record.database == entry.database && record.term == entry.term &&
         record.recordBytes == ownerRecordBytes(entry.payload.frames.size()));
-    return PrefixEvidence{true, false};
+    return PrefixEvidence{true, bindingVerified};
   }
 
   kj::Promise<void> persistExposure(UploadRecord record) override {
@@ -121,6 +127,7 @@ public:
 
 private:
   const RetainedOwner& owner;
+  bool bindingVerified = false;
   const Handover::Stream& stream;
   const OwnerInventory::Retained& startup;
   uint64_t base, sent, checksum;
@@ -250,10 +257,10 @@ kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
   auto term = stream.term;
   checkJournal(stream, startup.evidence);
   auto credited = std::max(startup.evidence.published, startup.trimmed);
-  KJ_REQUIRE(live() && !db.number && startup.shard.has_value() && policy.singleRequestBytes &&
+  KJ_REQUIRE(live() && startup.shard.has_value() && policy.singleRequestBytes &&
       !startup.bytes.empty() && stream.through - startup.evidence.published == startup.bytes.size() &&
       startup.images.size() == startup.bytes.size(),
-      "retained root boundary changed");
+      "retained database boundary changed");
 
   // Reconcile a previous attempt first, including a lost file-worker
   // reply. The second pass verifies all new PUTs together, after the

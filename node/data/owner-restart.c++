@@ -84,7 +84,7 @@ kj::Promise<void> OwnerRestart::uploadAll(TermRecord term) {
         return send();
       });
     }, work.afterPut};
-    co_await publisher.publishRoots(*grant.retainedOwners());
+    co_await publisher.publishDatabases(*grant.retainedOwners());
   });
 }
 

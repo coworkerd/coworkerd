@@ -76,6 +76,11 @@ public:
   uint64_t recordBytes(uint64_t frameBytes) const {
     return files ? ownerRecordBytes(frameBytes) : frameBytes;
   }
+  bool cacheReady() const {
+    const auto& last = history.current();
+    return !stopped && !publishing && !maintenance.busy() && !history.writesPending() &&
+        !log.pending().count && log.publication().released == last.through && source.settledAt(last.through);
+  }
   bool accepting() const { return !stopped; }
   uint64_t checksumAt(uint64_t through) const { return registered.checksumAt(through); }
   bool checkpointable(uint64_t through, uint64_t checksum) const {

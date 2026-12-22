@@ -38,6 +38,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
 
   void published(const OwnerCoverage&, const OwnerEvidence&);
+  bool busy() const { return running || closing; }
   void recorded(WalCursor, PublicationPoint);
   // Stop both producers first. Losing the drain waiter does not abandon
   // the worker. A retry joins it, and destruction revokes its attempt.
@@ -188,6 +189,10 @@ public:
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }
+  // A successful PUT can still be waiting for its local coverage sync.
+  bool settledAt(uint64_t last) const {
+    return !saving && pending.empty() && through == last && ready();
+  }
   // An idle reopened facet has no flush to initiate this verification.
   kj::Promise<bool> ensureReady() {
     if (name && cutAnswered(db, term) && !registered()) co_await io.ensureFacet(db, term);
