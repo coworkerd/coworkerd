@@ -645,22 +645,59 @@ kj::Promise<void> DurableLog::waitForPeerAckGateForTest() {
 // Account for both journals and the database cache without delaying
 // journal writes. A sample is never authority to discard a file.
 kj::Promise<void> DurableLog::sampleDiskUsage() {
-  diskUsedBytes = co_await backgroundValue([root = settings.stackDirectory] {
+  auto inventory = [&] { return hooks.idleImages ? hooks.idleImages() : data::CacheInventory{}; };
+  // Preview failures must never leave the FULL check with an old total.
+  data::CacheSample preview({});
+  try {
+    preview = data::CacheSample(inventory());
+  } catch (...) {
+    // No inventory for this pass. Still measure every file.
+  }
+  auto sample = co_await backgroundValue([root = settings.stackDirectory, cache = std::move(preview)]() mutable {
     uint64_t total = 0;
+    auto observe = [&](const auto& file, uint64_t size, bool regular) {
+      if (cache.files.empty()) return;
+      try {
+        cache.observe(file.path().lexically_relative(root), size, regular);
+      } catch (...) {
+        cache.files.clear();  // Never report from a partial measurement.
+      }
+    };
     for (auto name: {"do", "owner-records", "partner-records"}) {
+      const bool database = std::string_view(name) == "do";
       auto directory = root / name;
       if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory))) continue;
       for (auto& file: std::filesystem::recursive_directory_iterator(directory)) {
-        if (!std::filesystem::is_regular_file(file.symlink_status())) continue;
+        bool regular = std::filesystem::is_regular_file(file.symlink_status());
+        if (!regular) {
+          if (database) observe(file, 0, false);
+          continue;
+        }
         std::error_code code;
         auto size = file.file_size(code);
         if (code == std::errc::no_such_file_or_directory) continue;
         KJ_REQUIRE(!code, "could not measure a database file", code.message().c_str());
         total += size;
+        if (database) observe(file, size, true);
       }
     }
-    return total;
+    return std::pair(total, std::move(cache));
   });
+  diskUsedBytes = sample.first;
+  if (sample.second.files.empty()) co_return;
+  try {
+    auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+    sample.second.preview(inventory(), now, diskUsedBytes, diskLimitBytes, reportedImages,
+        [&](const auto& path, const auto& image, uint64_t age, uint64_t bytes, const char* reason) {
+      log("database-would-evict", "\"database\":" + quote(image.database) + ",\"path\":" + quote(path.string()) +
+          ",\"term\":\"" + std::to_string(image.term) + "\",\"through\":\"" + std::to_string(image.through) +
+          "\",\"idleMs\":" + std::to_string(age) + ",\"reason\":" + quote(reason) +
+          ",\"usedBytes\":\"" + std::to_string(diskUsedBytes) + "\",\"diskBytes\":\"" +
+          std::to_string(diskLimitBytes) + "\",\"estimatedBytes\":\"" + std::to_string(bytes) + "\"");
+    });
+  } catch (...) {
+    // Revalidation or logging failed. Retry on the next sample.
+  }
 }
 
 kj::Promise<void> DurableLog::diskUsageLoop() {

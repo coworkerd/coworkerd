@@ -8,18 +8,16 @@ It covers the data of Durable Objects (and of everything built on them, D1 inclu
 
 ## 1. In one page
 
-Ownership is kept per shard; data is kept per database. Every database has one directory in the bucket with three kinds of data files (snapshots, merged logs and small logs) and, beside them, cut markers (6.5). Reading a database means taking the newest snapshot and applying the logs after it.
+Ownership is per shard. Each database has its own directory. The format permits
+small logs, merged logs, snapshots and cut markers (6.5). Start with the newest
+eligible snapshot, if any, then apply the selected logs. Without a snapshot, start
+at commit 1. The [six keys from the fill test](#database-keys-for-the-fill-test)
+show the layout.
 
-Each file name starts with its kind. The [six keys from the fill test](#database-keys-for-the-fill-test) show the layout for one database.
-
-Three policies write these files (the numbers are defaults):
-
-- **Upload**: every 30 seconds, each database that was written gets one small log.
-- **Merge**: when replay selects at least 64 small logs or at least 32 MiB of them, the owner combines them
-  into one merged log unless a snapshot is also due. In that case publish the snapshot first and check
-  the thresholds again using only the remaining replay inputs (section 4.2).
-- **Snapshot**: write a snapshot when the selected logs ending at or before the pinned position
-  reach max(database size at that position, 4 MiB) in encoded bytes (section 4.2).
+**What live owners publish.** In 0.7.2 they upload small logs. Since
+[#964](https://github.com/coworkerd/coworkerd/pull/964) they can merge multiple logs.
+They do not yet write snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+See [section 4.2](#42-upload-merge-snapshot) for the policy.
 
 Four things keep the format stable:
 
@@ -315,6 +313,16 @@ database of this object. The check needs no scan of other objects.
 
 ### 4.2 Upload, merge, snapshot
 
+**Implementation since 0.7.2.** [#964](https://github.com/coworkerd/coworkerd/pull/964)
+enables multi-log merges. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+checks fresh opens, restart and takeover for a root, a facet and D1 with lowered thresholds.
+Live owners do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+They defer a due snapshot so a later pass can merge.
+Owner cleanup is [record-only](#5-deleting).
+
+The following rules describe the default policy, including the requirements for
+a writer that supports snapshots.
+
 | Rule | When | What |
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
@@ -326,7 +334,7 @@ database of this object. The check needs no scan of other objects.
   due from the remaining replay inputs. Never build a merge for logs
   the snapshot already covers. Keep each input until sections 5 and 10
   permit deletion.
-- The merge thresholds bound replay cost. Count only the small logs
+- For the small-log thresholds, count only the logs of that kind
   selected under section 3. A skipped small log contributes neither a file
   nor bytes, even if it has never been merged. Count each selected file
   once at its full encoded size, even when replay uses only its suffix.
@@ -336,8 +344,8 @@ database of this object. The check needs no scan of other objects.
   Even a first upload can arrive late. A partner with a full disk starts
   uploading [1,1]. Other partners confirm commit 2 and the owner uploads
   [1,2] before [1,1] arrives. Replay skips [1,1] just as it would a late
-  retry. If it arrives after the opening sweep, the next covering merge
-  or snapshot prunes it when retention permits (sections 5 and 10).
+  retry. If it arrives after the opening sweep, a covering merge
+  or snapshot can make it eligible for removal when retention permits (sections 5 and 10).
 - After a snapshot through 3, small logs [2,4] and [3,4] in the same
   term both cover position 4. Neither starts there. In either listing
   order replay selects [3,4], even if it is larger. Suppose the remaining
@@ -355,7 +363,7 @@ database of this object. The check needs no scan of other objects.
 - The snapshot threshold measures eligible replay bytes at the pinned position. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
-- The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
+- The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to identify covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
 - The snapshot rule bounds each owner's upload. For a snapshot through P,
   count each selected log ending at or before P at its full encoded size.
@@ -375,15 +383,15 @@ database of this object. The check needs no scan of other objects.
   counts in full and the owner writes one snapshot. A selected log ending
   exactly at 3 would already count at 3. Merge thresholds still count
   each selected input at its full size even when replay uses only a suffix.
-- After a database goes idle, the owner merges the remaining logs or writes
-  a snapshot so that a cold read normally needs one or two data files.
+- Five idle minutes can make a merge due. There is no guarantee that a cold
+  read will need only one or two files ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
   Count the files used for replay under section 3. For example, after a
   snapshot through 10, combine merged logs [11,12] and [13,14] into
   [11,14], all in the same term.
   Four files remain in the directory. The snapshot and the new merge
-  meet the two-file replay target. Both older merges stay until a snapshot
+  suffice for replay in this example. Both older merges stay until a snapshot
   covers them and sections 5 and 10 permit deletion.
-- A large, busy database whose merged logs pile up merges them once more under the `log1-` prefix. Listings are paged.
+- Merging previously merged logs also produces a `log1-` file. Listings are paged.
 
 **Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
 applies a working limit of 65,536 records separately to compact input, expanded logs plus
@@ -453,14 +461,18 @@ For clients there are two kinds of failure, with different errors: refused befor
 
 ### 4.4 Local copies
 
-A node that may run the next merge can cache its uploaded small logs until
-that merge or snapshot, even across a failed release. On confirmed release
-the former owner drops all such copies. Cached logs count against the node's
-disk budget. Under pressure, evict them before database files. A merge fetches
-missing inputs from the bucket and checks every input against the chain,
-including cached copies.
+The live owner has no local cache of encoded small logs. Allow for bucket
+reads of the merge inputs even on the node that uploaded them. Each input
+must match the chain. Keep the owner and partner journals until their
+obligations are settled. Section 7 covers local database files.
 
 ## 5. Deleting
+
+These rules establish eligibility. Since [#963](https://github.com/coworkerd/coworkerd/pull/963),
+owner pruning records candidates without deleting them. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+checks for `publication-would-remove` and the continued presence of the input files.
+This guard applies to covered history. Explicit facet deletion (section 2.1) and
+namespace deletion (section 10) still remove their respective directories.
 
 - **Create only.** Every file is created only if absent, including at completion of an upload in parts (section 8). One name has one logical content (4.3). The owner and a partner can create the same small log. Only the owner creates merged logs, snapshots and cut markers.
 - **Replacement first, then confirm, then delete.** Before removing a file, verify every replacement used to justify removal (the node's own cut marker for a cut outside the chain). If any has disappeared or changed, establish coverage again or defer. Then confirm in the bucket that the node's term is still the shard's latest and check its lease before deleting.
@@ -1392,7 +1404,14 @@ two receipts must agree on the original scope, commit, checksum and page
 size. A missing or mismatched pair forces replay. After exclusive reopen,
 verify the trimmed WAL again before accepting the writer's next frame.
 
-Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
+Local database files can persist across a process restart and after a change of owner.
+Nodes do not evict them by idle time or size ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
+A retained file does not guarantee reuse on restart ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+After an unclean machine restart, the node drops its local database files and
+rebuilds them from the bucket.
+Reuse requires a verified term, commit number and database checksum. Discard changes
+beyond that position before applying later logs. Rebuild an untrusted image from
+the verified history. Local files are outside the bucket format.
 
 Before reusing a position or a cached image, apply any durable exclusion from section 4.1.
 A sole holder may discard a flushed suffix only under the proof and fencing rules
@@ -1479,9 +1498,11 @@ transition whenever they encounter it.
 - If the lookup after a conflict or a lost completion reply finds the exact file, that lookup establishes
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
   requests a discard of the parts for that key and upload id alone. Success or `NoSuchUpload` settles only
-  that id. Confirmation does not depend on the discard reply. After an interruption or lost reply, the expiry
-  scan lists unfinished uploads and discards only those it verifies are abandoned. Cleanup never deletes the
-  file or restarts the upload.
+  that id. Confirmation does not depend on the discard reply. This immediate discard is separate from
+  background expiry. In 0.7.2 no owner expiry scan runs. Since [#963](https://github.com/coworkerd/coworkerd/pull/963)
+  the scan is record-only. A `publication-would-abort` entry requires at least 24 hours
+  by the store clock and either a fenced earlier term or evidence that this uploader
+  stopped before completion in the current term. The scan leaves the parts in place.
 - A repeat completion cannot change the retention clock of an existing replacement, even between its final check and deletion of the covered file (section 12). If the check lacks the precision to establish expiry, obtain fresh listing evidence for that exact name or defer deletion.
 - Between owner and partners, commits stay SQLite frames with the term, the commit number, the commit time and both checksums; they become LTX at upload.
 - The term is in the name only; the LTX header is not changed.
@@ -1582,7 +1603,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
   A rollback may change support until the final registration check begins. While the create is
   unresolved keep membership and feature support fixed. Once registered, the feature precludes
   rollback to a version that cannot read it.
-- Within format 2, code that reads older files stays. Old files are not rewritten: active databases move on with merges and snapshots, cold ones stay readable as they are.
+- Within format 2, code that reads older files stays. New merges and snapshots have their own names. Existing files stay readable.
 
 ### 9.5 What can be added later, and how
 
@@ -1699,6 +1720,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
 - The destination's first file carries the time at which the restore writes it, not the source commit's time. Activation records that time in the database entry (bucket-format.md, section 4.1). Timestamp selection on the destination finds no point before the restore: a time request below the recorded time is refused, even when a later owner's file carries an earlier time or the first file is pruned.
 
 ## 11. Alarms
+
+The removal rules below specify when cleanup is safe. Stale hints and locators
+still accumulate ([#954](https://github.com/coworkerd/coworkerd/issues/954)).
 
 The alarm's time is in the object's own database (number 0; a facet database holds no alarm). Hints under the shard, `alarms/<object>/<term>-<commit>-<due>`, tell an owner which cold databases to wake. The name is the whole hint. It gives the position its writer speaks for (the term the hint was written under and a commit of the object's own database, where commit 0 is the position before the first commit) and the time the alarm is due, in milliseconds, where 0 means at once. The body carries the format number and nothing a reader depends on. Positions compare like those of section 3, the higher term first and then the commit, and an object's hints sort by name in that order. An object can have several hints. The owner opens the database when the earliest of them is due, and the database decides: it fires the alarm or not. Other names below `alarms/` are skipped.
 

@@ -77,6 +77,7 @@ struct ProcessWriters::Slot {
   std::optional<WriteAttempt> queuedGrant;
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
+  std::optional<uint64_t> closedAt;
   bool verified = false, closed = false, unconfirmed = false;
   bool openingFacet = false, reopening = false;
   struct Retirement {
@@ -508,6 +509,18 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
     return slot.retirement->closed.addBranch();
   }
   return kj::none;
+}
+
+std::optional<uint64_t> ProcessWriters::idleSinceMs(const WriterRoute& route) const {
+  if (!ready() || failed() || !running || running->ended || running->draining) return {};
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end()) return {};
+  auto& slot = *it->second;
+  if (slot.route != route || !slot.closedAt || slot.unconfirmed || slot.reopening || slot.preserved ||
+      slot.openingFacet || slot.clear || !slot.writes.drainable() || running->asked.contains(slot.open)) return {};
+  auto lane = running->deliveries.find(slot.open);
+  if (lane == running->deliveries.end() || !lane->second.closed) return {};
+  return slot.closedAt;
 }
 
 bool ProcessWriters::detachClosed(const WriterRoute& route) {
@@ -1125,6 +1138,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     in.take(16);
     in.end();
     slot.closed = true;
+    slot.closedAt = slot.owner.monotonicMs();
     slot.gate.disconnect();
     opens.erase(id);
     bindings.erase(slot.binding);

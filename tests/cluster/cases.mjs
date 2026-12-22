@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { drainFinish, drainTraffic } from './drain-continuity.mjs';
-import { changePartners, continuation, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
+import { changePartners, continuation, oldDirectory, retainedFacets, rollingRelease, soleReturn } from './ownership-cases.mjs';
 import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
@@ -1409,6 +1409,78 @@ async function durableDatabaseOwnerDrain(cluster) {
   assert.ok((await traces()).includes(notice));
   console.log(JSON.stringify({ event: 'durable-database-owner-drain', generation: baseline.generation,
     oldOwner: previous.owner, oldSession: previous.session, newOwner: next.owner, newSession: next.session }));
+}
+
+// The disk sampler runs once a minute. Keep this cluster separate: a real
+// FULL response is possible after the first sample and there is no reclaim.
+const previewLimit = 8192;
+async function durableCachePreview(cluster) {
+  await waitForDurableMembership(cluster);
+  assert.equal(cluster.nodes.length, 3);
+  const tenant = await cluster.tenant('cache-preview');
+  await cluster.deploy(tenant, 'cache', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Cache extends DurableObject {
+      async fetch(request) {
+        const name = new URL(request.url).searchParams.get('name');
+        if (request.method === 'POST') await this.ctx.storage.put('value', name.repeat(32768));
+        const value = await this.ctx.storage.get('value');
+        return Response.json({ id: this.ctx.id.toString(), intact: value === name.repeat(32768) });
+      }
+    }
+    export default { fetch(request, env) {
+      return env.CACHE.getByName(new URL(request.url).searchParams.get('name')).fetch(request);
+    }};
+  `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Cache'] }],
+    durable_objects: { bindings: [{ name: 'CACHE', class_name: 'Cache' }] } } });
+  const call = async (name, method) => json(await request(cluster.urls[cluster.nodes[0]],
+    `/${tenant.name}/cache/?name=${name}`, { method, timeout: 15000 }), 200, name);
+  const written = new Map();
+  for (const name of ['a', 'b', 'c', 'd']) {
+    await Promise.all(cluster.nodes.map(async node => {
+      const { disk } = (await cluster.state(node)).durableLog;
+      assert.ok(Number(disk.usedBytes) < previewLimit,
+        `${node} already FULL before writing ${name} (${disk.usedBytes} >= ${previewLimit}). ` +
+        'Seed all four images before the first 60 s disk sample.');
+    }));
+    const { id, intact } = await call(name, 'POST');
+    assert.equal(intact, true);
+    written.set(id, name);
+  }
+  assert.equal(written.size, 4);
+
+  const reports = await eventually('all four idle images reported under pressure', async () => {
+    const rows = [];
+    for (const node of cluster.nodes) {
+      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+      for (const line of logs.split('\n')) {
+        const prefix = '[do-log] ';
+        if (line.startsWith(prefix + '{"event":"database-would-evict"')) rows.push(JSON.parse(line.slice(prefix.length)));
+      }
+    }
+    assert.ok(rows.length >= written.size, JSON.stringify(rows));
+    return rows;
+  }, { timeout: 145000, interval: 3000 });
+
+  assert.equal(reports.length, written.size, JSON.stringify(reports));
+  const seen = new Set();
+  for (const row of reports) {
+    const id = row.database.match(/\/objects\/([a-f0-9]{64})\/00000000\/$/)[1];
+    assert.ok(written.has(id));
+    assert.ok(!seen.has(id), `duplicate cache preview for ${id}`);
+    seen.add(id);
+    assert.equal(row.reason, 'pressure');
+    assert.equal(Number(row.diskBytes), previewLimit);
+    assert.ok(Number(row.usedBytes) >= previewLimit && Number(row.estimatedBytes) > previewLimit);
+    assert.ok(Number(row.through) > 0 && Number(row.term) > 0 && row.idleMs >= 0);
+    const { disk } = (await cluster.state(row.nodeId)).durableLog;
+    assert.ok(Number(disk.usedBytes) >= previewLimit);
+    assert.match(row.path, /^do\/[\w-]+\/[\w-]+\.sqlite$/);
+    await cluster.compose(['exec', '-T', row.nodeId, 'test', '-f', '/var/lib/coworkerd/' + row.path]);
+  }
+  assert.deepEqual(seen, new Set(written.keys()));
+  console.log(JSON.stringify({ event: 'cache-preview-retained', reports }));
+  for (const [id, name] of written) assert.deepEqual(await call(name, 'GET'), { id, intact: true });
 }
 
 async function durableIdleSharedReopen(cluster) {
@@ -6691,12 +6763,23 @@ const partnerOptions = {
 };
 
 export const durableGatedCases = {
+  'durable-cache-preview': { test: durableCachePreview, weight: 2, holdPeerAcks: false,
+    configureNode: () => ({ durableObjects: { processes: 1, peers: 2, diskBytes: previewLimit } }) },
   'durable-drain-traffic': { test: drainTraffic, weight: 2, ...ownershipOptions },
   'durable-drain-finish': { test: drainFinish, ...ownershipOptions },
   'durable-rolling-release': { test: rollingRelease, ...ownershipOptions },
   'durable-change-partners': { test: changePartners, ...partnerOptions },
   'durable-continuation': { test: continuation, ...partnerOptions },
   'durable-sole-return': { test: soleReturn, ...ownershipOptions },
+  'durable-retained-facet-return': {
+    test: cluster => retainedFacets(cluster, 'return'), singleNode: true, holdPeerAcks: false,
+  },
+  'durable-retained-facet-departure': {
+    test: cluster => retainedFacets(cluster, 'depart'), singleNode: true, holdPeerAcks: false,
+  },
+  'durable-deleted-facet-return': {
+    test: cluster => retainedFacets(cluster, 'delete'), singleNode: true, holdPeerAcks: false,
+  },
   'durable-old-directory': { test: oldDirectory, ...ownershipOptions },
   // Both variants create budget-lifetime, but only the first changes its D1 limit.
   'invocation-budget-lifetime': { test: cluster => invocationBudgetLifetime(cluster, true), budgetLifetime },

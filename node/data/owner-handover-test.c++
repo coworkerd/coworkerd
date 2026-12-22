@@ -1,4 +1,5 @@
 #include "owner-handover.h"
+#include "retained-put.h"
 #include "replay-job.h"
 #include "support.h"
 
@@ -27,6 +28,8 @@ const FileKey first{db, {File::SMALL_LOG, 1, 1, term}};
 struct Bucket final: kj::HttpService {
   kj::HttpHeaderTable table;
   std::map<std::string, std::string> files{{key(cut), "cut"}};
+  Database target = db;
+  std::map<std::string, std::string> registry;
   std::vector<bool> visibility;
   unsigned lists = 0, heads = 0, reads = 0, puts = 0;
   unsigned omitOnList = 0;
@@ -54,7 +57,9 @@ struct Bucket final: kj::HttpService {
       }
       bool visible = lists > visibility.size() || visibility[lists - 1];
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
-      for (auto& [name, value]: files) {
+      bool requests = path.contains(".delete-");
+      for (auto& [name, value]: requests ? registry : files) {
+        if (requests && !name.starts_with(facetIntentPrefix(target))) continue;
         if (!visible && name == key(first)) continue;
         if (probe) continue;
         xml += "<Contents><Key>" + name + "</Key><LastModified>2026-03-01T12:34:00.987Z</LastModified>";
@@ -72,13 +77,22 @@ struct Bucket final: kj::HttpService {
     }
     if (auto query = path.find('?'); query != std::string::npos) path.resize(query);
     KJ_REQUIRE(path.starts_with("/unit/"));
+    if (method == kj::HttpMethod::GET && path.contains("/facets/")) {
+      auto entry = registry.find(path.substr(6));
+      bool found = entry != registry.end();
+      std::string body = found ? entry->second : "<Error><Code>NoSuchKey</Code></Error>";
+      auto output = response.send(found ? 200 : 404, found ? "OK" : "Not Found", out, body.size());
+      co_await output->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+      co_return;
+    }
     if (method == kj::HttpMethod::PUT) {
       ++puts;
       auto name = path.substr(6);
       auto body = co_await input.readAllBytes();
       auto id = std::get<FileKey>(*parseKey(name));
-      KJ_REQUIRE(!files.contains(name) && id.database == db && id.file.term == term &&
-          id.file.kind == File::SMALL_LOG && !hints.empty() && hints.back() >= id.file.end,
+      KJ_REQUIRE(!files.contains(name) && id.database == target && id.file.term == term &&
+          id.file.kind == File::SMALL_LOG && (target.number ? hints.empty() :
+              !hints.empty() && hints.back() >= id.file.end),
           "repeated upload or missing hint");
       auto& destination = delay ? pending : files;
       if (spool.empty()) {
@@ -145,7 +159,7 @@ struct Fixture {
 
   kj::Promise<std::shared_ptr<const PriorHistory>> capture(
       std::filesystem::path stack = std::filesystem::temp_directory_path()) {
-    ReplayJob job{db, term, *epoch, epoch, attempt};
+    ReplayJob job{*attempt, term, *epoch, epoch, attempt};
     job.prior = true;
     auto pair = kj::newPromiseAndCrossThreadFulfiller<std::shared_ptr<const ReplayReply>>();
     kj::Thread worker([job, config = config, stack = std::move(stack), done = kj::mv(pair.fulfiller)]() mutable {
@@ -308,10 +322,27 @@ enum class Case {
   EARLIER, BOUNDED, NOISE, PACK, SPLIT, REWRITE, SHRINK, DISTINCT, RETRY, LONGER, PARTIAL, MISMATCH, LAST_SLOT, TWO_SLOTS, NO_ROOM
 };
 
-void recover(kj::AsyncIoContext& io, Case which) {
+enum class Facet { ROOT, LIVE, MARKED, REQUESTED, PARENT_MARKED, LATE_MARK };
+
+void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
   Fixture f(io);
   auto& bucket = f.bucket;
   auto& wait = io.waitScope;
+  if (facet != Facet::ROOT) {
+    bucket.target.number = 2;
+    f.attempt = std::make_shared<const Database>(bucket.target);
+    Database parent{bucket.target.object, 1};
+    bucket.registry[key(FacetKey{parent, false})] = encodeFacet({0, "parent"}, 2);
+    bucket.registry[key(FacetKey{bucket.target, false})] = encodeFacet({1, "page"}, 2);
+    if (facet == Facet::MARKED) bucket.registry[key(FacetKey{bucket.target, true})] = "deleted";
+    if (facet == Facet::PARENT_MARKED) bucket.registry[key(FacetKey{parent, true})] = "deleted";
+    // The term-7 cut excludes the old request only.
+    auto requested = facet == Facet::REQUESTED ? term : term - 1;
+    bucket.registry[key(FacetIntentKey{bucket.target, requested})] = "request";
+  }
+  const auto& db = bucket.target;
+  const FileKey cut{db, ::cut.file}, first{db, ::first.file};
+  bucket.files = {{key(cut), "cut"}};
   auto temp = (std::filesystem::temp_directory_path() / "owner-handover-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
@@ -388,7 +419,9 @@ void recover(kj::AsyncIoContext& io, Case which) {
     frame[7] = shrink ? sums.size() : number;
     frame += page;
     total += ownerRecordBytes(frame.size());
-    records.append({db, 0, term, n, pre, post, {sample(n), size, frame, n == end ? 0 : n}});
+    CommitFrames payload{sample(n), size, std::move(frame)};
+    if (!db.number) payload.alarmDueUnixMs = n == end ? 0 : n;
+    records.append({db, 0, term, n, pre, post, std::move(payload)});
     pre = post;
   }
 
@@ -409,7 +442,10 @@ void recover(kj::AsyncIoContext& io, Case which) {
       auto job = index;
       job.read = OwnerIndexJob::Read{roster, database, epoch};
       return OwnerIndexReply::run(temp, job).evidence.value();
-    }, {}};
+    }, [&](std::string mark) -> kj::Promise<bool> {
+      KJ_REQUIRE(db.number && mark == key(FacetKey{db, true}));
+      return bucket.registry.contains(mark);
+    }};
   ObjectStore objects(f.config, io.provider->getNetwork(), io.provider->getTimer());
   auto store = makeUploadStore(objects, "unit");
   // Check the peak before storing any HTTP request body. Scale the
@@ -421,7 +457,13 @@ void recover(kj::AsyncIoContext& io, Case which) {
   std::vector<OwnerCoverage> trims;
   unsigned captures = 0, exposures = 0;
   std::weak_ptr<const OwnerFileReply> borrowed;
-  RetainedOwner worker{*budget, *store, {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20},
+  unsigned dispatches = 0;
+  RetainedPut put(*store, objects, stream, [] { return true; }, [&](auto send) -> kj::Promise<void> {
+    ++dispatches;
+    if (facet == Facet::LATE_MARK) bucket.registry[key(FacetKey{db, true})] = "deleted";
+    co_await send();
+  });
+  RetainedOwner worker{*budget, put, {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20},
     [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
       OwnerFileJob job{*f.epoch, f.epoch, space, db, term, 0, action};
       if (auto file = std::get_if<OwnerCoverage>(&action)) trims.push_back(*file);
@@ -494,7 +536,9 @@ void recover(kj::AsyncIoContext& io, Case which) {
       // Unlike a real worker, the synthetic 65k-log planner runs on this
       // loop. Poll through its elapsed time before starting the PUT timer.
       co_await io.provider->getTimer().atTime(kj::systemPreciseMonotonicClock().now());
-    }, [] { return true; }};
+    }, [] { return true; }, [&](const Database& target, const ReadPlan& plan) {
+      return put.verifyFacet(target, plan, 2);
+    }};
   if (which == Case::EARLIER) {
     // The partner published the old suffix, but this owner stopped
     // before receiving coverage. Read it back with the production codec.
@@ -529,6 +573,13 @@ void recover(kj::AsyncIoContext& io, Case which) {
     KJ_REQUIRE(kj::runCatchingExceptions(run) != kj::none && records.read(end).has_value() &&
         !budget->reserve(db, term, 1), "returned credit without durable proof");
   };
+  if (db.number && facet != Facet::LIVE) {
+    blocked();
+    KJ_REQUIRE(!bucket.puts && journal.read().published == base && trims.empty() &&
+        dispatches == (facet == Facet::LATE_MARK ? 1 : 0) &&
+        exposures == (facet == Facet::LATE_MARK ? end - base : 0), "unexpected retained facet exposure");
+    return;
+  }
   if (which == Case::NO_ROOM) {
     auto error = kj::runCatchingExceptions(run);
     KJ_REQUIRE(error != kj::none && KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED &&
@@ -573,7 +624,8 @@ void recover(kj::AsyncIoContext& io, Case which) {
   run();
   if (which == Case::PACK) {
     // Compare the actual request path independently of key() and parseKey().
-    auto prefix = "do/" + std::string(64, 'a') + "/objects/" + std::string(64, 'b') + "/00000000/";
+    auto prefix = "do/" + std::string(64, 'a') + "/objects/" + std::string(64, 'b') +
+        (facet == Facet::LIVE ? "/00000002/" : "/00000000/");
     auto suffix = "0000000000000002-0000000000000005-00000007.ltx";
     KJ_REQUIRE(bucket.files.contains(prefix + "log0-" + suffix) &&
         !bucket.files.contains(prefix + "log/0/" + suffix), "wrong retained log key");
@@ -592,7 +644,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
       budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
   KJ_REQUIRE(borrowed.expired() && exposures == end - base, "repeated exposure during split");
   auto logs = random ? 32u : twoSlots || which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
-  KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == end - base, "lost upload batching");
+  KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == (db.number ? 0 : end - base), "lost upload batching");
   for (auto& [name, bytes]: bucket.files) {
     if (name == key(cut) || name == key(first)) continue;
     auto log = std::get<FileKey>(*parseKey(name));
@@ -925,6 +977,9 @@ int main(int argc, char** argv) {
   }
   KJ_REQUIRE(argc == 1);
   recover(io, Case::BOUNDED);
+  for (auto facet: {Facet::LIVE, Facet::MARKED, Facet::REQUESTED, Facet::PARENT_MARKED, Facet::LATE_MARK}) {
+    recover(io, Case::PACK, facet);
+  }
   boundedReplay(io);
   movingListing(io);
   for (auto which: {Case::EARLIER, Case::TWO_SLOTS, Case::NO_ROOM, Case::PACK, Case::SPLIT, Case::LAST_SLOT,
