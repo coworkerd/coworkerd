@@ -69,16 +69,24 @@ kj::Promise<void> UsageDriver::writerLoop() {
   while (!closing) {
     const bool resuming = recovering();
     if (resuming) {
-      try {
-        co_await recovery.settle().exclusiveJoin(closingSignal.addBranch());
-      } catch (const kj::Exception&) {
-        ++flushFailures;
+      auto delay = kj::SECONDS;
+      auto reason = kj::str("waiting for the first recovery attempt");
+      // Keep one warning timer per intent, even while a store read is waiting.
+      auto warning = timer.afterDelay(10 * kj::MINUTES).then([&] {
+        if (!closing && recovering()) KJ_LOG(WARNING, "usage mutation still pending after ten minutes", reason);
+      }).eagerlyEvaluate(nullptr);
+      while (!closing && recovering()) {
+        try {
+          co_await recovery.settle().exclusiveJoin(closingSignal.addBranch());
+        } catch (const kj::Exception& error) {
+          ++flushFailures;
+          reason = kj::str(error.getDescription());
+        }
+        if (closing || !recovering()) break;
+        co_await timer.afterDelay(delay).exclusiveJoin(closingSignal.addBranch());
+        delay = std::min(2 * delay, kj::MINUTES);
       }
       if (closing) break;
-      if (recovering()) {
-        co_await timer.afterDelay(kj::SECONDS).exclusiveJoin(closingSignal.addBranch());
-        continue;
-      }
     } else if (!first) {
       co_await timer.afterDelay(settings.flushIntervalMs * kj::MILLISECONDS).exclusiveJoin(closingSignal.addBranch());
       if (closing) break;
