@@ -3,6 +3,8 @@
 #include "facet-registry-owner.h"
 #include "object-size-account.h"
 #include "node-grant.h"
+#include "locator-recovery.h"
+#include "upload-test-policy.h"
 #include "shard-state.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
@@ -135,11 +137,13 @@ struct WriterHome {
   std::shared_ptr<DurableLog::SocketTransitions> sockets;
   // Database numbers are allocated parent before child.
   std::map<uint32_t, FacetRef> pendingFacets;
+  std::shared_ptr<ConfirmedAlarm> alarm;
 };
 
 struct WriterHost::Writer final: OwnerIO {
   WriterHost& host;
   Opening opening;
+  std::filesystem::path cacheFile;
   std::shared_ptr<ShardOpenings> cuts;
   std::shared_ptr<CheckpointBinding> checkpoint = std::make_shared<CheckpointBinding>();
   kj::Own<kj::ReadableFile> preimage;
@@ -403,6 +407,9 @@ struct WriterHost::Writer final: OwnerIO {
   bool openAndLeased(const TermRecord& record) const override {
     return record == opening->winner && leased();
   }
+  void forgetLiveReport() {
+    if (!host.retiredImages.contains(cacheFile)) host.log.reportedImages.erase(cacheFile);
+  }
   uint64_t monotonicMs() const override {
     return (host.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
   }
@@ -452,6 +459,40 @@ struct WriterHost::Writer final: OwnerIO {
     auto store = opening->revocations->makeHintStore(objects(), opening->space.namespaceId,
         state::formatOnlyBody(opening->start.expected.format), [this] { return leased(); }, opening->space.shards);
     co_await store->createOnce(std::move(hint));
+  }
+  kj::Promise<void> reconcile(uint64_t uploaded) {
+    auto alarm = home->alarm;
+    if (!alarm) co_return;
+    auto observed = alarm->candidate(uploaded);
+    if (!observed) co_return;
+    auto& first = *opening;
+    auto current = [&] {
+      auto state = alarm->candidate(uploaded);
+      return state && state->dueUnixMs == observed->dueUnixMs && accepting() && stream->accepting() &&
+          stream->sizes().current().through == uploaded && !stream->sizes().writesPending();
+    };
+    if (!current()) co_return;
+    HintAuthority authority(first.winner, first.revocations, current, {});
+    authority.cut = [&](const Object& object, Term term) {
+      return object == first.db().object && cuts->cutAnswered(first.db(), term);
+    };
+    auto hints = first.revocations->makeHintStore(objects(), first.space.namespaceId,
+        state::formatOnlyBody(first.start.expected.format), current, first.space.shards);
+    HintCleanup cleanup;
+    cleanup.latest = [&]() -> kj::Promise<bool> {
+      KJ_REQUIRE(co_await latest(first.term()), "lost owner during hint reconciliation");
+      co_return true;
+    };
+    if (!testDeleteAlarmCandidates()) {
+      cleanup.record = [&](HintCleanup::Action action, const std::string& name) {
+        auto event = action == HintCleanup::Action::ENSURE ? "alarm-would-ensure" : "alarm-would-remove";
+        host.log.log(event, "\"key\":" + json::quote(name) +
+            ",\"through\":" + std::to_string(uploaded) + ",\"term\":" + std::to_string(first.term()));
+      };
+    }
+    co_await reconcileHints(*hints, authority, first.winner.shard, first.db().object,
+        first.term(), *observed, first.space.shards, std::move(cleanup));
+    if (current()) alarm->reconciled();
   }
   // Eviction carries the current byte charge into the next opening.
   // The recoverable maximum can still include a larger pre-clear image.
@@ -525,6 +566,7 @@ struct WriterHost::Writer final: OwnerIO {
           std::to_string(item.pageDateUnixMs - item.initiatedUnixMs));
     };
     hooks.latest = [this](Term term) { return latest(term, true); };
+    hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
     auto& base = first.image->recovered.database;
     if (base.pageCount) preimage = first.image->reader();
@@ -602,6 +644,35 @@ struct WriterHost::Writer final: OwnerIO {
   }
 };
 
+namespace {
+std::filesystem::path cachePath(const WriterOpening& input) {
+  auto& object = input.db().object;
+  return makeRootStorageRef(object.namespaceId, object.objectId, input.process.dataEpoch)
+      .databasePath({}, input.route().facet);
+}
+}  // namespace
+
+CacheInventory WriterHost::idleImages() const {
+  auto result = retiredImages;
+  for (const auto& [key, slot]: streams) {
+    auto& writer = *slot;
+    auto& root = writer.root();
+    auto child = writer.child.lock();
+    if (!child || !child->connection || child->draining || child->ending ||
+        writer.installing || !writer.accepting() || writer.preserving ||
+        writer.holds->count || writer.checkpoint->saving || writer.receipts->busy() ||
+        writer.opening->detached->load() || !writer.stream->cacheReady() ||
+        root.selecting || root.holds->count || root.definitionDeadline ||
+        root.home->relays.use_count() != 1 || root.home->sockets || !root.home->pendingFacets.empty() ||
+        root.awaitingClear() || reopening.contains(key)) continue;
+    auto since = child->connection->idleSinceMs(writer.opening->route());
+    if (!since) continue;
+    auto& end = writer.stream->sizes().current();
+    result.emplace(writer.cacheFile, IdleImage{key, end.term, end.through, *since});
+  }
+  return result;
+}
+
 WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
     OpenFacet openFacet, StopFacet stopFacet, Reinstall reinstall, OwnerDelivery::Lookup lookup,
     OwnerDelivery::Submit submit, std::function<void(Opening)> reconsider)
@@ -627,7 +698,10 @@ kj::Promise<void> WriterHost::install(Opening input) {
   auto& child = *registered;
   KJ_REQUIRE(!child.draining && !child.ending && child.generation == target.generation,
       "writer generation not active");
+  writer.cacheFile = cachePath(*input);
   KJ_REQUIRE(streams.emplace(key, std::move(slot)).second, "database already has an owner");
+  retiredImages.erase(writer.cacheFile);
+  log.reportedImages.erase(writer.cacheFile);
   bool installed = false;
   KJ_DEFER(if (!installed) {
     if (writer.parent) writer.sizes->bindingChanged();
@@ -662,6 +736,8 @@ kj::Promise<void> WriterHost::install(Opening input) {
   auto& object = input->db().object;
   DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
       target.dataEpoch, input->winner.number, input->winner.shard.number};
+  if (!input->db().number && !writer.home->alarm)
+    writer.home->alarm = std::make_shared<ConfirmedAlarm>();
   child.connection->registerWriter(input->route(), writer.binding(), *writer.writes,
       writer.stream->sizes(), *writer.sizes, writer.stream->owner(), [&writer] { writer.quota(); },
       kj::mv(writer.handshake.fulfiller), {
@@ -669,6 +745,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
           if (log.alarmReportedHook) log.alarmReportedHook(source, at);
           if (log.objectLocalHook) log.objectLocalHook(source, true);
         },
+        .observedAlarm = writer.home->alarm,
         .reset = [this, source](std::string_view code) {
           if (log.actorResetHook) log.actorResetHook(source, code);
         },
@@ -1165,6 +1242,13 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
     writer.preserving = true;
   }
   growth.evictDatabase(expected->db());
+  // A continued binding still owns its files. Only remember cold drains
+  // after the writer, its contiguous publication and receipts have settled.
+  // Bound retained evidence independently of the number of past owners.
+  if (!keep && retiredImages.size() < 16384) {
+    retiredImages.insert_or_assign(writer.cacheFile,
+        IdleImage{key, expected->term(), through, writer.monotonicMs()});
+  }
   writer.retired = through;
   co_return through;
 }
@@ -1223,6 +1307,7 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
   for (auto* writer: previousWriters) {
     auto& db = writer->opening->db();
     if (!writer->retired) growth.evictDatabase(db);
+    writer->forgetLiveReport();
     streams.erase(databasePrefix(db));
   }
 }
@@ -1309,6 +1394,7 @@ kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
   }
   for (auto& [_, slot]: streams) {
     if (!slot->retired) growth.evictDatabase(slot->opening->db());
+    slot->forgetLiveReport();
   }
   streams.clear();
   budget.reset();
@@ -1344,6 +1430,7 @@ void WriterHost::forget(Opening expected) {
     }
     growth.evictDatabase(expected->db());
   }
+  it->second->forgetLiveReport();
   streams.erase(it);
 }
 

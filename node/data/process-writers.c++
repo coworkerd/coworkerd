@@ -75,8 +75,10 @@ struct ProcessWriters::Slot {
   kj::Own<kj::PromiseFulfiller<void>> attached;
   Reports reports;
   std::optional<WriteAttempt> queuedGrant;
+  std::optional<uint64_t> proposedAlarm;
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
+  std::optional<uint64_t> closedAt;
   bool verified = false, closed = false, unconfirmed = false;
   bool openingFacet = false, reopening = false;
   struct Retirement {
@@ -156,6 +158,7 @@ struct ProcessWriters::Slot {
     }
     in.end();
     receiver = WriterFrames::bind(image, std::move(input), writes, history, sizes, owner);
+    if (reports.observedAlarm) reports.observedAlarm->attach(history.current().through);
     if (reports.beginMaintenance) reports.beginMaintenance();
   }
 
@@ -183,6 +186,7 @@ struct ProcessWriters::Slot {
       in.end();
       if (unconfirmed) return status(admission::Answer::REFUSED);
       if (beforeProposal) beforeProposal();
+      proposedAlarm = offer.alarmDueUnixMs;
       auto result = gate.propose(std::move(offer), image.writerCurrent());
       if (result == admission::Answer::QUOTA && reports.quotaRefused) reports.quotaRefused();
       if (result != admission::Answer::ACCEPT) return status(result);
@@ -200,6 +204,7 @@ struct ProcessWriters::Slot {
         auto result = gate.answer(Result::COMMITTED, attempt, false);
         // Settlement advances the size history in this turn. Keep the
         // exact position even if later proposals share the frames batch.
+        if (reports.observedAlarm) reports.observedAlarm->committed(history.current().through, proposedAlarm);
         if (clear && clear->attempt == attempt) clear->through = history.current().through;
         return status(result);
       }
@@ -508,6 +513,18 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
     return slot.retirement->closed.addBranch();
   }
   return kj::none;
+}
+
+std::optional<uint64_t> ProcessWriters::idleSinceMs(const WriterRoute& route) const {
+  if (!ready() || failed() || !running || running->ended || running->draining) return {};
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end()) return {};
+  auto& slot = *it->second;
+  if (slot.route != route || !slot.closedAt || slot.unconfirmed || slot.reopening || slot.preserved ||
+      slot.openingFacet || slot.clear || !slot.writes.drainable() || running->asked.contains(slot.open)) return {};
+  auto lane = running->deliveries.find(slot.open);
+  if (lane == running->deliveries.end() || !lane->second.closed) return {};
+  return slot.closedAt;
 }
 
 bool ProcessWriters::detachClosed(const WriterRoute& route) {
@@ -1102,8 +1119,11 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       auto time = in.id();
       in.id();  // Kernel monotonic time.
       in.end();
-      if (object == name && key == name + "/0" && !facet && set <= 1 && (set || !time) &&
-          slot.reports.alarm) slot.reports.alarm(time);
+      if (object == name && key == name + "/0" && !facet && set <= 1 && (set || !time)) {
+        if (slot.reports.observedAlarm)
+          slot.reports.observedAlarm->reported(set ? std::optional(time) : std::nullopt);
+        if (slot.reports.alarm) slot.reports.alarm(time);
+      }
     } else {
       auto object = in.text();
       auto code = in.text();
@@ -1125,6 +1145,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     in.take(16);
     in.end();
     slot.closed = true;
+    slot.closedAt = slot.owner.monotonicMs();
     slot.gate.disconnect();
     opens.erase(id);
     bindings.erase(slot.binding);

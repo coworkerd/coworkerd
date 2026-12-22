@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { fixtureStore } from './fixture-store.mjs';
 import { ownership, transition } from './ownership-chain.mjs';
 
 // Only an explicit pre-start refusal is safe to replay, especially on POST.
@@ -332,6 +333,77 @@ export async function soleReturn(cluster) {
   const { old, end, next } = transition(chain, owner, 'continued');
   assert.equal(next.nodeId, node);
   assert.ok(BigInt(end.nodeEpoch) > BigInt(old.nodeEpoch));
+}
+
+export async function retainedFacets(cluster, action) {
+  const [node] = cluster.nodes;
+  const { call, view } = await fixture(cluster, request, `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Page extends DurableObject {
+      async fetch(request) {
+        if (request.method === 'POST') await this.ctx.storage.put('value', 'page-' + await request.json());
+        return Response.json((await this.ctx.storage.get('value')) ?? null);
+      }
+    }
+    export class Ledger extends DurableObject {
+      async fetch(request) {
+        const value = request.method === 'POST' && await request.clone().json();
+        if (value === 'delete') {
+          this.ctx.facets.delete('page');
+          return Response.json('deleted');
+        }
+        const page = this.ctx.facets.get('page', () => ({ class: this.ctx.exports.Page }));
+        if (value) await this.ctx.storage.put('value', 'root-' + value);
+        const response = await page.fetch(request);
+        if (!response.ok) return response;
+        return Response.json([await this.ctx.storage.get('value'), await response.json()]);
+      }
+    }
+    export default { fetch(request, env) { return env.LEDGER.getByName('one').fetch(request); } };
+  `);
+  assert.deepEqual(json(await call(node, 'first'), 200, 'open facet'), ['root-first', 'page-first']);
+  const { namespaceId, owners: [owner] } = await view();
+  const listing = () => ownership(cluster, namespaceId, owner.shard);
+  const expected = ['root-last', 'page-last'];
+  assert.deepEqual(json(await call(node, 'last'), 200, 'confirm facet write'), expected);
+  if (action === 'delete') assert.equal(json(await call(node, 'delete'), 200, 'delete page'), 'deleted');
+  await cluster.compose(['kill', '-s', 'SIGKILL', node]);
+
+  // Check the bucket while the writer is dead, without racing its upload timer.
+  const files = async () => (await fixtureStore(cluster, 'list', 'do/' + namespaceId + '/objects/')).keys;
+  const before = await files();
+  const marked = key => key.endsWith('/facets/00000001.deleted');
+  if (action === 'delete') assert.ok(before.some(marked), before);
+  else assert.ok(before.some(key => key.includes('/00000001/cut-')), before);
+  const facetLog = key => key.includes('/00000001/log0-') && key.endsWith('-00000001.ltx');
+  if (action !== 'delete') assert.ok(!before.some(facetLog), before);
+  const { chain } = await listing();
+  assert.equal(chain.length, 1);
+  assert.deepEqual(chain[0].partners, []);
+
+  await start(cluster, node);
+  await waitForDurableMembership(cluster);
+  const depart = action === 'depart';
+  if (depart) {
+    // No request may reopen the shard before planned departure settles it.
+    await stop(cluster, node);
+    assert.equal((await listing()).chain.at(-1).kind, 'released');
+    assert.ok((await files()).some(facetLog));
+    await start(cluster, node);
+    await waitForDurableMembership(cluster);
+  }
+  const result = json(await call(node), 200, 'read ledger and page after restart');
+  if (action === 'delete') {
+    // Reusing the name must open a fresh number with no old value.
+    assert.deepEqual(result, ['root-last', null]);
+    const after = await files();
+    assert.ok(after.some(marked), after);
+    assert.ok(after.some(key => key.endsWith('/facets/00000002')), after);
+  } else {
+    assert.deepEqual(result, expected);
+  }
+  transition((await listing()).chain, owner, depart ? 'released' : 'continued');
+  if (action === 'return') assert.ok((await files()).some(facetLog));
 }
 
 export async function oldDirectory(cluster) {
