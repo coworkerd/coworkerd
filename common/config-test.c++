@@ -162,6 +162,19 @@ void webSocketConfiguration(Fixture& fixture) {
 }
 
 void durableConfiguration(Fixture& fixture) {
+  KJ_REQUIRE(fixture.load("{}").ineffectiveDurableSettings.empty());
+  KJ_REQUIRE(fixture.load(R"({"durableObjects":{"segmentIntervalMs":100,"checkpointBytes":65536}})")
+      .ineffectiveDurableSettings.empty());
+  KJ_REQUIRE(fixture.load(R"({"durableObjects":{"snapshotBytes":67108864,"peers":1}})")
+      .ineffectiveDurableSettings == "snapshotBytes");
+  const auto configured = fixture.load(R"({"durableObjects":{
+    "uploadRetryMaxMs":30000,"recoverTimeoutMs":30000,"snapshotPartBytes":16777216,
+    "segmentBytes":16777216,"snapshotBytes":67108864,"snapshotIntervalMs":86400000,
+    "idleCheckpointMs":0,"uploadRetryMs":500,"segmentIntervalMs":100}})");
+  KJ_REQUIRE(configured.ineffectiveDurableSettings ==
+      "recoverTimeoutMs, segmentBytes, snapshotBytes, snapshotIntervalMs, snapshotPartBytes, "
+      "idleCheckpointMs, uploadRetryMs, uploadRetryMaxMs");
+
   KJ_REQUIRE(fixture.load("{}").processPool.durableProcesses == 1);
   KJ_REQUIRE(fixture.load(R"({"durableObjects":{"processes":0}})").processPool.durableProcesses == 0);
   for (const auto& [name, config] : std::array{

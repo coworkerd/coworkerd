@@ -395,6 +395,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
   settings.config.validate();
   (void)data::testUploadPolicy();
   (void)data::testUploadTipOnly();
+  (void)data::testRecordCleanup();
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
   if (enabled(settings, storeConfig)) {
     store.emplace(storeConfig, network, timer);

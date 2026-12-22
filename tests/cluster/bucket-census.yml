@@ -22,6 +22,7 @@ services:
     volumes:
       - {type: bind, source: ../tests/cluster/storage, target: /storage, read_only: true, bind: {create_host_path: false}}
       - {type: volume, source: secrets, target: /fixture, read_only: true, volume: {subpath: apiserver}}
+      - {type: volume, source: secrets, target: /nodes, read_only: true, volume: {subpath: nodes}}
   init:
     depends_on:
       census:

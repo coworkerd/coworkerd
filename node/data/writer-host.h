@@ -83,6 +83,7 @@ public:
 
   void requireComplete();
   kj::Promise<void> install(Opening);
+  kj::Promise<void> restoreFacets(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
   kj::Promise<void> reaped(std::string channel);
   kj::Promise<void> watchWriterCutForTest(std::filesystem::path path);
@@ -116,7 +117,6 @@ public:
 private:
   struct Writer;
   std::optional<uint32_t> cutForTest(const std::string& channel);
-  kj::Promise<void> restoreFacets(std::string key, std::shared_ptr<Writer> root);
   struct Process;
   Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);
   // An idle CLOSE ends a SQLite binding, not the requests already
@@ -129,7 +129,7 @@ private:
   struct Reopening {
     std::string namespaceId;
     kj::ForkedPromise<void> done;
-    bool closing = false;
+    bool closing = false, facets = false;
   };
   std::map<std::string, Reopening> reopening;
   std::optional<kj::TimePoint> ending;

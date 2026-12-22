@@ -102,6 +102,7 @@ struct PublicationHooks {
   // optional: synchronous source for a caller with an explicit point index.
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
+  // optional: only the cleanup recording fixture classifies abandoned uploads.
   std::function<bool(const MultipartCandidate&)> abandoned;
   // Pin a confirmed position at or after the request. The actual read
   // transaction may start later. Return an empty visitor to defer.
@@ -109,21 +110,26 @@ struct PublicationHooks {
   // own its immutable pin through the last worker read, even on cancel.
   std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
   std::string tenantId = {};
+  // optional: prune and expire report candidates only when recording is enabled.
   UploadCleanup cleanup = {};
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
   std::function<kj::Promise<void>(uint64_t)> reconcile = {};
+  std::function<void(SmallLogWarning)> warnSmallLogs = {};
 
   // The live writer always pins asynchronously, even when a particular
-  // kernel or open must defer the request. Cleanup is record-only.
-  void requireComplete() const {
+  // kernel or open must defer the request.
+  void requireComplete(bool recordCleanup) const {
     KJ_REQUIRE(bool(latest), "missing PublicationHooks.latest");
     KJ_REQUIRE(bool(hint), "missing PublicationHooks.hint");
     KJ_REQUIRE(bool(reconcile), "missing PublicationHooks.reconcile");
     KJ_REQUIRE(bool(prepareSnapshot), "missing PublicationHooks.prepareSnapshot");
     KJ_REQUIRE(bool(verifyHistory), "missing PublicationHooks.verifyHistory");
-    KJ_REQUIRE(bool(abandoned), "missing PublicationHooks.abandoned");
-    KJ_REQUIRE(bool(cleanup.prune), "missing PublicationHooks.cleanup.prune");
-    KJ_REQUIRE(bool(cleanup.expire), "missing PublicationHooks.cleanup.expire");
+    KJ_REQUIRE(bool(warnSmallLogs), "missing PublicationHooks.warnSmallLogs");
+    if (recordCleanup) {
+      KJ_REQUIRE(bool(abandoned), "missing PublicationHooks.abandoned");
+      KJ_REQUIRE(bool(cleanup.prune), "missing PublicationHooks.cleanup.prune");
+      KJ_REQUIRE(bool(cleanup.expire), "missing PublicationHooks.cleanup.expire");
+    }
   }
 };
 
@@ -204,6 +210,9 @@ public:
     written = state.lastWriteMs;
   }
   std::string_view stagingTenant() const override { return hooks.tenantId; }
+  void warnSmallLogs(SmallLogWarning warning) override {
+    if (hooks.warnSmallLogs) hooks.warnSmallLogs(warning);
+  }
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }
@@ -239,6 +248,10 @@ public:
     return kj::READY_NOW;
   }
   bool cleanupEnabled() const { return bool(hooks.abandoned); }
+  void stopMaintenance() {
+    maintenanceStopped = true;
+    if (stopReplay) stopReplay->fulfill(nullptr);
+  }
   kj::Promise<bool> current() { return latest(term); }
   bool cutAnswered(const Database& scope, Term epoch) const override {
     return opened && scope == db && leaseValid(term) && holder.cutAnswered(db, epoch);
@@ -416,6 +429,8 @@ private:
   OwnerLog& log;
   OwnerIO& io;
   PublicationHooks hooks;
+  // Borrowed from the single active prepareMerge coroutine on LOG.
+  kj::PromiseFulfiller<std::shared_ptr<const PriorHistory>>* stopReplay = nullptr;
   uint64_t through;
   ChainEnd recoveredEnd;
   FileEnds ends;

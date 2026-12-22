@@ -4,8 +4,6 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { eventually } from '../cluster.mjs';
 import { firstSmokeOptions } from './first-smoke.mjs';
-import { withBarriers } from './barriers.mjs';
-import { fixtureProcesses } from './register.mjs';
 import { oxKeys } from './ox.mjs';
 
 export function root(namespaceId) {
@@ -64,7 +62,8 @@ export function checkIsolation(sources, points, results) {
   })));
 }
 
-async function run(cluster, barriers, parser) {
+async function run(cluster, barriers) {
+  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
   const [node] = cluster.nodes;
   const sources = [];
   const select = 'SELECT id, value FROM ledger ORDER BY id';
@@ -133,15 +132,10 @@ async function run(cluster, barriers, parser) {
   console.log('Both first SQL reads and public bookmarks matched the distinct source images');
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { runSuite } = await import('../run.mjs');
-  const directory = process.argv[2];
-  assert.ok(directory, 'expected a kernel directory');
-  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
-  const name = 'combined-preview';
-  const probe = cluster => withBarriers(name, barriers => run(cluster, barriers, parser),
-    { signal: cluster.signal, processes: fixtureProcesses(cluster) });
-  const options = { ...firstSmokeOptions,
-    composeOverlay: fileURLToPath(new URL('./combined-preview.yml', import.meta.url)) };
-  process.exitCode = await runSuite([[name, probe]], directory, new AbortController().signal, options);
-}
+export default {
+  name: 'combined-preview', run,
+  options: {
+    ...firstSmokeOptions,
+    composeOverlay: fileURLToPath(new URL('./combined-preview.yml', import.meta.url)),
+  },
+};

@@ -489,7 +489,7 @@ private:
       co_await grant->scanAlarmHints(epoch);
     // Include partner changes within one live membership epoch, which
     // the lost-owner sweep deliberately skips.
-    if (epoch > 1 && current({shard.namespaceId, shard.number}) == epoch) {
+    if (data::testAlarmCleanup() && epoch > 1 && current({shard.namespaceId, shard.number}) == epoch) {
       try {
         co_await grant->retireLocator(epoch, {}, recordLocator(shard, epoch));
       } catch (kj::Exception& error) {
@@ -503,11 +503,11 @@ private:
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
-      if (control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return;
+      if (!data::testAlarmCleanup() || control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return;
     }
     auto grant = co_await service.dataGrant(clue.shard);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
-      co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));
+      if (data::testAlarmCleanup()) co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));
       co_return;
     }
     data::TermChecks checks;

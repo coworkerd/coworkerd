@@ -78,10 +78,13 @@ test('I3: omit one end from LIST only and restore the original page', async t =>
   assert.equal(events.at(-1).after, end);
 });
 
-for (const fault of ['absent', 'landed']) {
-  test('R1: prevent read-back until restart with the first create ' + fault, async t => {
+const term = 'shards/3/terms/00000001';
+const facet = 'objects/' + 'a'.repeat(64) + '/facets/00000001.deleted';
+for (const [suffix, fault] of [[term, 'absent'], [term, 'landed'], [facet, 'landed']]) {
+  const name = suffix === facet ? 'permanent facet mark' : 'R1 term';
+  test('prevent read-back until restart with the ' + name + ' ' + fault, async t => {
     const host = '127.0.0.1';
-    const key = 'do/' + 'b'.repeat(64) + '/shards/3/terms/00000001';
+    const key = 'do/' + 'b'.repeat(64) + '/' + suffix;
     let value;
     const port = await serve(t, async (req, res) => {
       if (req.method === 'PUT') value = await text(req);

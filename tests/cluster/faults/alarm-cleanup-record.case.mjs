@@ -45,4 +45,7 @@ async function run(cluster) {
   console.log('alarm-cleanup record-only', { owner, drop, keep, replacement, initial, after });
 }
 
-export default { name: 'alarm-cleanup-record', options, run, timeoutMs: 180000 };
+export default { name: 'alarm-cleanup-record', options: {
+  ...options,
+  nodeEnvironment: () => ({ ...options.nodeEnvironment(), COWORKERD_RECORD_CLEANUP_FOR_TEST: '1' }),
+}, run, timeoutMs: 180000 };

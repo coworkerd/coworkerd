@@ -1456,18 +1456,20 @@ void sustainedPublication(kj::WaitScope& wait, unsigned commits, bool snapshots)
   }
 }
 
-void idleReopen(kj::WaitScope& wait, bool pressure = false) {
-  const unsigned count = pressure ? 66'536 : 384;
-  Disk disk;
-  Registry objects;
-  ShardOpenings holder(shard, 4, term);
-  holder.answered({db, cut}, term);
-  std::vector<ListedObject> listing{{key(FileKey{db, cut})}};
+struct SeededLogs {
+  std::vector<ListedObject> listing;
+  std::vector<uint64_t> pages, chain;
+};
+
+SeededLogs seedLogs(unsigned count, Disk& disk, Registry& objects) {
+  SeededLogs logs;
+  auto& [listing, pages, chain] = logs;
+  listing.push_back({key(FileKey{db, cut})});
   auto& codec = ltx::codec();
   auto format = codec.outputFormat();
   auto& sums = ltx::checksums();
-  std::vector<uint64_t> pages(1);
-  std::vector<uint64_t> chain{0};
+  pages.push_back(0);
+  chain.push_back(0);
   for (unsigned n = 1; n <= count; ++n) {
     auto path = key(FileKey{db, {File::SMALL_LOG, n, n, term}});
     auto& body = objects.initial[path];
@@ -1482,7 +1484,193 @@ void idleReopen(kj::WaitScope& wait, bool pressure = false) {
   }
   std::ranges::sort(listing, {}, &ListedObject::key);
   objects.initial.emplace(key(FileKey{db, cut}), "cut");
+  return logs;
+}
+
+enum class MaintenanceCase { SNAPSHOT, STOP, RECORD, OPEN, MERGE, STOP_MERGE, STOP_REPLAY,
+  STOP_OUTPUT, STOP_STARTED };
+
+void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
+  constexpr unsigned count = 5'000;
+  const bool stop = mode == MaintenanceCase::STOP;
+  const bool output = mode == MaintenanceCase::STOP_OUTPUT || mode == MaintenanceCase::STOP_STARTED;
+  const bool merge = output || mode == MaintenanceCase::MERGE || mode == MaintenanceCase::STOP_MERGE ||
+      mode == MaintenanceCase::STOP_REPLAY;
+  Disk disk;
+  Registry objects;
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  auto [listing, pages, chain] = seedLogs(count, disk, objects);
   auto image = coldHistory(objects.initial, count);
+  auto& codec = ltx::codec();
+  auto& sums = ltx::checksums();
+  auto budget = makeNodeUploadBudget();
+  RecoveredDatabase tip{count, chain.back(), 512, 1};
+  OwnerLog owner(db, record, tip, {512, pages}, defaultPendingLimits(1000), disk, sums, *budget);
+  disk.registration = LiveFacet{db, term, binding};
+  auto hooks = disk.hooks();
+  hooks.point = {};
+  hooks.cleanup.recordOnly = true;
+  hooks.prepareSnapshot = overwriteSnapshot;
+  // Hold a covered-file proof past the next deadline or close.
+  // For merges, stop inside input one, the absent output HEAD or
+  // the first already admitted multipart request.
+  struct SampleStore final: LiveStore {
+    kj::PromiseFulfillerPair<void>& entered;
+    kj::PromiseFulfillerPair<void>& gate;
+    SampleStore(Answers& answers, kj::PromiseFulfillerPair<void>& entered, kj::PromiseFulfillerPair<void>& gate)
+        : LiveStore(answers), entered(entered), gate(gate) {}
+    bool holdOutput = false, holdBegin = false;
+    unsigned hold = 0, checks = 0, latest = 0, begins = 0;
+    kj::Promise<std::string> begin(FileKey file) override {
+      ++begins;
+      auto id = co_await LiveStore::begin(file);
+      if (holdBegin) {
+        entered.fulfiller->fulfill();
+        co_await gate.promise;
+      }
+      co_return id;
+    }
+    kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
+      // Publishing first probes the absent target. Count only reads
+      // of existing inputs and witnesses against the sample.
+      if ((files.contains(key(file)) && ++checks == hold) ||
+          (holdOutput && file.file.kind == File::MERGED_LOG)) {
+        entered.fulfiller->fulfill();
+        co_await gate.promise;
+      }
+      latest = 0;
+      co_return co_await LiveStore::probe(file);
+    }
+  };
+  Answers answers;
+  answers.first.fulfiller->fulfill();
+  auto entered = kj::newPromiseAndFulfiller<void>();
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  SampleStore store(answers, entered, gate);
+  store.holdOutput = mode == MaintenanceCase::STOP_OUTPUT;
+  store.holdBegin = mode == MaintenanceCase::STOP_STARTED;
+  if (mode == MaintenanceCase::SNAPSHOT || stop || mode == MaintenanceCase::STOP_MERGE) store.hold = 1;
+  unsigned proofs = 0, reports = 0;
+  disk.onLatest = [&] { ++store.latest; };
+  if (testRecordCleanup()) hooks.cleanup.prune = [&](const FileKey&, const File* cover) {
+    if (cover) {
+      KJ_REQUIRE(store.latest == 1 && cover->kind == File::SNAPSHOT);
+      ++proofs;
+    } else {
+      ++reports;
+      KJ_REQUIRE(proofs == reports);
+    }
+  };
+  store.files = std::move(objects.initial);
+  auto policy = livePolicy;
+  if (!merge) policy.snapshotFloorBytes = 1;
+  const bool replay = mode == MaintenanceCase::STOP_REPLAY;
+  bool replaying = false;
+  hooks.verifyHistory = [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
+    KJ_REQUIRE(replay);
+    replaying = true;
+    KJ_DEFER(replaying = false);
+    entered.fulfiller->fulfill();
+    co_await gate.promise;
+    co_return std::make_shared<const PriorHistory>(PriorHistory{image, listing});
+  };
+  OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
+  Uploader writer(db, term, policy, store, source, codec, bucketReadRules(), sums);
+  source.firstOpen(writer, listing, image.plan(), replay ? FileEnds{} : image.fileEnds());
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  OwnerMaintenance task(source, writer, policy);
+  std::string failure;
+  auto held = entered.promise.fork();
+  auto tick = [&](uint64_t ms) {
+    disk.nowMs += ms;
+    timer.advanceTo(timer.now() + int64_t(ms) * kj::MILLISECONDS);
+    wait.poll();
+    // Allow staging workers to finish, unless the proof is held.
+    task.exclusive([] { return kj::READY_NOW; }).exclusiveJoin(held.addBranch()).wait(wait);
+    KJ_REQUIRE(failure.empty(), failure.c_str());
+  };
+  task.start(timer, [&](kj::Exception&& e) { failure = e.getDescription().cStr(); });
+  if (mode == MaintenanceCase::OPEN || merge) {
+    tick(replay ? policy.intervalMs : 1000);
+    if (mode == MaintenanceCase::MERGE) {
+      // Follow the selected prefix while every old file remains listed.
+      for (unsigned first = 1; first <= count; first += 512) {
+        const auto last = std::min(count, first + 511);
+        KJ_REQUIRE(store.refetched.size() == last, first, store.refetched.size());
+        KJ_REQUIRE(store.files.contains(key(FileKey{db, {File::MERGED_LOG, first, last, term}})));
+        if (last < count) tick(policy.intervalMs);
+      }
+    }
+    KJ_REQUIRE(replaying == replay);
+    if (output) { KJ_REQUIRE(task.busy() && !store.parts); }
+    task.stop();
+    wait.poll();
+    const bool released = !replaying;
+    gate.fulfiller->fulfill();
+    task.join().wait(wait);
+    KJ_REQUIRE(failure.empty(), failure.c_str());
+    if (mode == MaintenanceCase::OPEN) {
+      KJ_REQUIRE(!store.scans && store.heads == 1 && store.refetched.empty() &&
+          store.files.contains(key(FileKey{db, {File::SNAPSHOT, 1, count, term}})), store.heads);
+    } else if (output) {
+      const auto started = unsigned(mode == MaintenanceCase::STOP_STARTED);
+      KJ_REQUIRE(store.refetched.size() == 512 && store.heads == 513 &&
+          store.begins == started && store.parts == started && store.files.size() == count + 1 + started,
+          store.begins, store.parts);
+    } else if (mode != MaintenanceCase::MERGE) {
+      KJ_REQUIRE(released && store.heads == unsigned(!replay) && store.refetched.size() <= 1 &&
+          !store.parts && store.files.size() == count + 1, released, store.heads, store.refetched.size(), store.parts);
+    }
+    owner.stopConfirming();
+    KJ_REQUIRE(owner.drained());
+    return;
+  }
+  tick(policy.intervalMs);
+  if (mode == MaintenanceCase::SNAPSHOT) {
+    auto input = Stream::payload(count + 1);
+    input.frames[3] = input.frames[7] = 1;
+    auto ticket = std::get<Ticket>(owner.reserve(disk.recordBytes(input)));
+    auto answer = owner.append(std::move(ticket), std::move(input), disk.nowMs + 999);
+    disk.flushes.back()->fulfill();
+    expect(answer.wait(wait) == Confirmation::CONFIRMED, "waiting commit was not confirmed");
+    tick(policy.intervalMs);
+  }
+  const auto end = count + (mode == MaintenanceCase::SNAPSHOT);
+  KJ_REQUIRE(store.files.contains(key(FileKey{db, {File::SNAPSHOT, 1, end, term}})), store.checks);
+  const auto scans = store.scans, latest = store.latest;
+  if (mode == MaintenanceCase::SNAPSHOT) {
+    for (unsigned n = 0; n < 3; ++n) tick(policy.idleMs);
+    KJ_REQUIRE(store.scans == scans && store.latest == latest && !store.expiryLists);
+  }
+  task.stop();
+  auto joined = task.join();
+  const bool closed = joined.poll(wait);
+  gate.fulfiller->fulfill();
+  joined.wait(wait);
+  KJ_REQUIRE(failure.empty() && closed, failure.c_str(), store.checks);
+  const auto expected = mode == MaintenanceCase::RECORD ? count + 1 : 0;
+  KJ_REQUIRE(store.checks == expected && reports == expected && store.heads == reports + store.parts,
+      store.checks, store.heads, reports);
+  KJ_REQUIRE(scans == store.parts && store.files.size() == count + (end == count ? 2 : 4));
+  if (stop) {
+    auto reopened = coldHistory(store.files, count, true);
+    KJ_REQUIRE(reopened.plan().logs.empty() && reopened.plan().snapshot->end == count);
+  }
+  owner.stopConfirming();
+  KJ_REQUIRE(owner.drained());
+}
+
+void idleReopen(kj::WaitScope& wait, bool pressure = false) {
+  const unsigned count = pressure ? 66'536 : 384;
+  Disk disk;
+  Registry objects;
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  auto [listing, pages, chain] = seedLogs(count, disk, objects);
+  auto image = coldHistory(objects.initial, count);
+  auto& codec = ltx::codec();
+  auto& sums = ltx::checksums();
   if (pressure) {
     // The first timer pass must compact the inherited prefix and cover
     // the waiting commit, without appending a small log first.
@@ -3393,6 +3581,17 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "pressure") {
     idleReopen(wait, true);
     return 0;
+  }
+  for (auto [name, mode]: {
+      std::pair{"cleanup-snapshot", MaintenanceCase::SNAPSHOT}, {"cleanup-stop", MaintenanceCase::STOP},
+      {"cleanup-record", MaintenanceCase::RECORD}, {"opening-snapshot", MaintenanceCase::OPEN},
+      {"merge-limit", MaintenanceCase::MERGE}, {"merge-stop", MaintenanceCase::STOP_MERGE},
+      {"merge-stop-output", MaintenanceCase::STOP_OUTPUT}, {"merge-stop-started", MaintenanceCase::STOP_STARTED},
+      {"replay-stop", MaintenanceCase::STOP_REPLAY}}) {
+    if (argc == 2 && std::string_view(argv[1]) == name) {
+      maintenanceHistory(wait, mode);
+      return 0;
+    }
   }
   if (argc == 2 && std::string_view(argv[1]) == "peak") {
     periodicPacking(wait, false, true);

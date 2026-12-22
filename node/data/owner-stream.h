@@ -73,6 +73,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(OwnerStreamFor);
   OwnerLog& owner() { return log; }
   SizeHistory& sizes() { return history; }
+  uint64_t smallLogs() const { return writer.smallLogs(); }
   uint64_t recordBytes(uint64_t frameBytes) const {
     return files ? ownerRecordBytes(frameBytes) : frameBytes;
   }

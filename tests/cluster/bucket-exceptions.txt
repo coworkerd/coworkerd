@@ -1,0 +1,5 @@
+cluster/cleanup/<due:16>-<random:12> #981
+cluster/features/<feature> #831
+cluster/retired-nodes/<node> #981
+members/<node>/<epoch:10 decimal>.suspects #981
+members/tool-<id> #831

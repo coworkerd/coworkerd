@@ -10,6 +10,7 @@ import { fixtureProcesses } from './register.mjs';
 const restartOwner = 'node-1';
 const options = {
   nodeEnvironment: node => ({
+    COWORKERD_RECORD_CLEANUP_FOR_TEST: '1',
     COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1073741824,300000,0',
     // The partnered restart rebuilds from the bucket. Give publication
     // only the verified tip, as it would receive from a reused image.

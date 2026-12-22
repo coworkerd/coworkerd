@@ -40,6 +40,8 @@ struct Bucket final: kj::HttpService {
   std::map<std::string, std::string> pending;
   std::vector<uint64_t> hints;
   std::function<void()> duringReplay;
+  std::function<void()> duringFirstList;
+  unsigned pages = 1;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& input, Response& response) override {
@@ -57,11 +59,16 @@ struct Bucket final: kj::HttpService {
       }
       bool visible = lists > visibility.size() || visibility[lists - 1];
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+      if (lists == 1 && duringFirstList) duringFirstList();
+      if (lists < pages) {
+        xml = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>" +
+            std::to_string(lists) + "</NextContinuationToken>";
+      }
       bool requests = path.contains(".delete-");
       for (auto& [name, value]: requests ? registry : files) {
         if (requests && !name.starts_with(facetIntentPrefix(target))) continue;
         if (!visible && name == key(first)) continue;
-        if (probe) continue;
+        if (probe || lists < pages) continue;
         xml += "<Contents><Key>" + name + "</Key><LastModified>2026-03-01T12:34:00.987Z</LastModified>";
         if (lists != omitOnList || name != noSize) {
           xml += "<Size>" + std::to_string(value.size()) + "</Size>";
@@ -158,9 +165,10 @@ struct Fixture {
   }
 
   kj::Promise<std::shared_ptr<const PriorHistory>> capture(
-      std::filesystem::path stack = std::filesystem::temp_directory_path()) {
+      std::filesystem::path stack = std::filesystem::temp_directory_path(), bool liveMerge = false) {
     ReplayJob job{*attempt, term, *epoch, epoch, attempt};
     job.prior = true;
+    job.liveMerge = liveMerge;
     auto pair = kj::newPromiseAndCrossThreadFulfiller<std::shared_ptr<const ReplayReply>>();
     kj::Thread worker([job, config = config, stack = std::move(stack), done = kj::mv(pair.fulfiller)]() mutable {
       try {
@@ -173,6 +181,18 @@ struct Fixture {
     co_return reply->prior;
   }
 };
+
+void stoppedMergeReplay(kj::AsyncIoContext& io) {
+  Fixture f(io);
+  f.bucket.pages = 15;
+  // The HTTP server drops the same weak attempt as a cancelled LOG
+  // request while the real replay worker is still awaiting page one.
+  f.bucket.duringFirstList = [&] { f.attempt.reset(); };
+  auto error = kj::runCatchingExceptions([&] { f.capture({}, true).wait(io.waitScope); });
+  auto& failure = KJ_REQUIRE_NONNULL(error);
+  KJ_REQUIRE(failure.getDescription().contains("cancelled database recovery"));
+  KJ_REQUIRE(f.bucket.lists == 1 && !f.bucket.heads && !f.bucket.reads);
+}
 
 void boundedReplay(kj::AsyncIoContext& io) {
   Fixture f(io);
@@ -983,6 +1003,7 @@ int main(int argc, char** argv) {
     recover(io, Case::PACK, facet);
   }
   boundedReplay(io);
+  stoppedMergeReplay(io);
   movingListing(io);
   for (auto which: {Case::EARLIER, Case::PRESSURE, Case::TWO_SLOTS, Case::NO_ROOM, Case::PACK, Case::SPLIT,
            Case::LAST_SLOT, Case::REWRITE, Case::SHRINK, Case::DISTINCT, Case::RETRY, Case::LONGER,
