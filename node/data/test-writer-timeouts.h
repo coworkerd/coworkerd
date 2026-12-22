@@ -72,8 +72,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
@@ -89,6 +89,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       for (auto n: {0, 1}) pipe.ends[n] = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[n]));
     }
     auto copy = kj::newPromiseAndFulfiller<void>();
+    std::weak_ptr<const IdleClose> copying;
     auto limit = kj::newPromiseAndFulfiller<void>();
     bool delayed = false;
     auto running = channel.run(*pipe.ends[1], [] { return 1000; }, [&]() -> kj::Promise<void> {
@@ -200,13 +201,14 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         },
         .confirmationFailed = [&] { ++failures; },
         .recordLimitRefused = [&] { ++refusals; },
-        .reopen = [image, &delayed, &copy](std::weak_ptr<const IdleClose> idle) -> kj::Promise<std::optional<NodeImage>> {
+        .reopen = [image, &delayed, &copy, &copying](std::weak_ptr<const IdleClose> idle)
+            -> kj::Promise<std::optional<NodeImage>> {
           auto receipt = idle.lock();
           KJ_REQUIRE(bool(receipt) && receipt->image == image.image);
-          if (delayed) return kj::mv(copy.promise).then([idle] {
-            KJ_REQUIRE(idle.expired());
-            return std::optional<NodeImage>{};
-          });
+          if (delayed) {
+            copying = idle;
+            return kj::mv(copy.promise).then([] { return std::optional<NodeImage>{}; });
+          }
           auto next = image;
           next.writerBound = std::make_shared<bool>(false);
           next.delivered = std::make_shared<WalDelivery>();
@@ -390,6 +392,30 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(8, 1) + le(id, 8) + le(request, 8) + text(route.objectName + "/0") + le(42, 8));
     };
     auto ack = [&](uint64_t request, uint8_t status) { read(le(1, 1) + le(request, 8) + le(status, 1)); };
+    if (order == REFUSE_CONFIRM) {
+      // The runtime can gate the second HTTP call behind a pending
+      // confirmation. Put SELECT directly on the same writer channel
+      // to force the overlap, without letting that commit land first.
+      commit(a, 31);
+      delayed = true;
+      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
+      send(le(12, 1) + cmd + text(a.route.objectName) + text(a.route.uniqueKey) +
+          text(a.route.storageId) + le(7, 4) + le(0, 4) + text("page"));
+      action(b, 10, text("other"));
+      KJ_REQUIRE(selection.fulfiller->isWaiting() && a.guard->history.writesPending());
+      limit.fulfiller->fulfill();
+      read(le(6, 1) + le(a.id, 8));
+      read(le(9, 1) + cmd + le(1, 1));
+      KJ_REQUIRE(!selection.fulfiller->isWaiting() && a.guard->history.writesPending());
+      a.disk.landed.fulfiller->fulfill();
+      ack(31, 0);
+      KJ_REQUIRE(a.stream->owner().confirmedThrough(db, term) == 1 && confirmations == 1 &&
+          a.guard->history.current().through == 1 && !a.guard->history.writesPending());
+      send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
+      action(b, 10, text("other"));
+      KJ_REQUIRE(channel.attached(b.route, b.id) && !channel.failed());
+      continue;
+    }
     if (order == EOF_CONFIRM) {
       commit(a, 31);
       pipe.ends[0]->shutdownWrite();
@@ -412,16 +438,18 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
       send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(0, 8) + text(""));
       action(b, 10, text("other"));
+      KJ_REQUIRE(!copying.expired());
       if (order == EOF_COPY) {
         pipe.ends[0]->shutdownWrite();
         timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
-        KJ_REQUIRE(channel.failed() && !channel.available(r) && !limit.fulfiller->isWaiting());
+        KJ_REQUIRE(channel.failed() && !channel.available(r) && !limit.fulfiller->isWaiting() && copying.expired());
         continue;
       }
       limit.fulfiller->fulfill();
       read(le(9, 1) + cmd + le(1, 1));
       KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));
       auto pending = KJ_ASSERT_NONNULL(channel.pendingClose(r, 0));
+      KJ_REQUIRE(copying.expired(), "waiting for the copy retained its commit receipt");
       KJ_REQUIRE(!pending.poll(wait), "new installation raced the cancelled copy");
       copy.fulfiller->fulfill();
       timer.timeoutAfter(kj::SECONDS, kj::mv(pending)).wait(wait);
