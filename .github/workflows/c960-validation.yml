@@ -1,0 +1,87 @@
+name: Cow-c 960 native bucket validation
+on:
+  push:
+    branches: [codex/960-named-validation]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: cowc960-native-${{ github.sha }}
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Enforce workflow reachability before building
+        run: |
+          npm ci --prefix cli --registry=https://registry.npmjs.org
+          node scripts/check-cluster-coverage.mjs
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
+      - name: Build the native probes
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target coworkerd-durable-channel-test coworkerd-data-ox-keys coworkerd-data-ox-open
+      - name: Run the probes against a fresh S3 store
+        run: |
+          export TMPDIR="$RUNNER_TEMP/cowc960-native"
+          mkdir -p "$TMPDIR"
+          node tests/cluster/faults/native-bucket.mjs "$PWD/build"
+      - name: Save the native test inputs for focused repeats
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && hashFiles('build/coworkerd-data-ox-open') != ''
+        with:
+          name: 960-native-bucket-inputs
+          path: |
+            build/coworkerd-durable-channel-test
+            build/coworkerd-data-ox-keys
+            build/coworkerd-data-ox-open
+          retention-days: 3
+  native-alternates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: 960-native-bucket-inputs
+          path: build
+          run-id: '50974787291'
+          github-token: ${{ github.token }}
+      - name: Run only the additional native paths against fresh buckets
+        run: |
+          export TMPDIR="$RUNNER_TEMP/cowc960-native-alternate"
+          mkdir -p "$TMPDIR"
+          chmod +x build/coworkerd-durable-channel-test build/coworkerd-data-ox-keys build/coworkerd-data-ox-open
+          printf 'Driver %s, native inputs b74921f1 from job 157368562158\n' "$GITHUB_SHA"
+          python3 - <<'PY'
+          from pathlib import Path
+          entry = Path("tests/cluster/faults/native-bucket.mjs")
+          source = entry.read_text()
+          selected = ["    ['first-term', options => oxFirstTerm(channel, keys, options)],\n",
+                      "    ['takeover', reopenTakenRoots],\n"]
+          for previous in selected:
+              assert source.count(previous) == 1, previous
+              source = source.replace(previous, "")
+          entry.write_text(source)
+          PY
+          node tests/cluster/faults/native-bucket.mjs "$PWD/build"
