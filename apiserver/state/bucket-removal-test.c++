@@ -3,6 +3,8 @@
 #include "bucket-test-support.h"
 #include "restore-reservation.h"
 
+#include <sstream>
+
 template class coworkerd::control::BucketRemoval<coworkerd::ObjectStore>;
 
 namespace {
@@ -12,6 +14,7 @@ using namespace coworkerd::control;
 using namespace coworkerd::control::fixture;
 
 struct Removal {
+  kj::TimerImpl clock{kj::origin<kj::TimePoint>()};
   Rig rig;
   Objects& o = rig.o;
   std::function<kj::Promise<void>(Record)> stop;
@@ -21,7 +24,7 @@ struct Removal {
     check(o.data.contains(name), "stop before durable mark");
     o.events.push_back("stop " + r.namespaceId);
     if (stop) co_await stop(r);
-  }}};
+  }, &clock}};
   BucketRemoval<Objects> remove{api};
 
   explicit Removal(kj::WaitScope& wait, MemberFeatures::Role role = MemberFeatures::CONTROL_PLANE,
@@ -699,6 +702,77 @@ void prunedNotice(kj::EventLoop& loop, kj::WaitScope& wait) {
   check(cancelled, "did not cover cancelled delivery after confirmation");
 }
 
+void removalAdmission(kj::WaitScope& wait) {
+  Removal r(wait);
+  std::ostringstream log;
+  auto sink = std::cerr.rdbuf(log.rdbuf());
+  KJ_DEFER(std::cerr.rdbuf(sink));
+  std::vector<kj::Own<kj::PromiseFulfiller<void>>> gates;
+  std::vector<kj::Promise<void>> held;
+  for (int i = 0; i < 3; ++i) {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    r.o.checkingFeatures = &gate.promise;
+    held.push_back(r.remove.removeTenant("tenant" + std::to_string(i)));
+    check(!held.back().poll(wait) && !r.o.checkingFeatures, "tenant removal missed admission");
+    gates.push_back(kj::mv(gate.fulfiller));
+  }
+  auto next = r.remove.resumeNamespace(db);
+  check(!next.poll(wait), "maintenance bypassed the removal limit");
+  r.clock.advanceTo(r.clock.now() + 9 * kj::SECONDS);
+  // An ordinary writer wakes the queue but cannot grant removal capacity.
+  r.api.publish("a", [](const Manifest& base) {
+    Revision edit{base};
+    edit.manifest.note = "updated";
+    return edit;
+  }).wait(wait);
+  check(!next.poll(wait) && log.str().empty(), "premature admission or warning");
+  r.clock.advanceTo(r.clock.now() + kj::SECONDS);
+  check(!next.poll(wait) && log.str() ==
+      R"([control] {"event":"write-stream-wait","afterMs":10000,"operation":"removal","busy":3,"removals":3})" "\n",
+      "wake reset the removal warning");
+  held.pop_back();
+  check(next.poll(wait), "last cancellation leaked a removal slot");
+  next.wait(wait);
+}
+
+void joinedRemoval(kj::WaitScope& wait) {
+  for (bool interrupted: {false, true}) {
+    Removal r(wait);
+    auto pause = kj::newPromiseAndFulfiller<void>();
+    r.stop = [&](Record) -> kj::Promise<void> { co_await pause.promise; };
+    std::optional<kj::Promise<void>> follower;
+    {
+      BucketRemoval first(r.api);
+      auto starting = first.removeNamespace("a", Record::DATABASE, db, 30);
+      check(!starting.poll(wait) && r.o.count("stop " + db) == 1, "missing deletion barrier");
+      follower.emplace(r.remove.removeNamespace("a", Record::DATABASE, db, 40));
+      check(!follower->poll(wait), "duplicate did not wait");
+      failed(wait, r.remove.removeNamespace("b", Record::DATABASE, db));
+      failed(wait, r.remove.removeNamespace("a", Record::CLASS, db));
+    }  // Drop the initiating request and its BucketRemoval.
+    auto last = r.remove.removeNamespace("a", Record::DATABASE, db);
+    check(!last.poll(wait) && r.o.count("stop " + db) == 1, "lost shared operation on cancellation");
+    if (interrupted) r.o.failPublication = 3;
+    pause.fulfiller->fulfill();
+    if (interrupted) {
+      for (auto* branch: {&*follower, &last}) {
+        auto error = failed(wait, kj::mv(*branch));
+        auto attempt = tenantWriteAttempt(error);
+        check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == "a" && attempt->revision == 3,
+            "lost uncertain outcome on a joined deletion");
+      }
+      r.o.failPublication = 0;
+      r.stop = {};
+      r.remove.removeNamespace("a", Record::DATABASE, db).wait(wait);
+    } else {
+      follower->wait(wait);
+      last.wait(wait);
+    }
+    check(r.o.revision(3).databases.empty() && r.o.count("write " + key(ManifestKey{"a", 3})) == 1,
+        "duplicate release revision");
+  }
+}
+
 void independentRequests(kj::WaitScope& wait) {
   Removal r(wait);
   auto& o = r.o;
@@ -900,6 +974,8 @@ int main() try {
   retirement(wait);
   interruptedOrphan(wait);
   prunedNotice(loop, wait);
+  removalAdmission(wait);
+  joinedRemoval(wait);
   independentRequests(wait);
   cancelledOrphan(wait);
   pendingSystemMapping(wait);
