@@ -1,0 +1,67 @@
+name: Cow-c 960 drain continuity regression comparison
+on:
+  push:
+    branches: [codex/960-named-validation]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  drain:
+    name: 50 ms drain (${{ matrix.input.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        input:
+          - name: main-05bc0a01
+            run: '50993502428'
+            head: '0d89e299251ca2329f12678ea4c5a176a9ed1b64'
+          - name: prior-5588b191
+            run: '50982358280'
+            head: '5588b191d8e7fdc1b361732f6952ec5a89a2e2e2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --prefix cli --registry=https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}
+          run-id: ${{ matrix.input.run }}
+          github-token: ${{ github.token }}
+      - name: Repeat the unmodified 50 ms case three times
+        env:
+          INPUT_HEAD: ${{ matrix.input.head }}
+          INPUT_RUN: ${{ matrix.input.run }}
+          WRANGLER_SEND_METRICS: 'false'
+          COWORKERD_CLUSTER_CENSUS_FILE: build/census.json
+        run: |
+          mkdir -p build "$RUNNER_TEMP/cowc960"
+          export TMPDIR="$RUNNER_TEMP/cowc960"
+          printf 'Test source 0d89e299251ca2329f12678ea4c5a176a9ed1b64, validation %s, Linux build inputs %s from %s\n' "$GITHUB_SHA" "$INPUT_HEAD" "$INPUT_RUN"
+          tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
+          sed -i 's/this.project = `coworkerd-test-/this.project = `cowc960-/' tests/cluster/cluster.mjs
+          failed=0
+          for attempt in 1 2 3; do
+            printf '::group::durable-drain-traffic-50ms attempt %s\n' "$attempt"
+            if bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" durable-drain-traffic-50ms; then
+              printf 'RESULT durable-drain-traffic-50ms %s PASS\n' "$attempt"
+            else
+              printf 'RESULT durable-drain-traffic-50ms %s FAIL\n' "$attempt"
+              failed=1
+            fi
+            printf '::endgroup::\n'
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: drain-diagnostics-${{ matrix.input.name }}
+          path: build/cluster-diagnostics
+          if-no-files-found: ignore
