@@ -7,6 +7,7 @@
 #include "owner-writes.h"
 #include "bucket-terms.h"
 #include "cached-position.h"
+#include "upload-pruning.h"
 #include "support.h"
 #include "state/fresh-bucket.h"
 
@@ -52,6 +53,40 @@ struct ObservedListing {
   }
 };
 
+// Exercise the dormant DELETE branch only in the disposable native bucket.
+// The real pruning code performs the replacement and term checks.
+struct PruneSource final: UploadSource {
+  ShardOpenings& holder;
+  Disk& slot;
+  Database db;
+  std::function<kj::Promise<bool>(Term)> readLatest;
+
+  PruneSource(ShardOpenings& holder, Disk& slot, Database db,
+      std::function<kj::Promise<bool>(Term)> readLatest)
+      : holder(holder), slot(slot), db(std::move(db)), readLatest(std::move(readLatest)) {
+    cleanup.recordOnly = false;
+  }
+  bool cutAnswered(const Database& database, Term term) const override {
+    return database == db && holder.cutAnswered(database, term);
+  }
+  bool leaseValid(Term term) const override {
+    return slot.openAndLeased(term) && holder.owns(db, term);
+  }
+  kj::Promise<bool> latest(Term term) override { return readLatest(term); }
+  uint64_t monotonicMs() const override { KJ_UNREACHABLE; }
+  bool prefixInBucket(const Database&, Term, uint64_t) const override { KJ_UNREACHABLE; }
+  kj::Promise<void> ensureHint(AlarmHint) override { KJ_UNREACHABLE; }
+  void commits(const FileKey&, const std::function<void(const Commit&)>&) override { KJ_UNREACHABLE; }
+  std::optional<std::string> localLog(const FileKey&) override { KJ_UNREACHABLE; }
+  void cacheLog(const FileKey&, std::string) override { KJ_UNREACHABLE; }
+  void evictLog(const FileKey&) override { KJ_UNREACHABLE; }
+  uint64_t chainChecksum(const Database&, uint64_t) override { KJ_UNREACHABLE; }
+  uint32_t chainPageSize(const Database&, uint64_t) override { KJ_UNREACHABLE; }
+  void snapshot(const Database&, const Visit&) override { KJ_UNREACHABLE; }
+  void published(const FileKey&) override { KJ_UNREACHABLE; }
+  bool abandoned(const MultipartCandidate&) const override { KJ_UNREACHABLE; }
+};
+
 void run(uint32_t shardCount) {
   ObjectStoreConfig config;
   auto port = line();
@@ -73,7 +108,8 @@ void run(uint32_t shardCount) {
   bool drain = action == "partner-drain";
   bool broken = action == "broken";
   bool persist = action == "persist";
-  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain || broken || persist);
+  bool prune = action == "prune";
+  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain || broken || persist || prune);
   std::optional<probe::PartnerProcess> partner;
   if (paired) partner.emplace(expected, db, instance, epoch, orphan);
   auto io = kj::setupAsyncIo();
@@ -173,7 +209,30 @@ void run(uint32_t shardCount) {
     boundary.emit({"position-saved", name, listed->etag, 0, listed->size, point.through}).wait(wait);
   }
   local.save(point);
-  if (action != "open" && !persist) {
+  if (prune) {
+    // The selected snapshot covers one real small log. Feed only that log
+    // as the victim page, retaining the complete captured cut and cover.
+    File victim{File::SMALL_LOG, 1, 1, epoch};
+    File cover{File::SNAPSHOT, 1, 1, epoch};
+    const auto find = [&](File file) -> const ListedObject& {
+      auto found = std::ranges::find(directory.objects, key(FileKey{db, file}), &ListedObject::key);
+      KJ_REQUIRE(found != directory.objects.end(), "missing pruning witness");
+      return *found;
+    };
+    const auto& listed = find(cover);
+    CoverageState carry;
+    carry.cutChain = directory.plan.cutChain;
+    carry.snapshot = ListedFile{cover, listed.lastModifiedUnixMs, listed.pageDateUnixMs};
+    KJ_REQUIRE(directory.plan.snapshot == cover && point.through == 1);
+    auto adapter = makeUploadStore(objects, state::formatOnlyBody(expected.format));
+    PruneSource source(holder, local, db, latest);
+    bool paused = false, deleted = false;
+    pruneUploads({db, epoch, 0, *adapter, source, bucketReadRules(), paused, deleted}, {find(victim)}, carry).wait(wait);
+    auto reply = objects.get(key(FileKey{db, victim})).wait(wait);
+    KJ_REQUIRE(reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey");
+    boundary.emit({"covered-delete", key(FileKey{db, victim})}).wait(wait);
+  }
+  if (action != "open" && !persist && !prune) {
     auto record = terms.latest(shard).wait(wait);
     KJ_REQUIRE(record.has_value() && latest(epoch).wait(wait) && image.boundary());
     if (paired) {
@@ -226,6 +285,7 @@ void run(uint32_t shardCount) {
             if (failed.fulfiller->isWaiting()) failed.fulfiller->reject(error.clone());
             return kj::mv(error);
           });
+          const auto receivedAt = orphan && append ? probe::fixtureMonotonicNs() : 0;
           if (append) {
             if (reply.kind != TransferReply::CONFIRMED && failed.fulfiller->isWaiting()) {
               failed.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired append did not confirm"));
@@ -233,6 +293,12 @@ void run(uint32_t shardCount) {
             if (orphan) {
               KJ_REQUIRE(reply.kind == TransferReply::CONFIRMED && reply.through == orphaned->number && reply.current());
               auto id = job->target.registration.memberId;
+              {
+                std::ofstream stamp("owner.ack-ns");
+                stamp << receivedAt;
+                stamp.close();
+                KJ_REQUIRE(bool(stamp));
+              }
               // The parent reads the peer's independently reopened journal bytes at this receipt.
               co_await boundary.emit(probe::commitEvent("partner-flush", *orphaned, id));
               co_await boundary.emit(probe::commitEvent("partner-ack", *orphaned, id));

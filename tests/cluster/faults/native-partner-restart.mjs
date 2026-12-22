@@ -51,6 +51,11 @@ export async function checkPartnerRestart({ binary, keys, image, database, bucke
             : ['flush', 'partner-send'].includes(op) ? 'delivered.frames' : 'partner.frames';
           const actual = await readFile(join(ownerDirectory, file));
           assert.deepEqual(actual, frames, 'different WAL frames at ' + op);
+          if (op === 'partner-flush') {
+            const [flush, ack] = await Promise.all(['partner.flush-ns', 'owner.ack-ns']
+              .map(name => readFile(join(ownerDirectory, name), 'utf8').then(BigInt)));
+            assert.ok(flush > 0n && ack >= flush, 'partner reply preceded its reopened durable journal');
+          }
           assert.equal(record.size, 4096);
           assert.equal(record.bytes, actual.length);
           const stride = 24 + record.size;

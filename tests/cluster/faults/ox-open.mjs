@@ -51,12 +51,12 @@ async function runWorker(binary, barriers, {
 
 // A replacement process always gets a different attempt.
 export async function oxOpen(binary, barriers, options) {
-  const { node, requestId, database, attempt, instance, write = false, broken = false, persist = false } = options;
+  const { node, requestId, database, attempt, instance, write = false, broken = false, persist = false, prune = false } = options;
   const guarded = ['guarded', 'paired', 'orphan'].includes(write);
   assert.ok(write === true || write === false || guarded, 'unknown write mode');
-  assert.ok(Number(Boolean(broken)) + Number(Boolean(persist)) + Number(Boolean(write)) <= 1,
+  assert.ok([broken, persist, write, prune].filter(Boolean).length <= 1,
     'choose one first-open fixture');
-  const action = broken ? 'broken' : persist ? 'persist' : guarded ? write : write ? 'write' : 'open';
+  const action = broken ? 'broken' : persist ? 'persist' : prune ? 'prune' : guarded ? write : write ? 'write' : 'open';
   const work = { requestId, database };
   const parent = oxPosition(work);
   let served = false, answered = false, cut;
@@ -143,6 +143,9 @@ export async function oxOpen(binary, barriers, options) {
         value.through = BigInt(detail.through);
         value.etag = detail.etag;
         value.bytes = Number(detail.size);
+        break;
+      case 'covered-delete':
+        assert.ok(prune && answered && !served && detail.key, 'unexpected covered deletion');
         break;
       case 'admission-before':
       case 'admission-granted':

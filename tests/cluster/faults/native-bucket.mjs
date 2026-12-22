@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { buffer, text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { eventually } from '../cluster.mjs';
 import { parseListing } from '../storage/bucket-fill-client.mjs';
@@ -17,6 +18,7 @@ import { rustfsImage } from '../storage/topology.mjs';
 import { withBarriers } from './barriers.mjs';
 import { checkPartnerRestart } from './native-partner-restart.mjs';
 import { withObservedBucket } from './observed-bucket.mjs';
+import { checkDelete, ownerFiles, replayOwner } from './owner-history.mjs';
 import { oxFirstTerm, oxKeys, oxPosition, oxShardPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
 import { termName } from './ownership-chain.mjs';
@@ -118,6 +120,89 @@ try {
     assert.equal(retiredAtUnixMs, decision.unixMs);
     assert.equal(checkRetirement(warning, { ...record, unixMs: String(retiredAtUnixMs) }, decision), decision.nodeId);
     console.log('PASS native bucket retirement');
+  }
+
+  async function pruneCoveredRoot(options) {
+    const records = await oxTakeover(channel, keys, options);
+    const read = async key => {
+      const reply = await send(options.bucket, 'GET', {}, key);
+      assert.equal(reply.status, 200, 'missing ' + key);
+      return reply.bytes;
+    };
+    const { format, clusterId } = JSON.parse(await read('cluster/bucket'));
+    const next = records.find(({ parsed }) => parsed.kind === 'term' && parsed.term === '2');
+    const candidate = JSON.parse(await read(next.key));
+    const database = { namespaceId: next.parsed.namespaceId, objectId: '0000000000000002' + 'c'.repeat(48), number: 0 };
+    const owner = { ...candidate, shard: 2, term: 1, instance: 'prune-fixture', partners: [], confirmations: 0,
+      nonce: randomBytes(16).toString('hex') };
+    const term = termName({ ...database, shard: owner.shard }, owner.term);
+    assert.equal((await send(options.bucket, 'PUT', {}, term, JSON.stringify(owner))).status, 200);
+    const original = '0000000000000003' + 'b'.repeat(48);
+    const prefix = 'do/' + database.namespaceId + '/objects/' + database.objectId + '/00000000/';
+    const victim = prefix + 'log0-0000000000000001-0000000000000001-00000001.ltx';
+    const replacement = prefix + 'snapshot-0000000000000001-00000001.ltx';
+    const log = records.find(({ parsed }) => parsed.objectId === original && parsed.kind === 'small-log' &&
+      parsed.term === '1' && parsed.first === '1');
+    const cut = records.find(({ parsed }) => parsed.objectId === original && parsed.kind === 'cut' && parsed.term === '1');
+    const bytes = await read(log.key);
+    for (const [key, body] of [[victim, bytes], [replacement, bytes], [cut.key.replace(original, database.objectId), await read(cut.key)]]) {
+      assert.equal((await send(options.bucket, 'PUT', {}, key, body)).status, 200, 'seed ' + key);
+    }
+
+    // The zero-period retention test needs the store's listing clock to
+    // have passed the modification time even at whole-second precision.
+    await delay(1100, undefined, { signal: options.signal });
+    const list = async () => {
+      const names = (await options.list()).filter(key => key.startsWith(prefix));
+      const rows = await oxKeys(keys, names, { signal: options.signal });
+      return ownerFiles(await Promise.all(rows.map(async row => ({ ...row, bytes: await read(row.key) }))), database);
+    };
+    const files = await list();
+    const cover = files.find(file => file.key === replacement);
+    const history = replayOwner(files);
+    assert.equal(history.through, 1n);
+    assert.deepEqual(history.selected, [replacement]);
+    const head = await send(options.bucket, 'HEAD', {}, replacement);
+    assert.equal(head.status, 200);
+    const age = Date.parse(head.headers.date) - Date.parse(head.headers['last-modified']);
+    assert.ok(Number.isFinite(age) && age >= 0 && head.headers.etag);
+    cover.retained = age >= 0;
+    cover.validator = head.headers.etag;
+
+    const directory = await mkdtemp(join(tmpdir(), 'coworkerd-ox-covered-'));
+    try {
+      await withObservedBucket(port, wire => withBarriers('covered-delete', async barriers => {
+        const bucket = { port: wire.port, name: options.bucket, ...credential, format, clusterId };
+        const { shards } = JSON.parse(await read('namespaces/' + database.namespaceId));
+        await oxOpen(binary('coworkerd-data-ox-open'), barriers, { node: owner.nodeId, database,
+          requestId: 'covered-file', attempt: 1, instance: owner.instance, term: BigInt(owner.term),
+          directory, bucket, shards, prune: true });
+        const deletes = wire.requests.filter(row => row.method === 'DELETE');
+        assert.deepEqual(deletes.map(row => row.key), [victim], 'wrong deletion target');
+        const [removed] = deletes;
+        assert.ok([200, 204].includes(removed.status));
+        const lastTerm = wire.requests.filter(row => row.method === 'GET' && row.key === term &&
+          row.status === 200 && row.completed < removed.dispatch).at(-1);
+        assert.ok(lastTerm, 'missing last term check before delete');
+        const proof = wire.requests.filter(row => (row.key === replacement || row.prefix === replacement) &&
+          row.status === 200 && row.completed < lastTerm.dispatch);
+        assert.ok(proof.some(row => row.method === 'HEAD' && row.etag === cover.validator), 'missing replacement validator check');
+        const verified = Math.max(...proof.map(row => row.completed));
+        const end = wire.requests.find(row => row.method === 'GET' && row.key === term + '.end' && row.status === 404 &&
+          row.dispatch > lastTerm.completed && row.completed < removed.dispatch);
+        const observed = barriers.events.find(event => event.action === 'reach' && event.step.operation === 'covered-delete');
+        assert.equal(observed?.detail.key, victim);
+        checkDelete(files, { key: victim, replacement, validator: cover.validator, term: BigInt(owner.term), verified,
+          latest: { term: BigInt(owner.term), sequence: lastTerm.completed }, dispatch: removed.dispatch,
+          live: !!end && !!observed });
+      }, { signal: options.signal }));
+      assert.equal((await send(options.bucket, 'GET', {}, victim)).status, 404);
+      assert.deepEqual(await read(replacement), bytes);
+      assert.deepEqual(replayOwner(await list()).pages, history.pages);
+      assert.deepEqual(await readFile(join(directory, 'opened.sqlite')), Buffer.concat(history.pages));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   }
   async function reopenTakenRoots(options) {
     const pages = [];
@@ -343,6 +428,7 @@ try {
     ['first-term-revoke-pinned', options => revokeFirstTerm(options, 'namespace-pinned')],
     ['takeover-remote', remoteAndRetire],
     ['takeover-autonomous', options => oxTakeover(channel, keys, { ...options, autonomous: true })],
+    ['covered-prune', pruneCoveredRoot],
   ];
   const failures = [];
   for (const [scenario, run] of scenarios) {
