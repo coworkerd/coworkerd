@@ -84,8 +84,16 @@ private:
     auto state = source.publication();
     if (interval > kj::SECONDS &&
         writer.due(state.databaseBytes, state.released, state.lastWriteMs, Uploader::Trigger::COMPACTION_ONLY)) {
-      co_await timer.afterDelay(kj::SECONDS);
-      if (!stopped && !explicitDone && timer.now() < next) jobs.add(pass(Pass::COMPACTION_ONLY));
+      while (!stopped && timer.now() < next) {
+        co_await timer.atTime(std::min(next, timer.now() + kj::SECONDS));
+        if (stopped || timer.now() >= next) break;
+        if (explicitDone) continue;
+        waiting.reset();
+        jobs.add(pass(Pass::COMPACTION_ONLY));
+        // Let the ordinary tick upload even if the opening pass is still busy.
+        co_await idle().exclusiveJoin(timer.atTime(next));
+        if (maintaining || !writer.takeOpeningRetry()) break;
+      }
     }
     while (!stopped) {
       if (timer.now() < next) co_await timer.atTime(next);

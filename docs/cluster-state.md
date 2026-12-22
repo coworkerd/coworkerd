@@ -467,6 +467,11 @@ open. The next warnings come at 1,024, 2,048 and further powers of two until the
 count falls back to 512 or below. For example, `staging-slot-denied` means that a
 tenant or node staging limit deferred work. An unfinished pass reports `in-progress`.
 
+For each open database, `publication-snapshot-deferred` gives the `database`
+and a `reason` of `staging-slot-denied`, `database-closed` or `no-answer`.
+A timeout reports `no-answer` as `publication-snapshot-timeout` with the
+`stage` of the wait. Repeated passes suppress the same reason.
+
 Keep each node ID with exactly one data directory. Never start a second process with
 a copy of the directory, even after its registration expires. Follow the
 [handover rules](durable-data-format.md#63-after-the-owner-is-lost) before retiring a
@@ -527,16 +532,32 @@ It does not require a snapshot. See [facet deletion](durable-data-format.md#21-d
 | Owner upload | Every 30 seconds for changed databases | Create one or more small LTX logs. Split only between commits. A single encoded request is limited to 68 MiB |
 | Partner upload | Missing coverage notice for three partner intervals (90 seconds by default) | Publish records still owed to the bucket. The manual [`takeover-core`](../tests/cluster/faults/takeover-live.mjs) case checks partner publication during takeover |
 | Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs | Since [#964](https://github.com/coworkerd/coworkerd/pull/964), the owner can combine multiple logs even if it must defer a snapshot |
-| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Publish the confirmed image when the owner can pin it |
+| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size, or more than 128 small logs are selected for a database up to 256 MiB | Check the rule again at the pinned position and publish the confirmed image |
 
 **0.7.2** has neither multi-log merges nor live owner snapshots. A store outage
 can leave more than one interval of writes on disk. Readers check range requests
 against the listed validator.
 
-On the first compaction turn after open, a due snapshot takes priority up to
-and including 32 MiB. Above that size a due merge goes first. Each scheduled
-merge takes at most 512 inputs. Closing an owner stops the merge before the
-next input and discards the unfinished output.
+On the first compaction turn after open, a snapshot due by bytes takes
+priority through **32 MiB** and one due by count through **256 MiB**.
+Otherwise a due merge goes first. If the copy fails while staging the snapshot
+or streaming it directly to the store, the node gives a due merge priority
+once on the next open. The node remembers up to 256 such databases.
+If a staging slot or reader is unavailable, the owner retries about once a
+second until the turn runs, the regular interval arrives or the owner stops.
+
+Above 256 MiB the opening turn merges the first consecutive run of at least
+two eligible files of at most 4 MiB each. It skips larger files without
+fetching them and ends the run at the next larger file. The ordinary pass
+keeps its usual input limits.
+
+Each scheduled merge takes at most 512 inputs. On the opening turn, after
+five seconds of reads the owner publishes the verified prefix if it contains
+at least two inputs. If the first file exceeds 32 MiB encoded or in decoded
+pages, the owner skips it and starts the read budget at the next eligible
+input. The node remembers up to 256 such file names across reopens. The
+skipped files still count for replay. Closing an owner stops the merge
+before the next input and discards the unfinished output.
 
 **Owner cleanup is off by default.** Opening and publication still refresh
 the directory and replay plan. Tests that check cleanup records set

@@ -111,6 +111,7 @@ struct PublicationHooks {
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
   std::function<kj::Promise<void>(uint64_t)> reconcile = {};
   std::function<void(SmallLogWarning)> warnSmallLogs = {};
+  std::function<void()> snapshotSlotDenied = {};
 };
 
 // A current, verified owner has fenced earlier terms. In the same term
@@ -191,6 +192,9 @@ public:
   std::string_view stagingTenant() const override { return hooks.tenantId; }
   void warnSmallLogs(SmallLogWarning warning) override {
     if (hooks.warnSmallLogs) hooks.warnSmallLogs(warning);
+  }
+  void snapshotSlotDenied() override {
+    if (hooks.snapshotSlotDenied) std::exchange(hooks.snapshotSlotDenied, {})();
   }
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
