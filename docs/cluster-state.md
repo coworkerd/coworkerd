@@ -568,6 +568,9 @@ work or a busy connection can defer the checkpoint.
   the other nodes. Reads and non-growing transactions remain possible over the limit.
   Each node publishes its local bytes to `nodes/<id>/durable-usage` and reads the other
   members' reports every `durableObjects.usagePublishMs` (one hour by default).
+  Releasing a deleted namespace's charge also wakes this loop. The counter
+  `durableLog.storage.releasePublishes` counts successful publications triggered by
+  these wakeups. Several releases can share one publication.
   A report excludes reservations and bytes learned from other nodes. The tenant total
   can lag remote commits. Check `durableLog.storage` on the owner for its local bytes,
   estimated total, last applied quota and refusal count.

@@ -15714,6 +15714,11 @@ int run(Launch launch) {
   std::cout << "[server] {\"event\":\"configuration\",\"version\":\"" << jsonEscape(COWORKERD_VERSION) << "\",\"form\":\""
             << launch.form << "\",\"configFile\":\"" << jsonEscape(launch.configFile.string()) << "\",\"tokenSource\":\""
             << tokenSource << "\",\"configuration\":" << configuration << "}" << std::endl;
+  if (!serverConfig.ineffectiveDurableSettings.empty()) {
+    std::cout << "[server] {\"event\":\"warning\",\"subject\":\"durableObjects\","
+                 "\"reason\":\"These settings have no effect in this release: "
+              << jsonEscape(serverConfig.ineffectiveDurableSettings) << "\"}" << std::endl;
+  }
   // The V8 sandbox's mode and per-process limit on this machine (node/v8-sandbox.h), on a line of its own.
   if (!serverConfig.processPool.sandboxPlanJson.empty()) {
     std::cout << "[server] {\"event\":\"v8-sandbox\",\"plan\":" << serverConfig.processPool.sandboxPlanJson << "}" << std::endl;

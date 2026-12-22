@@ -198,6 +198,13 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   });
   port.dataControl->quotas = std::make_shared<WriterQuotas>(hooks.tenants);
   shards.dataControl = port.dataControl;
+  hooks.dispatch.onDeletion = [weak = shards.dataControl](const std::string& id) {
+    if (auto node = weak.lock()) {
+      node->port.shared.toLog->send([](DurableLogPort::LogSide& side, std::string id) {
+        side.namespaceDeleted(std::move(id));
+      }, id);
+    }
+  };
 }
 
 }  // namespace coworkerd::data

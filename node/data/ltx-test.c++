@@ -520,12 +520,15 @@ void streaming() {
     state ^= state << 5;
     byte = static_cast<char>(state);
   }
-  Header h{3, 0, 65536, 4, 1, UINT64_MAX, 0, -123};
+  // One incompressible page repeated in independent blocks gives a
+  // sequential file just over 64 MiB without a second copy of the image.
+  Header h{3, 0, 65536, 1024, 1, UINT64_MAX, 0, -123};
   uint64_t post = FLAG;
-  for (uint32_t n = 1; n <= 4; ++n) post = replacePage(post, 0, pageChecksum(n, page));
+  for (uint32_t n = 1; n <= h.pageCount; ++n) post = replacePage(post, 0, pageChecksum(n, page));
   std::string file;
+  file.reserve(66000 * h.pageCount);
   write(h, post, [&](const Page& send) {
-    for (uint32_t n = 1; n <= 4; ++n) {
+    for (uint32_t n = 1; n <= h.pageCount; ++n) {
       size_t before = file.size();
       send(n, page);
       check(file.size() > before);
@@ -534,17 +537,23 @@ void streaming() {
     check(part.size() <= 66000);
     file += part;
   });
+  check(file.size() >= (64u << 20));
   uint64_t consumed = 0;
+  size_t requests = 0;
   uint32_t count = 0;
   auto result = read(file.size(), [&](uint64_t at, uint64_t length) {
-    check(at == consumed && length <= 65536);
+    check(at == consumed && length && length <= (8u << 20) && length <= file.size() - at);
+    if (!at) check(length == 65536);
+    ++requests;
     consumed += length;
     return file.substr(at, length);
   }, [&](uint32_t n, auto bytes) {
     check(n == ++count && bytes == page);
     if (n == 1) check(consumed < file.size());
   });
-  check(count == 4 && result.header.timestampMs == -123 && result.header.last == UINT64_MAX);
+  std::cout << file.size() << " bytes in " << requests << " sequential ranges\n";
+  check(consumed == file.size() && requests <= 15);
+  check(count == h.pageCount && result.header.timestampMs == -123 && result.header.last == UINT64_MAX);
 
   // Make the index alone larger than a range. Only one input page is live.
   h = {3, 0, 512, 14000, 2, 2, FLAG, 0};

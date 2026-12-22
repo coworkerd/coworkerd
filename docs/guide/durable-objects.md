@@ -229,7 +229,7 @@ appears late, check whether the shard is waiting for takeover before retrying wo
 | Resident objects | 4,096 resident object trees per durable process by default. `durableObjects.residentObjects: 0` removes the configured process-wide count limit |
 | Object bytes | 10 GiB (10,737,418,240 bytes), configurable with `durableObjects.objectBytes`. Includes the root, live facets (even when closed) and reserved growth |
 | Tenant namespaces | 16 by default (`durableObjectNamespaces`), counting DO class namespaces, D1 databases and deleting namespaces |
-| Tenant bytes | 10 GiB by default (`durableObjectBytes`), using lagging per-node summaries; deleted namespaces and databases can still count ([#953](https://github.com/coworkerd/coworkerd/issues/953)) |
+| Tenant bytes | 10 GiB by default (`durableObjectBytes`). Remote usage estimates can lag. After a node settles a deleted namespace and publishes the lower total, a peer can take one of its own `usagePublishMs` intervals to read it |
 | Logs | 256 KiB per event before truncation; the tenant's line rate, line size and buffer limits also apply |
 
 A threaded durable process starts home threads as placements need them. Each home owns
