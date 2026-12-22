@@ -973,7 +973,10 @@ void testConfirmedAlarm(kj::WaitScope& wait) {
   for (auto h: {old, later}) store.createOnce(h).wait(wait);
   std::vector<std::string> names;
   HintCleanup cleanup;
-  cleanup.record = [&](const std::string& name) { names.push_back(name); };
+  std::vector<std::string> ensure;
+  cleanup.record = [&](HintCleanup::Action action, const std::string& name) {
+    (action == HintCleanup::Action::ENSURE ? ensure : names).push_back(name);
+  };
   auto reconcile = [&] {
     reconcileHints(store, source, SHARD_A, {NS_A, OBJ_1}, 2, *alarm.candidate(7),
         SHARD_COUNT, cleanup).wait(wait);
@@ -986,6 +989,19 @@ void testConfirmedAlarm(kj::WaitScope& wait) {
   KJ_REQUIRE(names.size() == 1 && names.front() == key(old) && store.totalRemoveCalls == 0);
   alarm.reconciled();
   KJ_REQUIRE(!alarm.candidate(7));
+
+  // Reopen with a pending alarm and no exact hint in the new term.
+  source.ownedTerm = 3;
+  source.dbs[OBJ_1] = AuthoritativeDb::synced(8, 9000);
+  store.setLatest(SHARD_A, 3);
+  const AlarmHint replacement{SHARD_A, OBJ_1, 3, 8, 9000};
+  store.objects.erase(key(old));
+  names.clear();
+  reconcileHints(store, source, SHARD_A, {NS_A, OBJ_1}, 3, {8, 9000}, SHARD_COUNT, cleanup).wait(wait);
+  KJ_REQUIRE(ensure.size() == 1 && ensure.front() == key(replacement));
+  KJ_REQUIRE(names.size() == 1 && names.front() == key(later));
+  KJ_REQUIRE(store.objects.contains(key(later)) && !store.objects.contains(key(replacement)) &&
+      store.totalRemoveCalls == 0 && store.totalCreateCalls == 2);
 
   // A delayed cancellation with a newer setter outstanding is ambiguous.
   alarm.committed(8, 9000);

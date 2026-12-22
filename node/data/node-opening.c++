@@ -247,6 +247,7 @@ struct OpenedShard {
   std::weak_ptr<NodePartners> partners;
   std::shared_ptr<RestoreGrant> restore;
   std::shared_ptr<RestoreDestination> destination;
+  std::set<std::string> locatorReports;  // in progress or reported in this term
   bool draining = false;
   std::optional<uint64_t> returningFrom;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
@@ -644,6 +645,11 @@ uint64_t NodeControl::heldTerm(const Shard& shard) const {
   return held.term;
 }
 
+bool NodeControl::reportingLocator(const Shard& shard, uint64_t term, const std::string& name) const {
+  auto it = openings.find({shard.namespaceId, shard.number});
+  return it != openings.end() && it->second->term == term && it->second->locatorReports.contains(name);
+}
+
 std::set<std::string> NodeControl::missingPeers(const Member& local, const MemberTable& view) const {
   if (openings.empty() || !peers.ready(local)) return {};
   std::set<std::string> partners;
@@ -993,6 +999,7 @@ kj::Promise<Takeover> NodePartners::change() {
     held->returningFrom.reset();
     held->winner = std::move(next);
     held->term = term;
+    held->locatorReports.clear();
     held->proof = grant->node->revocations->hold(original.shard, term);
     held->draining = false;
     held->partners.reset();
@@ -1056,6 +1063,18 @@ kj::Promise<void> NodeGrant::retireLocator(Term term, std::optional<AlarmLocator
   }
   if (!current() || old->shard != shard || old->shardEpoch >= term) co_return;
 
+  // OPEN and discovery can overlap. Reserve before the first proof
+  // read and allow a retry after cancellation, failure or inconclusive proof.
+  auto name = key(*old);
+  bool reported = !recordOnly;
+  if (recordOnly && !held->locatorReports.insert(name).second) co_return;
+  KJ_DEFER(if (!reported && held->term == term) held->locatorReports.erase(name));
+  if (recordOnly) {
+    recordOnly = [&, report = std::move(recordOnly)](const std::string& candidate) {
+      report(candidate);
+      reported = true;
+    };
+  }
   HintAuthority authority(held->winner, node->revocations, current, {});
   auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
       state::formatOnlyBody(node->peers.bucket().format), current, record.shards);

@@ -274,7 +274,8 @@ kj::Promise<void> wakeDue(HintStore&, AlarmSource&, Shard, Term, uint64_t nowUni
 using RecordRemoval = std::function<void(const std::string&)>;
 struct HintCleanup {
   std::function<kj::Promise<bool>()> latest;
-  RecordRemoval record;
+  enum class Action { ENSURE, REMOVE };
+  std::function<void(Action, const std::string&)> record;
 };
 
 // Only after the cut for database zero is answered, and only when no local

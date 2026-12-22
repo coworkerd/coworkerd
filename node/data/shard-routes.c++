@@ -463,7 +463,7 @@ private:
   }
 
   data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {
-    if (!data::testRecordAlarmCleanup()) return {};
+    if (data::testDeleteAlarmCandidates()) return {};
     return [this, shard, epoch](const std::string& name) {
       service.log("alarm-would-remove", shard.namespaceId, shard.number,
           "\"key\":" + json::quote(name) + ",\"term\":" + std::to_string(epoch));
@@ -476,13 +476,22 @@ private:
       co_await grant->scanAlarmHints(epoch);
     // Include partner changes within one live membership epoch, which
     // the lost-owner sweep deliberately skips.
-    if (epoch > 1 && current({shard.namespaceId, shard.number}) == epoch)
-      co_await grant->retireLocator(epoch, {}, recordLocator(shard, epoch));
+    if (epoch > 1 && current({shard.namespaceId, shard.number}) == epoch) {
+      try {
+        co_await grant->retireLocator(epoch, {}, recordLocator(shard, epoch));
+      } catch (kj::Exception& error) {
+        // A failed predecessor check must not restart the whole hint scan.
+        service.taskFailed(kj::mv(error));
+      }
+    }
   }
 
   kj::Promise<void> follow(data::AlarmLocator clue, data::Member self, data::LocatorStore& locators) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
+    if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
+      if (control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return;
+    }
     auto grant = co_await service.dataGrant(clue.shard);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
       co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));

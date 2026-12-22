@@ -1357,6 +1357,8 @@ VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uin
 }
 
 void testSettings() {
+  KJ_REQUIRE(!testDeleteAlarmCandidates(nullptr) && testDeleteAlarmCandidates("1"));
+  for (auto raw: {"0", "", "true", "01", "1 ", "2"}) KJ_REQUIRE(!testDeleteAlarmCandidates(raw));
   KJ_REQUIRE(!testUploadTipOnly(nullptr) && !testUploadTipOnly("0") && testUploadTipOnly("1"));
   for (auto raw: {"", "true", "01", "1 ", "2"}) reject([&] { testUploadTipOnly(raw); });
   KJ_REQUIRE(!testUploadPolicy(nullptr));

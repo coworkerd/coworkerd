@@ -7,10 +7,11 @@
 
 namespace coworkerd::data {
 
-// The isolated alarm fixture can audit the production decisions while
-// retaining every hint and locator. Never enable deletion via a test flag.
-inline bool testRecordAlarmCleanup() {
-  return std::getenv("COWORKERD_ALARM_RECORD_ONLY_FOR_TEST") != nullptr;
+// Production only reports alarm cleanup. Only the isolated removal
+// fixture opts into bucket mutations. Fail closed for any other value.
+inline bool testDeleteAlarmCandidates(
+    const char* raw = std::getenv("COWORKERD_ALARM_CLEANUP_DELETE_FOR_TEST")) {
+  return raw && std::string_view(raw) == "1";
 }
 
 inline bool testUploadTipOnly(const char* raw = std::getenv("COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST")) {

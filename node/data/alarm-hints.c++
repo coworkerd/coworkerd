@@ -381,13 +381,14 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
       // Step 1: Ensure the exact hint at (term, state.commit, dueUnixMs) exists
       // in the bucket BEFORE deleting any obsolete hint on this page or later pages.
       if (exactHint && !exactEnsured && !exactSeen) {
-        // Observation alone cannot establish a missing replacement.
-        if (cleanup.record) co_return true;
         if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
           co_return false;
         }
         if (!source.cutAnswered(object, term)) co_return true;
-        co_await store.createOnce(*exactHint);
+        // An exact name on a later page still needs the same idempotent
+        // create attempt before removing anything on this page.
+        if (cleanup.record) cleanup.record(HintCleanup::Action::ENSURE, key(*exactHint));
+        else co_await store.createOnce(*exactHint);
         exactEnsured = true;
         if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
           co_return false;
@@ -422,7 +423,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
           co_return false;
         }
         if (!source.cutAnswered(object, term)) co_return true;
-        if (cleanup.record) cleanup.record(key(candidate));
+        if (cleanup.record) cleanup.record(HintCleanup::Action::REMOVE, key(candidate));
         else co_await store.remove(candidate);
       }
     }
@@ -432,12 +433,13 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
   }
 
   // If no obsolete hints existed to delete, still ensure exactHint if absent.
-  if (!cleanup.record && exactHint && !exactEnsured && !exactSeen) {
+  if (exactHint && !exactEnsured && !exactSeen) {
     if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
       co_return false;
     }
     if (!source.cutAnswered(object, term)) co_return true;
-    co_await store.createOnce(*exactHint);
+    if (cleanup.record) cleanup.record(HintCleanup::Action::ENSURE, key(*exactHint));
+    else co_await store.createOnce(*exactHint);
   }
 
   co_return true;

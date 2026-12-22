@@ -479,9 +479,10 @@ struct WriterHost::Writer final: OwnerIO {
       KJ_REQUIRE(co_await latest(first.term()), "lost owner during hint reconciliation");
       co_return true;
     };
-    if (testRecordAlarmCleanup()) {
-      cleanup.record = [&](const std::string& name) {
-        host.log.log("alarm-would-remove", "\"key\":" + json::quote(name) +
+    if (!testDeleteAlarmCandidates()) {
+      cleanup.record = [&](HintCleanup::Action action, const std::string& name) {
+        auto event = action == HintCleanup::Action::ENSURE ? "alarm-would-ensure" : "alarm-would-remove";
+        host.log.log(event, "\"key\":" + json::quote(name) +
             ",\"through\":" + std::to_string(uploaded) + ",\"term\":" + std::to_string(first.term()));
       };
     }
