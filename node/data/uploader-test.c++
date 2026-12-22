@@ -1032,7 +1032,8 @@ void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
     // Exercise the size decision at the first byte above the opening
     // snapshot preference. The fixture still verifies the small bodies.
     constexpr uint64_t bytes = 32 * MiB + 1;
-    if (!listing.empty()) listing.back().size = bytes;
+    // Trigger the byte rule without making a merge input exceed 32 MiB.
+    if (!listing.empty()) listing.back().size = listing.size() == 1 ? bytes : 32 * MiB;
     Uploader writer(db, term, p, f.store, source, f.codec, f.rules, f.sums);
     writer.firstOpen(listing, plan);
     source.cache.clear();

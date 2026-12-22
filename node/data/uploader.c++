@@ -759,20 +759,23 @@ struct Uploader::State {
   // Allow a final small log to cross the default 32 MiB byte trigger.
   static constexpr uint64_t MAX_MERGE_INPUT = 64ull << 20;
   uint64_t mergeAfter = 0;
-  void skipOversized(const File& file, const char* limit) {
-    mergeAfter = file.end;
-    // Reopening a busy database reconstructs mergeAfter. Bound the
-    // process-wide log history independently of the number of owners.
+  // The warning history is also a bounded hint across reopens. Only a
+  // matching immutable key can skip a read. Never change the replay plan.
+  bool skipOversized(const File& file, const char* limit) {
     static std::mutex lock;
-    static std::array<std::string, 256> recent;
+    static std::array<std::pair<std::string, uint64_t>, 256> recent;
     static unsigned cursor = 0;
-    auto name = key(FileKey{db, file});
+    auto entry = std::pair{key(FileKey{db, file}), files.at(fileName(file)).size};
     {
       std::lock_guard guard(lock);
-      if (std::find(recent.begin(), recent.end(), name) != recent.end()) return;
-      recent[cursor++ % recent.size()] = name;
+      bool known = std::find(recent.begin(), recent.end(), entry) != recent.end();
+      if (!known && !limit) return false;
+      mergeAfter = file.end;
+      if (known) return true;
+      recent[cursor++ % recent.size()] = entry;
     }
-    KJ_LOG(WARNING, "skipping oversized merge input", name.c_str(), file.start, file.end, limit);
+    KJ_LOG(WARNING, "skipping oversized merge input", entry.first.c_str(), file.start, file.end, limit);
+    return true;
   }
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
@@ -1329,8 +1332,10 @@ struct Uploader::State {
     });
   }
 
-  kj::Promise<uint64_t> merge(File target, const std::vector<File>& inputs, std::shared_ptr<Staged> output,
-      std::shared_ptr<StagingPermit> permit, bool scheduled, bool opening) {
+  // An absent end skips an oversized first file. Zero ends the turn
+  // without publishing. A positive end covers only verified inputs.
+  kj::Promise<std::optional<uint64_t>> merge(File target, const std::vector<File>& inputs,
+      std::shared_ptr<Staged> output, std::shared_ptr<StagingPermit> permit, bool scheduled, bool opening) {
     auto state = std::make_shared<Merge>();
     if (scheduled) state->remaining = MAX_MERGE_PAGES_BYTES;
     auto& log = state->log;
@@ -1358,7 +1363,7 @@ struct Uploader::State {
         last.reason = "decoded-page-limit";
         if (!log.header.first) {
           skipOversized(file, "decoded pages");
-          co_return 0;
+          co_return std::nullopt;
         }
         // The crossing file is still eligible for the next window.
         // Copying a single file would not shorten the selected chain.
@@ -1398,7 +1403,7 @@ struct Uploader::State {
   }
 
   enum class SnapshotEnd { EXACT, AT_LEAST };
-  enum class Compaction { PUBLISHED, DEFERRED, NO_PIN };
+  enum class Compaction { PUBLISHED, DEFERRED, NO_PIN, SKIPPED };
   kj::Promise<Compaction> compact(FileKey, std::vector<File>, SnapshotEnd, bool compactOnly = false);
 
   // Keep every snapshot boundary. Merges are relevant only to the small
@@ -1940,12 +1945,13 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
     checkWrite();
   } else {
     auto end = co_await merge(file.file, inputs, output, permit, mode == SnapshotEnd::AT_LEAST, compactOnly);
-    if (!end) {
+    if (!end) co_return Compaction::SKIPPED;
+    if (!*end) {
       if (source.maintenanceStopped) last.reason = "stopped";
       co_return Compaction::DEFERRED;
     }
-    file.file.end = end;
-    while (inputs.back().end > end) inputs.pop_back();
+    file.file.end = *end;
+    while (inputs.back().end > *end) inputs.pop_back();
   }
   co_await ensureTailHints(file.file.end);
   if (file.file.kind == File::MERGED_LOG && mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
@@ -2056,39 +2062,49 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     st = sample();
     action = next();
   }
-  if (action == UploadAction::MERGE) {
+  unsigned available = 512;
+  while (action == UploadAction::MERGE && available > 1) {
     // Start at the oldest eligible input so that repeated byte-limited
     // passes never strand a small-log prefix behind a newer merge.
     auto first = s.plan.logs.end() - (st.smallCount + st.mergedCount);
     auto count = mergeCount(s.policy, compactOnly);
     bool smallOnly = (st.dirty || st.idleMs < s.policy.idleMs) && st.smallCount &&
         (st.mergedCount < 2 || (st.mergedCount < count && st.mergedBytes < s.policy.mergeBytes));
-    if (smallOnly) {
-      first = std::find_if(first, s.plan.logs.end(), [](const File& f) { return f.kind == File::SMALL_LOG; });
+    auto sizeOf = [&](const File& f) { return s.files.at(fileName(f)).size; };
+    bool skipped = false;
+    for (; first != s.plan.logs.end(); ++first) {
+      if (smallOnly && first->kind != File::SMALL_LOG) continue;
+      if (!s.skipOversized(*first, sizeOf(*first) > State::MAX_MERGE_PAGES_BYTES ? "encoded bytes" : nullptr))
+        break;
+      skipped = true;
+      s.last = {"merge", "oversized-input"};
     }
+    if (first == s.plan.logs.end()) co_return;
     auto last = first;
     auto remaining = State::MAX_MERGE_INPUT;
     // Tiny logs can fit thousands of remote reads under the byte cap.
-    for (; last != s.plan.logs.end() && last - first < 512; ++last) {
+    for (; last != s.plan.logs.end() && last - first < available; ++last) {
       if (smallOnly && last->kind != File::SMALL_LOG) break;
-      auto size = s.files.at(fileName(*last)).size;
-      if (size > remaining) break;
+      auto size = sizeOf(*last);
+      if (size > State::MAX_MERGE_PAGES_BYTES || size > remaining) break;
       remaining -= size;
     }
-    if (first == last) {
-      s.last = {"merge", "encoded-byte-limit"};
-      s.skipOversized(*first, "encoded bytes");
-      co_return;
-    }
+    if (skipped && std::next(first) == last) co_return;
     if (std::next(first) == last && (first->kind == File::MERGED_LOG ||
-        (last != s.plan.logs.end() && s.files.at(fileName(*last)).size > remaining))) {
+        (last != s.plan.logs.end() && sizeOf(*last) > std::min(remaining, State::MAX_MERGE_PAGES_BYTES)))) {
       s.mergeAfter = first->end;
       s.last = {"merge", "single-input"};
       co_return;
     }
     std::vector<File> inputs(first, last);
     FileKey target{s.db, {File::MERGED_LOG, inputs.front().start, inputs.back().end, s.term}};
-    co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST, compactOnly);
+    auto result = co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST, compactOnly);
+    if (result != State::Compaction::SKIPPED || s.source.maintenanceStopped || s.paused || s.deleted) co_return;
+    // Decoding the first input exhausted the page budget. A concurrent
+    // PUT may have changed the suffix. Start its own five seconds there.
+    --available;
+    st = sample();
+    action = next();
   }
 }
 

@@ -544,8 +544,11 @@ slot or snapshot reader is unavailable, the owner retries about once a
 second until the turn runs, the regular interval arrives or the owner stops.
 Each scheduled merge takes at most 512 inputs. On the opening turn, after
 five seconds of reads the owner publishes the verified prefix if it contains
-at least two inputs. Closing an owner stops the merge before the next input
-and discards the unfinished output.
+at least two inputs. If the first file exceeds 32 MiB encoded or in decoded
+pages, the owner skips it and starts the read budget at the next eligible
+input. The node remembers up to 256 such file names across reopens. The
+skipped files still count for replay. Closing an owner stops the merge
+before the next input and discards the unfinished output.
 
 **Owner cleanup is off by default.** Opening and publication still refresh
 the directory and replay plan. Tests that check cleanup records set
