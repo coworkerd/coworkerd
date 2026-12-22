@@ -249,6 +249,7 @@ try {
       response,
       writes: attempted.filter(({ parsed }) => parsed?.term !== String(previous.term)),
     });
+    console.log('PASS native bucket waiting');
     const { instance } = candidate;
     const { shards } = await readRecord('namespaces/' + next.parsed.namespaceId);
     const confirmed = [];
@@ -313,7 +314,10 @@ try {
           const saved = events.find(event => event.action === 'reach' && event.step.operation === 'position-saved');
           assert.equal(saved?.detail.through, 2n, 'the persisted position must include the old term');
           const endpoint = files.get(saved.detail.key);
-          assert.equal(saved.detail.etag, endpoint.etag);
+          assert.ok(endpoint, 'persisted endpoint was not an independently listed file');
+          // The retained LIST validator may be unquoted; HTTP HEAD quotes it.
+          const tag = saved.detail.etag;
+          assert.ok(tag === endpoint.etag || `"${tag}"` === endpoint.etag, 'changed persisted validator');
           assert.equal(saved.detail.bytes, endpoint.bytes);
           checkPersistedReads(events.filter(event => event.sequence <= saved.sequence), owner,
             open.position, [...files.values()], 0n);
@@ -331,6 +335,7 @@ try {
         await rm(directory, { recursive: true, force: true });
       }
     }
+    console.log('PASS native bucket recovery and persisted reads');
     const hints = records.filter(({ parsed }) => parsed.kind === 'hint').map(({ parsed }) => ({
       object: parsed.objectId, term: Number(parsed.term), commit: Number(parsed.commit), due: Number(parsed.dueUnixMs),
     }));
@@ -344,6 +349,7 @@ try {
       asked, answers: [{ node, databases: pages.flatMap(page => page.databases) }],
       confirmed, bucket: recovered, hints,
     });
+    console.log('PASS native bucket finish pages and opening');
     assert.deepEqual(await options.list(), originalKeys, 'cold opens changed the bucket listing');
 
     // Put the verified predecessor in a fresh shard. The paired native

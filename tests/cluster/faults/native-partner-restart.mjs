@@ -71,6 +71,7 @@ export async function checkPartnerRestart({ binary, keys, image, database, bucke
       assert.equal(served.detail.through, 2n);
       checkCommits({ term: BigInt(owner.term), partners: owner.partners, required: owner.confirmations,
         start: served.detail.through + 1n }, commits);
+      console.log('PASS native bucket owner commit ordering');
       const flushed = barriers.events.filter(event => event.action === 'reach' && event.step.operation === 'commit');
       const confirmed = barriers.events.filter(event => event.action === 'reach' && event.step.operation === 'confirmed');
       assert.equal(flushed.length, 1);
