@@ -1,73 +1,12 @@
 #include "owner-restart.h"
 #include "owner-handover.h"
-#include "owner-registration.h"
+#include "retained-put.h"
 #include "replay-job.h"
 #include "../durable-log-port.h"
 
 #include <map>
 
 namespace coworkerd::data {
-namespace {
-
-// The encoder can suspend between reading a record and dispatching a
-// conditional PUT. Authorize that PUT after encoding and the hint, at
-// the only write boundary this old-term adapter exposes.
-class RetainedPut final: public UploadStore {
-public:
-  RetainedPut(UploadStore& store, ObjectStore& objects, const RetainedPublisher& publisher,
-      const Handover::Stream& target, std::function<bool()> live)
-      : store(store), objects(objects), publisher(publisher), target(target), live(std::move(live)) {}
-
-  kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
-    check(file);
-    if (file.database.number) {
-      auto mark = key(FacetKey{file.database, true});
-      KJ_REQUIRE(!(co_await facetMarkerPresent(objects, std::move(mark))), "facet was deleted");
-    }
-    CreateResult result;
-    co_await publisher.send([&]() -> kj::Promise<void> {
-      KJ_REQUIRE(live());
-      result = co_await store.createSmallLog(file, std::move(bytes));
-    });
-    if (result.created && publisher.afterPut) co_await publisher.afterPut(file);
-    co_return result;
-  }
-  kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
-    check(file);
-    return store.probe(std::move(file));
-  }
-
-  kj::Promise<ObjectListingPage> list(Database, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<ListedObject>> replacement(FileKey) override { KJ_UNREACHABLE; }
-  kj::Promise<std::string> range(FileKey, uint64_t, uint64_t, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::string> begin(FileKey) override { KJ_UNREACHABLE; }
-  kj::Promise<std::string> part(FileKey, std::string, uint32_t, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<void> complete(FileKey, std::string, std::vector<std::string> etags) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> abort(FileKey, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<MultipartCandidates> multipart(Database, std::string,
-      std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<void> remove(FileKey) override { KJ_UNREACHABLE; }
-  kj::Promise<CreateResult> markFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> facetIntentPresent(FacetIntentKey) override { KJ_UNREACHABLE; }
-  kj::Promise<void> removeFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
-  kj::Promise<CreateResult> markFacetDeleted(FacetKey) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> facetDeleted(FacetKey) override { KJ_UNREACHABLE; }
-  kj::Promise<void> removeFacetObject(Database, std::string) override { KJ_UNREACHABLE; }
-
-private:
-  void check(const FileKey& file) const {
-    KJ_REQUIRE(live() && file.database == target.database && file.file.term == target.term &&
-        file.file.kind == File::SMALL_LOG && file.file.start && file.file.start <= file.file.end &&
-        file.file.end <= target.through, "outside retained database");
-  }
-  UploadStore& store;
-  ObjectStore& objects;
-  const RetainedPublisher& publisher;
-  const Handover::Stream& target;
-  std::function<bool()> live;
-};
-
-}  // namespace
 
 kj::Promise<void> RetainedPublisher::publishDatabase(Handover::Stream stream,
     const OwnerInventory::Retained& retained, bool onlyTerm) {
@@ -104,26 +43,10 @@ kj::Promise<void> RetainedPublisher::publishDatabase(Handover::Stream stream,
       return hints->createOnce(value);
     });
   };
-  auto verifyFacet = [&](const Database& facet, const ReadPlan& plan) -> kj::Promise<void> {
-    KJ_REQUIRE(live() && facet == db && db.number && (plan.snapshot || !plan.cutChain.empty()));
-    auto boundary = plan.cutChain.empty() ? plan.snapshot->term : plan.cutChain.front().term;
-    if (plan.snapshot) boundary = std::max(boundary, plan.snapshot->term);
-    KJ_REQUIRE(boundary <= term);
-    auto check = [&] { KJ_REQUIRE(live()); };
-    KJ_REQUIRE(!(co_await pendingFacetRequest(grant.objects, db, boundary, check)), "unresolved facet request");
-
-    // The journal identifies the immutable number. Resolve its parent
-    // and name without creating an entry or accepting a replacement.
-    auto& bucket = grant.node->peers.bucket();
-    auto response = co_await grant.objects.get(key(FacetKey{db, false}));
-    KJ_REQUIRE(live() && response.status == 200, "missing retained facet registration");
-    auto name = decodeFacet(response.bytes, bucket.format);
-    KJ_REQUIRE(name.has_value() && name->parent < db.number, "invalid retained facet registration");
-    FacetRegistry<ObjectStore> registry(grant.objects, db.object, bucket, live);
-    auto found = co_await registry.resolve(*name, FacetAccess::LOOKUP);
-    KJ_REQUIRE(live() && found == db, "changed retained facet binding");
+  RetainedPut put(*uploads, grant.objects, stream, live, send, afterPut);
+  auto verifyFacet = [&](const Database& facet, const ReadPlan& plan) {
+    return put.verifyFacet(facet, plan, grant.node->peers.bucket().format);
   };
-  RetainedPut put(*uploads, grant.objects, *this, stream, live);
   RetainedOwner recovery{*budget, put, policy, local, capture, hint, live, verifyFacet};
   co_await recovery.recover(stream, retained, frozen);
   if (onlyTerm) grant.node->pendingSizes.erase(databasePrefix(db));
