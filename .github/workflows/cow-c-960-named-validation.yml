@@ -1,0 +1,64 @@
+name: Cow-c 960 bucket assertion controls
+on:
+  push:
+    branches: [codex/960-named-validation]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  mutation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [cold-facets, combined-preview]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --prefix cli --registry=https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}
+          run-id: '50909734505'
+          github-token: ${{ github.token }}
+      - name: Require the live assertion to reject the changed evidence
+        env:
+          CASE_NAME: ${{ matrix.name }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          mkdir -p build "$RUNNER_TEMP/cowc960"
+          export TMPDIR="$RUNNER_TEMP/cowc960"
+          tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
+          sed -i 's/this.project = `coworkerd-test-/this.project = `cowc960-/' tests/cluster/cluster.mjs
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          name = os.environ['CASE_NAME']
+          if name == 'cold-facets':
+              path, normal, changed = ('ox-facets.mjs', "this.ctx.facets.delete('left');",
+                                       "// mutation: leave the original left facet in place")
+          else:
+              path, normal, changed = ('combined-preview.case.mjs', 'results.push({ rows, preview });',
+                                       'results.push({ rows: results[0]?.rows ?? rows, preview });')
+          path = Path('tests/cluster/faults') / path
+          source = path.read_text()
+          assert source.count(normal) == 1
+          path.write_text(source.replace(normal, changed))
+          PY
+          if bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" "$CASE_NAME" > build/mutation.log 2>&1; then
+            cat build/mutation.log
+            exit 1
+          fi
+          cat build/mutation.log
+          grep -Fx "FAIL $CASE_NAME" build/mutation.log
+          case "$CASE_NAME" in
+            cold-facets) grep -E 'AssertionError.+facets/00000001\.deleted' build/mutation.log ;;
+            combined-preview) grep -F 'at checkIsolation' build/mutation.log ;;
+          esac
