@@ -142,12 +142,15 @@ public:
         uint64_t next = 0;
         size_t used = 0, output = 0;
         result = ltx::codec().read(size, [&](uint64_t at, uint64_t n) {
-          KJ_REQUIRE(at == next && n <= WINDOW, "nonsequential restore input");
+          KJ_REQUIRE(at == next, "nonsequential restore input");
           if (used == input.size()) {
             input.clear();
             pause();
             used = output = 0;
           }
+          // The codec may read ahead farther than one restore window.
+          // Return a short range without fetching or retaining another.
+          KJ_REQUIRE(input.size() <= WINDOW && used < input.size(), "invalid restore input window");
           auto bytes = input.substr(used, n);
           used += bytes.size();
           next += bytes.size();
