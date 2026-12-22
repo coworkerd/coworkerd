@@ -3,6 +3,8 @@
 #include "../desired-state.h"
 #include "http-ingress.h"
 
+#include <iostream>
+
 namespace coworkerd::catalog {
 
 // The object-store node has no global deployment snapshot. ServerCore and
@@ -28,9 +30,10 @@ public:
     starting = true;
     // Default is the only eager tenant. Use the same clock for every
     // deadline, miss window and recheck, including the first load.
-    auto opened = co_await timer.timeoutAfter(settings.startupTimeoutMs * kj::MILLISECONDS,
-        Live::open(node, state::ManifestLimits{}.encodedBytes, limits, defaultHost,
-            revoked, cache, ledger, std::move(updates), std::move(quotas), timer));
+    CatalogStartup progress{timer.now()};
+    auto opened = co_await Live::open(node, state::ManifestLimits{}.encodedBytes, limits, defaultHost,
+        revoked, cache, ledger, std::move(updates), std::move(quotas), timer, &progress)
+        .exclusiveJoin(watchStartup(progress));
     node.checked();
     live = kj::mv(opened);
   }
@@ -115,6 +118,26 @@ public:
   }
 
 private:
+  kj::Promise<kj::Own<Live>> watchStartup(const CatalogStartup& progress) {
+    auto timeout = settings.startupTimeoutMs * kj::MILLISECONDS;
+    auto report = timer.now() + 5 * kj::SECONDS;
+    for (;;) {
+      // A completed read can move the deadline while the timer sleeps.
+      // Never count an attempted read or the progress report itself.
+      co_await timer.atTime(kj::min(report, progress.lastProgress + timeout));
+      auto now = timer.now();
+      if (now >= progress.lastProgress + timeout) {
+        kj::throwFatalException(KJ_EXCEPTION(OVERLOADED,
+            "timed out waiting for the default tenant catalog from object storage",
+            settings.startupTimeoutMs, progress.objectsRead));
+      }
+      if (now >= report) {
+        std::cerr << "[server] loading default tenant: " << progress.objectsRead << " code objects read\n";
+        report = now + 5 * kj::SECONDS;
+      }
+    }
+  }
+
   static DesiredStateConfig checkedConfig(NodeBinding<Objects>& node, DesiredStateConfig config) {
     node.checked();
     KJ_REQUIRE(config.backend == "objectStore" && config.pollIntervalMs &&

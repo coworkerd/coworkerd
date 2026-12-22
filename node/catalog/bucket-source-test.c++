@@ -1795,6 +1795,71 @@ DesiredStateConfig deploymentConfig(const Stack& stack) {
   return config;
 }
 
+void startupProgress(kj::WaitScope& wait, bool stall) {
+  Fixture f("default");
+  Stack stack(f.store, wait);
+  auto directory = package("default", f.contents);
+  auto code = f.add("site", "one", directory);
+  f.store.publish(f.tenant);
+  Feed cache;
+  data::NamespaceRevocations revoked;
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  NodeBinding node(f.store, "node", stack.directory);
+  node.bind(timer, 10, 100).wait(wait);
+  auto config = deploymentConfig(stack);
+  config.startupTimeoutMs = 15000;
+  unsigned queued = 0;
+  NodeDeployment<Store> deployment(node, config, timer, defaultCatalogLimits(60000), "*",
+      revoked, cache, stack.ledger, [&](auto work) { queued += work.size(); },
+      ConsoleQuotas{1 << 20, [](auto, auto, auto) {}});
+
+  auto hold = [&](const CodeObject& object, kj::Promise<void>& gate) {
+    f.store.delay = key(object.key);
+    f.store.gate = &gate;
+  };
+  auto first = kj::newPromiseAndFulfiller<void>();
+  auto second = kj::newPromiseAndFulfiller<void>();
+  auto last = kj::newPromiseAndFulfiller<void>();
+  hold(code, first.promise);
+  auto starting = deployment.start();
+  auto advance = [&](unsigned ms) {
+    timer.advanceTo(timer.now() + ms * kj::MILLISECONDS);
+    check(!starting.poll(wait) && !queued, "startup ended or published before the last read");
+  };
+  advance(0);
+  check(!f.store.gate, "did not request the definition");
+  advance(10000);
+  hold(directory, second.promise);
+  first.fulfiller->fulfill();
+  advance(0);
+  check(!f.store.gate, "did not request the package");
+  advance(10000);
+  hold(f.script, last.promise);
+  second.fulfiller->fulfill();
+  advance(0);
+  check(!f.store.gate, "did not request the file");
+  advance(14999);
+  if (stall) {
+    timer.advanceTo(timer.now() + kj::MILLISECONDS);
+    check(starting.poll(wait), "progress reports extended a stalled read");
+    try {
+      starting.wait(wait);
+      throw std::runtime_error("published an incomplete default tenant");
+    } catch (const kj::Exception& error) {
+      check(error.getType() == kj::Exception::Type::OVERLOADED &&
+          error.getDescription().contains("default tenant") && error.getDescription().contains("objectsRead = 2"),
+          "timeout did not identify the stalled default load");
+    }
+    check(!last.fulfiller->isWaiting() && !queued && !deployment.watchConnected(),
+        "startup timeout left a reader or published a partial tenant");
+  } else {
+    last.fulfiller->fulfill();
+    starting.wait(wait);
+    check(queued && deployment.catalog().deployment().resident("default"), "slow default load was not installed");
+    deployment.catalog().drain().wait(wait);
+  }
+}
+
 void deploymentStartup(kj::WaitScope& wait) {
   struct Members final: Membership {
     MembershipView current;
@@ -4452,6 +4517,8 @@ int main(int argc, char** argv) {
   memberAdmission(wait);
   stopOnMismatch(wait);
   bindBeforeAdmission(wait);
+  startupProgress(wait, false);
+  startupProgress(wait, true);
   deploymentStartup(wait);
   openCatalog(wait);
   interruptedFallback(wait);

@@ -13,6 +13,12 @@
 
 namespace coworkerd::catalog {
 
+// Only the eager default load borrows this state, on its own event loop.
+struct CatalogStartup {
+  kj::TimePoint lastProgress;
+  uint64_t objectsRead = 0;
+};
+
 // Construct the source, then the catalog, then the namespace binding.
 // Drain calls before destroying them in reverse order on this event loop.
 template <typename Objects>
@@ -27,6 +33,7 @@ public:
 
   uint64_t manifestReadBudget() const { return readBudget; }
   const state::ContentGraph& contentGraph() const { return graph; }
+  void trackStartup(CatalogStartup* progress) { startup = progress; }
   class NamespaceBinding {
   public:
     NamespaceBinding(BucketSource& source, TenantAccess& tenants, data::NamespaceRevocations& revoked)
@@ -142,6 +149,8 @@ public:
   }
 
   kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest& manifest) final {
+    // The manifest and its namespace checks have completed.
+    if (startup) startup->lastProgress = clock.now();
     return inventory(manifest, {}, {});
   }
 
@@ -282,12 +291,17 @@ private:
   Records records;
   state::NamespaceReader* checked = nullptr;
   state::ManifestContentGraph graph;
+  CatalogStartup* startup = nullptr;
 
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
     auto response = co_await objects.get(state::key(name));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
     requireStorage(response.status == 200, "tenant content read failed");
     result.push_back({std::move(name), std::move(response.bytes)});
+    if (startup) {
+      startup->lastProgress = clock.now();
+      ++startup->objectsRead;
+    }
     co_return true;
   }
 };
