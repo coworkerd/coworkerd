@@ -1003,7 +1003,6 @@ export async function main(args, executeSuite = runSuite) {
       failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census, logs);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
-    if (!selection) logs.finish();
     const missing = census.report();
     const file = process.env.COWORKERD_CLUSTER_CENSUS_FILE;
     if (file) await writeFile(file, JSON.stringify({ shard, missing }) + '\n');

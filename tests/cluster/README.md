@@ -90,22 +90,29 @@ from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BI
 
 ### Case logs
 
-The runner reads each node's and the API server's Compose output from the start of each
-case through its return or exception. It also reads the new bytes in each node's log
-directory using the existing Node image with read-only mounts. Offsets follow files
-through rotation, including when a case leaves a node stopped. Worker history and PID
-files are separate from the daemon logs.
+The runner reads each node's and the API server's Compose output and new lines in each
+node's log directory. In each Compose project it takes a baseline before the first case
+and reads again after each case returns or throws. The next case starts at the previous
+end time and file offsets, so it includes late output between cases. The reader uses the
+existing Node image with read-only mounts, follows rotations even when a node is stopped
+and leaves a partial line for the next read. It skips Worker history and PID files.
 
-A missing source, a collection error, or an unexpected KJ `error` or `fatal` diagnostic fails the case.
-The same holds for `[do-log]` events `task-failed`, `delivery-failed`, `object-operation-failed`,
-`usage-failed`, `usage-publish-failed` and `disk-usage-failed`. The one foreground outcome,
+CI shards with `COWORKERD_CLUSTER_LOG_FILE` set fail a case on a missing source, a collection
+error or an unexpected KJ `error` or `fatal` diagnostic. Both `[log-dropped]` and the
+`[do-log]` event `lines-dropped` count as collection errors.
+
+The shards also fail on unexpected `[do-log]` events `task-failed`, `delivery-failed`,
+`object-operation-failed`, `usage-failed`, `usage-publish-failed`, `disk-usage-failed`
+and `database-preview-failed`. The one foreground outcome,
 `object-operation-failed` with `step=request`, records a 5xx response that the case checks.
 The runner counts these separately per case. A throwing case keeps its original error.
+Other runs, including named cases, kernel and release runs, print findings and gaps for
+review without changing the case result.
 
-[Log exceptions](log-allow.json) name an open issue, exact cases and a whole message pattern.
+[Log exceptions](log-allow.json) name an open issue, one case, a whole message pattern and
+the maximum observed count for that case. Each extra occurrence fails the case.
 The source distinguishes node output, API output and runtime files. Only instance numbers,
 epochs, rotation suffixes, build paths, product line numbers and stack addresses are normalized.
-A named run or shard checks every line. A full run also rejects unused entries.
 
 Set `COWORKERD_CLUSTER_LOG_FILE` to write a JSON Lines file with the selection followed by one
 record per case, including time and file boundaries, matches and gaps. CI saves one file per
