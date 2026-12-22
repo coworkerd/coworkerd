@@ -7,7 +7,7 @@ import { oxPosition, oxReceiver } from './ox.mjs';
 // Only the disposable worker reads the bucket credentials. Keep them
 // out of arguments, the environment and the barrier trace.
 async function runWorker(binary, barriers, {
-  node, database, instance, term, directory, bucket,
+  node, database, instance, term, directory, bucket, shards = 1,
 }, action, onEvent) {
   assert.equal(database.number, 0, 'this probe opens a root');
   const input = [bucket.port, bucket.name, bucket.accessKey, bucket.secretKey, bucket.format,
@@ -16,7 +16,9 @@ async function runWorker(binary, barriers, {
   assert.ok(input.every(v => v != null && String(v) && !/[\r\n\0]/.test(v)), 'invalid worker input');
   assert.ok(/^ox-[a-z0-9-]+$/.test(bucket.name), 'expected disposable bucket');
   const channel = oxReceiver(barriers, node);
-  const child = spawn(binary, [], { cwd: directory, stdio: ['pipe', 'pipe', 'inherit'],
+  assert.ok(Number.isSafeInteger(shards) && shards > 0 && shards <= 0xffffffff);
+  const args = shards === 1 ? [] : [String(shards)];
+  const child = spawn(binary, args, { cwd: directory, stdio: ['pipe', 'pipe', 'inherit'],
     env: { PATH: process.env.PATH }, signal: barriers.signal });
   const closed = once(child, 'close');
   // An early spawn failure or disconnect can race a held observation.

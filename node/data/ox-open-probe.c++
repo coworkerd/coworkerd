@@ -50,7 +50,7 @@ struct ObservedListing {
   }
 };
 
-void run() {
+void run(uint32_t shardCount) {
   ObjectStoreConfig config;
   auto port = line();
   KJ_REQUIRE(port.find_first_not_of("0123456789") == std::string::npos);
@@ -62,7 +62,7 @@ void run() {
   state::Bucket expected{std::stoull(line()), line()};
   auto ns = line(), object = line();
   Database db{{ns, object}, 0};
-  Shard shard{ns, shardOf(object, 1)};
+  Shard shard{ns, shardOf(object, shardCount)};
   auto instance = line();
   Term epoch{std::stoull(line())};
   auto action = line();
@@ -274,9 +274,17 @@ void run() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
-    run();
+    KJ_REQUIRE(argc <= 2, "expected an optional shard count");
+    uint64_t shardCount = 1;
+    if (argc == 2) {
+      std::string_view value(argv[1]);
+      KJ_REQUIRE(!value.empty() && value.find_first_not_of("0123456789") == std::string_view::npos);
+      shardCount = std::stoull(argv[1]);
+      KJ_REQUIRE(shardCount > 0 && shardCount <= UINT32_MAX);
+    }
+    run(static_cast<uint32_t>(shardCount));
   } catch (const kj::Exception& error) {
     auto name = std::string_view(error.getFile());
     std::cerr << "isolated first open failed at " << name.substr(name.find_last_of('/') + 1)

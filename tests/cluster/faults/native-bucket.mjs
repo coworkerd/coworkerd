@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { request } from 'node:http';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { eventually } from '../cluster.mjs';
 import { parseListing } from '../storage/bucket-fill-client.mjs';
 import { requestShape } from '../storage/s3-request.mjs';
 import { rustfsImage } from '../storage/topology.mjs';
+import { withBarriers } from './barriers.mjs';
 import { oxFirstTerm, oxTakeover } from './ox.mjs';
+import { oxOpen } from './ox-open.mjs';
 
 const binaries = process.argv[2];
 assert.ok(binaries, 'expected the directory containing native bucket fixtures');
@@ -42,8 +47,8 @@ try {
   assert.ok(address, 'the native bucket must be published on loopback only');
   const port = Number(address[1]);
 
-  function send(bucket, method, query = {}) {
-    const shape = requestShape('127.0.0.1', method, '', { credential, query, container: bucket });
+  function send(bucket, method, query = {}, key = '') {
+    const shape = requestShape('127.0.0.1', method, key, { credential, query, container: bucket });
     return new Promise((accept, reject) => {
       const signal = AbortSignal.any([control.signal, AbortSignal.timeout(5000)]);
       const req = request({ host: '127.0.0.1', port, method, signal, ...shape }, res => {
@@ -57,10 +62,58 @@ try {
       req.end();
     });
   }
+  async function reopenTakenRoots(options) {
+    const records = await oxTakeover(channel, keys, options);
+    const originalKeys = await options.list();
+    const readRecord = async key => {
+      const { status, text } = await send(options.bucket, 'GET', {}, key);
+      assert.equal(status, 200, 'independent record read ' + key);
+      return JSON.parse(text);
+    };
+    const { format, clusterId } = await readRecord('cluster/bucket');
+    const next = records.find(({ parsed }) => parsed.kind === 'term' && parsed.term === '2');
+    assert.ok(next);
+    const { instance } = await readRecord(next.key);
+    const { shards } = await readRecord('namespaces/' + next.parsed.namespaceId);
+    const bucket = { port, name: options.bucket, ...credential, format, clusterId };
+    for (const [suffix, value] of [['b', 42], ['d', 49]]) {
+      const objectId = '0000000000000003' + suffix.repeat(48);
+      const database = { namespaceId: next.parsed.namespaceId, objectId, number: 0 };
+      const cut = records.find(({ parsed }) => parsed.kind === 'cut' && parsed.term === '2' &&
+        parsed.objectId === objectId);
+      assert.ok(cut, 'missing takeover cut');
+      const directory = await mkdtemp(join(tmpdir(), 'coworkerd-ox-open-'));
+      try {
+        await withBarriers('takeover-open', async barriers => {
+          await oxOpen(binary('coworkerd-data-ox-open'), barriers, {
+            node: 'owner', requestId: suffix, database, attempt: 1, instance, term: 2n, directory, bucket, shards,
+          });
+          const received = operation => barriers.events.filter(e => e.action === 'reach' && e.step.operation === operation);
+          const cutAnswers = received('cut-answer');
+          assert.equal(cutAnswers.length, 1);
+          assert.equal(cutAnswers[0].detail.key, cut.key);
+          assert.equal(cutAnswers[0].detail.start, 3n);
+          const served = received('serve');
+          assert.equal(served.length, 1);
+          assert.equal(served[0].detail.through, 2n);
+        }, { signal: options.signal });
+        const databaseImage = new DatabaseSync(join(directory, 'opened.sqlite'), { readOnly: true });
+        try {
+          assert.equal(databaseImage.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+          assert.equal(databaseImage.prepare('SELECT value FROM proof').get().value, value);
+        } finally {
+          databaseImage.close();
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+    assert.deepEqual(await options.list(), originalKeys, 'cold opens changed the bucket listing');
+  }
 
   const scenarios = [
     ['first-term', options => oxFirstTerm(channel, keys, options)],
-    ['takeover', options => oxTakeover(channel, keys, options)],
+    ['takeover', reopenTakenRoots],
   ];
   for (const [scenario, run] of scenarios) {
     const bucket = 'ox-' + scenario + '-' + randomBytes(6).toString('hex');
