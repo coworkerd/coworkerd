@@ -591,6 +591,11 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   catalog::NamespaceOwner selected;
   auto check = co_await checkRootSelection(node, target, epoch, false, &selected);
   if (!check.ready) co_return check;
+  if (!node->serving->current(processId, generation)) {
+    DurableLog::ObjectReady gone{false, 503, "DO_UNAVAILABLE", "writer generation is unavailable"};
+    gone.channelMissing = true;
+    co_return gone;
+  }
   auto held = node->openings.at({target.namespaceId, target.shard});
   OpeningKey key{target.objectId, 0};
   auto& weak = held->routing[key];
