@@ -181,6 +181,14 @@ kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode
       auto marked = co_await facetMarkerPresent(*store, std::move(name));
       KJ_REQUIRE(current(), "expired facet check");
       co_return marked;
+    },
+    [control = node, request, current](FacetKey mark, Term term) -> kj::Promise<OwnerEvidence> {
+      KJ_REQUIRE(current() && term == request.previous.number, "obsolete facet settlement");
+      auto job = std::make_shared<const OwnerFileJob>(OwnerFileJob{request.owner, request.registration,
+          request.space, mark.database, term, request.previous.shard.number, mark});
+      auto reply = co_await control->port.ownerFiles(job);
+      KJ_REQUIRE(current(), "expired facet settlement");
+      co_return reply->evidence;
     }};
 }
 
