@@ -1,4 +1,5 @@
 #include "data-hooks.h"
+#include "serving-opens.h"
 #include "writer-quota.h"
 #include "node-grant.h"
 #include "node-sessions.h"
@@ -205,9 +206,11 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
     shards, hooks.dispatch.alarmRegistry(), std::move(hooks.routes)
   });
   port.dataControl->quotas = std::make_shared<WriterQuotas>(hooks.tenants);
+  port.dataControl->serving = std::make_shared<ServingOpens>(hooks.tenants, port.servingOpens, port.timer);
   shards.dataControl = port.dataControl;
   hooks.dispatch.onDeletion = [weak = shards.dataControl](const std::string& id) {
     if (auto node = weak.lock()) {
+      node->serving->deleted(id);
       node->port.shared.toLog->send([](DurableLogPort::LogSide& side, std::string id) {
         side.namespaceDeleted(std::move(id));
       }, id);

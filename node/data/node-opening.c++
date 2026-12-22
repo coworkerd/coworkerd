@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "serving-opens.h"
 #include "upload-test-policy.h"
 #include "active-root.h"
 #include "restore-destination.h"
@@ -233,13 +234,14 @@ struct ProcessPin {
 
 struct RootRoute {
   std::shared_ptr<const WriterDispatch> target;
-  kj::ForkedPromise<void> opening;
+  ServingOpens::Open opening;
 };
 
 struct OpenedShard {
   TermRecord winner;
   state::NamespaceRegistration registration;
   std::map<OpeningKey, std::weak_ptr<RootRoute>> routing;
+  kj::Canceler installs;
   RootInstallFailures failures;
   Term term;
   NamespaceRevocations::Proof proof;
@@ -266,6 +268,7 @@ struct OpenedShard {
 
   void stopOwners() {
     draining = true;
+    installs.cancel("shard no longer accepting database opens");
     for (auto& [_, pin]: writers) pin->admission.reset();
     for (auto& [_, link]: owners) {
       if (auto owner = link.lock()) owner->stop();
@@ -421,6 +424,12 @@ kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr
     KJ_REQUIRE(current(), "lost root during writer replacement");
   }
   co_await installProcess(*grant, held, db, term, std::move(target));
+  // A continued home may have numbered SQLite slots. Keep the entire
+  // LOG binding alive, including the publication of each selected handle.
+  if (held->mayHavePreserved) {
+    auto root = held->writers.at({db.object.objectId, 0})->opening;
+    co_await node->restoreFacets(std::move(root));
+  }
 }
 }  // namespace
 
@@ -559,7 +568,7 @@ kj::Promise<void> waitForRoot(const NodeControl& node, const DurableLog::ObjectI
   if (entry == held.routing.end()) return kj::READY_NOW;
   auto route = entry->second.lock();
   if (!route || route->target->dataEpoch != target.dataEpoch) return kj::READY_NOW;
-  return route->opening.addBranch().attach(std::move(route));
+  return route->opening.wait().attach(std::move(route));
 }
 
 // The live writer and retained publisher use the same single-request
@@ -596,19 +605,27 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     if (!matches(*route->target)) co_return busy;
   } else {
     std::shared_ptr<ProcessPin> previous;
+    std::shared_ptr<const WriterOpening> continued;
     if (auto pin = held->writers.find(key); pin != held->writers.end()) {
       if (!pin->second->opening->detached->load(std::memory_order_acquire)) {
-        if (matches(pin->second->opening->process)) co_return co_await checkRoot(node, target, epoch, true);
-        co_return busy;
+        if (!matches(pin->second->opening->process)) co_return busy;
+        if (!held->mayHavePreserved) co_return co_await checkRoot(node, target, epoch, true);
+        continued = pin->second->opening;
+      } else {
+        previous = pin->second;
       }
-      previous = pin->second;
     }
     if (held->failures.blocked(target.objectId, kj::systemPreciseMonotonicClock().now())) co_return failed;
     auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{
         processId, generation, target.dataEpoch, writerPolicy(held->registration)});
     Database db{{target.namespaceId, target.objectId}, 0};
     // Record once per install, before the fork fans out to requests and alarms.
-    auto work = installRoot(node, held, db, held->term, spec, std::move(previous)).catch_(
+    auto installing = continued ? node->restoreFacets(std::move(continued))
+        : installRoot(node, held, db, held->term, spec, std::move(previous));
+    auto work = installing.then(
+        [held, key, term = held->term] {
+      if (held->term == term) held->failures.succeeded(key.first);
+    }).catch_(
         [held, db, term = held->term, node, tenant = selected.tenant](kj::Exception&& error) {
       KJ_LOG(ERROR, "database installation failed", held->winner.shard.number, term,
           db.object.objectId.c_str(), error);
@@ -617,22 +634,21 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
         held->failures.failed(db.object.objectId, kj::systemPreciseMonotonicClock().now());
       return kj::Promise<void>(kj::mv(error));
     });
-    route = std::make_shared<RootRoute>(RootRoute{spec, work.fork()});
+    auto install = held->installs.wrap(kj::mv(work)).attach(kj::defer([held, key, term = held->term] {
+      if (held->term == term) held->routing.erase(key);
+    }));
+    route = std::make_shared<RootRoute>(RootRoute{spec, {}});
+    node->serving->start(kj::mv(install), route, target.tenant, target.namespaceId,
+        target.objectId, processId, generation);
     weak = route;
   }
-  KJ_DEFER({
-    auto entry = held->routing.find(key);
-    if (entry != held->routing.end() && route.use_count() == 1 && entry->second.lock() == route)
-      held->routing.erase(entry);
-  });
-  auto installed = co_await route->opening.addBranch().then(
+  auto installed = co_await route->opening.wait().then(
       [] { return true; }, [](kj::Exception&&) { return false; });
   if (!installed) {
     failed.notReady = co_await refreshedOpening(node->tenants, node->dispatch, selected,
         held->winner.shard, held->term, {target.namespaceId, target.objectId});
     co_return failed;
   }
-  if (held->term == target.shardEpoch) held->failures.succeeded(target.objectId);
   co_return co_await checkRoot(node, target, epoch, true);
 }
 
@@ -1153,7 +1169,7 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
   KJ_REQUIRE(number == handle->database && current(), "changed facet registration");
   auto target = std::make_shared<WriterDispatch>(parent->process);
   target->facet = std::move(handle);
-  co_await installProcess(*this, held, *number, term, std::move(target));
+  co_await held->installs.wrap(installProcess(*this, held, *number, term, std::move(target)));
   KJ_REQUIRE(current(), "lost facet parent during first open");
 }
 
@@ -1328,8 +1344,14 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
       std::move(request.reopen));
   const bool recoverEarlier = request.process && needsLocalSize(db);
   std::vector<ReplayedFile> replay;
+  std::weak_ptr<RootRoute> route;
+  if (request.process) {
+    auto it = held->routing.find({db.object.objectId, 0});
+    if (it != held->routing.end()) route = it->second;
+  }
   OpenInputs inputs{{node->recovery.scratch, record.tenantId},
     [&](FileKey file, ListedObject item, const ltx::Codec& codec, ltx::Page page) {
+      if (auto active = route.lock()) active->opening.readingFile();
       auto selected = file.file;
       auto read = privateImage.read(node->recovery.io, std::move(file), std::move(item), codec, std::move(page));
       if (!recoverEarlier) return read;

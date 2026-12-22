@@ -326,6 +326,7 @@ private:
   kj::ForkedPromise<void> standsStill = standing.promise.fork();  // done once the log has been silent for too long
   LoopEnd<DurableLogPort> end;
   kj::Promise<void> watching;
+  kj::TaskSet servingOpens{*this};
   std::thread thread;
   kj::Promise<void> contactDataPeer(data::Member local, std::string id);
   std::map<std::string, kj::Promise<void>> contacting;
