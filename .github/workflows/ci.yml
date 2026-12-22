@@ -337,6 +337,7 @@ jobs:
         timeout-minutes: 30
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          COWORKERD_CLUSTER_LOG_FILE: build/case-logs-${{ matrix.shard }}.jsonl
           COWORKERD_CLUSTER_CENSUS_FILE: build/census-${{ matrix.shard }}.json
         run: |
           uname -sm
@@ -352,6 +353,13 @@ jobs:
         with:
           name: bucket-census-${{ matrix.shard }}-${{ github.run_attempt }}
           path: build/census-*.json
+          if-no-files-found: error
+      - name: Save case log reports
+        if: always() && steps.cluster-tests.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: case-logs-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: build/case-logs-*.jsonl
           if-no-files-found: error
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster-tests.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''

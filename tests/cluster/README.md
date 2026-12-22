@@ -88,6 +88,21 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Case logs
+
+The runner reads each node's and the API server's Compose output from the start of each
+case through its return or exception. It also reads the new bytes in each node's log
+directory using the existing Node image with read-only mounts. Offsets follow files
+through rotation, including when a case leaves a node stopped. Worker history and PID
+files are separate from the daemon logs.
+
+During the first report-only run the runner prints counts and up to five examples per
+case. Set `COWORKERD_CLUSTER_LOG_FILE` to save one JSON record per case, including the
+window, sources, all KJ error and fatal diagnostics, the six durable failure events in
+[`case-logs.mjs`](case-logs.mjs) and any collection gaps. CI saves one file per shard.
+The test result still comes from the case. A missing case or a collection gap leaves
+the report incomplete.
+
 ### Bucket census
 
 Each project has a storage relay on the backend network. It forwards the signed requests

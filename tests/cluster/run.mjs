@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { CaseLogs } from './case-logs.mjs';
 import { bucketCensus } from './bucket-census.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
@@ -97,7 +98,7 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
 
-export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false, census) {
+export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false, census, logs = new CaseLogs()) {
   let failed = 0;
   let next = 0;
   while (next < selected.length) {
@@ -115,7 +116,7 @@ export async function runSuite(selected, kernel, signal, options, freshAfterFail
         const started = performance.now();
         console.log(`RUN ${name}`);
         try {
-          await test(cluster);
+          await logs.run(cluster, name, test);
           console.log(`PASS ${name} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
         } catch (error) {
           ++failed;
@@ -992,11 +993,14 @@ export async function main(args, executeSuite = runSuite) {
   const kernel = resolve(kernelDirectory);
   let failed = 0;
   try {
+    const logFile = process.env.COWORKERD_CLUSTER_LOG_FILE;
+    if (logFile) await writeFile(logFile, '');
+    const logs = new CaseLogs(logFile, shard);
     const census = bucketCensus();
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
     for (const { selected, options, freshAfterFailure } of suites) {
       controller.signal.throwIfAborted();
-      failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census);
+      failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census, logs);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
     const missing = census.report();
