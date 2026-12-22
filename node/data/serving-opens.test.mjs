@@ -6,7 +6,8 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 
 const objects = new Map();
-let reads, heads, child, lines;
+let reads, heads, child, lines, scenario, left;
+const seen = new Set();
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
@@ -36,37 +37,54 @@ const store = createServer(async (req, res) => {
   res.setHeader('last-modified', new Date().toUTCString());
   if (key.includes('/log0-') && req.method === 'HEAD') ++heads;
   if (req.headers.range) {
-    if (key.includes('/log0-') && ++reads === 1) {
-      child.stdin.write('!');
-      for (;;) {
-        const line = await lines.next();
-        assert.ok(!line.done);
-        if (line.value === 'waiter-left') break;
-        console.log(line.value);
+    if (key.includes('/log0-')) {
+      if (scenario === 'burst') assert.ok(!seen.has(key), key);
+      seen.add(key);
+      if (++reads === 1) {
+        child.stdin.write('!');
+        left = (async () => {
+          for (;;) {
+            const line = await lines.next();
+            assert.ok(!line.done);
+            if (line.value === 'waiter-left') return;
+            console.log(line.value);
+          }
+        })();
+        await left;
+      } else if (scenario === 'burst') {
+        await left;
       }
     }
     assert.equal(req.headers['if-match'], tag(bytes));
     const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
     res.setHeader('content-range', `bytes ${start}-${end}/${bytes.length}`);
-    return reply(206, bytes.subarray(Number(start), Number(end) + 1));
+    const range = bytes.subarray(Number(start), Number(end) + 1);
+    // Deliver a complete but corrupt log to fail the installation itself.
+    if (scenario === 'failure' && reads === 1) return reply(206, Buffer.alloc(range.length));
+    return reply(206, range);
   }
   return reply(200, bytes);
 });
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (const scenario of ['root', 'd1', 'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
+  for (scenario of ['root', 'd1', 'facet', 'burst', 'failure', 'exit', 'replace', 'rotate',
+    'loss', 'namespace', 'tenant', 'drain']) {
     console.log(scenario);
     objects.clear();
+    seen.clear();
     reads = heads = 0;
     child = spawn(process.argv[2], ['data-port-lifetime'], {
-      stdio: ['pipe', 'pipe', 'inherit'], timeout: 20000,
+      stdio: ['pipe', 'pipe', scenario === 'failure' ? 'pipe' : 'inherit'], timeout: 20000,
     });
+    let errors = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { errors += chunk; });
     lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     child.stdin.write([store.address().port, 'ox-lifetime', 'fixture', 'fixture', scenario, ''].join('\n'));
-    assert.deepEqual(await once(child, 'exit'), [0, null]);
-    // Only a replacement generation is supposed to restart the replay.
-    assert.equal(reads, scenario === 'replace' ? 2 : 1);
+    assert.deepEqual(await once(child, 'close'), [0, null], errors);
+    if (scenario === 'failure') assert.equal(errors.match(/database installation failed/g)?.length, 1, errors);
+    // The replacement generation and the explicit retry after failure read again.
+    assert.equal(reads, ({ replace: 2, failure: 2, burst: 6 })[scenario] ?? 1);
     assert.equal(heads, reads);
   }
 } finally {

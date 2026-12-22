@@ -90,6 +90,13 @@ kj::Own<const kj::File> stage(const ReplayFd& previous, const std::filesystem::p
 
 }  // namespace
 
+kj::Promise<void> watchPageReceiver(kj::AsyncInputStream& peer, kj::Canceler& reads) {
+  kj::byte unused;
+  // A close with unread pages can give ECONNRESET instead of EOF.
+  co_await peer.tryRead(&unused, 1, 1).ignoreResult().catch_([](kj::Exception&&) {});
+  reads.cancel("database opening stopped reading pages");
+}
+
 kj::Own<kj::ReadableFile> ReplayResult::reader() const {
   return kj::newDiskReadableFile(KJ_SYSCALL_FD(fcntl(*file, F_DUPFD_CLOEXEC, 0)));
 }
@@ -256,10 +263,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
   };
   PageSource source{objects, {}};
   auto peer = io.lowLevelProvider->wrapInputFd(output);
-  kj::byte unused;
-  auto closed = peer->tryRead(&unused, 1, 1).then([&](size_t) {
-    source.reads.cancel("database opening stopped reading pages");
-  }).eagerlyEvaluate(nullptr);
+  auto closed = watchPageReceiver(*peer, source.reads).eagerlyEvaluate(nullptr);
   reply->metadata = readSelected(source, {job.db, input.file}, input.item, ltx::codec(), deliver, io.waitScope, live);
   if (!reply->metadata) {
     reply->staging.reset();

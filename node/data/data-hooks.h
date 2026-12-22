@@ -100,6 +100,7 @@ struct NodeControl {
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();
+  kj::Promise<void> restoreFacets(std::shared_ptr<const WriterOpening> root);
   uint64_t heldTerm(const Shard&) const;
   bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;

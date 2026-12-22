@@ -12,6 +12,10 @@
 
 namespace coworkerd::data {
 
+// The worker writes pages in one direction only. A read on the other
+// direction observes the receiver going away, even during a store read.
+kj::Promise<void> watchPageReceiver(kj::AsyncInputStream&, kj::Canceler&);
+
 // One selected file per recovery job. An empty selection requests a
 // checkpoint. Only the worker writes the private, unlinked staging file.
 // A new scan after a validator change starts with no such file.

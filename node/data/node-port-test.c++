@@ -14,6 +14,7 @@
 #include "writer-host.h"
 #include "writer-quota.h"
 #include "serving-opens.h"
+#include "replay-job.h"
 #include "facet-registry-owner.h"
 #include "writer-channels.h"
 #include "shard-routes.h"
@@ -135,6 +136,22 @@ struct Catalog final: catalog::TenantAccess {
   }
 };
 
+void unreadPageClose(kj::AsyncIoContext& io) {
+  int fd[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+  auto worker = io.lowLevelProvider->wrapInputFd(kj::OwnFd(fd[0]));
+  kj::OwnFd receiver(fd[1]);
+  kj::Canceler reads;
+  auto pending = reads.wrap(kj::Promise<void>(kj::NEVER_DONE));
+  auto closed = watchPageReceiver(*worker, reads);
+  std::string page(4096, 'p');
+  KJ_REQUIRE(::write(fd[0], page.data(), page.size()) == ssize_t(page.size()));
+  receiver = kj::OwnFd();
+  io.provider->getTimer().timeoutAfter(kj::SECONDS, kj::mv(closed)).wait(io.waitScope);
+  KJ_REQUIRE(pending.poll(io.waitScope));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(io.waitScope); }) != kj::none);
+}
+
 // A suspended work item models one in-progress replay. A missing
 // fulfiller means that its last branch has gone away.
 void openLimits(kj::WaitScope& wait) {
@@ -142,34 +159,41 @@ void openLimits(kj::WaitScope& wait) {
     void taskFailed(kj::Exception&&) override { KJ_UNREACHABLE; }
   } errors;
   Catalog catalog;
+  kj::TimerImpl clock(kj::origin<kj::TimePoint>());
   kj::TaskSet tasks(errors);
-  ServingOpens serving(catalog, tasks);
-  struct Route { kj::ForkedPromise<void> opening{nullptr}; };
-  auto start = [&](const char* tenant, bool foreground = false) {
+  ServingOpens serving(catalog, tasks, clock);
+  struct Route { ServingOpens::Open opening; };
+  auto start = [&](const char* tenant) {
     auto work = kj::newPromiseAndFulfiller<void>();
     auto route = std::make_shared<Route>();
-    serving.start(kj::mv(work.promise), route, tenant, "ns", "child", 1);
-    auto request = route->opening.addBranch();
-    if (foreground) {
-      work.fulfiller->fulfill();
-      request.wait(wait);
-    }
-    return kj::mv(work.fulfiller);
+    serving.start(kj::mv(work.promise), route, tenant, "ns", "object", "child", 1);
+    return std::pair{route, kj::mv(work.fulfiller)};
   };
-  auto a = start("blue"), b = start("blue");
-  KJ_REQUIRE(a->isWaiting() && b->isWaiting() && !start("blue")->isWaiting());
-  auto c = start("red"), d = start("red");
-  KJ_REQUIRE(c->isWaiting() && d->isWaiting() && !start("green")->isWaiting());
-  start("blue", true);
-  start("green", true);
-  a->reject(KJ_EXCEPTION(FAILED, "store read failed"));
-  b->fulfill();
-  c->fulfill();
-  d->fulfill();
-  tasks.onEmpty().wait(wait);
-  auto next = start("blue");
-  KJ_REQUIRE(next->isWaiting());
-  next->fulfill();
+  auto expire = [&] {
+    clock.advanceTo(clock.now() + ServingOpens::GRACE);
+    kj::evalLast([] {}).wait(wait);
+  };
+  auto a = start("blue"), b = start("blue"), c = start("red"), d = start("red");
+  auto waiting = start("blue");
+  auto request = waiting.first->opening.wait();
+  for (auto* job: {&a, &b, &c, &d}) { auto left = job->first->opening.wait(); }
+  expire();
+  for (auto* job: {&a, &b, &c, &d, &waiting}) KJ_REQUIRE(job->second->isWaiting());
+  auto e = start("green");
+  { auto left = e.first->opening.wait(); }
+  KJ_REQUIRE(e.second->isWaiting());
+  expire();
+  KJ_REQUIRE(!e.second->isWaiting() && waiting.second->isWaiting());
+  auto joined = c.first->opening.wait();  // immediately returns a node place
+  auto f = start("blue"), g = start("green");
+  { auto left = f.first->opening.wait(); }
+  { auto left = g.first->opening.wait(); }
+  expire();
+  KJ_REQUIRE(!f.second->isWaiting() && g.second->isWaiting());
+  a.second->reject(KJ_EXCEPTION(FAILED, "store read failed"));
+  for (auto* job: {&b, &c, &d, &g, &waiting}) job->second->fulfill();
+  joined.wait(wait);
+  request.wait(wait);
   tasks.onEmpty().wait(wait);
 }
 
@@ -1180,7 +1204,7 @@ struct EmptyWriter {
   // Finish the empty open. Stop reading before the ATTACH reply, leaving
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
-  void attach(bool skipGrant, uint32_t facet = 0) {
+  void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {}) {
     auto id = little(1 + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
@@ -1194,9 +1218,11 @@ struct EmptyWriter {
     auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
     auto storage = text(ref.storageId) + little(facet, 4) + little(0, 4) + text(facet ? "room" : "");
     write(action(1, text(name) + text(ref.uniqueKey) + storage));
+    if (afterSelect) afterSelect();
     char selected[4 + 19 + 176];
     peer->read(kj::arrayPtr(selected, sizeof(selected)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(!selected[4 + 18]);
+    if (afterSelect) return;
     auto page = std::string(selected + 4 + 19 + 128 + 4 + 16, 4);
     write(action(3, {}) + frame(little(3, 1) + id + text(name + "/" + std::to_string(facet)) +
         text(name) + storage + std::string(44, 0)));
@@ -2963,6 +2989,7 @@ void nodePortTest(std::string_view mode) {
     sessionDemand(wait, expected);
     rootInstallFailures(timer.now());
     openLimits(wait);
+    unreadPageClose(io);
     facetDispatch();
     writerQuotas();
     reportTenantBytes();
@@ -3235,25 +3262,79 @@ void nodePortTest(std::string_view mode) {
     writer.launch(7);
     Database db{{object.namespaceId, object.objectId}, 0};
     Term term{1};
-    objects.put(key(FileKey{db, {File::CUT, 1, 1, term}}), state::formatOnlyBody(expected.format)).wait(wait);
+    DurableLogPort::ObjectReservation first;
+    if (scenario == "facet") {
+      first = writer.reserve(1, 7);
+      first.hold.sent();
+      writer.attach(false);
+      FacetRegistry<ObjectStore> registry(objects, db.object, expected, [] { return true; });
+      db.number = 1;
+      KJ_REQUIRE(registry.resolve({0, "room"}, FacetAccess::CREATE).wait(wait) == db);
+    }
     auto format = ltx::codec().outputFormat();
     std::string page(4096, 'p'), log;
     ltx::codec().write({format.version, format.flags, 4096, 1, 1, 1, 0, 1000},
         ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
         [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
-    objects.put(key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), log).wait(wait);
-    {
+    std::vector<DurableLog::ObjectIdentity> batch;
+    for (int i = 0; i < (scenario == "burst" ? 6 : 1); ++i) {
+      auto& id = batch.emplace_back(object);
+      if (scenario == "burst") id.objectId.back() = 'a' + i;
+      db.object.objectId = id.objectId;
+      objects.put(key(FileKey{db, {File::CUT, 1, 1, term}}), state::formatOnlyBody(expected.format)).wait(wait);
+      objects.put(key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), log).wait(wait);
+    }
+    auto waitForRead = [&] {
       auto gate = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
-      auto request = port.reserveObject(object, 1, "empty", 7, "v1");
       char signal;
       timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
-      KJ_REQUIRE(!request.poll(wait));
-    }
+    };
     auto finish = [&](uint64_t generation) {
       writer.peer = nullptr;
       channel->ended("empty-" + std::to_string(generation)).wait(wait);
     };
-    if (scenario == "root" || scenario == "d1") {
+    auto reserveAll = [&] {
+      std::vector<kj::Promise<DurableLogPort::ObjectReservation>> requests;
+      for (auto& id: batch) requests.push_back(port.reserveObject(id, 1, "empty", 7, "v1"));
+      return requests;
+    };
+    if (scenario != "facet") {
+      auto requests = reserveAll();
+      waitForRead();
+      for (auto& request: requests) KJ_REQUIRE(!request.poll(wait));
+      for (auto& id: batch) KJ_REQUIRE(!port.waitForAlarmRebuild(id).poll(wait));
+    }
+    if (scenario == "facet") {
+      writer.attach(false, 7, [&] {
+        waitForRead();
+        first.hold.finish();
+        std::cout << "waiter-left" << std::endl;
+      });
+      KJ_REQUIRE(port.socketFacetDatabase(object, 1, "empty", 7, 7) == 1);
+      auto nextRequest = writer.reserve(1, 7);
+      nextRequest.hold.neverSent();
+    } else if (scenario == "burst") {
+      timer.afterDelay(100 * kj::MILLISECONDS).wait(wait);
+      auto retries = reserveAll();
+      for (auto& request: retries) KJ_REQUIRE(!request.poll(wait));
+      std::cout << "waiter-left" << std::endl;
+      for (auto& request: retries) {
+        auto result = request.wait(wait);
+        KJ_REQUIRE(result.ready, result.reason.c_str());
+        result.hold.neverSent();
+      }
+    } else if (scenario == "failure") {
+      std::cout << "waiter-left" << std::endl;
+      auto until = timer.now() + 5 * kj::SECONDS;
+      while (!port.waitForAlarmRebuild(object).poll(wait)) {
+        KJ_REQUIRE(timer.now() < until);
+        timer.afterDelay(kj::MILLISECONDS).wait(wait);
+      }
+      timer.afterDelay(100 * kj::MILLISECONDS).wait(wait);
+      KJ_REQUIRE(!port.socketFrameCurrent(object, "empty", 7, route.epoch));
+      auto nextRequest = writer.reserve(1, 7);
+      nextRequest.hold.neverSent();
+    } else if (scenario == "root" || scenario == "d1") {
       std::cout << "waiter-left" << std::endl;
       // Check the served pin without starting or joining another install.
       auto until = timer.now() + 5 * kj::SECONDS;
