@@ -40,7 +40,7 @@ const store = createServer(async (req, res) => {
     if (key.includes('/log0-')) {
       if (scenario === 'burst') assert.ok(!seen.has(key), key);
       seen.add(key);
-      if (++reads === 1) {
+      if (++reads === 1 && !scenario.startsWith('late')) {
         child.stdin.write('!');
         left = (async () => {
           for (;;) {
@@ -68,20 +68,32 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (scenario of ['root', 'd1', 'facet', 'burst', 'failure', 'exit', 'replace', 'rotate',
-    'loss', 'namespace', 'tenant', 'drain']) {
+  for (scenario of ['late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'burst', 'failure',
+    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
     console.log(scenario);
     objects.clear();
     seen.clear();
     reads = heads = 0;
+    const late = scenario.startsWith('late');
     child = spawn(process.argv[2], ['data-port-lifetime'], {
-      stdio: ['pipe', 'pipe', scenario === 'failure' ? 'pipe' : 'inherit'], timeout: 20000,
+      stdio: ['pipe', 'pipe', scenario === 'failure' || late ? 'pipe' : 'inherit'], timeout: 20000,
     });
     let errors = '';
     child.stderr?.setEncoding('utf8').on('data', chunk => { errors += chunk; });
     lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     child.stdin.write([store.address().port, 'ox-lifetime', 'fixture', 'fixture', scenario, ''].join('\n'));
-    assert.deepEqual(await once(child, 'close'), [0, null], errors);
+    const closed = once(child, 'close');
+    if (late) {
+      for await (const line of lines) {
+        if (line !== 'successor-ready') continue;
+        assert.equal(heads, 0, 'retired generation attempted a small-log HEAD');
+        assert.equal(reads, 0, 'retired generation attempted a small-log GET');
+        child.stdin.write('!');
+        break;
+      }
+    }
+    assert.deepEqual(await closed, [0, null], errors);
+    if (late) assert.doesNotMatch(errors, /database installation failed/);
     if (scenario === 'failure') assert.equal(errors.match(/database installation failed/g)?.length, 1, errors);
     // The replacement generation and the explicit retry after failure read again.
     assert.equal(reads, ({ replace: 2, failure: 2, burst: 6 })[scenario] ?? 1);
