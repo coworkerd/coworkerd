@@ -991,7 +991,7 @@ export async function main(args, executeSuite = runSuite) {
     console.log(`${selectedNames.length} executed, ${failed} failed`);
     const missing = census.report();
     const file = process.env.COWORKERD_CLUSTER_CENSUS_FILE;
-    if (file) await writeFile(file, JSON.stringify({ shard, missing }) + '\n');
+    if (file) await writeFile(file, JSON.stringify({ shard, missing, coverage: census.coverage }) + '\n');
   } finally {
     for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);

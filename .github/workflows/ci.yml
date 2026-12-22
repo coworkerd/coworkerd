@@ -350,10 +350,11 @@ jobs:
           docker version --format 'Docker Engine {{.Server.Version}}'
           docker compose version
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
-      - name: Save unwritten bucket patterns
+      - name: Save bucket coverage by writer and case
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bucket-census-${{ matrix.shard }}-${{ github.run_attempt }}
+          name: bucket-census-${{ matrix.shard }}
+          overwrite: true
           path: build/census-*.json
           if-no-files-found: error
       - name: Upload cluster failure diagnostics
@@ -378,6 +379,9 @@ jobs:
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
     steps:
       - name: Require successful change detection and the selected checks
         env:
@@ -401,29 +405,24 @@ jobs:
         run: |
           printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
           test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
+      - name: Check out bucket layouts and census
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        if: needs.changes.outputs.code == 'true'
+      - *setup-node
       - name: Collect bucket reports
         if: needs.changes.outputs.code == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bucket-census-*-${{ github.run_attempt }}
+          pattern: bucket-census-*
           merge-multiple: true
           path: census
-      - name: Report patterns unwritten across all cluster shards
+      - name: Require daemon writes for documented bucket patterns
         if: needs.changes.outputs.code == 'true'
-        run: |
-          python3 - <<'PYTHON'
-          import json, pathlib
-          reports = [json.loads(p.read_text()) for p in pathlib.Path('census').glob('census-*.json')]
-          count = len(reports)
-          assert count and {r['shard'] for r in reports} == {f'{i+1}/{count}' for i in range(count)}
-          missing = set.intersection(*(set(r['missing']) for r in reports))
-          print(f'{len(missing)} unwritten bucket patterns across {count} shards')
-          for pattern in sorted(missing):
-              print(pattern)
-          absent = [p for p in missing if '/snapshot-' in p or '/log1-' in p]
-          if absent:
-              raise SystemExit(f"Missing compaction writes across cluster shards: {absent}")
-          PYTHON
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tests/cluster/merge-census.mjs census
       - name: Require a successful Linux build with unit tests where the cluster does not run
         if: needs.changes.outputs.code == 'modules'
         env:
