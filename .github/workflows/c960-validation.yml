@@ -1,0 +1,93 @@
+name: Cow-c 960 ordinary child validation
+on:
+  push:
+    branches: [codex/960-named-validation]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  ordinary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Read the revision-matched Bazel cache from the scheduled build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '17261568662'
+          path: ${{ runner.temp }}/cowc960-seed
+          run-id: '50374626243'
+          github-token: ${{ github.token }}
+      - name: Materialize only the ordinary functional child
+        timeout-minutes: 42
+        shell: bash
+        run: |
+          pin=$(python3 scripts/workerd-source.py pin)
+          test "$pin" = 8be6751dd4f8421b60f04fbc70062022eaaa75cd
+          python3 scripts/workerd-source.py checkout --commit "$pin"
+          test "$(git -C workerd show -s --format=%T HEAD)" = 02ab4c9c843bf046a094f87d0f4bb50ce8942cdc
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxml2
+          tool="$RUNNER_TEMP/cowc960-tools"
+          cache="$RUNNER_TEMP/cowc960-action-cache"
+          bazelroot="$RUNNER_TEMP/cowc960-bazel-root"
+          mkdir -p "$tool" "$cache" "$PWD/build"
+          curl --fail --silent --show-error --location --retry 3 https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-linux-amd64 -o "$tool/bazel"
+          printf '%s  %s\n' a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8 "$tool/bazel" | sha256sum --check --strict
+          chmod 0755 "$tool/bazel"
+          tar --zstd --no-same-owner --no-same-permissions -xf "$RUNNER_TEMP/cowc960-seed/actions.tar.zst" -C "$cache" ac cas
+          rm "$RUNNER_TEMP/cowc960-seed/actions.tar.zst"
+          df -h "$PWD"
+          (
+            cd workerd
+            env -i HOME="$HOME" PATH="$tool:/usr/bin:/bin" LANG=C.UTF-8 "$tool/bazel" \
+              --nosystem_rc --nohome_rc --output_user_root="$bazelroot" build --config=release --jobs=2 \
+              --nostamp --disk_cache="$cache" --remote_verify_downloads \
+              //src/workerd/threaded:coworkerd-threaded-ordinary-test
+          )
+          install -m 0755 workerd/bazel-bin/src/workerd/threaded/coworkerd-threaded-ordinary-test build/coworkerd-threaded-ordinary-test
+          sha256sum build/coworkerd-threaded-ordinary-test
+          rm -rf "$cache"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}
+          run-id: '50909734505'
+          github-token: ${{ github.token }}
+      - name: Run the two missing ordinary tests by name
+        shell: bash
+        run: |
+          npm ci --prefix cli --registry=https://registry.npmjs.org
+          tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
+          export TMPDIR="$RUNNER_TEMP/cowc960-ordinary"
+          mkdir -p "$TMPDIR"
+          sed -i 's/this.project = `coworkerd-test-/this.project = `cowc960-/' tests/cluster/cluster.mjs
+          export COWORKERD_CLUSTER_ORDINARY_TEST_BINARY="$PWD/build/coworkerd-threaded-ordinary-test"
+          failures=0
+          for name in stateless-owner-handoff outbound-worker-cold-cancel; do
+            for attempt in 1 2 3; do
+              printf '::group::%s attempt %s\n' "$name" "$attempt"
+              if node tests/cluster/run.mjs "$PWD/build" "$name"; then
+                printf 'RESULT %s %s PASS\n' "$name" "$attempt"
+              else
+                printf 'RESULT %s %s FAIL\n' "$name" "$attempt"
+                failures=1
+              fi
+              printf '::endgroup::\n'
+            done
+          done
+          exit "$failures"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && hashFiles('build/coworkerd-threaded-ordinary-test') != ''
+        with:
+          name: 960-pinned-ordinary-child
+          path: build/coworkerd-threaded-ordinary-test
+          retention-days: 3
