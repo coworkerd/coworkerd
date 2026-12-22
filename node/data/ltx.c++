@@ -145,24 +145,32 @@ struct Input {
   uint64_t offset, end;
   std::string buffer;
   size_t used = 0;
+  uint64_t readAhead = 64 * 1024;
+  std::string split = {};
 
   std::string_view take(size_t size, Error error) {
     if (size > end - offset) throw error;
-    if (buffer.size() - used < size) {
-      buffer.erase(0, used);
+    split.clear();
+    while (buffer.size() - used < size) {
+      // Only a field or compressed page crossing the range boundary
+      // needs copying. Release the old range before fetching the next.
+      auto left = buffer.size() - used;
+      split.append(buffer, used, left);
+      offset += left;
+      size -= left;
+      std::string().swap(buffer);
       used = 0;
-      while (buffer.size() < size) {
-        auto at = offset + buffer.size();
-        auto request = std::min<uint64_t>(65536, end - at);
-        auto bytes = range(at, request);
-        if (bytes.empty() || bytes.size() > request) throw error;
-        buffer += bytes;
-      }
+      auto request = std::min(readAhead, end - offset);
+      buffer = range(offset, request);
+      if (buffer.empty() || buffer.size() > request) throw error;
+      if (buffer.size() == request) readAhead = std::min<uint64_t>(readAhead * 2, 8 * 1024 * 1024);
     }
     auto bytes = std::string_view(buffer).substr(used, size);
     used += size;
     offset += size;
-    return bytes;
+    if (split.empty()) return bytes;
+    split += bytes;
+    return split;
   }
 };
 
