@@ -112,7 +112,8 @@ public:
   // catalog or an envelope without room for progress cannot acknowledge.
   virtual std::optional<std::string> memberDeployment(size_t bytesUsed) const = 0;
   virtual uint64_t manifestReadBudget() const = 0;
-  virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) = 0;
+  virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit,
+      TrialDiagnostic* diagnostic = nullptr) = 0;
   virtual bool trialCurrent(const PendingPlacement& placement) const = 0;
   virtual kj::Promise<bool> verifyTrial(const PendingPlacement& placement) = 0;
   virtual kj::Promise<Received> receive(

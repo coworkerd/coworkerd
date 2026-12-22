@@ -56,8 +56,9 @@ public:
     return out + report->json() + "}";
   }
 
-  kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) override {
-    return live.trial(std::move(pin), std::move(edit), limits, open);
+  kj::Promise<Received> trial(VersionPin pin, state::Manifest edit,
+      TrialDiagnostic* diagnostic = nullptr) override {
+    return live.trial(std::move(pin), std::move(edit), limits, open, diagnostic);
   }
 
   bool trialCurrent(const PendingPlacement& placement) const override { return live.trialCurrent(placement); }

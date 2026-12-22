@@ -268,7 +268,7 @@ public:
     kj::Promise<std::optional<std::string>> get(const std::string& id, bool deleted) {
       auto response = co_await objects.get(state::key(state::NamespaceKey{id, deleted}));
       if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
-      requireStorage(response.status == 200, "namespace record read failed");
+      if (response.status != 200) failStorage("namespace record read failed", response.status);
       co_return std::move(response.bytes);
     }
   };
@@ -286,7 +286,7 @@ private:
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
     auto response = co_await objects.get(state::key(name));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
-    requireStorage(response.status == 200, "tenant content read failed");
+    if (response.status != 200) failStorage("tenant content read failed", response.status);
     result.push_back({std::move(name), std::move(response.bytes)});
     co_return true;
   }

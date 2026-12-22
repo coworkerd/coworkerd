@@ -3,6 +3,7 @@
 #include "dependencies.h"
 #include "namespace-owner.h"
 #include "deployment.h"
+#include "trial-diagnostic.h"
 
 #include <functional>
 #include <map>
@@ -198,7 +199,7 @@ template <class Refusal>
 kj::Promise<std::optional<std::variant<RuntimeRequest, Refusal>>> prepareRuntimeTrial(
     const RuntimeConsumers& runtime, CatalogSource& store, RuntimeTrial trial,
     std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Lookup)> prepare,
-    std::function<bool(const Tenant&)> ready) {
+    std::function<bool(const Tenant&)> ready, TrialDiagnostic* diagnostic = nullptr) {
   if (!trial.current(runtime)) co_return std::nullopt;
   // The live revision index has the same key and different inputs.
   RuntimeConsumers isolated;
@@ -209,9 +210,14 @@ kj::Promise<std::optional<std::variant<RuntimeRequest, Refusal>>> prepareRuntime
   // then fence any local invalidation that raced this read.
   const auto& base = trial.base->view()->manifest;
   auto fresh = co_await store.read(base.tenantId);
-  if (!fresh || fresh->status != "active" || fresh->tenantId != base.tenantId ||
-      fresh->revision != base.revision || fresh->computation != base.computation)
+  if (!fresh || fresh->status != "active" || fresh->tenantId != base.tenantId) {
+    if (diagnostic) diagnostic->kind = "base-unavailable";
     co_return std::nullopt;
+  }
+  if (fresh->revision != base.revision || fresh->computation != base.computation) {
+    if (diagnostic) diagnostic->kind = fresh->revision != base.revision ? "revision-mismatch" : "computation-mismatch";
+    co_return std::nullopt;
+  }
   if (!trial.current(runtime) || !ready(trial.base->view())) co_return std::nullopt;
   co_return std::move(result);
 }

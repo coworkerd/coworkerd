@@ -47,7 +47,7 @@ private:
   kj::Promise<std::optional<std::string>> get(HostnameKey name) {
     auto response = co_await objects.get(key(name));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
-    requireStorage(response.status == 200, "cannot read hostname record");
+    if (response.status != 200) failStorage("cannot read hostname record", response.status);
     co_return std::move(response.bytes);
   }
 };

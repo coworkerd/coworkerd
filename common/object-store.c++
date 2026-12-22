@@ -407,6 +407,11 @@ kj::Exception storageFailure(kj::Exception::Type type, kj::String description) {
 void failStorage(const std::string& description) {
   kj::throwFatalException(storageFailure(kj::Exception::Type::FAILED, kj::str(description.c_str())));
 }
+void failStorage(const std::string& description, unsigned httpStatus) {
+  auto error = storageFailure(kj::Exception::Type::FAILED, kj::str(description.c_str()));
+  setHttpFailure(error, httpStatus);
+  kj::throwFatalException(kj::mv(error));
+}
 bool isStorageFailure(const kj::Exception& error) { return error.getDetail(STORAGE_FAILURE_DETAIL) != kj::none; }
 void markWriteOutcomeUnknown(kj::Exception& error) {
   error.setDetail(WRITE_OUTCOME_UNKNOWN_DETAIL, kj::heapArray<kj::byte>(0));

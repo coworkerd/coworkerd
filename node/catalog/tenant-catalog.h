@@ -183,6 +183,8 @@ public:
   virtual void failedRead(uint64_t serial, const std::string& id) = 0;
 };
 
+struct TrialDiagnostic;
+
 class TenantCatalog: public TenantAccess {
 public:
   TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&,
@@ -194,7 +196,7 @@ public:
   kj::Promise<Lookup> byId(std::string tenantId) override;
   // An activation can follow its upload before the next poll. Require
   // the committed base without admitting the proposed edit to the cache.
-  kj::Promise<Lookup> trialBase(std::string tenantId, uint64_t minimum);
+  kj::Promise<Lookup> trialBase(std::string tenantId, uint64_t minimum, TrialDiagnostic* diagnostic = nullptr);
   // Lowercase the hostname and strip port and trailing dot before lookup.
   // An invalid name has no owner. Never construct a claim key for it.
   // Exclude the query before choosing tenants and matching routes.
