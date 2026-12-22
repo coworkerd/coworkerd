@@ -317,7 +317,8 @@ test('first-smoke runs only by name in its own single-node project with observed
   assert.equal(config.storage.endpoint, 'http://smoke-relay:8335');
 });
 
-test('the regular project checks the database release before other SQL work and kills the owner last', async () => {
+test('the regular project checks the database release before other SQL work and kills the owner last', async t => {
+  t.mock.method(CaseLogs.prototype, 'finish', () => {});
   const release = 'durable-threaded-database-release';
   const expected = [
     ['ingress-placement-default', ingressPlacementDefault],

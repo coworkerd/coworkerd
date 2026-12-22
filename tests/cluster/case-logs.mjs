@@ -1,5 +1,6 @@
+import assert from 'node:assert/strict';
 import { appendFile } from 'node:fs/promises';
-import { openSync, closeSync, fstatSync, readSync, readdirSync } from 'node:fs';
+import { openSync, closeSync, fstatSync, readSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const events = new Set(['task-failed', 'delivery-failed', 'object-operation-failed',
@@ -91,10 +92,57 @@ async function serviceLogs(cluster, service, since, until) {
   return result;
 }
 
+// Compare the entire message including its source and severity. Only node
+// identity, epoch, build paths, product line numbers and stack PCs vary.
+function signature({ source, line }) {
+  const origin = source.replace(/^node-\d+(?=\/|$)/, 'node').replace(/\.log\.\d+$/, '.log');
+  if (line.startsWith('[do-log] ')) {
+    line = line.replace(`"nodeId":"${source}"`, '"nodeId":"<node>"')
+      .replace(/"nodeEpoch":"[1-9]\d*"/, '"nodeEpoch":"<epoch>"');
+  } else {
+    line = line.replace(/ stack:(?: coworkerd@[0-9a-f]+)+$/, '')
+      .replace(/ = (?:\/[^ ;]+\/)?(node\/[\w-]+\.c\+\+):\d+:/, ' = $1:<line>:');
+  }
+  return origin + ' ' + line;
+}
+
 export class CaseLogs {
-  constructor(file, shard) {
+  matched = new Set();
+
+  constructor(file, shard, entries = JSON.parse(readFileSync(new URL('log-allow.json', import.meta.url), 'utf8'))) {
+    assert.ok(Array.isArray(entries), 'expected an array in log-allow.json');
+    for (const { issue, cases, pattern } of entries) {
+      assert.ok(Number.isSafeInteger(issue) && issue > 0, 'log exception needs an issue number');
+      assert.ok(Array.isArray(cases) && cases.length && cases.every(name => /^[a-z0-9-]+$/.test(name)),
+        `invalid cases for #${issue}`);
+      assert.ok(typeof pattern === 'string' && pattern.trim(), `invalid log pattern for #${issue}`);
+    }
+    this.entries = entries;
     this.file = file;
     this.shard = shard;
+  }
+
+  check({ name, nodes, services, files, gaps }) {
+    const errors = [...gaps];
+    for (const service of [...nodes, 'apiserver']) {
+      if (!services[service]) errors.push(`missing Compose logs for ${service}`);
+    }
+    for (const node of nodes) {
+      if (!Object.keys(files?.[node]?.files ?? {}).length) errors.push(`missing log files for ${node}`);
+    }
+    const sources = [...Object.values(files ?? {}), ...Object.values(services)];
+    for (const finding of sources.flatMap(result => result.findings)) {
+      const key = signature(finding);
+      const rule = this.entries.find(entry => entry.cases.includes(name) && entry.pattern === key);
+      if (rule) this.matched.add(rule);
+      else errors.push(`${finding.source}: ${finding.line}`);
+    }
+    if (errors.length) throw new Error(`Case logs failed for ${name}\n` + errors.join('\n'));
+  }
+
+  finish() {
+    const stale = this.entries.filter(entry => !this.matched.has(entry));
+    if (stale.length) throw new Error('Unmatched log exceptions\n' + stale.map(entry => JSON.stringify(entry)).join('\n'));
   }
 
   async run(cluster, name, test) {
@@ -109,8 +157,10 @@ export class CaseLogs {
     };
     const before = await collect('initial directories', () => directories(cluster));
     const since = new Date().toISOString();
+    let passed = false;
     try {
       await test(cluster);
+      passed = true;
     } finally {
       // Include the final, possibly partial millisecond. Finish reading before
       // diagnostics, the next case on this project, or the census stop.
@@ -118,6 +168,12 @@ export class CaseLogs {
       const services = {};
       const [files] = await Promise.all([
         before && collect('directories', () => directories(cluster, before)),
+        collect('Compose containers', async () => {
+          const present = (await cluster.compose(['ps', '--all', '--services'])).split(/\s+/);
+          for (const service of [...cluster.nodes, 'apiserver']) {
+            if (!present.includes(service)) throw new Error(`missing ${service}`);
+          }
+        }),
         ...[...cluster.nodes, 'apiserver'].map(async service => {
           const result = await collect(service, () => serviceLogs(cluster, service, since, until));
           if (result) services[service] = result;
@@ -126,11 +182,16 @@ export class CaseLogs {
       const sources = [...Object.values(files ?? {}), ...Object.values(services)];
       const findings = sources.flatMap(r => r.findings);
       const requestFailures = sources.reduce((count, r) => count + r.requestFailures, 0);
-      const report = { shard: this.shard, name, since, until, services, files, requestFailures, gaps };
-      if (this.file) await appendFile(this.file, JSON.stringify(report) + '\n');
-      console.log(`Case logs (report only) ${name}: ${findings.length} findings, ` +
+      const report = { shard: this.shard, name, nodes: cluster.nodes, since, until, services, files, requestFailures, gaps };
+      console.log(`Case logs ${name}: ${findings.length} findings, ` +
         `${requestFailures} request failures, ${gaps.length} collection errors`);
-      for (const finding of findings.slice(0, 5)) console.log('  ' + JSON.stringify(finding));
+      try {
+        if (this.file) await appendFile(this.file, JSON.stringify(report) + '\n');
+        this.check(report);
+      } catch (error) {
+        if (passed) throw error;
+        console.error(error.stack); // Keep the original test failure for diagnostics.
+      }
     }
   }
 }

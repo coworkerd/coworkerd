@@ -383,6 +383,9 @@ jobs:
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
     steps:
       - name: Require successful change detection and the selected checks
         env:
@@ -406,6 +409,23 @@ jobs:
         run: |
           printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
           test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
+      - name: Check out the case log checker
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect case logs
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: case-logs-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: case-logs
+      - name: Check log exceptions across all cluster shards
+        if: needs.changes.outputs.code == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tests/cluster/merge-case-logs.mjs case-logs
       - name: Collect bucket reports
         if: needs.changes.outputs.code == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

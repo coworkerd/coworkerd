@@ -994,7 +994,7 @@ export async function main(args, executeSuite = runSuite) {
   let failed = 0;
   try {
     const logFile = process.env.COWORKERD_CLUSTER_LOG_FILE;
-    if (logFile) await writeFile(logFile, '');
+    if (logFile) await writeFile(logFile, JSON.stringify({ shard, selectedNames }) + '\n');
     const logs = new CaseLogs(logFile, shard);
     const census = bucketCensus();
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
@@ -1003,6 +1003,7 @@ export async function main(args, executeSuite = runSuite) {
       failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census, logs);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
+    if (!selection) logs.finish();
     const missing = census.report();
     const file = process.env.COWORKERD_CLUSTER_CENSUS_FILE;
     if (file) await writeFile(file, JSON.stringify({ shard, missing }) + '\n');

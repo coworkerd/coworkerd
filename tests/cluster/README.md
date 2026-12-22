@@ -96,14 +96,23 @@ directory using the existing Node image with read-only mounts. Offsets follow fi
 through rotation, including when a case leaves a node stopped. Worker history and PID
 files are separate from the daemon logs.
 
-During the first report-only run the runner prints counts and up to five examples per
-case. Set `COWORKERD_CLUSTER_LOG_FILE` to save one JSON record per case, including the
-window, sources, all KJ error and fatal diagnostics, the six durable failure events in
-[`case-logs.mjs`](case-logs.mjs) and any collection gaps. An `object-operation-failed`
-event with `step=request` records a foreground 5xx response that the case checks.
-The report counts these separately per case. CI saves one file per shard.
-The test result still comes from the case. A missing case or a collection gap leaves
-the report incomplete.
+A missing source, a collection error, or an unexpected KJ `error` or `fatal` diagnostic fails the case.
+The same holds for `[do-log]` events `task-failed`, `delivery-failed`, `object-operation-failed`,
+`usage-failed`, `usage-publish-failed` and `disk-usage-failed`. The one foreground outcome,
+`object-operation-failed` with `step=request`, records a 5xx response that the case checks.
+The runner counts these separately per case. A throwing case keeps its original error.
+
+[Log exceptions](log-allow.json) name an open issue, exact cases and a whole message pattern.
+The source distinguishes node output, API output and runtime files. Only instance numbers,
+epochs, rotation suffixes, build paths, product line numbers and stack addresses are normalized.
+A named run or shard checks every line. A full run also rejects unused entries.
+
+Set `COWORKERD_CLUSTER_LOG_FILE` to write a JSON Lines file with the selection followed by one
+record per case, including time and file boundaries, matches and gaps. CI saves one file per
+shard. The required Linux job checks the complete set of shard selections, unused entries and
+open issues with `node tests/cluster/merge-case-logs.mjs case-logs`. To repeat that step, place
+the downloaded files in `case-logs/` and set `GITHUB_REPOSITORY=coworkerd/coworkerd` with
+an authenticated GitHub CLI.
 
 ### Bucket census
 

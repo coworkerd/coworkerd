@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CaseLogs, failureKind, nodeLogs } from './case-logs.mjs';
+import { mergeCaseLogs } from './merge-case-logs.mjs';
 import { Cluster } from './cluster.mjs';
 import { runSuite } from './run.mjs';
 
@@ -64,11 +65,16 @@ test('shared project reads every service and both streams before diagnostics, ex
   t.mock.method(Cluster.prototype, 'start', async () => {});
   t.mock.method(Cluster.prototype, 'reportMemory', async () => {});
   t.mock.method(Cluster.prototype, 'diagnostics', async (name, error) => events.push([name, error.message]));
+  t.mock.method(Cluster.prototype, 'compose', async function (args) {
+    assert.deepEqual(args, ['ps', '--all', '--services']);
+    return [...this.nodes, 'apiserver'].join('\n');
+  });
   t.mock.method(Cluster.prototype, 'command', async function (command, args) {
     assert.equal(command, 'docker');
     const before = JSON.parse(args.at(-1));
     events.push(before ? 'end' : 'start');
-    return JSON.stringify(Object.fromEntries(this.nodes.map(node => [node, { files: {}, findings: [], requestFailures: 0 }])));
+    return JSON.stringify(Object.fromEntries(this.nodes.map(node =>
+      [node, { files: { log: { name: 'workerd.log', end: 0 } }, findings: [], requestFailures: 0 }])));
   });
   t.mock.method(Cluster.prototype, 'composeWithOutput', async args => {
     assert.equal(args[0], 'logs');
@@ -81,12 +87,14 @@ test('shared project reads every service and both streams before diagnostics, ex
     };
   });
   const cases = [['bad', async () => { events.push('bad'); throw new Error('original'); }],
-    ['good', async () => events.push('good')]];
+    ['logged', async () => events.push('logged')]];
   assert.equal(await runSuite(cases, 'kernel', new AbortController().signal, { fourNodes: true },
-    false, undefined, new CaseLogs(report, '2/9')), 1);
-  assert.deepEqual(events, ['start', 'bad', 'end', ['bad', 'original'], 'start', 'good', 'end']);
+    false, undefined, new CaseLogs(report, '2/9')), 2);
+  assert.deepEqual(events.slice(0, -1), ['start', 'bad', 'end', ['bad', 'original'], 'start', 'logged', 'end']);
+  assert.equal(events.at(-1)[0], 'logged');
+  assert.match(events.at(-1)[1], /apiserver: x:1: fatal: stderr/);
   const rows = readFileSync(report, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(rows.map(row => row.name), ['bad', 'good']);
+  assert.deepEqual(rows.map(row => row.name), ['bad', 'logged']);
   for (const { shard, services, files, requestFailures, gaps } of rows) {
     assert.equal(shard, '2/9');
     assert.equal(requestFailures, 5);
@@ -100,11 +108,12 @@ test('shared project reads every service and both streams before diagnostics, ex
   }
 });
 
-test('a missing directory and an unreadable service appear as gaps even on a passing case', async t => {
+test('a missing directory and an unreadable service fail an otherwise passing case', async t => {
   const report = join(scratch(t), 'report.jsonl');
   t.mock.method(console, 'error', () => {});
   const cluster = {
     nodes: ['node-1'],
+    compose() { return 'node-1\napiserver'; },
     command() { throw new Error('missing directory'); },
     composeWithOutput(args) {
       if (args.at(-1) === 'apiserver') throw new Error('unavailable');
@@ -112,9 +121,54 @@ test('a missing directory and an unreadable service appear as gaps even on a pas
     },
   };
   let ran = false;
-  await new CaseLogs(report).run(cluster, 'case', async () => { ran = true; });
+  await assert.rejects(new CaseLogs(report).run(cluster, 'case', async () => { ran = true; }), /missing directory/);
   assert.ok(ran);
   const row = JSON.parse(readFileSync(report, 'utf8'));
   assert.deepEqual(row.gaps, ['initial directories: missing directory', 'apiserver: unavailable']);
   assert.equal(row.services['node-1'].lines, 0);
+});
+
+function row(name, findings, shard = '1/2') {
+  return {
+    shard, name, nodes: ['node-1'], gaps: [],
+    services: { 'node-1': { findings }, apiserver: { findings: [] } },
+    files: { 'node-1': { files: { log: { name: 'workerd.log', end: 0 } }, findings: [] } },
+  };
+}
+
+const rule = { issue: 980, cases: ['kill'], pattern: 'node kj/http.c++:123: error: peer gone' };
+const hit = { source: 'node-1', line: 'kj/http.c++:123: error: peer gone stack: coworkerd@12ab' };
+
+test('exceptions require an exact case, source, severity and whole diagnostic', () => {
+  const logs = new CaseLogs(null, null, [rule]);
+  logs.check(row('kill', [hit]));
+  for (const change of [{ source: 'apiserver' }, { source: 'node-1/workerd.log' },
+    { line: hit.line.replace('error', 'fatal') }, { line: hit.line + ' another error' }]) {
+    assert.throws(() => logs.check(row('kill', [hit, { ...hit, ...change }])), /Case logs failed/);
+  }
+  assert.throws(() => logs.check(row('killed', [hit])), /Case logs failed/);
+  assert.throws(() => logs.check(row('kill', [{ source: 'node-1', line: '[do-log] {"event":"task-failed"}' }])),
+    /task-failed/);
+  for (const issue of [undefined, 0, -1, 1.5, '980']) {
+    assert.throws(() => new CaseLogs(null, null, [{ ...rule, issue }]), /issue number/);
+  }
+});
+
+test('only a full selection rejects unused exceptions and CI requires complete shards and open issues', () => {
+  const first = [{ shard: '1/2', selectedNames: ['first'] }, row('first', [])];
+  const second = [{ shard: '2/2', selectedNames: ['kill'] }, row('kill', [hit], '2/2')];
+  const logs = () => new CaseLogs(null, null, [rule]);
+  const check = (reports, isOpen = number => number === rule.issue) => mergeCaseLogs(reports, logs(), isOpen);
+  const local = logs();
+  local.check(first[1]);
+  assert.throws(() => local.finish(), /Unmatched log exceptions/);
+  local.check(second[1]);
+  local.finish();
+  check([second, first]);
+  assert.throws(() => check([first]), /incomplete/);
+  assert.throws(() => check([first, first]), /duplicate/);
+  assert.throws(() => check([first, [second[0]]]), /empty/);
+  assert.throws(() => check([first, [{ ...second[0], selectedNames: ['kill', 'omitted'] }, second[1]]]), /incomplete/);
+  assert.throws(() => check([first, second], () => false), /#980 is not an open issue/);
+  assert.throws(() => check([first, [second[0], row('kill', [], '2/2')]]), /Unmatched log exceptions/);
 });
