@@ -311,6 +311,7 @@ private:
   uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0;
   uint64_t objectFailures = 0, quotaRefusals = 0, leaseLosses = 0;
   data::CacheInventory reportedImages;
+  bool previewFaultLogged = false;
   uint64_t diskUsedBytes = 0, filesDropped = 0;
   double confirmMsTotal = 0;
   std::vector<double> confirmSamples;

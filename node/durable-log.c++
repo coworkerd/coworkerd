@@ -647,20 +647,21 @@ kj::Promise<void> DurableLog::waitForPeerAckGateForTest() {
 kj::Promise<void> DurableLog::sampleDiskUsage() {
   auto inventory = [&] { return hooks.idleImages ? hooks.idleImages() : data::CacheInventory{}; };
   // Preview failures must never leave the FULL check with an old total.
-  data::CacheSample preview({});
+  std::optional<data::CacheSample> preview;
   try {
-    preview = data::CacheSample(inventory());
+    preview.emplace(inventory());
   } catch (...) {
     // No inventory for this pass. Still measure every file.
   }
+  const bool inventoryReady = preview.has_value();
   auto sample = co_await backgroundValue([root = settings.stackDirectory, cache = std::move(preview)]() mutable {
     uint64_t total = 0;
     auto observe = [&](const auto& file, uint64_t size, bool regular) {
-      if (cache.files.empty()) return;
+      if (!cache || cache->files.empty()) return;
       try {
-        cache.observe(file.path().lexically_relative(root), size, regular);
+        cache->observe(file.path().lexically_relative(root), size, regular);
       } catch (...) {
-        cache.files.clear();  // Never report from a partial measurement.
+        cache.reset();  // Never report from a partial measurement.
       }
     };
     for (auto name: {"do", "owner-records", "partner-records"}) {
@@ -684,10 +685,28 @@ kj::Promise<void> DurableLog::sampleDiskUsage() {
     return std::pair(total, std::move(cache));
   });
   diskUsedBytes = sample.first;
-  if (sample.second.files.empty()) co_return;
+  // Report once per outage, on the log loop and after accounting. A
+  // broken log sink must not fail the sample or suppress the next retry.
+  auto fault = [&](const char* stage) {
+    if (previewFaultLogged) return;
+    try {
+      log("database-preview-failed", "\"stage\":" + quote(stage));
+      previewFaultLogged = true;
+    } catch (...) {
+      // Retry the diagnostic on the next failed pass.
+    }
+  };
+  if (!sample.second) {
+    fault(inventoryReady ? "observe" : "inventory");
+    co_return;
+  }
+  if (sample.second->files.empty()) {
+    previewFaultLogged = false;
+    co_return;
+  }
   try {
     auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
-    sample.second.preview(inventory(), now, diskUsedBytes, diskLimitBytes, reportedImages,
+    sample.second->preview(inventory(), now, diskUsedBytes, diskLimitBytes, reportedImages,
         [&](const auto& path, const auto& image, uint64_t age, uint64_t bytes, const char* reason) {
       log("database-would-evict", "\"database\":" + quote(image.database) + ",\"path\":" + quote(path.string()) +
           ",\"term\":\"" + std::to_string(image.term) + "\",\"through\":\"" + std::to_string(image.through) +
@@ -695,8 +714,9 @@ kj::Promise<void> DurableLog::sampleDiskUsage() {
           ",\"usedBytes\":\"" + std::to_string(diskUsedBytes) + "\",\"diskBytes\":\"" +
           std::to_string(diskLimitBytes) + "\",\"estimatedBytes\":\"" + std::to_string(bytes) + "\"");
     });
+    previewFaultLogged = false;
   } catch (...) {
-    // Revalidation or logging failed. Retry on the next sample.
+    fault("report");
   }
 }
 
