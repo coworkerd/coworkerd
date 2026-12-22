@@ -988,8 +988,17 @@ void released(kj::WaitScope& wait) {
   s.disk.registration.reset();
   reject([&] { read(one); });
   s.disk.registration = LiveFacet{db, term, binding};
+  bool retry = false;
+  s.source.persistWith([&](const FileKey&, uint64_t) -> kj::Promise<void> {
+    KJ_REQUIRE(std::exchange(retry, true), "coverage sync failed");
+    co_return;
+  });
   s.source.published(one);
   s.source.published(one);
+  reject([&] { s.source.saveCoverage().wait(wait); });
+  expect(!s.source.settledAt(1), "failed coverage sync offered for eviction");
+  s.source.saveCoverage().wait(wait);
+  expect(s.source.settledAt(1) && !s.source.settledAt(2), "wrong synced prefix");
   expect(s.source.chainPageSize(db, 1) == 512 &&
       s.source.chainChecksum(db, 1) == s.disk.points.at(1).checksum &&
       s.owner.unuploaded(0, 2).size() == 1, "lost metadata after retiring the first record");
@@ -1002,7 +1011,10 @@ void released(kj::WaitScope& wait) {
   expect(!s.owner.drained(), "late receipt crossed the lease");
   // The completed listing supplies the exact second file after a lost PUT.
   s.source.published(two);
-  expect(s.owner.drained() && s.source.prefixInBucket(db, term, 2), "listing did not release owner debt");
+  expect(!s.source.settledAt(2), "pending sync offered for eviction");
+  s.source.saveCoverage().wait(wait);
+  expect(s.owner.drained() && s.source.settledAt(2) && !s.source.settledAt(1),
+      "listing did not release owner debt");
 }
 
 void listedSnapshot(kj::WaitScope& wait) {
@@ -1298,14 +1310,16 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
   replies.first.fulfiller->fulfill();
   replies.second.fulfiller->fulfill();
   append(1);
+  expect(!stream.cacheReady(), "unuploaded append offered for eviction");
   if (delay) {
     auto room = [&](uint64_t n) { return bool(budget->reserve({db.object, 0}, term, n)); };
     advance(30);
+    expect(!stream.cacheReady(), "pending coverage sync offered for eviction");
     expect(saves == 1 && replies.sent == std::vector{one} && !room(1),
         "credit returned before directory sync");
     sync.fulfiller->reject(KJ_EXCEPTION(FAILED, "coverage sync failed"));
     wait.poll();
-    expect(errors == 1 && !room(1), "failed sync released credit");
+    expect(!stream.cacheReady() && errors == 1 && !room(1), "failed sync released credit or cache");
     advance(30);
     expect(saves == 2 && errors == 1 && replies.sent == std::vector{one} &&
         room(bytes) && !room(bytes + 1), "coverage retry lost credit or repeated PUT");
@@ -1323,7 +1337,11 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
     expect(!errors && saves == 3 && replies.sent == std::vector{one, two, third},
         "lost off-cycle publication boundary");
   }
+  // This fixture appends directly to OwnerLog, bypassing the writer's
+  // size history. Even a completed upload cannot prove a different tip.
+  expect(!stream.cacheReady(), "mismatched owner and image offered for eviction");
   stream.stop();
+  expect(!stream.cacheReady(), "stopped writer still offered for eviction");
   task.join().wait(wait);
 }
 
@@ -1359,6 +1377,8 @@ VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uin
 }
 
 void testSettings() {
+  KJ_REQUIRE(!testDeleteAlarmCandidates(nullptr) && testDeleteAlarmCandidates("1"));
+  for (auto raw: {"0", "", "true", "01", "1 ", "2"}) KJ_REQUIRE(!testDeleteAlarmCandidates(raw));
   KJ_REQUIRE(!testUploadTipOnly(nullptr) && !testUploadTipOnly("0") && testUploadTipOnly("1"));
   for (auto raw: {"", "true", "01", "1 ", "2"}) reject([&] { testUploadTipOnly(raw); });
   KJ_REQUIRE(!testUploadPolicy(nullptr));
@@ -1540,7 +1560,12 @@ void idleReopen(kj::WaitScope& wait) {
   disk.nowMs += livePolicy.intervalMs;
   timer.advanceTo(timer.now() + 30 * kj::SECONDS);
   wait.poll();
+  // A poll can leave the merge on a staging worker. Join the ongoing
+  // pass before checking the still-live stream.
+  task.exclusive([]() -> kj::Promise<void> { return kj::READY_NOW; }).wait(wait);
+  expect(stream.cacheReady(), "settled publication missing from cache preview");
   stream.stop();
+  expect(!stream.cacheReady(), "stopped writer still offered for eviction");
   task.join().wait(wait);
   FileKey merged{db, {File::MERGED_LOG, 1, count, term}};
   expect(!errors && disk.flushes.empty() && objects.reads == 1 && objects.store->scans >= 2 &&
@@ -1913,8 +1938,10 @@ void liveUploads(kj::WaitScope& wait) {
 // rewrite, followed by another commit while a pinned read is being
 // prepared. The read's actual page count and position decide eligibility.
 void clearThenWrite(kj::WaitScope& wait, bool live) {
-  enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR };
-  for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR}) {
+  enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, RETIRED, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR };
+  for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, RETIRED, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR}) {
+    if (mode == RETIRED && !live) continue;
+    const bool published = mode == ADVANCE || mode == RETIRED;
     Stream s;
     Answers answers;
     LiveStore store(answers);
@@ -1993,10 +2020,18 @@ void clearThenWrite(kj::WaitScope& wait, bool live) {
     }
     expect(requested, "snapshot ignored the smaller database");
     append(later, mode == GROW ? 2 : 1);
-    if (mode == ADVANCE) {
+    if (published) {
+      // The handoff pins 3, but the next small log can retire it inside
+      // [3,4]. The end of that log has different bytes and a later time.
+      if (mode == RETIRED) {
+        auto fourth = later;
+        fourth.unixMs = 1004;
+        fourth.frames[24] ^= 2;
+        append(std::move(fourth), 1);
+      }
       answers.second.fulfiller->fulfill();
       advance();
-      expect(source.prefixInBucket(db, term, 3) && answers.sent.size() == 2,
+      expect(source.prefixInBucket(db, term, mode == RETIRED ? 4 : 3) && answers.sent.size() == 2,
           "snapshot blocked the next log");
     }
     if (mode == LOST_LEASE) s.disk.live = false;
@@ -2007,16 +2042,17 @@ void clearThenWrite(kj::WaitScope& wait, bool live) {
     FileKey snapshot{db, {File::SNAPSHOT, 1, 3, term}};
     bool invalid = mode == PARTIAL || mode == INVALID_IMAGE || mode == LOST_LEASE;
     expect(errors == unsigned(invalid) && store.files.contains(key(prior)) &&
-        store.files.contains(key(snapshot)) == (mode == ADVANCE), "unverified or incorrectly sized snapshot");
-    if (mode == ADVANCE) {
+        store.files.contains(key(snapshot)) == published, "unverified or incorrectly sized snapshot");
+    if (published) {
       auto time = [&](const FileKey& file) {
         auto& bytes = store.files.at(key(file));
         return ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t count) {
           return bytes.substr(offset, count);
         }, [](uint32_t, std::string_view) {}).header.timestampMs;
       };
-      FileKey third{db, {File::SMALL_LOG, 3, 3, term}};
-      expect(time(third) == 1003 && time(snapshot) == time(third), "different times at commit three");
+      FileKey suffix{db, {File::SMALL_LOG, 3, mode == RETIRED ? 4u : 3u, term}};
+      expect(time(suffix) == (mode == RETIRED ? 1004 : 1003) && time(snapshot) == 1003,
+          "snapshot lost the pinned commit time");
     } else {
       expect(store.files.size() == 2 && !source.prefixInBucket(db, term, 3),
           "failed image supplied coverage or removed history");

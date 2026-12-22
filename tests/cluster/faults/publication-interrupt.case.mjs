@@ -39,7 +39,7 @@ export async function firstPart(cluster, overlap = false) {
   assert.ok(part.key.startsWith(d1 + 'snapshot-') && part.id);
   assert.equal(part.bytes, 8 << 20);
 
-  return { owner, sql, daemon, list, retained, probe, rows, logs, part };
+  return { owner, d1, sql, daemon, list, retained, probe, rows, logs, part };
 }
 
 async function run(cluster) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "data/cache-preview.h"
 #include "coworkerd.capnp.h"
 #include "deployment.h"
 #include "membership.h"
@@ -79,6 +80,7 @@ public:
   struct Hooks {
     // Takes the log's lines. Without it they go to the standard output.
     std::function<void(std::string line)> line;
+    std::function<data::CacheInventory()> idleImages;
     // The existing channel-loss fixture names one exact process generation.
     std::function<std::optional<uint32_t>(const std::string&)> cutWriterForTest;
   };
@@ -308,6 +310,8 @@ private:
   uint64_t checkpoints = 0, rootInstalls = 0;
   uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0;
   uint64_t objectFailures = 0, quotaRefusals = 0, leaseLosses = 0;
+  data::CacheInventory reportedImages;
+  bool previewFaultLogged = false;
   uint64_t diskUsedBytes = 0, filesDropped = 0;
   double confirmMsTotal = 0;
   std::vector<double> confirmSamples;

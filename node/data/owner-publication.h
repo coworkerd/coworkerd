@@ -38,6 +38,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
 
   void published(const OwnerCoverage&, const OwnerEvidence&);
+  bool busy() const { return running || closing; }
   void recorded(WalCursor, PublicationPoint);
   // Stop both producers first. Losing the drain waiter does not abandon
   // the worker. A retry joins it, and destruction revokes its attempt.
@@ -107,6 +108,7 @@ struct PublicationHooks {
   std::string tenantId = {};
   UploadCleanup cleanup = {};
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
+  std::function<kj::Promise<void>(uint64_t)> reconcile = {};
 };
 
 // A current, verified owner has fenced earlier terms. In the same term
@@ -188,6 +190,10 @@ public:
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }
+  // A successful PUT can still be waiting for its local coverage sync.
+  bool settledAt(uint64_t last) const {
+    return !saving && pending.empty() && through == last && ready();
+  }
   // An idle reopened facet has no flush to initiate this verification.
   kj::Promise<bool> ensureReady() {
     if (name && cutAnswered(db, term) && !registered()) co_await io.ensureFacet(db, term);
@@ -209,6 +215,11 @@ public:
       log.uploaded(file);
       pending.pop_front();
     }
+  }
+  kj::Promise<void> reconcileAlarms() {
+    if (!db.number && hooks.reconcile && !saving && pending.empty() && ready() &&
+        publication().confirmed == through) return hooks.reconcile(through);
+    return kj::READY_NOW;
   }
   bool cleanupEnabled() const { return bool(hooks.abandoned); }
   kj::Promise<bool> current() { return latest(term); }

@@ -1057,8 +1057,10 @@ kj::Promise<void> OwnerLog::reached(const Database& db, Term term, uint64_t thro
   return kj::mv(paf.promise);
 }
 
+uint64_t OwnerLog::monotonicMs() const { return state->io.monotonicMs(); }
+
 Pending OwnerLog::pending() const {
-  return state->ledger->pending(state->io.monotonicMs());
+  return state->ledger->pending(monotonicMs());
 }
 
 Pending OwnerLog::unconfirmed() const {
