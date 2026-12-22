@@ -7,8 +7,13 @@ import { checkForeign } from './restart-evidence.mjs';
 
 async function run(cluster, barriers) {
   const [node] = cluster.nodes;
-  const trace = async () => JSON.parse(await cluster.compose(['exec', '-T', 'smoke-relay',
-    'node', '/first-smoke-relay.mjs', 'read']));
+  const trace = async () => {
+    const result = JSON.parse(await cluster.compose(['exec', '-T', 'smoke-relay',
+      'node', '/first-smoke-relay.mjs', 'read']));
+    assert.ok(!result.overflow && Number.isSafeInteger(result.order) && Array.isArray(result.events),
+      'incomplete startup bucket trace');
+    return result;
+  };
   const path = '/var/lib/coworkerd/cluster-id';
   const clusterId = await cluster.compose(['exec', '-T', node, 'cat', path]);
   assert.match(clusterId, /^[a-f0-9]{32}$/);
@@ -24,7 +29,6 @@ async function run(cluster, barriers) {
     node, '-ec', 'printf %s "$1" > "$2"; cat "$2"', 'cluster-binding-fixture', directoryId, path]);
   assert.equal(written, directoryId);
   const before = await trace();
-  assert.equal(before.overflow, false);
   const container = await cluster.compose(['ps', '-a', '-q', node]);
   assert.match(container, /^[a-f0-9]{64}$/);
   const inspect = async () => JSON.parse(await cluster.command('docker', ['inspect', '--format',
@@ -48,7 +52,6 @@ async function run(cluster, barriers) {
     instance: rejected.StartedAt, reason: 'cluster-mismatch',
   });
   const after = await trace();
-  assert.equal(after.overflow, false);
   const traffic = after.events.filter(event => event.client === 'node' && event.start > before.order);
   assert.ok(traffic.some(event => event.key === 'cluster/bucket' && event.method === 'GET' && event.status === 200),
     'the restarted node did not read the live cluster marker');
