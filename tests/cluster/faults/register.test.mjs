@@ -88,6 +88,16 @@ test('only case files register and each case controls its own project', async t 
   await assert.rejects(addFaultCases([], url), /case name must match/);
 });
 
+test('a longer fault project leaves the existing one-unit projects in place', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'weighted-cases-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'a.case.mjs'), "export default { name: 'a', weight: 2, run() {} };");
+  await writeFile(join(dir, 'b.case.mjs'), "export default { name: 'b', run() {} };");
+  const suites = [];
+  await addFaultCases(suites, pathToFileURL(dir + '/'));
+  assert.deepEqual(suites.map(s => [s.selected[0][0], s.weight]), [['b', 1], ['a', 2]]);
+});
+
 test('reject ambiguous, foreign and already stopped containers before taking control', async () => {
   for (const [change, error] of [
     [{ id: '' }, /one fixture container/],
