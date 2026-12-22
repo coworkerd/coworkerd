@@ -19,7 +19,7 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 - **a declarative control plane** -- the `/v1` API of `coworkerd-apiserver` (tenants, credentials, quotas, versions,
   routes, secrets, logs, usage), and `cowctl`, a thin command line that deploys wrangler projects;
 - **Durable Objects and D1** -- SQLite classes with shard ownership, peer confirmation, uploaded history and recovery, plus hibernation, alarms and method calls;
-- **one bucket for desired state and durable history** -- membership, code, tenant manifests, ownership, logs and snapshots. A confirmed tail can remain on the owner and its peers before upload; nodes also keep recovered files, logs and recent usage locally.
+- **one bucket for desired state and durable history** -- membership, code, tenant manifests, ownership and uploaded logs. In 0.7.2 live owners cannot merge multiple logs or publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)). A confirmed tail can remain on the owner and its peers before upload; nodes also keep recovered files, logs and recent usage locally.
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 

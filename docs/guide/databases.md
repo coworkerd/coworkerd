@@ -335,8 +335,10 @@ the restored data. `env.DB.dump()` remains unsupported; export is a CLI operatio
 cowctl d1 delete books --yes
 ```
 
-A database marked deleting stops accepting queries and stops counting against the tenant's storage quota. In this
-release, deletion leaves its data in the object store and reserves its name.
+A database marked deleting stops accepting queries. Once the purge finishes, you can
+reuse the name with a new namespace ID ([`namespace-purge`](../../tests/cluster/faults/namespace-purge.case.mjs)).
+Bytes from the deleted database can still count against the tenant's storage quota
+([#953](https://github.com/coworkerd/coworkerd/issues/953)).
 
 ## 10. Failure and consistency
 
