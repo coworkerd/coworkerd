@@ -663,7 +663,7 @@ test('busy project recovery preserves all outcomes and requires successful teard
 test('every shard count partitions whole projects by load in registration order', async () => {
   const weights = new Map([
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
-    ['outbound-worker', 4], ['live-request-lease', 9],
+    ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
     ['durable-drain-traffic', 2], ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
   ]);
   const all = (await projects()).map(p => p.names);

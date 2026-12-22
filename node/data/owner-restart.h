@@ -19,10 +19,10 @@ struct RetainedPublisher {
   PublicationSend send;
   std::function<kj::Promise<void>(FileKey)> afterPut = {};
 
-  kj::Promise<void> publishRoots(const OwnerInventory&);
+  kj::Promise<void> publishDatabases(const OwnerInventory&);
 
 private:
-  kj::Promise<void> publishRoot(Handover::Stream, const OwnerInventory::Retained&, bool onlyTerm);
+  kj::Promise<void> publishDatabase(Handover::Stream, const OwnerInventory::Retained&, bool onlyTerm);
 };
 
 // Keep the attempt on CONTROL across uncertain creates. The directory,
@@ -37,7 +37,7 @@ public:
     // The file worker can freeze the index only after every previously
     // admitted write has settled or can no longer reach disk.
     std::function<kj::Promise<void>(TermRecord)> settle;
-    // publishRoots() already writes each root hint before its conditional
+    // publishDatabases() already writes each alarm hint before its conditional
     // log PUT. An additional producer must provide both passes or neither.
     // The retained producer uses Holder::dispatch at each actual send.
     // Hints precede publication. Successful return alone proves nothing.
