@@ -65,10 +65,13 @@ export function fixtureProcesses(cluster, settleMs = 5000) {
 // adding the fixture itself changes neither the default cases nor their shards.
 export async function addFaultCases(suites, directory = new URL('./', import.meta.url), reserved = []) {
   const names = new Set([...reserved, ...suites.flatMap(suite => suite.selected.map(([name]) => name))]);
+  const projects = [];
   for (const file of (await readdir(directory)).sort()) {
     if (!file.endsWith('.case.mjs')) continue;
-    const { name, options, run, timeoutMs, cleanupTimeoutMs, maxEvents } = (await import(new URL(file, directory))).default;
+    const { name, options, run, timeoutMs, cleanupTimeoutMs, maxEvents, weight = 1 } =
+      (await import(new URL(file, directory))).default;
     assert.equal(file, `${name}.case.mjs`, 'case name must match its file');
+    assert.ok(Number.isSafeInteger(weight) && weight > 0, 'invalid shard weight for ' + name);
     assert.equal(typeof run, 'function', `missing run for ${name}`);
     assert.ok(!names.has(name), `duplicate cluster case: ${name}`);
     names.add(name);
@@ -85,6 +88,9 @@ export async function addFaultCases(suites, directory = new URL('./', import.met
         throw error;
       }
     }
-    suites.push({ selected: [[name, test]], options });
+    projects.push({ selected: [[name, test]], options, weight });
   }
+  // Append longer projects after the existing one-unit cases to preserve
+  // their shard assignments. Keep filename order within each weight.
+  suites.push(...projects.sort((a, b) => a.weight - b.weight));
 }
