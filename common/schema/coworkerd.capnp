@@ -676,13 +676,17 @@ struct ServerConfig {
     # How long a commit waits for its peers before the write fails with STORAGE_UNAVAILABLE. Below workerd's own 30 s
     # output gate timeout, so the caller gets a code it can act on rather than a reset object.
     confirmTimeoutMs @2 :UInt32 = 5000;
-    # How long a request for an object being rebuilt waits before 503 DO_RECOVERING.
+    # No effect: accepted (at least 1000) and shown in the state endpoint, read by nothing (#989).
     recoverTimeoutMs @3 :UInt32 = 30000;
-    # A segment of the node's log is sealed and uploaded every segmentIntervalMs or once it holds segmentBytes.
+    # How often a partner looks through its log for records it has to upload. It does not change how often the owner
+    # uploads: a small log every 30 s while a database is written (writerPolicy in node/data/node-opening.c++).
     segmentIntervalMs @4 :UInt32 = 30000;
+    # No effect (#989). Small logs are written by time, not by size.
     segmentBytes @5 :UInt64 = 16777216;
-    # An object's whole database is uploaded as a new snapshot once its log since the last one passes snapshotBytes, or
-    # once snapshotIntervalMs has gone by. A snapshot is uploaded in parts of snapshotPartBytes.
+    # No effect, all three (#989). The thresholds are fixed: small logs are merged at 64 of them, at 32 MiB or after
+    # five idle minutes, and a snapshot is written once the logs that a cold open would replay after the last one reach
+    # the larger of 4 MiB and the database's size. Time alone writes no snapshot. Parts are 8 MiB, or more for an
+    # image that would need more than 10,000 of them.
     snapshotBytes @6 :UInt64 = 67108864;
     snapshotIntervalMs @7 :UInt32 = 86400000;
     snapshotPartBytes @8 :UInt64 = 16777216;
@@ -695,11 +699,11 @@ struct ServerConfig {
     # The largest one object may become, by its database file at a checkpoint; past it the object answers 413
     # DO_OBJECT_TOO_LARGE (10 GB, as on Cloudflare).
     objectBytes @11 :UInt64 = 10737418240;
-    # The WAL size at which a durable process checkpoints an object, and how long an object must be idle for the node to
-    # ask for one.
+    # The WAL size at which a durable process checkpoints an object.
     checkpointBytes @12 :UInt64 = 4194304;
+    # No effect (#989).
     idleCheckpointMs @13 :UInt32 = 10000;
-    # A failed upload of a segment or snapshot part is tried again after uploadRetryMs, doubling to uploadRetryMaxMs.
+    # No effect, both (#989). A failed upload is tried again at a later pass of its owner or partner.
     uploadRetryMs @14 :UInt32 = 500;
     uploadRetryMaxMs @15 :UInt32 = 30000;
     # How many parts of a snapshot or segments a rebuild downloads at once (more than four 16 MiB reads at once met
