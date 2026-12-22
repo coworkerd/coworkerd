@@ -22,7 +22,7 @@ kj::Promise<void> OwnerPublication::prepareMerge(uint64_t predecessor, std::span
   for (auto& [position, value] : verified) {
     if (position > through) break;
     auto it = ends.find(position);
-    KJ_REQUIRE(it == ends.end() || it->second == value, "different verified history");
+    KJ_REQUIRE(it == ends.end() || it->second.agrees(value), "different verified history");
   }
   ends.insert(verified.begin(), verified.upper_bound(through));
   KJ_REQUIRE(complete(), "changed merge inputs");

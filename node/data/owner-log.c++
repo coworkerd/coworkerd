@@ -1066,6 +1066,11 @@ kj::Promise<void> OwnerLog::reached(const Database& db, Term term, uint64_t thro
   KJ_REQUIRE(state->db == db && state->term == term, "unrelated confirmation position");
   if (through <= state->confirmed) return kj::READY_NOW;
   auto paf = kj::newPromiseAndFulfiller<void>();
+  // Timed-out handoffs must not accumulate on a stalled confirmation.
+  for (auto it = state->waiters.begin(); it != state->waiters.end();) {
+    if (it->second->isWaiting()) ++it;
+    else it = state->waiters.erase(it);
+  }
   state->waiters.emplace(through, kj::mv(paf.fulfiller));
   return kj::mv(paf.promise);
 }
@@ -1255,7 +1260,10 @@ OwnerLog::ReleasedEnd OwnerLog::releasedEnd(const Database& db, Term term, uint6
   auto& item = *s.at(position).commit;
   KJ_REQUIRE(item.database == db && item.term == term && item.number == position,
       "unrelated publication boundary");
-  return {item.payload.pageSize, item.postChecksum};
+  auto& payload = item.payload;
+  const auto pages = bigEndian(payload.frames.data() + payload.frames.size() -
+      (FRAME_HEADER + payload.pageSize) + 4);
+  return {payload.pageSize, item.postChecksum, pages, payload.unixMs};
 }
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
