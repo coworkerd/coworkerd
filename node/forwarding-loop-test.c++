@@ -2,6 +2,7 @@
 #include "asset-layer.h"
 #include "catalog/gateway-ingress.h"
 #include "log-cleaning.h"
+#include "rpc-error.h"
 
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
@@ -72,8 +73,7 @@ public:
       lateFailure = kj::mv(release.fulfiller);
       auto output = response.send(200, "OK", headers, 10);
       co_await output->write(kj::StringPtr("first").asBytes());
-      co_await release.promise;
-      KJ_FAIL_REQUIRE("synthetic forwarding failure first line\nsynthetic forwarding failure second line");
+      co_return co_await release.promise;
     }
     auto body = method == kj::HttpMethod::POST ? co_await input.readAllText(1024) : kj::str("ready");
     auto output = response.send(200, "OK", headers, body.size());
@@ -120,15 +120,15 @@ private:
 };
 
 void checkLateFailure(kj::NetworkAddress& address, const kj::HttpHeaderTable& table,
-    const kj::HttpHeaders& headers, kj::WaitScope& waitScope, OwnerService& owner) {
+    const kj::HttpHeaders& headers, kj::WaitScope& waitScope, OwnerService& owner, kj::Exception failure) {
   auto socket = address.connect().wait(waitScope);
   auto client = kj::newHttpClient(table, *socket);
   auto response = client->request(kj::HttpMethod::GET, "/late-failure", headers).response.wait(waitScope);
   char first[6] = {};
   KJ_REQUIRE(response.statusCode == 200 && response.body->tryRead(first, 5, 5).wait(waitScope) == 5);
   KJ_REQUIRE(kj::StringPtr(first, 5) == "first" && owner.lateFailure.get() != nullptr);
-  owner.lateFailure->fulfill();
-  // The listener handles and logs the late error before closing the incomplete response.
+  owner.lateFailure->reject(kj::mv(failure));
+  // Even a handled limit must leave the committed body incomplete.
   KJ_REQUIRE(kj::runCatchingExceptions([&] { response.body->readAllText(64).wait(waitScope); }) != kj::none);
 }
 
@@ -1141,8 +1141,9 @@ void test(unsigned count) {
   kj::HttpHeaders headers(*table);
   headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
   std::set<unsigned> seen;
-  {
-    owner.prepareNative = [](auto) -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
+  for (bool tagged: {false, true}) {
+    owner.prepareNative = [tagged](auto) -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
+      if (tagged) return coworkerd::tagRpcError(KJ_EXCEPTION(OVERLOADED, "limit before headers"), "CPU_LIMIT_EXCEEDED");
       return KJ_EXCEPTION(FAILED, "private fixture detail");
     };
     auto socket = address->connect().wait(io.waitScope);
@@ -1307,7 +1308,17 @@ void test(unsigned count) {
     KJ_REQUIRE(owner.settledSockets == 1, "the owner must receive the WebSocket close reply");
   }
 
-  checkLateFailure(*address, *table, headers, io.waitScope, owner);
+  auto failAfterHeaders = [&](kj::Exception error) {
+    checkLateFailure(*address, *table, headers, io.waitScope, owner, kj::mv(error));
+  };
+  failAfterHeaders(KJ_EXCEPTION(FAILED,
+      "synthetic forwarding failure first line\nsynthetic forwarding failure second line"));
+  for (auto code: {"CPU_LIMIT_EXCEEDED", "MEMORY_LIMIT_EXCEEDED"}) {
+    failAfterHeaders(coworkerd::tagRpcError(KJ_EXCEPTION(OVERLOADED, "reported execution limit", code), code));
+  }
+  failAfterHeaders(KJ_EXCEPTION(OVERLOADED, "remote.jsg.Error: CPU_LIMIT_EXCEEDED"));
+  failAfterHeaders(coworkerd::tagRpcError(KJ_EXCEPTION(OVERLOADED, "process pressure"), "PROCESS_MEMORY_PRESSURE"));
+  failAfterHeaders(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, "unexpected failure type"), "CPU_LIMIT_EXCEEDED"));
 
   // The callback is on the control owner, after the other loop selected and
   // retained its version. Change live authority before the owner consumes it.

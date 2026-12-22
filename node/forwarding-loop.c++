@@ -3102,6 +3102,12 @@ public:
       KJ_LOG(ERROR, "Coworkerd execution failed", error.getDescription());
       return out.sendError(500, "Coworkerd execution failed", errorHeaders);
     }
+    // After headers the relay aborts the incomplete body. The execution
+    // reports its limit, so let KJ close the connection without a second error.
+    if (error.getType() == kj::Exception::Type::OVERLOADED) {
+      const auto code = rpcFailureCode(error);
+      if (code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED") return kj::READY_NOW;
+    }
     return kj::mv(error);
   }
 
