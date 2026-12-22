@@ -1913,8 +1913,10 @@ void liveUploads(kj::WaitScope& wait) {
 // rewrite, followed by another commit while a pinned read is being
 // prepared. The read's actual page count and position decide eligibility.
 void clearThenWrite(kj::WaitScope& wait, bool live) {
-  enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR };
-  for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR}) {
+  enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, RETIRED, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR };
+  for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, RETIRED, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR}) {
+    if (mode == RETIRED && !live) continue;
+    const bool published = mode == ADVANCE || mode == RETIRED;
     Stream s;
     Answers answers;
     LiveStore store(answers);
@@ -1993,10 +1995,18 @@ void clearThenWrite(kj::WaitScope& wait, bool live) {
     }
     expect(requested, "snapshot ignored the smaller database");
     append(later, mode == GROW ? 2 : 1);
-    if (mode == ADVANCE) {
+    if (published) {
+      // The handoff pins 3, but the next small log can retire it inside
+      // [3,4]. The end of that log has different bytes and a later time.
+      if (mode == RETIRED) {
+        auto fourth = later;
+        fourth.unixMs = 1004;
+        fourth.frames[24] ^= 2;
+        append(std::move(fourth), 1);
+      }
       answers.second.fulfiller->fulfill();
       advance();
-      expect(source.prefixInBucket(db, term, 3) && answers.sent.size() == 2,
+      expect(source.prefixInBucket(db, term, mode == RETIRED ? 4 : 3) && answers.sent.size() == 2,
           "snapshot blocked the next log");
     }
     if (mode == LOST_LEASE) s.disk.live = false;
@@ -2007,16 +2017,17 @@ void clearThenWrite(kj::WaitScope& wait, bool live) {
     FileKey snapshot{db, {File::SNAPSHOT, 1, 3, term}};
     bool invalid = mode == PARTIAL || mode == INVALID_IMAGE || mode == LOST_LEASE;
     expect(errors == unsigned(invalid) && store.files.contains(key(prior)) &&
-        store.files.contains(key(snapshot)) == (mode == ADVANCE), "unverified or incorrectly sized snapshot");
-    if (mode == ADVANCE) {
+        store.files.contains(key(snapshot)) == published, "unverified or incorrectly sized snapshot");
+    if (published) {
       auto time = [&](const FileKey& file) {
         auto& bytes = store.files.at(key(file));
         return ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t count) {
           return bytes.substr(offset, count);
         }, [](uint32_t, std::string_view) {}).header.timestampMs;
       };
-      FileKey third{db, {File::SMALL_LOG, 3, 3, term}};
-      expect(time(third) == 1003 && time(snapshot) == time(third), "different times at commit three");
+      FileKey suffix{db, {File::SMALL_LOG, 3, mode == RETIRED ? 4u : 3u, term}};
+      expect(time(suffix) == (mode == RETIRED ? 1004 : 1003) && time(snapshot) == 1003,
+          "snapshot lost the pinned commit time");
     } else {
       expect(store.files.size() == 2 && !source.prefixInBucket(db, term, 3),
           "failed image supplied coverage or removed history");
