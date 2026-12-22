@@ -794,17 +794,35 @@ struct DurableLogChannelTest {
       std::ofstream(cache / "test.sqlite", std::ios::app) << "test";
       duringLog(port, [failAt](DurableLog& log) -> kj::Promise<void> {
         auto original = std::move(log.hooks.idleImages);
-        KJ_DEFER(log.hooks.idleImages = std::move(original));
+        auto line = std::move(log.hooks.line);
+        KJ_DEFER({ log.hooks.idleImages = std::move(original); log.hooks.line = std::move(line); });
+        std::vector<std::string> faults;
+        bool reject = true;
+        log.hooks.line = [&](std::string entry) {
+          if (entry.find("database-preview-failed") == std::string::npos) return line(std::move(entry));
+          KJ_REQUIRE(!reject, "simulated log failure");
+          faults.push_back(std::move(entry));
+        };
         int calls = 0;
         log.hooks.idleImages = [&] {
           KJ_REQUIRE(++calls != failAt, "simulated cache inventory failure");
           return data::CacheInventory{{"do/test.sqlite", {"test", 1, 1, 0}}};
         };
+        // A failed diagnostic must not fail the walk or prevent a retry.
         co_await log.sampleDiskUsage();
-        KJ_REQUIRE(calls == failAt && log.reportedImages.empty());
+        reject = false;
+        for (int pass = 0; pass < 2; ++pass) {
+          calls = 0;
+          co_await log.sampleDiskUsage();
+          KJ_REQUIRE(calls == failAt && log.reportedImages.empty() && faults.size() == 1);
+        }
+        auto stage = failAt == 1 ? "\"stage\":\"inventory\"" : "\"stage\":\"report\"";
+        KJ_REQUIRE(faults.front().find(stage) != std::string::npos);
       }).wait(io.waitScope);
       KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
           std::filesystem::file_size(cache / "cache.json") + 8192 + 4 * failAt);
+      // A healthy pass re-arms the diagnostic for the next outage.
+      duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
     }
 
     KJ_REQUIRE(!running.poll(io.waitScope));

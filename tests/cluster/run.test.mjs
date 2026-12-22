@@ -274,14 +274,14 @@ async function recordProjects(args) {
   return starts;
 }
 
-test('the 50 ms drain load uses a fresh project with the same fixture', async () => {
+test('the 50 ms drain load is named-only and uses the same fixture', async () => {
   const name = 'durable-drain-traffic-50ms';
   const all = await projects();
   const regular = all.find(p => p.names.includes('durable-drain-traffic'));
-  const selected = all.find(p => p.names.includes(name));
-  assert.deepEqual(selected.names, [name]);
-  assert.deepEqual(selected.options, regular.options);
-  assert.deepEqual((await projects(name))[0].options, selected.options);
+  assert.ok(!all.some(p => p.names.includes(name)));
+  const named = await projects(name);
+  assert.deepEqual(named.map(p => p.names), [[name]]);
+  assert.deepEqual(named[0].options, regular.options);
 });
 
 test('the quorum partition leaves the third node and the bucket available', async () => {
@@ -666,7 +666,7 @@ test('every shard count partitions whole projects by load in registration order'
   const weights = new Map([
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
-    ['durable-drain-traffic', 2], ['durable-drain-traffic-50ms', 2],
+    ['durable-drain-traffic', 2],
     ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
     ['partition-quorum', 2], ['outbound-worker-measure', 2], ['live-request-lease-capacity', 2],
   ]);
