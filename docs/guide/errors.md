@@ -81,7 +81,7 @@ and parent deadline.
 | 503 | `OVERLOADED` | A threaded SQL transaction ran out of shared durable-process memory for SQLite | The current transaction rolled back. The same open database can serve the next request | Retry an atomic request when capacity is available |
 | 422 | `SQL_TRANSACTION_TOO_LARGE` | An HTTP SQL transaction on a threaded database needs more than one recoverable WAL record | Rolled back before commit. The same database connection can serve the next request | Split the work into smaller transactions |
 | 507 | `SQL_SPILL_LIMIT_EXCEEDED` | A threaded database exceeded its own or its durable process's budget for uncommitted WAL and live SQLite temporary files | Rolled back. The same database connection can serve the next request | Reduce the work in one transaction or query |
-| 422 | `QUOTA_EXCEEDED` | Growth would exceed the tenant's `durableObjectBytes` quota. After deletion a peer can take one `usagePublishMs` interval to read the lower total | Transaction refused before commit | Delete data or ask for a quota increase. Non-growing transactions remain possible |
+| 422 | `QUOTA_EXCEEDED` | Growth would exceed the tenant's `durableObjectBytes` quota. Remote usage estimates can lag. After deletion a peer can take one `usagePublishMs` interval to read the lower total | Transaction refused before commit | Delete data or ask for a quota increase. Non-growing transactions remain possible |
 
 A single commit must fit both the peer record limit and one encoded log upload. A refusal
 at either check precedes commit. Split large writes. A full pending-confirmation or upload

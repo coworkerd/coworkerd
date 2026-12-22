@@ -257,7 +257,7 @@ private:
   // ---- Durable Object storage per tenant ----
   kj::Promise<void> usageLoop();
   kj::Own<kj::PromiseFulfiller<void>> usageWake;
-  kj::Promise<void> publishUsage();
+  kj::Promise<void> publishUsage(bool afterRelease);
   kj::Promise<void> readUsage();
   template <typename Function>
   auto runRebuildFileJob(const std::string& objectName, Function work);
@@ -305,6 +305,7 @@ private:
   std::map<std::string, std::map<std::string, uint64_t>> publishedBytes;  // nodeId -> tenant -> bytes
   double lastUsagePublishMs = 0, lastUsageReadMs = 0;
   uint64_t usagePublishes = 0, usagePublishFailures = 0, usageReads = 0;
+  uint64_t releasePublishes = 0;
   bool stopped = false;
   std::set<std::string> pendingRebuildFiles;
 

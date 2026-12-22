@@ -96,7 +96,8 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
 enum class Scan { STARTUP, HANDOVER, DEPARTURE, RECLAIM };
 
 template <typename Select, typename Visit>
-void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit visit) {
+void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit visit,
+    std::string_view prefix = {}) {
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
   auto path = kj::Path({"owner-records"});
   if (!root->exists(path)) {
@@ -113,6 +114,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
   std::map<std::string, Group> groups;
   for (auto& item: directory->listNames()) {
     std::string_view name(item.begin(), item.size());
+    if (!name.starts_with(prefix)) continue;
     if (name.ends_with(".recovery")) {
       name.remove_suffix(9);
       groups[std::string(name)].journal = true;
@@ -263,15 +265,21 @@ OwnerInventory OwnerInventory::departing(const std::filesystem::path& stack) {
   return result;
 }
 
-std::vector<OwnerEvidence> OwnerInventory::reclaimNamespace(const std::filesystem::path& stack,
-    const std::string& id, DeletionBasis basis) {
+void OwnerInventory::reclaimNamespace(const std::filesystem::path& stack, const std::string& id,
+    DeletionBasis basis, std::vector<OwnerEvidence>* receipts) {
   KJ_REQUIRE(basis == DeletionBasis::NAMESPACE || basis == DeletionBasis::REGISTRATION_GONE);
-  std::vector<OwnerEvidence> settled;
+  auto objects = objectsPrefix(id);
+  std::replace(objects.begin(), objects.end(), '/', '-');
   scan(stack, Scan::RECLAIM, [&](const OwnerEvidence& saved) {
     return saved.database.object.namespaceId == id;
   }, [&](const kj::Directory& directory, Retained stream, uint64_t through) {
     auto& saved = stream.evidence;
-    KJ_REQUIRE(!saved.settled || saved.settled == through, "missing terminal admission");
+    // Departure skips an already settled stream. A live refund also
+    // requires independent evidence of the last admitted position.
+    if (saved.settled) {
+      if (!receipts) return;
+      KJ_REQUIRE(saved.settled == through, "missing terminal admission");
+    }
     if (!through) return;
     if (!saved.settled) {
       KJ_REQUIRE(saved.registered, "missing original namespace registration");
@@ -281,12 +289,12 @@ std::vector<OwnerEvidence> OwnerInventory::reclaimNamespace(const std::filesyste
       saved = journal.read();
     }
     // Include earlier decisions on retry, even after the records were trimmed.
-    if (saved.deletion == DeletionBasis::NAMESPACE || saved.deletion == DeletionBasis::REGISTRATION_GONE)
-      settled.push_back(std::move(saved));
-  });
+    if (receipts && (saved.deletion == DeletionBasis::NAMESPACE || saved.deletion == DeletionBasis::REGISTRATION_GONE))
+      receipts->push_back(std::move(saved));
+  }, objects);
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
   auto path = kj::Path({"owner-records"});
-  if (!root->exists(path)) return settled;
+  if (!root->exists(path)) return;
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
   auto prefix = shardsPrefix(id);
   std::replace(prefix.begin(), prefix.end(), '/', '-');
@@ -301,7 +309,6 @@ std::vector<OwnerEvidence> OwnerInventory::reclaimNamespace(const std::filesyste
         receiptName(term->shard, term->number) == name) directory->remove(kj::Path({entry}));
   }
   directory->sync();
-  return settled;
 }
 
 FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerIndexJob& job)

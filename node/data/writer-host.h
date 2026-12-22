@@ -102,7 +102,7 @@ public:
   kj::Promise<uint64_t> drain(Opening, bool continuing, std::function<void(Opening)> retireSockets);
   void closePreserved(const TermRecord&);
   bool charged(const std::string& id) const { return registrations.contains(id); }
-  kj::Promise<void> releaseDeleted(SessionStart start, std::string id);
+  kj::Promise<void> releaseDeleted(SessionStart start, std::string id, std::shared_ptr<NodeUploadBudget> uploads);
   void forget(Opening);
   kj::Promise<void> settleFenced(SessionStart, std::shared_ptr<const TermRecord>, std::function<bool()> current);
   // Before a later registration of this daemon scans the journals. False

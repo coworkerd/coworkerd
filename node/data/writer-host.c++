@@ -1406,14 +1406,21 @@ kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
 
 // CONTROL has withdrawn every opening of this namespace. Even an evicted
 // database can still have an unpublished suffix in the owner journal.
-kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id) {
+kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id,
+    std::shared_ptr<NodeUploadBudget> uploads) {
   auto current = [&] { return start.current() && log.holdsDataEpoch(start.local.nodeEpoch); };
+  KJ_REQUIRE(current() && uploads && (!budget || budget == uploads), "obsolete namespace upload account");
   catalog::BucketSource<ObjectStore>::Records reader(*log.store);
   co_await releaseNamespaceSizes(growth, reader, registrations.at(id),
       [&](DeletionBasis basis) -> kj::Promise<void> {
     // CLOSE of the root orders the child's final deliveries for its facets.
     // A replacement between detach and installation is covered here too.
-    while (current() && closeNamespaces({id}).empty()) co_await timer.afterDelay(20 * kj::MILLISECONDS);
+    const auto timeout = log.settings.config.confirmTimeoutMs * kj::MILLISECONDS;
+    const auto deadline = timer.now() + timeout;
+    while (current() && closeNamespaces({id}).empty()) {
+      KJ_REQUIRE(timer.now() < deadline, "deleted namespace close timed out");
+      co_await timer.atTime(std::min(deadline, timer.now() + 20 * kj::MILLISECONDS));
+    }
     KJ_REQUIRE(current(), "lost registration while closing deleted namespace");
     std::vector<std::shared_ptr<Writer>> members;
     for (auto& [_, slot]: streams) {
@@ -1430,20 +1437,21 @@ kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id)
       auto input = writer->opening;
       if (auto child = writer->child.lock()) {
         KJ_REQUIRE(!child->ending && child->connection);
-        co_await child->connection->retire(input->route());
+        auto connection = child->connection;
+        co_await timer.timeoutAfter(timeout, connection->retire(input->route()));
         writer->child.reset();
         input->detached->store(true, std::memory_order_release);
       }
       writer->stream->stop();
-      co_await settleWriterExit(*writer->writes, writer->skippedGrant, current);
-      co_await writer->stream->joinMaintenance();
-      co_await writer->receipts->drain();
+      co_await timer.timeoutAfter(timeout, settleWriterExit(*writer->writes, writer->skippedGrant, current));
+      co_await timer.timeoutAfter(timeout, writer->stream->joinMaintenance());
+      co_await timer.timeoutAfter(timeout, writer->receipts->drain());
       KJ_REQUIRE(current() && writer->writes->drainable() && !writer->stream->sizes().writesPending() &&
           !writer->stream->owner().pending().count, "unsettled deleted writer");
     }
     // This file job runs behind any admitted work, including cancelled
     // callers. It persists terminal decisions before trimming old records.
-    co_await log.reclaimOwners(start, id, basis, budget);
+    co_await log.reclaimOwners(start, id, basis, uploads);
     KJ_REQUIRE(current(), "expired namespace settlement");
     for (auto& writer: members) {
       writer->forgetLiveReport();
@@ -1493,6 +1501,9 @@ namespace coworkerd {
 
 template <> inline constexpr bool crossesLoops<data::DatabaseSize> = plainStruct<data::DatabaseSize>;
 template <> inline constexpr bool crossesLoops<data::WriterOpening> = plainStruct<data::WriterOpening>;
+// The same synchronized account that WriterOpening carries. No writer
+// may have opened yet after CONTROL restored a new registration.
+template <> inline constexpr bool crossesLoops<std::shared_ptr<data::NodeUploadBudget>> = true;
 template <> inline constexpr bool crossesLoops<data::FacetHandle> = plainStruct<data::FacetHandle>;
 
 template <> inline constexpr bool crossesLoops<data::TermRecord> = plainStruct<data::TermRecord>;
@@ -1541,19 +1552,23 @@ kj::Promise<void> DurableLogPort::LogSide::releaseDeleted(std::string id) {
       if (start.current() && log.holdsDataEpoch(start.local.nodeEpoch)) {
         // Leave the deletion observer before dropping the grants it may
         // be iterating. Never call the normal live handover on a deletion.
-        co_await end.ask<void>(shared.toControl, [](DurableLogPort& port,
-            data::SessionStart start, std::string id) -> kj::Promise<void> {
+        using Account = std::shared_ptr<data::NodeUploadBudget>;
+        auto uploads = co_await end.ask<Account>(shared.toControl, [](DurableLogPort& port,
+            data::SessionStart start, std::string id) -> kj::Promise<Account> {
           auto& node = *port.dataControl;
           KJ_REQUIRE(node.peers.owns(start) && node.peers.ready(start.local) && node.departure.expired());
           co_await node.peers.check(start.local);
           KJ_REQUIRE(node.peers.owns(start) && node.peers.ready(start.local) && node.departure.expired());
+          KJ_REQUIRE(bool(node.uploads) && !node.restoredAt.expired() && node.restoredAt.lock() == start.epoch.lock(),
+              "missing current owner inventory");
           auto it = node.openings.lower_bound({id, 0});
           while (it != node.openings.end() && it->first.first == id) {
             auto shard = (it++)->first.second;
             node.fenceOpening({id, shard}, UINT64_MAX);
           }
+          co_return node.uploads;
         }, start, id);
-        co_await writers->releaseDeleted(start, id);
+        co_await writers->releaseDeleted(start, id, std::move(uploads));
         co_return;
       }
     } catch (const kj::Exception& error) {

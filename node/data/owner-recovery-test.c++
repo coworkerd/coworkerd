@@ -884,15 +884,32 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
   other.object.namespaceId = std::string(64, 'f');
   budget->recover(other, term, 1, first, false);
   auto pending = budget->reserve(root, term, 1);
-  auto settled = OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE);
+  // A registration can restore the full debt before installing any writer.
+  auto restored = makeNodeUploadBudget(first + second);
+  OwnerInventory::load(path).restore(*restored);
+  expect(!restored->reserve(other, term, 1), "missing restored owner debt");
+  // A corrupt journal in a neighboring namespace must not be opened.
+  auto unrelated = kj::Path::parse(kj::str(ownerStem(other, term).c_str(), ".recovery"));
+  dir->openFile(unrelated, kj::WriteMode::CREATE)->writeAll(kj::str("broken").asBytes());
+  auto reclaim = [&](DeletionBasis basis) {
+    std::vector<OwnerEvidence> receipts;
+    OwnerInventory::reclaimNamespace(path, root.object.namespaceId, basis, &receipts);
+    return receipts;
+  };
+  auto settled = reclaim(DeletionBasis::NAMESPACE);
+  expect(dir->openFile(unrelated)->readAllText() == "broken", "changed unrelated owner journal");
+  reject([&] { OwnerInventory::load(path); });  // Startup still checks every namespace.
+  dir->remove(unrelated);
   auto closed = journal.read();
   expect(settled == std::vector<OwnerEvidence>{closed}, "wrong terminal receipt");
+  restored->reclaimed(settled.front());
+  expect(bool(restored->reserve(other, term, first + second)), "restored account retained trimmed debt");
   reject([&] { budget->reclaimed(saved); });
   reject([&] { budget->reclaimed(closed); });
   pending.reset();
   expect(!budget->reserve(other, term, second), "premature upload credit");
   budget->reclaimed(closed);
-  auto retry = OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::REGISTRATION_GONE);
+  auto retry = reclaim(DeletionBasis::REGISTRATION_GONE);
   expect(retry == settled, "lost receipt after trimming");
   budget->reclaimed(retry.front());
   expect(budget->reserve(other, term, second + 1) && !budget->reserve(root, term, 1),
@@ -904,7 +921,10 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
   RecoveryJournal child(*dir, facet, term);
   child.registered(space);
   child.settle(1, DeletionBasis::NAMESPACE);
-  reject([&] { OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE); });
+  reject([&] { reclaim(DeletionBasis::NAMESPACE); });
+  // Departure needs no live receipt and can still skip this settled journal.
+  OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE);
+  expect(child.read().settled == 1 && !child.read().exposed, "departure invented an admission");
 }
 
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {

@@ -76,7 +76,8 @@ async function run(cluster) {
       const row = owner => storage.tenants.find(t => t.tenant === owner.name);
       return { identity: [membership.instance, membership.epoch, server.startedAtUnixMs],
         local: Number(row(tenant).bytesHere), total: Number(row(tenant).bytes),
-        neighbor: Number(row(neighbor).bytesHere), refusals: storage.quotaRefusals, publishes: storage.publishes };
+        neighbor: Number(row(neighbor).bytesHere), refusals: storage.quotaRefusals,
+        releasePublishes: storage.releasePublishes };
     });
   }
   await each(async node => {
@@ -117,7 +118,7 @@ async function run(cluster) {
       // A peer that read just before another node published can still
       // count the old charge. Each local release alone makes room here.
       assert.ok(row.total >= sum(before) && row.total < sum(full));
-      assert.ok(row.publishes > refused[i].publishes);
+      assert.equal(row.releasePublishes, refused[i].releasePublishes + 1, nodes[i] + ' must publish once on release');
       assert.equal(row.neighbor, before[i].neighbor);
     });
   }, { timeout: usagePublishMs, interval: 100 });
