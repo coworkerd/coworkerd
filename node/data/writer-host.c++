@@ -1,4 +1,7 @@
 #include "writer-host.h"
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+#include "test-node-port.h"
+#endif
 #include "data-state.h"
 #include "facet-registry-owner.h"
 #include "object-size-account.h"
@@ -173,7 +176,11 @@ struct WriterHost::Writer final: OwnerIO {
   // Declared last: destroyed before the stream, tree and sizes it uses.
   std::optional<kj::Promise<void>> lateClear;
 
-  Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
+  // Building callbacks only captures this writer. Startup can check the
+  // same assembly without opening a database or invoking a callback.
+  explicit Writer(WriterHost& host): host(host) {}
+  Writer(WriterHost& host, Opening input): Writer(host) {
+    opening = std::move(input);
     auto& first = *opening;
     auto& db = first.db();
     auto term = first.term();
@@ -532,24 +539,8 @@ struct WriterHost::Writer final: OwnerIO {
     return bindGrowth(host.growth, std::move(h));
   }
 
-  kj::Promise<void> prepare() {
-    auto& first = *opening;
-    auto& policy = first.process.policy;
-    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
-        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
-        [this](std::string name) { return objects().listPage(std::move(name), 1); },
-        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
-    const auto& plan = first.image->history.plan();
-    if (plan.snapshot) {
-      host.log.log("publication-open-snapshot", "\"database\":" + json::quote(databasePrefix(first.db())) +
-          ",\"snapshotThrough\":" + std::to_string(plan.snapshot->end) +
-          ",\"through\":" + std::to_string(plan.through) +
-          ",\"logs\":" + std::to_string(plan.logs.size()) +
-          ",\"excluded\":" + std::to_string(plan.excluded.size()) +
-          ",\"peakRecords\":" + std::to_string(plan.peakWorkingRecords));
-    }
+  PublicationHooks publicationHooks() {
     PublicationHooks hooks;
-    hooks.tenantId = first.space.tenantId;
     hooks.prepareSnapshot = [this](uint64_t minimum) -> kj::Promise<UploadSource::Snapshot> {
       auto process = child.lock();
       if (!process || !process->connection || process->ending || !accepting())
@@ -589,8 +580,8 @@ struct WriterHost::Writer final: OwnerIO {
           ",\"verifiedThrough\":" + std::to_string(reply->prior->history.plan().through));
       co_return reply->prior;
     };
-    hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
-      return expiredOwnerUpload(term, candidate);
+    hooks.abandoned = [this](const MultipartCandidate& candidate) {
+      return expiredOwnerUpload(opening->term(), candidate);
     };
     hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
       auto fields = "\"key\":" + json::quote(key(victim));
@@ -605,6 +596,39 @@ struct WriterHost::Writer final: OwnerIO {
     hooks.latest = [this](Term term) { return latest(term, true); };
     hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+    if (test::publicationFault) test::publicationFault(hooks);
+#endif
+    return hooks;
+  }
+
+  OwnerDelivery::Hooks deliveryHooks() {
+    return {host.lookup, [this](bool admitting) {
+        return leased() && (!admitting || (stream && stream->accepting() && accepting()));
+      }, host.submit, [this](std::string partner, TransferReply::Kind kind, rpc::Position::Reader pos) {
+        if (kind == TransferReply::CONFIRMED) stream->owner().confirm(std::move(partner), pos);
+        else if (kind == TransferReply::RESUME) stream->owner().resume(std::move(partner), pos);
+      }, [this] { return host.timer.afterDelay(kj::SECONDS); }};
+  }
+
+  kj::Promise<void> prepare() {
+    auto& first = *opening;
+    auto& policy = first.process.policy;
+    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
+        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
+        [this](std::string name) { return objects().listPage(std::move(name), 1); },
+        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
+    const auto& plan = first.image->history.plan();
+    if (plan.snapshot) {
+      host.log.log("publication-open-snapshot", "\"database\":" + json::quote(databasePrefix(first.db())) +
+          ",\"snapshotThrough\":" + std::to_string(plan.snapshot->end) +
+          ",\"through\":" + std::to_string(plan.through) +
+          ",\"logs\":" + std::to_string(plan.logs.size()) +
+          ",\"excluded\":" + std::to_string(plan.excluded.size()) +
+          ",\"peakRecords\":" + std::to_string(plan.peakWorkingRecords));
+    }
+    auto hooks = publicationHooks();
+    hooks.tenantId = first.space.tenantId;
     auto& base = first.image->recovered.database;
     if (base.pageCount) preimage = first.image->reader();
     std::shared_ptr<OwnerDelivery> outbound;
@@ -612,12 +636,7 @@ struct WriterHost::Writer final: OwnerIO {
       // LOG owns this stream. Only the registration and immutable transfer
       // cross to CONTROL. A draining stream may still send coverage notices.
       outbound = std::make_shared<OwnerDelivery>(first.db(), first.winner, first.start.expected,
-          OwnerDelivery::Hooks{host.lookup, [this](bool admitting) {
-        return leased() && (!admitting || (stream && stream->accepting() && accepting()));
-      }, host.submit, [this](std::string partner, TransferReply::Kind kind, rpc::Position::Reader pos) {
-        if (kind == TransferReply::CONFIRMED) stream->owner().confirm(std::move(partner), pos);
-        else if (kind == TransferReply::RESUME) stream->owner().resume(std::move(partner), pos);
-      }, [this] { return host.timer.afterDelay(kj::SECONDS); }});
+          deliveryHooks());
     }
     auto binding = first.process.facet ? first.process.facet->binding : std::nullopt;
     stream = std::make_shared<OwnerStream>(first.image->history, first.winner, std::move(binding),
@@ -718,6 +737,15 @@ WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure
       lookup(std::move(lookup)), submit(std::move(submit)),
       reconsider(std::move(reconsider)), growth(*log.growth) {}
 WriterHost::~WriterHost() noexcept = default;
+
+void WriterHost::requireComplete() {
+  KJ_REQUIRE(bool(latest) && measure && openFacet && stopFacet && reinstall && reconsider, "incomplete writer host");
+  Writer writer(*this);
+  writer.publicationHooks().requireComplete();
+  writer.accounting().requireComplete();
+  writer.facetHooks().requireComplete();
+  writer.deliveryHooks().requireComplete();
+}
 
 kj::Promise<void> WriterHost::install(Opening input) {
   if (!budget) budget = input->uploads;

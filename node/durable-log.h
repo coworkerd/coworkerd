@@ -10,6 +10,7 @@
 #include "root-objects.h"
 #include "tenants.h"
 
+#include <kj/debug.h>
 #include <kj/async-io.h>
 #include <kj/refcount.h>
 
@@ -78,9 +79,15 @@ public:
     uint32_t peerTimeoutMs = 2000;
   };
   struct Hooks {
-    // Takes the log's lines. Without it they go to the standard output.
+    // optional: a standalone log writes to standard output. The port must forward lines.
     std::function<void(std::string line)> line;
+    // optional: a standalone log has no writer inventory. The port supplies it even when empty.
     std::function<data::CacheInventory()> idleImages;
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(line), "missing DurableLog::Hooks.line");
+      KJ_REQUIRE(bool(idleImages), "missing DurableLog::Hooks.idleImages");
+    }
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, MemberTable membership, Hooks hooks);

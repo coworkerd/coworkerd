@@ -38,7 +38,9 @@ bool sameStream(const PartnerPosition& position, const Commit& commit) {
 }  // namespace
 
 AppendSender::AppendSender(TermRecord owner, state::Bucket expected, Hooks hooks)
-    : owner(std::move(owner)), expected(std::move(expected)), hooks(std::move(hooks)) {}
+    : owner(std::move(owner)), expected(std::move(expected)), hooks(std::move(hooks)) {
+  this->hooks.requireComplete();
+}
 
 void AppendSender::taskFailed(kj::Exception&& error) {
   KJ_LOG(ERROR, error);
@@ -259,7 +261,9 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
 };
 
 AppendReceiver::AppendReceiver(Hooks hooks, Backend backend)
-    : connection(std::make_shared<Connection>(std::move(hooks), std::move(backend))) {}
+    : connection(std::make_shared<Connection>(std::move(hooks), std::move(backend))) {
+  connection->hooks.requireComplete();
+}
 
 rpc::DataLogSink::Client AppendReceiver::open(rpc::Sender::Reader sender) {
   KJ_REQUIRE(connection != nullptr, "disconnected data log session");

@@ -76,6 +76,9 @@ struct DurableShards::Registered final: Routes {
   explicit Registered(DurableShards& owner): service(owner) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control));
+    // No shard is owned yet. Check the same callbacks installed at OPEN
+    // without starting a schedule or requesting a grant.
+    scheduleHooks(nullptr).requireComplete();
     control->alarms.useRegisteredAlarms(
         [this](uint32_t concurrency) { return discover(concurrency); },
         [this](std::string ns, uint32_t number, uint64_t term) {
@@ -365,25 +368,7 @@ private:
           claim{node->revocations, [this, instance = open.instance, self = open.owner](const auto& term) {
             return !live() || term.instance != instance || term.owner != self || fenced(term.number);
           }},
-          schedule(open.shard, open.owner, {
-            live,
-            [this](uint64_t number) { return fenced(number); },
-            {}, {},  // Registered routes already own idle and foreground acquisition.
-            [this](auto prior, data::Takeover answer, uint64_t epoch) {
-              if (answer.status != data::Takeover::OPEN) return;
-              const auto& next = binding->winner();
-              KJ_REQUIRE(prior.has_value() && next.number == prior->number + 1 && next.number == answer.candidate &&
-                  next.owner.nodeEpoch == epoch && routes.current(key) == next.number,
-                  "obsolete partner change");
-              routes.opened(key, next, answer.status, prior->number);
-              adopt(next);
-            },
-            [this](std::optional<uint64_t> ms) {
-              return routes.service.timer.afterDelay(ms.value_or(1000) * kj::MILLISECONDS);
-            },
-            [] { return termNonce(); }, [] { return realClockUnixMs(); },
-            [this](const kj::Exception& failure) { routes.service.taskFailed(failure.clone()); }
-          }),
+          schedule(open.shard, open.owner, r.scheduleHooks(this)),
           links(open, r.service.membership, [this]() -> uint64_t {
             return (routes.service.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
           }, [this] { schedule.peerChanged(); }, node->routes->policy) {
@@ -405,6 +390,28 @@ private:
       schedule.adopt(open, links, binding);
     }
   };
+
+  data::PartnerSchedule<>::Hooks scheduleHooks(Serving* active) {
+    return {
+      [active] { return KJ_REQUIRE_NONNULL(active).live(); },
+      [active](uint64_t number) { return KJ_REQUIRE_NONNULL(active).fenced(number); },
+      {}, {},  // Registered routes already own idle and foreground acquisition.
+      [this, active](auto prior, data::Takeover answer, uint64_t epoch) {
+        if (answer.status != data::Takeover::OPEN) return;
+        auto& owner = KJ_REQUIRE_NONNULL(active);
+        const auto& next = owner.binding->winner();
+        KJ_REQUIRE(prior.has_value() && next.number == prior->number + 1 && next.number == answer.candidate &&
+            next.owner.nodeEpoch == epoch && current(owner.key) == next.number, "obsolete partner change");
+        opened(owner.key, next, answer.status, prior->number);
+        owner.adopt(next);
+      },
+      [this](std::optional<uint64_t> ms) {
+        return service.timer.afterDelay(ms.value_or(1000) * kj::MILLISECONDS);
+      },
+      [] { return termNonce(); }, [] { return realClockUnixMs(); },
+      [this](const kj::Exception& failure) { service.taskFailed(failure.clone()); }
+    };
+  }
   std::map<Key, std::unique_ptr<Serving>> serving;
   std::map<std::string, std::string> observed;
 

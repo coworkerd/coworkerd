@@ -81,6 +81,7 @@ public:
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
+  void requireComplete();
   kj::Promise<void> install(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
   kj::Promise<void> reaped(std::string channel);

@@ -11,5 +11,9 @@ namespace test {
 inline thread_local BucketMembers::Observe observeListing;
 inline thread_local std::function<void(const Database&)> beforeFacetDrain;
 
+// Installed on the port's own LOG thread before startup.
+using PublicationFault = void (*)(PublicationHooks&);
+inline thread_local PublicationFault publicationFault = nullptr;
+
 }  // namespace test
 }  // namespace coworkerd::data

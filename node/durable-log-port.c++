@@ -134,6 +134,7 @@ DurableLog::Hooks LogSide::asking() {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();
   };
+  hooks.requireComplete();
   return hooks;
 }
 
@@ -201,6 +202,12 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   dataBound = data.has_value();
   requestedEpoch = nodeEpoch;
   KJ_REQUIRE(!data || data->current(), "registration changed before log startup");
+  if (data) {
+    // Check the real assembly before recovery, then leave the host lazy.
+    // The state endpoint reports no pending sample until its first use.
+    writerHost().requireComplete();
+    writers.reset();
+  }
   co_await log.setNodeEpoch(nodeEpoch);
   co_await log.start();
   if (data) {

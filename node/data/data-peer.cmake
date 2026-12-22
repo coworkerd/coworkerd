@@ -13,3 +13,4 @@ target_sources(coworkerd-durable-channel-test PRIVATE node/data/node-sessions.c+
   node/catalog/namespace-owner.c++ node/catalog/tenant-catalog.c++
   "${GENERATED_DIR}/peer-messages.capnp.c++" "${GENERATED_DIR}/peer-messages.capnp.h")
 add_test(NAME data-node-port COMMAND coworkerd-durable-channel-test data-port)
+add_test(NAME data-startup-hooks COMMAND coworkerd-durable-channel-test startup-hooks)

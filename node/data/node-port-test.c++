@@ -2200,6 +2200,7 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
+void setPublicationFault(DurableLogPort&, test::PublicationFault);
 void coldChain(DurableLogPort&, const Shard&);
 bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
@@ -2866,7 +2867,7 @@ void nodePortTest(std::string_view mode) {
   if (mode == "data-port") activeRootTest();
   const bool remote = mode == "data-port-remote";
   const bool autonomous = mode == "data-port-recover";
-  const bool boundary = mode == "object-boundary";
+  const bool boundary = mode == "object-boundary" || mode == "startup-hooks";
   bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
   bool dropped = mode == "data-port-dropped";
@@ -2991,6 +2992,49 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
+  struct Live {
+    DataHooks& hooks;
+    kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
+    catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
+    catalog::TenantAccess& tenants() { return hooks.tenants; }
+    std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {
+      return hooks.lookup ? hooks.lookup(member) : std::nullopt;
+    }
+  } live{hooks};
+  if (mode == "startup-hooks") {
+    fail = false;
+    struct Fault { const char* member; test::PublicationFault omit; };
+    // The last port starts on the same empty directory with the intact
+    // live assembly. No shard, database, child or snapshot is requested.
+    for (auto [name, omit]: std::initializer_list<Fault>{
+        {"prepareSnapshot", [](PublicationHooks& h) { h.prepareSnapshot = {}; }},
+        {"verifyHistory", [](PublicationHooks& h) { h.verifyHistory = {}; }},
+        {"abandoned", [](PublicationHooks& h) { h.abandoned = {}; }},
+        {"cleanup.prune", [](PublicationHooks& h) { h.cleanup.prune = {}; }},
+        {"cleanup.expire", [](PublicationHooks& h) { h.cleanup.expire = {}; }},
+        {"latest", [](PublicationHooks& h) { h.latest = {}; }},
+        {"hint", [](PublicationHooks& h) { h.hint = {}; }},
+        {"reconcile", [](PublicationHooks& h) { h.reconcile = {}; }},
+        {nullptr, nullptr}}) {
+      DurableShards routes({"owner"}, config, network, timer, membership, [] { return false; });
+      AlarmSchedule schedule({"owner", {}}, config, network, timer, membership, {});
+      PeerAuth auth({}, "owner", timer);
+      DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease, {&auth});
+      auto channel = bindWriterChannels(routes, port, schedule, expected, live, recovery, {2 * kj::SECONDS});
+      if (omit) {
+        setPublicationFault(port, omit);
+        auto error = kj::runCatchingExceptions([&] { port.start(1).wait(wait); });
+        KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains(kj::str("missing PublicationHooks.", name)),
+            "wrong startup failure", name);
+        KJ_REQUIRE(!std::filesystem::exists(std::filesystem::path(root) / "partner-records"));
+      } else {
+        port.start(1).wait(wait);
+        KJ_REQUIRE(std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
+        KJ_REQUIRE(port.stop(0).wait(wait));
+      }
+    }
+    return;
+  }
   RouteProbe routeProbe;
   auto& beforeFacetDrain = test::beforeFacetDrain;
   KJ_DEFER(test::observeListing = {}; beforeFacetDrain = {};);
@@ -3138,15 +3182,6 @@ void nodePortTest(std::string_view mode) {
     std::cout << expected.clusterId << std::endl;
   }
   PeerAuth auth(remote ? PeerAuthConfig{"peer.json", 30000} : PeerAuthConfig{}, "owner", timer);
-  struct Live {
-    DataHooks& hooks;
-    kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
-    catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
-    catalog::TenantAccess& tenants() { return hooks.tenants; }
-    std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {
-      return hooks.lookup ? hooks.lookup(member) : std::nullopt;
-    }
-  } live{hooks};
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
       config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;

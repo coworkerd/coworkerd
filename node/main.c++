@@ -5356,6 +5356,7 @@ public:
     std::unique_ptr<HandoffRead> pendingClientRead, pendingWorkerRead;
   };
   struct Hooks {
+    // optional: a pass-through relay has no execution or lifecycle reports.
     std::function<void(coworkerd::WebSocketFrameObservation)> message; // each message toward the Worker
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
     std::function<void(bool)> ended;         // true when the client transport was lost without a close frame

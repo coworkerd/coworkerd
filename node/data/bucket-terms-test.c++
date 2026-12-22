@@ -1139,7 +1139,10 @@ void ownerProcess(int owner, int candidate) {
 
   auto terms = f.store.terms(f.codec, f.next.owner);
   PartnerRound round(f.next, f.bucket, 4, io.provider->getTimer(), 5 * kj::SECONDS, {
-    [&](const TermRecord& pending) { return pending == f.next; }, {},
+    [&](const TermRecord& pending) { return pending == f.next; },
+    [](Shard, Term, Term, std::string) -> kj::Promise<PartnerPage> {
+      KJ_FAIL_REQUIRE("the recorded partner must finish over the peer connection");
+    },
     [&](std::string id) -> kj::Promise<FinishPeer> {
       expect(id == self.nodeId, "unknown partner");
       return FinishPeer{f.identity(self), finish, {2, 2}, [] { return true; }};

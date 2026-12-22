@@ -5,6 +5,7 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/test-node-port.h"
 #include "data/node-inbound.h"
 #include "data/data-state.h"
 #include "data/shard-state.h"
@@ -2159,6 +2160,9 @@ struct DurableLogChannelTest {
 
 namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
+void setPublicationFault(DurableLogPort& port, test::PublicationFault fault) {
+  DurableLogChannelTest::onLog(port, [fault](DurableLog&) { test::publicationFault = fault; });
+}
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
 }
@@ -2204,7 +2208,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
-  else if (mode == "process-end" || mode == "object-boundary" || mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
+  else if (mode == "process-end" || mode == "object-boundary" || mode == "startup-hooks" ||
+      mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
       mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-process" || mode == "data-port-log" || mode == "data-port-fenced" ||
       mode == "data-port-cold" || mode == "data-port-switch" || mode == "data-port-finish" ||
       mode == "data-port-resume" || mode == "data-port-tail-return" || mode == "data-port-tail-release" ||

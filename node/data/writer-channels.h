@@ -27,10 +27,12 @@ template <typename LiveCatalog>
 ProcessPool::DurableChannel bindWriterChannels(DurableShards& shards, DurableLogPort& port,
     AlarmSchedule& alarms, state::Bucket expected, LiveCatalog& catalog, NodeRecovery recovery,
     RouteInputs routes) {
-  bindDataHooks(shards, port, alarms, {std::move(expected),
+  DataHooks hooks{std::move(expected),
       [&catalog] { return catalog.checkMarker(); }, catalog.dispatch(), catalog.tenants(), recovery,
       [&catalog](const state::NodeRegistration& member) { return catalog.admittedNode(member); },
-      std::make_shared<const RouteInputs>(std::move(routes))});
+      std::make_shared<const RouteInputs>(std::move(routes))};
+  hooks.requireComplete();
+  bindDataHooks(shards, port, alarms, std::move(hooks));
   return writerChannels(port);
 }
 

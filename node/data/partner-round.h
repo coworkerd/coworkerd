@@ -31,11 +31,16 @@ public:
     std::function<bool(const TermRecord&)> current;
     // Bind to the local PartnerLog::finish with the configured page size.
     Local local;
-    // The authenticated peer at its current epoch in this cluster.
+    // optional: direct peer transport when LOG owns the round.
     std::function<kj::Promise<FinishPeer>(std::string)> connect;
-    // When CONTROL runs the round, LOG owns the connection. One reader
+    // optional: when CONTROL runs the round, LOG owns the connection. One reader
     // per partner retains its original session across hint writes.
     std::function<ReadPage(const std::string&)> forward = {};
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(current) && local, "incomplete partner round");
+      KJ_REQUIRE(bool(connect) != bool(forward), "ambiguous finish transport");
+    }
   };
 
   PartnerRound(TermRecord successor, state::Bucket expected, uint32_t shardCount,
