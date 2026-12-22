@@ -1497,14 +1497,17 @@ void wideProofs(kj::WaitScope& wait) {
   Fixture f(p);
   auto& store = f.store;
   store.pageSizeLimit = 1000;
-  constexpr File base{File::SNAPSHOT, 1, 600, term};
+  // The first page alone spans 320,200 small-log positions. It must
+  // still split before pruning with the larger contributor budget.
+  constexpr File base{File::SNAPSHOT, 1, 1000, term};
   store.objects[name(base)] = "base";
-  for (uint64_t i = 1; i <= 600; ++i) {
+  for (uint64_t i = 1; i <= base.end; ++i) {
     store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
-    if (i <= 200) store.objects[name({File::SMALL_LOG, i, 600, term})] = "wide";
+    if (i <= 400) store.objects[name({File::SMALL_LOG, i, base.end, term})] = "wide";
   }
-  size_t seen = 0;
+  size_t seen = 0, batches = 0;
   store.onPrune = [&](const auto&, const auto& page, const auto&) {
+    ++batches;
     size_t positions = 0;
     for (const auto& entry : page) {
       const auto file = std::get<FileKey>(*parseKey(entry.key)).file;
@@ -1513,9 +1516,9 @@ void wideProofs(kj::WaitScope& wait) {
     KJ_REQUIRE(positions <= MAX_PLANNING_RECORDS);
     seen += page.size();
   };
-  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, 600});
-  f.uploader.tick(4096, 600, 0).wait(wait);
-  KJ_REQUIRE(seen == store.objects.size() && store.scan == 1);
+  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, base.end});
+  f.uploader.tick(4096, base.end, 0).wait(wait);
+  KJ_REQUIRE(seen == store.objects.size() && store.scan == 1 && batches > 2);
 }
 
 void mergeAfterSnapshot(kj::WaitScope& wait) {
@@ -2129,6 +2132,35 @@ void delayedSnapshot(kj::WaitScope& wait) {
   KJ_REQUIRE(f.store.readFiles == std::vector<File>{two} && f.read().through == 2);
 }
 
+void uploadPressure(kj::WaitScope& wait) {
+  constexpr uint64_t boundary = 65'536;
+  auto p = policy;
+  p.singleRequestBytes = 64 + pageSize;
+  Fixture f(p);
+  ReadPlan plan{};
+  std::vector<coworkerd::ListedObject> listing;
+  for (uint64_t n = 1; n < boundary; ++n) {
+    auto& file = plan.logs.emplace_back(File{File::SMALL_LOG, n, n, term});
+    listing.push_back({name(file), 1, "\"v\"", 1});
+  }
+  plan.through = f.source.uploadedThrough = boundary - 1;
+  f.uploader.firstOpen(listing, plan);
+  auto& h = f.source.history;
+  h.states.resize(boundary);
+  h.sizes.resize(boundary, pageSize);
+  h.states.back()[1] = std::string(pageSize, 'x');
+  h.add(term, 1, 'y', 1);
+  h.add(term, 2, 'z', 2);
+  // Two pages require separate PUTs. Only the first fits the periodic budget.
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    f.uploader.uploadDue(boundary + 1, Uploader::Trigger::INTERVAL).wait(wait);
+    KJ_REQUIRE(f.source.uploadedThrough == boundary && f.store.creates == 1);
+  }
+  // A closing owner may drain the remaining commit without a compaction turn.
+  f.uploader.upload({db, {File::SMALL_LOG, boundary + 1, boundary + 1, term}}, {}).wait(wait);
+  KJ_REQUIRE(f.source.uploadedThrough == boundary + 1 && f.store.creates == 2);
+}
+
 void replayCapacity(kj::WaitScope& wait) {
   enum Case { OVERFLOW, PREVIEW_OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE };
   for (auto test : {OVERFLOW, PREVIEW_OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE}) {
@@ -2210,6 +2242,8 @@ void replayCapacity(kj::WaitScope& wait) {
         KJ_REQUIRE(!pruning.poll(wait) && !store.holdDelete && store.objects.contains(name(partner)));
         auto tick = [&] { f.uploader.tick(128 * MiB, end + 1, source.now).wait(wait); };
         tick();
+        KJ_REQUIRE(!store.creates, "timer consumed emergency upload capacity");
+        if (test == SPARE) f.uploader.upload({db, tail}, {}).wait(wait);
         KJ_REQUIRE(store.creates == (test == SPARE) && store.objects.contains(name(tail)) == (test == SPARE));
         KJ_REQUIRE(store.objects.contains(name(partner)) && store.scan == (test != LOST_DELETE));
         if (test == EXACT) {
@@ -3721,6 +3755,7 @@ int main() {
   }
 #ifdef UPLOADER_REPLAY_TEST
   delayedSnapshot(io.waitScope);
+  uploadPressure(io.waitScope);
   replayCapacity(io.waitScope);
   directoryTies();
   for (bool suffix : {false, true}) {

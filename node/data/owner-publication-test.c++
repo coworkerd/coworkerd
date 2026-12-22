@@ -1391,21 +1391,21 @@ void testSettings() {
   }
 }
 
+kj::Promise<UploadSource::Snapshot> overwriteSnapshot(uint64_t n) {
+  co_return [n](const UploadSource::Visit& visit) {
+    visit({3, 0, 512, 1, 1, n, 0, 0}, [n](const ltx::Page& emit) {
+      emit(1, Stream::payload(n).frames.substr(24));
+    });
+  };
+}
+
 void sustainedPublication(kj::WaitScope& wait, unsigned commits, bool snapshots) {
   Stream s;
   auto hooks = s.disk.hooks();
   hooks.point = {};
   hooks.cleanup.recordOnly = true;
   hooks.cleanup.prune = [](auto&, auto*) {};
-  if (snapshots) {
-    hooks.prepareSnapshot = [](uint64_t n) -> kj::Promise<UploadSource::Snapshot> {
-      co_return [n](const UploadSource::Visit& visit) {
-        visit({3, 0, 512, 1, 1, n, 0, 0}, [n](const ltx::Page& emit) {
-          emit(1, Stream::payload(n).frames.substr(24));
-        });
-      };
-    };
-  }
+  if (snapshots) hooks.prepareSnapshot = overwriteSnapshot;
   OwnerPublication source{db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks};
   Answers answers;
   LiveStore store(answers);
@@ -1456,8 +1456,8 @@ void sustainedPublication(kj::WaitScope& wait, unsigned commits, bool snapshots)
   }
 }
 
-void idleReopen(kj::WaitScope& wait) {
-  static constexpr unsigned count = 384;
+void idleReopen(kj::WaitScope& wait, bool pressure = false) {
+  const unsigned count = pressure ? 66'536 : 384;
   Disk disk;
   Registry objects;
   ShardOpenings holder(shard, 4, term);
@@ -1483,6 +1483,48 @@ void idleReopen(kj::WaitScope& wait) {
   std::ranges::sort(listing, {}, &ListedObject::key);
   objects.initial.emplace(key(FileKey{db, cut}), "cut");
   auto image = coldHistory(objects.initial, count);
+  if (pressure) {
+    // The first timer pass must compact the inherited prefix and cover
+    // the waiting commit, without appending a small log first.
+    auto budget = makeNodeUploadBudget();
+    RecoveredDatabase tip{count, chain.back(), 512, 1};
+    OwnerLog owner(db, record, tip, {512, pages}, defaultPendingLimits(1000), disk, sums, *budget);
+    disk.registration = LiveFacet{db, term, binding};
+    auto hooks = disk.hooks();
+    hooks.point = {};
+    hooks.cleanup.recordOnly = true;
+    hooks.prepareSnapshot = overwriteSnapshot;
+    Answers answers;
+    answers.first.fulfiller->fulfill();
+    LiveStore store(answers);
+    store.files = std::move(objects.initial);
+    OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
+    Uploader writer(db, term, livePolicy, store, source, codec, bucketReadRules(), sums);
+    source.firstOpen(writer, listing, image.plan(), image.fileEnds());
+    auto input = Stream::payload(count + 1);
+    input.frames[3] = input.frames[7] = 1;
+    auto ticket = std::get<Ticket>(owner.reserve(disk.recordBytes(input)));
+    auto answer = owner.append(std::move(ticket), std::move(input), disk.nowMs + 999);
+    disk.flushes.back()->fulfill();
+    expect(answer.wait(wait) == Confirmation::CONFIRMED, "waiting commit was not confirmed");
+    kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+    OwnerMaintenance task(source, writer, livePolicy);
+    std::string failure;
+    task.start(timer, [&](kj::Exception&& e) { failure = e.getDescription().cStr(); });
+    disk.nowMs += livePolicy.intervalMs;
+    timer.advanceTo(timer.now() + int64_t(livePolicy.intervalMs) * kj::MILLISECONDS);
+    wait.poll();
+    task.stop();
+    task.join().wait(wait);
+    KJ_REQUIRE(failure.empty(), failure.c_str());
+    KJ_REQUIRE(answers.sent.empty() && store.files.size() == count + 2);
+    KJ_REQUIRE(source.settledAt(count + 1));
+    owner.stopConfirming();
+    KJ_REQUIRE(owner.drained());
+    auto replay = coldHistory(store.files, count + 1, true);
+    KJ_REQUIRE(replay.plan().logs.empty() && replay.plan().snapshot->end == count + 1);
+    return;
+  }
   // Local reuse at the tip skipped all earlier files. The endpoint alone
   // suffices to append. A merge also needs its predecessor and input ends.
   {
@@ -1527,13 +1569,9 @@ void idleReopen(kj::WaitScope& wait) {
       ++reads;
       co_return std::make_shared<const PriorHistory>(PriorHistory{image, listing});
     };
-    hooks.prepareSnapshot = [](uint64_t position) -> kj::Promise<UploadSource::Snapshot> {
+    hooks.prepareSnapshot = [count](uint64_t position) -> kj::Promise<UploadSource::Snapshot> {
       KJ_REQUIRE(position == count);
-      co_return [](const UploadSource::Visit& visit) {
-        visit({3, 0, 512, 1, 1, count, 0, 0}, [](const ltx::Page& emit) {
-          emit(1, Stream::payload(count).frames.substr(24));
-        });
-      };
+      return overwriteSnapshot(position);
     };
     RecoveredDatabase tip{count, chain.back(), 512, 1};
     OwnerPublication source(db, record, binding, tip, local.holder, local.owner, local.disk, hooks);
@@ -3159,6 +3197,7 @@ void rangeCapacity() {
     std::string data = std::string(name.cStr()) + "\n";
     for (uint64_t n = 2; n <= MAX_PLANNING_RECORDS + 1; ++n)
       data += fileName({File::SMALL_LOG, n, n, term}) + "\n";
+    KJ_REQUIRE(data.size() == name.size() + 1 + 52 * MAX_PLANNING_RECORDS);
     data += sha256Hex(data);
     file->writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
     auto n = MAX_PLANNING_RECORDS + 2;
@@ -3338,6 +3377,10 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string_view(argv[1]) == "history") {
     sustainedPublication(wait, 66 * 64, false);
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "pressure") {
+    idleReopen(wait, true);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "peak") {

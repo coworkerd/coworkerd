@@ -716,8 +716,8 @@ struct Uploader::State {
   // the survivor bound through a lost answer until we install a fresh plan.
   size_t postDeleteRecords = 0;
   static size_t records(const ReadPlan& p) { return p.logs.size() + p.excluded.size(); }
-  bool canAppend() const {
-    return records(plan) < MAX_PLANNING_RECORDS && postDeleteRecords < MAX_PLANNING_RECORDS;
+  bool canAppend(size_t limit = UPLOAD_PRESSURE_RECORDS) const {
+    return records(plan) < limit && postDeleteRecords < limit;
   }
   uint64_t lastUpload = source.monotonicMs(), retryImageAt = 0, retryMergeAt = 0;
   // Bound both the selected input and page expansion. Four concurrent
@@ -1143,7 +1143,19 @@ struct Uploader::State {
     }
   };
 
-  kj::Promise<void> small(FileKey file, const RetainedPack* retained = nullptr) {
+  kj::Promise<void> startSmall(FileKey file, const RetainedPack* retained, bool periodic) {
+    key(file);  // Validate the identity and range before consuming any input.
+    checkWrite();
+    KJ_REQUIRE(!uploading && file.file.start - 1 <= plan.through, "out of order upload");
+    uploading = true;
+    KJ_DEFER(uploading = false);
+    auto started = source.monotonicMs();
+    auto before = plan.through;
+    co_await small(std::move(file), retained, periodic);
+    if (plan.through > before) lastUpload = started;
+  }
+
+  kj::Promise<void> small(FileKey file, const RetainedPack* retained, bool periodic) {
     if (pendingSmall && plan.through >= pendingSmall->file.file.end) pendingSmall.reset();
     if (pendingSmall && file.file.end > plan.through) {
       // A later tick may include more commits. Settle the previous PUT
@@ -1161,7 +1173,7 @@ struct Uploader::State {
       result.log.header.pageSize = precedingSize(file.file.start);
       auto pages = co_await (*retained)([&](const Commit& commit) { result.add(file, commit); });
       result.finish(file, codec, policy.singleRequestBytes, std::move(pages));
-      co_await putSmall(file, std::move(result));
+      co_await putSmall(file, std::move(result), periodic);
       co_return;
     }
 
@@ -1181,6 +1193,8 @@ struct Uploader::State {
     for (auto end: batch->ends) {
       // A concurrent snapshot can retire part or all of the next request.
       if (paused || deleted || plan.through >= file.file.end) co_return;
+      // A split timer upload can reach the pressure threshold mid-batch.
+      if (periodic && !canAppend()) co_return;
       if (end <= plan.through) continue;
       checkWrite();
       FileKey part{db, {File::SMALL_LOG, plan.through + 1, end, term}};
@@ -1201,11 +1215,11 @@ struct Uploader::State {
 #ifdef MEASURE_UPLOAD_PAGES
       uploadPages = batch->usage;
 #endif
-      co_await putSmall(part, std::move(*result));
+      co_await putSmall(part, std::move(*result), periodic);
     }
   }
 
-  kj::Promise<void> putSmall(FileKey file, Packed result) {
+  kj::Promise<void> putSmall(FileKey file, Packed result, bool periodic) {
     if (paused || deleted || file.file.end <= plan.through) co_return;
     KJ_REQUIRE(file.file.start == 1 || result.log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
         "bad small log pre-checksum");
@@ -1215,7 +1229,8 @@ struct Uploader::State {
     checkWrite();
     // A DELETE can have reserved the last slot during a hint or an
     // earlier part of this split upload. Check each new PUT at admission.
-    requireCapacity(canAppend(), "small upload exceeds replay record limit");
+    if (periodic && !canAppend()) co_return;
+    requireCapacity(canAppend(MAX_PLANNING_RECORDS), "small upload exceeds replay record limit");
     pendingSmall.emplace(std::move(file), std::move(result.bytes));
     co_await sendSmall(false);
   }
@@ -1766,18 +1781,12 @@ kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs, Retai
   auto& s = *state;
   KJ_REQUIRE(file.database == s.db && file.file.term == s.term && file.file.kind != File::CUT,
       "wrong database, term or upload kind");
-  key(file);  // Validate the identity and range before consuming any input.
   if (file.file.kind == File::SMALL_LOG) {
-    s.checkWrite();
-    KJ_REQUIRE(!s.uploading && inputs.empty() && file.file.start - 1 <= s.plan.through, "out of order upload");
-    s.uploading = true;
-    KJ_DEFER(s.uploading = false);
-    auto started = s.source.monotonicMs();
-    auto before = s.plan.through;
-    co_await s.small(std::move(file), retained ? &retained : nullptr);
-    if (s.plan.through > before) s.lastUpload = started;
+    KJ_REQUIRE(inputs.empty(), "unexpected small log inputs");
+    co_await s.startSmall(std::move(file), retained ? &retained : nullptr, false);
     co_return;
   }
+  key(file);
   co_await s.compact(std::move(file), std::move(inputs), State::SnapshotEnd::EXACT);
 }
 
@@ -1887,7 +1896,7 @@ kj::Promise<void> Uploader::uploadDue(uint64_t committed, Trigger trigger) {
   if (trigger == Trigger::ON_DEMAND && now - std::min(now, s.lastUpload) < s.policy.intervalMs) co_return;
   auto before = s.plan.through;
   FileKey key{s.db, {File::SMALL_LOG, before + 1, committed, s.term}};
-  co_await upload(std::move(key), {});
+  co_await s.startSmall(std::move(key), nullptr, true);
 }
 
 kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written,
