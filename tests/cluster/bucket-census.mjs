@@ -122,8 +122,10 @@ export function bucketCensus(patterns = [...layouts().keys()]) {
       // lifetime requirement. Include keys removed before teardown.
       const required = new Map();
       for (const name of cases) {
+        // Both snapshot cases need the same kind, each under its own name.
+        const proofCase = name === 'publication-short-bursts' ? 'publication-snapshots' : name;
         const kinds = patterns.filter(pattern => name.startsWith('lifetime-')
-          ? pattern.startsWith('do/') : publicationCase(pattern) === name);
+          ? pattern.startsWith('do/') : publicationCase(pattern) === proofCase);
         if (kinds.length) required.set(name, new Set(kinds));
       }
       let removed = 0;

@@ -433,6 +433,7 @@ struct Source final: UploadSource {
   std::map<std::string, std::string> cache;
   std::vector<File> publishedFiles;
   unsigned snapshots = 0, preparations = 0;
+  bool unavailable = false;
   kj::Promise<void>* pin = nullptr;
   kj::Promise<void>* replay = nullptr;
   unsigned mergeAttempts = 0;
@@ -444,6 +445,7 @@ struct Source final: UploadSource {
   kj::Promise<Snapshot> prepareSnapshot(const Database& database, uint64_t minimum) override {
     ++preparations;
     if (pin) co_await *std::exchange(pin, nullptr);
+    if (unavailable) co_return Snapshot{};
     co_return co_await UploadSource::prepareSnapshot(database, minimum);
   }
   uint64_t snapshotPre = 0;
@@ -886,6 +888,75 @@ void boundedMerges(kj::WaitScope& wait) {
   f.uploader.tick(256 * MiB, 6, 0).wait(wait);
   const std::vector<File> expected{merged, {File::MERGED_LOG, 3, 4, term}, {File::MERGED_LOG, 5, 6, term}};
   KJ_REQUIRE(f.store.begins == 3 && f.read().logs == expected);
+}
+
+void unavailableSnapshot(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  p.snapshotFloorBytes = 1;
+  Fixture f(p);
+  for (auto file: {first, second}) {
+    f.source.history.add(term, 1, char(file.end), 1);
+    f.uploader.upload({db, file}, {}).wait(wait);
+  }
+  f.source.unavailable = true;
+  f.uploader.tick(1, 2, 0, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(f.source.preparations == 1 && f.source.mergeAttempts == 1 &&
+      f.store.objects.contains(name(merged)) && !f.store.objects.contains(name(snapshot)),
+      "an unavailable snapshot must not consume the merge turn");
+}
+
+void openingThreshold(kj::WaitScope& wait) {
+  Fixture f;
+  constexpr auto opening = Uploader::Trigger::COMPACTION_ONLY;
+  for (unsigned n = 1; n <= 16; ++n) {
+    f.source.history.add(term, 1, char(n), 1);
+    f.uploader.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+    KJ_REQUIRE(!f.uploader.due(pageSize, n, 0));
+    KJ_REQUIRE(f.uploader.due(pageSize, n, 0, opening) == (n == 16));
+  }
+  f.uploader.tick(pageSize, 16, 0, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(!f.source.mergeAttempts);
+  f.uploader.tick(pageSize, 16, 0, opening).wait(wait);
+  KJ_REQUIRE(f.source.mergeAttempts == 1 && f.read().logs.size() == 1 && !f.store.lists);
+}
+
+void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 16;
+  p.snapshotFloorBytes = 1;
+  Fixture f(p);
+  auto& source = f.source;
+  source.onSnapshot = [&] {
+    // A pin succeeded but the database closed during the page copy.
+    source.now += 10000;
+    throw KJ_EXCEPTION(DISCONNECTED, "idle close during copy");
+  };
+  unsigned failed = 0;
+  for (unsigned n = 1; n <= 384; ++n) {
+    // A fresh stream has no retry clock or cached logs. Re-plan the
+    // retained bucket and verify each selected file against the writes.
+    auto plan = f.read();
+    KJ_REQUIRE(plan.through == n - 1 && !plan.snapshot && plan.logs.size() <= 2 * p.mergeCount,
+        n, plan.logs.size());
+    std::vector<coworkerd::ListedObject> listing;
+    for (const auto& file: plan.logs) listing.push_back(f.store.metadata(name(file)));
+    Uploader writer(db, term, p, f.store, source, f.codec, f.rules, f.sums);
+    writer.firstOpen(listing, plan);
+    source.cache.clear();
+    source.history.add(term, 1, char(n), 1);
+    source.now = n * 12000;
+    auto failure = kj::runCatchingExceptions([&] {
+      writer.tick(pageSize, n, source.now, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+    });
+    KJ_IF_SOME(error, failure) {
+      KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+      ++failed;
+    }
+    KJ_REQUIRE(!f.store.lists && f.store.creates == n - 1, "early listing or small log");
+    writer.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+  }
+  KJ_REQUIRE(failed > 300 && source.mergeAttempts >= 20 && f.read().through == 384);
 }
 
 void deferredMerge(kj::WaitScope& wait) {
@@ -1426,14 +1497,17 @@ void wideProofs(kj::WaitScope& wait) {
   Fixture f(p);
   auto& store = f.store;
   store.pageSizeLimit = 1000;
-  constexpr File base{File::SNAPSHOT, 1, 600, term};
+  // The first page alone spans 320,200 small-log positions. It must
+  // still split before pruning with the larger contributor budget.
+  constexpr File base{File::SNAPSHOT, 1, 1000, term};
   store.objects[name(base)] = "base";
-  for (uint64_t i = 1; i <= 600; ++i) {
+  for (uint64_t i = 1; i <= base.end; ++i) {
     store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
-    if (i <= 200) store.objects[name({File::SMALL_LOG, i, 600, term})] = "wide";
+    if (i <= 400) store.objects[name({File::SMALL_LOG, i, base.end, term})] = "wide";
   }
-  size_t seen = 0;
+  size_t seen = 0, batches = 0;
   store.onPrune = [&](const auto&, const auto& page, const auto&) {
+    ++batches;
     size_t positions = 0;
     for (const auto& entry : page) {
       const auto file = std::get<FileKey>(*parseKey(entry.key)).file;
@@ -1442,9 +1516,9 @@ void wideProofs(kj::WaitScope& wait) {
     KJ_REQUIRE(positions <= MAX_PLANNING_RECORDS);
     seen += page.size();
   };
-  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, 600});
-  f.uploader.tick(4096, 600, 0).wait(wait);
-  KJ_REQUIRE(seen == store.objects.size() && store.scan == 1);
+  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, base.end});
+  f.uploader.tick(4096, base.end, 0).wait(wait);
+  KJ_REQUIRE(seen == store.objects.size() && store.scan == 1 && batches > 2);
 }
 
 void mergeAfterSnapshot(kj::WaitScope& wait) {
@@ -2058,6 +2132,35 @@ void delayedSnapshot(kj::WaitScope& wait) {
   KJ_REQUIRE(f.store.readFiles == std::vector<File>{two} && f.read().through == 2);
 }
 
+void uploadPressure(kj::WaitScope& wait) {
+  constexpr uint64_t boundary = 65'536;
+  auto p = policy;
+  p.singleRequestBytes = 64 + pageSize;
+  Fixture f(p);
+  ReadPlan plan{};
+  std::vector<coworkerd::ListedObject> listing;
+  for (uint64_t n = 1; n < boundary; ++n) {
+    auto& file = plan.logs.emplace_back(File{File::SMALL_LOG, n, n, term});
+    listing.push_back({name(file), 1, "\"v\"", 1});
+  }
+  plan.through = f.source.uploadedThrough = boundary - 1;
+  f.uploader.firstOpen(listing, plan);
+  auto& h = f.source.history;
+  h.states.resize(boundary);
+  h.sizes.resize(boundary, pageSize);
+  h.states.back()[1] = std::string(pageSize, 'x');
+  h.add(term, 1, 'y', 1);
+  h.add(term, 2, 'z', 2);
+  // Two pages require separate PUTs. Only the first fits the periodic budget.
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    f.uploader.uploadDue(boundary + 1, Uploader::Trigger::INTERVAL).wait(wait);
+    KJ_REQUIRE(f.source.uploadedThrough == boundary && f.store.creates == 1);
+  }
+  // A closing owner may drain the remaining commit without a compaction turn.
+  f.uploader.upload({db, {File::SMALL_LOG, boundary + 1, boundary + 1, term}}, {}).wait(wait);
+  KJ_REQUIRE(f.source.uploadedThrough == boundary + 1 && f.store.creates == 2);
+}
+
 void replayCapacity(kj::WaitScope& wait) {
   enum Case { OVERFLOW, PREVIEW_OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE };
   for (auto test : {OVERFLOW, PREVIEW_OVERFLOW, EXACT, SPARE, PUT_FIRST, LOST_DELETE}) {
@@ -2139,6 +2242,8 @@ void replayCapacity(kj::WaitScope& wait) {
         KJ_REQUIRE(!pruning.poll(wait) && !store.holdDelete && store.objects.contains(name(partner)));
         auto tick = [&] { f.uploader.tick(128 * MiB, end + 1, source.now).wait(wait); };
         tick();
+        KJ_REQUIRE(!store.creates, "timer consumed emergency upload capacity");
+        if (test == SPARE) f.uploader.upload({db, tail}, {}).wait(wait);
         KJ_REQUIRE(store.creates == (test == SPARE) && store.objects.contains(name(tail)) == (test == SPARE));
         KJ_REQUIRE(store.objects.contains(name(partner)) && store.scan == (test != LOST_DELETE));
         if (test == EXACT) {
@@ -3634,6 +3739,9 @@ int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
   boundedMerges(io.waitScope);
+  unavailableSnapshot(io.waitScope);
+  openingThreshold(io.waitScope);
+  brokenSnapshotOnEveryWake(io.waitScope);
   deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
   restoreFirstFile(io.waitScope);
@@ -3647,6 +3755,7 @@ int main() {
   }
 #ifdef UPLOADER_REPLAY_TEST
   delayedSnapshot(io.waitScope);
+  uploadPressure(io.waitScope);
   replayCapacity(io.waitScope);
   directoryTies();
   for (bool suffix : {false, true}) {

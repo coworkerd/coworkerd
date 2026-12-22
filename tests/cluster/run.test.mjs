@@ -667,7 +667,7 @@ test('every shard count partitions whole projects by load in registration order'
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
     ['durable-drain-traffic', 2], ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
-    ['lifetime-database', 2], ['lifetime-node', 2], ['lifetime-tenant', 2],
+    ['lifetime-database', 2], ['lifetime-node', 2], ['lifetime-tenant', 2], ['publication-short-bursts', 5],
   ]);
   const all = (await projects()).map(p => p.names);
   const order = new Map(all.map((names, i) => [names[0], i]));
@@ -813,6 +813,7 @@ test('publication cases require their own file kind in the bucket census', () =>
   const merge = dir + 'log1-0000000000000001-' + end;
   for (const [name, expected, other] of [
     ['publication-merges', merge, image], ['publication-snapshots', image, merge],
+    ['publication-short-bursts', image, merge],
   ]) {
     const record = (census, key, test) => census.record({ writes: [[key, { node: [test] }]], final: [key] }, [test]);
     const missing = bucketCensus();
@@ -824,6 +825,21 @@ test('publication cases require their own file kind in the bucket census', () =>
     record(ok, expected, name);
     ok.report();
   }
+});
+
+test('short bursts must write their own snapshot and cannot prove the merged snapshot requirement', () => {
+  const pattern = 'do/snapshot-1';
+  const bursts = 'publication-short-bursts', snapshots = 'publication-snapshots';
+  const check = writer => {
+    const census = bucketCensus([pattern]);
+    census.record({ writes: [[pattern, { node: [writer] }]], final: [] }, [bursts]);
+    census.report();
+    return census.coverage;
+  };
+  assert.throws(() => check(snapshots), /publication-short-bursts wrote no do\/snapshot-1/);
+  const coverage = check(bursts);
+  assert.throws(() => mergeCensus([{ shard: '1/1', coverage }], '', new Map([[pattern, ['layout']]])),
+    /missing node write in publication-snapshots/);
 });
 
 test('the merged census requires each live publication even when restore wrote a snapshot', () => {

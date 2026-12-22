@@ -115,8 +115,9 @@ A pattern without a node or API server write fails with its source documents unl
 line. Delete the entry when a daemon writes the pattern or the layout removes it.
 The merge rejects obsolete, duplicate and closed exceptions. Two patterns always require
 node writes in their own cases: `log1-` in `publication-merges` and `snapshot-` in
-`publication-snapshots`. A snapshot from point-in-time restore still appears in the report
-but cannot satisfy the live owner check. Each lifetime case also checks its own project:
+`publication-snapshots`. The `publication-short-bursts` case must write its own snapshot.
+Neither its snapshot nor one from point-in-time restore can stand in for
+`publication-snapshots` in the merged check. Each lifetime case also checks its own project:
 its nodes must write every documented `do/` kind, including keys removed before teardown.
 Other projects and fixture writes cannot fill a gap in that case.
 

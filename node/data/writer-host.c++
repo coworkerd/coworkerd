@@ -542,9 +542,10 @@ struct WriterHost::Writer final: OwnerIO {
         [this](std::string name) { return objects().listPage(std::move(name), 1); },
         [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     const auto& plan = first.image->history.plan();
-    if (plan.snapshot) {
-      host.log.log("publication-open-snapshot", "\"database\":" + json::quote(databasePrefix(first.db())) +
-          ",\"snapshotThrough\":" + std::to_string(plan.snapshot->end) +
+    if (plan.snapshot || testUploadPolicy()) {
+      host.log.log(plan.snapshot ? "publication-open-snapshot" : "publication-open",
+          "\"database\":" + json::quote(databasePrefix(first.db())) +
+          ",\"snapshotThrough\":" + std::to_string(plan.snapshot ? plan.snapshot->end : 0) +
           ",\"through\":" + std::to_string(plan.through) +
           ",\"logs\":" + std::to_string(plan.logs.size()) +
           ",\"excluded\":" + std::to_string(plan.excluded.size()) +

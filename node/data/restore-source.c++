@@ -355,8 +355,8 @@ kj::Promise<RestoreSelection> lookupRestore(RestoreBucket store, const kj::Direc
       // Drop both listings and the entire image, even if only the last
       // range changed. A second change of that same key is terminal.
       if (!current() || job.changed.empty() || !restarted.insert(job.changed).second) throw;
-      // Match the opener's working budget. A full chain of 65,536 logs
-      // plus its snapshot may each change once during this lookup.
+      // Match the opener's working budget. Each selected log and the
+      // snapshot may change once during this lookup.
       if (restarted.size() > MAX_PLANNING_RECORDS + 1) throw;
     }
   }
