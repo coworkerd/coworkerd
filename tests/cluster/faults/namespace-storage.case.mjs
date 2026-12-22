@@ -56,9 +56,9 @@ async function run(cluster) {
       names.set(node, object);
     }
     assert.equal(names.size, nodes.length);
-    const call = (node, body) => request(cluster.urls[node],
+    const call = (node, body, timeout = 15000) => request(cluster.urls[node],
       '/' + owner.name + '/' + name + '?name=' + names.get(node) + (name === 'old' ? '&facet' : ''),
-      body ? { method: 'POST', body, timeout: 15000 } : {});
+      body ? { method: 'POST', body, timeout } : {});
     return { path, namespaceId, call };
   }
   const keep = await deploy(tenant, 'keep');
@@ -110,6 +110,11 @@ async function run(cluster) {
   refused.forEach((row, i) => assert.ok(row.refusals > full[i].refusals));
   const deleted = await cluster.api(old.path, { token: tenant.token, method: 'DELETE', timeout: 35000 });
   const start = performance.now();
+  const remainingMs = () => {
+    const ms = Math.floor(usagePublishMs - (performance.now() - start));
+    assert.ok(ms > 0, 'deletion and growth must fit in one usage interval');
+    return ms;
+  };
   assert.equal(deleted.namespace.namespaceId, old.namespaceId);
   await eventually('only the surviving namespace remains charged', async () => {
     const rows = await snapshot();
@@ -121,8 +126,12 @@ async function run(cluster) {
       assert.equal(row.releasePublishes, refused[i].releasePublishes + 1, nodes[i] + ' must publish once on release');
       assert.equal(row.neighbor, before[i].neighbor);
     });
-  }, { timeout: usagePublishMs, interval: 100 });
-  await each(async node => assert.deepEqual(json(await keep.call(node, grow), 200, node), grown));
+  }, { timeout: remainingMs(), interval: 100 });
+  // The deletion notice can release storage before the tenant catalog
+  // installs the final revision. Confirm that revision on all three nodes
+  // within the same deadline, then attempt each write exactly once.
+  await cluster.waitForChange(tenant.path, deleted.change, { timeout: remainingMs(), interval: 100 });
+  await each(async node => assert.deepEqual(json(await keep.call(node, grow, remainingMs()), 200, node), grown));
   const elapsed = performance.now() - start;
   assert.ok(elapsed <= usagePublishMs, 'all three owners must accept growth within one interval: ' + elapsed);
   console.log('namespace-storage', { limit, remaining: sum(before), elapsed, usagePublishMs });
