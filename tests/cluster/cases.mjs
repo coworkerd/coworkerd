@@ -587,7 +587,8 @@ async function sqlAtomicity(cluster) {
 }
 
 // The namespace's random id decides the owner, so `limit` has to leave chance no say: with 36 databases on three nodes,
-// one run in 450 found fewer than five for one of them. A tenant's quota has to allow the limit.
+// one run in 450 found fewer than five for one of them. Allow room in the tenant's namespace quota for
+// all attempts plus any Worker classes deployed before or after them.
 export async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candidates = cluster.nodes } = {}) {
   const databases = new Map([...counts.keys()].map(node => [node, []]));
   let change;
@@ -602,7 +603,13 @@ export async function createDatabaseHomes(cluster, tenant, counts, { limit = 64,
       selected.push({ ...database, path, owner });
     }
   }
-  for (const [node, count] of counts) assert.equal(databases.get(node).length, count, `database placement on ${node}`);
+  for (const [node, count] of counts) {
+    const found = databases.get(node).length;
+    if (found < count) {
+      const result = found === 0 ? 'no database' : `${found} of ${count} requested databases`;
+      assert.fail(`After ${limit} attempts, ${result} landed on ${node}`);
+    }
+  }
   // The last serial creation includes all the earlier names in this tenant.
   await cluster.waitForChange(tenant.path, change);
   return { databases, change };
@@ -2941,7 +2948,7 @@ async function threadedSqlProcessMemory(cluster) {
 
 async function threadedDatabaseAccounting(cluster) {
   const [threaded, secondOwner] = cluster.nodes;
-  const tenant = await cluster.tenant('sql-accounting', { durableObjectNamespaces: 64 });
+  const tenant = await cluster.tenant('sql-accounting', { durableObjectNamespaces: 64 + 1 }); // Echo
   const databaseWorker = `${tenant.name}/__databases`;
   const platformWorker = `${tenant.name}/:platform`;
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[secondOwner, 1], [threaded, 1]]));
@@ -4431,7 +4438,7 @@ const refusalTestMailboxBytes = 8 * 1024;
 async function durableAdmissionRefusal(cluster) {
   await waitForDurableMembership(cluster);
   const [objectOwner, databaseOwner] = cluster.nodes;
-  const tenant = await cluster.tenant('durable-refusal', { durableObjectNamespaces: 64 });
+  const tenant = await cluster.tenant('durable-refusal', { durableObjectNamespaces: 64 + 1 }); // Counter
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[databaseOwner, 1]]));
   const [db] = databases.get(databaseOwner);
   await cluster.deploy(tenant, 'counter', `
@@ -4773,7 +4780,8 @@ async function durableAdmissionRefusal(cluster) {
 async function durableCopyReservationRefusal(cluster) {
   const [owner, ingress] = cluster.nodes;
   await waitForDurableMembership(cluster);
-  const tenant = await cluster.tenant('copy-reservation-refusal', { durableObjectNamespaces: 64 });
+  // Both counter-fetch and counter-rpc register a Counter namespace.
+  const tenant = await cluster.tenant('copy-reservation-refusal', { durableObjectNamespaces: 64 + 2 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
   const sql = sql => request(cluster.urls.apiserver, `${db.path}/query`, {
