@@ -39,6 +39,9 @@ export function requestShape(host, method, key, { credential, query = {}, body =
     headers.authorization = `AWS4-HMAC-SHA256 Credential=${credential.accessKey}/${signed.scope}, ` +
       `SignedHeaders=${signed.signed}, Signature=${signed.digest}`;
   }
+  // Fixtures can borrow either a node or the deploy identity. The census
+  // consumes this unsigned marker before forwarding the signed request.
+  if (method === 'PUT' || method === 'POST') headers['x-census-fixture'] = '1';
   // ObjectStore signs only host, payload hash and date on writes. If-Match
   // uses the same shape for the separate, non-product CAS checks.
   if (condition) headers[condition.name] = condition.value;

@@ -43,8 +43,8 @@ node tests/cluster/run.mjs --help
 
 ### First deployment on a fresh bucket
 
-Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
-This named-only case uses one fresh project, the packaged init command and one node. It creates
+The CI suite runs `first-smoke` in a fresh project with the packaged init command and one node.
+Run it by name with `node tests/cluster/run.mjs "$kernel" first-smoke`. It creates
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
 Both clients run inside the private relay. Compose passes the archive and credential through
 the upload process environment. Upload, trial, ingress and storage share one event clock.
@@ -71,7 +71,7 @@ fail the trace before the runner's 4 MiB output limit.
 ### Running shards
 
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
-setup or teardown exits nonzero. Linux pull-request CI runs nine shards on separate Ubuntu runners,
+setup or teardown exits nonzero. Linux pull-request CI runs ten shards on separate Ubuntu runners,
 using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
 sequentially. Cases that share a Compose project stay in their original order on the same shard.
 The required Linux check passes when the Linux build, unit tests and every shard pass.
@@ -115,8 +115,8 @@ The source distinguishes node output, API output and runtime files. Only instanc
 epochs, rotation suffixes, build paths, product line numbers and stack addresses are normalized.
 
 Set `COWORKERD_CLUSTER_LOG_FILE` to write a JSON Lines file with the selection followed by one
-record per case, including time and file boundaries, matches and gaps. CI saves one file per
-shard. The required Linux job checks the complete set of shard selections, unused entries and
+record per case, including time and file boundaries, matches and gaps. A rerun replaces only
+that shard's report. The required Linux job checks the complete set of shard selections, unused entries and
 open issues with `node tests/cluster/merge-case-logs.mjs case-logs`. To repeat that step, place
 the downloaded files in `case-logs/` and set `GITHUB_REPOSITORY=coworkerd/coworkerd` with
 an authenticated GitHub CLI.
@@ -133,9 +133,26 @@ background work that outlives a case. Storage faults still target the store itse
 After stopping the nodes and API server, the runner drains the relay and lists every page
 of the bucket. A final key missing from the write record fails the check. The last step
 reports each undocumented key and its writing cases and exits unsuccessfully if any were
-found. Unwritten patterns are informational. A named run or shard reports its own gaps.
-Set `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. CI takes the intersection
-of all shard reports in the required Linux job.
+found. The relay uses the signing access key to identify a node or the API server. The
+native storage check and initialization use those same identities. JS fixtures that borrow
+either identity set an unsigned marker in `storage/s3-request.mjs` which the relay strips.
+Marked and unknown writers count as fixtures. Their writes still undergo layout checks.
+
+A named run or shard reports coverage by pattern, writer and case. Set
+`COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. Only the required Linux job
+enforces coverage across all shards. Each successful shard replaces its own report on
+a partial rerun. The full set is still required. Run `node tests/cluster/merge-census.mjs census`
+with the reports in `census/`, `GITHUB_REPOSITORY` set and an authenticated `gh`.
+A pattern without a node or API server write fails with its source documents unless
+`bucket-exceptions.txt` lists the exact pattern and one open issue number (`#123`) on a
+line. Delete the entry when a daemon writes the pattern or the layout removes it.
+The merge rejects obsolete, duplicate and closed exceptions. Two patterns always require
+node writes in their own cases: `log1-` in `publication-merges` and `snapshot-` in
+`publication-snapshots`. The `publication-short-bursts` case must write its own snapshot.
+Neither its snapshot nor one from point-in-time restore can stand in for
+`publication-snapshots` in the merged check. Each lifetime case also checks its own project:
+its nodes must write every documented `do/` kind, including keys removed before teardown.
+Other projects and fixture writes cannot fill a gap in that case.
 
 The [bucket layout](../../docs/bucket-format.md#4-layout) and [database layout](../../docs/durable-data-format.md#2-layout)
 use fenced `bucket-keys` listings. Give each full key its own line, with at least two spaces
@@ -153,7 +170,7 @@ database cases. It uses the default peer settings and checks the pinned executab
 dispatch for its own tenant and namespace. `durable-takeover` runs last because it kills the owner.
 Selecting the release case by name still starts a fresh project for that case alone.
 
-Custom runners can request at most one shard per project. CI runs nine shards.
+Custom runners can request at most one shard per project.
 
 ### Node.js module guide
 
@@ -384,9 +401,10 @@ To measure the transport cost of 10,000 idle, open HTTP requests across two exec
 node tests/cluster/run.mjs "$kernel" live-request-lease-capacity
 ```
 
-Run the capacity case explicitly on a Linux Docker host that can sustain 5,000 concurrent invocations on each
-execution node. It verifies both the forwarded and executing counts, then compares peer RPC messages per second
-and Linux main-thread CPU for each node before and during the held requests.
+The Linux CI shards also run the capacity case. A named run needs a Linux Docker host that can sustain 5,000
+concurrent invocations on each execution node. The case verifies both the forwarded and executing counts, then
+compares peer RPC messages per second and Linux main-thread CPU before and during the held requests. Both sample
+windows start after request setup traffic settles.
 
 ### Expected failures with threaded durable storage
 
@@ -958,7 +976,7 @@ design, because the syscall tables come only with a published archive.
 | `tenant-log-delivery` | A stateless Worker's last `waitUntil()` log survives a delayed POST. An unanswered POST closes within the response drain limit, and a CPU abort releases another in-flight POST on the same process generation. |
 | `durable-cache-preview` | Four databases on three nodes exceed a small disk limit. Match pressure reports to the writes, check that their local files remain and read back the values. Actual reclamation and recovery after removal remain open in #952. |
 | `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
-| `durable-drain-traffic` | Issue a read and a write every 500 ms through the third node across five stops and returns of a non-owner partner. Check every first response, a pair while offline, the exact counter, an admitted call on the draining node, lease removal and the unchanged term. On machines with spare capacity, run `durable-drain-traffic-50ms` by name for the same checks every 50 ms. |
+| `durable-drain-traffic` | Issue a read and a write every 500 ms through the third node across five stops and returns of a non-owner partner. Check every first response, a pair while offline, the exact counter, an admitted call on the draining node, lease removal and the unchanged term. The named-only `durable-drain-traffic-50ms` project runs the same checks every 50 ms through the Durable acceptance measurement workflow (`scope: drain-50ms`). Automatic shard coverage awaits the confirmation-rate work in #983 and #985. |
 | `durable-drain-finish` | In the isolated project, kill the owner after a partner announces drain. Require a takeover and a confirmed increment while that partner still drains. |
 | `durable-rolling-release` | Stop each node for maintenance while another node serves the same object. Count and print retries, up to three per request explicitly refused before execution. Check the owner's release, the successor and the absence of a takeover mark. |
 | `durable-change-partners` | Stop and restart a partner. Count and print retries under the same rule as rolling release. Check a continuation by the same owner and registration, the same live object instance and the same cut. |

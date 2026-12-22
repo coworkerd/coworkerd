@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import { boundary, checkIsolation, publication, requireCold, root } from './combined-preview.mjs';
+import { boundary, checkIsolation, publication, requireCold, root } from './combined-preview.case.mjs';
 import { orderedDigest, previewRelay } from './combined-preview-relay.mjs';
 import { checksum } from './restart-replay.mjs';
 

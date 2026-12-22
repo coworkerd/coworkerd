@@ -109,7 +109,7 @@ test('shared project reads every service and both streams before diagnostics, ex
   const cases = [['bad', async () => { events.push('bad'); throw new Error('original'); }],
     ['logged', async () => events.push('logged')]];
   assert.equal(await runSuite(cases, 'kernel', new AbortController().signal, { fourNodes: true },
-    false, undefined, new CaseLogs(report, '2/9')), 2);
+    false, undefined, new CaseLogs(report, '10/10')), 2);
   assert.deepEqual(events.slice(0, -1), [10, 'bad', 20, ['bad', 'original'], 'logged', 30]);
   assert.equal(events.at(-1)[0], 'logged');
   assert.match(events.at(-1)[1], /apiserver: x:1: fatal: stderr/);
@@ -117,7 +117,7 @@ test('shared project reads every service and both streams before diagnostics, ex
   assert.deepEqual(rows.map(row => row.name), ['bad', 'logged']);
   assert.equal(rows[1].since, rows[0].until);
   for (const { shard, services, files, requestFailures, gaps } of rows) {
-    assert.equal(shard, '2/9');
+    assert.equal(shard, '10/10');
     assert.equal(requestFailures, 5);
     assert.deepEqual(gaps, []);
     const nodes = ['node-1', 'node-2', 'node-3', 'node-4'];

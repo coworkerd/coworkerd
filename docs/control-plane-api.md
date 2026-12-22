@@ -243,7 +243,7 @@ current tenant state before deciding whether to submit another edit.
 | `logLinesPerSecond`, `logBufferBytes` | 100, 1 MiB | By every node, for the tenant's log lines |
 | `maxWorkerCpuMs`, `maxWorkerMemoryMiB` | 30,000, 512 | By the control plane when a Worker's limits or the tenant's default limits are set |
 | `durableObjectNamespaces` | 16 | By the control plane when an upload declares a Durable Object class that has no namespace yet, or a database is made: every namespace of the tenant counts, the databases and those of deleted classes included |
-| `durableObjectBytes` | 10737418240 | By the node that owns an object's shard, at the moment a write would be made durable: past it the write answers `422 QUOTA_EXCEEDED` and reads go on. What the tenant holds is what the nodes publish of their own objects (`nodes/<id>/durable-usage`, every `durableObjects.usagePublishMs`), so enforcement uses a lagging estimate and can overshoot. A deleted namespace or database can still count ([#953](https://github.com/coworkerd/coworkerd/issues/953)) |
+| `durableObjectBytes` | 10737418240 | The shard owner checks the limit at durable confirmation. A write over the limit gets `422 QUOTA_EXCEEDED` and reads continue. Nodes publish their local totals to `nodes/<id>/durable-usage` every `durableObjects.usagePublishMs`, so the estimate can lag and the tenant can overshoot. Each node also publishes after confirming a namespace deletion, settling its old writes and releasing its bytes. A peer can take one of its own intervals to read the new total. |
 
 A tenant POST or PATCH can submit up to 4,095 hostnames, including names
 already held. The change announcement has 4,096 slots and needs one for

@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-24.04
     # The unit and component tests take 27 to 41 minutes and the routing check
     # another 13; at 55 a slow runner was cut off inside the last step.
-    timeout-minutes: 80
+    timeout-minutes: 100
     env:
       CC: clang-19
       CXX: clang++-19
@@ -204,6 +204,9 @@ jobs:
           if not cases or failed or skipped or missing:
               raise SystemExit('Expected a nonempty test suite including all required tests, with no failures or skips')
           PY
+      - name: Check native first-term creation and takeover on S3
+        timeout-minutes: 5
+        run: node tests/cluster/faults/native-bucket.mjs "$PWD/build"
       - name: Check ingress routing with ThreadSanitizer
         run: |
           # The runtime controls in the script determine whether TSan works on this runner.
@@ -313,12 +316,12 @@ jobs:
     needs: [changes, linux-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # The longest shard takes about 20 minutes on a usual runner. Add a shard, not minutes, when it nears the limit.
+    # Nine shards reached about 27 minutes. Add a shard when one approaches the 30-minute test step limit.
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - *checkout
       - *setup-node
@@ -348,10 +351,11 @@ jobs:
           docker version --format 'Docker Engine {{.Server.Version}}'
           docker compose version
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
-      - name: Save unwritten bucket patterns
+      - name: Save bucket coverage by writer and case
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bucket-census-${{ matrix.shard }}-${{ github.run_attempt }}
+          name: bucket-census-${{ matrix.shard }}
+          overwrite: true
           path: build/census-*.json
           if-no-files-found: error
       - name: Save case log reports
@@ -415,29 +419,19 @@ jobs:
         with:
           persist-credentials: false
         if: needs.changes.outputs.code == 'true'
+      - *setup-node
       - name: Collect bucket reports
         if: needs.changes.outputs.code == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bucket-census-*-${{ github.run_attempt }}
+          pattern: bucket-census-*
           merge-multiple: true
           path: census
-      - name: Report patterns unwritten across all cluster shards
+      - name: Require daemon writes for documented bucket patterns
         if: needs.changes.outputs.code == 'true'
-        run: |
-          python3 - <<'PYTHON'
-          import json, pathlib
-          reports = [json.loads(p.read_text()) for p in pathlib.Path('census').glob('census-*.json')]
-          count = len(reports)
-          assert count and {r['shard'] for r in reports} == {f'{i+1}/{count}' for i in range(count)}
-          missing = set.intersection(*(set(r['missing']) for r in reports))
-          print(f'{len(missing)} unwritten bucket patterns across {count} shards')
-          for pattern in sorted(missing):
-              print(pattern)
-          absent = [p for p in missing if '/snapshot-' in p or '/log1-' in p]
-          if absent:
-              raise SystemExit(f"Missing compaction writes across cluster shards: {absent}")
-          PYTHON
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tests/cluster/merge-census.mjs census
       - name: Require a successful Linux build with unit tests where the cluster does not run
         if: needs.changes.outputs.code == 'modules'
         env:

@@ -2,14 +2,14 @@
 
 Use a fresh cluster test project and its disposable bucket. Build the
 daemons and install CLI dependencies as for the other cluster tests.
-Build the native key reader from the same revision. Run the probe
-explicitly with the matching kernel directory.
+Build the native key reader from the same revision. The default suite
+runs this case. To run it by name, use the matching kernel directory.
 
 ```sh
 cmake --build build --target coworkerd-data-ox-keys
 export COWORKERD_CLUSTER_BIN_DIR="$PWD/build"
 node --test tests/cluster/faults/combined-preview.test.mjs
-node tests/cluster/faults/combined-preview.mjs "$kernel"
+node tests/cluster/run.mjs "$kernel" combined-preview
 ```
 
 The probe uses one node. Two tenants use their own credentials to

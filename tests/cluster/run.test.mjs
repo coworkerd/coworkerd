@@ -14,7 +14,9 @@ import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
 import { CaseLogs } from './case-logs.mjs';
-import { bucketCensus, readPatterns } from './bucket-census.mjs';
+import { bucketCensus, layouts, readPatterns } from './bucket-census.mjs';
+import { mergeCensus } from './merge-census.mjs';
+import { requestShape } from './storage/s3-request.mjs';
 import { listPages, recorder } from './storage/census.mjs';
 import { createServer } from 'node:http';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
@@ -275,19 +277,20 @@ async function recordProjects(args) {
   return starts;
 }
 
-test('the 50 ms drain load is named only and uses the suite fixture', async () => {
+test('the 50 ms drain load is named-only and uses the same fixture', async () => {
   const name = 'durable-drain-traffic-50ms';
   const all = await projects();
-  assert.ok(!all.some(p => p.names.includes(name)));
   const regular = all.find(p => p.names.includes('durable-drain-traffic'));
+  assert.ok(!all.some(p => p.names.includes(name)));
   const named = await projects(name);
   assert.deepEqual(named.map(p => p.names), [[name]]);
   assert.deepEqual(named[0].options, regular.options);
 });
 
-test('the named partition leaves the third node and the bucket available', async () => {
+test('the quorum partition leaves the third node and the bucket available', async () => {
   const name = 'partition-quorum';
-  assert.ok(!(await projects()).some(p => p.names.includes(name)));
+  const selected = (await projects()).find(p => p.names.includes(name));
+  assert.deepEqual(selected.names, [name]);
   const named = await projects(name);
   assert.deepEqual(named.map(p => p.names), [[name]]);
   const { options } = named[0];
@@ -305,8 +308,9 @@ test('the named partition leaves the third node and the bucket available', async
   assert.equal(files[3], cluster.override);
 });
 
-test('first-smoke runs only by name in its own single-node project with observed trial and storage', async () => {
-  assert.ok(!(await projects()).some(p => p.names.includes('first-smoke')));
+test('first-smoke uses a single-node project with observed trial and storage', async () => {
+  const selected = (await projects()).find(p => p.names.includes('first-smoke'));
+  assert.deepEqual(selected.names, ['first-smoke']);
   const named = await projects('first-smoke');
   assert.deepEqual(named.map(p => p.names), [['first-smoke']]);
   const { options } = named[0];
@@ -667,7 +671,10 @@ test('every shard count partitions whole projects by load in registration order'
   const weights = new Map([
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
-    ['durable-drain-traffic', 2], ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
+    ['durable-drain-traffic', 2],
+    ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
+    ['partition-quorum', 2], ['outbound-worker-measure', 2], ['live-request-lease-capacity', 2],
+    ['lifetime-database', 2], ['lifetime-node', 2], ['lifetime-tenant', 2], ['publication-short-bursts', 5],
   ]);
   const all = (await projects()).map(p => p.names);
   const order = new Map(all.map((names, i) => [names[0], i]));
@@ -813,8 +820,9 @@ test('publication cases require their own file kind in the bucket census', () =>
   const merge = dir + 'log1-0000000000000001-' + end;
   for (const [name, expected, other] of [
     ['publication-merges', merge, image], ['publication-snapshots', image, merge],
+    ['publication-short-bursts', image, merge],
   ]) {
-    const record = (census, key, test) => census.record({ writes: [[key, [test]]], final: [key] }, [test]);
+    const record = (census, key, test) => census.record({ writes: [[key, { node: [test] }]], final: [key] }, [test]);
     const missing = bucketCensus();
     record(missing, expected, 'other');
     missing.report();
@@ -823,6 +831,63 @@ test('publication cases require their own file kind in the bucket census', () =>
     const ok = bucketCensus();
     record(ok, expected, name);
     ok.report();
+  }
+});
+
+test('short bursts must write their own snapshot and cannot prove the merged snapshot requirement', () => {
+  const pattern = 'do/snapshot-1';
+  const bursts = 'publication-short-bursts', snapshots = 'publication-snapshots';
+  const check = writer => {
+    const census = bucketCensus([pattern]);
+    census.record({ writes: [[pattern, { node: [writer] }]], final: [] }, [bursts]);
+    census.report();
+    return census.coverage;
+  };
+  assert.throws(() => check(snapshots), /publication-short-bursts wrote no do\/snapshot-1/);
+  const coverage = check(bursts);
+  assert.throws(() => mergeCensus([{ shard: '1/1', coverage }], '', new Map([[pattern, ['layout']]])),
+    /missing node write in publication-snapshots/);
+});
+
+test('the merged census requires each live publication even when restore wrote a snapshot', () => {
+  const dir = 'do/' + 'a'.repeat(64) + '/objects/' + 'b'.repeat(64) + '/00000000/';
+  const end = '0000000000000003-00000001.ltx';
+  const docs = new Map([...layouts()].filter(([key]) => /\/(log1|snapshot)-/.test(key)));
+  assert.equal(docs.size, 2);
+  const first = bucketCensus();
+  const snapshot = dir + 'snapshot-' + end;
+  const merged = dir + 'log1-0000000000000001-' + end;
+  first.record({ writes: [
+    [snapshot, { node: ['threaded-sql-cli-parity'], fixture: ['publication-snapshots'] }],
+    [merged, { node: ['other'], apiserver: ['publication-merges'] }],
+  ], final: [] }, ['threaded-sql-cli-parity', 'publication-snapshots', 'other', 'publication-merges']);
+  assert.throws(() => first.report(), error => ['publication-merges', 'publication-snapshots']
+    .every(name => error.message.includes(name + ' wrote no')));
+
+  const second = bucketCensus();
+  const reports = [{ shard: '1/2', coverage: first.coverage }, { shard: '2/2', coverage: second.coverage }];
+  const check = () => mergeCensus(reports, '', docs);
+  assert.throws(check, error => ['publication-merges', 'publication-snapshots', 'docs/durable-data-format.md']
+    .every(name => error.message.includes(name)));
+  second.record({ writes: [[merged, { node: ['publication-merges'] }]], final: [] }, ['publication-merges']);
+  assert.throws(check, /missing node write in publication-snapshots/);
+  second.record({ writes: [[snapshot, { node: ['publication-snapshots'] }]], final: [] }, ['publication-snapshots']);
+  check();
+});
+
+test('each lifetime must write every durable kind, including retired keys', () => {
+  const kinds = ['do/a', 'do/b'];
+  for (const name of ['lifetime-database', 'lifetime-tenant', 'lifetime-node']) {
+    const check = writer => {
+      const census = bucketCensus(kinds);
+      census.record({ writes: [['do/b', { node: ['other'] }]], final: [] }, ['other']);
+      census.record({ writes: [['do/a', { node: [name] }], ['do/b', writer]], final: ['do/a'] }, [name]);
+      census.report();
+    };
+    check({ node: [name] });
+    for (const writer of [{ node: ['other'] }, { fixture: [name] }, { apiserver: [name] }]) {
+      assert.throws(() => check(writer), new RegExp(name + ' wrote no do/b'));
+    }
   }
 });
 
@@ -835,11 +900,11 @@ test('the census requires positive terms and locator epochs but permits an absen
   const good = [locator('0000000001'), `${shard}/terms/ffffffff`, `${shard}/terms/ffffffff.end`,
     `${shard}/alarms/${object}/00000001-0000000000000000-0000000000000000`,
     `${db}/cut-0000000000000001-00000001-00000000`];
-  census.record({ writes: good.map(key => [key, ['good']]), final: good }, ['good']);
+  census.record({ writes: good.map(key => [key, { node: ['good'] }]), final: good }, ['good']);
   census.report();
   const bad = [locator('0000000000'), `${shard}/terms/00000000`, `${shard}/terms/00000000.end`,
     `${db}/cut-0000000000000001-00000000-00000000`, `${db}/snapshot-0000000000000001-00000000.ltx`];
-  census.record({ writes: bad.map(key => [key, ['bad']]), final: [] }, ['bad']);
+  census.record({ writes: bad.map(key => [key, { node: ['bad'] }]), final: [] }, ['bad']);
   assert.throws(() => census.report(), error =>
     bad.every(key => error.message.includes(`undocumented key "${key}"`)));
 });
@@ -853,10 +918,10 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
     'check/storage-000001a292d65f06-20/concurrent-abcd12345678-19',
   ];
   const alarm = 'alarm-wake/node-1/check-000001a28f4aaf06-20';
-  const writes = probes.map(key => [key, ['setup']]);
-  writes.push([alarm, ['case-a']]);
+  const writes = probes.map(key => [key, { node: ['setup'] }]);
+  writes.push([alarm, { node: ['case-a'] }]);
   census.record({ writes, final: [] }, ['setup', 'case-a']);
-  census.record({ writes: [['cluster/bucket', ['case-b']]], final: ['cluster/bucket'] }, ['case-b']);
+  census.record({ writes: [['cluster/bucket', { node: ['case-b'] }]], final: ['cluster/bucket'] }, ['case-b']);
   const gaps = census.report();
   assert.ok(gaps.includes('members/tool-<id>'));
   assert.ok(!gaps.includes('cluster/bucket'));
@@ -865,7 +930,7 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
   assert.ok(!gaps.includes('alarm-wake/<node>/check-<time:16>-<pid>'));
   assert.equal(gaps.length, new Set(gaps).size);
 
-  census.record({ writes: [['stray/tmp', ['case-a', 'case-b']]], final: ['stray/final'] }, ['case-a', 'case-b']);
+  census.record({ writes: [['stray/tmp', { node: ['case-a', 'case-b'] }]], final: ['stray/final'] }, ['case-a', 'case-b']);
   assert.throws(() => census.report(), error => {
     assert.match(error.message, /undocumented key "stray\/tmp" written by case-a, case-b/);
     assert.match(error.message, /unrecorded final key "stray\/final" in case-a, case-b/);
@@ -882,7 +947,7 @@ test('the control layouts exclude retired names, zero counters and the old count
     'tenants/acme/current', 'tenants/acme/manifest/00000000000000000001',
     'nodes/node-1/usage/2026-01-02T03', 'nodes/node-1/usage-proof/acme/2026-01-02T03',
   ];
-  census.record({ writes: old.map(key => [key, ['setup']]), final: [] }, ['setup']);
+  census.record({ writes: old.map(key => [key, { node: ['setup'] }]), final: [] }, ['setup']);
   assert.throws(() => census.report(), error => old.every(key =>
     error.message.includes('undocumented key "' + key + '" written by setup')));
 });
@@ -894,7 +959,7 @@ test('the layouts supply complete keys and exact field spellings', () => {
   ].join('\n'));
   const census = bucketCensus(patterns);
   const key = 'example/ab-2/0000000007/abcdef00.end';
-  const record = key => census.record({ writes: [[key, ['unit']]], final: [key] }, ['unit']);
+  const record = key => census.record({ writes: [[key, { node: ['unit'] }]], final: [key] }, ['unit']);
   record(key);
   record('other/2026-01-02T03');
   assert.deepEqual(census.report(), ['fixed']);
@@ -909,29 +974,62 @@ test('overlapping writes keep their original case and multipart counts only on s
   const held = Promise.withResolvers();
   const origin = createServer((request, response) => {
     request.resume();
+    assert.ok(!('x-census-fixture' in request.headers));
     if (request.url.endsWith('?slow')) return held.resolve(response);
     if (request.url.endsWith('?lost')) response.statusCode = 412;
     response.end(request.url.includes('good') ? '<CompleteMultipartUploadResult></CompleteMultipartUploadResult>' :
       '<Error>conflict</Error>');
   });
   await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
-  const capture = recorder('before', { host: '127.0.0.1', port: origin.address().port });
+  const capture = recorder('before', { host: '127.0.0.1', port: origin.address().port },
+    new Map([['runner', 'node'], ['control', 'apiserver']]));
   t.after(() => { capture.relay.close(); origin.close(); });
   await new Promise(resolve => capture.relay.listen(0, '127.0.0.1', resolve));
-  const send = async (path, method = 'PUT') =>
-    (await fetch(`http://127.0.0.1:${capture.relay.address().port}/coworkerd/${path}`, { method })).text();
-  const first = send('same%2Fkey?slow');
+  const send = async (path, method = 'PUT', headers = {}) =>
+    (await fetch(`http://127.0.0.1:${capture.relay.address().port}/coworkerd/${path}`, { method, headers })).text();
+  const signed = id => ({ authorization: `AWS4-HMAC-SHA256 Credential=${id}/scope` });
+  const first = send('same%2Fkey?slow', 'PUT', signed('runner'));
   const reply = await held.promise;
   capture.select('after');
-  await Promise.all([send('same/key'), send('conflict?lost'), send('pending?uploads', 'POST'),
+  await Promise.all([send('same/key', 'PUT', signed('control')),
+    send('same/key', 'PUT', requestShape('storage', 'PUT', 'same/key', {
+      credential: { accessKey: 'control', secretKey: 'unused' },
+    }).headers), send('conflict?lost'), send('pending?uploads', 'POST'),
     send('part?partNumber=1&uploadId=one'), send('bad?uploadId=one', 'POST'),
-    send('good?uploadId=two', 'POST'), send('deleted', 'DELETE')]);
+    send('good?uploadId=two', 'POST', signed('unknown')), send('deleted', 'DELETE')]);
   reply.end();
   await first;
   const entries = new Map(await capture.finish());
   assert.deepEqual([...entries.keys()].sort(), ['good', 'same/key']);
-  assert.deepEqual(entries.get('same/key').sort(), ['after', 'before']);
-  assert.deepEqual(entries.get('good'), ['after']);
+  assert.deepEqual(entries.get('same/key'), { node: ['before'], apiserver: ['after'], fixture: ['after'] });
+  assert.deepEqual(entries.get('good'), { fixture: ['after'] });
+});
+
+test('only daemon writes cover a pattern and the merge retains every case by role', () => {
+  const docs = new Map([['fixed', ['one.md']], ['item/<id>', ['one.md', 'two.md']]]);
+  const first = bucketCensus([...docs.keys()]);
+  first.record({ writes: [['fixed', { node: ['start'] }], ['item/test', { fixture: ['seed'] }]], final: [] },
+    ['start', 'seed']);
+  assert.deepEqual(first.report(), ['item/<id>']);
+  const reports = [
+    { shard: '1/2', coverage: first.coverage },
+    { shard: '2/2', coverage: { fixed: { node: ['start', 'later'] } } },
+  ];
+  const merge = exceptions => mergeCensus(reports, exceptions, docs, number => number === '12');
+  assert.throws(() => merge(''), /unwritten: item\/<id> \(one.md, two.md\)/);
+  assert.throws(() => merge('item/<id> #14'), /#14 is not an open issue/);
+  assert.throws(() => merge('removed #12'), /obsolete bucket exception/);
+  assert.throws(() => merge('item/<id> #12\nitem/<id> #12'), /duplicate bucket exception/);
+  assert.throws(() => merge('item/<id> #12 #13'), /obsolete bucket exception/);
+  assert.throws(() => merge('item/<id>'), /expected a bucket pattern and #issue/);
+  assert.deepEqual(merge('item/<id> #12').fixed.node, ['later', 'start']);
+  reports[1].coverage['item/<id>'] = { apiserver: ['revoke'] };
+  assert.deepEqual(merge('')['item/<id>'], { fixture: ['seed'], apiserver: ['revoke'] });
+  assert.throws(() => merge('item/<id> #12'), /stale exception: item\/<id> .*#12/);
+  reports[1].shard = '1/2';
+  assert.throws(() => merge(''), /expected 1\/2, 2\/2, found 1\/2, 1\/2/);
+  reports.pop();
+  assert.throws(() => merge(''), /expected 1\/1, found 1\/2/);
 });
 
 test('the final listing follows every page and rejects an incomplete scan', async () => {
@@ -956,7 +1054,7 @@ test('a shared project switches writers before the case and checks before cleanu
     if (args[0] === 'stop') return events.push('stop');
     assert.deepEqual(args.slice(0, 5), ['exec', '-T', 'census', 'node', '/storage/census.mjs']);
     events.push(args.at(-1));
-    return JSON.stringify({ writes: [['removed', ['second']]], final: [] });
+    return JSON.stringify({ writes: [['removed', { node: ['second'] }]], final: [] });
   });
   const visit = async () => events.push('visit');
   const census = bucketCensus(['known']);
