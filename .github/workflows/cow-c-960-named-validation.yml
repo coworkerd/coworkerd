@@ -1,0 +1,37 @@
+name: Cow-c 960 native bucket validation
+on:
+  push:
+    branches: [codex/960-named-validation]
+permissions:
+  contents: read
+concurrency:
+  group: cowc960-native-${{ github.sha }}
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
+      - name: Build the native probes
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target coworkerd-durable-channel-test coworkerd-data-ox-keys
+      - name: Run the probes against a fresh S3 store
+        run: |
+          export TMPDIR="$RUNNER_TEMP/cowc960-native"
+          mkdir -p "$TMPDIR"
+          node tests/cluster/faults/native-bucket.mjs "$PWD/build"
