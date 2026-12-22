@@ -34,6 +34,17 @@ must retain their values. The second root and all deleted children must
 read empty. Each empty child writes its first new value only after that
 read, so the helper can verify a higher registration number.
 
+## Restore admission
+
+Run `coworkerd-durable-channel-test data-port-restore` with exclusive access to a fresh
+loopback S3 bucket. Supply four lines on standard input, in order, giving the port,
+bucket name (starting with `ox-`), access key and secret key. The test registers one
+owner and opens a private database shard. It stops at the first copy check and
+supplies the matching activation receipt in the fixture. An ordinary grant must
+report the missing tenant during the reservation. Only the first admitted root
+after activation may notify the alarm scheduler. The named `threaded-sql-cli-parity`
+case exercises the actual copy and subsequent writes.
+
 ## Takeover from the local partner journal
 
 On a fresh isolated loopback bucket, call

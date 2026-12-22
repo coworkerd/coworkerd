@@ -372,7 +372,7 @@ private:
               KJ_REQUIRE(prior.has_value() && next.number == prior->number + 1 && next.number == answer.candidate &&
                   next.owner.nodeEpoch == epoch && routes.current(key) == next.number,
                   "obsolete partner change");
-              routes.opened(key, next, answer.status, prior->number);
+              routes.opened(key, next, answer.status, nullptr, prior->number);
               adopt(next);
             },
             [this](std::optional<uint64_t> ms) {
@@ -406,11 +406,8 @@ private:
   std::map<std::string, std::string> observed;
 
   void monitor(const Key& key, std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) override {
-    // OwnerRestart can also OPEN a reserved copy. Only checkRoot can
-    // adopt the activated namespace and supply its serving grant.
-    if (grant->restoring()) return;
     auto node = service.dataControl.lock();
-    KJ_REQUIRE(bool(node) && current(key) == open.number);
+    KJ_REQUIRE(bool(node) && !grant->restoring() && current(key) == open.number);
     serving[key] = std::make_unique<Serving>(*this, key, std::move(grant), open, std::move(node));
   }
 
@@ -598,12 +595,19 @@ private:
     });
   }
 
+  // A waiting restart still borrows its grant. Only move it into the
+  // monitor on OPEN. A partner change reuses the existing monitor.
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,
-      uint64_t continuedFrom = 0) {
+      std::unique_ptr<data::NodeGrant>&& grant, uint64_t continuedFrom = 0) {
     if (status == data::Takeover::WAITING)
       return ShardRoute::refuse(503, "DO_SHARD_WAITING", "waiting for the previous term to finish");
     if (status != data::Takeover::OPEN || current(key) != proposal.number)
       return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected term could not open");
+    // A fresh OPEN and OwnerRestart can both reserve a private copy.
+    // Its tenant is invisible to ordinary grants until checkRoot admits
+    // the activated database. Defer partner monitoring and alarm scans together.
+    const bool restoring = grant && grant->restoring();
+    if (grant && !restoring) monitor(key, std::move(grant), proposal);
     unresolved.erase(key);
     auto& self = proposal.owner;
     const std::string reason = proposal.number == 1 ? "first" : "takeover";
@@ -617,7 +621,8 @@ private:
     }
     service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason};
     ++service.takeovers[reason];
-    if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, continuedFrom, dataEpoch);
+    if (!restoring && service.shardTaken)
+      service.shardTaken(key.first, key.second, proposal.number, continuedFrom, dataEpoch);
     ShardRoute route;
     route.kind = ShardRoute::Kind::LOCAL;
     route.nodeId = self.nodeId;
@@ -641,8 +646,7 @@ private:
       unresolved.erase(key);
       co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "previous owner released to a successor");
     }
-    if (answer->status == data::Takeover::OPEN) monitor(key, std::move(attempt->grant), attempt->proposal);
-    co_return opened(key, attempt->proposal, answer->status);
+    co_return opened(key, attempt->proposal, answer->status, std::move(attempt->grant));
   }
 
   kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original,
@@ -864,8 +868,7 @@ private:
     if (answer.status == data::Takeover::INELIGIBLE && reselections && !grant->restoring() &&
         tip.end && tip.end->kind == data::EndMark::RELEASED && !unresolved.contains(key))
       co_return co_await select(key, original, {}, reselections - 1);
-    if (answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
-    co_return opened(key, proposal, answer.status);
+    co_return opened(key, proposal, answer.status, std::move(grant));
   }
 };
 
@@ -905,6 +908,7 @@ kj::Promise<std::optional<int64_t>> DurableShards::restoreDatabase(catalog::Cata
 void DurableShards::monitorRestored(std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) {
   KJ_REQUIRE(bool(routes) && grant && grant->live());
   routes->monitor({open.shard.namespaceId, open.shard.number}, std::move(grant), open);
+  if (shardTaken) shardTaken(open.shard.namespaceId, open.shard.number, open.number, 0, open.number);
 }
 
 void DurableShards::useDataRoutes() {
