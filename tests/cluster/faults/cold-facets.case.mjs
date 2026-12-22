@@ -11,7 +11,7 @@ async function run(cluster) {
   } });
   const { namespaceId } = await cluster.api(tenant.path + '/workers/notes/namespaces/Note', { token: tenant.token });
   await checkColdFacets({
-    url: cluster.urls[node] + '/cold-facets/notes',
+    url: () => cluster.urls[node] + '/cold-facets/notes',
     namespaceId,
     admin: async (path, method) => json(await request(cluster.urls[node], '/__coworkerd/' + path,
       { method, token: cluster.management }), 200, path),
