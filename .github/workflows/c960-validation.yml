@@ -1,0 +1,68 @@
+name: Cow-c 960 native bucket mutation controls
+on:
+  push:
+    branches: [codex/960-named-validation]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  native-mutation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [takeover, covered-prune]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: 960-native-bucket-inputs
+          path: build
+          run-id: '50983029257'
+          github-token: ${{ github.token }}
+      - name: Reject a missing real bucket operation and restore it
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          export TMPDIR="$RUNNER_TEMP/cowc960-native-mutation"
+          mkdir -p "$TMPDIR"
+          chmod +x build/coworkerd-durable-channel-test build/coworkerd-data-ox-keys build/coworkerd-data-ox-open
+          printf 'Driver %s, native inputs 74a8f39d from job 157395425865\n' "$(git rev-parse HEAD^)"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          entry = Path('tests/cluster/faults/native-bucket.mjs')
+          scenario = os.environ['SCENARIO']
+          source = entry.read_text()
+          prefix, rest = source.split('  const scenarios = [\n', 1)
+          rows, suffix = rest.split('\n  ];\n', 1)
+          matching = [row for row in rows.splitlines() if row.startswith(f"    ['{scenario}',")]
+          assert len(matching) == 1, matching
+          focused = prefix + '  const scenarios = [\n' + matching[0] + '\n  ];\n' + suffix
+          Path('build/native-restored.mjs').write_text(focused)
+          action = {'takeover': 'persist', 'covered-prune': 'prune'}[scenario]
+          original = action + ': true'
+          assert focused.count(original) == 1, original
+          entry.write_text(focused.replace(original, action + ': false'))
+          PY
+          if node tests/cluster/faults/native-bucket.mjs "$PWD/build" > build/native-mutation.log 2>&1; then
+            cat build/native-mutation.log
+            exit 1
+          fi
+          cat build/native-mutation.log
+          grep -F "FAIL native bucket $SCENARIO AssertionError" build/native-mutation.log
+          case "$SCENARIO" in
+            takeover) grep -F 'the persisted position must include the old term' build/native-mutation.log ;;
+            covered-prune) grep -F 'wrong deletion target' build/native-mutation.log ;;
+          esac
+          cp build/native-restored.mjs tests/cluster/faults/native-bucket.mjs
+          node tests/cluster/faults/native-bucket.mjs "$PWD/build" | tee build/native-restored.log
+          grep -Fx "PASS native bucket $SCENARIO" build/native-restored.log
+          git restore -- tests/cluster/faults/native-bucket.mjs
