@@ -37,8 +37,8 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
       compose() { return 'a'.repeat(64); }
       census(action) {
         if (action !== 'finish') throw new Error('unexpected case switch');
-        const writes = [['cluster/bucket', [this.firstCase]]];
-        if (this.extra) writes.push([this.extra, [this.firstCase]]);
+        const writes = [['cluster/bucket', { apiserver: [this.firstCase] }]];
+        if (this.extra) writes.push([this.extra, { apiserver: [this.firstCase] }]);
         return JSON.stringify({ writes, final: ['cluster/bucket'] });
       }
       command(program, [action]) {

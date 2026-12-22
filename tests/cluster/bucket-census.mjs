@@ -65,12 +65,45 @@ export function readPatterns(document) {
   return patterns;
 }
 
-export function bucketCensus(patterns = ['bucket-format', 'cluster-state', 'durable-data-format'].flatMap(name =>
-  readPatterns(readFileSync(new URL(`../../docs/${name}.md`, import.meta.url), 'utf8')))) {
+export function layouts() {
+  const documents = new Map();
+  for (const name of ['bucket-format', 'cluster-state', 'durable-data-format']) {
+    const file = `docs/${name}.md`;
+    for (const pattern of readPatterns(readFileSync(new URL('../../' + file, import.meta.url), 'utf8'))) {
+      if (!documents.has(pattern)) documents.set(pattern, []);
+      documents.get(pattern).push(file);
+    }
+  }
+  return documents;
+}
+
+export function addWriters(coverage, pattern, writers) {
+  const all = coverage[pattern] ??= {};
+  for (const [writer, cases] of Object.entries(writers)) {
+    assert.ok(['node', 'apiserver', 'fixture'].includes(writer), 'invalid census writer');
+    assert.ok(Array.isArray(cases) && cases.length && cases.every(name => typeof name === 'string' && name.length),
+      'missing census case');
+    all[writer] = [...new Set([...(all[writer] ?? []), ...cases])].sort();
+  }
+}
+
+export function reportCoverage(patterns, coverage, selection) {
+  const missing = [];
+  for (const pattern of [...patterns].sort()) {
+    const writers = coverage[pattern] ?? {};
+    for (const [writer, cases] of Object.entries(writers)) console.log(`${pattern} ${writer}: ${cases.join(', ')}`);
+    if (!writers.node && !writers.apiserver) missing.push(pattern);
+  }
+  console.log(`${missing.length} unwritten bucket patterns ${selection}`);
+  return missing;
+}
+
+export function bucketCensus(patterns = [...layouts().keys()]) {
   const rules = [...new Set(patterns)].map(pattern => [pattern, compile(pattern)]);
-  const missing = new Set(patterns);
+  const coverage = Object.create(null);
   const errors = [];
   return {
+    coverage,
     record({ writes, final }, cases) {
       const keys = new Map(writes);
       for (const key of final) {
@@ -78,17 +111,16 @@ export function bucketCensus(patterns = ['bucket-format', 'cluster-state', 'dura
       }
       let removed = 0;
       const retained = new Set(final);
-      for (const [key, names] of keys) {
+      for (const [key, writers] of keys) {
         if (!retained.has(key)) ++removed;
         const match = rules.find(([, matches]) => matches(key));
-        if (match) missing.delete(match[0]);
-        else errors.push(`undocumented key ${JSON.stringify(key)} written by ${names.join(', ')}`);
+        if (match) addWriters(coverage, match[0], writers);
+        else errors.push(`undocumented key ${JSON.stringify(key)} written by ${Object.values(writers).flat().join(', ')}`);
       }
       console.log(`Bucket census: ${keys.size} distinct writes, ${removed} removed, ${final.length} final`);
     },
     report() {
-      const gaps = [...missing].sort();
-      console.log(`${gaps.length} unwritten bucket patterns in this selection`);
+      const gaps = reportCoverage(new Set(patterns), coverage, 'in this selection');
       for (const pattern of gaps) console.log('  ' + pattern);
       if (errors.length) throw new Error('Bucket census failed\n' + errors.join('\n'));
       return gaps;

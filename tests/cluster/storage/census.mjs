@@ -1,7 +1,7 @@
 // Runs inside one Compose project. Preserve the original signed host, path
-// and body. Keep only keys and case names, never request headers or bodies.
+// and body. Record only object names, writer roles and active cases.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseListing } from './bucket-fill-client.mjs';
@@ -9,7 +9,7 @@ import { requestShape } from './s3-request.mjs';
 
 // Capture the case at request arrival, even if the response comes back
 // during another case. A failed conditional create or a part is not a key.
-export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
+export function recorder(firstCase, store = { host: 'store', port: 8333 }, identities = new Map()) {
   const writes = new Map();
   const pending = new Set();
   let active = firstCase;
@@ -20,11 +20,16 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
     const upload = new URLSearchParams(query).has('uploadId');
     const create = path.startsWith('/coworkerd/') && path !== '/coworkerd/' &&
       ((method === 'PUT' && !upload) || (method === 'POST' && upload));
+    const fixture = headers['x-census-fixture'];
+    delete headers['x-census-fixture'];
     const upstream = request({ ...store, method, headers, path: url }, reply => {
       const accepted = () => {
         const key = decodeURIComponent(path.slice('/coworkerd/'.length));
-        if (!writes.has(key)) writes.set(key, new Set());
-        writes.get(key).add(name);
+        const access = /^AWS4-HMAC-SHA256 Credential=([^/]+)\//.exec(headers.authorization)?.[1];
+        const writer = fixture ? 'fixture' : identities.get(access) ?? 'fixture';
+        if (!writes.has(key)) writes.set(key, {});
+        const byWriter = writes.get(key);
+        (byWriter[writer] ??= new Set()).add(name);
       };
       if (create && reply.statusCode >= 200 && reply.statusCode < 300) {
         if (upload) {
@@ -58,13 +63,27 @@ export function recorder(firstCase, store = { host: 'store', port: 8333 }) {
     async finish() {
       await new Promise(resolve => relay.close(resolve));
       await Promise.all(pending);
-      return [...writes].map(([key, names]) => [key, [...names]]);
+      return [...writes].map(([key, writers]) => [key,
+        Object.fromEntries(Object.entries(writers).map(([role, names]) => [role, [...names]]))]);
     },
   };
 }
 
-function serve() {
-  const recording = recorder(process.env.FIRST_CASE);
+async function credential(file) {
+  // JSON parse errors can include part of the input.
+  try {
+    const value = JSON.parse(await readFile(file, 'utf8'));
+    if (value.accessKey && value.secretKey) return value;
+  } catch {}
+  throw new Error('Cannot read census identity');
+}
+
+async function serve() {
+  const identities = new Map([[(await credential('/fixture/deploy.json')).accessKey, 'apiserver']]);
+  for (const node of await readdir('/nodes')) {
+    identities.set((await credential(`/nodes/${node}/server.json`)).accessKey, 'node');
+  }
+  const recording = recorder(process.env.FIRST_CASE, undefined, identities);
   recording.relay.listen(8333);
   createServer(async (request, response) => {
     if (request.url === '/finish') response.end(JSON.stringify(await recording.finish()));
@@ -76,9 +95,9 @@ function serve() {
 }
 
 async function list() {
-  const credential = JSON.parse(await readFile('/fixture/deploy.json', 'utf8'));
+  const deploy = await credential('/fixture/deploy.json');
   return listPages(async query => {
-    const { path, headers } = requestShape('store', 'GET', '', { credential, query });
+    const { path, headers } = requestShape('store', 'GET', '', { credential: deploy, query });
     const response = await fetch('http://store:8333' + path, { headers, signal: AbortSignal.timeout(10000) });
     assert.equal(response.status, 200, 'bucket census listing');
     return response.text();
@@ -102,7 +121,7 @@ export async function listPages(getPage) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (process.argv[2] === 'serve') serve();
+  if (process.argv[2] === 'serve') await serve();
   else await control();
 }
 
