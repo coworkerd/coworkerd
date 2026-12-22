@@ -74,7 +74,38 @@ test('file boundaries survive rotation, repeated lines, restarts and new files',
   assert.throws(() => nodeLogs(dir, 'node-1', after.files), /rotated out/);
 });
 
-test('shared project reads every service and both streams before diagnostics, excludes other windows', async t => {
+test('a busy Compose service keeps errors beyond 64 MiB and a failed command leaves a gap', async t => {
+  const dir = scratch(t);
+  const report = join(dir, 'report.jsonl');
+  const cluster = new Cluster(dir, 'kernel', new AbortController().signal, { singleNode: true });
+  cluster.env.PATH = dir + ':' + process.env.PATH;
+  cluster.compose = async () => 'node-1\napiserver';
+  cluster.command = async () => JSON.stringify({ 'node-1': {
+    files: { log: { name: 'workerd.log', end: 0 } }, findings: [], gaps: [], requestFailures: 0,
+  } });
+  t.mock.method(console, 'error', () => {});
+  // Use the real child process path. outbound-worker-measure exceeded
+  // the old execFile limit on one pipe with timestamps enabled.
+  writeFileSync(join(dir, 'docker'), [
+    '#!/usr/bin/env node',
+    'const { once } = require("node:events");',
+    'const at = process.argv[process.argv.indexOf("--since") + 1] + " ";',
+    'if (process.argv.at(-1) === "apiserver") process.exit(7);',
+    '(async () => {',
+    '  const chunk = (at + "x".repeat(1024) + "\\n").repeat(1024);',
+    '  for (let n = 0; n < 64; ++n) if (!process.stdout.write(chunk)) await once(process.stdout, "drain");',
+    '  process.stdout.write(at + "kj/a.c++:1: error: tail\\n");',
+    '  process.stderr.write(at + "kj/b.c++:2: fatal: stderr\\n");',
+    '})();',
+  ].join('\n'), { mode: 0o700 });
+  await assert.rejects(new CaseLogs(report, '1/2').run(cluster, 'busy', async () => {}), /error: tail/);
+  const { services, gaps } = JSON.parse(readFileSync(report, 'utf8'));
+  assert.equal(services['node-1'].lines, 65538);
+  assert.deepEqual(services['node-1'].findings.map(f => f.kind).sort(), ['error', 'fatal']);
+  assert.deepEqual(gaps, ['apiserver: docker compose logs exited with 7']);
+});
+
+test('shared project reads every service before diagnostics and excludes other windows', async t => {
   const report = join(scratch(t), 'report.jsonl');
   const events = [];
   let now = Date.now();
@@ -96,15 +127,16 @@ test('shared project reads every service and both streams before diagnostics, ex
     return JSON.stringify(Object.fromEntries(this.nodes.map(node =>
       [node, { files: { log: { name: 'workerd.log', end } }, findings: [], gaps: [], requestFailures: 0 }])));
   });
-  t.mock.method(Cluster.prototype, 'composeWithOutput', async args => {
+  t.mock.method(Cluster.prototype, 'composeLines', async (args, read) => {
     assert.equal(args[0], 'logs');
     const since = args[args.indexOf('--since') + 1];
     const until = args[args.indexOf('--until') + 1];
     const old = new Date(Date.parse(since) - 1).toISOString();
-    return {
-      stdout: `${old} x:1: error: old\n${since} [do-log] {"event":"task-failed"}\n${until} x:1: error: late`,
-      stderr: `${since} x:1: fatal: stderr\n${since} [do-log] {"event":"object-operation-failed","step":"request"}`,
-    };
+    read(`${old} x:1: error: old`);
+    read(`${since} [do-log] {"event":"task-failed"}`);
+    read(`${until} x:1: error: late`);
+    read(`${since} x:1: fatal: stderr`);
+    read(`${since} [do-log] {"event":"object-operation-failed","step":"request"}`);
   });
   const cases = [['bad', async () => { events.push('bad'); throw new Error('original'); }],
     ['logged', async () => events.push('logged')]];
@@ -136,9 +168,8 @@ test('a missing directory and an unreadable service fail an otherwise passing ca
     nodes: ['node-1'],
     compose() { return 'node-1\napiserver'; },
     command() { throw new Error('missing directory'); },
-    composeWithOutput(args) {
+    composeLines(args) {
       if (args.at(-1) === 'apiserver') throw new Error('unavailable');
-      return { stdout: '', stderr: '' };
     },
   };
   let ran = false;
@@ -164,11 +195,10 @@ test('lost node, API, runtime and cross-thread lines are gaps and only CI shards
       const before = JSON.parse(args.at(-1));
       return JSON.stringify({ 'node-1': nodeLogs(dir, 'node-1', before?.['node-1']) });
     },
-    composeWithOutput(args) {
+    composeLines(args, read) {
       const at = args[args.indexOf('--since') + 1];
-      const stdout = at + ' [log-dropped] {"count":1}';
-      const stderr = args.at(-1) === 'node-1' ? at + ' [do-log] {"event":"lines-dropped","lines":3}' : '';
-      return { stdout, stderr };
+      read(at + ' [log-dropped] {"count":1}');
+      if (args.at(-1) === 'node-1') read(at + ' [do-log] {"event":"lines-dropped","lines":3}');
     },
   };
   const drop = () => appendFileSync(file, '[log-dropped] {"source":"workerd","count":2}\n');

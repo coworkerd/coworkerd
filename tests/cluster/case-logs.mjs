@@ -81,20 +81,19 @@ if (process.argv[1] === '/case-logs.mjs') {
 }
 
 async function serviceLogs(cluster, service, since, until) {
-  const { stdout, stderr } = await cluster.composeWithOutput([
-    'logs', '--no-color', '--no-log-prefix', '--timestamps', '--since', since, '--until', until, service,
-  ], { maxBuffer: 64 * 1024 * 1024 });
   const result = { lines: 0, findings: [], gaps: [], requestFailures: 0 };
   const start = Date.parse(since), end = Date.parse(until);
-  for (const row of [stdout, stderr].join('\n').split(/\r?\n/)) {
-    if (!row) continue;
+  await cluster.composeLines([
+    'logs', '--no-color', '--no-log-prefix', '--timestamps', '--since', since, '--until', until, service,
+  ], row => {
+    if (!row) return;
     const split = row.indexOf(' ');
     const at = Date.parse(row.slice(0, split));
-    if (!Number.isFinite(at)) throw new Error(`missing Compose timestamp for ${service}`);
-    if (at < start || at >= end) continue;
+    if (split < 1 || !Number.isFinite(at)) throw new Error(`missing Compose timestamp for ${service}`);
+    if (at < start || at >= end) return;
     ++result.lines;
     inspect(row.slice(split + 1), service, result);
-  }
+  });
   return result;
 }
 
