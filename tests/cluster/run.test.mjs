@@ -823,6 +823,19 @@ test('publication cases require their own file kind in the bucket census', () =>
   }
 });
 
+test('each lifetime must write every durable kind, including retired keys', () => {
+  const kinds = ['do/a', 'do/b'];
+  for (const name of ['lifetime-database', 'lifetime-tenant', 'lifetime-node']) {
+    const check = writer => {
+      const census = bucketCensus(kinds);
+      census.record({ writes: [['do/a', [name]], ['do/b', [writer]]], final: ['do/a'] }, [name]);
+      census.report();
+    };
+    check(name);
+    assert.throws(() => check('other'), new RegExp(name + ' wrote no do/b'));
+  }
+});
+
 test('the census requires positive terms and locator epochs but permits an absent cut predecessor', () => {
   const ns = 'a'.repeat(64), object = 'b'.repeat(64);
   const shard = `do/${ns}/shards/0`;
