@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { request } from '../cluster.mjs';
 import { historyOf, readChains, termName } from './ownership-chain.mjs';
@@ -6,12 +8,14 @@ import { active, deploy, place, stop } from './takeover-live.mjs';
 import { checkWaiting } from './takeover.mjs';
 
 async function run(cluster, barriers) {
-  const root = place(await deploy(cluster, 'takeover-wait'), 'held', cluster.nodes);
-  const [owner, ...peers] = root.order;
+  const candidate = 'node-4';
+  const storageNodes = cluster.nodes.filter(node => node !== candidate);
+  const root = place(await deploy(cluster, 'takeover-wait'), 'held', storageNodes);
+  const [owner, ...partners] = root.order;
   const snapshot = async () => JSON.parse(await cluster.compose(['exec', '-T', 'takeover-store', 'node',
     '/takeover-store.mjs', 'snapshot']));
 
-  await active(cluster, owner, cluster.nodes);
+  await active(cluster, owner, storageNodes);
   const initial = await request(cluster.urls[owner], root.route,
     { method: 'POST', body: root.value, timeout: 20_000 });
   assert.equal(initial.status, 200);
@@ -22,9 +26,19 @@ async function run(cluster, barriers) {
   assert.deepEqual(otherTerms, []);
   assert.equal(term.end, undefined);
   assert.equal(term.record.nodeId, owner);
-  assert.equal(term.record.partners.length, 2);
-  const [candidate] = peers.filter(node => !term.record.partners.includes(node));
-  assert.ok(candidate);
+  assert.deepEqual(term.record.partners.slice().sort(), partners.slice().sort());
+
+  // The candidate joins the storage set only after the old term records
+  // its partners. Published membership must agree before the exits.
+  const configPath = join(cluster.directory, candidate + '.json');
+  const config = JSON.parse(await readFile(configPath, 'utf8'));
+  assert.equal(config.durableObjects.processes, 0);
+  await cluster.compose(['stop', '-t', '45', candidate], { timeout: 90_000 });
+  config.durableObjects.processes = 1;
+  await writeFile(configPath, JSON.stringify(config));
+  await cluster.compose(['start', candidate], { timeout: 90_000 });
+  await cluster.refreshUrl(candidate);
+  await active(cluster, candidate, cluster.nodes);
 
   // Leave a proposer with no access to either old confirming partner.
   // Their observed exits give an independent empty set of finish answers.
@@ -61,7 +75,7 @@ export default {
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
     composeOverlay: fileURLToPath(new URL('./takeover-store.yml', import.meta.url)),
     configureNode: node => ({
-      durableObjects: { processes: 1, peers: 2 },
+      durableObjects: { processes: node === 'node-4' ? 0 : 1 },
       storage: { endpoint: 'http://takeover-store:' + (8334 + Number(node.at(-1))),
         credentialsFile: '/var/lib/coworkerd-secrets/server.json' },
     }),
