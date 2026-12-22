@@ -514,17 +514,21 @@ It does not require a snapshot. See [facet deletion](durable-data-format.md#21-d
 | --- | --- | --- |
 | Owner upload | Every 30 seconds for changed databases | Create one or more small LTX logs. Split only between commits. A single encoded request is limited to 68 MiB |
 | Partner upload | Missing coverage notice for three partner intervals (90 seconds by default) | Publish records still owed to the bucket. The manual [`takeover-core`](../tests/cluster/faults/takeover-live.mjs) case checks partner publication during takeover |
-| Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs | Since [#964](https://github.com/coworkerd/coworkerd/pull/964), the owner can combine multiple logs even if it must defer a snapshot |
-| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Policy only. Live owners do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)) |
+| Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs | Since 0.7.3 ([#964](https://github.com/coworkerd/coworkerd/pull/964)) the owner combines the logs into one. A pass takes at most 64 MiB of files and 32 MiB of pages. It goes ahead even if a due snapshot must wait |
+| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Since 0.7.3 ([#965](https://github.com/coworkerd/coworkerd/pull/965)) the owner reads the image from the running database while writes continue, and publishes it once its position is confirmed. If the process has closed the database, the snapshot waits for a later pass |
 
-**0.7.2** has neither multi-log merges nor live owner snapshots. A store outage
-can leave more than one interval of writes on disk. Readers check range requests
+**0.7.0 to 0.7.2** have neither multi-log merges nor live owner snapshots
+([#949](https://github.com/coworkerd/coworkerd/issues/949)). The thresholds are fixed. The
+[installation guide](guide/install.md#when-the-node-uploads-merges-and-snapshots-a-database) lists the settings that
+do not change them. A store outage can leave more than one interval of writes on disk. Readers check range requests
 against the listed validator.
 
-**Owner cleanup is record-only** since [#963](https://github.com/coworkerd/coworkerd/pull/963). [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
-lowers the thresholds on three nodes and checks merges for a root, a facet and D1
-on first open, after restart and after takeover. It checks `publication-would-remove`
-and that the original keys remain. Allow space for both the inputs and the merged log.
+**Owner cleanup is record-only** since [#963](https://github.com/coworkerd/coworkerd/pull/963). Two cases with lowered
+thresholds on three nodes check a root, a facet and D1. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+checks merges on first open, after restart and after takeover, the `publication-would-remove` lines
+and that the original keys remain. [`publication-snapshots`](../tests/cluster/faults/publication-snapshots.case.mjs)
+checks that a successor opens the latest snapshot plus one log. Allow space for the inputs,
+the merged logs and the snapshots ([#987](https://github.com/coworkerd/coworkerd/issues/987)).
 The [expiry scan](durable-data-format.md#8-file-contents) leaves abandoned multipart
 uploads in place.
 

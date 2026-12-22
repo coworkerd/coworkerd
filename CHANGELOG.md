@@ -2,8 +2,48 @@
 
 ## Unreleased
 
+## 0.7.3 (2026-12-24)
+
+0.7.3 compacts databases in the bucket. In 0.7.0 to 0.7.2 no merge of several logs and no snapshot by a running owner
+ever happened: a database written continuously for about 23 days stops uploading, and it can no longer be opened after a
+restart or a takeover. Upgrade from 0.7.2 before that, in place and one node at a time. 0.7.3 cannot reopen a database
+that is already past the limit. See the [0.7.3 release notes](docs/releases/0.7.3.md).
+
+- Owners merge the logs of a database: at 64 small logs, at 32 MiB of them, or after five minutes without a write.
+  [#949](https://github.com/coworkerd/coworkerd/issues/949), [#964](https://github.com/coworkerd/coworkerd/pull/964)
+- Owners write snapshots, read from the running database while writes continue, when the logs after the last snapshot
+  reach the size of the database and at least 4 MiB. The kernel is `kernel-aac9933f6ad2-run-50990675102-1`.
+  [#949](https://github.com/coworkerd/coworkerd/issues/949), [#965](https://github.com/coworkerd/coworkerd/pull/965),
+  [coworkerd/workerd#97](https://github.com/coworkerd/workerd/pull/97)
+- Cleanup logs which replaced files and unfinished uploads it would remove, and removes none. The bucket grows until
+  removal is turned on. [#963](https://github.com/coworkerd/coworkerd/pull/963),
+  [#987](https://github.com/coworkerd/coworkerd/issues/987)
+- Merges, snapshots and large backlogs are read and written on worker threads, within a limit for temporary files.
+  [#737](https://github.com/coworkerd/coworkerd/issues/737), [#820](https://github.com/coworkerd/coworkerd/issues/820),
+  [#948](https://github.com/coworkerd/coworkerd/pull/948)
+- A draining node completes the Durable Object calls of its running requests, answers other nodes as a partner, and
+  releases each shard on its own. When a partner stops, the owner asks the remaining one at once.
+  [#928](https://github.com/coworkerd/coworkerd/issues/928), [#935](https://github.com/coworkerd/coworkerd/pull/935)
+- Objects with open facets or WebSockets stay open when their owner changes partners. An idle database is closed as soon
+  as its node loses the shard. [#929](https://github.com/coworkerd/coworkerd/issues/929),
+  [#940](https://github.com/coworkerd/coworkerd/pull/940), [#941](https://github.com/coworkerd/coworkerd/pull/941)
+- A single node that was killed before it uploaded a facet's writes serves the shard again after its restart. Before, the
+  shard answered `503` after every restart.
+  [#951](https://github.com/coworkerd/coworkerd/issues/951), [#970](https://github.com/coworkerd/coworkerd/pull/970)
+- A returned node removes its local record of a term it proposed alone once it has read a later term.
+  [#937](https://github.com/coworkerd/coworkerd/issues/937), [#936](https://github.com/coworkerd/coworkerd/pull/936)
 - Nodes now require a liveness grace more than 2,150 ms above the heartbeat interval.
-  This fixes the short-lease limit in 0.7.2. The defaults are unchanged. [#942](https://github.com/coworkerd/coworkerd/issues/942)
+  This fixes the short-lease limit in 0.7.2. The defaults are unchanged. [#942](https://github.com/coworkerd/coworkerd/issues/942),
+  [#943](https://github.com/coworkerd/coworkerd/pull/943)
+- The control plane removes change-list entries older than one hour, and nodes forget control planes that are gone.
+  [#641](https://github.com/coworkerd/coworkerd/issues/641), [#726](https://github.com/coworkerd/coworkerd/issues/726),
+  [#944](https://github.com/coworkerd/coworkerd/pull/944)
+- Nodes log which old alarm hints and locators, and which local database files, they would remove. They remove none.
+  [#954](https://github.com/coworkerd/coworkerd/issues/954), [#969](https://github.com/coworkerd/coworkerd/pull/969),
+  [#952](https://github.com/coworkerd/coworkerd/issues/952), [#972](https://github.com/coworkerd/coworkerd/pull/972),
+  [#978](https://github.com/coworkerd/coworkerd/pull/978)
+- The installation guide lists the thresholds that apply to uploads, merges and snapshots, and marks the eight
+  `durableObjects` settings that have no effect. [#989](https://github.com/coworkerd/coworkerd/issues/989)
 
 ## 0.7.2 (2026-12-20)
 

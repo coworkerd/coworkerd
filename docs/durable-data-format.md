@@ -1,8 +1,8 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.2.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+**Status: 0.7.2 and 0.7.3.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
 covers both desired state and Durable Object data. Start with a fresh bucket
-and fresh node directories. A 0.7.2 node refuses format 1. Later changes follow section 9.
+and fresh node directories. These versions refuse format 1. Later changes follow section 9.
 
 It covers the data of Durable Objects (and of everything built on them, D1 included) below `do/<namespace>/`, and the ownership files that data depends on. The desired state (tenants, deployments, code), the bucket's own marker and the feature registry are in [bucket-format.md](bucket-format.md).
 
@@ -14,9 +14,10 @@ eligible snapshot, if any, then apply the selected logs. Without a snapshot, sta
 at commit 1. The [six keys from the fill test](#database-keys-for-the-fill-test)
 show the layout.
 
-**What live owners publish.** In 0.7.2 they upload small logs. Since
-[#964](https://github.com/coworkerd/coworkerd/pull/964) they can merge multiple logs.
-They do not yet write snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+**What live owners publish.** Up to 0.7.2 they uploaded small logs only
+([#949](https://github.com/coworkerd/coworkerd/issues/949)). Since 0.7.3 they also merge logs
+([#964](https://github.com/coworkerd/coworkerd/pull/964)) and write snapshots
+([#965](https://github.com/coworkerd/coworkerd/pull/965)).
 See [section 4.2](#42-upload-merge-snapshot) for the policy.
 
 Four things keep the format stable:
@@ -313,15 +314,18 @@ database of this object. The check needs no scan of other objects.
 
 ### 4.2 Upload, merge, snapshot
 
-**Implementation since 0.7.2.** [#964](https://github.com/coworkerd/coworkerd/pull/964)
-enables multi-log merges. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
-checks fresh opens, restart and takeover for a root, a facet and D1 with lowered thresholds.
-Live owners do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
-They defer a due snapshot so a later pass can merge.
-Owner cleanup is [record-only](#5-deleting).
+**Implementation since 0.7.3.** Owners merge logs ([#964](https://github.com/coworkerd/coworkerd/pull/964))
+and publish snapshots ([#965](https://github.com/coworkerd/coworkerd/pull/965)), with the kernel of 0.7.3.
+With lowered thresholds [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+checks merges on fresh opens, restart and takeover, and [`publication-snapshots`](../tests/cluster/faults/publication-snapshots.case.mjs)
+checks snapshots, restart and takeover, each for a root, a facet and D1.
+A snapshot needs the database open in its process. If it is closed, or the pin or its confirmation
+times out, the owner defers the snapshot for two intervals so a later pass can merge.
+A scheduled merge takes at most 64 MiB of encoded input and 32 MiB of decoded pages. For a database of
+4 MiB or more without a snapshot it takes only the small logs after the last merged log.
+Owner cleanup is [record-only](#5-deleting): where the rules below say prune, 0.7.3 records the file and keeps it.
 
-The following rules describe the default policy, including the requirements for
-a writer that supports snapshots.
+The following rules describe the default policy.
 
 | Rule | When | What |
 | --- | --- | --- |
@@ -384,7 +388,7 @@ a writer that supports snapshots.
   exactly at 3 would already count at 3. Merge thresholds still count
   each selected input at its full size even when replay uses only a suffix.
 - Five idle minutes can make a merge due. There is no guarantee that a cold
-  read will need only one or two files ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
+  read will need only one or two files.
   Count the files used for replay under section 3. For example, after a
   snapshot through 10, combine merged logs [11,12] and [13,14] into
   [11,14], all in the same term.
@@ -636,9 +640,11 @@ then checks the same term again before accepting the reply.
 Fence the old ledger and finish publication before
 rebinding an idle root on the same process connection. Check the owner,
 instance, bucket, database, cut, final position and image checksum again.
-Keep the open id, WAL verifier, request sequence and code version. Do not
+Keep the open id, WAL check state, request sequence and code version. Do not
 replace a live SQLite file. Pending grants, unconfirmed writes, a code
-drain, socket handoff or attached facets require ordered retirement.
+drain or a socket handoff require ordered retirement. Attached facets are
+verified again after the root, parents first. If one of them cannot
+continue, the whole tree retires.
 
 For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Use the actual length of the list, including retained silent partners even if the configured partner limit fell during a drain. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
 
@@ -1499,7 +1505,7 @@ transition whenever they encounter it.
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
   requests a discard of the parts for that key and upload id alone. Success or `NoSuchUpload` settles only
   that id. Confirmation does not depend on the discard reply. This immediate discard is separate from
-  background expiry. In 0.7.2 no owner expiry scan runs. Since [#963](https://github.com/coworkerd/coworkerd/pull/963)
+  background expiry. Up to 0.7.2 no owner expiry scan runs. Since 0.7.3 ([#963](https://github.com/coworkerd/coworkerd/pull/963))
   the scan is record-only. A `publication-would-abort` entry requires at least 24 hours
   by the store clock and either a fenced earlier term or evidence that this uploader
   stopped before completion in the current term. The scan leaves the parts in place.

@@ -1,6 +1,6 @@
 # Coworkerd compatibility scope: which features of a wrangler project work
 
-> For release 0.7.2. See the release notes for changes from 0.7.1. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
+> For release 0.7.3. See the release notes for changes from 0.7.2. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
 > `cowctl deploy` uses wrangler to read the configuration and build the project, then converts it into a Coworkerd code bundle; unsupported configuration keys are listed together at conversion and refused -- rule files in the asset directory after the build, compatibility dates and flags at upload --, never silently ignored.
 
 ## 1. What works
@@ -103,6 +103,12 @@ An import that loads does not mean every exported operation works. For example, 
 with code `ERR_METHOD_NOT_IMPLEMENTED` and message `The child_process.spawn method is not implemented`.
 The runtime's
 `module.builtinModules` inventory alone does not establish that each entry imports.
+
+**Outbound TCP is refused.** `node:net`, `node:tls` and `cloudflare:sockets` load, but every outgoing
+connection fails: `net.connect()`, `tls.connect()` and `connect()` from `cloudflare:sockets`, to any address
+and with any egress setting. Database, cache and SSH clients that open their own TCP connection do not work.
+A Worker reaches the network through `fetch()` and WebSocket clients
+([#950](https://github.com/coworkerd/coworkerd/issues/950)).
 
 On the legacy registry, `import.meta.url` is absent. On the new registry it is `file:///bundle/`
 followed by the module's name. `createRequire()` returns a builtin's CommonJS default export,
