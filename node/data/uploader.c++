@@ -20,6 +20,12 @@
 
 namespace coworkerd::data {
 
+// Each idle reopen pays for every selected file again. Shorten just
+// that replay window without raising any configured threshold.
+static uint64_t mergeCount(const UploadPolicy& policy, bool opening) {
+  return opening ? std::min<uint64_t>(16, policy.mergeCount) : policy.mergeCount;
+}
+
 static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state,
     bool opening = false) {
   if (state.mergeOrSnapshotActive) return UploadAction::NONE;
@@ -28,10 +34,11 @@ static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState
   // A large copy may lose its reader on every idle close. A fresh
   // stream has no backoff from that failure. Let due merges progress.
   if (image && !opening) return UploadAction::SNAPSHOT;
-  if (state.smallCount && (state.smallCount >= policy.mergeCount || state.smallBytes >= policy.mergeBytes ||
+  auto count = mergeCount(policy, opening);
+  if (state.smallCount && (state.smallCount >= count || state.smallBytes >= policy.mergeBytes ||
       (!state.dirty && state.idleMs >= policy.idleMs)))
     return UploadAction::MERGE;
-  if (state.mergedCount > 1 && (state.mergedCount >= policy.mergeCount ||
+  if (state.mergedCount > 1 && (state.mergedCount >= count ||
       state.mergedBytes >= policy.mergeBytes || (!state.dirty && state.idleMs >= policy.idleMs)))
     return UploadAction::MERGE;
   return image ? UploadAction::SNAPSHOT : UploadAction::NONE;
@@ -1921,14 +1928,15 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     // The pin can wait across a small PUT. Recompute the merge inputs
     // after releasing the snapshot permit, respecting both retry clocks.
     st = sample();
-    action = nextCompaction(s.policy, st);
+    action = nextCompaction(s.policy, st, compactOnly);
   }
   if (action == UploadAction::MERGE) {
     // Start at the oldest eligible input so that repeated byte-limited
     // passes never strand a small-log prefix behind a newer merge.
     auto first = s.plan.logs.end() - (st.smallCount + st.mergedCount);
+    auto count = mergeCount(s.policy, compactOnly);
     bool smallOnly = (st.dirty || st.idleMs < s.policy.idleMs) && st.smallCount &&
-        (st.mergedCount < 2 || (st.mergedCount < s.policy.mergeCount && st.mergedBytes < s.policy.mergeBytes));
+        (st.mergedCount < 2 || (st.mergedCount < count && st.mergedBytes < s.policy.mergeBytes));
     if (smallOnly) {
       first = std::find_if(first, s.plan.logs.end(), [](const File& f) { return f.kind == File::SMALL_LOG; });
     }

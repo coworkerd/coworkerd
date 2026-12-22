@@ -906,6 +906,21 @@ void unavailableSnapshot(kj::WaitScope& wait) {
       "an unavailable snapshot must not consume the merge turn");
 }
 
+void openingThreshold(kj::WaitScope& wait) {
+  Fixture f;
+  constexpr auto opening = Uploader::Trigger::COMPACTION_ONLY;
+  for (unsigned n = 1; n <= 16; ++n) {
+    f.source.history.add(term, 1, char(n), 1);
+    f.uploader.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+    KJ_REQUIRE(!f.uploader.due(pageSize, n, 0));
+    KJ_REQUIRE(f.uploader.due(pageSize, n, 0, opening) == (n == 16));
+  }
+  f.uploader.tick(pageSize, 16, 0, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(!f.source.mergeAttempts);
+  f.uploader.tick(pageSize, 16, 0, opening).wait(wait);
+  KJ_REQUIRE(f.source.mergeAttempts == 1 && f.read().logs.size() == 1 && !f.store.lists);
+}
+
 void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
   auto p = policy;
   p.mergeCount = 16;
@@ -3691,6 +3706,7 @@ int main() {
   auto io = kj::setupAsyncIo();
   boundedMerges(io.waitScope);
   unavailableSnapshot(io.waitScope);
+  openingThreshold(io.waitScope);
   brokenSnapshotOnEveryWake(io.waitScope);
   deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
