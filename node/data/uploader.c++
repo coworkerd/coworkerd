@@ -20,18 +20,21 @@
 
 namespace coworkerd::data {
 
-static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state) {
+static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state,
+    bool opening = false) {
   if (state.mergeOrSnapshotActive) return UploadAction::NONE;
-  if (state.selectedLogBytes &&
-      state.selectedLogBytes >= std::max(state.databaseBytes, policy.snapshotFloorBytes))
-    return UploadAction::SNAPSHOT;
+  const bool image = state.selectedLogBytes &&
+      state.selectedLogBytes >= std::max(state.databaseBytes, policy.snapshotFloorBytes);
+  // A large copy may lose its reader on every idle close. A fresh
+  // stream has no backoff from that failure. Let due merges progress.
+  if (image && !opening) return UploadAction::SNAPSHOT;
   if (state.smallCount && (state.smallCount >= policy.mergeCount || state.smallBytes >= policy.mergeBytes ||
       (!state.dirty && state.idleMs >= policy.idleMs)))
     return UploadAction::MERGE;
   if (state.mergedCount > 1 && (state.mergedCount >= policy.mergeCount ||
       state.mergedBytes >= policy.mergeBytes || (!state.dirty && state.idleMs >= policy.idleMs)))
     return UploadAction::MERGE;
-  return UploadAction::NONE;
+  return image ? UploadAction::SNAPSHOT : UploadAction::NONE;
 }
 
 UploadAction nextUpload(const UploadPolicy& policy, const UploadState& state) {
@@ -1866,7 +1869,8 @@ bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written, Trigger
   // This is a timer eligibility check. Explicit publication never moves
   // the periodic deadline.
   st.sinceUploadMs = s.policy.intervalMs;
-  return (!compactOnly && s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st)) != UploadAction::NONE;
+  auto action = !compactOnly && s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st, compactOnly);
+  return action != UploadAction::NONE;
 }
 
 kj::Promise<void> Uploader::uploadDue(uint64_t committed, Trigger trigger) {
@@ -1891,7 +1895,9 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
   auto st = sample();
   // At capacity, shrink the published prefix before admitting more logs.
   const bool compactOnly = trigger == Trigger::COMPACTION_ONLY;
-  auto next = [&] { return !compactOnly && s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st); };
+  auto next = [&] {
+    return !compactOnly && s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st, compactOnly);
+  };
   if (next() == UploadAction::SMALL_LOG) {
     if (s.uploading) co_return;
     co_await uploadDue(committed, trigger);

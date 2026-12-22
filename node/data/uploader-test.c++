@@ -906,6 +906,44 @@ void unavailableSnapshot(kj::WaitScope& wait) {
       "an unavailable snapshot must not consume the merge turn");
 }
 
+void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 16;
+  p.snapshotFloorBytes = 1;
+  Fixture f(p);
+  auto& source = f.source;
+  source.onSnapshot = [&] {
+    // A pin succeeded but the database closed during the page copy.
+    source.now += 10000;
+    throw KJ_EXCEPTION(DISCONNECTED, "idle close during copy");
+  };
+  unsigned failed = 0;
+  for (unsigned n = 1; n <= 384; ++n) {
+    // A fresh stream has no retry clock or cached logs. Re-plan the
+    // retained bucket and verify each selected file against the writes.
+    auto plan = f.read();
+    KJ_REQUIRE(plan.through == n - 1 && !plan.snapshot && plan.logs.size() <= 2 * p.mergeCount,
+        n, plan.logs.size());
+    std::vector<coworkerd::ListedObject> listing;
+    for (const auto& file: plan.logs) listing.push_back(f.store.metadata(name(file)));
+    Uploader writer(db, term, p, f.store, source, f.codec, f.rules, f.sums);
+    writer.firstOpen(listing, plan);
+    source.cache.clear();
+    source.history.add(term, 1, char(n), 1);
+    source.now = n * 12000;
+    auto failure = kj::runCatchingExceptions([&] {
+      writer.tick(pageSize, n, source.now, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+    });
+    KJ_IF_SOME(error, failure) {
+      KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+      ++failed;
+    }
+    KJ_REQUIRE(!f.store.lists && f.store.creates == n - 1, "early listing or small log");
+    writer.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+  }
+  KJ_REQUIRE(failed > 300 && source.mergeAttempts >= 20 && f.read().through == 384);
+}
+
 void deferredMerge(kj::WaitScope& wait) {
   auto p = policy;
   p.mergeCount = 2;
@@ -3653,6 +3691,7 @@ int main() {
   auto io = kj::setupAsyncIo();
   boundedMerges(io.waitScope);
   unavailableSnapshot(io.waitScope);
+  brokenSnapshotOnEveryWake(io.waitScope);
   deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
   restoreFirstFile(io.waitScope);
