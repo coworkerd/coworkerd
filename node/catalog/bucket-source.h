@@ -17,6 +17,7 @@ namespace coworkerd::catalog {
 struct CatalogStartup {
   kj::TimePoint lastProgress;
   uint64_t objectsRead = 0;
+  uint64_t metadataReads = 0;
 };
 
 // Construct the source, then the catalog, then the namespace binding.
@@ -27,13 +28,12 @@ public:
   BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget,
       const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock())
       : RoutedSource(std::move(defaultHost)), objects(objects), clock(clock), readBudget(readBudget),
-        reader(objects, readBudget),
-        claims(objects), records(objects) {}
+        metadata{objects, clock}, reader(metadata, readBudget), claims(metadata), records(metadata) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
   uint64_t manifestReadBudget() const { return readBudget; }
   const state::ContentGraph& contentGraph() const { return graph; }
-  void trackStartup(CatalogStartup* progress) { startup = progress; }
+  void trackStartup(CatalogStartup* progress) { metadata.startup = progress; }
   class NamespaceBinding {
   public:
     NamespaceBinding(BucketSource& source, TenantAccess& tenants, data::NamespaceRevocations& revoked)
@@ -149,8 +149,6 @@ public:
   }
 
   kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest& manifest) final {
-    // The manifest and its namespace checks have completed.
-    if (startup) startup->lastProgress = clock.now();
     return inventory(manifest, {}, {});
   }
 
@@ -252,9 +250,10 @@ private:
 
 public:
   // LOG also reads these exact keys when retiring a local size account.
-  class Records final: public state::NamespaceReader {
+  template <typename Reader>
+  class NamespaceRecords final: public state::NamespaceReader {
   public:
-    explicit Records(Objects& objects): objects(objects) {}
+    explicit NamespaceRecords(Reader& objects): objects(objects) {}
 
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
       auto bytes = co_await get(id, false);
@@ -273,7 +272,7 @@ public:
     }
 
   private:
-    Objects& objects;
+    Reader& objects;
     kj::Promise<std::optional<std::string>> get(const std::string& id, bool deleted) {
       auto response = co_await objects.get(state::key(state::NamespaceKey{id, deleted}));
       if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
@@ -281,24 +280,54 @@ public:
       co_return std::move(response.bytes);
     }
   };
+  using Records = NamespaceRecords<Objects>;
 
 private:
+  // The manifest, hostname and namespace readers can each do many reads
+  // before returning. Observe individual replies, including negative
+  // deletion checks. Leave their validation and pagination unchanged.
+  struct MetadataReads {
+    Objects& objects;
+    const kj::MonotonicClock& clock;
+    CatalogStartup* startup = nullptr;
+
+    template <typename T>
+    kj::Promise<T> observe(kj::Promise<T> read) {
+      if (!startup) return read;
+      return read.then([this](T value) {
+        startup->lastProgress = clock.now();
+        ++startup->metadataReads;
+        return value;
+      });
+    }
+
+    auto get(std::string name) { return observe(objects.get(std::move(name))); }
+    auto headObject(std::string name) { return observe(objects.headObject(std::move(name))); }
+    auto getRange(std::string name, uint64_t offset, uint64_t size, std::string etag) {
+      return observe(objects.getRange(std::move(name), offset, size, std::move(etag)));
+    }
+    auto listPage(std::string prefix, uint32_t limit, std::string token, std::string delimiter, std::string after) {
+      return observe(objects.listPage(std::move(prefix), limit, std::move(token),
+          std::move(delimiter), std::move(after)));
+    }
+  };
+
   Objects& objects;
   const kj::MonotonicClock& clock;
   const uint64_t readBudget;
-  BucketReader<Objects> reader;
-  state::BucketClaimDirectory<Objects> claims;
-  Records records;
+  MetadataReads metadata;
+  BucketReader<MetadataReads> reader;
+  state::BucketClaimDirectory<MetadataReads> claims;
+  NamespaceRecords<MetadataReads> records;
   state::NamespaceReader* checked = nullptr;
   state::ManifestContentGraph graph;
-  CatalogStartup* startup = nullptr;
 
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
     auto response = co_await objects.get(state::key(name));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
     requireStorage(response.status == 200, "tenant content read failed");
     result.push_back({std::move(name), std::move(response.bytes)});
-    if (startup) {
+    if (auto* startup = metadata.startup) {
       startup->lastProgress = clock.now();
       ++startup->objectsRead;
     }

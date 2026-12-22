@@ -129,10 +129,11 @@ private:
       if (now >= progress.lastProgress + timeout) {
         kj::throwFatalException(KJ_EXCEPTION(OVERLOADED,
             "timed out waiting for the default tenant catalog from object storage",
-            settings.startupTimeoutMs, progress.objectsRead));
+            settings.startupTimeoutMs, progress.objectsRead, progress.metadataReads));
       }
       if (now >= report) {
-        std::cerr << "[server] loading default tenant: " << progress.objectsRead << " code objects read\n";
+        std::cerr << "[server] loading default tenant: " << progress.objectsRead << " code objects read, "
+                  << progress.metadataReads << " metadata reads\n";
         report = now + 5 * kj::SECONDS;
       }
     }
