@@ -1,6 +1,7 @@
 target_sources(coworkerd-node PRIVATE node/data/data-peer.c++ node/data/node-sessions.c++
   node/data/data-hooks.c++ node/data/node-inbound.c++)
 
+target_compile_definitions(coworkerd-durable-channel-test PRIVATE COWORKERD_DURABLE_CHANNEL_TEST)
 # The port runs on its own loop in this test too. The bucket variant
 # belongs to the isolated cluster harness and is not a default test.
 target_sources(coworkerd-durable-channel-test PRIVATE node/data/node-sessions.c++

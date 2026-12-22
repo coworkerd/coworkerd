@@ -18,6 +18,7 @@
 #include "shard-routes.h"
 #include "ox-write-probe.h"
 #include "test-writer-timeouts.h"
+#include "test-node-port.h"
 #include "test-owner-recovery.h"
 #include "bucket-members.h"
 #include "../alarm-schedule.h"
@@ -2991,19 +2992,17 @@ void nodePortTest(std::string_view mode) {
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   RouteProbe routeProbe;
-  std::function<void(const Database&)> beforeFacetDrain;
+  auto& beforeFacetDrain = test::beforeFacetDrain;
+  KJ_DEFER(test::observeListing = {}; beforeFacetDrain = {};);
   std::unique_ptr<VoluntaryDepartureStore> maintenanceDisk;
   if (mode == "data-port-log" || dropped) {
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
     routeProbe.afterDispatch = &namespaces.probe;
-    auto inputs = std::make_shared<RouteInputs>(RouteInputs{
-        2 * kj::SECONDS, {}, [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
+    auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
+    test::observeListing = [&](const ObjectListing& listing) { return routeProbe.observe(listing); };
     if (dropped) {
-      inputs->beforeFacetDrain = [&](const Database& db) {
-        if (beforeFacetDrain) beforeFacetDrain(db);
-      };
       struct Directory final: state::NodeDirectory {
         state::NodeRegistration entry{"owner", "one", 1};
         std::optional<std::string> boundNodeId() const override { return entry.nodeId; }
@@ -3659,8 +3658,8 @@ void nodePortTest(std::string_view mode) {
           membership.grantedTtlSeconds = 60;
           membership.livenessGraceMs = 1000;
           routeProbe.afterDispatch = &namespaces.probe;
-          auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS, {},
-              [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
+          auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
+          test::observeListing = [&](const ObjectListing& listing) { return routeProbe.observe(listing); };
           route = routeRestartTest(wait, objects, expected, root, scope, *io.lowLevelProvider,
               replacement, *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; }, catalog.refusePin);
           nextHooks.routes = std::move(inputs);

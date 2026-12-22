@@ -84,7 +84,7 @@ public:
   kj::Promise<void> install(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
   kj::Promise<void> reaped(std::string channel);
-  std::optional<uint32_t> cutForTest(const std::string& channel);
+  kj::Promise<void> watchWriterCutForTest(std::filesystem::path path);
   kj::Promise<void> rotate(const std::string& channel);
   kj::Maybe<kj::Promise<void>> pendingOpen(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);
@@ -112,6 +112,7 @@ public:
 
 private:
   struct Writer;
+  std::optional<uint32_t> cutForTest(const std::string& channel);
   kj::Promise<void> restoreFacets(std::string key, std::shared_ptr<Writer> root);
   struct Process;
   Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);

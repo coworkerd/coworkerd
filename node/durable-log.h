@@ -81,8 +81,6 @@ public:
     // Takes the log's lines. Without it they go to the standard output.
     std::function<void(std::string line)> line;
     std::function<data::CacheInventory()> idleImages;
-    // The existing channel-loss fixture names one exact process generation.
-    std::function<std::optional<uint32_t>(const std::string&)> cutWriterForTest;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, MemberTable membership, Hooks hooks);
@@ -245,7 +243,6 @@ private:
   class FileWorker;
   class RebuildFileWorkers;
   kj::Promise<void> rotateNodeEpoch(uint64_t epoch);
-  kj::Promise<void> watchWriterCutForTest();
   kj::Promise<void> sampleDiskUsage();
   kj::Promise<void> diskUsageLoop();
   uint32_t peerCount() const;
@@ -293,7 +290,6 @@ private:
   std::function<void(uint64_t epoch)> leaseEnded;
   uint64_t leaseLostEpoch = 0;
   std::filesystem::path peerAckGateForTest;
-  std::filesystem::path cutChannelForTest;
   uint32_t heldPeerAcksForTest = 0;
   uint64_t threadedHomeOpenSamples = 0, threadedHomeOpenMaxNs = 0;
   uint64_t threadedHomeCheckpointSamples = 0, threadedHomeCheckpointMaxNs = 0;

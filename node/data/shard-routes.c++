@@ -1,4 +1,7 @@
 #include "shard-routes.h"
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+#include "test-node-port.h"
+#endif
 #include "node-grant.h"
 #include "upload-test-policy.h"
 #include "node-opening.h"
@@ -453,13 +456,16 @@ private:
 
   std::unique_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
     const auto& view = service.membership;
-    const auto& inputs = *control.routes;
+    data::BucketMembers::Observe observe;
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+    observe = data::test::observeListing;
+#endif
     auto ttl = view.grantedTtlSeconds ? view.grantedTtlSeconds : service.settings.ttlSeconds;
     auto grace = view.grantedTtlSeconds ? view.livenessGraceMs : service.settings.livenessGraceMs;
     return std::make_unique<data::BucketMembers>(
         *service.store, control.peers.bucket().format, self, ttl, grace,
         [this] { return anchor(); },
-        inputs.observeListing, view.instance, control.retirements);
+        std::move(observe), view.instance, control.retirements);
   }
 
   data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {

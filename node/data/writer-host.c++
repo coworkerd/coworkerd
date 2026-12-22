@@ -10,6 +10,7 @@
 #include "../durable-shards.h"
 #include "../root-objects.h"
 #include "json.h"
+#include "support.h"
 
 #include <set>
 
@@ -883,6 +884,23 @@ kj::Promise<void> WriterHost::launch(std::string channel, uint64_t generation, u
     return now + log.settings.config.confirmTimeoutMs;
   }).attach(kj::defer([target = child.get()] { target->socket = nullptr; })).fork();
   return child->reader.addBranch();
+}
+
+kj::Promise<void> WriterHost::watchWriterCutForTest(std::filesystem::path path) {
+  while (!log.stopped) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (!error && size > 0 && size <= 128) {
+      std::string processId;
+      KJ_IF_SOME(readError, kj::runCatchingExceptions([&] { processId = readFile(path); })) {
+        log.log("channel-test-trigger-read-failed", "\"reason\":" + json::quote(readError.getDescription().cStr()));
+      }
+      auto pid = cutForTest(processId);
+      if (pid) log.log("channel-cut-for-test", "\"processId\":" + json::quote(processId) + ",\"pid\":" +
+          std::to_string(*pid));
+    }
+    co_await timer.afterDelay(100 * kj::MILLISECONDS);
+  }
 }
 
 std::optional<uint32_t> WriterHost::cutForTest(const std::string& channel) {
