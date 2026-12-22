@@ -72,8 +72,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
@@ -401,13 +401,19 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           a.guard->history.current().through == 1 && !a.guard->history.writesPending());
       continue;
     }
-    if (order == SLOW_COPY) {
+    if (order == SLOW_COPY || order == EOF_COPY) {
       auto& r = a.route;
       send(le(7, 1) + le(a.id, 8) + text(r.objectName + "/0") + std::string(16, 0));
       delayed = true;
       auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
       send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(0, 8) + text(""));
       action(b, 10, text("other"));
+      if (order == EOF_COPY) {
+        pipe.ends[0]->shutdownWrite();
+        timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
+        KJ_REQUIRE(channel.failed() && !channel.available(r) && !limit.fulfiller->isWaiting());
+        continue;
+      }
       limit.fulfiller->fulfill();
       read(le(9, 1) + cmd + le(1, 1));
       KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));

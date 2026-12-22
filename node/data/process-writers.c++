@@ -287,6 +287,15 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     if (std::exchange(broken, true)) return;
     if (!ended && !draining)
       KJ_LOG(WARNING, "durable writer channel ended", process.pid, process.generation, reason);
+    // A failed channel cannot supply the remaining CLOSE receipts.
+    // Settle only reload waiters here. Retirements still require proof.
+    for (auto& [_, slot]: process.routes) {
+      if (slot->reload) {
+        auto& signal = slot->reload->done.fulfiller;
+        if (signal->isWaiting()) signal->reject(KJ_EXCEPTION(DISCONNECTED, "channel ended during home close"));
+        slot->reload.reset();
+      }
+    }
     if (!ended && channelLost) channelLost();
     lost.fulfiller->fulfill();
   }
@@ -1011,7 +1020,17 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
   auto lane = running->deliveries.find(old.open);
   if (lane == running->deliveries.end() || !lane->second.closed) co_return nullptr;
   auto token = old.image.writerBound;
-  old.reopening = true;  // A failed installation requires the full drain path.
+  old.reopening = true;
+  KJ_DEFER({
+    // A cancelled copy cannot be selected. Fence this already closed
+    // slot for a full drain, never a replacement that reused its key.
+    auto it = routes.find(key);
+    if (it != routes.end() && it->second->image.writerBound == token) {
+      auto& slot = *it->second;
+      slot.reopening = false;
+      if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
+    }
+  });
   auto through = old.history.current().through;
   if (through != old.image.image->history.plan().through) {
     // The callback detaches and destroys this slot. Only a fresh writer

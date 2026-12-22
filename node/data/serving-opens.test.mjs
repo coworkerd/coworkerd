@@ -69,7 +69,7 @@ store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
   for (scenario of ['late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
-    'slow-facet', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
+    'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
     console.log(scenario);

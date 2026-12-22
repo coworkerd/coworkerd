@@ -1210,7 +1210,7 @@ struct EmptyWriter {
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
   void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {},
-      bool rejected = false, bool closeChannel = false, bool reload = false) {
+      bool rejected = false, bool closeChannel = false, bool reload = false, bool lostClose = false) {
     auto id = little(1 + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
@@ -1233,7 +1233,7 @@ struct EmptyWriter {
       char close[4 + 9];
       peer->read(kj::arrayPtr(close, sizeof(close)).asBytes()).wait(io.waitScope);
       KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(6, 1) + little(1, 8)));
-      write(frame(little(7, 1) + little(1, 8) + text(name + "/0") + std::string(16, 0)));
+      if (!lostClose) write(frame(little(7, 1) + little(1, 8) + text(name + "/0") + std::string(16, 0)));
     }
     if (rejected) {
       char failure[4 + 19];
@@ -3250,7 +3250,8 @@ void nodePortTest(std::string_view mode) {
   } live{hooks};
   DurableLog::Settings settings{"owner", "one", root, {}};
   const bool slowFacet = lifetime && (scenario.starts_with("slow-facet") || scenario == "facet-eof");
-  if (slowFacet && scenario != "facet-eof") settings.config.confirmTimeoutMs = 1500;
+  bool lostClose = scenario == "slow-facet-reload-eof";
+  if (slowFacet && scenario != "facet-eof") settings.config.confirmTimeoutMs = lostClose ? 15000 : 1500;
   auto instance = kj::heap<DurableLogPort>(std::move(settings),
       config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
@@ -3395,12 +3396,27 @@ void nodePortTest(std::string_view mode) {
       channel->ended("empty-8").wait(wait);
     } else if (slowFacet) {
       auto start = timer.now();
-      writer.attach(false, 7, waitForRead, true, false, true);
+      writer.attach(false, 7, waitForRead, true, false, true, lostClose);
       auto elapsed = timer.now() - start;
-      KJ_REQUIRE(elapsed >= 850 * kj::MILLISECONDS && elapsed < 1400 * kj::MILLISECONDS);
+      auto expected = (lostClose ? 3000 : 900) * kj::MILLISECONDS;
+      KJ_REQUIRE(elapsed >= expected - 50 * kj::MILLISECONDS && elapsed < expected + 500 * kj::MILLISECONDS);
       first.hold.finish();
       KJ_REQUIRE(!port.waitForAlarmRebuild(object).poll(wait));
-      if (scenario == "slow-facet") {
+      if (lostClose) {
+        // Release the GET but withhold the ordered CLOSE. Once CONTROL
+        // serves the pin, the retry must still wait outside the process.
+        auto joined = port.reserveObject(object, 1, "empty", 7, "v1");
+        std::cout << "waiter-left" << std::endl;
+        auto by = timer.now() + 2 * kj::SECONDS;
+        while (kj::runCatchingExceptions([&] { port.socketFacetDatabase(object, 1, "empty", 7, 7); }) != kj::none) {
+          KJ_REQUIRE(timer.now() < by);
+          timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+        }
+        KJ_REQUIRE(!joined.poll(wait));
+        writer.peer->shutdownWrite();
+        auto result = timer.timeoutAfter(kj::SECONDS, kj::mv(joined)).wait(wait);
+        KJ_REQUIRE(!result.ready && result.channelMissing && !channel->current("empty", 7));
+      } else if (scenario == "slow-facet") {
         // Drop one caller and join the same installation from a second.
         KJ_REQUIRE(!port.reserveObject(object, 1, "empty", 7, "v1").poll(wait));
         auto joined = port.reserveObject(object, 1, "empty", 7, "v1");

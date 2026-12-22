@@ -934,7 +934,8 @@ kj::Promise<void> WriterHost::launch(std::string channel, uint64_t generation, u
     auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
     return now + log.settings.config.confirmTimeoutMs;
   }, [this] {
-    return timer.afterDelay(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS * 3 / 5);
+    auto budget = log.settings.config.confirmTimeoutMs * kj::MILLISECONDS * 3 / 5;
+    return timer.afterDelay(kj::min(budget, 3 * kj::SECONDS));
   }, std::move(channelLost)).attach(kj::defer([target = child.get()] { target->socket = nullptr; })).fork();
   return child->reader.addBranch();
 }

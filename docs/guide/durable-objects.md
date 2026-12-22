@@ -432,6 +432,17 @@ record the corresponding stock change. Check each outcome before retrying. Put c
 that must succeed together in one transaction in one database. Deleting and recreating
 a facet under the same name gives it a new database number.
 
+Opening a cold facet can take time while the node reads its database. The first call
+waits for up to three seconds or three fifths of `durableObjects.confirmTimeoutMs`,
+whichever is shorter. If that time runs out, the facet call throws `STORAGE_UNAVAILABLE`.
+The Worker can catch the error and finish its request. If it escapes, the HTTP caller
+can see `RESULT_UNCERTAIN` because the Worker may already have written other data.
+
+The node continues opening the facet in the background. Later requests to this object
+wait outside the durable process for that open. The node closes the affected object
+and its facets, so their constructors can run again and any state held only in memory
+is lost. Confirmed writes survive. Other objects in the same process keep their state.
+
 `await this.ctx.storage.deleteAll()` clears the current database and deletes every stored
 facet below it, at any depth. On the root this includes all facets. On a facet it leaves
 siblings and ancestors alone. After a confirmed clear, reusing a descendant name starts
