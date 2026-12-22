@@ -535,13 +535,19 @@ void acquisition(kj::WaitScope& wait) {
 void markDuringTerm(kj::WaitScope& wait) {
   Fixture f;
   auto& d = f.dispatch;
+  bool queued = false;
+  d.onDeletion = [&](const std::string& name) {
+    check(name == id && !f.catalog.pins && f.revoked.isNamespaceDeleted(id),
+        "cleanup notified before withdrawal or for another namespace");
+    queued = true;
+  };
   auto a = owner(adopt(d, shard, term, yes).wait(wait));
   data::Shard b{id, (shard.number + 1) % 1024};
   check(!d.createTerm(b, "blue", [&]() -> kj::Promise<bool> {
     f.reader.marked = true;  // no change-list notification
     co_return true;
   }).wait(wait), "mark prevents the second OPEN");
-  check(!f.catalog.pins && f.revoked.isNamespaceDeleted(id) &&
+  check(queued && !f.catalog.pins && f.revoked.isNamespaceDeleted(id) &&
       !d.alarm(a, shard, term, object, "blue") && !d.loadedTenant(id) &&
       std::holds_alternative<NamespaceDeleted>(d.resolve(id).wait(wait)),
       "observing the mark in term creation must revoke the first shard");

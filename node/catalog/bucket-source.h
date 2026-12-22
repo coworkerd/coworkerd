@@ -241,6 +241,8 @@ private:
     co_return result;
   }
 
+public:
+  // LOG also reads these exact keys when retiring a local size account.
   class Records final: public state::NamespaceReader {
   public:
     explicit Records(Objects& objects): objects(objects) {}
@@ -271,6 +273,7 @@ private:
     }
   };
 
+private:
   Objects& objects;
   const kj::MonotonicClock& clock;
   const uint64_t readBudget;
