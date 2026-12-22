@@ -515,9 +515,9 @@ void sharedScratch(kj::WaitScope& wait) {
 
 void capacityErrors(kj::WaitScope& wait) {
   for (bool measure : {false, true}) {
-    Generated f(65537, false);
+    Generated f(MAX_PLANNING_RECORDS + 1, false);
     auto e = measure ? rejected(f.measure(), wait) : rejected(f.open(), wait);
-    expect(e.getType() == kj::Exception::Type::OVERLOADED && f.lists == 66 &&
+    expect(e.getType() == kj::Exception::Type::OVERLOADED && f.lists == (f.logs + 999) / 1000 &&
         f.creates.empty() && !f.installs && !f.serves && !f.resets, "resource limit reported as damage");
   }
 }
