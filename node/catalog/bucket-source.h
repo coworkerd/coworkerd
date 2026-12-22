@@ -295,6 +295,7 @@ private:
     kj::Promise<T> observe(kj::Promise<T> read) {
       if (!startup) return read;
       return read.then([this](T value) {
+        if (!startup) return value;
         startup->lastProgress = clock.now();
         ++startup->metadataReads;
         return value;
