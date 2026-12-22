@@ -406,9 +406,17 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
     auto failed = kj::runCatchingExceptions([&] { opened = open().wait(wait).status == Takeover::OPEN; });
     if (registry->isNamespaceDeleted(scope.namespaceId)) {
       KJ_REQUIRE(!opened && !observed && !terms.ended(scope, 1).wait(wait));
-      // The create landed, but a deleted namespace has no serving tip.
-      KJ_REQUIRE(terms.record(scope, 1).wait(wait) == next);
-      KJ_REQUIRE(kj::runCatchingExceptions([&] { terms.latest(scope).wait(wait); }) != kj::none);
+      if (receipts->sequence == 1) {
+        // Deletion while the pre-dispatch barrier was held must prevent the PUT.
+        auto record = objects.get(key(TermKey{scope, 1, TermKey::TERM})).wait(wait);
+        KJ_REQUIRE(record.status == 404 && objectErrorCode(record.bytes) == "NoSuchKey");
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { terms.latest(scope).wait(wait); }) != kj::none);
+      } else {
+        // After a completed conditional PUT the original term must remain,
+        // but a deleted namespace has no serving tip.
+        KJ_REQUIRE(receipts->sequence == 2 && terms.record(scope, 1).wait(wait) == next);
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { terms.latest(scope).wait(wait); }) != kj::none);
+      }
       return;
     }
     KJ_IF_SOME(error, failed) { kj::throwRecoverableException(kj::mv(error)); }

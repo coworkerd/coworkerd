@@ -479,12 +479,12 @@ The native process uses a real bucket registration, a fixture tenant view
 and the shared namespace dispatch. Each receipt carries the exact
 `registration`, deletion `mark`, term `key` and proposal `nonce`.
 
-- `term-create-before` waits inside the grant before final membership and
-  fence checks. No conditional term PUT has left yet.
+- With `beforeDispatch: true`, `term-create-before` waits inside the grant before
+  final membership and fence checks. Deletion here prevents the conditional term PUT.
 - `term-create-after` waits after confirming the exact winner and before
   the grant returns to its second namespace check.
 - For either hold, confirm the exact namespace deletion in the bucket and
-  then release the hold. The term may land. There must be no OPEN or locator.
+  then release the hold. A term already created must remain, with no OPEN or locator.
 - With `adopted: true`, wait for `namespace-pinned` instead. Confirm deletion
   and release. This case retains the already published OPEN and locator.
 

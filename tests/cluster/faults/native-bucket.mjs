@@ -74,7 +74,8 @@ try {
     await withBarriers('first-term-deletion', async barriers => {
       const node = 'owner';
       const gate = barriers.hold(barriers.step(node, operation, position, 1));
-      const race = { barriers, node, attempt: 1, adopted: operation === 'namespace-pinned' };
+      const race = { barriers, node, attempt: 1, adopted: operation === 'namespace-pinned',
+        beforeDispatch: operation === 'term-create-before' };
       const acquisition = oxFirstTerm(channel, keys, { ...options, race });
       const { mark, registration, clusterId } = await Promise.race([gate.reached,
         acquisition.then(() => assert.fail('acquisition exited before the deletion barrier'))]);
