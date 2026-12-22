@@ -34,7 +34,7 @@ static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState
       state.selectedLogBytes >= std::max(state.databaseBytes, policy.snapshotFloorBytes);
   // A large copy may lose its reader on every idle close. A fresh
   // stream has no backoff from that failure. Let due merges progress.
-  if (image && !opening) return UploadAction::SNAPSHOT;
+  if (image && (!opening || state.databaseBytes <= (32ull << 20))) return UploadAction::SNAPSHOT;
   auto count = mergeCount(policy, opening);
   if (state.smallCount && (state.smallCount >= count || state.smallBytes >= policy.mergeBytes ||
       (!state.dirty && state.idleMs >= policy.idleMs)))
@@ -1326,11 +1326,13 @@ struct Uploader::State {
     log.header.pageSize = precedingSize(target.start);
     auto through = target.start - 1;
     for (const auto& file : inputs) {
+      if (scheduled && source.maintenanceStopped) co_return 0;
       KJ_REQUIRE((file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) &&
           file.term <= term && file.end > through && file.end <= target.end &&
           file.start <= through + 1 && (through != target.start - 1 || file.start == target.start),
           "invalid merge span");
       co_await input({db, file}, state, permit);
+      if (scheduled && source.maintenanceStopped) co_return 0;
       if (state->full) {
         if (!log.header.first) {
           skipOversized(file, "decoded pages");
@@ -1501,6 +1503,7 @@ struct Uploader::State {
   // log names next, then prune victims from precisely that same listing.
   kj::Promise<void> sweep(std::shared_ptr<StagingPermit> permit) {
     openingSweep = true;
+    const bool prune = source.cleanup.enabled();
     auto prefix = databasePrefix(db);
     // Either planner can find the gap. Compare only the last commit reached,
     // never the later file that exposed it. A moved gap leaves the sweep
@@ -1537,7 +1540,7 @@ struct Uploader::State {
           if (file->kind == File::CUT || file->kind == File::SNAPSHOT) names.push_back(relative);
           if (file->kind == File::CUT && file->term <= term && source.cutAnswered(db, file->term))
             progress.ownerCut = item;
-          if (file->kind == File::SNAPSHOT || file->kind == File::MERGED_LOG) covers.append(*file, item);
+          if (prune && (file->kind == File::SNAPSHOT || file->kind == File::MERGED_LOG)) covers.append(*file, item);
           if (covers.full()) co_await covers.flush();
         }
         planner->add(names);
@@ -1608,11 +1611,14 @@ struct Uploader::State {
       files = std::move(directory);
       replan = false;
       co_await source.saveCoverage();
-      // Smaller directories always fit a single victim. Larger ones
-      // must also admit every narrowed query before any page is applied.
-      if (covers.size() > MAX_PLANNING_RECORDS)
-        co_await visitPages(captured, covers, boundaries, nullptr);
-      co_await visitPages(captured, covers, boundaries, &progress);
+      // A late partner PUT still needs the refreshed plan above even
+      // when this stream has no cleanup to run.
+      if (prune) {
+        // Larger directories must admit every narrowed query before any page is applied.
+        if (covers.size() > MAX_PLANNING_RECORDS)
+          co_await visitPages(captured, covers, boundaries, nullptr);
+        co_await visitPages(captured, covers, boundaries, &progress);
+      }
       co_await captured.close();
       co_await covers.close();
       afterPruning();
@@ -1760,6 +1766,7 @@ bool Uploader::active(const MultipartCandidate& candidate) const {
 
 kj::Promise<void> Uploader::expire() {
   auto& s = *state;
+  if (!s.source.cleanup.enabled()) co_return;
   std::string keyMarker, idMarker;
   ListingProgress listing;
   do {
@@ -1803,6 +1810,7 @@ kj::Promise<void> Uploader::deleteFacet() {
 }
 
 kj::Promise<void> Uploader::prune(std::vector<ListedObject> page, CoverageState& carry) {
+  if (!state->source.cleanup.enabled()) co_return;
   // A second sweep must not replace an outstanding DELETE's reservation.
   KJ_REQUIRE(!state->compacting, "compaction already running");
   state->compacting = true;
@@ -1840,6 +1848,10 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
   KJ_DEFER(compacting = false);
   if (file.file.kind == File::MERGED_LOG) {
     KJ_REQUIRE(file.file.start - 1 <= plan.through, "merge would leave a gap");
+    if (mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
+      last.reason = "stopped";
+      co_return Compaction::DEFERRED;
+    }
     try {
       co_await source.prepareMerge(file.file.start - 1, inputs);
       retryMergeAt = 0;
@@ -1894,13 +1906,17 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
   } else {
     auto end = co_await merge(file.file, inputs, output, permit, mode == SnapshotEnd::AT_LEAST);
     if (!end) {
-      last.reason = "decoded-page-limit";
+      last.reason = source.maintenanceStopped ? "stopped" : "decoded-page-limit";
       co_return Compaction::DEFERRED;
     }
     file.file.end = end;
     while (inputs.back().end > end) inputs.pop_back();
   }
   co_await ensureTailHints(file.file.end);
+  if (file.file.kind == File::MERGED_LOG && mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
+    last.reason = "stopped";
+    co_return Compaction::DEFERRED;
+  }
   auto size = co_await transfer.publish(file, output, [this] { return source.leaseValid(term); },
       [this] { checkWrite(); }, [this](auto work) { return source.stage(std::move(work)); });
   pinned = {};
@@ -1977,7 +1993,7 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
   auto next = [&] { return nextCompaction(s.policy, st, compactOnly); };
   // Opening and periodic cleanup share one walk (and one retry). In
   // particular, a moving gap defers all pruning until the next pass.
-  bool cleanup = trigger == Trigger::CLEANUP;
+  bool cleanup = trigger == Trigger::CLEANUP && s.source.cleanup.enabled();
   if (!compactOnly && (s.openingSweep || cleanup) && !s.compacting && !s.paused && !s.deleted &&
       (cleanup || next() != UploadAction::SNAPSHOT)) {
     co_await s.sweepOpening();
@@ -2009,7 +2025,8 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     }
     auto last = first;
     auto remaining = State::MAX_MERGE_INPUT;
-    for (; last != s.plan.logs.end(); ++last) {
+    // Tiny logs can fit thousands of remote reads under the byte cap.
+    for (; last != s.plan.logs.end() && last - first < 512; ++last) {
       if (smallOnly && last->kind != File::SMALL_LOG) break;
       auto size = s.files.at(fileName(*last)).size;
       if (size > remaining) break;

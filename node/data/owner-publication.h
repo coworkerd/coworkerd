@@ -227,6 +227,10 @@ public:
     return kj::READY_NOW;
   }
   bool cleanupEnabled() const { return bool(hooks.abandoned); }
+  void stopMaintenance() {
+    maintenanceStopped = true;
+    if (stopReplay) stopReplay->fulfill(nullptr);
+  }
   kj::Promise<bool> current() { return latest(term); }
   bool cutAnswered(const Database& scope, Term epoch) const override {
     return opened && scope == db && leaseValid(term) && holder.cutAnswered(db, epoch);
@@ -404,6 +408,8 @@ private:
   OwnerLog& log;
   OwnerIO& io;
   PublicationHooks hooks;
+  // Borrowed from the single active prepareMerge coroutine on LOG.
+  kj::PromiseFulfiller<std::shared_ptr<const PriorHistory>>* stopReplay = nullptr;
   uint64_t through;
   ChainEnd recoveredEnd;
   FileEnds ends;

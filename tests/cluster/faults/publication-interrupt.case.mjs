@@ -78,4 +78,7 @@ async function run(cluster) {
   }
 }
 
-export default { name: 'publication-interrupt', options, run, timeoutMs: 300000 };
+export default { name: 'publication-interrupt', options: {
+  ...options,
+  nodeEnvironment: () => ({ ...options.nodeEnvironment(), COWORKERD_RECORD_CLEANUP_FOR_TEST: '1' }),
+}, run, timeoutMs: 300000 };

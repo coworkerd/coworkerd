@@ -599,19 +599,21 @@ struct WriterHost::Writer final: OwnerIO {
           ",\"verifiedThrough\":" + std::to_string(reply->prior->history.plan().through));
       co_return reply->prior;
     };
-    hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
-      return expiredOwnerUpload(term, candidate);
-    };
-    hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
-      auto fields = "\"key\":" + json::quote(key(victim));
-      if (cover) fields += ",\"cover\":" + json::quote(key(FileKey{victim.database, *cover}));
-      host.log.log(cover ? "publication-prune-proof" : "publication-would-remove", fields);
-    };
-    hooks.cleanup.expire = [this](const MultipartCandidate& item) {
-      host.log.log("publication-would-abort", "\"key\":" + json::quote(key(item.key)) +
-          ",\"uploadId\":" + json::quote(item.id) + ",\"ageMs\":" +
-          std::to_string(item.pageDateUnixMs - item.initiatedUnixMs));
-    };
+    if (testRecordCleanup()) {
+      hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
+        return expiredOwnerUpload(term, candidate);
+      };
+      hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
+        auto fields = "\"key\":" + json::quote(key(victim));
+        if (cover) fields += ",\"cover\":" + json::quote(key(FileKey{victim.database, *cover}));
+        host.log.log(cover ? "publication-prune-proof" : "publication-would-remove", fields);
+      };
+      hooks.cleanup.expire = [this](const MultipartCandidate& item) {
+        host.log.log("publication-would-abort", "\"key\":" + json::quote(key(item.key)) +
+            ",\"uploadId\":" + json::quote(item.id) + ",\"ageMs\":" +
+            std::to_string(item.pageDateUnixMs - item.initiatedUnixMs));
+      };
+    }
     hooks.latest = [this](Term term) { return latest(term, true); };
     hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
@@ -784,7 +786,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
   DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
       target.dataEpoch, input->winner.number, input->winner.shard.number};
   if (!input->db().number && !writer.home->alarm)
-    writer.home->alarm = std::make_shared<ConfirmedAlarm>();
+    writer.home->alarm = ConfirmedAlarm::forCleanup();
   child.connection->registerWriter(input->route(), writer.binding(), *writer.writes,
       writer.stream->sizes(), *writer.sizes, writer.stream->owner(), [&writer] { writer.quota(); },
       kj::mv(writer.handshake.fulfiller), {
