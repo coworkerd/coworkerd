@@ -208,7 +208,7 @@ struct DurableShards::Registered final: Routes {
         auto held = co_await grant(old.shard);
         data::RetainedPublisher publisher{*held, old, index,
             data::writerPolicy(held->registration()), std::move(send)};
-        co_await publisher.publishRoots(inventory);
+        co_await publisher.publishDatabases(inventory);
       },
       .notify = [&](data::Member owner, std::optional<uint64_t> by) {
         return node->port.notifyOwner(self, std::move(owner), by);
@@ -768,7 +768,7 @@ private:
               !tip.validator.empty() && now.validator == tip.validator, "lost dropped owner");
           co_await send();
         }};
-        co_await publisher.publishRoots(inventory.retained);
+        co_await publisher.publishDatabases(inventory.retained);
         co_await proof.verify(*latest);
         KJ_REQUIRE(stopped(), "expired dropped term handover");
         tip = co_await terms.end(*latest, data::EndMark::CONTINUED, true);

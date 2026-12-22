@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { drainFinish, drainTraffic } from './drain-continuity.mjs';
-import { changePartners, continuation, oldDirectory, rollingRelease, soleReturn } from './ownership-cases.mjs';
+import { changePartners, continuation, oldDirectory, retainedFacets, rollingRelease, soleReturn } from './ownership-cases.mjs';
 import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
@@ -6697,6 +6697,15 @@ export const durableGatedCases = {
   'durable-change-partners': { test: changePartners, ...partnerOptions },
   'durable-continuation': { test: continuation, ...partnerOptions },
   'durable-sole-return': { test: soleReturn, ...ownershipOptions },
+  'durable-retained-facet-return': {
+    test: cluster => retainedFacets(cluster, 'return'), singleNode: true, holdPeerAcks: false,
+  },
+  'durable-retained-facet-departure': {
+    test: cluster => retainedFacets(cluster, 'depart'), singleNode: true, holdPeerAcks: false,
+  },
+  'durable-deleted-facet-return': {
+    test: cluster => retainedFacets(cluster, 'delete'), singleNode: true, holdPeerAcks: false,
+  },
   'durable-old-directory': { test: oldDirectory, ...ownershipOptions },
   // Both variants create budget-lifetime, but only the first changes its D1 limit.
   'invocation-budget-lifetime': { test: cluster => invocationBudgetLifetime(cluster, true), budgetLifetime },
