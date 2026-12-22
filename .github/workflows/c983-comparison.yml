@@ -1,0 +1,97 @@
+name: Cow-c 983 serial drain comparison
+on:
+  push:
+    branches: [codex/983-second-drain]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --prefix cli --registry=https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}/50982358280
+          run-id: '50982358280'
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}/50971691828
+          run-id: '50971691828'
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}/50976230896
+          run-id: '50976230896'
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}/50993502428
+          run-id: '50993502428'
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          path: ${{ runner.temp }}/51004475926
+          run-id: '51004475926'
+          github-token: ${{ github.token }}
+      - name: Compare the same case on one runner
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          uname -sm
+          lscpu | grep 'Model name'
+          sha256sum tests/cluster/drain-continuity.mjs
+          mkdir -p build evidence
+          failed=0
+          run_case() {
+            local name=$1 input=$2 test=$3
+            local dir=$RUNNER_TEMP/$input
+            tar -xf "$dir/cluster-inputs.tar" -C "$dir"
+            export COWORKERD_CLUSTER_BIN_DIR="$dir"
+            export COWORKERD_CLUSTER_CENSUS_FILE="$PWD/build/$name.json"
+            export TMPDIR="$RUNNER_TEMP/$name"
+            mkdir -p "$TMPDIR"
+            echo "::group::$name $test run $input"
+            sha256sum "$dir/coworkerd" "$dir/coworkerd-threaded"
+            if bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$dir" "$test" 2>&1 | tee "evidence/$name.log"; then
+              result=PASS
+            else
+              result=FAIL
+              failed=1
+            fi
+            if [[ -d build/cluster-diagnostics ]]; then mv build/cluster-diagnostics "evidence/$name"; fi
+            echo "::endgroup::"
+            echo "RESULT $name $input $test $result" | tee -a evidence/results.txt
+          }
+          for round in 1 2; do
+            test=durable-drain-traffic-50ms
+            run_case "$round-base-44461b4a" 50982358280 "$test"
+            run_case "$round-970-c8441a12" 50971691828 "$test"
+            run_case "$round-972-3f40a7e3" 50976230896 "$test"
+            run_case "$round-both-05bc0a01" 50993502428 "$test"
+            run_case "$round-main-120b0006" 51004475926 "$test"
+          done
+          run_case deleted-120b0006 51004475926 durable-deleted-facet-return
+          cat evidence/results.txt >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: cow-c-983-results
+          path: evidence
+          if-no-files-found: error
