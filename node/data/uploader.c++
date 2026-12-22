@@ -537,9 +537,9 @@ struct Multipart {
     co_await store.abort(file, id);
   }
 
-  kj::Promise<uint64_t> publish(FileKey file, std::shared_ptr<Staged> scratch,
+  kj::Promise<std::optional<uint64_t>> publish(FileKey file, std::shared_ptr<Staged> scratch,
       std::function<bool()> live, std::function<void()> checkWrite, RestoreUploader::Stage stage,
-      std::function<kj::Promise<void>()> confirm = {}) {
+      std::function<kj::Promise<void>()> confirm = {}, std::function<bool()> stopped = {}) {
     auto& output = *scratch;
     // Preserve the upload id across cancellation and failed probes. A new
     // attempt must settle the old one before starting another upload.
@@ -570,6 +570,10 @@ struct Multipart {
       requireStorage(attempt < 2, "multipart publication not confirmed");
       if (confirm) co_await confirm();
       checkWrite();
+      // The initial HEAD can span owner close. Settle a prior upload
+      // above, but admit no new merge after stop. Once begun, keep the
+      // whole publication, including any uncertain completion retries.
+      if (!attempt && stopped && stopped()) co_return std::nullopt;
       auto id = co_await store.begin(file);
       outstanding[name] = {id};
       transferring.emplace(file, id);
@@ -1918,7 +1922,14 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
     co_return Compaction::DEFERRED;
   }
   auto size = co_await transfer.publish(file, output, [this] { return source.leaseValid(term); },
-      [this] { checkWrite(); }, [this](auto work) { return source.stage(std::move(work)); });
+      [this] { checkWrite(); }, [this](auto work) { return source.stage(std::move(work)); }, {},
+      [this, scheduledMerge = file.file.kind == File::MERGED_LOG && mode == SnapshotEnd::AT_LEAST] {
+        return scheduledMerge && source.maintenanceStopped;
+      });
+  if (!size) {
+    last.reason = "stopped";
+    co_return Compaction::DEFERRED;
+  }
   pinned = {};
   co_await source.stage([output] { output->close(); });
   if (paused || deleted) {
@@ -1926,7 +1937,7 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
     co_return Compaction::DEFERRED;
   }
   checkLease();
-  remember(file, size);
+  remember(file, *size);
   co_await source.saveCoverage();
   if (file.file.kind == File::MERGED_LOG) {
     // Keep cache retirement independent of retention and pruning I/O.

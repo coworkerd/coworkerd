@@ -1487,12 +1487,14 @@ SeededLogs seedLogs(unsigned count, Disk& disk, Registry& objects) {
   return logs;
 }
 
-enum class MaintenanceCase { SNAPSHOT, STOP, RECORD, OPEN, MERGE, STOP_MERGE, STOP_REPLAY };
+enum class MaintenanceCase { SNAPSHOT, STOP, RECORD, OPEN, MERGE, STOP_MERGE, STOP_REPLAY,
+  STOP_OUTPUT, STOP_STARTED };
 
 void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   constexpr unsigned count = 5'000;
   const bool stop = mode == MaintenanceCase::STOP;
-  const bool merge = mode == MaintenanceCase::MERGE || mode == MaintenanceCase::STOP_MERGE ||
+  const bool output = mode == MaintenanceCase::STOP_OUTPUT || mode == MaintenanceCase::STOP_STARTED;
+  const bool merge = output || mode == MaintenanceCase::MERGE || mode == MaintenanceCase::STOP_MERGE ||
       mode == MaintenanceCase::STOP_REPLAY;
   Disk disk;
   Registry objects;
@@ -1511,17 +1513,29 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   hooks.cleanup.recordOnly = true;
   hooks.prepareSnapshot = overwriteSnapshot;
   // Hold a covered-file proof past the next deadline or close.
-  // A stopped merge instead holds the first input's HEAD.
+  // For merges, stop inside input one, the absent output HEAD or
+  // the first already admitted multipart request.
   struct SampleStore final: LiveStore {
     kj::PromiseFulfillerPair<void>& entered;
     kj::PromiseFulfillerPair<void>& gate;
     SampleStore(Answers& answers, kj::PromiseFulfillerPair<void>& entered, kj::PromiseFulfillerPair<void>& gate)
         : LiveStore(answers), entered(entered), gate(gate) {}
-    unsigned hold = 0, checks = 0, latest = 0;
+    bool holdOutput = false, holdBegin = false;
+    unsigned hold = 0, checks = 0, latest = 0, begins = 0;
+    kj::Promise<std::string> begin(FileKey file) override {
+      ++begins;
+      auto id = co_await LiveStore::begin(file);
+      if (holdBegin) {
+        entered.fulfiller->fulfill();
+        co_await gate.promise;
+      }
+      co_return id;
+    }
     kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
       // Publishing first probes the absent target. Count only reads
       // of existing inputs and witnesses against the sample.
-      if (files.contains(key(file)) && ++checks == hold) {
+      if ((files.contains(key(file)) && ++checks == hold) ||
+          (holdOutput && file.file.kind == File::MERGED_LOG)) {
         entered.fulfiller->fulfill();
         co_await gate.promise;
       }
@@ -1534,6 +1548,8 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   auto entered = kj::newPromiseAndFulfiller<void>();
   auto gate = kj::newPromiseAndFulfiller<void>();
   SampleStore store(answers, entered, gate);
+  store.holdOutput = mode == MaintenanceCase::STOP_OUTPUT;
+  store.holdBegin = mode == MaintenanceCase::STOP_STARTED;
   if (mode == MaintenanceCase::SNAPSHOT || stop || mode == MaintenanceCase::STOP_MERGE) store.hold = 1;
   unsigned proofs = 0, reports = 0;
   disk.onLatest = [&] { ++store.latest; };
@@ -1587,6 +1603,7 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
       }
     }
     KJ_REQUIRE(replaying == replay);
+    if (output) { KJ_REQUIRE(task.busy() && !store.parts); }
     task.stop();
     wait.poll();
     const bool released = !replaying;
@@ -1596,6 +1613,11 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
     if (mode == MaintenanceCase::OPEN) {
       KJ_REQUIRE(!store.scans && store.heads == 1 && store.refetched.empty() &&
           store.files.contains(key(FileKey{db, {File::SNAPSHOT, 1, count, term}})), store.heads);
+    } else if (output) {
+      const auto started = unsigned(mode == MaintenanceCase::STOP_STARTED);
+      KJ_REQUIRE(store.refetched.size() == 512 && store.heads == 513 &&
+          store.begins == started && store.parts == started && store.files.size() == count + 1 + started,
+          store.begins, store.parts);
     } else if (mode != MaintenanceCase::MERGE) {
       KJ_REQUIRE(released && store.heads == unsigned(!replay) && store.refetched.size() <= 1 &&
           !store.parts && store.files.size() == count + 1, released, store.heads, store.refetched.size(), store.parts);
@@ -3551,8 +3573,10 @@ int main(int argc, char** argv) {
   }
   for (auto [name, mode]: {
       std::pair{"cleanup-snapshot", MaintenanceCase::SNAPSHOT}, {"cleanup-stop", MaintenanceCase::STOP},
-      {"cleanup-record", MaintenanceCase::RECORD}, {"opening-snapshot", MaintenanceCase::OPEN}, {"merge-limit", MaintenanceCase::MERGE},
-      {"merge-stop", MaintenanceCase::STOP_MERGE}, {"replay-stop", MaintenanceCase::STOP_REPLAY}}) {
+      {"cleanup-record", MaintenanceCase::RECORD}, {"opening-snapshot", MaintenanceCase::OPEN},
+      {"merge-limit", MaintenanceCase::MERGE}, {"merge-stop", MaintenanceCase::STOP_MERGE},
+      {"merge-stop-output", MaintenanceCase::STOP_OUTPUT}, {"merge-stop-started", MaintenanceCase::STOP_STARTED},
+      {"replay-stop", MaintenanceCase::STOP_REPLAY}}) {
     if (argc == 2 && std::string_view(argv[1]) == name) {
       maintenanceHistory(wait, mode);
       return 0;
