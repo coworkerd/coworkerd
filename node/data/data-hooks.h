@@ -99,6 +99,7 @@ struct NodeControl {
   void ended(uint64_t epoch);
   void releaseOpenings();
   uint64_t heldTerm(const Shard&) const;
+  bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<OpenedShard>> openings = {};
