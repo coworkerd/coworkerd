@@ -89,6 +89,7 @@ struct ProcessWriters::Slot {
     kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
   };
   std::optional<Retirement> retirement, reload;
+  std::optional<kj::ForkedPromise<void>> copying;
   struct Clear {
     uint64_t ticket;
     FinishClear finish;
@@ -700,6 +701,10 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
   if (it == routes.end()) return kj::none;
   auto& slot = *it->second;
   if (slot.route != route || !slot.open || slot.unconfirmed) return kj::none;
+  // A refused idle SELECT released its receipt. The file worker may
+  // still own this database until it sees that cancellation.
+  if (slot.copying)
+    return slot.copying->addBranch().exclusiveJoin(running->disconnected.addBranch());
   auto lane = running->deliveries.find(slot.open);
   if (lane != running->deliveries.end() && lane->second.closing) {
     if (!lane->second.closed) return lane->second.tail.addBranch();
@@ -1000,6 +1005,10 @@ kj::Promise<void> ProcessWriters::reloadTree(WriterRoute route) {
       if (!member.reload) member.reload.emplace(Slot::Retirement{});
       co_await member.reload->closed.addBranch();
     }
+    // A write before SELECT or a confirmation that landed before CLOSE
+    // changed the prefix. Leave the root closed for the normal verified
+    // reinstall on reservation. Never copy the original image over it.
+    if (member.history.current().through != member.image.image->history.plan().through) co_return;
     KJ_REQUIRE(co_await reopenIdle(*i, 0) != nullptr, "could not reuse closed read-only image", i->c_str());
   }
 }
@@ -1048,7 +1057,12 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
   }
   if (!old.reports.reopen || !old.receiver->retireReadOnly()) co_return nullptr;
   auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image, !binding});
-  auto next = co_await old.reports.reopen(receipt);
+  auto copy = old.reports.reopen(receipt).fork();
+  // Keep only a completion barrier, never the receipt that permits the
+  // copy to commit. A later reservation must drain even on copy failure.
+  // A tree reload is already joined through ServingOpens.
+  if (binding) old.copying = copy.addBranch().ignoreResult().catch_([](kj::Exception&&) {}).fork();
+  auto next = co_await copy.addBranch();
   auto found = routes.find(key);
   if (!next || !live() || found == routes.end() || found->second->image.writerBound != token ||
       next->image != old.image.image || next->holder != old.image.holder ||
@@ -1134,6 +1148,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
               auto& root = *routes.at(route.objectName + "/0");
               if (!root.closed && !root.reload) {
                 root.reload.emplace(Slot::Retirement{});
+                if (root.reports.retireSockets) root.reports.retireSockets();
                 running->askClose(root);
               }
             }

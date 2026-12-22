@@ -3250,6 +3250,7 @@ void nodePortTest(std::string_view mode) {
   } live{hooks};
   DurableLog::Settings settings{"owner", "one", root, {}};
   const bool slowFacet = lifetime && (scenario.starts_with("slow-facet") || scenario == "facet-eof");
+  std::vector<DurableLog::ObjectIdentity> resets;
   bool lostClose = scenario == "slow-facet-reload-eof";
   if (slowFacet && scenario != "facet-eof") settings.config.confirmTimeoutMs = lostClose ? 15000 : 1500;
   auto instance = kj::heap<DurableLogPort>(std::move(settings),
@@ -3268,7 +3269,8 @@ void nodePortTest(std::string_view mode) {
       .retireSockets = [&](const auto& root, const auto& process, uint64_t generation) {
         KJ_REQUIRE(dropped && process == "retiring" && generation == 14 && retiringSocket.fulfiller->isWaiting());
         retiringSocket.fulfiller->fulfill(kj::cp(root));
-      }});
+      },
+      .resetHome = [&](const auto& root) { resets.push_back(root); }});
   refused(shards.dataGrant(scope), wait);
   port.start(1).wait(wait);
   if (boundary) {
@@ -3429,6 +3431,9 @@ void nodePortTest(std::string_view mode) {
         writer.attach(false);
         writer.attach(false, 7, [] {});
         KJ_REQUIRE(port.socketFacetDatabase(object, 1, "empty", 7, 7) == 1);
+        KJ_REQUIRE(resets.size() == 1 && resets.front().namespaceId == object.namespaceId &&
+            resets.front().objectId == object.objectId && resets.front().dataEpoch == object.dataEpoch &&
+            resets.front().shardEpoch == object.shardEpoch);
       } else {
         if (scenario == "slow-facet-loss") shards.fenceOwner(object.namespaceId, object.shard, route.epoch);
         else if (scenario == "slow-facet-namespace") dispatch.noticeDeletion(object.namespaceId);

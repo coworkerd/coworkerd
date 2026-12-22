@@ -695,6 +695,16 @@ struct WriterHost::Writer final: OwnerIO {
     return tree && tree->clearing();
   }
 
+  // Only after this home's ordered CLOSE. The old relay must relinquish
+  // its hold before a new SQLite open can serve socket deliveries.
+  kj::Promise<void> finishRelays() {
+    auto until = host.timer.now() + host.log.settings.config.confirmTimeoutMs * kj::MILLISECONDS;
+    while (home->relays.use_count() > 1 && host.timer.now() < until && accepting())
+      co_await host.timer.afterDelay(5 * kj::MILLISECONDS);
+    if (home->relays.use_count() == 1 && home->sockets &&
+        !home->sockets->parkedOpen.load(std::memory_order_acquire)) home->sockets.reset();
+  }
+
   bool canReopen(bool tree = false) {
     auto& owner = root();
     return (tree ? owner.selecting : holds->count && !parent) && !owner.home->sockets &&
@@ -760,12 +770,13 @@ CacheInventory WriterHost::idleImages() const {
 
 WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
     SelectFacet selectFacet, OpenFacet openFacet, StopFacet stopFacet, Reinstall reinstall, OwnerDelivery::Lookup lookup,
-    OwnerDelivery::Submit submit, std::function<void(Opening)> reconsider)
+    OwnerDelivery::Submit submit, std::function<void(Opening)> reconsider,
+    std::function<void(Opening)> resetHome)
     : log(log), timer(timer), latest(std::move(latest)), measure(std::move(measure)),
       selectFacet(std::move(selectFacet)), openFacet(std::move(openFacet)),
       stopFacet(std::move(stopFacet)), reinstall(std::move(reinstall)),
       lookup(std::move(lookup)), submit(std::move(submit)),
-      reconsider(std::move(reconsider)), growth(*log.growth) {}
+      reconsider(std::move(reconsider)), resetHome(std::move(resetHome)), growth(*log.growth) {}
 WriterHost::~WriterHost() noexcept = default;
 
 kj::Promise<void> WriterHost::install(Opening input) {
@@ -839,6 +850,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
         .openFacet = [this, &writer](uint32_t local, std::string name) {
           return selectFacet(writer.opening, local, std::move(name));
         },
+        .retireSockets = [this, &writer] { resetHome(writer.opening); },
         .beginMaintenance = [this, &writer] {
           // Only a verified ATTACH starts a clock. The stream remains
           // responsible for its prefix even after the child disconnects.
@@ -865,16 +877,18 @@ kj::Promise<void> WriterHost::install(Opening input) {
         .confirmationFailed = [this] { ++log.confirmFailures; },
         .recordLimitRefused = [this] { ++log.recordLimitRefusals; },
         .quotaRefused = [this] { ++log.quotaRefusals; },
-        .reopen = [this, weak = std::weak_ptr<Writer>(streams.at(key))](std::weak_ptr<const IdleClose> idle)
+        .reopen = [weak = std::weak_ptr<Writer>(streams.at(key))](std::weak_ptr<const IdleClose> idle)
             -> kj::Promise<std::optional<NodeImage>> {
           auto current = weak.lock();
           auto receipt = idle.lock();
-          if (!current || !receipt || !current->canReopen(receipt->tree)) return std::optional<NodeImage>{};
-          return log.prepareWriterImage(current->opening, idle).then([weak, tree = receipt->tree]() -> std::optional<NodeImage> {
-            auto writer = weak.lock();
-            if (!writer || !writer->canReopen(tree)) return std::nullopt;
-            return writer->binding();
-          });
+          if (!current || !receipt) co_return std::nullopt;
+          bool tree = receipt->tree;
+          receipt.reset();
+          if (tree) co_await current->root().finishRelays();
+          if (!current->canReopen(tree)) co_return std::nullopt;
+          co_await current->host.log.prepareWriterImage(current->opening, idle);
+          if (!current->canReopen(tree)) co_return std::nullopt;
+          co_return current->binding();
         },
         .reinstall = [this, weak = std::weak_ptr<Writer>(streams.at(key))] {
           return reopen(weak.lock());
@@ -1788,6 +1802,14 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
             opening->pending->load(std::memory_order_acquire))
           shards.routes->pendingWrite(opening->winner.shard, opening->winner.number);
       }, std::move(input));
+    }, [this](data::WriterHost::Opening root) {
+      shared.toControl->send([](DurableLogPort& port, data::WriterHost::Opening root) {
+        const auto& object = root->db().object;
+        const auto& process = root->process;
+        if (port.writerCurrent(process.processId, process.generation) && root->owns())
+          port.events.resetHome({object.namespaceId, object.objectId, root->space.tenantId,
+              process.dataEpoch, root->term(), root->winner.shard.number});
+      }, std::move(root));
     });
   }
   return *writers;

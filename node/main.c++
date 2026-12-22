@@ -982,8 +982,8 @@ public:
           object->dataEpoch == root.dataEpoch && object->shardEpoch == root.shardEpoch;
     });
   }
-  uint32_t goAwayObject(const DurableTarget& target) {
-    return goAwayWhere("definition-changed", [&](const Relay& relay) {
+  uint32_t goAwayObject(const auto& target, const std::string& cause = "definition-changed") {
+    return goAwayWhere(cause, [&](const Relay& relay) {
       const auto* object = relay.durableIdentity();
       return object && object->namespaceId == target.namespaceId &&
           object->objectId == target.objectId && object->dataEpoch == target.dataEpoch &&
@@ -16012,6 +16012,7 @@ int run(Launch launch) {
       .retireSockets = [&server](const auto& root, const auto& process, uint64_t generation) {
         server.webSockets().retireSockets(root, process, generation);
       },
+      .resetHome = [&server](const auto& root) { server.webSockets().goAwayObject(root, "actor-reset"); },
       .rootChanged = [&rootGuard]() { if (rootGuard) rootGuard->fence(); }});
   runtime.setDurableChannel(kj::mv(durableChannel), server.placementConfig().durableLog);
   shards.onShardGone([&server, &logPort, &alarmSchedule](const std::string& namespaceId, uint32_t shard,

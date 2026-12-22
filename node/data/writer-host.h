@@ -78,7 +78,8 @@ public:
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
   WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet, Reinstall,
-      OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)>);
+      OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)> reconsider,
+      std::function<void(Opening)> resetHome);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
@@ -151,7 +152,7 @@ private:
   Reinstall reinstall;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
-  std::function<void(Opening)> reconsider;
+  std::function<void(Opening)> reconsider, resetHome;
   GrowthAccount& growth;
   // Keep the verified identity after the last writer has been evicted.
   std::map<std::string, state::NamespaceRegistration> registrations;

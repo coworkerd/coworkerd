@@ -439,9 +439,11 @@ The Worker can catch the error and finish its request. If it escapes, the HTTP c
 can see `RESULT_UNCERTAIN` because the Worker may already have written other data.
 
 The node continues opening the facet in the background. Later requests to this object
-wait outside the durable process for that open. The node closes the affected object
-and its facets, so their constructors can run again and any state held only in memory
-is lost. Confirmed writes survive. Other objects in the same process keep their state.
+wait outside the durable process for that open. Once per slow open, the node closes
+the affected object's WebSockets, including hibernating ones, and resets the object
+and its facets. Clients must reconnect. Their new connections also wait for the open.
+The constructors can run again and state held only in memory is lost. The reset
+preserves confirmed writes. Other objects keep their state and connections.
 
 `await this.ctx.storage.deleteAll()` clears the current database and deletes every stored
 facet below it, at any depth. On the root this includes all facets. On a facet it leaves

@@ -748,10 +748,13 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   KJ_REQUIRE(pendingRebuildFiles.insert(objectName).second, "database file job already active");
   auto release = kj::defer([this, objectName] { pendingRebuildFiles.erase(objectName); });
-  auto result = rebuildFileWorkers->submit(objectName, std::move(work)).attach(kj::mv(release)).fork();
-  // Keep the completion gate alive when ownership cancels the caller's branch.
+  // Reject competing live callers. A process replacement can cancel
+  // the caller while its file job is still running. Let the successor
+  // queue behind that job: RebuildFileWorkers excludes the same name
+  // until the old worker has released the file, even on failure.
+  auto result = rebuildFileWorkers->submit(objectName, std::move(work)).fork();
   tasks.add(result.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
-  return result.addBranch();
+  return result.addBranch().attach(kj::mv(release));
 }
 
 data::PartnerQueue DurableLog::partnerQueue() {
@@ -864,8 +867,8 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   });
 }
 
-// Hold the database's rebuild gate through completion even if CONTROL
-// abandons the request. No later selection may race this installation.
+// Queue under the physical database name so a new generation cannot
+// race an installation abandoned by CONTROL.
 kj::Promise<void> DurableLog::prepareWriterImage(
     std::shared_ptr<const data::WriterOpening> opening, std::weak_ptr<const data::IdleClose> idle) {
   auto& owner = opening->start.local;

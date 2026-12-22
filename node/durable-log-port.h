@@ -72,6 +72,8 @@ public:
     // attached to that exact object, term and process generation.
     std::function<void(const DurableLog::ObjectIdentity&, const std::string&, uint64_t)> retireSockets =
         [](const auto&, const auto&, uint64_t) {};
+    // A refused facet needs a fresh home, including any parked sockets.
+    std::function<void(const DurableLog::ObjectIdentity&)> resetHome = [](const auto&) {};
     // The store's format marker is not the one that was accepted (guardRoot()).
     std::function<void()> rootChanged = []() {};
   };

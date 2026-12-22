@@ -88,6 +88,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
       for (auto n: {0, 1}) pipe.ends[n] = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[n]));
     }
+    auto copy = kj::newPromiseAndFulfiller<void>();
     auto limit = kj::newPromiseAndFulfiller<void>();
     bool delayed = false;
     auto running = channel.run(*pipe.ends[1], [] { return 1000; }, [&]() -> kj::Promise<void> {
@@ -199,10 +200,13 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         },
         .confirmationFailed = [&] { ++failures; },
         .recordLimitRefused = [&] { ++refusals; },
-        .reopen = [image, &delayed](std::weak_ptr<const IdleClose> idle) -> kj::Promise<std::optional<NodeImage>> {
+        .reopen = [image, &delayed, &copy](std::weak_ptr<const IdleClose> idle) -> kj::Promise<std::optional<NodeImage>> {
           auto receipt = idle.lock();
           KJ_REQUIRE(bool(receipt) && receipt->image == image.image);
-          if (delayed) return kj::NEVER_DONE;
+          if (delayed) return kj::mv(copy.promise).then([idle] {
+            KJ_REQUIRE(idle.expired());
+            return std::optional<NodeImage>{};
+          });
           auto next = image;
           next.writerBound = std::make_shared<bool>(false);
           next.delivered = std::make_shared<WalDelivery>();
@@ -417,6 +421,10 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       limit.fulfiller->fulfill();
       read(le(9, 1) + cmd + le(1, 1));
       KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));
+      auto pending = KJ_ASSERT_NONNULL(channel.pendingClose(r, 0));
+      KJ_REQUIRE(!pending.poll(wait), "new installation raced the cancelled copy");
+      copy.fulfiller->fulfill();
+      timer.timeoutAfter(kj::SECONDS, kj::mv(pending)).wait(wait);
       KJ_REQUIRE(channel.detachClosed(r));
       continue;
     }

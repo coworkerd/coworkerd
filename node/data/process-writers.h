@@ -49,6 +49,7 @@ public:
     std::function<void(WriteCheck)> skippedGrant;
     // The selected parent, never the child, supplies the durable identity.
     std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
+    std::function<void()> retireSockets;
     std::function<void()> beginMaintenance;
     std::function<kj::Promise<void>(std::string)> deleteFacet;
     std::function<kj::Promise<FinishClear>()> beginClear;
