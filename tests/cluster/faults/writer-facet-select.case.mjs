@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import { eventually, json, request } from '../cluster.mjs';
+import lookup from './owner-lookup.case.mjs';
+import { coldFacetWorker } from './ox-facets.mjs';
+import { active, place, stop } from './takeover-live.mjs';
+
+const values = ['root', 'left', 'right'];
+
+async function run(cluster, barriers) {
+  assert.equal(cluster.nodes.length, 1);
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('facetwait');
+  const change = await cluster.deploy(tenant, 'probe', coldFacetWorker, { wrangler: {
+    durable_objects: { bindings: [{ name: 'NOTES', class_name: 'Note' }] },
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Note'] }],
+  } });
+  await cluster.waitForChange(tenant.path, change);
+  const { namespaceId, shards } = await cluster.api(tenant.path + '/workers/probe/namespaces/Note',
+    { token: tenant.token });
+  const store = (...args) => cluster.compose(['exec', '-T', 'takeover-store', 'node', '/takeover-store.mjs', ...args]);
+  const call = (name, action) => request(cluster.urls[node], '/' + tenant.name + '/probe/' + name + '/' + action,
+    { method: 'POST', timeout: 20000 });
+  const read = async (name, action) => json(await call(name, action), 200, name + '/' + action).values;
+  async function durable() {
+    const { processes } = await cluster.state(node);
+    const entries = processes.entries.filter(p => p.processClass === 'durable');
+    assert.equal(entries.length, 1);
+    const [{ generation, pid, state }] = entries;
+    assert.equal(state, 'ready');
+    return { generation, pid };
+  }
+  await active(cluster, node, [node]);
+  for (const name of ['background', 'installed', 'delete', 'clear']) {
+    assert.deepEqual(await read(name, 'seed'), values);
+  }
+  // Cold SQLite slots on the same disk and bucket. Open the root and a
+  // neighbor before stalling the first numbered database.
+  await cluster.compose(['stop', '--timeout', '45', node], { timeout: 65000 });
+  await cluster.compose(['start', node]);
+  await cluster.refreshUrl(node);
+  await active(cluster, node, [node]);
+
+  async function cold(name, action = 'read') {
+    const { object } = place({ namespaceId, shards }, name, [node]);
+    const prefix = 'do/' + namespaceId + '/objects/' + object + '/00000001/';
+    await eventually('warm root', async () => assert.equal(await read(name, 'root'), 'root'));
+    assert.equal(await read('neighbor', 'root'), null);
+    const before = await durable();
+    await store('arm', prefix, 'hold-list');
+    let released = false, gate;
+    try {
+      const start = performance.now();
+      const caught = name === 'installed';
+      const first = call(name, caught ? 'catch' : 'read');
+      const held = await eventually('facet listing', async () => {
+        const trace = JSON.parse(await store('trace'));
+        assert.ok(!trace.overflow);
+        const event = trace.events.find(e => e.node === node && e.key === prefix && e.held);
+        assert.ok(event);
+        return event;
+      }, { timeout: 4500 });
+      const probe = performance.now();
+      const other = read('neighbor', 'root').then(value => {
+        assert.equal(value, null);
+        return performance.now() - probe;
+      });
+      const error = await first;
+      const elapsed = performance.now() - start;
+      const blocked = await other;
+      console.log(name, 'refusal ms', Math.round(elapsed), 'neighbor ms', Math.round(blocked));
+      let opened;
+      if (caught) {
+        const first = json(error, 200, 'Worker caught the refusal');
+        assert.match(first.values[0], /STORAGE_UNAVAILABLE/);
+        assert.equal(first.values[1], 'root', 'the running Worker could not finish');
+        opened = first.opened;
+      } else {
+        assert.equal(error.status, 503, error.text);
+        assert.equal(JSON.parse(error.text).code, 'RESULT_UNCERTAIN');
+        assert.match(error.text, /STORAGE_UNAVAILABLE/);
+      }
+      assert.ok(elapsed >= 2900 && elapsed < 4500, 'expected the default 3 s SELECT limit');
+      assert.ok(blocked < 3500, 'another object waited for the cold facet');
+      assert.deepEqual(await durable(), before);
+      if (name === 'background') {
+        gate = await stop(barriers, node, 'opening', prefix, held);
+      } else {
+        let answered = false;
+        // Keep the caller outside the durable process until the same open
+        // installs. A retry that sees the failed startup again must fail here.
+        const next = call(name, action).then(
+          result => ({ result }), error => ({ error })).finally(() => { answered = true; });
+        await delay(250);
+        assert.equal(answered, false, 'another request entered the process during the open');
+        assert.equal(await read('neighbor', 'root'), null);
+        await store('arm', prefix, 'release-list');
+        released = true;
+        const response = await next;
+        if (response.error) throw response.error;
+        const joined = json(response.result, 200, name + '/' + action);
+        if (caught) assert.notEqual(joined.opened, opened, 'failed initialization was cached');
+        const value = joined.values;
+        assert.deepEqual(await durable(), before);
+        if (name !== 'installed') return value;
+        assert.deepEqual(value, values);
+        gate = await stop(barriers, node, 'installed', prefix, before);
+      }
+    } finally {
+      try {
+        if (!released) await store('arm', prefix, 'release-list');
+      } finally {
+        if (gate) await gate.restore();
+      }
+    }
+    await active(cluster, node, [node]);
+    await eventually('restart after ' + name, async () => assert.deepEqual(await read(name, 'read'), values));
+  }
+
+  await cold('background');
+  await cold('installed');
+  assert.equal(await cold('delete', 'delete'), 'deleted');
+  assert.deepEqual(await read('delete', 'read'), ['root', null, 'right']);
+  assert.equal(await cold('clear', 'clear'), 'cleared');
+  assert.deepEqual(await read('clear', 'read'), [null, null, null]);
+}
+
+export default {
+  name: 'writer-facet-select',
+  options: {
+    ...lookup.options,
+    singleNode: true,
+    configureNode: node => ({ ...lookup.options.configureNode(node), durableObjects: { processes: 1, peers: 0 } }),
+  },
+  timeoutMs: 220000,
+  run,
+};
