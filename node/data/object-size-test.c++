@@ -780,7 +780,9 @@ void namespaceCredit(kj::WaitScope& wait) {
     unsigned calls = 0;
     bool failSettlement = true;
     auto release = [&] {
-      return releaseNamespaceSizes(growth, reader, reader.known, [&]() -> kj::Promise<void> {
+      return releaseNamespaceSizes(growth, reader, reader.known, [&](DeletionBasis basis) -> kj::Promise<void> {
+        expect(basis == (marked ? DeletionBasis::NAMESPACE : DeletionBasis::REGISTRATION_GONE),
+            "wrong terminal settlement proof");
         if (++calls == 1) co_await kj::mv(gate.promise);
         KJ_REQUIRE(!failSettlement, "lost namespace settlement");
       });

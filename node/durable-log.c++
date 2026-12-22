@@ -795,16 +795,20 @@ kj::Promise<data::DepartureInventory> DurableLog::departureInventory(data::Sessi
   });
 }
 
-kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::string id, data::DeletionBasis basis) {
+kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::string id, data::DeletionBasis basis,
+    std::shared_ptr<data::NodeUploadBudget> uploads) {
   KJ_REQUIRE(start.current() && start.local.nodeId == settings.nodeId && start.local.nodeEpoch == nodeEpoch &&
       registeredAt(nodeEpoch) && lease && enabled() && !stopped && logWorker, "inactive departure");
-  return logWorker->submit([start = std::move(start), lease = lease, stack = settings.stackDirectory,
-      id = std::move(id), basis] {
+  auto settled = co_await logWorker->submit([start, lease = lease, stack = settings.stackDirectory,
+      id = std::move(id), basis, live = bool(uploads)] {
     KJ_REQUIRE(start.current() && lease->judge(start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "expired namespace reclamation");
-    data::OwnerInventory::reclaimNamespace(stack, id, basis);
-    return true;
-  }).ignoreResult();
+    std::vector<data::OwnerEvidence> receipts;
+    data::OwnerInventory::reclaimNamespace(stack, id, basis, live ? &receipts : nullptr);
+    return receipts;
+  });
+  KJ_REQUIRE(start.current() && holdsDataEpoch(start.local.nodeEpoch), "expired namespace settlement");
+  if (uploads) for (auto& row: settled) uploads->reclaimed(row);
 }
 
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
@@ -928,18 +932,29 @@ uint64_t DurableLog::tenantBytes(const std::string& tenant) const {
 }
 
 kj::Promise<void> DurableLog::usageLoop() {
+  auto interval = std::max<uint32_t>(settings.config.usagePublishMs, 1000) * kj::MILLISECONDS;
+  auto next = timer.now();
+  bool afterRelease = false;
   for (;;) {
+    bool periodic = timer.now() >= next;
+    // Arm before taking the snapshot. A release during a PUT or peer GET
+    // must wake the same publisher without racing the older snapshot.
+    auto wake = kj::newPromiseAndFulfiller<void>();
+    usageWake = kj::mv(wake.fulfiller);
     try {
-      co_await publishUsage();
+      co_await publishUsage(afterRelease);
       co_await readUsage();
     } catch (const kj::Exception& error) {
       log("usage-failed", "\"error\":" + quote(std::string(error.getDescription().cStr())));
     }
-    co_await timer.afterDelay(std::max<uint32_t>(settings.config.usagePublishMs, 1000) * kj::MILLISECONDS);
+    // An extra publication must not postpone the scheduled peer read.
+    if (periodic) next = timer.now() + interval;
+    afterRelease = co_await kj::mv(wake.promise).then([] { return true; })
+        .exclusiveJoin(timer.atTime(next).then([] { return false; }));
   }
 }
 
-kj::Promise<void> DurableLog::publishUsage() {
+kj::Promise<void> DurableLog::publishUsage(bool afterRelease) {
   if (!enabled()) co_return;
   eventLoopTrace::Span build(eventLoopTrace::USAGE_BUILD);
   std::map<std::string, uint64_t> mine;
@@ -958,6 +973,7 @@ kj::Promise<void> DurableLog::publishUsage() {
   try {
     co_await store->put(nodeDurableUsageKey(settings.nodeId), out.str());
     ++usagePublishes;
+    if (afterRelease) ++releasePublishes;
     lastUsagePublishMs = monotonicTimeMs();
     publishedBytes[settings.nodeId] = std::move(mine);
   } catch (const kj::Exception& error) {
@@ -1064,6 +1080,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << "},\"recovery\":{\"recordLimitRefusals\":" << recordLimitRefusals
       << ",\"objectFailures\":" << objectFailures << "},\"alarms\":" << alarms
       << ",\"storage\":{\"quotaRefusals\":" << quotaRefusals << ",\"publishes\":" << usagePublishes
+      << ",\"releasePublishes\":" << releasePublishes
       << ",\"publishFailures\":" << usagePublishFailures << ",\"reads\":" << usageReads
       << ",\"tenants\":[";
   bool first = true;

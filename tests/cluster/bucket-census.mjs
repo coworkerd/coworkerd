@@ -78,17 +78,29 @@ export function bucketCensus(patterns = ['bucket-format', 'cluster-state', 'dura
       }
       // Check this project's own writes. A file from another test cannot
       // satisfy its compaction requirement or penalize unrelated shards.
-      for (const [name, kind] of [['publication-merges', 'log1'], ['publication-snapshots', 'snapshot']]) {
+      for (const [name, kind] of [
+        ['publication-merges', 'log1'], ['publication-snapshots', 'snapshot'], ['publication-short-bursts', 'snapshot'],
+      ]) {
         if (cases.includes(name) && ![...keys.keys()].some(key => key.startsWith('do/') &&
             key.split('/').at(-1).startsWith(kind + '-'))) errors.push(name + ' wrote no ' + kind);
       }
+      // The relay records successful writes even for keys removed before
+      // the final listing. Other projects cannot supply a missing kind.
+      const lifetimes = cases.filter(name => name.startsWith('lifetime-')).map(name =>
+        [name, new Set(patterns.filter(pattern => pattern.startsWith('do/')))]);
       let removed = 0;
       const retained = new Set(final);
       for (const [key, names] of keys) {
         if (!retained.has(key)) ++removed;
         const match = rules.find(([, matches]) => matches(key));
-        if (match) missing.delete(match[0]);
+        if (match) {
+          missing.delete(match[0]);
+          for (const [name, kinds] of lifetimes) if (names.includes(name)) kinds.delete(match[0]);
+        }
         else errors.push(`undocumented key ${JSON.stringify(key)} written by ${names.join(', ')}`);
+      }
+      for (const [name, kinds] of lifetimes) {
+        for (const kind of kinds) errors.push(name + ' wrote no ' + kind);
       }
       console.log(`Bucket census: ${keys.size} distinct writes, ${removed} removed, ${final.length} final`);
     },

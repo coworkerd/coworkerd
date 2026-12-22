@@ -369,6 +369,9 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   std::unique_ptr<data::LocalPartner> localPartner;
   std::shared_ptr<data::WriterHost> writers;
   data::WriterHost& writerHost();
+  void namespaceDeleted(std::string id);
+  kj::Promise<void> releaseDeleted(std::string id);
+  std::set<std::string> releasing;
   ObjectReservation reserveWriter(const DurableLog::ObjectIdentity&, const std::string&, uint64_t, std::string);
   data::LocalPartner& partner();
   kj::Promise<void> checkPartner(data::PartnerAuthority);

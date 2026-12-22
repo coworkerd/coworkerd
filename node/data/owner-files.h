@@ -72,7 +72,9 @@ struct OwnerInventory {
   static OwnerInventory load(const std::filesystem::path& stack, const LoadRanges& ranges = {});
   // Read the current suffix without restoring charges or trimming files.
   static OwnerInventory departing(const std::filesystem::path& stack);
-  static void reclaimNamespace(const std::filesystem::path& stack, const std::string& id, DeletionBasis);
+  // A live account needs receipts even on retry. Departure takes no credit.
+  static void reclaimNamespace(const std::filesystem::path& stack, const std::string& id,
+      DeletionBasis, std::vector<OwnerEvidence>* receipts = nullptr);
   void restore(NodeUploadBudget&) const;
 };
 

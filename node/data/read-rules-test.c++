@@ -952,7 +952,7 @@ void interruptedCleanup() {
       "interrupted even-log deletion blocked takeover");
   check(one.peakBufferedRecords == MAX_PLANNING_RECORDS && two.peakBufferedRecords == 1 &&
       two.peakWorkingRecords == 3, "covered logs retained in log pass");
-  std::cout << "65536 odd logs plus snapshot, peak " << one.peakWorkingRecords
+  std::cout << MAX_PLANNING_RECORDS << " odd logs plus snapshot, peak " << one.peakWorkingRecords
             << " records in one pass, " << two.peakWorkingRecords << " in two passes, " << peak << " in coverage\n";
 
   auto exact = newPlanner(), uncertain = newPlanner();
@@ -1140,7 +1140,8 @@ void compactSelection() {
   add(*tooMany, cut(1, t2));
   check(std::get<ReadFailure>(tooMany->finish()).reason == ReadFailure::LIMIT,
       "unbounded snapshot exclusions");
-  std::cout << "65536 small logs under one merge, peak 7 records, 65537 consecutive snapshots, peak 2 or 3\n";
+  std::cout << n << " small logs under one merge, peak 7 records, " << n + 1
+            << " consecutive snapshots, peak 2 or 3\n";
 }
 
 // The caller owns this capture. The planner borrows one relative name
@@ -1183,16 +1184,16 @@ void repeatedPlanning() {
   capture.push_back(merge(1, end));
   for (bool split : {false, true}) {
     auto plan = std::get<ReadPlan>(resolve(split));
-    check(plan.logs == std::vector{merge(1, 98304)} && plan.through == 98304 &&
+    check(plan.logs == std::vector{merge(1, end)} && plan.through == end &&
         plan.peakBufferedRecords == n && plan.peakWorkingRecords <= 3 * n + 1,
         "irregular history failed to select the covering merge");
-    if (split) std::cout << "65536 irregular logs under one merge, peak " << plan.peakWorkingRecords << " records\n";
+    if (split) std::cout << n << " irregular logs under one merge, peak " << plan.peakWorkingRecords << " records\n";
   }
   capture.push_back(image(end));
   capture.push_back(image(end, t2));
   for (bool split : {false, true}) {
     auto tied = std::get<ReadPlan>(resolve(split));
-    check(tied.snapshot == image(98304, t2) && tied.logs.empty() && tied.excluded.empty(),
+    check(tied.snapshot == image(end, t2) && tied.logs.empty() && tied.excluded.empty(),
         "snapshot tie depended on the planning mode");
   }
   capture.resize(n + 1);
@@ -1210,37 +1211,38 @@ void repeatedPlanning() {
   check(gap.reason == ReadFailure::GAP && gap.through == end && gap.file == capture.back(),
       "missing gap in repeated planning");
 
-  auto first = cut(1, t1), second = cut(131067, t2, t1);
+  constexpr uint64_t lastOld = 2 * (n - 2);
+  auto first = cut(1, t1), second = cut(lastOld - 1, t2, t1);
   capture = {first, second};
   for (uint64_t i = 1; i <= n - 2; ++i) capture.push_back(image(2 * i));
-  capture.push_back(image(131069, t2));
+  capture.push_back(image(lastOld + 1, t2));
   for (bool split : {false, true}) {
     auto plan = std::get<ReadPlan>(resolve(split));
     check(plan.cutChain == std::vector{second, first} && plan.snapshot == capture.back() &&
-        plan.excluded.size() == 1 && plan.excluded[0].file == image(131068) &&
+        plan.excluded.size() == 1 && plan.excluded[0].file == image(lastOld) &&
         plan.excluded[0].boundary == second && plan.peakBufferedRecords == n,
         "delayed snapshot lost its exact exclusion");
     std::reverse(capture.begin(), capture.end());
     auto reversed = std::get<ReadPlan>(resolve(split));
-    check(reversed.excluded.size() == 1 && reversed.excluded[0].file == image(131068) &&
+    check(reversed.excluded.size() == 1 && reversed.excluded[0].file == image(lastOld) &&
         reversed.snapshot == plan.snapshot, "snapshot order decided the exclusions");
     std::reverse(capture.begin(), capture.end());
   }
   // The first boundary scan fills again after collapsing the T1
   // snapshots. T2's line, cut and image are live when that summary fails.
-  for (uint64_t i = 1; i <= n - 4; ++i) capture.push_back(image(131069 + i * 2, t2));
+  for (uint64_t i = 1; i <= n - 4; ++i) capture.push_back(image(lastOld + 1 + i * 2, t2));
   auto retried = std::get<ReadPlan>(resolve(true));
   check(retried.snapshot == capture.back() && retried.excluded.size() == 1 &&
-      retried.excluded[0].file == image(131068) && retried.peakWorkingRecords == n + 3,
+      retried.excluded[0].file == image(lastOld) && retried.peakWorkingRecords == n + 3,
       "discarded the peak of the failed boundary pass");
   std::cout << "failed boundary pass peak " << retried.peakWorkingRecords << " records\n";
   capture.resize(n + 1);
-  capture.push_back(small(131067, 131068));
-  capture.push_back(small(131070, 131070, t2));
+  capture.push_back(small(lastOld - 1, lastOld));
+  capture.push_back(small(lastOld + 2, lastOld + 2, t2));
   auto tail = std::get<ReadPlan>(resolve(true));
-  check(tail.excluded.size() == 2 && tail.excluded.back().file == small(131067, 131068) &&
+  check(tail.excluded.size() == 2 && tail.excluded.back().file == small(lastOld - 1, lastOld) &&
       tail.logs == std::vector{capture.back()}, "excluded log selected on repeat");
-  capture.push_back(cut(131066, t2, t1));
+  capture.push_back(cut(lastOld - 2, t2, t1));
   for (bool split : {false, true}) {
     check(std::get<ReadFailure>(resolve(split)).reason == ReadFailure::DUPLICATE_CUT,
         "late duplicate hidden in repeated boundaries");
@@ -1263,7 +1265,8 @@ void repeatedPlanning() {
         takeover.cutChain.size() == n / 2 + 1, "paired cuts and snapshots exhausted the planner");
     for (size_t i = 0; i < takeover.cutChain.size(); ++i)
       check(takeover.cutChain[i].term == Term{n / 2 + 1 - i}, "lost cut in takeover chain");
-    if (split) std::cout << "32769 cuts and 32768 snapshots, peak " << takeover.peakWorkingRecords << " records\n";
+    if (split) std::cout << n / 2 + 1 << " cuts and " << n / 2 << " snapshots, peak "
+                          << takeover.peakWorkingRecords << " records\n";
     std::reverse(capture.begin(), capture.end());
   }
 
@@ -1280,7 +1283,7 @@ void repeatedPlanning() {
   // the winning snapshot and the outgoing line alongside all n terms.
   check(transfer.snapshot == capture.back() && transfer.peakWorkingRecords == n + 3,
       "unmeasured line during window transfer");
-  std::cout << "65537 snapshot terms, two boundary/name pairs, peak " << transfer.peakWorkingRecords
+  std::cout << n + 1 << " snapshot terms, two boundary/name pairs, peak " << transfer.peakWorkingRecords
             << " records during transfer\n";
   capture.push_back(image(3));
   capture.push_back(small(1, n + 2));
@@ -1366,7 +1369,7 @@ void manySnapshotTerms() {
           "wrong singleton witness across snapshot terms");
       check(state.cursor->peakWorkingRecords == 2 * n + 1 + state.cutChain.size(),
           "unbounded or unmeasured snapshot terms");
-      if (cutPresent && !descending) std::cout << "65537 snapshot terms, " << passes <<
+      if (cutPresent && !descending) std::cout << n + 1 << " snapshot terms, " << passes <<
           " passes, peak " << state.cursor->peakWorkingRecords << " records\n";
     }
   }
@@ -1458,7 +1461,7 @@ void repeatedEvidence() {
   refused = false;
   try { coveredFiles(atom, t3, refresh); } catch (const std::invalid_argument&) { refused = true; }
   check(refused, "changed period used a previously reduced proof");
-  std::cout << "65537 snapshots over one position, two passes, one physical witness\n";
+  std::cout << n + 1 << " snapshots over one position, two passes, one physical witness\n";
 }
 
 void slicedCoverage() {
