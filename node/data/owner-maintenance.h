@@ -100,7 +100,10 @@ private:
     // Charge the attempt even if a listing fails. Ordinary upload ticks
     // must not become full cleanup retries until the next idle interval.
     if (cleanup) cleaned = started;
-    if (!cleanup && !writer.due(state.databaseBytes, state.released, state.lastWriteMs)) co_return;
+    if (!cleanup && !writer.due(state.databaseBytes, state.released, state.lastWriteMs)) {
+      if (!smallOnly) co_await source.reconcileAlarms();
+      co_return;
+    }
     KJ_REQUIRE(co_await source.current(), "superseded owner before maintenance");
     if (stopped || !source.ready()) co_return;
     state = source.publication();
@@ -111,6 +114,7 @@ private:
       co_await writer.tick(state.databaseBytes, state.released, state.lastWriteMs, trigger);
     }
     co_await source.saveCoverage();
+    if (!smallOnly && !stopped) co_await source.reconcileAlarms();
     if (!cleanup || stopped || !source.ready()) co_return;
 
     // Revisit aged replacements and late partner objects even on an

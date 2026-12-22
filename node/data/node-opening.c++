@@ -81,31 +81,6 @@ struct JoinedOpen {
   kj::ForkedPromise<OpenedDatabase> work;
 };
 
-// Locator publication and hint scans only consult shard authority.
-// Neither can authorize a SQL read or fire an alarm.
-struct HintAuthority final: AlarmSource {
-  const TermRecord& proposal;
-  std::shared_ptr<NamespaceRevocations> registry;
-  std::function<bool()> current;
-  std::function<void()> displaced;
-
-  HintAuthority(const TermRecord& proposal, std::shared_ptr<NamespaceRevocations> registry,
-      std::function<bool()> current, std::function<void()> displaced)
-      : proposal(proposal), registry(std::move(registry)),
-        current(std::move(current)), displaced(std::move(displaced)) {}
-
-  kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("hint access cannot read SQL"); }
-  bool cutAnswered(const Object&, Term) const override { return false; }
-  bool stillOwner(const Shard& shard, Term term) const override {
-    return shard == proposal.shard && term == Term{proposal.number} &&
-        !registry->isRevoked(shard, term) && current();
-  }
-  void noteAuthorityLost(const Shard& shard, Term term, bool deleted) override {
-    if (!deleted) registry->revokeTerm(shard, term);
-    if (displaced) displaced();
-  }
-  std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return registry; }
-};
 }  // namespace
 
 TermChecks NodeClaim::checks(NamespaceRevocations::Proof held) const {
@@ -1062,6 +1037,37 @@ kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
     node->alarms.adoptHint(ns, id, number, epoch, tenant, due);
   };
   while (current() && !(co_await scan.scan(authority, schedule))) {}
+}
+
+kj::Promise<void> NodeGrant::retireLocator(Term term, std::optional<AlarmLocator> old,
+    RecordRemoval recordOnly) {
+  if (term <= 1 || node->heldTerm(shard) != term) co_return;
+  auto held = node->openings.at({shard.namespaceId, shard.number});
+  auto current = [&] {
+    return live() && held->registration == record && held->term == term && held->winner.owner == local &&
+        node->heldTerm(shard) == term;
+  };
+  if (!current()) co_return;
+  auto store = terms({});
+  auto locators = makeLocatorStore(objects, current);
+  if (!old) {
+    old = termLocator(co_await store.record(shard, term - 1));
+    if (!current() || !co_await locators->locatorPresent(*old)) co_return;
+  }
+  if (!current() || old->shard != shard || old->shardEpoch >= term) co_return;
+
+  HintAuthority authority(held->winner, node->revocations, current, {});
+  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
+      state::formatOnlyBody(node->peers.bucket().format), current, record.shards);
+  auto winner = [&](Shard id, Term number) -> kj::Promise<std::optional<TermOwner>> {
+    auto tip = co_await store.tip(id);
+    if (tip.damaged || tip.end || tip.term != held->winner || number != term) co_return std::nullopt;
+    co_return TermOwner{local.nodeId, local.nodeEpoch};
+  };
+  auto open = [&](Shard, Term) { return currentOwner(held->winner); };
+  std::vector<AlarmLocator> previous{*old};
+  co_await retireObsoleteLocators(*locators, *hints, authority, shard, term, termLocator(held->winner),
+      open, winner, std::move(previous), std::move(recordOnly));
 }
 
 void NodeGrant::release(Term term) {

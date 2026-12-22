@@ -1,6 +1,7 @@
 #pragma once
 
 #include "node-opening.h"
+#include "confirmed-alarm.h"
 #include "writer-frames.h"
 #include "writer-admission.h"
 
@@ -40,6 +41,7 @@ public:
   using FinishClear = std::function<kj::Promise<void>(bool)>;
   struct Reports {
     std::function<void(uint64_t)> alarm;
+    std::shared_ptr<ConfirmedAlarm> observedAlarm;
     std::function<void(std::string_view)> reset;
     // Only after actual exit and the last captured command. A started
     // socket write has an unknown outcome even on a transport error.

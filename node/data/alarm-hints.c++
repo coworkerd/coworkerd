@@ -324,7 +324,7 @@ private:
 // Streams per-object pages in bounded O(1 page) memory rather than buffering
 // all deletions for an object across pages (§11).
 kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shard shard,
-    Object object, Term term, AlarmState state, uint32_t shardCount) {
+    Object object, Term term, AlarmState state, uint32_t shardCount, HintCleanup cleanup = {}) {
   validateShard(shard);
   validateReadTerm(term);
   validateObjectOnShard(shard, object, shardCount);
@@ -381,6 +381,8 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
       // Step 1: Ensure the exact hint at (term, state.commit, dueUnixMs) exists
       // in the bucket BEFORE deleting any obsolete hint on this page or later pages.
       if (exactHint && !exactEnsured && !exactSeen) {
+        // Observation alone cannot establish a missing replacement.
+        if (cleanup.record) co_return true;
         if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
           co_return false;
         }
@@ -401,7 +403,9 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
           co_return false;
         }
         if (!source.cutAnswered(object, term)) co_return true;
-        if (!co_await store.latest(shard, term)) {
+        if (cleanup.latest) {
+          if (!co_await cleanup.latest()) co_return false;
+        } else if (!co_await store.latest(shard, term)) {
           if (const auto rev = store.sharedRevocations()) {
             rev->revokeTerm(shard, term);
           }
@@ -418,7 +422,8 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
           co_return false;
         }
         if (!source.cutAnswered(object, term)) co_return true;
-        co_await store.remove(candidate);
+        if (cleanup.record) cleanup.record(key(candidate));
+        else co_await store.remove(candidate);
       }
     }
 
@@ -427,7 +432,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
   }
 
   // If no obsolete hints existed to delete, still ensure exactHint if absent.
-  if (exactHint && !exactEnsured && !exactSeen) {
+  if (!cleanup.record && exactHint && !exactEnsured && !exactSeen) {
     if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
       co_return false;
     }
@@ -929,9 +934,9 @@ kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Te
 }
 
 kj::Promise<void> reconcileHints(HintStore& store, AlarmSource& source, Shard shard, Object object,
-    Term term, AlarmState state, uint32_t shardCount) {
+    Term term, AlarmState state, uint32_t shardCount, HintCleanup cleanup) {
   (void)co_await reconcileHintsImpl(store, source, std::move(shard), std::move(object), term,
-      state, shardCount);
+      state, shardCount, std::move(cleanup));
 }
 
 kj::Promise<std::optional<std::string>> resolveAlarmTenant(TenantResolver& resolver,
@@ -1089,7 +1094,7 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
     std::optional<AlarmLocator> confirmedReplacement,
     std::function<kj::Promise<bool>(Shard, Term)> confirmTermOpen,
     std::function<kj::Promise<std::optional<TermOwner>>(Shard, Term)> readTermOwner,
-    std::vector<AlarmLocator> previous) {
+    std::vector<AlarmLocator> previous, RecordRemoval record) {
   validateShard(shard);
   validateReadTerm(currentTerm);
   requireSharedRevocations(hintStore, source);
@@ -1142,7 +1147,8 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
     if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
       co_return;
     }
-    co_await locStore.removeLocator(locator);
+    if (record) record(key(locator));
+    else co_await locStore.removeLocator(locator);
   }
 }
 

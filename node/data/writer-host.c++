@@ -3,6 +3,7 @@
 #include "facet-registry-owner.h"
 #include "object-size-account.h"
 #include "node-grant.h"
+#include "locator-recovery.h"
 #include "shard-state.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
@@ -135,6 +136,7 @@ struct WriterHome {
   std::shared_ptr<DurableLog::SocketTransitions> sockets;
   // Database numbers are allocated parent before child.
   std::map<uint32_t, FacetRef> pendingFacets;
+  std::shared_ptr<ConfirmedAlarm> alarm;
 };
 
 struct WriterHost::Writer final: OwnerIO {
@@ -453,6 +455,37 @@ struct WriterHost::Writer final: OwnerIO {
         state::formatOnlyBody(opening->start.expected.format), [this] { return leased(); }, opening->space.shards);
     co_await store->createOnce(std::move(hint));
   }
+  kj::Promise<void> reconcile(uint64_t uploaded) {
+    auto alarm = home->alarm;
+    if (!alarm) co_return;
+    auto observed = alarm->candidate(uploaded);
+    if (!observed) co_return;
+    auto& first = *opening;
+    auto current = [&] {
+      auto state = alarm->candidate(uploaded);
+      return state && state->dueUnixMs == observed->dueUnixMs && accepting() && stream->accepting() &&
+          stream->sizes().current().through == uploaded && !stream->sizes().writesPending();
+    };
+    if (!current()) co_return;
+    HintAuthority authority(first.winner, first.revocations, current, {});
+    authority.cut = [&](const Object& object, Term term) {
+      return object == first.db().object && cuts->cutAnswered(first.db(), term);
+    };
+    auto hints = first.revocations->makeHintStore(objects(), first.space.namespaceId,
+        state::formatOnlyBody(first.start.expected.format), current, first.space.shards);
+    HintCleanup cleanup;
+    cleanup.latest = [&]() -> kj::Promise<bool> {
+      KJ_REQUIRE(co_await latest(first.term()), "lost owner during hint reconciliation");
+      co_return true;
+    };
+    cleanup.record = [&](const std::string& name) {
+      host.log.log("alarm-would-remove", "\"key\":" + json::quote(name) +
+          ",\"through\":" + std::to_string(uploaded) + ",\"term\":" + std::to_string(first.term()));
+    };
+    co_await reconcileHints(*hints, authority, first.winner.shard, first.db().object,
+        first.term(), *observed, first.space.shards, std::move(cleanup));
+    if (current()) alarm->reconciled();
+  }
   // Eviction carries the current byte charge into the next opening.
   // The recoverable maximum can still include a larger pre-clear image.
   void checkCharge() const {
@@ -525,6 +558,7 @@ struct WriterHost::Writer final: OwnerIO {
           std::to_string(item.pageDateUnixMs - item.initiatedUnixMs));
     };
     hooks.latest = [this](Term term) { return latest(term, true); };
+    hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
     auto& base = first.image->recovered.database;
     if (base.pageCount) preimage = first.image->reader();
@@ -662,6 +696,8 @@ kj::Promise<void> WriterHost::install(Opening input) {
   auto& object = input->db().object;
   DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
       target.dataEpoch, input->winner.number, input->winner.shard.number};
+  if (!input->db().number && !writer.home->alarm)
+    writer.home->alarm = std::make_shared<ConfirmedAlarm>();
   child.connection->registerWriter(input->route(), writer.binding(), *writer.writes,
       writer.stream->sizes(), *writer.sizes, writer.stream->owner(), [&writer] { writer.quota(); },
       kj::mv(writer.handshake.fulfiller), {
@@ -669,6 +705,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
           if (log.alarmReportedHook) log.alarmReportedHook(source, at);
           if (log.objectLocalHook) log.objectLocalHook(source, true);
         },
+        .observedAlarm = writer.home->alarm,
         .reset = [this, source](std::string_view code) {
           if (log.actorResetHook) log.actorResetHook(source, code);
         },

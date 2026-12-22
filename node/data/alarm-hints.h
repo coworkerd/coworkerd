@@ -269,13 +269,21 @@ kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore&, AlarmSource&,
 kj::Promise<void> wakeDue(HintStore&, AlarmSource&, Shard, Term, uint64_t nowUnixMs,
     uint32_t shardCount);
 
+// A record-only pass stops at each exact removal. LOG delegates the
+// bucket check to CONTROL, which owns namespace deletion observations.
+using RecordRemoval = std::function<void(const std::string&)>;
+struct HintCleanup {
+  std::function<kj::Promise<bool>()> latest;
+  RecordRemoval record;
+};
+
 // Only after the cut for database zero is answered, and only when no local
 // commits wait for upload beyond `state.commit` (`!state.unuploadedLocalCommits`).
 // Streams one page at a time, retaining token digests. Ensures the exact hint if set,
 // confirms latest in the bucket (revoking authority via `noteAuthorityLost` if
 // false), then deletes only OTHER hints at or below that position.
 kj::Promise<void> reconcileHints(HintStore&, AlarmSource&, Shard, Object, Term, AlarmState,
-    uint32_t shardCount);
+    uint32_t shardCount, HintCleanup cleanup = {});
 
 // Cold tenant lookup via namespace registration (docs/bucket-format.md §§7.2, 9).
 struct ResolvedNamespace {
@@ -360,6 +368,6 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
     std::optional<AlarmLocator> confirmedReplacement,
     std::function<kj::Promise<bool>(Shard, Term)> confirmTermOpen,
     std::function<kj::Promise<std::optional<TermOwner>>(Shard, Term)> readTermOwner,
-    std::vector<AlarmLocator> previous);
+    std::vector<AlarmLocator> previous, RecordRemoval record = {});
 
 }  // namespace coworkerd::data

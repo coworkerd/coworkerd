@@ -461,16 +461,31 @@ private:
         inputs.observeListing, view.instance, control.retirements);
   }
 
+  data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {
+    return [this, shard, epoch](const std::string& name) {
+      service.log("alarm-would-remove", shard.namespaceId, shard.number,
+          "\"key\":" + json::quote(name) + ",\"term\":" + std::to_string(epoch));
+    };
+  }
+
   kj::Promise<void> scanHints(data::Shard shard, uint64_t epoch) {
     auto grant = co_await service.dataGrant(shard);
     if (current({shard.namespaceId, shard.number}) == epoch)
       co_await grant->scanAlarmHints(epoch);
+    // Include partner changes within one live membership epoch, which
+    // the lost-owner sweep deliberately skips.
+    if (epoch > 1 && current({shard.namespaceId, shard.number}) == epoch)
+      co_await grant->retireLocator(epoch, {}, recordLocator(shard, epoch));
   }
 
   kj::Promise<void> follow(data::AlarmLocator clue, data::Member self, data::LocatorStore& locators) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
     auto grant = co_await service.dataGrant(clue.shard);
+    if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
+      co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));
+      co_return;
+    }
     data::TermChecks checks;
     checks.live = [&] { return service.ownEpoch() == self.nodeEpoch; };
     auto terms = grant->terms(std::move(checks));
@@ -515,6 +530,7 @@ private:
     auto live = [&] { return !original.expired() && service.eligible() && service.ownEpoch() == self.nodeEpoch; };
     auto locators = data::makeLocatorStore(*service.store, live);
     std::set<Key> seen;
+    size_t read = 0;
     std::deque<data::AlarmLocator> queue;
     uint32_t active = 0;
     auto drain = [&]() -> kj::Promise<void> {
@@ -538,11 +554,16 @@ private:
           it->second.epoch != std::to_string(epoch));
     }, [&](data::AlarmLocator clue) {
       Key key{clue.shard.namespaceId, clue.shard.number};
-      if (current(key) || !seen.insert(key).second) return;
+      ++read;
+      // A takeover is per shard. Each obsolete clue has its own name,
+      // including late PUTs after the predecessor check on OPEN.
+      auto held = current(key);
+      if (held ? clue.shardEpoch >= held : !seen.insert(key).second) return;
       queue.push_back(std::move(clue));
       if (active < concurrency) jobs.add(drain());
     });
     if (!jobs.isEmpty()) co_await jobs.onEmpty();
+    if (live()) service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read));
     if (!live() || !std::exchange(scanShards, false)) co_return;
     KJ_ON_SCOPE_FAILURE(scanShards = true);
     co_await data::visitShardGroups(*service.store, live, [&](std::vector<data::Shard> page) -> kj::Promise<void> {
