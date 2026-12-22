@@ -6,7 +6,7 @@ import { requestShape } from './s3-request.mjs';
 const credential = JSON.parse(await readFile('/var/lib/coworkerd-secrets/deploy.json', 'utf8'));
 const [action, prefix, host] = process.argv.slice(2);
 
-async function send(key, query = {}, body = '') {
+async function send(key, query = {}, body = '', acceptMissing = false) {
   const method = body ? 'PUT' : 'GET';
   const shape = requestShape(host, method, key, { credential, body, query });
   return new Promise((resolve, reject) => {
@@ -15,8 +15,10 @@ async function send(key, query = {}, body = '') {
       res.on('data', chunk => chunks.push(chunk));
       res.on('error', reject);
       res.on('end', () => {
-        if (res.statusCode !== 200) reject(new Error(`${action} fixture: HTTP ${res.statusCode}`));
-        else resolve(Buffer.concat(chunks).toString());
+        const text = Buffer.concat(chunks).toString();
+        if (acceptMissing && [200, 404].includes(res.statusCode)) resolve({ status: res.statusCode, body: text });
+        else if (res.statusCode === 200) resolve(text);
+        else reject(new Error(`${action} fixture: HTTP ${res.statusCode}`));
       });
     });
     req.on('error', reject);
@@ -30,6 +32,9 @@ if (action === 'seed') {
   await send(key, {}, JSON.stringify({ nodeId: 'legacy-generation', epoch: 1, address: 'legacy-generation:8934',
     instance: 'generation-fixture', state: 'active', startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now() }));
   console.log(JSON.stringify({ key }));
+} else if (action === 'get') {
+  assert.ok(prefix);
+  console.log(JSON.stringify(await send(prefix, {}, '', true)));
 } else {
   assert.ok(action === 'list' || action === 'chains');
   const keys = [], records = {};
