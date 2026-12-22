@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -719,6 +720,23 @@ struct Uploader::State {
   bool canAppend(size_t limit = UPLOAD_PRESSURE_RECORDS) const {
     return records(plan) < limit && postDeleteRecords < limit;
   }
+  // One warning for an inherited backlog, then at the next powers of two.
+  static constexpr uint64_t FIRST_WARNING = 513;
+  uint64_t smallLogs = 0, nextWarning = FIRST_WARNING;
+  struct Decision {
+    const char* action;
+    const char* reason;
+  } last = {"open", "inherited"};
+  void install(ReadPlan selected) {
+    plan = std::move(selected);
+    // Only the selected suffix after the last merge is part of the
+    // backlog. Keep node state reads constant time per open database.
+    const auto& logs = plan.logs;
+    smallLogs = std::find_if(logs.rbegin(), logs.rend(), [](const File& file) {
+      return file.kind != File::SMALL_LOG;
+    }) - logs.rbegin();
+    if (smallLogs < FIRST_WARNING) nextWarning = FIRST_WARNING;
+  }
   UploadAction firstAction(const UploadState& st, bool compactOnly) const {
     // At capacity, shrink the published prefix before admitting more logs.
     return !compactOnly && canAppend() ? nextUpload(policy, st) : nextCompaction(policy, st, compactOnly);
@@ -778,7 +796,7 @@ struct Uploader::State {
       if (it == owner.files.end()) co_return;
       it->second.removed = true;
       owner.replan = true;
-      if (proposed && proposed->through == owner.plan.through) owner.plan = std::move(*proposed);
+      if (proposed && proposed->through == owner.plan.through) owner.install(std::move(*proposed));
       if (file.file.kind == File::SMALL_LOG) owner.source.evictLog(file);
     }
     kj::Promise<ObjectListingPage> list(Database db, std::string token) override {
@@ -940,7 +958,7 @@ struct Uploader::State {
       for (auto& log : next.logs) confirm(log);
       if (pendingSmall && pendingSmall->file.file.end <= through) pendingSmall.reset();
     }
-    plan = std::move(next);
+    install(std::move(next));
     if (reason != Selection::PUBLICATION) postDeleteRecords = 0;
     return std::nullopt;
   }
@@ -1604,14 +1622,17 @@ struct Uploader::State {
   }
 
   kj::Promise<void> sweepOpening() {
+    last = {"sweep", "in-progress"};
     auto permit = std::make_shared<StagingPermit>(source.stagingTenant(), space, source.disposeScratch());
     if (!*permit) {
+      last.reason = "staging-slot-denied";
       openingSweep = true;
       co_return;
     }
     compacting = true;
     KJ_DEFER(compacting = false);
     co_await sweep(permit);
+    last.reason = openingSweep ? "moving-gap" : "completed";
   }
 
   kj::Promise<bool> snapshot(File& target, std::shared_ptr<Staged> output,
@@ -1708,7 +1729,7 @@ Uploader::~Uploader() = default;
 
 void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& plan) {
   auto& s = *state;
-  s.plan = plan;
+  s.install(plan);
   s.postDeleteRecords = 0;
   s.replan = false;
   s.openingSweep = true;
@@ -1719,6 +1740,16 @@ void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& pla
   for (const auto& log : plan.logs) {
     KJ_REQUIRE(s.files.contains(fileName(log)), "missing selected log metadata");
   }
+  checkSmallLogs();
+}
+
+uint64_t Uploader::smallLogs() const { return state->smallLogs; }
+
+void Uploader::checkSmallLogs() {
+  auto& s = *state;
+  if (s.smallLogs < s.nextWarning) return;
+  s.nextWarning = std::bit_ceil(s.smallLogs + 1);
+  s.source.warnSmallLogs({s.smallLogs, s.last.action, s.last.reason});
 }
 
 bool Uploader::active(const MultipartCandidate& candidate) const {
@@ -1787,7 +1818,9 @@ kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs, Retai
       "wrong database, term or upload kind");
   if (file.file.kind == File::SMALL_LOG) {
     KJ_REQUIRE(inputs.empty(), "unexpected small log inputs");
+    s.last = {"small-log", "explicit-upload"};
     co_await s.startSmall(std::move(file), retained ? &retained : nullptr, false);
+    checkSmallLogs();
     co_return;
   }
   key(file);
@@ -1798,7 +1831,11 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
     FileKey file, std::vector<File> inputs, SnapshotEnd mode, bool compactOnly) {
   checkWrite();
   KJ_REQUIRE(!compacting, "compaction already running");
-  if (compactOnly && !source.canCompactWithoutReplay(file.file, inputs)) co_return Compaction::DEFERRED;
+  last = {file.file.kind == File::MERGED_LOG ? "merge" : "snapshot", "in-progress"};
+  if (compactOnly && !source.canCompactWithoutReplay(file.file, inputs)) {
+    last.reason = "needs-replay";
+    co_return Compaction::DEFERRED;
+  }
   compacting = true;
   KJ_DEFER(compacting = false);
   if (file.file.kind == File::MERGED_LOG) {
@@ -1815,6 +1852,7 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
   auto permit = std::make_shared<StagingPermit>(source.stagingTenant(), space, source.disposeScratch());
   if (!*permit) {
     requireCapacity(mode == SnapshotEnd::AT_LEAST, "no compaction staging slot");
+    last.reason = "staging-slot-denied";
     co_return Compaction::DEFERRED;
   }
   auto output = std::make_shared<Staged>(permit);
@@ -1832,11 +1870,15 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
     if (!pinned) {
       retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
       KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
+      last.reason = "no-pin";
       co_return Compaction::NO_PIN;
     }
     checkWrite();
     try {
-      if (!co_await snapshot(file.file, output, mode, pinned)) co_return Compaction::DEFERRED;
+      if (!co_await snapshot(file.file, output, mode, pinned)) {
+        last.reason = "below-pinned-threshold";
+        co_return Compaction::DEFERRED;
+      }
       // A staged image is independent. A streaming upload may read the
       // transaction again on retry, so retain that pin until publication.
       if (!output->stream) pinned = {};
@@ -1851,7 +1893,10 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
     checkWrite();
   } else {
     auto end = co_await merge(file.file, inputs, output, permit, mode == SnapshotEnd::AT_LEAST);
-    if (!end) co_return Compaction::DEFERRED;
+    if (!end) {
+      last.reason = "decoded-page-limit";
+      co_return Compaction::DEFERRED;
+    }
     file.file.end = end;
     while (inputs.back().end > end) inputs.pop_back();
   }
@@ -1860,7 +1905,10 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
       [this] { checkWrite(); }, [this](auto work) { return source.stage(std::move(work)); });
   pinned = {};
   co_await source.stage([output] { output->close(); });
-  if (paused || deleted) co_return Compaction::DEFERRED;
+  if (paused || deleted) {
+    last.reason = "stopped";
+    co_return Compaction::DEFERRED;
+  }
   checkLease();
   remember(file, size);
   co_await source.saveCoverage();
@@ -1872,6 +1920,7 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
   // A partner may have landed its first PUT since the opening scan.
   // Include even unseen overlaps in the normal multi-cover pruning pass.
   if (!compactOnly) co_await sweep(permit);
+  last.reason = "published";
   co_return Compaction::PUBLISHED;
 }
 
@@ -1905,6 +1954,9 @@ kj::Promise<void> Uploader::uploadDue(uint64_t committed, Trigger trigger) {
 kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written,
     Trigger trigger) {
   auto& s = *state;
+  KJ_DEFER(checkSmallLogs());
+  KJ_ON_SCOPE_FAILURE(s.last.reason = "failed");
+  s.last = {"none", "below-threshold"};
   auto sample = [&] {
     s.source.resample(databaseBytes, committed, written);
     auto current = s.measure(databaseBytes, committed, written);
@@ -1914,8 +1966,10 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
   auto st = sample();
   const bool compactOnly = trigger == Trigger::COMPACTION_ONLY;
   if (s.firstAction(st, compactOnly) == UploadAction::SMALL_LOG) {
+    s.last = {"small-log", "in-progress"};
     if (s.uploading) co_return;
     co_await uploadDue(committed, trigger);
+    s.last.reason = "below-compaction-threshold";
     st = sample();
   }
   // The pass has had its one chance to upload a small log. A commit
@@ -1932,6 +1986,8 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
   }
   if (s.paused || s.deleted) co_return;
   auto action = next();
+  if (action == UploadAction::NONE && s.source.monotonicMs() < s.retryMergeAt)
+    s.last = {"merge", "retry-backoff"};
   if (action == UploadAction::SNAPSHOT) {
     FileKey target{s.db, {File::SNAPSHOT, 1, std::max(committed, s.plan.through), s.term}};
     auto result = co_await s.compact(std::move(target), {}, State::SnapshotEnd::AT_LEAST, compactOnly);
@@ -1960,12 +2016,14 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
       remaining -= size;
     }
     if (first == last) {
+      s.last = {"merge", "encoded-byte-limit"};
       s.skipOversized(*first, "encoded bytes");
       co_return;
     }
     if (std::next(first) == last && (first->kind == File::MERGED_LOG ||
         (last != s.plan.logs.end() && s.files.at(fileName(*last)).size > remaining))) {
       s.mergeAfter = first->end;
+      s.last = {"merge", "single-input"};
       co_return;
     }
     std::vector<File> inputs(first, last);

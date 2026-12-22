@@ -83,6 +83,10 @@ void accounting() {
   staged.commit();
   KJ_REQUIRE(history.confirmed({root, 11}, term, 2));
   log.addRetained(history, 1024, 1);
+  log.observeSmallLogs({root, 0}, 500);
+  log.observeSmallLogs({root, 11}, 1024);
+  log.observeSmallLogs({root, 7}, 1024);
+  log.observeSmallLogs({{other.namespaceId, root.objectId}, 0}, 1);
   emit("pending", open, log);
   auto changed = open.front();
   ++changed.term;

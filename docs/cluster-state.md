@@ -455,6 +455,18 @@ The node's `durableLog.data.waiting` identifies missing answers. `shortfalls` co
 recorded partners with the current default. A shortfall alone does not mean writes have
 stopped. `pending` reports databases awaiting confirmation under an open term.
 
+`durableLog.data.maxSmallLogs` reports the largest number of small logs selected for
+replay after the latest snapshot or merge among this node's live and retained writer
+streams. `count` is a number and `database` is the corresponding bucket prefix. A tie
+uses the first prefix in lexical order. A zero count has a null database. The whole
+field is null when the writer sample is unavailable. Reading state does no bucket I/O.
+
+Above 512 small logs the node emits `publication-small-log-backlog` with `database`,
+`smallLogs`, `decision` and `reason`. An inherited backlog produces one warning at
+open. The next warnings come at 1,024, 2,048 and further powers of two until the
+count falls back to 512 or below. For example, `staging-slot-denied` means that a
+tenant or node staging limit deferred work. An unfinished pass reports `in-progress`.
+
 Keep each node ID with exactly one data directory. Never start a second process with
 a copy of the directory, even after its registration expires. Follow the
 [handover rules](durable-data-format.md#63-after-the-owner-is-lost) before retiring a

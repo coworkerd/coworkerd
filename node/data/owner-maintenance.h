@@ -89,6 +89,8 @@ private:
     while (!stopped) {
       if (timer.now() < next) co_await timer.atTime(next);
       next = timer.now() + interval;
+      // An outstanding full pass may span many independent small uploads.
+      if (!stopped && busy()) writer.checkSmallLogs();
       if (stopped || explicitDone || uploading) continue;
       if (jobs.isEmpty()) waiting.reset();
       // While a snapshot, listing or expiry is waiting on I/O the
