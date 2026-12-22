@@ -174,11 +174,12 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
       -> kj::Promise<PartnerPage> {
     KJ_REQUIRE(scope == shard && current(), "obsolete local finish");
     PartnerAuthority auth{{bucket, local, node->peers.ticket(local)}, record, registry};
+    const auto requested = transport.afterLocal ? cursor : std::string{};
     LocalFinish page{std::move(auth), proposal.instance, scope, from, to, std::move(cursor),
         transport.localPageSize, {}};
     auto reply = co_await node->port.finishLocal(std::move(page));
     KJ_REQUIRE(current(), "withdrawn takeover");
-    if (transport.afterLocal) co_await transport.afterLocal(reply);
+    if (transport.afterLocal) co_await transport.afterLocal(requested, reply);
     co_return reply;
   }, [this](std::shared_ptr<const FinishTransfer> request) {
     return node->port.finishPage(std::move(request));

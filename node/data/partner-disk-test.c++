@@ -6,12 +6,14 @@
 #include "node-opening.h"
 #include "ox-local.h"
 #include "partner-publication.h"
+#include "json.h"
 #include "../durable-log.h"
 #include "../durable-log-port.h"
 
 #include <capnp/message.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 
 namespace coworkerd::data {
 namespace {
@@ -630,7 +632,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   };
   NodeFinish finish{io.provider->getTimer(), 2 * kj::SECONDS,
     [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }, 1,
-    [&](const PartnerPage& answer) -> kj::Promise<void> {
+    [&](const std::string& cursor, const PartnerPage& answer) -> kj::Promise<void> {
       KJ_REQUIRE(!pins && answer.shard == shard && answer.term == previous &&
           answer.nodeId == local.nodeId && answer.next.empty() == (page == 1) &&
           answer.databases == std::vector{records.at(page).database});
@@ -643,12 +645,21 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       } else {
         co_await checkHint(0, nextTerm, 0, true);
       }
+      if (retry) {
+        const auto& database = answer.databases.front();
+        std::cout << "ox-finish-page {\"node\":" << json::quote(answer.nodeId)
+                  << ",\"term\":" << answer.term
+                  << ",\"cursor\":" << json::quote(cursor)
+                  << ",\"next\":" << json::quote(answer.next)
+                  << ",\"databases\":[{\"object\":" << json::quote(database.object.objectId)
+                  << ",\"number\":" << database.number << "}]}" << std::endl;
+      }
       if (++page == 2 && !retry) KJ_FAIL_REQUIRE("lost last partner page");
     }};
   if (remote) {
     auto target = remote->dataPeer("peer").value();
     KJ_REQUIRE(target.registration.clusterId == cluster && target.registration.known.contains("fixture"));
-    finish.afterLocal = [](const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
+    finish.afterLocal = [](const std::string&, const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
     // Generation 3 sends only the term to finish. Ask about the missing
     // second term, including on retries where the first already ended.
     auto wrong = next;

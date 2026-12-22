@@ -273,9 +273,10 @@ async function remoteTakeover(binary, cwd, settings, signal) {
 
 // Each input is a real one-page SQLite commit with a distinct view.
 export async function oxTakeover(binary, keys, {
-  port, bucket, accessKey, secretKey, list, signal, remote = false, autonomous = false,
+  port, bucket, accessKey, secretKey, list, signal, remote = false, autonomous = false, onFinishPage,
 }) {
   assert(!(remote && autonomous), 'choose one holder scenario');
+  assert.ok(!onFinishPage || (!remote && !autonomous), 'finish page observation requires the local fixture');
   signal?.throwIfAborted();
   checkBucketInputs(port, bucket, accessKey, secretKey, list);
   const { DatabaseSync } = await import('node:sqlite');
@@ -323,13 +324,17 @@ export async function oxTakeover(binary, keys, {
       }
     } else {
       const child = spawn(resolve(binary), [autonomous ? 'data-port-recover' : 'data-port-finish'], {
-        cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', 'ignore', 'inherit'],
+        cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', onFinishPage ? 'pipe' : 'ignore', 'inherit'],
       });
-      const [[code]] = await Promise.all([
+      const [[code], , output] = await Promise.all([
         once(child, 'close'),
         pipeline([settings], child.stdin),
+        onFinishPage ? text(child.stdout) : '',
       ]);
       assert.equal(code, 0, 'partner takeover failed');
+      for (const line of output.split('\n').filter(line => line.startsWith('ox-finish-page '))) {
+        onFinishPage(JSON.parse(line.slice('ox-finish-page '.length)));
+      }
     }
     for (const [id, value] of cases) {
       const db = new DatabaseSync(resolve(cwd, id + '.sqlite'), { readOnly: true });

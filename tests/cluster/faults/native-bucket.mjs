@@ -15,7 +15,7 @@ import { withBarriers } from './barriers.mjs';
 import { withObservedBucket } from './observed-bucket.mjs';
 import { oxFirstTerm, oxPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
-import { checkBucketRecovery } from './takeover.mjs';
+import { checkBucketRecovery, checkOpening, checkPages } from './takeover.mjs';
 
 const binaries = process.argv[2];
 assert.ok(binaries, 'expected the directory containing native bucket fixtures');
@@ -65,7 +65,8 @@ try {
     });
   }
   async function reopenTakenRoots(options) {
-    const records = await oxTakeover(channel, keys, options);
+    const pages = [];
+    const records = await oxTakeover(channel, keys, { ...options, onFinishPage: page => pages.push(page) });
     const originalKeys = await options.list();
     const readRecord = async key => {
       const { status, text } = await send(options.bucket, 'GET', {}, key);
@@ -73,12 +74,18 @@ try {
       return JSON.parse(text);
     };
     const { format, clusterId } = await readRecord('cluster/bucket');
-    const next = records.find(({ parsed }) => parsed.kind === 'term' && parsed.term === '2');
-    assert.ok(next);
-    const { instance } = await readRecord(next.key);
+    const term = (kind, number) => records.find(({ parsed }) => parsed.kind === kind && parsed.term === number);
+    const previous = await readRecord(term('term', '1').key);
+    const end = await readRecord(term('end', '1').key);
+    const next = term('term', '2');
+    const candidate = await readRecord(next.key);
+    const { instance } = candidate;
     const { shards } = await readRecord('namespaces/' + next.parsed.namespaceId);
+    const confirmed = [];
+    const recovered = new Set();
     for (const [suffix, value] of [['b', 42], ['d', 49]]) {
       const objectId = '0000000000000003' + suffix.repeat(48);
+      confirmed.push(objectId);
       const database = { namespaceId: next.parsed.namespaceId, objectId, number: 0 };
       const cut = records.find(({ parsed }) => parsed.kind === 'cut' && parsed.term === '2' &&
         parsed.objectId === objectId);
@@ -134,6 +141,7 @@ try {
         try {
           assert.equal(databaseImage.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
           assert.equal(databaseImage.prepare('SELECT value FROM proof').get().value, value);
+          recovered.add(objectId);
         } finally {
           databaseImage.close();
         }
@@ -141,6 +149,19 @@ try {
         await rm(directory, { recursive: true, force: true });
       }
     }
+    const hints = records.filter(({ parsed }) => parsed.kind === 'hint').map(({ parsed }) => ({
+      object: parsed.objectId, term: Number(parsed.term), commit: Number(parsed.commit), due: Number(parsed.dueUnixMs),
+    }));
+    checkPages(pages, confirmed, candidate.term, hints);
+    const asked = pages[0].term;
+    const node = pages[0].node;
+    assert.ok(pages.every(page => page.term === asked && page.node === node), 'received a foreign finish page');
+    checkOpening({
+      history: [{ ...previous, owner: previous.nodeId, number: previous.term, end }],
+      candidate: { ...candidate, owner: candidate.nodeId, number: candidate.term },
+      asked, answers: [{ node, databases: pages.flatMap(page => page.databases) }],
+      confirmed, bucket: recovered, hints,
+    });
     assert.deepEqual(await options.list(), originalKeys, 'cold opens changed the bucket listing');
   }
 
