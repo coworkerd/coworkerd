@@ -12,3 +12,5 @@ target_sources(coworkerd-durable-channel-test PRIVATE node/data/node-sessions.c+
   node/catalog/namespace-owner.c++ node/catalog/tenant-catalog.c++
   "${GENERATED_DIR}/peer-messages.capnp.c++" "${GENERATED_DIR}/peer-messages.capnp.h")
 add_test(NAME data-node-port COMMAND coworkerd-durable-channel-test data-port)
+add_test(NAME data-serving-opens COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/node/data/serving-opens.test.mjs" $<TARGET_FILE:coworkerd-durable-channel-test>)
