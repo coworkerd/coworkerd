@@ -12,8 +12,10 @@ import { parseListing } from '../storage/bucket-fill-client.mjs';
 import { requestShape } from '../storage/s3-request.mjs';
 import { rustfsImage } from '../storage/topology.mjs';
 import { withBarriers } from './barriers.mjs';
-import { oxFirstTerm, oxTakeover } from './ox.mjs';
+import { withObservedBucket } from './observed-bucket.mjs';
+import { oxFirstTerm, oxPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
+import { checkBucketRecovery } from './takeover.mjs';
 
 const binaries = process.argv[2];
 assert.ok(binaries, 'expected the directory containing native bucket fixtures');
@@ -56,7 +58,7 @@ try {
         res.setEncoding('utf8');
         res.on('data', part => { text += part; });
         res.on('error', reject);
-        res.on('end', () => accept({ status: res.statusCode, text }));
+        res.on('end', () => accept({ status: res.statusCode, text, headers: res.headers }));
       });
       req.on('error', reject);
       req.end();
@@ -75,28 +77,59 @@ try {
     assert.ok(next);
     const { instance } = await readRecord(next.key);
     const { shards } = await readRecord('namespaces/' + next.parsed.namespaceId);
-    const bucket = { port, name: options.bucket, ...credential, format, clusterId };
     for (const [suffix, value] of [['b', 42], ['d', 49]]) {
       const objectId = '0000000000000003' + suffix.repeat(48);
       const database = { namespaceId: next.parsed.namespaceId, objectId, number: 0 };
       const cut = records.find(({ parsed }) => parsed.kind === 'cut' && parsed.term === '2' &&
         parsed.objectId === objectId);
       assert.ok(cut, 'missing takeover cut');
+      const prefix = 'do/' + database.namespaceId + '/objects/' + objectId + '/00000000/';
+      const files = new Map();
+      for (const entry of records) {
+        if (entry.parsed.kind !== 'small-log' || entry.parsed.objectId !== objectId || entry.parsed.term !== '1') continue;
+        const { status, headers } = await send(options.bucket, 'HEAD', {}, entry.key);
+        assert.equal(status, 200, 'independent log metadata ' + entry.key);
+        const size = Number(headers['content-length']);
+        assert.ok(Number.isSafeInteger(size) && size > 0 && headers.etag);
+        files.set(entry.key, { size, etag: headers.etag });
+      }
+      assert.equal(files.size, 2, 'expected both predecessor logs');
       const directory = await mkdtemp(join(tmpdir(), 'coworkerd-ox-open-'));
       try {
-        await withBarriers('takeover-open', async barriers => {
+        await withObservedBucket(port, wire => withBarriers('takeover-open', async barriers => {
+          const bucket = { port: wire.port, name: options.bucket, ...credential, format, clusterId };
+          const work = { requestId: suffix, database };
+          const open = { case: 'takeover-open', node: 'owner', attempt: 1, term: 2n, instance, position: oxPosition(work) };
+          const pages = new Map();
           await oxOpen(binary('coworkerd-data-ox-open'), barriers, {
-            node: 'owner', requestId: suffix, database, attempt: 1, instance, term: 2n, directory, bucket, shards,
+            ...open, ...work, directory, bucket, shards, onListing: page => pages.set(page.pageId, page),
           });
-          const received = operation => barriers.events.filter(e => e.action === 'reach' && e.step.operation === operation);
-          const cutAnswers = received('cut-answer');
-          assert.equal(cutAnswers.length, 1);
-          assert.equal(cutAnswers[0].detail.key, cut.key);
-          assert.equal(cutAnswers[0].detail.start, 3n);
-          const served = received('serve');
-          assert.equal(served.length, 1);
-          assert.equal(served[0].detail.through, 2n);
-        }, { signal: options.signal });
+          const events = barriers.events.map(event => {
+            const { action, detail, step } = event;
+            if (action !== 'reach') return event;
+            if (step.operation === 'listing') {
+              const page = pages.get(detail.pageId);
+              const matches = wire.lists.filter(row => row.key === prefix && row.cursor === page.requestCursor);
+              assert.equal(matches.length, 1, 'ambiguous or missing bucket directory page');
+              const [reply] = matches;
+              assert.equal(reply.next, page.nextToken);
+              assert.equal(reply.names.length, page.count);
+              assert.equal(reply.names.length, detail.count);
+              return { ...event, detail: { ...detail, ...reply } };
+            }
+            if (step.operation === 'read') {
+              const range = 'bytes=' + detail.begin + '-' + (detail.end - 1);
+              const matches = wire.ranges.filter(row => row.key === detail.key && row.range === range);
+              assert.equal(matches.length, 1, 'ambiguous or missing bucket byte range');
+              const [reply] = matches;
+              assert.equal(reply.status, 206);
+              assert.equal(reply.etag, detail.etag);
+              return { ...event, detail: { ...detail, ifMatch: reply.ifMatch } };
+            }
+            return event;
+          });
+          checkBucketRecovery(events, open, { prefix, files, cut: { key: cut.key, start: 3n }, through: 2n });
+        }, { signal: options.signal }));
         const databaseImage = new DatabaseSync(join(directory, 'opened.sqlite'), { readOnly: true });
         try {
           assert.equal(databaseImage.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
