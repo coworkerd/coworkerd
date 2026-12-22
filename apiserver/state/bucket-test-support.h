@@ -64,7 +64,7 @@ struct Objects final: MarkerStore, ChangeStore {
   std::optional<ObjectResponse> removeReply;
   kj::Promise<void>* confirming = nullptr;
   kj::Promise<void>* listingUploads = nullptr;
-  std::function<kj::Promise<void>(const std::string&)> readDelay;
+  std::function<kj::Promise<void>(const std::string&)> readDelay, purgeDelay;
 
   kj::Promise<std::optional<Bucket>> read() override { co_return marker; }
   kj::Promise<bool> exists(Marker) override { return false; }
@@ -168,8 +168,8 @@ struct Objects final: MarkerStore, ChangeStore {
       co_return page;
     }
     check(token.empty(), "unexpected cursor");
-    for (const auto& [k, v]: data)
-      if (k.starts_with(p) && k > start) page.objects.push_back(ListedObject{k});
+    for (auto it = data.lower_bound(p); it != data.end() && it->first.starts_with(p); ++it)
+      if (it->first > start) page.objects.push_back(ListedObject{it->first});
     if (p == prefix && onList) onList();
     co_return page;
   }
@@ -189,11 +189,11 @@ struct Objects final: MarkerStore, ChangeStore {
     co_return true;
   }
   kj::Promise<void> removeListed(std::string p, std::string k) {
+    if (purgeDelay) co_await purgeDelay(k);
     events.push_back("purge " + k);
     if (failDelete) failStorage("delete failed");
     check(k.starts_with(p), "outside purge");
     data.erase(k);
-    return kj::READY_NOW;
   }
   kj::Promise<ObjectResponse> remove(std::string k) {
     if (beforeDelete) beforeDelete(k);
