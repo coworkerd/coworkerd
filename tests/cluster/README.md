@@ -99,7 +99,9 @@ files are separate from the daemon logs.
 During the first report-only run the runner prints counts and up to five examples per
 case. Set `COWORKERD_CLUSTER_LOG_FILE` to save one JSON record per case, including the
 window, sources, all KJ error and fatal diagnostics, the six durable failure events in
-[`case-logs.mjs`](case-logs.mjs) and any collection gaps. CI saves one file per shard.
+[`case-logs.mjs`](case-logs.mjs) and any collection gaps. An `object-operation-failed`
+event with `step=request` records a foreground 5xx response that the case checks.
+The report counts these separately per case. CI saves one file per shard.
 The test result still comes from the case. A missing case or a collection gap leaves
 the report incomplete.
 

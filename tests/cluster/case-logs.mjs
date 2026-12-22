@@ -9,21 +9,24 @@ export function failureKind(line) {
   const kj = /^\S+:\d+: (error|fatal):/.exec(line);
   if (kj) return kj[1];
   if (!line.startsWith('[do-log] ')) return;
-  const { event } = JSON.parse(line.slice(9));
+  const { event, step } = JSON.parse(line.slice(9));
+  // node/main.c++ also records foreground 5xx responses here. The case
+  // checks those responses, including deliberate output gate refusals.
+  if (event === 'object-operation-failed' && step === 'request') return 'request';
   if (events.has(event)) return event;
 }
 
-function inspect(lines, source, findings) {
-  for (const line of lines) {
-    const kind = failureKind(line);
-    if (kind) findings.push({ source, kind, line });
-  }
+function inspect(line, source, result) {
+  const kind = failureKind(line);
+  if (kind === 'request') ++result.requestFailures;
+  else if (kind) result.findings.push({ source, kind, line });
 }
 
 // The drainer appends whole lines and rotates workerd.log to workerd.log.1, etc.
 // Follow the file through renames. Never count an older rotation or Worker history.
 export function nodeLogs(directory, node, before) {
-  const files = {}, findings = [];
+  const files = {};
+  const result = { files, findings: [], requestFailures: 0 };
   for (const name of readdirSync(directory)) {
     if (!/\.log(?:\.\d+)?$/.test(name)) continue;
     const fd = openSync(join(directory, name), 'r');
@@ -41,7 +44,7 @@ export function nodeLogs(directory, node, before) {
         if (!n) throw new Error(`${node}/${name} short read`);
         i += n;
       }
-      inspect(bytes.toString().split(/\r?\n/), `${node}/${name}`, findings);
+      for (const line of bytes.toString().split(/\r?\n/)) inspect(line, `${node}/${name}`, result);
     } finally {
       closeSync(fd);
     }
@@ -49,7 +52,7 @@ export function nodeLogs(directory, node, before) {
   for (const [id, { name }] of Object.entries(before ?? {})) {
     if (!files[id] && name.endsWith('.log')) throw new Error(`${node}/${name} rotated out during case`);
   }
-  return { files, findings };
+  return result;
 }
 
 // Read the volumes even when a fault left the node stopped. The suite already
@@ -74,18 +77,18 @@ async function serviceLogs(cluster, service, since, until) {
   const { stdout, stderr } = await cluster.composeWithOutput([
     'logs', '--no-color', '--no-log-prefix', '--timestamps', '--since', since, '--until', until, service,
   ], { maxBuffer: 64 * 1024 * 1024 });
-  const findings = [];
-  let lines = 0;
+  const result = { lines: 0, findings: [], requestFailures: 0 };
+  const start = Date.parse(since), end = Date.parse(until);
   for (const row of [stdout, stderr].join('\n').split(/\r?\n/)) {
     if (!row) continue;
     const split = row.indexOf(' ');
     const at = Date.parse(row.slice(0, split));
     if (!Number.isFinite(at)) throw new Error(`missing Compose timestamp for ${service}`);
-    if (at < Date.parse(since) || at >= Date.parse(until)) continue;
-    ++lines;
-    inspect([row.slice(split + 1)], service, findings);
+    if (at < start || at >= end) continue;
+    ++result.lines;
+    inspect(row.slice(split + 1), service, result);
   }
-  return { lines, findings };
+  return result;
 }
 
 export class CaseLogs {
@@ -120,10 +123,13 @@ export class CaseLogs {
           if (result) services[service] = result;
         }),
       ]);
-      const findings = [...Object.values(files ?? {}), ...Object.values(services)].flatMap(r => r.findings);
-      const report = { shard: this.shard, name, since, until, services, files, gaps };
+      const sources = [...Object.values(files ?? {}), ...Object.values(services)];
+      const findings = sources.flatMap(r => r.findings);
+      const requestFailures = sources.reduce((count, r) => count + r.requestFailures, 0);
+      const report = { shard: this.shard, name, since, until, services, files, requestFailures, gaps };
       if (this.file) await appendFile(this.file, JSON.stringify(report) + '\n');
-      console.log(`Case logs (report only) ${name}: ${findings.length} findings, ${gaps.length} collection errors`);
+      console.log(`Case logs (report only) ${name}: ${findings.length} findings, ` +
+        `${requestFailures} request failures, ${gaps.length} collection errors`);
       for (const finding of findings.slice(0, 5)) console.log('  ' + JSON.stringify(finding));
     }
   }

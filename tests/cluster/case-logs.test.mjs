@@ -16,6 +16,11 @@ function scratch(t) {
 test('only KJ errors and fatal diagnostics and the six durable failures count', () => {
   assert.equal(failureKind('__kj/async.c++:91: error: failed'), 'error');
   assert.equal(failureKind('/src/api.c++:123: fatal: lost'), 'fatal');
+  assert.equal(failureKind('[do-log] {"event":"task-failed","step":"request"}'), 'task-failed');
+  for (const step of ['background', 'request-late', 'Request']) {
+    assert.equal(failureKind(`[do-log] {"event":"object-operation-failed","step":"${step}"}`),
+      'object-operation-failed');
+  }
   for (const event of ['task-failed', 'delivery-failed', 'object-operation-failed', 'usage-failed',
     'usage-publish-failed', 'disk-usage-failed']) {
     assert.equal(failureKind(`[do-log] {"nodeId":"node-1","event":"${event}"}`), event);
@@ -63,7 +68,7 @@ test('shared project reads every service and both streams before diagnostics, ex
     assert.equal(command, 'docker');
     const before = JSON.parse(args.at(-1));
     events.push(before ? 'end' : 'start');
-    return JSON.stringify(Object.fromEntries(this.nodes.map(node => [node, { files: {}, findings: [] }])));
+    return JSON.stringify(Object.fromEntries(this.nodes.map(node => [node, { files: {}, findings: [], requestFailures: 0 }])));
   });
   t.mock.method(Cluster.prototype, 'composeWithOutput', async args => {
     assert.equal(args[0], 'logs');
@@ -72,7 +77,7 @@ test('shared project reads every service and both streams before diagnostics, ex
     const old = new Date(Date.parse(since) - 1).toISOString();
     return {
       stdout: `${old} x:1: error: old\n${since} [do-log] {"event":"task-failed"}\n${until} x:1: error: late`,
-      stderr: `${since} x:1: fatal: stderr`,
+      stderr: `${since} x:1: fatal: stderr\n${since} [do-log] {"event":"object-operation-failed","step":"request"}`,
     };
   });
   const cases = [['bad', async () => { events.push('bad'); throw new Error('original'); }],
@@ -82,8 +87,9 @@ test('shared project reads every service and both streams before diagnostics, ex
   assert.deepEqual(events, ['start', 'bad', 'end', ['bad', 'original'], 'start', 'good', 'end']);
   const rows = readFileSync(report, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(rows.map(row => row.name), ['bad', 'good']);
-  for (const { shard, services, files, gaps } of rows) {
+  for (const { shard, services, files, requestFailures, gaps } of rows) {
     assert.equal(shard, '2/9');
+    assert.equal(requestFailures, 5);
     assert.deepEqual(gaps, []);
     const nodes = ['node-1', 'node-2', 'node-3', 'node-4'];
     assert.deepEqual(Object.keys(files), nodes);
