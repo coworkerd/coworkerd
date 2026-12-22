@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { shardOwnerOrder } from '../cases.mjs';
 import { eventually, json, request, waitForDurableMembership } from '../cluster.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
 import { fixtureProcesses } from './register.mjs';
 
-const options = {
+export const options = {
+  membership: { ttlSeconds: 4, heartbeatIntervalMs: 500, livenessGraceMs: 3000, listIntervalMs: 200 },
   nodeEnvironment: () => ({ COWORKERD_UPLOAD_POLICY_FOR_TEST: '200,256,33554432,33554432,300000,0' }),
   configureNode: () => ({ durableObjects: { alarmDiscoveryIntervalMs: 1000 } }),
 };
@@ -27,7 +29,7 @@ const worker = `
   export default { fetch(req, env) { return env.CLOCK.getByName(new URL(req.url).searchParams.get('name')).fetch(req); } };
 `;
 
-async function run(cluster) {
+export async function prepare(cluster) {
   await waitForDurableMembership(cluster);
   const tenant = await cluster.tenant('clocks');
   await cluster.deploy(tenant, 'probe', worker, { wrangler: {
@@ -72,7 +74,8 @@ async function run(cluster) {
 
   const due = Date.now() + 3600000;
   assert.equal(await call(future, due), due);
-  assert.equal(await call(cleared, due + 1000), due + 1000);
+  const expired = Date.now() + 15000;
+  assert.equal(await call(cleared, expired), expired);
   const before = await eventually('both hints published', async () => {
     const keys = await list(hints);
     assert.equal(keys.length, 2);
@@ -81,27 +84,81 @@ async function run(cluster) {
   const keep = before.find(key => key.startsWith(hints + future.id + '/'));
   const drop = before.find(key => key.startsWith(hints + cleared.id + '/'));
   assert.ok(keep.endsWith('-' + due.toString(16).padStart(16, '0')));
-  assert.ok(drop);
+  assert.ok(drop.endsWith('-' + expired.toString(16).padStart(16, '0')));
+  const first = parseInt(drop.split('-').at(-2), 16);
+  const logs = 'do/' + namespaceId + '/objects/' + cleared.id + '/00000000/log0-';
   const initial = await locators();
   assert.equal(initial.length, 1);
-  assert.equal(await call(cleared, null), null);
-  await eventually('only the cleared alarm is eligible', async () => {
-    const rows = (await events(owner)).filter(row => row.key);
-    assert.deepEqual(rows.map(row => row.key), [drop]);
-    assert.ok(rows[0].through > parseInt(drop.split('-').at(-2), 16));
-  });
-  assert.deepEqual(await list(hints), before);
-  await restart();
-  await eventually('new OPEN records only its predecessor', async () => {
-    const rows = (await events(owner)).filter(row => row.key?.startsWith('alarm-wake/'));
-    assert.deepEqual([...new Set(rows.map(row => row.key))], initial);
-    assert.ok(rows.every(row => row.term > parseInt(initial[0].split('/').at(-1), 16)));
-  }, { timeout: 90000 });
-  const after = await locators();
-  assert.ok(after.includes(initial[0]) && after.length === 2);
-  assert.deepEqual(await list(hints), before);
-  assert.equal(await call(future), due);
-  console.log('alarm-cleanup record-only', { owner, drop, keep, initial, after });
+  return { owner, call, cleared, future, due, expired, list, hints, locators, events, restart,
+    before, keep, drop, first, logs, initial, namespaceId };
 }
 
-export default { name: 'alarm-cleanup', options, run, timeoutMs: 300000 };
+async function run(cluster) {
+  const { owner, call, cleared, future, due, expired, list, hints, locators, events, restart,
+    keep, first, logs, initial, namespaceId } = await prepare(cluster);
+  // Sample each batch only after its cancellation is in a small log.
+  let maxHints = 0;
+  for (let cycle = 1; cycle <= 100; ++cycle) {
+    if (cycle > 1) {
+      const at = due + cycle;
+      assert.equal(await call(cleared, at), at);
+    }
+    assert.equal(await call(cleared, null), null);
+    if (cycle % 20 === 0) {
+      const endpoint = first + 2 * cycle - 1;
+      await eventually('published cancellation ' + cycle, async () => {
+        const keys = await list('do/' + namespaceId + '/');
+        assert.ok(keys.some(key => key.startsWith(logs) && parseInt(key.split('-').at(-2), 16) >= endpoint));
+        const names = keys.filter(key => key.startsWith(hints));
+        maxHints = Math.max(maxHints, names.length);
+        assert.deepEqual(names, [keep]);
+      });
+    }
+  }
+  assert.ok(maxHints <= 21, 'a batch plus the future alarm');
+  // An obsolete minimum would now trigger a cold load.
+  await delay(Math.max(0, expired - Date.now() + 200));
+  let previous = initial[0];
+  for (let i = 1; i <= 10; ++i) {
+    await restart();
+    const epoch = (await cluster.state(owner)).membership.epoch;
+    previous = await eventually('only the current locator after restart ' + i, async () => {
+      const keys = await locators();
+      assert.equal(keys.length, 1);
+      assert.notEqual(keys[0], previous);
+      assert.ok(keys[0].startsWith('alarm-wake/' + owner + '/' + String(epoch).padStart(10, '0') + '/'));
+      return keys[0];
+    }, { timeout: 90000 });
+    await eventually('cold scheduling without opening either object', async () => {
+      const { alarms, objects } = (await cluster.state(owner)).durableLog;
+      assert.equal(alarms.next.length, 1);
+      const [scheduled] = alarms.next;
+      assert.equal(scheduled.objectId, future.id.slice(0, 12));
+      assert.equal(scheduled.atUnixMs, due);
+      assert.equal(scheduled.fromHint, true);
+      assert.equal(alarms.dispatchAttempts, 0);
+      assert.equal(objects.rootInstalls, 0);
+    });
+  }
+
+  const reads = {};
+  for (const node of cluster.nodes) {
+    const passes = async () => (await events(node)).filter(row => row.event === 'alarm-discovery');
+    const before = (await passes()).length;
+    reads[node] = await eventually('fresh discovery pass on ' + node, async () => {
+      const rows = await passes();
+      assert.ok(rows.length >= before + 2);
+      return rows.at(-1).locators;
+    });
+    assert.equal(reads[node], 0, 'healthy owner epoch is skipped');
+    const { alarms, objects } = (await cluster.state(node)).durableLog;
+    assert.equal(alarms.dispatchAttempts, 0);
+    assert.equal(objects.rootInstalls, 0);
+  }
+  assert.deepEqual(await list(hints), [keep]);
+  assert.equal(await call(future), due);
+  assert.equal(await call(cleared), null);
+  console.log('alarm-cleanup', { owner, cycles: 100, maxHints, restarts: 10, reads });
+}
+
+export default { name: 'alarm-cleanup', options, run, timeoutMs: 480000 };

@@ -7,6 +7,12 @@
 
 namespace coworkerd::data {
 
+// The isolated alarm fixture can audit the production decisions while
+// retaining every hint and locator. Never enable deletion via a test flag.
+inline bool testRecordAlarmCleanup() {
+  return std::getenv("COWORKERD_ALARM_RECORD_ONLY_FOR_TEST") != nullptr;
+}
+
 inline bool testUploadTipOnly(const char* raw = std::getenv("COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST")) {
   if (!raw || std::string_view(raw) == "0") return false;
   KJ_REQUIRE(std::string_view(raw) == "1", "invalid COWORKERD_UPLOAD_TIP_ONLY_FOR_TEST");

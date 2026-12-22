@@ -4,6 +4,7 @@
 #include "object-size-account.h"
 #include "node-grant.h"
 #include "locator-recovery.h"
+#include "upload-test-policy.h"
 #include "shard-state.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
@@ -478,10 +479,12 @@ struct WriterHost::Writer final: OwnerIO {
       KJ_REQUIRE(co_await latest(first.term()), "lost owner during hint reconciliation");
       co_return true;
     };
-    cleanup.record = [&](const std::string& name) {
-      host.log.log("alarm-would-remove", "\"key\":" + json::quote(name) +
-          ",\"through\":" + std::to_string(uploaded) + ",\"term\":" + std::to_string(first.term()));
-    };
+    if (testRecordAlarmCleanup()) {
+      cleanup.record = [&](const std::string& name) {
+        host.log.log("alarm-would-remove", "\"key\":" + json::quote(name) +
+            ",\"through\":" + std::to_string(uploaded) + ",\"term\":" + std::to_string(first.term()));
+      };
+    }
     co_await reconcileHints(*hints, authority, first.winner.shard, first.db().object,
         first.term(), *observed, first.space.shards, std::move(cleanup));
     if (current()) alarm->reconciled();

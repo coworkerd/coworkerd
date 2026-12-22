@@ -1,5 +1,6 @@
 #include "shard-routes.h"
 #include "node-grant.h"
+#include "upload-test-policy.h"
 #include "node-opening.h"
 #include "node-partners.h"
 #include "owner-restart.h"
@@ -462,6 +463,7 @@ private:
   }
 
   data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {
+    if (!data::testRecordAlarmCleanup()) return {};
     return [this, shard, epoch](const std::string& name) {
       service.log("alarm-would-remove", shard.namespaceId, shard.number,
           "\"key\":" + json::quote(name) + ",\"term\":" + std::to_string(epoch));
