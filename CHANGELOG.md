@@ -17,16 +17,21 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
   [#949](https://github.com/coworkerd/coworkerd/issues/949), [#965](https://github.com/coworkerd/coworkerd/pull/965),
   [coworkerd/workerd#97](https://github.com/coworkerd/workerd/pull/97)
 - Objects used in short bursts get merges and snapshots too. The owner takes one step about one second after a database is
-  opened, and merges at 16 small logs in that step.
-  [#996](https://github.com/coworkerd/coworkerd/issues/996), [#999](https://github.com/coworkerd/coworkerd/pull/999)
+  opened, and merges at 16 small logs in that step. A database that is written without a pause is compacted too.
+  [#996](https://github.com/coworkerd/coworkerd/issues/996), [#999](https://github.com/coworkerd/coworkerd/pull/999),
+  [#1015](https://github.com/coworkerd/coworkerd/pull/1015)
+- A node logs `publication-small-log-backlog` when an open of a database would read more than 512 small logs. The state
+  field `durableLog.data.maxSmallLogs` gives the largest number.
+  [#1012](https://github.com/coworkerd/coworkerd/issues/1012), [#1019](https://github.com/coworkerd/coworkerd/pull/1019)
 - A database with up to 262,144 small files can be opened. Before, the limit was 65,536. Regular uploads still pause at
   65,536 files, and compaction goes first.
   [#988](https://github.com/coworkerd/coworkerd/issues/988), [#1000](https://github.com/coworkerd/coworkerd/pull/1000)
+- Opening a database goes on when the client has given up, and the next request joins it.
+  [#988](https://github.com/coworkerd/coworkerd/issues/988), [#1009](https://github.com/coworkerd/coworkerd/pull/1009)
 - Opening a large database from the bucket is faster: a node reads each file in steps that grow from 64 KiB to 8 MiB.
   [#995](https://github.com/coworkerd/coworkerd/issues/995), [#998](https://github.com/coworkerd/coworkerd/pull/998)
-- Cleanup logs which replaced files and unfinished uploads it would remove, and removes none. The bucket grows until
-  removal is turned on. [#963](https://github.com/coworkerd/coworkerd/pull/963),
-  [#987](https://github.com/coworkerd/coworkerd/issues/987)
+- 0.7.3 removes no file that a merge or a snapshot has replaced. The bucket grows until a later version removes them.
+  [#987](https://github.com/coworkerd/coworkerd/issues/987), [#1022](https://github.com/coworkerd/coworkerd/pull/1022)
 - Merges, snapshots and large backlogs are read and written on worker threads, within a limit for temporary files.
   [#737](https://github.com/coworkerd/coworkerd/issues/737), [#820](https://github.com/coworkerd/coworkerd/issues/820),
   [#948](https://github.com/coworkerd/coworkerd/pull/948)
@@ -39,6 +44,8 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 - A single node that was killed before it uploaded a facet's writes serves the shard again after its restart. Before, the
   shard answered `503` after every restart.
   [#951](https://github.com/coworkerd/coworkerd/issues/951), [#970](https://github.com/coworkerd/coworkerd/pull/970)
+- A single node that stopped abnormally at the moment a facet was deleted serves the shard again after its restart.
+  [#976](https://github.com/coworkerd/coworkerd/issues/976), [#1002](https://github.com/coworkerd/coworkerd/pull/1002)
 - A returned node removes its local record of a term it proposed alone once it has read a later term.
   [#937](https://github.com/coworkerd/coworkerd/issues/937), [#936](https://github.com/coworkerd/coworkerd/pull/936)
 - Nodes now require a liveness grace more than 2,150 ms above the heartbeat interval.
@@ -47,8 +54,7 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 - The control plane removes change-list entries older than one hour, and nodes forget control planes that are gone.
   [#641](https://github.com/coworkerd/coworkerd/issues/641), [#726](https://github.com/coworkerd/coworkerd/issues/726),
   [#944](https://github.com/coworkerd/coworkerd/pull/944)
-- Nodes log which old alarm hints and locators, and which local database files, they would remove. They remove none.
-  [#954](https://github.com/coworkerd/coworkerd/issues/954), [#969](https://github.com/coworkerd/coworkerd/pull/969),
+- Nodes log which local files of idle databases they could remove from their disk. They remove none.
   [#952](https://github.com/coworkerd/coworkerd/issues/952), [#972](https://github.com/coworkerd/coworkerd/pull/972),
   [#978](https://github.com/coworkerd/coworkerd/pull/978)
 - The bytes of a deleted namespace no longer count against the tenant's storage limit. Before, they counted until each
