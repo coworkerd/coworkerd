@@ -1590,20 +1590,22 @@ void openingSlots(kj::WaitScope& wait) {
 }
 
 enum class MaintenanceCase { SNAPSHOT, STOP, RECORD, OPEN, TINY, READER, DEADLINE, SLOW, DECODED, ENCODED,
-  MERGE, STOP_MERGE, STOP_REPLAY,
+  COUNT, RUN, MERGE, STOP_MERGE, STOP_REPLAY,
   STOP_OUTPUT, STOP_STARTED };
 
 void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   const bool deadline = mode == MaintenanceCase::DEADLINE;
   const bool reader = mode == MaintenanceCase::READER || deadline;
-  const bool tiny = mode == MaintenanceCase::TINY || reader;
+  const bool byCount = mode == MaintenanceCase::COUNT;
+  const bool run = mode == MaintenanceCase::RUN;
+  const bool tiny = mode == MaintenanceCase::TINY || reader || byCount;
   const bool stop = mode == MaintenanceCase::STOP;
   const bool output = mode == MaintenanceCase::STOP_OUTPUT || mode == MaintenanceCase::STOP_STARTED;
   const bool encoded = mode == MaintenanceCase::ENCODED;
   const bool oversized = encoded || mode == MaintenanceCase::DECODED;
   const bool merge = output || mode == MaintenanceCase::MERGE || mode == MaintenanceCase::STOP_MERGE ||
       mode == MaintenanceCase::STOP_REPLAY || mode == MaintenanceCase::SLOW;
-  const unsigned count = oversized ? 3001 : tiny ? 3000 : 5000 + unsigned(merge);
+  const unsigned count = run ? 3003 : oversized || byCount ? 3001 : tiny ? 3000 : 5000 + unsigned(merge);
   Disk disk;
   if (encoded) {
     std::mt19937 random(1024);
@@ -1612,7 +1614,8 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   Registry objects;
   ShardOpenings holder(shard, 4, term);
   holder.answered({db, cut}, term);
-  const unsigned pageCount = oversized ? 73728 : merge ? 65537 : tiny ? 2048 : 1;
+  const unsigned mib = oversized ? 36 : byCount ? 100 : (merge || run) ? 257 : tiny ? 1 : 0;
+  const unsigned pageCount = mib ? mib * 2048 : 1;
   auto [listing, pages, chain] = seedLogs(count, disk, objects, pageCount, merge);
   auto image = coldHistory(objects.initial, count, merge, true, &disk);
   auto& codec = ltx::codec();
@@ -1626,17 +1629,22 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   hooks.cleanup.recordOnly = true;
   hooks.prepareSnapshot = overwriteSnapshot;
   unsigned pins = 0;
-  if (tiny) {
+  if (tiny || oversized) {
     uint64_t bytes = 0;
     for (auto& file: listing) bytes += file.size;
-    KJ_REQUIRE(bytes < livePolicy.snapshotFloorBytes && image.plan().logs.size() == 3000);
+    if (tiny) {
+      KJ_REQUIRE(bytes < (byCount ? uint64_t(pageCount) * 512 : livePolicy.snapshotFloorBytes) &&
+          image.plan().logs.size() == count);
+    }
     hooks.prepareSnapshot = [&](uint64_t n) -> kj::Promise<UploadSource::Snapshot> {
       ++pins;
       if (reader && pins <= 2) co_return UploadSource::Snapshot{};
-      co_return [n](const UploadSource::Visit& visit) {
-        visit({3, 0, 512, 2048, 1, n, 0, 0}, [n](const ltx::Page& emit) {
+      co_return [n, pageCount, oversized](const UploadSource::Visit& visit) {
+        visit({3, 0, 512, pageCount, 1, n, 0, 0}, [n, pageCount, oversized](const ltx::Page& emit) {
           emit(1, Stream::payload(n).frames.substr(24));
-          for (unsigned i = 2; i <= 2048; ++i) emit(i, std::string(512, 'x'));
+          if (oversized) throw KJ_EXCEPTION(DISCONNECTED, "reader closed during copy");
+          const std::string page(512, 'x');
+          for (unsigned i = 2; i <= pageCount; ++i) emit(i, page);
         });
       };
     };
@@ -1651,9 +1659,11 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
         : LiveStore(answers), entered(entered), gate(gate) {}
     bool holdOutput = false, holdBegin = false;
     Disk* slow = nullptr;
+    unsigned skipThrough = 0;
     unsigned firstHeads = 0, firstMs = 0;
     void charge(const FileKey& file, bool head) {
       if (!slow || file.file.kind != File::SMALL_LOG) return;
+      KJ_REQUIRE(file.file.start > skipThrough, file.file.start, head);
       slow->nowMs += 14;
       if (file.file.start == 1) {
         firstHeads += head;
@@ -1708,15 +1718,36 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   };
   store.files = std::move(objects.initial);
   auto policy = livePolicy;
-  if (!merge && !oversized && mode != MaintenanceCase::TINY) policy.snapshotFloorBytes = 1;
+  if (!merge && !oversized && !byCount && !run && mode != MaintenanceCase::TINY) policy.snapshotFloorBytes = 1;
   if (deadline) policy.intervalMs = 2500;
-  if (mode == MaintenanceCase::SLOW || oversized) {
+  if (mode == MaintenanceCase::SLOW || oversized || run) {
     if (oversized) {
       auto bytes = store.files.at(key(one)).size();
       KJ_REQUIRE((bytes > (32ull << 20)) == encoded && bytes < (64ull << 20), bytes);
     }
     store.slow = &disk;
+    auto failCopy = [&] {
+      OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
+      Uploader writer(db, term, policy, store, source, codec, bucketReadRules(), sums);
+      source.firstOpen(writer, listing, image.plan(), image.fileEnds());
+      auto attempts = pins, uploads = store.begins;
+      reject([&] {
+        writer.tick(uint64_t(pageCount) * 512, count, disk.nowMs, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+      });
+      KJ_REQUIRE(pins == attempts + 1 && store.begins == uploads);
+    };
     for (unsigned use = 1; use <= 3; ++use) {
+      if (oversized) failCopy();
+      if (run) {
+        // Only the sizes in the listing can drive this decision. No
+        // request for the first three files is allowed during the turn.
+        constexpr unsigned sizes[] = {25, 30, 28};
+        store.skipThrough = 3;
+        for (unsigned n = 1; n <= 3; ++n) {
+          auto path = key(FileKey{db, {File::SMALL_LOG, n, n, term}});
+          std::ranges::find(listing, path, &ListedObject::key)->size = sizes[n - 1] << 20;
+        }
+      }
       OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
       Uploader writer(db, term, policy, store, source, codec, bucketReadRules(), sums);
       source.firstOpen(writer, listing, image.plan(), image.fileEnds());
@@ -1732,6 +1763,7 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
       // A new owner with the original listing cannot rely on the first
       // merge to exclude older inputs. Stop at its first input probe.
       if (use == 1 && mode == MaintenanceCase::DECODED) {
+        failCopy();
         OwnerPublication again(db, record, binding, tip, holder, owner, disk, hooks);
         Uploader reopened(db, term, policy, store, again, codec, bucketReadRules(), sums);
         again.firstOpen(reopened, listing, image.plan(), image.fileEnds());
@@ -1783,7 +1815,7 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
     }
     if (tiny) {
       KJ_REQUIRE(pins == (reader ? 3u : 1u) &&
-          store.refetched.empty() && store.parts == 1, pins, store.refetched.size(), store.parts);
+          store.refetched.empty() && store.begins == 1 && store.parts, pins, store.refetched.size(), store.parts);
       auto cold = coldHistory(store.files, count, true, true, &disk);
       KJ_REQUIRE(cold.plan().logs.empty() && cold.plan().snapshot->end == count && cold.checksum() == chain.back());
     }
@@ -3776,6 +3808,7 @@ int main(int argc, char** argv) {
       {"opening-tiny", MaintenanceCase::TINY}, {"opening-reader", MaintenanceCase::READER},
       {"opening-deadline", MaintenanceCase::DEADLINE}, {"opening-slow", MaintenanceCase::SLOW},
       {"opening-decoded", MaintenanceCase::DECODED}, {"opening-encoded", MaintenanceCase::ENCODED},
+      {"opening-count", MaintenanceCase::COUNT}, {"opening-run", MaintenanceCase::RUN},
       {"merge-limit", MaintenanceCase::MERGE}, {"merge-stop", MaintenanceCase::STOP_MERGE},
       {"merge-stop-output", MaintenanceCase::STOP_OUTPUT}, {"merge-stop-started", MaintenanceCase::STOP_STARTED},
       {"replay-stop", MaintenanceCase::STOP_REPLAY}}) {

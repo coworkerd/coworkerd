@@ -326,11 +326,15 @@ a writer that supports snapshots.
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
 | Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 32 MiB at P | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
+| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
-  The early turn after opening a database larger than 32 MiB gives the merge
-  priority because the copy can lose its reader on every idle close.
+  On the early turn after open, snapshot priority applies through 32 MiB
+  by bytes and through 256 MiB by count. Otherwise a due merge goes first.
+  A failed opening copy before upload gives a due merge priority on the
+  next open on that node, once. Above 256 MiB only the early turn limits
+  a merge to the first consecutive run of at least two eligible files of
+  at most 4 MiB each.
   If the early turn gets no staging slot or reader, retry about once a second
   until it runs, the regular pass comes or the owner stops.
   Each scheduled merge reads at most 512 inputs. The early turn stops before
@@ -377,7 +381,7 @@ a writer that supports snapshots.
   A log ending after P contributes nothing at P, even if it starts at or
   before P. It counts from its end position onward while selected, until
   a snapshot covers it. The count rule can publish an image of at most
-  32 MiB even when the selected logs are smaller than the database at P.
+  256 MiB even when the selected logs are smaller than the database at P.
   Each owner counts a log toward at most one published snapshot in the
   history it selects for replay.
   If a former owner sent a multipart completion while it held its term,

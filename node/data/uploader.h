@@ -18,7 +18,7 @@
 // docs/durable-data-format.md §§2, 4, 5, 6.5, 8, 10–12. Defaults are a
 // 30 s upload interval, 64 small logs or 32 MiB for a merge, and a snapshot
 // at max(database bytes, 4 MiB) of selected logs or more than 128 selected
-// small logs for a database of at most 32 MiB. Idle delay defaults to
+// small logs for a database of at most 256 MiB. Idle delay defaults to
 // five minutes. Retention defaults to zero or 7 days for D1.
 namespace coworkerd::data {
 
