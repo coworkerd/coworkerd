@@ -9,6 +9,7 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -717,7 +718,18 @@ struct Uploader::State {
   uint64_t mergeAfter = 0;
   void skipOversized(const File& file, const char* limit) {
     mergeAfter = file.end;
-    KJ_LOG(WARNING, "skipping oversized merge input", key(FileKey{db, file}).c_str(), file.start, file.end, limit);
+    // Reopening a busy database reconstructs mergeAfter. Bound the
+    // process-wide log history independently of the number of owners.
+    static std::mutex lock;
+    static std::array<std::string, 256> recent;
+    static unsigned cursor = 0;
+    auto name = key(FileKey{db, file});
+    {
+      std::lock_guard guard(lock);
+      if (std::find(recent.begin(), recent.end(), name) != recent.end()) return;
+      recent[cursor++ % recent.size()] = name;
+    }
+    KJ_LOG(WARNING, "skipping oversized merge input", name.c_str(), file.start, file.end, limit);
   }
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
@@ -1277,9 +1289,9 @@ struct Uploader::State {
           skipOversized(file, "decoded pages");
           co_return 0;
         }
-        // The crossing file is still eligible for the next window. Never
-        // republish an unchanged level-one input under its own name.
-        if (through == inputs.front().end && inputs.front().kind == File::MERGED_LOG) {
+        // The crossing file is still eligible for the next window.
+        // Copying a single file would not shorten the selected chain.
+        if (through == inputs.front().end) {
           mergeAfter = through;
           co_return 0;
         }
@@ -1781,17 +1793,28 @@ kj::Promise<void> Uploader::State::compact(
     co_return;
   }
   auto output = std::make_shared<Staged>(permit);
+  UploadSource::Snapshot pinned;
   if (file.file.kind == File::SNAPSHOT) {
     KJ_REQUIRE(inputs.empty(), "snapshot does not take log inputs");
-    auto pinned = co_await source.prepareSnapshot(db, file.file.end);
-    if (!pinned) {
-      KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
+    // A successful pin below the threshold has a separate eligibility
+    // check. Let the very next log make that image eligible.
+    try {
+      pinned = co_await source.prepareSnapshot(db, file.file.end);
+    } catch (...) {
       retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
+      throw;
+    }
+    if (!pinned) {
+      retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
+      KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
       co_return;
     }
     checkWrite();
     try {
       if (!co_await snapshot(file.file, output, mode, pinned)) co_return;
+      // A staged image is independent. A streaming upload may read the
+      // transaction again on retry, so retain that pin until publication.
+      if (!output->stream) pinned = {};
       retryImageAt = 0;
     } catch (const kj::Exception& error) {
       if (error.getType() == kj::Exception::Type::OVERLOADED && isStorageFailure(error)) {
@@ -1810,6 +1833,7 @@ kj::Promise<void> Uploader::State::compact(
   co_await ensureTailHints(file.file.end);
   auto size = co_await transfer.publish(file, output, [this] { return source.leaseValid(term); },
       [this] { checkWrite(); }, [this](auto work) { return source.stage(std::move(work)); });
+  pinned = {};
   co_await source.stage([output] { output->close(); });
   if (paused || deleted) co_return;
   checkLease();
@@ -1903,7 +1927,8 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
       s.skipOversized(*first, "encoded bytes");
       co_return;
     }
-    if (first->kind == File::MERGED_LOG && std::next(first) == last) {
+    if (std::next(first) == last && (first->kind == File::MERGED_LOG ||
+        (last != s.plan.logs.end() && s.files.at(fileName(*last)).size > remaining))) {
       s.mergeAfter = first->end;
       co_return;
     }
