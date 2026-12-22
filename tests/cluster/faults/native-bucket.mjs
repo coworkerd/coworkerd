@@ -1,20 +1,23 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { buffer } from 'node:stream/consumers';
 import { promisify } from 'node:util';
 import { eventually } from '../cluster.mjs';
 import { parseListing } from '../storage/bucket-fill-client.mjs';
 import { requestShape } from '../storage/s3-request.mjs';
 import { rustfsImage } from '../storage/topology.mjs';
 import { withBarriers } from './barriers.mjs';
+import { checkPartnerRestart } from './native-partner-restart.mjs';
 import { withObservedBucket } from './observed-bucket.mjs';
 import { oxFirstTerm, oxPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
+import { termName } from './ownership-chain.mjs';
 import { checkBucketRecovery, checkOpening, checkPages } from './takeover.mjs';
 
 const binaries = process.argv[2];
@@ -49,19 +52,16 @@ try {
   assert.ok(address, 'the native bucket must be published on loopback only');
   const port = Number(address[1]);
 
-  function send(bucket, method, query = {}, key = '') {
-    const shape = requestShape('127.0.0.1', method, key, { credential, query, container: bucket });
+  function send(bucket, method, query = {}, key = '', body = '') {
+    const condition = method === 'PUT' && key ? { name: 'if-none-match', value: '*' } : undefined;
+    const shape = requestShape('127.0.0.1', method, key, { credential, query, body, condition, container: bucket });
     return new Promise((accept, reject) => {
       const signal = AbortSignal.any([control.signal, AbortSignal.timeout(5000)]);
       const req = request({ host: '127.0.0.1', port, method, signal, ...shape }, res => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', part => { text += part; });
-        res.on('error', reject);
-        res.on('end', () => accept({ status: res.statusCode, text, headers: res.headers }));
+        buffer(res).then(bytes => accept({ status: res.statusCode, bytes, text: bytes.toString(), headers: res.headers }), reject);
       });
       req.on('error', reject);
-      req.end();
+      req.end(body);
     });
   }
   async function reopenTakenRoots(options) {
@@ -83,6 +83,7 @@ try {
     const { shards } = await readRecord('namespaces/' + next.parsed.namespaceId);
     const confirmed = [];
     const recovered = new Set();
+    let predecessorImage;
     for (const [suffix, value] of [['b', 42], ['d', 49]]) {
       const objectId = '0000000000000003' + suffix.repeat(48);
       confirmed.push(objectId);
@@ -145,6 +146,7 @@ try {
         } finally {
           databaseImage.close();
         }
+        if (suffix === 'b') predecessorImage = await readFile(join(directory, 'opened.sqlite'));
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
@@ -163,6 +165,32 @@ try {
       confirmed, bucket: recovered, hints,
     });
     assert.deepEqual(await options.list(), originalKeys, 'cold opens changed the bucket listing');
+
+    // Put the verified predecessor in a fresh shard. The paired native
+    // fixture uses shard zero and starts with its own term and journal.
+    assert.ok(predecessorImage);
+    const database = { namespaceId: next.parsed.namespaceId, objectId: '0'.repeat(16) + 'e'.repeat(48), number: 0 };
+    const pairedTerm = { ...candidate, shard: 0, term: 1, instance: 'owner-fixture', nonce: randomBytes(16).toString('hex'),
+      partners: ['second'], confirmations: 1 };
+    const created = await send(options.bucket, 'PUT', {}, termName({ ...database, shard: 0 }, 1), JSON.stringify(pairedTerm));
+    assert.equal(created.status, 200, 'isolated paired term');
+    const predecessor = records.filter(({ parsed }) => parsed.objectId === confirmed[0] && parsed.term === '1');
+    for (const { key, parsed } of predecessor) {
+      if (parsed.kind !== 'cut' && parsed.kind !== 'small-log') continue;
+      const from = await send(options.bucket, 'GET', {}, key);
+      assert.equal(from.status, 200, 'independent predecessor read ' + key);
+      const to = key.replace(confirmed[0], database.objectId);
+      assert.equal((await send(options.bucket, 'PUT', {}, to, from.bytes)).status, 200, 'seed ' + to);
+    }
+    const listMetadata = async () => Promise.all((await options.list()).map(async key => {
+      const { status, headers } = await send(options.bucket, 'HEAD', {}, key);
+      assert.equal(status, 200, 'independent journal bucket metadata ' + key);
+      return { key, etag: headers.etag, size: Number(headers['content-length']) };
+    }));
+    await checkPartnerRestart({ binary: binary('coworkerd-data-ox-open'), keys, database, shards,
+      bucket: { port, name: options.bucket, ...credential, format, clusterId },
+      image: predecessorImage, list: listMetadata, signal: options.signal });
+    console.log('PASS native bucket partner restart');
   }
 
   const scenarios = [
