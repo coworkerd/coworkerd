@@ -63,7 +63,7 @@ static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Dat
       if (staging) staging->zero(uint64_t(lock - 1) * pageSize, pageSize);
     }
     AppliedFile resultFile{{true, h.preChecksum, result.trailer.postChecksum,
-        sums.databaseChecksum(pageSize, slots)}, pageSize, h.pageCount, changed.size()};
+        sums.databaseChecksum(pageSize, slots)}, pageSize, h.pageCount, changed.size(), h.timestampMs};
     if (applied) applied(file.file, resultFile);
     return resultFile;
   };

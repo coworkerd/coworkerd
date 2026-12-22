@@ -1,11 +1,14 @@
 #include "process-writers.h"
+#include <bit>
 #include <set>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
 namespace coworkerd::data {
 namespace {
-constexpr uint32_t REVISION = 5;
+constexpr uint32_t REVISION = 6;
+constexpr uint8_t SNAPSHOT = 10, SNAPSHOT_REPLY = 14;
+constexpr uint32_t SNAPSHOT_BATCH_BYTES = 128u << 10;
 // ThreadedWalLog distinguishes this from a precommit refusal. A timed
 // out request can still be published by the original owner.
 constexpr uint8_t ACK_TIMEOUT = 255;
@@ -229,6 +232,37 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   std::function<uint64_t()> deadline;
   kj::PromiseFulfillerPair<void> failure = kj::newPromiseAndFulfiller<void>();
   std::map<uint64_t, Lane> deliveries;
+  struct PendingRead {
+    uint64_t pin;
+    uint32_t first, length;
+    kj::Own<kj::PromiseFulfiller<std::string>> reply;
+  };
+  std::map<uint64_t, PendingRead> reads;
+
+  void snapshotRequest(uint64_t open, uint64_t pin, uint32_t first, uint32_t length) {
+    Output req;
+    req.byte(SNAPSHOT);
+    req.id(open);
+    req.id(pin);
+    req.word(first);
+    req.word(length);
+    tasks.add(send(nullptr, std::move(req.bytes)));
+  }
+
+  void snapshotReply(uint64_t open, std::string_view payload) {
+    Input in{payload};
+    const auto pin = in.id();
+    auto it = reads.find(open);
+    if (it == reads.end() || it->second.pin != pin) return;  // Cancelled.
+    auto request = std::move(it->second);
+    reads.erase(it);
+    if (!request.reply->isWaiting()) return;
+    if (in.word() != request.first || in.word() != request.length || in.byte()) {
+      request.reply->reject(KJ_EXCEPTION(FAILED, "kernel snapshot read failed", open, pin));
+      return;
+    }
+    request.reply->fulfill(std::string(in.rest));
+  }
   kj::ForkedPromise<void> output = kj::Promise<void>(kj::READY_NOW).fork();
   std::function<void()> closed;
   std::set<uint64_t> asked;
@@ -414,7 +448,14 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         KJ_REQUIRE(ended, "truncated writer body");
         break;
       }
+      if (type == SNAPSHOT_REPLY && process.canPin) {
+        // Never queue page data behind FRAMES confirmation or a RECORD
+        // on this open. There is at most one outstanding batch per pin.
+        snapshotReply(id, std::string_view(body).substr(9));
+        continue;
+      }
       if (type == 2 || type == 7) {
+        if (type == 7) reads.erase(id);
         auto& lane = deliveries[id];
         auto& slot = *process.opens.at(id);
         KJ_REQUIRE(!lane.closing);
@@ -492,6 +533,125 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
   KJ_DEFER(running = nullptr);
   co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
   readComplete = true;
+}
+
+struct ProcessWriters::Reader {
+  std::weak_ptr<ProcessWriters> process;
+  std::weak_ptr<const uint8_t> registration;
+  WriterRoute route;
+  uint64_t open, pin;
+  kj::Timer& timer;
+  kj::Duration timeout;
+  kj::TimePoint nextRefresh = timer.now() + timeout / 3;
+  std::optional<kj::ForkedPromise<void>> refreshing = {};
+  kj::Promise<void> heartbeat{nullptr};
+
+  ~Reader() noexcept {
+    // The visitor is destroyed on LOG, including on timeout or cancellation.
+    // Never wait for a page worker from this thread.
+    auto owner = process.lock();
+    if (!owner || !owner->running) return;
+    auto& channel = *owner->running;
+    auto it = channel.reads.find(open);
+    if (it != channel.reads.end() && it->second.pin == pin) channel.reads.erase(it);
+    if (!channel.ended && !channel.broken && owner->ready()) {
+      KJ_IF_SOME(error, kj::runCatchingExceptions([&] { channel.snapshotRequest(open, pin, 1, 0); })) {
+        KJ_LOG(ERROR, "snapshot release failed", error);
+      }
+    }
+  }
+
+  // Confirmation, hint writes and multipart replies can each outlast
+  // the child's idle limit. Only a live visitor renews the pin. This
+  // task runs on LOG and is cancelled with the reader, even mid-request.
+  kj::Promise<void> keepAlive() {
+    for (;;) {
+      co_await timer.atTime(nextRefresh);
+      if (timer.now() < nextRefresh) continue;  // A real batch renewed it.
+      auto owner = process.lock();
+      if (!owner || !owner->running || registration.expired()) co_return;
+      if (owner->running->reads.contains(open)) {
+        nextRefresh = timer.now() + timeout / 3;
+        continue;
+      }
+      owner.reset();
+      refreshing.emplace(request(1, 1).ignoreResult().fork());
+      co_await refreshing->addBranch();
+      refreshing.reset();
+    }
+  }
+
+  kj::Promise<std::string> request(uint32_t first, uint32_t length) {
+    auto owner = process.lock();
+    KJ_REQUIRE(bool(owner) && !registration.expired() && owner->attached(route, open) &&
+        owner->opens.at(open)->activity == registration.lock(), "retired snapshot reader");
+    auto& channel = *owner->running;
+    auto pair = kj::newPromiseAndFulfiller<std::string>();
+    KJ_REQUIRE(channel.reads.emplace(open, Channel::PendingRead{
+        pin, first, length, kj::mv(pair.fulfiller)}).second, "concurrent snapshot read");
+    nextRefresh = timer.now() + timeout / 3;
+    channel.snapshotRequest(open, pin, first, length);
+    return timer.timeoutAfter(timeout, kj::mv(pair.promise));
+  }
+};
+
+kj::Promise<UploadSource::Snapshot> ProcessWriters::pin(
+    const WriterRoute& route, OwnerLog& owner, kj::Timer& timer, kj::Duration timeout) {
+  if (!canPin) co_return UploadSource::Snapshot{};
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end() || &it->second->owner != &owner || !attached(route, it->second->open))
+    co_return UploadSource::Snapshot{};
+  auto& slot = *it->second;
+  KJ_REQUIRE(nextPin != UINT64_MAX);
+  auto reader = std::shared_ptr<Reader>(new Reader{
+      weak_from_this(), slot.activity, route, slot.open, ++nextPin, timer, timeout});
+  auto bytes = co_await reader->request(0, 0);
+  Input in{bytes};
+  ltx::Header header{};
+  header.first = 1;
+  header.last = in.id();
+  header.pageSize = in.word();
+  header.pageCount = in.word();
+  in.end();
+  KJ_REQUIRE(header.pageSize >= 512 && header.pageSize <= 65536 &&
+      std::has_single_bit(header.pageSize), "bad snapshot dimensions");
+  if (reader->registration.expired() || !attached(reader->route, reader->open))
+    co_return UploadSource::Snapshot{};
+
+  if (header.pageCount) reader->heartbeat = reader->keepAlive().eagerlyEvaluate(nullptr);
+  auto executor = std::make_shared<kj::Own<const kj::Executor>>(kj::getCurrentThreadExecutor().addRef());
+  ltx::Pages pages = [weak = std::weak_ptr(reader), executor, header](const ltx::Page& visit) {
+    const uint32_t width = header.pageSize;
+    const uint32_t lock = 0x40000000u / width + 1;
+    for (uint64_t start = 1; start <= header.pageCount;) {
+      auto length = std::min<uint32_t>(SNAPSHOT_BATCH_BYTES / width, header.pageCount - start + 1);
+      // Only the staging worker waits. LOG continues processing receipts
+      // and can cancel by dropping the visitor while a read is in flight.
+      auto chunk = (*executor)->executeSync([weak, first = uint32_t(start), length] {
+        auto active = weak.lock();
+        KJ_REQUIRE(bool(active), "cancelled snapshot");
+        if (!active->refreshing) return active->request(first, length);
+        // The wire permits one outstanding batch per open. Wait only
+        // for an overlapping refresh and do not prolong a cancelled pin.
+        return active->refreshing->addBranch().then([weak, first, length] {
+          auto live = weak.lock();
+          KJ_REQUIRE(bool(live), "cancelled snapshot");
+          return live->request(first, length);
+        });
+      });
+      std::string_view rest(chunk);
+      for (auto end = start + length; start < end; ++start) {
+        if (start == lock) continue;
+        KJ_REQUIRE(rest.size() >= width, "short snapshot batch");
+        visit(start, rest.substr(0, width));
+        rest.remove_prefix(width);
+      }
+      KJ_REQUIRE(rest.empty(), "trailing snapshot batch");
+    }
+  };
+  co_return [reader = std::move(reader), header, pages = std::move(pages)](const UploadSource::Visit& visit) {
+    visit(header, pages);
+  };
 }
 
 bool ProcessWriters::available(const WriterRoute& route) const {
@@ -834,11 +994,14 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
   if (!negotiated) {
     KJ_REQUIRE(!stopped && type == 1 && in.word() == pid);
     in.id();  // Child monotonic time.
-    KJ_REQUIRE(in.word() == REVISION && in.id() == generation, "writer binding revision or generation mismatch");
+    auto revision = in.word();
+    KJ_REQUIRE((revision == 5 || revision == REVISION) && in.id() == generation,
+        "writer binding revision or generation mismatch");
+    canPin = revision == REVISION;
     in.end();
     negotiated = true;
     out.byte(5);
-    out.word(REVISION);
+    out.word(revision);
     out.id(generation);
     co_return std::move(out.bytes);
   }

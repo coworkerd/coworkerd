@@ -154,7 +154,7 @@ public:
     ends = inherited;
     if (through) {
       auto [it, added] = ends.emplace(through, recoveredEnd);
-      KJ_REQUIRE(it->second == recoveredEnd && ends.rbegin()->first == through, "wrong recovered endpoint");
+      KJ_REQUIRE(it->second.agrees(recoveredEnd) && ends.rbegin()->first == through, "wrong recovered endpoint");
     }
     writer.firstOpen(logs, plan);
     opened = true;
@@ -278,9 +278,40 @@ public:
   }
   kj::Promise<Snapshot> prepareSnapshot(const Database& scope, uint64_t minimum) override {
     KJ_REQUIRE(scope == db && ready(), "snapshot outside open owner");
-    if (!hooks.point) co_return Snapshot{};
+    if (!hooks.point && !hooks.prepareSnapshot) co_return Snapshot{};
     auto position = publication().confirmed;
-    if (position < minimum) co_return Snapshot{};
+    if (position < minimum && hooks.point) co_return Snapshot{};
+    position = std::max(position, minimum);
+    if (!hooks.point) {
+      // The kernel may choose a later commit. While the handoff is
+      // outstanding a small PUT can retire it inside a larger range.
+      KJ_REQUIRE(!handoff);
+      handoff = position;
+      KJ_DEFER(handoff.reset(); retired.clear());
+      auto live = co_await hooks.prepareSnapshot(position);
+      if (!live) co_return Snapshot{};
+      ltx::Header h{};
+      live([&](const ltx::Header& header, const ltx::Pages&) { h = header; });
+      KJ_REQUIRE(ready() && h.last && h.last >= position && h.last <= publication().confirmed,
+          "unconfirmed live snapshot");
+      auto end = retired.contains(h.last) ? retired.at(h.last) : chainEnd(db, h.last);
+      if (!end.unixMs) {
+        KJ_REQUIRE(bool(hooks.verifyHistory));
+        auto history = co_await hooks.verifyHistory();
+        KJ_REQUIRE(ready() && history && history->history.database() == db);
+        auto& files = history->history.fileEnds();
+        KJ_REQUIRE(files.contains(h.last) && files.at(h.last).agrees(end), "unverified snapshot time");
+        end = files.at(h.last);
+      }
+      KJ_REQUIRE(end.unixMs.has_value() && end.pageCount == h.pageCount && end.pageSize == h.pageSize,
+          "different pinned image");
+      h.timestampMs = *end.unixMs;
+      pinnedEnd = std::pair{h.last, end};
+      co_return [this, h, live = std::move(live)](const Visit& visit) {
+        KJ_REQUIRE(ready(), "lost owner before snapshot");
+        live([&](const ltx::Header&, const ltx::Pages& pages) { visit(h, pages); });
+      };
+    }
     Snapshot pinned = hooks.snapshot;
     if (hooks.prepareSnapshot) pinned = co_await hooks.prepareSnapshot(position);
     if (!pinned) co_return Snapshot{};
@@ -313,11 +344,16 @@ public:
     KJ_REQUIRE(f.kind != File::CUT && prefixInBucket(file.database, f.term, f.start - 1),
         "unrelated or discontinuous publication");
     if (f.end <= through) {
-      if (f.kind == File::SNAPSHOT && ends.contains(f.end)) ends.erase(ends.begin(), ends.lower_bound(f.end));
+      if (f.kind == File::SNAPSHOT) {
+        if (pinnedEnd && pinnedEnd->first == f.end) ends.emplace(*pinnedEnd);
+        if (ends.contains(f.end)) ends.erase(ends.begin(), ends.lower_bound(f.end));
+      }
       return;
     }
     ChainEnd next;
-    if (f.kind == File::SNAPSHOT) {
+    if (!hooks.point && f.kind == File::SNAPSHOT) {
+      next = chainEnd(db, f.end);
+    } else if (f.kind == File::SNAPSHOT) {
       // A snapshot answer (including a completed listing after a lost
       // PUT) can precede local flush. Verify the admitted endpoint and
       // let the log defer confirmation and the refund until that flush.
@@ -328,10 +364,15 @@ public:
       // uploaded() can retire the last record before the uploader
       // packs the suffix. Save exactly this boundary, not the newest
       // flushed WAL position, which may be several commits ahead.
-      next = {last.pageSize, last.checksum};
+      next = {last.pageSize, last.checksum, last.pageCount, last.unixMs};
+      if (handoff && *handoff < f.end) {
+        for (auto n = std::max(through + 1, *handoff); n < f.end; ++n) {
+          retired.emplace(n, chainEnd(db, n));
+        }
+      }
     }
     auto [at, added] = ends.emplace(f.end, next);
-    KJ_REQUIRE(at->second == next, "different published endpoint");
+    KJ_REQUIRE(at->second.agrees(next), "different published endpoint");
     if (persist) pending.emplace_back(file, through);
     else log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
@@ -354,6 +395,9 @@ private:
   uint64_t through;
   ChainEnd recoveredEnd;
   FileEnds ends;
+  std::optional<uint64_t> handoff;
+  FileEnds retired;
+  std::optional<std::pair<uint64_t, ChainEnd>> pinnedEnd;
   Persist persist;
   bool saving = false;
   std::deque<std::pair<FileKey, uint64_t>> pending;
@@ -372,13 +416,14 @@ private:
     }
     KJ_REQUIRE(position && prefixInBucket(scope, term, std::min(position, through)),
         "inactive publication boundary");
+    if (pinnedEnd && pinnedEnd->first == position) return pinnedEnd->second;
     if (position <= through) {
       auto it = ends.find(position);
       KJ_REQUIRE(it != ends.end(), "missing verified publication boundary");
       return it->second;
     }
     auto tail = log.releasedEnd(db, term, position);
-    return {tail.pageSize, tail.checksum};
+    return {tail.pageSize, tail.checksum, tail.pageCount, tail.unixMs};
   }
   PublicationPoint point(const Database& scope, uint64_t position) const {
     KJ_REQUIRE(scope == db && leaseValid(term) && position && hooks.point);

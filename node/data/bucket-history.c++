@@ -104,7 +104,7 @@ std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
     if (!validPageJoin(previousImage, id, checked)) checked.checks.valid = false;
     previousImage = PageBoundary{db, file.term, file.end, checked.pageSize, checked.pageCount};
     checksum = checked.checks.actualAfterApply;
-    ends.emplace(file.end, ChainEnd{checked.pageSize, checksum});
+    ends.emplace(file.end, ChainEnd{checked.pageSize, checksum, checked.pageCount, checked.unixMs});
     return checked.checks;
   });
   if (failed) return *failed;

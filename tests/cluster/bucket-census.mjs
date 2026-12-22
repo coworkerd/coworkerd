@@ -76,6 +76,12 @@ export function bucketCensus(patterns = ['bucket-format', 'cluster-state', 'dura
       for (const key of final) {
         if (!keys.has(key)) errors.push(`unrecorded final key ${JSON.stringify(key)} in ${cases.join(', ')}`);
       }
+      // Check this project's own writes. A file from another test cannot
+      // satisfy its compaction requirement or penalize unrelated shards.
+      for (const [name, kind] of [['publication-merges', 'log1'], ['publication-snapshots', 'snapshot']]) {
+        if (cases.includes(name) && ![...keys.keys()].some(key => key.startsWith('do/') &&
+            key.split('/').at(-1).startsWith(kind + '-'))) errors.push(name + ' wrote no ' + kind);
+      }
       let removed = 0;
       const retained = new Set(final);
       for (const [key, names] of keys) {
