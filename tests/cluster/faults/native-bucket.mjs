@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { buffer } from 'node:stream/consumers';
+import { buffer, text } from 'node:stream/consumers';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { eventually } from '../cluster.mjs';
 import { parseListing } from '../storage/bucket-fill-client.mjs';
@@ -19,7 +21,7 @@ import { oxFirstTerm, oxKeys, oxPosition, oxShardPosition, oxTakeover } from './
 import { oxOpen } from './ox-open.mjs';
 import { termName } from './ownership-chain.mjs';
 import { checkBroken, checkPersistedReads } from './restart-evidence.mjs';
-import { checkBucketRecovery, checkOpening, checkPages, checkWaiting } from './takeover.mjs';
+import { checkBucketRecovery, checkOpening, checkPages, checkRetirement, checkWaiting } from './takeover.mjs';
 
 const binaries = process.argv[2];
 assert.ok(binaries, 'expected the directory containing native bucket fixtures');
@@ -93,6 +95,28 @@ try {
       assert.ok((await acquisition).every(({ parsed }) => ['term', 'locator'].includes(parsed.kind)),
         'database files appeared during the first-term race');
     }, { signal: options.signal });
+  }
+
+  async function remoteAndRetire(options) {
+    // oxTakeover joins the prior and partner processes before returning.
+    await oxTakeover(channel, keys, { ...options, remote: true });
+    const marker = await send(options.bucket, 'GET', {}, 'cluster/bucket');
+    assert.equal(marker.status, 200);
+    const { format, clusterId } = JSON.parse(marker.text);
+    const decision = { format, nodeId: 'prior', reason: 'isolated prior owner permanently exited',
+      requestedBy: 'native-bucket-fixture', unixMs: Date.now() };
+    const child = spawn(channel, ['data-port-retirement'], { signal: options.signal,
+      stdio: ['pipe', 'pipe', 'inherit'] });
+    const input = [port, options.bucket, options.accessKey, options.secretKey, clusterId, decision.nodeId,
+      decision.reason, decision.requestedBy, decision.unixMs, ''].join('\n');
+    const [[code], , warning] = await Promise.all([once(child, 'close'), pipeline([input], child.stdin), text(child.stdout)]);
+    assert.equal(code, 0, 'native retirement failed');
+    const persisted = await send(options.bucket, 'GET', {}, 'cluster/retired-nodes/' + decision.nodeId);
+    assert.equal(persisted.status, 200);
+    const { retiredAtUnixMs, ...record } = JSON.parse(persisted.text);
+    assert.equal(retiredAtUnixMs, decision.unixMs);
+    assert.equal(checkRetirement(warning, { ...record, unixMs: String(retiredAtUnixMs) }, decision), decision.nodeId);
+    console.log('PASS native bucket retirement');
   }
   async function reopenTakenRoots(options) {
     const pages = [];
@@ -316,7 +340,7 @@ try {
     ['first-term-revoke-before', options => revokeFirstTerm(options, 'term-create-before')],
     ['first-term-revoke-after', options => revokeFirstTerm(options, 'term-create-after')],
     ['first-term-revoke-pinned', options => revokeFirstTerm(options, 'namespace-pinned')],
-    ['takeover-remote', options => oxTakeover(channel, keys, { ...options, remote: true })],
+    ['takeover-remote', remoteAndRetire],
     ['takeover-autonomous', options => oxTakeover(channel, keys, { ...options, autonomous: true })],
   ];
   const failures = [];

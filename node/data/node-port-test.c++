@@ -2915,6 +2915,47 @@ void nodePortTest(std::string_view mode) {
     config.endpoint = "unused";
   }
   ObjectStore objects(config, network, timer);
+  if (mode == "data-port-retirement") {
+    // The parent has joined every process of the isolated remote takeover,
+    // and will not launch the old prior owner again. Read its actual bucket.
+    std::string cluster, id, reason, requester, timestamp;
+    std::getline(std::cin, cluster);
+    std::getline(std::cin, id);
+    std::getline(std::cin, reason);
+    std::getline(std::cin, requester);
+    std::getline(std::cin, timestamp);
+    auto marker = objects.get("cluster/bucket").wait(wait);
+    KJ_REQUIRE(marker.status == 200 && state::decodeBucket(marker.bytes) == (state::Bucket{xs::FORMAT, cluster}));
+    KJ_REQUIRE(id == "prior", "only the isolated prior owner may be retired");
+    struct ExcludedPrior final: NodeExclusion {
+      ObjectStore& store;
+      uint64_t excluded;
+      bool durable = false;
+      explicit ExcludedPrior(ObjectStore& store, uint64_t excluded): store(store), excluded(excluded) {}
+      std::optional<uint64_t> excludedSinceMs(const std::string& id) const override {
+        KJ_REQUIRE(id == "prior" && excluded);
+        return excluded;
+      }
+      kj::Promise<MembershipView> currentMembership(std::string id) override {
+        KJ_REQUIRE(id == "prior");
+        auto listing = co_await store.list(memberPrefix(id));
+        KJ_REQUIRE(listing.dateUnixMs && listing.objects.empty(), "prior owner still has a bucket membership");
+        co_return MembershipView{listing.dateUnixMs, {}, false};
+      }
+      void noteRetirementDurable(const std::string& id) override {
+        KJ_REQUIRE(id == "prior" && !durable);
+        durable = true;
+      }
+    } exclusion(objects, marker.dateUnixMs);
+    auto store = makeRetirementStore(objects, xs::FORMAT);
+    Retirement decision{id, reason, requester, std::stoull(timestamp)};
+    std::cout << retirementPrompt({id, false}) << std::endl;
+    refused(retireUnreachableNode(*store, exclusion, decision, {true, false}), wait);
+    KJ_REQUIRE(!readRetirement(objects, id, xs::FORMAT).wait(wait) && !exclusion.durable);
+    KJ_REQUIRE(retireUnreachableNode(*store, exclusion, decision, {true, true}).wait(wait) == decision);
+    KJ_REQUIRE(exclusion.durable && !mayRegister(*store, id).wait(wait));
+    return;
+  }
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
   if (!bucket && !boundary) {
     sessionDemand(wait, expected);
