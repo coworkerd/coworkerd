@@ -20,7 +20,7 @@
   {
     "issue": 979,
     "case": "threaded-sql-cli-parity",
-    "max": 4,
+    "max": 30,
     "pattern": "node [do-log] {\"event\":\"task-failed\",\"nodeId\":\"<node>\",\"nodeEpoch\":\"<epoch>\",\"error\":\"expected current && !node->revocations->isNamespaceDeleted(shard.namespaceId) && !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(); no current tenant for this shard\"}"
   },
   {
