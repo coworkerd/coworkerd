@@ -667,6 +667,7 @@ test('every shard count partitions whole projects by load in registration order'
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
     ['durable-drain-traffic', 2], ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
+    ['lifetime-database', 2], ['lifetime-node', 2], ['lifetime-tenant', 2],
   ]);
   const all = (await projects()).map(p => p.names);
   const order = new Map(all.map((names, i) => [names[0], i]));
@@ -805,6 +806,26 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
   await check();
 });
 
+test('publication cases require their own file kind in the bucket census', () => {
+  const dir = 'do/' + 'a'.repeat(64) + '/objects/' + 'b'.repeat(64) + '/00000000/';
+  const end = '0000000000000003-00000001.ltx';
+  const image = dir + 'snapshot-' + end;
+  const merge = dir + 'log1-0000000000000001-' + end;
+  for (const [name, expected, other] of [
+    ['publication-merges', merge, image], ['publication-snapshots', image, merge],
+  ]) {
+    const record = (census, key, test) => census.record({ writes: [[key, { node: [test] }]], final: [key] }, [test]);
+    const missing = bucketCensus();
+    record(missing, expected, 'other');
+    missing.report();
+    record(missing, other, name);
+    assert.throws(() => missing.report(), new RegExp(name + ' wrote no'));
+    const ok = bucketCensus();
+    record(ok, expected, name);
+    ok.report();
+  }
+});
+
 test('the merged census requires each live publication even when restore wrote a snapshot', () => {
   const dir = 'do/' + 'a'.repeat(64) + '/objects/' + 'b'.repeat(64) + '/00000000/';
   const end = '0000000000000003-00000001.ltx';
@@ -817,8 +838,8 @@ test('the merged census requires each live publication even when restore wrote a
     [snapshot, { node: ['threaded-sql-cli-parity'], fixture: ['publication-snapshots'] }],
     [merged, { node: ['other'], apiserver: ['publication-merges'] }],
   ], final: [] }, ['threaded-sql-cli-parity', 'publication-snapshots', 'other', 'publication-merges']);
-  const gaps = first.report();
-  for (const pattern of docs.keys()) assert.ok(gaps.includes(pattern));
+  assert.throws(() => first.report(), error => ['publication-merges', 'publication-snapshots']
+    .every(name => error.message.includes(name + ' wrote no')));
 
   const second = bucketCensus();
   const reports = [{ shard: '1/2', coverage: first.coverage }, { shard: '2/2', coverage: second.coverage }];
@@ -829,6 +850,22 @@ test('the merged census requires each live publication even when restore wrote a
   assert.throws(check, /missing node write in publication-snapshots/);
   second.record({ writes: [[snapshot, { node: ['publication-snapshots'] }]], final: [] }, ['publication-snapshots']);
   check();
+});
+
+test('each lifetime must write every durable kind, including retired keys', () => {
+  const kinds = ['do/a', 'do/b'];
+  for (const name of ['lifetime-database', 'lifetime-tenant', 'lifetime-node']) {
+    const check = writer => {
+      const census = bucketCensus(kinds);
+      census.record({ writes: [['do/b', { node: ['other'] }]], final: [] }, ['other']);
+      census.record({ writes: [['do/a', { node: [name] }], ['do/b', writer]], final: ['do/a'] }, [name]);
+      census.report();
+    };
+    check({ node: [name] });
+    for (const writer of [{ node: ['other'] }, { fixture: [name] }, { apiserver: [name] }]) {
+      assert.throws(() => check(writer), new RegExp(name + ' wrote no do/b'));
+    }
+  }
 });
 
 test('the census requires positive terms and locator epochs but permits an absent cut predecessor', () => {

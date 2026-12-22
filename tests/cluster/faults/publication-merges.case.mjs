@@ -27,7 +27,15 @@ const worker = `
     }
   }
   export class Ledger extends DurableObject {
+    async alarm() {}
     async fetch(request) {
+      if (request.method === 'DELETE') {
+        this.ctx.facets.delete('page');
+        return Response.json(true);
+      }
+      if (new URL(request.url).searchParams.has('alarm')) {
+        await this.ctx.storage.setAlarm(Date.now() + 3600000);
+      }
       const child = this.ctx.facets.get('page', () => ({ class: this.ctx.exports.Page }));
       if (request.method === 'POST') await this.ctx.storage.put('value', await request.clone().json());
       const response = await child.fetch(request);
@@ -87,7 +95,11 @@ export async function publicationFixture(cluster) {
     return keys;
   };
   const daemon = fixtureProcesses(cluster).get(owner);
-  return { owner, scopes, rootTerms, databaseTerms, call, sql, daemon, list, retained };
+  // A separate object can lose a facet without resetting the measured histories.
+  const scratch = async (name, method) => json(await request(cluster.urls[client],
+    '/publication/probe?name=' + name + (method === 'POST' ? '&alarm' : ''),
+    { method, timeout: 20000, ...(method === 'POST' && { body: { name } }) }), 200, method);
+  return { owner, scopes, rootTerms, databaseTerms, call, sql, daemon, list, retained, scratch, tenant };
 }
 
 async function run(cluster) {

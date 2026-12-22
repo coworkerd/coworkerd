@@ -118,13 +118,26 @@ export function bucketCensus(patterns = [...layouts().keys()]) {
       for (const key of final) {
         if (!keys.has(key)) errors.push(`unrecorded final key ${JSON.stringify(key)} in ${cases.join(', ')}`);
       }
+      // Only this project's own node writes can meet a publication or
+      // lifetime requirement. Include keys removed before teardown.
+      const required = new Map();
+      for (const name of cases) {
+        const kinds = patterns.filter(pattern => name.startsWith('lifetime-')
+          ? pattern.startsWith('do/') : publicationCase(pattern) === name);
+        if (kinds.length) required.set(name, new Set(kinds));
+      }
       let removed = 0;
       const retained = new Set(final);
       for (const [key, writers] of keys) {
         if (!retained.has(key)) ++removed;
         const match = rules.find(([, matches]) => matches(key));
-        if (match) addWriters(coverage, match[0], writers);
-        else errors.push(`undocumented key ${JSON.stringify(key)} written by ${Object.values(writers).flat().join(', ')}`);
+        if (match) {
+          addWriters(coverage, match[0], writers);
+          for (const name of writers.node ?? []) required.get(name)?.delete(match[0]);
+        } else errors.push(`undocumented key ${JSON.stringify(key)} written by ${Object.values(writers).flat().join(', ')}`);
+      }
+      for (const [name, kinds] of required) {
+        for (const kind of kinds) errors.push(name + ' wrote no ' + kind);
       }
       console.log(`Bucket census: ${keys.size} distinct writes, ${removed} removed, ${final.length} final`);
     },

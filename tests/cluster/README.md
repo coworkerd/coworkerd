@@ -115,7 +115,9 @@ line. Delete the entry when a daemon writes the pattern or the layout removes it
 The merge rejects obsolete, duplicate and closed exceptions. Two patterns always require
 node writes in their own cases: `log1-` in `publication-merges` and `snapshot-` in
 `publication-snapshots`. A snapshot from point-in-time restore still appears in the report
-but cannot satisfy the live owner check.
+but cannot satisfy the live owner check. Each lifetime case also checks its own project:
+its nodes must write every documented `do/` kind, including keys removed before teardown.
+Other projects and fixture writes cannot fill a gap in that case.
 
 The [bucket layout](../../docs/bucket-format.md#4-layout) and [database layout](../../docs/durable-data-format.md#2-layout)
 use fenced `bucket-keys` listings. Give each full key its own line, with at least two spaces
