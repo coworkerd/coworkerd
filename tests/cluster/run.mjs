@@ -871,9 +871,11 @@ export async function main(args, executeSuite = runSuite) {
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
+    '       node tests/cluster/run.mjs --list-named-only',
     `Cases: ${[...names, ...namedOnly].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
+  if (args[0] === '--list-named-only' && args.length === 1) return console.log(namedOnly.join('\n'));
   const invalid = () => {
     console.error(help);
     process.exitCode = 2;

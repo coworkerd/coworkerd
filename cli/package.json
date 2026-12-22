@@ -13,5 +13,8 @@
   "dependencies": {
     "miniflare": "5.20260921.0-alpha",
     "wrangler": "4.136.1"
+  },
+  "devDependencies": {
+    "es-module-lexer": "1.7.0"
   }
 }
