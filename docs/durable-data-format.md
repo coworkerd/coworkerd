@@ -331,8 +331,9 @@ a writer that supports snapshots.
 - If a snapshot and a merge are both due, take the snapshot first.
   On the early turn after open, snapshot priority applies through 32 MiB
   by bytes and through 256 MiB by count. Otherwise a due merge goes first.
-  A failed opening copy before upload gives a due merge priority on the
-  next open on that node, once. Above 256 MiB only the early turn limits
+  A failed opening copy gives a due merge priority once on the next open
+  on that node. The copy ends when staging finishes or, for a streamed
+  snapshot, when publication finishes. Above 256 MiB only the early turn limits
   a merge to the first consecutive run of at least two eligible files of
   at most 4 MiB each.
   If the early turn gets no staging slot or reader, retry about once a second

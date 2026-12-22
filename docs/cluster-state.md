@@ -540,11 +540,11 @@ against the listed validator.
 
 On the first compaction turn after open, a snapshot due by bytes takes
 priority through **32 MiB** and one due by count through **256 MiB**.
-Otherwise a due merge goes first. If the snapshot copy fails before upload,
-the node gives a due merge priority once on the next open. The node remembers
-up to 256 such databases. If a staging slot or reader is unavailable, the
-owner retries about once a second until the turn runs, the regular interval
-arrives or the owner stops.
+Otherwise a due merge goes first. If the copy fails while staging the snapshot
+or streaming it directly to the store, the node gives a due merge priority
+once on the next open. The node remembers up to 256 such databases.
+If a staging slot or reader is unavailable, the owner retries about once a
+second until the turn runs, the regular interval arrives or the owner stops.
 
 Above 256 MiB the opening turn merges the first consecutive run of at least
 two eligible files of at most 4 MiB each. It skips larger files without

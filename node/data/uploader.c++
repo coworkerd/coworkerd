@@ -1976,6 +1976,8 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
     file.file.end = *end;
     while (inputs.back().end > *end) inputs.pop_back();
   }
+  // Only a streamed snapshot still needs its reader through publication.
+  KJ_ON_SCOPE_FAILURE(if (compactOnly && pinned) failedCopy(true));
   co_await ensureTailHints(file.file.end);
   if (file.file.kind == File::MERGED_LOG && mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
     last.reason = "stopped";

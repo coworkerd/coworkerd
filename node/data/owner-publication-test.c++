@@ -1590,7 +1590,7 @@ void openingSlots(kj::WaitScope& wait) {
 }
 
 enum class MaintenanceCase { SNAPSHOT, STOP, RECORD, OPEN, TINY, READER, DEADLINE, SLOW, DECODED, ENCODED,
-  COUNT, RUN, MERGE, STOP_MERGE, STOP_REPLAY,
+  COUNT, RUN, STREAM, MERGE, STOP_MERGE, STOP_REPLAY,
   STOP_OUTPUT, STOP_STARTED };
 
 void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
@@ -1598,6 +1598,7 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   const bool reader = mode == MaintenanceCase::READER || deadline;
   const bool byCount = mode == MaintenanceCase::COUNT;
   const bool run = mode == MaintenanceCase::RUN;
+  const bool streaming = mode == MaintenanceCase::STREAM;
   const bool tiny = mode == MaintenanceCase::TINY || reader || byCount;
   const bool stop = mode == MaintenanceCase::STOP;
   const bool output = mode == MaintenanceCase::STOP_OUTPUT || mode == MaintenanceCase::STOP_STARTED;
@@ -1605,19 +1606,20 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   const bool oversized = encoded || mode == MaintenanceCase::DECODED;
   const bool merge = output || mode == MaintenanceCase::MERGE || mode == MaintenanceCase::STOP_MERGE ||
       mode == MaintenanceCase::STOP_REPLAY || mode == MaintenanceCase::SLOW;
-  const unsigned count = run ? 3003 : oversized || byCount ? 3001 : tiny ? 3000 : 5000 + unsigned(merge);
+  const unsigned count = streaming ? 130 : run ? 3003 :
+      oversized || byCount ? 3001 : tiny ? 3000 : 5000 + unsigned(merge);
   Disk disk;
-  if (encoded) {
+  if (encoded || streaming) {
     std::mt19937 random(1024);
     for (auto& ch: disk.filler) ch = char(random());
   }
   Registry objects;
   ShardOpenings holder(shard, 4, term);
   holder.answered({db, cut}, term);
-  const unsigned mib = oversized ? 36 : byCount ? 100 : (merge || run) ? 257 : tiny ? 1 : 0;
+  const unsigned mib = streaming ? 12 : oversized ? 36 : byCount ? 100 : (merge || run) ? 257 : tiny ? 1 : 0;
   const unsigned pageCount = mib ? mib * 2048 : 1;
-  auto [listing, pages, chain] = seedLogs(count, disk, objects, pageCount, merge);
-  auto image = coldHistory(objects.initial, count, merge, true, &disk);
+  auto [listing, pages, chain] = seedLogs(count, disk, objects, pageCount, merge || streaming);
+  auto image = coldHistory(objects.initial, count, merge || streaming, true, &disk);
   auto& codec = ltx::codec();
   auto& sums = ltx::checksums();
   auto budget = makeNodeUploadBudget();
@@ -1629,6 +1631,47 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   hooks.cleanup.recordOnly = true;
   hooks.prepareSnapshot = overwriteSnapshot;
   unsigned pins = 0;
+  if (streaming) {
+    // A 12 MiB image cannot be staged in this tenant's 1 MiB share.
+    // Lose the live reader as soon as the first part reaches the store.
+    auto pool = std::make_shared<UploadScratch>(2 << 20, 1 << 20);
+    std::atomic<bool> lost = false;
+    hooks.prepareSnapshot = [&](uint64_t n) -> kj::Promise<UploadSource::Snapshot> {
+      if (++pins > 1) co_return UploadSource::Snapshot{};
+      co_return [&, n](const UploadSource::Visit& visit) {
+        visit({3, 0, 512, pageCount, 1, n, 0, 0}, [&, n](const ltx::Page& emit) {
+          emit(1, Stream::payload(n).frames.substr(24));
+          for (unsigned i = 2; i <= pageCount; ++i) {
+            if (lost) throw KJ_EXCEPTION(DISCONNECTED, "reader closed during second part");
+            emit(i, disk.filler);
+          }
+        });
+      };
+    };
+    Answers answers;
+    auto open = [&](LiveStore& store) {
+      OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
+      Uploader writer(db, term, livePolicy, store, source, codec, bucketReadRules(), sums, pool);
+      source.firstOpen(writer, listing, image.plan(), image.fileEnds());
+      writer.tick(uint64_t(pageCount) * 512, count, disk.nowMs, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+    };
+    LiveStore first(answers);
+    first.files = std::move(objects.initial);
+    first.onPart = [&](FileKey file) {
+      KJ_REQUIRE(file.file.kind == File::SNAPSHOT && !pool->reserved());
+      lost = true;
+    };
+    auto failure = kj::runCatchingExceptions([&] { open(first); });
+    KJ_REQUIRE(KJ_REQUIRE_NONNULL(failure).getDescription().contains("reader closed during second part"));
+    KJ_REQUIRE(first.parts == 1 && first.staged.size() == (8u << 20) && first.files.size() == listing.size());
+    LiveStore next(answers);
+    next.files = std::move(first.files);
+    open(next);
+    KJ_REQUIRE(pins == 1 && next.files.contains(key(FileKey{db, {File::MERGED_LOG, 2, count, term}})), pins);
+    KJ_REQUIRE(coldHistory(next.files, count, true, true, &disk).checksum() == chain.back());
+    owner.stopConfirming();
+    return;
+  }
   if (tiny || oversized) {
     uint64_t bytes = 0;
     for (auto& file: listing) bytes += file.size;
@@ -3809,6 +3852,7 @@ int main(int argc, char** argv) {
       {"opening-deadline", MaintenanceCase::DEADLINE}, {"opening-slow", MaintenanceCase::SLOW},
       {"opening-decoded", MaintenanceCase::DECODED}, {"opening-encoded", MaintenanceCase::ENCODED},
       {"opening-count", MaintenanceCase::COUNT}, {"opening-run", MaintenanceCase::RUN},
+      {"opening-stream", MaintenanceCase::STREAM},
       {"merge-limit", MaintenanceCase::MERGE}, {"merge-stop", MaintenanceCase::STOP_MERGE},
       {"merge-stop-output", MaintenanceCase::STOP_OUTPUT}, {"merge-stop-started", MaintenanceCase::STOP_STARTED},
       {"replay-stop", MaintenanceCase::STOP_REPLAY}}) {

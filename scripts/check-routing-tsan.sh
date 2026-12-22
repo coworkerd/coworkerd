@@ -102,4 +102,4 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(data-node-p
 
 # A stalled scratch write must leave another owner's flush free to complete.
 # Reopened owners consult the node's shared history of failed copies and oversized inputs.
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-owner-(publication|opening-(decoded|encoded|count|run))$'
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-owner-(publication|opening-(decoded|encoded|count|run|stream))$'
