@@ -17,8 +17,9 @@
 
 // docs/durable-data-format.md §§2, 4, 5, 6.5, 8, 10–12. Defaults are a
 // 30 s upload interval, 64 small logs or 32 MiB for a merge, and a snapshot
-// at max(database bytes, 4 MiB) of logs selected by the reader. Idle
-// delay defaults to five minutes. Retention defaults to zero or 7 days for D1.
+// at max(database bytes, 4 MiB) of selected logs or more than 128 selected
+// small logs for a database of at most 256 MiB. Idle delay defaults to
+// five minutes. Retention defaults to zero or 7 days for D1.
 namespace coworkerd::data {
 
 class UploadScratch;
@@ -32,6 +33,7 @@ struct UploadState {
   uint64_t mergedCount, mergedBytes;  // merged logs beyond the snapshot
   uint64_t sinceUploadMs, idleMs;
   bool dirty, mergeOrSnapshotActive;
+  uint64_t selectedSmallLogs = 0;  // Independent of the eligible merge window.
 };
 enum class UploadAction { NONE, SMALL_LOG, MERGE, SNAPSHOT };
 UploadAction nextUpload(const UploadPolicy&, const UploadState&);
@@ -145,6 +147,7 @@ public:
   }
   virtual kj::Promise<void> saveCoverage() { return kj::READY_NOW; }
   virtual void warnSmallLogs(SmallLogWarning) {}
+  virtual void snapshotSlotDenied() {}
   // Require positive evidence of expiry and inactivity for this exact id.
   virtual bool abandoned(const MultipartCandidate&) const = 0;
 };
@@ -257,6 +260,8 @@ public:
       Trigger trigger = Trigger::INTERVAL) const;
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs, Trigger trigger = Trigger::ON_DEMAND);
+  // Only an unavailable reader or staging slot re-arms the opening turn.
+  bool takeOpeningRetry();
   // A late snapshot, listing or cleanup must not block the next log.
   kj::Promise<void> uploadDue(uint64_t committedThrough, Trigger trigger = Trigger::ON_DEMAND);
   // Refresh the directory even when no further writes trigger compaction.
