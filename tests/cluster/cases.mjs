@@ -6698,10 +6698,13 @@ export const durableGatedCases = {
   'durable-continuation': { test: continuation, ...partnerOptions },
   'durable-sole-return': { test: soleReturn, ...ownershipOptions },
   'durable-retained-facet-return': {
-    test: cluster => retainedFacets(cluster, false), singleNode: true, holdPeerAcks: false,
+    test: cluster => retainedFacets(cluster, 'return'), singleNode: true, holdPeerAcks: false,
   },
   'durable-retained-facet-departure': {
-    test: cluster => retainedFacets(cluster, true), singleNode: true, holdPeerAcks: false,
+    test: cluster => retainedFacets(cluster, 'depart'), singleNode: true, holdPeerAcks: false,
+  },
+  'durable-deleted-facet-return': {
+    test: cluster => retainedFacets(cluster, 'delete'), singleNode: true, holdPeerAcks: false,
   },
   'durable-old-directory': { test: oldDirectory, ...ownershipOptions },
   // Both variants create budget-lifetime, but only the first changes its D1 limit.
