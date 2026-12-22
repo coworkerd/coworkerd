@@ -45,6 +45,12 @@ public:
     Uploader writer(db, term, owner.policy, owner.store, *this,
         ltx::codec(), bucketReadRules(), ltx::checksums());
     writer.firstOpen(prefix.listing, prefix.history.plan());
+    if (db.number) {
+      KJ_REQUIRE(bool(owner.verifyFacet), "missing retained facet check");
+      co_await owner.verifyFacet(db, prefix.history.plan());
+      KJ_REQUIRE(owner.live());
+      bindingVerified = true;
+    }
     co_await measure();
     auto& plan = prefix.history.plan();
     KJ_REQUIRE(plan.logs.size() + plan.excluded.size() <= MAX_PLANNING_RECORDS);
@@ -61,7 +67,7 @@ public:
     auto& entry = checkRecord(current, stream, startup, record.number);
     KJ_REQUIRE(owner.live() && record.database == entry.database && record.term == entry.term &&
         record.recordBytes == ownerRecordBytes(entry.payload.frames.size()));
-    return PrefixEvidence{true, false};
+    return PrefixEvidence{true, bindingVerified};
   }
 
   kj::Promise<void> persistExposure(UploadRecord record) override {
@@ -121,6 +127,7 @@ public:
 
 private:
   const RetainedOwner& owner;
+  bool bindingVerified = false;
   const Handover::Stream& stream;
   const OwnerInventory::Retained& startup;
   uint64_t base, sent, checksum;

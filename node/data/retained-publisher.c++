@@ -1,5 +1,6 @@
 #include "owner-restart.h"
 #include "owner-handover.h"
+#include "owner-registration.h"
 #include "replay-job.h"
 #include "../durable-log-port.h"
 
@@ -13,12 +14,16 @@ namespace {
 // the only write boundary this old-term adapter exposes.
 class RetainedPut final: public UploadStore {
 public:
-  RetainedPut(UploadStore& store, const RetainedPublisher& publisher,
+  RetainedPut(UploadStore& store, ObjectStore& objects, const RetainedPublisher& publisher,
       const Handover::Stream& target, std::function<bool()> live)
-      : store(store), publisher(publisher), target(target), live(std::move(live)) {}
+      : store(store), objects(objects), publisher(publisher), target(target), live(std::move(live)) {}
 
   kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
     check(file);
+    if (file.database.number) {
+      auto mark = key(FacetKey{file.database, true});
+      KJ_REQUIRE(!(co_await facetMarkerPresent(objects, std::move(mark))), "facet was deleted");
+    }
     CreateResult result;
     co_await publisher.send([&]() -> kj::Promise<void> {
       KJ_REQUIRE(live());
@@ -56,6 +61,7 @@ private:
         file.file.end <= target.through, "outside retained database");
   }
   UploadStore& store;
+  ObjectStore& objects;
   const RetainedPublisher& publisher;
   const Handover::Stream& target;
   std::function<bool()> live;
@@ -98,8 +104,27 @@ kj::Promise<void> RetainedPublisher::publishDatabase(Handover::Stream stream,
       return hints->createOnce(value);
     });
   };
-  RetainedPut put(*uploads, *this, stream, live);
-  RetainedOwner recovery{*budget, put, policy, local, capture, hint, live};
+  auto verifyFacet = [&](const Database& facet, const ReadPlan& plan) -> kj::Promise<void> {
+    KJ_REQUIRE(live() && facet == db && db.number && (plan.snapshot || !plan.cutChain.empty()));
+    auto boundary = plan.cutChain.empty() ? plan.snapshot->term : plan.cutChain.front().term;
+    if (plan.snapshot) boundary = std::max(boundary, plan.snapshot->term);
+    KJ_REQUIRE(boundary <= term);
+    auto check = [&] { KJ_REQUIRE(live()); };
+    KJ_REQUIRE(!(co_await pendingFacetRequest(grant.objects, db, boundary, check)), "unresolved facet request");
+
+    // The journal identifies the immutable number. Resolve its parent
+    // and name without creating an entry or accepting a replacement.
+    auto& bucket = grant.node->peers.bucket();
+    auto response = co_await grant.objects.get(key(FacetKey{db, false}));
+    KJ_REQUIRE(live() && response.status == 200, "missing retained facet registration");
+    auto name = decodeFacet(response.bytes, bucket.format);
+    KJ_REQUIRE(name.has_value() && name->parent < db.number, "invalid retained facet registration");
+    FacetRegistry<ObjectStore> registry(grant.objects, db.object, bucket, live);
+    auto found = co_await registry.resolve(*name, FacetAccess::LOOKUP);
+    KJ_REQUIRE(live() && found == db, "changed retained facet binding");
+  };
+  RetainedPut put(*uploads, grant.objects, *this, stream, live);
+  RetainedOwner recovery{*budget, put, policy, local, capture, hint, live, verifyFacet};
   co_await recovery.recover(stream, retained, frozen);
   if (onlyTerm) grant.node->pendingSizes.erase(databasePrefix(db));
 }
