@@ -72,8 +72,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
@@ -88,7 +88,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
       for (auto n: {0, 1}) pipe.ends[n] = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[n]));
     }
-    auto running = channel.run(*pipe.ends[1], [] { return 1000; }, [] { return kj::NEVER_DONE; }).eagerlyEvaluate(nullptr);
+    auto limit = kj::newPromiseAndFulfiller<void>();
+    bool delayed = false;
+    auto running = channel.run(*pipe.ends[1], [] { return 1000; }, [&]() -> kj::Promise<void> {
+      if (delayed) return kj::mv(limit.promise);
+      return kj::NEVER_DONE;
+    }).eagerlyEvaluate(nullptr);
     auto send = [&](std::string data) {
       auto body = le(data.size(), 4) + data;
       timer.timeoutAfter(kj::SECONDS, pipe.ends[0]->write(kj::arrayPtr(body.data(), body.size()).asBytes())).wait(wait);
@@ -194,9 +199,10 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         },
         .confirmationFailed = [&] { ++failures; },
         .recordLimitRefused = [&] { ++refusals; },
-        .reopen = [image](std::weak_ptr<const IdleClose> idle) -> kj::Promise<std::optional<NodeImage>> {
+        .reopen = [image, &delayed](std::weak_ptr<const IdleClose> idle) -> kj::Promise<std::optional<NodeImage>> {
           auto receipt = idle.lock();
           KJ_REQUIRE(bool(receipt) && receipt->image == image.image);
+          if (delayed) return kj::NEVER_DONE;
           auto next = image;
           next.writerBound = std::make_shared<bool>(false);
           next.delivered = std::make_shared<WalDelivery>();
@@ -380,7 +386,35 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(8, 1) + le(id, 8) + le(request, 8) + text(route.objectName + "/0") + le(42, 8));
     };
     auto ack = [&](uint64_t request, uint8_t status) { read(le(1, 1) + le(request, 8) + le(status, 1)); };
-    if (order == WRITTEN_CLOSE || order == PARTNER_CONTINUE) {
+    if (order == EOF_CONFIRM) {
+      commit(a, 31);
+      pipe.ends[0]->shutdownWrite();
+      auto until = timer.now() + kj::SECONDS;
+      while (!channel.failed()) {
+        KJ_REQUIRE(timer.now() < until);
+        timer.afterDelay(kj::MILLISECONDS).wait(wait);
+      }
+      KJ_REQUIRE(!running.poll(wait) && a.guard->history.writesPending());
+      a.disk.landed.fulfiller->fulfill();
+      timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
+      KJ_REQUIRE(a.stream->owner().confirmedThrough(db, term) == 1 &&
+          a.guard->history.current().through == 1 && !a.guard->history.writesPending());
+      continue;
+    }
+    if (order == SLOW_COPY) {
+      auto& r = a.route;
+      send(le(7, 1) + le(a.id, 8) + text(r.objectName + "/0") + std::string(16, 0));
+      delayed = true;
+      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
+      send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(0, 8) + text(""));
+      action(b, 10, text("other"));
+      limit.fulfiller->fulfill();
+      read(le(9, 1) + cmd + le(1, 1));
+      KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));
+      KJ_REQUIRE(channel.detachClosed(r));
+      continue;
+    }
+    if (order == WRITTEN_CLOSE || order == SLOW_REINSTALL || order == PARTNER_CONTINUE) {
       // Finish a real commit, then put SELECT directly behind CLOSE.
       // The empty image used at the first ATTACH is now obsolete.
       commit(a, 31);
@@ -476,10 +510,18 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       a.id = 23;
       auto cmd = le(++index, 8) + le(a.id + 10, 8) + le(1, 1);
       auto storage = text(r.storageId) + le(0, 8) + text("");
+      delayed = order == SLOW_REINSTALL;
       send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + storage);
       action(b, 10, text("other"));
       KJ_REQUIRE(paused.fulfiller->isWaiting() && channel.attached(b.route, b.id));
       KJ_REQUIRE(!a.guard);
+      if (delayed) {
+        limit.fulfiller->fulfill();
+        read(le(9, 1) + cmd + le(1, 1));
+        KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));
+        KJ_REQUIRE(!channel.available(r));
+        continue;
+      }
       auto policy = writerPolicy({db.object.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1});
       replacement = std::make_unique<GuardedWrite>(history, cut, *a.holder, *a.stream, policy, wait, "blue", false);
       paused.fulfiller->fulfill();

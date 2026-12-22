@@ -599,7 +599,11 @@ kj::Promise<void> NodeControl::selectFacet(std::shared_ptr<const WriterOpening> 
   KJ_REQUIRE(weak.expired(), "another installation owns this tree");
   auto route = std::make_shared<RootRoute>(RootRoute{
       std::shared_ptr<const WriterDispatch>(parent, &parent->process), {}});
-  auto install = held->installs.wrap(kj::mv(bind)).attach(kj::defer([held, key, term = held->term] {
+  auto work = bind.catch_([object = db.object.objectId](kj::Exception&& error) {
+    KJ_LOG(WARNING, "facet installation failed", object.c_str(), error);
+    return kj::Promise<void>(kj::mv(error));
+  });
+  auto install = held->installs.wrap(kj::mv(work)).attach(kj::defer([held, key, term = held->term] {
     if (held->term == term) held->routing.erase(key);
   }));
   serving->start(kj::mv(install), route, parent->space.tenantId, db.object.namespaceId, db.object.objectId,
@@ -616,11 +620,12 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   catalog::NamespaceOwner selected;
   auto check = co_await checkRootSelection(node, target, epoch, false, &selected);
   if (!check.ready) co_return check;
-  if (!node->serving->current(processId, generation)) {
+  auto unavailable = [] {
     DurableLog::ObjectReady gone{false, 503, "DO_UNAVAILABLE", "writer generation is unavailable"};
     gone.channelMissing = true;
-    co_return gone;
-  }
+    return gone;
+  };
+  if (!node->serving->current(processId, generation)) co_return unavailable();
   auto held = node->openings.at({target.namespaceId, target.shard});
   OpeningKey key{target.objectId, 0};
   auto& weak = held->routing[key];
@@ -677,11 +682,7 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   auto installed = co_await route->opening.wait().then(
       [] { return true; }, [](kj::Exception&&) { return false; });
   if (!installed) {
-    if (!node->serving->current(processId, generation)) {
-      busy.channelMissing = true;
-      busy.notReady = false;
-      co_return busy;
-    }
+    if (!node->serving->current(processId, generation)) co_return unavailable();
     failed.notReady = co_await refreshedOpening(node->tenants, node->dispatch, selected,
         held->winner.shard, held->term, {target.namespaceId, target.objectId});
     co_return failed;

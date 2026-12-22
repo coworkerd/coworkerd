@@ -1071,6 +1071,13 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   };
   // An unrelated dispatch must never rotate an entire shared child.
   if (!writer.matches(object) || !writer.leased()) return stale();
+  // A refused SELECT can make the child close the parent before
+  // the retry. Join the bind before detaching any part of that tree.
+  if (writer.selecting || !writer.home->pendingFacets.empty()) {
+    needsRoot = true;
+    refusal.reason = "the continued facet tree is not ready";
+    return refusal;
+  }
   if (!child.connection->available(opening.route())) {
     refusal.reason = "the selected writer binding is closed";
     if (!writer.accepting()) return refusal;
@@ -1102,13 +1109,6 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   if (!writer.accepting()) return stale();
   if (writer.definitionDeadline || (writer.definition && *writer.definition != definition))
     return writer.drainingDefinition(false);
-  if (writer.selecting || !writer.home->pendingFacets.empty()) {
-    // Resume a failed or interrupted binding under the shared root
-    // installation. The caller must not own the only restore branch.
-    needsRoot = true;
-    refusal.reason = "the continued facet tree is not ready";
-    return refusal;
-  }
   writer.definition = std::move(definition);
   KJ_REQUIRE(requests.emplace(hold, Request{writer.holds, found->second, std::move(key)}).second);
   ++child.requests;
@@ -1804,6 +1804,10 @@ void DurableLogPort::useWriterChannels() {
   KJ_REQUIRE(bool(dataControl) && !writerChannels, "bind data hooks before installing the writer receiver");
   dataControl->shards.useDataRoutes();
   writerChannels = true;
+}
+
+bool DurableLogPort::writerCurrent(const std::string& processId, uint64_t generation) const {
+  return dataControl && dataControl->serving->current(processId, generation);
 }
 
 void DurableLogPort::writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd) {

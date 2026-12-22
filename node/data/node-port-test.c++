@@ -1402,7 +1402,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   const Term term{1};
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
-  KJ_REQUIRE(bool(channel.spawned) && channel.ended && channel.drain);
+  KJ_REQUIRE(bool(channel.spawned) && channel.ended && channel.drain && channel.current);
   KJ_REQUIRE(channel.launch("durable-7", 7, pid, kj::OwnFd(3)) == "3");
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
@@ -3362,6 +3362,7 @@ void nodePortTest(std::string_view mode) {
       successor.peer = nullptr;
       channel->ended("empty-8").wait(wait);
     } else if (scenario == "facet-eof") {
+      KJ_REQUIRE(channel->current("empty", 7));
       writer.attach(false, 7, waitForRead, false, true);
       first.hold.finish();
       // The peer is gone with its GET still held. Admission must notice
@@ -3373,10 +3374,12 @@ void nodePortTest(std::string_view mode) {
         if (result.ready) result.hold.neverSent();
         timer.afterDelay(kj::MILLISECONDS).wait(wait);
       }
+      KJ_REQUIRE(!channel->current("empty", 7));
       finish(7);
       std::cout << "waiter-left" << std::endl;
       EmptyWriter successor{io, port, *channel};
       successor.launch(8);
+      KJ_REQUIRE(!channel->current("empty", 7) && channel->current("empty", 8));
       auto other = object;
       other.objectId.back() = 'c';
       auto result = port.reserveObject(other, 1, "empty", 8, "v1").wait(wait);
