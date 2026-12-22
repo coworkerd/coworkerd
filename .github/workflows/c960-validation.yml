@@ -1,0 +1,97 @@
+---
+name: Cow-c 960 automatic ordinary CI job validation
+'on':
+  push:
+    branches:
+    - codex/960-named-validation
+permissions:
+  actions: read
+  contents: read
+jobs:
+  ordinary-cluster:
+    name: Ordinary functional cluster tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    permissions:
+      actions: read
+      contents: read
+    env:
+      BAZELISK_SHA256: a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Install Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: '22'
+        package-manager-cache: false
+    - name: Install CLI dependencies
+      run: npm ci --prefix cli --registry=https://registry.npmjs.org
+    - name: Read the pinned workerd revision
+      id: ordinary-pin
+      run: |
+        pin=$(python3 scripts/workerd-source.py pin)
+        [[ $pin =~ ^[0-9a-f]{40}$ ]]
+        printf 'commit=%s\nimage=%s\n' "$pin" "$ImageVersion" >> "$GITHUB_OUTPUT"
+    - name: Cache the matching functional test child
+      id: ordinary-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ".cache/ordinary-child"
+        key: ordinary-child-linux-x86_64-v1-${{ steps.ordinary-pin.outputs.image }}-${{
+          steps.ordinary-pin.outputs.commit }}-${{ hashFiles('scripts/build-ordinary-child.sh')
+          }}
+    - name: Find compatible default-branch kernel action outputs
+      id: ordinary-seed
+      if: steps.ordinary-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      env:
+        GH_TOKEN: "${{ github.token }}"
+        DEFAULT_BRANCH: "${{ github.event.repository.default_branch }}"
+        KERNEL_COMMIT: "${{ steps.ordinary-pin.outputs.commit }}"
+      run: |
+        script=$(sha256sum scripts/build-kernel.sh | cut -d' ' -f1)
+        fingerprint=$(printf '%s  control/scripts/build-kernel.sh\n%s\n' "$script" "$BAZELISK_SHA256" | sha256sum | cut -c1-24)
+        export CACHE_FAMILY="bazel-actions-v2-linux-x86_64-$ImageVersion-"
+        export CACHE_PREFIX="$CACHE_FAMILY$fingerprint-"
+        export CURRENT_CACHE="$CACHE_PREFIX$KERNEL_COMMIT"
+        bash scripts/find-kernel-cache.sh
+    - name: Download compatible Bazel action outputs
+      if: steps.ordinary-cache.outputs.cache-hit != 'true' && steps.ordinary-seed.outputs.artifact_id
+        != ''
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        artifact-ids: "${{ steps.ordinary-seed.outputs.artifact_id }}"
+        path: "${{ runner.temp }}/ordinary-child-seed"
+        run-id: "${{ steps.ordinary-seed.outputs.run_id }}"
+        github-token: "${{ github.token }}"
+    - name: Materialize the ordinary functional child
+      if: steps.ordinary-cache.outputs.cache-hit != 'true'
+      run: bash scripts/build-ordinary-child.sh .cache/ordinary-child
+    - name: Verify the ordinary child revision and checksum
+      env:
+        KERNEL_COMMIT: "${{ steps.ordinary-pin.outputs.commit }}"
+      run: |
+        cd .cache/ordinary-child
+        test "$(cat workerd-commit)" = "$KERNEL_COMMIT"
+        sha256sum --check --strict SHA256SUMS
+        test -x coworkerd-threaded-ordinary-test
+    - name: Download cluster test inputs
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: cluster-inputs
+        path: "${{ runner.temp }}"
+        run-id: '50970932785'
+        github-token: "${{ github.token }}"
+    - name: Run both ordinary cases
+      run: |
+        mkdir -p build
+        tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
+        export COWORKERD_CLUSTER_ORDINARY_TEST_BINARY="$PWD/.cache/ordinary-child/coworkerd-threaded-ordinary-test"
+        failed=0
+        node tests/cluster/run.mjs "$PWD/build" stateless-owner-handoff || failed=1
+        node tests/cluster/run.mjs "$PWD/build" outbound-worker-cold-cancel || failed=1
+        exit "$failed"
