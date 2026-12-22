@@ -336,7 +336,7 @@ cowctl d1 delete books --yes
 ```
 
 A database marked deleting stops accepting queries. Once the purge finishes, you can
-reuse the name with a new namespace ID ([`namespace-purge`](../../tests/cluster/faults/namespace-purge.case.mjs)).
+reuse the name with a new namespace ID ([`namespace-purge`](https://github.com/coworkerd/coworkerd/blob/v0.7.2/tests/cluster/faults/namespace-purge.case.mjs)).
 Bytes from the deleted database can still count against the tenant's storage quota
 ([#953](https://github.com/coworkerd/coworkerd/issues/953)).
 

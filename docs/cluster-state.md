@@ -76,7 +76,7 @@ term record's nonce in 32 lowercase hexadecimal digits.
 | `do/<namespace>/shards/<shard>/alarms/<object>/<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
 | `alarm-wake/<node>/<nodeEpoch:10 decimal>/<namespace>/<shard>/<term>-<nonce:32>` | Empty locator for discovery, present before the first confirmation even on a shard with no alarms | The opening owner |
 | `do/<namespace>/objects/<object>/facets/<db>` | Permanent number, parent and exact name. Deletion adds a term-specific request and then a permanent `.deleted` mark | The shard owner |
-| [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts, logs and snapshots. Partners can publish small logs. Restore writes a new target |
+| [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts and logs. Partners can publish small logs. Restore writes a new target. See [snapshot availability](#storage-operations-and-policy) |
 | `nodes/<node>/durable-usage` | What that node's Durable Objects of each tenant hold, as it last published them (the `durableObjectBytes` quota, section 12) | The node itself |
 | `nodes/<node>/usage-rows/<tenant>/<hour>/<revision:10 decimal>` | Absolute counts for one tenant on that node | That node under the writer fence |
 | `nodes/<node>/usage-retention/<hour>` | The first retained hour ([bucket format §12](bucket-format.md#12-what-nodes-write-about-themselves)) | A writer holding the node fence |
@@ -92,7 +92,7 @@ claims have a `current` hint. It supplies a starting sequence, never ownership.
 
 | Identity | May | For |
 | --- | --- | --- |
-| `node-<nodeId>` | Read the bucket marker and registered features, change hints, tenant and namespace registrations, hostname claims, manifests and tenant code ([bucket format §4](bucket-format.md#4-layout)). List the prefixes needed for discovery. Read and list `members/`, `nodes/` and `do/`. Write and delete its own `members/<nodeId>/*` (including `probe/check-…`), `nodes/<nodeId>/probe/*`, `nodes/<nodeId>/usage-rows/*`, `nodes/<nodeId>/usage-retention/*` and `nodes/<nodeId>/durable-usage`. Write `do/*/shards/*` and `do/*/objects/*` for ownership, alarm hints, facet registrations, cuts and LTX files. Allow conditional reads, multipart upload, completion, listing and abort for database files. Across owners, list and write `alarm-wake/*` for empty alarm locators and predecessor cleanup without read access. See [the durable data format](durable-data-format.md) | That node |
+| `node-<nodeId>` | Read the bucket marker and registered features, change hints, tenant and namespace registrations, hostname claims, manifests and tenant code ([bucket format §4](bucket-format.md#4-layout)). List the prefixes needed for discovery. Read and list `members/`, `nodes/` and `do/`. Write and delete its own `members/<nodeId>/*` (including `probe/check-…`), `nodes/<nodeId>/probe/*`, `nodes/<nodeId>/usage-rows/*`, `nodes/<nodeId>/usage-retention/*` and `nodes/<nodeId>/durable-usage`. Write `do/*/shards/*` and `do/*/objects/*` for ownership, alarm hints, facet registrations, cuts and LTX files. Allow conditional reads, multipart upload, completion, listing and abort for database files. Across owners, list and write `alarm-wake/*` for empty alarm locators without read access. See [the durable data format](durable-data-format.md) | That node |
 | `deploy` | Everything | The control plane and its operations tool |
 
 A node therefore cannot change what is deployed, cannot read tenant credentials, and cannot write another node's membership, suspects or usage; the Durable Object shards' objects are every node's to write, since any node may take a shard over, and ownership rests on create-if-absent and data publication on epoch fencing; the policy does not protect Durable Object data against a compromised node. Every prefix in the policy ends with `/`, so that `node-1` cannot write below `node-10`. On bare metal the store's identities are configured by hand to the same effect; `coworkerd check storage` reports whether a node's identity is held to it ([installing and running](guide/install.md), section 4). [Egress and authentication](egress-and-auth.md) describes the identities and how requests are signed.
@@ -496,35 +496,40 @@ log to hide a checksum failure could return the wrong state.
 
 On first access the owner establishes the history it can recover. It confirms a cut
 marking the first commit of its term before serving that database. Late files from a
-previous term cannot extend the selected prefix past that boundary. The owner can
-reuse a local SQLite image only at a verified position. An open following a process
-restart discards changes beyond the recorded prefix and verifies the image before
-applying subsequent history. A machine restart requires rebuilding the image.
+previous term cannot extend the selected prefix past that boundary. A local image can
+be reused only at a verified position. Plan for a cold open after a node restart even when the database files
+remain on disk ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 Keep all owner and partner logs until the node settles their obligations.
 
 Deleting a facet first requires a request for that number and term, then a fresh
 authority check and confirmation of the permanent mark. The request alone cannot
 free the name. Before writing its own cut a successor checks for pending deletion
 and any prior evidence excluding it. Reusing a name takes a number above every
-previous allocation. `deleteAll()` instead commits a change to the same database
-and leaves a small snapshot. See [facet deletion](durable-data-format.md#21-deleting-a-facet).
+previous allocation. `deleteAll()` clears the same database with an ordinary write.
+It does not require a snapshot. See [facet deletion](durable-data-format.md#21-deleting-a-facet).
 
 ### Storage operations and policy
 
 | Operation | Default trigger | Effect |
 | --- | --- | --- |
 | Owner upload | Every 30 seconds for changed databases | Create one or more small LTX logs. Split only between commits. A single encoded request is limited to 68 MiB |
-| Partner upload | Missing coverage notice for three upload intervals | Publish records still owed to the bucket |
-| Merge | At least 64 selected small logs or 32 MiB of them | Combine selected inputs in a merged log |
-| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Write a verified image from one read transaction. If a merge is also due, take the snapshot first and reassess the remaining logs |
+| Partner upload | Missing coverage notice for three partner intervals (90 seconds by default) | Publish records still owed to the bucket. [`takeover-core`](../tests/cluster/faults/takeover-live.mjs) checks partner publication during takeover |
+| Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs | Since [#964](https://github.com/coworkerd/coworkerd/pull/964), the owner can combine multiple logs even if it must defer a snapshot |
+| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Policy only. Live owners still lack the snapshot reader ([#949](https://github.com/coworkerd/coworkerd/issues/949)) |
 
-A store outage can leave more than one interval of writes on disk. Large files can use
-multipart uploads. Readers check range requests against the listed validator. Cleanup
-verifies replacement and current authority before deleting inputs and respects retention.
-These thresholds and cache policy can change independently of the
-[fixed format](durable-data-format.md#91-fixed-in-format-2).
+**0.7.2** has neither multi-log merges nor live owner snapshots. A store outage
+can leave more than one interval of writes on disk. Readers check range requests
+against the listed validator.
 
-D1 keeps history for seven days by default. Ordinary objects default to no extra history.
+**Owner cleanup is record-only** since [#963](https://github.com/coworkerd/coworkerd/pull/963). [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+lowers the thresholds on three nodes and checks merges for a root, a facet and D1
+on first open, after restart and after takeover. It checks `publication-would-remove`
+and that the original keys remain. Allow space for both the inputs and the merged log.
+The [expiry scan](durable-data-format.md#8-file-contents) leaves abandoned multipart
+uploads in place.
+
+Default retention is seven days for D1 and zero for ordinary objects. Retention
+affects which restore points are available even while the files remain in the bucket.
 A [D1 restore](guide/databases.md#11-restore-to-a-published-point) reads a published point
 and creates a new target. A write still awaiting upload may already be visible to the
 live database. It cannot yet be selected from the bucket for restore.
@@ -534,6 +539,7 @@ live database. It cannot yet be selected from the bucket for restore.
 The root database holds the alarm time. On takeover the successor records due-now hints
 for the affected roots before opening. The owner checks SQLite and ownership before
 dispatching. A hint can outlive an alarm and a confirmed alarm can precede its hint.
+Old hints and locators accumulate ([#954](https://github.com/coworkerd/coworkerd/issues/954)).
 The locator lets a successor discover the shard without waiting for a request.
 Recovery and a missing holder can delay delivery. Make the handler safe to retry.
 See [alarms](guide/durable-objects.md#5-alarms).

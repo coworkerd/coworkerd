@@ -651,7 +651,7 @@ an evicted id can add it again. Restart clears the rotation. No startup scan fil
 
 Each interval allows one step for one id. A visit can take several intervals.
 A visit reads the tenant manifest and can resume interrupted deletion. Pruning must
-keep at least the latest two revisions ([`tenant-availability`](../../tests/cluster/faults/tenant-availability.case.mjs)).
+keep at least the latest two revisions ([`tenant-availability`](https://github.com/coworkerd/coworkerd/blob/v0.7.2/tests/cluster/faults/tenant-availability.case.mjs)).
 Reporting unreferenced content does not delete code. The timer works one tenant at a time.
 
 **A new cluster's bucket** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed.
@@ -1147,7 +1147,7 @@ A local SQLite checkpoint does not shorten bucket history. In 0.7.2 live owners 
 merge multiple logs or publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
 Allow time to replay the full history on a cold open. A restart can require downloading
 that history again even if local files remain ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
-Preserve the logs across restarts. See [storage operations and policy](../cluster-state.md#storage-operations-and-policy).
+Preserve the logs across restarts. See [storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
 
 ### Durable Objects and local storage
 
