@@ -55,10 +55,11 @@ struct Disk final: OwnerIO {
   uint64_t leaseEnd = UINT64_MAX;
   bool openAndLeased(const TermRecord& r) const override { return live && nowMs < leaseEnd && r.number == record.number; }
   std::string recoveredPage;
+  uint32_t recoveredPages = 1;
   std::string oldPage(uint64_t through, uint32_t page) override {
-    KJ_REQUIRE(!points.empty() && through == points.rbegin()->first && page == 1 &&
+    KJ_REQUIRE(!points.empty() && through == points.rbegin()->first && page && page <= recoveredPages &&
         recoveredPage.size() == 512, "unverified recovery");
-    return recoveredPage;
+    return page == 1 ? recoveredPage : std::string(512, 'x');
   }
   uint64_t nowMs = 1;
   uint64_t monotonicMs() const override { return nowMs; }
@@ -1348,23 +1349,27 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
 // Re-plan the raw store, including every superseded log. Verify the
 // selected chain from the encoded bytes, without the live owner's index.
 VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uint64_t expected,
-    bool snapshot = false, bool report = true) {
+    bool snapshot = false, bool report = true, uint32_t pageCount = 1) {
   std::vector<ListedObject> listing;
+  std::vector<uint64_t> pages(pageCount);
+  auto checksum = ltx::databaseChecksum(512, {});
   for (auto& [path, bytes]: files) listing.push_back({path, 1000, "\"v\"", bytes.size(), 2000});
   auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing,
       [&](const FileKey& id, auto&) {
     const auto& body = files.at(key(id));
-    std::array<uint64_t, 1> pages{};
     auto decoded = ltx::read(body.size(), [&](uint64_t offset, uint64_t count) {
       return body.substr(offset, count);
     }, [&](uint32_t page, std::string_view bytes) {
-      expect(page == 1 && bytes == Stream::payload(id.file.end).frames.substr(24), "wrong replayed page");
-      pages[0] = ltx::pageChecksum(page, bytes);
+      expect(bytes == (page == 1 ? Stream::payload(id.file.end).frames.substr(24) : std::string(512, 'x')),
+          "wrong replayed page");
+      auto next = ltx::pageChecksum(page, bytes);
+      checksum = ltx::replacePage(checksum, std::exchange(pages.at(page - 1), next), next);
     });
     auto& h = decoded.header;
-    expect(h.first == id.file.start && h.last == id.file.end && h.pageCount == 1, "wrong merge range");
-    return AppliedFile{{true, h.preChecksum, decoded.trailer.postChecksum,
-        ltx::databaseChecksum(h.pageSize, pages)}, h.pageSize, h.pageCount, decoded.index.size(), h.timestampMs};
+    expect(h.first == id.file.start && h.last == id.file.end && h.pageSize == 512 &&
+        h.pageCount == pages.size(), "wrong merge range");
+    return AppliedFile{{true, h.preChecksum, decoded.trailer.postChecksum, checksum},
+        h.pageSize, h.pageCount, decoded.index.size(), h.timestampMs};
   }));
   auto& plan = history.plan();
   expect(plan.through == expected && plan.snapshot.has_value() == snapshot &&
@@ -1461,57 +1466,172 @@ struct SeededLogs {
   std::vector<uint64_t> pages, chain;
 };
 
-SeededLogs seedLogs(unsigned count, Disk& disk, Registry& objects) {
+SeededLogs seedLogs(unsigned count, Disk& disk, Registry& objects, uint32_t pageCount = 1) {
   SeededLogs logs;
   auto& [listing, pages, chain] = logs;
   listing.push_back({key(FileKey{db, cut})});
   auto& codec = ltx::codec();
   auto format = codec.outputFormat();
   auto& sums = ltx::checksums();
-  pages.push_back(0);
+  disk.recoveredPages = pageCount;
+  const std::string filler(512, 'x');
+  pages.resize(pageCount);
+  for (unsigned i = 2; i <= pageCount; ++i) pages[i - 1] = sums.pageChecksum(i, filler);
   chain.push_back(0);
   for (unsigned n = 1; n <= count; ++n) {
-    auto path = key(FileKey{db, {File::SMALL_LOG, n, n, term}});
+    // Large histories start at a snapshot so each merge input stays tiny.
+    auto kind = n == 1 && pageCount > 65536 ? File::SNAPSHOT : File::SMALL_LOG;
+    auto path = key(FileKey{db, {kind, n, n, term}});
     auto& body = objects.initial[path];
     auto page = Stream::payload(n).frames.substr(24);
     disk.recoveredPage = page;
-    pages[0] = sums.pageChecksum(1, page);
-    chain.push_back(sums.databaseChecksum(512, pages));
-    codec.write({format.version, format.flags, 512, 1, n, n, chain[n - 1], 1000 + n}, chain[n],
-        [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view b) { body.append(b); });
+    auto old = std::exchange(pages[0], sums.pageChecksum(1, page));
+    chain.push_back(n == 1 ? sums.databaseChecksum(512, pages) : sums.replacePage(chain.back(), old, pages[0]));
+    codec.write({format.version, format.flags, 512, pageCount, n, n, chain[n - 1], 1000 + n}, chain[n],
+        [&](const ltx::Page& emit) {
+      emit(1, page);
+      if (n == 1) for (unsigned i = 2; i <= pageCount; ++i) emit(i, filler);
+    }, [&](std::string_view b) { body.append(b); });
     listing.push_back({path, 1000, "\"v\"", body.size(), 2000});
-    disk.points.emplace(n, PublicationPoint{{db, term, n, 512, 1}, chain[n]});
+    disk.points.emplace(n, PublicationPoint{{db, term, n, 512, pageCount}, chain[n]});
   }
   std::ranges::sort(listing, {}, &ListedObject::key);
   objects.initial.emplace(key(FileKey{db, cut}), "cut");
   return logs;
 }
 
-enum class MaintenanceCase { SNAPSHOT, STOP, RECORD, OPEN, MERGE, STOP_MERGE, STOP_REPLAY,
+void openingSlots(kj::WaitScope& wait) {
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto budget = makeNodeUploadBudget();
+  auto policy = livePolicy;
+  policy.snapshotFloorBytes = 1;  // Due by bytes even on the old policy.
+  constexpr unsigned count = 129;
+  Disk seed;
+  Registry objects;
+  auto logs = seedLogs(count, seed, objects);
+  auto image = coldHistory(objects.initial, count);
+  auto close = kj::newPromiseAndFulfiller<void>();
+  auto done = close.promise.fork();
+  std::vector<OwnerMaintenance*> tasks;
+  bool sqliteOpen = true;
+  std::array<unsigned, 3> active{};
+  unsigned total = 0, published = 0, denied = 0, errors = 0;
+  auto open = [&](unsigned id) -> kj::Promise<void> {
+    const auto tenant = id / 5;
+    Database scope{db.object, db.number + id};
+    Disk disk;
+    disk.points = seed.points;
+    disk.recoveredPage = seed.recoveredPage;
+    disk.registration = LiveFacet{scope, term, binding};
+    ShardOpenings holder(shard, 4, term);
+    holder.answered({scope, cut}, term);
+    RecoveredDatabase tip{count, logs.chain.back(), 512, 1};
+    OwnerLog owner(scope, record, tip, {512, logs.pages}, defaultPendingLimits(1000), disk,
+        ltx::checksums(), *budget);
+    auto hooks = disk.hooks();
+    hooks.point = {};
+    hooks.tenantId = std::to_string(tenant);
+    hooks.cleanup.recordOnly = true;
+    hooks.snapshotSlotDenied = [&] { ++denied; };
+    hooks.prepareSnapshot = [&](uint64_t n) -> kj::Promise<UploadSource::Snapshot> {
+      if (!sqliteOpen) co_return UploadSource::Snapshot{};
+      ++active[tenant];
+      ++total;
+      KJ_DEFER(--active[tenant]; --total);
+      KJ_REQUIRE(active[tenant] <= 2 && total <= 4);
+      // Reproduce the observed tenant: both slots free two seconds later.
+      co_await timer.afterDelay(id < 2 ? 2 * kj::SECONDS : 500 * kj::MILLISECONDS);
+      co_return co_await overwriteSnapshot(n);
+    };
+    Answers answers;
+    LiveStore store(answers);
+    store.listed = scope;
+    store.files.clear();
+    auto listing = logs.listing;
+    for (auto& item: listing) {
+      auto& bytes = objects.initial.at(item.key);
+      item.key.replace(0, databasePrefix(db).size(), databasePrefix(scope));
+      store.files.emplace(item.key, bytes);
+    }
+    OwnerPublication source(scope, record, binding, tip, holder, owner, disk, hooks);
+    Uploader writer(scope, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+    source.firstOpen(writer, listing, image.plan(), image.fileEnds());
+    OwnerMaintenance task(source, writer, policy);
+    tasks.push_back(&task);
+    task.start(timer, [&](kj::Exception&& error) { ++errors; KJ_LOG(ERROR, error); });
+    co_await done.addBranch();
+    task.stop();
+    co_await task.join();
+    if (store.files.contains(key(FileKey{scope, {File::SNAPSHOT, 1, count, term}}))) ++published;
+    owner.stopConfirming();
+  };
+  std::vector<kj::Promise<void>> owners;
+  for (unsigned id = 0; id < 15; ++id) owners.push_back(open(id).eagerlyEvaluate([](kj::Exception&& error) {
+    KJ_LOG(ERROR, error);
+    kj::throwRecoverableException(kj::mv(error));
+  }));
+  wait.poll();
+  KJ_REQUIRE(tasks.size() == owners.size(), tasks.size());
+  for (unsigned step = 1; step <= 19; ++step) {
+    timer.advanceTo(timer.now() + 500 * kj::MILLISECONDS);
+    wait.poll();
+    if (step == 2) { KJ_REQUIRE(total == 4 && active[0] == 2, total); }
+    if (step % 2) for (size_t i = step < 6 ? 2 : 0; i < tasks.size(); ++i)
+      tasks[i]->exclusive([] { return kj::READY_NOW; }).wait(wait);
+  }
+  sqliteOpen = false;
+  timer.advanceTo(kj::origin<kj::TimePoint>() + 30 * kj::SECONDS);
+  wait.poll();
+  for (auto task: tasks) task->exclusive([] { return kj::READY_NOW; }).wait(wait);
+  close.fulfiller->fulfill();
+  for (auto& owner: owners) owner.wait(wait);
+  KJ_REQUIRE(!errors && published == owners.size() && denied == owners.size() - 4, errors, published, denied);
+}
+
+enum class MaintenanceCase { SNAPSHOT, STOP, RECORD, OPEN, TINY, READER, DEADLINE, SLOW, MERGE, STOP_MERGE, STOP_REPLAY,
   STOP_OUTPUT, STOP_STARTED };
 
 void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
-  constexpr unsigned count = 5'000;
+  const bool deadline = mode == MaintenanceCase::DEADLINE;
+  const bool reader = mode == MaintenanceCase::READER || deadline;
+  const bool tiny = mode == MaintenanceCase::TINY || reader;
   const bool stop = mode == MaintenanceCase::STOP;
   const bool output = mode == MaintenanceCase::STOP_OUTPUT || mode == MaintenanceCase::STOP_STARTED;
   const bool merge = output || mode == MaintenanceCase::MERGE || mode == MaintenanceCase::STOP_MERGE ||
-      mode == MaintenanceCase::STOP_REPLAY;
+      mode == MaintenanceCase::STOP_REPLAY || mode == MaintenanceCase::SLOW;
+  const unsigned count = tiny ? 3000 : 5000 + unsigned(merge);
   Disk disk;
   Registry objects;
   ShardOpenings holder(shard, 4, term);
   holder.answered({db, cut}, term);
-  auto [listing, pages, chain] = seedLogs(count, disk, objects);
-  auto image = coldHistory(objects.initial, count);
+  auto [listing, pages, chain] = seedLogs(count, disk, objects, merge ? 65537 : tiny ? 2048 : 1);
+  auto image = coldHistory(objects.initial, count, merge, true, disk.recoveredPages);
   auto& codec = ltx::codec();
   auto& sums = ltx::checksums();
   auto budget = makeNodeUploadBudget();
-  RecoveredDatabase tip{count, chain.back(), 512, 1};
+  RecoveredDatabase tip{count, chain.back(), 512, disk.recoveredPages};
   OwnerLog owner(db, record, tip, {512, pages}, defaultPendingLimits(1000), disk, sums, *budget);
   disk.registration = LiveFacet{db, term, binding};
   auto hooks = disk.hooks();
   hooks.point = {};
   hooks.cleanup.recordOnly = true;
   hooks.prepareSnapshot = overwriteSnapshot;
+  unsigned pins = 0;
+  if (tiny) {
+    uint64_t bytes = 0;
+    for (auto& file: listing) bytes += file.size;
+    KJ_REQUIRE(bytes < livePolicy.snapshotFloorBytes && image.plan().logs.size() == 3000);
+    hooks.prepareSnapshot = [&](uint64_t n) -> kj::Promise<UploadSource::Snapshot> {
+      ++pins;
+      if (reader && pins <= 2) co_return UploadSource::Snapshot{};
+      co_return [n](const UploadSource::Visit& visit) {
+        visit({3, 0, 512, 2048, 1, n, 0, 0}, [n](const ltx::Page& emit) {
+          emit(1, Stream::payload(n).frames.substr(24));
+          for (unsigned i = 2; i <= 2048; ++i) emit(i, std::string(512, 'x'));
+        });
+      };
+    };
+  }
   // Hold a covered-file proof past the next deadline or close.
   // For merges, stop inside input one, the absent output HEAD or
   // the first already admitted multipart request.
@@ -1521,6 +1641,11 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
     SampleStore(Answers& answers, kj::PromiseFulfillerPair<void>& entered, kj::PromiseFulfillerPair<void>& gate)
         : LiveStore(answers), entered(entered), gate(gate) {}
     bool holdOutput = false, holdBegin = false;
+    Disk* slow = nullptr;
+    kj::Promise<std::string> range(FileKey file, uint64_t start, uint64_t size, std::string tag) override {
+      if (slow && file.file.kind == File::SMALL_LOG) slow->nowMs += 14;
+      return LiveStore::range(file, start, size, std::move(tag));
+    }
     unsigned hold = 0, checks = 0, latest = 0, begins = 0;
     kj::Promise<std::string> begin(FileKey file) override {
       ++begins;
@@ -1534,6 +1659,7 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
     kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
       // Publishing first probes the absent target. Count only reads
       // of existing inputs and witnesses against the sample.
+      if (slow && file.file.kind == File::SMALL_LOG) slow->nowMs += 14;
       if ((files.contains(key(file)) && ++checks == hold) ||
           (holdOutput && file.file.kind == File::MERGED_LOG)) {
         entered.fulfiller->fulfill();
@@ -1564,7 +1690,27 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   };
   store.files = std::move(objects.initial);
   auto policy = livePolicy;
-  if (!merge) policy.snapshotFloorBytes = 1;
+  if (!merge && mode != MaintenanceCase::TINY) policy.snapshotFloorBytes = 1;
+  if (deadline) policy.intervalMs = 2500;
+  if (mode == MaintenanceCase::SLOW) {
+    store.slow = &disk;
+    for (unsigned use = 1; use <= 3; ++use) {
+      OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
+      Uploader writer(db, term, policy, store, source, codec, bucketReadRules(), sums);
+      source.firstOpen(writer, listing, image.plan(), image.fileEnds());
+      auto start = disk.nowMs;
+      writer.tick(uint64_t(disk.recoveredPages) * 512, count, start,
+          Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+      auto cost = disk.nowMs - start;
+      KJ_REQUIRE(cost == 179 * 28 && store.refetched.size() == use * 179, cost, store.refetched.size());
+      image = coldHistory(store.files, count, true, true, disk.recoveredPages);
+      KJ_REQUIRE(image.checksum() == chain.back() && image.plan().logs.size() == count - 1 - use * 178);
+      listing.clear();
+      for (auto& [path, body]: store.files) listing.push_back({path, 1000, "\"v\"", body.size(), 2000});
+    }
+    owner.stopConfirming();
+    return;
+  }
   const bool replay = mode == MaintenanceCase::STOP_REPLAY;
   bool replaying = false;
   hooks.verifyHistory = [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
@@ -1591,13 +1737,24 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
     KJ_REQUIRE(failure.empty(), failure.c_str());
   };
   task.start(timer, [&](kj::Exception&& e) { failure = e.getDescription().cStr(); });
-  if (mode == MaintenanceCase::OPEN || merge) {
+  if (tiny || mode == MaintenanceCase::OPEN || merge) {
     tick(replay ? policy.intervalMs : 1000);
+    if (reader) {
+      tick(1000);
+      KJ_REQUIRE(pins == 2 && store.refetched.empty() && !store.parts, pins);
+      tick(deadline ? 500 : 1000);
+    }
+    if (tiny) {
+      KJ_REQUIRE(pins == (reader ? 3u : 1u) &&
+          store.refetched.empty() && store.parts == 1, pins, store.refetched.size(), store.parts);
+      auto cold = coldHistory(store.files, count, true, true, disk.recoveredPages);
+      KJ_REQUIRE(cold.plan().logs.empty() && cold.plan().snapshot->end == count && cold.checksum() == chain.back());
+    }
     if (mode == MaintenanceCase::MERGE) {
       // Follow the selected prefix while every old file remains listed.
-      for (unsigned first = 1; first <= count; first += 512) {
+      for (unsigned first = 2; first <= count; first += 512) {
         const auto last = std::min(count, first + 511);
-        KJ_REQUIRE(store.refetched.size() == last, first, store.refetched.size());
+        KJ_REQUIRE(store.refetched.size() == last - 1, first, store.refetched.size());
         KJ_REQUIRE(store.files.contains(key(FileKey{db, {File::MERGED_LOG, first, last, term}})));
         if (last < count) tick(policy.intervalMs);
       }
@@ -1610,8 +1767,8 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
     gate.fulfiller->fulfill();
     task.join().wait(wait);
     KJ_REQUIRE(failure.empty(), failure.c_str());
-    if (mode == MaintenanceCase::OPEN) {
-      KJ_REQUIRE(!store.scans && store.heads == 1 && store.refetched.empty() &&
+    if (tiny || mode == MaintenanceCase::OPEN) {
+      KJ_REQUIRE(store.scans == unsigned(deadline) && store.heads == 1 && store.refetched.empty() &&
           store.files.contains(key(FileKey{db, {File::SNAPSHOT, 1, count, term}})), store.heads);
     } else if (output) {
       const auto started = unsigned(mode == MaintenanceCase::STOP_STARTED);
@@ -1662,7 +1819,8 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
 }
 
 void idleReopen(kj::WaitScope& wait, bool pressure = false) {
-  const unsigned count = pressure ? 66'536 : 384;
+  // At exactly 128 the idle facet still exercises the merge and its opening sweep.
+  const unsigned count = pressure ? 66'536 : 128;
   Disk disk;
   Registry objects;
   ShardOpenings holder(shard, 4, term);
@@ -3571,9 +3729,15 @@ int main(int argc, char** argv) {
     idleReopen(wait, true);
     return 0;
   }
+  if (argc == 2 && std::string_view(argv[1]) == "opening-slots") {
+    openingSlots(wait);
+    return 0;
+  }
   for (auto [name, mode]: {
       std::pair{"cleanup-snapshot", MaintenanceCase::SNAPSHOT}, {"cleanup-stop", MaintenanceCase::STOP},
       {"cleanup-record", MaintenanceCase::RECORD}, {"opening-snapshot", MaintenanceCase::OPEN},
+      {"opening-tiny", MaintenanceCase::TINY}, {"opening-reader", MaintenanceCase::READER},
+      {"opening-deadline", MaintenanceCase::DEADLINE}, {"opening-slow", MaintenanceCase::SLOW},
       {"merge-limit", MaintenanceCase::MERGE}, {"merge-stop", MaintenanceCase::STOP_MERGE},
       {"merge-stop-output", MaintenanceCase::STOP_OUTPUT}, {"merge-stop-started", MaintenanceCase::STOP_STARTED},
       {"replay-stop", MaintenanceCase::STOP_REPLAY}}) {

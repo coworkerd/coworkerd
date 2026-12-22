@@ -77,6 +77,13 @@ void thresholds() {
   expect(NONE);
   ++state.mergedCount;
   expect(MERGE);
+  state = {32 * MiB};
+  state.selectedSmallLogs = 128;
+  expect(NONE);
+  ++state.selectedSmallLogs;
+  expect(SNAPSHOT);
+  ++state.databaseBytes;
+  expect(NONE);
 }
 
 template <typename F>
@@ -978,6 +985,26 @@ void openingSnapshotSize(kj::WaitScope& wait) {
   }
 }
 
+void openingSnapshotCount(kj::WaitScope& wait) {
+  Fixture f;
+  constexpr auto opening = Uploader::Trigger::COMPACTION_ONLY;
+  for (unsigned n = 1; n <= 129; ++n) {
+    f.source.history.add(term, 1, char(n), 1);
+    f.uploader.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+  }
+  // A pin may land on a much larger database than the opening sample.
+  auto pin = kj::newPromiseAndFulfiller<void>();
+  f.source.pin = &pin.promise;
+  auto early = f.uploader.tick(32 * MiB, 129, 0, opening);
+  KJ_REQUIRE(!early.poll(wait) && f.source.preparations == 1);
+  auto& h = f.source.history;
+  h.add(term, 1, 'z', 513, 65536);
+  for (unsigned i = 2; i <= 513; ++i) h.states.back()[i] = std::string(65536, 'z');
+  pin.fulfiller->fulfill();
+  early.wait(wait);
+  KJ_REQUIRE(!f.store.begins && !f.source.mergeAttempts);
+}
+
 void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
   auto p = policy;
   p.mergeCount = 16;
@@ -1034,7 +1061,7 @@ void pendingMerge(kj::WaitScope& wait) {
   }
   auto replay = kj::newPromiseAndFulfiller<void>();
   source.replay = &replay.promise;
-  auto pass = f.uploader.tick(pageSize, 512, 0, Uploader::Trigger::INTERVAL);
+  auto pass = f.uploader.tick(33 * MiB, 512, 0, Uploader::Trigger::INTERVAL);
   KJ_REQUIRE(!pass.poll(wait) && !source.replay && source.warnings.empty());
   // The timer may still upload a small log while merge history is unavailable.
   source.history.add(term, 1, 'x', 1);
@@ -1056,7 +1083,7 @@ void deniedStaging(kj::WaitScope& wait) {
   for (unsigned n = 1; n <= 1024; ++n) {
     source.history.add(term, 1, char(n), 1);
     source.now += policy.intervalMs;
-    f.uploader.tick(pageSize, n, source.now, Uploader::Trigger::INTERVAL).wait(wait);
+    f.uploader.tick(33 * MiB, n, source.now, Uploader::Trigger::INTERVAL).wait(wait);
     KJ_REQUIRE(f.uploader.smallLogs() == n && !f.store.begins);
     KJ_REQUIRE(source.warnings.size() == (n <= 512 ? 0u : n < 1024 ? 1u : 2u));
   }
@@ -3866,6 +3893,7 @@ int main() {
   unavailableSnapshot(io.waitScope);
   openingThreshold(io.waitScope);
   openingSnapshotSize(io.waitScope);
+  openingSnapshotCount(io.waitScope);
   brokenSnapshotOnEveryWake(io.waitScope);
   deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
