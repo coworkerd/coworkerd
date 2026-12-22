@@ -53,7 +53,7 @@ private:
   void check(const FileKey& file) const {
     KJ_REQUIRE(live() && file.database == target.database && file.file.term == target.term &&
         file.file.kind == File::SMALL_LOG && file.file.start && file.file.start <= file.file.end &&
-        file.file.end <= target.through, "outside retained root");
+        file.file.end <= target.through, "outside retained database");
   }
   UploadStore& store;
   const RetainedPublisher& publisher;
@@ -63,13 +63,13 @@ private:
 
 }  // namespace
 
-kj::Promise<void> RetainedPublisher::publishRoot(Handover::Stream stream,
+kj::Promise<void> RetainedPublisher::publishDatabase(Handover::Stream stream,
     const OwnerInventory::Retained& retained, bool onlyTerm) {
   auto& db = stream.database;
   auto term = stream.term;
-  KJ_REQUIRE(!db.number && db.object.namespaceId == old.shard.namespaceId &&
+  KJ_REQUIRE(db.object.namespaceId == old.shard.namespaceId &&
       shardOf(db.object.objectId, grant.record.shards) == old.shard.number &&
-      term == (Term{old.number}) && stream.through, "wrong root at handover");
+      term == (Term{old.number}) && stream.through, "wrong database at handover");
   auto epoch = grant.node->peers.ticket(grant.local);
   auto live = [&] {
     return !epoch.expired() && grant.live() && !grant.node->revocations->isNamespaceDeleted(old.shard.namespaceId);
@@ -104,41 +104,40 @@ kj::Promise<void> RetainedPublisher::publishRoot(Handover::Stream stream,
   if (onlyTerm) grant.node->pendingSizes.erase(databasePrefix(db));
 }
 
-kj::Promise<void> RetainedPublisher::publishRoots(const OwnerInventory& inventory) {
+kj::Promise<void> RetainedPublisher::publishDatabases(const OwnerInventory& inventory) {
   KJ_REQUIRE(bool(send) && grant.live() && grant.node->revocations && old.shard == grant.shard &&
       old.owner.nodeId == grant.local.nodeId && old.owner.nodeEpoch && old.owner.nodeEpoch <= grant.local.nodeEpoch &&
       frozen.shardCount == grant.record.shards, "unrelated retained publisher");
   // The debt identifies work. Completion requires independent proof.
   struct Debt { const OwnerInventory::Retained* retained = nullptr; bool elsewhere = false; };
-  std::map<std::string, Debt> roots;
+  std::map<std::string, Debt> databases;
   for (auto& record: inventory.streams) {
     auto& db = record.evidence.database;
-    if (db.number || record.bytes.empty() || db.object.namespaceId != old.shard.namespaceId ||
+    if (record.bytes.empty() || db.object.namespaceId != old.shard.namespaceId ||
         shardOf(db.object.objectId, grant.record.shards) != old.shard.number) continue;
-    auto& due = roots[databasePrefix(db)];
+    auto& due = databases[databasePrefix(db)];
     if (record.evidence.term == Term{old.number}) {
-      KJ_REQUIRE(!due.retained && record.shard == old.shard.number, "misplaced retained root");
+      KJ_REQUIRE(!due.retained && record.shard == old.shard.number, "misplaced retained database");
       due.retained = &record;
     } else {
       due.elsewhere = true;
     }
   }
-  if (roots.empty()) co_return;
+  if (databases.empty()) co_return;
   for (size_t offset = 0;;) {
     auto page = co_await frozen.page(old, offset);
     KJ_REQUIRE(page.has_value() && offset <= page->total && page->streams.size() <= page->total - offset &&
         (!page->streams.empty() || !page->total), "unavailable owner roster");
     for (auto& stream: page->streams) {
-      if (stream.database.number) continue;
-      auto due = roots.find(databasePrefix(stream.database));
-      if (due == roots.end() || !due->second.retained) continue;
-      co_await publishRoot(stream, *due->second.retained, !due->second.elsewhere);
-      roots.erase(due);
+      auto due = databases.find(databasePrefix(stream.database));
+      if (due == databases.end() || !due->second.retained) continue;
+      co_await publishDatabase(stream, *due->second.retained, !due->second.elsewhere);
+      databases.erase(due);
     }
     offset += page->streams.size();
     if (offset == page->total) break;
   }
-  for (auto& row: roots) KJ_REQUIRE(!row.second.retained, "missing retained root");
+  for (auto& row: databases) KJ_REQUIRE(!row.second.retained, "missing retained database");
 }
 
 }  // namespace coworkerd::data

@@ -1,7 +1,7 @@
 target_sources(coworkerd-node PRIVATE node/data/departure-store.c++ node/data/departure.c++ node/data/owner-restart.c++
-  node/data/retained-root.c++)
+  node/data/retained-publisher.c++)
 target_sources(coworkerd-durable-channel-test PRIVATE node/data/departure-store.c++ node/data/departure.c++ node/data/owner-restart.c++
-  node/data/retained-root.c++ node/data/owner-restart-test.c++)
+  node/data/retained-publisher.c++ node/data/owner-restart-test.c++)
 
 add_executable(coworkerd-data-departure-test EXCLUDE_FROM_ALL
   node/data/departure-test.c++ node/data/owner-recovery.c++
