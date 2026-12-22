@@ -442,7 +442,10 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
       auto job = index;
       job.read = OwnerIndexJob::Read{roster, database, epoch};
       return OwnerIndexReply::run(temp, job).evidence.value();
-    }, {}};
+    }, [&](std::string mark) -> kj::Promise<bool> {
+      KJ_REQUIRE(db.number && mark == key(FacetKey{db, true}));
+      return bucket.registry.contains(mark);
+    }};
   ObjectStore objects(f.config, io.provider->getNetwork(), io.provider->getTimer());
   auto store = makeUploadStore(objects, "unit");
   // Check the peak before storing any HTTP request body. Scale the
