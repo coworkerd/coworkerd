@@ -175,9 +175,20 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     // to agree, and use only the later scan's metadata for replay.
     OpenBoundary::Directory capture;
     auto scan = [&] {
-      auto listing = objects.list(prefix).wait(io.waitScope);
-      live();
-      return std::move(listing.objects);
+      // A stopped live merge drops its weak attempt even though the
+      // rebuild worker retains the gate. Check it before every page.
+      std::vector<ListedObject> entries;
+      ListingProgress listing;
+      std::string token;
+      do {
+        live();
+        auto page = objects.listPage(prefix, 1000, std::move(token)).wait(io.waitScope);
+        live();
+        listing.advance(page.nextToken);
+        for (auto& item: page.objects) entries.push_back(std::move(item));
+        token = std::move(page.nextToken);
+      } while (!token.empty());
+      return entries;
     };
     capture.objects = scan();
     while (!job.liveMerge) {

@@ -73,11 +73,14 @@ struct UploadCleanup {
   // witness) identifies a candidate that passed every check.
   std::function<void(const FileKey&, const File*)> prune;
   std::function<void(const MultipartCandidate&)> expire;
+  // A record-only stream without reporters has no proof work.
+  bool enabled() const { return !recordOnly || prune || expire; }
 };
 
 class UploadSource {
 public:
   UploadCleanup cleanup;
+  bool maintenanceStopped = false;
   virtual ~UploadSource() = default;
   virtual uint64_t monotonicMs() const = 0;
   // Confirm the opening cut and all commits preceding the proposed small

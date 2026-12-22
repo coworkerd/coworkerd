@@ -956,9 +956,32 @@ void openingThreshold(kj::WaitScope& wait) {
   KJ_REQUIRE(f.source.mergeAttempts == 1 && f.read().logs.size() == 1 && !f.store.lists);
 }
 
+void openingSnapshotSize(kj::WaitScope& wait) {
+  for (auto bytes: {32 * MiB, 32 * MiB + 1}) {
+    auto p = policy;
+    p.mergeCount = 2;
+    Fixture f(p);
+    std::vector<coworkerd::ListedObject> listing;
+    for (auto file: {first, second}) {
+      f.source.history.add(term, 1, char(file.end), 1);
+      f.uploader.upload({db, file}, {}).wait(wait);
+      listing.push_back(f.store.metadata(name(file)));
+    }
+    // Both actions are due at either size. Keep the selected byte
+    // count fixed and change only the opening database size.
+    listing.back().size = 32 * MiB;
+    Uploader writer(db, term, p, f.store, f.source, f.codec, f.rules, f.sums);
+    writer.firstOpen(listing, f.read());
+    writer.tick(bytes, 2, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+    KJ_REQUIRE(f.source.preparations == unsigned(bytes == 32 * MiB) &&
+        f.source.mergeAttempts == unsigned(bytes > 32 * MiB) && !f.store.lists);
+  }
+}
+
 void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
   auto p = policy;
   p.mergeCount = 16;
+  p.mergeBytes = 64 * MiB;
   p.snapshotFloorBytes = 1;
   Fixture f(p);
   auto& source = f.source;
@@ -972,17 +995,24 @@ void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
     // A fresh stream has no retry clock or cached logs. Re-plan the
     // retained bucket and verify each selected file against the writes.
     auto plan = f.read();
-    KJ_REQUIRE(plan.through == n - 1 && !plan.snapshot && plan.logs.size() <= 2 * p.mergeCount,
+    // A large database with no snapshot keeps its level-one merges.
+    KJ_REQUIRE(plan.through == n - 1 && !plan.snapshot &&
+        plan.logs.size() <= (n - 1) / p.mergeCount + p.mergeCount &&
+        std::ranges::count(plan.logs, File::SMALL_LOG, &File::kind) <= p.mergeCount,
         n, plan.logs.size());
     std::vector<coworkerd::ListedObject> listing;
     for (const auto& file: plan.logs) listing.push_back(f.store.metadata(name(file)));
+    // Exercise the size decision at the first byte above the opening
+    // snapshot preference. The fixture still verifies the small bodies.
+    constexpr uint64_t bytes = 32 * MiB + 1;
+    if (!listing.empty()) listing.back().size = bytes;
     Uploader writer(db, term, p, f.store, source, f.codec, f.rules, f.sums);
     writer.firstOpen(listing, plan);
     source.cache.clear();
     source.history.add(term, 1, char(n), 1);
     source.now = n * 12000;
     auto failure = kj::runCatchingExceptions([&] {
-      writer.tick(pageSize, n, source.now, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+      writer.tick(bytes, n, source.now, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
     });
     KJ_IF_SOME(error, failure) {
       KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
@@ -3835,6 +3865,7 @@ int main() {
   pendingMerge(io.waitScope);
   unavailableSnapshot(io.waitScope);
   openingThreshold(io.waitScope);
+  openingSnapshotSize(io.waitScope);
   brokenSnapshotOnEveryWake(io.waitScope);
   deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
