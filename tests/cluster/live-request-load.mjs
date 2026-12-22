@@ -74,6 +74,9 @@ export async function liveRequestCapacity(cluster) {
   });
   const ticksPerSecond = Number(await cluster.compose(['exec', '-T', nodes[0], 'getconf', 'CLK_TCK']));
   assert.ok(ticksPerSecond > 0);
+  // Exclude the asynchronous peer messages that finish opening calls from both samples.
+  const settleMs = 5000;
+  await delay(settleMs, undefined, { signal: cluster.signal });
   const idleStart = await sample(cluster, nodes);
   await delay(10_000, undefined, { signal: cluster.signal });
   const idleEnd = await sample(cluster, nodes);
@@ -109,6 +112,7 @@ export async function liveRequestCapacity(cluster) {
       await Promise.all(Array.from({ length: 100 }, (_, i) => open(urls[(offset + i) % urls.length])));
     }
     assert.equal(readyCount, activeCount);
+    await delay(settleMs, undefined, { signal: cluster.signal });
     const activeStart = await sample(cluster, nodes);
     await delay(20_000, undefined, { signal: cluster.signal });
     const activeEnd = await sample(cluster, nodes);
