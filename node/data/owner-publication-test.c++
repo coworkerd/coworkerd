@@ -1542,11 +1542,14 @@ void idleReopen(kj::WaitScope& wait, bool pressure = false) {
     source.firstOpen(local.writer, listing, image.plan());
     KJ_REQUIRE(source.chainChecksum(db, count) == chain.back() && reads == 0);
     auto tail = std::span(image.plan().logs).last(2);
+    File lastTwo{File::MERGED_LOG, count - 1, count, term};
+    KJ_REQUIRE(!source.canCompactWithoutReplay(lastTwo, tail));
     reject([&] { source.prepareMerge(count - 2, tail).wait(wait); });
     reject([&] { source.chainChecksum(db, count - 1); });
     source.prepareMerge(count - 2, tail).wait(wait);
     source.prepareMerge(count - 2, tail).wait(wait);
-    KJ_REQUIRE(reads == 2 && source.chainChecksum(db, count - 2) == chain[count - 2] &&
+    KJ_REQUIRE(reads == 2 && source.canCompactWithoutReplay(lastTwo, tail) &&
+        source.chainChecksum(db, count - 2) == chain[count - 2] &&
         source.chainChecksum(db, count - 1) == chain[count - 1]);
   }
   // A receipt-only reopen has a verified checksum but no commit time.
@@ -1575,9 +1578,15 @@ void idleReopen(kj::WaitScope& wait, bool pressure = false) {
     Answers answers;
     LiveStore store(answers);
     store.files = objects.initial;
-    Uploader writer(db, term, livePolicy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+    auto policy = livePolicy;
+    policy.snapshotFloorBytes = 1;
+    Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
     source.firstOpen(writer, listing, image.plan(), tipOnly ? FileEnds{} : image.fileEnds());
     FileKey atTip{db, {File::SNAPSHOT, 1, count, term}};
+    if (tipOnly) {
+      writer.tick(512, count, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+      KJ_REQUIRE(!reads && !store.scans && !store.parts, "opening turn re-listed a reused tip");
+    }
     writer.upload(atTip, {}).wait(wait);
     KJ_REQUIRE(reads == unsigned(tipOnly) && store.files.size() == count + 2 && reports == count,
         reads, tipOnly, store.files.size(), reports);
@@ -1917,6 +1926,52 @@ void overlappingTurns(kj::WaitScope& wait) {
   reject([&] { late.wait(wait); });
   task.join().wait(wait);
   expect(!ran && !failures && task.settled(), "stopped timer admitted waiting publication");
+}
+
+void earlyMerge(kj::WaitScope& wait) {
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  auto policy = livePolicy;
+  policy.mergeCount = 2;
+  Uploader writer(db, term, policy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  s.source.firstOpen(writer, {}, plan);
+  auto commit = [&](unsigned n) {
+    auto reply = s.append(n);
+    s.disk.flushes.back()->fulfill();
+    expect(reply.wait(wait) == Confirmation::CONFIRMED, "missing commit");
+  };
+  answers.first.fulfiller->fulfill();
+  answers.second.fulfiller->fulfill();
+  for (auto file: {one, two}) {
+    commit(file.file.end);
+    writer.upload(file, {}).wait(wait);
+  }
+  // Start with two published logs, then dirty the open database.
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  OwnerMaintenance task(s.source, writer, policy);
+  unsigned errors = 0;
+  task.start(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
+  commit(3);
+  auto advance = [&](unsigned ms) {
+    s.disk.nowMs += ms;
+    timer.advanceTo(timer.now() + ms * kj::MILLISECONDS);
+    wait.poll();
+    task.exclusive([] { return kj::READY_NOW; }).wait(wait);
+  };
+  advance(999);
+  expect(!store.parts && !store.scans && answers.sent.size() == 2, "compacted before first second");
+  advance(1);
+  FileKey merged{db, {File::MERGED_LOG, 1, 2, term}};
+  expect(!errors && store.files.contains(key(merged)), "missed early merge");
+  advance(28999);
+  expect(!store.scans && answers.sent.size() == 2, "early listing or small PUT");
+  advance(1);
+  expect(!errors && store.scans && answers.sent.size() == 3, "changed the regular deadline");
+  task.stop();
+  task.join().wait(wait);
 }
 
 void liveUploads(kj::WaitScope& wait) {
@@ -3360,6 +3415,7 @@ int main(int argc, char** argv) {
   sustainedPublication(wait, 256, false);
   sustainedPublication(wait, 384, true);
   overlappingTurns(wait);
+  earlyMerge(wait);
   liveUploads(wait);
   clearThenWrite(wait, false);
   clearThenWrite(wait, true);

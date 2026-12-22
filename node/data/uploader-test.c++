@@ -433,6 +433,7 @@ struct Source final: UploadSource {
   std::map<std::string, std::string> cache;
   std::vector<File> publishedFiles;
   unsigned snapshots = 0, preparations = 0;
+  bool unavailable = false;
   kj::Promise<void>* pin = nullptr;
   kj::Promise<void>* replay = nullptr;
   unsigned mergeAttempts = 0;
@@ -444,6 +445,7 @@ struct Source final: UploadSource {
   kj::Promise<Snapshot> prepareSnapshot(const Database& database, uint64_t minimum) override {
     ++preparations;
     if (pin) co_await *std::exchange(pin, nullptr);
+    if (unavailable) co_return Snapshot{};
     co_return co_await UploadSource::prepareSnapshot(database, minimum);
   }
   uint64_t snapshotPre = 0;
@@ -886,6 +888,75 @@ void boundedMerges(kj::WaitScope& wait) {
   f.uploader.tick(256 * MiB, 6, 0).wait(wait);
   const std::vector<File> expected{merged, {File::MERGED_LOG, 3, 4, term}, {File::MERGED_LOG, 5, 6, term}};
   KJ_REQUIRE(f.store.begins == 3 && f.read().logs == expected);
+}
+
+void unavailableSnapshot(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  p.snapshotFloorBytes = 1;
+  Fixture f(p);
+  for (auto file: {first, second}) {
+    f.source.history.add(term, 1, char(file.end), 1);
+    f.uploader.upload({db, file}, {}).wait(wait);
+  }
+  f.source.unavailable = true;
+  f.uploader.tick(1, 2, 0, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(f.source.preparations == 1 && f.source.mergeAttempts == 1 &&
+      f.store.objects.contains(name(merged)) && !f.store.objects.contains(name(snapshot)),
+      "an unavailable snapshot must not consume the merge turn");
+}
+
+void openingThreshold(kj::WaitScope& wait) {
+  Fixture f;
+  constexpr auto opening = Uploader::Trigger::COMPACTION_ONLY;
+  for (unsigned n = 1; n <= 16; ++n) {
+    f.source.history.add(term, 1, char(n), 1);
+    f.uploader.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+    KJ_REQUIRE(!f.uploader.due(pageSize, n, 0));
+    KJ_REQUIRE(f.uploader.due(pageSize, n, 0, opening) == (n == 16));
+  }
+  f.uploader.tick(pageSize, 16, 0, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(!f.source.mergeAttempts);
+  f.uploader.tick(pageSize, 16, 0, opening).wait(wait);
+  KJ_REQUIRE(f.source.mergeAttempts == 1 && f.read().logs.size() == 1 && !f.store.lists);
+}
+
+void brokenSnapshotOnEveryWake(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 16;
+  p.snapshotFloorBytes = 1;
+  Fixture f(p);
+  auto& source = f.source;
+  source.onSnapshot = [&] {
+    // A pin succeeded but the database closed during the page copy.
+    source.now += 10000;
+    throw KJ_EXCEPTION(DISCONNECTED, "idle close during copy");
+  };
+  unsigned failed = 0;
+  for (unsigned n = 1; n <= 384; ++n) {
+    // A fresh stream has no retry clock or cached logs. Re-plan the
+    // retained bucket and verify each selected file against the writes.
+    auto plan = f.read();
+    KJ_REQUIRE(plan.through == n - 1 && !plan.snapshot && plan.logs.size() <= 2 * p.mergeCount,
+        n, plan.logs.size());
+    std::vector<coworkerd::ListedObject> listing;
+    for (const auto& file: plan.logs) listing.push_back(f.store.metadata(name(file)));
+    Uploader writer(db, term, p, f.store, source, f.codec, f.rules, f.sums);
+    writer.firstOpen(listing, plan);
+    source.cache.clear();
+    source.history.add(term, 1, char(n), 1);
+    source.now = n * 12000;
+    auto failure = kj::runCatchingExceptions([&] {
+      writer.tick(pageSize, n, source.now, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+    });
+    KJ_IF_SOME(error, failure) {
+      KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+      ++failed;
+    }
+    KJ_REQUIRE(!f.store.lists && f.store.creates == n - 1, "early listing or small log");
+    writer.upload({db, {File::SMALL_LOG, n, n, term}}, {}).wait(wait);
+  }
+  KJ_REQUIRE(failed > 300 && source.mergeAttempts >= 20 && f.read().through == 384);
 }
 
 void deferredMerge(kj::WaitScope& wait) {
@@ -3668,6 +3739,9 @@ int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
   boundedMerges(io.waitScope);
+  unavailableSnapshot(io.waitScope);
+  openingThreshold(io.waitScope);
+  brokenSnapshotOnEveryWake(io.waitScope);
   deferredMerge(io.waitScope);
   scratchBudget(io.waitScope);
   restoreFirstFile(io.waitScope);

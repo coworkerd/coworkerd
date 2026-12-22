@@ -98,6 +98,7 @@ public:
   virtual void evictLog(const FileKey&) = 0;
   // A local restart can skip decoding a selected prefix. Resolve any
   // missing ends before the first merge that needs them.
+  virtual bool canCompactWithoutReplay(const File&, std::span<const File>) const { return true; }
   virtual kj::Promise<void> prepareMerge(uint64_t, std::span<const File>) { return kj::READY_NOW; }
   virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
   // Same verified chain as chainChecksum, after a nonzero commit, even
@@ -234,12 +235,13 @@ public:
       const ReadRules&, const ltx::Checksums&, std::shared_ptr<UploadScratch> = {});
   ~Uploader();
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
-  // Include late partner files by listing again after a merge or snapshot.
+  // The opening turn leaves the directory sweep to the regular timer.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
   // Use the monotonic clock, the last write and the maintained log window.
   // A second merge combines accumulated merged logs under the log1- prefix.
-  bool due(uint64_t databaseBytes, uint64_t committedThrough, uint64_t lastWriteMonotonicMs) const;
-  enum class Trigger { ON_DEMAND, INTERVAL, CLEANUP };
+  enum class Trigger { ON_DEMAND, INTERVAL, CLEANUP, COMPACTION_ONLY };
+  bool due(uint64_t databaseBytes, uint64_t committedThrough, uint64_t lastWriteMonotonicMs,
+      Trigger trigger = Trigger::INTERVAL) const;
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs, Trigger trigger = Trigger::ON_DEMAND);
   // A late snapshot, listing or cleanup must not block the next log.
