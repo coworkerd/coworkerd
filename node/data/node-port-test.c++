@@ -13,6 +13,7 @@
 #include "writer-frames.h"
 #include "writer-host.h"
 #include "writer-quota.h"
+#include "serving-opens.h"
 #include "facet-registry-owner.h"
 #include "writer-channels.h"
 #include "shard-routes.h"
@@ -108,6 +109,7 @@ struct Catalog final: catalog::TenantAccess {
   }
   catalog::Tenant loaded = load(scope, "blue"), other;
   unsigned otherPins = 0;
+  void withdraw() { notifyWithdrawal("blue"); }
   void replace(catalog::Tenant next) {
     loaded = std::move(next);
     notifyReplacement(loaded->manifest);
@@ -132,6 +134,44 @@ struct Catalog final: catalog::TenantAccess {
     --n;
   }
 };
+
+// A suspended work item models one in-progress replay. A missing
+// fulfiller means that its last branch has gone away.
+void openLimits(kj::WaitScope& wait) {
+  struct Errors final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&&) override { KJ_UNREACHABLE; }
+  } errors;
+  Catalog catalog;
+  kj::TaskSet tasks(errors);
+  ServingOpens serving(catalog, tasks);
+  struct Route { kj::ForkedPromise<void> opening{nullptr}; };
+  auto start = [&](const char* tenant, bool foreground = false) {
+    auto work = kj::newPromiseAndFulfiller<void>();
+    auto route = std::make_shared<Route>();
+    serving.start(kj::mv(work.promise), route, tenant, "ns", "child", 1);
+    auto request = route->opening.addBranch();
+    if (foreground) {
+      work.fulfiller->fulfill();
+      request.wait(wait);
+    }
+    return kj::mv(work.fulfiller);
+  };
+  auto a = start("blue"), b = start("blue");
+  KJ_REQUIRE(a->isWaiting() && b->isWaiting() && !start("blue")->isWaiting());
+  auto c = start("red"), d = start("red");
+  KJ_REQUIRE(c->isWaiting() && d->isWaiting() && !start("green")->isWaiting());
+  start("blue", true);
+  start("green", true);
+  a->reject(KJ_EXCEPTION(FAILED, "store read failed"));
+  b->fulfill();
+  c->fulfill();
+  d->fulfill();
+  tasks.onEmpty().wait(wait);
+  auto next = start("blue");
+  KJ_REQUIRE(next->isWaiting());
+  next->fulfill();
+  tasks.onEmpty().wait(wait);
+}
 
 void rootInstallFailures(kj::TimePoint now) {
   RootInstallFailures failures;
@@ -2869,6 +2909,7 @@ void nodePortTest(std::string_view mode) {
   bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
   bool lifetime = mode == "data-port-lifetime";
+  std::string scenario;
   bool dropped = mode == "data-port-dropped";
   bool loss = mode == "data-port-contest" || mode == "data-port-end";
   bool rotate = mode == "data-port-switch" || loss;
@@ -2906,6 +2947,7 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(config.bucket.starts_with("ox-"));
     config.accessKey = line();
     config.secretKey = line();
+    if (lifetime) scenario = line();
   } else {
     config.backend = "directory";
     if (!boundary) {
@@ -2920,6 +2962,7 @@ void nodePortTest(std::string_view mode) {
   if (!bucket && !boundary) {
     sessionDemand(wait, expected);
     rootInstallFailures(timer.now());
+    openLimits(wait);
     facetDispatch();
     writerQuotas();
     reportTenantBytes();
@@ -2933,6 +2976,13 @@ void nodePortTest(std::string_view mode) {
   auto registry = std::make_shared<NamespaceRevocations>();
   auto observation = registry->watch(scope.namespaceId);
   catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
+  if (scenario == "d1") {
+    namespaces.record.kind = state::NamespaceRegistration::DATABASE;
+    auto loaded = std::make_shared<catalog::LoadedTenant>(*catalog.loaded);
+    loaded->manifest.workers.clear();
+    loaded->manifest.databases["books"] = {{scope.namespaceId, 1, "active", 1024}, {}, {}, {}};
+    catalog.loaded = loaded;
+  }
   if (mode == "data-port-holder") {
     std::getline(std::cin, expected.clusterId);
     std::string round;
@@ -3001,7 +3051,7 @@ void nodePortTest(std::string_view mode) {
     routeProbe.afterDispatch = &namespaces.probe;
     auto inputs = std::make_shared<RouteInputs>(RouteInputs{
         2 * kj::SECONDS, {}, [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
-    if (dropped) {
+    if (dropped || scenario == "drain") {
       inputs->beforeFacetDrain = [&](const Database& db) {
         if (beforeFacetDrain) beforeFacetDrain(db);
       };
@@ -3172,6 +3222,75 @@ void nodePortTest(std::string_view mode) {
     processRegistration(port, io);
     return;
   }
+  if (lifetime) {
+    registerOwner(wait, objects, expected.format);
+    EmptyWriter writer{io, port, *channel};
+    auto& object = writer.root;
+    if (scenario == "d1") {
+      object.objectId = state::databaseRootId(object.namespaceId);
+      object.shard = shardOf(object.objectId, 1024);
+    }
+    auto route = shards.route(object.namespaceId, object.shard).wait(wait);
+    KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.reason.c_str());
+    writer.launch(7);
+    Database db{{object.namespaceId, object.objectId}, 0};
+    Term term{1};
+    objects.put(key(FileKey{db, {File::CUT, 1, 1, term}}), state::formatOnlyBody(expected.format)).wait(wait);
+    auto format = ltx::codec().outputFormat();
+    std::string page(4096, 'p'), log;
+    ltx::codec().write({format.version, format.flags, 4096, 1, 1, 1, 0, 1000},
+        ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
+        [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
+    objects.put(key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), log).wait(wait);
+    {
+      auto gate = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
+      auto request = port.reserveObject(object, 1, "empty", 7, "v1");
+      char signal;
+      timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
+      KJ_REQUIRE(!request.poll(wait));
+    }
+    auto finish = [&](uint64_t generation) {
+      writer.peer = nullptr;
+      channel->ended("empty-" + std::to_string(generation)).wait(wait);
+    };
+    if (scenario == "root" || scenario == "d1") {
+      std::cout << "waiter-left" << std::endl;
+      // Check the served pin without starting or joining another install.
+      auto until = timer.now() + 5 * kj::SECONDS;
+      while (!port.socketFrameCurrent(object, "empty", 7, route.epoch)) {
+        KJ_REQUIRE(timer.now() < until, "open did not finish without a request");
+        timer.afterDelay(kj::MILLISECONDS).wait(wait);
+      }
+      auto nextRequest = writer.reserve(1, 7);
+      nextRequest.hold.neverSent();
+    } else {
+      EmptyWriter successor{io, port, *channel};
+      if (scenario == "exit") finish(7);
+      else if (scenario == "replace") successor.launch(8);
+      else if (scenario == "rotate") channel->drain("empty-7").wait(wait);
+      else if (scenario == "loss") shards.fenceOwner(object.namespaceId, object.shard, route.epoch);
+      else if (scenario == "namespace") dispatch.noticeDeletion(object.namespaceId);
+      else if (scenario == "tenant") catalog.withdraw();
+      else if (scenario == "drain") {
+        maintaining = true;
+        shards.releaseAll(monotonicTimeMs() + 5000).wait(wait);
+      } else KJ_UNREACHABLE;
+      kj::evalLast([] {}).wait(wait);
+      // The range is still blocked. An alarm can no longer join the old work.
+      KJ_REQUIRE(port.waitForAlarmRebuild(object).poll(wait), "retired install still running", scenario.c_str());
+      if (scenario == "replace") {
+        auto nextRequest = successor.reserve(1, 8);
+        nextRequest.hold.neverSent();
+        successor.peer = nullptr;
+        channel->ended("empty-8").wait(wait);
+      }
+      std::cout << "waiter-left" << std::endl;
+    }
+    if (scenario != "exit") finish(7);
+    shards.dropAll("finished serving open");
+    KJ_REQUIRE(port.stop(0).wait(wait));
+    return;
+  }
   KJ_REQUIRE(reads == 2 && std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
   KJ_REQUIRE(bucket || !std::filesystem::exists(covered), "unreconciled partner startup");
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
@@ -3238,44 +3357,6 @@ void nodePortTest(std::string_view mode) {
     proposal.instance = "one";
     auto removed = kj::runCatchingExceptions([&] { ask().wait(wait); });
     KJ_REQUIRE(KJ_ASSERT_NONNULL(removed).getDescription().contains("unregistered finish destination"));
-  }
-  if (lifetime) {
-    registerOwner(wait, objects, expected.format);
-    EmptyWriter writer{io, port, *channel};
-    auto& object = writer.root;
-    auto route = shards.route(object.namespaceId, object.shard).wait(wait);
-    KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.reason.c_str());
-    writer.launch(7);
-    Database db{{object.namespaceId, object.objectId}, 0};
-    Term term{1};
-    objects.put(key(FileKey{db, {File::CUT, 1, 1, term}}), state::formatOnlyBody(expected.format)).wait(wait);
-    auto format = ltx::codec().outputFormat();
-    std::string page(4096, 'p'), log;
-    ltx::codec().write({format.version, format.flags, 4096, 1, 1, 1, 0, 1000},
-        ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
-        [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
-    objects.put(key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), log).wait(wait);
-    {
-      auto gate = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
-      auto request = port.reserveObject(object, 1, "empty", 7, "v1");
-      char signal;
-      timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
-      KJ_REQUIRE(!request.poll(wait));
-    }
-    std::cout << "waiter-left" << std::endl;
-    // Check the served pin without starting or joining another install.
-    auto until = timer.now() + 5 * kj::SECONDS;
-    while (!port.socketFrameCurrent(object, "empty", 7, route.epoch)) {
-      KJ_REQUIRE(timer.now() < until, "open did not finish without a request");
-      timer.afterDelay(kj::MILLISECONDS).wait(wait);
-    }
-    auto nextRequest = writer.reserve(1, 7);
-    nextRequest.hold.neverSent();
-    writer.peer = nullptr;
-    channel->ended("empty-7").wait(wait);
-    shards.dropAll("finished serving open");
-    KJ_REQUIRE(port.stop(0).wait(wait));
-    return;
   }
   if (dropped) {
     registerOwner(wait, objects, expected.format);

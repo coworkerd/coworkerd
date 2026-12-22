@@ -31,6 +31,20 @@ std::array<kj::OwnFd, 2> pageStream() {
   return result;
 }
 
+// The worker holds the database file gate until it returns. If CONTROL
+// closes its end of the page stream, interrupt even a stalled store read
+// so the next generation need not wait for the store timeout.
+struct PageSource {
+  ObjectStore& objects;
+  kj::Canceler reads;
+  auto headObject(std::string key) {
+    return reads.wrap(objects.headObject(std::move(key)));
+  }
+  auto getRange(std::string key, uint64_t at, uint64_t size, std::string etag) {
+    return reads.wrap(objects.getRange(std::move(key), at, size, std::move(etag)));
+  }
+};
+
 void sendBytes(int fd, const void* data, size_t bytes, const std::function<void()>& live) {
   auto cursor = static_cast<const char*>(data);
   while (bytes) {
@@ -240,7 +254,13 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     sendBytes(output, &header, sizeof(header), live);
     sendBytes(output, bytes.data(), bytes.size(), live);
   };
-  reply->metadata = readSelected(objects, {job.db, input.file}, input.item, ltx::codec(), deliver, io.waitScope, live);
+  PageSource source{objects, {}};
+  auto peer = io.lowLevelProvider->wrapInputFd(output);
+  kj::byte unused;
+  auto closed = peer->tryRead(&unused, 1, 1).then([&](size_t) {
+    source.reads.cancel("database opening stopped reading pages");
+  }).eagerlyEvaluate(nullptr);
+  reply->metadata = readSelected(source, {job.db, input.file}, input.item, ltx::codec(), deliver, io.waitScope, live);
   if (!reply->metadata) {
     reply->staging.reset();
   } else KJ_IF_SOME(file, image) {

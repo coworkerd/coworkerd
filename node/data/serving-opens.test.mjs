@@ -6,8 +6,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 
 const objects = new Map();
-let reads = 0;
-let child, lines;
+let reads, heads, child, lines;
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
@@ -35,6 +34,7 @@ const store = createServer(async (req, res) => {
   if (!bytes) return reply(404, '<Error><Code>NoSuchKey</Code></Error>');
   res.setHeader('etag', tag(bytes));
   res.setHeader('last-modified', new Date().toUTCString());
+  if (key.includes('/log0-') && req.method === 'HEAD') ++heads;
   if (req.headers.range) {
     if (key.includes('/log0-') && ++reads === 1) {
       child.stdin.write('!');
@@ -55,11 +55,20 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  child = spawn(process.argv[2], ['data-port-lifetime'], { stdio: ['pipe', 'pipe', 'inherit'], timeout: 20000 });
-  lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  child.stdin.write([store.address().port, 'ox-lifetime', 'fixture', 'fixture', ''].join('\n'));
-  assert.deepEqual(await once(child, 'exit'), [0, null]);
-  assert.equal(reads, 1);
+  for (const scenario of ['root', 'd1', 'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
+    console.log(scenario);
+    objects.clear();
+    reads = heads = 0;
+    child = spawn(process.argv[2], ['data-port-lifetime'], {
+      stdio: ['pipe', 'pipe', 'inherit'], timeout: 20000,
+    });
+    lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    child.stdin.write([store.address().port, 'ox-lifetime', 'fixture', 'fixture', scenario, ''].join('\n'));
+    assert.deepEqual(await once(child, 'exit'), [0, null]);
+    // Only a replacement generation is supposed to restart the replay.
+    assert.equal(reads, scenario === 'replace' ? 2 : 1);
+    assert.equal(heads, reads);
+  }
 } finally {
   store.close();
 }

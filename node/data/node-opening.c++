@@ -626,8 +626,8 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     auto install = held->installs.wrap(kj::mv(work)).attach(kj::defer([held, key, term = held->term] {
       if (held->term == term) held->routing.erase(key);
     }));
-    route = std::make_shared<RootRoute>(RootRoute{spec, install.fork()});
-    node->serving->keep(route, target.tenant, target.namespaceId, processId, generation);
+    route = std::make_shared<RootRoute>(RootRoute{spec, nullptr});
+    node->serving->start(kj::mv(install), route, target.tenant, target.namespaceId, processId, generation);
     weak = route;
   }
   auto installed = co_await route->opening.addBranch().then(

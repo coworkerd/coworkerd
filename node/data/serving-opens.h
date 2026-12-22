@@ -20,16 +20,20 @@ public:
   // queue: callers still share the ordinary request-owned fork.
   static constexpr size_t PER_NODE = 4, PER_TENANT = 2;
   template <typename Route>
-  void keep(std::shared_ptr<Route> route, std::string tenant, std::string space,
+  void start(kj::Promise<void> work, std::shared_ptr<Route> route, std::string tenant, std::string space,
       std::string process, uint64_t generation) {
     if (running.size() >= PER_NODE || std::count_if(running.begin(), running.end(),
-        [&](auto& entry) { return entry.tenant == tenant; }) >= PER_TENANT) return;
+        [&](auto& entry) { return entry.tenant == tenant; }) >= PER_TENANT) {
+      route->opening = work.fork();
+      return;
+    }
     auto it = running.emplace(running.end(), std::move(tenant), std::move(space),
         std::move(process), generation, kj::newPromiseAndFulfiller<void>());
     // Deletion can be observed inside a catalog call. Release the branch
     // on the event loop, never reenter the catalog from its observer.
+    route->opening = work.exclusiveJoin(kj::mv(it->stop.promise)).fork();
     auto done = route->opening.addBranch().catch_([](kj::Exception&&) {});
-    tasks.add(done.exclusiveJoin(kj::mv(it->stop.promise)).attach(std::move(route),
+    tasks.add(done.attach(std::move(route),
         kj::defer([this, it] { running.erase(it); })));
   }
 
@@ -52,7 +56,7 @@ private:
     uint64_t generation;
     kj::PromiseFulfillerPair<void> stop;
     void cancel() {
-      if (stop.fulfiller->isWaiting()) stop.fulfiller->fulfill();
+      if (stop.fulfiller->isWaiting()) stop.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "serving open revoked"));
     }
   };
   std::list<Entry> running;
