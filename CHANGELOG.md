@@ -13,11 +13,14 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 - Owners merge the logs of a database: at 64 small logs, at 32 MiB of them, or after five minutes without a write.
   [#949](https://github.com/coworkerd/coworkerd/issues/949), [#964](https://github.com/coworkerd/coworkerd/pull/964)
 - Owners write snapshots, read from the running database while writes continue, when the logs after the last snapshot
-  reach the size of the database and at least 4 MiB. The kernel is `kernel-aac9933f6ad2-run-50990675102-1`.
+  reach the size of the database and at least 4 MiB, or when there are more than 128 small logs in a database up to
+  256 MiB. The kernel is `kernel-aac9933f6ad2-run-50990675102-1`.
   [#949](https://github.com/coworkerd/coworkerd/issues/949), [#965](https://github.com/coworkerd/coworkerd/pull/965),
-  [coworkerd/workerd#97](https://github.com/coworkerd/workerd/pull/97)
+  [coworkerd/workerd#97](https://github.com/coworkerd/workerd/pull/97),
+  [#1024](https://github.com/coworkerd/coworkerd/issues/1024), [#1025](https://github.com/coworkerd/coworkerd/pull/1025)
 - Objects used in short bursts get merges and snapshots too. The owner takes one step about one second after a database is
-  opened, and merges at 16 small logs in that step. A database that is written without a pause is compacted too.
+  opened, and merges at 16 small logs in that step. If no place is free for it, the owner tries again about once a second.
+  A database that is written without a pause is compacted too.
   [#996](https://github.com/coworkerd/coworkerd/issues/996), [#999](https://github.com/coworkerd/coworkerd/pull/999),
   [#1015](https://github.com/coworkerd/coworkerd/pull/1015)
 - A node logs `publication-small-log-backlog` when an open of a database would read more than 512 small logs. The state

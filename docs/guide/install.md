@@ -1160,24 +1160,28 @@ The node that owns a database writes its history to the bucket. These thresholds
 | --- | --- |
 | Small log | Every 30 seconds while the database is written, or once for each use if the object goes idle in between. A database that was not written gets none. Several files when the changes do not fit one 68 MiB request |
 | Merged log | A cold open would read 64 small logs, or 32 MiB of them, or small logs are left after five minutes without a write. In the step right after an open, 16 small logs are enough |
-| Snapshot | The files a cold open would read after the last snapshot reach the size of the database, and at least 4 MiB |
+| Snapshot | The files a cold open would read after the last snapshot reach the size of the database, and at least 4 MiB. Or they include more than 128 small logs, and the database has at most 256 MiB |
 
 - **Compaction starts when the owner opens a database.** About one second later the owner takes one step, if one is due.
   Regular passes follow every 30 seconds while the node keeps the database, also after the object has gone idle. Writes
   that arrive meanwhile do not delay a step that is due. A database that nobody has used since its owner started stays as
   it is until its next request or alarm.
-- **If a snapshot and a merge are both due, the snapshot goes first.** There is one exception: in the step right after an
-  open, a database above 32 MiB is merged first.
-- **A snapshot is read from the running object.** An idle object closes its database after about ten seconds. If it is
-  closed when a pass comes, the pass merges files that are due and leaves the snapshot for later. The step after an open
-  gives objects that are active only in short bursts their merges and snapshots.
-- **A large database that is used only in short bursts can go without a snapshot.** The snapshot must finish before the
-  object closes its database. By calculation, at a copy speed of 10 MB/s that is no longer possible from about 90 MiB. The
-  node then tries again at nearly every use, and each try uploads a part of the snapshot
+- **If a snapshot and a merge are both due, a regular pass takes the snapshot first.** In the step right after an open, the
+  snapshot goes first in a database up to 32 MiB, and in one up to 256 MiB with more than 128 small logs. Otherwise a due
+  merge goes first. If the copy for a snapshot fails, the next open does a due merge first, once.
+- **A snapshot is copied from the running object.** An idle object closes its database after about ten seconds. If it is
+  closed when a regular pass comes, the pass merges files that are due and leaves the snapshot for later. The step after
+  an open gives objects that are active only in short bursts their merges and snapshots. If no place is free or the
+  database cannot be read then, the owner tries again about once a second until the next regular pass.
+- **A very large database that is used only in short bursts can go without a snapshot.** The copy must finish before the
+  object closes its database. In our tests a copy took 1.5 s for 36 MiB, 2.7 s for 100 MiB and 6.3 s for 207 MiB. The
+  upload goes on after the close, except for a snapshot that does not fit into the temporary space
   ([#997](https://github.com/coworkerd/coworkerd/issues/997)).
-- **Work per pass.** A merge takes at most 512 files, 64 MiB of files and 32 MiB of database pages. A long history needs
-  several passes, 30 seconds apart. A snapshot is one compressed copy of the whole database, uploaded in parts of 8 MiB
-  or more. Writes continue meanwhile. A node runs at most four merges or snapshots at once, and two per tenant.
+- **Work per pass.** A merge takes at most 512 files, 64 MiB of files and 32 MiB of database pages. A long history above
+  256 MiB needs several passes, 30 seconds apart. The merge in the step after an open reads for about five seconds and
+  publishes what it has. Above 256 MiB it takes only neighbouring files of at most 4 MiB each. A snapshot is one
+  compressed copy of the whole database, uploaded in parts of 8 MiB or more. Writes continue meanwhile. A node runs at
+  most four merges or snapshots at once, and two per tenant.
 - **Temporary space.** Merges and snapshots use files in `/tmp`: together at most a quarter of the space that was free
   when the node started, and half of that per tenant. A snapshot that does not fit is uploaded without a temporary copy.
   At startup the node warns `upload scratch per tenant may not fit the largest snapshot or restore` when that can happen.
@@ -1185,17 +1189,20 @@ The node that owns a database writes its history to the bucket. These thresholds
 - **0.7.3 removes no replaced file from the bucket.** A merged log or a snapshot is written next to the files it replaces,
   and those stay. Buckets keep growing until a later version removes them
   ([#987](https://github.com/coworkerd/coworkerd/issues/987)). If a node stops during an upload, its
-  parts stay too. You can set a lifecycle rule on the bucket that aborts incomplete multipart uploads after seven days.
-  That is safe, because no upload of a node lives that long.
+  parts stay too. You can set a lifecycle rule on the bucket that ends incomplete multipart uploads after seven days.
+  An upload of a node normally takes seconds or minutes.
 
 **Check that databases are compacted.** In the state of a node (`GET /__coworkerd/state`), `durableLog.data.maxSmallLogs`
 gives the `database` with the most small logs after its last snapshot or merge, and their `count`. The count normally stays
-below about 64. Above 512 the node logs `publication-small-log-backlog`, and again at 1,024, 2,048 and so on. The release
+below about 64. Above 512 the node logs `publication-small-log-backlog`, and again at 1,024, 2,048 and so on. If a snapshot
+has to wait, the node logs `publication-snapshot-deferred` or `publication-snapshot-timeout` with the `reason`. The release
 notes have [a command that counts them from the bucket](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#see-how-far-your-databases-are).
 
 **Opening a database with many small logs takes long.** The node reads them one after the other. The open goes on when the
-client gives up, and the next request joins it. After 60 seconds without a request it goes on only if the node has room for
-it: four such opens, and two per tenant. A node opens at most `rebuildConcurrency` databases at the same time.
+client gives up, and the next request joins it. All requests that still wait are executed when the database opens. So
+repeat only reads, or requests that may safely run more than once. After 60 seconds without a request the open goes on only
+if the node has room for it: four such opens, and two per tenant. A node opens at most `rebuildConcurrency` databases at the
+same time, and the others wait in line.
 
 The keys `segmentBytes`, `snapshotBytes`, `snapshotIntervalMs`, `snapshotPartBytes`, `uploadRetryMs` and
 `uploadRetryMaxMs` look as if they set these thresholds. They have no effect, and neither do `recoverTimeoutMs` and
@@ -1480,14 +1487,18 @@ again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && r
 bool(settled) == bool(basis)`. Start such a directory with 0.7.1. The inter-node generation is unchanged
 and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
-**From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Do it before a
-database has 65,536 small files: 0.7.2 then stops uploading it and can no longer open it
+**From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Databases that are
+written often and have many small files need between some minutes and more than an hour after the upgrade until they answer.
+The other databases work meanwhile, and no data is lost. The release notes say
+[how to estimate the time](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#estimate-the-time-first).
+
+Upgrade before a database has 65,536 small files: 0.7.2 then stops uploading it and can no longer open it
 ([#949](https://github.com/coworkerd/coworkerd/issues/949)). A database that is written all the time gets there in about
 23 days. An object that goes idle between uses gets there in about 8 days with one write every 11 seconds, and in about 45
 days with one every 60 seconds. The release notes have
 [a command that counts the files](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#see-how-far-your-databases-are).
-0.7.3 can open a database with up to 262,144 small files. The first open reads every file once and
-[can take minutes](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#how-long-the-first-open-takes).
+0.7.3 can open a database with up to 262,144 small files. The first open reads
+[every file once](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#how-long-the-first-open-takes).
 
 1. **Check `membership.livenessGraceMs`** on every node. It must be more than `membership.heartbeatIntervalMs` plus
    2,150 ms, or the 0.7.3 node refuses to start and names the smallest accepted value. The defaults are fine. If you
