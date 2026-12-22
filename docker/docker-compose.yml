@@ -46,7 +46,9 @@ x-node: &node
     interval: 5s
     timeout: 3s
     retries: 3
-    start_period: 60s
+    # Reading 2,000 code objects and 200 namespace registrations at
+    # 30 ms per request takes over 78 s before the node can be ready.
+    start_period: 120s
     start_interval: 1s
 
 x-node-environment: &node-environment

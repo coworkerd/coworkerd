@@ -90,24 +90,25 @@ public:
   static kj::Promise<kj::Own<LiveCatalog>> open(NodeBinding<Objects>& node, uint64_t readBudget,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
-      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock()) {
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock(), CatalogStartup* startup = nullptr) {
     node.checked();
     return openOn(node.objects, *node.bucket, readBudget, limits, std::move(defaultHost),
-        revoked, cache, ledger, std::move(updates), std::move(quotas), clock);
+        revoked, cache, ledger, std::move(updates), std::move(quotas), clock, startup);
   }
 
 private:
   static kj::Promise<kj::Own<LiveCatalog>> openOn(Objects& objects, state::integration::NodeBucket& bucket,
       uint64_t readBudget, CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
-      const kj::MonotonicClock& clock) {
+      const kj::MonotonicClock& clock, CatalogStartup* startup = nullptr) {
     auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
     auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
     auto heads = co_await checkedHeads(bucket, *changes);
+    if (startup) startup->lastProgress = clock.now();
     auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock);
     auto live = kj::heap<LiveCatalog>(bucket, *source, limits, std::move(defaultHost),
         *changes, std::move(heads), revoked, cache, ledger, std::move(updates), std::move(quotas));
-    co_await live->start();
+    co_await live->start(startup);
     co_return live.attach(kj::mv(source), kj::mv(changes), kj::mv(listing));
   }
 
@@ -140,10 +141,12 @@ public:
 
   uint64_t manifestReadBudget() const { return source.manifestReadBudget(); }
 
-  kj::Promise<void> start() {
+  kj::Promise<void> start(CatalogStartup* startup = nullptr) {
     KJ_REQUIRE(!starting, "catalog already started");
     bucket.checked();
     starting = true;
+    source.trackStartup(startup);
+    KJ_DEFER(source.trackStartup(nullptr));
     co_await catalog.start(reader.applied());
     bucket.checked();
     ready = true;
