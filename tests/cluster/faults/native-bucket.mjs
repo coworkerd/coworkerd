@@ -15,10 +15,10 @@ import { rustfsImage } from '../storage/topology.mjs';
 import { withBarriers } from './barriers.mjs';
 import { checkPartnerRestart } from './native-partner-restart.mjs';
 import { withObservedBucket } from './observed-bucket.mjs';
-import { oxFirstTerm, oxPosition, oxTakeover } from './ox.mjs';
+import { oxFirstTerm, oxKeys, oxPosition, oxTakeover } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
 import { termName } from './ownership-chain.mjs';
-import { checkBucketRecovery, checkOpening, checkPages } from './takeover.mjs';
+import { checkBucketRecovery, checkOpening, checkPages, checkWaiting } from './takeover.mjs';
 
 const binaries = process.argv[2];
 assert.ok(binaries, 'expected the directory containing native bucket fixtures');
@@ -66,7 +66,12 @@ try {
   }
   async function reopenTakenRoots(options) {
     const pages = [];
-    const records = await oxTakeover(channel, keys, { ...options, onFinishPage: page => pages.push(page) });
+    const waits = [];
+    const { records, puts } = await withObservedBucket(port, async wire => ({
+      records: await oxTakeover(channel, keys, { ...options, port: wire.port,
+        onFinishPage: page => pages.push(page), onWaiting: wait => waits.push(wait) }),
+      puts: wire.puts,
+    }));
     const originalKeys = await options.list();
     const readRecord = async key => {
       const { status, text } = await send(options.bucket, 'GET', {}, key);
@@ -79,6 +84,25 @@ try {
     const end = await readRecord(term('end', '1').key);
     const next = term('term', '2');
     const candidate = await readRecord(next.key);
+    assert.equal(waits.length, 1, 'expected the refusal before the complete finish');
+    const [{ status: waiting, response, candidateStatus }] = waits;
+    assert.equal(waiting.length, 1, 'expected one waiting shard');
+    assert.equal(candidateStatus, 404, 'candidate existed while waiting');
+    const openingPut = puts.indexOf(next.key);
+    assert.ok(openingPut >= 0, 'missing eventual candidate write');
+    const databasePuts = puts.slice(0, openingPut).filter(key =>
+      key.startsWith('do/' + previous.namespaceId + '/objects/'));
+    const attempted = await oxKeys(keys, databasePuts, { signal: options.signal });
+    assert.ok(attempted.length > 0, 'missing the observed predecessor publications');
+    checkWaiting({
+      old: { ...previous, owner: previous.nodeId, number: previous.term },
+      candidate: { number: candidate.term, created: candidateStatus === 200 },
+      // The native fixture drops the last page of its only confirming partner.
+      completed: new Set(),
+      status: waiting[0],
+      response,
+      writes: attempted.filter(({ parsed }) => parsed?.term !== String(previous.term)),
+    });
     const { instance } = candidate;
     const { shards } = await readRecord('namespaces/' + next.parsed.namespaceId);
     const confirmed = [];
@@ -112,6 +136,7 @@ try {
           await oxOpen(binary('coworkerd-data-ox-open'), barriers, {
             ...open, ...work, directory, bucket, shards, onListing: page => pages.set(page.pageId, page),
           });
+          assert.ok(wire.lists.length && wire.ranges.length, 'cold open did not reach the observed store');
           const events = barriers.events.map(event => {
             const { action, detail, step } = event;
             if (action !== 'reach') return event;

@@ -5,6 +5,13 @@ The isolated native worker exercises first open and a single-owner write.
 Results from this worker alone cannot establish takeover or recovery after
 a host restart.
 
+Linux CI runs the native bucket probes on a disposable S3 store. The
+driver [native-bucket.mjs](native-bucket.mjs) takes the build directory with
+`coworkerd-durable-channel-test`, `coworkerd-data-ox-keys` and
+`coworkerd-data-ox-open` from the same source tree.
+The takeover probe checks the structured native refusal after a dropped
+finish page, then checks recovery when the complete pages are available.
+
 ## Cold facet deletion and clear in the daemon
 
 Deploy `coldFacetWorker` from [ox-facets.mjs](ox-facets.mjs) on a fresh

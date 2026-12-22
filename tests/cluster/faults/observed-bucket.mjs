@@ -1,4 +1,3 @@
-import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import { buffer } from 'node:stream/consumers';
@@ -9,11 +8,13 @@ import { parseListing } from '../storage/bucket-fill-client.mjs';
 export async function withObservedBucket(port, run) {
   const lists = [];
   const ranges = [];
+  const puts = [];
   const server = createServer((incoming, outgoing) => {
     const { method, url, headers } = incoming;
     const [path, query] = url.split('?', 2);
     const params = new URLSearchParams(query);
     const key = decodeURIComponent(path.slice(path.indexOf('/', 1) + 1));
+    if (method === 'PUT') puts.push(key);
     const upstream = request({ host: '127.0.0.1', port, method, path: url, headers }, res => {
       outgoing.writeHead(res.statusCode, res.headers);
       if (method === 'GET' && params.has('list-type') && res.statusCode === 200) {
@@ -41,8 +42,7 @@ export async function withObservedBucket(port, run) {
   server.listen(0, '127.0.0.1');
   try {
     await once(server, 'listening');
-    await run({ port: server.address().port, lists, ranges });
-    assert.ok(lists.length && ranges.length, 'cold open did not reach the observed store');
+    return await run({ port: server.address().port, lists, ranges, puts });
   } finally {
     server.closeAllConnections();
     await new Promise((accept, reject) => server.close(error => error ? reject(error) : accept()));

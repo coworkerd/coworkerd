@@ -1,6 +1,7 @@
 #include "partner-disk.h"
 #include "owner-files.h"
 #include "test-bucket-replay.h"
+#include "departure-store.h"
 #include "node-finish.h"
 #include "node-grant.h"
 #include "node-opening.h"
@@ -11,6 +12,7 @@
 #include "../durable-log-port.h"
 
 #include <capnp/message.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -734,6 +736,26 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     }
     checkHint(0, nextTerm, 0, !withdrew).wait(wait);
     checkHint(1, nextTerm, 0, false).wait(wait);
+    if (!remote && !autonomous) {
+      // The full daemon uses its general before-start HTTP response.
+      // Exercise the structured native refusal with the real failed finish.
+      auto fs = kj::newDiskFilesystem();
+      auto identity = fs->getCurrent().openSubdir(kj::Path({"waiting-identity"}), kj::WriteMode::CREATE);
+      identity->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE)->writeAll(kj::str(cluster.c_str()));
+      auto departure = makeDepartureStore(KJ_SYSCALL_FD(::open("waiting-identity", O_DIRECTORY | O_RDONLY | O_CLOEXEC)),
+          {format, cluster}, local.nodeId, [] { return true; });
+      ShardWaitTracker tracker(local.nodeId, *departure, local.nodeEpoch);
+      tracker.recoverAdmissionState().wait(wait);
+      auto predecessor = terms.lastOpen(result.lastOpen);
+      tracker.observeTakeover(predecessor, result);
+      auto response = tracker.checkRequest(shard);
+      KJ_REQUIRE(response.action == ShardRequestAction::WAIT_ERROR && !response.writesAllowed);
+      auto record = objects.get(key(TermKey{shard, nextTerm, TermKey::TERM})).wait(wait);
+      KJ_REQUIRE(record.status == 404 && objectErrorCode(record.bytes) == "NoSuchKey");
+      std::cout << "ox-finish-wait {\"status\":" << tracker.statusJson()
+                << ",\"response\":{\"status\":" << response.httpStatus << ",\"body\":" << response.errorJson
+                << "},\"candidateStatus\":" << record.status << '}' << std::endl;
+    }
     return;
   }
   KJ_REQUIRE(result.status == Takeover::OPEN && created && !terms.ended(shard, next.number).wait(wait));
