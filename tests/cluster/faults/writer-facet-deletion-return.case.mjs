@@ -56,7 +56,13 @@ async function run(cluster, barriers) {
   assert.ok(keys.includes(mark), 'missing permanent mark');
   assert.ok(keys.includes(prefix + 'facets/00000001.delete-00000001'), 'missing first-term deletion request');
   assert.ok(keys.some(key => key.startsWith(old + 'cut-')), 'left facet never opened');
-  assert.ok(!keys.some(key => key.startsWith(old) && key.endsWith('.ltx')), 'left facet already published');
+  // Stopping the writer drains its log before the delete request. Only the
+  // local deletion settlement is missing when the mark lands.
+  const oldFiles = entries => entries.filter(e => e.key.startsWith(old) && e.key.endsWith('.ltx'));
+  const published = oldFiles(before.entries);
+  assert.ok(published.length, 'missing drained facet log');
+  assert.ok(before.traffic.events.some(e => e.method === 'PUT' && e.status === 200 && e.end < held.start &&
+    published.some(file => file.key === e.key)), 'missing publication before the mark');
 
   await gate.restore();
   const current = await active(cluster, node, [node]);
@@ -80,8 +86,8 @@ async function run(cluster, barriers) {
   const replacement = after.entries.find(e => e.key === prefix + 'facets/00000003');
   assert.ok(replacement, 'no new facet number');
   assert.equal(JSON.parse(replacement.body).name, 'left');
-  assert.ok(!after.entries.some(e => e.key.startsWith(old) && e.key.endsWith('.ltx')));
-  assert.deepEqual(after.traffic.events.filter(e => e.start > before.traffic.seq &&
+  assert.deepEqual(oldFiles(after.entries), published, 'deleted facet history changed');
+  assert.deepEqual(after.traffic.events.filter(e => e.start > held.end &&
     e.key.startsWith(old) && ['PUT', 'POST'].includes(e.method)), [], 'republished deleted facet');
 }
 
