@@ -29,7 +29,7 @@ kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::functi
 
 struct WriterHome;
 
-class ProcessWriters {
+class ProcessWriters: public std::enable_shared_from_this<ProcessWriters> {
 public:
   ProcessWriters(uint32_t pid, uint64_t generation);
   ~ProcessWriters() noexcept;
@@ -97,6 +97,10 @@ public:
   // writer remain in wire order. Retain this table through cancellation.
   kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
   kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
+  // Open a single reader on this exact process, registration and open.
+  // Only the returned visitor owns the reader on LOG. Its Pages callback
+  // may be copied to a staging worker and reads bounded batches on demand.
+  kj::Promise<UploadSource::Snapshot> pin(const WriterRoute&, OwnerLog&, kj::Timer&, kj::Duration);
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
@@ -132,6 +136,9 @@ public:
 private:
   struct Slot;
   struct Channel;
+  struct Reader;
+  uint64_t nextPin = 0;
+  bool canPin = false;
   kj::Promise<std::shared_ptr<bool>> reopenIdle(const std::string& key, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;

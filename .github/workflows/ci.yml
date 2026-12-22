@@ -433,6 +433,9 @@ jobs:
           print(f'{len(missing)} unwritten bucket patterns across {count} shards')
           for pattern in sorted(missing):
               print(pattern)
+          absent = [p for p in missing if '/snapshot-' in p or '/log1-' in p]
+          if absent:
+              raise SystemExit(f"Missing compaction writes across cluster shards: {absent}")
           PYTHON
       - name: Require a successful Linux build with unit tests where the cluster does not run
         if: needs.changes.outputs.code == 'modules'

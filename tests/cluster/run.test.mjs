@@ -806,6 +806,26 @@ test('initial refusal counts must be nonnegative safe integers', async () => {
   await check();
 });
 
+test('publication cases require their own file kind in the bucket census', () => {
+  const dir = 'do/' + 'a'.repeat(64) + '/objects/' + 'b'.repeat(64) + '/00000000/';
+  const end = '0000000000000003-00000001.ltx';
+  const image = dir + 'snapshot-' + end;
+  const merge = dir + 'log1-0000000000000001-' + end;
+  for (const [name, expected, other] of [
+    ['publication-merges', merge, image], ['publication-snapshots', image, merge],
+  ]) {
+    const record = (census, key, test) => census.record({ writes: [[key, [test]]], final: [key] }, [test]);
+    const missing = bucketCensus();
+    record(missing, expected, 'other');
+    missing.report();
+    record(missing, other, name);
+    assert.throws(() => missing.report(), new RegExp(name + ' wrote no'));
+    const ok = bucketCensus();
+    record(ok, expected, name);
+    ok.report();
+  }
+});
+
 test('the census requires positive terms and locator epochs but permits an absent cut predecessor', () => {
   const ns = 'a'.repeat(64), object = 'b'.repeat(64);
   const shard = `do/${ns}/shards/0`;

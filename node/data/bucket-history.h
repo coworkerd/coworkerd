@@ -28,7 +28,15 @@ struct PageBoundary {
 struct ChainEnd {
   uint32_t pageSize;
   uint64_t checksum;
+  // A verified local receipt has no commit time. Read its file on demand
+  // before using that position for a new snapshot.
+  uint32_t pageCount = 0;
+  std::optional<int64_t> unixMs = {};
   bool operator==(const ChainEnd&) const = default;
+  bool agrees(const ChainEnd& other) const {
+    return pageSize == other.pageSize && checksum == other.checksum &&
+        (!unixMs || !other.unixMs || (pageCount == other.pageCount && unixMs == other.unixMs));
+  }
 };
 using FileEnds = std::map<uint64_t, ChainEnd>;
 
@@ -37,6 +45,7 @@ struct AppliedFile {
   uint32_t pageSize, pageCount;
   // Distinct in-range, non-lock pages delivered by the verified decoder.
   size_t images;
+  std::optional<int64_t> unixMs = {};
 };
 
 // At a batch boundary supply the independently verified predecessor. For

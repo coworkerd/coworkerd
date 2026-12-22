@@ -6,12 +6,11 @@ import { fixtureStore } from '../fixture-store.mjs';
 import { termsPrefix } from './ownership-chain.mjs';
 import { fixtureProcesses } from './register.mjs';
 
-// No pin is installed. Keep the snapshot threshold low so an attempted
-// snapshot has to yield to the pending merge on the next turn.
+// Keep these small histories below the snapshot threshold.
 const restartOwner = 'node-1';
 const options = {
   nodeEnvironment: node => ({
-    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1,300000,0',
+    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1073741824,300000,0',
     // The partnered restart rebuilds from the bucket. Give publication
     // only the verified tip, as it would receive from a reused image.
     // The two possible takeover nodes keep the full cold-open index.
@@ -46,7 +45,7 @@ function logs(keys, prefix, level) {
   });
 }
 
-async function run(cluster) {
+export async function publicationFixture(cluster) {
   await waitForDurableMembership(cluster);
   const tenant = await cluster.tenant('publication');
   await cluster.deploy(tenant, 'probe', worker, { wrangler: {
@@ -88,6 +87,12 @@ async function run(cluster) {
     return keys;
   };
   const daemon = fixtureProcesses(cluster).get(owner);
+  return { owner, scopes, rootTerms, databaseTerms, call, sql, daemon, list, retained };
+}
+
+async function run(cluster) {
+  const { owner, scopes, rootTerms, databaseTerms, call, sql, daemon, list, retained } =
+      await publicationFixture(cluster);
   let value = 0;
   async function verify(recovery) {
     // Retry routing during a transition, never an incorrect successful read.
