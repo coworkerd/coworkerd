@@ -5,6 +5,7 @@
 #include "facet-registry.h"
 #include "replay-job.h"
 
+#include <algorithm>
 #include <deque>
 
 namespace coworkerd::data {
@@ -259,6 +260,13 @@ public:
   std::optional<std::string> localLog(const FileKey&) override { return {}; }
   void cacheLog(const FileKey&, std::string) override {}
   void evictLog(const FileKey&) override {}
+  bool canCompactWithoutReplay(const File& target, std::span<const File> inputs) const override {
+    if (target.kind == File::MERGED_LOG) return hasMergeEnds(target.start - 1, inputs);
+    // A reused tip can lack its commit time. A new WAL commit already
+    // supplies its own time even when the opening skipped older logs.
+    return hooks.point || target.end > through ||
+        (ends.contains(target.end) && ends.at(target.end).unixMs.has_value());
+  }
   kj::Promise<void> prepareMerge(uint64_t predecessor, std::span<const File> inputs) override;
   uint64_t chainChecksum(const Database& scope, uint64_t position) override {
     if (!position) {
@@ -402,6 +410,11 @@ private:
   bool saving = false;
   std::deque<std::pair<FileKey, uint64_t>> pending;
   bool opened = false;
+
+  bool hasMergeEnds(uint64_t predecessor, std::span<const File> inputs) const {
+    return hooks.point || ((!predecessor || ends.contains(predecessor)) &&
+        std::ranges::all_of(inputs, [&](const File& file) { return ends.contains(file.end); }));
+  }
 
   bool registered() const {
     if (!name) return true;

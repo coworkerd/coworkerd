@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-24.04
     # The unit and component tests take 27 to 41 minutes and the routing check
     # another 13; at 55 a slow runner was cut off inside the last step.
-    timeout-minutes: 80
+    timeout-minutes: 100
     env:
       CC: clang-19
       CXX: clang++-19

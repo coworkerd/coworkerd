@@ -22,12 +22,12 @@
 // corrupt files, missing positions, overlapping ranges and late old terms.
 namespace coworkerd::data {
 
-// Per database scan, bound compact input records, selected log and
-// exclusion records, and replacement evidence separately. Ordinary traffic
-// reaches this bound after about 22.8 days at one irregular upload per
-// 30 seconds without cleanup, sooner with splits or partner duplicates.
-// Seven days at that cadence gives 20,160 logs before splits.
-inline constexpr std::size_t MAX_PLANNING_RECORDS = 65'536;
+// Pause periodic small logs after about 23 days at one per 30 seconds
+// without compaction. Leave room to open older histories, drain an owner
+// and publish retained commits after a restart. The planner bounds compact
+// input, selected logs plus exclusions, and replacement evidence separately.
+inline constexpr std::size_t UPLOAD_PRESSURE_RECORDS = 65'536;
+inline constexpr std::size_t MAX_PLANNING_RECORDS = 262'144;
 
 namespace read_detail {
 // Keep the highest distinct terms below the previous window. The caller
