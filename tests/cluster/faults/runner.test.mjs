@@ -22,6 +22,9 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
   for (const name of ['barriers.mjs', 'register.mjs']) {
     await copyFile(new URL(name, import.meta.url), join(cases, name));
   }
+  for (const name of ['first-smoke.mjs', 'partition.mjs']) {
+    await symlink(new URL(name, import.meta.url), join(cases, name));
+  }
   // Unselected WebSocket suites import ws while building their case list.
   await writeFile(join(root, 'ws.js'), 'module.exports = {};');
   await writeFile(join(root, 'cluster.mjs'), `

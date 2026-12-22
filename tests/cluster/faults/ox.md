@@ -15,9 +15,10 @@ id of `Note` from the tenant API. The node and the threaded kernel must
 both speak private WAL revision 5.
 
 Call `checkColdFacets({ url, namespaceId, admin, restart, getObject })`
-with the public Worker URL without a trailing slash. Supply three
-operations from the isolated fixture.
+with these operations from the isolated fixture.
 
+- `url()` supplies the current public Worker URL without a trailing slash.
+  Compose may publish a different host port when the node restarts.
 - `admin(path, method)` returns the parsed management response for the
   path under `/__coworkerd/`, defaulting to GET.
 - `restart()` stops the node cleanly, waits for exit, then starts the

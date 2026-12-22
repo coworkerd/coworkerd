@@ -274,19 +274,20 @@ async function recordProjects(args) {
   return starts;
 }
 
-test('the 50 ms drain load is named only and uses the suite fixture', async () => {
+test('the 50 ms drain load is named-only and uses the same fixture', async () => {
   const name = 'durable-drain-traffic-50ms';
   const all = await projects();
-  assert.ok(!all.some(p => p.names.includes(name)));
   const regular = all.find(p => p.names.includes('durable-drain-traffic'));
+  assert.ok(!all.some(p => p.names.includes(name)));
   const named = await projects(name);
   assert.deepEqual(named.map(p => p.names), [[name]]);
   assert.deepEqual(named[0].options, regular.options);
 });
 
-test('the named partition leaves the third node and the bucket available', async () => {
+test('the quorum partition leaves the third node and the bucket available', async () => {
   const name = 'partition-quorum';
-  assert.ok(!(await projects()).some(p => p.names.includes(name)));
+  const selected = (await projects()).find(p => p.names.includes(name));
+  assert.deepEqual(selected.names, [name]);
   const named = await projects(name);
   assert.deepEqual(named.map(p => p.names), [[name]]);
   const { options } = named[0];
@@ -304,8 +305,9 @@ test('the named partition leaves the third node and the bucket available', async
   assert.equal(files[3], cluster.override);
 });
 
-test('first-smoke runs only by name in its own single-node project with observed trial and storage', async () => {
-  assert.ok(!(await projects()).some(p => p.names.includes('first-smoke')));
+test('first-smoke uses a single-node project with observed trial and storage', async () => {
+  const selected = (await projects()).find(p => p.names.includes('first-smoke'));
+  assert.deepEqual(selected.names, ['first-smoke']);
   const named = await projects('first-smoke');
   assert.deepEqual(named.map(p => p.names), [['first-smoke']]);
   const { options } = named[0];
@@ -664,7 +666,9 @@ test('every shard count partitions whole projects by load in registration order'
   const weights = new Map([
     ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
-    ['durable-drain-traffic', 2], ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
+    ['durable-drain-traffic', 2],
+    ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
+    ['partition-quorum', 2], ['outbound-worker-measure', 2], ['live-request-lease-capacity', 2],
     ['lifetime-database', 2], ['lifetime-node', 2], ['lifetime-tenant', 2], ['publication-short-bursts', 5],
   ]);
   const all = (await projects()).map(p => p.names);
