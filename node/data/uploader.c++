@@ -719,6 +719,10 @@ struct Uploader::State {
   bool canAppend(size_t limit = UPLOAD_PRESSURE_RECORDS) const {
     return records(plan) < limit && postDeleteRecords < limit;
   }
+  UploadAction firstAction(const UploadState& st, bool compactOnly) const {
+    // At capacity, shrink the published prefix before admitting more logs.
+    return !compactOnly && canAppend() ? nextUpload(policy, st) : nextCompaction(policy, st, compactOnly);
+  }
   uint64_t lastUpload = source.monotonicMs(), retryImageAt = 0, retryMergeAt = 0;
   // Bound both the selected input and page expansion. Four concurrent
   // timer merges can hold at most 128 MiB of decoded page payload.
@@ -1885,8 +1889,7 @@ bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written, Trigger
   // This is a timer eligibility check. Explicit publication never moves
   // the periodic deadline.
   st.sinceUploadMs = s.policy.intervalMs;
-  auto action = !compactOnly && s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st, compactOnly);
-  return action != UploadAction::NONE;
+  return s.firstAction(st, compactOnly) != UploadAction::NONE;
 }
 
 kj::Promise<void> Uploader::uploadDue(uint64_t committed, Trigger trigger) {
@@ -1909,16 +1912,15 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     return current;
   };
   auto st = sample();
-  // At capacity, shrink the published prefix before admitting more logs.
   const bool compactOnly = trigger == Trigger::COMPACTION_ONLY;
-  auto next = [&] {
-    return !compactOnly && s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st, compactOnly);
-  };
-  if (next() == UploadAction::SMALL_LOG) {
+  if (s.firstAction(st, compactOnly) == UploadAction::SMALL_LOG) {
     if (s.uploading) co_return;
     co_await uploadDue(committed, trigger);
     st = sample();
   }
+  // The pass has had its one chance to upload a small log. A commit
+  // released during PUT or LIST must not displace a due compaction.
+  auto next = [&] { return nextCompaction(s.policy, st, compactOnly); };
   // Opening and periodic cleanup share one walk (and one retry). In
   // particular, a moving gap defers all pruning until the next pass.
   bool cleanup = trigger == Trigger::CLEANUP;
@@ -1937,7 +1939,7 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     // The pin can wait across a small PUT. Recompute the merge inputs
     // after releasing the snapshot permit, respecting both retry clocks.
     st = sample();
-    action = nextCompaction(s.policy, st, compactOnly);
+    action = next();
   }
   if (action == UploadAction::MERGE) {
     // Start at the oldest eligible input so that repeated byte-limited
