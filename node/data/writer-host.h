@@ -74,16 +74,19 @@ public:
   using Latest = std::function<kj::Promise<bool>(Opening, bool publishing)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
   using Reinstall = std::function<kj::Promise<bool>(Opening)>;
+  using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet, Reinstall,
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet, Reinstall,
       OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)>);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
   kj::Promise<void> install(Opening);
+  kj::Promise<void> bindFacet(Opening, uint32_t slot, std::string name);
   kj::Promise<void> restoreFacets(Opening);
-  kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
+  kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd,
+      std::function<void()> channelLost);
   kj::Promise<void> reaped(std::string channel);
   std::optional<uint32_t> cutForTest(const std::string& channel);
   kj::Promise<void> rotate(const std::string& channel);
@@ -142,6 +145,7 @@ private:
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
   Measure measure;
+  SelectFacet selectFacet;
   OpenFacet openFacet;
   StopFacet stopFacet;
   Reinstall reinstall;

@@ -88,7 +88,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
       for (auto n: {0, 1}) pipe.ends[n] = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[n]));
     }
-    auto running = channel.run(*pipe.ends[1], [] { return 1000; }).eagerlyEvaluate(nullptr);
+    auto running = channel.run(*pipe.ends[1], [] { return 1000; }, [] { return kj::NEVER_DONE; }).eagerlyEvaluate(nullptr);
     auto send = [&](std::string data) {
       auto body = le(data.size(), 4) + data;
       timer.timeoutAfter(kj::SECONDS, pipe.ends[0]->write(kj::arrayPtr(body.data(), body.size()).asBytes())).wait(wait);

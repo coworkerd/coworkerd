@@ -943,7 +943,7 @@ void processExit(kj::AsyncIoContext& io) {
       KJ_REQUIRE(::write(fd[1], data.data(), data.size()) == ssize_t(data.size()));
     };
     ProcessWriters channel(123, 7);
-    auto running = channel.run(*node, [] { return 10; }).eagerlyEvaluate(nullptr);
+    auto running = channel.run(*node, [] { return 10; }, [] { return kj::NEVER_DONE; }).eagerlyEvaluate(nullptr);
     if (split) give(header.substr(0, split));
     KJ_REQUIRE(!running.poll(wait));
     int left;
@@ -1088,7 +1088,7 @@ void processHello(kj::WaitScope& wait) {
   auto exchange = [&](uint32_t length, uint8_t type, bool valid) {
     ProcessWriters channel(123, 7);
     auto pipe = kj::newTwoWayPipe();
-    auto running = channel.run(*pipe.ends[1], [] { return 10; }).eagerlyEvaluate(nullptr);
+    auto running = channel.run(*pipe.ends[1], [] { return 10; }, [] { return kj::NEVER_DONE; }).eagerlyEvaluate(nullptr);
     auto command = little(hello.size(), 4) + hello;
     pipe.ends[0]->write(kj::arrayPtr(command.data(), command.size()).asBytes()).wait(wait);
     char reply[17];
@@ -1210,7 +1210,7 @@ struct EmptyWriter {
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
   void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {},
-      bool rejected = false) {
+      bool rejected = false, bool closeChannel = false) {
     auto id = little(1 + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
@@ -1225,6 +1225,10 @@ struct EmptyWriter {
     auto storage = text(ref.storageId) + little(facet, 4) + little(0, 4) + text(facet ? "room" : "");
     write(action(1, text(name) + text(ref.uniqueKey) + storage));
     if (afterSelect) afterSelect();
+    if (closeChannel) {
+      peer->shutdownWrite();
+      return;
+    }
     if (rejected) {
       char failure[4 + 19];
       peer->read(kj::arrayPtr(failure, sizeof(failure)).asBytes()).wait(io.waitScope);
@@ -3238,7 +3242,10 @@ void nodePortTest(std::string_view mode) {
       return hooks.lookup ? hooks.lookup(member) : std::nullopt;
     }
   } live{hooks};
-  auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
+  DurableLog::Settings settings{"owner", "one", root, {}};
+  const bool slowFacet = lifetime && (scenario.starts_with("slow-facet") || scenario == "facet-eof");
+  if (slowFacet && scenario != "facet-eof") settings.config.confirmTimeoutMs = 1500;
+  auto instance = kj::heap<DurableLogPort>(std::move(settings),
       config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
   std::optional<ProcessPool::DurableChannel> channel;
@@ -3275,7 +3282,7 @@ void nodePortTest(std::string_view mode) {
     Database db{{object.namespaceId, object.objectId}, 0};
     Term term{1};
     DurableLogPort::ObjectReservation first;
-    if (scenario == "facet" || scenario == "late-facet") {
+    if (slowFacet || scenario == "facet" || scenario == "late-facet") {
       first = writer.reserve(1, 7);
       first.hold.sent();
       writer.attach(false);
@@ -3310,7 +3317,7 @@ void nodePortTest(std::string_view mode) {
       for (auto& id: batch) requests.push_back(port.reserveObject(id, 1, "empty", 7, "v1"));
       return requests;
     };
-    if (scenario != "facet" && !scenario.starts_with("late")) {
+    if (!slowFacet && scenario != "facet" && !scenario.starts_with("late")) {
       auto requests = reserveAll();
       waitForRead();
       for (auto& request: requests) KJ_REQUIRE(!request.poll(wait));
@@ -3354,6 +3361,62 @@ void nodePortTest(std::string_view mode) {
       nextRequest.hold.neverSent();
       successor.peer = nullptr;
       channel->ended("empty-8").wait(wait);
+    } else if (scenario == "facet-eof") {
+      writer.attach(false, 7, waitForRead, false, true);
+      first.hold.finish();
+      // The peer is gone with its GET still held. Admission must notice
+      // the EOF independently of settling the channel's outstanding work.
+      auto by = timer.now() + kj::SECONDS;
+      for (;;) {
+        auto result = timer.timeoutAt(by, port.reserveObject(object, 1, "empty", 7, "v1")).wait(wait);
+        if (result.channelMissing) break;
+        if (result.ready) result.hold.neverSent();
+        timer.afterDelay(kj::MILLISECONDS).wait(wait);
+      }
+      finish(7);
+      std::cout << "waiter-left" << std::endl;
+      EmptyWriter successor{io, port, *channel};
+      successor.launch(8);
+      auto other = object;
+      other.objectId.back() = 'c';
+      auto result = port.reserveObject(other, 1, "empty", 8, "v1").wait(wait);
+      KJ_REQUIRE(result.ready, result.reason.c_str());
+      result.hold.neverSent();
+      successor.peer = nullptr;
+      channel->ended("empty-8").wait(wait);
+    } else if (slowFacet) {
+      auto start = timer.now();
+      writer.attach(false, 7, waitForRead, true);
+      auto elapsed = timer.now() - start;
+      KJ_REQUIRE(elapsed >= 850 * kj::MILLISECONDS && elapsed < 1400 * kj::MILLISECONDS);
+      first.hold.finish();
+      KJ_REQUIRE(!port.waitForAlarmRebuild(object).poll(wait));
+      if (scenario == "slow-facet") {
+        // Drop one caller and join the same installation from a second.
+        KJ_REQUIRE(!port.reserveObject(object, 1, "empty", 7, "v1").poll(wait));
+        auto joined = port.reserveObject(object, 1, "empty", 7, "v1");
+        timer.afterDelay(20 * kj::MILLISECONDS).wait(wait);
+        KJ_REQUIRE(!joined.poll(wait));
+        std::cout << "waiter-left" << std::endl;
+        auto result = joined.wait(wait);
+        KJ_REQUIRE(result.ready, result.reason.c_str());
+        result.hold.sent();
+        writer.attach(false, 7, [] {});
+        KJ_REQUIRE(port.socketFacetDatabase(object, 1, "empty", 7, 7) == 1);
+      } else {
+        if (scenario == "slow-facet-loss") shards.fenceOwner(object.namespaceId, object.shard, route.epoch);
+        else if (scenario == "slow-facet-namespace") dispatch.noticeDeletion(object.namespaceId);
+        else if (scenario == "slow-facet-tenant") catalog.withdraw();
+        else if (scenario == "slow-facet-drain") {
+          maintaining = true;
+          writer.peer = nullptr;
+          channel->ended("empty-7").wait(wait);
+          shards.releaseAll(monotonicTimeMs() + 5000).wait(wait);
+        } else KJ_UNREACHABLE;
+        kj::evalLast([] {}).wait(wait);
+        KJ_REQUIRE(port.waitForAlarmRebuild(object).poll(wait), "facet installation still running");
+        std::cout << "waiter-left" << std::endl;
+      }
     } else if (scenario == "facet") {
       writer.attach(false, 7, [&] {
         waitForRead();
@@ -3417,7 +3480,7 @@ void nodePortTest(std::string_view mode) {
       }
       std::cout << "waiter-left" << std::endl;
     }
-    if (scenario != "exit" && !scenario.starts_with("late")) finish(7);
+    if (writer.peer.get() && !scenario.starts_with("late")) finish(7);
     shards.dropAll("finished serving open");
     KJ_REQUIRE(port.stop(0).wait(wait));
     return;

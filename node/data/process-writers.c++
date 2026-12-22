@@ -230,6 +230,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   ProcessWriters& process;
   kj::AsyncIoStream& socket;
   std::function<uint64_t()> deadline;
+  std::function<kj::Promise<void>()> selectLimit;
+  std::function<void()> channelLost;
+  kj::PromiseFulfillerPair<void> lost = kj::newPromiseAndFulfiller<void>();
+  kj::ForkedPromise<void> disconnected = kj::mv(lost.promise).fork();
   kj::PromiseFulfillerPair<void> failure = kj::newPromiseAndFulfiller<void>();
   std::map<uint64_t, Lane> deliveries;
   struct PendingRead {
@@ -272,8 +276,20 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   kj::Canceler io;
   kj::TaskSet tasks{*this};
 
-  Channel(ProcessWriters& process, kj::AsyncIoStream& socket, std::function<uint64_t()> deadline)
-      : process(process), socket(socket), deadline(std::move(deadline)) {}
+  Channel(ProcessWriters& process, kj::AsyncIoStream& socket, std::function<uint64_t()> deadline,
+      std::function<kj::Promise<void>()> selectLimit, std::function<void()> channelLost)
+      : process(process), socket(socket), deadline(std::move(deadline)), selectLimit(std::move(selectLimit)),
+        channelLost(std::move(channelLost)) {}
+
+  // Stop admission immediately. The read loop still owns the complete
+  // deliveries and their grants until they settle or the child is reaped.
+  void failed(const char* reason) {
+    if (std::exchange(broken, true)) return;
+    if (!ended && !draining)
+      KJ_LOG(WARNING, "durable writer channel ended", process.pid, process.generation, reason);
+    if (!ended && channelLost) channelLost();
+    lost.fulfiller->fulfill();
+  }
 
   // A tryRead with minimum one never holds an invisible partial
   // header. Let ready continuations run before taking this snapshot.
@@ -294,6 +310,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     }
     tail.resize(used);
     ended = true;
+    failed("reaped");
     io.cancel("durable process reaped");
   }
 
@@ -307,10 +324,17 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       }
       try {
         auto n = co_await io.wrap(socket.tryRead(dst + used, 1, size - used));
-        if (!n) break;
+        if (!n) {
+          failed("EOF");
+          break;
+        }
         used += n;
-      } catch (...) {
-        if (!ended) throw;
+      } catch (kj::Exception& error) {
+        if (!ended) {
+          if (error.getType() != kj::Exception::Type::DISCONNECTED) throw;
+          failed("read disconnected");
+          break;
+        }
       }
     }
     co_return used;
@@ -365,7 +389,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       if (error.getType() != kj::Exception::Type::DISCONNECTED) throw;
       // Failure to return an ACK must not discard later complete
       // messages already sent by the child.
-      broken = true;
+      failed("write disconnected");
     }
   }
   kj::Promise<void> send(Slot* authority, std::string reply) {
@@ -525,10 +549,11 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   }
 };
 
-kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline) {
+kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline,
+    std::function<kj::Promise<void>()> selectLimit, std::function<void()> channelLost) {
   KJ_REQUIRE(!negotiated && !stopped);
   KJ_DEFER(disconnect());
-  Channel channel(*this, socket, std::move(deadline));
+  Channel channel(*this, socket, std::move(deadline), std::move(selectLimit), std::move(channelLost));
   running = &channel;
   KJ_DEFER(running = nullptr);
   co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
@@ -769,7 +794,7 @@ std::optional<uint32_t> ProcessWriters::cutForTest() {
   // Give the live child EOF on the reply channel. Keep reading already
   // sent commands and let the normal process exit settle their grants.
   running->socket.shutdownWrite();
-  running->broken = true;
+  running->failed("test cut");
   return pid;
 }
 
@@ -1018,6 +1043,17 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     out.byte(static_cast<uint8_t>(action));
     out.byte(0);
     if (action == Action::SELECT) {
+      // One budget from arrival, including a previous CLOSE, registry
+      // work and an idle reinstall. Only the wait can time out. Never
+      // race the publication of a binding against the refusal reply.
+      auto limit = running
+          ? running->selectLimit().exclusiveJoin(running->disconnected.addBranch()).fork()
+          : kj::ForkedPromise<void>(nullptr);
+      auto wait = [&](kj::Promise<void> work) {
+        auto done = work.then([] { return true; });
+        if (!running) return done;
+        return done.exclusiveJoin(limit.addBranch().then([] { return false; }));
+      };
       WriterRoute route{in.text(), in.text(), in.text(), in.word(), in.word(), in.text()};
       in.end();
       auto key = route.objectName + "/" + std::to_string(route.facet);
@@ -1041,7 +1077,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         parent.openingFacet = true;
         KJ_DEFER(parent.openingFacet = false);
         try {
-          co_await parent.reports.openFacet(route.facet, route.name);
+          if (!co_await wait(parent.reports.openFacet(route.facet, route.name))) {
+            out.bytes.back() = 1;
+            co_return std::move(out.bytes);
+          }
         } catch (const kj::Exception&) {
           out.bytes.back() = 1;
           co_return std::move(out.bytes);
@@ -1060,7 +1099,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           // Only this open's deliveries precede its CLOSE. Other roots
           // keep serving while SELECT waits for that precise receipt.
           auto token = found->second->image.writerBound;
-          co_await lane->second.tail.addBranch();
+          if (!co_await wait(lane->second.tail.addBranch())) {
+            out.bytes.back() = 1;
+            co_return std::move(out.bytes);
+          }
           found = routes.find(key);
           if (found == routes.end() || found->second->image.writerBound != token ||
               bindings.contains(binding)) {
@@ -1072,7 +1114,9 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       if (found->second->closed) {
         std::shared_ptr<bool> token;
         try {
-          token = co_await reopenIdle(key, binding);
+          auto open = reopenIdle(key, binding);
+          if (running) open = open.exclusiveJoin(limit.addBranch().then([] { return std::shared_ptr<bool>{}; }));
+          token = co_await kj::mv(open);
         } catch (const kj::Exception&) {
           out.bytes.back() = 1;
           co_return std::move(out.bytes);

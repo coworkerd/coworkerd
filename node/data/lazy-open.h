@@ -80,6 +80,7 @@ class OpenStore {
 public:
   virtual ~OpenStore() = default;
   virtual ListingSpace listingSpace() const = 0;
+  virtual void planned(size_t files) {}
   virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
   virtual kj::Promise<bool> facetDeleted(FacetKey) = 0;
   // #582 resolveFacetBeforeCut with this holder's facetOwnership slot.

@@ -28,20 +28,32 @@ public:
       if (auto e = entry.lock()) ++e->filesStarted;
     }
 
-    kj::Promise<void> wait() {
+    void selecting(uint32_t database) {
+      if (auto e = entry.lock()) e->database = database;
+    }
+    void planned(size_t files) {
+      if (auto e = entry.lock()) e->files = files;
+    }
+
+    kj::Promise<void> wait(uint32_t selectSlot = 0) {
       if (auto e = entry.lock()) {
         ++e->waiters;
         e->grace = nullptr;
         e->retained = false;
       }
-      return result.addBranch().attach(kj::defer([weak = entry] {
-        if (auto e = weak.lock(); e && !--e->waiters) e->lastLeft();
+      return result.addBranch().attach(kj::defer([weak = entry, selectSlot] {
+        auto e = weak.lock();
+        if (!e) return;
+        // A completed installation has already released its entry. LOG
+        // dropped just the SELECT branch while this one is still active.
+        if (selectSlot && e->stop.fulfiller->isWaiting())
+          KJ_LOG(WARNING, "facet SELECT refused", e->space.c_str(), e->object.c_str(),
+              selectSlot, e->database, e->files, e->filesStarted);
+        if (!--e->waiters) e->lastLeft(selectSlot != 0);
       }));
     }
   };
 
-  // A process SELECT already has a waiter on LOG independent of the HTTP
-  // caller. It needs the same retirement signals but no extra branch.
   kj::Promise<void> bind(kj::Promise<void> work, std::string tenant, std::string space,
       std::string object, std::string process, uint64_t generation, Open* open = nullptr) {
     KJ_REQUIRE(current(process, generation), "retired database process");
@@ -96,7 +108,8 @@ private:
     ServingOpens& owner;
     std::string tenant, space, object, process;
     kj::PromiseFulfillerPair<void> stop = kj::newPromiseAndFulfiller<void>();
-    size_t waiters = 0, filesStarted = 0;
+    uint32_t database = 0;
+    size_t waiters = 0, filesStarted = 0, files = 0;
     bool retained = false;
     kj::Promise<void> grace{nullptr};
 
@@ -106,9 +119,9 @@ private:
 
     // A burst of simultaneous client timeouts must not exhaust the allowance
     // before those clients can rejoin. Only long-abandoned opens count.
-    void lastLeft() {
+    void lastLeft(bool reported) {
       if (!stop.fulfiller->isWaiting()) return;
-      KJ_LOG(INFO, "database opening continues without requests", space.c_str(), object.c_str(), filesStarted);
+      if (!reported) KJ_LOG(INFO, "database opening continues without requests", space.c_str(), object.c_str(), filesStarted);
       grace = owner.timer.afterDelay(GRACE).then([this] {
         size_t node = 0, sameTenant = 0;
         for (auto& other: owner.running) {

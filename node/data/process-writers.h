@@ -96,7 +96,8 @@ public:
   // file worker on the socket's read loop. Calls for each individual
   // writer remain in wire order. Retain this table through cancellation.
   kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
-  kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
+  kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline,
+      std::function<kj::Promise<void>()> selectLimit, std::function<void()> channelLost = {});
   // Open a single reader on this exact process, registration and open.
   // Only the returned visitor owns the reader on LOG. Its Pages callback
   // may be copied to a staging worker and reads bounded batches on demand.
