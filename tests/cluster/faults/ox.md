@@ -11,6 +11,10 @@ driver [native-bucket.mjs](native-bucket.mjs) takes the build directory with
 `coworkerd-data-ox-open` from the same source tree.
 The takeover probe checks the structured native refusal after a dropped
 finish page, then checks recovery when the complete pages are available.
+The covered-file case uses a new disposable root with a real log and a
+verified snapshot. It checks the replacement validator, last term read,
+and exact DELETE on the wire. The partner journal case compares the
+independent peer flush stamp with the owner's receipt stamp on the same host.
 
 ## Cold facet deletion and clear in the daemon
 
