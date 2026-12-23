@@ -3,15 +3,28 @@
 
 Read-only: it opens files for reading, changes nothing and talks to nobody.
 
-    aws s3 ls --recursive "s3://BUCKET/PREFIX/do/" > listing.txt     after the node has stopped
-    sudo python3 stale-owner-records.py /var/lib/coworkerd listing.txt
+    aws s3 ls --recursive "s3://BUCKET/PREFIX/do/" > listing-1.txt && echo taken
+    aws s3 ls --recursive "s3://BUCKET/PREFIX/do/" > listing-2.txt && echo taken
+    sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt
 
-Needs python 3.8 or later (standard library only) and a COMPLETE listing in the format of
-`aws s3 ls --recursive`, taken AFTER the node stopped. The script refuses a listing that ends
-without a newline, has a line that is not a listing line, mixes two prefixes, has no database file
-or no term record, or lacks the term record of a term this node served alone (a `.holder` file whose
-first byte is 1). It CANNOT notice a listing taken before the node stopped, or lines missing from
-its middle: that is for the operator to make sure of. Do not use it on a cluster where a 0.7.2 node
+Take both listings AFTER the node has stopped, the second after the first has ended, and use a
+listing only if its command ended with success ("taken" above). Take BUCKET and PREFIX from the
+node's own configuration. Two listings are needed because other nodes can still write while a
+listing is taken, and nothing in one listing shows that: the script goes on only if both show the
+same names and sizes for the databases it judges and for the term records of their shards.
+
+Needs python 3.8 or later (standard library only). The verdict is drawn from the names and sizes
+in the listing and from the node's own files, not from the content of the files in the bucket: it
+holds for a bucket whose files are intact.
+
+What the script checks of a listing, and refuses otherwise: it ends with a newline; every line is
+a line of `aws s3 ls --recursive`; all database data is under one prefix; it has database files
+and term records; it has the term record of every term that this node served alone (a .holder
+file whose first byte is 1) and of every term whose files a verdict rests on; it has the cut that
+a later cut names. What it CANNOT see: a listing taken before the node stopped; whole lines that
+are missing where no other line shows it; a listing of an older copy of the same bucket under the
+same key names, which cannot be told from the real one; a bucket or prefix that is not this
+node's, when the node never served a term alone. Do not use it on a cluster where a 0.7.2 node
 ran after the first merge or snapshot of a 0.7.3 node. Do not use it when files of the bucket were
 removed by hand or by a lifecycle rule.
 
@@ -24,9 +37,11 @@ basis), what the bucket holds, and one of
 
     COVERED       may be moved aside. All of this holds: L = max(exposed, published) is at least 1;
                   the oldest cut of a later term begins exactly at L + 1 and no later one begins
-                  earlier; the bucket has no snapshot of a later term; the files that a reader
-                  would use cover 1 to L without a gap; the term record of the stream's term and
-                  one of a later term are in the listing; the node has no .holder file of that
+                  earlier; every cut that a later cut names as its predecessor is listed, if
+                  it is of a later term too; the bucket has no snapshot of a later term; the
+                  files that a reader would use cover 1 to L without a gap and none of them is
+                  empty; the term record of the stream's term, of a later term and of every term
+                  whose files are used are in the listing; the node has no .holder file of that
                   term; the stream has no other files; every record from published + 1 to exposed
                   is there and names this stream and its shard; above L there is no record, or
                   the single record L + 1 that the owner wrote and never handed out
@@ -42,10 +57,10 @@ the same way.
 commands that move them to DIR (it does not run them; DIR must exist outside the data directory
 and be EMPTY: make a new one for every move). KEEP THAT LIST: it is the only record of what was
 moved. Exit status: 0 no stream is marked DO NOT TOUCH, 1 at least one is, 2 the call or the
-listing is not usable (then no verdict is printed). Move nothing of a stream that is marked DO NOT
-TOUCH.
+listings are not usable (then no verdict is printed). Move nothing of a stream that is marked DO
+NOT TOUCH.
 
-After the move and BEFORE the node starts, check the move (no listing in this mode):
+After the move and BEFORE the node starts, check the move (no listings in this mode):
 
     sudo python3 stale-owner-records.py /var/lib/coworkerd --moved DIR
 
@@ -61,7 +76,7 @@ stream:
     "owner record without its recovery journal"   a .recovery file was moved, records were not
     "missing exposed owner tail"                  records were moved, the .recovery file was not
     "gap in local owner history"                  some records in the middle were moved
-Rely on the check with --moved. Running the script again with the listing names most streams that
+Rely on the check with --moved. Running the script again with listings names most streams that
 were moved in part, not all: a stream of which only the one record above "published" was moved
 looks like a stream with nothing open, and the node starts with it.
 """
@@ -89,10 +104,13 @@ PUT_BACK = 'finish the move by the list that was kept, or put the files back'
 NEVER_HANDED_OUT = ('record %d was written and never handed out: it was never confirmed to a client; '
                     'it moves with the other files and stays in them')
 # The refusal that matters most: a later owner began at or before the last commit handed out.
-COMMITS_NOT_IN_BUCKET = ('this node holds commits %d..%d of this database that are not in the bucket '
-                         '(the cut of term %d begins at %d); they may have been confirmed to a client; '
-                         'other nodes serve the database without them; leave the files as they are and '
-                         'report it in issue 1071 (github.com/coworkerd/coworkerd)')
+# "May be missing": a late cut outside the chain that a reader selects also draws a line here.
+COMMITS_MAY_BE_MISSING = ('this node holds commits %d..%d of this database that may be missing from the '
+                          'selected history of the bucket (the cut of term %d begins at %d); they may have '
+                          'been confirmed to a client; other nodes may serve the database without them; '
+                          'leave the files as they are and report it in issue 1071 '
+                          '(github.com/coworkerd/coworkerd)')
+NEW_LISTINGS = 'take two new complete listings of this bucket and run again'
 DO_NOT_MOVE = 'Move nothing of a stream that is marked DO NOT TOUCH.'
 
 # What a node says when it starts with a stream moved only in part (owner-inventory.c++).
@@ -120,7 +138,7 @@ LOOSE_STREAM_ENDING = re.compile(r'(\.recovery|-\d+\.commit)$')
 HOLDER_NAME = re.compile(r'do-(%s)-shards-(%s)-terms-(%s)\.holder' % (HEX64, DECIMAL, HEX8))
 
 # One line of `aws s3 ls --recursive`: date, time, size, key.
-LISTING_LINE = re.compile(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} +\d+ (.+)')
+LISTING_LINE = re.compile(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} +(\d+) (.+)')
 # docs/durable-data-format.md section 2 and parseKey() in node/data/keys.c++.
 NAMESPACE_KEY = re.compile(r'((?:.*?/)?)do/(%s)/(.*)' % HEX64, re.DOTALL)
 SHARD_KEY = re.compile(r'shards/(%s)/(.*)' % DECIMAL, re.DOTALL)
@@ -142,8 +160,8 @@ RECORD_NAMED_BYTES = len(RECORD_MAGIC) + 64 + 64 + RECORD_NUMBERS.size
 
 Database = collections.namedtuple('Database', 'namespace object number')
 Recovery = collections.namedtuple('Recovery', 'registered exposed published settled basis')
-Cut = collections.namedtuple('Cut', 'term start previous')
-Span = collections.namedtuple('Span', 'start end term')
+Cut = collections.namedtuple('Cut', 'term start previous size name')
+Span = collections.namedtuple('Span', 'start end term size name')
 Verdict = collections.namedtuple('Verdict', 'reasons reach later_cuts')
 
 
@@ -195,6 +213,9 @@ class Listing:
         self.namespaces = set()
         self.highest_shard = {}
         self.databases = collections.defaultdict(BucketDatabase)
+        # What the verdicts rest on, to compare two listings: for every wanted database and for
+        # every shard, the keys of its files or term records with their sizes.
+        self.evidence = collections.defaultdict(dict)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -336,7 +357,7 @@ def read_listing(path, wanted):
                 match = LISTING_LINE.fullmatch(line[:-1] if ended else line)
                 if not match:
                     raise Unusable('line %d of the listing is not a line of "aws s3 ls --recursive"' % count)
-                add_key(listing, match[1], wanted)
+                add_key(listing, match[2], int(match[1]), wanted)
     except OSError as error:
         raise Unusable('cannot read the listing: %s' % error)
     if not ended:
@@ -350,7 +371,7 @@ def read_listing(path, wanted):
     return listing
 
 
-def add_key(listing, key, wanted):
+def add_key(listing, key, size, wanted):
     """Note one key of the listing; keys outside "do/<namespace>/" are of no concern here."""
     match = NAMESPACE_KEY.fullmatch(key)
     if not match:
@@ -364,26 +385,30 @@ def add_key(listing, key, wanted):
     listing.namespaces.add(namespace)
     shard = SHARD_KEY.fullmatch(rest)
     if shard:
-        add_shard_key(listing, namespace, int(shard[1]), shard[2])
+        add_shard_key(listing, namespace, int(shard[1]), shard[2], size)
         return
     facet_end = FACET_END_KEY.fullmatch(rest)
     if facet_end:
         database = Database(namespace, facet_end[1], int(facet_end[2], 16))
         if database in wanted:
             listing.databases[database].deletions.append('facets/' + facet_end[2] + facet_end[3])
+            listing.evidence[database]['do/%s/%s' % (namespace, rest)] = size
         return
     file = DATABASE_KEY.fullmatch(rest)
     if file:
         listing.database_files += 1
         database = Database(namespace, file[1], int(file[2], 16))
         if database in wanted:
-            add_database_file(listing.databases[database], file[3])
+            add_database_file(listing.databases[database], file[3], size)
+            listing.evidence[database]['do/%s/%s' % (namespace, rest)] = size
 
 
-def add_shard_key(listing, namespace, shard, rest):
-    """Note the shard number and, if the key is a term record, the term."""
+def add_shard_key(listing, namespace, shard, rest, size):
+    """Note the shard number and, if the key is a term record or its end, the term."""
     listing.highest_shard[namespace] = max(shard, listing.highest_shard.get(namespace, 0))
     term = TERM_NAME.fullmatch(rest)
+    if term:
+        listing.evidence[(namespace, shard)]['do/%s/shards/%d/%s' % (namespace, shard, rest)] = size
     # Only the record itself proves a term; ".end" says how it ended (parseTermPosition()).
     if term and not term[2] and int(term[1], 16) > 0:
         number = int(term[1], 16)
@@ -391,18 +416,18 @@ def add_shard_key(listing, namespace, shard, rest):
         listing.newest_term[(namespace, shard)] = max(number, listing.newest_term.get((namespace, shard), 0))
 
 
-def add_database_file(bucket, name):
+def add_database_file(bucket, name, size):
     """Sort one name of a database directory; valid() in node/data/keys.c++ decides what counts."""
     log = LOG_NAME.fullmatch(name)
     snapshot = SNAPSHOT_NAME.fullmatch(name)
     cut = CUT_NAME.fullmatch(name)
     if log and 1 <= int(log[1], 16) <= int(log[2], 16) and int(log[3], 16) > 0:
-        bucket.spans.append(Span(int(log[1], 16), int(log[2], 16), int(log[3], 16)))
+        bucket.spans.append(Span(int(log[1], 16), int(log[2], 16), int(log[3], 16), size, name))
     elif snapshot and int(snapshot[1], 16) >= 1 and int(snapshot[2], 16) > 0:
-        bucket.spans.append(Span(1, int(snapshot[1], 16), int(snapshot[2], 16)))
-        bucket.snapshots.append(Span(1, int(snapshot[1], 16), int(snapshot[2], 16)))
+        bucket.spans.append(Span(1, int(snapshot[1], 16), int(snapshot[2], 16), size, name))
+        bucket.snapshots.append(Span(1, int(snapshot[1], 16), int(snapshot[2], 16), size, name))
     elif cut and valid_cut(int(cut[1], 16), int(cut[2], 16), int(cut[3], 16)):
-        bucket.cuts.append(Cut(int(cut[2], 16), int(cut[1], 16), int(cut[3], 16)))
+        bucket.cuts.append(Cut(int(cut[2], 16), int(cut[1], 16), int(cut[3], 16), size, name))
     else:
         bucket.unknown.append(name)
 
@@ -412,6 +437,47 @@ def valid_cut(start, term, previous):
     if start < 1 or term < 1:
         return False
     return previous == 0 or (start > 1 and previous < term)
+
+
+def read_listings(paths, wanted):
+    """Read the two listings; a refusal names the file that it is about."""
+    listings = []
+    for path in paths:
+        try:
+            listings.append(read_listing(path, wanted))
+        except Unusable as error:
+            raise Unusable('%s: %s' % (path, error))
+    return listings
+
+
+def first_difference(first, second, groups):
+    """The first key, in the order of a listing, that the two listings do not show alike."""
+    keys = []
+    for group in groups:
+        before = first.evidence.get(group, {})
+        after = second.evidence.get(group, {})
+        keys.extend(key for key in set(before) | set(after) if before.get(key) != after.get(key))
+    return min(keys, default=None)
+
+
+def check_same(first, second, databases):
+    """Refuse two listings that differ in what the verdicts rest on.
+
+    A listing in pages is not one moment, and other owners can still write while it is taken. A
+    tool may read from a listing only when a second one, started after the first ended, shows the
+    same names (docs/durable-data-format.md section 3). Compared are the names and sizes in the
+    directories of the databases that are judged, their deletion marks, and the term records of
+    their shards.
+    """
+    if first.prefix != second.prefix:
+        raise Unusable('the two listings are of two prefixes, "%sdo/" and "%sdo/": %s'
+                       % (first.prefix, second.prefix, NEW_LISTINGS))
+    groups = set(databases)
+    groups.update((database.namespace, shard_of(database.object)) for database in databases)
+    key = first_difference(first, second, groups)
+    if key:
+        raise Unusable('the two listings differ in %s: the bucket changed between them, or one of them is '
+                       'not complete; %s' % (key, NEW_LISTINGS))
 
 
 def check_holders(root, holders, listing):
@@ -494,20 +560,23 @@ def judge(root, files, recovery, database, term, listing, names):
     shard = shard_of(database.object)
     bucket = listing.databases.get(database, BucketDatabase())
     later = sorted(cut for cut in bucket.cuts if cut.term > term)
-    reach = covered_through(counting_spans(bucket))
+    counting = counting_spans(bucket)
+    reach = covered_through(counting)
+    # The files that the verdict rests on: every later cut, and every file that counts for 1 to L.
+    used = later + [span for span in counting if span.start <= handed_out]
     reasons = []
     held = holder_name(database.namespace, shard, term)
     if held in names:
         reasons.append('this node is recorded as the holder of that term (%s): it may still be the owner; '
                        'leave the files' % held)
-    reasons.extend(term_reasons(listing, database.namespace, shard, term))
+    reasons.extend(term_reasons(listing, database.namespace, shard, term, {file.term for file in used}))
     if files.others:
         reasons.append('other files of the same stream (%s): %s' % (', '.join(files.others[:3]), ASK))
     if handed_out < 1:
         reasons.append('nothing was handed out, but there are records: ' + ASK)
     elif not recovery.registered:
         reasons.append('commits were handed out, but the stream is not registered: ' + ASK)
-    reasons.extend(cut_reasons(bucket.cuts, later, handed_out))
+    reasons.extend(cut_reasons(bucket.cuts, later, handed_out, term))
     # A cut that a snapshot covers may be removed from the bucket (upload-pruning.c++). After a
     # snapshot of a later term the oldest later cut that is still listed need not be the first one
     # that was written, and the rule above would be read from the wrong cut.
@@ -517,6 +586,11 @@ def judge(root, files, recovery, database, term, listing, names):
     if reach < handed_out:
         reasons.append('the usable files of the bucket cover 1 to %d only: the bucket does not hold all of '
                        'this stream; leave the files' % reach)
+    # The product writes no empty log, snapshot or cut (a cut holds the format number,
+    # createCutOnce() in node/data/bucket-open.h). The names say nothing about an empty file.
+    empty = sorted(file.name for file in used if file.size == 0)
+    if empty:
+        reasons.append('empty file %s in the bucket: %s' % (empty[0], ASK))
     reasons.extend(record_reasons(files.records, recovery))
     if bucket.unknown:
         reasons.append('unknown files in the bucket (%s): %s' % (', '.join(bucket.unknown[:3]), ASK))
@@ -586,13 +660,15 @@ def first_missing_record(records, recovery):
     return expected if expected <= recovery.exposed else None
 
 
-def term_reasons(listing, namespace, shard, term):
+def term_reasons(listing, namespace, shard, term, used_terms):
     """The shard number is computed, not read from the bucket: the listing has to confirm it.
 
     The term record of exactly this term must be listed for the computed shard, and a later one.
     A missing record means a wrong shard number or an incomplete listing, never "no later term".
     "objects/" sorts before "shards/", so these records also show that a recursive listing went
-    on past the objects of the namespace.
+    on past the objects of the namespace. The same holds for every term whose files the verdict
+    uses: a term record is created before the term's first file and stays as long as the
+    namespace, so a file without it shows that lines are missing.
     """
     reasons = []
     highest = listing.highest_shard.get(namespace, 0)
@@ -600,15 +676,46 @@ def term_reasons(listing, namespace, shard, term):
         reasons.append('the listing has shard %d of this namespace: it does not have %d shards and this '
                        'script does not fit it; %s' % (highest, SHARDS_PER_NAMESPACE, ASK))
     if (namespace, shard, term) not in listing.term_records:
-        reasons.append('the term record of term %d of shard %d is not in the listing: take a complete '
-                       'listing of this bucket and run again' % (term, shard))
+        reasons.append('the term record of term %d of shard %d is not in the listing: %s'
+                       % (term, shard, NEW_LISTINGS))
     elif listing.newest_term[(namespace, shard)] <= term:
         reasons.append('term %d is the newest term of shard %d: no other node has taken the shard since; '
                        'this node can still serve it, nothing to do' % (term, shard))
+    unproved = sorted(used for used in used_terms - {term} if (namespace, shard, used) not in listing.term_records)
+    if unproved:
+        reasons.append('the listing has files of term %d of this database but not the term record of that '
+                       'term: %s' % (unproved[0], NEW_LISTINGS))
     return reasons
 
 
-def cut_reasons(cuts, later, handed_out):
+def named_cut_reason(cuts, later, term):
+    """Why a cut that a later cut names is not where it must be, or None.
+
+    The third field of a cut's name is the term of its predecessor: the highest-term cut that
+    counted in its owner's listing and began BEFORE the new cut, zeros if there was none
+    (node/data/open-boundary.h; docs/durable-data-format.md section 6.5). A cut on a chain is
+    removed only once a snapshot of its term or a later one covers it. So where a later cut names
+    a term after this stream's, that cut began earlier and is still there, or a snapshot of a
+    later term is, which is refused anyway: if the listing shows neither, lines are missing.
+    A named cut of this stream's term or an older one is not required: a snapshot that is no
+    reason to refuse may have replaced it.
+    """
+    starts = collections.defaultdict(list)
+    for cut in cuts:
+        starts[cut.term].append(cut.start)
+    for cut in later:
+        if cut.previous <= term:
+            continue
+        if cut.previous not in starts:
+            return ('the listing lacks the cut of term %d that the cut of term %d names: %s'
+                    % (cut.previous, cut.term, NEW_LISTINGS))
+        if max(starts[cut.previous]) >= cut.start:
+            return ('the cut of term %d does not begin before the cut of term %d that names it: %s'
+                    % (cut.previous, cut.term, ASK))
+    return None
+
+
+def cut_reasons(cuts, later, handed_out, term):
     """The oldest later owner must have begun exactly after L, the last commit handed out, and
     no later owner at or before L."""
     if not later:
@@ -618,14 +725,17 @@ def cut_reasons(cuts, later, handed_out):
     oldest_starts = {cut.start for cut in later if cut.term == later[0].term}
     earliest = min(later, key=lambda cut: cut.start)
     if earliest.start <= handed_out:
-        # That owner did not have the commits from its begin to L: they are only here.
-        reasons.append(COMMITS_NOT_IN_BUCKET % (earliest.start, handed_out, earliest.term, earliest.start))
+        # That owner began without the commits from its begin to L, if a reader selects its cut.
+        reasons.append(COMMITS_MAY_BE_MISSING % (earliest.start, handed_out, earliest.term, earliest.start))
     elif oldest_starts != {handed_out + 1}:
         reasons.append('the oldest later cut (term %d) begins at %d, not at %d: %s'
                        % (later[0].term, later[0].start, handed_out + 1, ASK))
     duplicates = duplicate_cut_terms(cuts)
     if duplicates:
         reasons.append('the bucket has two different cuts of term %d: %s' % (duplicates[0], ASK))
+    named = named_cut_reason(cuts, later, term)
+    if named:
+        reasons.append(named)
     return reasons
 
 
@@ -701,9 +811,10 @@ def check_target(target, data_directory):
                        '(%s holds %d entries)' % (target, len(entries)))
 
 
-def judge_stream(root, stem, files, listing, names):
-    """One stream: 'quiet', 'settled', 'good' or 'bad', its line of the report, its movable names."""
-    database, term = parse_stem(stem)
+def read_stream(root, stem, files):
+    """What the node's own files say about one stream, before the bucket is looked at:
+    ('bad', its line), ('settled', None), ('quiet', None) or ('open', its five numbers)."""
+    database = parse_stem(stem)[0]
     try:
         if not files.has_recovery:
             raise Unreadable('is missing (a node says at its start: %s): %s' % (NODE_SAYS_NO_JOURNAL, PUT_BACK))
@@ -711,12 +822,18 @@ def judge_stream(root, stem, files, listing, names):
     except Unreadable as error:
         advice = '' if str(error).endswith(PUT_BACK) else '; ' + ASK
         line = 'DO NOT TOUCH %s | its .recovery file %s%s | records %d' % (stem, error, advice, len(files.records))
-        return 'bad', line, []
+        return 'bad', line
     if recovery.settled:
-        return 'settled', None, []
+        return 'settled', None
     # Everything that it wrote it has seen in the bucket, or it wrote nothing.
     if recovery.exposed <= recovery.published and max(files.records, default=0) <= recovery.published:
-        return 'quiet', None, []
+        return 'quiet', None
+    return 'open', recovery
+
+
+def judge_open_stream(root, stem, files, recovery, listing, names):
+    """One open stream against the bucket: 'good' or 'bad', its line, its movable names."""
+    database, term = parse_stem(stem)
     verdict = judge(root, files, recovery, database, term, listing, names)
     line = stream_line(verdict, files, recovery, database, term)
     if verdict.reasons:
@@ -735,8 +852,12 @@ def report(arguments, out):
     except OSError as error:
         raise Unusable('cannot read %s: %s' % (root, error))
     streams, misnamed, holders = group_names(names)
-    listing = read_listing(arguments.listing, {parse_stem(stem)[0] for stem in streams})
+    states = {stem: read_stream(root, stem, streams[stem]) for stem in streams}
+    judged = {parse_stem(stem)[0] for stem in states if states[stem][0] == 'open'}
+    first, listing = read_listings(arguments.listings, judged)
+    check_holders(root, holders, first)
     check_holders(root, holders, listing)
+    check_same(first, listing, judged)
     counts = collections.Counter()
     verdict_lines = []
     movable = []
@@ -746,8 +867,12 @@ def report(arguments, out):
             records = [name for name in misnamed[stem] if name.endswith('.commit')]
             line = 'DO NOT TOUCH %s | name not understood: %s | records %d' % (stem, ASK, len(records))
             names_to_move = []
+        elif states[stem][0] == 'open':
+            recovery = states[stem][1]
+            outcome, line, names_to_move = judge_open_stream(root, stem, streams[stem], recovery, listing, names)
         else:
-            outcome, line, names_to_move = judge_stream(root, stem, streams[stem], listing, names)
+            outcome, line = states[stem]
+            names_to_move = []
         counts[outcome] += 1
         if line:
             verdict_lines.append(line)
@@ -846,17 +971,22 @@ def check_move(data_directory, target, out):
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('data_directory', help="the stopped node's data directory (it holds owner-records/)")
-    parser.add_argument('listing', nargs='?',
-                        help='output of: aws s3 ls --recursive s3://BUCKET/PREFIX/do/ (not with --moved)')
+    parser.add_argument('listings', nargs='*', metavar='LISTING',
+                        help='two outputs of: aws s3 ls --recursive s3://BUCKET/PREFIX/do/ (none with --moved)')
     parser.add_argument('--files', action='store_true', help='print only the file names of the covered streams')
     parser.add_argument('--mv', metavar='DIR', help='print only the commands that move them to the empty DIR')
     parser.add_argument('--moved', metavar='DIR', help='check a finished move to DIR against owner-records')
     # Intermixed: an option may stand between or after the two paths, as in the first version.
     arguments = parser.parse_intermixed_args(argv)
-    if arguments.moved is None and arguments.listing is None:
-        parser.error('the listing is missing')
-    if arguments.moved is not None and (arguments.listing is not None or arguments.files or arguments.mv is not None):
-        parser.error('--moved takes the data directory and nothing else: no listing, no --files, no --mv')
+    if arguments.moved is not None:
+        if arguments.listings or arguments.files or arguments.mv is not None:
+            parser.error('--moved takes the data directory and nothing else: no listing, no --files, no --mv')
+    elif len(arguments.listings) != 2:
+        parser.error('two listings are needed, the second taken after the first has ended (%d given): other '
+                     'nodes can still write while a listing is taken, and one listing cannot show that'
+                     % len(arguments.listings))
+    elif os.path.realpath(arguments.listings[0]) == os.path.realpath(arguments.listings[1]):
+        parser.error('the two listings are one and the same file: take a second listing')
     return arguments
 
 

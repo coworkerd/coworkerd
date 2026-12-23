@@ -38,6 +38,15 @@ def script_setting(name):
 MOVE_HEADER = script_setting('MOVE_HEADER')
 MOVE_CHECK = script_setting('MOVE_CHECK')
 ASK = 'ask before you touch anything'
+NEW_LISTINGS = 'take two new complete listings of this bucket and run again'
+
+
+def may_be_missing(first, last, term, start):
+    """The refusal that matters most, up to the advice."""
+    return ('this node holds commits %d..%d of this database that may be missing from the selected history of '
+            'the bucket (the cut of term %d begins at %d); they may have been confirmed to a client; other nodes '
+            'may serve the database without them; leave the files as they are and report it in issue 1071'
+            % (first, last, term, start))
 DO_NOT_MOVE = 'Move nothing of a stream that is marked DO NOT TOUCH.'
 
 
@@ -81,6 +90,7 @@ class Node:
         self.records = os.path.join(self.data, 'owner-records')
         os.makedirs(self.records)
         self.keys = []
+        self.sizes = {}
 
     def write(self, name, content):
         with open(os.path.join(self.records, name), 'wb') as file:
@@ -104,9 +114,11 @@ class Node:
     def holder(self, term, state=b'1', shard=SHARD, namespace=NAMESPACE):
         self.write('do-%s-shards-%d-terms-%08x.holder' % (namespace, shard, term), state + b'{"term":"made up"}')
 
-    def bucket(self, *names, database=0, object_id=OBJECT, namespace=NAMESPACE, prefix='some/prefix/'):
+    def bucket(self, *names, database=0, object_id=OBJECT, namespace=NAMESPACE, prefix='some/prefix/', size=464):
         for name in names:
-            self.keys.append('%sdo/%s/objects/%s/%08x/%s' % (prefix, namespace, object_id, database, name))
+            key = '%sdo/%s/objects/%s/%08x/%s' % (prefix, namespace, object_id, database, name)
+            self.keys.append(key)
+            self.sizes[key] = size
 
     def terms(self, *numbers, shard=SHARD, namespace=NAMESPACE, prefix='some/prefix/'):
         """Term records; a number given as a string like '1.end' is written as it is."""
@@ -115,13 +127,18 @@ class Node:
             self.keys.append('%sdo/%s/shards/%d/terms/%s' % (prefix, namespace, shard, name))
 
     def listing_text(self):
-        return ''.join('2026-12-23 05:53:31        464 %s\n' % key for key in self.keys)
+        return ''.join('2026-12-23 05:53:31 %10d %s\n' % (self.sizes.get(key, 464), key) for key in self.keys)
 
-    def run(self, *options, listing=None):
-        path = os.path.join(self.directory, 'listing.txt')
-        with open(path, 'w') as file:
-            file.write(self.listing_text() if listing is None else listing)
-        command = [sys.executable, '-I', SCRIPT, *options, self.data, path]
+    def listing_paths(self):
+        return [os.path.join(self.directory, 'listing-%d.txt' % number) for number in (1, 2)]
+
+    def run(self, *options, listing=None, second=None):
+        """Run the script on two listings: the same text twice, unless a second text is given."""
+        first = self.listing_text() if listing is None else listing
+        for path, text in zip(self.listing_paths(), (first, first if second is None else second)):
+            with open(path, 'w') as file:
+                file.write(text)
+        command = [sys.executable, '-I', SCRIPT, *options, self.data, *self.listing_paths()]
         return Result(subprocess.run(command, capture_output=True, text=True))
 
     def check_move(self, target, *more):
@@ -186,6 +203,12 @@ class CoveredStreams(Case):
         self.node.terms(3, 4)
         self.assert_covered(self.node.run())
 
+    def test_an_empty_file_that_the_verdict_does_not_use_is_no_reason(self):
+        self.measured_case()
+        self.node.terms(4)
+        self.node.bucket(log(0, 5, 5, 4), size=0)
+        self.assert_covered(self.node.run())
+
     def test_a_merged_file_that_spans_later_cuts_covers(self):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(7, 4, 3), log(1, 1, 8, 4))
@@ -197,7 +220,7 @@ class CoveredStreams(Case):
     def test_an_older_published_part_in_front_is_covered(self):
         self.node.stream(10, (1, 333, 327, 0, 0), range(328, 334))
         self.node.bucket(cut(1, 1, 0), cut(334, 11, 10), log(0, 1, 197, 7), log(1, 198, 392, 13), cut(393, 13, 11))
-        self.node.terms(10, 11, 12, 13)
+        self.node.terms(7, 10, 11, 12, 13)
         self.assert_covered(self.node.run())
 
     def test_former_cut_removed_by_0_7_2_and_a_newer_cut_at_the_same_position_is_covered(self):
@@ -322,24 +345,19 @@ class RefusalsOfTheRule(Case):
         self.node.stream(1, (1, 1, 0, 0, 0), (1,))
         self.node.bucket(cut(1, 1, 0), cut(1, 2, 0), log(0, 1, 1, 2), snapshot(1, 2), cut(2, 3, 2))
         self.node.terms(1, 2, 3)
-        self.assert_refused(self.node.run(), 'this node holds commits 1..1 of this database that are not in the '
-                            'bucket (the cut of term 2 begins at 1)')
+        self.assert_refused(self.node.run(), may_be_missing(1, 1, 2, 1))
 
     def test_next_owner_began_earlier_so_a_confirmed_commit_is_missing(self):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(3, 3, 1), log(0, 1, 2, 2), log(0, 3, 6, 3))
         self.node.terms(2, 3)
-        self.assert_refused(self.node.run(), 'this node holds commits 3..4 of this database that are not in the '
-                            'bucket (the cut of term 3 begins at 3); they may have been confirmed to a client; '
-                            'other nodes serve the database without them; leave the files as they are and '
-                            'report it in issue 1071')
+        self.assert_refused(self.node.run(), may_be_missing(3, 4, 3, 3))
 
     def test_next_owner_began_from_nothing(self):
         self.measured_stream()
         self.node.bucket(cut(1, 3, 0), log(0, 1, 6, 3))
         self.node.terms(2, 3)
-        self.assert_refused(self.node.run(), 'this node holds commits 1..4 of this database that are not in the '
-                            'bucket (the cut of term 3 begins at 1)')
+        self.assert_refused(self.node.run(), may_be_missing(1, 4, 3, 1))
 
     def test_next_owner_began_later_than_the_last_commit_handed_out(self):
         self.measured_stream()
@@ -357,8 +375,60 @@ class RefusalsOfTheRule(Case):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(3, 4, 1), log(0, 1, 2, 1), log(0, 3, 6, 4))
         self.node.terms(2, 3, 4)
-        self.assert_refused(self.node.run(), 'this node holds commits 3..4 of this database that are not in the '
-                            'bucket (the cut of term 4 begins at 3)')
+        self.assert_refused(self.node.run(), may_be_missing(3, 4, 4, 3))
+
+    def test_a_late_cut_outside_the_selected_chain_is_refused_although_the_commits_are_there(self):
+        # The cut of term 4 names term 2: a reader ignores the late cut of term 3, and the bucket
+        # holds 3 and 4. The script draws a line from every cut, refuses, and says "may be".
+        self.measured_stream()
+        self.node.bucket(cut(1, 2, 0), cut(3, 3, 2), cut(5, 4, 2), log(0, 1, 4, 2))
+        self.node.terms(2, 3, 4)
+        self.assert_refused(self.node.run(), may_be_missing(3, 4, 3, 3))
+
+    def different_commits_of_term_3(self, with_its_cut):
+        """Term 3 began at 3 and wrote other commits 3 and 4; term 4 began at 5 and names term 3."""
+        self.measured_stream()
+        cuts = [cut(1, 1, 0), cut(3, 3, 1), cut(5, 4, 3)] if with_its_cut else [cut(1, 1, 0), cut(5, 4, 3)]
+        self.node.bucket(*cuts, log(0, 1, 2, 2), log(0, 3, 4, 3))
+        self.node.terms(1, '00000001.end', 2, '00000002.end', 3, '00000003.end', 4)
+        return self.node.run()
+
+    def test_other_commits_of_the_next_owner_are_refused_when_its_cut_is_listed(self):
+        self.assert_refused(self.different_commits_of_term_3(with_its_cut=True), may_be_missing(3, 4, 3, 3))
+
+    def test_a_listing_without_the_line_of_a_cut_that_a_later_cut_names_is_refused(self):
+        result = self.different_commits_of_term_3(with_its_cut=False)
+        self.assert_refused(result, 'the listing lacks the cut of term 3 that the cut of term 4 names: '
+                            + NEW_LISTINGS)
+        self.assertIn('bucket: 1 to 4, oldest later cut at 5 in term 4', result.out)
+
+    def test_a_named_cut_that_does_not_begin_before_the_cut_that_names_it(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(5, 4, 3), log(1, 1, 4, 3))
+        self.node.terms(2, 3, 4)
+        self.assert_refused(self.node.run(), 'the cut of term 3 does not begin before the cut of term 4 that '
+                            'names it: ' + ASK)
+
+    def test_an_empty_log_that_would_cover(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1))
+        self.node.bucket(log(1, 1, 4, 3), size=0)
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'empty file %s in the bucket: %s' % (log(1, 1, 4, 3), ASK))
+
+    def test_an_empty_snapshot_that_would_cover(self):
+        self.node.stream(3, (1, 6, 4, 0, 0), (5, 6))
+        self.node.bucket(cut(1, 1, 0), log(0, 5, 6, 4), cut(7, 4, 1))
+        self.node.bucket(snapshot(4, 3), size=0)
+        self.node.terms(3, 4)
+        self.assert_refused(self.node.run(), 'empty file %s in the bucket: %s' % (snapshot(4, 3), ASK))
+
+    def test_an_empty_cut_of_a_later_term(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), log(1, 1, 4, 3))
+        self.node.bucket(cut(5, 3, 1), size=0)
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'empty file %s in the bucket: %s' % (cut(5, 3, 1), ASK))
 
     def test_two_different_cuts_of_one_term(self):
         self.measured_stream()
@@ -462,6 +532,21 @@ class ShardAndTermRecords(Case):
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
         self.node.terms(2, 3, shard=SHARD + 1)
         self.assert_refused(self.node.run(), 'the term record of term 2 of shard %d is not in the listing' % SHARD)
+
+    def test_a_listing_that_ends_before_the_term_record_of_the_later_cut(self):
+        # The cut at 5 and the merged file are of term 4; the listing ends after terms/00000003.
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 4, 1), log(1, 1, 4, 4))
+        self.node.terms(1, '00000001.end', 2, '00000002.end', 3)
+        self.assert_refused(self.node.run(), 'the listing has files of term 4 of this database but not the term '
+                            'record of that term: ' + NEW_LISTINGS)
+
+    def test_a_covering_file_of_an_older_term_without_its_term_record(self):
+        self.node.stream(3, (1, 4, 2, 0, 0), (3, 4))
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 2, 1), log(0, 3, 4, 4), cut(5, 4, 1))
+        self.node.terms(3, 4)
+        self.assert_refused(self.node.run(), 'the listing has files of term 1 of this database but not the term '
+                            'record of that term')
 
     def test_the_end_of_a_later_term_alone_is_not_a_later_term(self):
         self.measured_stream()
@@ -863,7 +948,7 @@ class CheckOfAFinishedMove(Case):
     def test_the_check_takes_no_listing_and_no_other_option(self):
         self.measured_stream()
         self.node.move(self.target, self.journal, *self.commits)
-        for more in (['listing.txt'], ['--files'], ['--mv', self.target]):
+        for more in (['listing-1.txt'], ['--files'], ['--mv', self.target]):
             result = self.node.check_move(self.target, *more)
             self.assertEqual((result.status, result.out), (2, ''), more)
             self.assertIn('--moved takes the data directory and nothing else', result.err)
@@ -872,17 +957,18 @@ class CheckOfAFinishedMove(Case):
 class UnusableCalls(Case):
     def test_an_option_may_stand_before_between_or_after_the_two_paths(self):
         self.measured_case()
-        listing = os.path.join(self.node.directory, 'listing.txt')
+        first, second = self.node.listing_paths()
         expected = self.node.run('--files').out
         self.assertEqual(len(expected.splitlines()), 5)
-        for order in ([self.node.data, '--files', listing], [self.node.data, listing, '--files']):
+        for order in ([self.node.data, '--files', first, second], [self.node.data, first, '--files', second],
+                      [self.node.data, first, second, '--files']):
             process = subprocess.run([sys.executable, '-I', SCRIPT] + order, capture_output=True, text=True)
             self.assertEqual((process.returncode, process.stdout), (0, expected), order)
 
     def test_the_data_directory_alone_is_not_enough(self):
         process = subprocess.run([sys.executable, '-I', SCRIPT, self.node.data], capture_output=True, text=True)
         self.assertEqual((process.returncode, process.stdout), (2, ''))
-        self.assertIn('the listing is missing', process.stderr)
+        self.assertIn('two listings are needed', process.stderr)
 
     def test_the_help_says_where_the_script_must_not_be_used(self):
         process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
@@ -893,6 +979,18 @@ class UnusableCalls(Case):
         self.assertIn('Do not use it when files of the bucket were removed by hand or by a lifecycle rule.', text)
         self.assertIn('Rely on the check with --moved.', text)
         self.assertIn('names most streams that were moved in part, not all', text)
+
+    def test_the_help_says_what_the_script_checks_of_a_listing_and_what_it_cannot_see(self):
+        process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
+        text = ' '.join(process.stdout.split())
+        for sentence in ('Take both listings AFTER the node has stopped, the second after the first has ended',
+                         'use a listing only if its command ended with success',
+                         "Take BUCKET and PREFIX from the node's own configuration.",
+                         'it holds for a bucket whose files are intact.',
+                         'a listing of an older copy of the same bucket under the same key names, which cannot be '
+                         'told from the real one',
+                         'whole lines that are missing where no other line shows it'):
+            self.assertIn(sentence, text)
         self.assertIn(DO_NOT_MOVE, text)
 
     def test_no_arguments(self):
@@ -905,9 +1003,106 @@ class UnusableCalls(Case):
 
     def test_a_listing_that_does_not_exist(self):
         self.measured_case()
-        command = [sys.executable, '-I', SCRIPT, self.node.data, os.path.join(self.node.directory, 'none')]
+        self.node.run()
+        missing = os.path.join(self.node.directory, 'none')
+        command = [sys.executable, '-I', SCRIPT, self.node.data, self.node.listing_paths()[0], missing]
         process = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual((process.returncode, process.stdout), (2, ''))
+        self.assertIn('cannot read the listing', process.stderr)
+
+    def call_with_listings(self, *paths):
+        self.measured_case()
+        self.assert_covered(self.node.run())
+        command = [sys.executable, '-I', SCRIPT, self.node.data, *paths]
+        return Result(subprocess.run(command, capture_output=True, text=True))
+
+    def test_one_listing_is_not_enough(self):
+        first = self.node.listing_paths()[0]
+        self.assert_unusable(self.call_with_listings(first), 'two listings are needed, the second taken after the '
+                             'first has ended (1 given)')
+
+    def test_three_listings_are_refused(self):
+        first, second = self.node.listing_paths()
+        self.assert_unusable(self.call_with_listings(first, second, first), 'two listings are needed')
+
+    def test_the_same_file_given_twice_is_not_two_listings(self):
+        first = self.node.listing_paths()[0]
+        self.assert_unusable(self.call_with_listings(first, first), 'the two listings are one and the same file')
+
+
+class TwoListings(Case):
+    """Other owners can write while a listing is taken; only a second listing shows it."""
+
+    def changed(self, change):
+        """Run with a second listing to which the change was applied; the first is as measured."""
+        self.measured_case()
+        first = self.node.listing_text()
+        change()
+        return self.node.run(listing=first, second=self.node.listing_text())
+
+    def key_of(self, name):
+        return 'do/%s/objects/%s/00000000/%s' % (NAMESPACE, OBJECT, name)
+
+    def test_the_same_names_and_sizes_twice_give_a_verdict(self):
+        self.measured_case()
+        self.assert_covered(self.node.run())
+
+    def test_a_file_of_a_judged_database_that_only_the_second_listing_has(self):
+        result = self.changed(lambda: self.node.bucket(log(0, 5, 5, 3)))
+        self.assert_unusable(result, 'the two listings differ in %s: the bucket changed between them, or one of '
+                             'them is not complete; %s' % (self.key_of(log(0, 5, 5, 3)), NEW_LISTINGS))
+
+    def test_a_file_of_a_judged_database_that_only_the_first_listing_has(self):
+        self.measured_case()
+        second = self.node.listing_text()
+        self.node.bucket(cut(3, 4, 1))
+        result = self.node.run(listing=self.node.listing_text(), second=second)
+        self.assert_unusable(result, 'the two listings differ in ' + self.key_of(cut(3, 4, 1)))
+
+    def test_a_file_with_another_size_in_the_second_listing(self):
+        def grow():
+            self.node.sizes[self.node.keys[2]] = 465
+        self.assert_unusable(self.changed(grow), 'the two listings differ in ' + self.key_of(log(1, 1, 4, 3)))
+
+    def test_a_new_term_record_of_the_shard_in_the_second_listing(self):
+        result = self.changed(lambda: self.node.terms('00000003.end', 4))
+        self.assert_unusable(result, 'the two listings differ in do/%s/shards/%d/terms/00000003.end'
+                             % (NAMESPACE, SHARD))
+
+    def test_the_first_difference_in_the_order_of_a_listing_is_named(self):
+        def more():
+            self.node.terms(4)
+            self.node.bucket(log(0, 6, 6, 3), log(0, 5, 5, 3))
+        self.assert_unusable(self.changed(more), 'differ in %s:' % self.key_of(log(0, 5, 5, 3)))
+
+    def test_changes_in_another_database_and_another_shard_do_not_matter(self):
+        def elsewhere():
+            self.node.bucket(log(0, 1, 1, 1), object_id='e' * 64)
+            self.node.terms(1, 2, shard=(SHARD + 1) % 1024)
+            self.node.keys.append('some/prefix/do/%s/shards/%d/alarms/%s/00000002-%016x-%016x'
+                                  % (NAMESPACE, SHARD, OBJECT, 4, 0))
+        self.assert_covered(self.changed(elsewhere))
+
+    def test_a_database_that_is_not_judged_may_change(self):
+        # The second stream has nothing open: the bucket is not asked about its database.
+        quiet = 'c' * 64
+        self.node.stream(1, (1, 2, 2, 0, 0), (), object_id=quiet)
+        result = self.changed(lambda: self.node.bucket(log(0, 3, 3, 1), object_id=quiet))
+        self.assertEqual((result.status, result.err), (0, ''))
+        self.assertIn('1 streams with nothing open, 0 settled, 1 COVERED, 0 DO NOT TOUCH', result.out)
+
+    def test_two_listings_of_two_prefixes(self):
+        self.measured_case()
+        first = self.node.listing_text()
+        result = self.node.run(listing=first, second=first.replace('some/prefix/', 'another/prefix/'))
+        self.assert_unusable(result, 'the two listings are of two prefixes, "some/prefix/do/" and '
+                             '"another/prefix/do/"')
+
+    def test_a_second_listing_that_is_cut_off_is_named(self):
+        self.measured_case()
+        first = self.node.listing_text()
+        result = self.node.run(listing=first, second=first[:-1])
+        self.assert_unusable(result, 'listing-2.txt: the listing is cut off')
 
 
 class UnusableListings(Case):
