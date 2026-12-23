@@ -12,7 +12,7 @@ import { fixtureStore } from './fixture-store.mjs';
 import { worker, deployment } from './u2-websocket-worker.mjs';
 
 const { values } = parseArgs({ options: {
-  'target-image': { type: 'string' }, 'target-commit': { type: 'string' }, 'target-hashes': { type: 'string' },
+  'target-image': { type: 'string' }, 'target-commit': { type: 'string' }, 'target-build-commit': { type: 'string' }, 'target-hashes': { type: 'string' },
   'old-image': { type: 'string' }, 'old-hashes': { type: 'string' }, 'run-dir': { type: 'string' },
   'log-kinds-dir': { type: 'string' },
   scenario: { type: 'string', multiple: true }, 'history-rounds': { type: 'string', default: '110' },
@@ -22,6 +22,7 @@ const { values } = parseArgs({ options: {
 if (values.help) {
   console.log(`node tests/cluster/u2-websocket-acceptance.mjs --target-image LOCAL_TAG --target-commit SHA --target-hashes SHA256_JSON
     --old-image OLD_RELEASE_IMAGE --old-hashes SHA256_JSON --run-dir NEW_DIRECTORY --log-kinds-dir VERIFIED_TOOL_DIRECTORY
+    [--target-build-commit APPROVED_SAME_TREE_BUILD_SHA]
     [--scenario kill] [--scenario history] [--scenario upgrade] [--smoke --history-rounds 3]
 The driver starts isolated three-node Linux arm64 Podman projects. Full history uses at least 110
 forward publication rounds for each of two objects. --smoke only validates the fixture and earns no history acceptance.
@@ -146,13 +147,15 @@ function restartState(node, state) {
       .map(m => ({ node: m.nodeId, epoch: m.epoch })).sort((a, b) => a.node.localeCompare(b.node)) };
 }
 
-function rollingConditions(samples, stopping, candidates) {
+function rollingConditions(samples, stopping, candidates, heldBefore = null) {
   const expected = candidates.map(node => ({ node, epoch: samples.find(sample => sample.node === node)?.epoch }));
   return {
     members: samples.length === candidates.length && expected.every(member => member.epoch !== undefined) &&
       samples.every(sample => JSON.stringify(sample.members) === JSON.stringify(expected)),
     otherNodesUp: samples.filter(sample => sample.node !== stopping).every(sample => sample.observedUptimeMs >= 60000),
     shortfallsEmpty: samples.every(sample => sample.shortfalls.length === 0),
+    // U2 uses one or two fixed shards; require the full preceding total, not a rounded tolerance.
+    heldRecovered: heldBefore === null || samples.reduce((total, sample) => total + sample.held, 0) >= heldBefore,
   };
 }
 
@@ -191,12 +194,14 @@ if (values['self-check']) {
   const gap = { namespaceId: id, shard: 7, openTerm: '1', recordedPartners: 0, defaultPartners: 2 };
   assert.throws(() => restartState('node-1', { ...shape, durableLog: { data: { shortfalls: [{ ...gap, recordedPartners: 3 }] } } }));
   const samples = candidates.map(node => ({ ...sample, node, observedUptimeMs: node === 'node-1' ? 0 : 60000 }));
-  assert.deepEqual(rollingConditions(samples, 'node-1', candidates), { members: true, otherNodesUp: true, shortfallsEmpty: true });
+  assert.deepEqual(rollingConditions(samples, 'node-1', candidates), { members: true, otherNodesUp: true, shortfallsEmpty: true, heldRecovered: true });
   assert.equal(rollingConditions([{ ...samples[0], members: [{ node: 'node-1', epoch: '1' }] }, ...samples.slice(1)], 'node-1', candidates).members, false);
   assert.equal(rollingConditions([{ ...samples[0], epoch: '2' }, ...samples.slice(1)], 'node-1', candidates).members, false);
   assert.equal(rollingConditions([samples[0], { ...samples[1], observedUptimeMs: 59999 }, samples[2]], 'node-1', candidates).otherNodesUp, false);
   assert.equal(rollingConditions(samples, 'node-2', candidates).otherNodesUp, false, 'a newly returned survivor must age before the next stop');
   assert.equal(rollingConditions([samples[0], { ...samples[1], shortfalls: [gap] }, samples[2]], 'node-1', candidates).shortfallsEmpty, false);
+  assert.equal(rollingConditions(samples, 'node-1', candidates, 3).heldRecovered, true);
+  assert.equal(rollingConditions([samples[0], { ...samples[1], held: 0 }, samples[2]], 'node-1', candidates, 3).heldRecovered, false);
   assert.equal(countPartnerOriginalLines(`ordinary line\n${partnerOriginalMarker}\n${partnerOriginalMarker}`), 2);
   assert.equal(countPartnerOriginalLines('unverified partner layout\ntoo many outstanding partner finishes'), 0);
   assert.equal(storeRequestCounter(`${storeCounterMetric}{type="Get",code="200"} 23\n${storeCounterMetric}{type="Put",code="200"} 12`), 35);
@@ -208,11 +213,12 @@ if (values['self-check']) {
     { requests: 10, intervalMs: 5000, requestsPerSecond: 2 });
   assert.equal(populatedQuietRate([{ monotonicMs: 1000, counter: 10 }, { monotonicMs: 4000, counter: null },
     { monotonicMs: 7000, counter: 20 }], 1000), null);
-  console.log('U2 acknowledgement/readback, publication, restart-state, log-count and store-counter self-check: all 35 cases passed');
+  console.log('U2 acknowledgement/readback, publication, restart-state, log-count and store-counter self-check: all 37 cases passed');
   process.exit(0);
 }
 
-const target = { image: values['target-image'], commit: values['target-commit'] };
+const target = { image: values['target-image'], commit: values['target-commit'],
+  buildCommit: values['target-build-commit'] ?? values['target-commit'] };
 const old = { image: values['old-image'] };
 const scenarios = values.scenario ?? ['kill', 'history', 'upgrade'];
 const rounds = Number(values['history-rounds']);
@@ -220,6 +226,7 @@ assert.match(target.image ?? '', /^localhost\/cowc1051u2-[a-z0-9.-]+:[a-z0-9.-]+
 assert.ok(values['run-dir'], 'fresh run directory is required');
 assert.ok(values['log-kinds-dir'], 'verified log-kinds directory is required');
 assert.match(target.commit ?? '', /^[0-9a-f]{40}$/);
+assert.match(target.buildCommit ?? '', /^[0-9a-f]{40}$/);
 assert.ok(new Set(scenarios).size === scenarios.length && scenarios.every(s => ['kill', 'history', 'upgrade'].includes(s)));
 assert.ok(Number.isSafeInteger(rounds) && rounds >= (values.smoke ? 2 : 110));
 const nodeFiles = ['coworkerd', 'coworkerd-launcher', 'coworkerd-threaded',
@@ -539,11 +546,14 @@ class LocalCluster extends Cluster {
     await this.observePopulatedQuiet('before-graceful-stop', node);
     const previous = this.lastRestart;
     const samples = await this.waitRestartReadiness(previous?.node ?? node, previous?.startedAt ?? performance.now(),
-      previous ? 'before-next-stop' : 'before-first-stop', node);
+      previous ? 'before-next-stop' : 'before-first-stop', node, previous?.heldBefore ?? null);
     this.lastRestart = null;
     const { held } = samples.find(sample => sample.node === node);
+    const heldBefore = samples.reduce((total, sample) => total + sample.held, 0);
+    this.pendingRestart = { node, heldBefore };
     const since = new Date().toISOString();
-    await record('graceful-stop-start', { scenario: this.scenario, node, heldShards: held });
+    await record('graceful-stop-start', { scenario: this.scenario, node, heldShards: held, totalHeldBefore: heldBefore,
+      perNode: samples.map(sample => ({ node: sample.node, heldShards: sample.held })) });
     this.beginFault(node, 'graceful owner stop');
     const id = this.containerId(node);
     await this.pod(['stop', '--time', '55', id], { timeout: 70000 });
@@ -603,8 +613,11 @@ class LocalCluster extends Cluster {
   }
 
   async afterRestart(node, startedAt) {
-    await this.waitRestartReadiness(node, startedAt, 'after-start');
-    this.lastRestart = { node, startedAt };
+    assert.equal(this.pendingRestart?.node, node, 'restart corresponds to previous scoped stop');
+    const { heldBefore } = this.pendingRestart;
+    await this.waitRestartReadiness(node, startedAt, 'after-start', node, heldBefore);
+    this.lastRestart = { node, startedAt, heldBefore };
+    this.pendingRestart = null;
   }
 
   async restartSamples() {
@@ -619,7 +632,7 @@ class LocalCluster extends Cluster {
     }));
   }
 
-  async waitRestartReadiness(node, startedAt, stage, stopping = node) {
+  async waitRestartReadiness(node, startedAt, stage, stopping = node, heldBefore = null) {
     await waitForDurableMembership(this);
     const memberAt = performance.now();
     const deadline = memberAt + 300000;
@@ -627,25 +640,31 @@ class LocalCluster extends Cluster {
     let previous;
     let shortfallsAt;
     let otherNodesAt;
+    let heldAt;
     try {
       while (performance.now() < deadline) {
         const samples = await this.restartSamples();
-        const conditions = rollingConditions(samples, stopping, candidates);
+        const conditions = rollingConditions(samples, stopping, candidates, heldBefore);
         const now = performance.now();
         if (!conditions.members) {
           for (const sample of samples) this.runningSince.get(sample.node).since = now;
         }
         shortfallsAt = conditions.members && conditions.shortfallsEmpty ? shortfallsAt ?? now : undefined;
         otherNodesAt = conditions.members && conditions.otherNodesUp ? otherNodesAt ?? now : undefined;
+        heldAt = conditions.members && conditions.heldRecovered ? heldAt ?? now : undefined;
         const current = JSON.stringify([conditions, samples.map(({ observedUptimeMs, ...sample }) => sample)]);
         if (current !== previous) {
-          await record('restart-readiness-sample', { scenario: this.scenario, node, stage, stopping, conditions, samples });
+          await record('restart-readiness-sample', { scenario: this.scenario, node, stage, stopping, heldBefore,
+            conditions, samples });
           previous = current;
         }
-        if (conditions.members && conditions.otherNodesUp && conditions.shortfallsEmpty) {
+        if (conditions.members && conditions.otherNodesUp && conditions.shortfallsEmpty && conditions.heldRecovered) {
           await record('restart-readiness', { scenario: this.scenario, node, stage, stopping,
             membershipMs: Math.round(memberAt - startedAt), shortfallsWaitMs: Math.round(shortfallsAt - memberAt),
             otherNodesWaitMs: Math.round(otherNodesAt - memberAt), totalAfterMembershipMs: Math.round(now - memberAt),
+            heldBefore, totalHeld: samples.reduce((total, sample) => total + sample.held, 0),
+            heldRecoveryWaitMs: heldBefore === null ? null : Math.round(heldAt - memberAt),
+            heldRecoveryAfterStartMs: heldBefore === null ? null : Math.round(heldAt - startedAt),
             heldShards: samples.find(sample => sample.node === node).held,
             perNode: samples.map(sample => ({ node: sample.node, heldShards: sample.held,
               observedUptimeMs: sample.observedUptimeMs, shortfalls: sample.shortfalls.length })) });
@@ -653,7 +672,7 @@ class LocalCluster extends Cluster {
         }
         await delay(1000, undefined, { signal: controller.signal });
       }
-      throw new Error('rolling readiness (membership, other nodes up 60000 ms, empty shortfalls) did not clear within 300000 ms');
+      throw new Error('rolling readiness (membership, other nodes up 60000 ms, empty shortfalls, restored held total) did not clear within 300000 ms');
     } catch (error) {
       await record('restart-readiness-fail', { scenario: this.scenario, node, stage, message: error.message });
       throw error;
@@ -1108,7 +1127,8 @@ async function upgradeScenario(cluster, tenant, ledgers) {
 
 const runScenario = { kill: killScenario, history: historyScenario, upgrade: upgradeScenario };
 await record('start', { target, old, scenarios, smoke: values.smoke, rounds, logToolSource,
-  rollingGate: { maintainerMessage: 367, otherNodesContinuousMs: 60000, allRunningShortfallsEmpty: true } });
+  rollingGate: { maintainerMessage: 409, otherNodesContinuousMs: 60000,
+    allRunningShortfallsEmpty: true, restoreAtLeastPreStopHeldTotal: true } });
 for (const name of scenarios) {
   const initial = name === 'upgrade' ? old : target;
   const cluster = new LocalCluster(await mkdtemp(join(root, `${name}-cluster-`)), initial, name);
@@ -1147,4 +1167,4 @@ for (const name of scenarios) {
     if (failure) throw failure;
   }
 }
-await record('complete', { target: target.commit, smoke: values.smoke });
+await record('complete', { target: target.commit, buildCommit: target.buildCommit, smoke: values.smoke });
