@@ -1589,7 +1589,7 @@ int runControlPlane(const std::vector<std::string>& args) {
         // notice independently. The control plane waits only for local stop.
         coworkerd::requireStorage(admission.active(), "control admission expired during namespace removal");
         co_return;
-      }});
+      }, &timer});
   writer.check().wait(io.waitScope);
   ControlService service(settings, storage, timer, io.provider->getNetwork(), *headerTable, admission, writer, secretsKey);
   kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {

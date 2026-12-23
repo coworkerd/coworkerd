@@ -1,4 +1,5 @@
 #include "state/bucket-removal.h"
+#include "state/namespace-requests.h"
 #include "state/bucket-test-support.h"
 #include "state/worker-requests.h"
 #include "state/worker-upload.h"
@@ -12,7 +13,10 @@ using namespace coworkerd::state;
 struct Deployment {
   Objects o{MemberFeatures::CONTROL_PLANE};
   BucketWriter<Objects> api{o, o.marker, o.local, {"*", {}, 60000, ManifestLimits{}.encodedBytes,
-      [this] { return o.writerAllowed; }, [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }}};
+      [this] { return o.writerAllowed; }, [this](Record r) -> kj::Promise<void> {
+        check(o.data.contains(key(NamespaceKey{r.namespaceId, true})), "stop before durable mark");
+        co_return;
+      }}};
   VersionPin pin;
 
   explicit Deployment(kj::WaitScope& wait) {
@@ -42,6 +46,101 @@ struct Deployment {
     }).wait(wait);
   }
 };
+
+// Hold the second object of each purge. With all eight streams occupied
+// the activation cannot publish, even though it targets a different tenant.
+void removalBurst(kj::WaitScope& wait, bool restart) {
+  Deployment d(wait);
+  auto& o = d.o;
+  auto pause = kj::newPromiseAndFulfiller<void>();
+  auto barrier = pause.promise.fork();
+  unsigned blocked = 0;
+  o.purgeDelay = [&](const std::string& name) -> kj::Promise<void> {
+    if (name.ends_with("/001")) {
+      ++blocked;
+      co_await barrier.addBranch();
+    }
+  };
+  auto tenant = [](int i) { return "tenant" + std::to_string(i); };
+  auto id = [](int i) { return std::string(64, '0' + i); };
+  auto remove = [&](int i) {
+    return deleteTenantNamespace(d.api, Caller{true, {}, {}}, tenant(i), {}, "db", 30);
+  };
+  std::vector<kj::Promise<ApiAnswer>> first, repeated;
+  for (int i = 0; i < 10; ++i) {
+    auto m = o.revision(1);
+    m.tenantId = tenant(i);
+    m.databases["db"] = {{id(i), 1, "active", 1024}, {}};
+    o.seed(m);
+    o.data[key(TenantIdKey{tenant(i), false})] = encodeRegistration(TenantRegistration{tenant(i), 1});
+    o.add({id(i), tenant(i), Record::DATABASE, 1024, 1});
+    for (int n = 0; n < 1000; ++n) o.data[dataPrefix(id(i)) + std::to_string(1000 + n).substr(1)] = "data";
+    first.push_back(remove(i));
+    check(!first.back().poll(wait), "removal did not reach the barrier or wait for admission");
+  }
+  for (int i = 0; i < 10; ++i) {
+    repeated.push_back(remove(i));
+    check(!repeated.back().poll(wait), "duplicate removal returned before release");
+  }
+  WorkerUpload request{"a", "app", "v1", true, true, 0, 0};
+  request.limits = WorkerLimits{200, 128};
+  auto activation = d.api.activate("a", "app", true, [&](const Manifest& base) {
+    Revision edit{base};
+    check(!request.activateIn(edit.manifest, d.pin, "*"), "activation refused");
+    return edit;
+  }, [](auto&, auto&) { return kj::READY_NOW; });
+  check(activation.poll(wait), "activation waited for a purge");
+  auto deployed = activation.wait(wait);
+  check(deployed.change && deployed.manifest.revision == 3 && blocked == 3, "wrong publication or removal limit");
+
+  if (restart) {
+    // A queued request has no durable intent yet. Drop both callers of
+    // one marked deletion at a time until all ten have made progress.
+    std::set<int> interrupted;
+    for (unsigned expected = 3; expected < 10; ++expected) {
+      int victim = -1;
+      for (int i = 0; i < 10; ++i) {
+        if (interrupted.contains(i)) continue;
+        if (o.data.contains(key(NamespaceKey{id(i), true}))) victim = i;
+        else check(o.data.contains(dataPrefix(id(i)) + "000"), "unmarked data was purged");
+      }
+      check(victim >= 0, "no marked deletion to interrupt");
+      interrupted.insert(victim);
+      first[victim] = nullptr;
+      repeated[victim] = nullptr;
+      for (int i = 0; i < 10; ++i)
+        if (!interrupted.contains(i)) check(!first[i].poll(wait), "purge barrier bypassed");
+      check(blocked == expected + 1, "lost or exceeded removal capacity");
+    }
+    d.api.stop();
+    first.clear();
+    repeated.clear();
+    o.purgeDelay = {};
+    BucketWriter<Objects> fresh(o, o.marker, o.local, {"*", {}, 60000, ManifestLimits{}.encodedBytes,
+        [] { return true; }, [](Record) { return kj::Promise<void>(kj::READY_NOW); }});
+    fresh.check().wait(wait);
+    BucketRemoval recovery(fresh);
+    for (int i = 0; i < 10; ++i) {
+      check(o.data.contains(key(NamespaceKey{id(i), true})), "missing durable deletion");
+      recovery.resumeNamespace(id(i)).wait(wait);
+    }
+  } else {
+    pause.fulfiller->fulfill();
+    for (int i = 0; i < 10; ++i) {
+      auto answer = first[i].wait(wait);
+      auto again = repeated[i].wait(wait);
+      check(answer.status == 200 && again.status == 200 && answer.body == again.body,
+          "duplicate deletion lost the release receipt");
+    }
+    check(blocked == 10, "purged the same namespace twice");
+  }
+  for (int i = 0; i < 10; ++i) {
+    auto p = dataPrefix(id(i));
+    auto it = o.data.lower_bound(p);
+    check((it == o.data.end() || !it->first.starts_with(p)) && o.count("purge " + p + "000") == 1 &&
+        o.data.contains(key(ManifestKey{tenant(i), 3})), "incomplete removal or repeated progress");
+  }
+}
 
 void activationDuringDeletion(kj::WaitScope& wait, bool purge) {
   Deployment d(wait);
@@ -118,6 +217,8 @@ int main(int argc, char** argv) try {
     limitsDuringCeilingChange(wait, false);
   } else {
     KJ_REQUIRE(argc == 1);
+    removalBurst(wait, false);
+    removalBurst(wait, true);
     activationDuringDeletion(wait, true);
     activationDuringDeletion(wait, false);
   }
