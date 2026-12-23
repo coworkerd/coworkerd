@@ -39,3 +39,13 @@ the apparatus using two initial small logs per object. It cannot satisfy the lon
   time on every root, allowing an extra three minutes for late takeover before reporting
   missing evidence. It never probes an object to make it wake up. The final SQL rows
   prove actual execution and measure lateness. The observation budget is a test limit.
+
+## Node logs
+
+For release validation append `--log-kinds /absolute/path/to/log-kinds.py` using the reviewed
+#1068 script with its matching known-kinds.json beside it. Run its self-test first.
+The runner saves each node generation with timestamps after draining it, before removal.
+It keeps storage running through the final node drains. The private build/<project> directory
+contains the raw streams, exact stop windows and, with the option, the table, JSON counts
+and proposed new kinds. Review NEW kinds and regular runs even on a successful exit.
+Share only the reviewed counts, windows and explanations. Never post the raw streams.

@@ -5,12 +5,14 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:f
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Cluster, eventually, waitForDurableMembership } from '../cluster.mjs';
+import { NodeLogs } from './log-audit.mjs';
 import { policies, runU1 } from './load.mjs';
 
-const { values: { old, candidate, image, smoke } } = parseArgs({ options: {
+const { values: { old, candidate, image, smoke, 'log-kinds': logKinds } } = parseArgs({ options: {
+  'log-kinds': { type: 'string' },
   old: { type: 'string' }, candidate: { type: 'string' }, image: { type: 'string' }, smoke: { type: 'boolean', default: false },
 } });
-assert.ok(old && candidate && image, 'pass --old DIR --candidate DIR --image LOCAL_IMAGE [--smoke]');
+assert.ok(old && candidate && image, 'pass --old DIR --candidate DIR --image LOCAL_IMAGE [--log-kinds PATH] [--smoke]');
 assert.notEqual(resolve(old), resolve(candidate));
 assert.match(image, /^[a-z0-9][a-z0-9._:/@-]*$/);
 const weed = 'docker.io/chrislusf/seaweedfs@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d';
@@ -160,9 +162,11 @@ class Local extends Cluster {
     assert.ok(this.nodes.includes(node) && this.containers.has(id) && this.volumes.includes(id));
     assert.ok(policies[policy]);
     const previous = (await this.state(node)).membership.instance;
+    const from = Date.now();
     emit('drain', { node, policy, previous });
     await this.pod(['stop', '--time', '55', id]);
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', 'drain exit');
+    this.logs.capture(node, id);
     await this.pod(['rm', id]);
     this.containers.delete(id);
     await this.launch(node, [...this.nodeArgs.get(node), '-e', 'COWORKERD_UPLOAD_POLICY_FOR_TEST=' + policies[policy],
@@ -170,6 +174,34 @@ class Local extends Cluster {
     await this.refreshUrl(node);
     await this.ready(node);
     assert.notEqual(await this.verify(node, this.target), previous);
+    this.logs.stopped(node, from, Date.now());
+  }
+
+  async finishLogs() {
+    // Stop only this project's nodes, leaving storage and the API available
+    // until every node has finished its drain. Retain logs before removal.
+    const failures = [];
+    for (const node of this.nodes) {
+      const id = this.prefix + node;
+      if (!this.containers.has(id)) continue;
+      const from = Date.now();
+      try {
+        await this.pod(['stop', '--time', '55', id], { cleanup: true });
+        this.logs.stopped(node, from, Date.now());
+        const code = await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id], { cleanup: true });
+        assert.equal(code, '0', node + ' final drain');
+      } catch (error) {
+        failures.push(error);
+      }
+      try {
+        this.logs.capture(node, id);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    const counts = this.logs.audit(logKinds);
+    if (counts) emit('log-counts', counts);
+    if (failures.length) throw new AggregateError(failures, 'incomplete U1 shutdown or log capture');
   }
 
   async close() {
@@ -184,6 +216,9 @@ class Local extends Cluster {
 await mkdir('build', { recursive: true });
 const cluster = new Local(await mkdtemp(resolve('build/pod-u1-')), null, AbortSignal.timeout(5400000));
 cluster.project = cluster.env.COWORKERD_VERSION = 'cowc1051u1' + cluster.project.slice(-12);
+const evidence = resolve('build', cluster.project);
+await mkdir(evidence, { mode: 0o700 });
+cluster.logs = new NodeLogs(evidence);
 emit('start', { project: cluster.project, smoke });
 try {
   await cluster.start();
@@ -195,14 +230,16 @@ try {
 } catch (error) {
   process.exitCode = 1;
   console.error('U1 failed', error.message.split('\n')[0].slice(0, 420));
-  const evidence = resolve('build', cluster.project);
-  await mkdir(evidence, { mode: 0o700 });
   await writeFile(join(evidence, 'error.txt'), String(error.stack), { mode: 0o600 });
   for (const id of cluster.containers) {
     const logs = await cluster.commandWithOutput('podman', ['logs', '--tail', '200', id], { cleanup: true }).catch(() => null);
     if (logs) await writeFile(join(evidence, id + '.log'), logs.stdout + '\n' + logs.stderr, { mode: 0o600 });
   }
 } finally {
-  await cluster.close();
-  emit('closed', { project: cluster.project });
+  try {
+    await cluster.finishLogs();
+  } finally {
+    await cluster.close();
+    emit('closed', { project: cluster.project });
+  }
 }
