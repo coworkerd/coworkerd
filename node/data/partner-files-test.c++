@@ -570,6 +570,37 @@ void finish(const kj::Directory& dir) {
   reject([&] { files.uploadedFor(shard, epoch, first.next, 1); });
 }
 
+void superseded(const kj::Directory& dir) {
+  PartnerFiles files(dir);
+  Database root{db.object, 0};
+  files.append(record(2, root), true, 1);
+  auto frame = find(dir, ".record"), head = find(dir, ".head");
+  auto bytes = get(dir, frame), progress = get(dir, head);
+  reject([&] { files.supersede(at(2, root)); });
+  files.fence(shard, term);
+  reject([&] { files.supersede(at(1, root)); });
+  KJ_REQUIRE(dir.exists(frame));
+  files.supersede(at(2, root));
+  KJ_REQUIRE(!dir.exists(frame) && !dir.exists(head));
+  // Crash after receipt sync, before either removal.
+  put(dir, head, progress);
+  put(dir, frame, bytes);
+  files.reload();
+  KJ_REQUIRE(!dir.exists(frame) && !dir.exists(head) && !files.lookup(at(0, root)));
+  // Crash after the records are gone, before head removal.
+  put(dir, head, progress);
+  files.reload();
+  KJ_REQUIRE(!dir.exists(head) && !files.lookup(at(0, root)));
+  files.reload();
+  reject([&] { files.append(record(3, root), false, 2); });
+  reject([&] { files.uploadedFor(shard, term, "", 1); });
+  auto settled = find(dir, ".superseded");
+  auto corrupt = get(dir, settled);
+  corrupt.back() ^= 1;
+  put(dir, settled, corrupt);
+  reject([&] { files.reload(); });
+}
+
 void discarded(const kj::Directory& dir) {
   PartnerFiles files(dir);
   auto b = Database{db.object, 8};
@@ -612,6 +643,7 @@ int main() {
   deletedFacet(*dir->openSubdir(kj::Path({"facet"}), kj::WriteMode::CREATE));
   interrupted(*dir->openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE));
   finish(*dir->openSubdir(kj::Path({"finish"}), kj::WriteMode::CREATE));
+  superseded(*dir->openSubdir(kj::Path({"superseded"}), kj::WriteMode::CREATE));
   discarded(*dir->openSubdir(kj::Path({"discarded"}), kj::WriteMode::CREATE));
   retries(*dir->openSubdir(kj::Path({"retries"}), kj::WriteMode::CREATE));
   restart(*dir->openSubdir(kj::Path({"restart"}), kj::WriteMode::CREATE));

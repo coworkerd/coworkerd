@@ -936,6 +936,11 @@ kj::Promise<void> DurableLog::prepareWriterImage(
 // open. Cancellation releases the wait but not the active worker slot.
 kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
     PartnerPosition pos, std::vector<PartnerListedFile> files) {
+  return verifyRetained(std::move(pos), 0, std::move(files));
+}
+
+kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyRetained(
+    PartnerPosition pos, uint64_t held, std::vector<PartnerListedFile> files) {
   auto auth = active.at(pos.database.object.namespaceId).authority;
   KJ_REQUIRE(current(auth) && log.lease && validTerm(pos.term) &&
       pos.shard == shardOf(pos.database.object.objectId, auth.registration.shards));
@@ -943,16 +948,14 @@ kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
   if (!log.rebuildFileWorkers)
     log.rebuildFileWorkers = std::make_unique<DurableLog::RebuildFileWorkers>(log.settings.config.rebuildConcurrency);
   auto result = co_await log.runRebuildFileJob(tag, [auth, lease = log.lease, pool = log.rebuildFileWorkers.get(),
-      pos = std::move(pos), files = std::move(files), config = log.workerStoreConfig,
+      pos = std::move(pos), held, files = std::move(files), config = log.workerStoreConfig,
       root = log.settings.stackDirectory]() mutable -> std::optional<PartnerImage> {
     auto live = [&] {
       KJ_REQUIRE(pool->running() && auth.start.current() &&
           lease->judge(auth.start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD &&
           !auth.revocations->isNamespaceDeleted(auth.registration.namespaceId), "lost partner prefix authority");
     };
-    auto point = readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live);
-    if (!point) return std::nullopt;
-    return PartnerImage{point->image.through, point->checksum, point->image.pageSize};
+    return readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live, held);
   });
   KJ_REQUIRE(current(auth), "stale partner verification");
   co_return result;
@@ -1113,11 +1116,27 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, uint6
             ",\"reason\":" + quote(reason));
 }
 
+void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint64_t first,
+    const char* proof, bool conflict) {
+  if (conflict) ++partnerSettlements.conflicts;
+  else if (std::string_view(proof) == "original") ++partnerSettlements.original;
+  else if (std::string_view(proof) == "cut") ++partnerSettlements.cut;
+  else if (std::string_view(proof) == "snapshot") ++partnerSettlements.snapshot;
+  log(conflict ? "partner-settlement-conflict" : "partner-settled",
+      "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
+      ",\"database\":" + json::quote(databasePrefix(end.database)) +
+      ",\"first\":" + std::to_string(first) + ",\"last\":" + std::to_string(end.through) +
+      ",\"proof\":" + json::quote(proof));
+}
+
 std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
   std::ostringstream out;
   const auto [activeFiles, queuedFiles] = rebuildFileWorkers ? rebuildFileWorkers->load() : std::pair<size_t, size_t>{};
   out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"ownerFences\":" << ownerFenceEvents
+      << ",\"partnerSettlements\":{\"original\":" << partnerSettlements.original
+      << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot
+      << ",\"conflicts\":" << partnerSettlements.conflicts << "}"
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
       << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")

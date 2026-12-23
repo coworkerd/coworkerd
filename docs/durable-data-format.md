@@ -1339,6 +1339,7 @@ determines placement. A name alone cannot establish that registration.
 | --- | --- |
 | `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
 | `<stream>.head` | The durable and covered positions of this stream |
+| `<stream>.<commit>.superseded` | Local settlement of the remaining suffix through this exact commit under section 6.3 |
 | `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard and term |
 | `closed` | Permanent refusal of all partner appends on the node |
 
@@ -1348,7 +1349,7 @@ determines placement. A name alone cannot establish that registration.
 | 188 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
 | 189 | 8 | Zero |
 
-Each head, fence and closure file starts with the ASCII line `COWPAR01`
+Each head, fence, supersession and closure file starts with the ASCII line `COWPAR01`
 and a line containing its exact file name. Only a head has the following
 six unsigned decimal lines, plus three more for a closed facet.
 Every line ends in LF. Append the 32 raw
@@ -1373,6 +1374,15 @@ those frames. Line 11 then covers at least line 3. A larger closure bound
 blocks finish until line 11 also reaches it. Keep the row in the finish
 roster even after removing the frames. Neither decision advances line 4
 or 5. A confirmed namespace discard resets the head to lines 3–8.
+
+For a superseded suffix, sync the term fence and any publication progress
+before installing the settlement file. Its name binds the stream and last
+retained position. Sync the file and directory before removing any remaining
+records. Sync their removal before retiring the head. On restart require the
+fence and, if the head remains, its exact durable position. Reject records
+beyond that position or records without the head. Resume interrupted removals
+and keep the settlement and fence. This supplies neither an upload or notice
+advance nor a finish vote for the shard term.
 
 A partner installs the initial head before the first record. Sync the
 record, install it without replacement and sync the directory before

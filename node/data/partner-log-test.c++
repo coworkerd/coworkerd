@@ -302,6 +302,34 @@ struct Fake final: PartnerIO, TestCodec {
   Gate imageRead, markGate, verifyGate, createReply, settleReply;
   unsigned holdMark = 0;  // the mark read markGate holds, counting from one
   bool failMarkRead = false, failImageRead = false, cycleListing = false;
+  bool later = false, retired = false;
+  std::optional<PartnerImage> evidenceForOld;
+  using Report = std::tuple<uint64_t, uint64_t, std::string, bool>;
+  std::vector<Report> reports;
+  void reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof, bool conflict) override {
+    reports.emplace_back(first, end.through, proof, conflict);
+  }
+  kj::Promise<bool> hasSuccessor(Shard, Term term) override { return later && term == old; }
+  kj::Promise<std::optional<PartnerImage>> verifyRetained(PartnerPosition pos, uint64_t held,
+      std::vector<PartnerListedFile> files) override {
+    if (!held) return verifyChain(std::move(pos), std::move(files));
+    if (pos.database != db && held == 1 && !pos.through) return std::optional{PartnerImage{}};
+    KJ_REQUIRE(later && (held == 2 || held == 3) && pos.term == old);
+    ++verified;
+    return evidenceForOld;
+  }
+  kj::Promise<void> supersede(PartnerPosition pos) override {
+    KJ_REQUIRE(fenced(shard, old) && pos.term == old && !retired);
+    auto index = rows.at(key(pos));
+    auto& row = streams.at(index);
+    KJ_REQUIRE(row.lastRetained == pos.through && row.durable.through == pos.through);
+    durable.erase(durable.lower_bound({index, 0}), durable.upper_bound({index, pos.through}));
+    refresh(row);
+    rows.erase(key(pos));
+    retired = true;
+    return kj::READY_NOW;
+  }
+
   unsigned markReads = 0, listed = 0, verified = 0, listPages = 0;
   bool secondScan = false;
   std::string calls;  // 'L' per listing, 'V' per verification
@@ -341,7 +369,7 @@ struct Fake final: PartnerIO, TestCodec {
         cycleListing ? std::string("0") : std::string();
     PartnerListingPage page{{}, next};
     for (auto& name: listing.at(index))
-      page.files.push_back({name, std::to_string(listed), uint64_t(listed)});
+      page.files.push_back({name, std::to_string(later ? 1 : listed), later ? 1 : uint64_t(listed)});
     co_return page;
   }
 
@@ -690,6 +718,7 @@ struct Fake final: PartnerIO, TestCodec {
 
   kj::Promise<PartnerPage> uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) override {
     KJ_REQUIRE(fenced(shard, term));
+    KJ_REQUIRE(!retired || shard == tenantB, "local settlement cannot vote");
     PartnerPage result{"", shard, term, {}, {}};
     auto& ids = roster[{shard.namespaceId, shard.number, term}];
     auto it = cursor.empty() ? ids.begin() : ids.lower_bound(std::stoull(cursor));
@@ -3138,6 +3167,7 @@ void tickDuringSpareTrim(kj::WaitScope& wait) {
   KJ_REQUIRE(!second.poll(wait));
   io.create.waiting.front()->fulfill();
   first.wait(wait);
+  wait.poll();  // Let the next slot complete its successor check.
   KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().database == facet);
   io.trimReply.hold = true;
   io.create.release();
@@ -6035,6 +6065,199 @@ void deletionDuringClosedCheck(kj::WaitScope& wait) {
   KJ_REQUIRE(io.rows.empty() && io.discards == 1 && answer.empty());
 }
 
+// The owner can notify us past a missing record. While this partner
+// checks the layout, the successor gets answers elsewhere and merges.
+void releaseEarlierScope(kj::WaitScope& wait) {
+  for (bool cut: {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    KJ_REQUIRE(limits.pendingScopes == 256);
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    io.files.clear();
+    // Fill every other scope with a durable refusal and a genuine
+    // missing predecessor. None of these terms will be retried here.
+    for (Term term = 10; term < 10 + limits.pendingScopes - 1; ++term) {
+      Record other{2, db, term};
+      other.proven = true;
+      confirmed(other.send(log).wait(wait), 2, db, term);
+      fails(log.finish(shard, term, term + 1, {}, 1), wait, "unverified partner layout");
+    }
+    auto waiting = limits.pendingScopes - 1;
+    KJ_REQUIRE(log.activity().pendingScopes == waiting);
+    log.uploaded({db, shard.number, old, 1}, 0).wait(wait);
+    confirmed(Record{2}.send(log).wait(wait), 2);
+    confirmed(Record{3}.send(log).wait(wait), 3);
+    io.imageRead.hold = true;
+    auto first = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!first.poll(wait) && io.imageRead.waiting.size() == 1 &&
+        log.activity().pendingScopes == limits.pendingScopes);
+    io.files = {{"merge", {1, 3, checksumBit | 3, pageSize, successor, File::MERGED_LOG}}};
+    io.imageRead.release();
+    fails(kj::mv(first), wait, "unverified partner layout");
+    KJ_REQUIRE(io.durable.size() == waiting + 2 && log.activity().pendingScopes == limits.pendingScopes);
+    fails(log.finish(tenantB, old, successor, {}, 1), wait, "too many outstanding partner finishes");
+    io.later = true;
+    PartnerImage proof{};
+    if (cut) proof.supersededFrom = 2;
+    else proof.originals.push_back({{File::SMALL_LOG, 2, 3, old}, checksumBit | 1, checksumBit | 3, pageSize, 3});
+    io.evidenceForOld = proof;
+    auto retry = log.finish(shard, old, successor, {}, 1);
+    if (cut) fails(kj::mv(retry), wait, "local settlement cannot vote");
+    else KJ_REQUIRE(retry.wait(wait).databases.size() == 1);
+    KJ_REQUIRE(io.retired == cut && io.durable.size() == waiting && io.attempts.empty());
+    KJ_REQUIRE(log.activity().pendingScopes == waiting);
+    log.finish(tenantB, old, successor, {}, 1).wait(wait);
+    KJ_REQUIRE(log.activity().pendingScopes == waiting && io.fenced(tenantB, old));
+  }
+}
+
+void snapshotConflict(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record next{2};
+  next.proven = true;
+  confirmed(next.send(log).wait(wait), 2);
+  confirmed(Record{3}.send(log).wait(wait), 3);
+  io.later = true;
+  PartnerImage proof{};
+  proof.snapshot = true;
+  proof.supersededFrom = 1;
+  // Even with no original at 2, a conflict at 3 blocks the entire settlement.
+  proof.originals.push_back({{File::SMALL_LOG, 3, 3, old}, checksumBit | 2, checksumBit | 42, pageSize, 3});
+  io.evidenceForOld = proof;
+  fails(log.tick(90000), wait, "different original partner image");
+  std::vector<Fake::Report> expected{{3, 3, "original", true}};
+  KJ_REQUIRE(io.reports == expected && io.durable.size() == 2 && !io.retired &&
+      io.attempts.empty() && io.fences.empty());
+}
+
+void samePartnerNewTerm(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record next{2};
+  next.proven = true;
+  confirmed(next.send(log).wait(wait), 2);
+  confirmed(Record{3}.send(log).wait(wait), 3);
+  Database other{onShard(shard.number, 'c'), 0};
+  confirmed(Record{1, other}.send(log, 89999).wait(wait), 1, other);
+  io.later = true;
+  PartnerImage proof{};
+  proof.supersededFrom = 2;
+  io.evidenceForOld = proof;
+  io.imageRead.hold = true;
+  auto scan = log.tick(90000);
+  KJ_REQUIRE(!scan.poll(wait) && io.listed == 1);
+  confirmed(Record{1, db, old + 1}.send(log, 90000).wait(wait), 1, db, old + 1);
+  io.imageRead.release();
+  scan.wait(wait);
+  wait.poll();
+  KJ_REQUIRE(io.retired && io.fenced(shard, old) && !io.fenced(shard, old + 1));
+  KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == other &&
+      io.durable.size() == 1 && io.durable.begin()->second.term == old + 1);
+  confirmed(Record{2, db, old + 1}.send(log, 90001).wait(wait), 2, db, old + 1);
+}
+
+// T published 2 and 3 together after this partner stopped at 2.
+// The endpoint checksum is for 3. No local image exists there.
+void partialOriginal(kj::WaitScope& wait) {
+  for (bool snapshot: {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    Record next{2};
+    next.proven = true;
+    confirmed(next.send(log).wait(wait), 2);
+    io.later = true;
+    PartnerImage proof{};
+    proof.snapshot = snapshot;
+    proof.supersededFrom = snapshot ? 1 : 4;
+    // Neither boundary is visible. A snapshot must not turn an
+    // inconclusive overlap into a claim that 2 was given up.
+    proof.originals.push_back({{File::SMALL_LOG, 1, 3, old}, 0, checksumBit | 3, pageSize, 3});
+    io.evidenceForOld = proof;
+    fails(log.tick(90000), wait, "unverified overlapping partner original");
+    KJ_REQUIRE(io.durable.size() == 1 && io.reports.empty() && !io.retired);
+    io.files.erase("1-1");
+    proof.originals.clear();
+    proof.originals.push_back({{File::SMALL_LOG, 2, 3, old}, checksumBit | 1, checksumBit | 3, pageSize, 3});
+    io.evidenceForOld = proof;
+    io.evidenceForOld->originals.front().preChecksum = checksumBit | 99;
+    fails(log.tick(120000), wait, "different original partner image");
+    KJ_REQUIRE(io.durable.size() == 1 && !io.retired && io.reports.size() == 1 &&
+        io.reports.front() == Fake::Report(2, 2, "original", true));
+    io.files.erase("2-2");
+    io.evidenceForOld = proof;
+    log.tick(150000).wait(wait);
+    KJ_REQUIRE(io.durable.empty() && io.attempts.empty() && !io.retired);
+    KJ_REQUIRE(io.streams[0].uploadedThrough == 2 && io.streams[0].notifiedThrough == 0);
+    std::vector<Fake::Report> expected{{2, 2, "original", true}, {2, 2, "original", false}};
+    KJ_REQUIRE(io.reports == expected);
+    log.leavePermanently().wait(wait);
+  }
+}
+
+void earlierPartner(kj::WaitScope& wait) {
+  for (auto from: {0u, 1u, 2u, 3u}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    Record next{2};
+    next.proven = true;
+    confirmed(next.send(log).wait(wait), 2);
+    confirmed(Record{3}.send(log).wait(wait), 3);
+    io.later = true;
+    PartnerImage proof{};
+    proof.supersededFrom = from;
+    proof.snapshot = from == 1;
+    // No exclusion: original covered by a merge. Snapshot: covers
+    // everything. A cut can start at the first or second held commit.
+    if (!from || from == 3) {
+      auto end = from ? 2u : 3u;
+      proof.originals.push_back({{File::SMALL_LOG, 2, end, old}, checksumBit | 1, checksumBit | end, pageSize, end});
+    }
+    if (proof.snapshot)
+      proof.originals.push_back({{File::SMALL_LOG, 2, 2, old}, checksumBit | 1, checksumBit | 2, pageSize, 2});
+    io.evidenceForOld = proof;
+    if (from == 2) {
+      io.failFence = true;
+      fails(log.tick(90000), wait, "failed fence");
+      KJ_REQUIRE(io.durable.size() == 2 && !io.retired);
+      io.failFence = false;
+    }
+    log.tick(90001).wait(wait);
+    KJ_REQUIRE(io.durable.empty() && io.attempts.empty() && io.hints.empty());
+    KJ_REQUIRE(io.retired == (from != 0) && io.streams[0].notifiedThrough == 0);
+    auto published = !from ? 3u : from == 2 ? 1u : 2u;
+    KJ_REQUIRE(io.streams[0].uploadedThrough == published);
+    std::vector<Fake::Report> expected;
+    if (published >= 2) expected.emplace_back(2, published, "original", false);
+    if (from) expected.emplace_back(published + 1, 3, from == 1 ? "snapshot" : "cut", false);
+    KJ_REQUIRE(io.reports == expected);
+    if (from) fails(log.finish(shard, old, successor, {}, 1), wait, "local settlement cannot vote");
+    log.leavePermanently().wait(wait);
+  }
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record next{2};
+  next.proven = true;
+  confirmed(next.send(log).wait(wait), 2);
+  confirmed(Record{3}.send(log).wait(wait), 3);
+  io.later = true;
+  fails(log.tick(90000), wait, "unverified partner layout");
+  fails(log.tick(120000), wait, "unverified partner layout");
+  KJ_REQUIRE(io.listed == 3 && io.verified == 1 && io.durable.size() == 2);
+  io.files.erase("1-1");
+  PartnerImage proof{};
+  proof.originals.push_back({{File::SMALL_LOG, 2, 3, old}, checksumBit | 1, checksumBit | 3, pageSize, 2});
+  io.evidenceForOld = proof;
+  fails(log.tick(150000), wait, "different original partner image");
+  KJ_REQUIRE(io.verified == 2 && io.durable.size() == 2 && io.attempts.empty());
+  fails(log.tick(180000), wait, "unverified partner layout");
+  KJ_REQUIRE(io.verified == 2 && io.reports.size() == 1 && std::get<3>(io.reports.front()));
+  io.files.erase("2-2");
+  io.evidenceForOld->originals[0].pageCount = 3;
+  log.tick(210000).wait(wait);
+  KJ_REQUIRE(io.verified == 3 && io.durable.empty() && !io.retired && io.attempts.empty());
+}
+
 // Durable §§3, 6.3: only a chain from commit 1 proves the predecessor, and
 // only a file of this term may cover past it. Nonempty listings without an
 // eligible image let nothing go up.
@@ -6484,6 +6707,11 @@ int main() {
   deletionDuringDeparture(wait);
   coveredDuringMarkRead(wait);
   closedFacetBeforeFirstPage(wait);
+  releaseEarlierScope(wait);
+  partialOriginal(wait);
+  earlierPartner(wait);
+  snapshotConflict(wait);
+  samePartnerNewTerm(wait);
   ineligibleNames(wait);
   lateFileBeyondCut(wait);
   prunedCutDuringVerification(wait);
