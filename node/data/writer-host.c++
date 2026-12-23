@@ -1040,6 +1040,9 @@ kj::Maybe<kj::Promise<void>> WriterHost::pendingOpen(const DurableLog::ObjectIde
   auto child = writer.child.lock();
   if (!child || child->ending || child->draining || !writer.matches(object) || !writer.leased() ||
       writer.opening->process.processId != processId || child->generation != generation) return kj::none;
+  // While the bind is live reserve() joins ServingOpens on CONTROL.
+  // Only a late refusal can leave its CLOSE behind after that join.
+  if (writer.selecting) return kj::none;
   const auto parkedOpen = writer.home->sockets ? writer.home->sockets->parkedOpen.load(std::memory_order_acquire) : 0;
   KJ_IF_SOME(closing, child->connection->pendingClose(writer.opening->route(), parkedOpen)) {
     return timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS, kj::mv(closing));

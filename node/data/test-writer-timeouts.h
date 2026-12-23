@@ -407,11 +407,22 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       read(le(6, 1) + le(a.id, 8));
       read(le(9, 1) + cmd + le(1, 1));
       KJ_REQUIRE(!selection.fulfiller->isWaiting() && a.guard->history.writesPending());
+      // The selection itself has gone away. A stale parking marker
+      // must not admit a new request before this open's CLOSE.
+      auto closing = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, a.id + 1));
+      KJ_REQUIRE(!closing.poll(wait));
       a.disk.landed.fulfiller->fulfill();
       ack(31, 0);
       KJ_REQUIRE(a.stream->owner().confirmedThrough(db, term) == 1 && confirmations == 1 &&
           a.guard->history.current().through == 1 && !a.guard->history.writesPending());
+      KJ_REQUIRE(!closing.poll(wait));
+      auto reload = channel.reloadTree(a.route);
+      KJ_REQUIRE(!reload.poll(wait));
+      a.disk.admitting = false;
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
+      timer.timeoutAfter(kj::SECONDS, kj::mv(closing)).wait(wait);
+      auto error = kj::runCatchingExceptions([&] { kj::mv(reload).wait(wait); });
+      KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("expired home reload"));
       action(b, 10, text("other"));
       KJ_REQUIRE(channel.attached(b.route, b.id) && !channel.failed());
       continue;

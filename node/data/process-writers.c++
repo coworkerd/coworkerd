@@ -705,6 +705,11 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
   // still own this database until it sees that cancellation.
   if (slot.copying)
     return slot.copying->addBranch().exclusiveJoin(running->disconnected.addBranch());
+  // The install can finish just before the refusal requests CLOSE.
+  // Even if a parked socket names an earlier open, fence this one
+  // until the ordered receipt or channel loss.
+  if (slot.reload && !slot.closed)
+    return slot.reload->closed.addBranch().exclusiveJoin(running->disconnected.addBranch());
   auto lane = running->deliveries.find(slot.open);
   if (lane != running->deliveries.end() && lane->second.closing) {
     if (!lane->second.closed) return lane->second.tail.addBranch();
@@ -991,25 +996,39 @@ uint64_t ProcessWriters::pendingBytes() const {
 // facet is already installed. Verify unchanged images of previously
 // attached ancestors again, root last so a failure takes the cold path.
 kj::Promise<void> ProcessWriters::reloadTree(WriterRoute route) {
+  using Binding = std::pair<std::string, std::shared_ptr<bool>>;
+  // The channel outlives this operation, but a drain can remove or
+  // replace an individual slot while any CLOSE is outstanding.
+  auto current = [&](const Binding& binding) -> Slot& {
+    auto it = routes.find(binding.first);
+    KJ_REQUIRE(ready() && running && !running->ended && !running->broken && !running->draining &&
+        it != routes.end() && it->second->image.writerBound == binding.second &&
+        !it->second->retirement && it->second->image.writerCurrent(), "expired home reload");
+    return *it->second;
+  };
   auto key = route.objectName + "/0";
   auto& root = *routes.at(key);
   if (!root.reload) co_return;
+  Binding first{key, root.image.writerBound};
   co_await root.reload->closed.addBranch();
-  std::vector<std::string> closed;
+  KJ_REQUIRE(current(first).closed);
+  std::vector<Binding> closed;
   for (auto i = routes.lower_bound(key); i != routes.end() && i->second->route.objectName == route.objectName; ++i) {
-    if (i->second->binding) closed.push_back(i->first);
+    if (i->second->binding) closed.emplace_back(i->first, i->second->image.writerBound);
   }
   for (auto i = closed.rbegin(); i != closed.rend(); ++i) {
-    auto& member = *routes.at(*i);
-    if (!member.closed) {
-      if (!member.reload) member.reload.emplace(Slot::Retirement{});
-      co_await member.reload->closed.addBranch();
+    auto& before = current(*i);
+    if (!before.closed) {
+      if (!before.reload) before.reload.emplace(Slot::Retirement{});
+      co_await before.reload->closed.addBranch();
     }
+    auto& member = current(*i);
+    KJ_REQUIRE(member.closed);
     // A write before SELECT or a confirmation that landed before CLOSE
     // changed the prefix. Leave the root closed for the normal verified
     // reinstall on reservation. Never copy the original image over it.
     if (member.history.current().through != member.image.image->history.plan().through) co_return;
-    KJ_REQUIRE(co_await reopenIdle(*i, 0) != nullptr, "could not reuse closed read-only image", i->c_str());
+    KJ_REQUIRE(co_await reopenIdle(i->first, 0) != nullptr, "could not reuse closed read-only image", i->first.c_str());
   }
 }
 
