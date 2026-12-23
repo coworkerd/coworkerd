@@ -1231,7 +1231,7 @@ kj::Promise<DatabaseSize> NodeGrant::measureSibling(
 
 kj::Promise<DatabaseSize> NodeGrant::measureSize(Database db, Term term,
     LocalSlot slot, uint32_t emptyPageSize, std::function<bool()> allowed) {
-  KJ_REQUIRE(!needsLocalSize(db), "missing local recovery size");
+  KJ_REQUIRE(!needsLocalSize(db) || (db.number && retainedOwners()), "missing local recovery size");
   std::optional<FacetName> facet;
   if (db.number) {
     // Resolve the exact parent/name pair again in the normal first-open
@@ -1247,9 +1247,9 @@ kj::Promise<DatabaseSize> NodeGrant::measureSize(Database db, Term term,
   NodeOpen request{db, term, emptyPageSize, std::move(local), std::move(facet), {}};
   auto measured = co_await measureDatabase(std::move(request));
   KJ_REQUIRE(allowed() && measured.cut.term <= term, "expired cold inventory");
-  // A cold suffix is already independently recoverable in the bucket.
-  // Owners with any local debt must have contributed their SizeHistory
-  // through hooks.local. Never substitute this measurement for one.
+  // An unselected sibling can still owe records from before restart.
+  // Never charge a bucket measurement while that local debt exists.
+  KJ_REQUIRE(!needsLocalSize(db), "missing local recovery size");
   DatabaseSize size{db, term, measured.cut.start, measured.position.through,
       measured.position.through ? measured.pageSize : emptyPageSize, measured.pageCount,
       uint64_t(measured.pageSize) * measured.pageCount};
@@ -1377,12 +1377,14 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   OpenBoundary boundary(db, term, held->cuts, *request.slot, marker, std::move(request.observe));
   co_await boundary.emit({"first-open"});
   co_await marker();
+  // Root accounting can reach a retained facet before its first SELECT.
+  // Verify a private image for that sibling without installing a writer.
+  const bool recoverEarlier = (request.process || (!request.prepare && request.facet)) && needsLocalSize(db);
   auto attempt = std::make_shared<const Database>(db);
   OpeningImage privateImage(*request.slot, held->cuts, {db, term, local, node->peers.ticket(local), attempt},
-      request.emptyPageSize, !request.prepare, admitted,
+      request.emptyPageSize, !request.prepare && !recoverEarlier, admitted,
       [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); },
       std::move(request.reopen));
-  const bool recoverEarlier = request.process && needsLocalSize(db);
   std::vector<ReplayedFile> replay;
   RetainedListing listing;
   std::weak_ptr<RootRoute> route;
@@ -1438,7 +1440,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
       held->cuts, std::move(inputs));
   // Only this live holder can supply an earlier cut. A new acquisition
   // has an empty table and cannot reuse a previous process's decision.
-  if (!request.prepare) {
+  if (!request.prepare && !recoverEarlier) {
     auto measured = co_await data::measureDatabase(store, privateImage, db, term,
         Handoff::SAME_PROCESS, bucketReadRules(), ltx::codec());
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
@@ -1478,6 +1480,9 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(!pending.empty() && inventory == retainedOwners() && co_await latest(term), "missing earlier owner");
     node->pendingSizes.erase(prefix);
   }
+  auto& last = staged->history.boundary();
+  OpenedDatabase result{position, *cut, last ? last->pageSize : 0, last ? last->pageCount : 0};
+  if (!request.prepare) co_return result;
   auto served = std::make_shared<bool>(false);
   auto attachment = std::make_shared<Attachment>();
   auto heldSlot = [served, attachment, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
@@ -1659,8 +1664,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   }
   if (pin) pin->served->store(true, std::memory_order_release);
   *served = true;
-  auto& last = staged->history.boundary();
-  co_return OpenedDatabase{position, *cut, last ? last->pageSize : 0, last ? last->pageCount : 0};
+  co_return result;
 }
 
 }  // namespace coworkerd::data

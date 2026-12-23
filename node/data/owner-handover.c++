@@ -175,6 +175,52 @@ private:
   }
 };
 
+// Prefer the inputs already replayed, then contiguous small logs.
+// Keep a larger file in reserve only for a hole. A lost trim reply
+// always needs the original name, even if a different file now wins.
+using ListedOwnerFile = std::pair<File, ListedObject>;
+std::vector<const ListedOwnerFile*> missingInputs(
+    const std::vector<ListedOwnerFile>& files, const std::vector<ReplayedFile>& replayed,
+    const ReadPlan& plan, const OwnerInventory::Retained& startup, uint64_t through) {
+  std::set<std::string> skip;
+  for (auto& excluded: plan.excluded) {
+    if (excluded.file.term == startup.evidence.term) skip.insert(fileName(excluded.file));
+  }
+  for (auto& [file, image]: replayed) skip.insert(fileName(file));
+  std::vector<const ListedOwnerFile*> candidates, needed;
+  for (auto& input: files) {
+    auto& file = input.first;
+    if (file.end <= through || skip.contains(fileName(file))) continue;
+    if (startup.pendingTrim && startup.pendingTrim->accepted.file == file) {
+      needed.push_back(&input);
+      through = file.end;
+    } else {
+      candidates.push_back(&input);
+    }
+  }
+  std::ranges::sort(candidates, {}, [](auto input) { return input->first.start; });
+  auto next = candidates.begin();
+  auto selected = replayed.begin();
+  const ListedOwnerFile* small = nullptr;
+  const ListedOwnerFile* large = nullptr;
+  for (;;) {
+    while (selected != replayed.end() && selected->first.start - 1 <= through) {
+      through = std::max(through, selected->first.end);
+      ++selected;
+    }
+    while (next != candidates.end() && (*next)->first.start - 1 <= through) {
+      auto input = *next++;
+      auto& best = input->first.kind == File::SMALL_LOG ? small : large;
+      if (!best || input->first.end > best->first.end ||
+          (input->first.end == best->first.end && input->second.size < best->second.size)) best = input;
+    }
+    auto input = small && small->first.end > through ? small : large;
+    if (!input || input->first.end <= through) return needed;
+    needed.push_back(input);
+    through = input->first.end;
+  }
+}
+
 }  // namespace
 
 void RetainedListing::add(const Database& db, const ObjectListingPage& page, bool first) {
@@ -212,7 +258,6 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   // Check the complete selection before the first durable trim. Reuse
   // verified inputs and never credit a late file fenced out by the planner.
   std::vector<ReplayedFile> originals;
-  std::set<std::string> skip;
   const size_t snapshots = plan.snapshot.has_value();
   for (size_t i = 0; i < replay.size(); ++i) {
     auto& file = replay[i].first;
@@ -220,14 +265,11 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
     KJ_REQUIRE(file == selected, "different replay selection");
     if (file.term != saved.term || file.end <= through) continue;
     originals.push_back(replay[i]);
-    skip.insert(fileName(file));
   }
   if (listing) {
-    for (auto& excluded: plan.excluded) {
-      if (excluded.file.term == saved.term) skip.insert(fileName(excluded.file));
-    }
-    for (auto& [file, item]: listing->streams.at(saved.term).files) {
-      if (file.end <= through || skip.contains(fileName(file))) continue;
+    auto& files = listing->streams.at(saved.term).files;
+    for (auto input: missingInputs(files, originals, plan, startup, through)) {
+      auto& [file, item] = *input;
       KJ_REQUIRE(live() && file.term == saved.term && file.kind != File::CUT &&
           file.end <= plan.through && key(FileKey{db, file}) == item.key, "different retained input");
       auto result = co_await listing->read({db, file}, item);

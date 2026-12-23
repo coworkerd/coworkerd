@@ -66,6 +66,13 @@ struct TermWindow {
 };
 }  // namespace read_detail
 
+// An answered cut starts after the inherited prefix. A snapshot after
+// renewal can replace that boundary before the first new write.
+inline bool snapshotCoversCut(const File& snapshot, const File& cut, Term serving) {
+  return snapshot.kind == File::SNAPSHOT && cut.kind == File::CUT && cut.start &&
+      cut.term <= snapshot.term && snapshot.term <= serving && snapshot.end >= cut.start - 1;
+}
+
 struct Excluded {
   File file;
   File boundary;  // cut at start or snapshot after end, strictly higher term

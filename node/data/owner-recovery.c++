@@ -140,17 +140,26 @@ SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term s
   // A partner change keeps the answer. Release and reacquisition clear
   // it, even if the same process later serves this database again.
   auto answered = holder.answeredCut(prefix.database);
-  KJ_REQUIRE(holder.owns(prefix.database, serving) && answered && !plan.cutChain.empty() &&
-      plan.cutChain.front() == *answered && prefix.term < answered->term && answered->term <= serving &&
+  KJ_REQUIRE(holder.owns(prefix.database, serving) && answered &&
+      prefix.term < answered->term && answered->term <= serving &&
       answered->start && answered->start - 1 <= plan.through &&
       plan.through >= prefix.published && (!plan.snapshot || current(*plan.snapshot)) &&
       std::ranges::all_of(plan.logs, current), "missing selected opening cut");
-  // The first higher-term line must meet the verified prefix. An
-  // earlier line would contradict a publication we already credited.
+  if (!plan.cutChain.empty() && plan.cutChain.front().term >= answered->term) {
+    KJ_REQUIRE(plan.cutChain.front() == *answered, "missing selected opening cut");
+  } else {
+    KJ_REQUIRE(plan.snapshot.has_value() && snapshotCoversCut(*plan.snapshot, *answered, serving) &&
+        std::ranges::all_of(plan.outsideChain, [&](const File& cut) {
+      return cut.term < answered->term || cut == *answered;
+    }), "missing selected opening cut");
+  }
+  // A higher snapshot can fence an earlier cut out of the chain.
+  // Use the strictest line, never a later replay endpoint alone.
   auto line = std::find_if(plan.cutChain.rbegin(), plan.cutChain.rend(),
       [&](const File& cut) { return cut.term > prefix.term; });
-  KJ_REQUIRE(line != plan.cutChain.rend() && line->kind == File::CUT &&
-      line->start == prefix.published + 1, "unproved owner exclusion");
+  auto limit = line == plan.cutChain.rend() ? UINT64_MAX : line->start - 1;
+  if (plan.snapshot && plan.snapshot->term > prefix.term) limit = std::min(limit, plan.snapshot->end);
+  KJ_REQUIRE(limit == prefix.published, "unproved owner exclusion");
   prefix.settled = last;
   prefix.deletion = DeletionBasis::SUPERSEDED;
   return SelectedOwnerCut(std::move(prefix));
