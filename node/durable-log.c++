@@ -312,6 +312,17 @@ public:
     // Release the discarded jobs' cross-thread fulfillers outside the lock.
   }
 
+  // LOG still owns the sole caller for this name. A worker that has
+  // already taken the job keeps it and its physical exclusion. Drop a
+  // queued job before admitting a successor, and destroy its cross-thread
+  // fulfiller after releasing the mutex, as in stop().
+  void cancelQueued(const std::string& objectName) {
+    std::list<Job> discarded;
+    std::lock_guard lock(mutex);
+    auto it = std::ranges::find(jobs, objectName, &Job::objectName);
+    if (it != jobs.end()) discarded.splice(discarded.end(), jobs, it);
+  }
+
   void enqueue(const std::string& objectName, kj::Function<void()> work) {
     {
       std::lock_guard lock(mutex);
@@ -747,7 +758,10 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work)
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   KJ_REQUIRE(pendingRebuildFiles.insert(objectName).second, "database file job already active");
-  auto release = kj::defer([this, objectName] { pendingRebuildFiles.erase(objectName); });
+  auto release = kj::defer([this, objectName] {
+    rebuildFileWorkers->cancelQueued(objectName);
+    pendingRebuildFiles.erase(objectName);
+  });
   // Reject competing live callers. A process replacement can cancel
   // the caller while its file job is still running. Let the successor
   // queue behind that job: RebuildFileWorkers excludes the same name
