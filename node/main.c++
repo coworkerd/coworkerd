@@ -15973,6 +15973,8 @@ int run(Launch launch) {
       server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
       [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
+  // First opens borrow both the alarm schedule and the log port.
+  KJ_DEFER(shards.closeLocalRoutes());
   kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
   if (logPort.enabled()) {
     KJ_REQUIRE(deployment && admission && departure && departure->recovered(),
