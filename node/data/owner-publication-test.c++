@@ -2624,7 +2624,7 @@ std::string partnerBatch(uint64_t checksum) {
 
 // A reused tip is enough to append, but a late partner can change the
 // selected ends between the opening sweep and the first merge replay.
-void changedMergeInputs(kj::WaitScope& wait) {
+void changedMergeInputs(kj::WaitScope& wait, bool partnerVisible) {
   Disk disk;
   Registry objects;
   auto [listing, pages, chain] = seedLogs(3, disk, objects);
@@ -2662,19 +2662,22 @@ void changedMergeInputs(kj::WaitScope& wait) {
   auto failure = kj::runCatchingExceptions(tick);
   KJ_REQUIRE(KJ_REQUIRE_NONNULL(failure).getDescription().contains("changed merge inputs"));
   KJ_REQUIRE(replays == 1 && !store.parts && store.refetched.empty());
-  for (unsigned i = 0; i < 3; ++i) {
-    writer.sweep().wait(wait);
+  const auto scans = store.scans;
+  if (partnerVisible) {
+    // Same target and tip. The rejection must schedule its own listing
+    // so an idle owner can discover the partner without another write.
+    store.files.emplace(key(partner), objects.initial.at(key(partner)));
     tick();
+    tick();
+    auto after = coldHistory(store.files, 3);
+    const File merged{File::MERGED_LOG, 1, 3, term};
+    KJ_REQUIRE(store.scans > scans && replays == 1 && store.parts == 1 &&
+        after.plan().logs == std::vector{merged} && after.checksum() == opened.checksum(),
+        scans, store.scans, replays, store.parts);
+  } else {
+    for (unsigned i = 0; i < 3; ++i) tick();
+    KJ_REQUIRE(store.scans > scans && replays == 1 && !store.parts && store.refetched.empty());
   }
-  KJ_REQUIRE(replays == 1 && !store.parts && store.refetched.empty());
-  // Same target and same tip. Only the selected inputs changed.
-  store.files.emplace(key(partner), objects.initial.at(key(partner)));
-  writer.sweep().wait(wait);
-  tick();
-  auto after = coldHistory(store.files, 3);
-  const File merged{File::MERGED_LOG, 1, 3, term};
-  KJ_REQUIRE(replays == 1 && store.parts == 1 && after.plan().logs == std::vector{merged} &&
-      after.checksum() == opened.checksum());
   owner.stopConfirming();
 }
 
@@ -4043,7 +4046,8 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "merge-changed-inputs") {
-    changedMergeInputs(wait);
+    changedMergeInputs(wait, true);
+    changedMergeInputs(wait, false);
     return 0;
   }
   for (auto [name, mode]: {std::pair{"merge-crossing-live", Crossing::LIVE},
