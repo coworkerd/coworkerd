@@ -33,6 +33,18 @@ function hash(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
+const partnerOriginalMarker = 'unverified overlapping partner original';
+
+function countPartnerOriginalLines(log) {
+  return log.split('\n').filter(line => line.includes(partnerOriginalMarker)).length;
+}
+
+function workloadEvidence(ledgers) {
+  return ledgers.map(item => ({ name: item.name, acknowledged: item.rows.length,
+    databaseBytes: item.databaseBytes,
+    acknowledgedPayloadBytes: item.rows.reduce((sum, row) => sum + Buffer.byteLength(row.content), 0) }));
+}
+
 function checkAcknowledgement(ledger, token, reply) {
   assert.equal(reply.token, token, 'acknowledged message identity');
   assert.equal(reply.number, ledger.rows.length + 1, 'acknowledged row number');
@@ -149,7 +161,9 @@ if (values['self-check']) {
   assert.equal(rollingConditions([samples[0], { ...samples[1], observedUptimeMs: 59999 }, samples[2]], 'node-1', candidates).otherNodesUp, false);
   assert.equal(rollingConditions(samples, 'node-2', candidates).otherNodesUp, false, 'a newly returned survivor must age before the next stop');
   assert.equal(rollingConditions([samples[0], { ...samples[1], shortfalls: [gap] }, samples[2]], 'node-1', candidates).shortfallsEmpty, false);
-  console.log('U2 acknowledgement/readback, publication and restart-state self-check: all 27 cases passed');
+  assert.equal(countPartnerOriginalLines(`ordinary line\n${partnerOriginalMarker}\n${partnerOriginalMarker}`), 2);
+  assert.equal(countPartnerOriginalLines('unverified partner layout\ntoo many outstanding partner finishes'), 0);
+  console.log('U2 acknowledgement/readback, publication, restart-state and log-count self-check: all 29 cases passed');
   process.exit(0);
 }
 
@@ -246,6 +260,9 @@ class LocalCluster extends Cluster {
     this.faultWindows = [];
     this.activeFaults = new Map();
     this.runningSince = new Map();
+    this.partnerOriginalCounts = Object.fromEntries(this.nodes.map(node => [node, 0]));
+    this.preserveEvidence = false;
+    this.ledgers = [];
   }
 
   pod(args, options) {
@@ -392,6 +409,7 @@ class LocalCluster extends Cluster {
     const previous = (await this.state(node)).membership.instance;
     await this.stopOwner(node);
     await this.captureNode(node);
+    assert.ok(!this.preserveEvidence, 'unexpected partner-original diagnostic; preserve isolated evidence');
     await this.pod(['rm', id]);
     this.containers.delete(id);
     const startedAt = performance.now();
@@ -523,6 +541,13 @@ class LocalCluster extends Cluster {
     assert.equal(result.code, 0, `complete log capture for ${node}`);
     this.capturedContainers.add(identity);
     this.logInputs.push(`${node}=${file}`);
+    const count = countPartnerOriginalLines(await readFile(file, 'utf8'));
+    this.partnerOriginalCounts[node] += count;
+    if (count) {
+      this.preserveEvidence = true;
+      await record('partner-original-hit', { scenario: this.scenario, node, generation, count,
+        perNode: this.partnerOriginalCounts, objects: workloadEvidence(this.ledgers) });
+    }
     await record('node-log-captured', { scenario: this.scenario, node, generation, file: `${node}-${String(generation).padStart(2, '0')}.log` });
   }
 
@@ -539,6 +564,19 @@ class LocalCluster extends Cluster {
         catch (error) { captureErrors.push({ node, message: error.message }); }
       }
       else missing.push(node);
+    }
+    const markerTotal = Object.values(this.partnerOriginalCounts).reduce((sum, count) => sum + count, 0);
+    await record('partner-original-count', { scenario: this.scenario, marker: partnerOriginalMarker,
+      perNode: this.partnerOriginalCounts, total: markerTotal, complete: missing.length === 0 && captureErrors.length === 0,
+      objects: workloadEvidence(this.ledgers), missing, captureErrors });
+    if (this.preserveEvidence) {
+      try {
+        // Read only this fixture's isolated bucket and keep its listing private.
+        const listing = await fixtureStore(this, 'sizes', 'do/');
+        await writeFile(join(folder, 'preserved-bucket-listing.json'), JSON.stringify(listing, null, 2) + '\n', { mode: 0o600 });
+      } catch (error) {
+        await record('preserved-bucket-listing-fail', { scenario: this.scenario, message: error.message });
+      }
     }
     if (!this.logInputs.length) {
       await record('log-audit-unavailable', { scenario: this.scenario, missing, captureErrors });
@@ -562,6 +600,7 @@ class LocalCluster extends Cluster {
       assert.equal(summary.filesWithoutCoworkerdLines.length, 0, 'all node log generations contain product lines');
       assert.ok(machine.code === 0 || machine.code === 1, 'log audit completed');
     }
+    assert.equal(markerTotal, 0, 'unexpected partner-original diagnostic; isolated evidence retained');
   }
 
   async nodeLogs(node, since) {
@@ -584,8 +623,15 @@ class LocalCluster extends Cluster {
 
   async close() {
     const cleanup = { cleanup: true };
+    if (this.preserveEvidence) {
+      await writeFile(join(root, `${this.scenario}-preserved-resources.json`), JSON.stringify({
+        project: this.project, directory: this.directory, volumes: [...this.volumes],
+        perNode: this.partnerOriginalCounts, objects: workloadEvidence(this.ledgers),
+      }, null, 2) + '\n', { mode: 0o600 });
+    }
     if (this.containers.size) await this.pod(['rm', '--force', '--ignore', '--time', '1', ...this.containers], cleanup);
     if (this.ownedNetwork) await this.pod(['network', 'rm', this.net], cleanup);
+    if (this.preserveEvidence) return;
     if (this.volumes.size) await this.pod(['volume', 'rm', ...this.volumes], cleanup);
     await rm(this.directory, { recursive: true, force: true });
   }
@@ -647,7 +693,7 @@ function nextMessage(socket) {
 
 function ledger(name, payloadBytes = 64) {
   return { name, payloadBytes, rows: [], files: new Set(), publicationRounds: 0,
-    socket: null, objectId: null, actor: null };
+    socket: null, objectId: null, actor: null, databaseBytes: null };
 }
 
 async function write(ledger) {
@@ -659,6 +705,7 @@ async function write(ledger) {
   checkAcknowledgement(ledger, token, reply);
   ledger.objectId = reply.objectId;
   ledger.actor = reply.actor;
+  if (Number.isSafeInteger(reply.databaseBytes) && reply.databaseBytes >= 0) ledger.databaseBytes = reply.databaseBytes;
   const row = { number: reply.number, token, content };
   ledger.rows.push(row);
   await appendFile(join(root, 'acknowledged.jsonl'), JSON.stringify({ object: ledger.name, ...row }) + '\n');
@@ -675,8 +722,9 @@ async function rows(cluster, node, ledger, transition = false) {
   // Retry reachability only. A successful read with any different data is a failure immediately.
   const saved = transition ? await eventually(`read ${ledger.name}`, read, { timeout: 90000, interval: 1000 }) : await read();
   checkReadback(saved, ledger);
+  if (Number.isSafeInteger(saved.databaseBytes) && saved.databaseBytes >= 0) ledger.databaseBytes = saved.databaseBytes;
   await record('verified-rows', { object: ledger.name, node, count: ledger.rows.length,
-    sha256: hash(JSON.stringify(saved.rows)), actor: saved.actor });
+    sha256: hash(JSON.stringify(saved.rows)), actor: saved.actor, databaseBytes: ledger.databaseBytes });
   return saved;
 }
 
@@ -904,6 +952,7 @@ for (const name of scenarios) {
   const initial = name === 'upgrade' ? old : target;
   const cluster = new LocalCluster(await mkdtemp(join(root, `${name}-cluster-`)), initial, name);
   const ledgers = [];
+  cluster.ledgers = ledgers;
   let failure;
   await record('scenario-start', { scenario: name, project: cluster.project, initial });
   try {

@@ -18,7 +18,7 @@ export const worker = `
         return new Response(null, { status: 101, webSocket: client });
       }
       if (new URL(request.url).pathname.endsWith('/rows')) {
-        return Response.json({ id: this.ctx.id.toString(), actor: this.actor,
+        return Response.json({ id: this.ctx.id.toString(), actor: this.actor, databaseBytes: this.sql.databaseSize,
           rows: this.sql.exec('SELECT number, token, content FROM ledger ORDER BY number').toArray() });
       }
       return new Response('Not found', { status: 404 });
@@ -29,7 +29,8 @@ export const worker = `
       const { token, content } = JSON.parse(message);
       if (typeof token !== 'string' || typeof content !== 'string') throw new Error('Invalid ledger message');
       const row = this.sql.exec('INSERT INTO ledger (token, content) VALUES (?, ?) RETURNING number', token, content).one();
-      socket.send(JSON.stringify({ number: row.number, token, objectId: this.ctx.id.toString(), actor: this.actor }));
+      socket.send(JSON.stringify({ number: row.number, token, objectId: this.ctx.id.toString(), actor: this.actor,
+        databaseBytes: this.sql.databaseSize }));
     }
   }
 
