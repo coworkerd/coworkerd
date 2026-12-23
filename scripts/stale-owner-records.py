@@ -11,7 +11,9 @@ Needs python 3.8 or later (standard library only) and a COMPLETE listing in the 
 without a newline, has a line that is not a listing line, mixes two prefixes, has no database file
 or no term record, or lacks the term record of a term this node served alone (a `.holder` file whose
 first byte is 1). It CANNOT notice a listing taken before the node stopped, or lines missing from
-its middle: that is for the operator to make sure of.
+its middle: that is for the operator to make sure of. Do not use it on a cluster where a 0.7.2 node
+ran after the first merge or snapshot of a 0.7.3 node. Do not use it when files of the bucket were
+removed by hand or by a lifecycle rule.
 
 A stream is what this node wrote for one database in one term:
 owner-records/do-<namespace>-objects-<object>-<database>-<term>.recovery and the .commit files with
@@ -26,7 +28,8 @@ basis), what the bucket holds, and one of
                   would use cover 1 to L without a gap; the term record of the stream's term and
                   one of a later term are in the listing; the node has no .holder file of that
                   term; the stream has no other files; every record from published + 1 to exposed
-                  is there and names this stream and its shard
+                  is there and names this stream and its shard; above L there is no record, or
+                  the single record L + 1 that the owner wrote and never handed out
     DO NOT TOUCH  anything else, with the reason: this node may hold a confirmed commit that is
                   nowhere else
 
@@ -45,7 +48,7 @@ stops when it starts, and its message does not name the stream:
 Run the script again: it marks such a stream DO NOT TOUCH and names it. Then move the rest by the
 list, or put the files back.
 Exit status: 0 no stream is marked DO NOT TOUCH, 1 at least one is, 2 the call or the listing is
-not usable (then no verdict is printed).
+not usable (then no verdict is printed). Move nothing of a stream that is marked DO NOT TOUCH.
 """
 import argparse
 import bisect
@@ -66,12 +69,16 @@ BASIS_FACET = 1
 BASIS_REGISTRATION_GONE = 3
 BASIS_SUPERSEDED = 4
 
-# DECISION PENDING, one line to change. The owner writes a record file and only then raises
-# "exposed" (OwnerFiles::append() in node/data/owner-files.c++). Killed in between, it leaves one
-# record at L + 1 that it never handed out: no client, partner or upload has seen it.
-# True: such a stream can still be COVERED; its line says "(never handed out)".
-# False: any record above L is a reason not to touch the stream.
-ONE_RECORD_NEVER_HANDED_OUT_MAY_BE_MOVED = True
+ASK = 'ask before you touch anything'
+PUT_BACK = 'finish the move by the list that was kept, or put the files back'
+NEVER_HANDED_OUT = ('record %d was written and never handed out: it was never confirmed to a client; '
+                    'it moves with the other files and stays in them')
+# The refusal that matters most: a later owner began at or before the last commit handed out.
+COMMITS_NOT_IN_BUCKET = ('this node holds commits %d..%d of this database that are not in the bucket '
+                         '(the cut of term %d begins at %d); they may have been confirmed to a client; '
+                         'other nodes serve the database without them; leave the files as they are and '
+                         'report it in issue 1071 (github.com/coworkerd/coworkerd)')
+DO_NOT_MOVE = 'Move nothing of a stream that is marked DO NOT TOUCH.'
 
 # What a node says when it starts with a stream moved only in part (owner-inventory.c++).
 NODE_SAYS_NO_JOURNAL = 'owner record without its recovery journal'
@@ -470,14 +477,15 @@ def judge(root, files, recovery, database, term, listing, names):
     reasons = []
     held = holder_name(database.namespace, shard, term)
     if held in names:
-        reasons.append('this node is recorded as the holder of that term (%s)' % held)
+        reasons.append('this node is recorded as the holder of that term (%s): it may still be the owner; '
+                       'leave the files' % held)
     reasons.extend(term_reasons(listing, database.namespace, shard, term))
     if files.others:
-        reasons.append('other files of the same stream: ' + ', '.join(files.others[:3]))
+        reasons.append('other files of the same stream (%s): %s' % (', '.join(files.others[:3]), ASK))
     if handed_out < 1:
-        reasons.append('nothing was handed out, but there are records')
+        reasons.append('nothing was handed out, but there are records: ' + ASK)
     elif not recovery.registered:
-        reasons.append('commits were handed out, but the stream is not registered')
+        reasons.append('commits were handed out, but the stream is not registered: ' + ASK)
     reasons.extend(cut_reasons(bucket.cuts, later, handed_out))
     # A cut that a snapshot covers may be removed from the bucket (upload-pruning.c++). After a
     # snapshot of a later term the oldest later cut that is still listed need not be the first one
@@ -486,30 +494,44 @@ def judge(root, files, recovery, database, term, listing, names):
         reasons.append('the bucket has a snapshot of a later term: a 0.7.3 node settles such a stream '
                        'by itself; if it still refuses, do not move it')
     if reach < handed_out:
-        reasons.append('the usable files of the bucket cover 1 to %d only' % reach)
+        reasons.append('the usable files of the bucket cover 1 to %d only: the bucket does not hold all of '
+                       'this stream; leave the files' % reach)
     reasons.extend(record_reasons(files.records, recovery))
     if bucket.unknown:
-        reasons.append('unknown files in the bucket: ' + ', '.join(bucket.unknown[:3]))
+        reasons.append('unknown files in the bucket (%s): %s' % (', '.join(bucket.unknown[:3]), ASK))
     if bucket.deletions:
-        reasons.append('the bucket has a deletion mark or request of this database: ' + bucket.deletions[0])
+        reasons.append('the bucket has a deletion mark or request of this database (%s): %s'
+                       % (bucket.deletions[0], ASK))
     for number in sorted(files.records):
         problem = record_problem(root, files.records[number], database, term, shard, number)
         if problem:
-            reasons.append(problem)
+            reasons.append('%s: %s' % (problem, ASK))
             break
     return Verdict(reasons, reach, later)
 
 
-def records_above_reason(last, handed_out):
-    """Why records above L, the last commit handed out, forbid the move, or None.
+def one_record_never_handed_out(records, handed_out):
+    """Whether the only record file above L, the last commit handed out, is the one at L + 1.
 
-    The writer never installs a second record above L (the scan in owner-inventory.c++ refuses it).
-    Whether the single one at L + 1 forbids the move is ONE_RECORD_NEVER_HANDED_OUT_MAY_BE_MOVED.
+    That one shape is allowed and no other. The owner writes a record file and only then raises
+    "exposed" (OwnerFiles::append() in node/data/owner-files.c++); confirming to the client,
+    sending to a partner and uploading all wait until "exposed" is on disk. Killed in between,
+    the owner leaves exactly this record: nobody was ever told about it, so it may move with the
+    other files of its stream.
     """
-    if last > handed_out + 1:
-        return 'there are records up to %d' % last
-    if last == handed_out + 1 and not ONE_RECORD_NEVER_HANDED_OUT_MAY_BE_MOVED:
-        return 'record %d was written and never handed out' % last
+    return [number for number in records if number > handed_out] == [handed_out + 1]
+
+
+def records_above_reason(records, handed_out):
+    """Why the record files above L forbid the move, or None.
+
+    Two records above L, or one with another number than L + 1, is nothing that an owner can
+    leave behind (the scan in node/data/owner-inventory.c++ refuses it too).
+    """
+    above = [number for number in records if number > handed_out]
+    if above and not one_record_never_handed_out(records, handed_out):
+        return ('there are records up to %d: more than the one record that an owner can leave above %d; %s'
+                % (max(above), handed_out, ASK))
     return None
 
 
@@ -517,13 +539,13 @@ def record_reasons(records, recovery):
     """The reasons that the record files of a stream give: too many, or some missing."""
     reasons = []
     last = max(records, default=0)
-    above = records_above_reason(last, max(recovery.exposed, recovery.published))
+    above = records_above_reason(records, max(recovery.exposed, recovery.published))
     if above:
         reasons.append(above)
     missing = first_missing_record(records, recovery)
     if missing:
         node_says = NODE_SAYS_GAP if last > missing else NODE_SAYS_NO_TAIL
-        reasons.append('record %d is missing (a node says at its start: %s)' % (missing, node_says))
+        reasons.append('record %d is missing (a node says at its start: %s): %s' % (missing, node_says, PUT_BACK))
     return reasons
 
 
@@ -554,31 +576,35 @@ def term_reasons(listing, namespace, shard, term):
     reasons = []
     highest = listing.highest_shard.get(namespace, 0)
     if highest >= SHARDS_PER_NAMESPACE:
-        reasons.append('the listing has shard %d of this namespace: it does not have %d shards'
-                       % (highest, SHARDS_PER_NAMESPACE))
+        reasons.append('the listing has shard %d of this namespace: it does not have %d shards and this '
+                       'script does not fit it; %s' % (highest, SHARDS_PER_NAMESPACE, ASK))
     if (namespace, shard, term) not in listing.term_records:
-        reasons.append('the term record of term %d of shard %d is not in the listing' % (term, shard))
+        reasons.append('the term record of term %d of shard %d is not in the listing: take a complete '
+                       'listing of this bucket and run again' % (term, shard))
     elif listing.newest_term[(namespace, shard)] <= term:
-        reasons.append('term %d is the newest term of shard %d' % (term, shard))
+        reasons.append('term %d is the newest term of shard %d: no other node has taken the shard since; '
+                       'this node can still serve it, nothing to do' % (term, shard))
     return reasons
 
 
 def cut_reasons(cuts, later, handed_out):
-    """The oldest later owner must have begun exactly after the last commit handed out."""
-    reasons = []
+    """The oldest later owner must have begun exactly after L, the last commit handed out, and
+    no later owner at or before L."""
     if not later:
-        return ['the bucket has no cut of a later term']
+        return ['the bucket has no cut of a later term: no other node has opened this database since; '
+                'this node can still open it itself, nothing to do']
+    reasons = []
     oldest_starts = {cut.start for cut in later if cut.term == later[0].term}
     earliest = min(later, key=lambda cut: cut.start)
-    if oldest_starts != {handed_out + 1}:
-        reasons.append('the oldest later cut (term %d) begins at %d, not at %d'
-                       % (later[0].term, later[0].start, handed_out + 1))
-    elif earliest.start <= handed_out:
-        reasons.append('a later cut (term %d) begins at %d, before %d'
-                       % (earliest.term, earliest.start, handed_out + 1))
+    if earliest.start <= handed_out:
+        # That owner did not have the commits from its begin to L: they are only here.
+        reasons.append(COMMITS_NOT_IN_BUCKET % (earliest.start, handed_out, earliest.term, earliest.start))
+    elif oldest_starts != {handed_out + 1}:
+        reasons.append('the oldest later cut (term %d) begins at %d, not at %d: %s'
+                       % (later[0].term, later[0].start, handed_out + 1, ASK))
     duplicates = duplicate_cut_terms(cuts)
     if duplicates:
-        reasons.append('the bucket has two different cuts of term %d' % duplicates[0])
+        reasons.append('the bucket has two different cuts of term %d: %s' % (duplicates[0], ASK))
     return reasons
 
 
@@ -591,14 +617,18 @@ def stream_line(verdict, files, recovery, database, term):
     last = max(files.records, default=0)
     handed_out = max(recovery.exposed, recovery.published)
     later = verdict.later_cuts
+    one_more = one_record_never_handed_out(files.records, handed_out)
+    remarks = '; '.join(verdict.reasons)
+    if one_more and not verdict.reasons:
+        remarks = NEVER_HANDED_OUT % last
     return '%s | namespace %s object %s database %d term %d | %s | %d record files, last %d%s | %s%s' % (
         'DO NOT TOUCH' if verdict.reasons else 'COVERED     ',
         database.namespace, database.object, database.number, term,
         'registered %d exposed %d published %d settled %d basis %d' % recovery,
-        len(files.records), last, ' (never handed out)' if last == handed_out + 1 else '',
+        len(files.records), last, ' (never handed out)' if one_more else '',
         'bucket: 1 to %d, oldest later cut %s' % (
             verdict.reach, 'at %d in term %d' % (later[0].start, later[0].term) if later else 'none'),
-        ' | ' + '; '.join(verdict.reasons) if verdict.reasons else '')
+        ' | ' + remarks if remarks else '')
 
 
 def move_lines(root, target, names):
@@ -636,10 +666,12 @@ def judge_stream(root, stem, files, listing, names):
     database, term = parse_stem(stem)
     try:
         if not files.has_recovery:
-            raise Unreadable('is missing (a node says at its start: %s)' % NODE_SAYS_NO_JOURNAL)
+            raise Unreadable('is missing (a node says at its start: %s): %s' % (NODE_SAYS_NO_JOURNAL, PUT_BACK))
         recovery = read_recovery(root, stem, database)
     except Unreadable as error:
-        return 'bad', 'DO NOT TOUCH %s | its .recovery file %s | records %d' % (stem, error, len(files.records)), []
+        advice = '' if str(error).endswith(PUT_BACK) else '; ' + ASK
+        line = 'DO NOT TOUCH %s | its .recovery file %s%s | records %d' % (stem, error, advice, len(files.records))
+        return 'bad', line, []
     if recovery.settled:
         return 'settled', None, []
     # Everything that it wrote it has seen in the bucket, or it wrote nothing.
@@ -672,7 +704,7 @@ def report(arguments, out):
         if stem in misnamed:
             outcome = 'bad'
             records = [name for name in misnamed[stem] if name.endswith('.commit')]
-            line = 'DO NOT TOUCH %s | name not understood | records %d' % (stem, len(records))
+            line = 'DO NOT TOUCH %s | name not understood: %s | records %d' % (stem, ASK, len(records))
             names_to_move = []
         else:
             outcome, line, names_to_move = judge_stream(root, stem, streams[stem], listing, names)
@@ -680,13 +712,18 @@ def report(arguments, out):
         if line:
             verdict_lines.append(line)
         movable.extend(names_to_move)
-    if arguments.files or arguments.mv is not None:
+    names_only = arguments.files or arguments.mv is not None
+    if names_only:
         verdict_lines = move_lines(root, arguments.mv, movable)
     else:
         verdict_lines.append('%d streams with nothing open, %d settled, %d COVERED, %d DO NOT TOUCH'
                              % (counts['quiet'], counts['settled'], counts['good'], counts['bad']))
     for line in verdict_lines:
         print(line, file=out)
+    if counts['bad']:
+        # With --files or --mv the output is the list and nothing else: the warning goes beside it.
+        warning = 'Streams marked DO NOT TOUCH: %d. %s' % (counts['bad'], DO_NOT_MOVE)
+        print(warning, file=sys.stderr if names_only else out)
     return 1 if counts['bad'] else 0
 
 

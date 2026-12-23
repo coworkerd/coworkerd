@@ -35,10 +35,9 @@ def script_setting(name):
     return getattr(module, name)
 
 
-# The decision on the record at L + 1 that was never handed out is pending. The tests for the
-# way the script is set run; the tests for the other way are skipped and ready.
-ONE_RECORD_MAY_BE_MOVED = script_setting('ONE_RECORD_NEVER_HANDED_OUT_MAY_BE_MOVED')
 MOVE_HEADER = script_setting('MOVE_HEADER')
+ASK = 'ask before you touch anything'
+DO_NOT_MOVE = 'Move nothing of a stream that is marked DO NOT TOUCH.'
 
 
 def log(level, start, end, term):
@@ -147,13 +146,15 @@ class Case(unittest.TestCase):
     def assert_covered(self, result, streams=1):
         self.assertEqual((result.status, result.err), (0, ''), result.out)
         self.assertEqual(result.out.count(COVERED), streams, result.out)
-        self.assertIn('%d COVERED, 0 DO NOT TOUCH' % streams, result.out)
+        self.assertTrue(result.out.endswith('%d COVERED, 0 DO NOT TOUCH\n' % streams), result.out)
+        self.assertNotIn(DO_NOT_MOVE, result.out)
 
     def assert_refused(self, result, reason):
         self.assertEqual((result.status, result.err), (1, ''), result.out)
         self.assertIn(REFUSED, result.out)
         self.assertIn(reason, result.out)
-        self.assertIn('0 COVERED, 1 DO NOT TOUCH', result.out)
+        self.assertIn('0 COVERED, 1 DO NOT TOUCH\n', result.out)
+        self.assertTrue(result.out.endswith('\nStreams marked DO NOT TOUCH: 1. %s\n' % DO_NOT_MOVE), result.out)
 
     def assert_unusable(self, result, reason):
         self.assertEqual((result.status, result.out), (2, ''), result.err)
@@ -194,15 +195,16 @@ class CoveredStreams(Case):
         self.node.terms(2, 3, 4, 5, 6)
         self.assert_covered(self.node.run())
 
-    @unittest.skipUnless(ONE_RECORD_MAY_BE_MOVED, 'the script is set to refuse a record above L')
-    def test_one_more_record_that_was_never_handed_out_is_covered(self):
+    def test_one_more_record_that_was_never_handed_out_is_covered_and_said_in_plain_words(self):
         self.measured_stream(records=(1, 2, 3, 4, 5))
         self.measured_bucket()
         result = self.node.run()
         self.assert_covered(result)
         self.assertIn('5 record files, last 5 (never handed out)', result.out)
+        self.assertIn(' | record 5 was written and never handed out: it was never confirmed to a client; '
+                      'it moves with the other files and stays in them\n', result.out)
+        self.assertIn(stem_of(2) + '-5.commit\n', self.node.run('--files').out)
 
-    @unittest.skipUnless(ONE_RECORD_MAY_BE_MOVED, 'the script is set to refuse a record above L')
     def test_one_record_after_everything_published_is_covered(self):
         self.node.stream(2, (1, 4, 4, 0, 0), (5,))
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(0, 1, 4, 2))
@@ -264,21 +266,24 @@ class StreamsNotJudged(Case):
 
 
 class RefusalsOfTheRule(Case):
-    @unittest.skipIf(ONE_RECORD_MAY_BE_MOVED, 'the script is set to allow one record above L')
-    def test_one_more_record_that_was_never_handed_out_is_refused(self):
-        self.measured_stream(records=(1, 2, 3, 4, 5))
+    def refused_records(self, records, last):
+        """Only one shape is allowed above L = 4: the single record 5."""
+        self.measured_stream(records=records)
         self.measured_bucket()
         result = self.node.run()
-        self.assert_refused(result, 'record 5 was written and never handed out')
-        self.assertIn('5 record files, last 5 (never handed out)', result.out)
+        self.assert_refused(result, 'there are records up to %d: more than the one record that an owner can '
+                            'leave above 4; %s' % (last, ASK))
+        self.assertNotIn('never handed out', result.out)
         self.assertEqual(self.node.run('--files').out, '')
 
-    @unittest.skipIf(ONE_RECORD_MAY_BE_MOVED, 'the script is set to allow one record above L')
-    def test_one_record_after_everything_published_is_refused(self):
-        self.node.stream(2, (1, 4, 4, 0, 0), (5,))
-        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(0, 1, 4, 2))
-        self.node.terms(2, 3)
-        self.assert_refused(self.node.run(), 'record 5 was written and never handed out')
+    def test_two_records_above_the_last_commit_handed_out(self):
+        self.refused_records((1, 2, 3, 4, 5, 6), 6)
+
+    def test_a_record_two_above_the_last_commit_handed_out_without_the_one_between(self):
+        self.refused_records((1, 2, 3, 4, 6), 6)
+
+    def test_the_record_after_the_last_commit_handed_out_and_one_further_up(self):
+        self.refused_records((1, 2, 3, 4, 5, 7), 7)
 
     def test_a_snapshot_of_a_later_term_is_refused_even_when_it_covers(self):
         self.measured_stream()
@@ -306,37 +311,43 @@ class RefusalsOfTheRule(Case):
         self.node.stream(1, (1, 1, 0, 0, 0), (1,))
         self.node.bucket(cut(1, 1, 0), cut(1, 2, 0), log(0, 1, 1, 2), snapshot(1, 2), cut(2, 3, 2))
         self.node.terms(1, 2, 3)
-        self.assert_refused(self.node.run(), 'the oldest later cut (term 2) begins at 1, not at 2')
+        self.assert_refused(self.node.run(), 'this node holds commits 1..1 of this database that are not in the '
+                            'bucket (the cut of term 2 begins at 1)')
 
     def test_next_owner_began_earlier_so_a_confirmed_commit_is_missing(self):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(3, 3, 1), log(0, 1, 2, 2), log(0, 3, 6, 3))
         self.node.terms(2, 3)
-        self.assert_refused(self.node.run(), 'the oldest later cut (term 3) begins at 3, not at 5')
+        self.assert_refused(self.node.run(), 'this node holds commits 3..4 of this database that are not in the '
+                            'bucket (the cut of term 3 begins at 3); they may have been confirmed to a client; '
+                            'other nodes serve the database without them; leave the files as they are and '
+                            'report it in issue 1071')
 
     def test_next_owner_began_from_nothing(self):
         self.measured_stream()
         self.node.bucket(cut(1, 3, 0), log(0, 1, 6, 3))
         self.node.terms(2, 3)
-        self.assert_refused(self.node.run(), 'begins at 1, not at 5')
+        self.assert_refused(self.node.run(), 'this node holds commits 1..4 of this database that are not in the '
+                            'bucket (the cut of term 3 begins at 1)')
 
     def test_next_owner_began_later_than_the_last_commit_handed_out(self):
         self.measured_stream()
         self.node.bucket(cut(6, 3, 1), log(1, 1, 5, 3))
         self.node.terms(2, 3)
-        self.assert_refused(self.node.run(), 'begins at 6, not at 5')
+        self.assert_refused(self.node.run(), 'the oldest later cut (term 3) begins at 6, not at 5: ' + ASK)
 
     def test_former_cut_removed_by_0_7_2_and_a_newer_cut_at_another_position(self):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(6, 6, 1), log(1, 1, 5, 3))
         self.node.terms(2, 3, 4, 5, 6)
-        self.assert_refused(self.node.run(), 'the oldest later cut (term 6) begins at 6, not at 5')
+        self.assert_refused(self.node.run(), 'the oldest later cut (term 6) begins at 6, not at 5: ' + ASK)
 
     def test_a_still_later_cut_that_begins_before_the_last_commit_handed_out(self):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(3, 4, 1), log(0, 1, 2, 1), log(0, 3, 6, 4))
         self.node.terms(2, 3, 4)
-        self.assert_refused(self.node.run(), 'a later cut (term 4) begins at 3, before 5')
+        self.assert_refused(self.node.run(), 'this node holds commits 3..4 of this database that are not in the '
+                            'bucket (the cut of term 4 begins at 3)')
 
     def test_two_different_cuts_of_one_term(self):
         self.measured_stream()
@@ -348,7 +359,8 @@ class RefusalsOfTheRule(Case):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), log(0, 1, 4, 2))
         self.node.terms(2, 3)
-        self.assert_refused(self.node.run(), 'the bucket has no cut of a later term')
+        self.assert_refused(self.node.run(), 'the bucket has no cut of a later term: no other node has opened '
+                            'this database since; this node can still open it itself, nothing to do')
 
     def test_a_gap_in_the_files(self):
         self.measured_stream()
@@ -409,15 +421,10 @@ class RefusalsOfTheRule(Case):
         self.measured_bucket()
         self.assert_refused(self.node.run(), 'the stream is not registered')
 
-    def test_records_beyond_the_one_that_may_be_left_over(self):
-        self.measured_stream(records=(1, 2, 3, 4, 5, 6))
-        self.measured_bucket()
-        self.assert_refused(self.node.run(), 'there are records up to 6')
-
     def test_an_unknown_file_in_the_database_directory(self):
         self.measured_case()
         self.node.bucket('log2-x')
-        self.assert_refused(self.node.run(), 'unknown files in the bucket: log2-x')
+        self.assert_refused(self.node.run(), 'unknown files in the bucket (log2-x): ' + ASK)
 
     def test_a_file_name_that_the_product_would_not_write_is_unknown(self):
         self.measured_case()
@@ -481,7 +488,8 @@ class HalfStreams(Case):
         self.measured_bucket()
         result = self.node.run()
         self.assert_refused(result, 'its .recovery file is missing (a node says at its start: '
-                            'owner record without its recovery journal) | records 2')
+                            'owner record without its recovery journal): finish the move by the list that '
+                            'was kept, or put the files back | records 2')
         self.assertEqual(self.node.run('--files').out, '')
 
     def test_a_recovery_file_without_the_records_it_handed_out(self):
@@ -597,6 +605,15 @@ class NamesAndCommands(Case):
         self.node.terms(2, 3)
         result = self.node.run('--files')
         self.assertEqual((result.status, result.out), (1, ''))
+        self.assertEqual(result.err, 'Streams marked DO NOT TOUCH: 1. %s\n' % DO_NOT_MOVE)
+
+    def test_the_report_counts_the_streams_that_must_not_be_touched_in_its_last_line(self):
+        self.measured_case()
+        self.other_files()
+        result = self.node.run()
+        self.assertEqual(result.status, 1)
+        self.assertEqual(result.out.splitlines()[-2:], ['1 streams with nothing open, 0 settled, 1 COVERED, '
+                         '1 DO NOT TOUCH', 'Streams marked DO NOT TOUCH: 1. ' + DO_NOT_MOVE])
 
     def test_the_commands_survive_spaces_and_quotes_in_both_paths(self):
         self.measured_case()
@@ -681,6 +698,15 @@ class NamesAndCommands(Case):
 
 
 class UnusableCalls(Case):
+    def test_the_help_says_where_the_script_must_not_be_used(self):
+        process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
+        text = ' '.join(process.stdout.split())
+        self.assertEqual(process.returncode, 0)
+        self.assertIn('Do not use it on a cluster where a 0.7.2 node ran after the first merge or snapshot of a '
+                      '0.7.3 node.', text)
+        self.assertIn('Do not use it when files of the bucket were removed by hand or by a lifecycle rule.', text)
+        self.assertIn(DO_NOT_MOVE, text)
+
     def test_no_arguments(self):
         process = subprocess.run([sys.executable, '-I', SCRIPT], capture_output=True, text=True)
         self.assertEqual((process.returncode, process.stdout), (2, ''))
