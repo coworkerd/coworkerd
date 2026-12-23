@@ -385,7 +385,7 @@ struct Attempt {
           "inconsistent holder answer");
       KJ_REQUIRE((head && *head == cut) ||
           ((!head || head->term < cut.term) && plan.snapshot &&
-              plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start),
+              snapshotCoversCut(*plan.snapshot, cut, term)),
           "lost opening boundary");
       co_return directory;
     }

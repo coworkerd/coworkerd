@@ -1,4 +1,7 @@
 #include "owner-registration.h"
+#include "open-boundary.h"
+#include "ox-local.h"
+#include "state/manifest.h"
 #include "upload-scratch.h"
 #include "upload-test-policy.h"
 #include "small-logs.h"
@@ -1353,12 +1356,12 @@ void periodicOwner(kj::WaitScope& wait, bool delay) {
 // Re-plan the raw store, including every superseded log. Verify the
 // selected chain from the encoded bytes, without the live owner's index.
 VerifiedHistory coldHistory(const std::map<std::string, std::string>& files, uint64_t expected,
-    bool snapshot = false, bool report = true, const Disk* disk = nullptr) {
+    bool snapshot = false, bool report = true, const Disk* disk = nullptr, const Database& target = db) {
   std::vector<ListedObject> listing;
   std::vector<uint64_t> pages(disk ? disk->recoveredPages : 1);
   auto checksum = ltx::databaseChecksum(512, {});
   for (auto& [path, bytes]: files) listing.push_back({path, 1000, "\"v\"", bytes.size(), 2000});
-  auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing,
+  auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(target, listing,
       [&](const FileKey& id, auto&) {
     const auto& body = files.at(key(id));
     auto decoded = ltx::read(body.size(), [&](uint64_t offset, uint64_t count) {
@@ -1406,6 +1409,139 @@ kj::Promise<UploadSource::Snapshot> overwriteSnapshot(uint64_t n) {
       emit(1, Stream::payload(n).frames.substr(24));
     });
   };
+}
+
+// Use the same bucket for the lazy reader, the serving gate and the uploader.
+// The opening cut stays listed when the renewed owner's snapshot excludes it.
+struct ReopenStore final: OpenStore {
+  LiveStore& store;
+  ProbeSlot& slot;
+  mutable OpenScratch scratch{8 << 20, 4 << 20};
+  ReopenStore(LiveStore& store, ProbeSlot& slot): store(store), slot(slot) {}
+  ListingSpace listingSpace() const override { return {scratch, "tenant"}; }
+  kj::Promise<ObjectListingPage> list(Database scope, std::string cursor) override {
+    return store.list(scope, std::move(cursor));
+  }
+  kj::Promise<bool> latest(Term epoch) override { return epoch == slot.term; }
+  kj::Promise<bool> facetDeleted(FacetKey) override { return false; }
+  kj::Promise<FacetOpening> beforeFirstCut() override { return FacetOpening::MAY_CHOOSE_CUT; }
+  kj::Promise<CreateResult> createCutOnce(FileKey id) override {
+    KJ_REQUIRE(id.database == store.listed && store.files.emplace(key(id), "cut").second);
+    return CreateResult{true, 200};
+  }
+  kj::Promise<std::optional<ltx::Metadata>> read(
+      FileKey id, ListedObject item, const ltx::Codec& codec, ltx::Page emit) override {
+    auto& bytes = store.files.at(item.key);
+    KJ_REQUIRE(key(id) == item.key && item.size == bytes.size());
+    return std::optional(codec.read(bytes.size(), [&](auto at, auto size) { return bytes.substr(at, size); }, emit));
+  }
+};
+
+void renewedOpening(kj::WaitScope& wait, std::string_view kind) {
+  using Registration = state::NamespaceRegistration;
+  const bool d1 = kind == "d1";
+  Database target{db.object, kind == "facet" ? db.number : 0};
+  if (d1) target.object.objectId = state::databaseRootId(target.object.namespaceId);
+  Registration space{target.object.namespaceId, "tenant", d1 ? Registration::DATABASE : Registration::CLASS, 4, 1};
+  auto grant = record;
+  grant.shard.number = shardOf(target.object.objectId, space.shards);
+  const Term prior{2};
+  ShardOpenings holder(grant.shard, space.shards, prior);
+  ProbeSlot slot;
+  slot.term = prior;
+  Answers answers;
+  answers.first.fulfiller->fulfill();
+  answers.second.fulfiller->fulfill();
+  LiveStore store(answers);
+  store.listed = target;
+  store.files = {{key(FileKey{target, {File::CUT, 1, 1, 1}}), "cut"}};
+  ReopenStore reader(store, slot);
+  auto& codec = ltx::codec();
+  auto format = codec.outputFormat();
+  auto page = Stream::payload(10).frames.substr(24);
+  std::vector<uint64_t> pages{ltx::pageChecksum(1, page)};
+  auto& log = store.files[key(FileKey{target, {File::SMALL_LOG, 1, 10, 1}})];
+  codec.write({format.version, format.flags, 512, 1, 1, 10, 0, 1010}, ltx::databaseChecksum(512, pages),
+      [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
+
+  auto marker = [] { return kj::READY_NOW; };
+  OpenBoundary first(target, prior, holder, slot, marker);
+  auto initial = first.select(reader).wait(wait);
+  const File answer{File::CUT, 11, 11, prior, Term{1}};
+  KJ_REQUIRE(initial.plan.through == 10 && holder.answeredCut(target) == answer);
+  auto opened = measureDatabase(reader, slot, target, prior, Handoff::SAME_PROCESS,
+      bucketReadRules(), codec).wait(wait);
+  KJ_REQUIRE(opened.cut == answer && opened.position.through == 10);
+  holder.partnersChanged(prior, term);
+  slot.term = term;
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, target, term);
+  const File snapshot{File::SNAPSHOT, 1, 10, term}, merged{File::MERGED_LOG, 11, 12, term};
+  enum Phase { RENEWED, IDLE, MERGED };
+  for (auto phase: {RENEWED, IDLE, MERGED}) {
+    slot.evict();
+    auto measured = measureDatabase(reader, slot, target, term, Handoff::SAME_PROCESS,
+        bucketReadRules(), codec).wait(wait);
+    OpenBoundary gate(target, term, holder, slot, marker);
+    auto selected = gate.select(reader).wait(wait);
+    auto through = phase == MERGED ? 12u : 10u;
+    auto history = coldHistory(store.files, through, phase != RENEWED, false, nullptr, target);
+    const auto& plan = history.plan();
+    KJ_REQUIRE(measured.cut == answer && measured.position.through == through &&
+        measured.position.checksum == history.checksum() && selected.plan.logs == plan.logs);
+    if (phase != RENEWED) {
+      KJ_REQUIRE(plan.snapshot == snapshot && store.files.contains(key(FileKey{target, answer})) &&
+          plan.outsideChain == std::vector{answer});
+    }
+    if (phase == MERGED) {
+      KJ_REQUIRE(plan.logs == std::vector{merged});
+    }
+    if (phase == IDLE) {
+      auto other = target;
+      ++other.number;
+      reject([&] { journal.reopen(space, {other, answer}, history); });
+      auto newer = answer;
+      newer.term = term + 1;
+      reject([&] { journal.reopen(space, {target, newer}, history); });
+    }
+    journal.reopen(space, {target, answer}, history);
+    KJ_REQUIRE(journal.read().published == through);
+    Disk disk;
+    if (target.number) disk.registration = LiveFacet{target, term, binding};
+    auto hooks = disk.hooks();
+    hooks.point = {};
+    hooks.prepareSnapshot = overwriteSnapshot;
+    auto budget = makeNodeUploadBudget();
+    RecoveredDatabase tip{through, history.checksum(), 512, 1};
+    disk.recoveredPage = Stream::payload(through).frames.substr(24);
+    disk.points.emplace(through, PublicationPoint{{target, term, through, 512, 1}, tip.checksum});
+    pages[0] = ltx::pageChecksum(1, disk.recoveredPage);
+    OwnerLog owner(target, grant, tip, {512, pages}, defaultPendingLimits(1000), disk, ltx::checksums(), *budget);
+    OwnerPublication source(target, grant, disk.registration ? std::optional(binding) : std::nullopt,
+        tip, holder, owner, disk, hooks);
+    Uploader writer(target, term, livePolicy, store, source, codec, bucketReadRules(), ltx::checksums());
+    source.firstOpen(writer, selected.objects, plan, history.fileEnds());
+    slot.save(measured.position);
+    gate.serve(reader, history).wait(wait);
+    KJ_REQUIRE(slot.served && holder.answeredCut(target) == answer);
+    if (phase == RENEWED) {
+      writer.upload({target, snapshot}, {}).wait(wait);
+      KJ_REQUIRE(answers.sent.empty());
+    } else if (phase == IDLE) {
+      std::vector<File> inputs;
+      for (unsigned n: {11, 12}) {
+        auto input = Stream::payload(n);
+        input.frames[3] = input.frames[7] = 1;
+        auto ticket = std::get<Ticket>(owner.reserve(disk.recordBytes(input)));
+        auto result = owner.append(std::move(ticket), std::move(input), disk.nowMs + 999);
+        disk.flushes.back()->fulfill();
+        KJ_REQUIRE(result.wait(wait) == Confirmation::CONFIRMED);
+        inputs.push_back({File::SMALL_LOG, n, n, term});
+        writer.upload({target, inputs.back()}, {}).wait(wait);
+      }
+      writer.upload({target, merged}, inputs).wait(wait);
+    }
+  }
 }
 
 void sustainedPublication(kj::WaitScope& wait, unsigned commits, bool snapshots) {
@@ -3889,13 +4025,13 @@ void prunedOpening(kj::WaitScope& wait) {
   const Term prior{2};
   const File answered{File::CUT, 4, 4, term, prior};
   const File snapshot{File::SNAPSHOT, 1, 8, term};
-  {
-    Stream boundary(4, answered);
+  for (uint64_t end: {answered.start - 1, answered.start}) {
+    Stream boundary(end, answered);
     ReadPlan exact{};
-    exact.through = 4;
-    exact.snapshot = File{File::SNAPSHOT, 1, 4, term};
+    exact.through = end;
+    exact.snapshot = File{File::SNAPSHOT, 1, end, term};
     boundary.source.firstOpen(boundary.writer, {}, exact);
-    expect(boundary.source.cutAnswered(db, term), "snapshot ending at the cut did not cover it");
+    expect(boundary.source.cutAnswered(db, term), "snapshot did not cover the answered prefix");
   }
   Stream s(8, answered);
   auto recovered = [&](bool before) {
@@ -3937,7 +4073,7 @@ void prunedOpening(kj::WaitScope& wait) {
   candidate.snapshot->term = 4;
   invalid(candidate);
   candidate.snapshot = snapshot;
-  candidate.snapshot->end = 3;
+  candidate.snapshot->end = answered.start - 2;
   invalid(candidate);
   candidate.snapshot->end = 9;
   invalid(candidate);
@@ -4024,6 +4160,12 @@ void splitPredecessor(kj::WaitScope& wait) {
 int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  for (std::string_view kind: {"root", "facet", "d1"}) {
+    if (argc == 2 && std::string_view(argv[1]) == kind) {
+      renewedOpening(wait, kind);
+      return 0;
+    }
+  }
   if (argc == 2 && (std::string_view(argv[1]) == "hot" || std::string_view(argv[1]) == "outage")) {
     ownerTiming(wait, std::string_view(argv[1]) == "outage");
     return 0;
