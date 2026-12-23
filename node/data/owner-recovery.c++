@@ -1,6 +1,7 @@
 #include "owner-recovery.h"
 
 #include "bucket-history.h"
+#include "bucket-open.h"
 
 #include <algorithm>
 #include <charconv>
@@ -130,14 +131,18 @@ void RecoveryJournal::reopen(const state::NamespaceRegistration& registration,
 }
 
 SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term serving,
-    const File& answered, OwnerEvidence prefix, uint64_t last) {
+    const ShardOpenings& holder, OwnerEvidence prefix, uint64_t last) {
   const auto& plan = history.plan();
   KJ_REQUIRE(history.database() == prefix.database && prefix.registered && !prefix.settled &&
       prefix.deletion == DeletionBasis::NONE && last > prefix.published && last >= prefix.exposed &&
       last - std::max(prefix.published, prefix.exposed) <= 1, "different retained owner suffix");
   auto current = [&](const File& file) { return file.term <= serving; };
-  KJ_REQUIRE(!plan.cutChain.empty() && plan.cutChain.front() == answered && answered.term == serving &&
-      answered.start && answered.start - 1 <= plan.through && prefix.term < serving &&
+  // A partner change keeps the answer. Release and reacquisition clear
+  // it, even if the same process later serves this database again.
+  auto answered = holder.answeredCut(prefix.database);
+  KJ_REQUIRE(holder.owns(prefix.database, serving) && answered && !plan.cutChain.empty() &&
+      plan.cutChain.front() == *answered && prefix.term < answered->term && answered->term <= serving &&
+      answered->start && answered->start - 1 <= plan.through &&
       plan.through >= prefix.published && (!plan.snapshot || current(*plan.snapshot)) &&
       std::ranges::all_of(plan.logs, current), "missing selected opening cut");
   // The first higher-term line must meet the verified prefix. An
