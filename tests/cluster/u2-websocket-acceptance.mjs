@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { appendFile, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { Cluster, eventually, request, waitForDurableMembership } from './cluster.mjs';
 import { fixtureStore } from './fixture-store.mjs';
@@ -24,7 +25,7 @@ if (values.help) {
     [--scenario kill] [--scenario history] [--scenario upgrade] [--smoke --history-rounds 3]
 The driver starts isolated three-node Linux arm64 Podman projects. Full history uses at least 110
 forward publication rounds for each of two objects. --smoke only validates the fixture and earns no history acceptance.
---self-check verifies the acknowledgement, readback and publication oracles without a cluster.`);
+--self-check verifies acknowledgement, readback, publication and rolling-readiness oracles without a cluster.`);
   process.exit(0);
 }
 
@@ -75,6 +76,35 @@ function publicationFrontier(files) {
   return { through, atFrontier };
 }
 
+function restartState(node, state) {
+  const shortfalls = state.durableLog?.data?.shortfalls;
+  const held = state.durableShards?.held;
+  assert.ok(Array.isArray(shortfalls), `${node} missing durableLog.data.shortfalls`);
+  assert.ok(Number.isSafeInteger(held?.count) && held.count >= 0,
+    `${node} missing durableShards.held count`);
+  assert.ok(Number.isSafeInteger(state.server?.startedAtUnixMs) && state.server.startedAtUnixMs > 0 &&
+    typeof state.membership?.instance === 'string' && state.membership.instance.length,
+  `${node} missing server start or membership identity`);
+  for (const gap of shortfalls) {
+    assert.ok(Number.isSafeInteger(gap.recordedPartners) && gap.recordedPartners >= 0 &&
+      Number.isSafeInteger(gap.defaultPartners) && gap.recordedPartners < gap.defaultPartners &&
+      typeof gap.namespaceId === 'string' && Number.isInteger(gap.shard) && typeof gap.openTerm === 'string',
+    `${node} invalid shortfall partner counts`);
+  }
+  return { node, held: held.count, shortfalls, startedAtUnixMs: state.server.startedAtUnixMs,
+    instance: state.membership.instance,
+    members: state.membership.members.filter(m => m.durableProcesses > 0 && m.state === 'active')
+      .map(m => m.nodeId).sort() };
+}
+
+function rollingConditions(samples, restarted, candidates) {
+  return {
+    members: samples.every(sample => JSON.stringify(sample.members) === JSON.stringify(candidates)),
+    otherNodesUp: samples.filter(sample => sample.node !== restarted).every(sample => sample.observedUptimeMs >= 60000),
+    shortfallsEmpty: samples.every(sample => sample.shortfalls.length === 0),
+  };
+}
+
 if (values['self-check']) {
   const id = 'a'.repeat(64);
   const first = { number: 1, token: 'one', content: 'value-one' };
@@ -100,7 +130,21 @@ if (values['self-check']) {
   assert.equal(publicationFrontier([snapshot]).through, 65n, 'a snapshot alone covers the new frontier');
   assert.equal(publicationFrontier(['log0-0000000000000042-0000000000000042-00000001.ltx', snapshot]).through, 66n);
   assert.equal(publicationFrontier(['snapshot-0000000000000042-00000000.ltx', 'log0-bad.ltx']).through, 0n);
-  console.log('U2 acknowledgement/readback and publication self-check: all 18 cases passed');
+  const candidates = ['node-1', 'node-2', 'node-3'];
+  const shape = { durableLog: { data: { shortfalls: [] } }, durableShards: { held: { count: 1 } },
+    server: { startedAtUnixMs: 1000 }, membership: { instance: 'a',
+      members: candidates.map(nodeId => ({ nodeId, durableProcesses: 1, state: 'active' })) } };
+  const sample = restartState('node-1', shape);
+  assert.equal(sample.held, 1);
+  assert.throws(() => restartState('node-1', { ...shape, durableLog: {} }));
+  const gap = { namespaceId: id, shard: 7, openTerm: '1', recordedPartners: 0, defaultPartners: 2 };
+  assert.throws(() => restartState('node-1', { ...shape, durableLog: { data: { shortfalls: [{ ...gap, recordedPartners: 3 }] } } }));
+  const samples = candidates.map(node => ({ ...sample, node, observedUptimeMs: node === 'node-1' ? 0 : 60000 }));
+  assert.deepEqual(rollingConditions(samples, 'node-1', candidates), { members: true, otherNodesUp: true, shortfallsEmpty: true });
+  assert.equal(rollingConditions([{ ...samples[0], members: ['node-1'] }, ...samples.slice(1)], 'node-1', candidates).members, false);
+  assert.equal(rollingConditions([samples[0], { ...samples[1], observedUptimeMs: 59999 }, samples[2]], 'node-1', candidates).otherNodesUp, false);
+  assert.equal(rollingConditions([samples[0], { ...samples[1], shortfalls: [gap] }, samples[2]], 'node-1', candidates).shortfallsEmpty, false);
+  console.log('U2 acknowledgement/readback, publication and restart-state self-check: all 25 cases passed');
   process.exit(0);
 }
 
@@ -196,6 +240,7 @@ class LocalCluster extends Cluster {
     this.logInputs = [];
     this.faultWindows = [];
     this.activeFaults = new Map();
+    this.runningSince = new Map();
   }
 
   pod(args, options) {
@@ -314,10 +359,28 @@ class LocalCluster extends Cluster {
   }
 
   async stopOwner(node) {
+    if (this.lastRestart) {
+      const { node: restarted, startedAt } = this.lastRestart;
+      await this.waitRestartReadiness(restarted, startedAt, 'before-next-stop');
+      this.lastRestart = null;
+    }
+    const { held } = restartState(node, await this.state(node));
+    const since = new Date().toISOString();
+    await record('graceful-stop-start', { scenario: this.scenario, node, heldShards: held });
     this.beginFault(node, 'graceful owner stop');
     const id = this.containerId(node);
     await this.pod(['stop', '--time', '55', id], { timeout: 70000 });
+    this.runningSince.delete(node);
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', `${node} graceful exit`);
+    const log = await this.nodeLogs(node, since);
+    const released = log.split('\n').filter(line => line.includes('[server-drain]') && line.includes('"event":"shards-released"'))
+      .map(line => JSON.parse(line.slice(line.indexOf('{')))).at(-1);
+    const release = released?.durableObjects?.release;
+    await record('graceful-stop-release', { scenario: this.scenario, node, heldShards: held,
+      drainHeldShards: released?.durableObjects?.shards ?? null,
+      written: release?.written ?? null, failed: release?.failed ?? null, releaseMs: release?.elapsedMs ?? null });
+    assert.ok(Number.isInteger(release?.written) && Number.isInteger(release?.failed),
+      `${node} missing shards-released written/failed counts`);
   }
 
   async changeImage(node, candidate) {
@@ -327,11 +390,13 @@ class LocalCluster extends Cluster {
     await this.captureNode(node);
     await this.pod(['rm', id]);
     this.containers.delete(id);
+    const startedAt = performance.now();
     await this.launch(node, [...this.nodeArgs.get(node), ...this.product(candidate), 'node']);
     await this.refreshUrl(node);
     await this.ready(node);
     assert.notEqual((await this.state(node)).membership.instance, previous, `${node} new instance`);
     this.endFault(node);
+    await this.afterRestart(node, startedAt);
   }
 
   async killed(node) {
@@ -347,11 +412,68 @@ class LocalCluster extends Cluster {
   }
 
   async startNode(node) {
+    const startedAt = performance.now();
     await this.pod(['start', this.containerId(node)]);
     await this.refreshUrl(node);
     await this.ready(node);
     await waitForDurableMembership(this);
     this.endFault(node);
+    await this.afterRestart(node, startedAt);
+  }
+
+  async afterRestart(node, startedAt) {
+    await this.waitRestartReadiness(node, startedAt, 'after-start');
+    this.lastRestart = { node, startedAt };
+  }
+
+  async restartSamples() {
+    return Promise.all(this.nodes.toSorted().map(async node => {
+      const sample = restartState(node, await this.state(node, { timeout: 10000 }));
+      const identity = `${sample.startedAtUnixMs}/${sample.instance}`;
+      const now = performance.now();
+      // Use a conservative monotonic interval during which this server
+      // identity was observed. A new process or membership resets it.
+      if (this.runningSince.get(node)?.identity !== identity) this.runningSince.set(node, { identity, since: now });
+      return { ...sample, observedUptimeMs: Math.floor(now - this.runningSince.get(node).since) };
+    }));
+  }
+
+  async waitRestartReadiness(node, startedAt, stage) {
+    await waitForDurableMembership(this);
+    const memberAt = performance.now();
+    const deadline = memberAt + 300000;
+    const candidates = this.nodes.toSorted();
+    let previous;
+    let shortfallsAt;
+    let otherNodesAt;
+    try {
+      while (performance.now() < deadline) {
+        const samples = await this.restartSamples();
+        const conditions = rollingConditions(samples, node, candidates);
+        const now = performance.now();
+        shortfallsAt = conditions.members && conditions.shortfallsEmpty ? shortfallsAt ?? now : undefined;
+        otherNodesAt = conditions.members && conditions.otherNodesUp ? otherNodesAt ?? now : undefined;
+        const current = JSON.stringify([conditions, samples.map(({ observedUptimeMs, ...sample }) => sample)]);
+        if (current !== previous) {
+          await record('restart-readiness-sample', { scenario: this.scenario, node, stage, conditions, samples });
+          previous = current;
+        }
+        if (conditions.members && conditions.otherNodesUp && conditions.shortfallsEmpty) {
+          await record('restart-readiness', { scenario: this.scenario, node, stage,
+            membershipMs: Math.round(memberAt - startedAt), shortfallsWaitMs: Math.round(shortfallsAt - memberAt),
+            otherNodesWaitMs: Math.round(otherNodesAt - memberAt), totalAfterMembershipMs: Math.round(now - memberAt),
+            heldShards: samples.find(sample => sample.node === node).held,
+            perNode: samples.map(sample => ({ node: sample.node, heldShards: sample.held,
+              observedUptimeMs: sample.observedUptimeMs, shortfalls: sample.shortfalls.length })) });
+          return;
+        }
+        await delay(1000, undefined, { signal: controller.signal });
+      }
+      throw new Error('rolling readiness (membership, other nodes up 60000 ms, empty shortfalls) did not clear within 300000 ms');
+    } catch (error) {
+      await record('restart-readiness-fail', { scenario: this.scenario, node, stage, message: error.message });
+      throw error;
+    }
   }
 
   beginFault(node, reason) {
@@ -620,6 +742,7 @@ async function observeHistoryFiles(cluster, namespaceId, ledgers) {
 }
 
 async function historyScenario(cluster, tenant, ledgers) {
+  await cluster.restartSamples();
   const small = ledger('long-merged');
   const large = ledger('long-snapshot', 48 * 1024);
   ledgers.push(small, large);
@@ -748,6 +871,7 @@ async function upgradeScenario(cluster, tenant, ledgers) {
   ledgers.push(item);
   const expected = new Map(cluster.nodes.map(node => [node, old]));
   await checkNodeSet(cluster, expected);
+  await cluster.restartSamples();
   const [initialOwner] = await seed(cluster, tenant, [item], 12);
   const order = [initialOwner.nodeId, ...cluster.nodes.filter(node => node !== initialOwner.nodeId)];
   for (const [index, node] of order.entries()) {
@@ -767,7 +891,8 @@ async function upgradeScenario(cluster, tenant, ledgers) {
 }
 
 const runScenario = { kill: killScenario, history: historyScenario, upgrade: upgradeScenario };
-await record('start', { target, old, scenarios, smoke: values.smoke, rounds, logToolSource });
+await record('start', { target, old, scenarios, smoke: values.smoke, rounds, logToolSource,
+  rollingGate: { maintainerMessage: 367, otherNodesContinuousMs: 60000, allRunningShortfallsEmpty: true } });
 for (const name of scenarios) {
   const initial = name === 'upgrade' ? old : target;
   const cluster = new LocalCluster(await mkdtemp(join(root, `${name}-cluster-`)), initial, name);
