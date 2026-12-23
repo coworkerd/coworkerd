@@ -34,6 +34,7 @@ struct UploadState {
   uint64_t sinceUploadMs, idleMs;
   bool dirty, mergeOrSnapshotActive;
   uint64_t selectedSmallLogs = 0;  // Independent of the eligible merge window.
+  bool compactionAllowed = true;
 };
 enum class UploadAction { NONE, SMALL_LOG, MERGE, SNAPSHOT };
 UploadAction nextUpload(const UploadPolicy&, const UploadState&);
@@ -84,6 +85,8 @@ public:
   UploadCleanup cleanup;
   bool maintenanceStopped = false;
   virtual ~UploadSource() = default;
+  // Only scheduled work needs a current view of the other owners.
+  virtual bool compactionAllowed() const { return false; }
   virtual uint64_t monotonicMs() const = 0;
   // Confirm the opening cut and all commits preceding the proposed small
   // log. No database file write or prune until the cut is answered (§6.5).

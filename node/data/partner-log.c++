@@ -1181,9 +1181,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (row->durable.through != checkedThrough) co_return;
     KJ_REQUIRE(row->firstRetained >= from && row->lastRetained == stream.through,
         "unproven partner suffix");
-    co_await io.supersede(row->durable);
+    auto directory = co_await io.supersede(row->durable);
     stream.superseded = true;
-    io.reportSettlement(row->durable, row->firstRetained, snapshot ? "snapshot" : "cut", false);
+    io.reportSettlement(row->durable, row->firstRetained, snapshot ? "snapshot" : "cut", false, directory);
   }
 
   kj::Promise<void> publish(const StreamId& id, Stream& stream, Prefix& published,

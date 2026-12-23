@@ -210,9 +210,12 @@ public:
   virtual kj::Promise<bool> hasSuccessor(Shard, Term) { return false; }
   // Only after a durable refusal and a verified higher-term exclusion.
   // Persist the exact bound before reclaiming the remaining suffix.
-  virtual kj::Promise<void> supersede(PartnerPosition) { KJ_FAIL_REQUIRE("no local settlement store"); }
+  virtual kj::Promise<std::string> supersede(PartnerPosition) {
+    KJ_FAIL_REQUIRE("no local settlement store");
+  }
   // Report only durable settlements, or a conflict that prevents one.
-  virtual void reportSettlement(const PartnerPosition&, uint64_t first, const char* proof, bool conflict) {}
+  virtual void reportSettlement(const PartnerPosition&, uint64_t first, const char* proof, bool conflict,
+      const std::string& directory = {}) {}
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
   // Permanent, node-wide and idempotent. Resolve only after the decision

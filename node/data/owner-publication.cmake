@@ -16,7 +16,7 @@ add_test(NAME data-owner-pressure COMMAND coworkerd-data-owner-publication-test 
 foreach(kind root facet d1)
   add_test(NAME data-owner-renewed-${kind} COMMAND coworkerd-data-owner-publication-test ${kind})
 endforeach()
-foreach(case cleanup-snapshot cleanup-stop cleanup-record opening-snapshot opening-tiny opening-reader
+foreach(case mixed-version cleanup-snapshot cleanup-stop cleanup-record opening-snapshot opening-tiny opening-reader
     opening-deadline opening-slots opening-slow opening-decoded opening-encoded opening-count opening-run
     opening-stream merge-limit merge-stop merge-crossing-live merge-crossing-successor
     merge-crossing-open merge-crossing-partner merge-changed-inputs

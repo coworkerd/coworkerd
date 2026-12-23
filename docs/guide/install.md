@@ -1461,6 +1461,32 @@ coworkerd failed: expected this->proposed.format == FORMAT && sameCluster(this->
 coworkerd-apiserver failed: expected !error && !stopped; cannot join control bucket
 ```
 
+**Rolling from 0.7.2 to 0.7.3.** Keep track of every node that can own a database,
+including nodes that are offline. Upgrade those nodes before letting them return.
+A 0.7.3 owner waits to start automatic merges and snapshots until its current member list
+shows that every live node with durable processes keeps covered files. This includes
+draining nodes. Small logs continue to upload up to the existing limit of 65,536 selected
+logs plus exclusions per database. Explicit operations such as a restore can still run.
+
+Check `durableLog.compactionWait` in the node state. An empty string means there is no
+compatibility hold. An older owner triggers an immediate `publication-compaction-paused`
+warning. If only the member list is missing, incomplete or stale, the hold appears in state
+immediately and the node warns after one continuous minute. Warnings repeat every ten minutes.
+After a warning, the node logs `publication-compaction-resumed` when it can proceed.
+A failed or incomplete member scan holds compaction. A stalled scan does too once the last
+good scan is a listing interval plus one TTL old.
+
+After a crash, a heartbeat expires when its age at the store exceeds TTL plus grace (25 s
+by default). Allow for the next successful listing (normally every 10 s) and the next regular
+upload pass (30 s). Store outages and membership recovery can delay this. An eligible database
+that stays open can start on that pass even with no writes or reads, subject to staging capacity.
+
+**Before rolling back**, check whether the last old owner left or aged out. The remaining
+nodes may already have merged logs or taken snapshots. An old node could return at any later
+time. Once seen it blocks new automatic work, but work already started can finish and published
+files remain. If 0.7.2 takes ownership it can remove the covered originals, losing history
+needed for point-in-time restore. Rediscovery alone cannot preserve that history.
+
 **Within 0.7.2** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint

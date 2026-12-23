@@ -231,7 +231,7 @@ public:
           kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
       root->sync();
       auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
-      partners = std::make_unique<data::PartnerWorker>(kj::mv(directory), partnerView);
+      partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView);
       return inventory;
     });
   }
@@ -476,6 +476,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   nodeEpoch = epoch;
   if (nodeEpochHook) nodeEpochHook(epoch);
   if (!enabled() || !epoch) co_return;
+  compactionAllowed();
   if (peerCount() == 0) {
     log("no-peers", "\"warning\":\"this node has no peer to confirm its Durable Object writes: every write waits for "
                     "this machine's own disk, which costs tens of milliseconds\"");
@@ -592,6 +593,15 @@ kj::Promise<void> DurableLog::start() {
         ",\"reason\":" + quote(error.getDescription().cStr()));
   }
   co_await sampleDiskUsage();
+  try {
+    co_await logWorker->submit([stack = settings.stackDirectory] {
+      data::SettlementLinks::expire(stack, data::PartnerFiles::SUPERSEDED);
+      return true;
+    });
+  } catch (...) {
+    log("partner-archive-cleanup-failed", "\"level\":\"warning\",\"directory\":" +
+        quote(data::PartnerFiles::SUPERSEDED));
+  }
   startupPeakRssBytes = peakResidentBytes();
   startupReady = true;
   log("started", "\"trusted\":" + std::string(diskTrusted ? "true" : "false") + ",\"reason\":" + quote(startupNote) +
@@ -600,6 +610,7 @@ kj::Promise<void> DurableLog::start() {
 
 kj::Promise<void> DurableLog::stop() {
   stopped = true;
+  compactionReminder = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   if (epochChanging) co_await epochChange->addBranch();
   // Each journal mutation synchronizes its own files before it returns.
@@ -613,6 +624,76 @@ uint64_t DurableLog::recordLimitBytes(const DurableLogConfig& config) {
   const auto rawLimit = std::min({uint64_t(capnp::ReaderOptions().traversalLimitInWords * sizeof(capnp::word)),
       uint64_t(RECORD_BYTES_LIMIT), config.peerBufferBytes, uint64_t(UINT32_MAX)});
   return rawLimit > RECORD_HEADROOM_BYTES ? rawLimit - RECORD_HEADROOM_BYTES : 0;
+}
+
+void DurableLog::setMembers(MemberTable members) {
+  membership = std::move(members);
+  if (enabled() && nodeEpoch) compactionAllowed();
+}
+
+DurableLog::CompactionWait DurableLog::compactionWait(double now) const {
+  const auto& table = members();
+  auto self = table.members.find(settings.nodeId);
+  // A failed scan withdraws the timestamp immediately. Bound a stalled
+  // refresh as well: one listing interval plus one TTL for the scan.
+  const bool current = table.compactionListMs >= 0 && now >= table.compactionListMs &&
+      now - table.compactionListMs < table.listIntervalMs + 1000.0 * table.grantedTtlSeconds &&
+      nodeEpoch && registeredEpoch == nodeEpoch && self != table.members.end() &&
+      self->second.epoch == std::to_string(nodeEpoch) && self->second.instance == settings.instance;
+  std::string names;
+  // Membership already applies store time, TTL, grace and the recovery
+  // anchor. A draining owner still counts. Never scan recoveryMembers.
+  for (const auto& [id, member]: table.members) {
+    if (!member.durableProcesses || (member.peerCapabilities & PEER_KEEPS_COVERED_FILES)) continue;
+    if (!names.empty()) names += ", ";
+    names += id;
+  }
+  if (current && names.empty()) return {};
+  std::string reason = "Merges and snapshots wait for ";
+  if (!names.empty()) reason += names + " (older version)";
+  if (!current) reason += names.empty() ? "a current member list" : " and a current member list";
+  return {reason + ". Small files keep growing and the limit of 65,536 per database still applies.",
+      !names.empty()};
+}
+
+bool DurableLog::compactionAllowed() {
+  if (stopped) return false;
+  auto wait = compactionWait(leaseClockMs());
+  if (wait.reason.empty()) {
+    if (compactionNotice != CompactionNotice::OPEN) {
+      compactionReminder = nullptr;
+      if (compactionNotice != CompactionNotice::GRACE) log("publication-compaction-resumed", "");
+      compactionNotice = CompactionNotice::OPEN;
+    }
+    return true;
+  }
+  // Delay only the diagnostic. An older owner appearing during the
+  // grace period or after a list-only warning needs an immediate line.
+  if (wait.older && compactionNotice != CompactionNotice::OLDER) {
+    warnCompaction(wait);
+  } else if (compactionNotice == CompactionNotice::OPEN) {
+    compactionNotice = CompactionNotice::GRACE;
+  } else {
+    return false;
+  }
+  compactionReminder = repeatCompactionWarning().eagerlyEvaluate(nullptr);
+  return false;
+}
+
+void DurableLog::warnCompaction(const CompactionWait& wait) {
+  log("publication-compaction-paused", "\"warning\":" + quote(wait.reason));
+  compactionNotice = wait.older ? CompactionNotice::OLDER : CompactionNotice::LIST;
+}
+
+// One timer per waiting node. Failed listings may never publish another
+// table and an idle node may have no open database to call us again.
+kj::Promise<void> DurableLog::repeatCompactionWarning() {
+  for (;;) {
+    co_await timer.afterDelay((compactionNotice == CompactionNotice::GRACE ? 60 : 600) * kj::SECONDS);
+    auto wait = compactionWait(leaseClockMs());
+    if (wait.reason.empty()) co_return;
+    warnCompaction(wait);
+  }
 }
 
 uint32_t DurableLog::peerCount() const {
@@ -1117,7 +1198,7 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, uint6
 }
 
 void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint64_t first,
-    const char* proof, bool conflict) {
+    const char* proof, bool conflict, const std::string& directory) {
   if (conflict) ++partnerSettlements.conflicts;
   else if (std::string_view(proof) == "original") ++partnerSettlements.original;
   else if (std::string_view(proof) == "cut") ++partnerSettlements.cut;
@@ -1126,7 +1207,8 @@ void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint6
       "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
       ",\"database\":" + json::quote(databasePrefix(end.database)) +
       ",\"first\":" + std::to_string(first) + ",\"last\":" + std::to_string(end.through) +
-      ",\"proof\":" + json::quote(proof));
+      ",\"proof\":" + json::quote(proof) +
+      (directory.empty() ? "" : ",\"directory\":" + json::quote(directory)));
 }
 
 std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
@@ -1138,6 +1220,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot
       << ",\"conflicts\":" << partnerSettlements.conflicts << "}"
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
+      << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()).reason : "")
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
       << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")
       << ",\"startupMarkerFailures\":" << startupMarkerFailures << ",\"startupCleanupFailures\":" << startupCleanupFailures << "}"
