@@ -5,9 +5,9 @@
 
 namespace coworkerd::data {
 
-kj::Promise<void> OwnerPublication::prepareMerge(uint64_t predecessor, std::span<const File> inputs) {
+kj::Promise<bool> OwnerPublication::prepareMerge(uint64_t predecessor, std::span<const File> inputs) {
   KJ_REQUIRE(ready(), "inactive owner before merge");
-  if (hasMergeEnds(predecessor, inputs)) co_return;
+  if (hasMergeEnds(predecessor, inputs)) co_return true;
   // A reused local image proves only its own end. Reuse the recovery
   // worker's ETag-pinned replay for skipped files or a changed selection.
   // Fail closed if the reselected plan no longer verifies an input.
@@ -18,7 +18,7 @@ kj::Promise<void> OwnerPublication::prepareMerge(uint64_t predecessor, std::span
   stopReplay = stop.fulfiller.get();
   KJ_DEFER(stopReplay = nullptr);
   auto prior = co_await hooks.verifyHistory().exclusiveJoin(kj::mv(stop.promise));
-  if (maintenanceStopped) co_return;
+  if (maintenanceStopped) co_return false;
   KJ_REQUIRE(ready() && prior && prior->history.database() == db, "lost owner during merge replay");
   const auto& verified = prior->history.fileEnds();
   for (auto& [position, value] : verified) {
@@ -27,7 +27,7 @@ kj::Promise<void> OwnerPublication::prepareMerge(uint64_t predecessor, std::span
     KJ_REQUIRE(it == ends.end() || it->second.agrees(value), "different verified history");
   }
   ends.insert(verified.begin(), verified.upper_bound(through));
-  KJ_REQUIRE(hasMergeEnds(predecessor, inputs), "changed merge inputs");
+  co_return hasMergeEnds(predecessor, inputs);
 }
 
 kj::Promise<void> OwnerPublication::packLogs(std::function<void()> work) {

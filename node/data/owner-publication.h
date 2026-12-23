@@ -278,7 +278,7 @@ public:
     return hooks.point || target.end > through ||
         (ends.contains(target.end) && ends.at(target.end).unixMs.has_value());
   }
-  kj::Promise<void> prepareMerge(uint64_t predecessor, std::span<const File> inputs) override;
+  kj::Promise<bool> prepareMerge(uint64_t predecessor, std::span<const File> inputs) override;
   uint64_t chainChecksum(const Database& scope, uint64_t position) override {
     if (!position) {
       KJ_REQUIRE(scope == db && leaseValid(term));

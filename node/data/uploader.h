@@ -110,7 +110,9 @@ public:
   // A local restart can skip decoding a selected prefix. Resolve any
   // missing ends before the first merge that needs them.
   virtual bool canCompactWithoutReplay(const File&, std::span<const File>) const { return true; }
-  virtual kj::Promise<void> prepareMerge(uint64_t, std::span<const File>) { return kj::READY_NOW; }
+  // False when a completed replay no longer supplies these ends.
+  // Transient failures throw and remain eligible for retry.
+  virtual kj::Promise<bool> prepareMerge(uint64_t, std::span<const File>) { return true; }
   virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
   // Same verified chain as chainChecksum, after a nonzero commit, even
   // for an empty database. Fail if unavailable. The WAL may be retired.

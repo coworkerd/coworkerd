@@ -35,6 +35,7 @@ namespace coworkerd {
 
 namespace data {
 struct WriterOpening;
+struct PartnerPosition;
 struct IdleClose;
 struct ReplayJob;
 struct ReplayReply;
@@ -134,6 +135,8 @@ public:
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> rescanOwners();
   bool holdsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();
+  void reportPartnerSettlement(const data::PartnerPosition&, uint64_t first, const char* proof,
+      bool conflict, const std::string& directory = {});
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   kj::Promise<data::DepartureInventory> departureInventory(data::SessionStart);
@@ -292,6 +295,9 @@ private:
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
+  struct {
+    uint64_t original = 0, cut = 0, snapshot = 0, conflicts = 0;
+  } partnerSettlements;
   std::shared_ptr<NodeLease> lease;
   std::function<void(uint64_t epoch)> leaseEnded;
   uint64_t leaseLostEpoch = 0;
