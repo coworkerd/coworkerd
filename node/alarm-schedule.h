@@ -31,8 +31,8 @@ struct DurableAlarm {
 };
 // What firing one came to. FIRED: the handler ran and the object cleared its own alarm. NOT_DUE: the object's own
 // database holds another time (`atUnixMs`), which is the truth. FAILED: the handler threw or the Worker's code cannot
-// be loaded, so it is tried again with Cloudflare's backoff. UNAVAILABLE: the object could not be reached at all (this
-// node no longer owns the shard, the store is down), so nothing is counted against the retry limit. DEFERRED is
+// be loaded, so it is tried again with backoff. UNAVAILABLE: the object could not be reached at all (this
+// node no longer owns the shard, the store is down), so the retry count is unchanged. DEFERRED is
 // ordinary admission capacity, rechecked through a destination gate without changing retry state. STOP requests a
 // conditional clear.
 enum class AlarmOutcome : uint8_t { FIRED, NOT_DUE, FAILED, UNAVAILABLE, DEFERRED, DELETED, NAMESPACE_WAIT, REBUILDING, CLEARED, STOP };
@@ -109,9 +109,8 @@ public:
 
 private:
   friend struct DurableLogChannelTest;
-  // One alarm this node has to fire, with its retries. Cloudflare's backoff: the first retry two seconds later,
-  // doubling, a quarter of jitter, and once the counted retries run out the delay doubles to about seventeen
-  // minutes. The time itself is the object's; this is only the schedule.
+  // The object stores the time. Its current owner keeps the retry count
+  // and backs off to about seventeen minutes while the schedule stands.
   struct AlarmState {
     std::string objectName, namespaceId, objectId, tenant;
     uint32_t shard = 0, facetId = 0;

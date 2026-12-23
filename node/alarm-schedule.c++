@@ -18,9 +18,9 @@ namespace coworkerd {
 namespace {
 using json::quote;
 
-// Cloudflare's alarm retries: the first two seconds later, doubling, a quarter of jitter; six counted tries, and
-// past them the delay doubles to about seventeen minutes (src/workerd/server/alarm-scheduler.h).
-constexpr uint32_t ALARM_RETRY_START_SECONDS = 2, ALARM_RETRY_MAX_TRIES = 6;
+// The first six retries take 2 through 64 seconds. Only the delay
+// stops growing, at retry ten (1,024 seconds before jitter).
+constexpr uint32_t ALARM_INITIAL_RETRIES = 6, ALARM_CAPPED_RETRY = 10;
 
 // A value below `bound`, for the jitter of an alarm retry.
 uint64_t randomBelow(uint64_t bound) {
@@ -537,7 +537,10 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
   }
   auto again = alarms.find(key);
   const auto gone = again == alarms.end();
-  const auto fields = "\"namespaceId\":" + quote(ask.namespaceId) + ",\"objectId\":" + quote(ask.objectId.substr(0, 12)) +
+  const bool extended = result.outcome == AlarmOutcome::FAILED && !ask.clear &&
+      ask.retryCount >= ALARM_INITIAL_RETRIES;
+  const auto fields = "\"namespaceId\":" + quote(ask.namespaceId) +
+      ",\"objectId\":" + quote(extended ? ask.objectId : ask.objectId.substr(0, 12)) +
       ",\"facet\":" + std::to_string(ask.facetId) + ",\"atUnixMs\":" + std::to_string(ask.atUnixMs) +
       ",\"elapsedMs\":" + std::to_string(alarmMonotonicMs() - started);
   if (gone) {
@@ -584,25 +587,23 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
       co_return;
     }
     case AlarmOutcome::FAILED: {
-      // A clear request loads the Worker before it clears. When it fails, the alarm stays clearing and the request
-      // is sent again after the last step of the backoff; the retries are not counted again.
+      // Only STOP asks for a conditional clear. A failed load on that
+      // path retries the clear at 64 s without running the handler again.
       if (!ask.clear) {
-        ++state.retries;
-        if (state.retries > ALARM_RETRY_MAX_TRIES) {
-          state.clearing = true;
-          log("alarm-retry-exhausted", fields);
-          co_return;  // The next validated dispatch conditionally clears the stored time.
-        }
+        if (state.retries != UINT32_MAX) ++state.retries;
         ++alarmRetries;
       }
-      const uint64_t seconds = uint64_t(ALARM_RETRY_START_SECONDS) <<
-          ((ask.clear ? ALARM_RETRY_MAX_TRIES : state.retries) - 1);
-      // A quarter of jitter, so the retries of many objects do not land together.
-      const auto jitter = seconds * 1000 / 4;
-      const uint64_t delay = seconds * 1000 - jitter / 2 + (jitter ? (randomBelow(jitter)) : 0);
+      const auto step = ask.clear ? ALARM_INITIAL_RETRIES : std::min(state.retries, ALARM_CAPPED_RETRY);
+      const uint64_t nominal = uint64_t(1000) << step;
+      const auto jitter = nominal / 4;
+      // Spread capped retries across objects without shortening the
+      // delay from one failure to the next on the same object.
+      const auto offset = step == ALARM_CAPPED_RETRY ? std::hash<std::string>{}(key) % jitter : randomBelow(jitter);
+      const auto delay = nominal - jitter / 2 + offset;
       state.notBeforeMs = alarmMonotonicMs() + double(delay);
-      log("alarm-failed", fields + ",\"retries\":" + std::to_string(state.retries) + ",\"afterMs\":" +
-              std::to_string(delay) + ",\"reason\":" + quote(result.reason.substr(0, 200)));
+      log(extended ? "alarm-extended-retry" : "alarm-failed",
+          fields + (extended ? ",\"tries\":" : ",\"retries\":") + std::to_string(state.retries) +
+          ",\"afterMs\":" + std::to_string(delay) + ",\"reason\":" + quote(result.reason.substr(0, 200)));
       co_return;
     }
     case AlarmOutcome::CLEARED:
@@ -694,11 +695,15 @@ std::string AlarmSchedule::json() const {
     if (!first) out << ",";first = false;
     out << "{\"process\":" << quote(process) << ",\"inFlight\":" << counts.first << ",\"peakInFlight\":" << counts.second << "}";
   }
+  size_t extendedRetry = 0;
   out << "],\"next\":[";
   first = true;
   {
     std::vector<const AlarmState*> soonest;
-    for (const auto& [key, state] : alarms) soonest.push_back(&state);
+    for (const auto& [key, state] : alarms) {
+      if (state.retries > ALARM_INITIAL_RETRIES && !state.clearing) ++extendedRetry;
+      soonest.push_back(&state);
+    }
     std::sort(soonest.begin(), soonest.end(),
         [](const AlarmState* a, const AlarmState* b) { return a->atUnixMs < b->atUnixMs; });
     if (soonest.size() > 16) soonest.resize(16);
@@ -711,7 +716,8 @@ std::string AlarmSchedule::json() const {
           << ",\"fromHint\":" << (state->fromHint ? "true" : "false") << "}";
     }
   }
-  out << "],\"storeClient\":" << (store ? store->stats().json() : std::string("null")) << "}";
+  out << "],\"extendedRetry\":" << extendedRetry
+      << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null")) << "}";
   return out.str();
 }
 

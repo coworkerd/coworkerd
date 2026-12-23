@@ -38,6 +38,8 @@
 #endif
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -517,9 +519,10 @@ struct DurableLogChannelTest {
       flush();
     };
 
-    const auto name = durableHostName("namespace", "retry", 3);
-    const auto key = "namespace/retry/0";
-    report("retry", wall + 1);
+    const std::string id(64, 'a');
+    const auto name = durableHostName("namespace", id, 3);
+    const auto key = "namespace/" + id + "/0";
+    report(id, wall + 1);
     flush();
     KJ_REQUIRE(attempts.empty());
     ++wall;
@@ -530,12 +533,20 @@ struct DurableLogChannelTest {
     now += 1000;
     flush();
     KJ_REQUIRE(attempts.size() == 2 && attempts.back().alarm.retryCount == 0);
-    for (uint32_t retry = 1; retry <= 6; ++retry) {
+    auto extended = [&] {
+      return schedule.json().find("\"extendedRetry\":1,") != std::string::npos;
+    };
+    auto fail = [&](uint32_t retry, const std::string& reason) {
       const auto count = attempts.size();
-      complete(AlarmOutcome::FAILED);
-      const auto due = schedule.alarms.at(key).notBeforeMs;
-      const double nominal = 2000u << (retry - 1);
+      KJ_REQUIRE(attempts.back().alarm.retryCount == retry - 1 && !attempts.back().alarm.clear);
+      attempts.back().result->fulfill(AlarmResult{AlarmOutcome::FAILED, 0, reason});
+      flush();
+      const auto& state = schedule.alarms.at(key);
+      KJ_REQUIRE(!state.clearing && state.retries == retry && state.atUnixMs == wall);
+      const auto due = state.notBeforeMs;
+      const double nominal = 2000u << (std::min(retry, 10u) - 1);
       KJ_REQUIRE(due - now >= nominal * 0.875 && due - now < nominal * 1.125);
+      KJ_REQUIRE(extended() == (retry > 6));
       now = due - 1;
       flush();
       KJ_REQUIRE(attempts.size() == count);
@@ -543,6 +554,26 @@ struct DurableLogChannelTest {
       flush();
       KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.retryCount == retry &&
           !attempts.back().alarm.clear);
+    };
+    double previous = 0;
+    for (uint32_t retry = 1; retry <= 40; ++retry) {
+      const auto count = attempts.size();
+      const auto start = now;
+      if (retry == 7) {
+        std::ostringstream out;
+        auto* before = std::cout.rdbuf(out.rdbuf());
+        KJ_DEFER(std::cout.rdbuf(before));
+        fail(retry, "handler threw");
+        const auto line = out.str();
+        KJ_REQUIRE(std::count(line.begin(), line.end(), '\n') == 1 &&
+            line.contains("\"event\":\"alarm-extended-retry\"") && line.contains("\"objectId\":\"" + id + "\"") &&
+            line.contains("\"tries\":7,") && line.contains("\"afterMs\":" + std::to_string(uint64_t(now - start))) &&
+            line.contains("\"reason\":\"handler threw\""), line.c_str());
+      } else {
+        fail(retry, "handler threw");
+      }
+      KJ_REQUIRE(now - start >= previous && schedule.alarmRetries == retry);
+      previous = now - start;
       if (retry == 1) {
         complete(AlarmOutcome::DEFERRED);
         KJ_REQUIRE(schedule.alarms.at(key).retries == 1 && attempts.size() == count + 1);
@@ -551,37 +582,57 @@ struct DurableLogChannelTest {
         KJ_REQUIRE(attempts.size() == count + 2 && attempts.back().alarm.retryCount == 1);
       }
     }
-    const auto count = attempts.size();
-    complete(AlarmOutcome::FAILED);
-    KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.clear && schedule.alarmRetries == 6);
-    // A failed clear request (its Worker does not load) stays clearing and is sent again after the last backoff step.
-    complete(AlarmOutcome::FAILED);
-    const auto clearDue = schedule.alarms.at(key).notBeforeMs;
-    KJ_REQUIRE(schedule.alarms.at(key).clearing && schedule.alarms.at(key).retries == 7 && schedule.alarmRetries == 6);
-    KJ_REQUIRE(clearDue - now >= 64000 * 0.875 && clearDue - now < 64000 * 1.125);
-    now = clearDue - 1;
-    flush();
-    KJ_REQUIRE(attempts.size() == count + 1, "a failed clear request is not sent again before its step");
-    now = clearDue;
-    flush();
-    KJ_REQUIRE(attempts.size() == count + 2 && attempts.back().alarm.clear);
-    const auto exhausted = attempts.back().alarm;
-    report("retry", ++wall);
-    flush();
-    KJ_REQUIRE(attempts.size() == count + 2 && !schedule.alarmFireIsCurrent(exhausted),
-        "a replacement schedule must wait for the old dispatch, whose token was invalidated");
-    complete(AlarmOutcome::CLEARED);
-    KJ_REQUIRE(attempts.size() == count + 3 && attempts.back().alarm.retryCount == 0 &&
-        !attempts.back().alarm.clear && schedule.alarmFireIsCurrent(attempts.back().alarm));
-
-    complete(AlarmOutcome::FAILED);
-    now = schedule.alarms.at(key).notBeforeMs;
-    flush();
-    KJ_REQUIRE(attempts.back().alarm.retryCount == 1);
     complete(AlarmOutcome::FIRED);
+    KJ_REQUIRE(!extended() && schedule.alarms.at(key).retries == 0);
     now = schedule.alarms.at(key).notBeforeMs;
     flush();
-    KJ_REQUIRE(attempts.back().alarm.retryCount == 0 && schedule.alarms.at(key).retries == 0);
+    fail(1, "handler threw again");
+
+    // Each run reaches the first cold facet. Its refusal escapes the
+    // handler once, so only the ninth run can reach the end.
+    report(id, ++wall);
+    complete(AlarmOutcome::FAILED);
+    std::array<bool, 8> ready{};
+    uint32_t runs = 0;
+    for (;;) {
+      ++runs;
+      auto cold = std::find(ready.begin(), ready.end(), false);
+      if (cold == ready.end()) break;
+      *cold = true;
+      fail(runs, "facet refused");
+    }
+    KJ_REQUIRE(runs == 9 && attempts.back().alarm.retryCount == 8);
+    report(id, 0);  // The handler's confirmed deletion arrives before its reply.
+    complete(AlarmOutcome::FIRED);
+    KJ_REQUIRE(!schedule.alarms.contains(key) && !extended());
+
+    // A request can cancel the waiting retry or replace a running one.
+    auto startExtended = [&] {
+      report(id, wall);
+      flush();
+      for (uint32_t i = 1; i <= 7; ++i) fail(i, "LOAD_FAILED");
+    };
+    startExtended();
+    complete(AlarmOutcome::FAILED);
+    const auto deletedDue = schedule.alarms.at(key).notBeforeMs;
+    const auto beforeDelete = attempts.size();
+    report(id, 0);
+    now = deletedDue;
+    flush();
+    KJ_REQUIRE(!extended() && !schedule.alarms.contains(key) && attempts.size() == beforeDelete);
+
+    startExtended();
+    const auto old = attempts.back().alarm;
+    const auto count = attempts.size();
+    report(id, wall + 50);
+    flush();
+    KJ_REQUIRE(!extended() && !schedule.alarmFireIsCurrent(old));
+    complete(AlarmOutcome::FAILED);
+    KJ_REQUIRE(attempts.size() == count && schedule.alarms.at(key).notBeforeMs == 0);
+    wall += 50;
+    flush();
+    KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.atUnixMs == wall &&
+        attempts.back().alarm.retryCount == 0 && !attempts.back().alarm.clear);
 
     complete(AlarmOutcome::NOT_DUE, wall + 50);
     KJ_REQUIRE(schedule.alarms.at(key).atUnixMs == wall + 50);
@@ -591,7 +642,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(attempts.back().alarm.atUnixMs == wall);
     complete(AlarmOutcome::NOT_DUE);
     KJ_REQUIRE(!schedule.alarms.contains(key) && !schedule.reportedAlarms.contains(name));
-    report("retry", wall);
+    report(id, wall);
     flush();
     const auto beforeStop = attempts.size();
     complete(AlarmOutcome::STOP);
@@ -601,9 +652,42 @@ struct DurableLogChannelTest {
     now += 1000;
     flush();
     KJ_REQUIRE(attempts.size() == beforeStop + 2 && attempts.back().alarm.clear);
+    // A failed load on a STOP clear retries the clear only.
+    complete(AlarmOutcome::FAILED);
+    const auto clearDue = schedule.alarms.at(key).notBeforeMs;
+    KJ_REQUIRE(schedule.alarms.at(key).clearing && !extended());
+    KJ_REQUIRE(clearDue - now >= 64000 * 0.875 && clearDue - now < 64000 * 1.125);
+    now = clearDue - 1;
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeStop + 2);
+    now = clearDue;
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeStop + 3 && attempts.back().alarm.clear);
+    const auto clearing = attempts.back().alarm;
+    report(id, ++wall);
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeStop + 3 && !schedule.alarmFireIsCurrent(clearing));
+    complete(AlarmOutcome::CLEARED);
+    KJ_REQUIRE(attempts.size() == beforeStop + 4 && attempts.back().alarm.retryCount == 0 &&
+        !attempts.back().alarm.clear && schedule.alarmFireIsCurrent(attempts.back().alarm));
+
+    // Lose ownership in extended retry. The new owner's SQL time wins
+    // over the hint and the old owner's late failure.
+    for (uint32_t i = 1; i <= 7; ++i) fail(i, "handler threw");
+    const auto prior = attempts.back().alarm;
+    KJ_REQUIRE(schedule.shardGone("namespace", 0) == 1 && !extended());
+    schedule.adoptHint("namespace", id, 0, 8, "tenant", wall);
+    schedule.alarmReported({"namespace", id, "tenant", 3, 8, 0}, 0, wall + 50);
+    KJ_REQUIRE(!schedule.alarmFireIsCurrent(prior));
+    complete(AlarmOutcome::FAILED);
+    KJ_REQUIRE(!extended() && schedule.alarms.at(key).notBeforeMs == 0);
+    wall += 50;
+    flush();
+    KJ_REQUIRE(attempts.back().alarm.shardEpoch == 8 && attempts.back().alarm.atUnixMs == wall &&
+        attempts.back().alarm.retryCount == 0 && !attempts.back().alarm.clear);
     complete(AlarmOutcome::CLEARED);
     KJ_REQUIRE(!schedule.alarms.contains(key));
-    report("retry", wall);
+    report(id, wall);
     flush();
     const auto beforeParallel = attempts.size();
 
