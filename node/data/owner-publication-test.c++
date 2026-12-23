@@ -2614,6 +2614,64 @@ void clearThenWrite(kj::WaitScope& wait, bool live) {
   }
 }
 
+// A reused tip is enough to append, but a late partner can change the
+// selected ends between the opening sweep and the first merge replay.
+void changedMergeInputs(kj::WaitScope& wait) {
+  Disk disk;
+  Registry objects;
+  auto [listing, pages, chain] = seedLogs(3, disk, objects);
+  auto opened = coldHistory(objects.initial, 3);
+  Answers answers;
+  LiveStore store(answers);
+  store.files = objects.initial;
+  const FileKey partner{db, {File::SMALL_LOG, 1, 2, term}};
+  auto& body = objects.initial[key(partner)];
+  ltx::write({3, 0, 512, 1, 1, 2, 0, 1002}, chain[2],
+      [](const ltx::Page& emit) { emit(1, Stream::payload(2).frames.substr(24)); },
+      [&](std::string_view bytes) { body.append(bytes); });
+  auto changed = coldHistory(objects.initial, 3);
+  KJ_REQUIRE(!changed.fileEnds().contains(1) && changed.plan().logs.front() == partner.file);
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  auto budget = makeNodeUploadBudget();
+  RecoveredDatabase tip{3, chain.back(), 512, 1};
+  OwnerLog owner(db, record, tip, {512, pages}, defaultPendingLimits(1000), disk, ltx::checksums(), *budget);
+  disk.registration = LiveFacet{db, term, binding};
+  auto hooks = disk.hooks();
+  hooks.point = {};
+  hooks.cleanup.recordOnly = true;
+  unsigned replays = 0;
+  hooks.verifyHistory = [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
+    ++replays;
+    co_return std::make_shared<const PriorHistory>(PriorHistory{changed, {}});
+  };
+  OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
+  auto policy = livePolicy;
+  policy.mergeCount = 2;
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  source.firstOpen(writer, listing, opened.plan());  // Only the tip was verified locally.
+  auto tick = [&] {
+    disk.nowMs += 3 * policy.intervalMs;
+    writer.tick(512, 3, 0, Uploader::Trigger::INTERVAL).wait(wait);
+  };
+  reject(tick);
+  KJ_REQUIRE(replays == 1 && !store.parts && store.refetched.empty());
+  for (unsigned i = 0; i < 3; ++i) {
+    writer.sweep().wait(wait);
+    tick();
+  }
+  KJ_REQUIRE(replays == 1 && !store.parts && store.refetched.empty());
+  // Same target and same tip. Only the selected inputs changed.
+  store.files.emplace(key(partner), body);
+  writer.sweep().wait(wait);
+  tick();
+  auto after = coldHistory(store.files, 3);
+  const File merged{File::MERGED_LOG, 1, 3, term};
+  KJ_REQUIRE(replays == 1 && store.parts == 1 && after.plan().logs == std::vector{merged} &&
+      after.checksum() == opened.checksum());
+  owner.stopConfirming();
+}
+
 enum class Crossing { LIVE, SUCCESSOR, OPEN, PARTNER };
 
 void crossingMerge(kj::WaitScope& wait, Crossing mode) {
@@ -3976,6 +4034,10 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string_view(argv[1]) == "opening-slots") {
     openingSlots(wait);
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "merge-changed-inputs") {
+    changedMergeInputs(wait);
     return 0;
   }
   for (auto [name, mode]: {std::pair{"merge-crossing-live", Crossing::LIVE},
