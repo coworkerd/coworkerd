@@ -7,8 +7,10 @@ Every test builds a data directory and a listing in a temporary directory, runs 
 operator would and looks at the exit status and the output. All ids are made up.
 """
 import ast
+import contextlib
 import hashlib
 import importlib.util
+import io
 import os
 import shlex
 import struct
@@ -17,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stale-owner-records.py')
 NAMESPACE = 'a' * 64
@@ -27,18 +30,32 @@ REFUSED = 'DO NOT TOUCH'
 LATER_SNAPSHOT = 'the bucket has a snapshot of a later term'
 
 
-def script_setting(name):
-    """A constant of the script, read by loading it as a module (it does nothing when loaded)."""
+def load_script():
+    """The script as a module (it does nothing when loaded)."""
     spec = importlib.util.spec_from_file_location('stale_owner_records', SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return getattr(module, name)
+    return module
+
+
+def script_setting(name):
+    return getattr(load_script(), name)
+
+
+def run_in_process(module, arguments):
+    """main() of the loaded script with these arguments: its exit status, stdout and stderr."""
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = module.main(arguments)
+    return status, out.getvalue(), err.getvalue()
 
 
 MOVE_HEADER = script_setting('MOVE_HEADER')
 MOVE_CHECK = script_setting('MOVE_CHECK')
 ASK = 'ask before you touch anything'
 NEW_LISTINGS = 'take two new complete listings of this bucket and run again'
+NOT_SEEN = 'the listing does not show what this node itself saw in the bucket'
 
 
 def may_be_missing(first, last, term, start):
@@ -60,6 +77,12 @@ def snapshot(end, term):
 
 def cut(start, term, previous):
     return 'cut-%016x-%08x-%08x' % (start, term, previous)
+
+
+def summarized(object_lines):
+    """The lines of objects with the two lines that --summarize adds after an empty line."""
+    sizes = [int(line.split()[2]) for line in object_lines.splitlines()]
+    return '%s\nTotal Objects: %d\n   Total Size: %d\n' % (object_lines, len(sizes), sum(sizes))
 
 
 def stem_of(term, database=0, object_id=OBJECT, namespace=NAMESPACE):
@@ -126,8 +149,12 @@ class Node:
             name = number if isinstance(number, str) else '%08x' % number
             self.keys.append('%sdo/%s/shards/%d/terms/%s' % (prefix, namespace, shard, name))
 
-    def listing_text(self):
+    def object_lines(self):
         return ''.join('2026-12-23 05:53:31 %10d %s\n' % (self.sizes.get(key, 464), key) for key in self.keys)
+
+    def listing_text(self):
+        """A listing as `aws s3 ls --recursive --summarize` writes it."""
+        return summarized(self.object_lines())
 
     def listing_paths(self):
         return [os.path.join(self.directory, 'listing-%d.txt' % number) for number in (1, 2)]
@@ -385,6 +412,22 @@ class RefusalsOfTheRule(Case):
         self.node.terms(2, 3, 4)
         self.assert_refused(self.node.run(), may_be_missing(3, 4, 3, 3))
 
+    def test_the_commits_named_begin_after_what_this_node_saw_in_the_bucket(self):
+        # published 10, exposed 12, a later cut at 5: the node alone may hold 11 and 12.
+        self.node.stream(2, (1, 12, 10, 0, 0), (11, 12))
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 12, 2))
+        self.node.terms(1, 2, 3)
+        self.assert_refused(self.node.run(), may_be_missing(11, 12, 3, 5))
+
+    def test_a_later_cut_at_or_before_what_this_node_saw_in_the_bucket_with_nothing_more_handed_out(self):
+        self.node.stream(2, (1, 4, 4, 0, 0), (5,))
+        self.node.bucket(cut(1, 1, 0), cut(3, 3, 1), log(0, 1, 4, 2))
+        self.node.terms(2, 3)
+        result = self.node.run()
+        self.assert_refused(result, 'the cut of term 3 begins at 3, at or before commit 4 that this node saw in '
+                            'the bucket: ' + ASK)
+        self.assertNotIn('this node holds commits', result.out)
+
     def different_commits_of_term_3(self, with_its_cut):
         """Term 3 began at 3 and wrote other commits 3 and 4; term 4 began at 5 and names term 3."""
         self.measured_stream()
@@ -480,7 +523,9 @@ class RefusalsOfTheRule(Case):
     def test_the_node_holds_the_holder_file_of_that_term(self):
         self.measured_case()
         self.node.holder(2)
-        self.assert_refused(self.node.run(), 'this node is recorded as the holder of that term')
+        self.assert_refused(self.node.run(), 'this node is recorded as the holder of that term (%s): it served '
+                            'the term alone and needs these files when it returns; leave the files'
+                            % ('do-%s-shards-%d-terms-00000002.holder' % (NAMESPACE, SHARD)))
 
     def test_another_kind_of_file_of_the_same_stream(self):
         self.measured_case()
@@ -525,13 +570,27 @@ class ShardAndTermRecords(Case):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
         self.node.terms(3)
-        self.assert_refused(self.node.run(), 'the term record of term 2 of shard %d is not in the listing' % SHARD)
+        self.assert_unusable(self.node.run(), 'stream %s: the term record of term 2 of shard %d is not listed'
+                             % (stem_of(2), SHARD))
 
     def test_term_records_of_another_shard_only(self):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
         self.node.terms(2, 3, shard=SHARD + 1)
-        self.assert_refused(self.node.run(), 'the term record of term 2 of shard %d is not in the listing' % SHARD)
+        self.assert_unusable(self.node.run(), 'the term record of term 2 of shard %d is not listed' % SHARD)
+
+    def test_a_stream_of_a_namespace_that_the_listing_does_not_have_is_refused_by_itself(self):
+        # The namespace may have been deleted with all its keys: no reason to refuse the run,
+        # but nothing of that stream may be moved.
+        gone = 'd' * 64
+        self.measured_case()
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), namespace=gone)
+        result = self.node.run()
+        self.assertEqual((result.status, result.err), (1, ''))
+        self.assertIn('1 COVERED, 1 DO NOT TOUCH', result.out)
+        self.assertIn('namespace %s object %s database 0 term 2' % (gone, OBJECT), result.out)
+        self.assertIn('the term record of term 2 of shard %d is not in the listing: %s' % (SHARD, NEW_LISTINGS),
+                      result.out)
 
     def test_a_listing_that_ends_before_the_term_record_of_the_later_cut(self):
         # The cut at 5 and the merged file are of term 4; the listing ends after terms/00000003.
@@ -807,6 +866,78 @@ class NamesAndCommands(Case):
         open(target, 'w').close()
         self.refused_target(target, 'is not an existing directory')
 
+    def test_a_target_inside_the_data_directory_spelled_in_another_letter_case(self):
+        target = os.path.join(self.node.data, 'moved')
+        os.mkdir(target)
+        other_case = os.path.join(os.path.dirname(self.node.data), 'DATA', 'moved')
+        if not os.path.isdir(other_case):
+            self.skipTest('this file system tells letter cases apart')
+        self.refused_target(other_case, 'is inside the data directory')
+
+    def link_owner_records_to_another_place(self):
+        real = os.path.join(self.node.directory, 'elsewhere')
+        os.rename(self.node.records, real)
+        os.symlink(real, self.node.records)
+        return real
+
+    def test_a_target_inside_the_real_owner_records_behind_a_link_is_refused(self):
+        self.measured_case()
+        real = self.link_owner_records_to_another_place()
+        target = os.path.join(real, 'moved')
+        os.mkdir(target)
+        self.assert_unusable(self.node.run('--mv', target), 'is inside the data directory')
+
+    def test_the_real_owner_records_behind_a_link_as_target_is_refused(self):
+        self.measured_case()
+        real = self.link_owner_records_to_another_place()
+        self.assert_unusable(self.node.run('--mv', real), 'is inside the data directory')
+
+    def test_a_target_inside_the_node_s_database_directory_behind_a_link_is_refused(self):
+        self.measured_case()
+        real = os.path.join(self.node.directory, 'databases')
+        os.makedirs(os.path.join(real, 'aside'))
+        os.symlink(real, os.path.join(self.node.data, 'do'))
+        self.assert_unusable(self.node.run('--mv', os.path.join(real, 'aside')), 'is inside the data directory')
+
+    def test_a_target_on_another_file_system_is_refused(self):
+        self.measured_case()
+        self.node.run()
+        target = os.path.join(self.node.directory, 'aside')
+        os.mkdir(target)
+        module = load_script()
+        real_stat = os.stat
+
+        def stat_with_another_device(path, *more, **options):
+            result = real_stat(path, *more, **options)
+            if os.path.basename(path) != 'aside':
+                return result
+            return unittest.mock.Mock(st_dev=result.st_dev + 1, st_ino=result.st_ino, st_mode=result.st_mode)
+
+        arguments = ['--mv', target, self.node.data, *self.node.listing_paths()]
+        with unittest.mock.patch.object(module.os, 'stat', stat_with_another_device):
+            status, out, err = run_in_process(module, arguments)
+        self.assertEqual((status, out), (2, ''))
+        self.assertIn('is not on the file system of', err)
+        self.assertIn('a move across file systems is a copy and a delete', err)
+        self.assertEqual(run_in_process(module, arguments)[0], 0)
+
+    def test_the_commands_have_full_paths_also_when_the_call_had_relative_ones(self):
+        self.measured_case()
+        self.node.run()
+        os.mkdir(os.path.join(self.node.directory, 'aside'))
+        command = [sys.executable, '-I', SCRIPT, '--mv', 'aside', 'data', 'listing-1.txt', 'listing-2.txt']
+        process = subprocess.run(command, capture_output=True, text=True, cwd=self.node.directory)
+        self.assertEqual((process.returncode, process.stderr), (0, ''))
+        here = os.path.realpath(self.node.directory)
+        lines = process.stdout.splitlines()
+        for line in lines[1:-1]:
+            source, target = shlex.split(line)[3:]
+            self.assertEqual(os.path.realpath(os.path.dirname(source)), os.path.join(here, 'data', 'owner-records'))
+            self.assertEqual(os.path.realpath(os.path.dirname(target)), os.path.join(here, 'aside'))
+            self.assertTrue(os.path.isabs(source) and os.path.isabs(target), line)
+        check = shlex.split(lines[-1][len(MOVE_CHECK):])
+        self.assertTrue(all(os.path.isabs(word) for word in (check[1], check[2], check[4])), check)
+
     def refused_because_not_empty(self, entry, is_directory=False):
         """mv -n would skip or misplace a file and go on: the stream would be split."""
         target = os.path.join(self.node.directory, 'aside')
@@ -940,6 +1071,13 @@ class CheckOfAFinishedMove(Case):
         self.measured_stream()
         self.assert_unusable(self.node.check_move(self.node.records), 'is inside the data directory')
 
+    def test_a_target_that_is_the_real_owner_records_behind_a_link_is_not_usable(self):
+        self.measured_stream()
+        real = os.path.join(self.node.directory, 'elsewhere')
+        os.rename(self.node.records, real)
+        os.symlink(real, self.node.records)
+        self.assert_unusable(self.node.check_move(real), 'is inside the data directory')
+
     def test_a_data_directory_without_owner_records_is_not_usable(self):
         open(os.path.join(self.target, 'x'), 'w').close()
         os.rmdir(self.node.records)
@@ -990,7 +1128,13 @@ class UnusableCalls(Case):
                          'it holds for a bucket whose files are intact.',
                          'a listing of an older copy of the same bucket under the same key names, which cannot be '
                          'told from the real one',
-                         'whole lines that are missing where no other line shows it'):
+                         'aws s3 ls --recursive --summarize "s3://BUCKET/PREFIX/do/" > listing-1.txt && echo taken',
+                         'With --summarize a listing ends with two lines, "Total Objects: N" and "Total Size: M"',
+                         'it shows what this node itself saw in the bucket',
+                         'stops with "no owner journal for this term" if it finds none.',
+                         'on the same file system as owner-records',
+                         'on some systems (macOS) it skips an existing target without an error, which cannot '
+                         'happen in an empty directory'):
             self.assertIn(sentence, text)
         self.assertIn(DO_NOT_MOVE, text)
 
@@ -1029,6 +1173,216 @@ class UnusableCalls(Case):
     def test_the_same_file_given_twice_is_not_two_listings(self):
         first = self.node.listing_paths()[0]
         self.assert_unusable(self.call_with_listings(first, first), 'the two listings are one and the same file')
+
+
+class WhatTheNodeItselfSaw(Case):
+    """Every stream of the node, also one with nothing open, says what a listing must show."""
+
+    OTHER = 'd' * 64
+    OTHER_SHARD = int(OTHER[:16], 16) % 1024
+
+    def quiet_stream(self, term=2, published=9, **where):
+        self.node.stream(term, (1, published, published, 0, 0), (), object_id=self.OTHER, **where)
+
+    def other_bucket(self, *names):
+        self.node.bucket(*names, object_id=self.OTHER)
+
+    def assert_goes_on(self, result):
+        self.assert_covered(result)
+        self.assertIn('1 streams with nothing open, 0 settled, 1 COVERED, 0 DO NOT TOUCH', result.out)
+
+    def test_a_quiet_stream_whose_published_commits_are_nowhere_in_the_listing(self):
+        self.measured_case()
+        self.quiet_stream()
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        self.assert_unusable(self.node.run(), '%s (stream %s: this node saw the commits 1 to 9 of its database in '
+                             'the bucket, the listing has files for 1 to 0 only): it is older, of another bucket, '
+                             'or files were removed; no verdict' % (NOT_SEEN, stem_of(2, object_id=self.OTHER)))
+
+    def test_a_quiet_stream_of_a_term_that_the_listing_does_not_know(self):
+        self.measured_case()
+        self.quiet_stream(term=7)
+        self.other_bucket(cut(1, 1, 0), log(1, 1, 9, 7))
+        self.node.terms(1, 2, 3, shard=self.OTHER_SHARD)
+        self.assert_unusable(self.node.run(), '%s (stream %s: the term record of term 7 of shard %d is not listed)'
+                             % (NOT_SEEN, stem_of(7, object_id=self.OTHER), self.OTHER_SHARD))
+
+    def test_a_quiet_stream_that_the_listing_shows_lets_the_run_go_on(self):
+        self.measured_case()
+        self.quiet_stream()
+        self.other_bucket(cut(1, 1, 0), log(0, 1, 5, 1), log(0, 6, 9, 2))
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        self.assert_goes_on(self.node.run())
+
+    def test_files_that_end_before_what_the_stream_saw(self):
+        self.measured_case()
+        self.quiet_stream()
+        self.other_bucket(cut(1, 1, 0), log(0, 1, 5, 1), log(0, 7, 9, 2))
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        self.assert_unusable(self.node.run(), 'the listing has files for 1 to 5 only')
+
+    def test_a_snapshot_that_replaced_the_files_shows_them(self):
+        self.measured_case()
+        self.quiet_stream()
+        self.other_bucket(cut(1, 1, 0), snapshot(30, 5), cut(20, 5, 1))
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        self.assert_goes_on(self.node.run())
+
+    def test_any_listed_file_shows_them_also_one_behind_a_late_cut_outside_the_chain(self):
+        # A reader ignores the late cut of term 3; the stricter count for COVERED would not.
+        self.measured_case()
+        self.quiet_stream(published=4)
+        self.other_bucket(cut(1, 2, 0), cut(3, 3, 2), cut(5, 4, 2), log(0, 1, 4, 2))
+        self.node.terms(2, 3, 4, shard=self.OTHER_SHARD)
+        self.assert_goes_on(self.node.run())
+
+    def test_commits_that_a_later_cut_cut_off_may_be_gone_but_not_those_before_it(self):
+        self.measured_case()
+        self.quiet_stream(published=4)
+        self.other_bucket(cut(1, 2, 0), log(0, 1, 2, 2), cut(3, 3, 2))
+        self.node.terms(2, 3, shard=self.OTHER_SHARD)
+        self.assert_goes_on(self.node.run())
+        self.node.keys.remove('some/prefix/do/%s/objects/%s/00000000/%s' % (NAMESPACE, self.OTHER, log(0, 1, 2, 2)))
+        self.assert_unusable(self.node.run(), 'this node saw the commits 1 to 2 of its database')
+
+    def test_a_database_with_a_deletion_mark_is_no_witness(self):
+        self.measured_case()
+        self.quiet_stream(database=3)
+        self.node.keys.append('some/prefix/do/%s/objects/%s/facets/00000003.deleted' % (NAMESPACE, self.OTHER))
+        self.assert_goes_on(self.node.run())
+
+    def test_a_stream_that_the_node_settled_because_the_namespace_is_gone_is_no_witness(self):
+        self.measured_case()
+        self.node.stream(2, (1, 9, 9, 9, 2), (), object_id=self.OTHER)
+        result = self.node.run()
+        self.assert_covered(result)
+        self.assertIn('0 streams with nothing open, 1 settled, 1 COVERED, 0 DO NOT TOUCH', result.out)
+
+    def test_a_superseded_stream_is_a_witness_of_what_it_saw_published(self):
+        self.measured_case()
+        self.node.stream(2, (1, 9, 8, 9, 4), (), object_id=self.OTHER)
+        self.other_bucket(cut(1, 1, 0), log(0, 1, 7, 2))
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        self.assert_unusable(self.node.run(), 'this node saw the commits 1 to 8 of its database in the bucket, the '
+                             'listing has files for 1 to 7 only')
+
+    def test_a_namespace_that_the_listing_does_not_have_is_no_witness(self):
+        self.measured_case()
+        self.quiet_stream(namespace='e' * 64)
+        self.assert_goes_on(self.node.run())
+
+    def test_a_listing_with_no_namespace_of_this_node_is_refused(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3), namespace='e' * 64)
+        self.node.terms(2, 3, namespace='e' * 64)
+        self.assert_unusable(self.node.run(), NOT_SEEN + ' (it has no key of any namespace that this node has '
+                             'streams of)')
+
+    def test_the_listing_that_fails_is_named(self):
+        self.measured_case()
+        without = self.node.listing_text()
+        self.quiet_stream()
+        self.other_bucket(cut(1, 1, 0), log(0, 1, 9, 2))
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        complete = self.node.listing_text()
+        self.assert_unusable(self.node.run(listing=complete, second=without), 'listing-2.txt: ' + NOT_SEEN)
+        self.assert_unusable(self.node.run(listing=without, second=complete), 'listing-1.txt: ' + NOT_SEEN)
+
+
+class NamesThatAreNoText(Case):
+    """A name with a byte that is no UTF-8 is printed with an escape, never with a traceback."""
+
+    UTF8 = dict(os.environ, LC_ALL='en_US.UTF-8', LANG='en_US.UTF-8')
+
+    def run_bytes(self, *options):
+        """Two streams; the listing has a key with the byte e9 in the second one's database."""
+        other = 'c' * 64
+        self.measured_case()
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), object_id=other)
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3), object_id=other)
+        self.node.terms(1, 2, 3, shard=int(other[:16], 16) % 1024)
+        line = b'2026-12-23 05:53:31        464 some/prefix/do/%s/objects/%s/00000000/caf\xe9.txt\n' % (
+            NAMESPACE.encode(), other.encode())
+        lines = self.node.object_lines().encode() + line
+        sizes = [int(each.split()[2]) for each in lines.splitlines()]
+        text = lines + b'\nTotal Objects: %d\n   Total Size: %d\n' % (len(sizes), sum(sizes))
+        for path in self.node.listing_paths():
+            with open(path, 'wb') as file:
+                file.write(text)
+        command = [sys.executable, '-I', SCRIPT, *options, self.node.data, *self.node.listing_paths()]
+        return subprocess.run(command, capture_output=True, env=self.UTF8)
+
+    def test_a_key_with_such_a_byte_in_the_report(self):
+        process = self.run_bytes()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(process.stderr, b'')
+        self.assertIn(b'unknown files in the bucket (caf\\udce9.txt): ' + ASK.encode(), process.stdout)
+        self.assertIn(b'1 COVERED, 1 DO NOT TOUCH', process.stdout)
+
+    def test_a_key_with_such_a_byte_with_files(self):
+        process = self.run_bytes('--files')
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(len(process.stdout.splitlines()), 5)
+        self.assertNotIn(b'Traceback', process.stderr)
+
+    def test_a_file_name_with_such_a_byte_in_owner_records(self):
+        self.measured_case()
+        name = os.fsencode(self.node.records) + b'/caf\xe9.recovery'
+        try:
+            open(name, 'wb').close()
+        except OSError:
+            self.skipTest('this file system takes no file name that is not UTF-8')
+        process = subprocess.run([sys.executable, '-I', SCRIPT, self.node.data, *self.node.listing_paths()],
+                                 capture_output=True, env=self.UTF8)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertIn(b'name not understood', process.stdout)
+        self.assertNotIn(b'Traceback', process.stderr)
+
+
+class AnErrorOfTheScript(Case):
+    """Whatever goes wrong inside the script ends as status 2 and one line, with no verdict."""
+
+    def test_an_unexpected_error_prints_no_verdict_and_ends_with_status_2(self):
+        self.measured_case()
+        self.assert_covered(self.node.run())
+        module = load_script()
+        arguments = [self.node.data, *self.node.listing_paths()]
+        with unittest.mock.patch.object(module, 'judge', side_effect=RuntimeError('made up')):
+            status, out, err = run_in_process(module, arguments)
+        self.assertEqual((status, out), (2, ''))
+        self.assertEqual(err, 'internal error: RuntimeError: made up; no verdict of this run may be used\n')
+
+    def test_an_error_while_the_result_is_printed_ends_with_status_2(self):
+        self.measured_case()
+        self.node.run()
+        module = load_script()
+        with unittest.mock.patch.object(module, 'write_lines', side_effect=BrokenPipeError('made up')):
+            status, out, err = run_in_process(module, [self.node.data, *self.node.listing_paths()])
+        self.assertEqual((status, out), (2, ''))
+        self.assertIn('internal error: BrokenPipeError', err)
+
+    def test_the_same_run_without_the_error(self):
+        self.measured_case()
+        self.node.run()
+        status, out, err = run_in_process(load_script(), [self.node.data, *self.node.listing_paths()])
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('1 COVERED, 0 DO NOT TOUCH', out)
+
+
+class TermRecordsThatAreKept(Case):
+    def test_only_the_term_records_of_shards_that_a_stream_or_holder_names_are_kept(self):
+        self.measured_case()
+        self.node.holder(1, state=b'0', shard=7)
+        self.node.terms(1, shard=7)
+        for shard in range(100, 140):
+            self.node.terms(1, 2, 3, shard=shard, namespace='f' * 64)
+        self.assert_covered(self.node.run())
+        module = load_script()
+        wanted = module.Wanted({module.Database(NAMESPACE, OBJECT, 0)}, {(NAMESPACE, SHARD), (NAMESPACE, 7)})
+        listing = module.read_listing(self.node.listing_paths()[0], wanted)
+        self.assertEqual(listing.term_record_count, 124)
+        self.assertEqual({key[1] for key in listing.term_records}, {SHARD, 7})
+        self.assertEqual(len(listing.term_records), 4)
 
 
 class TwoListings(Case):
@@ -1153,6 +1507,8 @@ class TwoListings(Case):
         # The second stream has nothing open: the bucket is not asked about its database.
         quiet = 'c' * 64
         self.node.stream(1, (1, 2, 2, 0, 0), (), object_id=quiet)
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 2, 1), object_id=quiet)
+        self.node.terms(1, shard=int(quiet[:16], 16) % 1024)
         result = self.changed(lambda: self.node.bucket(log(0, 3, 3, 1), object_id=quiet))
         self.assertEqual((result.status, result.err), (0, ''))
         self.assertIn('1 streams with nothing open, 0 settled, 1 COVERED, 0 DO NOT TOUCH', result.out)
@@ -1178,7 +1534,7 @@ class UnusableListings(Case):
 
     def test_a_listing_of_another_part_of_the_bucket(self):
         self.measured_stream()
-        listing = '2026-12-23 05:53:31        464 some/prefix/tenants/one\n'
+        listing = summarized('2026-12-23 05:53:31        464 some/prefix/tenants/one\n')
         self.assert_unusable(self.node.run(listing=listing), 'no database file in the listing')
 
     def test_a_listing_without_any_term_record(self):
@@ -1190,10 +1546,53 @@ class UnusableListings(Case):
         self.measured_case()
         self.assert_unusable(self.node.run(listing=self.node.listing_text()[:-1]), 'the listing is cut off')
 
-    def test_a_listing_cut_in_the_middle_of_its_last_line(self):
+    def test_a_listing_cut_in_the_middle_of_a_line(self):
         self.measured_case()
-        listing = self.node.listing_text() + '2026-12-23 05:5'
+        listing = self.node.object_lines()[:-30]
+        self.assert_unusable(self.node.run(listing=listing), 'the listing is cut off: line 8, its last')
+
+    def test_a_listing_without_the_summary_lines(self):
+        self.measured_case()
+        self.assert_unusable(self.node.run(listing=self.node.object_lines()), 'the listing does not end with '
+                             '"Total Objects: N" and "Total Size: M": take the listing with --summarize; it must '
+                             'end with its two summary lines')
+
+    def test_a_listing_that_stops_after_the_first_summary_line(self):
+        self.measured_case()
+        listing = self.node.listing_text().rsplit('\n', 2)[0] + '\n'
+        self.assertTrue(listing.endswith('Total Objects: 8\n'))
+        self.assert_unusable(self.node.run(listing=listing), 'take the listing with --summarize')
+
+    def test_a_whole_line_missing_from_the_middle_shows_in_the_number_of_objects(self):
+        self.measured_case()
+        lines = self.node.listing_text().splitlines(True)
+        del lines[1]
+        self.assert_unusable(self.node.run(listing=''.join(lines)), 'the listing has 7 lines of objects, but its '
+                             'summary says 8: lines are missing')
+
+    def test_a_line_exchanged_for_another_shows_in_the_sum_of_the_sizes(self):
+        self.measured_case()
+        listing = self.node.listing_text().replace('        464 some/prefix/do', '        465 some/prefix/do', 1)
+        self.assert_unusable(self.node.run(listing=listing), 'the sizes in the listing add up to 3713, but its '
+                             'summary says 3712')
+
+    def test_lines_of_objects_after_the_summary(self):
+        self.measured_case()
+        listing = self.node.listing_text() + self.node.object_lines()
         self.assert_unusable(self.node.run(listing=listing), 'is not a line of "aws s3 ls --recursive"')
+
+    def test_the_summary_is_read_with_or_without_spaces_and_the_empty_line(self):
+        self.measured_case()
+        lines = self.node.object_lines()
+        for summary in ('Total Objects: 8\nTotal Size: 3712\n', '\n   Total Objects: 8\n      Total Size: 3712\n',
+                        '\nTotal Objects: 8\n   Total Size: 3712\n\n'):
+            self.assert_covered(self.node.run(listing=lines + summary))
+
+    def test_a_listing_with_the_line_ends_of_windows(self):
+        self.measured_case()
+        listing = self.node.listing_text().replace('\n', '\r\n')
+        self.assert_unusable(self.node.run(listing=listing), 'line 1 of the listing ends with a carriage return: '
+                             'the listing has the line ends of Windows')
 
     def test_a_line_that_is_not_a_listing_line(self):
         self.measured_case()
@@ -1249,8 +1648,8 @@ class ReadOnly(unittest.TestCase):
     """The script must only read: no write, no network, no other program."""
 
     ALLOWED_MODULES = {'argparse', 'bisect', 'collections', 'os', 're', 'shlex', 'stat', 'struct', 'sys'}
-    ALLOWED_OS_CALLS = {'os.listdir', 'os.lstat', 'os.path.join', 'os.path.isdir', 'os.path.realpath',
-                        'os.path.commonpath'}
+    ALLOWED_OS_CALLS = {'os.listdir', 'os.lstat', 'os.stat', 'os.path.join', 'os.path.isdir', 'os.path.realpath',
+                        'os.path.abspath', 'os.path.dirname', 'os.path.samefile'}
 
     def setUp(self):
         with open(SCRIPT) as file:
