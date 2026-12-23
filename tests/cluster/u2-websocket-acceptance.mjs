@@ -154,8 +154,8 @@ function rollingConditions(samples, stopping, candidates, heldBefore = null) {
       samples.every(sample => JSON.stringify(sample.members) === JSON.stringify(expected)),
     otherNodesUp: samples.filter(sample => sample.node !== stopping).every(sample => sample.observedUptimeMs >= 60000),
     shortfallsEmpty: samples.every(sample => sample.shortfalls.length === 0),
-    // U2 uses one or two fixed shards; require the full preceding total, not a rounded tolerance.
-    heldRecovered: heldBefore === null || samples.reduce((total, sample) => total + sample.held, 0) >= heldBefore,
+    // U2 uses one or two fixed shards, so their total must recover exactly.
+    heldRecovered: heldBefore === null || samples.reduce((total, sample) => total + sample.held, 0) === heldBefore,
   };
 }
 
@@ -202,6 +202,7 @@ if (values['self-check']) {
   assert.equal(rollingConditions([samples[0], { ...samples[1], shortfalls: [gap] }, samples[2]], 'node-1', candidates).shortfallsEmpty, false);
   assert.equal(rollingConditions(samples, 'node-1', candidates, 3).heldRecovered, true);
   assert.equal(rollingConditions([samples[0], { ...samples[1], held: 0 }, samples[2]], 'node-1', candidates, 3).heldRecovered, false);
+  assert.equal(rollingConditions([samples[0], { ...samples[1], held: 2 }, samples[2]], 'node-1', candidates, 3).heldRecovered, false);
   assert.equal(countPartnerOriginalLines(`ordinary line\n${partnerOriginalMarker}\n${partnerOriginalMarker}`), 2);
   assert.equal(countPartnerOriginalLines('unverified partner layout\ntoo many outstanding partner finishes'), 0);
   assert.equal(storeRequestCounter(`${storeCounterMetric}{type="Get",code="200"} 23\n${storeCounterMetric}{type="Put",code="200"} 12`), 35);
@@ -213,7 +214,7 @@ if (values['self-check']) {
     { requests: 10, intervalMs: 5000, requestsPerSecond: 2 });
   assert.equal(populatedQuietRate([{ monotonicMs: 1000, counter: 10 }, { monotonicMs: 4000, counter: null },
     { monotonicMs: 7000, counter: 20 }], 1000), null);
-  console.log('U2 acknowledgement/readback, publication, restart-state, log-count and store-counter self-check: all 37 cases passed');
+  console.log('U2 acknowledgement/readback, publication, restart-state, log-count and store-counter self-check: all 38 cases passed');
   process.exit(0);
 }
 
@@ -1128,7 +1129,7 @@ async function upgradeScenario(cluster, tenant, ledgers) {
 const runScenario = { kill: killScenario, history: historyScenario, upgrade: upgradeScenario };
 await record('start', { target, old, scenarios, smoke: values.smoke, rounds, logToolSource,
   rollingGate: { maintainerMessage: 409, otherNodesContinuousMs: 60000,
-    allRunningShortfallsEmpty: true, restoreAtLeastPreStopHeldTotal: true } });
+    allRunningShortfallsEmpty: true, restoreExactPreStopHeldTotal: true } });
 for (const name of scenarios) {
   const initial = name === 'upgrade' ? old : target;
   const cluster = new LocalCluster(await mkdtemp(join(root, `${name}-cluster-`)), initial, name);
