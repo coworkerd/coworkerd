@@ -358,7 +358,10 @@ The following rules describe the default policy.
   the snapshot already covers. Keep each input until sections 5 and 10
   permit deletion.
 - For the small-log thresholds, count only the logs of that kind
-  selected under section 3. A skipped small log contributes neither a file
+  selected under section 3. The count for a snapshot is the exception
+  while a database has no snapshot: it then includes the selected merged
+  logs (see "The snapshot rule bounds each owner's upload" below).
+  A skipped small log contributes neither a file
   nor bytes, even if it has never been merged. Count each selected file
   once at its full encoded size, even when replay uses only its suffix.
   For example, if replay selects [1,2] and 62 single-commit logs from
@@ -415,8 +418,9 @@ The following rules describe the default policy.
   merged with each other only when replay selects at least 64 of them
   (16 on the early turn after open) or at least 32 MiB of them. That
   merge starts at the oldest log selected after the snapshot and takes
-  the small logs that follow as well. There is no guarantee that a cold
-  read will need only one or two files.
+  the small logs that follow as well. A database of 4 MiB or more that
+  has no snapshot does not merge its merged logs with each other. There
+  is no guarantee that a cold read will need only one or two files.
   Count the files used for replay under section 3. For example, after a
   snapshot through 10 and a merged log [11,14], one commit and five idle
   minutes turn the small log [15,15] into the merged log [15,15], all in
