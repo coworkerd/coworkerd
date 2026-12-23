@@ -150,8 +150,7 @@ public:
     if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut->term) {
       KJ_REQUIRE(plan.cutChain.front() == *cut, "wrong opening cut");
     } else {
-      KJ_REQUIRE(plan.snapshot.has_value() && plan.snapshot->term >= cut->term &&
-          plan.snapshot->term <= term && plan.snapshot->end >= cut->start &&
+      KJ_REQUIRE(plan.snapshot.has_value() && snapshotCoversCut(*plan.snapshot, *cut, term) &&
           plan.snapshot->end <= through, "missing answered cut");
     }
     ends = inherited;

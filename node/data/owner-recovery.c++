@@ -116,8 +116,8 @@ void RecoveryJournal::reopen(const state::NamespaceRegistration& registration,
   if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut.term) {
     KJ_REQUIRE(plan.cutChain.front() == cut, "another opening cut");
   } else {
-    KJ_REQUIRE(plan.snapshot.has_value() && plan.snapshot->term >= cut.term &&
-        plan.snapshot->end >= cut.start, "missing answered cut");
+    KJ_REQUIRE(plan.snapshot.has_value() && snapshotCoversCut(*plan.snapshot, cut, term),
+        "missing answered cut");
   }
   auto current = [&](const File& file) { return file.term <= term; };
   KJ_REQUIRE((!plan.snapshot || current(*plan.snapshot)) &&
