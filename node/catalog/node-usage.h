@@ -64,6 +64,7 @@ public:
   }
 
 private:
+  friend Fence;
   Objects& objects;
   Fence& fence;
   const std::string node, start;

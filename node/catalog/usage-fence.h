@@ -2,6 +2,8 @@
 
 #include "node-usage.h"
 
+#include <kj/timer.h>
+
 #include <filesystem>
 #include <functional>
 
@@ -84,6 +86,55 @@ public:
 
   kj::Promise<std::unique_ptr<Ledger>> open(uint64_t nowMs, uint32_t retentionHours) {
     return Ledger::open(*this, *this, journal.node, nowMs, retentionHours);
+  }
+
+  // The daemon can start collecting charges before it may seed a row.
+  // No bucket access through the ledger until recover() restores the fence.
+  kj::Promise<std::unique_ptr<Ledger>> openForService(uint64_t nowMs, uint32_t retentionHours,
+      kj::Timer& clock) {
+    timer = &clock;
+    if (!journal.pending()) co_return co_await open(nowMs, retentionHours);
+    requireStorage(!std::exchange(started, true) && owned(), "cannot acquire usage directory");
+    pause();
+    co_return std::unique_ptr<Ledger>(new Ledger(*this, *this, journal.node, {}, nowMs, retentionHours));
+  }
+
+  bool recovering() const { return resumeAt.has_value(); }
+
+  kj::Promise<void> recover() {
+    requireStorage(recovering() && !busy && owned(), "cannot recover usage writer");
+    busy = true;
+    KJ_DEFER(busy = false);
+    if (*resumeAt > timer->now()) co_await timer->atTime(*resumeAt);
+    requireStorage(owned(), "lost usage writer while waiting");
+    auto intent = *journal.pending();
+    auto parsed = state::parseKey(intent.key);
+    requireStorage(parsed && state::key(*parsed) == intent.key, "invalid usage key");
+    state::UsageRetention retention(objects);
+    auto bound = co_await retention.read(journal.node);
+    requireStorage(owned() && bound >= confirmed, "lost usage retention bound");
+    if (auto row = std::get_if<state::UsageRowKey>(&*parsed)) {
+      co_await recoverRow(intent, *row, bound);
+    } else {
+      auto marker = std::get_if<state::UsageRetentionKey>(&*parsed);
+      requireStorage(marker && marker->nodeId == journal.node, "foreign usage marker");
+      auto reply = co_await objects.get(intent.key);
+      requireStorage((reply.status == 200 && reply.bytes == state::formatOnlyBody(bucket().format)) ||
+          (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey"), "cannot verify usage marker");
+      if (!intent.deleting && marker->firstHour > bound) {
+        requireStorage(owned(), "lost usage writer before seal");
+        co_await bounded(objects.createOnce(intent.key, state::formatOnlyBody(bucket().format)));
+        bound = co_await retention.read(journal.node);
+      }
+      requireStorage(intent.deleting ? bound > marker->firstHour : bound >= marker->firstHour,
+          "unconfirmed usage marker");
+    }
+    settle();
+    confirmed = bound;
+    cutoff = std::max(cutoff, bound);
+    resumeAt.reset();
+    ready = true;
+    KJ_LOG(WARNING, "usage mutation settled", intent.key.c_str());
   }
 
   const state::Bucket& bucket() const { return journal.bucket; }
@@ -173,7 +224,7 @@ public:
     }
     begin(true, name, verified);
     KJ_DEFER(finish());
-    auto reply = co_await objects.remove(std::move(name));
+    auto reply = co_await bounded(objects.remove(std::move(name)));
     requireStorage(((reply.status == 200 || reply.status == 204) && reply.bytes.empty()) ||
         (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey"), "unsettled usage delete");
     settle();
@@ -185,6 +236,16 @@ private:
   usage::Journal journal;
   UsageAuthority<Objects> authority;
   bool started = false, ready = false, busy = false, sealing = false;
+  kj::Timer* timer = nullptr;
+  // Bound the whole attempt, including transport retries. Even a lost
+  // answer leaves time for the quiet period and read-back within two minutes.
+  template <typename T>
+  kj::Promise<T> bounded(kj::Promise<T> attempt) {
+    if (!timer) return attempt;
+    return timer->timeoutAfter(35 * kj::SECONDS, kj::mv(attempt));
+  }
+  std::optional<kj::TimePoint> resumeAt;
+  std::optional<std::string> livePut;
   mutable bool stopped = false;
   // Admission stops before draining. Deletion waits for confirmation.
   std::string cutoff, confirmed;
@@ -219,12 +280,40 @@ private:
     return !stopped;
   }
 
+  kj::Promise<void> recoverRow(const UsageIntent& intent, state::UsageRowKey row, const std::string& bound) {
+    requireStorage(row.nodeId == journal.node, "foreign usage row");
+    auto found = co_await state::readUsageRow(objects, row);
+    if (row.hour < bound) co_return;
+    if (intent.deleting) {
+      // A delayed delete can only remove a superseded or expired row.
+      requireStorage(row.revision < state::MAX_COUNTER, "invalid usage predecessor");
+      ++row.revision;
+      requireStorage((co_await state::readUsageRow(objects, row)).has_value(), "missing usage successor");
+    } else if (!found) {
+      // A timeout and GET cannot exclude a late PUT. Compete for the
+      // same create-only slot before clearing the intent. Use the exact
+      // live bytes, or the last confirmed absolute counts after a crash.
+      UsageCounts base{};
+      if (!livePut && row.revision > 1) {
+        auto prior = row;
+        --prior.revision;
+        auto previous = co_await state::readUsageRow(objects, prior);
+        requireStorage(previous.has_value(), "missing usage predecessor");
+        base = *previous;
+      }
+      requireStorage(owned(), "lost usage writer before settlement");
+      co_await bounded(objects.createOnce(intent.key, livePut ? *livePut : state::encodeUsageRecord(row, base)));
+      requireStorage((co_await state::readUsageRow(objects, row)).has_value(), "unconfirmed usage seed");
+    }
+  }
+
   kj::Promise<CreateResult> create(std::string name, std::string bytes) {
     begin(false, name);
     KJ_DEFER(finish());
+    if (timer) livePut = bytes;
     CreateResult reply;
     try {
-      reply = co_await objects.createOnce(std::move(name), std::move(bytes));
+      reply = co_await bounded(objects.createOnce(std::move(name), std::move(bytes)));
     } catch (const kj::Exception& error) {
       // Only the single-attempt client's definitive failure proves the
       // PUT cannot land. Cancellation never passes this typed check.
@@ -255,12 +344,21 @@ private:
   void settle() {
     requireStorage(owned(), "lost usage writer during mutation");
     journal.settle();
+    livePut.reset();
     requireStorage(owned(), "lost usage writer after settlement");
   }
+  void pause() {
+    ready = false;
+    auto& intent = *journal.pending();
+    resumeAt = timer->now() + 75 * kj::SECONDS;
+    const char* method = intent.deleting ? "DELETE" : "PUT";
+    KJ_LOG(WARNING, "usage mutation pending", method, intent.key.c_str());
+  }
   void finish() {
-    // Never clear the disk intent on cancellation, an uncertain send,
-    // ambiguous reply or a failed local sync. An identical GET is no help.
-    if (journal.pending()) stopped = true;
+    if (journal.pending()) {
+      if (timer && !stopped) pause();
+      else stopped = true;
+    }
     busy = false;
     if (drained.get() != nullptr) drained->fulfill();
   }

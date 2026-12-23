@@ -982,8 +982,8 @@ public:
           object->dataEpoch == root.dataEpoch && object->shardEpoch == root.shardEpoch;
     });
   }
-  uint32_t goAwayObject(const DurableTarget& target) {
-    return goAwayWhere("definition-changed", [&](const Relay& relay) {
+  uint32_t goAwayObject(const auto& target, const std::string& cause = "definition-changed") {
+    return goAwayWhere(cause, [&](const Relay& relay) {
       const auto* object = relay.durableIdentity();
       return object && object->namespaceId == target.namespaceId &&
           object->objectId == target.objectId && object->dataEpoch == target.dataEpoch &&
@@ -15883,14 +15883,14 @@ int run(Launch launch) {
       }));
       membership->installEpochAdmission(admission->membership);
 
-      // This format has no legacy hourly totals. The journal still has to
-      // exclude every unsettled mutation before opening the row writer.
+      // A pending mutation delays only publication. Sampling starts with the node.
       usageFence.emplace(*objects, stackDirectory, bucket, local.memberId, owns, true);
-      auto open = usageFence->open(wallMs(), serverConfig.usage.retentionHours)
+      auto open = usageFence->openForService(wallMs(), serverConfig.usage.retentionHours, timer)
           .then([&writer](std::unique_ptr<WriterFence::Ledger> ready) { writer = std::move(ready); });
       open.exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
       if (shuttingDown) return 0;
-      usage.emplace(*writer, serverConfig.usage, std::move(sources), timer, wallMs);
+      usage.emplace(*writer, serverConfig.usage, std::move(sources), timer, wallMs,
+          catalog::UsageDriver::Recovery{[&] { return usageFence->recovering(); }, [&] { return usageFence->recover(); }});
     } else {
       usage.emplace(serverConfig.membership, serverConfig.usage, std::move(sources), timer, wallMs);
     }
@@ -16012,6 +16012,7 @@ int run(Launch launch) {
       .retireSockets = [&server](const auto& root, const auto& process, uint64_t generation) {
         server.webSockets().retireSockets(root, process, generation);
       },
+      .resetHome = [&server](const auto& root) { server.webSockets().goAwayObject(root, "actor-reset"); },
       .rootChanged = [&rootGuard]() { if (rootGuard) rootGuard->fence(); }});
   runtime.setDurableChannel(kj::mv(durableChannel), server.placementConfig().durableLog);
   shards.onShardGone([&server, &logPort, &alarmSchedule](const std::string& namespaceId, uint32_t shard,
