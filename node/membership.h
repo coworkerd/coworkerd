@@ -189,6 +189,7 @@ struct MemberTable {
   // A retained table can still route requests after a failed LIST, but
   // cannot establish compatibility for automatic merges and snapshots.
   double compactionListMs = -1;
+  std::string unreadableMembers;  // Live IDs skipped in the last published scan.
 };
 
 // All access takes place on the Server's KJ event loop. Request handling only

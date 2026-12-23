@@ -2142,6 +2142,18 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(lines.size() == 3 && lines.back().contains("compaction-resumed"));
     lines.clear();
 
+    table.compactionListMs = -1;
+    table.unreadableMembers = "bad-record";
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && log.json("{}").contains("unreadable records for bad-record"));
+    advance(60000);
+    KJ_REQUIRE(lines.size() == 1 && lines.back().contains("bad-record"));
+    table.unreadableMembers.clear();
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 2 && lines.back().contains("compaction-resumed"));
+    lines.clear();
+
     // A known older owner interrupts the grace period, even if the
     // table itself is stale. The original one-minute timer is cancelled.
     table.compactionListMs = -1;
@@ -2161,15 +2173,64 @@ struct DurableLogChannelTest {
     advance(1);
     KJ_REQUIRE(lines.size() == 2);
 
+    // Refresh the last sighting. A clean restart leaves a one-listing
+    // gap, then the same old version returns with another epoch.
+    log.setMembers(table);
     table.members.at("old").peerCapabilities = PEER_KEEPS_COVERED_FILES;
+    table.members.at("old").state = "active";
     table.recoveryMembers["older"] = table.members.at("older");
     table.members.erase("older");
+    advance(10000);
     log.setMembers(table);
-    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 3 && lines.back().contains("compaction-resumed") &&
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 2 &&
+        log.json("{}").contains("wait until ") && log.json("{}").contains("an older owner left"));
+    advance(10000);
+    table.members["older"] = table.recoveryMembers.at("older");
+    table.members.at("older").epoch = "2";
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 2 && log.json("{}").contains("older (older version)"));
+
+    // It leaves for good. Neither the previous deadline nor a new local
+    // registration can open the gate early. The recovery address stays.
+    table.members.erase("older");
+    log.setMembers(table);
+    advance(580000);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 3 && lines.back().contains("an older owner left"));
+    log.setNodeEpoch(8).wait(io.waitScope);
+    KJ_REQUIRE(!log.compactionAllowed() && log.json("{}").contains("a current member list"));
+    table.members.at("node").epoch = "8";
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    advance(19999);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 3);
+    advance(1);
+    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 4 && lines.back().contains("compaction-resumed") &&
         log.json("{}").contains("\"compactionWait\":\"\""));
+
+    // A permanent departure can also expire exactly at the reminder.
     table.members["older"] = table.recoveryMembers.at("older");
     log.setMembers(table);
-    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 4 && lines.back().contains("older"));
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 5 && lines.back().contains("older"));
+    table.members.erase("older");
+    log.setMembers(table);
+    advance(599999);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 5);
+    advance(1);
+    KJ_REQUIRE(lines.size() == 6 && lines.back().contains("compaction-resumed") && log.compactionAllowed());
+
+    // A registration alone is insufficient, even after the hold expired.
+    log.setNodeEpoch(9).wait(io.waitScope);
+    KJ_REQUIRE(!log.compactionAllowed());
+    table.members.at("node").epoch = "9";
+    table.compactionListMs = -1;
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed());
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 6);
+    table.members["older"] = table.recoveryMembers.at("older");
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 7 && lines.back().contains("older"));
     log.stop().wait(io.waitScope);
     lines.clear();
     advance(600000);
