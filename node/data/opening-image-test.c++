@@ -1,3 +1,5 @@
+#include "partner-log.h"
+#include "open-image.h"
 #include "opening-image.h"
 #include "ox-local.h"
 
@@ -537,11 +539,104 @@ void testReturn(kj::AsyncIoContext& io, std::string_view check) {
   auto next = CachedPosition{t.bucket, *t.epoch, term}.run(*stack, db, CachedPosition::boot(), [] {});
   KJ_REQUIRE(next.has_value() && next->position == result && next->endpoint->key.file.end == 2);
 }
+void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
+  Test t(io, true);
+  auto& s = t.source;
+  auto& object = s.files[key(FileKey{db, {kind, 1, 2, term}})];
+  auto format = ltx::codec().outputFormat();
+  ltx::codec().write({format.version, format.flags, 4096, 100, 1, 2, 0, 1000}, s.post,
+      [&](const ltx::Page& page) {
+    for (uint32_t n = 1; n <= 100; ++n)
+      page(n, std::string_view(s.expected).substr((n - 1) * 4096, 4096));
+  }, [&](auto bytes) { object.bytes += bytes; });
+  ObjectStore store(t.config, io.provider->getNetwork(), io.provider->getTimer());
+  auto run = [&](uint64_t before = 1, uint64_t held = 3, uint64_t boundary = 3) {
+    auto prefix = databasePrefix(db);
+    auto page = s.listPage(prefix, 1000, "").wait(io.waitScope);
+    std::vector<PartnerListedFile> files;
+    for (auto& item: page.objects)
+      files.push_back({item.key.substr(prefix.size()), item.etag, item.size});
+    auto fs = kj::newDiskFilesystem();
+    auto scratch = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(t.directory.c_str()),
+        kj::WriteMode::MODIFY);
+    if (boundary != 3) {
+      for (auto& item: files)
+        if (item.name == fileName({File::CUT, 3, 3, term, old}))
+          item.name = fileName({File::CUT, boundary, boundary, term, old});
+    }
+    return stagePartnerPrefix(db, old, before, files, store, *scratch->createTemporary(), io.waitScope, [] {}, held);
+  };
+  // The old uploader can include commit 3 even when this partner
+  // stopped at 2. Check both a selected endpoint at 3 and a hidden one.
+  {
+    auto original = s.files.extract(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    auto replacement = s.files.extract(key(FileKey{db, {kind, 1, 2, term}}));
+    const File batch{File::SMALL_LOG, 2, 3, old};
+    auto install = [&](File file) {
+      auto& bytes = s.files[key(FileKey{db, file})].bytes;
+      ltx::codec().write({format.version, format.flags, 4096, 100, file.start, file.end,
+          file.start == 2 ? s.firstSum : 0, 1000}, s.post, [&](const ltx::Page& page) {
+        for (uint32_t n = 1; n <= 100; ++n)
+          page(n, std::string_view(s.expected).substr((n - 1) * 4096, 4096));
+      }, [&](auto chunk) { bytes += chunk; });
+    };
+    install(batch);
+    for (uint64_t end: {3, 5}) {
+      File compacted{kind, 1, end, term};
+      install(compacted);
+      auto partial = run(1, 2, 4);
+      KJ_REQUIRE(partial.has_value() && partial->originals.size() == 1, "missed a partially held batch");
+      auto& checked = partial->originals.front();
+      KJ_REQUIRE(checked.file == batch && checked.preChecksum == s.firstSum &&
+          checked.agreesWithReplay && checked.replayEnd == (end == 3));
+      s.files.erase(key(FileKey{db, compacted}));
+    }
+    s.files.erase(key(FileKey{db, batch}));
+    s.files.insert(std::move(original));
+    s.files.insert(std::move(replacement));
+  }
+  auto result = run();
+  KJ_REQUIRE(result.has_value(), "lost partner evidence behind compaction");
+  if (kind == File::SNAPSHOT) {
+    KJ_REQUIRE(result->snapshot && result->supersededFrom == 1 && result->originals.size() == 1);
+    KJ_REQUIRE(result->originals.front().checksum == s.post && result->originals.front().agreesWithReplay);
+    auto& earlier = s.files.at(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    ++earlier.revision;
+    earlier.bytes.clear();
+    ltx::codec().write({format.version, format.flags, 4096, 100, 2, 2, s.firstSum, 1000}, s.firstSum,
+        [&](const ltx::Page& page) {
+      for (uint32_t n = 1; n <= 100; ++n)
+        page(n, std::string_view(s.firstImage).substr((n - 1) * 4096, 4096));
+    }, [&](auto bytes) { earlier.bytes += bytes; });
+    auto conflict = run();
+    KJ_REQUIRE(conflict.has_value() && conflict->snapshot && conflict->originals.size() == 1 &&
+        !conflict->originals.front().agreesWithReplay);
+    s.files.erase(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    auto pruned = run();
+    KJ_REQUIRE(pruned.has_value() && pruned->snapshot && pruned->originals.empty());
+  } else {
+    KJ_REQUIRE(result->supersededFrom == 3 && result->originals.size() == 1);
+    auto& published = result->originals.front();
+    KJ_REQUIRE(published.file.term == old && published.file.end == 2 &&
+        published.checksum == s.post && published.pageCount == 100 && published.pageSize == 4096);
+    auto original = s.files.extract(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    KJ_REQUIRE(!run().has_value(), "a later merge alone cannot prove the old record");
+    auto excluded = run(2);
+    KJ_REQUIRE(excluded.has_value() && excluded->supersededFrom == 3 && excluded->originals.empty());
+    s.files.insert(std::move(original));
+    s.files.erase(key(FileKey{db, {kind, 1, 2, term}}));
+    s.files.erase(key(FileKey{db, {File::SMALL_LOG, 1, 1, old}}));
+    KJ_REQUIRE(!run().has_value() && !run(2).has_value(), "a gap invalidates even the cut proof");
+  }
+}
+
 }  // namespace
 
 int main() {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  partnerHistory(io, File::MERGED_LOG);
+  partnerHistory(io, File::SNAPSHOT);
   published(io);
   {
     Test t(io);
