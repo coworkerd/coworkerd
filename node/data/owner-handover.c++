@@ -3,6 +3,7 @@
 #include "small-logs.h"
 
 #include <ranges>
+#include <set>
 
 namespace coworkerd::data {
 namespace {
@@ -174,11 +175,93 @@ private:
   }
 };
 
+// Prefer the inputs already replayed, then contiguous small logs.
+// Keep a larger file in reserve only for a hole. A lost trim reply
+// always needs the original name, even if a different file now wins.
+using ListedOwnerFile = std::pair<File, ListedObject>;
+std::vector<const ListedOwnerFile*> missingInputs(
+    const std::vector<ListedOwnerFile>& files, const std::vector<ReplayedFile>& replayed,
+    const ReadPlan& plan, const OwnerInventory::Retained& startup, uint64_t through) {
+  std::set<std::string> skip;
+  for (auto& excluded: plan.excluded) {
+    if (excluded.file.term == startup.evidence.term) skip.insert(fileName(excluded.file));
+  }
+  for (auto& [file, image]: replayed) skip.insert(fileName(file));
+  std::vector<const ListedOwnerFile*> candidates, needed;
+  for (auto& input: files) {
+    auto& file = input.first;
+    if (file.end <= through || skip.contains(fileName(file))) continue;
+    if (startup.pendingTrim && startup.pendingTrim->accepted.file == file) {
+      needed.push_back(&input);
+      through = file.end;
+    } else {
+      candidates.push_back(&input);
+    }
+  }
+  std::ranges::sort(candidates, {}, [](auto input) { return input->first.start; });
+  auto next = candidates.begin();
+  auto selected = replayed.begin();
+  const ListedOwnerFile* small = nullptr;
+  const ListedOwnerFile* large = nullptr;
+  for (;;) {
+    while (selected != replayed.end() && selected->first.start - 1 <= through) {
+      through = std::max(through, selected->first.end);
+      ++selected;
+    }
+    while (next != candidates.end() && (*next)->first.start - 1 <= through) {
+      auto input = *next++;
+      auto& best = input->first.kind == File::SMALL_LOG ? small : large;
+      if (!best || input->first.end > best->first.end ||
+          (input->first.end == best->first.end && input->second.size < best->second.size)) best = input;
+    }
+    auto input = small && small->first.end > through ? small : large;
+    if (!input || input->first.end <= through) return needed;
+    needed.push_back(input);
+    through = input->first.end;
+  }
+}
+
 }  // namespace
 
-kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, Term serving, const File& answered,
+void RetainedListing::add(const Database& db, const ObjectListingPage& page, bool first) {
+  if (first) {
+    count = 0;
+    for (auto& [term, stream]: streams) {
+      stream.files.clear();
+      stream.higherSnapshot.reset();
+    }
+  }
+  auto prefix = databasePrefix(db);
+  for (auto& item: page.objects) {
+    KJ_REQUIRE(item.key.starts_with(prefix), "foreign database key");
+    auto file = parseFileName(std::string_view(item.key).substr(prefix.size()));
+    if (!file || file->kind == File::CUT) continue;
+    // Even a snapshot that does not win replay draws a line. Store it
+    // once at the nearest lower pending term, then propagate downwards.
+    auto it = streams.lower_bound(file->term);
+    if (file->kind == File::SNAPSHOT && it != streams.begin()) {
+      auto& line = std::prev(it)->second.higherSnapshot;
+      if (!line || file->end < line->end) line = file;
+    }
+    if (it == streams.end() || it->first != file->term ||
+        file->end <= it->second.published || file->end > it->second.exposed) continue;
+    KJ_REQUIRE(count < MAX_PLANNING_RECORDS, "too many retained owner inputs");
+    it->second.files.emplace_back(*file, item);
+    ++count;
+  }
+  if (page.nextToken.empty()) {
+    std::optional<File> lowest;
+    for (auto& [term, stream]: std::views::reverse(streams)) {
+      auto& line = stream.higherSnapshot;
+      if (lowest && (!line || lowest->end < line->end)) line = lowest;
+      lowest = line;
+    }
+  }
+}
+
+kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, Term serving, const ShardOpenings& holder,
     const VerifiedHistory& history, std::span<const ReplayedFile> replay, NodeUploadBudget& budget,
-    SubmitOwnerFile local, std::function<bool()> live) {
+    SubmitOwnerFile local, std::function<bool()> live, const RetainedListing* listing) {
   auto& saved = startup.evidence;
   auto& plan = history.plan();
   auto& db = history.database();
@@ -190,15 +273,43 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   auto through = std::max(saved.published, startup.trimmed);
   KJ_REQUIRE(last >= saved.exposed && through <= last && through <= plan.through &&
       (through == saved.published || through <= saved.exposed), "invalid earlier owner prefix");
-  // Check the complete selection before the first durable trim. An
-  // inconsistent later endpoint must leave even the first charge intact.
-  auto verified = through;
+  // Check the complete selection before the first durable trim. Reuse
+  // verified inputs and never credit a late file fenced out by the planner.
+  std::vector<ReplayedFile> originals;
   const size_t snapshots = plan.snapshot.has_value();
   for (size_t i = 0; i < replay.size(); ++i) {
-    auto& [file, image] = replay[i];
+    auto& file = replay[i].first;
     const auto& selected = i < snapshots ? *plan.snapshot : plan.logs.at(i - snapshots);
     KJ_REQUIRE(file == selected, "different replay selection");
     if (file.term != saved.term || file.end <= through) continue;
+    originals.push_back(replay[i]);
+  }
+  if (listing) {
+    auto& files = listing->streams.at(saved.term).files;
+    for (auto input: missingInputs(files, originals, plan, startup, through)) {
+      auto& [file, item] = *input;
+      KJ_REQUIRE(live() && file.term == saved.term && file.kind != File::CUT &&
+          file.end <= plan.through && key(FileKey{db, file}) == item.key, "different retained input");
+      auto result = co_await listing->read({db, file}, item);
+      KJ_REQUIRE(live() && result && result->header.first == file.start &&
+          result->header.last == file.end, "wrong retained LTX header");
+      // For an overlap starting before the retained suffix, rely on
+      // the create-only old-term name, verified file checksum and equal
+      // end image. Inside the suffix we also know the predecessor.
+      if (file.start > saved.published) {
+        auto offset = file.start - saved.published - 1;
+        auto before = offset ? startup.images.at(offset - 1).checksum : startup.firstPreChecksum;
+        KJ_REQUIRE(result->header.preChecksum == before, "different earlier owner predecessor");
+      }
+      originals.push_back({file, {result->header.pageSize, result->header.pageCount,
+          result->trailer.postChecksum}});
+    }
+  }
+  std::ranges::sort(originals, {}, [](const ReplayedFile& item) {
+    return std::pair(item.first.end, item.first.start);
+  });
+  auto verified = through;
+  for (auto& [file, image]: originals) {
     KJ_REQUIRE(file.start && file.start - 1 <= verified && file.end <= saved.exposed &&
         image == startup.images.at(file.end - saved.published - 1), "different earlier owner image");
     verified = file.end;
@@ -207,7 +318,8 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   if (verified < last) {
     auto prefix = saved;
     prefix.published = verified;
-    excluded = SelectedOwnerCut::verify(history, serving, answered, std::move(prefix), last);
+    excluded = SelectedOwnerCut::verify(history, serving, holder, std::move(prefix), last,
+        listing ? listing->streams.at(saved.term).higherSnapshot : std::nullopt);
   } else {
     KJ_REQUIRE(verified == saved.exposed && plan.through >= saved.exposed, "missing earlier owner coverage");
   }
@@ -215,7 +327,7 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   if (startup.pendingTrim) {
     const auto& pending = startup.pendingTrim->accepted.file;
     KJ_REQUIRE(pending.end > through && pending.end <= verified &&
-        std::ranges::any_of(replay, [&](auto& item) { return item.first == pending; }),
+        std::ranges::any_of(originals, [&](auto& item) { return item.first == pending; }),
         "different interrupted owner trim");
   }
   auto trim = [&](OwnerCoverage proof) -> kj::Promise<void> {
@@ -237,7 +349,7 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   // The first attempt may have persisted the journal but lost the
   // directory sync. Repeat exactly its trim before advancing.
   if (startup.pendingTrim) co_await trim(*startup.pendingTrim);
-  for (auto& [file, image]: replay) {
+  for (auto& [file, image]: originals) {
     if (file.term == saved.term && file.end > through) {
       OwnerCoverage proof{{db, file}, through};
       co_await trim(proof);

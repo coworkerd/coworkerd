@@ -6,20 +6,31 @@
 #include "uploader.h"
 
 #include <filesystem>
+#include <map>
 
 namespace coworkerd::data {
 
 struct OwnerIndexJob;
 struct PriorHistory;
 
-// A later owner may replay files that a partner published while this
-// node was away. Only selected, verified endpoints in the original
-// term can prove publication. A selected successor cut can separately
-// settle the excluded suffix after the old stream has been fenced.
+// Keep original publications independently of the selected serving image.
+// A later merge or snapshot can hide the partner's upload from replay.
 using ReplayedFile = std::pair<File, OwnerInventory::Retained::Image>;
-kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained&, Term serving, const File& answered,
+struct RetainedListing {
+  struct Stream {
+    uint64_t published, exposed;
+    std::vector<std::pair<File, ListedObject>> files = {};
+    std::optional<File> higherSnapshot = {};
+  };
+  std::map<Term, Stream> streams;
+  size_t count = 0;
+  void add(const Database&, const ObjectListingPage&, bool first);
+  std::function<kj::Promise<std::optional<ltx::Metadata>>(FileKey, ListedObject)> read;
+};
+
+kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained&, Term serving, const ShardOpenings&,
     const VerifiedHistory&, std::span<const ReplayedFile>, NodeUploadBudget&,
-    SubmitOwnerFile, std::function<bool()> live);
+    SubmitOwnerFile, std::function<bool()> live, const RetainedListing* listing = nullptr);
 
 // The holder supplies the guarded old-term store and hint dispatch.
 // A successful PUT advances the encoder only. Independent replay and

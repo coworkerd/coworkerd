@@ -1231,7 +1231,7 @@ kj::Promise<DatabaseSize> NodeGrant::measureSibling(
 
 kj::Promise<DatabaseSize> NodeGrant::measureSize(Database db, Term term,
     LocalSlot slot, uint32_t emptyPageSize, std::function<bool()> allowed) {
-  KJ_REQUIRE(!needsLocalSize(db), "missing local recovery size");
+  KJ_REQUIRE(!needsLocalSize(db) || (db.number && retainedOwners()), "missing local recovery size");
   std::optional<FacetName> facet;
   if (db.number) {
     // Resolve the exact parent/name pair again in the normal first-open
@@ -1247,9 +1247,9 @@ kj::Promise<DatabaseSize> NodeGrant::measureSize(Database db, Term term,
   NodeOpen request{db, term, emptyPageSize, std::move(local), std::move(facet), {}};
   auto measured = co_await measureDatabase(std::move(request));
   KJ_REQUIRE(allowed() && measured.cut.term <= term, "expired cold inventory");
-  // A cold suffix is already independently recoverable in the bucket.
-  // Owners with any local debt must have contributed their SizeHistory
-  // through hooks.local. Never substitute this measurement for one.
+  // An unselected sibling can still owe records from before restart.
+  // Never charge a bucket measurement while that local debt exists.
+  KJ_REQUIRE(!needsLocalSize(db), "missing local recovery size");
   DatabaseSize size{db, term, measured.cut.start, measured.position.through,
       measured.position.through ? measured.pageSize : emptyPageSize, measured.pageCount,
       uint64_t(measured.pageSize) * measured.pageCount};
@@ -1377,13 +1377,16 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   OpenBoundary boundary(db, term, held->cuts, *request.slot, marker, std::move(request.observe));
   co_await boundary.emit({"first-open"});
   co_await marker();
+  // Root accounting can reach a retained facet before its first SELECT.
+  // Verify a private image for that sibling without installing a writer.
+  const bool recoverEarlier = (request.process || (!request.prepare && request.facet)) && needsLocalSize(db);
   auto attempt = std::make_shared<const Database>(db);
   OpeningImage privateImage(*request.slot, held->cuts, {db, term, local, node->peers.ticket(local), attempt},
-      request.emptyPageSize, !request.prepare, admitted,
+      request.emptyPageSize, !request.prepare && !recoverEarlier, admitted,
       [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); },
       std::move(request.reopen));
-  const bool recoverEarlier = request.process && needsLocalSize(db);
   std::vector<ReplayedFile> replay;
+  RetainedListing listing;
   std::weak_ptr<RootRoute> route;
   if (request.process) {
     auto it = held->routing.find({db.object.objectId, 0});
@@ -1402,6 +1405,29 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
       });
     }
   };
+  if (recoverEarlier) {
+    auto inventory = retainedOwners();
+    KJ_REQUIRE(bool(inventory), "missing owner inventory");
+    for (auto index: node->pendingSizes.at(databasePrefix(db))) {
+      auto& stream = inventory->streams.at(index);
+      auto& saved = stream.evidence;
+      KJ_REQUIRE(saved.database == db && stream.shard == shard.number, "different startup stream");
+      listing.streams.emplace(saved.term, RetainedListing::Stream{
+          std::max(saved.published, stream.trimmed), saved.exposed});
+    }
+    inputs.listed = [&](const ObjectListingPage& page, bool first) {
+      if (first) replay.clear();
+      listing.add(db, page, first);
+    };
+    listing.read = [&](FileKey file, ListedObject item) -> kj::Promise<std::optional<ltx::Metadata>> {
+      // Read the pinned original on the replay worker without staging
+      // any of its pages into the selected database.
+      ReplayJob proof{db, term, local, node->peers.ticket(local), attempt};
+      RunReplay run = [&](auto work) { return node->port.stageDatabase(std::move(work)); };
+      co_return co_await streamSelected(node->recovery.io, proof, std::move(file), std::move(item),
+          true, [&](uint32_t, std::string_view) { KJ_REQUIRE(admitted()); }, run);
+    };
+  }
   inputs.planned = [route](size_t files) {
     if (auto active = route.lock()) active->opening.planned(files);
   };
@@ -1414,7 +1440,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
       held->cuts, std::move(inputs));
   // Only this live holder can supply an earlier cut. A new acquisition
   // has an empty table and cannot reuse a previous process's decision.
-  if (!request.prepare) {
+  if (!request.prepare && !recoverEarlier) {
     auto measured = co_await data::measureDatabase(store, privateImage, db, term,
         Handoff::SAME_PROCESS, bucketReadRules(), ltx::codec());
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
@@ -1437,7 +1463,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");
   if (recoverEarlier) {
     // finish can publish an old owner's log through a partner. Reconcile
-    // the exact ranges replayed by this open before using the new size.
+    // the original publications before using the new size.
     auto inventory = retainedOwners();
     KJ_REQUIRE(bool(inventory) && !staged->physical && co_await latest(term), "expired owner inventory");
     auto prefix = databasePrefix(db);
@@ -1445,15 +1471,18 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     for (auto index: pending) {
       auto& stream = inventory->streams.at(index);
       KJ_REQUIRE(stream.shard == shard.number, "different startup shard");
-      co_await settleReplayedOwner(stream, term, *cut, staged->history, replay, *node->uploads,
+      co_await settleReplayedOwner(stream, term, held->cuts, staged->history, replay, *node->uploads,
           [&, prior = stream.evidence.term](OwnerAction action) {
         return node->port.ownerFiles(std::make_shared<const OwnerFileJob>(OwnerFileJob{
             local, node->peers.ticket(local), record, db, prior, shard.number, std::move(action)}));
-      }, admitted);
+      }, admitted, &listing);
     }
     KJ_REQUIRE(!pending.empty() && inventory == retainedOwners() && co_await latest(term), "missing earlier owner");
     node->pendingSizes.erase(prefix);
   }
+  auto& last = staged->history.boundary();
+  OpenedDatabase result{position, *cut, last ? last->pageSize : 0, last ? last->pageCount : 0};
+  if (!request.prepare) co_return result;
   auto served = std::make_shared<bool>(false);
   auto attachment = std::make_shared<Attachment>();
   auto heldSlot = [served, attachment, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
@@ -1635,8 +1664,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   }
   if (pin) pin->served->store(true, std::memory_order_release);
   *served = true;
-  auto& last = staged->history.boundary();
-  co_return OpenedDatabase{position, *cut, last ? last->pageSize : 0, last ? last->pageCount : 0};
+  co_return result;
 }
 
 }  // namespace coworkerd::data

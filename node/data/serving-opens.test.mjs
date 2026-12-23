@@ -40,7 +40,7 @@ const store = createServer(async (req, res) => {
     if (key.includes('/log0-')) {
       if (scenario === 'burst') assert.ok(!seen.has(key), key);
       seen.add(key);
-      if (++reads === 1 && !scenario.startsWith('late')) {
+      if (++reads === 1 && !scenario.startsWith('late') && scenario !== 'retained-facet') {
         child.stdin.write('!');
         left = (async () => {
           for (;;) {
@@ -68,7 +68,7 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (scenario of ['late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
+  for (scenario of ['retained-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
