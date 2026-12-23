@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { Cluster, eventually, waitForDurableMembership } from '../cluster.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
 import { NodeLogs, overlapLines, shardRelease } from './log-audit.mjs';
+import { measuredEntrypoint, StoreRates } from './store-rate.mjs';
 import { policies, runU1 } from './load.mjs';
 
 const { values: { old, candidate, image, smoke, 'log-kinds': logKinds } } = parseArgs({ options: {
@@ -111,10 +112,20 @@ class Local extends Cluster {
     const once = ['run', '--pull=never', '--rm', '--network'];
     await this.pod([...once, 'none', ...auth, ...work, ...prod, 'secrets']);
     const storage = '/usr/local/bin/coworkerd-storage';
-    await this.launch('storage', ['--user', '10001:10001', ...bind(resolve('docker/storage-entrypoint.sh'), storage),
+    const script = join(this.directory, 'storage.sh');
+    await writeFile(script, measuredEntrypoint(await readFile('docker/storage-entrypoint.sh', 'utf8')), { mode: 0o644 });
+    await chmod(script, 0o644);
+    await this.launch('storage', ['--user', '10001:10001', ...bind(script, storage),
       '-v', data + ':/data:nocopy', ...mount('storage', '/config'), '--entrypoint', '/bin/sh', weed, storage]);
     const env = ['-e', 'COWORKERD_STORAGE_ENDPOINT=http://storage:8333'];
     await this.pod([...once, this.net, ...env, ...auth, ...work, ...prod, 'init'], { timeout: 155000 });
+    const store = this.prefix + 'storage';
+    const cpu = await this.pod(['exec', store, 'sh', '-ec',
+      'nproc; cat /sys/fs/cgroup/cpu.max; grep ^Cpus_allowed_list: /proc/self/status']);
+    const [processors, quota, allowed] = cpu.trim().split('\n');
+    assert.match(processors, /^[1-9]\d*$/);
+    emit('store-config', { image: weed, processors: Number(processors), quota, allowed });
+    this.rates.start(store);
     await this.launch('apiserver', ['-p', '127.0.0.1::8940', ...mount('apiserver'), ...env, ...work, ...prod, 'apiserver']);
     for (const node of this.nodes) {
       const cfg = this.config[node];
@@ -186,7 +197,7 @@ class Local extends Cluster {
     assert.ok(policies[policy]);
     assert.ok(previous);
     const from = Date.now();
-    emit('drain', { node, policy, previous });
+    emit('drain', { round, node, policy, previous, alarmOnlyRate: this.rates.recent(from - 30000) });
     await this.pod(['stop', '--time', '55', id]);
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', 'drain exit');
     const release = shardRelease(await this.captureStopped(node, id), node);
@@ -251,12 +262,14 @@ cluster.project = cluster.env.COWORKERD_VERSION = 'cowc1051u1' + cluster.project
 const evidence = resolve('build', cluster.project);
 await mkdir(evidence, { mode: 0o700 });
 cluster.logs = new NodeLogs(evidence);
+cluster.rates = new StoreRates(join(evidence, 'store.ndjson'), emit);
 emit('start', { project: cluster.project, smoke });
 try {
   await cluster.start();
   await waitForDurableMembership(cluster);
   for (const node of cluster.nodes) await cluster.verify(node, cluster.old);
   await runU1(cluster, {
+    quietStore: phase => cluster.rates.quiet(cluster, phase),
     replace: cluster.replace.bind(cluster), readNodeLogs: cluster.readNodeLogs.bind(cluster), emit, smoke,
   });
 } catch (error) {
@@ -271,7 +284,11 @@ try {
   try {
     await cluster.finishLogs();
   } finally {
-    await cluster.close();
-    emit('closed', { project: cluster.project });
+    try {
+      cluster.rates.finish();
+    } finally {
+      await cluster.close();
+      emit('closed', { project: cluster.project });
+    }
   }
 }

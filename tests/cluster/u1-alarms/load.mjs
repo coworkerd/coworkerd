@@ -42,7 +42,7 @@ function publication(keys, { prefix, name }) {
 
 // replace(node, policy) drains just that node and brings back the target build
 // with the same volume and identity. emit receives only test data.
-export async function runU1(cluster, { replace, readNodeLogs, emit, smoke = false }) {
+export async function runU1(cluster, { replace, readNodeLogs, quietStore, emit, smoke = false }) {
   const { nodes } = cluster;
   assert.equal(nodes.length, 3);
   const period = 2000;
@@ -90,6 +90,7 @@ export async function runU1(cluster, { replace, readNodeLogs, emit, smoke = fals
     }
   }
 
+  await quietStore('before-seed');
   // The release combines many commits into one file. Pace on actual LIST results.
   for (let round = 1; round <= target; ++round) {
     await all(async o => {
@@ -104,6 +105,7 @@ export async function runU1(cluster, { replace, readNodeLogs, emit, smoke = fals
     await waitFiles('history-' + round, f => f.small >= round, 105000, 4000);
   }
   emit('seeded', objects.map(({ name, owner, shard, history }) => ({ name, owner, shard, rows: history.length })));
+  await quietStore('before-arm');
   await all(async o => {
     const { firstDue, pending, databaseBytes } = await call(o, { kind: 'arm', period });
     assert.ok(Number.isSafeInteger(firstDue));

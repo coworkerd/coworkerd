@@ -90,3 +90,20 @@ private object listing with sizes next to the log while storage is still up.
 Report hits immediately, including the observed database sizes and counts so far.
 Keep the node and storage volumes for review even if the listing failed. Never
 publish raw keys. Check the final counts against all twelve streams on a full run.
+
+## Store measurements
+
+The runner enables the pinned SeaweedFS metrics endpoint on the store container's
+loopback only. A single observer samples `SeaweedFS_s3_request_total` across all
+types, status codes and buckets approximately once per second after initialization
+through node shutdown. The aggregate samples are in `store.ndjson`. Rates use the
+counter delta divided by elapsed VM uptime between scrape midpoints. Report the
+highest observed interval with its duration. It does not measure capacity.
+
+Use `store-config` for the store's visible processors, affinity and CPU quota.
+Use `store-quiet` for two 30 s pauses without Worker traffic or listing probes,
+before seeding and immediately before arming the populated databases. Each records
+actual sample bounds and held counts in node order. For each drain pair the
+preceding 30 s rate with all three held counts from `partners-ready` before the
+stop. Alarms remain active in these intervals. Keep them separate from the quiet
+baseline. The regular membership, uptime and partner checks still govern each stop.
