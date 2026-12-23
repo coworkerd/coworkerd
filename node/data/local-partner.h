@@ -111,7 +111,7 @@ private:
   kj::Promise<bool> hasSuccessor(Shard, Term) override;
   kj::Promise<std::optional<PartnerImage>> verifyRetained(PartnerPosition, uint64_t,
       std::vector<PartnerListedFile>) override;
-  void reportSettlement(const PartnerPosition&, uint64_t, const char*, bool) override;
+  void reportSettlement(const PartnerPosition&, uint64_t, const char*, bool, const std::string&) override;
   bool diskFull() const override;
   bool membershipValid() const override;
   kj::Promise<void> ensureHint(AlarmHint) override;

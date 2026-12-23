@@ -43,7 +43,7 @@ struct PartnerClose {};
 struct PartnerRoster { Shard shard; Term term; std::string cursor; uint32_t limit; };
 using PartnerMutation = std::variant<PartnerWrite, PartnerTrim, PartnerDiscard, PartnerBarrier,
     PartnerClosure, PartnerSettlement, PartnerSupersession, PartnerScope, PartnerClose, PartnerRoster>;
-using PartnerResult = std::variant<std::monostate, PartnerRecovery, PartnerPage>;
+using PartnerResult = std::variant<std::monostate, PartnerRecovery, PartnerPage, std::string>;
 
 struct PartnerQueue {
   std::shared_ptr<const PartnerFileIndex> view;
@@ -52,13 +52,14 @@ struct PartnerQueue {
 
 class PartnerWorker {
 public:
-  explicit PartnerWorker(kj::Own<const kj::Directory>, std::shared_ptr<PartnerFileIndex>);
+  PartnerWorker(kj::Own<const kj::Directory> stack, kj::Own<const kj::Directory> directory,
+      std::shared_ptr<PartnerFileIndex>);
   ~PartnerWorker() { view->invalidate(); }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerWorker);
   PartnerResult run(PartnerMutation);
 
 private:
-  kj::Own<const kj::Directory> directory;
+  kj::Own<const kj::Directory> stack, directory;
   PartnerFiles files;
   std::shared_ptr<PartnerFileIndex> view;
   bool usable = false;
@@ -78,7 +79,7 @@ public:
   kj::Promise<void> settleFailedAppend(PartnerPosition) override;
   kj::Promise<void> closeDeleted(PartnerPosition) override;
   kj::Promise<void> settleDeleted(PartnerPosition) override;
-  kj::Promise<void> supersede(PartnerPosition) override;
+  kj::Promise<std::string> supersede(PartnerPosition) override;
   kj::Promise<void> discardDeleted(PartnerPosition) override;
   kj::Promise<PartnerRecovery> trim(PartnerPosition, bool notice, uint64_t now) override;
   kj::Promise<void> fenceAndFlush(Shard, Term) override;

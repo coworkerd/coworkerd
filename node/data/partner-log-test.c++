@@ -306,7 +306,9 @@ struct Fake final: PartnerIO, TestCodec {
   std::optional<PartnerImage> evidenceForOld;
   using Report = std::tuple<uint64_t, uint64_t, std::string, bool>;
   std::vector<Report> reports;
-  void reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof, bool conflict) override {
+  void reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof, bool conflict,
+      const std::string& directory) override {
+    KJ_REQUIRE(directory.empty() == (std::string_view(proof) == "original"));
     reports.emplace_back(first, end.through, proof, conflict);
   }
   kj::Promise<bool> hasSuccessor(Shard, Term term) override { return later && term == old; }
@@ -318,7 +320,7 @@ struct Fake final: PartnerIO, TestCodec {
     ++verified;
     return evidenceForOld;
   }
-  kj::Promise<void> supersede(PartnerPosition pos) override {
+  kj::Promise<std::string> supersede(PartnerPosition pos) override {
     KJ_REQUIRE(fenced(shard, old) && pos.term == old && !retired);
     auto index = rows.at(key(pos));
     auto& row = streams.at(index);
@@ -327,7 +329,7 @@ struct Fake final: PartnerIO, TestCodec {
     refresh(row);
     rows.erase(key(pos));
     retired = true;
-    return kj::READY_NOW;
+    return std::string("partner-superseded/2026-12-23");
   }
 
   unsigned markReads = 0, listed = 0, verified = 0, listPages = 0;

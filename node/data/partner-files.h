@@ -31,6 +31,7 @@ inline void selectPartnerWork(const PartnerIO& io, const std::optional<PartnerSc
 // any result. A failed reload must keep the affected node unavailable.
 class PartnerFiles {
 public:
+  static constexpr auto SUPERSEDED = "partner-superseded";
   explicit PartnerFiles(const kj::Directory& directory): directory(directory) { reload(); }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerFiles);
 
@@ -51,7 +52,7 @@ public:
   void closeDeleted(const PartnerPosition&);
   void settleDeleted(const PartnerPosition&);
   // Exact suffix after a durable term fence. Never advances coverage.
-  void supersede(const PartnerPosition&);
+  std::string supersede(const PartnerPosition&, const kj::Directory& stack);
   void discard(const PartnerPosition&, PartnerNamespace::Status);
 
 private:

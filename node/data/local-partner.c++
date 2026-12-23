@@ -181,8 +181,8 @@ kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::str
 }
 
 void LocalPartner::reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof,
-    bool conflict) {
-  log.reportPartnerSettlement(end, first, proof, conflict);
+    bool conflict, const std::string& directory) {
+  log.reportPartnerSettlement(end, first, proof, conflict, directory);
 }
 
 bool LocalPartner::diskFull() const {
