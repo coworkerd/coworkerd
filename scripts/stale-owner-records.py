@@ -1,11 +1,37 @@
 #!/usr/bin/env python3
 """Which old owner records of a STOPPED node does the bucket cover?
 
-Read-only: it opens files for reading, changes nothing and talks to nobody.
+Read-only: it opens files for reading, changes nothing and talks to nobody. The whole procedure,
+with the node STOPPED, as a user that can read the node's files (the examples use sudo):
+
+ 1. Take two listings of the bucket, the second after the first has ended:
 
     aws s3 ls --recursive --summarize "s3://BUCKET/PREFIX/do/" > listing-1.txt && echo taken
     aws s3 ls --recursive --summarize "s3://BUCKET/PREFIX/do/" > listing-2.txt && echo taken
+
+ 2. See what the script says about every stream of the node:
+
     sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt
+
+ 3. Make a new, empty directory DIR outside the data directory, and the list of the moves:
+
+    sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt --mv DIR > moves.txt
+
+ 4. Read moves.txt, then run it. It stops at the first command that fails:
+
+    sudo sh -e moves.txt
+
+ 5. Check the move. The command is in the last lines of moves.txt, after "# Before you start the
+    node, run:"; it is this one with the numbers of that list:
+
+    sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt --moved DIR --left N:M:D
+
+ 6. Start the node only if step 5 ended with "the move is complete and right".
+
+AFTERWARDS KEEP DIR AND moves.txt. Do not delete them: they are the only copy of what was on the
+node, and a later release will say when they are no longer needed. To put everything back: stop
+the node, move every file of DIR back into owner-records ("mv -n", as in the list), and run step 2
+again: it must show the streams as it did before the move.
 
 Take both listings AFTER the node has stopped, the second after the first has ended, and use a
 listing only if its command ended with success ("taken" above). Take BUCKET and PREFIX from the
@@ -99,9 +125,10 @@ record that the scan reads its header and its length. It does not check the cont
 or that one record follows from the one before, as the node does: it never says that the node
 will start, only that nothing was found that would stop it. It sees the two directories and
 nothing else: files of a stream that were taken to any other place are not seen. For that the
-check command in the list carries, as --left N:M, the number of streams and of their files that
-owner-records must still hold, and the check compares it with what it finds; without --left it
-prints what it finds, for you to compare with the last line of the list. One loss no check can
+check command in the list carries, as --left N:M:D, the number of streams and of their files that
+owner-records must still hold and a digest D of all the names that must stay there, .holder files
+too, and the check compares them with what it finds; without --left it prints what it finds, for
+you to compare with the last lines of the list. One loss no check can
 see: the one record of a moved stream that its owner wrote and never handed out, when it is in
 neither directory. The list that you kept is the only record of it: compare DIR with the list.
 Exit status: 0 the move is complete and right, 1 it is not, 2 a directory or a listing is not
@@ -119,6 +146,7 @@ looks like a stream with nothing open, and the node starts with it.
 import argparse
 import bisect
 import collections
+import hashlib
 import os
 import re
 import shlex
@@ -192,7 +220,8 @@ NOT_SEEN = ('the listing does not show what this node itself saw in the bucket (
             '(github.com/coworkerd/coworkerd/issues); no verdict')
 OTHER_FILE_SYSTEM = ('# The target is on another file system: every move is a copy and a delete; run the check of '
                      'the finished move before you start the node.')
-LEFT = re.compile(r'(%s):(%s)' % (DECIMAL, DECIMAL))
+LEFT = re.compile(r'(%s):(%s):([0-9a-f]{12})' % (DECIMAL, DECIMAL))
+NO_PERMISSION = "cannot read %s: run this as a user that can read the node's files (the examples use sudo)"
 # The directories that a node keeps in its data directory (node/durable-log.c++).
 NODE_DIRECTORIES = ('owner-records', 'do', 'partner-records')
 # One line of `aws s3 ls --recursive`: date, time, size, key.
@@ -355,6 +384,17 @@ def add_stream_file(files, name, ending):
         files.others.append(name)
 
 
+def is_directory(path):
+    """Whether the path is a directory. A path that this user may not look at is not "no": the
+    PermissionError goes up to main(), like every other one, and ends the run without a verdict."""
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except PermissionError:
+        raise
+    except OSError:
+        return False
+
+
 def read_regular_file(path, limit):
     """The first bytes of a regular file; a link or anything else is refused."""
     if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -375,6 +415,8 @@ def read_recovery(root, stem, database):
     name = stem + '.recovery'
     try:
         content = read_regular_file(os.path.join(root, name), 4096).decode('ascii')
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError) as error:
         raise Unreadable('cannot be read (%s)' % type(error).__name__)
     lines = content.split('\n')
@@ -415,6 +457,8 @@ def record_problem(root, name, database, term, shard, number):
     try:
         header = read_regular_file(path, RECORD_HEADER_BYTES)
         length = os.lstat(path).st_size
+    except PermissionError:
+        raise
     except (OSError, Unreadable) as error:
         return 'record %d cannot be read (%s)' % (number, error)
     names = RECORD_MAGIC + database.namespace.encode() + database.object.encode()
@@ -470,6 +514,8 @@ def read_listing(path, wanted):
                     check_tail(tail)
                 elif not tail:
                     tail.append((number, text, False))
+    except PermissionError:
+        raise
     except OSError as error:
         raise Unusable('cannot read the listing: %s' % error)
     if not ended:
@@ -751,6 +797,8 @@ def check_holders(root, holders, listing):
             raise Unusable('owner-records/%s: the name of this holder file is not understood' % name)
         try:
             state = read_regular_file(os.path.join(root, name), 2)
+        except PermissionError:
+            raise
         except (OSError, Unreadable) as error:
             raise Unusable('owner-records/%s cannot be read: %s' % (name, error))
         if len(state) < 2 or state[:1] not in (b'0', b'1'):
@@ -1047,12 +1095,19 @@ def stream_count(streams, misnamed):
     return len(streams) + len(misnamed), files
 
 
+def names_digest(names):
+    """A short digest of names, to tell whether a directory holds exactly these: every name of
+    owner-records counts, the .holder files and what the script does not know too."""
+    text = '\n'.join(sorted(names))
+    return hashlib.sha256(text.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+
+
 def move_lines(arguments, names, left):
     """The plain names of the covered streams' files, or the commands that move them: one per
     line, with full paths, under a line that says to keep them, above the command that checks
     the move, the count of what must stay and what that count does not show. left: that count,
-    streams and files. The paths are the resolved ones of parse_arguments(): what is printed is
-    what was inspected."""
+    streams and files, and the digest of the names that must stay. The paths are the resolved
+    ones of parse_arguments(): what is printed is what was inspected."""
     if arguments.mv is None or not names:
         return names
     root = os.path.join(arguments.data_directory, 'owner-records')
@@ -1063,11 +1118,13 @@ def move_lines(arguments, names, left):
     commands = ['mv -n -- %s %s' % (shlex.quote(os.path.join(root, name)), shlex.quote(os.path.join(target, name)))
                 for name in names]
     script = os.path.realpath(sys.argv[0])
-    check = ['python3', script, arguments.data_directory] + arguments.listings
-    check += ['--moved', target, '--left', '%d:%d' % left]
+    # Whoever needed root to make the list needs it for the check too.
+    as_root = ['sudo'] if hasattr(os, 'geteuid') and os.geteuid() == 0 else []
+    check = as_root + ['python3', script, arguments.data_directory] + arguments.listings
+    check += ['--moved', target, '--left', '%d:%d:%s' % left]
     return notice + [MOVE_HEADER] + commands + [
         MOVE_CHECK + ' '.join(shlex.quote(word) for word in check),
-        '# After the move owner-records must still hold %d streams (%d files).' % left,
+        '# After the move owner-records must still hold %d streams (%d files).' % left[:2],
         '# And %s.' % MOVE_COMPARE]
 
 
@@ -1082,6 +1139,8 @@ def lies_in(path, directory):
         try:
             if os.path.samefile(current, directory):
                 return True
+        except PermissionError:
+            raise
         except OSError:
             pass
         parent = os.path.dirname(current)
@@ -1094,7 +1153,7 @@ def check_outside(option, target, data_directory):
     """The directory of a move must exist outside the data directory: a file moved to another
     place inside it would still be the node's. The node's own directories count where they
     really are, also when the data directory only holds a link to them."""
-    if not os.path.isdir(target):
+    if not is_directory(target):
         raise Unusable('%s: %s is not an existing directory' % (option, target))
     places = [data_directory] + [os.path.join(data_directory, name) for name in NODE_DIRECTORIES]
     for place in places:
@@ -1117,6 +1176,8 @@ def check_target(target, data_directory):
     try:
         entries = os.listdir(target)
         (target + data_directory).encode()
+    except PermissionError:
+        raise
     except OSError as error:
         raise Unusable('--mv: cannot read %s: %s' % (target, error))
     except UnicodeEncodeError:
@@ -1185,11 +1246,13 @@ def judge_open_stream(root, stem, files, recovery, listing, names):
 def report(arguments):
     """The verdicts: the exit status, the lines of the report and the lines of warning."""
     root = os.path.join(arguments.data_directory, 'owner-records')
-    if not os.path.isdir(root):
+    if not is_directory(root):
         raise Unusable('no directory ' + root)
     check_target(arguments.mv, arguments.data_directory)
     try:
         names = set(os.listdir(root))
+    except PermissionError:
+        raise
     except OSError as error:
         raise Unusable('cannot read %s: %s' % (root, error))
     streams, misnamed, holders = group_names(names)
@@ -1221,7 +1284,7 @@ def report(arguments):
     names_only = arguments.files or arguments.mv is not None
     if names_only:
         before = stream_count(streams, misnamed)
-        left = (before[0] - counts['good'], before[1] - len(movable))
+        left = (before[0] - counts['good'], before[1] - len(movable), names_digest(names - set(movable)))
         verdict_lines = move_lines(arguments, movable, left)
     else:
         verdict_lines.append('%d streams with nothing open, %d settled, %d COVERED, %d DO NOT TOUCH'
@@ -1247,6 +1310,8 @@ def some_names(names):
 def is_regular_file(path):
     try:
         return stat.S_ISREG(os.lstat(path).st_mode)
+    except PermissionError:
+        raise
     except OSError:
         return False
 
@@ -1373,12 +1438,14 @@ def check_move(arguments):
     """
     target = arguments.moved
     root = os.path.join(arguments.data_directory, 'owner-records')
-    if not os.path.isdir(root):
+    if not is_directory(root):
         raise Unusable('no directory ' + root)
     check_outside('--moved', target, arguments.data_directory)
     try:
         moved_names = sorted(os.listdir(target))
         left_names = set(os.listdir(root))
+    except PermissionError:
+        raise
     except OSError as error:
         raise Unusable('cannot read a directory: %s' % error)
     if not moved_names:
@@ -1428,14 +1495,19 @@ def check_move(arguments):
     found = stream_count(left_streams, left_misnamed)
     holds = 'owner-records holds %d streams (%d files)' % found
     if arguments.left is None:
-        lines.append('%s: compare this with the last line of the list; files that were taken to any other place '
+        lines.append('%s: compare this with the last lines of the list; files that were taken to any other place '
                      'are not seen here' % holds)
-    elif found != arguments.left:
+    elif found != arguments.left[:2]:
         counts['other count'] += 1
         lines.append('NOT WHAT THE LIST SAYS: %s, the list says %d streams (%d files): files of a stream were '
-                     'taken to another place or brought in; find them' % ((holds,) + arguments.left))
+                     'taken to another place or brought in; find them' % ((holds,) + arguments.left[:2]))
+    elif names_digest(left_names) != arguments.left[2]:
+        counts['other count'] += 1
+        lines.append('NOT WHAT THE LIST SAYS: %s, as many as the list says, but not with the names that were to '
+                     'stay: a file that was to stay is gone and another one stayed, or a .holder file was taken '
+                     'away or brought in; compare owner-records and the target directory with the list' % holds)
     else:
-        lines.append('%s, as the list says; %s' % (holds, MOVE_COMPARE))
+        lines.append('%s, with the names that the list says; %s' % (holds, MOVE_COMPARE))
     wrong = counts['in part'] + counts['not covered'] + counts['broken'] + counts['foreign'] + counts['other count']
     summary = ('%d streams moved completely and covered, %d MOVED IN PART, %d MOVED BUT NOT COVERED, %d streams '
                'in owner-records with nothing found, %d findings BROKEN there, %d other entries in %s'
@@ -1456,8 +1528,8 @@ def parse_arguments(argv):
     parser.add_argument('--files', action='store_true', help='print only the file names of the covered streams')
     parser.add_argument('--mv', metavar='DIR', help='print only the commands that move them to the empty DIR')
     parser.add_argument('--moved', metavar='DIR', help='verify a finished move to DIR, with the same two listings')
-    parser.add_argument('--left', metavar='N:M', help='with --moved: the streams and files that owner-records '
-                        'must still hold, as the last line of the list says')
+    parser.add_argument('--left', metavar='N:M:D', help='with --moved: the streams, the files and the digest of '
+                        'the names that owner-records must still hold, as the check command of the list has them')
     # Intermixed (python 3.7 and later): an option may stand between or after the paths, as in
     # the first version of this script.
     arguments = parser.parse_intermixed_args(argv)
@@ -1466,8 +1538,10 @@ def parse_arguments(argv):
     if arguments.left is not None:
         match = LEFT.fullmatch(arguments.left)
         if not match or arguments.moved is None:
-            parser.error('--left goes with --moved and takes two numbers, streams:files, as in the list')
-        arguments.left = (int(match[1]), int(match[2]))
+            parser.error('--left goes with --moved and takes streams:files:digest, as the check command of the '
+                         'list has them; a list with two numbers only is of an older version of this script: '
+                         'make the list again')
+        arguments.left = (int(match[1]), int(match[2]), match[3])
     if len(arguments.listings) != 2:
         parser.error('two listings are needed, the second taken after the first has ended (%d given): other '
                      'nodes can still write while a listing is taken, and one listing cannot show that'
@@ -1527,6 +1601,10 @@ def main(argv=None):
         write_lines(sys.stderr, warnings)
     except Unusable as error:
         print(error, file=sys.stderr)
+        return 2
+    except PermissionError as error:
+        # A file that this user may not read says nothing about the node: no finding, no verdict.
+        print(NO_PERMISSION % (error.filename or error), file=sys.stderr)
         return 2
     except Exception as error:  # pylint: disable=broad-except
         # Nothing printed before this line may be used: say so, and never end with status 0 or 1.

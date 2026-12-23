@@ -56,6 +56,20 @@ MOVE_CHECK = script_setting('MOVE_CHECK')
 COMPARE = ('compare the target directory with this list also when the count is right: the count shows a stream '
            'that was to stay and is gone, not that everything that was to move arrived')
 COMPARE_LINE = '# And %s.' % COMPARE
+NOTHING_STAYS = hashlib.sha256(b'').hexdigest()[:12]
+AS_ROOT = hasattr(os, 'geteuid') and os.geteuid() == 0
+
+
+def digest_of(names):
+    """The third field of --left: a short digest of the names that owner-records must still hold."""
+    return hashlib.sha256('\n'.join(sorted(names)).encode()).hexdigest()[:12]
+
+
+def check_words(line):
+    """The words of the check command in a line of the list, without the sudo that a list made
+    by root puts in front."""
+    words = shlex.split(line[len(MOVE_CHECK):])
+    return words[1:] if words[0] == 'sudo' else words
 ASK = 'ask in the issues of the project (github.com/coworkerd/coworkerd/issues) before you touch anything'
 NEW_LISTINGS = 'take two new complete listings of this bucket and run again'
 NOT_SEEN = 'the listing does not show what this node itself saw in the bucket'
@@ -839,8 +853,10 @@ class NamesAndCommands(Case):
                     for name in self.expected_names()]
         self.assertEqual(commands, expected)
         self.assertTrue(lines[-3].startswith(MOVE_CHECK), lines[-3])
-        self.assertEqual(shlex.split(lines[-3][len(MOVE_CHECK):]),
-                         ['python3', SCRIPT, spaced, *self.node.listing_paths(), '--moved', target, '--left', '2:6'])
+        staying = set(os.listdir(os.path.join(spaced, 'owner-records'))) - set(self.expected_names())
+        self.assertEqual(len(staying), 7)
+        self.assertEqual(check_words(lines[-3]), ['python3', SCRIPT, spaced, *self.node.listing_paths(), '--moved',
+                                                  target, '--left', '2:6:' + digest_of(staying)])
         self.assertEqual(lines[-2], '# After the move owner-records must still hold 2 streams (6 files).')
         self.assertEqual(lines[-1], COMPARE_LINE)
 
@@ -860,9 +876,9 @@ class NamesAndCommands(Case):
         check, stay, compare = self.node.run('--mv', target).out.splitlines()[-3:]
         self.assertEqual(compare, COMPARE_LINE)
         first, second = self.node.listing_paths()
-        self.assertEqual(check, '# Before you start the node, run: python3 %s %s %s %s --moved %s --left 0:0' % (
-            shlex.quote(SCRIPT), shlex.quote(self.node.data), shlex.quote(first), shlex.quote(second),
-            shlex.quote(target)))
+        self.assertEqual(check, '# Before you start the node, run: %spython3 %s %s %s %s --moved %s --left 0:0:%s' % (
+            'sudo ' if AS_ROOT else '', shlex.quote(SCRIPT), shlex.quote(self.node.data), shlex.quote(first),
+            shlex.quote(second), shlex.quote(target), NOTHING_STAYS))
         self.assertEqual(stay, '# After the move owner-records must still hold 0 streams (0 files).')
 
     def test_nothing_to_move_prints_no_list_at_all(self):
@@ -885,11 +901,12 @@ class NamesAndCommands(Case):
         self.assertEqual(sorted(os.listdir(target)), sorted(self.expected_names()))
         self.assertEqual(set(os.listdir(self.node.records)), before - set(self.expected_names()))
         self.assertEqual(self.node.run('--files').out, '')
-        check = shlex.split(script.splitlines()[-3][len(MOVE_CHECK):])
+        check = check_words(script.splitlines()[-3])
         checked = subprocess.run([sys.executable, '-I'] + check[1:], capture_output=True, text=True)
         self.assertEqual((checked.returncode, checked.stderr), (0, ''))
         self.assertEqual(checked.stdout, 'moved completely and covered: %s (5 files)\n'
-                         'owner-records holds 2 streams (6 files), as the list says; %s\n' % (stem_of(2), COMPARE)
+                         'owner-records holds 2 streams (6 files), with the names that the list says; %s\n'
+                         % (stem_of(2), COMPARE)
                          + '1 streams moved completely and covered, 0 MOVED IN PART, 0 MOVED BUT NOT COVERED, '
                          '2 streams in owner-records with nothing found, 0 findings BROKEN there, 0 other '
                          'entries in %s\nthe move is complete and right; nothing was found that would stop the '
@@ -1010,8 +1027,8 @@ class NamesAndCommands(Case):
             self.assertEqual(os.path.realpath(os.path.dirname(source)), os.path.join(here, 'data', 'owner-records'))
             self.assertEqual(os.path.realpath(os.path.dirname(target)), os.path.join(here, 'aside'))
             self.assertTrue(os.path.isabs(source) and os.path.isabs(target), line)
-        check = shlex.split(lines[-3][len(MOVE_CHECK):])
-        self.assertEqual((check[5], check[7:]), ('--moved', ['--left', '0:0']))
+        check = check_words(lines[-3])
+        self.assertEqual((check[5], check[7:]), ('--moved', ['--left', '0:0:' + NOTHING_STAYS]))
         self.assertTrue(all(os.path.isabs(word) for word in check[1:5] + check[6:7]), check)
 
     def test_the_paths_that_are_printed_are_the_places_that_were_inspected(self):
@@ -1041,7 +1058,7 @@ class NamesAndCommands(Case):
             self.assertTrue(os.path.samefile(os.path.dirname(source), os.path.join(data, 'owner-records')), source)
             self.assertTrue(os.path.samefile(os.path.dirname(destination), target), destination)
             self.assertTrue(os.path.exists(source), source)
-        check = shlex.split(lines[-3][len(MOVE_CHECK):])
+        check = check_words(lines[-3])
         self.assertTrue(os.path.samefile(check[2], data))
         self.assertTrue(os.path.samefile(check[3], listings[0]) and os.path.samefile(check[4], listings[1]))
         self.assertTrue(os.path.samefile(check[6], target))
@@ -1058,6 +1075,19 @@ class NamesAndCommands(Case):
         open(os.path.join(base, 'B', 'save', 'something'), 'w').close()
         self.refused_target(os.path.join(base, 'A', 'link', '..', 'save'), '(%s holds something)'
                             % os.path.join(base, 'B', 'save'))
+
+    def test_a_list_made_by_root_has_sudo_before_its_check_command(self):
+        self.measured_case()
+        self.node.run()
+        target = os.path.join(self.node.directory, 'aside')
+        os.mkdir(target)
+        module = load_script()
+        arguments = ['--mv', target, self.node.data, *self.node.listing_paths()]
+        for user, beginning in ((0, 'sudo python3 '), (1000, 'python3 ')):
+            with unittest.mock.patch.object(module.os, 'geteuid', return_value=user):
+                status, out, _ = run_in_process(module, arguments)
+            self.assertEqual(status, 0)
+            self.assertTrue(out.splitlines()[-3].startswith(MOVE_CHECK + beginning), out.splitlines()[-3])
 
     def refused_because_not_empty(self, entry, is_directory=False):
         """mv -n would skip or misplace a file and go on: the stream would be split."""
@@ -1301,7 +1331,7 @@ class CheckOfAFinishedMove(Case):
         self.node.move(self.target, self.journal, *self.commits)
         result = self.node.check_move(self.target)
         self.assert_right(result, complete=1, nothing_found=1)
-        self.assertIn('owner-records holds 1 streams (1 files): compare this with the last line of the list; files '
+        self.assertIn('owner-records holds 1 streams (1 files): compare this with the last lines of the list; files '
                       'that were taken to any other place are not seen here\n', result.out)
 
     def test_a_stream_taken_to_a_third_directory_shows_in_the_count_of_the_list(self):
@@ -1314,7 +1344,8 @@ class CheckOfAFinishedMove(Case):
         lines = self.node.run('--mv', self.target).out.splitlines()
         self.assertEqual(lines[-2], '# After the move owner-records must still hold 1 streams (5 files).')
         left = shlex.split(lines[-3])[-2:]
-        self.assertEqual(left, ['--left', '1:5'])
+        stays = self.names_of(2, (1, 2, 3, 4), object_id=self.OTHER)
+        self.assertEqual(left, ['--left', '1:5:' + digest_of(stays)])
         self.node.move(self.target, self.journal, *self.commits)
         self.assert_right(self.node.check_move(self.target, *left), complete=1, nothing_found=1)
         third = os.path.join(self.node.directory, 'third')
@@ -1327,13 +1358,72 @@ class CheckOfAFinishedMove(Case):
                       result.out)
         self.assertTrue(result.out.endswith('do not start the node before this is put right\n'))
 
-    def test_the_count_must_be_two_numbers_and_goes_with_the_check_only(self):
+    def three_streams_of_five_files(self):
+        """Two covered streams and a refused one, five files each; the list moves the covered ones."""
+        refused = 'e' * 64
+        self.measured_case()
+        covered = self.other_covered_stream()
+        self.node.stream(4, (1, 6, 2, 0, 0), (3, 4, 5, 6), object_id=refused)
+        self.node.bucket(cut(1, 4, 0), log(0, 1, 2, 4), object_id=refused)
+        self.node.terms(4, shard=int(refused[:16], 16) % 1024)
+        lines = self.node.run('--mv', self.target).out.splitlines()
+        left = shlex.split(lines[-3])[-2:]
+        self.assertEqual(lines[-2], '# After the move owner-records must still hold 1 streams (5 files).')
+        return covered, self.names_of(4, (3, 4, 5, 6), object_id=refused), left
+
+    def test_the_right_number_of_streams_and_files_with_other_names_is_not_what_the_list_says(self):
+        # Only the first covered stream was moved; the refused one, with as many files, went to
+        # a third directory: one stream of five files stays, as announced, but it is another.
+        _, refused, left = self.three_streams_of_five_files()
+        self.node.move(self.target, self.journal, *self.commits)
+        third = os.path.join(self.node.directory, 'third')
+        os.mkdir(third)
+        self.node.move(third, *refused)
+        result = self.node.check_move(self.target, *left)
+        self.assertEqual((result.status, result.err), (1, ''))
+        self.assertIn('NOT WHAT THE LIST SAYS: owner-records holds 1 streams (5 files), as many as the list says, '
+                      'but not with the names that were to stay: a file that was to stay is gone and another one '
+                      'stayed, or a .holder file was taken away or brought in; compare owner-records and the '
+                      'target directory with the list\n', result.out)
+        self.assertTrue(result.out.endswith('do not start the node before this is put right\n'))
+
+    def test_the_same_move_done_right_is_what_the_list_says(self):
+        covered, _, left = self.three_streams_of_five_files()
+        self.node.move(self.target, self.journal, *self.commits, *covered)
+        result = self.node.check_move(self.target, *left)
+        self.assert_right(result, complete=2, nothing_found=1)
+        self.assertIn('owner-records holds 1 streams (5 files), with the names that the list says; ', result.out)
+
+    def test_a_holder_file_that_was_taken_away_is_not_what_the_list_says(self):
+        self.measured_case()
+        self.node.terms(7)
+        self.node.holder(7)
+        left = shlex.split(self.node.run('--mv', self.target).out.splitlines()[-3])[-2:]
+        self.node.move(self.target, self.journal, *self.commits)
+        self.assert_right(self.node.check_move(self.target, *left), complete=1)
+        os.rename(os.path.join(self.node.records, 'do-%s-shards-%d-terms-00000007.holder' % (NAMESPACE, SHARD)),
+                  os.path.join(self.node.directory, 'a holder file'))
+        result = self.node.check_move(self.target, *left)
+        self.assertEqual((result.status, result.err), (1, ''))
+        self.assertIn('NOT WHAT THE LIST SAYS: owner-records holds 0 streams (0 files), as many as the list says, '
+                      'but not with the names that were to stay', result.out)
+
+    def test_the_count_of_the_list_has_three_fields_and_goes_with_the_check_only(self):
         self.measured_case()
         self.node.move(self.target, self.journal, *self.commits)
-        for left in ('5', '1:x', '01:5', '-1:5'):
+        for left in ('5', '1:x', '01:5:' + NOTHING_STAYS, '-1:5:' + NOTHING_STAYS, '0:0:XYZ', '0:0:' + 'A' * 12):
             result = self.node.check_move(self.target, '--left=' + left)
             self.assertEqual((result.status, result.out), (2, ''), left)
-        self.assertEqual(self.node.run('--left', '0:0').status, 2)
+        self.assertEqual(self.node.run('--left', '0:0:' + NOTHING_STAYS).status, 2)
+        self.assert_right(self.node.check_move(self.target, '--left', '0:0:' + NOTHING_STAYS), complete=1)
+
+    def test_the_count_of_a_list_of_an_older_version_is_refused_with_a_sentence(self):
+        self.measured_case()
+        self.node.move(self.target, self.journal, *self.commits)
+        result = self.node.check_move(self.target, '--left', '0:0')
+        self.assertEqual((result.status, result.out), (2, ''))
+        self.assertIn('a list with two numbers only is of an older version of this script: make the list again',
+                      result.err)
 
     def test_a_covered_stream_that_went_to_a_third_directory_does_not_show_in_the_count(self):
         # Two covered streams on the list; one arrived, the other went somewhere else entirely.
@@ -1342,14 +1432,15 @@ class CheckOfAFinishedMove(Case):
         self.measured_case()
         other = self.other_covered_stream()
         left = shlex.split(self.node.run('--mv', self.target).out.splitlines()[-3])[-2:]
-        self.assertEqual(left, ['--left', '0:0'])
+        self.assertEqual(left, ['--left', '0:0:' + NOTHING_STAYS])
         third = os.path.join(self.node.directory, 'third')
         os.mkdir(third)
         self.node.move(self.target, self.journal, *self.commits)
         self.node.move(third, *other)
         result = self.node.check_move(self.target, *left)
         self.assert_right(result, complete=1)
-        self.assertIn('owner-records holds 0 streams (0 files), as the list says; %s\n' % COMPARE, result.out)
+        self.assertIn('owner-records holds 0 streams (0 files), with the names that the list says; %s\n' % COMPARE,
+                      result.out)
 
     # ---- what stayed must let the node start
 
@@ -1588,6 +1679,28 @@ class UnusableCalls(Case):
         self.assertIn('A copy of the first listing is no second listing', text)
         self.assertIn('sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt --moved DIR',
                       text)
+
+    def test_the_help_begins_with_the_whole_procedure_in_its_order(self):
+        process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
+        text = process.stdout
+        steps = [' 1. Take two listings of the bucket',
+                 'aws s3 ls --recursive --summarize "s3://BUCKET/PREFIX/do/" > listing-2.txt && echo taken',
+                 ' 2. See what the script says',
+                 'sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt\n',
+                 ' 3. Make a new, empty directory DIR outside the data directory',
+                 'listing-1.txt listing-2.txt --mv DIR > moves.txt',
+                 ' 4. Read moves.txt, then run it',
+                 'sudo sh -e moves.txt',
+                 ' 5. Check the move',
+                 'listing-1.txt listing-2.txt --moved DIR --left N:M:D',
+                 ' 6. Start the node only if step 5 ended with "the move is complete and right".',
+                 'AFTERWARDS KEEP DIR AND moves.txt. Do not delete them',
+                 'a later release will say when they are no longer needed',
+                 'To put everything back: stop',
+                 'Take both listings AFTER the node has stopped']
+        places = [text.find(step) for step in steps]
+        self.assertNotIn(-1, places, [step for step, place in zip(steps, places) if place < 0])
+        self.assertEqual(places, sorted(places))
 
     def test_the_help_says_what_the_script_checks_of_a_listing_and_what_it_cannot_see(self):
         process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
@@ -1838,6 +1951,88 @@ class NamesThatAreNoText(Case):
         self.assertIn(b'name not understood', process.stdout)
         self.assertIn(b'1 COVERED, 1 DO NOT TOUCH', process.stdout)
         self.assertNotIn(b'Traceback', process.stderr)
+
+
+@unittest.skipIf(AS_ROOT, 'root may read every file')
+class FilesThatThisUserMayNotRead(Case):
+    """A file that the caller may not read says nothing about the node: the run ends with status
+    2 and one sentence, in both modes, and prints no verdict."""
+
+    OTHER = 'c' * 64
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.node.directory, 'moved aside')
+        os.mkdir(self.target)
+        self.measured_case()
+        # A stream that stays: nothing open, and what it saw is in the listings.
+        self.node.stream(4, (1, 9, 9, 0, 0), (), object_id=self.OTHER)
+        self.node.bucket(log(1, 1, 9, 4), object_id=self.OTHER)
+        self.node.terms(4, shard=int(self.OTHER[:16], 16) % 1024)
+        self.stays = os.path.join(self.node.records, stem_of(4, object_id=self.OTHER) + '.recovery')
+        self.moves = [stem_of(2) + '.recovery'] + ['%s-%d.commit' % (stem_of(2), number) for number in (1, 2, 3, 4)]
+
+    def lock(self, path):
+        mode = os.stat(path).st_mode
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, mode)
+
+    def assert_no_permission(self, result, path):
+        self.assertEqual((result.status, result.out), (2, ''), result.err)
+        self.assertEqual(result.err, "cannot read %s: run this as a user that can read the node's files (the "
+                         'examples use sudo)\n' % path)
+
+    def test_the_check_of_a_move_with_a_recovery_file_that_stays_and_may_not_be_read(self):
+        # The node would start: only this caller cannot read the file.
+        self.node.move(self.target, *self.moves)
+        self.assertEqual(self.node.check_move(self.target).status, 0)
+        self.lock(self.stays)
+        self.assert_no_permission(self.node.check_move(self.target), self.stays)
+
+    def test_the_main_mode_with_a_recovery_file_that_may_not_be_read(self):
+        self.lock(self.stays)
+        self.assert_no_permission(self.node.run(), self.stays)
+        self.assert_no_permission(self.node.run('--files'), self.stays)
+
+    def test_the_main_mode_with_a_record_that_may_not_be_read(self):
+        record = os.path.join(self.node.records, self.moves[2])
+        self.lock(record)
+        self.assert_no_permission(self.node.run(), record)
+
+    def test_the_check_of_a_move_with_a_record_in_the_target_that_may_not_be_read(self):
+        self.node.move(self.target, *self.moves)
+        record = os.path.join(self.target, self.moves[2])
+        self.lock(record)
+        self.assert_no_permission(self.node.check_move(self.target), record)
+
+    def test_owner_records_that_may_not_be_read(self):
+        self.lock(self.node.records)
+        self.assert_no_permission(self.node.run(), self.node.records)
+        self.assert_no_permission(self.node.check_move(self.target), self.node.records)
+
+    def test_a_data_directory_that_may_not_be_entered(self):
+        self.lock(self.node.data)
+        self.assert_no_permission(self.node.run(), self.node.records)
+
+    def test_a_target_that_may_not_be_read(self):
+        self.node.move(self.target, *self.moves)
+        self.lock(self.target)
+        self.assert_no_permission(self.node.check_move(self.target), self.target)
+        self.assert_no_permission(self.node.run('--mv', self.target), self.target)
+
+    def test_a_listing_that_may_not_be_read(self):
+        self.node.run()
+        second = self.node.listing_paths()[1]
+        self.lock(second)
+        command = [sys.executable, '-I', SCRIPT, self.node.data, *self.node.listing_paths()]
+        self.assert_no_permission(Result(subprocess.run(command, capture_output=True, text=True)), second)
+
+    def test_a_holder_file_that_may_not_be_read(self):
+        self.node.terms(7)
+        self.node.holder(7)
+        holder = os.path.join(self.node.records, 'do-%s-shards-%d-terms-00000007.holder' % (NAMESPACE, SHARD))
+        self.lock(holder)
+        self.assert_no_permission(self.node.run(), holder)
 
 
 class AnErrorOfTheScript(Case):
@@ -2179,8 +2374,8 @@ def dotted_name(node):
 class ReadOnly(unittest.TestCase):
     """The script must only read: no write, no network, no other program."""
 
-    ALLOWED_MODULES = {'argparse', 'bisect', 'collections', 'os', 're', 'shlex', 'stat', 'struct', 'sys'}
-    ALLOWED_OS_CALLS = {'os.listdir', 'os.lstat', 'os.stat', 'os.path.join', 'os.path.isdir', 'os.path.realpath',
+    ALLOWED_MODULES = {'argparse', 'bisect', 'collections', 'hashlib', 'os', 're', 'shlex', 'stat', 'struct', 'sys'}
+    ALLOWED_OS_CALLS = {'os.listdir', 'os.lstat', 'os.stat', 'os.geteuid', 'os.path.join', 'os.path.realpath',
                         'os.path.dirname', 'os.path.samefile'}
 
     def setUp(self):
