@@ -107,3 +107,11 @@ actual sample bounds and held counts in node order. For each drain pair the
 preceding 30 s rate with all three held counts from `partners-ready` before the
 stop. Alarms remain active in these intervals. Keep them separate from the quiet
 baseline. The regular membership, uptime and partner checks still govern each stop.
+
+For the final run, also require the sum of held counts to equal the pre-stop
+sum on the first passing sample after each restart and again before the next
+stop. With three occupied shards, even one missing shard matters. A change of
+owner is fine. Record `heldTotal`, `targetHeld`, `heldWaitMs` (additional time
+after the other checks pass), and `stopToReadyMs` from initiating the drain
+through the successful post-start check. Uptime for the next stop is checked
+separately on its own pair of surviving nodes.

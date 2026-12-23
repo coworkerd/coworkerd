@@ -53,11 +53,16 @@ function observeUptime(nodes, states, active, uptime, at) {
 
 export async function rollNode(cluster, step, replace, emit, options) {
   // An observation window can separate stops. Check again just before drain.
-  const previous = await waitForPartners(cluster, { ...step, when: 'before-stop' }, emit, options);
+  const now = options.now ?? (() => performance.now());
+  const { instance: previous, heldTotal } = await waitForPartners(cluster, {
+    ...step, when: 'before-stop', targetHeld: options.targetHeld,
+  }, emit, options);
+  const stoppedAt = now();
   const instance = await replace(step.node, step.policy, previous, step.round);
   assert.ok(instance && instance !== previous, step.node + ' did not restart');
-  await waitForPartners(cluster, { ...step, when: 'after-start', instance }, emit, options);
-  emit('ready', step);
+  await waitForPartners(cluster, { ...step, when: 'after-start', instance, targetHeld: heldTotal }, emit, options);
+  emit('ready', { ...step, heldTotal, stopToReadyMs: Math.round(now() - stoppedAt) });
+  return heldTotal;
 }
 
 export async function waitForPartners(cluster, step, emit, {
@@ -66,7 +71,7 @@ export async function waitForPartners(cluster, step, emit, {
   const index = cluster.nodes.indexOf(step.node);
   assert.ok(index >= 0);
   const start = now();
-  let memberAt, stableAt;
+  let memberAt, stableAt, coveredAt;
   for (;;) {
     const { active, counts, states } = await sample(cluster);
     const instance = states[index].membership.instance;
@@ -78,19 +83,26 @@ export async function waitForPartners(cluster, step, emit, {
     if (active) memberAt ??= at;
     if (stable) stableAt ??= at;
     else stableAt = undefined;
-    const clear = stable && states.every(s => s.shortfalls.length === 0);
+    const covered = stable && states.every(s => s.shortfalls.length === 0);
+    if (covered) coveredAt ??= at;
+    else coveredAt = undefined;
+    const heldTotal = states.reduce((sum, state) => sum + state.held, 0);
+    // Three occupied shards leave no room for rounding away a missing one.
+    const clear = covered && (step.targetHeld === undefined || heldTotal === step.targetHeld);
     const result = {
-      ...step, active, upMs, counts, held: counts[step.node].held,
+      ...step, active, upMs, counts, heldTotal, held: counts[step.node].held,
       membershipMs: Math.round((memberAt ?? at) - start),
       uptimeWaitMs: memberAt === undefined ? null : Math.round((stableAt ?? at) - memberAt),
-      shortfallWaitMs: stableAt === undefined ? null : Math.round(at - stableAt),
+      shortfallWaitMs: stableAt === undefined ? null : Math.round((coveredAt ?? at) - stableAt),
+      heldWaitMs: coveredAt === undefined ? null : Math.round(at - coveredAt),
+      waitMs: Math.round(at - start),
     };
     if (at - start >= timeout) {
       emit('partners-timeout', result);
-      throw new Error(step.node + ' timed out waiting for membership, uptime and empty shortfalls');
+      throw new Error(step.node + ' timed out waiting for membership, uptime, empty shortfalls and restored held count');
     }
     emit(clear ? 'partners-ready' : 'partners-waiting', result);
-    if (clear) return instance;
+    if (clear) return { instance, heldTotal };
     await sleep(500);
   }
 }

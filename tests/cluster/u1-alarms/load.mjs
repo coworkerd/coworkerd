@@ -135,7 +135,10 @@ export async function runU1(cluster, { replace, readNodeLogs, quietStore, emit, 
   }
   const uptime = new Map();
   let round = 0;
-  const roll = (node, policy) => rollNode(cluster, { round: ++round, node, policy }, replace, emit, { uptime });
+  let targetHeld;
+  const roll = async (node, policy) => {
+    targetHeld = await rollNode(cluster, { round: ++round, node, policy }, replace, emit, { uptime, targetHeld });
+  };
 
   await observe('0.7.2');
   const before = await list();

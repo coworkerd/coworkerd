@@ -48,7 +48,7 @@ test('wait for the current member, then all peers clear in the same pass', async
     if (ms === 500 && i === 0) state.durableLog.data.shortfalls = [gap];
     if (ms === 1000 && i === 2) state.durableLog.data.shortfalls = [{ ...gap, recordedPartners: 1 }];
   });
-  assert.equal(await run(), step.instance);
+  assert.deepEqual(await run(), { instance: step.instance, heldTotal: 3 });
   assert.deepEqual(events.map(e => e.shortfallWaitMs), [null, 0, 500, 1000]);
   assert.deepEqual(events.map(e => e.phase), ['partners-waiting', 'partners-waiting', 'partners-waiting', 'partners-ready']);
   assert.equal(events[2].counts['node-3'].shortfalls[0].recordedPartners, 1);
@@ -150,4 +150,28 @@ test('record the direct release once, including failures, independently of the e
   assert.throws(() => shardRelease(record + '\n' + record, nodes[0]));
   assert.throws(() => shardRelease(record, nodes[1]));
   assert.throws(() => shardRelease(event('shards-released', '0'), nodes[0]));
+});
+
+test('track exact pre-stop sum through a delayed recovery independently of partner readiness', async () => {
+  let replaced = false;
+  const { events, roll } = fixture((s, i, ms) => {
+    if (!replaced && i === 1) s.membership.instance = 'old';
+    if (replaced && i === 2 && ms < 62000) s.durableShards.held.count = 1;
+    if (replaced && i === 0 && ms < 60500) s.durableLog.data.shortfalls = [gap];
+  });
+  const target = await roll(() => { replaced = true; return step.instance; });
+  assert.equal(target, 3);
+  assert.equal(events.at(-2).targetHeld, 3);
+  assert.equal(events.at(-2).shortfallWaitMs, 500);
+  assert.equal(events.at(-2).heldWaitMs, 1500);
+  assert.equal(events.at(-1).stopToReadyMs, 2000);
+});
+
+test('lost or excess coverage before a subsequent stop blocks it even with empty shortfalls', async () => {
+  for (const held of [1, 3]) {
+    const { run, events } = fixture((s, i) => { if (i === 2) s.durableShards.held.count = held; });
+    await assert.rejects(run({ ...step, when: 'before-stop', targetHeld: 3 }), /restored held count/);
+    assert.equal(events.at(-1).heldTotal, 1 + held);
+    assert.ok(!events.some(e => e.phase === 'partners-ready'));
+  }
 });
