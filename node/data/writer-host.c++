@@ -1020,12 +1020,47 @@ kj::Promise<void> WriterHost::restoreFacets(Opening expected) {
     reopening.erase(key);
   });
   auto& pending = root->home->pendingFacets;
+  KJ_DEFER({
+    // A cancelled cold restore can have a served child whose handle
+    // never reached the tree. Keep dispatch fenced by the pending list
+    // and let the next reservation drain every pin, including that one.
+    if (!pending.empty() && !expected->process.restore.empty() &&
+        !root->holds->count && !root->holds->dispatched)
+      expected->detached->store(true, std::memory_order_release);
+  });
   while (!pending.empty()) {
     auto handle = pending.begin()->second;
     auto parent = streams.at(databasePrefix({handle->database.object, handle->binding->parent}));
     KJ_REQUIRE(&parent->root() == root.get() && parent->handle()->local == handle->parent);
-    co_await parent->selectFacet(handle->local, handle->binding->name, handle);
+    try {
+      co_await parent->selectFacet(handle->local, handle->binding->name, handle);
+    } catch (kj::Exception& error) {
+      // A continued SQLite open or a partly installed writer still
+      // owns its exact binding. Only a cold reload can omit a path.
+      if (expected->process.restore.empty() || !root->accepting() || child->ending || child->draining ||
+          child->connection->failed() || !child->connection->available(expected->route()) ||
+          streams.contains(databasePrefix(handle->database))) throw;
+      KJ_LOG(WARNING, "facet restore deferred until selection", handle->database.number, error);
+      // Drop the entire unbound path before yielding. A later SELECT
+      // has to pass the normal registry, history and image checks.
+      std::set<uint32_t> missing{handle->database.number};
+      for (auto it = std::next(pending.begin()); it != pending.end();) {
+        if (missing.contains(it->second->binding->parent)) {
+          missing.insert(it->first);
+          it = pending.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
     pending.erase(handle->database.number);
+  }
+  if (!expected->process.restore.empty() && !root->sizes->prepared(expected->db())) {
+    // A failed bind invalidates growth. Rebuild the inventory from the
+    // remaining writers and verified cold charges before dispatch.
+    root->selecting = true;
+    KJ_DEFER(root->selecting = false);
+    co_await root->sizes->prepare();
   }
 }
 

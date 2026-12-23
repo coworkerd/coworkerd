@@ -684,7 +684,10 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
       if (!pin->second->opening->detached->load(std::memory_order_acquire)) {
         if (!matches(pin->second->opening->process)) co_return busy;
         auto child = std::next(pin);
-        if (!held->mayHavePreserved && (child == held->writers.end() || child->first.first != target.objectId))
+        // A cancelled registration can leave the replacement root
+        // served before LOG even begins the first pending selection.
+        if (!held->mayHavePreserved && pin->second->opening->process.restore.empty() &&
+            (child == held->writers.end() || child->first.first != target.objectId))
           co_return co_await checkRoot(node, target, epoch, true);
         continued = pin->second->opening;
       } else {
@@ -1246,7 +1249,6 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
   FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), current);
   auto number = co_await registry.resolve(*handle->binding, FacetAccess::LOOKUP);
   KJ_REQUIRE(number == handle->database && current(), "changed facet registration");
-  held->writers.at({db.object.objectId, 0})->cold.erase(number->number);
   auto target = std::make_shared<WriterDispatch>(parent->process);
   target->restore.clear();
   target->facet = std::move(handle);
@@ -1714,7 +1716,13 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   });
   if (request.process) {
     pin = std::make_shared<ProcessPin>();
-    if (auto active = route.lock(); active && !db.number) pin->cold = std::move(active->cold);
+    if (db.number) {
+      // An unsuccessful replay has no writer and leaves the verified
+      // size intact. Invalidate before installing any numbered writer.
+      held->writers.at({db.object.objectId, 0})->cold.erase(db.number);
+    } else if (auto active = route.lock()) {
+      pin->cold = std::move(active->cold);
+    }
     pin->slot = request.slot;
     pin->current = [heldSlot] { return heldSlot(true); };
     auto window = privateImage.window();

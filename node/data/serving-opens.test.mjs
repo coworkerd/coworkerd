@@ -42,7 +42,9 @@ const store = createServer(async (req, res) => {
     if (key.includes('/log0-')) {
       if (scenario.startsWith('reload-')) {
         const id = parseInt(key.split('/').at(-2), 16);
-        if (id) passes.set(id, (passes.get(id) ?? 0) + 1);
+        // Count complete visits to the original prefix even when the
+        // fixture appends more logs during the test.
+        if (id && key.includes('/log0-0000000000000001-')) passes.set(id, (passes.get(id) ?? 0) + 1);
         if (id === stall) {
           stall = undefined;
           child.stdin.write('!');
@@ -71,6 +73,13 @@ const store = createServer(async (req, res) => {
     const range = bytes.subarray(Number(start), Number(end) + 1);
     // Deliver a complete but corrupt log to fail the installation itself.
     if (scenario === 'failure' && reads === 1) return reply(206, Buffer.alloc(range.length));
+    if (scenario === 'reload-broken' && key.includes('/00000002/log0-') && passes.get(2) >= 4) {
+      // After size, open, and the new size following a confirmed write,
+      // fail every serving replay of the second facet.
+      const corrupt = Buffer.from(range);
+      corrupt[corrupt.length - 1] ^= 1;
+      return reply(206, corrupt);
+    }
     return reply(206, range);
   }
   return reply(200, bytes);
@@ -78,7 +87,7 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (scenario of ['reload-one', 'reload-siblings', 'reload-nested', 'reload-client', 'reload-reset',
+  for (scenario of ['reload-broken', 'reload-written', 'reload-one', 'reload-siblings', 'reload-nested', 'reload-client', 'reload-reset',
     'retained-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
@@ -107,8 +116,10 @@ try {
         }
       }
       assert.deepEqual(await closed, [0, null]);
-      assert.deepEqual([...passes].sort(),
-        scenario === 'reload-siblings' || scenario === 'reload-nested' ? [[1, 2], [2, 2]] : [[1, 2]]);
+      const expected = scenario === 'reload-broken' ? [[1, 2], [2, 5]] :
+        scenario === 'reload-written' ? [[1, 6], [2, 4], [3, 2]] :
+        scenario === 'reload-siblings' || scenario === 'reload-nested' ? [[1, 2], [2, 2]] : [[1, 2]];
+      assert.deepEqual([...passes].sort(), expected);
       continue;
     }
     if (late) {
