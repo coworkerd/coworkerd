@@ -13,7 +13,8 @@ const worker = `
     if (row) {
       storage.transactionSync(() => {
         sql.exec('CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL)');
-        sql.exec('INSERT OR REPLACE INTO ledger VALUES (?, ?)', row.id, row.value);
+        sql.exec('INSERT INTO ledger VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value',
+          row.id, row.value);
       });
     }
     // Reading a reused facet name must not create or modify a table.
@@ -73,8 +74,8 @@ async function run(cluster, barriers) {
     return request(cluster.urls[client], root.route + (facet ? '&facet' : ''), { method, body, timeout: 20000 });
   };
 
-  // Three separate 48 KiB uploads cross the 120 KiB floor. Replace
-  // the first row so the history is larger than the live database.
+  // Three separate 48 KiB uploads cross the 120 KiB floor. Update
+  // the first row in place so the history also exceeds the database size.
   const history = new Map([[plain, { root: [] }], [book, { root: [], facet: [] }]]);
   for (const [n, id] of [1, 2, 1].entries()) {
     for (const root of roots) {
@@ -100,7 +101,7 @@ async function run(cluster, barriers) {
     const keys = await list();
     return directories.map(dir => {
       const key = keys.find(k => k.startsWith(dir + 'snapshot-0000000000000003-'));
-      assert.ok(key, 'missing snapshot for ' + dir);
+      assert.ok(key, 'missing snapshot for ' + dir + ' among ' + keys.filter(k => k.startsWith(dir)).join(' '));
       return key;
     });
   });
