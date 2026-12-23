@@ -559,6 +559,7 @@ struct DurableLogChannelTest {
     for (uint32_t retry = 1; retry <= 40; ++retry) {
       const auto count = attempts.size();
       const auto start = now;
+      if (retry == 8) report(id, wall);  // Reopening the same time preserves the series.
       if (retry == 7) {
         std::ostringstream out;
         auto* before = std::cout.rdbuf(out.rdbuf());
@@ -587,6 +588,15 @@ struct DurableLogChannelTest {
     now = schedule.alarms.at(key).notBeforeMs;
     flush();
     fail(1, "handler threw again");
+
+    // A handler can report a new time before its old write fails.
+    // Each new time gets its own first retry, even after seven changes.
+    for (unsigned i = 0; i < 8; ++i) {
+      report(id, ++wall);
+      complete(AlarmOutcome::FAILED);
+      KJ_REQUIRE(attempts.back().alarm.atUnixMs == wall && !extended());
+      fail(1, "write not confirmed");
+    }
 
     // Each run reaches the first cold facet. Its refusal escapes the
     // handler once, so only the ninth run can reach the end.

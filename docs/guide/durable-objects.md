@@ -203,7 +203,10 @@ Retries then continue about every 17 minutes. The scheduler adds jitter to sprea
 A thrown exception, an uncaught refusal from a facet or D1, a failed write confirmation and a Worker load failure
 (`LOAD_FAILED` with category `evaluation` or `limit`) can all lead to this backoff. A missing package, admission
 deferral or pending rebuild leaves the count unchanged. A successful handler, a new scheduled time or a new owner
-starts the count over. A handler that explicitly opts out of retries still requests a confirmed conditional clear.
+starts the count over. If a handler fails before setting its next alarm, repeated failures accumulate against
+the same time. If the owner has already received a new time from the handler, a late failure of the old
+attempt cannot extend the delay for that new time. A handler that explicitly opts out of retries still
+requests a confirmed conditional clear.
 
 Check `durableLog.alarms.extendedRetry` in node state for the number of alarms past six failed retries.
 Each further failure logs `alarm-extended-retry` with the full object ID, attempt count (`tries`), next delay
