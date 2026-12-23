@@ -983,7 +983,8 @@ class UnusableCalls(Case):
     def test_the_help_says_what_the_script_checks_of_a_listing_and_what_it_cannot_see(self):
         process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
         text = ' '.join(process.stdout.split())
-        for sentence in ('Take both listings AFTER the node has stopped, the second after the first has ended',
+        for sentence in ('Log files that begin above L are not compared',
+                         'Take both listings AFTER the node has stopped, the second after the first has ended',
                          'use a listing only if its command ended with success',
                          "Take BUCKET and PREFIX from the node's own configuration.",
                          'it holds for a bucket whose files are intact.',
@@ -1047,17 +1048,82 @@ class TwoListings(Case):
         self.measured_case()
         self.assert_covered(self.node.run())
 
-    def test_a_file_of_a_judged_database_that_only_the_second_listing_has(self):
-        result = self.changed(lambda: self.node.bucket(log(0, 5, 5, 3)))
-        self.assert_unusable(result, 'the two listings differ in %s: the bucket changed between them, or one of '
-                             'them is not complete; %s' % (self.key_of(log(0, 5, 5, 3)), NEW_LISTINGS))
+    def test_new_small_logs_above_the_last_commit_handed_out_do_not_matter(self):
+        # A node that still writes to the database adds a small file every few seconds.
+        result = self.changed(lambda: self.node.bucket(log(0, 5, 5, 3), log(0, 6, 6, 3), log(0, 7, 7, 3)))
+        self.assert_covered(result)
+        self.assertIn('bucket: 1 to 7, oldest later cut at 5 in term 3', result.out)
 
-    def test_a_file_of_a_judged_database_that_only_the_first_listing_has(self):
+    def test_small_logs_above_the_last_commit_handed_out_that_are_gone_or_changed_do_not_matter(self):
+        self.measured_case()
+        second = self.node.listing_text()
+        self.node.bucket(log(0, 5, 5, 3), log(0, 6, 6, 3), size=9)
+        result = self.node.run(listing=self.node.listing_text(), second=second)
+        self.assert_covered(result)
+        self.assertIn('bucket: 1 to 4, oldest later cut at 5 in term 3', result.out)
+
+    def test_a_new_later_cut_between_the_listings(self):
+        def owner_change():
+            self.node.terms('00000003.end', 4)
+            self.node.bucket(cut(5, 4, 1))
+        result = self.changed(owner_change)
+        self.assert_unusable(result, 'the two listings differ in %s: the bucket changed between them, or one of '
+                             'them is not complete; %s' % (self.key_of(cut(5, 4, 1)), NEW_LISTINGS))
+
+    def test_a_new_cut_far_above_the_last_commit_handed_out_between_the_listings(self):
+        self.assert_unusable(self.changed(lambda: self.node.bucket(cut(900, 3, 1))),
+                             'the two listings differ in ' + self.key_of(cut(900, 3, 1)))
+
+    def test_a_new_snapshot_of_a_later_term_between_the_listings(self):
+        self.assert_unusable(self.changed(lambda: self.node.bucket(snapshot(900, 3))),
+                             'the two listings differ in ' + self.key_of(snapshot(900, 3)))
+
+    def test_a_covering_file_removed_between_the_listings(self):
+        def remove():
+            self.node.keys.remove('some/prefix/' + self.key_of(log(1, 1, 4, 3)))
+        self.assert_unusable(self.changed(remove), 'the two listings differ in ' + self.key_of(log(1, 1, 4, 3)))
+
+    def test_a_merged_file_that_begins_at_or_below_the_last_commit_handed_out_appears(self):
+        # An owner merged 1 to 4 with files above: the merged file spans the cut at 5.
+        self.assert_unusable(self.changed(lambda: self.node.bucket(log(1, 1, 9, 3))),
+                             'the two listings differ in ' + self.key_of(log(1, 1, 9, 3)))
+
+    def test_a_log_that_begins_exactly_at_the_last_commit_handed_out_is_compared(self):
+        self.assert_unusable(self.changed(lambda: self.node.bucket(log(0, 4, 4, 3))),
+                             'the two listings differ in ' + self.key_of(log(0, 4, 4, 3)))
+
+    def test_a_cut_that_only_the_first_listing_has(self):
         self.measured_case()
         second = self.node.listing_text()
         self.node.bucket(cut(3, 4, 1))
         result = self.node.run(listing=self.node.listing_text(), second=second)
         self.assert_unusable(result, 'the two listings differ in ' + self.key_of(cut(3, 4, 1)))
+
+    def test_an_unknown_name_that_appears_between_the_listings(self):
+        self.assert_unusable(self.changed(lambda: self.node.bucket('log2-x')),
+                             'the two listings differ in ' + self.key_of('log2-x'))
+
+    def test_a_deletion_request_that_appears_between_the_listings(self):
+        key = 'do/%s/objects/%s/facets/00000001.delete-00000003' % (NAMESPACE, OBJECT)
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), database=1)
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3), database=1)
+        self.node.terms(2, 3)
+        first = self.node.listing_text()
+        self.node.keys.append('some/prefix/' + key)
+        result = self.node.run(listing=first, second=self.node.listing_text())
+        self.assert_unusable(result, 'the two listings differ in ' + key)
+
+    def test_the_largest_last_commit_of_two_streams_of_one_database_decides_what_is_compared(self):
+        # Term 2 handed out 1 to 4, term 5 handed out 5 to 9: a log that begins at 7 is compared.
+        self.measured_stream()
+        self.node.stream(5, (1, 9, 4, 0, 0), (5, 6, 7, 8, 9))
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3), cut(5, 5, 1), cut(10, 6, 5), log(0, 5, 9, 6))
+        self.node.terms(2, 3, 4, 5, 6)
+        first = self.node.listing_text()
+        self.assertEqual(self.node.run().out.count(COVERED), 2)
+        self.node.bucket(log(0, 7, 7, 6))
+        result = self.node.run(listing=first, second=self.node.listing_text())
+        self.assert_unusable(result, 'the two listings differ in ' + self.key_of(log(0, 7, 7, 6)))
 
     def test_a_file_with_another_size_in_the_second_listing(self):
         def grow():
@@ -1072,8 +1138,8 @@ class TwoListings(Case):
     def test_the_first_difference_in_the_order_of_a_listing_is_named(self):
         def more():
             self.node.terms(4)
-            self.node.bucket(log(0, 6, 6, 3), log(0, 5, 5, 3))
-        self.assert_unusable(self.changed(more), 'differ in %s:' % self.key_of(log(0, 5, 5, 3)))
+            self.node.bucket(log(0, 2, 3, 3), cut(9, 3, 1))
+        self.assert_unusable(self.changed(more), 'differ in %s:' % self.key_of(cut(9, 3, 1)))
 
     def test_changes_in_another_database_and_another_shard_do_not_matter(self):
         def elsewhere():

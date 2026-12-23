@@ -11,7 +11,10 @@ Take both listings AFTER the node has stopped, the second after the first has en
 listing only if its command ended with success ("taken" above). Take BUCKET and PREFIX from the
 node's own configuration. Two listings are needed because other nodes can still write while a
 listing is taken, and nothing in one listing shows that: the script goes on only if both show the
-same names and sizes for the databases it judges and for the term records of their shards.
+same names and sizes of what its verdicts use. For a database that it judges these are the cuts,
+the snapshots, the log files that begin at or below L, the deletion marks and unknown names, and
+the term records of its shard. Log files that begin above L are not compared: a node that still
+writes to the database adds one every few seconds, and no verdict uses them.
 
 Needs python 3.8 or later (standard library only). The verdict is drawn from the names and sizes
 in the listing and from the node's own files, not from the content of the files in the bucket: it
@@ -213,9 +216,9 @@ class Listing:
         self.namespaces = set()
         self.highest_shard = {}
         self.databases = collections.defaultdict(BucketDatabase)
-        # What the verdicts rest on, to compare two listings: for every wanted database and for
-        # every shard, the keys of its files or term records with their sizes.
-        self.evidence = collections.defaultdict(dict)
+        # To compare two listings: for every shard the keys of its term records and their ends,
+        # with their sizes.
+        self.term_keys = collections.defaultdict(dict)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -392,7 +395,6 @@ def add_key(listing, key, size, wanted):
         database = Database(namespace, facet_end[1], int(facet_end[2], 16))
         if database in wanted:
             listing.databases[database].deletions.append('facets/' + facet_end[2] + facet_end[3])
-            listing.evidence[database]['do/%s/%s' % (namespace, rest)] = size
         return
     file = DATABASE_KEY.fullmatch(rest)
     if file:
@@ -400,7 +402,6 @@ def add_key(listing, key, size, wanted):
         database = Database(namespace, file[1], int(file[2], 16))
         if database in wanted:
             add_database_file(listing.databases[database], file[3], size)
-            listing.evidence[database]['do/%s/%s' % (namespace, rest)] = size
 
 
 def add_shard_key(listing, namespace, shard, rest, size):
@@ -408,7 +409,7 @@ def add_shard_key(listing, namespace, shard, rest, size):
     listing.highest_shard[namespace] = max(shard, listing.highest_shard.get(namespace, 0))
     term = TERM_NAME.fullmatch(rest)
     if term:
-        listing.evidence[(namespace, shard)]['do/%s/shards/%d/%s' % (namespace, shard, rest)] = size
+        listing.term_keys[(namespace, shard)]['do/%s/shards/%d/%s' % (namespace, shard, rest)] = size
     # Only the record itself proves a term; ".end" says how it ended (parseTermPosition()).
     if term and not term[2] and int(term[1], 16) > 0:
         number = int(term[1], 16)
@@ -450,34 +451,62 @@ def read_listings(paths, wanted):
     return listings
 
 
-def first_difference(first, second, groups):
-    """The first key, in the order of a listing, that the two listings do not show alike."""
-    keys = []
-    for group in groups:
-        before = first.evidence.get(group, {})
-        after = second.evidence.get(group, {})
-        keys.extend(key for key in set(before) | set(after) if before.get(key) != after.get(key))
-    return min(keys, default=None)
+def compared_keys(listing, database, handed_out):
+    """What a verdict on this database uses of a listing: keys with their sizes.
+
+    These are every cut, every snapshot, every log file that begins at or below L (the largest L
+    of the streams judged in this database), the deletion marks and requests, and the unknown
+    names. A log file that begins above L is left out: an owner that still writes adds one every
+    few seconds, and two listings would never be alike. Leaving them out changes no verdict:
+    (1) Coverage of 1 to L is built from files in the order of their begin; a file that begins
+        above L can only add positions above L. Only cuts and snapshots take a file out of the
+        count, never a log.
+    (2) An owner change or a snapshot between the two listings shows as a new cut or a new
+        snapshot, and those are compared, whatever their position.
+    (3) When an owner merges files above L with files at or below L, the merged file begins at
+        or below L and is compared, and so are the files that it replaces.
+    The other reasons of judge() use only cuts, snapshots, the files that count for 1 to L, the
+    marks, the unknown names and the term records. Unknown names and marks are compared by name.
+    """
+    bucket = listing.databases.get(database, BucketDatabase())
+    directory = 'do/%s/objects/%s/' % (database.namespace, database.object)
+    keys = {}
+    for file in bucket.cuts + bucket.snapshots + [span for span in bucket.spans if span.start <= handed_out]:
+        keys['%s%08x/%s' % (directory, database.number, file.name)] = file.size
+    for name in bucket.unknown:
+        keys['%s%08x/%s' % (directory, database.number, name)] = None
+    for name in bucket.deletions:
+        keys[directory + name] = None
+    return keys
 
 
-def check_same(first, second, databases):
-    """Refuse two listings that differ in what the verdicts rest on.
+def different_keys(before, after):
+    """The keys that only one of the two has, or that the two have with different sizes."""
+    both = set(before) & set(after)
+    return sorted((set(before) | set(after)) - both) + sorted(key for key in both if before[key] != after[key])
+
+
+def check_same(first, second, judged):
+    """Refuse two listings that differ in what the verdicts use.
 
     A listing in pages is not one moment, and other owners can still write while it is taken. A
     tool may read from a listing only when a second one, started after the first ended, shows the
-    same names (docs/durable-data-format.md section 3). Compared are the names and sizes in the
-    directories of the databases that are judged, their deletion marks, and the term records of
-    their shards.
+    same names (docs/durable-data-format.md section 3). judged: for every database with an open
+    stream, the largest L of its open streams.
     """
     if first.prefix != second.prefix:
         raise Unusable('the two listings are of two prefixes, "%sdo/" and "%sdo/": %s'
                        % (first.prefix, second.prefix, NEW_LISTINGS))
-    groups = set(databases)
-    groups.update((database.namespace, shard_of(database.object)) for database in databases)
-    key = first_difference(first, second, groups)
-    if key:
+    different = []
+    for database, handed_out in judged.items():
+        shard = (database.namespace, shard_of(database.object))
+        different.extend(different_keys(first.term_keys.get(shard, {}), second.term_keys.get(shard, {})))
+        different.extend(different_keys(compared_keys(first, database, handed_out),
+                                        compared_keys(second, database, handed_out)))
+    if different:
+        # The first in the order of a listing.
         raise Unusable('the two listings differ in %s: the bucket changed between them, or one of them is '
-                       'not complete; %s' % (key, NEW_LISTINGS))
+                       'not complete; %s' % (min(different), NEW_LISTINGS))
 
 
 def check_holders(root, holders, listing):
@@ -831,6 +860,16 @@ def read_stream(root, stem, files):
     return 'open', recovery
 
 
+def largest_handed_out(states):
+    """For every database with an open stream, the largest L of its open streams."""
+    judged = {}
+    for stem, (outcome, recovery) in states.items():
+        if outcome == 'open':
+            database = parse_stem(stem)[0]
+            judged[database] = max(judged.get(database, 0), recovery.exposed, recovery.published)
+    return judged
+
+
 def judge_open_stream(root, stem, files, recovery, listing, names):
     """One open stream against the bucket: 'good' or 'bad', its line, its movable names."""
     database, term = parse_stem(stem)
@@ -853,7 +892,7 @@ def report(arguments, out):
         raise Unusable('cannot read %s: %s' % (root, error))
     streams, misnamed, holders = group_names(names)
     states = {stem: read_stream(root, stem, streams[stem]) for stem in streams}
-    judged = {parse_stem(stem)[0] for stem in states if states[stem][0] == 'open'}
+    judged = largest_handed_out(states)
     first, listing = read_listings(arguments.listings, judged)
     check_holders(root, holders, first)
     check_holders(root, holders, listing)
