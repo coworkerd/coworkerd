@@ -40,7 +40,7 @@ const store = createServer(async (req, res) => {
     if (key.includes('/log0-')) {
       if (scenario === 'burst') assert.ok(!seen.has(key), key);
       seen.add(key);
-      if (++reads === 1 && !scenario.startsWith('late')) {
+      if (++reads === 1 && !scenario.startsWith('late') && scenario !== 'retained-facet') {
         child.stdin.write('!');
         left = (async () => {
           for (;;) {
@@ -68,7 +68,7 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (scenario of ['late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
+  for (scenario of ['retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
@@ -95,6 +95,22 @@ try {
       }
     }
     assert.deepEqual(await closed, [0, null], errors);
+    if (scenario === 'pruned-facet') {
+      const events = [];
+      for await (const line of lines) {
+        if (line.startsWith('[do-log] ')) events.push(JSON.parse(line.slice(9)));
+      }
+      assert.equal(events.filter(e => e.event === 'owner-archive-cleanup-failed').length, 1);
+      const settled = events.filter(e => e.event === 'owner-settled');
+      assert.equal(settled.length, 1);
+      const [event] = settled;
+      assert.deepEqual([event.term, event.first, event.last, event.proof], [1, 1, 1, 'line-without-original']);
+      assert.ok(objects.has(event.database + 'snapshot-0000000000000001-00000002.ltx'));
+      assert.match(event.directory, /^owner-superseded\/\d{4}-\d\d-\d\d$/);
+      assert.equal(reads, 0);
+      assert.equal(heads, 0);
+      continue;
+    }
     if (late) assert.doesNotMatch(errors, /database installation failed/);
     if (scenario === 'failure') assert.equal(errors.match(/database installation failed/g)?.length, 1, errors);
     // The replacement generation and the explicit retry after failure read again.

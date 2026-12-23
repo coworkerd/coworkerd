@@ -14,7 +14,8 @@ add_test(NAME data-owner-publication COMMAND coworkerd-data-owner-publication-te
 add_test(NAME data-owner-pressure COMMAND coworkerd-data-owner-publication-test pressure)
 foreach(case cleanup-snapshot cleanup-stop cleanup-record opening-snapshot opening-tiny opening-reader
     opening-deadline opening-slots opening-slow opening-decoded opening-encoded opening-count opening-run
-    opening-stream merge-limit merge-stop
+    opening-stream merge-limit merge-stop merge-crossing-live merge-crossing-successor
+    merge-crossing-open merge-crossing-partner merge-changed-inputs
     merge-stop-output merge-stop-started replay-stop)
   add_test(NAME data-owner-${case} COMMAND coworkerd-data-owner-publication-test ${case})
 endforeach()

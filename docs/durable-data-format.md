@@ -483,8 +483,10 @@ For clients there are two kinds of failure, with different errors: refused befor
 
 The live owner has no local cache of encoded small logs. Allow for bucket
 reads of the merge inputs even on the node that uploaded them. Each input
-must match the chain. Keep the owner and partner journals until their
-obligations are settled. Section 7 covers local database files.
+must match the chain. A merged log starts one commit past the end of the
+preceding file selected for replay, so it can start inside its first input.
+Keep the owner and partner journals until their obligations are settled.
+Section 7 covers local database files.
 
 ## 5. Deleting
 
@@ -1177,13 +1179,17 @@ Numbers are unsigned decimal with no leading zeros except for zero itself.
 | 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
 | 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
 | 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
-| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for a selected higher-term cut. |
+| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for supersession under section 6.3. |
 
 For reason four, the successor has completed the term change and opened the shard
 (6.3–6.5). After verifying the database history, credit only the matching
-contiguous prefix. A higher-term cut on the selected chain must start at or
-before the first excluded record (6.3). Reject a cut that contradicts a credited
-publication. Neither local watermark proves exclusion. Keep the old stream closed.
+contiguous prefix. Compare eligible originals even beyond a hole. A different
+image refuses settlement. When an old release has removed originals, apply
+the same proofs as in 6.3. A selected higher-term cut at or before the first
+unresolved position excludes the suffix. A verified higher-term snapshot
+covers earlier positions and excludes records after its end. A merge through
+2 and a cut at 3 cannot settle a missing original at 2. Reject a line that
+contradicts a credited publication. Keep the old stream closed.
 Never serve, send, upload or count the excluded records as published.
 
 If an operator declared partners lost (6.4), the successor can open with
@@ -1191,8 +1197,17 @@ fewer answers. The excluded suffix on a returning owner can then contain
 commits already confirmed to clients. Reason four removes them because
 they conflict with the selected history. The declaration accepts that loss.
 
+Before saving reason four, hard-link each excluded commit under its full
+name in `owner-superseded/YYYY-MM-DD/`, using the current UTC day. Sync the
+links and their parent directories. Failure leaves the suffix in the live
+journal and refuses the open. The `owner-settled` event gives the directory,
+shard, term, database prefix, inclusive first and last positions and proof
+`line-without-original`. These copies supply no replay, vote or credit and
+are outside the live disk budget. Only at startup remove directories older
+than seven full days by name. A cleanup error warns once and startup continues.
+
 Persist the terminal position and reason before removing the excluded suffix
-and the stream's coverage index.
+from the live journal and removing the stream's coverage index.
 On startup finish any remaining removals through that same position, even
 when the last installed record had not yet advanced possible exposure.
 Sync the directory after removal. A 0.7.0 reader rejects reason four.

@@ -582,6 +582,15 @@ kj::Promise<void> DurableLog::start() {
     diskLimitBytes = code ? (8ull << 30) : space.capacity / 2;
   }
   if (!logWorker) logWorker = std::make_unique<FileWorker>();
+  try {
+    co_await logWorker->submit([stack = settings.stackDirectory] {
+      data::SettlementLinks::expire(stack, data::OwnerFiles::SUPERSEDED);
+      return true;
+    });
+  } catch (const kj::Exception& error) {
+    log("owner-archive-cleanup-failed", "\"directory\":" + quote(data::OwnerFiles::SUPERSEDED) +
+        ",\"reason\":" + quote(error.getDescription().cStr()));
+  }
   co_await sampleDiskUsage();
   try {
     co_await logWorker->submit([stack = settings.stackDirectory] {
@@ -803,11 +812,29 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
   KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner file job");
-  return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory]() {
+  auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory]() {
     KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "lost owner before disk dispatch");
     return std::make_shared<const data::OwnerFileReply>(job->run(root));
   });
+  auto cut = std::get_if<data::SelectedOwnerCut>(&job->action);
+  if (!cut) return result;
+  const auto& saved = cut->receipt();
+  auto fields = "\"shard\":" + std::to_string(job->shard) + ",\"term\":" + std::to_string(job->term) +
+      ",\"database\":" + quote(data::databasePrefix(job->db)) +
+      ",\"first\":" + std::to_string(saved.published + 1) + ",\"last\":" + std::to_string(saved.settled) +
+      ",\"proof\":\"line-without-original\"";
+  // A caller may leave while the worker still owns the settlement.
+  auto logged = result.then([this, fields](std::shared_ptr<const data::OwnerFileReply> reply)
+      -> kj::Promise<std::shared_ptr<const data::OwnerFileReply>> {
+    if (!reply->archived.empty()) log("owner-settled", fields + ",\"directory\":" + quote(reply->archived));
+    return reply;
+  }, [this, fields](kj::Exception&& error) -> kj::Promise<std::shared_ptr<const data::OwnerFileReply>> {
+    log("owner-settlement-failed", fields + ",\"reason\":" + quote(error.getDescription().cStr()));
+    return kj::mv(error);
+  }).fork();
+  tasks.add(logged.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
+  return logged.addBranch();
 }
 
 kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLog::ownerIndex(
