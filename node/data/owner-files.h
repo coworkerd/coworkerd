@@ -19,7 +19,8 @@ public:
   void append(const Commit&);
   std::optional<Commit> read(uint64_t number) const;
   void published(const FileKey&, uint64_t previous);
-  void reclaim(const SelectedOwnerCut&);
+  static constexpr const char* SUPERSEDED = "owner-superseded";
+  std::string reclaim(const SelectedOwnerCut&, const kj::Directory& stack);
   // Only after the stream stopped, fully published and the exact
   // permanent facet mark was confirmed. Never releases an upload charge.
   void settlePublishedFacet(const FacetKey& mark);
@@ -97,6 +98,7 @@ struct OwnerFileReply {
   FlushCheck checked = {};
   std::optional<uint64_t> bytes = {};
   std::optional<Commit> retained = {};
+  std::string archived = {};
 };
 using SubmitOwnerFile = std::function<kj::Promise<std::shared_ptr<const OwnerFileReply>>(OwnerAction)>;
 using WriteOwnerFile = std::function<kj::Promise<void>(OwnerAction)>;

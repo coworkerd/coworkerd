@@ -42,6 +42,9 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
     } else if (auto* settlement = std::get_if<PartnerSettlement>(&mutation)) {
       files.settleDeleted(settlement->position);
       view->publish(files, settlement->position);
+    } else if (auto* settled = std::get_if<PartnerSupersession>(&mutation)) {
+      files.supersede(settled->position);
+      view->publish(files, settled->position);
     } else if (auto* discard = std::get_if<PartnerDiscard>(&mutation)) {
       files.discard(discard->position, discard->status);
       view->publish(files, discard->position);
@@ -88,6 +91,10 @@ kj::Promise<void> PartnerDisk::closeDeleted(PartnerPosition pos) {
 
 kj::Promise<void> PartnerDisk::settleDeleted(PartnerPosition pos) {
   return queue.submit(PartnerSettlement{std::move(pos)}).ignoreResult();
+}
+
+kj::Promise<void> PartnerDisk::supersede(PartnerPosition pos) {
+  return queue.submit(PartnerSupersession{std::move(pos)}).ignoreResult();
 }
 
 kj::Promise<void> PartnerDisk::discardDeleted(PartnerPosition pos) {
