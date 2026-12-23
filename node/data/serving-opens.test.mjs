@@ -10,6 +10,10 @@ let reads, heads, child, lines, scenario, left;
 const seen = new Set();
 let stall, release;
 const passes = new Map();
+// Optional exhaustive mode records one successful restore, then starts
+// afresh for each request, returning a single error at that position.
+const sweep = process.argv[3] === '--restore-sweep';
+let armed, injected, requests, baseline, ordinal;
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
@@ -18,6 +22,23 @@ const store = createServer(async (req, res) => {
     res.end(body);
   };
   const tag = bytes => '"' + createHash('sha256').update(bytes).digest('hex') + '"';
+  if (armed && !injected) {
+    const description = searchParams.has('list-type')
+      ? 'LIST ' + searchParams.get('prefix') : req.method + ' ' + key;
+    requests.push(description);
+    const number = scenario.endsWith('-first') ? 1 : 2;
+    const match = req.headers.range && key.includes('/0000000' + number + '/log0-0000000000000001-')
+      && passes.get(number) === 3;
+    if (sweep ? requests.length === ordinal : match) {
+      injected = true;
+      if (scenario.startsWith('reload-fault-cancel')) {
+        child.stdin.write('!');
+        await new Promise(resolve => { release = resolve; });
+      }
+      // Bypass the store client's transparent retries of 5xx responses.
+      return reply(400, '<Error><Code>InvalidRequest</Code></Error>');
+    }
+  }
   if (searchParams.has('list-type')) {
     const prefix = searchParams.get('prefix') ?? '';
     const after = searchParams.get('start-after') ?? '';
@@ -87,12 +108,20 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (scenario of ['reload-broken', 'reload-written', 'reload-one', 'reload-siblings', 'reload-nested', 'reload-client', 'reload-reset',
+  const scenarios = sweep ? ['reload-fault-sweep'] : [
+    'reload-fault-first', 'reload-fault-later', 'reload-fault-cancel-first', 'reload-fault-cancel-later',
+    'reload-wide', 'reload-broken', 'reload-written', 'reload-one', 'reload-siblings',
+    'reload-nested', 'reload-client', 'reload-reset',
     'retained-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
-    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
-    console.log(scenario);
+    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain'];
+  for (const [index, name] of scenarios.entries()) {
+    scenario = name;
+    ordinal = index;
+    armed = injected = false;
+    requests = [];
+    console.log(sweep ? 'restore request ' + index + '/' + (scenarios.length - 1) : scenario);
     objects.clear();
     seen.clear();
     reads = heads = 0;
@@ -112,11 +141,34 @@ try {
           stall = Number(line.slice(6));
           child.stdin.write('!');
         } else if (line === 'release') {
+          armed = scenario.startsWith('reload-fault');
           release();
+        } else if (line.startsWith('reserved ')) {
+          armed = false;
+          if (scenario.startsWith('reload-fault-cancel')) release();
+          child.stdin.write('!');
         }
       }
       assert.deepEqual(await closed, [0, null]);
-      const expected = scenario === 'reload-broken' ? [[1, 2], [2, 5]] :
+      if (scenario.startsWith('reload-fault')) {
+        if (sweep && !index) {
+          baseline = requests;
+          assert.ok(baseline.length);
+          for (const _ of baseline) scenarios.push(scenario);
+        } else {
+          assert.ok(injected);
+          if (sweep) assert.deepEqual(requests, baseline.slice(0, index));
+        }
+        continue;
+      }
+      if (scenario === 'reload-wide') {
+        for (let n = 1; n <= 21; n++) {
+          const extra = n === 17 || n === 18 ? 2 : n === 15 || n === 16 ? 1 : 0;
+          assert.equal(passes.get(n), 2 + extra);
+        }
+        continue;
+      }
+      const expected = scenario === 'reload-broken' ? [[1, 4], [2, 5]] :
         scenario === 'reload-written' ? [[1, 6], [2, 4], [3, 2]] :
         scenario === 'reload-siblings' || scenario === 'reload-nested' ? [[1, 2], [2, 2]] : [[1, 2]];
       assert.deepEqual([...passes].sort(), expected);

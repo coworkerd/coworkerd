@@ -86,7 +86,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
   kj::Promise<void> install(Opening);
-  kj::Promise<bool> bindFacet(Opening, uint32_t slot, std::string name);
+  kj::Promise<uint32_t> bindFacet(Opening, uint32_t slot, std::string name);
   kj::Promise<void> restoreFacets(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd,
       std::function<void()> channelLost);
