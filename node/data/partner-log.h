@@ -3,6 +3,7 @@
 #include "owner-log.h"
 
 #include <kj/async.h>
+#include <kj/debug.h>
 
 #include <cstdint>
 #include <functional>
@@ -109,11 +110,21 @@ struct PartnerNamespace {
   uint32_t shardCount = 0;  // required for REGISTERED
 };
 
-// The bucket's verified image ending at one position.
+// Image endpoints of eligible original files hidden by a later merge.
+struct PartnerOriginal {
+  File file;
+  uint64_t checksum;
+  uint32_t pageSize, pageCount;
+};
+
+// A verified predecessor or selected same-term file. A higher-term
+// exclusion is separate evidence and grants no publication credit.
 struct PartnerImage {
   uint64_t through;
   uint64_t checksum;  // post-apply checksum at through
   uint32_t pageSize;
+  uint64_t supersededFrom = 0;
+  std::vector<PartnerOriginal> originals = {};
 };
 struct PartnerListedFile {
   std::string name, etag;  // relative name and the validator returned by LIST
@@ -193,6 +204,11 @@ public:
   // the reply was lost. After a crash recover or fence outstanding work
   // before exposing the journal. A failed barrier remains retryable.
   virtual kj::Promise<void> settleFailedAppend(PartnerPosition) = 0;
+  // A successor request or an end mark alone does not establish OPEN.
+  virtual kj::Promise<bool> hasSuccessor(Shard, Term) { return false; }
+  // Only after a durable refusal and a verified higher-term exclusion.
+  // Persist the exact bound before reclaiming the remaining suffix.
+  virtual kj::Promise<void> supersede(PartnerPosition) { KJ_FAIL_REQUIRE("no local settlement store"); }
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
   // Permanent, node-wide and idempotent. Resolve only after the decision
@@ -239,6 +255,12 @@ public:
   // blocks the create and so the first page of a finish answer.
   virtual kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition,
       std::vector<PartnerListedFile> files) = 0;
+  // With an existing successor, check original files of the retained
+  // term through the last local record as well as the selected history.
+  virtual kj::Promise<std::optional<PartnerImage>> verifyRetained(PartnerPosition pos, uint64_t,
+      std::vector<PartnerListedFile> files) {
+    return verifyChain(std::move(pos), std::move(files));
+  }
   // For both bucket operations recheck namespaceState at actual send
   // if queued. Never issue another write after observing deletion.
   // Before each self-upload of database zero create a due-now hint under

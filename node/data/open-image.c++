@@ -1,9 +1,10 @@
 #include "open-image.h"
-#include "partner-log.h"
 
 #include <kj/async-io.h>
 #include <fcntl.h>
 #include <map>
+#include <set>
+#include <algorithm>
 
 namespace coworkerd::data {
 
@@ -92,9 +93,9 @@ VerifiedHistory verifyPriorHistory(const OpenBoundary::Directory& directory, con
   return stage(directory, db, objects, nullptr, wait, live, nullptr);
 }
 
-std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term, uint64_t previous,
+std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, uint64_t previous,
     std::span<const PartnerListedFile> files, ObjectStore& objects, const kj::File& staging,
-    kj::WaitScope& wait, const std::function<void()>& live) {
+    kj::WaitScope& wait, const std::function<void()>& live, uint64_t held) {
   live();
   const auto prefix = databasePrefix(db);
   OpenBoundary::Directory capture;
@@ -113,31 +114,90 @@ std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term,
     }
   } while (planner->repeat());
   auto result = planner->finish();
+  if (auto error = std::get_if<ReadFailure>(&result); error && error->reason == ReadFailure::GAP)
+    return std::nullopt;
   requireStorage(std::holds_alternative<ReadPlan>(result), "invalid partner history");
-  capture.plan = std::get<ReadPlan>(std::move(result));
-  std::optional<PartnerBoundary> point;
+  auto& plan = capture.plan = std::get<ReadPlan>(std::move(result));
+  std::optional<PartnerImage> point;
   auto observe = [&](const File& file, const AppliedFile& image) {
     if (file.end == previous || (!point && file.term == term && file.end > previous &&
-        file.start - 1 <= previous)) {
-      point = PartnerBoundary{{db, file.term, file.end, image.pageSize, image.pageCount},
-          image.checks.actualAfterApply};
-    }
+        file.start - 1 <= previous))
+      point = PartnerImage{file.end, image.checks.actualAfterApply, image.pageSize};
   };
-  // A staged endpoint cannot escape until the entire selected plan,
-  // including every file's adjacent checksums, has verified.
-  (void)stage(capture, db, objects, &staging, wait, live, nullptr, observe);
-  return point;
+  auto history = stage(capture, db, objects, &staging, wait, live, nullptr, observe);
+  if (!held) return point;
+
+  // §6.3. A verified higher snapshot covers its own prefix and its
+  // line excludes everything after it. Only linked cuts draw lines.
+  uint64_t excluded = 0;
+  for (auto& cut: plan.cutChain)
+    if (cut.term > term && (!excluded || cut.start < excluded)) excluded = cut.start;
+  if (plan.snapshot && plan.snapshot->term > term) excluded = 1;
+  PartnerImage proof = point.value_or(PartnerImage{});
+  proof.supersededFrom = excluded;
+  if (excluded && excluded <= previous + 1) return proof;
+
+  // A merge's range is not proof of the old term. Look up its original
+  // endpoints in this capture only, never an excluded or later file.
+  std::set<std::string> rejected;
+  for (auto& entry: plan.excluded)
+    if (entry.file.term == term) rejected.insert(fileName(entry.file));
+  std::map<std::string, ChainEnd> selected;
+  auto remember = [&](const File& file) {
+    if (file.term == term && file.end > previous && file.end <= held)
+      selected.emplace(fileName(file), history.fileEnds().at(file.end));
+  };
+  if (plan.snapshot) remember(*plan.snapshot);
+  for (auto& file: plan.logs) remember(file);
+  for (auto& item: capture.objects) {
+    auto name = std::string_view(item.key).substr(prefix.size());
+    auto file = parseFileName(name);
+    if (!file || file->kind == File::CUT || file->term != term ||
+        file->end <= previous || file->end > held || file->end > plan.through ||
+        (excluded && file->end >= excluded) || rejected.contains(std::string(name))) continue;
+    requireStorage(proof.originals.size() < MAX_PLANNING_RECORDS, "too many original partner files");
+    if (auto found = selected.find(std::string(name)); found != selected.end()) {
+      auto& end = found->second;
+      proof.originals.push_back({*file, end.checksum, end.pageSize, end.pageCount});
+      continue;
+    }
+    live();
+    auto head = objects.headObject(item.key).wait(wait);
+    live();
+    requireStorage(head && head->key == item.key && item.size && item.size == head->size &&
+        ObjectStore::strongETag(head->etag) && (item.etag == head->etag ||
+            item.etag == std::string_view(head->etag).substr(1, head->etag.size() - 2)),
+        "partner original changed after listing");
+    auto input = ltx::codec().read(item.size, [&](uint64_t offset, uint64_t length) {
+      live();
+      auto bytes = OpenBoundary::readPinned(db, objects, *head, offset, length).wait(wait);
+      live();
+      return bytes;
+    }, [](uint32_t, std::string_view) {});
+    auto& h = input.header;
+    requireStorage(h.first == file->start && h.last == file->end, "mismatched original partner file");
+    if (auto end = history.fileEnds().find(file->end); end != history.fileEnds().end())
+      requireStorage(end->second.pageSize == h.pageSize && end->second.pageCount == h.pageCount &&
+          end->second.checksum == input.trailer.postChecksum, "different partner endpoint");
+    proof.originals.push_back({*file, input.trailer.postChecksum, h.pageSize, h.pageCount});
+  }
+  std::ranges::sort(proof.originals, {}, [](const PartnerOriginal& value) {
+    return std::pair(value.file.end, value.file.start);
+  });
+  if (proof.originals.empty() || proof.originals.front().file.start - 1 > previous)
+    return plan.through == previous ? point : std::nullopt;
+  return proof;
 }
 
-std::optional<PartnerBoundary> readPartnerPrefix(ObjectStoreConfig config, const std::filesystem::path& scratch,
+std::optional<PartnerImage> readPartnerPrefix(ObjectStoreConfig config, const std::filesystem::path& scratch,
     const Database& db, Term term, uint64_t previous, std::span<const PartnerListedFile> files,
-    const std::function<void()>& live) {
+    const std::function<void()>& live, uint64_t held) {
   live();
   auto io = kj::setupAsyncIo();
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
   auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(scratch.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
   auto staging = directory->createTemporary();
-  auto result = stagePartnerPrefix(db, term, previous, files, objects, *staging, io.waitScope, live);
+  auto result = stagePartnerPrefix(db, term, previous, files, objects, *staging, io.waitScope, live, held);
   live();
   return result;
 }

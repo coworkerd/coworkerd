@@ -908,6 +908,11 @@ kj::Promise<void> DurableLog::prepareWriterImage(
 // open. Cancellation releases the wait but not the active worker slot.
 kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
     PartnerPosition pos, std::vector<PartnerListedFile> files) {
+  return verifyRetained(std::move(pos), 0, std::move(files));
+}
+
+kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyRetained(
+    PartnerPosition pos, uint64_t held, std::vector<PartnerListedFile> files) {
   auto auth = active.at(pos.database.object.namespaceId).authority;
   KJ_REQUIRE(current(auth) && log.lease && validTerm(pos.term) &&
       pos.shard == shardOf(pos.database.object.objectId, auth.registration.shards));
@@ -915,16 +920,14 @@ kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
   if (!log.rebuildFileWorkers)
     log.rebuildFileWorkers = std::make_unique<DurableLog::RebuildFileWorkers>(log.settings.config.rebuildConcurrency);
   auto result = co_await log.runRebuildFileJob(tag, [auth, lease = log.lease, pool = log.rebuildFileWorkers.get(),
-      pos = std::move(pos), files = std::move(files), config = log.workerStoreConfig,
+      pos = std::move(pos), held, files = std::move(files), config = log.workerStoreConfig,
       root = log.settings.stackDirectory]() mutable -> std::optional<PartnerImage> {
     auto live = [&] {
       KJ_REQUIRE(pool->running() && auth.start.current() &&
           lease->judge(auth.start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD &&
           !auth.revocations->isNamespaceDeleted(auth.registration.namespaceId), "lost partner prefix authority");
     };
-    auto point = readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live);
-    if (!point) return std::nullopt;
-    return PartnerImage{point->image.through, point->checksum, point->image.pageSize};
+    return readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live, held);
   });
   KJ_REQUIRE(current(auth), "stale partner verification");
   co_return result;
