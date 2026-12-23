@@ -1,0 +1,806 @@
+#!/usr/bin/env python3
+"""Tests of stale-owner-records.py on small made-up nodes and listings.
+
+    python3 scripts/test-stale-owner-records.py
+
+Every test builds a data directory and a listing in a temporary directory, runs the script as an
+operator would and looks at the exit status and the output. All ids are made up.
+"""
+import ast
+import hashlib
+import importlib.util
+import os
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stale-owner-records.py')
+NAMESPACE = 'a' * 64
+OBJECT = 'b' * 64
+SHARD = int(OBJECT[:16], 16) % 1024
+COVERED = 'COVERED     '
+REFUSED = 'DO NOT TOUCH'
+LATER_SNAPSHOT = 'the bucket has a snapshot of a later term'
+
+
+def script_setting(name):
+    """A constant of the script, read by loading it as a module (it does nothing when loaded)."""
+    spec = importlib.util.spec_from_file_location('stale_owner_records', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, name)
+
+
+# The decision on the record at L + 1 that was never handed out is pending. The tests for the
+# way the script is set run; the tests for the other way are skipped and ready.
+ONE_RECORD_MAY_BE_MOVED = script_setting('ONE_RECORD_NEVER_HANDED_OUT_MAY_BE_MOVED')
+MOVE_HEADER = script_setting('MOVE_HEADER')
+
+
+def log(level, start, end, term):
+    return 'log%d-%016x-%016x-%08x.ltx' % (level, start, end, term)
+
+
+def snapshot(end, term):
+    return 'snapshot-%016x-%08x.ltx' % (end, term)
+
+
+def cut(start, term, previous):
+    return 'cut-%016x-%08x-%08x' % (start, term, previous)
+
+
+def stem_of(term, database=0, object_id=OBJECT, namespace=NAMESPACE):
+    return 'do-%s-objects-%s-%08x-%08x' % (namespace, object_id, database, term)
+
+
+def record_bytes(term, number, database=0, object_id=OBJECT, namespace=NAMESPACE, shard=None):
+    """The beginning of a record as the node writes it, then some filler."""
+    if shard is None:
+        shard = int(object_id[:16], 16) % 1024
+    numbers = struct.pack('<IIQQ', database, shard, term, number)
+    return b'COWOWN01' + namespace.encode() + object_id.encode() + numbers + b'\0' * 45 + b'frames'
+
+
+class Result:
+    def __init__(self, process):
+        self.status = process.returncode
+        self.out = process.stdout
+        self.err = process.stderr
+
+
+class Node:
+    """A stopped node's data directory and the listing of its bucket."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.data = os.path.join(directory, 'data')
+        self.records = os.path.join(self.data, 'owner-records')
+        os.makedirs(self.records)
+        self.keys = []
+
+    def write(self, name, content):
+        with open(os.path.join(self.records, name), 'wb') as file:
+            file.write(content)
+
+    def recovery(self, term, numbers, **where):
+        stem = stem_of(term, **where)
+        text = stem + '.recovery\n' + ''.join('%s\n' % number for number in numbers)
+        self.write(stem + '.recovery', text.encode())
+
+    def record(self, term, number, **where):
+        self.write('%s-%d.commit' % (stem_of(term, **where), number), record_bytes(term, number, **where))
+
+    def stream(self, term, numbers, records, **where):
+        """One stream: the five numbers of its .recovery file (None: no file) and its records."""
+        if numbers is not None:
+            self.recovery(term, numbers, **where)
+        for number in records:
+            self.record(term, number, **where)
+
+    def holder(self, term, state=b'1', shard=SHARD, namespace=NAMESPACE):
+        self.write('do-%s-shards-%d-terms-%08x.holder' % (namespace, shard, term), state + b'{"term":"made up"}')
+
+    def bucket(self, *names, database=0, object_id=OBJECT, namespace=NAMESPACE, prefix='some/prefix/'):
+        for name in names:
+            self.keys.append('%sdo/%s/objects/%s/%08x/%s' % (prefix, namespace, object_id, database, name))
+
+    def terms(self, *numbers, shard=SHARD, namespace=NAMESPACE, prefix='some/prefix/'):
+        """Term records; a number given as a string like '1.end' is written as it is."""
+        for number in numbers:
+            name = number if isinstance(number, str) else '%08x' % number
+            self.keys.append('%sdo/%s/shards/%d/terms/%s' % (prefix, namespace, shard, name))
+
+    def listing_text(self):
+        return ''.join('2026-12-23 05:53:31        464 %s\n' % key for key in self.keys)
+
+    def run(self, *options, listing=None):
+        path = os.path.join(self.directory, 'listing.txt')
+        with open(path, 'w') as file:
+            file.write(self.listing_text() if listing is None else listing)
+        command = [sys.executable, '-I', SCRIPT, *options, self.data, path]
+        return Result(subprocess.run(command, capture_output=True, text=True))
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.node = Node(self.temporary.name)
+
+    def measured_stream(self, records=(1, 2, 3, 4)):
+        """Term 2 handed out commits 1 to 4 and saw none of them in the bucket."""
+        self.node.stream(2, (1, 4, 0, 0, 0), records)
+
+    def measured_bucket(self):
+        """The owner of term 3 wrote 1 to 4 as its own file and began at 5."""
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
+        self.node.terms(1, '00000001.end', 2, '00000002.end', 3)
+
+    def measured_case(self):
+        self.measured_stream()
+        self.measured_bucket()
+
+    def assert_covered(self, result, streams=1):
+        self.assertEqual((result.status, result.err), (0, ''), result.out)
+        self.assertEqual(result.out.count(COVERED), streams, result.out)
+        self.assertIn('%d COVERED, 0 DO NOT TOUCH' % streams, result.out)
+
+    def assert_refused(self, result, reason):
+        self.assertEqual((result.status, result.err), (1, ''), result.out)
+        self.assertIn(REFUSED, result.out)
+        self.assertIn(reason, result.out)
+        self.assertIn('0 COVERED, 1 DO NOT TOUCH', result.out)
+
+    def assert_unusable(self, result, reason):
+        self.assertEqual((result.status, result.out), (2, ''), result.err)
+        self.assertIn(reason, result.err)
+
+
+class CoveredStreams(Case):
+    def test_the_measured_case_is_covered(self):
+        self.measured_case()
+        result = self.node.run()
+        self.assert_covered(result)
+        self.assertIn('registered 1 exposed 4 published 0 settled 0 basis 0 | 4 record files, last 4 |', result.out)
+        self.assertIn('bucket: 1 to 4, oldest later cut at 5 in term 3', result.out)
+
+    def test_a_snapshot_of_the_stream_s_own_term_covers(self):
+        self.node.stream(3, (1, 6, 4, 0, 0), (5, 6))
+        self.node.bucket(cut(1, 1, 0), snapshot(4, 3), log(0, 5, 6, 4), cut(7, 4, 1))
+        self.node.terms(3, 4)
+        self.assert_covered(self.node.run())
+
+    def test_a_merged_file_that_spans_later_cuts_covers(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(7, 4, 3), log(1, 1, 8, 4))
+        self.node.terms(2, 3, 4)
+        result = self.node.run()
+        self.assert_covered(result)
+        self.assertIn('bucket: 1 to 8, oldest later cut at 5 in term 3', result.out)
+
+    def test_an_older_published_part_in_front_is_covered(self):
+        self.node.stream(10, (1, 333, 327, 0, 0), range(328, 334))
+        self.node.bucket(cut(1, 1, 0), cut(334, 11, 10), log(0, 1, 197, 7), log(1, 198, 392, 13), cut(393, 13, 11))
+        self.node.terms(10, 11, 12, 13)
+        self.assert_covered(self.node.run())
+
+    def test_former_cut_removed_by_0_7_2_and_a_newer_cut_at_the_same_position_is_covered(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 6, 1), log(1, 1, 4, 3))
+        self.node.terms(2, 3, 4, 5, 6)
+        self.assert_covered(self.node.run())
+
+    @unittest.skipUnless(ONE_RECORD_MAY_BE_MOVED, 'the script is set to refuse a record above L')
+    def test_one_more_record_that_was_never_handed_out_is_covered(self):
+        self.measured_stream(records=(1, 2, 3, 4, 5))
+        self.measured_bucket()
+        result = self.node.run()
+        self.assert_covered(result)
+        self.assertIn('5 record files, last 5 (never handed out)', result.out)
+
+    @unittest.skipUnless(ONE_RECORD_MAY_BE_MOVED, 'the script is set to refuse a record above L')
+    def test_one_record_after_everything_published_is_covered(self):
+        self.node.stream(2, (1, 4, 4, 0, 0), (5,))
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(0, 1, 4, 2))
+        self.node.terms(2, 3)
+        result = self.node.run()
+        self.assert_covered(result)
+        self.assertIn('1 record files, last 5 (never handed out)', result.out)
+
+    def test_a_holder_file_of_a_later_term_does_not_matter(self):
+        self.measured_case()
+        self.node.terms(4)
+        self.node.holder(4)
+        self.assert_covered(self.node.run())
+
+    def test_a_d1_database_is_judged_like_any_other(self):
+        # docs/durable-data-format.md section 2: database 0 of the object whose id is the SHA-256
+        # of the namespace id's 32 bytes followed by "name" and "database".
+        example = hashlib.sha256(bytes(range(32)) + b'namedatabase').hexdigest()
+        self.assertEqual(example, '6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5')
+        d1_object = hashlib.sha256(bytes.fromhex(NAMESPACE) + b'namedatabase').hexdigest()
+        d1_shard = int(d1_object[:16], 16) % 1024
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), object_id=d1_object)
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3), object_id=d1_object)
+        self.node.terms(2, 3, shard=d1_shard)
+        result = self.node.run()
+        self.assert_covered(result)
+        self.assertIn('object %s database 0 term 2' % d1_object, result.out)
+
+    def test_a_database_with_65536_small_files_is_judged_in_seconds(self):
+        count = 65536
+        self.node.stream(2, (1, count, count - 1, 0, 0), (count,))
+        self.node.bucket(cut(1, 1, 0), cut(count + 1, 3, 1), *[log(0, n, n, 3) for n in range(1, count + 1)])
+        self.node.terms(2, 3)
+        started = time.monotonic()
+        result = self.node.run()
+        seconds = time.monotonic() - started
+        self.assert_covered(result)
+        self.assertIn('bucket: 1 to %d,' % count, result.out)
+        self.assertLess(seconds, 5, 'took %.1f s' % seconds)
+
+
+class StreamsNotJudged(Case):
+    def test_a_settled_stream_is_counted_and_never_named(self):
+        self.node.stream(2, (1, 4, 0, 4, 3), (1, 2))
+        self.measured_bucket()
+        result = self.node.run()
+        self.assertEqual(result.status, 0)
+        self.assertEqual(result.out, '0 streams with nothing open, 1 settled, 0 COVERED, 0 DO NOT TOUCH\n')
+        self.assertEqual(self.node.run('--files').out, '')
+
+    def test_a_stream_that_saw_everything_in_the_bucket_has_nothing_open(self):
+        self.node.stream(2, (1, 4, 4, 0, 0), (3, 4))
+        self.node.bucket(cut(5, 3, 1), log(0, 1, 4, 2))
+        self.node.terms(2, 3)
+        result = self.node.run()
+        self.assertEqual(result.status, 0)
+        self.assertEqual(result.out, '1 streams with nothing open, 0 settled, 0 COVERED, 0 DO NOT TOUCH\n')
+        self.assertEqual(self.node.run('--files').out, '')
+
+
+class RefusalsOfTheRule(Case):
+    @unittest.skipIf(ONE_RECORD_MAY_BE_MOVED, 'the script is set to allow one record above L')
+    def test_one_more_record_that_was_never_handed_out_is_refused(self):
+        self.measured_stream(records=(1, 2, 3, 4, 5))
+        self.measured_bucket()
+        result = self.node.run()
+        self.assert_refused(result, 'record 5 was written and never handed out')
+        self.assertIn('5 record files, last 5 (never handed out)', result.out)
+        self.assertEqual(self.node.run('--files').out, '')
+
+    @unittest.skipIf(ONE_RECORD_MAY_BE_MOVED, 'the script is set to allow one record above L')
+    def test_one_record_after_everything_published_is_refused(self):
+        self.node.stream(2, (1, 4, 4, 0, 0), (5,))
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(0, 1, 4, 2))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'record 5 was written and never handed out')
+
+    def test_a_snapshot_of_a_later_term_is_refused_even_when_it_covers(self):
+        self.measured_stream()
+        self.node.bucket(cut(5, 3, 1), snapshot(9, 3))
+        self.node.terms(2, 3)
+        result = self.node.run()
+        self.assert_refused(result, LATER_SNAPSHOT + ': a 0.7.3 node settles such a stream by itself; '
+                            'if it still refuses, do not move it')
+        self.assertEqual(result.out.count(';'), 1, 'the snapshot must be the only reason: ' + result.out)
+
+    def test_rollback_a_0_7_2_owner_removed_the_cut_that_a_0_7_3_snapshot_covers(self):
+        # A, term 1, handed out commit 1; no partner kept it. B (0.7.3), term 2, began at 1, wrote
+        # its own commit 1 and a snapshot of it. C (0.7.2), term 3, began at 2 and removed B's cut.
+        # The cut of term 3 now looks like the oldest later one, at L + 1, and the snapshot covers
+        # 1 to 1: but it is B's commit 1. A's commit 1 is nowhere else.
+        self.node.stream(1, (1, 1, 0, 0, 0), (1,))
+        self.node.bucket(snapshot(1, 2), cut(2, 3, 2))
+        self.node.terms(1, 2, 3)
+        result = self.node.run()
+        self.assert_refused(result, LATER_SNAPSHOT)
+        self.assertIn('bucket: 1 to 1, oldest later cut at 2 in term 3', result.out)
+        self.assertEqual(self.node.run('--files').out, '')
+
+    def test_the_same_history_before_the_0_7_2_owner_removed_the_cut(self):
+        self.node.stream(1, (1, 1, 0, 0, 0), (1,))
+        self.node.bucket(cut(1, 1, 0), cut(1, 2, 0), log(0, 1, 1, 2), snapshot(1, 2), cut(2, 3, 2))
+        self.node.terms(1, 2, 3)
+        self.assert_refused(self.node.run(), 'the oldest later cut (term 2) begins at 1, not at 2')
+
+    def test_next_owner_began_earlier_so_a_confirmed_commit_is_missing(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(3, 3, 1), log(0, 1, 2, 2), log(0, 3, 6, 3))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'the oldest later cut (term 3) begins at 3, not at 5')
+
+    def test_next_owner_began_from_nothing(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 3, 0), log(0, 1, 6, 3))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'begins at 1, not at 5')
+
+    def test_next_owner_began_later_than_the_last_commit_handed_out(self):
+        self.measured_stream()
+        self.node.bucket(cut(6, 3, 1), log(1, 1, 5, 3))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'begins at 6, not at 5')
+
+    def test_former_cut_removed_by_0_7_2_and_a_newer_cut_at_another_position(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(6, 6, 1), log(1, 1, 5, 3))
+        self.node.terms(2, 3, 4, 5, 6)
+        self.assert_refused(self.node.run(), 'the oldest later cut (term 6) begins at 6, not at 5')
+
+    def test_a_still_later_cut_that_begins_before_the_last_commit_handed_out(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(3, 4, 1), log(0, 1, 2, 1), log(0, 3, 6, 4))
+        self.node.terms(2, 3, 4)
+        self.assert_refused(self.node.run(), 'a later cut (term 4) begins at 3, before 5')
+
+    def test_two_different_cuts_of_one_term(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(5, 4, 1), cut(5, 4, 3), log(1, 1, 4, 3))
+        self.node.terms(2, 3, 4)
+        self.assert_refused(self.node.run(), 'two different cuts of term 4')
+
+    def test_no_cut_of_a_later_term(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 4, 2))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'the bucket has no cut of a later term')
+
+    def test_a_gap_in_the_files(self):
+        self.measured_stream()
+        self.node.bucket(cut(5, 3, 1), log(0, 1, 2, 2), log(0, 4, 4, 2))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'the usable files of the bucket cover 1 to 2 only')
+
+    def test_files_that_end_before_the_last_commit_handed_out(self):
+        self.measured_stream()
+        self.node.bucket(cut(5, 3, 1), log(0, 1, 3, 2))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'cover 1 to 3 only')
+
+    def test_a_covering_file_of_a_branch_that_was_given_up_does_not_count(self):
+        self.node.stream(4, (1, 6, 0, 0, 0), (1, 2, 3, 4, 5, 6))
+        self.node.bucket(cut(1, 1, 0), cut(5, 4, 2), cut(7, 5, 4), log(0, 1, 4, 2), log(0, 5, 8, 2))
+        self.node.terms(4, 5)
+        self.assert_refused(self.node.run(), 'cover 1 to 4 only')
+
+    def test_a_file_that_reaches_past_the_snapshot_of_a_higher_term_does_not_count(self):
+        # The snapshot is of the stream's own term, so it is no reason by itself; the file of
+        # term 1 reaches past its end and a reader would not use it (section 3, rule 4).
+        self.node.stream(3, (1, 4, 0, 0, 0), (1, 2, 3, 4))
+        self.node.bucket(cut(1, 1, 0), cut(5, 4, 1), snapshot(2, 3), log(0, 1, 4, 1))
+        self.node.terms(3, 4)
+        result = self.node.run()
+        self.assert_refused(result, 'the usable files of the bucket cover 1 to 2 only')
+        self.assertNotIn(LATER_SNAPSHOT, result.out)
+
+    def test_the_term_is_the_newest_of_its_shard(self):
+        self.measured_stream()
+        self.node.bucket(cut(5, 3, 1), log(1, 1, 4, 3))
+        self.node.terms(1, '00000001.end', 2, '00000002.end')
+        self.assert_refused(self.node.run(), 'term 2 is the newest term of shard %d' % SHARD)
+
+    def test_the_node_holds_the_holder_file_of_that_term(self):
+        self.measured_case()
+        self.node.holder(2)
+        self.assert_refused(self.node.run(), 'this node is recorded as the holder of that term')
+
+    def test_another_kind_of_file_of_the_same_stream(self):
+        self.measured_case()
+        self.node.write(stem_of(2) + '.ranges', b'x')
+        self.assert_refused(self.node.run(), 'other files of the same stream')
+
+    def test_a_record_number_with_a_leading_zero_is_another_kind_of_file(self):
+        self.measured_case()
+        self.node.write(stem_of(2) + '-007.commit', b'x')
+        self.assert_refused(self.node.run(), 'other files of the same stream')
+
+    def test_records_but_nothing_handed_out(self):
+        self.node.stream(2, (1, 0, 0, 0, 0), (1,))
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'nothing was handed out, but there are records')
+
+    def test_commits_handed_out_by_a_stream_that_is_not_registered(self):
+        self.node.stream(2, (0, 4, 0, 0, 0), (1, 2, 3, 4))
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'the stream is not registered')
+
+    def test_records_beyond_the_one_that_may_be_left_over(self):
+        self.measured_stream(records=(1, 2, 3, 4, 5, 6))
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'there are records up to 6')
+
+    def test_an_unknown_file_in_the_database_directory(self):
+        self.measured_case()
+        self.node.bucket('log2-x')
+        self.assert_refused(self.node.run(), 'unknown files in the bucket: log2-x')
+
+    def test_a_file_name_that_the_product_would_not_write_is_unknown(self):
+        self.measured_case()
+        self.node.bucket(log(0, 9, 8, 3))
+        self.assert_refused(self.node.run(), 'unknown files in the bucket')
+
+    def test_a_deletion_mark_of_the_database(self):
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), database=1)
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3), database=1)
+        self.node.keys.append('some/prefix/do/%s/objects/%s/facets/00000001.deleted' % (NAMESPACE, OBJECT))
+        self.node.terms(2, 3)
+        self.assert_refused(self.node.run(), 'deletion mark or request of this database')
+
+
+class ShardAndTermRecords(Case):
+    def test_the_term_record_of_the_stream_is_not_in_the_listing(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
+        self.node.terms(3)
+        self.assert_refused(self.node.run(), 'the term record of term 2 of shard %d is not in the listing' % SHARD)
+
+    def test_term_records_of_another_shard_only(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
+        self.node.terms(2, 3, shard=SHARD + 1)
+        self.assert_refused(self.node.run(), 'the term record of term 2 of shard %d is not in the listing' % SHARD)
+
+    def test_the_end_of_a_later_term_alone_is_not_a_later_term(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
+        self.node.terms(2, '00000003.end')
+        self.assert_refused(self.node.run(), 'term 2 is the newest term')
+
+    def test_an_unknown_shard_count_shows_as_a_shard_number_past_1023(self):
+        self.measured_case()
+        self.node.terms(1, shard=1024)
+        self.assert_refused(self.node.run(), 'the listing has shard 1024 of this namespace')
+
+    def test_a_record_written_for_another_shard(self):
+        self.measured_stream(records=(1, 2, 3))
+        self.node.write(stem_of(2) + '-4.commit', record_bytes(2, 4, shard=SHARD + 1))
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'record 4 was written for shard %d, not %d' % (SHARD + 1, SHARD))
+
+    def test_a_record_file_that_is_not_a_record(self):
+        self.measured_stream(records=(1, 2, 3))
+        self.node.write(stem_of(2) + '-4.commit', b'x')
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'record 4 does not name this database')
+
+    def test_a_record_of_another_position_under_this_name(self):
+        self.measured_stream(records=(1, 2, 3))
+        self.node.write(stem_of(2) + '-4.commit', record_bytes(2, 5))
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'record 4 does not name this stream and position')
+
+
+class HalfStreams(Case):
+    def test_records_without_their_recovery_file(self):
+        self.node.stream(2, None, (1, 2))
+        self.measured_bucket()
+        result = self.node.run()
+        self.assert_refused(result, 'its .recovery file is missing (a node says at its start: '
+                            'owner record without its recovery journal) | records 2')
+        self.assertEqual(self.node.run('--files').out, '')
+
+    def test_a_recovery_file_without_the_records_it_handed_out(self):
+        self.measured_stream(records=())
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'record 1 is missing (a node says at its start: '
+                            'missing exposed owner tail)')
+
+    def test_a_hole_in_the_records(self):
+        self.measured_stream(records=(1, 2, 4))
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'record 3 is missing (a node says at its start: '
+                            'gap in local owner history)')
+
+    def test_a_stream_file_whose_name_is_not_understood(self):
+        self.measured_bucket()
+        self.node.write('do-short-objects-name-00000000-00000002.recovery', b'x')
+        self.assert_refused(self.node.run(), 'name not understood')
+
+
+class RecoveryFiles(Case):
+    def refused_recovery(self, content, reason='its .recovery file cannot be read'):
+        self.measured_stream()
+        self.measured_bucket()
+        self.node.write(stem_of(2) + '.recovery', content)
+        result = self.node.run()
+        self.assert_refused(result, reason)
+        self.assertEqual(self.node.run('--files').out, '')
+
+    def body(self, *fields):
+        return (stem_of(2) + '.recovery\n' + ''.join('%s\n' % field for field in fields)).encode()
+
+    def test_two_numbers_only(self):
+        self.refused_recovery(self.body(1, 4))
+
+    def test_six_numbers(self):
+        self.refused_recovery(self.body(1, 4, 0, 0, 0, 0), 'not exactly five numbers')
+
+    def test_no_newline_after_the_last_number(self):
+        self.refused_recovery(self.body(1, 4, 0, 0, 0)[:-1], 'not exactly five numbers')
+
+    def test_the_name_line_of_another_stream(self):
+        self.refused_recovery(self.body(1, 4, 0, 0, 0).replace(b'00000002.recovery', b'00000003.recovery'),
+                              'its first line is not its own name')
+
+    def test_a_number_with_a_leading_zero(self):
+        self.refused_recovery(self.body(1, '04', 0, 0, 0), 'a field that is not a number')
+
+    def test_a_number_with_a_sign(self):
+        self.refused_recovery(self.body(1, '+4', 0, 0, 0), 'a field that is not a number')
+
+    def test_a_number_with_a_space(self):
+        self.refused_recovery(self.body(1, ' 4', 0, 0, 0), 'a field that is not a number')
+
+    def test_a_number_past_64_bits(self):
+        self.refused_recovery(self.body(1, 2 ** 64, 0, 0, 0), 'a field that is not a number')
+
+    def test_bytes_that_are_not_text(self):
+        self.refused_recovery(b'\xff\xfe\x00')
+
+    def test_registered_out_of_range(self):
+        self.refused_recovery(self.body(2, 4, 0, 0, 0), 'do not fit together')
+
+    def test_basis_out_of_range(self):
+        self.refused_recovery(self.body(1, 4, 0, 4, 5), 'do not fit together')
+
+    def test_settled_without_a_basis(self):
+        self.refused_recovery(self.body(1, 4, 0, 4, 0), 'do not fit together')
+
+    def test_settled_before_exposed(self):
+        self.refused_recovery(self.body(1, 4, 0, 3, 3), 'settled lies before exposed or published')
+
+    def test_a_facet_basis_on_database_0(self):
+        self.refused_recovery(self.body(1, 4, 0, 4, 1), 'a facet basis on database 0')
+
+    def test_a_superseded_basis_with_a_wrong_boundary(self):
+        self.refused_recovery(self.body(1, 4, 0, 9, 4), 'a superseded basis with a wrong boundary')
+
+    def test_a_link_in_place_of_the_file(self):
+        self.measured_stream()
+        self.measured_bucket()
+        name = os.path.join(self.node.records, stem_of(2) + '.recovery')
+        os.rename(name, os.path.join(self.node.directory, 'elsewhere'))
+        os.symlink(os.path.join(self.node.directory, 'elsewhere'), name)
+        self.assert_refused(self.node.run(), 'its .recovery file is not a regular file')
+
+
+class NamesAndCommands(Case):
+    def other_files(self):
+        """Files that must never be named: a quiet stream, a refused stream, a later holder."""
+        other = 'c' * 64
+        self.node.stream(1, (1, 2, 2, 0, 0), (), object_id=other)
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), object_id=other)
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 2, 1), object_id=other)
+        self.node.terms(1, 2, 3, shard=int(other[:16], 16) % 1024)
+        self.node.terms(4)
+        self.node.holder(4)
+
+    def expected_names(self):
+        stem = stem_of(2)
+        return ['%s-%d.commit' % (stem, number) for number in (1, 2, 3, 4)] + [stem + '.recovery']
+
+    def test_files_names_exactly_the_recovery_file_and_every_record_of_the_covered_stream(self):
+        self.measured_case()
+        self.other_files()
+        result = self.node.run('--files')
+        self.assertEqual(result.status, 1)
+        self.assertEqual(result.out.splitlines(), self.expected_names())
+
+    def test_nothing_is_named_for_a_stream_that_must_not_be_touched(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(3, 3, 1), log(0, 1, 2, 2), log(0, 3, 6, 3))
+        self.node.terms(2, 3)
+        result = self.node.run('--files')
+        self.assertEqual((result.status, result.out), (1, ''))
+
+    def test_the_commands_survive_spaces_and_quotes_in_both_paths(self):
+        self.measured_case()
+        self.other_files()
+        spaced = os.path.join(self.node.directory, "node's data")
+        os.rename(self.node.data, spaced)
+        self.node.data = spaced
+        target = os.path.join(self.node.directory, 'moved aside $HOME')
+        os.mkdir(target)
+        result = self.node.run('--mv', target)
+        self.assertEqual(result.status, 1)
+        lines = result.out.splitlines()
+        self.assertEqual(lines[0], MOVE_HEADER)
+        commands = [shlex.split(line) for line in lines[1:]]
+        expected = [['mv', '-n', '--', os.path.join(spaced, 'owner-records', name), os.path.join(target, name)]
+                    for name in self.expected_names()]
+        self.assertEqual(commands, expected)
+
+    def test_the_list_of_commands_begins_with_a_line_that_says_to_keep_it(self):
+        self.measured_case()
+        target = os.path.join(self.node.directory, 'aside')
+        os.mkdir(target)
+        lines = self.node.run('--mv', target).out.splitlines()
+        self.assertTrue(lines[0].startswith('# Keep this list.'), lines[0])
+        self.assertEqual([line.split()[0] for line in lines[1:]], ['mv'] * 5)
+
+    def test_nothing_to_move_prints_no_list_at_all(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(3, 3, 1), log(0, 1, 2, 2), log(0, 3, 6, 3))
+        self.node.terms(2, 3)
+        target = os.path.join(self.node.directory, 'aside')
+        os.mkdir(target)
+        result = self.node.run('--mv', target)
+        self.assertEqual((result.status, result.out), (1, ''))
+
+    def test_a_shell_that_runs_the_list_moves_exactly_the_covered_stream(self):
+        self.measured_case()
+        self.other_files()
+        target = os.path.join(self.node.directory, 'moved aside')
+        os.mkdir(target)
+        before = set(os.listdir(self.node.records))
+        script = self.node.run('--mv', target).out
+        subprocess.run(['sh', '-e'], input=script, text=True, check=True)
+        self.assertEqual(sorted(os.listdir(target)), sorted(self.expected_names()))
+        self.assertEqual(set(os.listdir(self.node.records)), before - set(self.expected_names()))
+        self.assertEqual(self.node.run('--files').out, '')
+
+    def test_a_list_run_only_in_part_leaves_a_stream_that_is_refused_by_name(self):
+        self.measured_case()
+        target = os.path.join(self.node.directory, 'aside')
+        os.mkdir(target)
+        commands = self.node.run('--mv', target).out.splitlines()
+        subprocess.run(['sh', '-e'], input='\n'.join(commands[:3]) + '\n', text=True, check=True)
+        result = self.node.run()
+        self.assert_refused(result, 'record 1 is missing (a node says at its start: gap in local owner history)')
+        self.assertIn('object %s database 0 term 2' % OBJECT, result.out)
+
+    def refused_target(self, target, reason):
+        self.measured_case()
+        self.assert_unusable(self.node.run('--mv', target), reason)
+
+    def test_a_target_inside_the_data_directory_is_refused(self):
+        target = os.path.join(self.node.data, 'aside')
+        os.mkdir(target)
+        self.refused_target(target, 'is inside the data directory')
+
+    def test_the_data_directory_itself_as_target_is_refused(self):
+        self.refused_target(self.node.data, 'is inside the data directory')
+
+    def test_a_link_that_leads_into_the_data_directory_is_refused(self):
+        target = os.path.join(self.node.directory, 'link')
+        os.symlink(self.node.records, target)
+        self.refused_target(target, 'is inside the data directory')
+
+    def test_a_target_that_does_not_exist_is_refused(self):
+        self.refused_target(os.path.join(self.node.directory, 'nowhere'), 'is not an existing directory')
+
+    def test_a_target_that_is_a_file_is_refused(self):
+        target = os.path.join(self.node.directory, 'file')
+        open(target, 'w').close()
+        self.refused_target(target, 'is not an existing directory')
+
+
+class UnusableCalls(Case):
+    def test_no_arguments(self):
+        process = subprocess.run([sys.executable, '-I', SCRIPT], capture_output=True, text=True)
+        self.assertEqual((process.returncode, process.stdout), (2, ''))
+
+    def test_a_directory_without_owner_records(self):
+        os.rmdir(self.node.records)
+        self.assert_unusable(self.node.run(), 'no directory')
+
+    def test_a_listing_that_does_not_exist(self):
+        self.measured_case()
+        command = [sys.executable, '-I', SCRIPT, self.node.data, os.path.join(self.node.directory, 'none')]
+        process = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual((process.returncode, process.stdout), (2, ''))
+
+
+class UnusableListings(Case):
+    def test_an_empty_listing(self):
+        self.measured_stream()
+        self.assert_unusable(self.node.run(), 'no database file in the listing')
+
+    def test_a_listing_of_another_part_of_the_bucket(self):
+        self.measured_stream()
+        listing = '2026-12-23 05:53:31        464 some/prefix/tenants/one\n'
+        self.assert_unusable(self.node.run(listing=listing), 'no database file in the listing')
+
+    def test_a_listing_without_any_term_record(self):
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
+        self.assert_unusable(self.node.run(), 'no term record')
+
+    def test_a_listing_without_a_newline_at_its_end(self):
+        self.measured_case()
+        self.assert_unusable(self.node.run(listing=self.node.listing_text()[:-1]), 'the listing is cut off')
+
+    def test_a_listing_cut_in_the_middle_of_its_last_line(self):
+        self.measured_case()
+        listing = self.node.listing_text() + '2026-12-23 05:5'
+        self.assert_unusable(self.node.run(listing=listing), 'is not a line of "aws s3 ls --recursive"')
+
+    def test_a_line_that_is_not_a_listing_line(self):
+        self.measured_case()
+        listing = 'An error occurred (SlowDown) when calling the ListObjectsV2 operation\n' + self.node.listing_text()
+        self.assert_unusable(self.node.run(listing=listing), 'line 1 of the listing is not a line')
+
+    def test_a_listing_of_keys_without_dates_and_sizes(self):
+        self.measured_case()
+        listing = ''.join(key + '\n' for key in self.node.keys)
+        self.assert_unusable(self.node.run(listing=listing), 'line 1 of the listing is not a line')
+
+    def test_two_prefixes_with_database_data(self):
+        self.measured_case()
+        self.node.bucket(log(1, 1, 4, 3), prefix='a/copy/')
+        self.assert_unusable(self.node.run(), 'the listing holds two prefixes')
+
+    def test_a_served_term_of_this_node_that_the_listing_lacks(self):
+        self.measured_case()
+        self.node.holder(7)
+        self.assert_unusable(self.node.run(), 'the listing lacks the term record of it')
+
+    def test_a_served_term_in_a_namespace_that_the_listing_does_not_have(self):
+        self.measured_case()
+        self.node.holder(1, namespace='d' * 64)
+        self.assert_unusable(self.node.run(), 'the listing has nothing of it')
+
+    def test_a_term_that_was_only_proposed_needs_no_term_record(self):
+        self.measured_case()
+        self.node.holder(7, state=b'0')
+        self.assert_covered(self.node.run())
+
+    def test_a_holder_file_with_unknown_content(self):
+        self.measured_case()
+        self.node.holder(1, state=b'x')
+        self.assert_unusable(self.node.run(), 'the content of this holder file is not understood')
+
+    def test_a_holder_file_with_an_unknown_name(self):
+        self.measured_case()
+        self.node.write('do-%s-shards-01-terms-00000001.holder' % NAMESPACE, b'1x')
+        self.assert_unusable(self.node.run(), 'the name of this holder file is not understood')
+
+
+def dotted_name(node):
+    """'os.path.join' for the expression os.path.join; '' for anything that is not such a name."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and dotted_name(node.value):
+        return dotted_name(node.value) + '.' + node.attr
+    return ''
+
+
+class ReadOnly(unittest.TestCase):
+    """The script must only read: no write, no network, no other program."""
+
+    ALLOWED_MODULES = {'argparse', 'bisect', 'collections', 'os', 're', 'shlex', 'stat', 'struct', 'sys'}
+    ALLOWED_OS_CALLS = {'os.listdir', 'os.lstat', 'os.path.join', 'os.path.isdir', 'os.path.realpath',
+                        'os.path.commonpath'}
+
+    def setUp(self):
+        with open(SCRIPT) as file:
+            self.tree = ast.parse(file.read())
+
+    def test_it_imports_only_modules_that_it_needs_for_reading(self):
+        modules = set()
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                modules.update(alias.name for alias in node.names)
+            self.assertNotIsInstance(node, ast.ImportFrom)
+        self.assertLessEqual(modules, self.ALLOWED_MODULES)
+
+    def test_it_opens_files_for_reading_only_and_calls_nothing_that_changes_a_file(self):
+        for node in ast.walk(self.tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = dotted_name(node.func)
+            if isinstance(node.func, ast.Name) and node.func.id == 'open':
+                modes = [argument.value for argument in node.args[1:2] if isinstance(argument, ast.Constant)]
+                self.assertIn(modes, ([], ['rb']), 'open() with a mode other than reading')
+                self.assertFalse([keyword for keyword in node.keywords if keyword.arg == 'mode'])
+            if name.startswith('os.'):
+                self.assertIn(name, self.ALLOWED_OS_CALLS)
+
+
+if __name__ == '__main__':
+    unittest.main()
