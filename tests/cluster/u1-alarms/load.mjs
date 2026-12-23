@@ -105,9 +105,10 @@ export async function runU1(cluster, { replace, readNodeLogs, emit, smoke = fals
   }
   emit('seeded', objects.map(({ name, owner, shard, history }) => ({ name, owner, shard, rows: history.length })));
   await all(async o => {
-    const { firstDue, pending } = await call(o, { kind: 'arm', period });
+    const { firstDue, pending, databaseBytes } = await call(o, { kind: 'arm', period });
     assert.ok(Number.isSafeInteger(firstDue));
     assert.equal(pending, firstDue);
+    emit('armed', { name: o.name, databaseBytes });
     Object.assign(o, { firstDue, period });
   });
   quiet = true;
@@ -152,7 +153,8 @@ export async function runU1(cluster, { replace, readNodeLogs, emit, smoke = fals
   quiet = false;
   const results = await all(async o => {
     const result = await call(o);
-    emit('readback', { name: o.name, firstDue: o.firstDue, pending: result.pending, ticks: result.ticks });
+    emit('readback', { name: o.name, databaseBytes: result.databaseBytes, firstDue: o.firstDue,
+      pending: result.pending, ticks: result.ticks });
     return result;
   });
   const reports = objects.map((o, i) => check(o, results[i], windows));

@@ -16,6 +16,15 @@ function saveOutput(program, args, file, combine = false) {
   }
 }
 
+// Count physical lines in each complete generation, before log normalization.
+export function overlapLines(log) {
+  let count = 0;
+  for (const line of log.split('\n')) {
+    if (line.includes('unverified overlapping partner original')) ++count;
+  }
+  return count;
+}
+
 export class NodeLogs {
   files = [];
   windows = [];

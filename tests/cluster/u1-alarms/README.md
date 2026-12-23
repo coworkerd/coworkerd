@@ -78,3 +78,15 @@ It keeps storage running through the final node drains. The private build/<proje
 contains the raw streams, exact stop windows and, with the option, the table, JSON counts
 and proposed new kinds. Review NEW kinds and regular runs even on a successful exit.
 Share only the reviewed counts, windows and explanations. Never post the raw streams.
+
+U1 uses normal drains only. Its alarm writes continue without client requests. The
+arm and final read responses report SQL database bytes. Long histories here do not
+exercise a node kill with a large database.
+
+For #1077, count lines containing `unverified overlapping partner original` once
+per line across all generations, including teardown. Expect zero on each node.
+A hit emits `partner-overlap` on capture, sets a failing exit status and saves a
+private object listing with sizes next to the log while storage is still up.
+Report hits immediately, including the observed database sizes and counts so far.
+Keep the node and storage volumes for review even if the listing failed. Never
+publish raw keys. Check the final counts against all twelve streams on a full run.

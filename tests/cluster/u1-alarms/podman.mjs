@@ -5,7 +5,8 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:f
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Cluster, eventually, waitForDurableMembership } from '../cluster.mjs';
-import { NodeLogs, shardRelease } from './log-audit.mjs';
+import { fixtureStore } from '../fixture-store.mjs';
+import { NodeLogs, overlapLines, shardRelease } from './log-audit.mjs';
 import { policies, runU1 } from './load.mjs';
 
 const { values: { old, candidate, image, smoke, 'log-kinds': logKinds } } = parseArgs({ options: {
@@ -157,6 +158,28 @@ class Local extends Cluster {
     return logs.flatMap(log => [log.stdout, log.stderr]);
   }
 
+  overlaps = { 'node-1': 0, 'node-2': 0, 'node-3': 0 };
+  captured = new Set();
+
+  async captureStopped(node, id) {
+    const file = this.logs.capture(node, id);
+    this.captured.add(id);
+    const log = await readFile(file, 'utf8');
+    const lines = overlapLines(log);
+    this.overlaps[node] += lines;
+    if (lines) {
+      process.exitCode = 1;
+      emit('partner-overlap', { node, lines, counts: this.overlaps });
+      try {
+        const listing = await fixtureStore(this, 'sizes', 'do/');
+        await writeFile(file + '.listing.json', JSON.stringify(listing.records), { mode: 0o600 });
+      } catch {
+        emit('listing-failed', { node });
+      }
+    }
+    return log;
+  }
+
   async replace(node, policy, previous, round) {
     const id = this.prefix + node;
     assert.ok(this.nodes.includes(node) && this.containers.has(id) && this.volumes.includes(id));
@@ -166,11 +189,11 @@ class Local extends Cluster {
     emit('drain', { node, policy, previous });
     await this.pod(['stop', '--time', '55', id]);
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', 'drain exit');
-    const file = this.logs.capture(node, id);
-    const release = shardRelease(await readFile(file, 'utf8'), node);
+    const release = shardRelease(await this.captureStopped(node, id), node);
     emit('shards-released', { round, node, policy, ...release });
     await this.pod(['rm', id]);
     this.containers.delete(id);
+    this.captured.delete(id);
     await this.launch(node, [...this.nodeArgs.get(node), '-e', 'COWORKERD_UPLOAD_POLICY_FOR_TEST=' + policies[policy],
       ...this.product(this.target), 'node']);
     await this.refreshUrl(node);
@@ -186,7 +209,8 @@ class Local extends Cluster {
     const failures = [];
     for (const node of this.nodes) {
       const id = this.prefix + node;
-      if (!this.containers.has(id)) continue;
+      // A release check can fail after a complete capture but before replacement.
+      if (!this.containers.has(id) || this.captured.has(id)) continue;
       const from = Date.now();
       try {
         await this.pod(['stop', '--time', '55', id], { cleanup: true });
@@ -197,11 +221,12 @@ class Local extends Cluster {
         failures.push(error);
       }
       try {
-        this.logs.capture(node, id);
+        await this.captureStopped(node, id);
       } catch (error) {
         failures.push(error);
       }
     }
+    emit('partner-overlap-counts', { streams: this.logs.files.length, counts: this.overlaps });
     const counts = this.logs.audit(logKinds);
     if (counts) emit('log-counts', counts);
     if (failures.length) throw new AggregateError(failures, 'incomplete U1 shutdown or log capture');
@@ -211,7 +236,11 @@ class Local extends Cluster {
     const cleanup = { cleanup: true };
     if (this.containers.size) await this.pod(['rm', '--force', '--ignore', '--time', '1', ...this.containers], cleanup);
     if (this.ownedNetwork) await this.pod(['network', 'rm', this.net], cleanup);
-    if (this.volumes.length) await this.pod(['volume', 'rm', ...this.volumes], cleanup);
+    const keep = Object.values(this.overlaps).some(n => n > 0)
+      ? ['data', ...this.nodes].map(name => this.prefix + name) : [];
+    if (keep.length) emit('retained-volumes', { volumes: keep });
+    const disposable = this.volumes.filter(v => !keep.includes(v));
+    if (disposable.length) await this.pod(['volume', 'rm', ...disposable], cleanup);
     await rm(this.directory, { recursive: true, force: true });
   }
 }

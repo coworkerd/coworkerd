@@ -21,11 +21,12 @@ export class Ticker extends DurableObject {
         const firstDue = Date.now() + input.period;
         sql.exec('INSERT INTO schedule VALUES (?, ?)', firstDue, input.period);
         await store.setAlarm(firstDue);
-        return Response.json({ firstDue, pending: await store.getAlarm() });
+        return Response.json({ firstDue, pending: await store.getAlarm(), databaseBytes: sql.databaseSize });
       }
       return new Response(null, { status: 400 });
     }
     return Response.json({
+      databaseBytes: sql.databaseSize,
       pending: await store.getAlarm(),
       schedule: sql.exec('SELECT * FROM schedule').one(),
       history: sql.exec('SELECT * FROM history ORDER BY n').toArray(),

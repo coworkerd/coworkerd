@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { shardRelease } from './log-audit.mjs';
+import { overlapLines, shardRelease } from './log-audit.mjs';
 import { rollNode, waitForPartners } from './roll.mjs';
+
+test('count only the overlapping original diagnostic, once per raw line', () => {
+  const text = 'unverified overlapping partner original';
+  assert.equal(overlapLines('unverified partner layout\ntoo many outstanding partner finishes'), 0);
+  assert.equal(overlapLines('warning: ' + text + ' ' + text + '\r\nother\n' + text), 2);
+});
 
 const nodes = ['node-1', 'node-2', 'node-3'];
 const gap = { recordedPartners: 0, defaultPartners: 2 };
