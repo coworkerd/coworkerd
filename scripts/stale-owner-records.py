@@ -47,6 +47,10 @@ at or below L, the deletion marks and unknown names, and the term records of its
 that begin above L are not compared: a node that still writes to the database adds one every few
 seconds, and no verdict uses them.
 
+This script is for nodes of coworkerd 0.7.2 and later. The files of 0.7.0 and 0.7.1 have another
+layout, in owner-records and in the bucket: the script refuses them, and coworkerd 0.7.2 and later
+do not read them either.
+
 Needs Python 3.8 or later (standard library only): it is tested with Python 3.9 and 3.12 and uses
 nothing newer than 3.8 by the documentation. The verdict is drawn from the names and sizes
 in the listing and from the node's own files, not from the content of the files in the bucket: it
@@ -224,6 +228,20 @@ LEFT = re.compile(r'(%s):(%s):([0-9a-f]{12})' % (DECIMAL, DECIMAL))
 NO_PERMISSION = "cannot read %s: run this as a user that can read the node's files (the examples use sudo)"
 # The directories that a node keeps in its data directory (node/durable-log.c++).
 NODE_DIRECTORIES = ('owner-records', 'do', 'partner-records')
+# The layout of coworkerd 0.7.0 and 0.7.1 (bucket format 1), which this script does not read and
+# which 0.7.2 and later do not read either. There every term has a generation before it: decimal
+# in the names of owner-records ("...-<database>-<generation>-<term>.recovery"), eight hex digits
+# before sixteen in the names of the bucket; and a shard's terms lie under "epochs/", not "terms/".
+# No name of 0.7.2 and later has these forms. (Under "members/" a bucket of 0.7.2 has "epochs/"
+# too: those keys are not under "do/<namespace>/shards/" and are not looked at.)
+OLD_STREAM_NAME = re.compile(r'do-%s-objects-%s-%s-(?:%s)-(?:%s)(?:\.recovery|\.ranges|-(?:%s)\.commit)'
+                             % (HEX64, HEX64, HEX8, DECIMAL, DECIMAL, DECIMAL))
+OLD_HOLDER_NAME = re.compile(r'do-%s-shards-(?:%s)-epochs-%s\.holder' % (HEX64, DECIMAL, HEX16))
+OLD_TERMS = 'epochs/'
+OLD_BUCKET_FILE = re.compile(r'(?:log[01]-%s-%s|snapshot-%s|cut-%s)-%s-%s(?:\.ltx|-%s-%s)'
+                             % (HEX16, HEX16, HEX16, HEX16, HEX8, HEX16, HEX8, HEX16))
+OLD_LAYOUT = ('these files were written by coworkerd 0.7.0 or 0.7.1 (%s). This script reads the layout of 0.7.2 '
+              'and later only, and coworkerd 0.7.2 and later do not read these files either. Move nothing.')
 # One line of `aws s3 ls --recursive`: date, time, size, key.
 LISTING_LINE = re.compile(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} +(\d+) (.+)')
 # docs/durable-data-format.md section 2 and parseKey() in node/data/keys.c++.
@@ -343,6 +361,13 @@ def parse_stem(stem):
     if term == 0:
         return None
     return Database(match[1], match[2], int(match[3], 16)), term
+
+
+def refuse_old_names(names, directory):
+    """End the run when a directory holds a name in the layout of coworkerd 0.7.0 and 0.7.1."""
+    for name in sorted(names):
+        if OLD_STREAM_NAME.fullmatch(name) or OLD_HOLDER_NAME.fullmatch(name):
+            raise Unusable(OLD_LAYOUT % ('%s in %s' % (name, directory)))
 
 
 def group_names(names):
@@ -580,6 +605,8 @@ def add_key(listing, key, size, wanted):
     listing.namespaces.add(namespace)
     shard = SHARD_KEY.fullmatch(rest)
     if shard:
+        if shard[2].startswith(OLD_TERMS):
+            raise Unusable(OLD_LAYOUT % ('%s in the listing' % key))
         add_shard_key(listing, namespace, int(shard[1]), shard[2], size, wanted.shards)
         return
     facet_end = FACET_END_KEY.fullmatch(rest)
@@ -590,6 +617,8 @@ def add_key(listing, key, size, wanted):
         return
     file = DATABASE_KEY.fullmatch(rest)
     if file:
+        if OLD_BUCKET_FILE.fullmatch(file[3]):
+            raise Unusable(OLD_LAYOUT % ('%s in the listing' % key))
         listing.database_files += 1
         database = Database(namespace, file[1], int(file[2], 16))
         if database in wanted.databases:
@@ -1255,6 +1284,7 @@ def report(arguments):
         raise
     except OSError as error:
         raise Unusable('cannot read %s: %s' % (root, error))
+    refuse_old_names(names, root)
     streams, misnamed, holders = group_names(names)
     states = {stem: read_stream(root, stem, streams[stem]) for stem in streams}
     first, listing = read_listings(arguments.listings, wanted_of(streams, holders))
@@ -1448,6 +1478,8 @@ def check_move(arguments):
         raise
     except OSError as error:
         raise Unusable('cannot read a directory: %s' % error)
+    refuse_old_names(left_names, root)
+    refuse_old_names(moved_names, target)
     if not moved_names:
         raise Unusable('--moved: %s is empty: nothing was moved to it; is it the directory of the move?' % target)
     moved_streams = group_names(moved_names)[0]

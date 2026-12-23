@@ -2090,6 +2090,161 @@ class TermRecordsThatAreKept(Case):
         self.assertEqual(len(listing.term_records), 4)
 
 
+class FilesOfCoworkerd070And071(Case):
+    """0.7.0 and 0.7.1 wrote another layout: a generation before every term, and a shard's terms
+    under "epochs/". The script does not read it, and neither does coworkerd 0.7.2 or later: the
+    run ends with status 2 and one sentence, wherever the old layout shows."""
+
+    VERSIONS = ('0.7.0', '0.7.1')
+    REFUSAL = ('This script reads the layout of 0.7.2 and later only, and coworkerd 0.7.2 and later do not read '
+               'these files either. Move nothing.\n')
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.node.directory, 'moved aside')
+        os.mkdir(self.target)
+
+    def old_stem(self, term, database=0):
+        return 'do-%s-objects-%s-%08x-1-%d' % (NAMESPACE, OBJECT, database, term)
+
+    def old_record(self, term, number):
+        """The header of 209 bytes: a generation of four bytes stands before the term."""
+        frames = b'made-up frames'
+        header = b'COWOWN01' + NAMESPACE.encode() + OBJECT.encode()
+        header += struct.pack('<IIIQQ', 0, SHARD, 1, term, number) + b'\0' * 37 + struct.pack('<Q', len(frames))
+        return header + frames + b'\0' * 32
+
+    def old_owner_records(self, version, directory=None):
+        """What a node of that version leaves: a quiet stream, an open one, a holder file."""
+        write = self.node.write if directory is None else (
+            lambda name, content: open(os.path.join(directory, name), 'wb').write(content))
+        write(self.old_stem(1) + '.recovery', (self.old_stem(1) + '.recovery\n1\n0\n0\n0\n0\n').encode())
+        write(self.old_stem(2) + '.recovery', (self.old_stem(2) + '.recovery\n1\n4\n0\n0\n0\n').encode())
+        for number in (1, 2, 3, 4):
+            write('%s-%d.commit' % (self.old_stem(2), number), self.old_record(2, number))
+        write('do-%s-shards-%d-epochs-%016x.holder' % (NAMESPACE, SHARD, 1), b'1{"made":"up"}')
+        if version == '0.7.1':
+            # 0.7.1 knows the settlement "superseded" and the index of published ranges.
+            superseded = self.old_stem(1, database=1)
+            write(superseded + '.recovery', (superseded + '.recovery\n1\n4\n3\n4\n4\n').encode())
+            write(self.old_stem(2) + '.ranges', b'made up')
+
+    def old_listing(self, files=True, terms=True):
+        """A listing of a bucket of format 1, as `aws s3 ls --recursive --summarize` writes it."""
+        term = lambda number: '%08x-%016x' % (1, number)
+        shard = 'some/prefix/do/%s/shards/%d/' % (NAMESPACE, SHARD)
+        database = 'some/prefix/do/%s/objects/%s/00000000/' % (NAMESPACE, OBJECT)
+        keys = []
+        if files:
+            keys += [database + 'cut-%016x-%s-%08x-%016x' % (1, term(1), 0, 0),
+                     database + 'cut-%016x-%s-%s' % (5, term(3), term(1)),
+                     database + 'log1-%016x-%016x-%s.ltx' % (1, 4, term(3)),
+                     database + 'snapshot-%016x-%s.ltx' % (4, term(3))]
+        if terms:
+            for number in (1, 2, 3):
+                keys += [shard + 'epochs/%016x' % number, shard + 'epochs/%016x.start' % number]
+            keys += [shard + 'epochs/%016x.released' % 1, shard + 'owner']
+        return summarized(''.join('2026-12-23 05:53:31 %10d %s\n' % (464, key) for key in sorted(keys)))
+
+    def assert_old_layout(self, result, seen):
+        self.assertEqual((result.status, result.out), (2, ''), result.err)
+        self.assertIn('these files were written by coworkerd 0.7.0 or 0.7.1 (%s). ' % seen, result.err)
+        self.assertTrue(result.err.endswith(self.REFUSAL), result.err)
+        self.assertEqual(result.err.count('\n'), 1)
+
+    def first_old_name(self):
+        return '%s.recovery in %s' % (self.old_stem(1), self.node.records)
+
+    def test_a_data_directory_and_listings_of_the_old_layout(self):
+        for version in self.VERSIONS:
+            with self.subTest(version=version):
+                self.old_owner_records(version)
+                old = self.old_listing()
+                self.assert_old_layout(self.node.run(listing=old), self.first_old_name())
+                self.assert_old_layout(self.node.run('--files', listing=old), self.first_old_name())
+                self.assert_old_layout(self.node.run('--mv', self.target, listing=old), self.first_old_name())
+
+    def test_a_data_directory_of_the_old_layout_with_listings_of_the_new_one(self):
+        for version in self.VERSIONS:
+            with self.subTest(version=version):
+                self.old_owner_records(version)
+                self.measured_bucket()
+                self.assert_old_layout(self.node.run(), self.first_old_name())
+
+    def test_listings_of_the_old_layout_with_a_data_directory_of_the_new_one(self):
+        self.measured_case()
+        new = self.node.listing_text()
+        old = self.old_listing()
+        key = 'some/prefix/do/%s/objects/%s/00000000/cut-%016x-%08x-%016x-%08x-%016x' % (
+            NAMESPACE, OBJECT, 1, 1, 1, 0, 0)
+        for first, second, path in ((old, old, 'listing-1.txt'), (old, new, 'listing-1.txt'),
+                                    (new, old, 'listing-2.txt')):
+            result = self.node.run(listing=first, second=second)
+            self.assert_old_layout(result, key + ' in the listing')
+            self.assertTrue(result.err.startswith(os.path.join(self.node.directory, path) + ': these files'))
+
+    def test_a_listing_with_terms_of_the_old_layout_only(self):
+        self.measured_case()
+        key = 'some/prefix/do/%s/shards/%d/epochs/%016x' % (NAMESPACE, SHARD, 1)
+        old = summarized(self.node.object_lines() + self.old_listing(files=False).split('\n\n')[0] + '\n')
+        self.assert_old_layout(self.node.run(listing=old), key + ' in the listing')
+
+    def test_a_listing_with_one_file_of_the_old_layout_among_new_ones(self):
+        # A prefix that was used again: when in doubt the old layout decides.
+        self.measured_case()
+        for name in ('log0-%016x-%016x-%08x-%016x.ltx' % (5, 5, 1, 3), 'snapshot-%016x-%08x-%016x.ltx' % (4, 1, 3),
+                     'cut-%016x-%08x-%016x-%08x-%016x' % (5, 1, 3, 1, 1)):
+            key = 'some/prefix/do/%s/objects/%s/00000007/%s' % (NAMESPACE, 'f' * 64, name)
+            old = summarized(self.node.object_lines() + '2026-12-23 05:53:31        464 %s\n' % key)
+            self.assert_old_layout(self.node.run(listing=old), key + ' in the listing')
+
+    def test_one_holder_file_of_the_old_layout_among_new_names(self):
+        self.measured_case()
+        name = 'do-%s-shards-%d-epochs-%016x.holder' % (NAMESPACE, SHARD, 1)
+        self.node.write(name, b'1{"made":"up"}')
+        self.assert_old_layout(self.node.run(), '%s in %s' % (name, self.node.records))
+
+    def test_the_check_of_a_move_refuses_the_old_layout_in_owner_records_and_in_the_target(self):
+        for version in self.VERSIONS:
+            with self.subTest(version=version):
+                self.old_owner_records(version)
+                self.measured_bucket()
+                open(os.path.join(self.target, 'something'), 'w').close()
+                self.assert_old_layout(self.node.check_move(self.target), self.first_old_name())
+        for name in os.listdir(self.node.records):
+            os.rename(os.path.join(self.node.records, name), os.path.join(self.target, name))
+        self.assert_old_layout(self.node.check_move(self.target),
+                               '%s.recovery in %s' % (self.old_stem(1), self.target))
+
+    def test_the_check_of_a_move_refuses_listings_of_the_old_layout(self):
+        self.measured_case()
+        self.node.move(self.target, *os.listdir(self.node.records))
+        result = self.node.run('--moved', self.target, listing=self.old_listing())
+        self.assertEqual((result.status, result.out), (2, ''))
+        self.assertIn('these files were written by coworkerd 0.7.0 or 0.7.1 (', result.err)
+
+    def test_names_of_0_7_2_that_come_close_are_not_taken_for_the_old_layout(self):
+        # A term whose eight hex digits read like a decimal number, and the "epochs/" that a
+        # bucket of 0.7.2 has under "members/".
+        term = 0x10000000
+        self.node.stream(term, (1, 4, 0, 0, 0), (1, 2, 3, 4))
+        self.node.bucket(cut(1, 1, 0), cut(5, term + 1, 1), log(1, 1, 4, term + 1))
+        self.node.terms(term, term + 1)
+        self.node.keys.append('some/prefix/members/node-1/epochs/0000000001')
+        self.node.keys.append('some/prefix/do/%s/shards/%d/alarms/%s/%08x-%016x-%016x'
+                              % (NAMESPACE, SHARD, OBJECT, 2, 4, 0))
+        result = self.node.run()
+        self.assert_covered(result)
+        self.assertIn('term %d' % term, result.out)
+
+    def test_the_help_says_for_which_versions_the_script_is(self):
+        process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
+        text = ' '.join(process.stdout.split())
+        self.assertIn('This script is for nodes of coworkerd 0.7.2 and later. The files of 0.7.0 and 0.7.1 have '
+                      'another layout, in owner-records and in the bucket: the script refuses them, and coworkerd '
+                      '0.7.2 and later do not read them either.', text)
+
+
 class TwoListings(Case):
     """Other owners can write while a listing is taken; only a second listing shows it."""
 
