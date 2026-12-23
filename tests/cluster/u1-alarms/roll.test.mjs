@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { overlapLines, shardRelease } from './log-audit.mjs';
-import { rollNode, waitForPartners } from './roll.mjs';
+import { rollNode, waitForCompaction, waitForPartners } from './roll.mjs';
 
 test('count only the overlapping original diagnostic, once per raw line', () => {
   const text = 'unverified overlapping partner original';
@@ -174,4 +174,27 @@ test('lost or excess coverage before a subsequent stop blocks it even with empty
     assert.equal(events.at(-1).heldTotal, 1 + held);
     assert.ok(!events.some(e => e.phase === 'partners-ready'));
   }
+});
+
+test('allow a full compatibility hold and require all clear in one sample', async () => {
+  let ms = 0;
+  const events = [];
+  const cluster = { nodes, state(node) {
+    const waiting = node === nodes[0] ? ms < 600000 : node === nodes[1] && ms === 600000;
+    return { durableLog: { compactionWait: waiting ? 'waiting' : '' } };
+  } };
+  await waitForCompaction(cluster, (phase, row) => events.push({ phase, ...row }),
+    { now: () => ms, sleep: async n => { ms += n; } });
+  assert.deepEqual(events, [
+    { phase: 'compaction-waiting', blocked: [nodes[0]], elapsedMs: 0 },
+    { phase: 'compaction-waiting', blocked: [nodes[1]], elapsedMs: 600000 },
+    { phase: 'compaction-eligible', elapsedMs: 605000 },
+  ]);
+});
+
+test('a missing field or persistent hold cannot start the merge observation', async () => {
+  const check = reason => waitForCompaction({ nodes, state: () => ({ durableLog: { compactionWait: reason } }) },
+    () => {}, { timeout: 0 });
+  await assert.rejects(check(), /missing durableLog.compactionWait/);
+  await assert.rejects(check('still waiting'), /eligibility timed out/);
 });

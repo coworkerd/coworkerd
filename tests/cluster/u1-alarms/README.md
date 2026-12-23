@@ -115,3 +115,19 @@ owner is fine. Record `heldTotal`, `targetHeld`, `heldWaitMs` (additional time
 after the other checks pass), and `stopToReadyMs` from initiating the drain
 through the successful post-start check. Uptime for the next stop is checked
 separately on its own pair of surviving nodes.
+
+## Mixed versions and alarm evidence
+
+During the merge phase the new nodes use the usual 30 s upload interval.
+After all three upgrades, sample each node's `durableLog.compactionWait` every
+five seconds. A process that saw an older owner may wait ten minutes after
+its last sighting. Allow up to fifteen minutes for all three fields to be
+empty in one pass before starting the three-minute merge observation.
+The actual log1 and subsequent snapshot checks are still mandatory.
+
+The observer uses the VM wall clock for alarm windows and planned stops.
+Only an `alarm-set` time newer than the start plus one period can establish
+passive progress for an object. Reopening can repeat an old reservation.
+Neither `alarm-done` nor `alarm-completion-superseded` establishes execution.
+Derive tick counts and lateness from the handler's SQL rows on final readback.
+Keep the driver's monotonic durations separate from VM timestamps.

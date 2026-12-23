@@ -106,3 +106,32 @@ export async function waitForPartners(cluster, step, emit, {
     await sleep(500);
   }
 }
+
+// Only after the last upgrade. A node that saw an older owner has a ten
+// minute hold from its last sighting. Do not charge it to the merge timer.
+export async function waitForCompaction(cluster, emit, {
+  now = () => performance.now(), sleep = delay, timeout = 900000,
+} = {}) {
+  const start = now();
+  let last;
+  for (;;) {
+    const waiting = await Promise.all(cluster.nodes.map(async node => {
+      const reason = (await cluster.state(node)).durableLog?.compactionWait;
+      assert.equal(typeof reason, 'string', node + ' missing durableLog.compactionWait');
+      return reason !== '';
+    }));
+    const blocked = cluster.nodes.filter((_, i) => waiting[i]);
+    const elapsedMs = Math.round(now() - start);
+    if (elapsedMs >= timeout) {
+      emit('compaction-timeout', { blocked, elapsedMs });
+      throw new Error('U1 compaction eligibility timed out');
+    }
+    if (!blocked.length) {
+      emit('compaction-eligible', { elapsedMs });
+      return;
+    }
+    if (String(blocked) !== last) emit('compaction-waiting', { blocked, elapsedMs });
+    last = String(blocked);
+    await sleep(5000);
+  }
+}

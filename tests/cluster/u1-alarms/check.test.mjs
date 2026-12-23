@@ -44,3 +44,9 @@ test('a stale schedule, another namespace or a facet cannot establish new root p
   assert.equal(latest.get('ns/id'), 150);
   assert.equal(latest.get('other/id'), 200);
 });
+
+test('completion events cannot establish a new alarm time', () => {
+  const rows = ['alarm-done', 'alarm-completion-superseded'].map(event =>
+    '[do-log] ' + JSON.stringify({ event, object: 'ns/id/1', facet: 0, atUnixMs: 500 }));
+  assert.equal(latestSchedules(rows).size, 0);
+});

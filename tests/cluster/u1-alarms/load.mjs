@@ -7,10 +7,12 @@ import { shardOwnerOrder } from '../cases.mjs';
 import { json, request, waitForDurableMembership } from '../cluster.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
 import { check, latestSchedules } from './check.mjs';
-import { rollNode } from './roll.mjs';
+import { rollNode, waitForCompaction } from './roll.mjs';
 
 export const policies = {
-  merge: '1000,8,33554432,1073741824,300000,86400000',
+  // During the compatibility hold, keep the normal 30 s cadence. Too many
+  // small logs can select a snapshot before we can observe the first merge.
+  merge: '30000,8,33554432,1073741824,300000,86400000',
   snapshot: '1000,64,33554432,524288,300000,86400000',
 };
 
@@ -42,7 +44,7 @@ function publication(keys, { prefix, name }) {
 
 // replace(node, policy) drains just that node and brings back the target build
 // with the same volume and identity. emit receives only test data.
-export async function runU1(cluster, { replace, readNodeLogs, quietStore, emit, smoke = false }) {
+export async function runU1(cluster, { replace, readNodeLogs, quietStore, vmNow, emit, smoke = false }) {
   const { nodes } = cluster;
   assert.equal(nodes.length, 3);
   const period = 2000;
@@ -116,7 +118,7 @@ export async function runU1(cluster, { replace, readNodeLogs, quietStore, emit, 
   quiet = true;
   const windows = [];
   async function observe(phase) {
-    const start = Date.now();
+    const start = await vmNow();
     await delay(hold);
     // A cold takeover may need another discovery pass (60 s by default). Never
     // wake an object by reading it to find out whether a late alarm ran.
@@ -129,7 +131,7 @@ export async function runU1(cluster, { replace, readNodeLogs, quietStore, emit, 
       assert.ok(performance.now() < until, 'no passive evidence of rescheduling during ' + phase);
       await delay(4000);
     }
-    const window = { phase, start, end: Date.now() };
+    const window = { phase, start, end: await vmNow() };
     windows.push(window);
     emit('quiet', window);
   }
@@ -147,6 +149,7 @@ export async function runU1(cluster, { replace, readNodeLogs, quietStore, emit, 
     await roll(node, 'merge');
     await observe('upgraded-' + (index + 1));
   }
+  await waitForCompaction(cluster, emit);
   const merges = await waitFiles('merged', (f, i) => f.merged > before[i].merged, 180000, 2500);
   await observe('after-merge');
   for (const node of nodes) await roll(node, 'snapshot');

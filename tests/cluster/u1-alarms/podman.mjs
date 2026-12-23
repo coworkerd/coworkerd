@@ -163,6 +163,16 @@ class Local extends Cluster {
     return membership.instance;
   }
 
+  // Use the same VM clock as Date.now() in the Worker and Podman log
+  // timestamps. Keep the driver clock for monotonic waits and S3 samples.
+  async vmNow(node = this.nodes[0]) {
+    const id = this.prefix + node;
+    assert.ok(this.nodes.includes(node) && this.containers.has(id));
+    const value = await this.pod(['exec', id, 'date', '+%s%3N']);
+    assert.match(value.trim(), /^\d{13}$/);
+    return Number(value);
+  }
+
   async readNodeLogs() {
     const logs = await Promise.all(this.nodes.map(node =>
       this.commandWithOutput('podman', ['logs', '--tail', '1000', this.prefix + node])));
@@ -196,8 +206,8 @@ class Local extends Cluster {
     assert.ok(this.nodes.includes(node) && this.containers.has(id) && this.volumes.includes(id));
     assert.ok(policies[policy]);
     assert.ok(previous);
-    const from = Date.now();
-    emit('drain', { round, node, policy, previous, alarmOnlyRate: this.rates.recent(from - 30000) });
+    const from = await this.vmNow(node);
+    emit('drain', { round, node, policy, previous, alarmOnlyRate: this.rates.recent(Date.now() - 30000) });
     await this.pod(['stop', '--time', '55', id]);
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', 'drain exit');
     const release = shardRelease(await this.captureStopped(node, id), node);
@@ -210,7 +220,7 @@ class Local extends Cluster {
     await this.refreshUrl(node);
     await this.ready(node);
     const instance = await this.verify(node, this.target);
-    this.logs.stopped(node, from, Date.now());
+    this.logs.stopped(node, from, await this.vmNow(node));
     return instance;
   }
 
@@ -222,17 +232,20 @@ class Local extends Cluster {
       const id = this.prefix + node;
       // A release check can fail after a complete capture but before replacement.
       if (!this.containers.has(id) || this.captured.has(id)) continue;
-      const from = Date.now();
+      const from = await this.vmNow(node).catch(() => null);
       try {
         await this.pod(['stop', '--time', '55', id], { cleanup: true });
-        this.logs.stopped(node, from, Date.now());
+        // Use the end of the drain in the captured stream below.
         const code = await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id], { cleanup: true });
         assert.equal(code, '0', node + ' final drain');
       } catch (error) {
         failures.push(error);
       }
       try {
-        await this.captureStopped(node, id);
+        const log = await this.captureStopped(node, id);
+        const end = Date.parse(log.trimEnd().split('\n').at(-1).split(' ')[0]);
+        assert.ok(from !== null && end >= from, node + ' missing final drain bounds');
+        this.logs.stopped(node, from, end + 1);
       } catch (error) {
         failures.push(error);
       }
@@ -269,7 +282,7 @@ try {
   await waitForDurableMembership(cluster);
   for (const node of cluster.nodes) await cluster.verify(node, cluster.old);
   await runU1(cluster, {
-    quietStore: phase => cluster.rates.quiet(cluster, phase),
+    vmNow: () => cluster.vmNow(), quietStore: phase => cluster.rates.quiet(cluster, phase),
     replace: cluster.replace.bind(cluster), readNodeLogs: cluster.readNodeLogs.bind(cluster), emit, smoke,
   });
 } catch (error) {
