@@ -13,7 +13,8 @@ list is NEW: a person looks at it and writes one sentence about it.
 
 Times without a zone (journalctl without -o short-iso-precise) are read as UTC.
 
-FILE is a path, "-" for standard input, or LABEL=FILE to name the node. The same LABEL twice joins two files.
+FILE is a path, "-" for standard input, or LABEL=FILE to name the node. The same LABEL twice joins two files. With
+several runs in one call write RUN/NODE=FILE; a limit such as "max_total" then holds for each run.
 
 Exit status: 0 every kind is known and within its limits; 1 there is a NEW kind; 2 a file holds no coworkerd line
 (nothing was checked) or the call is wrong.
@@ -25,14 +26,19 @@ An entry of the list:
   "issue"          the number of the issue, or null
 Optional limits. A kind above a limit counts as NEW:
   "max_per_start"  lines per start of the node          "max_per_node"   lines per node
-  "max_total"      lines in the whole input             "max_repeats"    repetitions at a regular interval (default 10)
+  "max_per_object" lines about one object in a run
+  "max_total"      lines in one run                     "max_repeats"    repetitions at a regular interval (default 10)
   "only_during"    name of a --window, or a list of names; lines outside (plus "grace_seconds", default 30) count as NEW
+  "overlapping"    with "only_during": only those windows count that overlap a window of this second name
+The names of windows in use: store-stopped, node-stopped, disk-stalled, and client-disconnect for a span in which the
+test itself cuts client connections.
 The window "node-stopped" is partly known from the log: from an announced stop to the next start, and each start. A
 node that was killed announces nothing; name that span with --window node-stopped=FROM..TO.
 "max_total": 0 describes a kind that must not come back: it stays NEW, with its sentence.
 """
 import argparse, calendar, collections, datetime, json, os, re, sys, time
 
+VERSION = 2
 CRASH = 'a node started again without an announced stop'
 DEFAULT_REPEATS = 10    # A known kind that comes back at a regular interval more often than this counts as NEW.
 SHOW_REPEATS = 5        # Shorter regular repetitions are not printed.
@@ -42,7 +48,10 @@ ISO = r'\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?'
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|[\x00-\x08\x0b-\x1f\x7f]')
 HOSTED = re.compile(r'^\ufeff?(?:[^\t]*\t[^\t]*\t)?\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z) ?')
 COMPOSE = re.compile(r'^([A-Za-z0-9][\w.-]*) +\| ?')
-JOURNAL = re.compile(r'^(' + ISO + r'|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d(?:\.\d+)?) (\S+) ([\w@.:\\/-]+?)(?:\[(\d+)\])?: ?')
+# With an ISO time the unit must carry its process id. Otherwise "TIME file.c++:12: warning: ..." and "TIME coworkerd
+# failed: ..." of podman logs --timestamps would pass for a host and a unit, and lose exactly what matters.
+JOURNAL = re.compile(r'^(?:(' + ISO + r') ([A-Za-z0-9][\w.-]*) (?:([\w@.:\\/-]+?)\[(\d+)\]|(kernel)): ?'
+                     r'|([A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d(?:\.\d+)?) ([A-Za-z0-9][\w.-]*) ([\w@.:\\/-]+?)(?:\[(\d+)\])?: ?)')
 STAMP = re.compile(r'^(' + ISO + r') (?:(?:stdout|stderr) [FP] )?')
 OBSERVED = re.compile(r'"observedAtUnixMs":(\d{12,14})')
 
@@ -95,14 +104,14 @@ def example_of(text):
 # ---- The reduction --------------------------------------------------------------------------------------------------
 SOURCE = r'(?:[\w.+-]*/)*([\w+-]+(?:\.[\w-]+)*\.(?:c\+\+|cpp|cc|hpp|h|go|rs|mjs|cjs|js|ts))'
 SOURCE_LINE = re.compile(r'(?<![\w.])/?' + SOURCE + r':-?\d+(?::\d+)?')
-KJ_LINE = re.compile(r'(?:^|\s)_*/?' + SOURCE + r':-?\d+: (info|warning|error|fatal|critical|debug): (.*)$')
+KJ_LINE = re.compile(r'(?:^|\s)_*(?:[^\s:]*/)?([\w+-]+(?:\.[\w-]+)*\.(?:c\+\+|cpp|cc|hpp|h|go|rs|mjs|cjs|js|ts))' + r':-?\d+: (info|warning|error|fatal|critical|debug): (.*)$')
 GLOG_LINE = re.compile(r'^([IWEF])\d{4} \d\d:\d\d:\d\d\.\d+ +(?:\d+ )?([\w./-]+\.go):\d+\]? (.*)$')
 TAG_LINE = re.compile(r'^\[([a-z][a-z0-9-]*)\] ?(.*)$')
 # Lines of the product itself. A hosted runner writes [command]/usr/bin/git and the like.
 PRODUCT_LINE = re.compile(r'^(?:\[[a-z][a-z0-9-]*\] \{"|\[(?:server|membership|control|control-execution|do-format|do-shard|process-pool|'
                           r'deployment|decision-time|tenant)\] |coworkerd(?:-apiserver)? failed: )')
 STACK_LINE = re.compile(r'^\s*(?:stack:.*|(?:(?:\S+@)?(?:0x)?[0-9a-f]{5,}\s*)+|.*: returning here\b.*)$')
-KEEP = r'HTTP(?:/\d(?:\.\d)?)?[ =:]+\d{3}\b|(?:status|code|errno|signal)[ =:#]+\d+\b|status=\d+/\w+'
+KEEP = r'HTTP(?:/\d(?:\.\d)?)?[ =:]+\d{3}\b|(?:status|code|errno|signal|answered)[ =:#]+\d+\b|status=\d+/\w+'
 PIECES = re.compile(
     '(' + KEEP + ')'
     r'|(?P<url>\b[a-z][a-z0-9+]*://[^\s"\'),;]+)'
@@ -118,7 +127,23 @@ PAIR = re.compile(r'^([^=;]*?[\w)\]]) = (.*)$')
 CAUSE_KEY = re.compile(r'(?:^|[.>_ ])(?:e|err|error|exception|reason|cause|message)$|(?i:error\w*\(.*\))$')
 CAUSE_VALUE = re.compile(r'^(?:\(\w+\)|_*/?' + SOURCE + r'):-?\d+: ')
 PLAIN_PAIR = re.compile(r'\b(node|epoch|address|tenant|worker|target|namespace|object|shard|key|db|database|space|tree|'
-                        r'invocation|process|pid|generation|name|id|member)=(?!=)[^\s,;)]+')
+                        r'invocation|process|pid|generation|name|id|member|route|class|service|host|path|url|version|parent|entrypoint)'
+                        r'=(?!=)(?:"[^"]*"|[^\s,;)]+)')
+# Words in names say nothing. Before a text is searched for signs of trouble, everything that names a thing goes.
+NAMES = [
+    (PLAIN_PAIR, r'\1=*'),
+    # One quoted word is a name, unless it is the value of an error or a state. A quoted sentence is no name.
+    (re.compile(r'(?i)\b((?:error|reason|status|state|result|outcome|code|cause|detail|event)"?\s*[=:]\s*)["\'](\w[\w -]*)["\']'), r'\1\2'),
+    (re.compile(r'"[^"\s]*"|(?<!\w)\'[^\'\s]*\'(?!\w)|`[^`\s]*`'), ' '),
+    (re.compile(r'\b[a-z][a-z0-9+]*://\S+|[\w@.+-]*/[^\s,;:)]*'), ' '),          # Addresses, paths, routes, tenant/worker@version.
+    (re.compile(r'[\w@.-]+\.(?:service|scope|slice|c\+\+|h)\b|\S+@\S+'), ' '),  # Units, source files, worker@version.
+    (re.compile(r'(?i)\b(target|tenant|worker|route|key|namespace|class|database|object|service|binding|entrypoint)s?:? (?=\S*[-_.\d])[\w.-]+'), r'\1'),
+]
+
+
+def without_names(text):
+    for pattern, by in NAMES: text = pattern.sub(by, text)
+    return text
 
 
 def reduce_words(text):
@@ -159,24 +184,42 @@ PIECES_OF_TROUBLE = ('fail', 'error', 'fatal', 'panic', 'exception', 'refus', 'r
                      'unprove', 'missing', 'cannot', "can't", 'could not', 'invalid', 'timed', 'timeout', 'replaced', 'rotation', 'paused', 'abort', 'abandon',
                      'unavailable', 'mismatch', 'dropped', 'omitted', 'skipp', 'denied', 'unauthori', 'corrupt', 'overload', 'killed', 'undetermined',
                      'incomplete', 'interrupted', 'late-', 'stall', 'unconfirmed', 'unverified', 'retry', 'would-', 'identity-taken', 'not handed', 'broken', 'warn',
-                     'segfault', 'sanitizer', 'terminate called', 'segmentation', '"status":4', '"status":5', '"code":"')
+                     'segfault', 'sanitizer', 'terminate called', 'segmentation', '"status":4', '"status":5', '"code":"', '[websocket]')
 ERROR_WORD = re.compile(r'(?i)\bfail(?:ed|ure)?\b|\berror\b|fatal|panic|uncaught|segfault|segmentation|sanitizer|terminate called|assert|RESULT_UNCERTAIN|corrupt')
 TROUBLE_KEY = re.compile(r'(?i)(?:fail(?:ed|ures?)|errors?|refused|rejected|lost|uncertain|exhausted|conflicts?|expired|obsolete|unproved|missing|'
                          r'invalid|timedout|aborted|abandoned|dropped|stalled|skipped|mismatch(?:es)?|denied|corrupt(?:ed)?|paused)$')
-CAUSE_FIELDS = ('step', 'phase', 'outcome', 'result', 'decision', 'code', 'warning', 'error', 'reason', 'message', 'cause', 'detail')
+CAUSE_FIELDS = ('step', 'phase', 'outcome', 'result', 'decision', 'code', 'warning', 'error', 'errnoText', 'reason', 'message', 'cause', 'detail')
+# In these lines "reason" is what the tenant's own code said. Only a code of the platform in it belongs to the kind.
+TENANT_REASON = {'alarm-failed', 'alarm-extended-retry'}
+PLATFORM_CODE = re.compile(r'\b(?:DO_[A-Z_]+|RESULT_UNCERTAIN|LEASE_EXPIRED|[A-Z]+_LIMIT_EXCEEDED|[A-Z]+_(?:UNAVAILABLE|DRAINING))\b')
+# Objects whose own keys are names: {"tenants":{"lost-and-found":{...}}}.
+NAME_MAP = re.compile(r'(?:^|\.)(?:tenants|workers|routes|targets|namespaces|classes|objects|databases|keys|nodes|members|by[A-Z]\w*)\.$')
 SETTINGS = {'configuration', 'limits', 'v8-sandbox', 'log-quota', 'management', 'peer-auth', 'keys', 'started', 'start'}
 FIELD = re.compile(r'"(\w+)":(?:"((?:[^"\\]|\\.)*)"?|(true|false|null|-?[\d.]+))')
 SUBJECT = re.compile(r'[0-9a-f]{12,}|shard[\w.]*"?(?: = |:|=)"?\d+')
+OBJECT = re.compile(r'"(namespaceId|object|objectId|facet)":("[^"]*"|\d+)')
 RANK = {'error': 0, 'warning': 1, 'trouble': 2}
 
 
 def trouble_keys(value, path=''):
     if isinstance(value, dict):
         for key, inner in value.items():
-            name = path + key
-            if isinstance(inner, (dict, list)) and not TROUBLE_KEY.search(key):
+            named = NAME_MAP.search(path) or not re.match(r'\w+$', key)
+            name = path + ('*' if named else key)
+            if named and not isinstance(inner, dict): continue
+            if isinstance(inner, (dict, list)) and (named or not TROUBLE_KEY.search(key)):
                 if isinstance(inner, dict) and name.count('.') < 3: yield from trouble_keys(inner, name + '.')
             elif TROUBLE_KEY.search(key) and inner and key not in CAUSE_FIELDS and inner not in ('0', 'false', 'none'): yield name
+
+
+def judge_close(event, fields):
+    """A closed WebSocket. Codes from 3000 and the reason belong to the application; 1000, 1001 and 1005 are ordinary ends."""
+    if event != 'close': return None
+    code, cause, reason = str(fields.get('code') or ''), str(fields.get('cause') or ''), PLATFORM_CODE.search(str(fields.get('reason') or ''))
+    own = code.isdigit() and int(code) >= 3000
+    if (own or code in ('', '1000', '1001', '1005')) and not reason and not TROUBLE.search(cause): return None
+    parts = ['code: %s' % ('of the application' if own else code or '-')] + (['cause: ' + cause] if cause else []) + (['reason: ' + reason.group(0)] if reason else [])
+    return 'trouble', '[websocket] close ' + ' | '.join(parts)
 
 
 def judge_json(tag, text):
@@ -186,13 +229,18 @@ def judge_json(tag, text):
     except ValueError:      # Cut off, or a value that spans two lines.
         fields = {k: (s if s or not o else {'true': True, 'false': False, 'null': None}.get(o, o)) for k, s, o in FIELD.findall(text)}
     event = str(fields.get('event') or fields.get('change') or fields.get('kind') or '')
+    if tag == 'websocket': return judge_close(event, fields)
     if tag == 'do-shard' and event.startswith('{'): event = ''
     if event in SETTINGS and not fields.get('warning') and not fields.get('error') and not fields.get('refused'): return None
     parts, words = [], [tag, event]     # [load-failed] and [process-rotation] say it in the tag.
     for name in CAUSE_FIELDS:
         value = fields.get(name)
         if value in (None, '', False) or isinstance(value, (dict, list)): continue
-        words.append(str(value))
+        if name == 'reason' and event in TENANT_REASON:
+            value = PLATFORM_CODE.search(str(value))
+            if not value: continue
+            value = value.group(0)
+        words.append(without_names(str(value)))
         parts.append('%s: %s' % (name, reduce_message(str(value))))
     status = fields.get('status')
     bad_status = str(status).isdigit() and int(status) >= 400
@@ -219,28 +267,31 @@ def judge(body):
     if found and not tag:
         source, level, message = found.groups()
         if level in ('info', 'debug'):
-            if not TROUBLE.search(re.sub(r'stack: .*$', '', message)): return None
+            if not TROUBLE.search(without_names(reduce_message(message))): return None
             shown = 'trouble'
         else: shown = 'warning' if level == 'warning' else 'error'
         return shown, '%s %s: %s' % (source, level, reduce_message(message))
     if tag:
         name, text = tag.groups()
         if text.startswith('{'): return judge_json(name, text)
-        if not TROUBLE.search(text): return None
-        return ('error' if ERROR_WORD.search(text) else 'trouble'), '[%s] %s' % (name, reduce_message(text))
+        said = without_names(text)
+        if not TROUBLE.search(said): return None
+        return ('error' if ERROR_WORD.search(said) else 'trouble'), '[%s] %s' % (name, reduce_message(text))
     glog = GLOG_LINE.match(body)
     if glog:
         letter, source, message = glog.groups()
         if letter == 'I': return None
         return ('warning' if letter == 'W' else 'error'), 'other: %s %s: %s' % (source.split('/')[-1], letter, reduce_words(message))
-    if STACK_LINE.match(body) or not TROUBLE.search(body): return None
-    return ('error' if ERROR_WORD.search(body) else 'trouble'), 'text: ' + reduce_message(body)
+    said = without_names(body)
+    if STACK_LINE.match(body) or not TROUBLE.search(said): return None
+    return ('error' if ERROR_WORD.search(said) else 'trouble'), 'text: ' + reduce_message(body)
 
 
 # ---- Reading --------------------------------------------------------------------------------------------------------
 class Stream:
     def __init__(self, label):
         self.label, self.named = label, collections.Counter()
+        self.run = label.split('/')[0] if '/' in label else ''
         self.lines = self.product = self.tenant = self.starts = 0
         self.clock = None
         self.last = self.began = self.stopping = None      # Times: any line, a process start, an announced stop.
@@ -253,6 +304,7 @@ class Seen:
         self.times = collections.defaultdict(lambda: collections.defaultdict(list))
         self.guessed = False
         self.repeat = None
+        self.objects = collections.Counter()    # (run, object) -> lines
 
 
 class Reader:
@@ -280,7 +332,8 @@ class Reader:
             if compose: service, raw = compose.group(1), raw[compose.end():]
             journal = None if compose else JOURNAL.match(raw)
             if journal:
-                at, service, unit = parse_time(journal.group(1)), journal.group(2), journal.group(3)
+                iso, host, unit, _, kernel, plain, plain_host, plain_unit, _ = journal.groups()
+                at, service, unit = parse_time(iso or plain), host or plain_host, unit or kernel or plain_unit
                 raw = raw[journal.end():]
             else:
                 stamp = STAMP.match(raw)
@@ -344,6 +397,7 @@ class Reader:
         if not seen: seen = self.kinds[kind] = Seen(level)
         seen.count[key] += 1
         if seen.example is None: seen.example = example_of(text)
+        seen.objects[self.streams[key].run, ' '.join(v for _, v in OBJECT.findall(text))] += 1
         if at is not None:
             seen.times[key][hash(tuple(SUBJECT.findall(text)[:4]))].append(at)
             seen.guessed |= guessed
@@ -401,7 +455,7 @@ def regular(times):
 
 
 # ---- The list -------------------------------------------------------------------------------------------------------
-LIMITS = {'pattern', 'kind', 'what', 'issue', 'max_per_start', 'max_per_node', 'max_total', 'max_repeats', 'only_during', 'grace_seconds'}
+LIMITS = {'pattern', 'kind', 'what', 'issue', 'max_per_start', 'max_per_node', 'max_per_object', 'max_total', 'max_repeats', 'only_during', 'overlapping', 'grace_seconds'}
 
 
 def load_list(path):
@@ -411,6 +465,7 @@ def load_list(path):
         extra = set(entry) - LIMITS
         if extra: raise ValueError('entry %d: unknown field %s' % (number, ', '.join(sorted(extra))))
         if ('pattern' in entry) == ('kind' in entry): raise ValueError('entry %d: give either "pattern" or "kind"' % number)
+        if 'overlapping' in entry and 'only_during' not in entry: raise ValueError('entry %d: "overlapping" needs "only_during"' % number)
         entry['match'] = re.compile(entry['pattern'] if 'pattern' in entry else re.escape(entry['kind']))
         entry['used'] = 0
     return entries
@@ -429,7 +484,14 @@ def compare(reader, entries, windows):
             entry['used'] += 1
             if not str(entry.get('what') or '').strip(): why.append('its entry has no sentence')
             total = sum(seen.count.values())
-            if 'max_total' in entry and total > entry['max_total']: why.append('%d lines, the limit is %d' % (total, entry['max_total']))
+            runs = collections.Counter()
+            for key, count in seen.count.items(): runs[reader.streams[key].run] += count
+            for run, count in runs.items():
+                if 'max_total' in entry and count > entry['max_total']:
+                    why.append('%s%d lines, the limit is %d' % (run and run + ': ', count, entry['max_total']))
+            most = max(seen.objects.values())
+            if 'max_per_object' in entry and most > entry['max_per_object']:
+                why.append('%d lines about one object, the limit is %d' % (most, entry['max_per_object']))
             for key, count in seen.count.items():
                 stream = reader.streams[key]
                 if 'max_per_node' in entry and count > entry['max_per_node']:
@@ -442,7 +504,11 @@ def compare(reader, entries, windows):
             if 'only_during' in entry:
                 names, grace = entry['only_during'], entry.get('grace_seconds', 30)
                 if isinstance(names, str): names = [names]
-                name, spans = ' or '.join(names), [w for n in names for w in (given if kind == CRASH else windows).get(n, [])]
+                known = given if kind == CRASH else windows
+                name, spans = ' or '.join(names), [w for n in names for w in known.get(n, [])]
+                if 'overlapping' in entry:
+                    name += '" that overlaps "' + entry['overlapping']
+                    spans = [(a, b) for a, b in spans if any(a <= d and c <= b for c, d in known.get(entry['overlapping'], []))]
                 times = [t for subjects in seen.times.values() for ts in subjects.values() for t in ts]
                 outside = total - len(times) + sum(1 for t in times if not any(a <= t <= b + grace for a, b in spans))
                 if outside: why.append('%d of %d lines outside "%s"%s' % (outside, total, name, '' if any(n in given for n in names) else ' (no --window was given)'))
@@ -485,7 +551,21 @@ def as_json(reader, rows, entries):
     return {'nodes': {s.label: {'lines': s.lines, 'coworkerdLines': s.product, 'tenantLines': s.tenant, 'starts': s.starts}
                       for s in reader.streams.values()},
             'filesWithoutCoworkerdLines': reader.blind, 'kinds': [row(*r) for r in rows],
+            'summary': summary(reader, rows),
             'unusedEntries': [e.get('pattern') or e.get('kind') for e in entries if not e['used']]}
+
+
+def summary(reader, rows):
+    """One line to paste. It names no node, tenant or path."""
+    streams = [s for s in reader.streams.values() if s.product]
+    many = lambda n, word: '%d %s%s' % (n, word, '' if n == 1 else 's')
+    repeats = sorted((r for r in rows if r[1].repeat), key=lambda r: -r[1].repeat[0])
+    text = 'log-kinds v%d: %s, %s, %s; %d lines, %d of coworkerd; %s, %d NEW; regular repeats: ' % (
+        VERSION, many(len({s.run for s in streams}) or 1, 'run'), many(len(streams), 'log'), many(sum(s.starts for s in streams), 'start'),
+        sum(s.lines for s in reader.streams.values()), sum(s.product for s in streams), many(len(rows), 'kind'), sum(1 for r in rows if r[3]))
+    if repeats: text += '%s, longest %d x every %.1f s: %s' % ((many(len(repeats), 'kind'),) + repeats[0][1].repeat[:2] + (repeats[0][0][:120],))
+    else: text += 'none'
+    return text + ('; NOTHING CHECKED in %s' % many(len(reader.blind), 'file') if reader.blind else '')
 
 
 def print_table(reader, rows, entries, out, others):
@@ -608,6 +688,60 @@ def self_test():
     stop = ['2026-12-22T10:%02d:00Z %s' % (m, x) for m, x in enumerate(life[3:4] + [DELIVERY % (1, 'x failed')] + life[:2], 1)]
     check('an announced stop opens the window', state(scan(stop), {'pattern': '.*', 'what': 'A sentence.', 'only_during': 'node-stopped'}) == [False])
 
+    # Version 2.
+    bodies = {'/src/node/main.c++:15984: warning: upload scratch is small; budget / 2 = 11295918592': 'main.c++ warning: upload scratch is small',
+              '[server] RESULT_UNCERTAIN: peer request result uncertain node=node-3 detail=Peer disconnected.': '[server] RESULT_UNCERTAIN: peer request result uncertain node=* detail=Peer disconnected.',
+              'coworkerd failed: node/config.c++:12: failed: expected port > 0; the port is not valid': 'text: coworkerd failed: config.c++: failed: expected port > N; the port is not valid'}
+    for form, before in {'podman logs --timestamps': '2026-12-23T04:50:00.200000000Z ', 'podman with a zone': '2026-12-23T04:50:00.200000000+08:00 ', 'no time': '',
+                         'compose with times': 'node-1-1  | 2026-12-23T04:50:00.200000000Z ', 'journalctl -o short-iso': '2026-12-23T04:50:00+0000 host1 coworkerd[12]: ',
+                         'journalctl': 'Dec 23 04:50:00 host1 coworkerd[12]: '}.items():
+        reader = scan([before + b for b in bodies])
+        check('source file, severity and first word survive: ' + form, sorted(reader.kinds) == sorted(bodies.values()) and len(reader.streams) == 1, (list(reader.kinds), len(reader.streams)))
+    execute = '[server] execute target=acme/%s@v1 kind=%s tree=node-1.2-tree-39 invocation=node-1.2-invocation-160'
+    named = kinds(*[execute % (n, k) for n in ('alarm-retry', 'lost-and-found', 'failed') for k in ('durable', 'ingress')],
+                  '[server] loading tenant retry-shop from the route "refused"', '[server] ready for worker lost-orders at https://conflict.example/expired/x',
+                  '[deployment] file target=shop/timeout-check@v2 tenant=error key=missing-key route=*/failed/*',
+                  '[tenant] {"event":"loaded","tenant":"refused","worker":"acme/error","tenants":{"lost":3,"failed":{"requests":3}}}')
+    check('a word in the name of a target, tenant, Worker, route or key is no sign of trouble', named == [], named)
+    still = kinds((execute % ('alarm-retry', 'durable')) + ' failed: timed out', '[server] peer request failed: tenant=retry-shop error="refused"')
+    check('trouble beside such a name is still found', still == ['[server] execute target=* kind=durable tree=* invocation=* failed: timed out',
+          '[server] peer request failed: tenant=* error="*"'], still)
+    where = kinds('/build/x@y=1/node/durable-shards.c++:325: warning: registered shard departure incomplete; e = common/object-store.c++:683: failed: object store request failed')
+    check('any path before a source file is removed', where == ['durable-shards.c++ warning: registered shard departure incomplete; e = object-store.c++: failed: object store request failed'], where)
+
+    close = '[websocket] {"event":"close","nodeId":"node-1","role":"execution","direction":"client","code":%d,"reason":"%s","cause":"%s","messages":{"toWorker":1,"toClient":1}}'
+    closed = kinds(close % (1000, 'please retry later', ''), close % (1001, '', ''), close % (4001, 'login failed', ''), close % (1006, 'x', 'client-lost'),
+                   close % (1006, '', ''), close % (1011, 'RESULT_UNCERTAIN', 'worker-lost'))
+    check('ordinary ends of a WebSocket are none, others keep code and cause', closed == ['[websocket] close code: 1006 | cause: client-lost', '[websocket] close code: 1006',
+          '[websocket] close code: 1011 | cause: worker-lost | reason: RESULT_UNCERTAIN'], closed)
+    alarm = '[do-log] {"event":"alarm-failed","nodeId":"node-1","nodeEpoch":"1","namespaceId":"%s","objectId":"%s","facet":0,"atUnixMs":1797982213506,"retries":1,"afterMs":2000,"reason":"%s"}'
+    words = kinds(alarm % (NS, '95a75ee1bc0d', 'my shop is closed'), alarm % (NS, '95a75ee1bc0d', 'token 17 lost'), alarm % (NS, '95a75ee1bc0d', 'STORAGE_UNAVAILABLE'))
+    check('the words of a tenant are no part of the kind, a code of the platform is', words == ['[do-log] alarm-failed', '[do-log] alarm-failed reason: STORAGE_UNAVAILABLE'], words)
+    launcher = '[coworkerd-launcher] {"event":"failed","protocol":2,"version":"0.7.2","pid":%d,"step":"hostname","error":"sethostname workerd","errno":%d,"errnoText":"%s"}'
+    step = kinds(launcher % (12, 1, 'Operation not permitted'), launcher % (13, 1, 'Operation not permitted'), launcher % (14, 22, 'Invalid argument'))
+    check('the error of the system is part of the kind', step == ['[coworkerd-launcher] failed step: hostname | error: sethostname workerd | errnoText: ' + t
+          for t in ('Operation not permitted', 'Invalid argument')], step)
+
+    each = [alarm % (NS, o, 'x') for o in ('95a75ee1bc0d', '08d3ee44dc54') for _ in range(3)]
+    check('a limit for each object holds', state(scan(each), {'pattern': '.*', 'what': 'A sentence.', 'max_per_object': 3}) == [False] and
+          state(scan(each), {'pattern': '.*', 'what': 'A sentence.', 'max_per_object': 2}) == [True])
+    end = ['2026-12-22T10:00:05Z [membership] removal failed node=node-1 error=object store request failed']
+    both = {'pattern': '.*', 'what': 'A sentence.', 'only_during': 'store-stopped', 'overlapping': 'node-stopped'}
+    store, node, late = [(begin, begin + 10)], [(begin + 8, begin + 20)], [(begin + 50, begin + 60)]
+    check('two windows must overlap', [state(scan(end), both, **w) for w in ({'store-stopped': store, 'node-stopped': node}, {'store-stopped': store, 'node-stopped': late},
+          {'store-stopped': store}, {'node-stopped': node})] == [[False], [True], [True], [True]])
+    two = Reader()
+    for run_name in ('a', 'b'): two.read([alarm % (NS, OBJ, 'x')] * 2, 'test.log', run_name + '/node-1')
+    two.finish()
+    check('limits hold for each run of a call', state(two, {'pattern': '.*', 'what': 'A sentence.', 'max_total': 2, 'max_per_object': 2}) == [False])
+    line = summary(run, compare(run, [], {}))
+    check('the summary is one line without names', line.startswith('log-kinds v%d: 1 run, 1 log, 0 starts; 228 lines, 228 of coworkerd; 1 kind, 1 NEW; regular repeats: 1 kind, longest 11' % VERSION) and
+          'node-' not in line and '\n' not in line, line)
+    beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'known-kinds.json')
+    if os.path.exists(beside):
+        entries = load_list(beside)
+        check('every entry of the list has a sentence', all(str(e.get('what') or '').strip() for e in entries))
+
     secret = scan(['[server] request failed: Authorization: Bearer abcdefgh12345678 token=q1w2e3r4t5 at https://user:pass9@store/x?X-Amz-Signature=deadbeef01'])
     text = json.dumps([list(secret.kinds), [s.example for s in secret.kinds.values()]])
     check('secrets are hidden', not re.search('abcdefgh|q1w2|pass9|deadbeef', text), text)
@@ -636,6 +770,7 @@ def main():
     parser.add_argument('--window', action='append', default=[], metavar='NAME=FROM..TO', help='a time span that "only_during" names; may be repeated')
     parser.add_argument('--json', action='store_true', help='the machine form')
     parser.add_argument('--learn', action='store_true', help='print entries for the new kinds, with an empty sentence')
+    parser.add_argument('--summary', action='store_true', help='print one more line at the end, to paste')
     parser.add_argument('--others', type=int, default=0, metavar='N', help='also print the N most frequent lines without a sign of trouble')
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
@@ -647,6 +782,8 @@ def main():
         print('log-kinds: %s' % error, file=sys.stderr)
         return 2
     if not os.path.exists(args.list): print('log-kinds: no list at %s, every kind is NEW' % args.list, file=sys.stderr)
+    names = {n for e in entries for n in ([e['only_during']] if isinstance(e.get('only_during'), str) else e.get('only_during', []))}
+    for name in sorted(set(windows) - names - {'node-stopped'}): print('log-kinds: no entry of the list uses a window "%s"' % name, file=sys.stderr)
     reader = Reader()
     for name in args.files or ['-']:
         label = None
@@ -665,7 +802,9 @@ def main():
         fresh = [{'kind': kind, 'what': '', 'issue': None} for kind, _, entry, _ in new if not entry]
         print(json.dumps(fresh, indent=2, ensure_ascii=False))
     elif args.json: print(json.dumps(as_json(reader, rows, entries), indent=2, ensure_ascii=False))
-    else: print_table(reader, rows, entries, print, args.others)
+    else:
+        print_table(reader, rows, entries, print, args.others)
+        if args.summary: print(summary(reader, rows))
     return 1 if new else 2 if reader.blind else 0
 
 

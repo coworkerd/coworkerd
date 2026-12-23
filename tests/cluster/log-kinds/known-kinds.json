@@ -12,6 +12,12 @@
     "max_total": 0
   },
   {
+    "pattern": "node-opening\\.c\\+\\+ error: database installation failed; error = \\(unknown\\):N: failed: std::exception: map::at",
+    "what": "Seen once before #1009, see issue #1069: a lookup for something that was already gone ended the installation of a database. Keep the full logs of that minute if it comes back.",
+    "issue": 1069,
+    "max_total": 0
+  },
+  {
     "pattern": "(?:\\[do-log\\] task-failed error: |\\[do-shard\\] background write failed node=\\* error=).*no current tenant for this shard",
     "what": "A background task asked for the grant of a shard before the node could serve it, for example around a restore or a restart; it runs again on the next pass.",
     "issue": 979,
@@ -274,6 +280,95 @@
     ]
   },
   {
+    "pattern": "\\[membership\\] removal failed node=\\* error=object store request failed",
+    "what": "A node that was stopped together with the store could not remove its own membership record.",
+    "issue": null,
+    "max_per_start": 1,
+    "only_during": "store-stopped",
+    "overlapping": "node-stopped"
+  },
+  {
+    "pattern": "\\[server-drain\\] announce-failed phase: \\w+ \\| error: object store request failed",
+    "what": "A node that was stopped together with the store could not announce its stop there; it tries again until its stop is complete.",
+    "issue": null,
+    "max_repeats": null,
+    "only_during": "store-stopped",
+    "overlapping": "node-stopped"
+  },
+  {
+    "pattern": "durable-shards\\.c\\+\\+ warning: registered shard departure incomplete; e = object-store\\.c\\+\\+: failed: object store request failed",
+    "what": "A node that was stopped together with the store could not write there that it gives its shards back.",
+    "issue": null,
+    "max_per_start": 1,
+    "only_during": "store-stopped",
+    "overlapping": "node-stopped"
+  },
+  {
+    "pattern": "\\[do-log\\] task-failed error: object store request failed",
+    "what": "A background task was cut because the store was removed together with the nodes; the line does not say which task.",
+    "issue": null,
+    "only_during": "store-stopped",
+    "overlapping": "node-stopped"
+  },
+  {
+    "pattern": "\\[server-drain\\] shards-released phase: \\w+ \\| with durableObjects\\.release\\.failed",
+    "what": "The stop of a node counts the shards that it could not give back because the store was removed at the same time.",
+    "issue": null,
+    "max_per_start": 1,
+    "only_during": "store-stopped",
+    "overlapping": "node-stopped"
+  },
+  {
+    "pattern": "\\[server-drain\\] usage-flushed phase: \\w+ \\| with usage\\.flushFailures",
+    "what": "The last minute of usage could not be written because the store was removed at the same time; at any other time that usage is lost.",
+    "issue": null,
+    "max_per_start": 1,
+    "only_during": "store-stopped",
+    "overlapping": "node-stopped"
+  },
+  {
+    "pattern": "\\[server-drain\\] exit phase: exited \\| with (?:record\\.durableObjects\\.release\\.failed(?:, record\\.refused)?(?:, record\\.usage\\.flushFailures)?|(?:record\\.refused, )?record\\.usage\\.flushFailures)",
+    "what": "The closing record of the stop repeats that the shards or the usage could not be written because the store was removed at the same time.",
+    "issue": null,
+    "max_per_start": 1,
+    "only_during": "store-stopped",
+    "overlapping": "node-stopped"
+  },
+  {
+    "pattern": "\\[websocket\\] close code: 1006 \\| cause: (?:client-lost|ingress-lost)",
+    "what": "A client connection ended without a close frame (client-lost), and the node that runs the object noticed the same end (ingress-lost); right only while the test cuts connections itself.",
+    "issue": null,
+    "only_during": "client-disconnect",
+    "grace_seconds": 10,
+    "max_repeats": null
+  },
+  {
+    "pattern": "\\[do-log\\] alarm-failed(?: reason: (?:CPU|MEMORY)_LIMIT_EXCEEDED)?",
+    "what": "The alarm handler of a tenant threw, or its code did not load. Six tries with growing delays belong to one alarm, so many lines about one object mean that the tries do not count up.",
+    "issue": null,
+    "max_per_object": 30
+  },
+  {
+    "pattern": "\\[do-log\\] alarm-extended-retry(?: reason: (?:CPU|MEMORY)_LIMIT_EXCEEDED)?",
+    "what": "The alarm handler of a tenant still fails after six tries; the node keeps the alarm and tries again after 2 to 17 minutes.",
+    "issue": 1061,
+    "max_per_object": 40,
+    "max_repeats": null
+  },
+  {
+    "pattern": "\\[refusal-count\\] code: DO_VERSION_DRAINING",
+    "what": "Counts the refusals of the next entry; this line names no object.",
+    "issue": null,
+    "max_repeats": 45
+  },
+  {
+    "pattern": "(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: DO_VERSION_DRAINING(?: \\| .*)?",
+    "what": "After a deployment the object still finishes requests of the previous version; the new request was refused before the object ran and may be repeated. The drain ends after 30 seconds, so a longer series is an error.",
+    "issue": null,
+    "max_per_object": 60,
+    "max_repeats": 45
+  },
+  {
     "pattern": "\\[process\\] (?:spawn|terminate) reason: rotation",
     "what": "A durable process was replaced by a new one and ended after its work; many replacements in a row mean that an object or the log channel keeps breaking.",
     "issue": 1001,
@@ -328,6 +423,18 @@
       "node-stopped",
       "disk-stalled"
     ]
+  },
+  {
+    "pattern": "\\[coworkerd-launcher\\] failed step: hostname \\| error: sethostname workerd \\| errnoText: Operation not permitted",
+    "what": "A container runtime without that permission: the launcher may not set a host name for the processes of the node.",
+    "issue": null,
+    "max_per_start": 1
+  },
+  {
+    "pattern": "\\[sandbox\\] warning warning: sandbox\\.mode is auto and the launcher cannot set up the workerd processes' environment here: workerd starts without it \\| reason: hostname: sethostname workerd: Operation not permitted",
+    "what": "A container runtime without that permission: the node starts its processes without the sandbox, so this run says nothing about the sandbox.",
+    "issue": null,
+    "max_per_start": 1
   },
   {
     "pattern": "per-isolate-bootstrap\\.c\\+\\+ warning: NOSENTRY per-isolate bootstrap compile cache failed its compatibility check; scripts will be compiled from source",
