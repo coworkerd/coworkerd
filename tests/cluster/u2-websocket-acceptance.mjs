@@ -34,6 +34,7 @@ function hash(value) {
 }
 
 const partnerOriginalMarker = 'unverified overlapping partner original';
+const storeCounterMetric = 'SeaweedFS_s3_request_total';
 
 function countPartnerOriginalLines(log) {
   return log.split('\n').filter(line => line.includes(partnerOriginalMarker)).length;
@@ -43,6 +44,26 @@ function workloadEvidence(ledgers) {
   return ledgers.map(item => ({ name: item.name, acknowledged: item.rows.length,
     databaseBytes: item.databaseBytes,
     acknowledgedPayloadBytes: item.rows.reduce((sum, row) => sum + Buffer.byteLength(row.content), 0) }));
+}
+
+function storeRequestCounter(metrics) {
+  let total = 0;
+  let series = 0;
+  for (const line of metrics.split('\n')) {
+    if (!line.startsWith(`${storeCounterMetric}{`)) continue;
+    const value = Number(line.slice(line.lastIndexOf('}') + 1).trim());
+    assert.ok(Number.isSafeInteger(value) && value >= 0, 'invalid S3 request counter');
+    total += value;
+    ++series;
+  }
+  return series && Number.isSafeInteger(total) ? total : null;
+}
+
+function storeRate(before, after) {
+  const intervalMs = after.monotonicMs - before.monotonicMs;
+  if (before.counter === null || after.counter === null || after.counter < before.counter || intervalMs < 1000) return null;
+  return { requests: after.counter - before.counter, intervalMs,
+    requestsPerSecond: (after.counter - before.counter) * 1000 / intervalMs };
 }
 
 function checkAcknowledgement(ledger, token, reply) {
@@ -163,7 +184,12 @@ if (values['self-check']) {
   assert.equal(rollingConditions([samples[0], { ...samples[1], shortfalls: [gap] }, samples[2]], 'node-1', candidates).shortfallsEmpty, false);
   assert.equal(countPartnerOriginalLines(`ordinary line\n${partnerOriginalMarker}\n${partnerOriginalMarker}`), 2);
   assert.equal(countPartnerOriginalLines('unverified partner layout\ntoo many outstanding partner finishes'), 0);
-  console.log('U2 acknowledgement/readback, publication, restart-state and log-count self-check: all 29 cases passed');
+  assert.equal(storeRequestCounter(`${storeCounterMetric}{type="Get",code="200"} 23\n${storeCounterMetric}{type="Put",code="200"} 12`), 35);
+  assert.equal(storeRequestCounter('# no request series'), null);
+  assert.deepEqual(storeRate({ monotonicMs: 1000, counter: 10 }, { monotonicMs: 3000, counter: 18 }),
+    { requests: 8, intervalMs: 2000, requestsPerSecond: 4 });
+  assert.equal(storeRate({ monotonicMs: 1000, counter: 10 }, { monotonicMs: 3000, counter: 3 }), null);
+  console.log('U2 acknowledgement/readback, publication, restart-state, log-count and store-counter self-check: all 33 cases passed');
   process.exit(0);
 }
 
@@ -260,6 +286,7 @@ class LocalCluster extends Cluster {
     this.faultWindows = [];
     this.activeFaults = new Map();
     this.runningSince = new Map();
+    this.runningNodes = new Set();
     this.partnerOriginalCounts = Object.fromEntries(this.nodes.map(node => [node, 0]));
     this.preserveEvidence = false;
     this.ledgers = [];
@@ -305,6 +332,7 @@ class LocalCluster extends Cluster {
     await this.pod(['run', '--pull=never', '-d', '--init', '--name', id,
       '--label', `com.docker.compose.project=${this.project}`, '--label', `com.docker.compose.service=${name}`,
       '--network', this.net, '--network-alias', name, ...args]);
+    if (this.nodes.includes(name)) this.runningNodes.add(name);
     return id;
   }
 
@@ -332,7 +360,15 @@ class LocalCluster extends Cluster {
     const once = ['run', '--pull=never', '--rm', '--network'];
     await this.pod([...once, 'none', ...auth, ...work, ...product, 'secrets']);
     const storageScript = '/usr/local/bin/coworkerd-storage';
-    await this.launch('storage', ['--user', '10001:10001', ...bind(resolve('docker/storage-entrypoint.sh'), storageScript),
+    const source = await readFile(resolve('docker/storage-entrypoint.sh'), 'utf8');
+    const observedStorage = join(this.directory, 'observed-storage-entrypoint.sh');
+    const needle = '-master.peers=none -s3 -s3.config=';
+    assert.ok(source.includes(needle), 'storage entrypoint metrics insertion point');
+    const observedSource = source.replace(needle, '-master.peers=none -metricsIp=127.0.0.1 -metricsPort=9327 -s3 -s3.config=');
+    await writeFile(observedStorage, observedSource, { mode: 0o644 });
+    await record('store-configuration', { scenario: this.scenario, image: storageImage,
+      sourceEntrypointSha256: hash(source), observedEntrypointSha256: hash(observedSource), metrics: 'loopback-only S3 counter' });
+    await this.launch('storage', ['--user', '10001:10001', ...bind(observedStorage, storageScript),
       '-v', `${data}:/data:nocopy`, ...mount('storage', '/config'), '--entrypoint', '/bin/sh', storageImage, storageScript]);
     const endpoint = ['-e', 'COWORKERD_STORAGE_ENDPOINT=http://storage:8333'];
     await this.pod([...once, this.net, ...endpoint, ...auth, ...work, ...product, 'init'], { timeout: 155000 });
@@ -380,6 +416,89 @@ class LocalCluster extends Cluster {
     assert.deepEqual(observed, Object.fromEntries(files.map(file => [file, expected.hashes[file]])), `${node} exact release files`);
   }
 
+  async sampleHeldShards(phase) {
+    const nodes = await Promise.all(this.nodes.map(async node => {
+      if (!this.runningNodes.has(node)) return { node, heldShards: null, reason: 'node stopped' };
+      try {
+        const heldShards = (await this.state(node, { timeout: 5000 })).durableShards.held.count;
+        assert.ok(Number.isSafeInteger(heldShards) && heldShards >= 0);
+        return { node, heldShards };
+      } catch (error) {
+        return { node, heldShards: null, reason: error.message };
+      }
+    }));
+    await record('store-held-shards', { scenario: this.scenario, phase, nodes });
+    return nodes;
+  }
+
+  async storeSample() {
+    let counter = null;
+    let error;
+    try {
+      const metrics = await this.pod(['exec', this.containerId('storage'), '/bin/sh', '-ec',
+        `wget -q -T 4 -O - http://127.0.0.1:9327/metrics | awk '/^${storeCounterMetric}\\{/ { print }'`], { timeout: 5000 });
+      counter = storeRequestCounter(metrics);
+      if (counter === null) error = 'no S3 request counter series';
+    } catch (failure) {
+      error = failure.message;
+    }
+    const sample = { at: new Date().toISOString(), monotonicMs: performance.now(), counter, error };
+    this.storeObservation.samples.push(sample);
+    await appendFile(join(root, `${this.scenario}-store-samples.jsonl`), JSON.stringify(sample) + '\n', { mode: 0o600 });
+    return sample;
+  }
+
+  async startStoreObservation() {
+    // Observe the store's own completed S3 request counter without issuing
+    // any synthetic S3 probes or changing its CPU allocation.
+    this.storeObservation = { samples: [], stopped: false, cpu: null, quiet: null };
+    try {
+      const config = JSON.parse(await this.pod(['inspect', this.containerId('storage')]))[0].HostConfig;
+      const processors = Number(await this.pod(['exec', this.containerId('storage'), 'nproc']));
+      this.storeObservation.cpu = { processors: Number.isSafeInteger(processors) && processors > 0 ? processors : null,
+        nanoCpus: config.NanoCpus ?? null, cpuQuota: config.CpuQuota ?? null, cpuPeriod: config.CpuPeriod ?? null,
+        cpusetCpus: config.CpusetCpus ?? null };
+    } catch (error) {
+      await record('store-cpu-unavailable', { scenario: this.scenario, message: error.message });
+    }
+    this.storeObservation.quietHeld = await this.sampleHeldShards('quiet-before-workload');
+    const first = await this.storeSample();
+    await delay(5000, undefined, { signal: controller.signal });
+    const last = await this.storeSample();
+    this.storeObservation.quiet = storeRate(first, last);
+    await record('store-quiet-baseline', { scenario: this.scenario, cpu: this.storeObservation.cpu,
+      rate: this.storeObservation.quiet, heldShards: this.storeObservation.quietHeld });
+    this.storeSampling = (async () => {
+      while (!this.storeObservation.stopped) {
+        await delay(2000);
+        if (!this.storeObservation.stopped) await this.storeSample();
+      }
+    })().catch(error => { this.storeObservation.samplingError = error.message; });
+  }
+
+  async finishStoreObservation() {
+    const observation = this.storeObservation;
+    if (!observation) {
+      await record('store-observation-unavailable', { scenario: this.scenario, reason: 'cell setup did not reach sampling' });
+      return;
+    }
+    observation.stopped = true;
+    await this.storeSampling;
+    await this.storeSample();
+    let peak = null;
+    let validIntervals = 0;
+    for (let i = 1; i < observation.samples.length; ++i) {
+      const rate = storeRate(observation.samples[i - 1], observation.samples[i]);
+      if (rate) ++validIntervals;
+      if (rate && (!peak || rate.requestsPerSecond > peak.requestsPerSecond)) peak = rate;
+    }
+    await record('store-observation', { scenario: this.scenario, metric: storeCounterMetric,
+      cpu: observation.cpu, quiet: observation.quiet, observedPeak: peak, sampleIntervalTargetMs: 2000,
+      samples: observation.samples.length, validIntervals, samplingError: observation.samplingError,
+      unavailableSamples: observation.samples.filter(sample => sample.counter === null).length,
+      quietHeld: observation.quietHeld, finalHeld: await this.sampleHeldShards('before-teardown') });
+  }
+
   async stopOwner(node) {
     const previous = this.lastRestart;
     const samples = await this.waitRestartReadiness(previous?.node ?? node, previous?.startedAt ?? performance.now(),
@@ -391,6 +510,7 @@ class LocalCluster extends Cluster {
     this.beginFault(node, 'graceful owner stop');
     const id = this.containerId(node);
     await this.pod(['stop', '--time', '55', id], { timeout: 70000 });
+    this.runningNodes.delete(node);
     this.runningSince.delete(node);
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', `${node} graceful exit`);
     const log = await this.nodeLogs(node, since);
@@ -425,6 +545,7 @@ class LocalCluster extends Cluster {
     this.beginFault(node, 'deliberate SIGKILL');
     const id = this.containerId(node);
     await this.pod(['kill', '--signal', 'KILL', id]);
+    this.runningNodes.delete(node);
     await eventually(`${node} is stopped`, async () => {
       const state = JSON.parse(await this.pod(['inspect', '--format', '{{json .State}}', id]));
       assert.equal(state.Running, false);
@@ -436,6 +557,7 @@ class LocalCluster extends Cluster {
   async startNode(node) {
     const startedAt = performance.now();
     await this.pod(['start', this.containerId(node)]);
+    this.runningNodes.add(node);
     await this.refreshUrl(node);
     await this.ready(node);
     await waitForDurableMembership(this);
@@ -763,6 +885,7 @@ async function killScenario(cluster, tenant, ledgers) {
   const item = ledger('owner-kill');
   ledgers.push(item);
   const [before] = await seed(cluster, tenant, [item], 8);
+  await cluster.sampleHeldShards('before-owner-kill');
   const id = await cluster.killed(before.nodeId);
   await record('owner-killed', { before, container: id });
   const survivor = cluster.nodes.find(node => node !== before.nodeId);
@@ -962,6 +1085,7 @@ for (const name of scenarios) {
     await cluster.verifyBinaries('apiserver', initial);
     const tenant = await cluster.tenant('u2');
     await cluster.deploy(tenant, 'ledger', worker, deployment);
+    await cluster.startStoreObservation();
     await runScenario[name](cluster, tenant, ledgers);
     await record('scenario-pass', { scenario: name, objects: ledgers.map(item => ({ name: item.name, acknowledged: item.rows.length })) });
   } catch (error) {
@@ -969,6 +1093,8 @@ for (const name of scenarios) {
     await record('scenario-fail', { scenario: name, message: error.message, acknowledged: ledgers.map(item => ({ name: item.name, count: item.rows.length })) });
     await cluster.diagnosticsFor(name, error).catch(diagnostic => console.error(diagnostic));
   } finally {
+    try { await cluster.finishStoreObservation(); }
+    catch (error) { await record('store-observation-unavailable', { scenario: name, message: error.message }); }
     for (const item of ledgers) cluster.disconnect(item, 'fixture teardown');
     try { await cluster.auditLogs(!failure); }
     catch (error) {
