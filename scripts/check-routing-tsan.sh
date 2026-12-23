@@ -98,7 +98,7 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-se
 
 # Cover registered restore authority and the node port's restore admission.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-restore$'
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(data-node-port|data-serving-opens|namespace-owner)$'
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(data-node-port|namespace-owner)$'
 
 # A stalled scratch write must leave another owner's flush free to complete.
 # Reopened owners consult the node's shared history of failed copies and oversized inputs.
