@@ -326,7 +326,7 @@ a writer that supports snapshots.
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
 | Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
+| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P. While the database has no snapshot, merged logs count toward the 128 as well | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
   On the early turn after open, snapshot priority applies through 32 MiB
@@ -383,6 +383,9 @@ a writer that supports snapshots.
   before P. It counts from its end position onward while selected, until
   a snapshot covers it. The count rule can publish an image of at most
   256 MiB even when the selected logs are smaller than the database at P.
+  It counts the selected small logs and, while the database has no
+  snapshot, the selected merged logs as well: 129 merged logs of one
+  upload each then make a snapshot due.
   Each owner counts a log toward at most one published snapshot in the
   history it selects for replay.
   If a former owner sent a multipart completion while it held its term,
@@ -396,14 +399,20 @@ a writer that supports snapshots.
   counts in full and the owner writes one snapshot. A selected log ending
   exactly at 3 would already count at 3. Merge thresholds still count
   each selected input at its full size even when replay uses only a suffix.
-- Five idle minutes can make a merge due. There is no guarantee that a cold
+- Five idle minutes make a merge of the selected small logs due, even of
+  one. Idleness merges small logs with each other only. Merged logs are
+  merged with each other only when replay selects at least 64 of them
+  (16 on the early turn after open) or at least 32 MiB of them. That
+  merge starts at the oldest log selected after the snapshot and takes
+  the small logs that follow as well. There is no guarantee that a cold
   read will need only one or two files ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
   Count the files used for replay under section 3. For example, after a
-  snapshot through 10, combine merged logs [11,12] and [13,14] into
-  [11,14], all in the same term.
-  Four files remain in the directory. The snapshot and the new merge
-  suffice for replay in this example. Both older merges stay until a snapshot
-  covers them and sections 5 and 10 permit deletion.
+  snapshot through 10 and a merged log [11,14], one commit and five idle
+  minutes turn the small log [15,15] into the merged log [15,15], all in
+  the same term. The owner neither reads nor rewrites [11,14].
+  Four files remain in the directory. The snapshot and the two merged
+  logs suffice for replay in this example. The small log stays until
+  sections 5 and 10 permit deletion.
 - Merging previously merged logs also produces a `log1-` file. Listings are paged.
 
 **Planning a large directory.** In 0.7.3 the planner applies a working limit of 262,144 records
