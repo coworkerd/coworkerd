@@ -8,6 +8,8 @@ import { createServer } from 'node:http';
 const objects = new Map();
 let reads, heads, child, lines, scenario, left;
 const seen = new Set();
+let stall, release;
+const passes = new Map();
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
@@ -38,9 +40,17 @@ const store = createServer(async (req, res) => {
   if (key.includes('/log0-') && req.method === 'HEAD') ++heads;
   if (req.headers.range) {
     if (key.includes('/log0-')) {
-      if (scenario === 'burst') assert.ok(!seen.has(key), key);
+      if (scenario.startsWith('reload-')) {
+        const id = parseInt(key.split('/').at(-2), 16);
+        if (id) passes.set(id, (passes.get(id) ?? 0) + 1);
+        if (id === stall) {
+          stall = undefined;
+          child.stdin.write('!');
+          await new Promise(resolve => { release = resolve; });
+        }
+      } else if (scenario === 'burst') assert.ok(!seen.has(key), key);
       seen.add(key);
-      if (++reads === 1 && !scenario.startsWith('late') && scenario !== 'retained-facet') {
+      if (++reads === 1 && !scenario.startsWith('reload-') && !scenario.startsWith('late') && scenario !== 'retained-facet') {
         child.stdin.write('!');
         left = (async () => {
           for (;;) {
@@ -68,7 +78,8 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (scenario of ['retained-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
+  for (scenario of ['reload-one', 'reload-siblings', 'reload-nested', 'reload-client',
+    'retained-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain']) {
@@ -85,6 +96,21 @@ try {
     lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     child.stdin.write([store.address().port, 'ox-lifetime', 'fixture', 'fixture', scenario, ''].join('\n'));
     const closed = once(child, 'close');
+    if (scenario.startsWith('reload-')) {
+      passes.clear();
+      for await (const line of lines) {
+        if (line.startsWith('stall ')) {
+          stall = Number(line.slice(6));
+          child.stdin.write('!');
+        } else if (line === 'release') {
+          release();
+        }
+      }
+      assert.deepEqual(await closed, [0, null]);
+      assert.deepEqual([...passes].sort(),
+        scenario === 'reload-one' || scenario === 'reload-client' ? [[1, 2]] : [[1, 2], [2, 2]]);
+      continue;
+    }
     if (late) {
       for await (const line of lines) {
         if (line !== 'successor-ready') continue;

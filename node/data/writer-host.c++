@@ -332,7 +332,7 @@ struct WriterHost::Writer final: OwnerIO {
     };
     return h;
   }
-  kj::Promise<void> selectFacet(uint32_t slot, std::string name, FacetRef prior = {}) {
+  kj::Promise<bool> selectFacet(uint32_t slot, std::string name, FacetRef prior = {}) {
     auto& owner = root();
     KJ_REQUIRE(!owner.selecting && accepting() && owner.tree, "busy or expired facet selection");
     auto& pending = owner.home->pendingFacets;
@@ -366,8 +366,9 @@ struct WriterHost::Writer final: OwnerIO {
       auto process = owner.child.lock();
       KJ_REQUIRE(bool(process) && !process->ending && !process->draining);
       auto channel = process->connection;
-      co_await channel->reloadTree(owner.opening->route());
+      co_return co_await channel->reloadTree(owner.opening->route());
     }
+    co_return false;
   }
   kj::Promise<void> removeFacet(std::string name) {
     KJ_REQUIRE(accepting() && root().tree && co_await latest(opening->term()));
@@ -828,6 +829,11 @@ kj::Promise<void> WriterHost::install(Opening input) {
     writer.holds->dispatched = true;
   } else {
     co_await log.prepareWriterImage(input);
+    for (auto& handle: target.restore) {
+      KJ_REQUIRE(!route.facet && handle->database.object == input->db().object &&
+          handle->term == input->term() &&
+          writer.home->pendingFacets.emplace(handle->database.number, handle).second);
+    }
   }
   KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
   auto& object = input->db().object;
@@ -988,12 +994,12 @@ kj::Promise<void> WriterHost::rotate(const std::string& channel) {
 
 // Keep the parent (and through it the whole path to the root) alive
 // independently of the SELECT reader. A reaped process cannot rebind it.
-kj::Promise<void> WriterHost::bindFacet(Opening expected, uint32_t slot, std::string name) {
+kj::Promise<bool> WriterHost::bindFacet(Opening expected, uint32_t slot, std::string name) {
   auto parent = streams.at(databasePrefix(expected->db()));
   auto child = parent->child.lock();
   KJ_REQUIRE(parent->opening == expected && child && !child->ending && !child->draining &&
       !child->connection->failed(), "lost facet parent");
-  co_await parent->selectFacet(slot, std::move(name));
+  co_return co_await parent->selectFacet(slot, std::move(name));
 }
 
 // CONTROL must have served the new root before it can verify a child.
@@ -1753,7 +1759,7 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         // Register before the first owner check. The retained branch
         // includes the LOG tree update, not just the bucket replay.
         auto bind = kj::evalLater([&port, input, slot, name = std::move(name)]() mutable {
-          return port.end.ask<void>(port.shared.toLog, [](LogSide& side, data::WriterHost::Opening parent,
+          return port.end.ask<bool>(port.shared.toLog, [](LogSide& side, data::WriterHost::Opening parent,
               uint32_t slot, std::string name) {
             return side.writerHost().bindFacet(std::move(parent), slot, std::move(name));
           }, std::move(input), slot, std::move(name));
