@@ -215,7 +215,14 @@ std::vector<const ListedOwnerFile*> missingInputs(
           (input->first.end == best->first.end && input->second.size < best->second.size)) best = input;
     }
     auto input = small && small->first.end > through ? small : large;
-    if (!input || input->first.end <= through) return needed;
+    if (!input || input->first.end <= through) {
+      // A higher snapshot can settle a missing range, but not a
+      // disagreement. Compare every eligible original beyond the hole.
+      if (plan.snapshot && plan.snapshot->term > startup.evidence.term) {
+        needed.insert(needed.end(), next, candidates.end());
+      }
+      return needed;
+    }
     needed.push_back(input);
     through = input->first.end;
   }
@@ -224,6 +231,7 @@ std::vector<const ListedOwnerFile*> missingInputs(
 }  // namespace
 
 void RetainedListing::add(const Database& db, const ObjectListingPage& page, bool first) {
+  complete = false;
   if (first) {
     count = 0;
     for (auto& [term, stream]: streams) {
@@ -256,6 +264,7 @@ void RetainedListing::add(const Database& db, const ObjectListingPage& page, boo
       if (lowest && (!line || lowest->end < line->end)) line = lowest;
       lowest = line;
     }
+    complete = true;
   }
 }
 
@@ -285,6 +294,7 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
     originals.push_back(replay[i]);
   }
   if (listing) {
+    KJ_REQUIRE(listing->complete, "incomplete retained listing");
     auto& files = listing->streams.at(saved.term).files;
     for (auto input: missingInputs(files, originals, plan, startup, through)) {
       auto& [file, item] = *input;
@@ -310,9 +320,10 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   });
   auto verified = through;
   for (auto& [file, image]: originals) {
-    KJ_REQUIRE(file.start && file.start - 1 <= verified && file.end <= saved.exposed &&
+    KJ_REQUIRE(file.start && file.end <= saved.exposed &&
         image == startup.images.at(file.end - saved.published - 1), "different earlier owner image");
-    verified = file.end;
+    // Originals beyond a hole can veto settlement, never advance publication.
+    if (file.start - 1 <= verified) verified = file.end;
   }
   std::optional<SelectedOwnerCut> excluded;
   if (verified < last) {
@@ -350,7 +361,7 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   // directory sync. Repeat exactly its trim before advancing.
   if (startup.pendingTrim) co_await trim(*startup.pendingTrim);
   for (auto& [file, image]: originals) {
-    if (file.term == saved.term && file.end > through) {
+    if (file.term == saved.term && file.end > through && file.end <= verified) {
       OwnerCoverage proof{{db, file}, through};
       co_await trim(proof);
     }

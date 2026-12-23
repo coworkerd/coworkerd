@@ -24,6 +24,7 @@ struct RetainedListing {
   };
   std::map<Term, Stream> streams;
   size_t count = 0;
+  bool complete = false;
   void add(const Database&, const ObjectListingPage&, bool first);
   std::function<kj::Promise<std::optional<ltx::Metadata>>(FileKey, ListedObject)> read;
 };
