@@ -211,7 +211,8 @@ requests a confirmed conditional clear.
 Check `durableLog.alarms.extendedRetry` in node state for the number of alarms past six failed retries.
 Each further failure logs `alarm-extended-retry` with the full object ID, attempt count (`tries`), next delay
 (`afterMs`) and any reason. Deploy a repaired handler or call `ctx.storage.deleteAlarm()` from a request to
-the object to stop repeated failures.
+the object to stop repeated failures. After a repair the next retry may still be about 17 minutes away.
+To run sooner, call `ctx.storage.setAlarm()` from a request with a new, earlier time.
 
 Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
 
