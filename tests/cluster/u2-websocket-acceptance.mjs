@@ -133,7 +133,21 @@ class LocalCluster extends Cluster {
       const pull = args.indexOf('pull');
       if (pull !== -1 && args.includes('--policy')) return { stdout: '', stderr: '' };
       const up = args.indexOf('up');
-      if (up !== -1 && !args.includes('--pull')) args = [...args.slice(0, up + 1), '--pull', 'missing', ...args.slice(up + 1)];
+      if (up !== -1) {
+        if (!this.backendPrepared) {
+          // The shipped backend is internal. Its Docker-specific gateway mode is
+          // not a Podman bridge option. Pre-create the same project network with
+          // Podman's internal-network semantics and verify that property.
+          const backend = `${this.project}_backend`;
+          await super.commandWithOutput('podman', ['network', 'create', '--internal',
+            '--label', `io.podman.compose.project=${this.project}`,
+            '--label', `com.docker.compose.project=${this.project}`, backend], options);
+          const result = await super.commandWithOutput('podman', ['network', 'inspect', '--format', '{{.Internal}}', backend], options);
+          assert.equal(result.stdout, 'true', 'Podman backend must be internal');
+          this.backendPrepared = true;
+        }
+        if (!args.includes('--pull')) args = [...args.slice(0, up + 1), '--pull', 'missing', ...args.slice(up + 1)];
+      }
     } else {
       args = args.map(arg => arg === 'node:22-trixie' ? 'docker.io/library/node:22-trixie' : arg.replace('volume-subpath=', 'subpath='));
     }
