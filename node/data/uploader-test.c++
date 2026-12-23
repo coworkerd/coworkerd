@@ -446,9 +446,10 @@ struct Source final: UploadSource {
   kj::Promise<void>* pin = nullptr;
   kj::Promise<void>* replay = nullptr;
   unsigned mergeAttempts = 0;
-  kj::Promise<void> prepareMerge(uint64_t, std::span<const File>) override {
+  kj::Promise<bool> prepareMerge(uint64_t, std::span<const File>) override {
     ++mergeAttempts;
     if (replay) co_await *std::exchange(replay, nullptr);
+    co_return true;
   }
   std::optional<uint64_t> pinned;
   kj::Promise<Snapshot> prepareSnapshot(const Database& database, uint64_t minimum) override {
@@ -2456,6 +2457,38 @@ void putImageFile(Fixture& f, File file) {
   });
 }
 
+void crossingPages(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  Fixture f(p);
+  f.source.cleanup.recordOnly = true;
+  auto& h = f.source.history;
+  h.add(term, 1, 'a', 1);
+  h.add(term, 1, 'b', 1);
+  h.add(term, 2, 'c', 2);
+  h.add(term, 1, 'd', 2);
+  // Only the crossing log supplies page 2. The last input rewrites page 1.
+  const File crossing{File::SMALL_LOG, 2, 3, term};
+  const File last{File::SMALL_LOG, 4, 4, term};
+  const File combined{File::MERGED_LOG, 3, 4, term};
+  putImageFile(f, snapshot);
+  putImageFile(f, crossing);
+  f.source.uploadedThrough = 3;
+  const std::array listing{f.store.metadata(name(snapshot)), f.store.metadata(name(crossing))};
+  f.uploader.firstOpen(listing, f.read());
+  f.uploader.upload({db, last}, {}).wait(wait);
+  auto tick = [&] { f.uploader.tick(4096, 4, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait); };
+  auto& input = f.codec.files.images.at(f.store.objects.at(name(crossing)));
+  ++input.post;
+  rejects(tick);
+  --input.post;
+  KJ_REQUIRE(!f.store.begins);
+  tick();
+  auto plan = f.read();
+  KJ_REQUIRE(plan.snapshot == snapshot && plan.logs == std::vector{combined} &&
+      f.image(combined).header.preChecksum == checksum(h.states[2]) && f.image(combined).pages == h.states[4]);
+}
+
 void deferredPartnerCount(kj::WaitScope& wait) {
   constexpr unsigned width = 32768;
   Fixture fixture;
@@ -2609,8 +2642,10 @@ void latestStart(kj::WaitScope& wait, File::Kind earlierKind) {
       if (scenario == BELOW) {
         KJ_REQUIRE(!store.begins && !store.reads && store.objects.size() == listing.size());
       } else {
-        const File combined{File::MERGED_LOG, 3, 5, term};
+        // Read all of [3,4], but publish only from the end of the snapshot.
+        const File combined{File::MERGED_LOG, 4, 5, term};
         KJ_REQUIRE(store.begins == 1 && store.readFiles == inputs && store.objects.contains(name(combined)));
+        KJ_REQUIRE(f.image(combined).header.preChecksum == checksum(f.source.history.states[3]));
         KJ_REQUIRE(f.read().logs == std::vector<File>{combined});
       }
     }
@@ -3998,6 +4033,7 @@ int main() {
     sweepGaps(io.waitScope, moved, false);
   }
 #ifdef UPLOADER_REPLAY_TEST
+  crossingPages(io.waitScope);
   deferredPartnerCount(io.waitScope);
   openingSingleton(io.waitScope);
   delayedSnapshot(io.waitScope);

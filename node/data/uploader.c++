@@ -741,7 +741,12 @@ struct Uploader::State {
     const char* action;
     const char* reason;
   } last = {"open", "inherited"};
+  // A verified replay can select a different chain at the same tip.
+  // Only suppress the rejected target while its selection is unchanged.
+  std::optional<File> rejectedMerge;
   void install(ReadPlan selected) {
+    if (rejectedMerge && (selected.snapshot != plan.snapshot || selected.logs != plan.logs))
+      rejectedMerge.reset();
     plan = std::move(selected);
     // Only the selected suffix after the last merge is part of the
     // backlog. Keep node state reads constant time per open database.
@@ -1914,13 +1919,23 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
       last.reason = "stopped";
       co_return Compaction::DEFERRED;
     }
+    if (mode == SnapshotEnd::AT_LEAST && rejectedMerge == file.file &&
+        !source.canCompactWithoutReplay(file.file, inputs)) {
+      last.reason = "changed-merge-inputs";
+      co_return Compaction::DEFERRED;
+    }
     try {
-      co_await source.prepareMerge(file.file.start - 1, inputs);
+      bool prepared = co_await source.prepareMerge(file.file.start - 1, inputs);
       // A cancelled replay did not install the predecessor of this prefix.
       if (mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
         last.reason = "stopped";
         co_return Compaction::DEFERRED;
       }
+      if (!prepared && mode == SnapshotEnd::AT_LEAST) {
+        rejectedMerge = file.file;
+        openingSweep = true;  // Refresh the selection before trying again.
+      }
+      KJ_REQUIRE(prepared, "changed merge inputs");
       retryMergeAt = 0;
     } catch (...) {
       retryMergeAt = source.monotonicMs() + 2 * policy.intervalMs;

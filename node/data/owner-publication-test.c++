@@ -2614,6 +2614,14 @@ void clearThenWrite(kj::WaitScope& wait, bool live) {
   }
 }
 
+std::string partnerBatch(uint64_t checksum) {
+  std::string body;
+  ltx::write({3, 0, 512, 1, 1, 2, 0, 1002}, checksum,
+      [](const ltx::Page& emit) { emit(1, Stream::payload(2).frames.substr(24)); },
+      [&](std::string_view bytes) { body.append(bytes); });
+  return body;
+}
+
 // A reused tip is enough to append, but a late partner can change the
 // selected ends between the opening sweep and the first merge replay.
 void changedMergeInputs(kj::WaitScope& wait) {
@@ -2625,10 +2633,7 @@ void changedMergeInputs(kj::WaitScope& wait) {
   LiveStore store(answers);
   store.files = objects.initial;
   const FileKey partner{db, {File::SMALL_LOG, 1, 2, term}};
-  auto& body = objects.initial[key(partner)];
-  ltx::write({3, 0, 512, 1, 1, 2, 0, 1002}, chain[2],
-      [](const ltx::Page& emit) { emit(1, Stream::payload(2).frames.substr(24)); },
-      [&](std::string_view bytes) { body.append(bytes); });
+  objects.initial[key(partner)] = partnerBatch(chain[2]);
   auto changed = coldHistory(objects.initial, 3);
   KJ_REQUIRE(!changed.fileEnds().contains(1) && changed.plan().logs.front() == partner.file);
   ShardOpenings holder(shard, 4, term);
@@ -2654,7 +2659,8 @@ void changedMergeInputs(kj::WaitScope& wait) {
     disk.nowMs += 3 * policy.intervalMs;
     writer.tick(512, 3, 0, Uploader::Trigger::INTERVAL).wait(wait);
   };
-  reject(tick);
+  auto failure = kj::runCatchingExceptions(tick);
+  KJ_REQUIRE(KJ_REQUIRE_NONNULL(failure).getDescription().contains("changed merge inputs"));
   KJ_REQUIRE(replays == 1 && !store.parts && store.refetched.empty());
   for (unsigned i = 0; i < 3; ++i) {
     writer.sweep().wait(wait);
@@ -2662,7 +2668,7 @@ void changedMergeInputs(kj::WaitScope& wait) {
   }
   KJ_REQUIRE(replays == 1 && !store.parts && store.refetched.empty());
   // Same target and same tip. Only the selected inputs changed.
-  store.files.emplace(key(partner), body);
+  store.files.emplace(key(partner), objects.initial.at(key(partner)));
   writer.sweep().wait(wait);
   tick();
   auto after = coldHistory(store.files, 3);
@@ -2688,7 +2694,7 @@ void crossingMerge(kj::WaitScope& wait, Crossing mode) {
   };
   auto policy = livePolicy;
   policy.mergeCount = 3;
-  bool snapshot = mode != Crossing::PARTNER;
+  const bool snapshot = mode != Crossing::PARTNER;
   auto listing = [&] {
     std::vector<ListedObject> result;
     for (auto& [path, bytes]: store.files) result.push_back({path, 1000, "\"v\"", bytes.size(), 2000});
@@ -2734,10 +2740,7 @@ void crossingMerge(kj::WaitScope& wait, Crossing mode) {
   } else {
     cross();
     // A partner's first upload arrives after the owner's [2,3].
-    auto& body = store.files[key(FileKey{db, {File::SMALL_LOG, 1, 2, term}})];
-    ltx::codec().write({3, 0, 512, 1, 1, 2, 0, 1002}, s.disk.points.at(2).checksum,
-        [](const ltx::Page& emit) { emit(1, Stream::payload(2).frames.substr(24)); },
-        [&](std::string_view bytes) { body.append(bytes); });
+    store.files[key(FileKey{db, {File::SMALL_LOG, 1, 2, term}})] = partnerBatch(s.disk.points.at(2).checksum);
   }
   for (unsigned n: {4, 5}) {
     append(n);
@@ -2765,7 +2768,7 @@ void crossingMerge(kj::WaitScope& wait, Crossing mode) {
     grant.number = epoch;
     grant.owner = {"successor", 4};
     RecoveredDatabase tip{5, history.checksum(), 512, 1};
-    OwnerLog owner(db, grant, tip, {512, {ltx::pageChecksum(1, Stream::payload(5).frames.substr(24))}},
+    OwnerLog owner(db, grant, tip, {512, {ltx::pageChecksum(1, disk.recoveredPage)}},
         defaultPendingLimits(1000), disk, ltx::checksums(), *s.budget);
     auto next = disk.hooks();
     next.point = {};
@@ -2786,20 +2789,23 @@ void crossingMerge(kj::WaitScope& wait, Crossing mode) {
     } else {
       kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
       OwnerMaintenance task(successor, opened, policy);
-      task.start(timer, [](kj::Exception&& e) { kj::throwRecoverableException(kj::mv(e)); });
+      std::string error;
+      task.start(timer, [&](kj::Exception&& e) { error = e.getDescription().cStr(); });
       disk.nowMs += 1000;
       timer.advanceTo(timer.now() + kj::SECONDS);
       wait.poll();
       task.exclusive([] { return kj::READY_NOW; }).wait(wait);
       task.stop();
       task.join().wait(wait);
+      KJ_REQUIRE(error.empty(), error.c_str());
     }
     owner.stopConfirming();
   }
   const File merged{File::MERGED_LOG, 3, 5, epoch};
   KJ_REQUIRE(!replays && store.files.contains(key(FileKey{db, merged})), replays);
   const auto after = coldHistory(store.files, 5, snapshot);
-  KJ_REQUIRE(after.checksum() == before.checksum() && after.plan().logs.back() == merged);
+  KJ_REQUIRE(after.checksum() == before.checksum() && after.plan().logs.size() == (snapshot ? 1u : 2u) &&
+      after.plan().logs.back() == merged);
 }
 
 void deferMovingGap(kj::WaitScope& wait) {
