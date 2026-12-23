@@ -136,7 +136,7 @@ public:
   bool holdsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();
   void reportPartnerSettlement(const data::PartnerPosition&, uint64_t first, const char* proof,
-      bool conflict);
+      bool conflict, const std::string& directory = {});
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   kj::Promise<data::DepartureInventory> departureInventory(data::SessionStart);

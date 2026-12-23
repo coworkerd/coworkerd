@@ -1378,13 +1378,27 @@ roster even after removing the frames. Neither decision advances line 4
 or 5. A confirmed namespace discard resets the head to lines 3–8.
 
 For a superseded suffix, sync the term fence and any publication progress
-before installing the settlement file. Its name binds the stream and last
+before linking each remaining record into
+`partner-superseded/<UTC YYYY-MM-DD>/` under its existing name. Only a higher
+cut or snapshot calls for these links. An identical published original
+needs none. Sync the day, its parent and the stack directory before installing
+the settlement file. If linking or syncing fails, leave the live records and
+fence in place. A retry accepts an existing name only for the same inode.
+
+The settlement file name binds the stream and last
 retained position. Sync the file and directory before removing any remaining
 records. Sync their removal before retiring the head. On restart require the
 fence and, if the head remains, its exact durable position. Reject records
 beyond that position or records without the head. Resume interrupted removals
 and keep the settlement and fence. This supplies neither an upload or notice
 advance nor a finish vote for the shard term.
+
+The links are outside the live disk budget and still occupy physical space.
+Recovery never reads them as evidence. At startup remove only day directories
+older than seven UTC days. A cleanup failure produces one warning and startup
+continues. The `partner-settled` event names the directory for a cut or snapshot.
+The node's `partnerSettlements` counts successful ranges by proof and conflicts
+separately since process start.
 
 A partner installs the initial head before the first record. Sync the
 record, install it without replacement and sync the directory before

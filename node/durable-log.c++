@@ -231,7 +231,7 @@ public:
           kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
       root->sync();
       auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
-      partners = std::make_unique<data::PartnerWorker>(kj::mv(directory), partnerView);
+      partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView);
       return inventory;
     });
   }
@@ -592,6 +592,15 @@ kj::Promise<void> DurableLog::start() {
         ",\"reason\":" + quote(error.getDescription().cStr()));
   }
   co_await sampleDiskUsage();
+  try {
+    co_await logWorker->submit([stack = settings.stackDirectory] {
+      data::SettlementLinks::expire(stack, data::PartnerFiles::SUPERSEDED);
+      return true;
+    });
+  } catch (...) {
+    log("partner-archive-cleanup-failed", "\"level\":\"warning\",\"directory\":" +
+        quote(data::PartnerFiles::SUPERSEDED));
+  }
   startupPeakRssBytes = peakResidentBytes();
   startupReady = true;
   log("started", "\"trusted\":" + std::string(diskTrusted ? "true" : "false") + ",\"reason\":" + quote(startupNote) +
@@ -1117,7 +1126,7 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, uint6
 }
 
 void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint64_t first,
-    const char* proof, bool conflict) {
+    const char* proof, bool conflict, const std::string& directory) {
   if (conflict) ++partnerSettlements.conflicts;
   else if (std::string_view(proof) == "original") ++partnerSettlements.original;
   else if (std::string_view(proof) == "cut") ++partnerSettlements.cut;
@@ -1126,7 +1135,8 @@ void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint6
       "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
       ",\"database\":" + json::quote(databasePrefix(end.database)) +
       ",\"first\":" + std::to_string(first) + ",\"last\":" + std::to_string(end.through) +
-      ",\"proof\":" + json::quote(proof));
+      ",\"proof\":" + json::quote(proof) +
+      (directory.empty() ? "" : ",\"directory\":" + json::quote(directory)));
 }
 
 std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
