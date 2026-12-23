@@ -32,6 +32,7 @@ export class NodeLogs {
     // Keep the two streams in arrival order, out of the public report.
     assert.equal(saveOutput('podman', ['logs', '--timestamps', id], file, true), 0, 'capture ' + node);
     this.files.push(node + '=' + file);
+    return file;
   }
 
   stopped(node, from, to) {
@@ -57,4 +58,21 @@ export class NodeLogs {
     }
     return { files: this.files.length, kinds: report.kinds.length, newKinds: report.kinds.filter(k => k.new).length };
   }
+}
+
+// The exit summary also contains a copy. Count only the direct drain event.
+export function shardRelease(log, node) {
+  const rows = [];
+  for (const line of log.split('\n')) {
+    const match = /^\S+ \[server-drain\] (.*)$/.exec(line);
+    if (!match || !match[1].includes('"shards-released"')) continue;
+    const event = JSON.parse(match[1]);
+    if (event.event !== 'shards-released') continue;
+    assert.equal(event.nodeId, node);
+    const { written, failed } = event.durableObjects?.release ?? {};
+    assert.ok([written, failed].every(n => Number.isSafeInteger(n) && n >= 0), node + ' invalid release counts');
+    rows.push({ written, failed });
+  }
+  assert.equal(rows.length, 1, node + ' expected one shards-released event');
+  return rows[0];
 }

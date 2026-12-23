@@ -4,7 +4,7 @@ This is a local, disposable three-node exercise for #1051. It has no deployment 
 Use Node 22, the repository CLI dependencies and a running Podman machine with native Linux
 images already present. Run from the repository root.
 
-    node --test tests/cluster/u1-alarms/check.test.mjs
+    node --test tests/cluster/u1-alarms/*.test.mjs
     node tests/cluster/u1-alarms/podman.mjs --old "$OLD" --candidate "$NEW" --image "$BASE" --smoke
 
 Remove `--smoke` for the full run. Save stdout for the phase times, binary hashes, observed
@@ -39,6 +39,35 @@ the apparatus using two initial small logs per object. It cannot satisfy the lon
   time on every root, allowing an extra three minutes for late takeover before reporting
   missing evidence. It never probes an object to make it wake up. The final SQL rows
   prove actual execution and measure lateness. The observation budget is a test limit.
+
+## Waiting between stops
+
+For each of the nine replacements, use the management endpoints to check all three
+nodes after startup and again immediately before the next drain. A single pass must
+show active leases, all current durable member epochs and empty
+`durableLog.data.shortfalls` arrays on every node. A partial count such as 1 of 2
+still blocks the next stop. A missing field or failed response fails the test.
+
+Before each stop the two nodes that will stay up also need at least 60 seconds of
+continuous uptime. The observer starts its monotonic clock on first seeing the active
+members. A different process start time, instance or epoch restarts that node's clock.
+An incomplete membership view resets all three. The first stop also waits a full minute.
+Allow roughly nine extra minutes for the full run. The Worker receives no extra requests.
+
+For each round retain both `partners-ready` records and the `shards-released` event:
+
+* `before-stop` includes the node's `durableShards.held.count` as `held`, the per-node
+  `upMs` and the additional `uptimeWaitMs` before the stop. `after-start` records the
+  returned node's held count. Both include all nodes' held and partner counts.
+* `shortfallWaitMs` measures the extra time to empty arrays from observed membership
+  after startup, or after the uptime check before a stop. Zero means the same pass.
+  Passes run 500 ms apart plus request time, with three minutes per check. An earlier
+  pass cannot stand in for a new one, even across a quiet observation window.
+* `written` and `failed` come from the stopped node's direct `shards-released` log line.
+  Do not infer the held count from these counters. Keep teardown separate from rolls.
+
+Report unexpected fields and timeouts with the round and node. Earlier runs without
+these checks establish no wait times or pre-stop held counts.
 
 ## Node logs
 

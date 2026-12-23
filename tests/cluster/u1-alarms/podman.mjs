@@ -5,7 +5,7 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:f
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Cluster, eventually, waitForDurableMembership } from '../cluster.mjs';
-import { NodeLogs } from './log-audit.mjs';
+import { NodeLogs, shardRelease } from './log-audit.mjs';
 import { policies, runU1 } from './load.mjs';
 
 const { values: { old, candidate, image, smoke, 'log-kinds': logKinds } } = parseArgs({ options: {
@@ -157,24 +157,27 @@ class Local extends Cluster {
     return logs.flatMap(log => [log.stdout, log.stderr]);
   }
 
-  async replace(node, policy) {
+  async replace(node, policy, previous, round) {
     const id = this.prefix + node;
     assert.ok(this.nodes.includes(node) && this.containers.has(id) && this.volumes.includes(id));
     assert.ok(policies[policy]);
-    const previous = (await this.state(node)).membership.instance;
+    assert.ok(previous);
     const from = Date.now();
     emit('drain', { node, policy, previous });
     await this.pod(['stop', '--time', '55', id]);
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', 'drain exit');
-    this.logs.capture(node, id);
+    const file = this.logs.capture(node, id);
+    const release = shardRelease(await readFile(file, 'utf8'), node);
+    emit('shards-released', { round, node, policy, ...release });
     await this.pod(['rm', id]);
     this.containers.delete(id);
     await this.launch(node, [...this.nodeArgs.get(node), '-e', 'COWORKERD_UPLOAD_POLICY_FOR_TEST=' + policies[policy],
       ...this.product(this.target), 'node']);
     await this.refreshUrl(node);
     await this.ready(node);
-    assert.notEqual(await this.verify(node, this.target), previous);
+    const instance = await this.verify(node, this.target);
     this.logs.stopped(node, from, Date.now());
+    return instance;
   }
 
   async finishLogs() {

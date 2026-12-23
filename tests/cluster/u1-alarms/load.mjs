@@ -7,6 +7,7 @@ import { shardOwnerOrder } from '../cases.mjs';
 import { json, request, waitForDurableMembership } from '../cluster.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
 import { check, latestSchedules } from './check.mjs';
+import { rollNode } from './roll.mjs';
 
 export const policies = {
   merge: '1000,8,33554432,1073741824,300000,86400000',
@@ -129,11 +130,9 @@ export async function runU1(cluster, { replace, readNodeLogs, emit, smoke = fals
     windows.push(window);
     emit('quiet', window);
   }
-  async function roll(node, policy) {
-    await replace(node, policy);
-    await waitForDurableMembership(cluster);
-    emit('ready', { node, policy });
-  }
+  const uptime = new Map();
+  let round = 0;
+  const roll = (node, policy) => rollNode(cluster, { round: ++round, node, policy }, replace, emit, { uptime });
 
   await observe('0.7.2');
   const before = await list();
