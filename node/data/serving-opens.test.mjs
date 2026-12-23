@@ -78,7 +78,7 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  for (scenario of ['reload-one', 'reload-siblings', 'reload-nested', 'reload-client',
+  for (scenario of ['reload-one', 'reload-siblings', 'reload-nested', 'reload-client', 'reload-reset',
     'retained-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
@@ -108,7 +108,7 @@ try {
       }
       assert.deepEqual(await closed, [0, null]);
       assert.deepEqual([...passes].sort(),
-        scenario === 'reload-one' || scenario === 'reload-client' ? [[1, 2]] : [[1, 2], [2, 2]]);
+        scenario === 'reload-siblings' || scenario === 'reload-nested' ? [[1, 2], [2, 2]] : [[1, 2]]);
       continue;
     }
     if (late) {

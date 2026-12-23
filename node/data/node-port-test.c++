@@ -1280,6 +1280,7 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
     std::string_view scenario, const std::string& log, const std::function<void()>& signal) {
   bool nested = scenario == "reload-nested";
   bool client = scenario == "reload-client";
+  bool reset = scenario == "reload-reset";
   uint32_t count = nested || scenario == "reload-siblings" ? 2 : 1;
   auto& wait = writer.io.waitScope;
   auto& root = writer.root;
@@ -1329,17 +1330,30 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
         signal();
         if (whileStalled) whileStalled();
         read(little(6, 1) + id(0));
+      }
+      auto reply = read(little(9, 1) + request + little(refuse, 1), op == 1 && !refuse ? 176 : 0);
+      if (refuse) {
+        if (reset) {
+          // A caught refusal can be followed by a growth proposal and
+          // an actor reset before CLOSE. The proposal was never granted.
+          auto write = little(++serial, 8) + id(0) + little(5, 1);
+          send(little(12, 1) + write + id(0) + little(1, 8) + little(4096, 4) + little(0, 4) +
+              little(1, 4) + little(1, 4) + little(1, 4) + little(0, 1));
+          read(little(9, 1) + write + little(3, 1));
+          send(little(11, 1) + id(0) + text(host) + text("DO_OBJECT_TOO_LARGE"));
+        }
         for (uint32_t i = n; i--;) send(little(7, 1) + id(i) + key(i) + std::string(16, 0));
       }
-      return read(little(9, 1) + request + little(refuse, 1), op == 1 && !refuse ? 176 : 0);
+      return reply;
     };
     auto select = [&](uint32_t n, bool refuse = false) {
       return action(n, 1, text(host) + text(ref.uniqueKey) + storage(n), refuse);
     };
     auto attach = [&](uint32_t n) {
       auto selected = select(n);
-      KJ_REQUIRE(selected.substr(140, 8) == little(n ? 1 : pass + client, 8), "lost confirmed prefix");
-      if (n || pass || client) action(n, 2, little(1, 4) + std::string(4096, n || !pass ? 'p' : 0));
+      auto through = n ? 1 : reset ? 0 : pass + client;
+      KJ_REQUIRE(selected.substr(140, 8) == little(through, 8), "lost confirmed prefix");
+      if (through) action(n, 2, little(1, 4) + std::string(4096, n || !pass ? 'p' : 0));
       action(n, 3, {});
       send(little(3, 1) + id(n) + key(n) + text(host) + storage(n) + std::string(44, 0));
       read(little(7, 1) + id(n) + little(0, 1));
@@ -1364,9 +1378,8 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
       read(little(1, 1) + little(1, 8) + little(0, 1));
     };
     std::optional<DurableLogPort::ObjectReservation> other;
-    if (!client) {
-      commit();
-    } else if (!pass) {
+    if (!client && !reset) commit();
+    if (client && !pass) {
       // Only the other request writes, during the blocked serving GET.
       other.emplace(writer.reserve(1, 7));
       other->hold.sent();

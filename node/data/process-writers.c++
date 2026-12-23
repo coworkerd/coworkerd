@@ -1003,7 +1003,7 @@ kj::Promise<bool> ProcessWriters::reloadTree(WriterRoute route) {
     auto it = routes.find(binding.first);
     KJ_REQUIRE(ready() && running && !running->ended && !running->broken && !running->draining &&
         it != routes.end() && it->second->image.writerBound == binding.second &&
-        !it->second->retirement && it->second->image.writerCurrent(), "expired home reload");
+        it->second->image.writerCurrent(), "expired home reload");
     return *it->second;
   };
   auto key = route.objectName + "/0";
@@ -1028,7 +1028,10 @@ kj::Promise<bool> ProcessWriters::reloadTree(WriterRoute route) {
   // a different sibling or a late confirmation can require a new ledger.
   for (auto& binding: closed) {
     auto& member = current(binding);
-    if (member.history.current().through != member.image.image->history.plan().through) co_return true;
+    // An actor reset can retire a binding after a refused write. It
+    // must drain with its old ledger even if no commit advanced it.
+    if (member.retirement || member.history.current().through != member.image.image->history.plan().through)
+      co_return true;
   }
   for (auto i = closed.rbegin(); i != closed.rend(); ++i) {
     current(*i);
