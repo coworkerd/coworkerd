@@ -62,6 +62,12 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext&, DurableLogPort&, const Objec
     const state::Bucket&, const std::string&, uint64_t);
 }
 struct DurableLogChannelTest {
+  static bool discoveryRequested(AlarmSchedule& alarms) { return alarms.discoveryRequested; }
+  static kj::Promise<void> discoverOnce(AlarmSchedule& alarms) {
+    alarms.discoveryRequested = false;
+    return alarms.discover(1);
+  }
+
   // ---- A log on its own loop ----
   using LogSide = DurableLogPort::LogSide;
   // Calls `func` with the log on its thread, after everything that was sent to it so far.
@@ -2407,6 +2413,8 @@ struct DurableLogChannelTest {
 
 namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
+bool discoveryRequested(AlarmSchedule& alarms) { return DurableLogChannelTest::discoveryRequested(alarms); }
+kj::Promise<void> discoverOnce(AlarmSchedule& alarms) { return DurableLogChannelTest::discoverOnce(alarms); }
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
 }

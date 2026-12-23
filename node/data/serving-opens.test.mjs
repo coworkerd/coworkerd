@@ -14,6 +14,8 @@ const passes = new Map();
 // afresh for each request, returning a single error at that position.
 const sweep = process.argv[3] === '--restore-sweep';
 let armed, injected, requests, baseline, ordinal;
+let selected, candidate, sweeps, previous;
+
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
@@ -41,6 +43,7 @@ const store = createServer(async (req, res) => {
   }
   if (searchParams.has('list-type')) {
     const prefix = searchParams.get('prefix') ?? '';
+    if (prefix === 'do/' && searchParams.get('delimiter') === '/') ++sweeps;
     const after = searchParams.get('start-after') ?? '';
     const items = [...objects.keys()].filter(k => k.startsWith(prefix) && k > after).sort().map(k =>
       `<Contents><Key>${k}</Key><LastModified>${new Date().toISOString()}</LastModified>` +
@@ -51,7 +54,36 @@ const store = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     if (req.headers['if-none-match'] === '*' && objects.has(key)) return reply(412);
-    objects.set(key, Buffer.concat(chunks));
+    const bytes = Buffer.concat(chunks);
+    if (scenario.startsWith('selection-') && key.endsWith('/shards/3/terms/0000000' + scenario.at(-1))) {
+      assert.equal(req.headers['if-none-match'], '*');
+      if (!candidate) {
+        candidate = bytes;
+        selected = key;
+        const rotating = scenario === 'selection-registration-1' && !previous;
+        if (rotating || /^selection-(single|existing|new)-/.test(scenario)) {
+          child.stdin.write('!');
+          for (;;) {
+            const line = await lines.next();
+            assert.ok(!line.done);
+            if (line.value === 'selection-active') break;
+          }
+        }
+        if (rotating) {
+          previous = candidate;
+          candidate = undefined;
+          return res.destroy();
+        }
+        if (scenario.startsWith('selection-new-')) return res.destroy();
+        if (scenario.startsWith('selection-existing-')) {
+          objects.set(key, bytes);
+          return res.destroy();
+        }
+      } else {
+        assert.deepEqual(bytes, candidate);
+      }
+    }
+    objects.set(key, bytes);
     return reply(200);
   }
   const bytes = objects.get(key);
@@ -108,7 +140,10 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  const scenarios = sweep ? ['reload-fault-sweep'] : [
+  const selections = ['initial', 'final', 'shared', 'single', 'existing', 'new']
+    .flatMap(kind => [1, 2].map(n => 'selection-' + kind + '-' + n));
+  selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
+  const scenarios = sweep ? ['reload-fault-sweep'] : [...selections,
     'reload-fault-first', 'reload-fault-later', 'reload-fault-cancel-first', 'reload-fault-cancel-later',
     'reload-wide', 'reload-broken', 'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset',
@@ -123,8 +158,9 @@ try {
     requests = [];
     console.log(sweep ? 'restore request ' + index + '/' + (scenarios.length - 1) : scenario);
     objects.clear();
+    selected = candidate = previous = undefined;
     seen.clear();
-    reads = heads = 0;
+    reads = heads = sweeps = 0;
     const late = scenario.startsWith('late');
     child = spawn(process.argv[2], ['data-port-lifetime'], {
       stdio: ['pipe', 'pipe', scenario === 'failure' || late ? 'pipe' : 'inherit'], timeout: 20000,
@@ -134,6 +170,10 @@ try {
     lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     child.stdin.write([store.address().port, 'ox-lifetime', 'fixture', 'fixture', scenario, ''].join('\n'));
     const closed = once(child, 'close');
+    const checkDiscovery = scenario === 'selection-idle-1' || scenario === 'selection-continued-2' ||
+      scenario === 'selection-progress-2';
+    const messages = [];
+    if (checkDiscovery) child.stdout.on('data', chunk => messages.push(chunk));
     if (scenario.startsWith('reload-')) {
       passes.clear();
       for await (const line of lines) {
@@ -198,6 +238,35 @@ try {
       assert.match(event.directory, /^owner-superseded\/\d{4}-\d\d-\d\d$/);
       assert.equal(reads, 0);
       assert.equal(heads, 0);
+      continue;
+    }
+    if (scenario.startsWith('selection-')) {
+      if (checkDiscovery) {
+        assert.equal(sweeps, 1);
+        const events = Buffer.concat(messages).toString().split('\n')
+          .filter(line => line.includes('"event":"selection-')).map(line => JSON.parse(line.slice(line.indexOf('{'))));
+        assert.deepEqual(events.map(e => e.event), scenario === 'selection-idle-1'
+          ? ['selection-slow', 'selection-failed'] : []);
+        for (const e of events) {
+          assert.equal(e.namespaceId, 'a'.repeat(12));
+          assert.equal(e.shard, 3);
+          assert.ok(e.step);
+          if (e.event === 'selection-failed') assert.ok(e.reason);
+        }
+      }
+      assert.ok(candidate);
+      assert.deepEqual(objects.get(selected), candidate);
+      if (scenario === 'selection-registration-1') {
+        assert.ok(previous);
+        assert.notDeepEqual(candidate, previous);
+      }
+      const chain = [...objects.keys()].filter(k => k.includes('/terms/'));
+      const expected = scenario.endsWith('-2') ? ['00000001', '00000001.end', '00000002'] : ['00000001'];
+      const shards = scenario === 'selection-progress-2' ? [3, 4] : [3];
+      assert.equal(chain.length, expected.length * shards.length);
+      for (const n of shards) {
+        assert.deepEqual(chain.filter(k => k.includes('/shards/' + n + '/')).map(k => k.split('/').at(-1)), expected);
+      }
       continue;
     }
     if (late) assert.doesNotMatch(errors, /database installation failed/);

@@ -2487,6 +2487,8 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
+bool discoveryRequested(AlarmSchedule&);
+kj::Promise<void> discoverOnce(AlarmSchedule&);
 void coldChain(DurableLogPort&, const Shard&);
 bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
@@ -3275,7 +3277,10 @@ void nodePortTest(std::string_view mode) {
   };
   registerNode(1);
   bool maintaining = false;
-  DurableShards shards({"owner"}, config, network, timer, membership, [&] { return maintaining; });
+  const bool idleSelection = scenario == "selection-idle-1";
+  kj::TimerImpl selectionClock(timer.now());
+  DurableShards shards({"owner"}, config, network, idleSelection ? selectionClock : timer,
+      membership, [&] { return maintaining; });
   AlarmSchedule alarms({"owner", {}}, config, network, timer, membership, {});
   auto thread = std::this_thread::get_id();
   unsigned reads = 0;
@@ -3545,6 +3550,208 @@ void nodePortTest(std::string_view mode) {
   }
   if (lifetime) {
     registerOwner(wait, objects, expected.format);
+    auto waitForRead = [&] {
+      auto gate = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
+      char signal;
+      timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
+    };
+    if (scenario.starts_with("selection-")) {
+      unsigned number = scenario.ends_with("-2") ? 2 : 1;
+      bool progress = scenario == "selection-progress-2";
+      bool continued = scenario == "selection-continued-2" || progress;
+      bool renewed = scenario == "selection-registration-1";
+      Member owner = self;
+      auto discover = [&] { timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
+      if (idleSelection || continued) {
+        discover();
+        KJ_REQUIRE(!discoveryRequested(alarms) && !shards.heldCount());
+      }
+      if (number == 2 && !continued) {
+        TermRecord prior{scope, 1, routeProbe.peer, "other", std::string(32, 'a'), {self.nodeId}, 1};
+        KJ_REQUIRE(objects.createOnce(key(TermKey{scope, 1, TermKey::TERM}),
+            encodeTerm(prior, expected.format)).wait(wait).created);
+      }
+      auto accept = [&](uint64_t term) { return shards.accept(scope.namespaceId, scope.number, term); };
+      auto local = [&] { return shards.route(scope.namespaceId, scope.number); };
+      bool shared = scenario.starts_with("selection-shared-");
+      auto name = key(TermKey{scope, number, TermKey::TERM});
+      Hold hold, closing;
+      KJ_DEFER({
+        shards.closeLocalRoutes();
+        namespaces.probe.beforeMarker = {};
+        routeProbe.pause = nullptr;
+      });
+      if (continued) {
+        TermRecord prior{scope, 1, self, membership.instance, std::string(32, 'c'), {"peer"}, 1};
+        auto record = key(TermKey{scope, 1, TermKey::TERM});
+        KJ_REQUIRE(objects.createOnce(record, encodeTerm(prior, expected.format)).wait(wait).created);
+        auto stale = accept(1);
+        KJ_REQUIRE(stale.poll(wait) && kj::mv(stale).wait(wait).status == 409 &&
+            discoveryRequested(alarms) && !shards.heldCount());
+        if (progress) {
+          Shard other{scope.namespaceId, scope.number + 1};
+          TermRecord lost{other, 1, routeProbe.peer, "other", std::string(32, 'a'), {self.nodeId}, 1};
+          KJ_REQUIRE(objects.createOnce(key(TermKey{other, 1, TermKey::TERM}),
+              encodeTerm(lost, expected.format)).wait(wait).created);
+          objects.put(key(termLocator(lost)), "").wait(wait);
+          // One discovery worker. The locator takes priority and the
+          // queued selection can stay suspended across a second pass.
+          shards.onShardTaken([&](const std::string&, uint32_t shard, uint64_t, uint64_t, uint64_t) {
+            if (shard == other.number) routeProbe.pause = &hold;
+          });
+          KJ_DEFER(shards.onShardTaken({}));
+          Shard unused{scope.namespaceId, scope.number + 2};
+          auto absent = [&] { return shards.accept(unused.namespaceId, unused.number, 1).wait(wait); };
+          KJ_REQUIRE(absent().status == 409);
+          discover();
+          timer.timeoutAfter(2 * kj::SECONDS, kj::mv(hold.entered.promise)).wait(wait);
+          KJ_REQUIRE(shards.heldCount() == 1 && shards.heldShardEpoch(other.namespaceId, other.number) == 2);
+          auto reader = shards.dataGrant(other).wait(wait);
+          auto store = reader->terms({});
+          auto tip = store.tip(other).wait(wait);
+          KJ_REQUIRE(!tip.damaged && !tip.end && tip.term && tip.term->number == 2 && tip.term->owner == self &&
+              objects.exists(key(termLocator(*tip.term))).wait(wait));
+          KJ_REQUIRE(objects.get(key(TermKey{other, 1, TermKey::END})).wait(wait).bytes ==
+              encodeEnd({other, 1, self, EndMark::TAKEN}, expected.format));
+          // An empty key left the queue, so a later notice can wake a new pass.
+          KJ_REQUIRE(!discoveryRequested(alarms) && absent().status == 409 && discoveryRequested(alarms));
+          discover();
+          KJ_REQUIRE(hold.gate.fulfiller->isWaiting() && shards.heldCount() == 1 &&
+              !objects.exists(key(TermKey{unused, 1, TermKey::TERM})).wait(wait));
+          hold.gate.fulfiller->fulfill();
+        } else {
+          // A transient lookup leaves the key for the next regular pass.
+          namespaces.probe.fault = FinishProbe::UNKNOWN;
+          discover();
+          KJ_REQUIRE(!shards.heldCount() && !discoveryRequested(alarms));
+          KJ_REQUIRE(accept(1).wait(wait).status == 409 && !discoveryRequested(alarms));
+          discover();
+        }
+        KJ_REQUIRE(!discoveryRequested(alarms) &&
+            objects.get(record).wait(wait).bytes == encodeTerm(prior, expected.format));
+      } else if (renewed) {
+        // Keep a partner in the placement but only this node eligible to serve.
+        auto peer = routeProbe.peer;
+        auto draining = memberRecordJson({peer.nodeId, "127.0.0.1:4567", "draining", "other",
+            peer.nodeEpoch, 1, 1, 1, 0, INTER_NODE_GENERATION});
+        for (auto path: {memberRegistrationKey(peer.nodeId, peer.nodeEpoch),
+            memberHeartbeatKey(peer.nodeId, peer.nodeEpoch), memberDrainKey(peer.nodeId, peer.nodeEpoch)})
+          KJ_REQUIRE(objects.createOnce(path, draining).wait(wait).created);
+        auto old = local();
+        waitForRead();
+        KJ_REQUIRE(!old.poll(wait) && !shards.heldCount());
+        membership.selfExpired = true;
+        shards.dropAll("registration ended");
+        registerNode(2);
+        membership.selfExpired = false;
+        owner.nodeEpoch = 2;
+        auto info = memberRecordJson({"owner", "127.0.0.1:1234", "active", "one", 2, 1, 1, 1, 0, INTER_NODE_GENERATION});
+        KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 2), info).wait(wait).created);
+        KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 2), info).wait(wait).created);
+        port.setNodeEpoch(2);
+        timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
+        Hold fresh;
+        routeProbe.pause = &fresh;
+        auto replacement = local();
+        timer.timeoutAfter(2 * kj::SECONDS, kj::mv(fresh.entered.promise)).wait(wait);
+        KJ_REQUIRE(!old.poll(wait));
+        std::cout << "selection-active" << std::endl;
+        KJ_REQUIRE(kj::mv(old).wait(wait).kind == ShardRoute::Kind::REFUSE &&
+            !objects.exists(name).wait(wait) && !shards.heldCount() && !discoveryRequested(alarms));
+        auto joined = local();
+        KJ_REQUIRE(!joined.poll(wait) && shards.json().find("\"waits\":1,") != std::string::npos);
+        fresh.gate.fulfiller->fulfill();
+        KJ_REQUIRE(kj::mv(replacement).wait(wait).nodeEpoch == 2 && kj::mv(joined).wait(wait).nodeEpoch == 2);
+      } else if (idleSelection || shared || scenario.starts_with("selection-initial-") || scenario.starts_with("selection-final-")) {
+        if (scenario.starts_with("selection-initial-")) {
+          routeProbe.pause = &hold;
+        } else {
+          namespaces.probe.beforeMarker = [&]() -> kj::Promise<void> {
+            if (hold.entered.fulfiller->isWaiting() && (co_await objects.exists(name))) {
+              hold.entered.fulfiller->fulfill();
+              co_await kj::mv(hold.gate.promise);
+              KJ_REQUIRE(!shared && !idleSelection, "fixture marker unavailable");
+            }
+          };
+        }
+        std::optional<kj::Promise<ShardRoute>> waiter(local());
+        timer.timeoutAfter(2 * kj::SECONDS, kj::mv(hold.entered.promise)).wait(wait);
+        KJ_REQUIRE(!shards.heldShardEpoch(scope.namespaceId, scope.number));
+        if (idleSelection) {
+          // The warning observes the selection once and never ends it.
+          selectionClock.advanceTo(selectionClock.now() + 60 * kj::SECONDS);
+          KJ_REQUIRE(!waiter->poll(wait));
+          selectionClock.advanceTo(selectionClock.now() + 60 * kj::SECONDS);
+          KJ_REQUIRE(!waiter->poll(wait));
+        } else {
+          auto stale = accept(number + 1);
+          KJ_REQUIRE(stale.poll(wait) && kj::mv(stale).wait(wait).status == 409);
+        }
+        if (!shared) waiter.reset();
+        hold.gate.fulfiller->fulfill();
+        if (idleSelection) {
+          auto until = timer.now() + 2 * kj::SECONDS;
+          while (!discoveryRequested(alarms) && timer.now() < until)
+            timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+          KJ_REQUIRE(discoveryRequested(alarms) && !shards.heldCount());
+          auto original = objects.get(name).wait(wait);
+          KJ_REQUIRE(original.status == 200);
+          discover();
+          KJ_REQUIRE(!discoveryRequested(alarms) && objects.get(name).wait(wait).bytes == original.bytes);
+        } else if (shared) {
+          KJ_REQUIRE(kj::mv(*waiter).wait(wait).kind == ShardRoute::Kind::REFUSE);
+          auto original = objects.get(name).wait(wait);
+          KJ_REQUIRE(original.status == 200 && !shards.heldShardEpoch(scope.namespaceId, scope.number));
+          auto forward = accept(number);
+          auto joined = local();
+          KJ_REQUIRE(kj::mv(forward).wait(wait).epoch == number && kj::mv(joined).wait(wait).epoch == number);
+          KJ_REQUIRE(objects.get(name).wait(wait).bytes == original.bytes);
+        }
+      } else {
+        std::optional<kj::Promise<ShardRoute>> first(local());
+        waitForRead();
+        KJ_REQUIRE(!first->poll(wait) && !shards.heldCount());
+        first.reset();
+        std::cout << "selection-active" << std::endl;
+        auto stale = accept(number + 1);
+        KJ_REQUIRE(stale.poll(wait) && kj::mv(stale).wait(wait).status == 409);
+        auto result = accept(number).wait(wait);
+        if (scenario.starts_with("selection-new-")) {
+          KJ_REQUIRE(result.kind == ShardRoute::Kind::REFUSE && !shards.heldCount());
+          result = accept(number).wait(wait);
+        }
+        KJ_REQUIRE(result.kind == ShardRoute::Kind::LOCAL && result.epoch == number);
+      }
+      // Observe the installed owner before making another request.
+      auto until = timer.now() + 2 * kj::SECONDS;
+      while (!shards.heldShardEpoch(scope.namespaceId, scope.number) && timer.now() < until)
+        timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+      KJ_REQUIRE(shards.heldCount() == (progress ? 2 : 1) &&
+          shards.heldShardEpoch(scope.namespaceId, scope.number) == number);
+      auto reader = shards.dataGrant(scope).wait(wait);
+      auto store = reader->terms({});
+      auto tip = store.tip(scope).wait(wait);
+      KJ_REQUIRE(!tip.damaged && !tip.end && tip.term && tip.term->number == number &&
+          tip.term->owner == owner && tip.term->instance == membership.instance &&
+          objects.exists(key(termLocator(*tip.term))).wait(wait));
+      if (number == 2) {
+        auto prior = objects.get(key(TermKey{scope, 1, TermKey::END})).wait(wait);
+        auto kind = continued ? EndMark::CONTINUED : EndMark::TAKEN;
+        KJ_REQUIRE(prior.status == 200 && prior.bytes == encodeEnd({scope, 1, self, kind}, expected.format));
+      }
+      KJ_REQUIRE(accept(number).wait(wait).epoch == number && accept(number + 1).wait(wait).status == 409);
+      // All selection work must be gone before its dependencies close.
+      Shard unused{scope.namespaceId, scope.number + 20};
+      routeProbe.pause = &closing;
+      auto last = shards.route(unused.namespaceId, unused.number);
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(closing.entered.promise)).wait(wait);
+      shards.closeLocalRoutes();
+      KJ_REQUIRE(!closing.gate.fulfiller->isWaiting());
+      KJ_REQUIRE(kj::mv(last).wait(wait).kind == ShardRoute::Kind::REFUSE);
+      KJ_REQUIRE(!objects.exists(key(TermKey{unused, 1, TermKey::TERM})).wait(wait));
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     EmptyWriter writer{io, port, *channel};
     auto& object = writer.root;
     if (scenario == "d1" || scenario == "late-d1") {
@@ -3578,11 +3785,6 @@ void nodePortTest(std::string_view mode) {
       objects.put(key(FileKey{db, {File::CUT, 1, 1, term}}), state::formatOnlyBody(expected.format)).wait(wait);
       objects.put(key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), log).wait(wait);
     }
-    auto waitForRead = [&] {
-      auto gate = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
-      char signal;
-      timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
-    };
     auto finish = [&](uint64_t generation) {
       writer.peer = nullptr;
       channel->ended("empty-" + std::to_string(generation)).wait(wait);
