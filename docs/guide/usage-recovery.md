@@ -1,7 +1,7 @@
 # Check a 0.7.2 node before restarting it
 
 This guide is for a node that stops at startup with `unsettled prior usage mutation`.
-Once 0.7.3 is available, start the node with that version and it will settle the intent automatically.
+**Start the node with 0.7.3. It settles the intent automatically.**
 Only nodes that must stay on 0.7.2 need the steps below.
 
 **Read the last line of `usage-writer` twice, five seconds apart.** Run

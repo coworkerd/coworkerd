@@ -54,13 +54,13 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 - Nodes now require a liveness grace more than 2,150 ms above the heartbeat interval.
   This fixes the short-lease limit in 0.7.2. The defaults are unchanged. [#942](https://github.com/coworkerd/coworkerd/issues/942),
   [#943](https://github.com/coworkerd/coworkerd/pull/943)
-- TBD-1032-MERGE: A facet that takes long to open no longer makes the node replace its durable process. The first call to it
-  throws `STORAGE_UNAVAILABLE` after about three seconds, the open goes on, and the WebSockets of that object close once.
+- A facet that takes long to open no longer makes the node replace its durable process. The first call to it throws
+  `STORAGE_UNAVAILABLE` after about three seconds, the open goes on, and the WebSockets of that object close once.
   [#1027](https://github.com/coworkerd/coworkerd/issues/1027), [#1032](https://github.com/coworkerd/coworkerd/pull/1032)
-- TBD-1033-MERGE: A node starts with a large `default` tenant. The start limit of 15 seconds counts from the last answer of
-  the store. [#1030](https://github.com/coworkerd/coworkerd/issues/1030),
+- A node starts with a large `default` tenant. The start limit of 15 seconds counts from the last answer of the store.
+  [#1030](https://github.com/coworkerd/coworkerd/issues/1030),
   [#1033](https://github.com/coworkerd/coworkerd/pull/1033)
-- TBD-1034-MERGE: A node starts after an interrupted usage write and settles it itself. Before, it stopped with
+- A node starts after an interrupted usage write and settles it itself. Before, it stopped with
   `unsettled prior usage mutation`. [#1028](https://github.com/coworkerd/coworkerd/issues/1028),
   [#1034](https://github.com/coworkerd/coworkerd/pull/1034)
 - The control plane works on at most eight changes at a time. Large deletions use at most three of them, so deployments go
