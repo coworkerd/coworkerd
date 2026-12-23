@@ -196,7 +196,26 @@ async alarm({ retryCount, isRetry }) {
 
 `setAlarm`, `getAlarm` and `deleteAlarm` store the time in the object's database, replicated and recovered with it. The shard owner schedules due alarms and invokes `alarm(alarmInfo)` as an event. A successful handler's unchanged alarm is deleted; setting another time preserves that new alarm. A throwing handler is retried with backoff; a class without a handler has its alarm removed.
 
-Each object runs one alarm handler at a time. A failed handler gets up to six retries on the firing owner, with delays of about 2, 4, 8, 16, 32 and 64 seconds. A Worker whose code cannot be loaded (`LOAD_FAILED` with category `evaluation` or `limit`) counts as a failed handler: if it still cannot be loaded at the final retry, the alarm is cleared, and the clearing is tried about every 64 seconds until the Worker loads. `package-unavailable`, capacity and recovery deferrals leave the retry count unchanged. When the handler opts out of retries or reaches the final failed retry, the owner clears that schedule through the same confirmation path as other storage writes. A new owner starts its own retry count, so handlers must tolerate repeated delivery across takeover. Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
+Each object runs one alarm handler at a time. On failure the owner retries after about 2, 4, 8, 16, 32 and 64 seconds.
+If the sixth retry fails, the owner keeps the alarm. The next delays are about 128, 256, 512 and 1,024 seconds.
+Retries then continue about every 17 minutes. The scheduler adds jitter to spread the load across objects.
+The handler sees `alarmInfo.retryCount` stay at 6 on subsequent retries. The owner keeps counting failures.
+
+A thrown exception, an uncaught refusal from a facet or D1, a failed write confirmation and a Worker load failure
+(`LOAD_FAILED` with category `evaluation` or `limit`) can all lead to this backoff. A missing package, admission
+deferral or pending rebuild leaves the count unchanged. A successful handler, a new scheduled time or a new owner
+starts the count over. If a handler fails before setting its next alarm, repeated failures accumulate against
+the same time. If the owner has already received a new time from the handler, a late failure of the old
+attempt cannot extend the delay for that new time. A handler that explicitly opts out of retries still
+requests a confirmed conditional clear.
+
+Check `durableLog.alarms.extendedRetry` in node state for the number of alarms past six failed retries.
+These alarms are omitted from the `next` list. Each further failure logs `alarm-extended-retry` with the full object ID, attempt count (`tries`), next delay
+(`afterMs`) and any reason. Deploy a repaired handler or call `ctx.storage.deleteAlarm()` from a request to
+the object to stop repeated failures. After a repair the next retry may still be about 17 minutes away.
+To run sooner, set a different time from a request, for example `await ctx.storage.setAlarm(Date.now())`.
+
+Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
 
 The alarm time lives in the root database, number 0. A facet cannot set an alarm. Before opening
 each term the owner publishes a locator for the shard, even if no alarm exists yet. After loss

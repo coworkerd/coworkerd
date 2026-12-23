@@ -186,6 +186,7 @@ struct OpenInputs {
       FileKey, ListedObject, const ltx::Codec&, ltx::Page)> read;
   std::function<kj::Promise<void>(FileKey, bool after)> cut = {};
   std::function<void(size_t)> planned = {};
+  std::function<void(const ObjectListingPage&, bool first)> listed = {};
 };
 
 template <typename Objects, typename Progress = ListingProgress>
@@ -309,6 +310,7 @@ public:
       requireStorage(item.key.starts_with(prefix), "key outside database listing");
       return !parseFileName(std::string_view(item.key).substr(prefix.size())).has_value();
     });
+    if (inputs && inputs->listed) inputs->listed(page, continuation.empty());
     cursor = page.nextToken;
     more = !cursor.empty();
     co_return page;

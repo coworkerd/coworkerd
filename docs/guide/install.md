@@ -1558,6 +1558,43 @@ coworkerd failed: expected this->proposed.format == FORMAT && sameCluster(this->
 coworkerd-apiserver failed: expected !error && !stopped; cannot join control bucket
 ```
 
+**Rolling from 0.7.2 to 0.7.3.** Keep track of every node that can own a database,
+including nodes that are offline. Upgrade those nodes before letting them return.
+A 0.7.3 owner waits to start automatic merges and snapshots until its current member list
+shows that every live node with durable processes keeps covered files. This includes
+draining nodes. A node that has seen an older owner also waits ten minutes from its last
+sighting. Each new sighting restarts the ten minutes. The wait survives re-registration
+in the same process. A fresh process that has never seen an older owner has no such wait.
+Small logs continue to upload up to the existing limit of 65,536 selected logs plus
+exclusions per database. Explicit operations such as a restore can still run.
+
+Check `durableLog.compactionWait` in the node state. An empty string means there is no
+compatibility hold. After the last older owner leaves, the field gives the estimated end
+of the wait in Unix milliseconds. When an older owner first blocks compaction, the node
+logs `publication-compaction-paused` immediately. If an owner returns during the wait, the state
+names it immediately, but the next warning can take up to ten minutes. If only the member
+list is missing, incomplete or stale, the hold appears in state immediately and the node
+warns after one continuous minute. Warnings repeat every ten minutes.
+After a warning, the node logs `publication-compaction-resumed` when it can proceed.
+A failed or incomplete member scan holds compaction. A stalled scan does too once the last
+good scan is a listing interval plus one TTL old.
+
+After a crash, a heartbeat expires when its age at the store exceeds TTL plus grace (25 s
+by default). Allow for the next successful listing (normally every 10 s), the ten-minute
+wait from the last sighting and the next regular upload pass (30 s). Store outages and
+membership recovery can delay this. An eligible database that stays open can start on that
+pass even with no writes or reads, subject to staging capacity.
+
+**Do not restart the last 0.7.2 node on 0.7.2.** The ten minutes apply only to nodes that
+were already running 0.7.3 and saw the last older owner before it left. The last node you
+upgrade, or the only node in a single-node cluster, can start merging within seconds of
+opening a database. Rolling back to 0.7.2 after a merge or snapshot can remove the
+covered originals and lose history needed for a point-in-time restore. If you are unsure,
+stop before upgrading the last node and observe the others first.
+
+When a node detects a returning older owner, it stops starting automatic merges and
+snapshots. Work already in progress can finish, and published files remain.
+
 **Within 0.7.2 and 0.7.3** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint

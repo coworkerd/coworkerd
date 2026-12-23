@@ -124,7 +124,7 @@ public:
   }
 
   std::string missing;
-  bool holdPutReply = false;
+  bool holdPutReply = false, failListing = false;
   uint createStatus = 0, deferCreate = 0;
   unsigned conflicts = 0;
   std::map<std::string, unsigned> puts;
@@ -170,6 +170,7 @@ public:
       for (std::string item; std::getline(params, item, '&');) {
         if (item.starts_with("prefix=")) prefix = urlDecode(item.substr(7));
       }
+      if (failListing) co_return co_await send(503, "Unavailable", "");
       if (onList) {
         auto next = onList(prefix);
         if (!next.empty()) {
@@ -1339,12 +1340,21 @@ void testRouteRefresh() {
   config.listIntervalMs = 10000;
   auto membership = newMembership(config, "node-1", config.advertisedAddress, {},
       io.provider->getNetwork(), io.provider->getTimer(), *headers, store.storeConfig());
+  membership->setPeerCapabilities(PEER_KEEPS_COVERED_FILES);
   membership->start().wait(io.waitScope);
+  const auto ownKey = memberHeartbeatKey("node-1", 1);
+  auto own = parseMemberRecord(store.objects.at(ownKey).bytes);
+  KJ_REQUIRE(own.has_value() && own->peerCapabilities == PEER_KEEPS_COVERED_FILES &&
+      membership->view().members.at("node-1").peerCapabilities == PEER_KEEPS_COVERED_FILES);
   auto running = membership->run();
   auto peer = generationPeer(INTER_NODE_GENERATION);
   auto before = membership->view().lists;
   bool published = false;
-  membership->onMembers([&] { published = membership->view().members.contains(peer.nodeId); });
+  bool complete = false;
+  membership->onMembers([&] {
+    published = membership->view().members.contains(peer.nodeId);
+    complete = membership->view().compactionListMs >= 0;
+  });
   KJ_REQUIRE(!published);
   store.put(memberHeartbeatKey(peer.nodeId, peer.epoch), memberRecordJson(peer));
   auto first = membership->refreshMembers();
@@ -1354,6 +1364,25 @@ void testRouteRefresh() {
   KJ_REQUIRE(published && membership->view().lists == before + 1);
   const auto& entry = membership->view().members.at(peer.nodeId);
   KJ_REQUIRE(entry.epoch == std::to_string(peer.epoch) && entry.address == peer.address);
+  KJ_REQUIRE(!entry.peerCapabilities && complete);
+  // The old heartbeat remains in the bucket. Only its age changes.
+  const auto key = memberHeartbeatKey(peer.nodeId, peer.epoch);
+  store.objects.at(key).lastModified = "2000-01-01T00:00:00Z";
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(!published && store.objects.contains(key) && complete);
+  store.put(key, "unreadable");
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(!published && !complete && membership->view().unreadableMembers == peer.nodeId);
+  store.objects.erase(key);
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(!published && complete && membership->view().unreadableMembers.empty());
+  // A failed LIST retains routing state but must withdraw compatibility.
+  store.failListing = true;
+  auto failure = kj::runCatchingExceptions([&] { membership->refreshMembers().wait(io.waitScope); });
+  KJ_REQUIRE(failure != kj::none && !complete && membership->view().members.contains("node-1"));
+  store.failListing = false;
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(complete);
   membership->onMembers({});
   membership->stop().wait(io.waitScope);
 }

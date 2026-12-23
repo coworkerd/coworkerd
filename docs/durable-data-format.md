@@ -337,7 +337,7 @@ The following rules describe the default policy.
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
 | Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
+| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P. While the database has no snapshot, merged logs count toward the 128 as well | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
   On the early turn after open, snapshot priority applies through 32 MiB
@@ -394,6 +394,9 @@ The following rules describe the default policy.
   before P. It counts from its end position onward while selected, until
   a snapshot covers it. The count rule can publish an image of at most
   256 MiB even when the selected logs are smaller than the database at P.
+  It counts the selected small logs and, while the database has no
+  snapshot, the selected merged logs as well: 129 merged logs of one
+  upload each then make a snapshot due.
   Each owner counts a log toward at most one published snapshot in the
   history it selects for replay.
   If a former owner sent a multipart completion while it held its term,
@@ -407,14 +410,20 @@ The following rules describe the default policy.
   counts in full and the owner writes one snapshot. A selected log ending
   exactly at 3 would already count at 3. Merge thresholds still count
   each selected input at its full size even when replay uses only a suffix.
-- Five idle minutes can make a merge due. There is no guarantee that a cold
+- Five idle minutes make a merge of the selected small logs due, even of
+  one. Idleness merges small logs with each other only. Merged logs are
+  merged with each other only when replay selects at least 64 of them
+  (16 on the early turn after open) or at least 32 MiB of them. That
+  merge starts at the oldest log selected after the snapshot and takes
+  the small logs that follow as well. There is no guarantee that a cold
   read will need only one or two files.
   Count the files used for replay under section 3. For example, after a
-  snapshot through 10, combine merged logs [11,12] and [13,14] into
-  [11,14], all in the same term.
-  Four files remain in the directory. The snapshot and the new merge
-  suffice for replay in this example. Both older merges stay until a snapshot
-  covers them and sections 5 and 10 permit deletion.
+  snapshot through 10 and a merged log [11,14], one commit and five idle
+  minutes turn the small log [15,15] into the merged log [15,15], all in
+  the same term. The owner neither reads nor rewrites [11,14].
+  Four files remain in the directory. The snapshot and the two merged
+  logs suffice for replay in this example. The small log stays until
+  sections 5 and 10 permit deletion.
 - Merging previously merged logs also produces a `log1-` file. Listings are paged.
 
 **Planning a large directory.** In 0.7.3 the planner applies a working limit of 262,144 records
@@ -494,8 +503,10 @@ For clients there are two kinds of failure, with different errors: refused befor
 
 The live owner has no local cache of encoded small logs. Allow for bucket
 reads of the merge inputs even on the node that uploaded them. Each input
-must match the chain. Keep the owner and partner journals until their
-obligations are settled. Section 7 covers local database files.
+must match the chain. A merged log starts one commit past the end of the
+preceding file selected for replay, so it can start inside its first input.
+Keep the owner and partner journals until their obligations are settled.
+Section 7 covers local database files.
 
 ## 5. Deleting
 
@@ -1190,13 +1201,17 @@ Numbers are unsigned decimal with no leading zeros except for zero itself.
 | 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
 | 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
 | 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
-| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for a selected higher-term cut. |
+| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for supersession under section 6.3. |
 
 For reason four, the successor has completed the term change and opened the shard
 (6.3–6.5). After verifying the database history, credit only the matching
-contiguous prefix. A higher-term cut on the selected chain must start at or
-before the first excluded record (6.3). Reject a cut that contradicts a credited
-publication. Neither local watermark proves exclusion. Keep the old stream closed.
+contiguous prefix. Compare eligible originals even beyond a hole. A different
+image refuses settlement. When an old release has removed originals, apply
+the same proofs as in 6.3. A selected higher-term cut at or before the first
+unresolved position excludes the suffix. A verified higher-term snapshot
+covers earlier positions and excludes records after its end. A merge through
+2 and a cut at 3 cannot settle a missing original at 2. Reject a line that
+contradicts a credited publication. Keep the old stream closed.
 Never serve, send, upload or count the excluded records as published.
 
 If an operator declared partners lost (6.4), the successor can open with
@@ -1204,8 +1219,17 @@ fewer answers. The excluded suffix on a returning owner can then contain
 commits already confirmed to clients. Reason four removes them because
 they conflict with the selected history. The declaration accepts that loss.
 
+Before saving reason four, hard-link each excluded commit under its full
+name in `owner-superseded/YYYY-MM-DD/`, using the current UTC day. Sync the
+links and their parent directories. Failure leaves the suffix in the live
+journal and refuses the open. The `owner-settled` event gives the directory,
+shard, term, database prefix, inclusive first and last positions and proof
+`line-without-original`. These copies supply no replay, vote or credit and
+are outside the live disk budget. Only at startup remove directories older
+than seven full days by name. A cleanup error warns once and startup continues.
+
 Persist the terminal position and reason before removing the excluded suffix
-and the stream's coverage index.
+from the live journal and removing the stream's coverage index.
 On startup finish any remaining removals through that same position, even
 when the last installed record had not yet advanced possible exposure.
 Sync the directory after removal. A 0.7.0 reader rejects reason four.
@@ -1339,6 +1363,7 @@ determines placement. A name alone cannot establish that registration.
 | --- | --- |
 | `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
 | `<stream>.head` | The durable and covered positions of this stream |
+| `<stream>.<commit>.superseded` | Local settlement of the remaining suffix through this exact commit under section 6.3 |
 | `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard and term |
 | `closed` | Permanent refusal of all partner appends on the node |
 
@@ -1348,7 +1373,7 @@ determines placement. A name alone cannot establish that registration.
 | 188 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
 | 189 | 8 | Zero |
 
-Each head, fence and closure file starts with the ASCII line `COWPAR01`
+Each head, fence, supersession and closure file starts with the ASCII line `COWPAR01`
 and a line containing its exact file name. Only a head has the following
 six unsigned decimal lines, plus three more for a closed facet.
 Every line ends in LF. Append the 32 raw
@@ -1373,6 +1398,29 @@ those frames. Line 11 then covers at least line 3. A larger closure bound
 blocks finish until line 11 also reaches it. Keep the row in the finish
 roster even after removing the frames. Neither decision advances line 4
 or 5. A confirmed namespace discard resets the head to lines 3–8.
+
+For a superseded suffix, sync the term fence and any publication progress
+before linking each remaining record into
+`partner-superseded/<UTC YYYY-MM-DD>/` under its existing name. Only a higher
+cut or snapshot calls for these links. An identical published original
+needs none. Sync the day, its parent and the stack directory before installing
+the settlement file. If linking or syncing fails, leave the live records and
+fence in place. A retry accepts an existing name only for the same inode.
+
+The settlement file name binds the stream and last
+retained position. Sync the file and directory before removing any remaining
+records. Sync their removal before retiring the head. On restart require the
+fence and, if the head remains, its exact durable position. Reject records
+beyond that position or records without the head. Resume interrupted removals
+and keep the settlement and fence. This supplies neither an upload or notice
+advance nor a finish vote for the shard term.
+
+The links are outside the live disk budget and still occupy physical space.
+Recovery never reads them as evidence. At startup remove only day directories
+older than seven UTC days. A cleanup failure produces one warning and startup
+continues. The `partner-settled` event names the directory for a cut or snapshot.
+The node's `partnerSettlements` counts successful ranges by proof and conflicts
+separately since process start.
 
 A partner installs the initial head before the first record. Sync the
 record, install it without replacement and sync the directory before
