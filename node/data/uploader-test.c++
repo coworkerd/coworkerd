@@ -429,6 +429,8 @@ struct Codec final: ltx::Codec {
 
 struct Store;
 struct Source final: UploadSource {
+  bool allowed = true;
+  bool compactionAllowed() const override { return allowed; }
   Source() { cleanup.recordOnly = false; }
   Store* backend = nullptr;
   Database assigned = db;
@@ -446,9 +448,10 @@ struct Source final: UploadSource {
   kj::Promise<void>* pin = nullptr;
   kj::Promise<void>* replay = nullptr;
   unsigned mergeAttempts = 0;
-  kj::Promise<void> prepareMerge(uint64_t, std::span<const File>) override {
+  kj::Promise<bool> prepareMerge(uint64_t, std::span<const File>) override {
     ++mergeAttempts;
     if (replay) co_await *std::exchange(replay, nullptr);
+    co_return true;
   }
   std::optional<uint64_t> pinned;
   kj::Promise<Snapshot> prepareSnapshot(const Database& database, uint64_t minimum) override {
@@ -881,6 +884,27 @@ constexpr File merged{File::MERGED_LOG, 1, 2, term};
 constexpr File snapshot{File::SNAPSHOT, 1, 2, term};
 
 std::string name(File file) { return key(FileKey{db, file}); }
+
+void mixedVersionUploads(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  for (bool image: {false, true}) {
+    if (image) p.snapshotFloorBytes = 1;
+    Fixture f(p);
+    f.source.allowed = false;
+    for (auto file: {first, second}) {
+      f.source.history.add(term, 1, char(file.end), 1);
+      f.uploader.tick(1, file.end, 0, Uploader::Trigger::INTERVAL).wait(wait);
+      KJ_REQUIRE(f.store.objects.contains(name(file)));
+    }
+    f.uploader.tick(1, 2, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+    KJ_REQUIRE(!f.source.mergeAttempts && !f.source.preparations && !f.store.begins);
+    // Explicit uploads do not pass through the periodic decision.
+    if (image) f.uploader.upload({db, snapshot}, {}).wait(wait);
+    else f.uploader.upload({db, merged}, {first, second}).wait(wait);
+    KJ_REQUIRE(f.store.objects.contains(name(image ? snapshot : merged)) && f.read().through == 2);
+  }
+}
 
 void boundedMerges(kj::WaitScope& wait) {
   auto p = policy;
@@ -2456,6 +2480,79 @@ void putImageFile(Fixture& f, File file) {
   });
 }
 
+void crossingPages(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  Fixture f(p);
+  f.source.cleanup.recordOnly = true;
+  auto& h = f.source.history;
+  h.add(term, 1, 'a', 1);
+  h.add(term, 1, 'b', 1);
+  h.add(term, 2, 'c', 2);
+  h.add(term, 1, 'd', 2);
+  // Only the crossing log supplies page 2. The last input rewrites page 1.
+  const File crossing{File::SMALL_LOG, 2, 3, term};
+  const File last{File::SMALL_LOG, 4, 4, term};
+  const File combined{File::MERGED_LOG, 3, 4, term};
+  putImageFile(f, snapshot);
+  putImageFile(f, crossing);
+  f.source.uploadedThrough = 3;
+  const std::array listing{f.store.metadata(name(snapshot)), f.store.metadata(name(crossing))};
+  f.uploader.firstOpen(listing, f.read());
+  f.uploader.upload({db, last}, {}).wait(wait);
+  auto tick = [&] { f.uploader.tick(4096, 4, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait); };
+  auto& input = f.codec.files.images.at(f.store.objects.at(name(crossing)));
+  ++input.post;
+  rejects(tick);
+  --input.post;
+  KJ_REQUIRE(!f.store.begins);
+  tick();
+  auto plan = f.read();
+  KJ_REQUIRE(plan.snapshot == snapshot && plan.logs == std::vector{combined} &&
+      f.image(combined).header.preChecksum == checksum(h.states[2]) && f.image(combined).pages == h.states[4]);
+}
+
+void crossingResize(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  Fixture f(p);
+  f.source.cleanup.recordOnly = true;
+  auto& h = f.source.history;
+  // Only the snapshot boundary at 2 has a different page size from the
+  // end of [2,3]. Looking back to 1 would miss the resize at 3.
+  h.add(term, 1, 'a', 1, 1024);
+  h.add(term, 1, 'b', 1, 512);
+  h.add(term, 2, 'd', 2, 1024);
+  h.states.back()[1] = std::string(1024, 'c');
+  h.commits.back().postChecksum = checksum(h.states.back());
+  h.add(term, 1, 'e', 2, 1024);
+  h.add(term, 1, 'f', 2, 1024);
+  const File crossing{File::MERGED_LOG, 2, 3, term};
+  const File last{File::MERGED_LOG, 4, 5, term};
+  const File combined{File::MERGED_LOG, 3, 5, term};
+  putImageFile(f, snapshot);
+  putImageFile(f, crossing);
+  putImageFile(f, last);
+  f.codec.files.images.at(f.store.objects.at(name(last))).pages.erase(2);
+  f.source.uploadedThrough = 5;
+  const std::array listing{f.store.metadata(name(snapshot)), f.store.metadata(name(crossing)),
+      f.store.metadata(name(last))};
+  f.uploader.firstOpen(listing, f.read());
+  auto tick = [&] { f.uploader.tick(2048, 5, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait); };
+  // The later rewrite of page 1 must not hide an incomplete resize.
+  auto& pages = f.codec.files.images.at(f.store.objects.at(name(crossing))).pages;
+  auto missing = pages.extract(1);
+  rejects(tick);
+  KJ_REQUIRE(!f.store.begins);
+  pages.insert(std::move(missing));
+  tick();
+  auto plan = f.read();
+  const auto& output = f.image(combined);
+  KJ_REQUIRE(plan.snapshot == snapshot && plan.logs == std::vector{combined} &&
+      output.header.preChecksum == checksum(h.states[2]) && output.header.pageSize == 1024 &&
+      output.header.pageCount == 2 && output.pages == h.states[5]);
+}
+
 void deferredPartnerCount(kj::WaitScope& wait) {
   constexpr unsigned width = 32768;
   Fixture fixture;
@@ -2609,8 +2706,10 @@ void latestStart(kj::WaitScope& wait, File::Kind earlierKind) {
       if (scenario == BELOW) {
         KJ_REQUIRE(!store.begins && !store.reads && store.objects.size() == listing.size());
       } else {
-        const File combined{File::MERGED_LOG, 3, 5, term};
+        // Read all of [3,4], but publish only from the end of the snapshot.
+        const File combined{File::MERGED_LOG, 4, 5, term};
         KJ_REQUIRE(store.begins == 1 && store.readFiles == inputs && store.objects.contains(name(combined)));
+        KJ_REQUIRE(f.image(combined).header.preChecksum == checksum(f.source.history.states[3]));
         KJ_REQUIRE(f.read().logs == std::vector<File>{combined});
       }
     }
@@ -3976,6 +4075,7 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  mixedVersionUploads(io.waitScope);
   boundedMerges(io.waitScope);
   steadyWrites(io.waitScope);
   pendingMerge(io.waitScope);
@@ -3998,6 +4098,8 @@ int main() {
     sweepGaps(io.waitScope, moved, false);
   }
 #ifdef UPLOADER_REPLAY_TEST
+  crossingPages(io.waitScope);
+  crossingResize(io.waitScope);
   deferredPartnerCount(io.waitScope);
   openingSingleton(io.waitScope);
   delayedSnapshot(io.waitScope);

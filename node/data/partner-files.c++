@@ -1,4 +1,5 @@
 #include "partner-disk.h"
+#include "settlement-links.h"
 
 #include <algorithm>
 #include <bit>
@@ -543,13 +544,25 @@ void PartnerFiles::settleDeleted(const PartnerPosition& pos) {
   ready = true;
 }
 
-void PartnerFiles::supersede(const PartnerPosition& pos) {
+std::string PartnerFiles::supersede(const PartnerPosition& pos, const kj::Directory& stack) {
   Shard shard{pos.database.object.namespaceId, pos.shard};
   KJ_REQUIRE(fenced(shard, pos.term), "missing partner refusal");
   auto id = stream(pos);
   auto row = previous(pos).row;
   KJ_REQUIRE(!row.closedThrough && row.durable.through == pos.through &&
       row.lastRetained && row.lastRetained == pos.through, "different partner settlement bound");
+  // A partial set of links grants no authority. Retrying the same
+  // record after an interruption must find the very same inode.
+  std::string archive;
+  try {
+    SettlementLinks links(stack, SUPERSEDED);
+    for (auto n = row.uploadedThrough; n < pos.through;) links.add(directory, path(id, ++n));
+    archive = links.sync();
+  } catch (...) {
+    KJ_LOG(WARNING, "partner settlement refused after archive link or sync failure",
+        SUPERSEDED, pos.shard, pos.term, row.firstRetained, pos.through);
+    throw;
+  }
   // The receipt names the whole remaining suffix. Persist it before
   // reclaiming any frames and retire the head only after their sync.
   ready = false;
@@ -563,6 +576,7 @@ void PartnerFiles::supersede(const PartnerPosition& pos) {
   pending.erase(id);
   streams.erase(id);
   ready = true;
+  return archive;
 }
 
 void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status status) {

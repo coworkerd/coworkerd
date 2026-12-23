@@ -72,8 +72,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
@@ -216,6 +216,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         },
         .reinstall = [&] { return reinstall(); }
       });
+      if (order == CANCEL_RETIRE && &root == &a) return;  // Installed, never selected.
       auto name = text(route.objectName);
       auto storage = text(route.storageId) + le(0, 8) + text("");
       auto before = started;
@@ -235,6 +236,26 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       auto failure = kj::runCatchingExceptions([&] { timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait); });
       KJ_REQUIRE(KJ_ASSERT_NONNULL(failure).getDescription().contains("unreserved writer frames") &&
           refusals == 1 && !failures && !confirmations);
+      continue;
+    }
+    if (order == CANCEL_RETIRE) {
+      KJ_REQUIRE(channel.available(a.route));
+      a.disk.admitting = false;
+      bool released = false;
+      {
+        // WriterHost::drain awaits this timeout before resetting its
+        // child. Cancel after discardUnused erased the slot but before
+        // the caller runs that continuation.
+        auto drain = timer.timeoutAfter(kj::SECONDS, channel.retire(a.route))
+            .then([&] { released = true; });
+        KJ_REQUIRE(!channel.available(a.route) && !released);
+      }
+      channel.retire(a.route).wait(wait);
+      KJ_REQUIRE(!released && channel.ready() && !running.poll(wait));
+      attach(b, 22, db, "blue");
+      // A late retry must never remove the new live writer.
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { channel.retire(a.route).wait(wait); }) != kj::none);
+      KJ_REQUIRE(channel.attached(b.route, b.id) && !running.poll(wait));
       continue;
     }
     if (order == PARTNER_CLOSE) {

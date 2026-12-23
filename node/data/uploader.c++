@@ -41,7 +41,7 @@ static bool snapshotDue(const UploadPolicy& policy, const UploadState& state) {
 
 static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state,
     bool opening = false, bool mergeFirst = false) {
-  if (state.mergeOrSnapshotActive) return UploadAction::NONE;
+  if (!state.compactionAllowed || state.mergeOrSnapshotActive) return UploadAction::NONE;
   const bool image = snapshotDue(policy, state);
   const bool preferImage = state.databaseBytes <= BYTE_PRIORITY || snapshotByCount(state);
   if (image && (!opening || (!mergeFirst && preferImage))) return UploadAction::SNAPSHOT;
@@ -741,7 +741,12 @@ struct Uploader::State {
     const char* action;
     const char* reason;
   } last = {"open", "inherited"};
+  // A verified replay can select a different chain at the same tip.
+  // Only suppress the rejected target while its selection is unchanged.
+  std::optional<File> rejectedMerge;
   void install(ReadPlan selected) {
+    if (rejectedMerge && (selected.snapshot != plan.snapshot || selected.logs != plan.logs))
+      rejectedMerge.reset();
     plan = std::move(selected);
     // Only the selected suffix after the last merge is part of the
     // backlog. Keep node state reads constant time per open database.
@@ -1375,7 +1380,7 @@ struct Uploader::State {
       }
       KJ_REQUIRE((file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) &&
           file.term <= term && file.end > through && file.end <= target.end &&
-          file.start <= through + 1 && (through != target.start - 1 || file.start == target.start),
+          file.start <= through + 1 && (scheduled || log.header.first || file.start == target.start),
           "invalid merge span");
       co_await input({db, file}, state, permit);
       if (scheduled && source.maintenanceStopped) co_return 0;
@@ -1405,7 +1410,15 @@ struct Uploader::State {
         KJ_REQUIRE(h.preChecksum == source.chainChecksum(db, through), "bad merge pre-checksum");
       }
       KJ_REQUIRE(meta.trailer.postChecksum == source.chainChecksum(db, file.end), "bad merge post-checksum");
-      if (!log.header.first) log.header = h;
+      if (!log.header.first) {
+        log.header = h;
+        // Replay can enter a log in the middle. Its original header
+        // describes the whole file, but we publish only the suffix.
+        if (file.start < target.start) {
+          log.header.first = target.start;
+          log.header.preChecksum = source.chainChecksum(db, through);
+        }
+      }
       log.header.pageSize = h.pageSize;
       log.header.last = h.last;
       log.header.timestampMs = h.timestampMs;
@@ -1737,6 +1750,7 @@ struct Uploader::State {
     st.idleMs = now - std::min(now, written);
     st.dirty = committed > plan.through;
     st.mergeOrSnapshotActive = compacting;
+    if (!pinned) st.compactionAllowed = source.compactionAllowed();
     auto add = [](uint64_t& total, uint64_t value) { total += std::min(UINT64_MAX - total, value); };
     // A crossing input belongs to a later snapshot. Merge thresholds
     // still count the full file, including a partially replayed suffix.
@@ -1906,13 +1920,23 @@ kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
       last.reason = "stopped";
       co_return Compaction::DEFERRED;
     }
+    if (mode == SnapshotEnd::AT_LEAST && rejectedMerge == file.file &&
+        !source.canCompactWithoutReplay(file.file, inputs)) {
+      last.reason = "changed-merge-inputs";
+      co_return Compaction::DEFERRED;
+    }
     try {
-      co_await source.prepareMerge(file.file.start - 1, inputs);
+      bool prepared = co_await source.prepareMerge(file.file.start - 1, inputs);
       // A cancelled replay did not install the predecessor of this prefix.
       if (mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
         last.reason = "stopped";
         co_return Compaction::DEFERRED;
       }
+      if (!prepared && mode == SnapshotEnd::AT_LEAST) {
+        rejectedMerge = file.file;
+        openingSweep = true;  // Refresh the selection before trying again.
+      }
+      KJ_REQUIRE(prepared, "changed merge inputs");
       retryMergeAt = 0;
     } catch (...) {
       retryMergeAt = source.monotonicMs() + 2 * policy.intervalMs;
@@ -2132,7 +2156,11 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
       co_return;
     }
     std::vector<File> inputs(first, last);
-    FileKey target{s.db, {File::MERGED_LOG, inputs.front().start, inputs.back().end, s.term}};
+    // Use the end selected by replay. A snapshot or a wider partner
+    // log may have hidden the original predecessor of the first input.
+    auto predecessor = first != s.plan.logs.begin() ? std::prev(first)->end :
+        (s.plan.snapshot ? s.plan.snapshot->end : 0);
+    FileKey target{s.db, {File::MERGED_LOG, predecessor + 1, inputs.back().end, s.term}};
     auto result = co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST, compactOnly);
     if (result != State::Compaction::SKIPPED || s.source.maintenanceStopped || s.paused || s.deleted) co_return;
     // Decoding the first input exhausted the page budget. A concurrent

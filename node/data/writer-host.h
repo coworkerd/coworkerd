@@ -29,6 +29,8 @@ struct WriterDispatch {
   // Only the registry owner supplies the association between the durable
   // database number and this process's local SQLite slot.
   std::shared_ptr<const FacetHandle> facet = {};
+  // A replacement root restores these selections before dispatch.
+  std::vector<std::shared_ptr<const FacetHandle>> restore = {};
   WriterRoute route(const Database&, Term) const;
   std::optional<uint32_t> socketFacet(const std::string& process, uint64_t gen, uint32_t slot) const;
 };
@@ -84,7 +86,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
   kj::Promise<void> install(Opening);
-  kj::Promise<void> bindFacet(Opening, uint32_t slot, std::string name);
+  kj::Promise<uint32_t> bindFacet(Opening, uint32_t slot, std::string name);
   kj::Promise<void> restoreFacets(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd,
       std::function<void()> channelLost);

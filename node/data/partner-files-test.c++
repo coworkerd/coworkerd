@@ -38,7 +38,7 @@ kj::Path find(const kj::Directory& dir, std::string_view suffix) {
   KJ_FAIL_REQUIRE("missing partner evidence");
 }
 
-std::string get(const kj::Directory& dir, const kj::Path& path) {
+std::string get(const kj::ReadableDirectory& dir, const kj::Path& path) {
   auto bytes = dir.openFile(path)->readAllBytes();
   return {reinterpret_cast<const char*>(bytes.begin()), bytes.size()};
 }
@@ -570,17 +570,25 @@ void finish(const kj::Directory& dir) {
   reject([&] { files.uploadedFor(shard, epoch, first.next, 1); });
 }
 
-void superseded(const kj::Directory& dir) {
+void superseded(const kj::Directory& stack) {
+  auto journal = stack.openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
+  auto& dir = *journal;
   PartnerFiles files(dir);
   Database root{db.object, 0};
   files.append(record(2, root), true, 1);
   auto frame = find(dir, ".record"), head = find(dir, ".head");
   auto bytes = get(dir, frame), progress = get(dir, head);
-  reject([&] { files.supersede(at(2, root)); });
+  reject([&] { files.supersede(at(2, root), stack); });
   files.fence(shard, term);
-  reject([&] { files.supersede(at(1, root)); });
-  KJ_REQUIRE(dir.exists(frame));
-  files.supersede(at(2, root));
+  reject([&] { files.supersede(at(1, root), stack); });
+  auto held = dir.openFile(frame);
+  auto archive = files.supersede(at(2, root), stack);
+  KJ_REQUIRE(archive.starts_with("partner-superseded/"));
+  auto folder = stack.openSubdir(kj::Path::parse(archive.c_str()));
+  auto copy = folder->openFile(frame);
+  KJ_REQUIRE(copy->stat().hashCode == held->stat().hashCode && held->stat().linkCount == 1 &&
+      get(*folder, frame) == bytes);
+  stack.remove(kj::Path({"partner-superseded"}));
   KJ_REQUIRE(!dir.exists(frame) && !dir.exists(head));
   // Crash after receipt sync, before either removal.
   put(dir, head, progress);
