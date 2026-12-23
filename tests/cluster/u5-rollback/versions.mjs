@@ -4,7 +4,7 @@ import { copyFile, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Cluster, waitForDurableMembership } from '../cluster.mjs';
 import { removeFixtureImage } from '../image-cleanup.mjs';
-import { waitForPartners } from './partners.mjs';
+import { stablePeers, waitForCurrent, waitForPartners } from './partners.mjs';
 import { candidate, release } from './proof.mjs';
 
 const binaries = ['coworkerd', 'coworkerd-launcher', 'coworkerd-apiserver', 'coworkerd-threaded',
@@ -145,6 +145,7 @@ export class RollingCluster extends Cluster {
 
   async roll(node,tag,step='503-normal-stop') {
     assert.ok(this.nodes.includes(node) && [release,candidate].includes(tag));
+    await stablePeers(this,step,node,this.emit);
     await waitForPartners(this,step+'-before',this.emit);
     const span=await this.stopAndCount(node);
     await this.readAudit(); // Fix the departing node's last DELETE to the old package.
@@ -155,6 +156,7 @@ export class RollingCluster extends Cluster {
     await this.refreshUrl(node);
     await waitForDurableMembership(this);
     await this.verify(node);
+    await waitForCurrent(this,step,this.emit);
     span.end=Date.now();
     // The authenticated state reply and current generation establish
     // membership and liveness. Start the shortfall clock immediately.

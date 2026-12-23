@@ -14,6 +14,38 @@ export function sample({ membership, durableLog, durableShards }) {
   };
 }
 
+// Active IDs can precede the new epoch in a peer's view. Wait for
+// convergence before starting the independent shortfall timer.
+export function currentMembership(views, nodes) {
+  return nodes.every(n => {
+    const v = views[n];
+    return v.epoch && v.instance && v.lease === 'active' && v.expired === false &&
+      v.members?.length === nodes.length && nodes.every(peer =>
+        v.members.some(m => m.node === peer && m.epoch === views[peer].epoch));
+  });
+}
+
+async function readViews(cluster) {
+  return Object.fromEntries(await Promise.all(cluster.nodes.map(async node =>
+    [node, sample(await cluster.state(node, { timeout: 5000 }))])));
+}
+
+export async function waitForCurrent(cluster, step, emit) {
+  const start = performance.now();
+  for (;;) {
+    const views = await readViews(cluster);
+    const elapsedMs = Math.ceil(performance.now() - start);
+    if (currentMembership(views, cluster.nodes)) {
+      checkViews(views, cluster.nodes);
+      emit('members-current', { step, elapsedMs });
+      return;
+    }
+    emit('membership-lag', { step, elapsedMs, views });
+    assert.ok(elapsedMs < 60000, step + ' peers did not learn the new epoch');
+    await delay(250);
+  }
+}
+
 export function checkViews(views, nodes) {
   const counts = {}, gaps = [], held = [];
   for (const node of nodes) {
@@ -74,8 +106,7 @@ export async function waitForPartners(cluster, label, emit, probe = fixtureStore
   const { nodes } = cluster;
   let polls = 0;
   for (;;) {
-    const views = Object.fromEntries(await Promise.all(nodes.map(async node =>
-      [node, sample(await cluster.state(node, { timeout: 5000 }))])));
+    const views = await readViews(cluster);
     const elapsedMs = Math.ceil(performance.now() - started);
     emit('partner-sample', { label, elapsedMs, views });
     const state = checkViews(views, nodes);
@@ -96,5 +127,50 @@ export async function waitForPartners(cluster, label, emit, probe = fixtureStore
     }
     assert.ok(performance.now() < deadline, label + ' incomplete partner coverage');
     await delay(400);
+  }
+}
+
+// Give every survivor a new, uninterrupted observation period for this
+// stop. Generations and all three membership views must agree throughout.
+export class Continuity {
+  observe(now, generation) {
+    const reason = !generation ? 'unavailable' :
+      this.generation && generation !== this.generation ? 'new generation' :
+      this.last !== undefined && now - this.last > 3000 ? 'missed sample' : undefined;
+    if (!this.generation || reason) this.start = now;
+    this.generation = generation;
+    this.last = now;
+    return { reason, onlineMs: now - this.start };
+  }
+}
+
+export async function stablePeers(cluster, step, stopping, emit) {
+  const nodes = cluster.nodes;
+  const survivors = nodes.filter(n => n !== stopping);
+  assert.equal(survivors.length, 2);
+  const clock = new Continuity();
+  const start = performance.now();
+  let resets = 0;
+  for (;;) {
+    const results = await Promise.allSettled(nodes.map(node => cluster.state(node, { timeout: 3000 })));
+    const views = Object.fromEntries(results.map((r, i) => [nodes[i],
+      r.status === 'fulfilled' ? sample(r.value) : { error: String(r.reason).slice(0, 200) }]));
+    const live = currentMembership(views, nodes);
+    const generation = live && survivors.map(n => views[n].epoch + '/' + views[n].instance).join(',');
+    const now = performance.now();
+    const { reason, onlineMs } = clock.observe(now, generation);
+    const elapsedMs = Math.ceil(now - start);
+    emit('uptime-sample', { step, stopping, elapsedMs, views });
+    if (reason) {
+      emit('uptime-reset', { step, elapsedMs, reason });
+      resets++;
+    }
+    if (live) checkViews(views, nodes);
+    if (live && onlineMs >= 60000) {
+      emit('uptime-ready', { step, stopping, survivors, elapsedMs, onlineMs: Math.floor(onlineMs), resets });
+      return;
+    }
+    assert.ok(elapsedMs < 240000, step + ' peers never continuously online');
+    await delay(1000);
   }
 }

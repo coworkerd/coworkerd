@@ -5,6 +5,23 @@ import { join } from 'node:path';
 
 const iso = t => new Date(t).toISOString();
 
+export function releaseSummary(text, node) {
+  const events = [];
+  for (const line of text.split('\n')) {
+    const marker = '[server-drain] ';
+    const index = line.indexOf(marker);
+    if (index < 0 || !line.includes('"shards-released"')) continue;
+    try {
+      const event = JSON.parse(line.slice(index + marker.length));
+      if (event.nodeId === node && event.event === 'shards-released') events.push(event);
+    } catch { /* Keep partial lines in the original log. */ }
+  }
+  if (events.length !== 1) return { missing: true, lines: events.length };
+  const { shards, release } = events[0].durableObjects ?? {};
+  if (![release?.written, release?.failed].every(Number.isInteger)) return { missing: true, shards };
+  return { shards, written: release.written, failed: release.failed, elapsedMs: release.elapsedMs };
+}
+
 export class Logs {
   constructor(out, tool, emit) {
     this.out = out;
@@ -37,6 +54,7 @@ export class Logs {
     this.files.set(file, node);
     this.seen.add(id);
     this.emit('logs-saved', { node, window, lines: result.stdout.split('\n').length-1 });
+    this.emit('release', { node, ...releaseSummary(result.stdout, node) });
     this.count(false);
     return window;
   }

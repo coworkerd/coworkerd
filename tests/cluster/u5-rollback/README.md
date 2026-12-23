@@ -66,3 +66,17 @@ the first empty response time and the separate duration including verification
 against the installed OPEN terms. A partnerless installed term must appear
 with zero recorded partners. Abort on missing or unreadable data. A changed
 term needs a new sample. Inspect nonempty samples and report discrepancies.
+
+For the full rolling sequence, start a fresh one-minute observation before
+each stop. Poll authenticated state once per second and require all members
+to agree on epochs. A failed response, inactive member, survivor generation
+change or sample gap above three seconds resets the clock. The stop follows
+the final all-node shortfall check. An empty array alone cannot establish
+coverage of closed shards or shards with no other visible member. Compare
+each stopping node's held count with the written and failed numbers in its
+own top-level `shards-released` event. Keep missing counters explicit.
+
+The membership check allows up to 60 seconds for an active peer list to
+learn the new epoch. Record the lag separately. Start timing shortfalls
+after the current generations agree. An unreadable state response during
+this check and missing shortfall data remain failures.

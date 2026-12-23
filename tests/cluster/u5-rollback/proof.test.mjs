@@ -7,6 +7,8 @@ import test from 'node:test';
 import { advanced, candidate, compacted, diff, each, names, release, removals, requireSeed,
   rounds, verifyRows, view } from './proof.mjs';
 import { RollingCluster } from './versions.mjs';
+import { releaseSummary } from './logs.mjs';
+import { Continuity, currentMembership, sample, checkViews, checkTerms, waitForPartners } from './partners.mjs';
 
 const hex=n=>n.toString(16).padStart(16,'0');
 const small=n=>'log0-'+hex(n)+'-'+hex(n)+'-00000001.ltx';
@@ -120,7 +122,6 @@ test('the Worker writes four independent SQLite histories and rejects mutations'
   } finally { for(const db of files)db.close(); }
 });
 
-import { sample, checkViews, checkTerms, waitForPartners } from './partners.mjs';
 
 function live() {
   const nodes=['node-1','node-2','node-3'];
@@ -146,7 +147,9 @@ test('an unreadable node, missing array or stale membership never admits a stop'
     assert.throws(()=>checkViews(views,nodes),/missing durableLog.data.shortfalls/);
   }
   views['node-2'].shortfalls=[];
-  views['node-2'].members[0].epoch='33';
+  assert.equal(currentMembership(views,nodes),true);
+  views['node-1'].members[1].epoch='33';
+  assert.equal(currentMembership(views,nodes),false);
   assert.throws(()=>checkViews(views,nodes),/peer generation/);
   await assert.rejects(waitForPartners({nodes,state:async()=>{throw Error('unreadable');}},
     'test',()=>{}),/unreadable/);
@@ -163,4 +166,27 @@ test('cross-check the partnerless shard with the installed term and the right ow
   assert.equal(checkTerms(checkViews(views,nodes),{...records,[key+'.end']:{}}),undefined);
   views['node-1'].shortfalls=[];
   assert.equal(checkTerms(checkViews(views,nodes),records)[0].partners.length,2);
+});
+
+
+test('restart the full minute after a disconnect, changed generation or observation gap',()=>{
+  const clock=new Continuity();
+  for(let ms=0;ms<=60000;ms+=1000) assert.equal(clock.observe(ms,'v1').onlineMs,ms);
+  assert.equal(clock.observe(61000,false).onlineMs,0);
+  assert.equal(clock.observe(62000,'v1').onlineMs,0);
+  assert.equal(clock.observe(63000,'v1').onlineMs,1000);
+  assert.equal(clock.observe(64000,'v2').onlineMs,0);
+  assert.equal(clock.observe(68000,'v2').onlineMs,0);
+});
+
+test('read a stop report once, excluding exit summaries, and preserve missing fields',()=>{
+  const node='node-1';
+  const event={event:'shards-released',nodeId:node,
+    durableObjects:{shards:3,release:{written:2,failed:1,elapsedMs:102}}};
+  const log=e=>'2026-12-23T10:12:34Z [server-drain] '+JSON.stringify(e)+'\n';
+  assert.deepEqual(releaseSummary(log(event)+log({event:'exit',nodeId:node,record:event}),node),
+    {shards:3,written:2,failed:1,elapsedMs:102});
+  assert.equal(releaseSummary(log(event),'node-3').missing,true);
+  delete event.durableObjects.release.failed;
+  assert.equal(releaseSummary(log(event),node).missing,true);
 });
