@@ -326,16 +326,29 @@ class LocalCluster extends Cluster {
 
   beginFault(node, reason) {
     assert.ok(!this.activeFaults.has(node), `no overlapping planned fault for ${node}`);
-    const window = { name: 'node-stopped', node, reason, from: new Date().toISOString() };
-    this.activeFaults.set(node, window);
-    this.faultWindows.push(window);
+    const from = new Date().toISOString();
+    // Every planned stop here is performed with a hibernating test socket.
+    const windows = ['node-stopped', 'client-disconnect'].map(name => ({ name, node, reason, from }));
+    this.activeFaults.set(node, windows);
+    this.faultWindows.push(...windows);
   }
 
   endFault(node) {
-    const window = this.activeFaults.get(node);
-    assert.ok(window, `planned stop for ${node}`);
-    window.to = new Date().toISOString();
+    const windows = this.activeFaults.get(node);
+    assert.ok(windows, `planned stop for ${node}`);
+    const to = new Date().toISOString();
+    for (const window of windows) window.to = to;
     this.activeFaults.delete(node);
+  }
+
+  disconnect(ledger, reason) {
+    const socket = ledger.socket;
+    ledger.socket = null;
+    if (!socket || socket.readyState === WebSocket.CLOSED) return;
+    const from = new Date().toISOString();
+    socket.terminate();
+    this.faultWindows.push({ name: 'client-disconnect', object: ledger.name,
+      node: ledger.ingress, reason, from, to: new Date().toISOString() });
   }
 
   async captureNode(node) {
@@ -375,8 +388,8 @@ class LocalCluster extends Cluster {
     }
     const windows = this.faultWindows.flatMap(w => ['--window', `${w.name}=${w.from}..${w.to}`]);
     const tool = join(logTool, 'log-kinds.py');
-    const args = ['-I', tool, ...windows, ...this.logInputs];
-    const table = await commandToFile('python3', args, join(folder, 'log-kinds.txt'), { collectStderr: false });
+    const table = await commandToFile('python3', ['-I', tool, '--summary', ...windows, ...this.logInputs],
+      join(folder, 'log-kinds.txt'), { collectStderr: false });
     const jsonFile = join(folder, 'log-kinds.json');
     const machine = await commandToFile('python3', ['-I', tool, '--json', ...windows, ...this.logInputs], jsonFile,
       { collectStderr: false });
@@ -444,9 +457,10 @@ async function openSocket(cluster, node, name) {
 }
 
 async function connect(cluster, node, ledger, transition = false) {
-  ledger.socket?.terminate();
+  cluster.disconnect(ledger, 'explicit reconnect');
   const open = () => openSocket(cluster, node, ledger.name);
   ledger.socket = transition ? await eventually(`reconnect ${ledger.name}`, open, { timeout: 90000, interval: 1000 }) : await open();
+  ledger.ingress = node;
 }
 
 function nextMessage(socket) {
@@ -652,7 +666,7 @@ async function historyScenario(cluster, tenant, ledgers) {
       summaries[index].coldOwner = { before, after };
       summaries[index].acknowledged = item.rows.length;
     } finally {
-      item.socket?.terminate();
+      cluster.disconnect(item, 'finished cold-owner check');
       await cluster.startNode(before.nodeId);
     }
   }
@@ -711,7 +725,7 @@ for (const name of scenarios) {
     await record('scenario-fail', { scenario: name, message: error.message, acknowledged: ledgers.map(item => ({ name: item.name, count: item.rows.length })) });
     await cluster.diagnosticsFor(name, error).catch(diagnostic => console.error(diagnostic));
   } finally {
-    for (const item of ledgers) item.socket?.terminate();
+    for (const item of ledgers) cluster.disconnect(item, 'fixture teardown');
     try { await cluster.auditLogs(!failure); }
     catch (error) {
       await record('log-audit-fail', { scenario: name, message: error.message });
