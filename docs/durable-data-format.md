@@ -396,14 +396,20 @@ a writer that supports snapshots.
   counts in full and the owner writes one snapshot. A selected log ending
   exactly at 3 would already count at 3. Merge thresholds still count
   each selected input at its full size even when replay uses only a suffix.
-- Five idle minutes can make a merge due. There is no guarantee that a cold
+- Five idle minutes make a merge of the selected small logs due, even of
+  one. Idleness merges small logs with each other only. Merged logs are
+  merged with each other only when replay selects at least 64 of them
+  (16 on the early turn after open) or at least 32 MiB of them. That
+  merge starts at the oldest log selected after the snapshot and takes
+  the small logs that follow as well. There is no guarantee that a cold
   read will need only one or two files ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
   Count the files used for replay under section 3. For example, after a
-  snapshot through 10, combine merged logs [11,12] and [13,14] into
-  [11,14], all in the same term.
-  Four files remain in the directory. The snapshot and the new merge
-  suffice for replay in this example. Both older merges stay until a snapshot
-  covers them and sections 5 and 10 permit deletion.
+  snapshot through 10 and a merged log [11,14], one commit and five idle
+  minutes turn the small log [15,15] into the merged log [15,15], all in
+  the same term. The owner neither reads nor rewrites [11,14].
+  Four files remain in the directory. The snapshot and the two merged
+  logs suffice for replay in this example. The small log stays until
+  sections 5 and 10 permit deletion.
 - Merging previously merged logs also produces a `log1-` file. Listings are paged.
 
 **Planning a large directory.** In 0.7.3 the planner applies a working limit of 262,144 records

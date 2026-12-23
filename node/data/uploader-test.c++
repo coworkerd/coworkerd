@@ -73,6 +73,8 @@ void thresholds() {
   expect(MERGE);
   --state.mergedBytes;
   expect(NONE);
+  state.idleMs = policy.idleMs;  // Idleness merges small logs only.
+  expect(NONE);
   state.mergedCount = 63;
   expect(NONE);
   ++state.mergedCount;
@@ -921,6 +923,93 @@ void boundedMerges(kj::WaitScope& wait) {
   f.uploader.tick(256 * MiB, 6, 0).wait(wait);
   const std::vector<File> expected{merged, {File::MERGED_LOG, 3, 4, term}, {File::MERGED_LOG, 5, 6, term}};
   KJ_REQUIRE(f.store.begins == 3 && f.read().logs == expected);
+}
+
+// Selected files of one changed page each, as an opener hands them over.
+// A listed size other than the stored one models a large file.
+std::vector<coworkerd::ListedObject> putFiles(Fixture& f, std::span<const File> files, uint64_t listedSize = 0) {
+  const auto& h = f.source.history;
+  std::vector<coworkerd::ListedObject> listing;
+  for (const auto& file : files) {
+    const auto& last = h.commits.at(file.end - 1);
+    f.store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
+        h.commits.at(file.start - 1).preChecksum, last.payload.unixMs}, last.postChecksum,
+        [&](const ltx::Page& emit) { emit(1, h.states.at(file.end).at(1)); });
+    if (listedSize && file.kind == File::MERGED_LOG) f.store.encodedSizes[name(file)] = listedSize;
+    listing.push_back(f.store.metadata(name(file)));
+  }
+  return listing;
+}
+
+void idleSmallLog(kj::WaitScope& wait) {
+  // A snapshot, a large merged log after it, then one write and more than
+  // five idle minutes: the merge takes the new small log alone. Nothing
+  // reads or rewrites the merged log. Replaced files stay, as they do
+  // while cleanup only records.
+  Fixture f;
+  auto& source = f.source;
+  auto& store = f.store;
+  source.cleanup.recordOnly = true;
+  for (uint64_t i = 1; i <= 4; ++i) source.history.add(term, 1, char(i), 1);
+  const File base{File::SNAPSHOT, 1, 1, term}, large{File::MERGED_LOG, 2, 3, term};
+  const File small{File::SMALL_LOG, 4, 4, term}, tail{File::MERGED_LOG, 4, 4, term};
+  const std::array before{base, large};
+  auto listing = putFiles(f, before, 20 * MiB);
+  source.uploadedThrough = 3;
+  f.uploader.firstOpen(listing, f.read());
+  constexpr uint64_t databaseBytes = 64 * MiB;
+  const uint64_t written = source.now = policy.intervalMs;
+  f.uploader.tick(databaseBytes, 4, written).wait(wait);
+  KJ_REQUIRE(store.creates == 1 && store.objects.contains(name(small)) && !store.begins && !store.reads);
+  source.cache.clear();
+  source.now = written + policy.idleMs + 1;
+  f.uploader.tick(databaseBytes, 4, written).wait(wait);
+  const std::vector<File> fetched{small}, selected{large, tail};
+  KJ_REQUIRE(source.mergeAttempts == 1 && store.begins == 1 && store.readFiles == fetched,
+      source.mergeAttempts, store.begins, store.readFiles.size());
+  KJ_REQUIRE(store.objects.size() == 4 && store.objects.contains(name(tail)) && f.read().logs == selected);
+  // The regular pass thirty seconds later finds two merged logs below
+  // the count and byte thresholds and leaves them.
+  source.now += policy.intervalMs;
+  KJ_REQUIRE(!f.uploader.due(databaseBytes, 4, written));
+  f.uploader.tick(databaseBytes, 4, written, Uploader::Trigger::INTERVAL).wait(wait);
+  KJ_REQUIRE(source.mergeAttempts == 1 && store.begins == 1 && store.readFiles == fetched &&
+      store.objects.size() == 4 && f.read().logs == selected);
+}
+
+void mergedLogCount(kj::WaitScope& wait) {
+  // Merged logs are still merged with each other by count: at 16 on the
+  // early turn after open and at 64 on a regular pass, idle or not. That
+  // merge takes every selected log since the snapshot.
+  for (bool opening : {true, false}) {
+    const uint64_t count = opening ? 16 : policy.mergeCount;
+    for (uint64_t logs : {count - 1, count}) {
+      Fixture f;
+      auto& source = f.source;
+      auto& store = f.store;
+      source.cleanup.recordOnly = true;
+      const uint64_t end = logs + 1;
+      for (uint64_t i = 1; i <= end; ++i) source.history.add(term, 1, char(i), 1);
+      std::vector<File> files{{File::SNAPSHOT, 1, 1, term}};
+      for (uint64_t i = 2; i <= end; ++i) files.push_back({File::MERGED_LOG, i, i, term});
+      auto listing = putFiles(f, files);
+      const std::vector<File> inputs(files.begin() + 1, files.end());
+      source.uploadedThrough = end;
+      f.uploader.firstOpen(listing, f.read());
+      source.now = policy.idleMs;
+      f.uploader.tick(64 * MiB, end, 0,
+          opening ? Uploader::Trigger::COMPACTION_ONLY : Uploader::Trigger::INTERVAL).wait(wait);
+      if (logs < count) {
+        KJ_REQUIRE(!source.mergeAttempts && !store.begins && !store.reads && f.read().logs == inputs,
+            opening, logs, source.mergeAttempts);
+        continue;
+      }
+      const File combined{File::MERGED_LOG, 2, end, term};
+      KJ_REQUIRE(source.mergeAttempts == 1 && store.begins == 1 && store.readFiles == inputs,
+          opening, logs, source.mergeAttempts, store.readFiles.size());
+      KJ_REQUIRE(store.objects.size() == end + 1 && f.read().logs == std::vector<File>{combined});
+    }
+  }
 }
 
 void unavailableSnapshot(kj::WaitScope& wait) {
@@ -2819,11 +2908,13 @@ void idleAfterPruning(kj::WaitScope& wait) {
       KJ_REQUIRE(!store.objects.contains(name(late)) && !store.reads && !store.begins);
     }
     f.uploader.tick(4096, selected.through, 0).wait(wait);
+    // Idleness merges small logs only. Two merged logs below the count
+    // and byte thresholds stay as they are.
     KJ_REQUIRE(store.objects.contains(name(a)) && store.objects.contains(name(b)) &&
-        !store.objects.contains(name(late)) && store.objects.contains(name(compacted)));
+        !store.objects.contains(name(late)) && !store.objects.contains(name(compacted)));
     const std::vector<File> expected{a, b};
-    KJ_REQUIRE(store.objects.size() == (start == 1 ? 3 : 4) && store.readFiles == expected);
-    KJ_REQUIRE(f.read().logs == std::vector<File>{compacted});
+    KJ_REQUIRE(store.objects.size() == (start == 1 ? 2 : 3) && store.readFiles.empty() && !store.begins);
+    KJ_REQUIRE(f.read().logs == expected);
   }
 }
 #endif
@@ -4077,6 +4168,8 @@ int main() {
   auto io = kj::setupAsyncIo();
   mixedVersionUploads(io.waitScope);
   boundedMerges(io.waitScope);
+  idleSmallLog(io.waitScope);
+  mergedLogCount(io.waitScope);
   steadyWrites(io.waitScope);
   pendingMerge(io.waitScope);
   unavailableSnapshot(io.waitScope);

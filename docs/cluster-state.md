@@ -531,7 +531,7 @@ It does not require a snapshot. See [facet deletion](durable-data-format.md#21-d
 | --- | --- | --- |
 | Owner upload | Every 30 seconds for changed databases | Create one or more small LTX logs. Split only between commits. A single encoded request is limited to 68 MiB |
 | Partner upload | Missing coverage notice for three partner intervals (90 seconds by default) | Publish records still owed to the bucket. The manual [`takeover-core`](../tests/cluster/faults/takeover-live.mjs) case checks partner publication during takeover |
-| Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs | Since [#964](https://github.com/coworkerd/coworkerd/pull/964), the owner can combine multiple logs even if it must defer a snapshot |
+| Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs. Idleness merges small logs only: merged logs are merged with each other at 64 of them (16 on the first compaction turn after open) or 32 MiB of them | Since [#964](https://github.com/coworkerd/coworkerd/pull/964), the owner can combine multiple logs even if it must defer a snapshot |
 | Snapshot | Selected log bytes reach the larger of 4 MiB and the database size, or more than 128 small logs are selected for a database up to 256 MiB | Check the rule again at the pinned position and publish the confirmed image |
 
 **0.7.2** has neither multi-log merges nor live owner snapshots. A store outage

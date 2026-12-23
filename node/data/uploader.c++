@@ -49,8 +49,7 @@ static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState
   if (state.smallCount && (state.smallCount >= count || state.smallBytes >= policy.mergeBytes ||
       (!state.dirty && state.idleMs >= policy.idleMs)))
     return UploadAction::MERGE;
-  if (state.mergedCount > 1 && (state.mergedCount >= count ||
-      state.mergedBytes >= policy.mergeBytes || (!state.dirty && state.idleMs >= policy.idleMs)))
+  if (state.mergedCount > 1 && (state.mergedCount >= count || state.mergedBytes >= policy.mergeBytes))
     return UploadAction::MERGE;
   return image ? UploadAction::SNAPSHOT : UploadAction::NONE;
 }
@@ -1760,7 +1759,7 @@ struct Uploader::State {
         add(st.selectedLogBytes, size);
         if (file.kind == File::SMALL_LOG) ++st.selectedSmallLogs;
       }
-      // Keep cheap idle consolidation for small databases. Without a
+      // A small database may merge its merged logs again. Without a
       // snapshot, large databases only merge the trailing small logs:
       // never rewrite their level-one image on the next threshold.
       if (file.end <= mergeAfter ||
@@ -2117,7 +2116,7 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     // passes never strand a small-log prefix behind a newer merge.
     auto first = s.plan.logs.end() - (st.smallCount + st.mergedCount);
     auto count = mergeCount(s.policy, compactOnly);
-    bool smallOnly = (st.dirty || st.idleMs < s.policy.idleMs) && st.smallCount &&
+    bool smallOnly = st.smallCount &&
         (st.mergedCount < 2 || (st.mergedCount < count && st.mergedBytes < s.policy.mergeBytes));
     auto sizeOf = [&](const File& f) { return s.files.at(fileName(f)).size; };
     const bool shortRun = compactOnly && st.databaseBytes > COUNT_PRIORITY;

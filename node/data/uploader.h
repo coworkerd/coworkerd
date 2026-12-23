@@ -20,6 +20,8 @@
 // at max(database bytes, 4 MiB) of selected logs or more than 128 selected
 // small logs for a database of at most 256 MiB. Idle delay defaults to
 // five minutes. Retention defaults to zero or 7 days for D1.
+// Idleness makes a merge of small logs due and merges only those. Merged
+// logs are merged with each other by count or bytes alone.
 namespace coworkerd::data {
 
 class UploadScratch;
