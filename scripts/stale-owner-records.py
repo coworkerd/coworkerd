@@ -88,18 +88,25 @@ It reads only, and it does not use the list. It says "the move is complete and r
 of this holds: every stream with a file in DIR is in DIR with all its .recovery and .commit files
 and has nothing left in owner-records; every stream in DIR, judged from its files in DIR by the
 same rule as above (with the .holder files of owner-records and the two listings), is COVERED;
-every stream that is still in owner-records is whole, so that the node starts; and DIR holds
-nothing else. Otherwise it names the stream: "MOVED IN PART" (move the rest or put these back),
+nothing is found in owner-records that stops a node at its start; and DIR holds nothing else.
+Otherwise it names the stream or the file: "MOVED IN PART" (move the rest or put these back),
 "MOVED BUT NOT COVERED" (put these files back), "BROKEN IN owner-records" (the node will not
-start). It sees the two directories and nothing else: files of a stream that were taken to any
-other place are not seen. For that the check command in the list carries, as --left N:M, the
-number of streams and of their files that owner-records must still hold, and the check compares
-it with what it finds; without --left it prints what it finds, for you to compare with the last
-line of the list. Exit status: 0 the move is complete and right, 1 it is not, 2 a directory or a
-listing is not usable or DIR is empty.
+start). In owner-records it looks at what the node's scan at its start looks at: the names that
+end in .recovery or .commit, the numbers of the records against the .recovery file, and of every
+record that the scan reads its header and its length. It does not check the content of a record
+or that one record follows from the one before, as the node does: it never says that the node
+will start, only that nothing was found that would stop it. It sees the two directories and
+nothing else: files of a stream that were taken to any other place are not seen. For that the
+check command in the list carries, as --left N:M, the number of streams and of their files that
+owner-records must still hold, and the check compares it with what it finds; without --left it
+prints what it finds, for you to compare with the last line of the list. One loss no check can
+see: the one record of a moved stream that its owner wrote and never handed out, when it is in
+neither directory. The list that you kept is the only record of it: compare DIR with the list.
+Exit status: 0 the move is complete and right, 1 it is not, 2 a directory or a listing is not
+usable or DIR is empty.
 
-A node with a stream moved only in part stops when it starts, and its message does not name the
-stream:
+A node with a stream moved only in part can stop when it starts, and its message does not name
+the stream:
     "owner record without its recovery journal"   a .recovery file was moved, records were not
     "missing exposed owner tail"                  records were moved, the .recovery file was not
     "gap in local owner history"                  some records in the middle were moved
@@ -144,8 +151,9 @@ DO_NOT_MOVE = 'Move nothing of a stream that is marked DO NOT TOUCH.'
 NODE_SAYS_NO_JOURNAL = 'owner record without its recovery journal'
 NODE_SAYS_NO_TAIL = 'missing exposed owner tail'
 NODE_SAYS_GAP = 'gap in local owner history'
+NODE_SAYS_NO_ADMISSION = 'incomplete terminal admission'
 MOVE_HEADER = ('# Keep this list. It is the only record of what was moved; '
-               'a stream moved only in part stops the node when it starts.')
+               'a stream moved only in part can stop the node when it starts.')
 MOVE_CHECK = '# Before you start the node, run: '
 
 HEX64 = '[0-9a-f]{64}'
@@ -538,7 +546,11 @@ def add_shard_key(listing, namespace, shard, rest, size, wanted_shards):
     listing.term_record_count += is_record
     if (namespace, shard) not in wanted_shards:
         return
-    listing.term_keys[(namespace, shard)]['do/%s/shards/%d/%s' % (namespace, shard, rest)] = size
+    name = 'do/%s/shards/%d/%s' % (namespace, shard, rest)
+    if size == 0:
+        # A node writes an encoded term into a term record (node/data/bucket-terms.h).
+        raise Unusable('%s is empty in the listing: a node writes no empty term record; %s' % (name, ASK))
+    listing.term_keys[(namespace, shard)][name] = size
     if is_record:
         listing.term_records.add((namespace, shard, number))
         listing.newest_term[(namespace, shard)] = max(number, listing.newest_term.get((namespace, shard), 0))
@@ -629,6 +641,14 @@ def check_witnesses(listing, witnesses):
         if reach < seen:
             raise Unusable(NOT_SEEN % ('stream %s: this node saw the commits 1 to %d of its database in the '
                                        'bucket, the listing has files for 1 to %d only' % (stem, seen, reach)))
+
+
+def carry_shard_numbers(first, second):
+    """Let the second listing, which the verdicts are read from, know the highest shard number
+    that either listing has of a namespace: a shard number that does not fit this script
+    (listing_reasons()) counts in whichever listing it stands."""
+    for namespace, highest in first.highest_shard.items():
+        second.highest_shard[namespace] = max(highest, second.highest_shard.get(namespace, 0))
 
 
 def check_listing(path, listing, root, holders, witnesses):
@@ -1014,18 +1034,20 @@ def stream_count(streams, misnamed):
 def move_lines(arguments, names, left):
     """The plain names of the covered streams' files, or the commands that move them: one per
     line, with full paths, under a line that says to keep them, above the command that checks
-    the move and the count of what must stay. left: that count, streams and files."""
+    the move and the count of what must stay. left: that count, streams and files. The paths are
+    the resolved ones of parse_arguments(): what is printed is what was inspected."""
     if arguments.mv is None or not names:
         return names
-    root = os.path.abspath(os.path.join(arguments.data_directory, 'owner-records'))
-    target = os.path.abspath(arguments.mv)
+    root = os.path.join(arguments.data_directory, 'owner-records')
+    target = arguments.mv
     # Across file systems a move is a copy and a delete: an interrupted copy leaves half a file
     # under the final name. The check of the finished move looks at the length of every record.
     notice = [OTHER_FILE_SYSTEM] if os.stat(target).st_dev != os.stat(root).st_dev else []
     commands = ['mv -n -- %s %s' % (shlex.quote(os.path.join(root, name)), shlex.quote(os.path.join(target, name)))
                 for name in names]
-    paths = [sys.argv[0], arguments.data_directory] + arguments.listings
-    check = ['python3'] + [os.path.abspath(path) for path in paths] + ['--moved', target, '--left', '%d:%d' % left]
+    script = os.path.realpath(sys.argv[0])
+    check = ['python3', script, arguments.data_directory] + arguments.listings
+    check += ['--moved', target, '--left', '%d:%d' % left]
     return notice + [MOVE_HEADER] + commands + [
         MOVE_CHECK + ' '.join(shlex.quote(word) for word in check),
         '# After the move owner-records must still hold %d streams (%d files).' % left]
@@ -1158,6 +1180,7 @@ def report(arguments):
     for path, each in zip(arguments.listings, (first, listing)):
         check_listing(path, each, root, holders, witnesses_of(states))
     check_same(first, listing, largest_handed_out(states))
+    carry_shard_numbers(first, listing)
     counts = collections.Counter()
     verdict_lines = []
     movable = []
@@ -1247,27 +1270,74 @@ def not_covered_reason(target, stem, moved, state, listing, names):
     return '; '.join(each.cause for each in judge(target, moved, recovery, database, term, listing, names).reasons)
 
 
-def node_start_problem(root, stem, files):
-    """Why a node does not start with this stream as it lies in owner-records, or None.
+def read_at_start(recovery, records):
+    """The records of a stream that the scan at a node's start reads, or what it stops at.
 
-    The scan of owner-records at the start (node/data/owner-inventory.c++): a record needs its
-    journal and a name that the node reads; above "published" the records are without a gap, at
-    most one lies above the last commit handed out, and none is missing up to "exposed"; a
-    settled stream has no record beyond its settlement.
+    scan() in node/data/owner-inventory.c++. A stream settled as superseded: no record beyond
+    the settlement, none is read. Settled otherwise: no record beyond the settlement, and a
+    record above the last commit handed out must be the settled one and lie right after that
+    commit; it is read. Not settled: the records above "published" are without a gap, at most
+    one lies above the last commit handed out, none is missing up to "exposed"; all are read.
     """
-    odd = [name for name in files.others if name.endswith('.commit')]
-    if odd:
-        return 'a record with a name that the node does not read: %s' % odd[0]
+    numbers = sorted(records)
+    handed_out = max(recovery.exposed, recovery.published)
+    beyond = [number for number in numbers if recovery.settled and number > recovery.settled]
+    if beyond:
+        return [], 'record %d lies beyond the settlement of the stream at %d' % (beyond[0], recovery.settled)
+    if recovery.basis == BASIS_SUPERSEDED:
+        return [], None
+    if recovery.settled:
+        above = [number for number in numbers if number > handed_out]
+        if above and above != [handed_out + 1]:
+            return [], ('record %d lies above commit %d and is not the one record that a settled stream may '
+                        'keep there (a node says at its start: %s)' % (above[0], handed_out, NODE_SAYS_NO_ADMISSION))
+        return above, None
+    above = [number for number in numbers if number > recovery.published]
+    if above and not recovery.registered:
+        return [], 'records above "published" in a stream that is not registered'
+    return above, '; '.join(str(each) for each in record_reasons(records, recovery)) or None
+
+
+def node_start_problem(root, stem, files):
+    """What a node would stop at in this stream as it lies in owner-records, or None.
+
+    The numbers of its records against its .recovery file, and of every record that the scan at
+    the start reads the names and numbers in its header and its length (journal::read()). The
+    content of a record and its link to the record before are not checked here.
+    """
+    if not files.has_recovery and not files.records:
+        return None
     recovery, problem = journal_of(root, stem, files)
     if problem:
-        return problem if files.records or files.has_recovery else None
-    last = max(files.records, default=0)
-    if recovery.settled:
-        beyond = last > recovery.settled
-        return 'record %d lies beyond its settlement at %d' % (last, recovery.settled) if beyond else None
-    if last > recovery.published and not recovery.registered:
-        return 'records above "published" in a stream that is not registered'
-    return '; '.join(str(each) for each in record_reasons(files.records, recovery)) or None
+        return problem
+    read, problem = read_at_start(recovery, files.records)
+    if problem:
+        return problem
+    database, term = parse_stem(stem)
+    for number in read:
+        problem = record_problem(root, files.records[number], database, term, shard_of(database.object), number)
+        if problem:
+            return problem
+    return None
+
+
+def names_that_a_node_rejects(names):
+    """The names in owner-records that the scan at a node's start reads and does not accept.
+
+    It reads every name that ends in .recovery or .commit (scan() and identify() in
+    node/data/owner-inventory.c++) and stops at one that is not the journal or a record of a
+    stream, with a canonical stem and a canonical number.
+    """
+    rejected = []
+    for name in sorted(names):
+        if not name.endswith(('.recovery', '.commit')):
+            continue
+        match = STEM_PREFIX.fullmatch(name)
+        is_stream_file = match and parse_stem(match[1]) and (
+            match[6] == '.recovery' or RECORD_ENDING.fullmatch(match[6]))
+        if not is_stream_file:
+            rejected.append(name)
+    return rejected
 
 
 def state_where_the_journal_is(root, target, stem, left, moved):
@@ -1304,6 +1374,7 @@ def check_move(arguments):
     for path, each in zip(arguments.listings, (first, listing)):
         check_listing(path, each, root, holders, witnesses_of(states))
     check_same(first, listing, largest_handed_out(states))
+    carry_shard_numbers(first, listing)
     lines = []
     counts = collections.Counter()
     for stem in sorted(moved_streams):
@@ -1322,12 +1393,12 @@ def check_move(arguments):
             lines.append('moved completely and covered: %s (%d files)' % (stem, len(moved.present_names(stem))))
     for stem in sorted(set(left_streams) - set(moved_streams)):
         problem = node_start_problem(root, stem, left_streams[stem])
-        counts['broken' if problem else 'whole'] += 1
+        counts['broken' if problem else 'nothing found'] += 1
         if problem:
             lines.append('BROKEN IN owner-records: the node will not start: %s: %s' % (stem, problem))
-    for stem in sorted(left_misnamed):
+    for name in names_that_a_node_rejects(left_names):
         counts['broken'] += 1
-        lines.append('BROKEN IN owner-records: the node will not start: %s: name not understood' % stem)
+        lines.append('BROKEN IN owner-records: the node will not start: it does not accept the name %s' % name)
     stream_names = set()
     for stem, moved in moved_streams.items():
         stream_names.update(moved.movable_names(stem) if moved.has_recovery else moved.records.values())
@@ -1348,11 +1419,13 @@ def check_move(arguments):
         lines.append('%s, as the list says' % holds)
     wrong = counts['in part'] + counts['not covered'] + counts['broken'] + counts['foreign'] + counts['other count']
     summary = ('%d streams moved completely and covered, %d MOVED IN PART, %d MOVED BUT NOT COVERED, %d streams '
-               'whole in owner-records, %d BROKEN there, %d other entries in %s'
-               % (counts['complete'], counts['in part'], counts['not covered'], counts['whole'], counts['broken'],
-                  counts['foreign'], target))
+               'in owner-records with nothing found, %d findings BROKEN there, %d other entries in %s'
+               % (counts['complete'], counts['in part'], counts['not covered'], counts['nothing found'],
+                  counts['broken'], counts['foreign'], target))
     lines.append(summary)
-    lines.append('do not start the node before this is put right' if wrong else 'the move is complete and right')
+    # Never "the node will start": the content of the records and their chain are the node's to check.
+    lines.append('do not start the node before this is put right' if wrong else
+                 'the move is complete and right; nothing was found that would stop the node at its start')
     return (1 if wrong else 0), lines, []
 
 
@@ -1382,7 +1455,24 @@ def parse_arguments(argv):
                      % len(arguments.listings))
     if same_file(*arguments.listings):
         parser.error('the two listings are one and the same file: take a second listing')
+    resolve_paths(arguments)
     return arguments
+
+
+def resolve_paths(arguments):
+    """Replace every path of the call by the place that it leads to, once.
+
+    The script inspects these paths and prints these paths, in the commands, in the check
+    command and in its messages. A path as it was typed can name another place when it is made
+    absolute by its letters alone: "A/link/../node" is opened as the "node" beside the place
+    that the link leads to, not as "A/node".
+    """
+    arguments.data_directory = os.path.realpath(arguments.data_directory)
+    arguments.listings = [os.path.realpath(path) for path in arguments.listings]
+    if arguments.mv is not None:
+        arguments.mv = os.path.realpath(arguments.mv)
+    if arguments.moved is not None:
+        arguments.moved = os.path.realpath(arguments.moved)
 
 
 def same_file(first, second):
