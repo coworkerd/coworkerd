@@ -1,0 +1,379 @@
+[
+  {
+    "pattern": "node-opening\\.c\\+\\+ error: database installation failed; error = node-opening\\.c\\+\\+: failed: expected !needsLocalSize\\(db\\).*; missing local recovery size",
+    "what": "A node that took an object back could not measure one of its databases and refused to open the object at every attempt; fixed by the pull request named here, so it must not appear on a build with that fix.",
+    "issue": 1039,
+    "max_total": 0
+  },
+  {
+    "pattern": "\\[do-log\\] task-failed error: .*missing verified publication boundary",
+    "what": "The upload task of a database asks for the checksum of a position that it never recorded and fails on each pass, so nothing of that database is merged; seen on 0.7.2 on a node whose facets had stopped confirming writes, and never acceptable.",
+    "issue": 1006,
+    "max_total": 0
+  },
+  {
+    "pattern": "(?:\\[do-log\\] task-failed error: |\\[do-shard\\] background write failed node=\\* error=).*no current tenant for this shard",
+    "what": "A background task asked for the grant of a shard before the node could serve it, for example around a restore or a restart; it runs again on the next pass.",
+    "issue": 979,
+    "max_per_start": 5,
+    "max_repeats": 5
+  },
+  {
+    "pattern": "\\[do-log\\] delivery-failed reason: expected start\\.current\\(\\) && log\\.holdsDataEpoch\\(start\\.local\\.nodeEpoch\\)(?:; .*)?",
+    "what": "A partner pass stopped because the node had just lost its lease; stopping is right, only the event name is wrong.",
+    "issue": 973,
+    "max_per_start": 4,
+    "max_repeats": 5
+  },
+  {
+    "pattern": "\\[do-log\\] delivery-failed reason: ::read\\(fd, buffer, maxBytes\\): Connection reset by peer",
+    "what": "A record was on its way to a partner that was being stopped; it is sent again.",
+    "issue": 973,
+    "max_per_start": 4,
+    "max_repeats": 5,
+    "only_during": [
+      "node-stopped"
+    ]
+  },
+  {
+    "pattern": "\\[do-log\\] delivery-failed reason: unverified namespace",
+    "what": "A partner could not yet tell whether a namespace still exists and tries again on the next pass; if it lasts for several passes, the records of that namespace are neither uploaded nor trimmed.",
+    "issue": 973,
+    "max_per_start": 2,
+    "max_repeats": 4
+  },
+  {
+    "pattern": "http\\.c\\+\\+ error: unhandled exception in HTTP server; exception = \\(remote\\):N: disconnected: remote exception: remote\\.broken\\.codeUpdated; jsg\\.Error: Durable Object reset because its code was updated",
+    "what": "A request was cut because its object was reset to other code on purpose; the client got the right answer.",
+    "issue": 980,
+    "max_total": 1
+  },
+  {
+    "pattern": "http\\.c\\+\\+ error: unhandled exception in HTTP server; exception = forwarding-loop\\.c\\+\\+: disconnected: test canceled the committed exchange",
+    "what": "A test cancels a WebSocket exchange on purpose.",
+    "issue": 980,
+    "max_total": 1
+  },
+  {
+    "pattern": "http\\.c\\+\\+ error: unhandled exception in HTTP server; exception = rpc\\.c\\+\\+: disconnected: Peer disconnected\\.",
+    "what": "The process that served the request was killed by the test; the client got the right answer.",
+    "issue": 980,
+    "max_total": 3
+  },
+  {
+    "pattern": "http\\.c\\+\\+ error: unhandled exception in HTTP server; exception = \\(remote\\):N: overloaded: remote exception: remote\\.jsg\\.Error: (?:CPU|MEMORY)_LIMIT_EXCEEDED",
+    "what": "A Worker reached its CPU or memory limit; that outcome is expected and is logged as an unhandled exception.",
+    "issue": 980,
+    "max_total": 1
+  },
+  {
+    "pattern": "http\\.c\\+\\+ error: unhandled exception in HTTP server; exception = \\(remote\\):N: failed: remote exception: remote\\.jsg\\.Error: test abort",
+    "what": "A test lets a remote call fail on purpose.",
+    "issue": 980,
+    "max_total": 1
+  },
+  {
+    "pattern": "http-over-capnp\\.c\\+\\+ error: e = main\\.c\\+\\+: failed: outbound policy execution failed",
+    "what": "The outbound Worker of a test fails on purpose.",
+    "issue": 980,
+    "max_total": 3
+  },
+  {
+    "pattern": "coworkerd-threaded-wal\\.c\\+\\+ error: threaded WAL channel closed; error = coworkerd-wal-wire\\.h: disconnected: the node's replicator closed the Durable Object log channel",
+    "what": "A test cuts the log channel of a durable process on purpose; without such a test it means that a durable process lost its node.",
+    "issue": 980,
+    "max_total": 1
+  },
+  {
+    "pattern": "util\\.c\\+\\+ error: e = sqlite\\.c\\+\\+: failed: SQLite failed; dbErrorMessage\\(err, db\\) = database or disk is full: SQLITE_FULL",
+    "what": "A test reaches the size limit of a transaction or of its spill file on purpose.",
+    "issue": 980,
+    "max_total": 6
+  },
+  {
+    "pattern": "\\[do-(?:log|shard)\\] alarm-would-(?:remove|ensure)",
+    "what": "Record only, nothing is deleted: the node names an alarm hint or locator that is no longer needed (#954), and names all old ones again after every alarm change. In 0.7.3 the lines come only when a test sets COWORKERD_RECORD_CLEANUP_FOR_TEST.",
+    "issue": 1018,
+    "max_per_start": 100,
+    "max_repeats": 20
+  },
+  {
+    "pattern": "\\[do-log\\] publication-would-(?:remove|abort)",
+    "what": "Record only, nothing is deleted: the node names a file that a newer snapshot or merge replaces, or an old unfinished upload. In 0.7.3 the lines come only when a test sets COWORKERD_RECORD_CLEANUP_FOR_TEST.",
+    "issue": 1016,
+    "max_repeats": 20
+  },
+  {
+    "pattern": "a node started again without an announced stop",
+    "what": "The test killed the node, or its machine was stopped hard. Without a --window for that kill it is a crash.",
+    "issue": null,
+    "only_during": [
+      "node-stopped"
+    ]
+  },
+  {
+    "pattern": "(?:(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: DO_SHARD_EPOCH_MISMATCH|\\[do-shard\\] refused code: DO_SHARD_EPOCH_MISMATCH \\| reason: (?:the selected shard is no longer held|the selected term could not open))(?: \\| .*)?",
+    "what": "A call went to a node that no longer holds the shard; it was refused before the object ran and is routed again. For a long time at a regular interval it means that a route is never corrected.",
+    "issue": null,
+    "max_repeats": 20
+  },
+  {
+    "pattern": "(?:(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: DO_SHARD_WAITING|\\[do-shard\\] refused code: DO_SHARD_WAITING \\| reason: (?:no able shard owner|changing shard partners|waiting for the previous term to finish|previous owner released to a successor))(?: \\| .*)?",
+    "what": "A shard is between two owners after a node start, stop or partner change; the call was refused before the object ran and may be repeated.",
+    "issue": null,
+    "max_per_start": 60,
+    "only_during": [
+      "node-stopped"
+    ],
+    "grace_seconds": 60,
+    "max_repeats": null
+  },
+  {
+    "pattern": "(?:(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: DO_ALARM_STALE|\\[do-log\\] alarm-unavailable reason: (?:the alarm lost its dispatch authority|the alarm is no longer held locally))(?: \\| .*)?",
+    "what": "The shard of an alarm moved between the plan and the run of the alarm; the new owner runs it.",
+    "issue": null,
+    "max_per_start": 10
+  },
+  {
+    "pattern": "(?:(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: |\\[(?:attempt|refusal)\\](?: \\w+)? failure: )SERVER_DRAINING(?: \\| .*)?",
+    "what": "A node that is being stopped refuses new calls, and the caller takes another node.",
+    "issue": null,
+    "only_during": [
+      "node-stopped"
+    ],
+    "max_repeats": null
+  },
+  {
+    "pattern": "(?:(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: DO_UNAVAILABLE)(?: \\| .*)?",
+    "what": "The writer of the object was closed or its durable process was being replaced; the call was refused before the object ran. One broken object can cause this for the other objects of its process.",
+    "issue": 1001,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ],
+    "max_repeats": null
+  },
+  {
+    "pattern": "(?:(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: STORAGE_UNAVAILABLE|\\[do-log\\] alarm-unavailable reason: cannot install the selected database|\\[do-shard\\] refused code: STORAGE_UNAVAILABLE \\| reason: could not verify shard ownership)(?: \\| .*)?",
+    "what": "The node could not open the database or could not read who owns the shard, so it refused the call; the line about the failed installation names the cause.",
+    "issue": null,
+    "only_during": [
+      "store-stopped"
+    ],
+    "max_repeats": null
+  },
+  {
+    "pattern": "(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: LEASE_EXPIRED(?: \\| .*)?",
+    "what": "A call waited until the time limit of its call tree had passed and was refused before the Worker ran.",
+    "issue": null,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ],
+    "max_repeats": null
+  },
+  {
+    "pattern": "\\[do-shard\\] dropped reason: maintenance",
+    "what": "A node that is being stopped in the ordinary way gives its shards back.",
+    "issue": null,
+    "max_per_start": 1
+  },
+  {
+    "pattern": "\\[do-log\\] owner-fenced reason: maintenance",
+    "what": "A database of a shard that the stopping node gave back takes no more writes there.",
+    "issue": null,
+    "only_during": [
+      "node-stopped"
+    ]
+  },
+  {
+    "pattern": "\\[server-drain\\] exit phase: exited \\| with record\\.refused",
+    "what": "The closing record of an ordinary stop counts the calls that the node refused while it was stopping.",
+    "issue": null,
+    "max_per_start": 1
+  },
+  {
+    "pattern": "(?:\\[do-shard\\] background write failed node=\\* error=|\\[do-log\\] task-failed error: ).*shard acquisition fenced",
+    "what": "A node that is stopping, or that has lost its lease, ended the acquisition of a shard that was still running.",
+    "issue": null,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ]
+  },
+  {
+    "pattern": "\\[do-shard\\] background write failed node=\\* error=cannot verify listed member \\((?:heartbeat|registration) HTTP 404\\)",
+    "what": "A member left between the listing of the members and the read of its record; the read of the members starts again.",
+    "issue": null,
+    "max_per_start": 2
+  },
+  {
+    "pattern": "\\[do-log\\] task-failed error: .*alarm discovery requires live membership",
+    "what": "The search for alarms of lost nodes ran while the node was not registered, at its start or after a lost lease; it runs again a minute later.",
+    "issue": 861,
+    "max_per_start": 2,
+    "max_repeats": 5
+  },
+  {
+    "pattern": "node-opening\\.c\\+\\+ error: database installation failed; error = bucket-open\\.h: failed: expected leaseValid\\(term\\); database open lost its term",
+    "what": "The shard moved to another node while this node was still opening the database; the new owner opens it.",
+    "issue": null,
+    "only_during": [
+      "node-stopped"
+    ],
+    "max_repeats": 5,
+    "grace_seconds": 60
+  },
+  {
+    "pattern": "\\[membership\\] (?:lease expired .*|self-expired reason: the lease expired)|\\[do-shard\\] dropped reason: membership-expired|\\[do-log\\] owner-fenced reason: membership-expired|\\[process(?:-kill)?\\](?: \\w+)? reason: the node's membership expired: it no longer owns the shards of its objects",
+    "what": "The node could not renew its lease in time, so it gave up its shards and ended its durable processes; right while the store or the node is held, an error at any other time.",
+    "issue": null,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ]
+  },
+  {
+    "pattern": "\\[membership\\] (?:heartbeat|listing|re-registration) failed node=\\* epoch=\\* error=(?:object .* failed: HTTP 5\\d\\d \\w+|object store request failed|object store request timeout.*|operation timed out)",
+    "what": "The object store did not answer the membership loop of the node.",
+    "issue": null,
+    "only_during": [
+      "store-stopped"
+    ]
+  },
+  {
+    "pattern": "\\[do-log\\] task-failed error: (?:retirement record read failed with HTTP 5\\d\\d for .*|object store request timeout \\(answer\\))",
+    "what": "The object store did not answer a background task; the task runs again on its next pass.",
+    "issue": null,
+    "only_during": [
+      "store-stopped"
+    ],
+    "max_repeats": 5
+  },
+  {
+    "pattern": "(?:(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: |\\[server\\] RESULT_UNCERTAIN: peer request result uncertain node=\\* detail=Peer disconnected|\\[do-log\\] object-operation-failed step: request \\| reason: )(?:PEER_UNAVAILABLE|RESULT_UNCERTAIN|\\.)(?: \\| .*)?",
+    "what": "A call lost its node, its process or the confirmation of its write, and the client was told so.",
+    "issue": null,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ],
+    "max_repeats": null
+  },
+  {
+    "pattern": "systemd: <unit>: (?:Failed with result \"\\*\"\\.|Main process exited, code=killed, status=9/KILL|Failed to send signal SIGKILL to auxiliary processes on client request: Invalid argument|Failed to kill control group <path>, ignoring: Invalid argument|Sent signal .*|Sending signal .*)",
+    "what": "The test killed the node with SIGKILL; systemd reports the end of its processes.",
+    "issue": null,
+    "only_during": [
+      "node-stopped"
+    ]
+  },
+  {
+    "pattern": "\\[process\\] (?:spawn|terminate) reason: rotation",
+    "what": "A durable process was replaced by a new one and ended after its work; many replacements in a row mean that an object or the log channel keeps breaking.",
+    "issue": 1001,
+    "max_per_start": 2,
+    "max_repeats": 4
+  },
+  {
+    "pattern": "\\[process(?:-kill)?\\](?: \\w+)? reason: rotation drain timeout",
+    "what": "A replaced durable process still had work after 30 seconds and was killed, and that work was lost.",
+    "issue": 1001,
+    "only_during": [
+      "store-stopped",
+      "disk-stalled"
+    ],
+    "grace_seconds": 60
+  },
+  {
+    "pattern": "\\[process-rotation\\] request reason: channel",
+    "what": "The log channel between the node and a durable process ended, so the node replaces the process and every object in it opens again.",
+    "issue": 1006,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ],
+    "max_repeats": 4
+  },
+  {
+    "pattern": "\\[process-rotation\\] request reason: object-definition-drain",
+    "what": "The writer of a broken object could not be detached, so the node replaces the whole durable process and every object in it opens again.",
+    "issue": 1001,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ],
+    "max_repeats": 4
+  },
+  {
+    "pattern": "\\[process-rotation\\] (?:request reason: manual|completed)",
+    "what": "The replacement of a process was asked for by an operator, or is complete; the line of the request names the reason.",
+    "issue": null,
+    "max_per_start": 2,
+    "max_repeats": 4
+  },
+  {
+    "pattern": "\\[do-log\\] broken reason: WAL write refused",
+    "what": "From workerd.log: the node did not confirm a write in time, so the object was reset; its next call opens it again.",
+    "issue": 1001,
+    "only_during": [
+      "store-stopped",
+      "node-stopped",
+      "disk-stalled"
+    ]
+  },
+  {
+    "pattern": "per-isolate-bootstrap\\.c\\+\\+ warning: NOSENTRY per-isolate bootstrap compile cache failed its compatibility check; scripts will be compiled from source",
+    "what": "From workerd.log: a new isolate compiles its start scripts from source instead of taking them from the cache, which only costs time.",
+    "issue": null,
+    "max_repeats": null
+  },
+  {
+    "pattern": "\\[do-log\\] publication-small-log-backlog decision: open \\| warning: cold open would replay many small logs \\| reason: inherited",
+    "what": "A database was opened with more than 512 small logs that an earlier version or owner had left; the next snapshot or merge replaces them.",
+    "issue": 1019,
+    "max_repeats": 3
+  },
+  {
+    "pattern": "main\\.c\\+\\+ warning: upload scratch per tenant may not fit the largest snapshot or restore, larger images will stream directly to multipart uploads",
+    "what": "The scratch space of the machine is smaller than the largest allowed database; large snapshots take the direct way.",
+    "issue": null,
+    "max_per_start": 1
+  },
+  {
+    "pattern": "\\[do-log\\] no-peers warning: this node has no peer to confirm its Durable Object writes: every write waits for this machine's own disk, which costs tens of milliseconds",
+    "what": "The first node of a cluster starts alone and says that no partner confirms its writes yet.",
+    "issue": null,
+    "max_per_start": 1
+  },
+  {
+    "pattern": "\\[do-log\\] cache-dropped reason: no marker: this node has not kept Durable Object files here",
+    "what": "The first start of a node on an empty data directory.",
+    "issue": null,
+    "max_per_start": 1
+  },
+  {
+    "pattern": "\\[do-log\\] database-would-evict reason: idle",
+    "what": "Record only, nothing is deleted: the node names a database file that has been idle for long and could be removed from its disk; it names each file once.",
+    "issue": null
+  },
+  {
+    "pattern": "\\[host-check\\] startup warning: Host memory first touches may stall .*",
+    "what": "The start check found that the first use of memory is slow on this virtual machine; that is a property of the machine.",
+    "issue": null,
+    "max_per_start": 1
+  },
+  {
+    "pattern": "(?:\\[do\\] status \\d+ \\| |\\[refusal-count\\] |\\[execution-rejected\\] |\\[do-dispatch-refused\\] status \\d+ \\| )code: SQL_LIMIT_EXCEEDED(?: \\| .*)?",
+    "what": "A SQL statement of a client ran longer than its limit and was ended; the client got this code.",
+    "issue": null,
+    "max_per_start": 5
+  }
+]
