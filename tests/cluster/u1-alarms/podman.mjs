@@ -1,0 +1,200 @@
+// Local-only U1 runner. The two release layouts and all images must already be present.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { Cluster, eventually, waitForDurableMembership } from '../cluster.mjs';
+import { policies, runU1 } from './load.mjs';
+
+const { values: { old, candidate, image, smoke } } = parseArgs({ options: {
+  old: { type: 'string' }, candidate: { type: 'string' }, image: { type: 'string' }, smoke: { type: 'boolean', default: false },
+} });
+assert.ok(old && candidate && image, 'pass --old DIR --candidate DIR --image LOCAL_IMAGE [--smoke]');
+assert.notEqual(resolve(old), resolve(candidate));
+assert.match(image, /^[a-z0-9][a-z0-9._:/@-]*$/);
+const weed = 'docker.io/chrislusf/seaweedfs@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d';
+const client = 'docker.io/library/node:22-trixie';
+const base = '/var/lib/coworkerd';
+const sec = base + '-secrets';
+const entry = 'coworkerd-entrypoint';
+const path = '/opt/coworkerd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+const bind = (source, target) => ['-v', source + ':' + target + ':ro'];
+const emit = (phase, data) => console.log(JSON.stringify({ at: Date.now(), phase, data }));
+const files = ['coworkerd', 'coworkerd-apiserver', 'coworkerd-launcher', 'coworkerd-threaded',
+  'coworkerd-syscalls-startup.txt', 'coworkerd-syscalls-steady.txt'];
+async function stage(pkg, destination) {
+  await mkdir(destination);
+  const hashes = {};
+  for (const file of [...files, entry]) {
+    const src = file === entry ? join(pkg, 'docker/entrypoint.sh') : join(pkg, 'bin', file);
+    const dest = join(destination, file);
+    await copyFile(src, dest);
+    await chmod(dest, file.endsWith('.txt') ? 0o644 : 0o755);
+    hashes[file] = createHash('sha256').update(await readFile(src)).digest('hex');
+  }
+  return { destination, hashes };
+}
+
+class Local extends Cluster {
+  pod(args, opts) {
+    return super.command('podman', args, { timeout: 120000, ...opts });
+  }
+
+  commandWithOutput(program, args, opts) {
+    assert.ok(program === 'podman' || (program === process.execPath && args[0] === resolve('cli/bin/cowctl.mjs')));
+    return super.commandWithOutput(program, args, opts);
+  }
+
+  command(program, args, opts) {
+    if (program === process.execPath) return super.command(program, args, opts);
+    // Translate the repository's fixture-store and image-check calls without invoking its default engine.
+    assert.equal(program, 'docker');
+    assert.ok(args.includes('node:22-trixie') && ['run', 'image'].includes(args[0]));
+    const translated = args.map(a => a === 'node:22-trixie' ? client : a.replace('volume-subpath=', 'subpath='));
+    if (args[0] === 'run') translated.splice(1, 0, '--pull=never');
+    return this.pod(translated, opts);
+  }
+
+  async prepareImage() {
+    this.prefix = this.project + '_';
+    this.net = this.prefix + 'backend';
+    this.config = JSON.parse(await readFile(this.override)).services;
+    this.old = await stage(old, join(this.directory, 'old'));
+    this.target = await stage(candidate, join(this.directory, 'target'));
+    assert.notEqual(this.old.hashes.coworkerd, this.target.hashes.coworkerd);
+    emit('binaries', { old: this.old.hashes, target: this.target.hashes });
+    for (const tag of [image, weed, client]) await this.pod(['image', 'exists', tag]);
+  }
+
+  volumes = [];
+  containers = new Set();
+  nodeArgs = new Map();
+
+  async volume(name) {
+    const v = this.prefix + name;
+    await this.pod(['volume', 'create', '--opt', 'o=uid=10001,gid=10001', v]);
+    this.volumes.push(v);
+    return v;
+  }
+
+  async launch(name, args) {
+    const id = this.prefix + name;
+    await this.pod(['run', '--pull=never', '-d', '--init', '--name', id, '--network', this.net,
+      '--network-alias', name, ...args]);
+    this.containers.add(id);
+  }
+
+  product(pkg) {
+    return ['--user', '10001:10001', '-e', 'PATH=' + path, ...bind(pkg.destination, '/opt/coworkerd/bin'),
+      '-w', base, '--entrypoint', '/opt/coworkerd/bin/' + entry, image];
+  }
+
+  ready(name) {
+    return eventually('ready ' + name, () => this.pod(['exec', this.prefix + name, entry, 'healthcheck',
+      name === 'apiserver' ? name : 'node']), { timeout: 90000, interval: 500 });
+  }
+
+  async bringUp() {
+    await this.pod(['network', 'create', '--internal', this.net]);
+    this.ownedNetwork = true;
+    const secrets = await this.volume('secrets');
+    const data = await this.volume('data');
+    const mount = (sub, target = sec) => ['--mount', 'type=volume,src=' + secrets + ',dst=' + target +
+      ',subpath=' + sub + ',readonly'];
+    const auth = ['-v', secrets + ':' + sec];
+    const work = ['-v', (await this.volume('work')) + ':' + base];
+    const prod = this.product(this.old);
+    const once = ['run', '--pull=never', '--rm', '--network'];
+    await this.pod([...once, 'none', ...auth, ...work, ...prod, 'secrets']);
+    const storage = '/usr/local/bin/coworkerd-storage';
+    await this.launch('storage', ['--user', '10001:10001', ...bind(resolve('docker/storage-entrypoint.sh'), storage),
+      '-v', data + ':/data:nocopy', ...mount('storage', '/config'), '--entrypoint', '/bin/sh', weed, storage]);
+    const env = ['-e', 'COWORKERD_STORAGE_ENDPOINT=http://storage:8333'];
+    await this.pod([...once, this.net, ...env, ...auth, ...work, ...prod, 'init'], { timeout: 155000 });
+    await this.launch('apiserver', ['-p', '127.0.0.1::8940', ...mount('apiserver'), ...env, ...work, ...prod, 'apiserver']);
+    for (const node of this.nodes) {
+      const cfg = this.config[node];
+      const nodeData = await this.volume(node);
+      const args = ['--cpus', '2', '--network-alias', node + '-peer', '-p', '127.0.0.1::8930',
+        '-v', nodeData + ':' + base, ...mount('nodes/' + node), ...env, '-e', 'COWORKERD_NODE_ID=' + node];
+      for (const [k, v] of Object.entries(cfg.environment)) args.push('-e', k + '=' + v);
+      for (const v of cfg.volumes) args.push(...bind(v.source, v.target));
+      this.nodeArgs.set(node, args);
+      await this.launch(node, [...args, ...prod, 'node']);
+    }
+    await Promise.all([...this.nodes, 'apiserver'].map(s => this.ready(s)));
+  }
+
+  async compose(args, opts) {
+    switch (args[0]) {
+      case 'pull': return;
+      case 'up': return this.bringUp();
+      case 'port': return this.pod(['port', this.prefix + args[1], args[2]], opts);
+      case 'exec': return this.pod(['exec', this.prefix + args[2], ...args.slice(3)], opts);
+      default: throw Error('unsupported fixture action ' + args[0]);
+    }
+  }
+
+  async verify(node, pkg) {
+    const id = this.prefix + node;
+    assert.ok(this.containers.has(id) && this.volumes.includes(id));
+    const version = await this.pod(['exec', id, 'coworkerd', '--version']);
+    if (pkg === this.old) assert.match(version, /0\.7\.2\b/);
+    const names = Object.keys(pkg.hashes);
+    const list = await this.pod(['exec', id, 'sha256sum', ...names.map(s => '/opt/coworkerd/bin/' + s)]);
+    assert.deepEqual(list.split('\n').map(s => s.slice(0, 64)), Object.values(pkg.hashes));
+    const { membership } = await this.state(node);
+    emit('verified-build', { node, version, instance: membership.instance, daemon: pkg.hashes.coworkerd });
+    return membership.instance;
+  }
+
+  async replace(node, policy) {
+    const id = this.prefix + node;
+    assert.ok(this.nodes.includes(node) && this.containers.has(id) && this.volumes.includes(id));
+    assert.ok(policies[policy]);
+    const previous = (await this.state(node)).membership.instance;
+    emit('drain', { node, policy, previous });
+    await this.pod(['stop', '--time', '55', id]);
+    assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', 'drain exit');
+    await this.pod(['rm', id]);
+    this.containers.delete(id);
+    await this.launch(node, [...this.nodeArgs.get(node), '-e', 'COWORKERD_UPLOAD_POLICY_FOR_TEST=' + policies[policy],
+      ...this.product(this.target), 'node']);
+    await this.refreshUrl(node);
+    await this.ready(node);
+    assert.notEqual(await this.verify(node, this.target), previous);
+  }
+
+  async close() {
+    const cleanup = { cleanup: true };
+    if (this.containers.size) await this.pod(['rm', '--force', '--ignore', '--time', '1', ...this.containers], cleanup);
+    if (this.ownedNetwork) await this.pod(['network', 'rm', this.net], cleanup);
+    if (this.volumes.length) await this.pod(['volume', 'rm', ...this.volumes], cleanup);
+    await rm(this.directory, { recursive: true, force: true });
+  }
+}
+
+await mkdir('build', { recursive: true });
+const cluster = new Local(await mkdtemp(resolve('build/pod-u1-')), null, AbortSignal.timeout(5400000));
+cluster.project = cluster.env.COWORKERD_VERSION = 'cowc1051u1' + cluster.project.slice(-12);
+emit('start', { project: cluster.project, smoke });
+try {
+  await cluster.start();
+  await waitForDurableMembership(cluster);
+  for (const node of cluster.nodes) await cluster.verify(node, cluster.old);
+  await runU1(cluster, { replace: cluster.replace.bind(cluster), emit, smoke });
+} catch (error) {
+  process.exitCode = 1;
+  console.error('U1 failed', error.message.split('\n')[0].slice(0, 420));
+  const evidence = resolve('build', cluster.project);
+  await mkdir(evidence, { mode: 0o700 });
+  await writeFile(join(evidence, 'error.txt'), String(error.stack), { mode: 0o600 });
+  for (const id of cluster.containers) {
+    const logs = await cluster.commandWithOutput('podman', ['logs', '--tail', '200', id], { cleanup: true }).catch(() => null);
+    if (logs) await writeFile(join(evidence, id + '.log'), logs.stdout + '\n' + logs.stderr, { mode: 0o600 });
+  }
+} finally {
+  await cluster.close();
+  emit('closed', { project: cluster.project });
+}
