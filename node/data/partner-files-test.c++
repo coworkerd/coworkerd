@@ -38,7 +38,7 @@ kj::Path find(const kj::Directory& dir, std::string_view suffix) {
   KJ_FAIL_REQUIRE("missing partner evidence");
 }
 
-std::string get(const kj::Directory& dir, const kj::Path& path) {
+std::string get(const kj::ReadableDirectory& dir, const kj::Path& path) {
   auto bytes = dir.openFile(path)->readAllBytes();
   return {reinterpret_cast<const char*>(bytes.begin()), bytes.size()};
 }
@@ -570,6 +570,45 @@ void finish(const kj::Directory& dir) {
   reject([&] { files.uploadedFor(shard, epoch, first.next, 1); });
 }
 
+void superseded(const kj::Directory& stack) {
+  auto journal = stack.openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
+  auto& dir = *journal;
+  PartnerFiles files(dir);
+  Database root{db.object, 0};
+  files.append(record(2, root), true, 1);
+  auto frame = find(dir, ".record"), head = find(dir, ".head");
+  auto bytes = get(dir, frame), progress = get(dir, head);
+  reject([&] { files.supersede(at(2, root), stack); });
+  files.fence(shard, term);
+  reject([&] { files.supersede(at(1, root), stack); });
+  auto held = dir.openFile(frame);
+  auto archive = files.supersede(at(2, root), stack);
+  KJ_REQUIRE(archive.starts_with("partner-superseded/"));
+  auto folder = stack.openSubdir(kj::Path::parse(archive.c_str()));
+  auto copy = folder->openFile(frame);
+  KJ_REQUIRE(copy->stat().hashCode == held->stat().hashCode && held->stat().linkCount == 1 &&
+      get(*folder, frame) == bytes);
+  stack.remove(kj::Path({"partner-superseded"}));
+  KJ_REQUIRE(!dir.exists(frame) && !dir.exists(head));
+  // Crash after receipt sync, before either removal.
+  put(dir, head, progress);
+  put(dir, frame, bytes);
+  files.reload();
+  KJ_REQUIRE(!dir.exists(frame) && !dir.exists(head) && !files.lookup(at(0, root)));
+  // Crash after the records are gone, before head removal.
+  put(dir, head, progress);
+  files.reload();
+  KJ_REQUIRE(!dir.exists(head) && !files.lookup(at(0, root)));
+  files.reload();
+  reject([&] { files.append(record(3, root), false, 2); });
+  reject([&] { files.uploadedFor(shard, term, "", 1); });
+  auto settled = find(dir, ".superseded");
+  auto corrupt = get(dir, settled);
+  corrupt.back() ^= 1;
+  put(dir, settled, corrupt);
+  reject([&] { files.reload(); });
+}
+
 void discarded(const kj::Directory& dir) {
   PartnerFiles files(dir);
   auto b = Database{db.object, 8};
@@ -612,6 +651,7 @@ int main() {
   deletedFacet(*dir->openSubdir(kj::Path({"facet"}), kj::WriteMode::CREATE));
   interrupted(*dir->openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE));
   finish(*dir->openSubdir(kj::Path({"finish"}), kj::WriteMode::CREATE));
+  superseded(*dir->openSubdir(kj::Path({"superseded"}), kj::WriteMode::CREATE));
   discarded(*dir->openSubdir(kj::Path({"discarded"}), kj::WriteMode::CREATE));
   retries(*dir->openSubdir(kj::Path({"retries"}), kj::WriteMode::CREATE));
   restart(*dir->openSubdir(kj::Path({"restart"}), kj::WriteMode::CREATE));

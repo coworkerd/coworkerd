@@ -1179,13 +1179,17 @@ Numbers are unsigned decimal with no leading zeros except for zero itself.
 | 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
 | 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
 | 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
-| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for a selected higher-term cut. |
+| 6 | Settlement reason | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read, four for supersession under section 6.3. |
 
 For reason four, the successor has completed the term change and opened the shard
 (6.3–6.5). After verifying the database history, credit only the matching
-contiguous prefix. A higher-term cut on the selected chain must start at or
-before the first excluded record (6.3). Reject a cut that contradicts a credited
-publication. Neither local watermark proves exclusion. Keep the old stream closed.
+contiguous prefix. Compare eligible originals even beyond a hole. A different
+image refuses settlement. When an old release has removed originals, apply
+the same proofs as in 6.3. A selected higher-term cut at or before the first
+unresolved position excludes the suffix. A verified higher-term snapshot
+covers earlier positions and excludes records after its end. A merge through
+2 and a cut at 3 cannot settle a missing original at 2. Reject a line that
+contradicts a credited publication. Keep the old stream closed.
 Never serve, send, upload or count the excluded records as published.
 
 If an operator declared partners lost (6.4), the successor can open with
@@ -1193,8 +1197,17 @@ fewer answers. The excluded suffix on a returning owner can then contain
 commits already confirmed to clients. Reason four removes them because
 they conflict with the selected history. The declaration accepts that loss.
 
+Before saving reason four, hard-link each excluded commit under its full
+name in `owner-superseded/YYYY-MM-DD/`, using the current UTC day. Sync the
+links and their parent directories. Failure leaves the suffix in the live
+journal and refuses the open. The `owner-settled` event gives the directory,
+shard, term, database prefix, inclusive first and last positions and proof
+`line-without-original`. These copies supply no replay, vote or credit and
+are outside the live disk budget. Only at startup remove directories older
+than seven full days by name. A cleanup error warns once and startup continues.
+
 Persist the terminal position and reason before removing the excluded suffix
-and the stream's coverage index.
+from the live journal and removing the stream's coverage index.
 On startup finish any remaining removals through that same position, even
 when the last installed record had not yet advanced possible exposure.
 Sync the directory after removal. A 0.7.0 reader rejects reason four.
@@ -1328,6 +1341,7 @@ determines placement. A name alone cannot establish that registration.
 | --- | --- |
 | `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
 | `<stream>.head` | The durable and covered positions of this stream |
+| `<stream>.<commit>.superseded` | Local settlement of the remaining suffix through this exact commit under section 6.3 |
 | `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard and term |
 | `closed` | Permanent refusal of all partner appends on the node |
 
@@ -1337,7 +1351,7 @@ determines placement. A name alone cannot establish that registration.
 | 188 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
 | 189 | 8 | Zero |
 
-Each head, fence and closure file starts with the ASCII line `COWPAR01`
+Each head, fence, supersession and closure file starts with the ASCII line `COWPAR01`
 and a line containing its exact file name. Only a head has the following
 six unsigned decimal lines, plus three more for a closed facet.
 Every line ends in LF. Append the 32 raw
@@ -1362,6 +1376,29 @@ those frames. Line 11 then covers at least line 3. A larger closure bound
 blocks finish until line 11 also reaches it. Keep the row in the finish
 roster even after removing the frames. Neither decision advances line 4
 or 5. A confirmed namespace discard resets the head to lines 3–8.
+
+For a superseded suffix, sync the term fence and any publication progress
+before linking each remaining record into
+`partner-superseded/<UTC YYYY-MM-DD>/` under its existing name. Only a higher
+cut or snapshot calls for these links. An identical published original
+needs none. Sync the day, its parent and the stack directory before installing
+the settlement file. If linking or syncing fails, leave the live records and
+fence in place. A retry accepts an existing name only for the same inode.
+
+The settlement file name binds the stream and last
+retained position. Sync the file and directory before removing any remaining
+records. Sync their removal before retiring the head. On restart require the
+fence and, if the head remains, its exact durable position. Reject records
+beyond that position or records without the head. Resume interrupted removals
+and keep the settlement and fence. This supplies neither an upload or notice
+advance nor a finish vote for the shard term.
+
+The links are outside the live disk budget and still occupy physical space.
+Recovery never reads them as evidence. At startup remove only day directories
+older than seven UTC days. A cleanup failure produces one warning and startup
+continues. The `partner-settled` event names the directory for a cut or snapshot.
+The node's `partnerSettlements` counts successful ranges by proof and conflicts
+separately since process start.
 
 A partner installs the initial head before the first record. Sync the
 record, install it without replacement and sync the directory before

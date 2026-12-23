@@ -116,8 +116,8 @@ void RecoveryJournal::reopen(const state::NamespaceRegistration& registration,
   if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut.term) {
     KJ_REQUIRE(plan.cutChain.front() == cut, "another opening cut");
   } else {
-    KJ_REQUIRE(plan.snapshot.has_value() && plan.snapshot->term >= cut.term &&
-        plan.snapshot->end >= cut.start, "missing answered cut");
+    KJ_REQUIRE(plan.snapshot.has_value() && snapshotCoversCut(*plan.snapshot, cut, term),
+        "missing answered cut");
   }
   auto current = [&](const File& file) { return file.term <= term; };
   KJ_REQUIRE((!plan.snapshot || current(*plan.snapshot)) &&
@@ -164,7 +164,12 @@ SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term s
         current(*higherSnapshot), "foreign snapshot line");
     limit = std::min(limit, higherSnapshot->end);
   }
-  KJ_REQUIRE(limit == prefix.published, "unproved owner exclusion");
+  // A listed and verified higher snapshot covers earlier positions and
+  // excludes later ones (§6.3). A merge ending before the next cut cannot
+  // do either. No line may contradict the already credited prefix.
+  bool snapshot = higherSnapshot && plan.snapshot && plan.snapshot->term > prefix.term;
+  KJ_REQUIRE(limit == prefix.published || (snapshot && limit > prefix.published),
+      "unproved owner exclusion");
   prefix.settled = last;
   prefix.deletion = DeletionBasis::SUPERSEDED;
   return SelectedOwnerCut(std::move(prefix));

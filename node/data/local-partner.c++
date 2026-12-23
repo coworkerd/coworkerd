@@ -1,6 +1,7 @@
 #include "local-partner.h"
 #include "../durable-log.h"
 #include "support.h"
+#include "terms.h"
 
 #include <kj/vector.h>
 #include <exception>
@@ -137,6 +138,19 @@ kj::Promise<bool> LocalPartner::facetDeleted(Database db) {
   co_return marked;
 }
 
+kj::Promise<bool> LocalPartner::hasSuccessor(Shard shard, Term term) {
+  if (!validTerm(term + 1)) co_return false;
+  auto auth = active.at(shard.namespaceId).authority;
+  auto use = hold(auth);
+  auto reply = co_await marks.objects.get(key(TermKey{shard, term + 1, TermKey::TERM}));
+  KJ_REQUIRE(current(auth), "expired partner term check");
+  if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") co_return false;
+  requireStorage(reply.status == 200, "cannot check next partner term");
+  auto next = decodeTerm(reply.bytes, auth.start.expected.format);
+  requireStorage(next && next->shard == shard && next->number == term + 1, "invalid next partner term");
+  co_return true;
+}
+
 kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::string cursor) {
   auto& scope = active.at(db.object.namespaceId);
   auto use = hold(scope.authority);
@@ -164,6 +178,11 @@ kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::str
     KJ_REQUIRE(scope.scans.emplace(result.next, std::move(scan)).second);
   }
   co_return result;
+}
+
+void LocalPartner::reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof,
+    bool conflict, const std::string& directory) {
+  log.reportPartnerSettlement(end, first, proof, conflict, directory);
 }
 
 bool LocalPartner::diskFull() const {
