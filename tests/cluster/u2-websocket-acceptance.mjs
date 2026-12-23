@@ -23,8 +23,8 @@ if (values.help) {
     --old-image OLD_RELEASE_IMAGE --old-hashes SHA256_JSON --run-dir NEW_DIRECTORY --log-kinds-dir VERIFIED_TOOL_DIRECTORY
     [--scenario kill] [--scenario history] [--scenario upgrade] [--smoke --history-rounds 3]
 The driver starts isolated three-node Linux arm64 Podman projects. Full history uses at least 110
-publication rounds for each of two objects. --smoke only validates the fixture and earns no history acceptance.
---self-check verifies the acknowledgement and readback oracles without a cluster.`);
+forward publication rounds for each of two objects. --smoke only validates the fixture and earns no history acceptance.
+--self-check verifies the acknowledgement, readback and publication oracles without a cluster.`);
   process.exit(0);
 }
 
@@ -54,6 +54,27 @@ function checkReadback(saved, ledger) {
   }
 }
 
+function publicationFrontier(files) {
+  let through = 0n;
+  const atFrontier = [];
+  for (const key of files) {
+    const name = key.slice(key.lastIndexOf('/') + 1);
+    const log = /^log[01]-([0-9a-f]{16})-([0-9a-f]{16})-([0-9a-f]{8})\.ltx$/.exec(name);
+    const snapshot = /^snapshot-([0-9a-f]{16})-([0-9a-f]{8})\.ltx$/.exec(name);
+    if (!log && !snapshot) continue;
+    const start = log ? BigInt('0x' + log[1]) : 1n;
+    const end = BigInt('0x' + (log ? log[2] : snapshot[1]));
+    const term = BigInt('0x' + (log ? log[3] : snapshot[2]));
+    if (start === 0n || start > end || term === 0n || end < through) continue;
+    if (end > through) {
+      atFrontier.length = 0;
+      through = end;
+    }
+    atFrontier.push(key);
+  }
+  return { through, atFrontier };
+}
+
 if (values['self-check']) {
   const id = 'a'.repeat(64);
   const first = { number: 1, token: 'one', content: 'value-one' };
@@ -70,7 +91,16 @@ if (values['self-check']) {
     assert.throws(() => checkReadback({ id, rows: wrong }, item));
   }
   assert.throws(() => checkReadback({ id: 'b'.repeat(64), rows: [first, second] }, item));
-  console.log('U2 acknowledgement/readback self-check: all 12 cases passed');
+  const log = 'log0-000000000000003f-0000000000000040-00000001.ltx';
+  const merge = 'log1-0000000000000001-0000000000000040-00000001.ltx';
+  const snapshot = 'snapshot-0000000000000041-00000001.ltx';
+  assert.equal(publicationFrontier([log]).through, 64n);
+  assert.equal(publicationFrontier([log, merge]).through, 64n, 'repacking alone cannot advance a round');
+  assert.deepEqual(publicationFrontier([log, merge, snapshot]), { through: 65n, atFrontier: [snapshot] });
+  assert.equal(publicationFrontier([snapshot]).through, 65n, 'a snapshot alone covers the new frontier');
+  assert.equal(publicationFrontier(['log0-0000000000000042-0000000000000042-00000001.ltx', snapshot]).through, 66n);
+  assert.equal(publicationFrontier(['snapshot-0000000000000042-00000000.ltx', 'log0-bad.ltx']).through, 0n);
+  console.log('U2 acknowledgement/readback and publication self-check: all 18 cases passed');
   process.exit(0);
 }
 
@@ -487,7 +517,8 @@ function nextMessage(socket) {
 }
 
 function ledger(name, payloadBytes = 64) {
-  return { name, payloadBytes, rows: [], files: new Set(), socket: null, objectId: null, actor: null };
+  return { name, payloadBytes, rows: [], files: new Set(), publicationRounds: 0,
+    socket: null, objectId: null, actor: null };
 }
 
 async function write(ledger) {
@@ -594,20 +625,41 @@ async function historyScenario(cluster, tenant, ledgers) {
   ledgers.push(small, large);
   for (const item of ledgers) await connect(cluster, cluster.nodes[0], item);
   const { namespaceId } = await namespace(cluster, tenant);
-  // One acknowledged write per object per observed publication, at the real default writer interval.
+  // One acknowledged write per object per forward durable publication, at the real default writer interval.
   // The two objects build their histories concurrently without issuing a sustained request burst.
-  const previousSmall = item => [...item.files].filter(key => key.includes('/log0-')).length;
+  const originalCount = item => [...item.files].filter(key => key.includes('/log0-')).length;
   for (let i = 0; i < rounds; ++i) {
-    const before = ledgers.map(previousSmall);
+    await observeHistoryFiles(cluster, namespaceId, ledgers);
+    const before = ledgers.map(item => publicationFrontier(item.files).through);
     await Promise.all(ledgers.map(write));
-    await eventually(`publication round ${i + 1}`, async () => {
-      await observeHistoryFiles(cluster, namespaceId, ledgers);
-      for (const [index, item] of ledgers.entries()) {
-        assert.ok(previousSmall(item) > before[index], `${item.name} new original publication`);
-      }
-    }, { timeout: 75000, interval: 2500 });
+    let advanced;
+    try {
+      advanced = await eventually(`publication round ${i + 1}`, async () => {
+        await observeHistoryFiles(cluster, namespaceId, ledgers);
+        const frontiers = ledgers.map(item => publicationFrontier(item.files));
+        for (const [index, frontier] of frontiers.entries()) {
+          assert.ok(frontier.through > before[index], `${ledgers[index].name} forward durable publication`);
+        }
+        return frontiers;
+      }, { timeout: 75000, interval: 2500 });
+    } catch (error) {
+      await record('history-publication-timeout', { round: i + 1,
+        objects: ledgers.map((item, index) => {
+          const frontier = publicationFrontier(item.files);
+          return { name: item.name, before: before[index].toString(),
+            through: frontier.through.toString(), keys: frontier.atFrontier, originals: originalCount(item) };
+        }) });
+      throw error;
+    }
+    for (const item of ledgers) ++item.publicationRounds;
+    await record('history-publication', { round: i + 1, objects: ledgers.map((item, index) => ({
+      name: item.name, rows: item.rows.length, before: before[index].toString(),
+      through: advanced[index].through.toString(), keys: advanced[index].atFrontier,
+      originals: originalCount(item),
+    })) });
     if ((i + 1) % 10 === 0 || i === rounds - 1) await record('history-progress', { round: i + 1,
-      objects: ledgers.map(item => ({ name: item.name, rows: item.rows.length, originals: previousSmall(item) })) });
+      objects: ledgers.map(item => ({ name: item.name, rows: item.rows.length,
+        publications: item.publicationRounds, originals: originalCount(item) })) });
   }
 
   if (!values.smoke) {
@@ -624,10 +676,15 @@ async function historyScenario(cluster, tenant, ledgers) {
   const summaries = [];
   for (const [index, item] of ledgers.entries()) {
     const before = await snapshotFiles(cluster, namespaceId, item);
-    assert.ok(previousSmall(item) >= rounds, 'observed original publication count');
+    assert.equal(item.publicationRounds, rounds, 'distinct forward publication rounds');
+    if (!values.smoke) {
+      const kind = item === small ? '/log1-' : '/snapshot-';
+      assert.ok(before.some(key => key.includes(kind)), `${item.name} compaction remains visible before wake`);
+    }
     const reply = await write(item);
     assert.notEqual(reply.actor, dormantActors[index], 'same socket wakes a newly constructed object');
-    summaries.push({ object: item.name, originalFiles: previousSmall(item),
+    summaries.push({ object: item.name, publicationRounds: item.publicationRounds,
+      originalFiles: originalCount(item),
       merged: before.filter(key => key.includes('/log1-')), snapshots: before.filter(key => key.includes('/snapshot-')),
       acknowledged: item.rows.length });
   }
@@ -637,6 +694,12 @@ async function historyScenario(cluster, tenant, ledgers) {
   for (const [index, item] of ledgers.entries()) {
     await connect(cluster, cluster.nodes[0], item, true);
     const [before] = await parked(cluster, tenant, [item]);
+    if (!values.smoke) {
+      const kind = item === small ? '/log1-' : '/snapshot-';
+      const files = (await snapshotFiles(cluster, namespaceId, item)).filter(key => key.includes(kind));
+      assert.ok(files.length, `${item.name} compaction visible before cold owner stop`);
+      summaries[index].coldCompactionFiles = files;
+    }
     const since = new Date().toISOString();
     await cluster.stopOwner(before.nodeId);
     try {
