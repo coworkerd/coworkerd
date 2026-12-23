@@ -1125,6 +1125,56 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   handover.verify(old, next).wait(wait);
 }
 
+// The later merge hides 11 only. Validate its original before crediting
+// the still-selected 12, without reading either 10 or 12 again.
+void partialMerge(kj::WaitScope& wait) {
+  File base{File::SMALL_LOG, 1, 10, term};
+  File hidden{File::SMALL_LOG, 11, 11, term};
+  File visible{File::SMALL_LOG, 12, 12, term};
+  File merge{File::MERGED_LOG, 1, 11, serving};
+  File head{File::CUT, 13, 13, 9, term};
+  std::vector<File> files{cut.file, base, hidden, visible, merge, head};
+  std::vector<ReplayedFile> replay;
+  auto history = selected(files, replay);
+  KJ_REQUIRE(replay.size() == 2 && replay[0].first == merge && replay[1].first == visible);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
+  journal.expose(12);
+  journal.published({db, base});
+  OwnerInventory inventory;
+  auto& stream = inventory.streams.emplace_back(OwnerInventory::Retained{
+      journal.read(), 0, {100, 100}, {replay[0].second, replay[1].second}});
+  stream.firstPreChecksum = sumOf(std::string(512, 'a' + 10));
+  auto budget = makeNodeUploadBudget(200);
+  inventory.restore(*budget);
+  ShardOpenings holder{{db.object.namespaceId, 0}, 1, head.term};
+  holder.answered({db, head}, head.term);
+  ObjectListingPage page;
+  for (auto& file: files) page.objects.push_back({key(FileKey{db, file}), 0, "\"v1\"", 1});
+  std::ranges::sort(page.objects, {}, &ListedObject::key);
+  RetainedListing originals;
+  originals.streams.emplace(term, RetainedListing::Stream{10, 12});
+  originals.add(db, page, true);
+  unsigned reads = 0;
+  originals.read = [&](FileKey id, ListedObject) -> kj::Promise<std::optional<ltx::Metadata>> {
+    KJ_REQUIRE(id.file == hidden && ++reads == 1);
+    auto format = ltx::codec().outputFormat();
+    return std::optional(ltx::Metadata{{format.version, format.flags, 512, 1, 11, 11,
+        stream.firstPreChecksum, 1000}, {}, {stream.images.front().checksum, 1}});
+  };
+  settleReplayedOwner(stream, head.term, holder, history, replay, *budget,
+      [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+    auto& proof = std::get<OwnerCoverage>(action);
+    KJ_REQUIRE(proof.previous == journal.read().published &&
+        proof.accepted.file == (proof.previous == 10 ? hidden : visible));
+    journal.published(proof.accepted);
+    return std::make_shared<const OwnerFileReply>(OwnerFileReply{journal.read()});
+  }, [] { return true; }, &originals).wait(wait);
+  KJ_REQUIRE(reads == 1 && journal.read().published == 12 && stream.trimmed == 12 &&
+      budget->reserve(db, head.term, 200));
+}
+
 void selectedReplay(kj::WaitScope& wait) {
   std::vector<ReplayedFile> replay;
   auto history = selected({cut.file, first.file, {File::SMALL_LOG, 2, 2, term},
@@ -1165,6 +1215,7 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string_view(argv[1]) == "selected-replay") {
     selectedReplay(io.waitScope);
+    partialMerge(io.waitScope);
     partnerPrefix(io.waitScope);
     partnerPrefix(io.waitScope, File{File::MERGED_LOG, 1, 55, Term{9}});
     partnerPrefix(io.waitScope, File{File::SNAPSHOT, 1, 55, Term{9}});
