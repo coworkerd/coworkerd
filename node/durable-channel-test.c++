@@ -547,6 +547,7 @@ struct DurableLogChannelTest {
       const double nominal = 2000u << (std::min(retry, 10u) - 1);
       KJ_REQUIRE(due - now >= nominal * 0.875 && due - now < nominal * 1.125);
       KJ_REQUIRE(extended() == (retry > 6));
+      KJ_REQUIRE(schedule.json().contains("\"next\":[]") == (retry > 6));
       now = due - 1;
       flush();
       KJ_REQUIRE(attempts.size() == count);

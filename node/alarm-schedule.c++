@@ -594,7 +594,7 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
         ++alarmRetries;
       }
       const auto step = ask.clear ? ALARM_INITIAL_RETRIES : std::min(state.retries, ALARM_CAPPED_RETRY);
-      const uint64_t nominal = uint64_t(1000) << step;
+      const uint64_t nominal = uint64_t(settings.retryStartMsForTest.value_or(2000)) << (step - 1);
       const auto jitter = nominal / 4;
       // Spread capped retries across objects without shortening the
       // delay from one failure to the next on the same object.
@@ -701,7 +701,10 @@ std::string AlarmSchedule::json() const {
   {
     std::vector<const AlarmState*> soonest;
     for (const auto& [key, state] : alarms) {
-      if (state.retries > ALARM_INITIAL_RETRIES && !state.clearing) ++extendedRetry;
+      if (state.retries > ALARM_INITIAL_RETRIES && !state.clearing) {
+        ++extendedRetry;
+        continue;  // An old scheduled time must not hide the next ordinary alarms.
+      }
       soonest.push_back(&state);
     }
     std::sort(soonest.begin(), soonest.end(),

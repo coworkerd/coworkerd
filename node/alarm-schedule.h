@@ -59,6 +59,7 @@ public:
     std::string nodeId;
     DurableLogConfig config;
     bool objectStore = true;
+    std::optional<uint32_t> retryStartMsForTest;
   };
   using Held = std::function<uint64_t(const std::string&, uint32_t)>;
   AlarmSchedule(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,

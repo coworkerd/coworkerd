@@ -674,7 +674,8 @@ rollover cases.
 
 ### 3. Move hibernation, alarms and class migration onto the durable host
 
-**Depends on step 2.** The alarm cap is the one decided under "Decisions taken in review".
+**Depends on step 2.** The owner continues retrying as described under "Decisions taken in review".
+The kernel receives at most 6 for `retryCount`. The owner uses the full count for scheduling and logs.
 
 **Scope and deletion.** Implement the timed lifecycle for sockets and other blockers, hand sockets to the
 node for parking, and route wakes and alarms through validated opens. Retire child-owned parked socket

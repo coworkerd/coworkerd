@@ -199,6 +199,7 @@ async alarm({ retryCount, isRetry }) {
 Each object runs one alarm handler at a time. On failure the owner retries after about 2, 4, 8, 16, 32 and 64 seconds.
 If the sixth retry fails, the owner keeps the alarm. The next delays are about 128, 256, 512 and 1,024 seconds.
 Retries then continue about every 17 minutes. The scheduler adds jitter to spread the load across objects.
+The handler sees `alarmInfo.retryCount` stay at 6 on subsequent retries. The owner keeps counting failures.
 
 A thrown exception, an uncaught refusal from a facet or D1, a failed write confirmation and a Worker load failure
 (`LOAD_FAILED` with category `evaluation` or `limit`) can all lead to this backoff. A missing package, admission
@@ -209,10 +210,10 @@ attempt cannot extend the delay for that new time. A handler that explicitly opt
 requests a confirmed conditional clear.
 
 Check `durableLog.alarms.extendedRetry` in node state for the number of alarms past six failed retries.
-Each further failure logs `alarm-extended-retry` with the full object ID, attempt count (`tries`), next delay
+These alarms are omitted from the `next` list. Each further failure logs `alarm-extended-retry` with the full object ID, attempt count (`tries`), next delay
 (`afterMs`) and any reason. Deploy a repaired handler or call `ctx.storage.deleteAlarm()` from a request to
 the object to stop repeated failures. After a repair the next retry may still be about 17 minutes away.
-To run sooner, call `ctx.storage.setAlarm()` from a request with a new, earlier time.
+To run sooner, set a different time from a request, for example `await ctx.storage.setAlarm(Date.now())`.
 
 Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
 

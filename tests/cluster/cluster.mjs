@@ -96,7 +96,7 @@ export class Cluster {
     holdPeerAcks = false, objectDrainGate = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
     controlDurableLifecycle = false, writableDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
-    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
+    databaseAlarmFixture = false, alarmWallMs, alarmRetryStartMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
     composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
     trialOnlyProxy = false, apiserverMembership,
   } = {}) {
@@ -150,6 +150,7 @@ export class Cluster {
     this.platformFixture = platformFixture;
     this.databaseAlarmFixture = databaseAlarmFixture;
     this.alarmWallMs = alarmWallMs;
+    this.alarmRetryStartMs = alarmRetryStartMs;
     this.launcherSandbox = launcherSandbox;
     this.composeOverlay = composeOverlay;
     this.useComposeNodeConfig = useComposeNodeConfig;
@@ -202,7 +203,8 @@ export class Cluster {
   }
 
   async prepareImage() {
-    const fixture = this.objectDrainGate || this.platformFixture || this.databaseAlarmFixture || this.alarmWallMs !== undefined;
+    const fixture = this.objectDrainGate || this.platformFixture || this.databaseAlarmFixture ||
+      this.alarmWallMs !== undefined || this.alarmRetryStartMs !== undefined;
     const binaries = this.binariesDirectory ?? process.env.COWORKERD_CLUSTER_BIN_DIR ?? join(this.productRoot, 'build');
     if (this.releaseImage && !this.fatalTestBinary && !this.ordinaryTestBinary) {
       if (!fixture) {
@@ -382,6 +384,9 @@ export class Cluster {
         ],
       };
       if (this.budgetLifetime) overrides[node].environment.COWORKERD_LEASE_TTL_MS = String(this.budgetLifetime.leaseMs);
+      if (this.alarmRetryStartMs !== undefined) {
+        overrides[node].environment.COWORKERD_TEST_ALARM_RETRY_START_MS = String(this.alarmRetryStartMs);
+      }
       if (this.alarmWallMs !== undefined) {
         overrides[node].environment.COWORKERD_TEST_ALARM_WALL_MS = String(this.alarmWallMs);
       }
