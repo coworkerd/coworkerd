@@ -2,6 +2,7 @@
 #include "bucket-open.h"
 #include "retained-put.h"
 #include "replay-job.h"
+#include "settlement-links.h"
 #include "support.h"
 
 #include <kj/compat/http.h>
@@ -710,7 +711,12 @@ VerifiedHistory selected(std::vector<File> files, std::vector<ReplayedFile>& rep
 // Three partner logs end at 54. The old owner has one more record.
 // Check the decoded page and both independent journal positions.
 void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool renewed = false) {
-  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  auto temp = (std::filesystem::temp_directory_path() / "owner-prefix-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
+  auto dir = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   RecoveryJournal journal(*dir, db, term);
   journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
   OwnerFiles records(*dir, db, term, 0);
@@ -816,7 +822,7 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
     if (auto proof = std::get_if<OwnerCoverage>(&action)) {
       records.published(proof->accepted, proof->previous);
     } else {
-      records.reclaim(std::get<SelectedOwnerCut>(action));
+      records.reclaim(std::get<SelectedOwnerCut>(action), *root);
     }
     return std::make_shared<const OwnerFileReply>(OwnerFileReply{records.evidence()});
   };
@@ -846,7 +852,14 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
       return item.key == key(FileKey{db, {File::MERGED_LOG, 1, 54, term}});
     });
     originals.add(db, {gap, {}, {}}, true);
+    // Only a higher snapshot can cover the hole. A different original
+    // beyond it must still stop settlement before the first trim.
+    different = cover->kind == File::SNAPSHOT;
     refuse();
+    if (different) {
+      KJ_REQUIRE(reads == 2);
+    }
+    different = false;
     KJ_REQUIRE(!large);
     // A lost trim reply must retry exactly this file. With a complete
     // small-log chain the old merge is never read. With a gap it is.
@@ -888,6 +901,127 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
     return std::make_shared<const OwnerFileReply>(OwnerFileReply{{db, serving, true, 55, 55}});
   }, [] { return true; }, &originals).wait(wait);
   KJ_REQUIRE(reads == 1 && later.trimmed == 55 && laterBudget->reserve(db, current, 100));
+}
+
+enum class Upgrade { MERGE, SNAPSHOT, NO_CUT, CONFLICT, NO_LINE, LATE_CUT };
+
+void upgrade(kj::WaitScope& wait, Upgrade which) {
+  auto temp = (std::filesystem::temp_directory_path() / "owner-upgrade-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
+  auto dir = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  state::NamespaceRegistration space{db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1};
+  auto epoch = std::make_shared<const Member>(Member{"returning", 2});
+  OwnerFiles records(*dir, db, term, 0);
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered(space);
+  uint64_t pre = 0;
+  for (uint64_t n = 1; n <= 3; ++n) {
+    std::string page(512, char('a' + n));
+    std::string frame(24, 0);
+    frame[3] = frame[7] = 1;
+    Commit entry{db, 0, term, n, pre, sumOf(page), {1000, 512, frame + page}};
+    records.append(entry);
+    pre = entry.postChecksum;
+  }
+  records.published(first, 0);
+  auto inventory = OwnerInventory::load(temp);
+  auto& stream = inventory.streams.at(0);
+  auto total = 2 * ownerRecordBytes(536);
+  auto budget = makeNodeUploadBudget(total);
+  inventory.restore(*budget);
+
+  // Term 7 retained 2 and 3. A 0.7.2 owner pruned their original
+  // publications under the new image. Only the replay is available.
+  bool snapshot = which == Upgrade::SNAPSHOT || which == Upgrade::NO_CUT || which == Upgrade::CONFLICT;
+  uint64_t end = which == Upgrade::LATE_CUT ? 2 : 3;
+  File cover{snapshot ? File::SNAPSHOT : File::MERGED_LOG, 1, end, serving};
+  File head{File::CUT, end + 1, end + 1, 9, term};
+  std::vector<File> files{cover};
+  if (which == Upgrade::MERGE) {
+    files.push_back({File::CUT, 2, 2, serving, term});
+    head.previousCut = serving;
+  }
+  if (which == Upgrade::NO_CUT) {
+    // The same holder answered a cut which its snapshot then replaced.
+    head.term = serving;
+  } else {
+    files.push_back(cut.file);
+    if (which != Upgrade::NO_LINE) files.push_back(head);
+  }
+  if (which == Upgrade::CONFLICT) files.push_back({File::SMALL_LOG, 3, 3, term});
+  std::vector<ReplayedFile> replay;
+  auto history = selected(files, replay);
+  KJ_REQUIRE(replay.size() == 1 && replay.front().first == cover);
+  ShardOpenings holder{{db.object.namespaceId, 0}, 1, head.term};
+  holder.answered({db, head}, head.term);
+  RetainedListing originals;
+  originals.streams.emplace(term, RetainedListing::Stream{1, 3});
+  ObjectListingPage page;
+  for (auto file: files) page.objects.push_back({key(FileKey{db, file}), 0, "\"v1\"", 1});
+  std::ranges::sort(page.objects, {}, &ListedObject::key);
+  originals.add(db, page, true);
+  unsigned reads = 0;
+  originals.read = [&](FileKey id, ListedObject) -> kj::Promise<std::optional<ltx::Metadata>> {
+    KJ_REQUIRE(which == Upgrade::CONFLICT && id.file.end == 3);
+    ++reads;
+    auto format = ltx::codec().outputFormat();
+    return std::optional(ltx::Metadata{{format.version, format.flags, 512, 1, 3, 3,
+        stream.images[0].checksum, 1000}, {}, {stream.images[1].checksum ^ 1, 1}});
+  };
+  auto settle = [&] {
+    settleReplayedOwner(stream, head.term, holder, history, replay, *budget,
+        [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+      OwnerFileJob job{*epoch, epoch, space, db, term, 0, action};
+      auto reply = job.run(temp);
+      job.verify(reply);
+      return std::make_shared<const OwnerFileReply>(std::move(reply));
+    }, [] { return true; }, &originals).wait(wait);
+  };
+  auto archive = std::filesystem::path(temp) / OwnerFiles::SUPERSEDED;
+  if (which == Upgrade::NO_LINE || which == Upgrade::LATE_CUT || which == Upgrade::CONFLICT) {
+    auto error = kj::runCatchingExceptions(settle);
+    KJ_REQUIRE(error != kj::none && reads == unsigned(which == Upgrade::CONFLICT) &&
+        journal.read() == stream.evidence && records.read(2) && records.read(3) &&
+        !budget->reserve(db, head.term, 1) && !std::filesystem::exists(archive));
+    return;
+  }
+  auto name = [](unsigned n) { return ownerStem(db, term) + "-" + std::to_string(n) + ".commit"; };
+  auto day = SettlementLinks::today();
+  if (which == Upgrade::SNAPSHOT) {
+    // A conflicting destination for 2 leaves the first link (3) in
+    // place. Neither the durable receipt nor a charge may change.
+    SettlementLinks links(*root, OwnerFiles::SUPERSEDED, day);
+    auto conflict = std::filesystem::path(temp) / links.sync() / name(2);
+    std::ofstream(conflict) << "unrelated";
+    KJ_REQUIRE(kj::runCatchingExceptions(settle) != kj::none && journal.read() == stream.evidence &&
+        records.read(2) && records.read(3) && !budget->reserve(db, head.term, 1));
+    KJ_REQUIRE(std::filesystem::equivalent(conflict.parent_path() / name(3),
+        std::filesystem::path(temp) / "owner-records" / name(3)));
+    std::filesystem::remove(conflict);
+  }
+  settle();
+  auto saved = journal.read();
+  KJ_REQUIRE(saved.published == 1 && saved.settled == 3 && saved.deletion == DeletionBasis::SUPERSEDED);
+  KJ_REQUIRE(!records.read(2) && !records.read(3) && budget->reserve(db, head.term, total));
+  settle();  // lost reply cannot require the original names again
+  auto restored = OwnerInventory::load(temp);
+  KJ_REQUIRE(restored.streams.at(0).evidence == saved && restored.streams.front().bytes.empty());
+  KJ_REQUIRE(std::filesystem::exists(archive), "missing retained owner records");
+  auto folder = std::filesystem::directory_iterator(archive)->path();
+  auto copy = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(folder.c_str()), kj::WriteMode::MODIFY);
+  for (auto n: {2, 3}) {
+    auto record = journal::read(*copy, kj::Path::parse(name(n).c_str()), db, 0, term, n);
+    KJ_REQUIRE(record.has_value() && record->postChecksum == stream.images.at(n - 2).checksum);
+  }
+  std::filesystem::last_write_time(folder / name(2),
+      std::filesystem::file_time_type::clock::now() - std::chrono::days(30));
+  SettlementLinks::expire(temp, OwnerFiles::SUPERSEDED, day + std::chrono::days(7));
+  KJ_REQUIRE(std::filesystem::exists(folder / name(2)));
+  SettlementLinks::expire(temp, OwnerFiles::SUPERSEDED, day + std::chrono::days(8));
+  KJ_REQUIRE(!std::filesystem::exists(folder));
 }
 
 void firstHigherLine() {
@@ -1220,6 +1354,8 @@ int main(int argc, char** argv) {
     partnerPrefix(io.waitScope, File{File::MERGED_LOG, 1, 55, Term{9}});
     partnerPrefix(io.waitScope, File{File::SNAPSHOT, 1, 55, Term{9}});
     partnerPrefix(io.waitScope, {}, true);
+    for (auto which: {Upgrade::MERGE, Upgrade::SNAPSHOT, Upgrade::NO_CUT, Upgrade::CONFLICT,
+             Upgrade::NO_LINE, Upgrade::LATE_CUT}) upgrade(io.waitScope, which);
     firstHigherLine();
     snapshotLine();
     selectedSuffix(io.waitScope, Cleanup::NORMAL);
