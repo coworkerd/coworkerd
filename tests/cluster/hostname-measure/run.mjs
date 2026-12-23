@@ -61,8 +61,8 @@ async function deploy() {
     method:'PUT',token:t.token,body:{routes},timeout:60000,
   });
   await cluster.waitForChange(t.path,route.change,{timeout:60000});
-  const {keys} = await fixtureStore(cluster,'list','tenants/');
-  const filesInStore = keys.filter(k=>k.includes('/modules/'));
+  const {keys} = await fixtureStore(cluster,'list','tenants/alfa/');
+  const filesInStore = keys.filter(k=>/^tenants\/alfa\/modules\/[a-f0-9]{64}$/.test(k));
   const dirs = new Set(filesInStore.map(k=>k.split('/modules/')[0]));
   emit('files',{ count:filesInStore.length, tenants:dirs.size, packages:keys.filter(k=>k.includes('/packages/')).length,
     definitions:keys.filter(k=>k.includes('/definitions/')).length });
@@ -144,8 +144,8 @@ try {
   emit('relay',{requests:selected.length,filesRead:gets.length,failed:selected.filter(r=>r.failed).length,
     errors5xx:selected.filter(r=>r.status>=500).length,addedMin:waits[0],addedMedian:waits[Math.floor(waits.length/2)]});
   assert.ok(waits[0]>=latency && gets.length>=count);
-  const {keys}=await fixtureStore(cluster,'list','tenants/');
-  assert.deepEqual(keys.filter(k=>k.includes('/modules/')).sort(),files);
+  const {keys}=await fixtureStore(cluster,'list','tenants/alfa/');
+  assert.deepEqual(keys.filter(k=>/^tenants\/alfa\/modules\/[a-f0-9]{64}$/.test(k)).sort(),files);
   assert.equal(stats.hostname.bad+stats.path.bad,0);
 } finally {
   try {
