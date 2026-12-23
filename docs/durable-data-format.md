@@ -418,7 +418,11 @@ The following rules describe the default policy.
   merged with each other only when replay selects at least 64 of them
   (16 on the early turn after open) or at least 32 MiB of them. That
   merge starts at the oldest log selected after the snapshot and takes
-  the small logs that follow as well. A database of 4 MiB or more that
+  the small logs that follow as well. A log of more than 32 MiB, encoded
+  or as decoded pages, is never an input of a scheduled merge, and once a
+  regular pass has skipped it as its first candidate, it and every log
+  before it stop counting toward the merge thresholds until the owner
+  opens the database anew. A database of 4 MiB or more that
   has no snapshot does not merge its merged logs with each other. There
   is no guarantee that a cold read will need only one or two files.
   Count the files used for replay under section 3. For example, after a

@@ -486,8 +486,9 @@ on disk. A `deleteAll()` clear is an ordinary write. It does not guarantee a sna
 Since 0.7.3 the owner also merges those logs and writes snapshots of the whole database
 ([when it does](install.md#when-the-node-uploads-merges-and-snapshots-a-database)). A cold open reads the
 newest snapshot and the files after it. A database without a snapshot is replayed from its
-first commit. That includes a database with less than 4 MiB of logs and at most 128 small logs, and it can include a very
-large database that is used only in short bursts ([#997](https://github.com/coworkerd/coworkerd/issues/997)).
+first commit. That includes a database with less than 4 MiB of logs and at most 128 logs, small and merged together, and
+it can include a very large database that is used only in short bursts
+([#997](https://github.com/coworkerd/coworkerd/issues/997)).
 Allow for the cost of a cold open after a process restart, and after every idle time of about ten seconds. Local files can
 remain on disk without being reused ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 

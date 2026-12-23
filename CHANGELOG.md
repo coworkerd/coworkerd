@@ -10,11 +10,14 @@ restart or after a takeover. A database written all the time gets there in about
 60 seconds in about 8 to 45 days. Upgrade every node from 0.7.2, in place and one node at a time, and do not start 0.7.2 on
 the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 
-- Owners merge the logs of a database: at 64 small logs, at 32 MiB of them, or after five minutes without a write.
+- Owners merge the small logs of a database: at 64 of them, at 32 MiB of them, or after five minutes without a write.
+  They merge merged logs with each other at 64 of them (16 in the step after an open) or at 32 MiB of them, but not in a
+  database of 4 MiB or more that has no snapshot yet.
   [#949](https://github.com/coworkerd/coworkerd/issues/949), [#964](https://github.com/coworkerd/coworkerd/pull/964)
 - Owners write snapshots, read from the running database while writes continue, when the logs after the last snapshot
   reach the size of the database and at least 4 MiB, or when there are more than 128 small logs in a database up to
-  256 MiB. The kernel is `kernel-aac9933f6ad2-run-50990675102-1`.
+  256 MiB. While a database has no snapshot yet, logs of either kind count toward the 128. The kernel is
+  `kernel-aac9933f6ad2-run-50990675102-1`.
   [#949](https://github.com/coworkerd/coworkerd/issues/949), [#965](https://github.com/coworkerd/coworkerd/pull/965),
   [coworkerd/workerd#97](https://github.com/coworkerd/workerd/pull/97),
   [#1024](https://github.com/coworkerd/coworkerd/issues/1024), [#1025](https://github.com/coworkerd/coworkerd/pull/1025)
@@ -23,6 +26,12 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
   A database that is written without a pause is compacted too.
   [#996](https://github.com/coworkerd/coworkerd/issues/996), [#999](https://github.com/coworkerd/coworkerd/pull/999),
   [#1015](https://github.com/coworkerd/coworkerd/pull/1015)
+- For a database that is written once every few minutes, the merge after five minutes without a write takes the new
+  small logs alone and does not rewrite the merged logs before them.
+  [#1085](https://github.com/coworkerd/coworkerd/issues/1085), [#1087](https://github.com/coworkerd/coworkerd/pull/1087)
+- A database up to 256 MiB that has no snapshot yet gets its first snapshot when a cold open would read more than 128
+  logs of either kind, so that merged logs do not pile up in it.
+  [#1086](https://github.com/coworkerd/coworkerd/issues/1086), [#1087](https://github.com/coworkerd/coworkerd/pull/1087)
 - A node logs `publication-small-log-backlog` when an open of a database would read more than 512 small logs. The state
   field `durableLog.data.maxSmallLogs` gives the largest number.
   [#1012](https://github.com/coworkerd/coworkerd/issues/1012), [#1019](https://github.com/coworkerd/coworkerd/pull/1019)

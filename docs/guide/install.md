@@ -1160,16 +1160,17 @@ The node that owns a database writes its history to the bucket. These thresholds
 | File | Written when |
 | --- | --- |
 | Small log | Every 30 seconds while the database is written, or once for each use if the object goes idle in between. A database that was not written gets none. Several files when the changes do not fit one 68 MiB request |
-| Merged log | A cold open would read 64 small logs, or 32 MiB of them, or small logs are left after five minutes without a write. In the step right after an open, 16 small logs are enough |
-| Snapshot | The files a cold open would read after the last snapshot reach the size of the database, and at least 4 MiB. Or they include more than 128 small logs, and the database has at most 256 MiB |
+| Merged log | A cold open would read 64 small logs, or 32 MiB of them, or small logs are left after five minutes without a write. In the step right after an open, 16 small logs are enough. The merge after five minutes without a write takes small logs only. Merged logs are merged with each other when a cold open would read 64 of them (16 in the step right after an open) or 32 MiB of them. A database of 4 MiB or more that has no snapshot yet does not merge its merged logs with each other |
+| Snapshot | The files a cold open would read after the last snapshot reach the size of the database, and at least 4 MiB. Or they include more than 128 small logs, and the database has at most 256 MiB. While a database has no snapshot yet, logs of either kind count toward the 128 |
 
 - **Compaction starts when the owner opens a database.** About one second later the owner takes one step, if one is due.
   Regular passes follow every 30 seconds while the node keeps the database, also after the object has gone idle. Writes
   that arrive meanwhile do not delay a step that is due. A database that nobody has used since its owner started stays as
   it is until its next request or alarm.
 - **If a snapshot and a merge are both due, a regular pass takes the snapshot first.** In the step right after an open, the
-  snapshot goes first in a database up to 32 MiB, and in one up to 256 MiB with more than 128 small logs. Otherwise a due
-  merge goes first. If the copy for a snapshot fails, the next open does a due merge first, once.
+  snapshot goes first in a database up to 32 MiB, and in one up to 256 MiB with more than 128 small logs (logs of either
+  kind while it has no snapshot yet). Otherwise a due merge goes first. If the copy for a snapshot fails, the next open
+  does a due merge first, once.
 - **A snapshot is copied from the running object.** An idle object closes its database after about ten seconds. If it is
   closed when a regular pass comes, the pass merges files that are due and leaves the snapshot for later. The step after
   an open gives objects that are active only in short bursts their merges and snapshots. If no place is free or the
