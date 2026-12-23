@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { appendFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Cluster, eventually, request, waitForDurableMembership } from './cluster.mjs';
@@ -109,130 +108,138 @@ async function record(event, details = {}) {
   console.log(JSON.stringify(data));
 }
 
-// Reuse the existing cluster fixture while dispatching every container command
-// directly to Podman. Do not invoke the Docker executable or change the shared runner.
+// Reuse the repository fixture's node config, deployment and membership checks.
+// The sequential direct-Podman startup follows the working local U1 harness:
+// initialize only our network and volumes before starting the three nodes.
+const storageImage = 'docker.io/chrislusf/seaweedfs@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d';
+const clientImage = 'docker.io/library/node:22-trixie';
+const stackPath = '/var/lib/coworkerd';
+const secretsPath = stackPath + '-secrets';
+const entrypoint = 'coworkerd-entrypoint';
+const bind = (source, destination) => ['-v', `${source}:${destination}:ro`];
+
 class LocalCluster extends Cluster {
   constructor(directory, initial) {
     super(directory, undefined, controller.signal, {
-      nodeComposeResources: { cpus: 2 },
       configureNode: () => ({ durableObjects: { processes: 1, peers: 2 } }),
     });
     this.project = `cowc1051u2-${randomBytes(5).toString('hex')}`;
-    this.image = `localhost/${this.project}:initial`;
-    this.releaseImage = initial.image;
-    this.env.COWORKERD_VERSION = this.project;
-    this.env.COWORKERD_BIND = '127.0.0.1';
-    this.env.PODMAN_COMPOSE_PROVIDER = '/opt/homebrew/bin/podman-compose';
-    this.env.WRANGLER_SEND_METRICS = 'false';
-    this.portReservations = [];
+    this.initial = initial;
+    this.image = initial.image;
+    this.prefix = this.project + '_';
+    this.net = this.prefix + 'backend';
+    this.volumes = new Set();
+    this.containers = new Set();
+    this.nodeArgs = new Map();
   }
 
-  async commandWithOutput(program, args, options) {
-    if (program !== 'docker') return super.commandWithOutput(program, args, options);
-    if (args[0] === 'compose') {
-      // podman-compose lacks the Docker Compose pull --policy interface.
-      // Its up command supports a missing-only pull and resolves all actual services.
-      const pull = args.indexOf('pull');
-      if (pull !== -1 && args.includes('--policy')) return { stdout: '', stderr: '' };
-      const up = args.indexOf('up');
-      if (up !== -1) {
-        if (!this.backendPrepared) {
-          // The shipped backend is internal. Its Docker-specific gateway mode is
-          // not a Podman bridge option. Pre-create the same project network with
-          // Podman's internal-network semantics and verify that property.
-          const backend = `${this.project}_backend`;
-          await super.commandWithOutput('podman', ['network', 'create', '--internal',
-            '--label', `io.podman.compose.project=${this.project}`,
-            '--label', `com.docker.compose.project=${this.project}`, backend], options);
-          const result = await super.commandWithOutput('podman', ['network', 'inspect', '--format', '{{.Internal}}', backend], options);
-          assert.equal(result.stdout, 'true', 'Podman backend must be internal');
-          this.backendPrepared = true;
-        }
-        if (args.includes('--wait')) {
-          // Compose starts by creating every container. The secrets volume
-          // subpaths exist only after the one-shot initializer completes.
-          // Split startup at that boundary, and check healthy node processes
-          // explicitly because Podman Compose waits for exited one-shots to run.
-          const prefix = args.slice(0, up + 1);
-          const bootstrap = await super.commandWithOutput('podman', [...prefix,
-            '--pull', 'missing', '-d', 'secrets', 'storage', 'init'], options);
-          await eventually('fresh cluster initialization completes', async () => {
-            for (const service of ['secrets', 'init']) {
-              const id = await this.containerId(service);
-              const state = JSON.parse(await this.command('podman', ['inspect', '--format', '{{json .State}}', id]));
-              assert.equal(state.Running, false, `${service} completed`);
-              assert.equal(state.ExitCode, 0, `${service} successful`);
-            }
-          }, { timeout: 120000, interval: 500 });
-          await this.releasePorts();
-          const services = [...this.nodes, 'apiserver'];
-          const running = await super.commandWithOutput('podman', [...prefix,
-            '--pull', 'missing', '-d', '--no-deps', ...services], options);
-          await eventually('all three nodes and API server are healthy', async () => {
-            for (const service of services) {
-              const id = await this.containerId(service);
-              await this.command('podman', ['exec', id, 'coworkerd-entrypoint', 'healthcheck',
-                service === 'apiserver' ? 'apiserver' : 'node'], { timeout: 10000 });
-            }
-          }, { timeout: 120000, interval: 1000 });
-          return { stdout: `${bootstrap.stdout}\n${running.stdout}`, stderr: `${bootstrap.stderr}\n${running.stderr}` };
-        }
-        if (!args.includes('--pull')) args = [...args.slice(0, up + 1), '--pull', 'missing', ...args.slice(up + 1)];
-      }
-    } else {
-      args = args.map(arg => arg === 'node:22-trixie' ? 'docker.io/library/node:22-trixie' : arg.replace('volume-subpath=', 'subpath='));
+  pod(args, options) {
+    return super.command('podman', args, { timeout: 120000, ...options });
+  }
+
+  commandWithOutput(program, args, options) {
+    if (program === 'docker') {
+      assert.ok(args.includes('node:22-trixie') && ['run', 'image', 'pull'].includes(args[0]), 'unexpected fixture command');
+      const translated = args.map(arg => arg === 'node:22-trixie' ? clientImage : arg.replace('volume-subpath=', 'subpath='));
+      if (args[0] === 'run') translated.splice(1, 0, '--pull=never');
+      return super.commandWithOutput('podman', translated, options);
     }
-    return super.commandWithOutput('podman', args, options);
+    assert.ok(program === 'podman' || program === process.execPath, 'unexpected local program');
+    return super.commandWithOutput(program, args, options);
   }
 
   async prepareImage() {
-    await this.command('podman', ['image', 'inspect', this.releaseImage]);
-    await this.command('podman', ['tag', this.releaseImage, this.image]);
-    this.built = true;
-    // The base Compose file derives the default image from COWORKERD_VERSION.
-    this.env.COWORKERD_IMAGE_REPOSITORY = this.image.split(':')[0];
-    this.env.COWORKERD_VERSION = 'initial';
-    // The repository fixture uses literal host port 0, which Podman rejects.
-    // Reserve separate OS-assigned loopback ports and release them immediately
-    // before creating our ingress and control containers.
-    for (const variable of ['COWORKERD_HTTP_PORT', 'COWORKERD_HTTP_PORT_2', 'COWORKERD_HTTP_PORT_3', 'COWORKERD_CONTROL_PORT']) {
-      const server = createServer();
-      this.portReservations.push(server);
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      this.env[variable] = String(server.address().port);
+    this.config = JSON.parse(await readFile(this.override, 'utf8')).services;
+    for (const image of new Set([this.initial.image, target.image, storageImage, clientImage])) {
+      await this.pod(['image', 'exists', image]);
+      assert.equal(await this.pod(['image', 'inspect', '--format', '{{.Architecture}}', image]), 'arm64');
     }
   }
 
-  async releasePorts() {
-    const reservations = this.portReservations.splice(0);
-    await Promise.all(reservations.map(server => new Promise((resolve, reject) => {
-      if (!server.listening) return resolve();
-      server.close(error => error ? reject(error) : resolve());
-    })));
+  async volume(name) {
+    const volume = this.prefix + name;
+    assert.ok(!this.volumes.has(volume));
+    await this.pod(['volume', 'create', '--opt', 'o=uid=10001,gid=10001',
+      '--label', `com.docker.compose.project=${this.project}`, volume]);
+    this.volumes.add(volume);
+    return volume;
   }
 
-  async close() {
-    try { await this.releasePorts(); }
-    finally { await super.close(); }
+  async launch(name, args) {
+    assert.ok([...this.nodes, 'apiserver', 'storage'].includes(name));
+    const id = this.prefix + name;
+    assert.ok(!this.containers.has(id));
+    this.containers.add(id);
+    await this.pod(['run', '--pull=never', '-d', '--init', '--name', id,
+      '--label', `com.docker.compose.project=${this.project}`, '--label', `com.docker.compose.service=${name}`,
+      '--network', this.net, '--network-alias', name, ...args]);
+    return id;
   }
 
-  async diagnosticsFor(name, error) {
-    const path = join(root, `${name}-failure.txt`);
-    let log = `${error.stack ?? error}\n`;
-    if (this.started) {
-      const options = { cleanup: true, timeout: 15000 };
-      try { log += `\n${await this.command('podman', ['ps', '-a', '--filter', `label=com.docker.compose.project=${this.project}`], options)}\n`; }
-      catch (capture) { log += `\n${capture.message}\n`; }
-      try { log += `\n${await this.compose(['logs', '--no-color', '--tail', '300'], options)}\n`; }
-      catch (capture) { log += `\n${capture.message}\n`; }
+  product(revision) {
+    return ['--user', '10001:10001', revision.image];
+  }
+
+  ready(name) {
+    const id = this.containerId(name);
+    return eventually(`ready ${name}`, () => this.pod(['exec', id, entrypoint, 'healthcheck',
+      name === 'apiserver' ? 'apiserver' : 'node'], { timeout: 10000 }), { timeout: 90000, interval: 500 });
+  }
+
+  async bringUp() {
+    await this.pod(['network', 'create', '--internal', '--label', `com.docker.compose.project=${this.project}`, this.net]);
+    this.ownedNetwork = true;
+    assert.equal(await this.pod(['network', 'inspect', '--format', '{{.Internal}}', this.net]), 'true');
+    const secrets = await this.volume('secrets');
+    const data = await this.volume('data');
+    const mount = (sub, destination = secretsPath) => ['--mount',
+      `type=volume,src=${secrets},dst=${destination},subpath=${sub},readonly`];
+    const auth = ['-v', `${secrets}:${secretsPath}`];
+    const work = ['-v', `${await this.volume('work')}:${stackPath}`];
+    const product = this.product(this.initial);
+    const once = ['run', '--pull=never', '--rm', '--network'];
+    await this.pod([...once, 'none', ...auth, ...work, ...product, 'secrets']);
+    const storageScript = '/usr/local/bin/coworkerd-storage';
+    await this.launch('storage', ['--user', '10001:10001', ...bind(resolve('docker/storage-entrypoint.sh'), storageScript),
+      '-v', `${data}:/data:nocopy`, ...mount('storage', '/config'), '--entrypoint', '/bin/sh', storageImage, storageScript]);
+    const endpoint = ['-e', 'COWORKERD_STORAGE_ENDPOINT=http://storage:8333'];
+    await this.pod([...once, this.net, ...endpoint, ...auth, ...work, ...product, 'init'], { timeout: 155000 });
+    await this.launch('apiserver', ['-p', '127.0.0.1::8940', ...mount('apiserver'), ...endpoint, ...work, ...product, 'apiserver']);
+    for (const node of this.nodes) {
+      const config = this.config[node];
+      const args = ['--cpus', '2', '--network-alias', `${node}-peer`, '-p', '127.0.0.1::8930',
+        '-v', `${await this.volume(node)}:${stackPath}`, ...mount(`nodes/${node}`), ...endpoint,
+        '-e', `COWORKERD_NODE_ID=${node}`];
+      for (const [key, value] of Object.entries(config.environment)) args.push('-e', `${key}=${value}`);
+      for (const volume of config.volumes) args.push(...bind(volume.source, volume.target));
+      this.nodeArgs.set(node, args);
+      await this.launch(node, [...args, ...product, 'node']);
     }
-    await writeFile(path, log, { mode: 0o600 });
+    await Promise.all([...this.nodes, 'apiserver'].map(node => this.ready(node)));
+  }
+
+  async compose(args, options) {
+    // Cluster.start() calls these four operations. No Docker or Compose
+    // provider is used; all resources above are explicitly tracked.
+    switch (args[0]) {
+      case 'pull': return '';
+      case 'up': return this.bringUp();
+      case 'port': return this.pod(['port', this.containerId(args[1]), args[2]], options);
+      case 'exec': return this.pod(['exec', this.containerId(args[2]), ...args.slice(3)], options);
+      default: throw Error(`unsupported U2 fixture action ${args[0]}`);
+    }
+  }
+
+  containerId(node) {
+    assert.ok([...this.nodes, 'apiserver', 'storage'].includes(node));
+    const id = this.prefix + node;
+    assert.ok(this.containers.has(id), `owned container for ${node}`);
+    return id;
   }
 
   async verifyBinaries(node, expected) {
     const files = node === 'apiserver' ? ['coworkerd-apiserver'] : nodeFiles;
-    const output = await this.compose(['exec', '-T', node, 'sha256sum', ...files.map(file => `/opt/coworkerd/bin/${file}`)]);
+    const output = await this.pod(['exec', this.containerId(node), 'sha256sum', ...files.map(file => `/opt/coworkerd/bin/${file}`)]);
     const observed = Object.fromEntries(output.split('\n').map(line => {
       const [, sha, file] = /^([0-9a-f]{64})\s+\S*\/([^/]+)$/.exec(line) ?? [];
       assert.ok(sha && file, line);
@@ -241,46 +248,66 @@ class LocalCluster extends Cluster {
     assert.deepEqual(observed, Object.fromEntries(files.map(file => [file, expected.hashes[file]])), `${node} exact release files`);
   }
 
+  async stopOwner(node) {
+    const id = this.containerId(node);
+    await this.pod(['stop', '--time', '55', id], { timeout: 70000 });
+    assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', `${node} graceful exit`);
+  }
+
   async changeImage(node, candidate) {
-    const config = JSON.parse(await readFile(this.override, 'utf8'));
-    config.services[node] ??= {};
-    config.services[node].image = candidate.image;
-    await writeFile(this.override, JSON.stringify(config));
-    await this.compose(['up', '-d', '--no-deps', '--force-recreate', node], { timeout: 180000 });
-    await eventually(`${node} publishes its new loopback port`, () => this.refreshUrl(node), { timeout: 45000 });
-    if (node !== 'apiserver') await eventually(`${node} serves management state`, () => this.state(node), { timeout: 90000 });
+    const id = this.containerId(node);
+    const previous = (await this.state(node)).membership.instance;
+    await this.stopOwner(node);
+    await this.pod(['rm', id]);
+    this.containers.delete(id);
+    await this.launch(node, [...this.nodeArgs.get(node), ...this.product(candidate), 'node']);
+    await this.refreshUrl(node);
+    await this.ready(node);
+    assert.notEqual((await this.state(node)).membership.instance, previous, `${node} new instance`);
   }
 
   async killed(node) {
-    const id = await this.containerId(node);
-    await this.compose(['kill', '-s', 'SIGKILL', node]);
+    const id = this.containerId(node);
+    await this.pod(['kill', '--signal', 'KILL', id]);
     await eventually(`${node} is stopped`, async () => {
-      const state = JSON.parse(await this.command('podman', ['inspect', '--format', '{{json .State}}', id]));
+      const state = JSON.parse(await this.pod(['inspect', '--format', '{{json .State}}', id]));
       assert.equal(state.Running, false);
       assert.equal(state.ExitCode, 137);
     });
     return id;
   }
 
-  async containerId(node) {
-    assert.ok(this.nodes.includes(node) || ['apiserver', 'secrets', 'init', 'storage'].includes(node));
-    const id = await this.command('podman', ['ps', '-a', '-q',
-      '--filter', `label=com.docker.compose.project=${this.project}`,
-      '--filter', `label=com.docker.compose.service=${node}`]);
-    assert.ok(id && !id.includes('\n'), `one container for ${node}`);
-    return id;
-  }
-
   async startNode(node) {
-    await this.compose(['up', '-d', '--no-deps', node], { timeout: 120000 });
-    await eventually(`${node} publishes its loopback port`, () => this.refreshUrl(node), { timeout: 45000 });
-    await eventually(`${node} returns`, () => this.state(node), { timeout: 90000 });
+    await this.pod(['start', this.containerId(node)]);
+    await this.refreshUrl(node);
+    await this.ready(node);
     await waitForDurableMembership(this);
   }
 
   async nodeLogs(node, since) {
-    const id = await this.containerId(node);
-    return this.command('podman', ['logs', '--since', since, id], { maxBuffer: 16 * 1024 * 1024 });
+    const result = await this.commandWithOutput('podman', ['logs', '--since', since, this.containerId(node)],
+      { maxBuffer: 16 * 1024 * 1024 });
+    return result.stdout + '\n' + result.stderr;
+  }
+
+  async diagnosticsFor(name, error) {
+    let log = `${error.stack ?? error}\n`;
+    const options = { cleanup: true, timeout: 15000 };
+    for (const id of this.containers) {
+      try {
+        const output = await this.commandWithOutput('podman', ['logs', '--tail', '300', id], options);
+        log += `\n${id}\n${output.stdout}\n${output.stderr}\n`;
+      } catch (capture) { log += `\n${id}: ${capture.message}\n`; }
+    }
+    await writeFile(join(root, `${name}-failure.txt`), log, { mode: 0o600 });
+  }
+
+  async close() {
+    const cleanup = { cleanup: true };
+    if (this.containers.size) await this.pod(['rm', '--force', '--ignore', '--time', '1', ...this.containers], cleanup);
+    if (this.ownedNetwork) await this.pod(['network', 'rm', this.net], cleanup);
+    if (this.volumes.size) await this.pod(['volume', 'rm', ...this.volumes], cleanup);
+    await rm(this.directory, { recursive: true, force: true });
   }
 }
 
@@ -489,7 +516,7 @@ async function historyScenario(cluster, tenant, ledgers) {
     await connect(cluster, cluster.nodes[0], item, true);
     const [before] = await parked(cluster, tenant, [item]);
     const since = new Date().toISOString();
-    await cluster.compose(['stop', '--timeout', '45', before.nodeId], { timeout: 70000 });
+    await cluster.stopOwner(before.nodeId);
     try {
       const survivor = cluster.nodes.find(node => node !== before.nodeId);
       await connect(cluster, survivor, item, true);
