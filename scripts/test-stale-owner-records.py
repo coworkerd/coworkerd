@@ -53,6 +53,9 @@ def run_in_process(module, arguments):
 
 MOVE_HEADER = script_setting('MOVE_HEADER')
 MOVE_CHECK = script_setting('MOVE_CHECK')
+COMPARE = ('compare the target directory with this list also when the count is right: the count shows a stream '
+           'that was to stay and is gone, not that everything that was to move arrived')
+COMPARE_LINE = '# And %s.' % COMPARE
 ASK = 'ask in the issues of the project (github.com/coworkerd/coworkerd/issues) before you touch anything'
 NEW_LISTINGS = 'take two new complete listings of this bucket and run again'
 NOT_SEEN = 'the listing does not show what this node itself saw in the bucket'
@@ -831,14 +834,15 @@ class NamesAndCommands(Case):
         self.assertEqual(result.status, 1)
         lines = result.out.splitlines()
         self.assertEqual(lines[0], MOVE_HEADER)
-        commands = [shlex.split(line) for line in lines[1:-2]]
+        commands = [shlex.split(line) for line in lines[1:-3]]
         expected = [['mv', '-n', '--', os.path.join(spaced, 'owner-records', name), os.path.join(target, name)]
                     for name in self.expected_names()]
         self.assertEqual(commands, expected)
-        self.assertTrue(lines[-2].startswith(MOVE_CHECK), lines[-2])
-        self.assertEqual(shlex.split(lines[-2][len(MOVE_CHECK):]),
+        self.assertTrue(lines[-3].startswith(MOVE_CHECK), lines[-3])
+        self.assertEqual(shlex.split(lines[-3][len(MOVE_CHECK):]),
                          ['python3', SCRIPT, spaced, *self.node.listing_paths(), '--moved', target, '--left', '2:6'])
-        self.assertEqual(lines[-1], '# After the move owner-records must still hold 2 streams (6 files).')
+        self.assertEqual(lines[-2], '# After the move owner-records must still hold 2 streams (6 files).')
+        self.assertEqual(lines[-1], COMPARE_LINE)
 
     def test_the_list_of_commands_begins_with_a_line_that_says_to_keep_it(self):
         self.measured_case()
@@ -847,13 +851,14 @@ class NamesAndCommands(Case):
         lines = self.node.run('--mv', target).out.splitlines()
         self.assertEqual(lines[0], '# Keep this list. It is the only record of what was moved; a stream moved only '
                          'in part can stop the node when it starts.')
-        self.assertEqual([line.split()[0] for line in lines[1:-2]], ['mv'] * 5)
+        self.assertEqual([line.split()[0] for line in lines[1:-3]], ['mv'] * 5)
 
     def test_the_list_ends_with_the_command_that_checks_the_move_and_with_what_must_stay(self):
         self.measured_case()
         target = os.path.join(self.node.directory, 'aside')
         os.mkdir(target)
-        check, stay = self.node.run('--mv', target).out.splitlines()[-2:]
+        check, stay, compare = self.node.run('--mv', target).out.splitlines()[-3:]
+        self.assertEqual(compare, COMPARE_LINE)
         first, second = self.node.listing_paths()
         self.assertEqual(check, '# Before you start the node, run: python3 %s %s %s %s --moved %s --left 0:0' % (
             shlex.quote(SCRIPT), shlex.quote(self.node.data), shlex.quote(first), shlex.quote(second),
@@ -880,15 +885,15 @@ class NamesAndCommands(Case):
         self.assertEqual(sorted(os.listdir(target)), sorted(self.expected_names()))
         self.assertEqual(set(os.listdir(self.node.records)), before - set(self.expected_names()))
         self.assertEqual(self.node.run('--files').out, '')
-        check = shlex.split(script.splitlines()[-2][len(MOVE_CHECK):])
+        check = shlex.split(script.splitlines()[-3][len(MOVE_CHECK):])
         checked = subprocess.run([sys.executable, '-I'] + check[1:], capture_output=True, text=True)
         self.assertEqual((checked.returncode, checked.stderr), (0, ''))
         self.assertEqual(checked.stdout, 'moved completely and covered: %s (5 files)\n'
-                         'owner-records holds 2 streams (6 files), as the list says\n'
-                         '1 streams moved completely and covered, 0 MOVED IN PART, 0 MOVED BUT NOT COVERED, '
+                         'owner-records holds 2 streams (6 files), as the list says; %s\n' % (stem_of(2), COMPARE)
+                         + '1 streams moved completely and covered, 0 MOVED IN PART, 0 MOVED BUT NOT COVERED, '
                          '2 streams in owner-records with nothing found, 0 findings BROKEN there, 0 other '
                          'entries in %s\nthe move is complete and right; nothing was found that would stop the '
-                         'node at its start\n' % (stem_of(2), target))
+                         'node at its start\n' % target)
 
     def test_a_list_run_only_in_part_leaves_a_stream_that_is_refused_by_name(self):
         self.measured_case()
@@ -981,7 +986,7 @@ class NamesAndCommands(Case):
         self.assertEqual(lines[0], '# The target is on another file system: every move is a copy and a delete; run '
                          'the check of the finished move before you start the node.')
         self.assertEqual(lines[1], MOVE_HEADER)
-        self.assertEqual([line.split()[0] for line in lines[2:-2]], ['mv'] * 5)
+        self.assertEqual([line.split()[0] for line in lines[2:-3]], ['mv'] * 5)
 
     def test_a_target_on_the_file_system_of_owner_records_gets_no_such_line(self):
         self.measured_case()
@@ -1000,12 +1005,12 @@ class NamesAndCommands(Case):
         self.assertEqual((process.returncode, process.stderr), (0, ''))
         here = os.path.realpath(self.node.directory)
         lines = process.stdout.splitlines()
-        for line in lines[1:-2]:
+        for line in lines[1:-3]:
             source, target = shlex.split(line)[3:]
             self.assertEqual(os.path.realpath(os.path.dirname(source)), os.path.join(here, 'data', 'owner-records'))
             self.assertEqual(os.path.realpath(os.path.dirname(target)), os.path.join(here, 'aside'))
             self.assertTrue(os.path.isabs(source) and os.path.isabs(target), line)
-        check = shlex.split(lines[-2][len(MOVE_CHECK):])
+        check = shlex.split(lines[-3][len(MOVE_CHECK):])
         self.assertEqual((check[5], check[7:]), ('--moved', ['--left', '0:0']))
         self.assertTrue(all(os.path.isabs(word) for word in check[1:5] + check[6:7]), check)
 
@@ -1030,13 +1035,13 @@ class NamesAndCommands(Case):
         process = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual((process.returncode, process.stderr), (0, ''))
         lines = process.stdout.splitlines()
-        self.assertEqual(len(lines), 8)
-        for line in lines[1:-2]:
+        self.assertEqual(len(lines), 9)
+        for line in lines[1:-3]:
             source, destination = shlex.split(line)[3:]
             self.assertTrue(os.path.samefile(os.path.dirname(source), os.path.join(data, 'owner-records')), source)
             self.assertTrue(os.path.samefile(os.path.dirname(destination), target), destination)
             self.assertTrue(os.path.exists(source), source)
-        check = shlex.split(lines[-2][len(MOVE_CHECK):])
+        check = shlex.split(lines[-3][len(MOVE_CHECK):])
         self.assertTrue(os.path.samefile(check[2], data))
         self.assertTrue(os.path.samefile(check[3], listings[0]) and os.path.samefile(check[4], listings[1]))
         self.assertTrue(os.path.samefile(check[6], target))
@@ -1307,8 +1312,8 @@ class CheckOfAFinishedMove(Case):
         self.node.bucket(cut(1, 1, 0), log(0, 1, 2, 1), object_id=self.OTHER)
         self.node.terms(1, 2, 3, shard=self.OTHER_SHARD)
         lines = self.node.run('--mv', self.target).out.splitlines()
-        self.assertEqual(lines[-1], '# After the move owner-records must still hold 1 streams (5 files).')
-        left = shlex.split(lines[-2])[-2:]
+        self.assertEqual(lines[-2], '# After the move owner-records must still hold 1 streams (5 files).')
+        left = shlex.split(lines[-3])[-2:]
         self.assertEqual(left, ['--left', '1:5'])
         self.node.move(self.target, self.journal, *self.commits)
         self.assert_right(self.node.check_move(self.target, *left), complete=1, nothing_found=1)
@@ -1329,6 +1334,22 @@ class CheckOfAFinishedMove(Case):
             result = self.node.check_move(self.target, '--left=' + left)
             self.assertEqual((result.status, result.out), (2, ''), left)
         self.assertEqual(self.node.run('--left', '0:0').status, 2)
+
+    def test_a_covered_stream_that_went_to_a_third_directory_does_not_show_in_the_count(self):
+        # Two covered streams on the list; one arrived, the other went somewhere else entirely.
+        # owner-records holds what the list says, so the count is right: the check says to
+        # compare the target with the list all the same.
+        self.measured_case()
+        other = self.other_covered_stream()
+        left = shlex.split(self.node.run('--mv', self.target).out.splitlines()[-3])[-2:]
+        self.assertEqual(left, ['--left', '0:0'])
+        third = os.path.join(self.node.directory, 'third')
+        os.mkdir(third)
+        self.node.move(self.target, self.journal, *self.commits)
+        self.node.move(third, *other)
+        result = self.node.check_move(self.target, *left)
+        self.assert_right(result, complete=1)
+        self.assertIn('owner-records holds 0 streams (0 files), as the list says; %s\n' % COMPARE, result.out)
 
     # ---- what stayed must let the node start
 
@@ -1389,8 +1410,19 @@ class CheckOfAFinishedMove(Case):
         # record that may lie above 4 is the settled one, and it must be 5.
         stem = self.left_behind(records=(6,), numbers=(1, 4, 4, 6, 2))
         self.assert_wrong(self.node.check_move(self.target), self.broken('%s: record 6 lies above commit 4 and is '
-                          'not the one record that a settled stream may keep there (a node says at its start: '
+                          'not the one record that a stream settled at 6 may keep there (a node says at its start: '
                           'incomplete terminal admission)\n' % stem), complete=1, broken=1)
+
+    def test_a_settled_stream_whose_record_is_right_after_the_last_commit_but_not_the_settled_one(self):
+        # Record 5 with the settlement at 6: the node wants the record to be both.
+        stem = self.left_behind(records=(5,), numbers=(1, 4, 4, 6, 2))
+        self.assert_wrong(self.node.check_move(self.target), self.broken('%s: record 5 lies above commit 4 and is '
+                          'not the one record that a stream settled at 6 may keep there (a node says at its start: '
+                          'incomplete terminal admission)\n' % stem), complete=1, broken=1)
+
+    def test_a_settled_stream_without_a_record_above_the_last_commit_is_no_finding(self):
+        self.left_behind(records=(3, 4), numbers=(1, 4, 4, 6, 2))
+        self.assert_right(self.node.check_move(self.target), complete=1, nothing_found=1)
 
     def test_a_settled_stream_with_the_one_record_that_it_may_keep(self):
         self.left_behind(records=(5,), numbers=(1, 4, 4, 5, 2))
@@ -1409,12 +1441,20 @@ class CheckOfAFinishedMove(Case):
 
     def test_names_in_owner_records_that_the_node_reads_and_does_not_accept(self):
         stem = self.left_behind()
-        strays = ['stray.commit', stem + '.extra.recovery', stem + '-007.commit', 'do-short-1.commit']
+        strays = ['stray.commit', stem + '.extra.recovery', stem + '-007.commit', 'do-short-1.commit',
+                  stem + '-0.commit', stem + '-18446744073709551616.commit']
         for name in strays:
             self.node.write(name, b'x')
         result = self.node.check_move(self.target)
         self.assert_wrong(result, *[self.broken('it does not accept the name %s\n' % name) for name in strays],
-                          complete=1, nothing_found=1, broken=4)
+                          complete=1, nothing_found=1, broken=6)
+
+    def test_the_largest_number_of_64_bits_is_a_record_and_the_next_one_is_not(self):
+        stem = self.left_behind(records=(), numbers=(1, 0, 0, 0, 0))
+        self.node.record(2, 2 ** 64 - 1, object_id=self.OTHER)
+        result = self.node.check_move(self.target)
+        self.assertNotIn('does not accept the name', result.out)
+        self.assertIn(self.broken('%s: ' % stem), result.out)
 
     def test_names_that_the_node_does_not_read_at_its_start_are_no_finding(self):
         stem = self.left_behind()
@@ -1542,6 +1582,8 @@ class UnusableCalls(Case):
         self.assertIn('It says "the move is complete and right" only if all of this holds', text)
         self.assertIn('it never says that the node will start, only that nothing was found that would stop it', text)
         self.assertIn('The list that you kept is the only record of it', text)
+        self.assertIn('it does not show that everything that was to move arrived in DIR: compare DIR with the list '
+                      'also when the count is right', text)
         self.assertIn('A node with a stream moved only in part can stop when it starts', text)
         self.assertIn('A copy of the first listing is no second listing', text)
         self.assertIn('sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt --moved DIR',

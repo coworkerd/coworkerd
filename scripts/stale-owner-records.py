@@ -75,10 +75,12 @@ system, every move is a copy and a delete, and the list says so in its first lin
 copy leaves half a file, which the check of the finished move finds by the length of every
 record. The commands use "mv -n", which never replaces a file; on some systems (macOS) it skips
 an existing target without an error, which cannot happen in an empty directory. KEEP THAT LIST:
-it is the only record of what was moved, and its last line says how many streams and files
-owner-records must still hold after the move. Exit status: 0 no stream is marked DO NOT TOUCH,
-1 at least one is, 2 the call or the listings are not usable, or the script itself failed (then no
-verdict is printed, or none may be used). Move nothing of a stream that is marked DO NOT TOUCH.
+it is the only record of what was moved, and its last lines say how many streams and files
+owner-records must still hold after the move. That count shows a stream that was to stay and is
+gone; it does not show that everything that was to move arrived in DIR: compare DIR with the
+list also when the count is right. Exit status: 0 no stream is marked DO NOT TOUCH, 1 at least
+one is, 2 the call or the listings are not usable, or the script itself failed (then no verdict
+is printed, or none may be used). Move nothing of a stream that is marked DO NOT TOUCH.
 
 After the move and BEFORE the node starts, check the move, with the same two listings:
 
@@ -155,6 +157,8 @@ NODE_SAYS_NO_ADMISSION = 'incomplete terminal admission'
 MOVE_HEADER = ('# Keep this list. It is the only record of what was moved; '
                'a stream moved only in part can stop the node when it starts.')
 MOVE_CHECK = '# Before you start the node, run: '
+MOVE_COMPARE = ('compare the target directory with this list also when the count is right: the count shows a '
+                'stream that was to stay and is gone, not that everything that was to move arrived')
 
 HEX64 = '[0-9a-f]{64}'
 HEX16 = '[0-9a-f]{16}'
@@ -328,13 +332,25 @@ def group_names(names):
     return streams, misnamed, holders
 
 
+def record_number(ending):
+    """The position that the ending of a record's name gives, as a node reads it, or None.
+
+    parseNumber() in node/data/owner-inventory.c++: decimal, no leading zero, not zero, and
+    not beyond 64 bits.
+    """
+    record = RECORD_ENDING.fullmatch(ending)
+    if record and int(record[1]) <= MAX_UINT64:
+        return int(record[1])
+    return None
+
+
 def add_stream_file(files, name, ending):
     """Note one name of a stream as its .recovery file, one of its records, or something else."""
-    record = RECORD_ENDING.fullmatch(ending)
+    number = record_number(ending)
     if ending == '.recovery':
         files.has_recovery = True
-    elif record and int(record[1]) <= MAX_UINT64:
-        files.records[int(record[1])] = name
+    elif number:
+        files.records[number] = name
     else:
         files.others.append(name)
 
@@ -1034,8 +1050,9 @@ def stream_count(streams, misnamed):
 def move_lines(arguments, names, left):
     """The plain names of the covered streams' files, or the commands that move them: one per
     line, with full paths, under a line that says to keep them, above the command that checks
-    the move and the count of what must stay. left: that count, streams and files. The paths are
-    the resolved ones of parse_arguments(): what is printed is what was inspected."""
+    the move, the count of what must stay and what that count does not show. left: that count,
+    streams and files. The paths are the resolved ones of parse_arguments(): what is printed is
+    what was inspected."""
     if arguments.mv is None or not names:
         return names
     root = os.path.join(arguments.data_directory, 'owner-records')
@@ -1050,7 +1067,8 @@ def move_lines(arguments, names, left):
     check += ['--moved', target, '--left', '%d:%d' % left]
     return notice + [MOVE_HEADER] + commands + [
         MOVE_CHECK + ' '.join(shlex.quote(word) for word in check),
-        '# After the move owner-records must still hold %d streams (%d files).' % left]
+        '# After the move owner-records must still hold %d streams (%d files).' % left,
+        '# And %s.' % MOVE_COMPARE]
 
 
 def lies_in(path, directory):
@@ -1275,9 +1293,10 @@ def read_at_start(recovery, records):
 
     scan() in node/data/owner-inventory.c++. A stream settled as superseded: no record beyond
     the settlement, none is read. Settled otherwise: no record beyond the settlement, and a
-    record above the last commit handed out must be the settled one and lie right after that
-    commit; it is read. Not settled: the records above "published" are without a gap, at most
-    one lies above the last commit handed out, none is missing up to "exposed"; all are read.
+    record above the last commit handed out must be BOTH the settled one and the one right
+    after that commit ("n == saved.settled && n - 1 == through"); it is read. Not settled: the
+    records above "published" are without a gap, at most one lies above the last commit handed
+    out, none is missing up to "exposed"; all are read.
     """
     numbers = sorted(records)
     handed_out = max(recovery.exposed, recovery.published)
@@ -1288,9 +1307,10 @@ def read_at_start(recovery, records):
         return [], None
     if recovery.settled:
         above = [number for number in numbers if number > handed_out]
-        if above and above != [handed_out + 1]:
-            return [], ('record %d lies above commit %d and is not the one record that a settled stream may '
-                        'keep there (a node says at its start: %s)' % (above[0], handed_out, NODE_SAYS_NO_ADMISSION))
+        if above and (above != [handed_out + 1] or recovery.settled != handed_out + 1):
+            return [], ('record %d lies above commit %d and is not the one record that a stream settled at %d '
+                        'may keep there (a node says at its start: %s)'
+                        % (above[0], handed_out, recovery.settled, NODE_SAYS_NO_ADMISSION))
         return above, None
     above = [number for number in numbers if number > recovery.published]
     if above and not recovery.registered:
@@ -1333,8 +1353,7 @@ def names_that_a_node_rejects(names):
         if not name.endswith(('.recovery', '.commit')):
             continue
         match = STEM_PREFIX.fullmatch(name)
-        is_stream_file = match and parse_stem(match[1]) and (
-            match[6] == '.recovery' or RECORD_ENDING.fullmatch(match[6]))
+        is_stream_file = match and parse_stem(match[1]) and (match[6] == '.recovery' or record_number(match[6]))
         if not is_stream_file:
             rejected.append(name)
     return rejected
@@ -1416,7 +1435,7 @@ def check_move(arguments):
         lines.append('NOT WHAT THE LIST SAYS: %s, the list says %d streams (%d files): files of a stream were '
                      'taken to another place or brought in; find them' % ((holds,) + arguments.left))
     else:
-        lines.append('%s, as the list says' % holds)
+        lines.append('%s, as the list says; %s' % (holds, MOVE_COMPARE))
     wrong = counts['in part'] + counts['not covered'] + counts['broken'] + counts['foreign'] + counts['other count']
     summary = ('%d streams moved completely and covered, %d MOVED IN PART, %d MOVED BUT NOT COVERED, %d streams '
                'in owner-records with nothing found, %d findings BROKEN there, %d other entries in %s'
