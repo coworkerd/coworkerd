@@ -21,7 +21,8 @@ at or below L, the deletion marks and unknown names, and the term records of its
 that begin above L are not compared: a node that still writes to the database adds one every few
 seconds, and no verdict uses them.
 
-Needs python 3.8 or later (standard library only). The verdict is drawn from the names and sizes
+Needs Python 3.8 or later (standard library only): it is tested with Python 3.9 and 3.12 and uses
+nothing newer than 3.8 by the documentation. The verdict is drawn from the names and sizes
 in the listing and from the node's own files, not from the content of the files in the bucket: it
 holds for a bucket whose files are intact.
 
@@ -32,7 +33,8 @@ record of every term that this node served alone (a .holder file whose first byt
 every term whose files a verdict rests on; it has the cut that a later cut names; and it shows
 what this node itself saw in the bucket: for every stream in owner-records, also those with
 nothing open, the term record of its term and files for the commits 1 to "published" (unless the
-database or its namespace was deleted since). What it CANNOT see: a listing taken before the
+database or its namespace was deleted since). Such a stream catches removed files only where no
+other listed file covers the same commits. What it CANNOT see: a listing taken before the
 node stopped, if nothing that the node saw is missing in it; a listing of an older copy of the
 same bucket under the same key names, which cannot be told from the real one; lines that were
 taken out together with a matching change of the summary. Do not use it on a cluster where a 0.7.2 node
@@ -68,11 +70,13 @@ object of their namespace and are judged in the same way.
 
 --files prints the names of the files of the covered streams, one per line; --mv DIR prints the
 commands that move them to DIR, with full paths (it does not run them). DIR must exist, be EMPTY
-(make a new one for every move), lie outside the data directory and on the same file system as
-owner-records: across file systems a move is a copy and a delete, and an interrupted copy leaves
-half a file. The commands use "mv -n", which never replaces a file; on some systems (macOS) it
-skips an existing target without an error, which cannot happen in an empty directory. KEEP THAT
-LIST: it is the only record of what was moved. Exit status: 0 no stream is marked DO NOT TOUCH,
+(make a new one for every move) and lie outside the data directory. If DIR is on another file
+system, every move is a copy and a delete, and the list says so in its first line: an interrupted
+copy leaves half a file, which the check of the finished move finds by the length of every
+record. The commands use "mv -n", which never replaces a file; on some systems (macOS) it skips
+an existing target without an error, which cannot happen in an empty directory. KEEP THAT LIST:
+it is the only record of what was moved, and its last line says how many streams and files
+owner-records must still hold after the move. Exit status: 0 no stream is marked DO NOT TOUCH,
 1 at least one is, 2 the call or the listings are not usable, or the script itself failed (then no
 verdict is printed, or none may be used). Move nothing of a stream that is marked DO NOT TOUCH.
 
@@ -87,8 +91,12 @@ same rule as above (with the .holder files of owner-records and the two listings
 every stream that is still in owner-records is whole, so that the node starts; and DIR holds
 nothing else. Otherwise it names the stream: "MOVED IN PART" (move the rest or put these back),
 "MOVED BUT NOT COVERED" (put these files back), "BROKEN IN owner-records" (the node will not
-start). Exit status: 0 the move is complete and right, 1 it is not, 2 a directory or a listing is
-not usable or DIR is empty.
+start). It sees the two directories and nothing else: files of a stream that were taken to any
+other place are not seen. For that the check command in the list carries, as --left N:M, the
+number of streams and of their files that owner-records must still hold, and the check compares
+it with what it finds; without --left it prints what it finds, for you to compare with the last
+line of the list. Exit status: 0 the move is complete and right, 1 it is not, 2 a directory or a
+listing is not usable or DIR is empty.
 
 A node with a stream moved only in part stops when it starts, and its message does not name the
 stream:
@@ -127,9 +135,8 @@ NEVER_HANDED_OUT = ('record %d was written and never handed out: it was never co
 # "May be missing": a late cut outside the chain that a reader selects also draws a line here.
 COMMITS_MAY_BE_MISSING = ('this node holds commits %d..%d of this database that may be missing from the '
                           'selected history of the bucket (the cut of term %d begins at %d); they may have '
-                          'been confirmed to a client; other nodes may serve the database without them; '
-                          'leave the files as they are and report it in issue 1071 '
-                          '(github.com/coworkerd/coworkerd)')
+                          'been confirmed to a client; other nodes may serve the database without them')
+LEAVE_AND_REPORT = 'leave the files as they are and report it in issue 1071 (github.com/coworkerd/coworkerd)'
 NEW_LISTINGS = 'take two new complete listings of this bucket and run again'
 DO_NOT_MOVE = 'Move nothing of a stream that is marked DO NOT TOUCH.'
 
@@ -165,11 +172,15 @@ HOLDER_NAME = re.compile(r'do-(%s)-shards-(%s)-terms-(%s)\.holder' % (HEX64, DEC
 # THE ONE PLACE TO CORRECT if the tool writes them differently. Spaces around them do not matter.
 SUMMARY_OBJECTS = re.compile(r'\s*Total Objects: (\d+)\s*')
 SUMMARY_SIZE = re.compile(r'\s*Total Size: (\d+)\s*')
-SUMMARY_TAIL_LINES = 4
 WITH_SUMMARY = 'take the listing with --summarize; it must end with its two summary lines'
 NOT_A_LISTING_LINE = 'line %d of the listing is not a line of "aws s3 ls --recursive"'
 NOT_SEEN = ('the listing does not show what this node itself saw in the bucket (%s): it is older, of another '
-            'bucket, or files were removed; no verdict')
+            'bucket, or files were removed, or the bucket changed while the listing was taken: take both '
+            'listings again; if the same line comes twice, ask in the issues of the project '
+            '(github.com/coworkerd/coworkerd/issues); no verdict')
+OTHER_FILE_SYSTEM = ('# The target is on another file system: every move is a copy and a delete; run the check of '
+                     'the finished move before you start the node.')
+LEFT = re.compile(r'(%s):(%s)' % (DECIMAL, DECIMAL))
 # The directories that a node keeps in its data directory (node/durable-log.c++).
 NODE_DIRECTORIES = ('owner-records', 'do', 'partner-records')
 # One line of `aws s3 ls --recursive`: date, time, size, key.
@@ -205,6 +216,20 @@ Span = collections.namedtuple('Span', 'start end term size name')
 Verdict = collections.namedtuple('Verdict', 'reasons reach later_cuts')
 Wanted = collections.namedtuple('Wanted', 'databases shards')
 Witness = collections.namedtuple('Witness', 'stem database term recovery')
+
+
+class Reason(collections.namedtuple('Reason', 'cause advice joint')):
+    """Why a stream is not COVERED, and what to do about it then. The main mode prints both; the
+    check of a finished move prints the cause and gives its own advice."""
+
+    __slots__ = ()
+
+    def __str__(self):
+        return self.cause + self.joint + self.advice
+
+
+def reason(cause, advice, joint=': '):
+    return Reason(cause, advice, joint)
 
 
 class Unusable(Exception):
@@ -411,15 +436,16 @@ def read_listing(path, wanted):
                 if text.endswith('\r'):
                     raise Unusable('line %d of the listing ends with a carriage return: the listing has the '
                                    'line ends of Windows; take it again where line ends are plain' % number)
-                match = None if tail else LISTING_LINE.fullmatch(text)
-                if match:
+                match = LISTING_LINE.fullmatch(text)
+                if match and not tail:
                     listing.objects += 1
                     listing.total_size += int(match[1])
                     add_key(listing, match[2], int(match[1]), wanted)
-                    continue
-                tail.append((number, text))
-                if len(tail) > SUMMARY_TAIL_LINES:
-                    raise Unusable(NOT_A_LISTING_LINE % tail[0][0])
+                elif text.strip():
+                    tail.append((number, text, bool(match)))
+                    check_tail(tail)
+                elif not tail:
+                    tail.append((number, text, False))
     except OSError as error:
         raise Unusable('cannot read the listing: %s' % error)
     if not ended:
@@ -434,26 +460,40 @@ def read_listing(path, wanted):
     return listing
 
 
+def check_tail(tail):
+    """Refuse at once what cannot be the end of a listing: after the last object come an empty
+    line and the two summary lines, in their order, and then at most empty lines."""
+    lines = [entry for entry in tail if entry[1].strip()]
+    number, text, is_object = lines[-1]
+    if is_object and any(SUMMARY_OBJECTS.fullmatch(each[1]) for each in lines[:-1]):
+        raise Unusable('line %d of the listing: lines of objects follow the summary: two listings in one file?'
+                       % number)
+    expected = (SUMMARY_OBJECTS, SUMMARY_SIZE)
+    if len(lines) > len(expected) or not expected[len(lines) - 1].fullmatch(text):
+        # The first line that is out of place: an empty line in the middle, or this one.
+        raise Unusable(NOT_A_LISTING_LINE % tail[0][0])
+
+
 def check_summary(listing, tail):
     """Require the two summary lines at the end and that they agree with the lines read.
 
     They show what nothing else in a listing shows: that the listing command went through to its
     end, and that no line was lost between the bucket and the file. tail: the lines after the
-    last line of an object, with their numbers.
+    last line of an object that are not empty (and an empty one before them), with their numbers.
     """
-    lines = [(number, text) for number, text in tail if text.strip()]
-    if lines and not SUMMARY_OBJECTS.fullmatch(lines[0][1]):
-        raise Unusable(NOT_A_LISTING_LINE % lines[0][0])
-    if len(lines) != 2 or not SUMMARY_SIZE.fullmatch(lines[1][1]):
+    lines = [text for _, text, _ in tail if text.strip()]
+    if len(lines) != 2:
         raise Unusable('the listing does not end with "Total Objects: N" and "Total Size: M": ' + WITH_SUMMARY)
-    objects = int(SUMMARY_OBJECTS.fullmatch(lines[0][1])[1])
-    size = int(SUMMARY_SIZE.fullmatch(lines[1][1])[1])
+    objects = int(SUMMARY_OBJECTS.fullmatch(lines[0])[1])
+    size = int(SUMMARY_SIZE.fullmatch(lines[1])[1])
     if objects != listing.objects:
         raise Unusable('the listing has %d lines of objects, but its summary says %d: lines are missing; %s'
                        % (listing.objects, objects, WITH_SUMMARY))
     if size != listing.total_size:
         raise Unusable('the sizes in the listing add up to %d, but its summary says %d: lines are missing or '
                        'changed; %s' % (listing.total_size, size, WITH_SUMMARY))
+    if not objects:
+        raise Unusable('the listing is empty: is it the right bucket and prefix?')
 
 
 def add_key(listing, key, size, wanted):
@@ -756,42 +796,43 @@ def judge(root, files, recovery, database, term, listing, names):
     if held in names:
         # A node that takes a shard again after a term that it served alone needs a journal of
         # that term ("no owner journal for this term", FrozenOwnerIndex in owner-inventory.c++).
-        reasons.append('this node is recorded as the holder of that term (%s): it served the term alone and '
-                       'needs this journal when it takes the shard again; leave the files' % held)
+        reasons.append(reason('this node is recorded as the holder of that term (%s): it served the term alone '
+                              'and needs this journal when it takes the shard again' % held,
+                              'leave the files', '; '))
     if listing.newest_term[(database.namespace, shard)] <= term:
-        reasons.append('term %d is the newest term of shard %d: no other node has taken the shard since; '
-                       'this node can still serve it, nothing to do' % (term, shard))
+        reasons.append(reason('term %d is the newest term of shard %d: no other node has taken the shard since'
+                              % (term, shard), 'this node can still serve it, nothing to do', '; '))
     if files.others:
-        reasons.append('other files of the same stream (%s): %s' % (', '.join(files.others[:3]), ASK))
+        reasons.append(reason('other files of the same stream (%s)' % ', '.join(files.others[:3]), ASK))
     if handed_out < 1:
-        reasons.append('nothing was handed out, but there are records: ' + ASK)
+        reasons.append(reason('nothing was handed out, but there are records', ASK))
     elif not recovery.registered:
-        reasons.append('commits were handed out, but the stream is not registered: ' + ASK)
+        reasons.append(reason('commits were handed out, but the stream is not registered', ASK))
     reasons.extend(cut_reasons(bucket.cuts, later, recovery, term))
     # A cut that a snapshot covers may be removed from the bucket (upload-pruning.c++). After a
     # snapshot of a later term the oldest later cut that is still listed need not be the first one
     # that was written, and the rule above would be read from the wrong cut.
     if later_snapshot:
-        reasons.append('the bucket has a snapshot of a later term: a 0.7.3 node settles such a stream '
-                       'by itself; if it still refuses, do not move it')
+        reasons.append(reason('the bucket has a snapshot of a later term',
+                              'a 0.7.3 node settles such a stream by itself; if it still refuses, do not move it'))
     if reach < handed_out:
-        reasons.append('the usable files of the bucket cover 1 to %d only: the bucket does not hold all of '
-                       'this stream; leave the files' % reach)
+        reasons.append(reason('the usable files of the bucket cover 1 to %d only: the bucket does not hold all '
+                              'of this stream' % reach, 'leave the files', '; '))
     # The product writes no empty log, snapshot or cut (a cut holds the format number,
     # createCutOnce() in node/data/bucket-open.h). The names say nothing about an empty file.
     empty = sorted(file.name for file in used if file.size == 0)
     if empty:
-        reasons.append('empty file %s in the bucket: %s' % (empty[0], ASK))
+        reasons.append(reason('empty file %s in the bucket' % empty[0], ASK))
     reasons.extend(record_reasons(files.records, recovery))
     if bucket.unknown:
-        reasons.append('unknown files in the bucket (%s): %s' % (', '.join(bucket.unknown[:3]), ASK))
+        reasons.append(reason('unknown files in the bucket (%s)' % ', '.join(bucket.unknown[:3]), ASK))
     if bucket.deletions:
-        reasons.append('the bucket has a deletion mark or request of this database (%s): %s'
-                       % (bucket.deletions[0], ASK))
+        reasons.append(reason('the bucket has a deletion mark or request of this database (%s)'
+                              % bucket.deletions[0], ASK))
     for number in sorted(files.records):
         problem = record_problem(root, files.records[number], database, term, shard, number)
         if problem:
-            reasons.append('%s: %s' % (problem, ASK))
+            reasons.append(reason(problem, ASK))
             break
     return Verdict(reasons, reach, later)
 
@@ -816,8 +857,8 @@ def records_above_reason(records, handed_out):
     """
     above = [number for number in records if number > handed_out]
     if above and not one_record_never_handed_out(records, handed_out):
-        return ('there are records up to %d: more than the one record that an owner can leave above %d; %s'
-                % (max(above), handed_out, ASK))
+        return reason('there are records up to %d: more than the one record that an owner can leave above %d'
+                      % (max(above), handed_out), ASK, '; ')
     return None
 
 
@@ -831,7 +872,7 @@ def record_reasons(records, recovery):
     missing = first_missing_record(records, recovery)
     if missing:
         node_says = NODE_SAYS_GAP if last > missing else NODE_SAYS_NO_TAIL
-        reasons.append('record %d is missing (a node says at its start: %s): %s' % (missing, node_says, PUT_BACK))
+        reasons.append(reason('record %d is missing (a node says at its start: %s)' % (missing, node_says), PUT_BACK))
     return reasons
 
 
@@ -863,18 +904,18 @@ def listing_reasons(listing, namespace, shard, term, used_terms):
     without it shows that lines are missing.
     """
     if namespace not in listing.namespaces:
-        return ['the listings have no key of the namespace of this stream: the namespace was deleted, or this '
-                'is not its bucket; ' + ASK]
+        return [reason('the listings have no key of the namespace of this stream: the namespace was deleted, or '
+                       'this is not its bucket', ASK, '; ')]
     highest = listing.highest_shard.get(namespace, 0)
     if highest >= SHARDS_PER_NAMESPACE:
-        return ['the listing has shard %d of this namespace: it does not have %d shards and this '
-                'script does not fit it; %s' % (highest, SHARDS_PER_NAMESPACE, ASK)]
+        return [reason('the listing has shard %d of this namespace: it does not have %d shards and this script '
+                       'does not fit it' % (highest, SHARDS_PER_NAMESPACE), ASK, '; ')]
     if (namespace, shard, term) not in listing.term_records:
-        return ['the term record of term %d of shard %d is not in the listing: %s' % (term, shard, NEW_LISTINGS)]
+        return [reason('the term record of term %d of shard %d is not in the listing' % (term, shard), NEW_LISTINGS)]
     unproved = sorted(used for used in used_terms - {term} if (namespace, shard, used) not in listing.term_records)
     if unproved:
-        return ['the listing has files of term %d of this database but not the term record of that '
-                'term: %s' % (unproved[0], NEW_LISTINGS)]
+        return [reason('the listing has files of term %d of this database but not the term record of that term'
+                       % unproved[0], NEW_LISTINGS)]
     return []
 
 
@@ -901,8 +942,8 @@ def missing_named_cut_reasons(cuts, later, term):
     """A reason about the listing itself: it lacks a cut that a later cut names."""
     for cut, begins in named_cuts(cuts, later, term):
         if not begins:
-            return ['the listing lacks the cut of term %d that the cut of term %d names: %s'
-                    % (cut.previous, cut.term, NEW_LISTINGS)]
+            return [reason('the listing lacks the cut of term %d that the cut of term %d names'
+                           % (cut.previous, cut.term), NEW_LISTINGS)]
     return []
 
 
@@ -910,8 +951,8 @@ def cut_reasons(cuts, later, recovery, term):
     """The oldest later owner must have begun exactly after L, the last commit handed out, and
     no later owner at or before L."""
     if not later:
-        return ['the bucket has no cut of a later term: no other node has opened this database since; '
-                'this node can still open it itself, nothing to do']
+        return [reason('the bucket has no cut of a later term: no other node has opened this database since',
+                       'this node can still open it itself, nothing to do', '; ')]
     reasons = []
     handed_out = max(recovery.exposed, recovery.published)
     oldest_starts = {cut.start for cut in later if cut.term == later[0].term}
@@ -921,20 +962,21 @@ def cut_reasons(cuts, later, recovery, term):
     first_held = max(earliest.start, recovery.published + 1)
     if earliest.start <= handed_out and first_held <= handed_out:
         # That owner began without the commits from its begin to L, if a reader selects its cut.
-        reasons.append(COMMITS_MAY_BE_MISSING % (first_held, handed_out, earliest.term, earliest.start))
+        reasons.append(reason(COMMITS_MAY_BE_MISSING % (first_held, handed_out, earliest.term, earliest.start),
+                              LEAVE_AND_REPORT, '; '))
     elif earliest.start <= handed_out:
-        reasons.append('the cut of term %d begins at %d, at or before commit %d that this node saw in the '
-                       'bucket: %s' % (earliest.term, earliest.start, handed_out, ASK))
+        reasons.append(reason('the cut of term %d begins at %d, at or before commit %d that this node saw in the '
+                              'bucket' % (earliest.term, earliest.start, handed_out), ASK))
     elif oldest_starts != {handed_out + 1}:
-        reasons.append('the oldest later cut (term %d) begins at %d, not at %d: %s'
-                       % (later[0].term, later[0].start, handed_out + 1, ASK))
+        reasons.append(reason('the oldest later cut (term %d) begins at %d, not at %d'
+                              % (later[0].term, later[0].start, handed_out + 1), ASK))
     duplicates = duplicate_cut_terms(cuts)
     if duplicates:
-        reasons.append('the bucket has two different cuts of term %d: %s' % (duplicates[0], ASK))
+        reasons.append(reason('the bucket has two different cuts of term %d' % duplicates[0], ASK))
     for cut, begins in named_cuts(cuts, later, term):
         if begins and max(begins) >= cut.start:
-            reasons.append('the cut of term %d does not begin before the cut of term %d that names it: %s'
-                           % (cut.previous, cut.term, ASK))
+            reasons.append(reason('the cut of term %d does not begin before the cut of term %d that names it'
+                                  % (cut.previous, cut.term), ASK))
             break
     return reasons
 
@@ -949,7 +991,7 @@ def stream_line(verdict, files, recovery, database, term):
     handed_out = max(recovery.exposed, recovery.published)
     later = verdict.later_cuts
     one_more = one_record_never_handed_out(files.records, handed_out)
-    remarks = '; '.join(verdict.reasons)
+    remarks = '; '.join(str(each) for each in verdict.reasons)
     if one_more and not verdict.reasons:
         remarks = NEVER_HANDED_OUT % last
     return '%s | namespace %s object %s database %d term %d | %s | %d record files, last %d%s | %s%s' % (
@@ -962,19 +1004,31 @@ def stream_line(verdict, files, recovery, database, term):
         ' | ' + remarks if remarks else '')
 
 
-def move_lines(arguments, names):
+def stream_count(streams, misnamed):
+    """How many streams the names hold, and how many files of streams (.holder files are none)."""
+    files = sum(len(each.present_names(stem)) for stem, each in streams.items())
+    files += sum(len(names) for names in misnamed.values())
+    return len(streams) + len(misnamed), files
+
+
+def move_lines(arguments, names, left):
     """The plain names of the covered streams' files, or the commands that move them: one per
-    line, with full paths, under a line that says to keep them and above the command that checks
-    the move."""
+    line, with full paths, under a line that says to keep them, above the command that checks
+    the move and the count of what must stay. left: that count, streams and files."""
     if arguments.mv is None or not names:
         return names
     root = os.path.abspath(os.path.join(arguments.data_directory, 'owner-records'))
     target = os.path.abspath(arguments.mv)
+    # Across file systems a move is a copy and a delete: an interrupted copy leaves half a file
+    # under the final name. The check of the finished move looks at the length of every record.
+    notice = [OTHER_FILE_SYSTEM] if os.stat(target).st_dev != os.stat(root).st_dev else []
     commands = ['mv -n -- %s %s' % (shlex.quote(os.path.join(root, name)), shlex.quote(os.path.join(target, name)))
                 for name in names]
     paths = [sys.argv[0], arguments.data_directory] + arguments.listings
-    check = ['python3'] + [os.path.abspath(path) for path in paths] + ['--moved', target]
-    return [MOVE_HEADER] + commands + [MOVE_CHECK + ' '.join(shlex.quote(word) for word in check)]
+    check = ['python3'] + [os.path.abspath(path) for path in paths] + ['--moved', target, '--left', '%d:%d' % left]
+    return notice + [MOVE_HEADER] + commands + [
+        MOVE_CHECK + ' '.join(shlex.quote(word) for word in check),
+        '# After the move owner-records must still hold %d streams (%d files).' % left]
 
 
 def lies_in(path, directory):
@@ -1009,21 +1063,19 @@ def check_outside(option, target, data_directory):
 
 
 def check_target(target, data_directory):
-    """--mv must name an EMPTY directory outside the data directory, on its file system.
+    """--mv must name an EMPTY directory outside the data directory.
 
     "mv -n" does not replace a file that is already there, and on many systems it says nothing
     and reports success: the list would go on and split the stream. An entry of the directory
     with a destination's name can also change where a file lands. So nothing may be there.
-    Across file systems a move is a copy and a delete: an interrupted copy leaves half a file
-    under the final name, which "mv -n" then skips.
+    Another file system is allowed: a data directory that is a file system of its own has no
+    other place outside it. move_lines() says what that means.
     """
     if target is None:
         return
     check_outside('--mv', target, data_directory)
-    root = os.path.join(data_directory, 'owner-records')
     try:
         entries = os.listdir(target)
-        same_file_system = os.stat(target).st_dev == os.stat(root).st_dev
         (target + data_directory).encode()
     except OSError as error:
         raise Unusable('--mv: cannot read %s: %s' % (target, error))
@@ -1032,10 +1084,6 @@ def check_target(target, data_directory):
     if entries:
         raise Unusable('--mv: the target directory must be empty: make a new one for this move '
                        '(%s holds %s)' % (target, some_names(sorted(entries))))
-    if not same_file_system:
-        raise Unusable('--mv: %s is not on the file system of %s: a move across file systems is a copy and a '
-                       'delete, and an interrupted copy leaves half a file; choose a directory on the same '
-                       'file system' % (target, root))
 
 
 def journal_of(root, stem, files):
@@ -1131,7 +1179,9 @@ def report(arguments):
         movable.extend(names_to_move)
     names_only = arguments.files or arguments.mv is not None
     if names_only:
-        verdict_lines = move_lines(arguments, movable)
+        before = stream_count(streams, misnamed)
+        left = (before[0] - counts['good'], before[1] - len(movable))
+        verdict_lines = move_lines(arguments, movable, left)
     else:
         verdict_lines.append('%d streams with nothing open, %d settled, %d COVERED, %d DO NOT TOUCH'
                              % (counts['quiet'], counts['settled'], counts['good'], counts['bad']))
@@ -1193,7 +1243,8 @@ def not_covered_reason(target, stem, moved, state, listing, names):
     if outcome == 'quiet':
         return 'nothing of it was open: no list names such a stream'
     database, term = parse_stem(stem)
-    return '; '.join(judge(target, moved, recovery, database, term, listing, names).reasons) or None
+    # The cause without the advice of the main mode: here the advice is to put the files back.
+    return '; '.join(each.cause for each in judge(target, moved, recovery, database, term, listing, names).reasons)
 
 
 def node_start_problem(root, stem, files):
@@ -1216,7 +1267,7 @@ def node_start_problem(root, stem, files):
         return 'record %d lies beyond its settlement at %d' % (last, recovery.settled) if beyond else None
     if last > recovery.published and not recovery.registered:
         return 'records above "published" in a stream that is not registered'
-    return '; '.join(record_reasons(files.records, recovery)) or None
+    return '; '.join(str(each) for each in record_reasons(files.records, recovery)) or None
 
 
 def state_where_the_journal_is(root, target, stem, left, moved):
@@ -1259,13 +1310,13 @@ def check_move(arguments):
         moved = moved_streams[stem]
         names_in_target = some_names(moved.present_names(stem))
         problem = moved_stream_problem(target, stem, moved, left_streams.get(stem))
-        reason = None if problem else not_covered_reason(target, stem, moved, states[stem], listing, left_names)
+        cause = None if problem else not_covered_reason(target, stem, moved, states[stem], listing, left_names)
         if problem:
             counts['in part'] += 1
             lines.append('MOVED IN PART: %s: %s' % (stem, problem))
-        elif reason:
+        elif cause:
             counts['not covered'] += 1
-            lines.append('MOVED BUT NOT COVERED: %s: %s; put these files back: %s' % (stem, reason, names_in_target))
+            lines.append('MOVED BUT NOT COVERED: put these files back: %s; %s: %s' % (names_in_target, stem, cause))
         else:
             counts['complete'] += 1
             lines.append('moved completely and covered: %s (%d files)' % (stem, len(moved.present_names(stem))))
@@ -1284,7 +1335,18 @@ def check_move(arguments):
         if name not in stream_names or not is_regular_file(os.path.join(target, name)):
             counts['foreign'] += 1
             lines.append('NOT A FILE OF A STREAM: %s in %s: %s' % (name, target, ASK))
-    wrong = counts['in part'] + counts['not covered'] + counts['broken'] + counts['foreign']
+    found = stream_count(left_streams, left_misnamed)
+    holds = 'owner-records holds %d streams (%d files)' % found
+    if arguments.left is None:
+        lines.append('%s: compare this with the last line of the list; files that were taken to any other place '
+                     'are not seen here' % holds)
+    elif found != arguments.left:
+        counts['other count'] += 1
+        lines.append('NOT WHAT THE LIST SAYS: %s, the list says %d streams (%d files): files of a stream were '
+                     'taken to another place or brought in; find them' % ((holds,) + arguments.left))
+    else:
+        lines.append('%s, as the list says' % holds)
+    wrong = counts['in part'] + counts['not covered'] + counts['broken'] + counts['foreign'] + counts['other count']
     summary = ('%d streams moved completely and covered, %d MOVED IN PART, %d MOVED BUT NOT COVERED, %d streams '
                'whole in owner-records, %d BROKEN there, %d other entries in %s'
                % (counts['complete'], counts['in part'], counts['not covered'], counts['whole'], counts['broken'],
@@ -1302,11 +1364,18 @@ def parse_arguments(argv):
     parser.add_argument('--files', action='store_true', help='print only the file names of the covered streams')
     parser.add_argument('--mv', metavar='DIR', help='print only the commands that move them to the empty DIR')
     parser.add_argument('--moved', metavar='DIR', help='verify a finished move to DIR, with the same two listings')
+    parser.add_argument('--left', metavar='N:M', help='with --moved: the streams and files that owner-records '
+                        'must still hold, as the last line of the list says')
     # Intermixed (python 3.7 and later): an option may stand between or after the paths, as in
     # the first version of this script.
     arguments = parser.parse_intermixed_args(argv)
     if arguments.moved is not None and (arguments.files or arguments.mv is not None):
         parser.error('--moved goes with the data directory and the two listings: no --files, no --mv')
+    if arguments.left is not None:
+        match = LEFT.fullmatch(arguments.left)
+        if not match or arguments.moved is None:
+            parser.error('--left goes with --moved and takes two numbers, streams:files, as in the list')
+        arguments.left = (int(match[1]), int(match[2]))
     if len(arguments.listings) != 2:
         parser.error('two listings are needed, the second taken after the first has ended (%d given): other '
                      'nodes can still write while a listing is taken, and one listing cannot show that'
@@ -1332,6 +1401,9 @@ def write_lines(stream, lines):
 def main(argv=None):
     """Run, and print only a complete result: a refusal or an error in the middle prints no
     verdict at all."""
+    if sys.version_info < (3, 8):
+        print('this script needs Python 3.8 or later; this is Python %d.%d' % sys.version_info[:2], file=sys.stderr)
+        return 2
     for stream in (sys.stdout, sys.stderr):
         # A name with bytes that are no text (a key, a file name) is printed with \x escapes.
         if hasattr(stream, 'reconfigure'):
