@@ -13,7 +13,7 @@ const { values } = parseArgs({ options: {
   'target-image': { type: 'string' }, 'target-commit': { type: 'string' }, 'target-hashes': { type: 'string' },
   'old-image': { type: 'string' }, 'old-hashes': { type: 'string' }, 'run-dir': { type: 'string' },
   scenario: { type: 'string', multiple: true }, 'history-rounds': { type: 'string', default: '110' },
-  smoke: { type: 'boolean', default: false }, help: { type: 'boolean' },
+  smoke: { type: 'boolean', default: false }, 'self-check': { type: 'boolean' }, help: { type: 'boolean' },
 } });
 
 if (values.help) {
@@ -21,7 +21,54 @@ if (values.help) {
     --old-image OLD_RELEASE_IMAGE --old-hashes SHA256_JSON --run-dir NEW_DIRECTORY
     [--scenario kill] [--scenario history] [--scenario upgrade] [--smoke --history-rounds 3]
 The driver starts isolated three-node Linux arm64 Podman projects. Full history uses at least 110
-publication rounds for each of two objects. --smoke only validates the fixture and earns no history acceptance.`);
+publication rounds for each of two objects. --smoke only validates the fixture and earns no history acceptance.
+--self-check verifies the acknowledgement and readback oracles without a cluster.`);
+  process.exit(0);
+}
+
+function hash(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function checkAcknowledgement(ledger, token, reply) {
+  assert.equal(reply.token, token, 'acknowledged message identity');
+  assert.equal(reply.number, ledger.rows.length + 1, 'acknowledged row number');
+  assert.match(reply.objectId, /^[0-9a-f]{64}$/);
+  assert.equal(ledger.objectId ?? reply.objectId, reply.objectId, 'same object after reconnect');
+  assert.match(reply.actor, /^[0-9a-f-]{36}$/);
+}
+
+function checkReadback(saved, ledger) {
+  assert.equal(saved.id, ledger.objectId);
+  assert.ok(Array.isArray(saved.rows), 'database rows');
+  assert.equal(saved.rows.length, ledger.rows.length, `${ledger.name} row count`);
+  for (let i = 0; i < ledger.rows.length; ++i) {
+    const expected = ledger.rows[i], actual = saved.rows[i];
+    assert.equal(actual.number, expected.number, `row position ${i}`);
+    assert.equal(actual.token, expected.token, `row identity ${i}`);
+    assert.equal(typeof actual.content, 'string', `row content type ${i}`);
+    assert.ok(actual.content === expected.content,
+      `row content ${i}: expected ${hash(expected.content)}, got ${hash(actual.content)}`);
+  }
+}
+
+if (values['self-check']) {
+  const id = 'a'.repeat(64);
+  const first = { number: 1, token: 'one', content: 'value-one' };
+  const second = { number: 2, token: 'two', content: 'value-two' };
+  const item = { name: 'oracle', objectId: id, rows: [first, second] };
+  const reply = { number: 3, token: 'three', objectId: id, actor: 'a'.repeat(36) };
+  checkAcknowledgement(item, 'three', reply);
+  checkReadback({ id, rows: [first, second] }, item);
+  for (const wrong of [{ ...reply, number: 2 }, { ...reply, token: 'other' }, { ...reply, objectId: 'b'.repeat(64) }]) {
+    assert.throws(() => checkAcknowledgement(item, 'three', wrong));
+  }
+  for (const wrong of [[], [first], [first, second, second], [second, first],
+    [first, { ...second, token: 'other' }], [first, { ...second, content: 'different' }]]) {
+    assert.throws(() => checkReadback({ id, rows: wrong }, item));
+  }
+  assert.throws(() => checkReadback({ id: 'b'.repeat(64), rows: [first, second] }, item));
+  console.log('U2 acknowledgement/readback self-check: all 12 cases passed');
   process.exit(0);
 }
 
@@ -54,7 +101,6 @@ const controller = new AbortController();
 process.once('SIGINT', () => controller.abort(new Error('interrupted')));
 process.once('SIGTERM', () => controller.abort(new Error('terminated')));
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
-const hash = value => createHash('sha256').update(value).digest('hex');
 
 async function record(event, details = {}) {
   const data = { at: new Date().toISOString(), event, ...details };
@@ -232,11 +278,7 @@ async function write(ledger) {
   const pending = nextMessage(ledger.socket);
   ledger.socket.send(JSON.stringify({ token, content }));
   const reply = JSON.parse((await pending).toString());
-  assert.equal(reply.token, token, 'acknowledged message identity');
-  assert.equal(reply.number, ledger.rows.length + 1, 'acknowledged row number');
-  assert.match(reply.objectId, /^[0-9a-f]{64}$/);
-  assert.equal(ledger.objectId ?? reply.objectId, reply.objectId, 'same object after reconnect');
-  assert.match(reply.actor, /^[0-9a-f-]{36}$/);
+  checkAcknowledgement(ledger, token, reply);
   ledger.objectId = reply.objectId;
   ledger.actor = reply.actor;
   const row = { number: reply.number, token, content };
@@ -254,15 +296,7 @@ async function rows(cluster, node, ledger, transition = false) {
   };
   // Retry reachability only. A successful read with any different data is a failure immediately.
   const saved = transition ? await eventually(`read ${ledger.name}`, read, { timeout: 90000, interval: 1000 }) : await read();
-  assert.equal(saved.id, ledger.objectId);
-  assert.equal(saved.rows.length, ledger.rows.length, `${ledger.name} row count`);
-  for (let i = 0; i < ledger.rows.length; ++i) {
-    const expected = ledger.rows[i], actual = saved.rows[i];
-    assert.equal(actual.number, expected.number, `row position ${i}`);
-    assert.equal(actual.token, expected.token, `row identity ${i}`);
-    assert.ok(actual.content === expected.content,
-      `row content ${i}: expected ${hash(expected.content)}, got ${hash(actual.content)}`);
-  }
+  checkReadback(saved, ledger);
   await record('verified-rows', { object: ledger.name, node, count: ledger.rows.length,
     sha256: hash(JSON.stringify(saved.rows)), actor: saved.actor });
   return saved;
