@@ -83,7 +83,8 @@ function restartState(node, state) {
   assert.ok(Number.isSafeInteger(held?.count) && held.count >= 0,
     `${node} missing durableShards.held count`);
   assert.ok(Number.isSafeInteger(state.server?.startedAtUnixMs) && state.server.startedAtUnixMs > 0 &&
-    typeof state.membership?.instance === 'string' && state.membership.instance.length,
+    typeof state.membership?.instance === 'string' && state.membership.instance.length &&
+    /^[1-9][0-9]*$/.test(state.membership.epoch),
   `${node} missing server start or membership identity`);
   for (const gap of shortfalls) {
     assert.ok(Number.isSafeInteger(gap.recordedPartners) && gap.recordedPartners >= 0 &&
@@ -92,15 +93,17 @@ function restartState(node, state) {
     `${node} invalid shortfall partner counts`);
   }
   return { node, held: held.count, shortfalls, startedAtUnixMs: state.server.startedAtUnixMs,
-    instance: state.membership.instance,
+    instance: state.membership.instance, epoch: state.membership.epoch,
     members: state.membership.members.filter(m => m.durableProcesses > 0 && m.state === 'active')
-      .map(m => m.nodeId).sort() };
+      .map(m => ({ node: m.nodeId, epoch: m.epoch })).sort((a, b) => a.node.localeCompare(b.node)) };
 }
 
-function rollingConditions(samples, restarted, candidates) {
+function rollingConditions(samples, stopping, candidates) {
+  const expected = candidates.map(node => ({ node, epoch: samples.find(sample => sample.node === node)?.epoch }));
   return {
-    members: samples.every(sample => JSON.stringify(sample.members) === JSON.stringify(candidates)),
-    otherNodesUp: samples.filter(sample => sample.node !== restarted).every(sample => sample.observedUptimeMs >= 60000),
+    members: samples.length === candidates.length && expected.every(member => member.epoch !== undefined) &&
+      samples.every(sample => JSON.stringify(sample.members) === JSON.stringify(expected)),
+    otherNodesUp: samples.filter(sample => sample.node !== stopping).every(sample => sample.observedUptimeMs >= 60000),
     shortfallsEmpty: samples.every(sample => sample.shortfalls.length === 0),
   };
 }
@@ -132,8 +135,8 @@ if (values['self-check']) {
   assert.equal(publicationFrontier(['snapshot-0000000000000042-00000000.ltx', 'log0-bad.ltx']).through, 0n);
   const candidates = ['node-1', 'node-2', 'node-3'];
   const shape = { durableLog: { data: { shortfalls: [] } }, durableShards: { held: { count: 1 } },
-    server: { startedAtUnixMs: 1000 }, membership: { instance: 'a',
-      members: candidates.map(nodeId => ({ nodeId, durableProcesses: 1, state: 'active' })) } };
+    server: { startedAtUnixMs: 1000 }, membership: { instance: 'a', epoch: '1',
+      members: candidates.map(nodeId => ({ nodeId, epoch: '1', durableProcesses: 1, state: 'active' })) } };
   const sample = restartState('node-1', shape);
   assert.equal(sample.held, 1);
   assert.throws(() => restartState('node-1', { ...shape, durableLog: {} }));
@@ -141,10 +144,12 @@ if (values['self-check']) {
   assert.throws(() => restartState('node-1', { ...shape, durableLog: { data: { shortfalls: [{ ...gap, recordedPartners: 3 }] } } }));
   const samples = candidates.map(node => ({ ...sample, node, observedUptimeMs: node === 'node-1' ? 0 : 60000 }));
   assert.deepEqual(rollingConditions(samples, 'node-1', candidates), { members: true, otherNodesUp: true, shortfallsEmpty: true });
-  assert.equal(rollingConditions([{ ...samples[0], members: ['node-1'] }, ...samples.slice(1)], 'node-1', candidates).members, false);
+  assert.equal(rollingConditions([{ ...samples[0], members: [{ node: 'node-1', epoch: '1' }] }, ...samples.slice(1)], 'node-1', candidates).members, false);
+  assert.equal(rollingConditions([{ ...samples[0], epoch: '2' }, ...samples.slice(1)], 'node-1', candidates).members, false);
   assert.equal(rollingConditions([samples[0], { ...samples[1], observedUptimeMs: 59999 }, samples[2]], 'node-1', candidates).otherNodesUp, false);
+  assert.equal(rollingConditions(samples, 'node-2', candidates).otherNodesUp, false, 'a newly returned survivor must age before the next stop');
   assert.equal(rollingConditions([samples[0], { ...samples[1], shortfalls: [gap] }, samples[2]], 'node-1', candidates).shortfallsEmpty, false);
-  console.log('U2 acknowledgement/readback, publication and restart-state self-check: all 25 cases passed');
+  console.log('U2 acknowledgement/readback, publication and restart-state self-check: all 27 cases passed');
   process.exit(0);
 }
 
@@ -359,12 +364,11 @@ class LocalCluster extends Cluster {
   }
 
   async stopOwner(node) {
-    if (this.lastRestart) {
-      const { node: restarted, startedAt } = this.lastRestart;
-      await this.waitRestartReadiness(restarted, startedAt, 'before-next-stop');
-      this.lastRestart = null;
-    }
-    const { held } = restartState(node, await this.state(node));
+    const previous = this.lastRestart;
+    const samples = await this.waitRestartReadiness(previous?.node ?? node, previous?.startedAt ?? performance.now(),
+      previous ? 'before-next-stop' : 'before-first-stop', node);
+    this.lastRestart = null;
+    const { held } = samples.find(sample => sample.node === node);
     const since = new Date().toISOString();
     await record('graceful-stop-start', { scenario: this.scenario, node, heldShards: held });
     this.beginFault(node, 'graceful owner stop');
@@ -429,16 +433,16 @@ class LocalCluster extends Cluster {
   async restartSamples() {
     return Promise.all(this.nodes.toSorted().map(async node => {
       const sample = restartState(node, await this.state(node, { timeout: 10000 }));
-      const identity = `${sample.startedAtUnixMs}/${sample.instance}`;
+      const identity = `${sample.startedAtUnixMs}/${sample.instance}/${sample.epoch}`;
       const now = performance.now();
       // Use a conservative monotonic interval during which this server
-      // identity was observed. A new process or membership resets it.
+      // identity was observed. A new process, membership instance or epoch resets it.
       if (this.runningSince.get(node)?.identity !== identity) this.runningSince.set(node, { identity, since: now });
       return { ...sample, observedUptimeMs: Math.floor(now - this.runningSince.get(node).since) };
     }));
   }
 
-  async waitRestartReadiness(node, startedAt, stage) {
+  async waitRestartReadiness(node, startedAt, stage, stopping = node) {
     await waitForDurableMembership(this);
     const memberAt = performance.now();
     const deadline = memberAt + 300000;
@@ -449,23 +453,26 @@ class LocalCluster extends Cluster {
     try {
       while (performance.now() < deadline) {
         const samples = await this.restartSamples();
-        const conditions = rollingConditions(samples, node, candidates);
+        const conditions = rollingConditions(samples, stopping, candidates);
         const now = performance.now();
+        if (!conditions.members) {
+          for (const sample of samples) this.runningSince.get(sample.node).since = now;
+        }
         shortfallsAt = conditions.members && conditions.shortfallsEmpty ? shortfallsAt ?? now : undefined;
         otherNodesAt = conditions.members && conditions.otherNodesUp ? otherNodesAt ?? now : undefined;
         const current = JSON.stringify([conditions, samples.map(({ observedUptimeMs, ...sample }) => sample)]);
         if (current !== previous) {
-          await record('restart-readiness-sample', { scenario: this.scenario, node, stage, conditions, samples });
+          await record('restart-readiness-sample', { scenario: this.scenario, node, stage, stopping, conditions, samples });
           previous = current;
         }
         if (conditions.members && conditions.otherNodesUp && conditions.shortfallsEmpty) {
-          await record('restart-readiness', { scenario: this.scenario, node, stage,
+          await record('restart-readiness', { scenario: this.scenario, node, stage, stopping,
             membershipMs: Math.round(memberAt - startedAt), shortfallsWaitMs: Math.round(shortfallsAt - memberAt),
             otherNodesWaitMs: Math.round(otherNodesAt - memberAt), totalAfterMembershipMs: Math.round(now - memberAt),
             heldShards: samples.find(sample => sample.node === node).held,
             perNode: samples.map(sample => ({ node: sample.node, heldShards: sample.held,
               observedUptimeMs: sample.observedUptimeMs, shortfalls: sample.shortfalls.length })) });
-          return;
+          return samples;
         }
         await delay(1000, undefined, { signal: controller.signal });
       }
