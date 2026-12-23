@@ -66,6 +66,21 @@ function storeRate(before, after) {
     requestsPerSecond: (after.counter - before.counter) * 1000 / intervalMs };
 }
 
+function populatedQuietRate(samples, afterMs) {
+  let first;
+  let last;
+  for (const sample of samples) {
+    if (sample.monotonicMs < afterMs) continue;
+    if (sample.counter === null) {
+      first = last = undefined;
+      continue;
+    }
+    if (!last || sample.counter < last.counter) first = sample;
+    last = sample;
+  }
+  return first && last.monotonicMs - first.monotonicMs >= 5000 ? storeRate(first, last) : null;
+}
+
 function checkAcknowledgement(ledger, token, reply) {
   assert.equal(reply.token, token, 'acknowledged message identity');
   assert.equal(reply.number, ledger.rows.length + 1, 'acknowledged row number');
@@ -189,7 +204,11 @@ if (values['self-check']) {
   assert.deepEqual(storeRate({ monotonicMs: 1000, counter: 10 }, { monotonicMs: 3000, counter: 18 }),
     { requests: 8, intervalMs: 2000, requestsPerSecond: 4 });
   assert.equal(storeRate({ monotonicMs: 1000, counter: 10 }, { monotonicMs: 3000, counter: 3 }), null);
-  console.log('U2 acknowledgement/readback, publication, restart-state, log-count and store-counter self-check: all 33 cases passed');
+  assert.deepEqual(populatedQuietRate([{ monotonicMs: 1000, counter: 10 }, { monotonicMs: 6000, counter: 20 }], 1000),
+    { requests: 10, intervalMs: 5000, requestsPerSecond: 2 });
+  assert.equal(populatedQuietRate([{ monotonicMs: 1000, counter: 10 }, { monotonicMs: 4000, counter: null },
+    { monotonicMs: 7000, counter: 20 }], 1000), null);
+  console.log('U2 acknowledgement/readback, publication, restart-state, log-count and store-counter self-check: all 35 cases passed');
   process.exit(0);
 }
 
@@ -499,7 +518,25 @@ class LocalCluster extends Cluster {
       quietHeld: observation.quietHeld, finalHeld: await this.sampleHeldShards('before-teardown') });
   }
 
+  async observePopulatedQuiet(phase, node) {
+    const held = await this.sampleHeldShards(phase);
+    const start = performance.now();
+    const deadline = start + 12000;
+    let rate = null;
+    // The Worker sockets have already parked. Reuse the ordinary sampler;
+    // no read/write or additional storage probe is sent during this interval.
+    if (this.storeObservation) {
+      while (performance.now() < deadline) {
+        rate = populatedQuietRate(this.storeObservation.samples, start);
+        if (rate || this.storeObservation.samplingError) break;
+        await delay(250, undefined, { signal: controller.signal });
+      }
+    }
+    await record('store-populated-quiet', { scenario: this.scenario, node, phase, rate, heldShards: held });
+  }
+
   async stopOwner(node) {
+    await this.observePopulatedQuiet('before-graceful-stop', node);
     const previous = this.lastRestart;
     const samples = await this.waitRestartReadiness(previous?.node ?? node, previous?.startedAt ?? performance.now(),
       previous ? 'before-next-stop' : 'before-first-stop', node);
@@ -885,7 +922,8 @@ async function killScenario(cluster, tenant, ledgers) {
   const item = ledger('owner-kill');
   ledgers.push(item);
   const [before] = await seed(cluster, tenant, [item], 8);
-  await cluster.sampleHeldShards('before-owner-kill');
+  await cluster.observePopulatedQuiet('before-owner-kill', before.nodeId);
+  await cluster.sampleHeldShards('immediately-before-owner-kill');
   const id = await cluster.killed(before.nodeId);
   await record('owner-killed', { before, container: id });
   const survivor = cluster.nodes.find(node => node !== before.nodeId);
