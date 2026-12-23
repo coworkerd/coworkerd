@@ -15824,7 +15824,7 @@ int run(Launch launch) {
   const auto peerCapabilities = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR") != nullptr &&
           std::getenv("COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF") != nullptr
       ? coworkerd::PeerCapabilities(0) : coworkerd::PEER_SOCKET_HANDOFF;
-  membership->setPeerCapabilities(peerCapabilities);
+  membership->setPeerCapabilities(peerCapabilities | coworkerd::PEER_KEEPS_COVERED_FILES);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
   std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,

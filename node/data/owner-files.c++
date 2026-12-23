@@ -1,6 +1,7 @@
 #include "owner-files.h"
 #include "owner-receipt.h"
 #include "replay-job.h"
+#include "settlement-links.h"
 
 #include <algorithm>
 #include <fcntl.h>
@@ -77,18 +78,25 @@ void OwnerFiles::published(const FileKey& accepted, uint64_t previous) {
   directory.sync();
 }
 
-void OwnerFiles::reclaim(const SelectedOwnerCut& proof) {
+std::string OwnerFiles::reclaim(const SelectedOwnerCut& proof, const kj::Directory& stack) {
   const auto& expected = proof.receipt();
   expected.requireStream(db, epoch);
   auto last = expected.settled;
   KJ_REQUIRE(last == UINT64_MAX || !directory.exists(path(last + 1)), "later owner admission");
+  std::string archived;
   if (!journal.read().settled) {
     KJ_REQUIRE(read(last).has_value(), "missing final owner record");
+    // A restart can finish ordinary trim using the receipt alone.
+    // The second names must therefore be durable before the receipt.
+    SettlementLinks links(stack, SUPERSEDED);
+    for (auto n = last; n > expected.published; --n) links.add(directory, path(n));
+    archived = links.sync();
   }
   journal.settle(proof);
   for (auto n = last; n > expected.published; --n) directory.tryRemove(path(n));
   directory.tryRemove(kj::Path::parse(kj::str(ownerStem(db, epoch).c_str(), ".ranges")));
   directory.sync();
+  return archived;
 }
 
 void OwnerFiles::settlePublishedFacet(const FacetKey& mark) {
@@ -139,7 +147,8 @@ OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack) const {
   } else if (auto proof = std::get_if<OwnerCoverage>(&action)) {
     records.published(proof->accepted, proof->previous);
   } else if (auto cut = std::get_if<SelectedOwnerCut>(&action)) {
-    records.reclaim(*cut);
+    auto archived = records.reclaim(*cut, *root);
+    return {records.evidence(), {}, {}, {}, std::move(archived)};
   } else if (auto mark = std::get_if<FacetKey>(&action)) {
     records.settlePublishedFacet(*mark);
   } else if (auto get = std::get_if<RetainedCommit>(&action)) {

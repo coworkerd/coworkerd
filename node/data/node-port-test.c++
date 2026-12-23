@@ -3473,7 +3473,8 @@ void nodePortTest(std::string_view mode) {
       },
       .resetHome = [&](const auto& root) { resets.push_back(root); }});
   refused(shards.dataGrant(scope), wait);
-  if (scenario == "retained-facet") {
+  if (scenario == "retained-facet" || scenario == "pruned-facet") {
+    bool pruned = scenario == "pruned-facet";
     // The root must charge this sibling before its first SELECT. The
     // partner published commit 1, but the old owner's receipt is missing.
     EmptyWriter writer{io, port, *channel};
@@ -3493,22 +3494,44 @@ void nodePortTest(std::string_view mode) {
     auto format = ltx::codec().outputFormat();
     ltx::codec().write({format.version, format.flags, 4096, 1, 1, 1, 0, 1000}, sum,
         [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
-    objects.put(key(FileKey{facet, {File::CUT, 1, 1, 1}}), state::formatOnlyBody(expected.format)).wait(wait);
-    objects.put(key(FileKey{facet, {File::SMALL_LOG, 1, 1, 1}}), log).wait(wait);
-    TermRecord old{shard, 1, {"prior", 1}, "old", std::string(32, 'a'), {}, 0};
-    objects.put(key(TermKey{shard, 1, TermKey::TERM}), encodeTerm(old, expected.format)).wait(wait);
-    objects.put(key(TermKey{shard, 1, TermKey::END}),
-        encodeEnd({shard, 1, old.owner, EndMark::RELEASED}, expected.format)).wait(wait);
+    auto archive = std::filesystem::path(root) / OwnerFiles::SUPERSEDED;
+    if (pruned) {
+      // An older owner removed both the original and the old cut.
+      // A bad archive at startup must warn once and allow registration.
+      objects.put(key(FileKey{facet, {File::SNAPSHOT, 1, 1, 2}}), log).wait(wait);
+      fs->getRoot().openFile(fs->getCurrentPath().evalNative(archive.c_str()), kj::WriteMode::CREATE);
+    } else {
+      objects.put(key(FileKey{facet, {File::CUT, 1, 1, 1}}), state::formatOnlyBody(expected.format)).wait(wait);
+      objects.put(key(FileKey{facet, {File::SMALL_LOG, 1, 1, 1}}), log).wait(wait);
+    }
+    uint64_t previous = pruned ? 2 : 1;
+    for (uint64_t n = 1; n <= previous; ++n) {
+      TermRecord old{shard, n, {"prior", n}, "old", std::string(32, 'a'), {}, 0};
+      objects.put(key(TermKey{shard, n, TermKey::TERM}), encodeTerm(old, expected.format)).wait(wait);
+      objects.put(key(TermKey{shard, n, TermKey::END}),
+          encodeEnd({shard, n, old.owner, EndMark::RELEASED}, expected.format)).wait(wait);
+    }
     port.start(1).wait(wait);
+    if (pruned) {
+      KJ_REQUIRE(std::filesystem::remove(archive));
+    }
     registerOwner(wait, objects, expected.format);
     auto route = shards.route(shard.namespaceId, shard.number).wait(wait);
-    KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 2, route.reason.c_str());
+    KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == previous + 1, route.reason.c_str());
     writer.root.shardEpoch = route.epoch;
     writer.launch(7);
     KJ_REQUIRE(records.read(1).has_value() && !records.evidence().published);
     auto request = writer.reserve(1, 7);
     request.hold.neverSent();
-    KJ_REQUIRE(records.evidence().published == 1 && !records.read(1));
+    auto saved = records.evidence();
+    KJ_REQUIRE(!records.read(1));
+    if (pruned) {
+      KJ_REQUIRE(!saved.published && saved.settled == 1 && saved.deletion == DeletionBasis::SUPERSEDED);
+      auto day = std::filesystem::directory_iterator(archive)->path();
+      KJ_REQUIRE(std::filesystem::is_regular_file(day / (ownerStem(facet, 1) + "-1.commit")));
+    } else {
+      KJ_REQUIRE(saved.published == 1 && !saved.settled && !std::filesystem::exists(archive));
+    }
     writer.peer = nullptr;
     channel->ended("empty-7").wait(wait);
     shards.dropAll("finished retained sibling");

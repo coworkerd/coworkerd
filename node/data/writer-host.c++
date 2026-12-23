@@ -583,6 +583,7 @@ struct WriterHost::Writer final: OwnerIO {
           ",\"peakRecords\":" + std::to_string(plan.peakWorkingRecords));
     }
     PublicationHooks hooks;
+    hooks.compactionAllowed = [this] { return host.log.compactionAllowed(); };
     hooks.warnSmallLogs = [this](SmallLogWarning warning) {
       host.log.log("publication-small-log-backlog",
           "\"warning\":\"cold open would replay many small logs\",\"database\":" +
