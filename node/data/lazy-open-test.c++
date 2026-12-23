@@ -1505,9 +1505,12 @@ void selection(kj::WaitScope& wait) {
   expect(linked.creates == std::vector{File{File::CUT, 3, 3, t3, t2}}, "skipped highest linked predecessor");
   linked.bucket.erase(key(FileKey{linked.db, *linked.answer}));
   rejected(linked.measure(Handoff::SAME_PROCESS), wait);
-  linked.put({File::SNAPSHOT, 1, 2, t3}, {512, 2, 0, fake.sum("ac"), {{1, 'a'}, {2, 'c'}}});
+  linked.put({File::SNAPSHOT, 1, 1, t3}, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}});
   rejected(linked.open(Handoff::SAME_PROCESS), wait);
   expect(linked.serves == 1 && linked.creates.size() == 1, "lost cut without a covering snapshot");
+  linked.put({File::SNAPSHOT, 1, 2, t3}, {512, 2, 0, fake.sum("ac"), {{1, 'a'}, {2, 'c'}}});
+  expect(linked.open(Handoff::SAME_PROCESS).wait(wait) == LocalPosition{t3, 2, fake.sum("ac")} &&
+      linked.serves == 2 && linked.creates.size() == 1, "snapshot did not cover the inherited prefix");
 }
 
 // Two small logs each span two shorter aged merges. The fake encoding
