@@ -6,9 +6,9 @@
 
 0.7.3 compacts databases in the bucket. In 0.7.0 to 0.7.2 no merge of several logs and no snapshot by a running owner
 ever happened. At 65,536 small files a database stops uploading, and it can no longer be opened after it closes, after a
-restart or after a takeover. A database written all the time gets there in about 23 days, an object used once every 11 to
-60 seconds in about 8 to 45 days. Upgrade every node from 0.7.2, in place and one node at a time, and do not start 0.7.2 on
-the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
+restart or after a takeover. A database that is written all the time is there in about 23 days. An object that goes idle
+between its uses is there in 8 to 15 days with one use every 11 to 20 seconds. Upgrade every node from 0.7.2, in place and
+one node at a time, and do not start 0.7.2 on the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 
 - Owners merge the small logs of a database: at 64 of them, at 32 MiB of them, or after five minutes without a write.
   They merge merged logs with each other at 64 of them (16 in the step after an open) or at 32 MiB of them, but not in a
@@ -32,6 +32,10 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 - A database up to 256 MiB that has no snapshot yet gets its first snapshot when a cold open would read more than 128
   logs of either kind, so that merged logs do not pile up in it.
   [#1086](https://github.com/coworkerd/coworkerd/issues/1086), [#1087](https://github.com/coworkerd/coworkerd/pull/1087)
+- A node merges and writes snapshots only when every live node that runs Durable Objects is on 0.7.3. A running node
+  that has seen an older one waits ten minutes more. `durableLog.compactionWait` in the state of a node says what it
+  waits for.
+  [#1045](https://github.com/coworkerd/coworkerd/issues/1045), [#1058](https://github.com/coworkerd/coworkerd/pull/1058)
 - A node logs `publication-small-log-backlog` when an open of a database would read more than 512 small logs. The state
   field `durableLog.data.maxSmallLogs` gives the largest number.
   [#1012](https://github.com/coworkerd/coworkerd/issues/1012), [#1019](https://github.com/coworkerd/coworkerd/pull/1019)
@@ -40,6 +44,7 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
   [#988](https://github.com/coworkerd/coworkerd/issues/988), [#1000](https://github.com/coworkerd/coworkerd/pull/1000)
 - Opening a database goes on when the client has given up, and the next request joins it.
   [#988](https://github.com/coworkerd/coworkerd/issues/988), [#1009](https://github.com/coworkerd/coworkerd/pull/1009)
+- The first open of a shard keeps running until it is settled. [#1074](https://github.com/coworkerd/coworkerd/pull/1074)
 - Opening a large database from the bucket is faster: a node reads each file in steps that grow from 64 KiB to 8 MiB.
   [#995](https://github.com/coworkerd/coworkerd/issues/995), [#998](https://github.com/coworkerd/coworkerd/pull/998)
 - 0.7.3 removes no file that a merge or a snapshot has replaced. The bucket grows until a later version removes them.
@@ -58,6 +63,14 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
   [#951](https://github.com/coworkerd/coworkerd/issues/951), [#970](https://github.com/coworkerd/coworkerd/pull/970)
 - A single node that stopped abnormally at the moment a facet was deleted serves the shard again after its restart.
   [#976](https://github.com/coworkerd/coworkerd/issues/976), [#1002](https://github.com/coworkerd/coworkerd/pull/1002)
+- An object with a facet opens again on a node that was killed and has come back. Before, it answered `503` there for
+  good, and the log said `missing local recovery size`. [#1038](https://github.com/coworkerd/coworkerd/issues/1038),
+  [#1039](https://github.com/coworkerd/coworkerd/pull/1039)
+- After a crash a node can hold old records that it no longer needs. It keeps them for seven more days, in
+  `owner-superseded/` and `partner-superseded/` of its data directory, and does not count the space that they take.
+  [#1044](https://github.com/coworkerd/coworkerd/issues/1044), [#1046](https://github.com/coworkerd/coworkerd/pull/1046),
+  [#1042](https://github.com/coworkerd/coworkerd/issues/1042), [#1043](https://github.com/coworkerd/coworkerd/pull/1043),
+  [#1055](https://github.com/coworkerd/coworkerd/pull/1055)
 - A returned node removes its local record of a term it proposed alone once it has read a later term.
   [#937](https://github.com/coworkerd/coworkerd/issues/937), [#936](https://github.com/coworkerd/coworkerd/pull/936)
 - Nodes now require a liveness grace more than 2,150 ms above the heartbeat interval.
@@ -66,6 +79,12 @@ the bucket again. See the [0.7.3 release notes](docs/releases/0.7.3.md).
 - A facet that takes long to open no longer makes the node replace its durable process. The first call to it throws
   `STORAGE_UNAVAILABLE` after about three seconds, the open goes on, and the WebSockets of that object close once.
   [#1027](https://github.com/coworkerd/coworkerd/issues/1027), [#1032](https://github.com/coworkerd/coworkerd/pull/1032)
+- A facet that takes long to open now opens also when the Worker writes to the object first. Before, such a facet never
+  opened. [#1049](https://github.com/coworkerd/coworkerd/issues/1049), [#1053](https://github.com/coworkerd/coworkerd/pull/1053)
+- An alarm stays scheduled when its handler keeps failing. After the sixth retry the node goes on trying, with a delay
+  that grows to about 17 minutes. Before, the alarm was deleted. This differs from Cloudflare, which stops after six
+  retries. Each further failure logs `alarm-extended-retry`. [#1061](https://github.com/coworkerd/coworkerd/issues/1061),
+  [#1064](https://github.com/coworkerd/coworkerd/pull/1064)
 - A node starts with a large `default` tenant. The start limit of 15 seconds counts from the last answer of the store.
   [#1030](https://github.com/coworkerd/coworkerd/issues/1030),
   [#1033](https://github.com/coworkerd/coworkerd/pull/1033)
