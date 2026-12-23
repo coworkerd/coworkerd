@@ -1375,7 +1375,7 @@ struct Uploader::State {
       }
       KJ_REQUIRE((file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) &&
           file.term <= term && file.end > through && file.end <= target.end &&
-          file.start <= through + 1 && (through != target.start - 1 || file.start == target.start),
+          file.start <= through + 1 && (scheduled || log.header.first || file.start == target.start),
           "invalid merge span");
       co_await input({db, file}, state, permit);
       if (scheduled && source.maintenanceStopped) co_return 0;
@@ -1405,7 +1405,15 @@ struct Uploader::State {
         KJ_REQUIRE(h.preChecksum == source.chainChecksum(db, through), "bad merge pre-checksum");
       }
       KJ_REQUIRE(meta.trailer.postChecksum == source.chainChecksum(db, file.end), "bad merge post-checksum");
-      if (!log.header.first) log.header = h;
+      if (!log.header.first) {
+        log.header = h;
+        // Replay can enter a log in the middle. Its original header
+        // describes the whole file, but we publish only the suffix.
+        if (file.start < target.start) {
+          log.header.first = target.start;
+          log.header.preChecksum = source.chainChecksum(db, through);
+        }
+      }
       log.header.pageSize = h.pageSize;
       log.header.last = h.last;
       log.header.timestampMs = h.timestampMs;
@@ -2132,7 +2140,11 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
       co_return;
     }
     std::vector<File> inputs(first, last);
-    FileKey target{s.db, {File::MERGED_LOG, inputs.front().start, inputs.back().end, s.term}};
+    // Use the end selected by replay. A snapshot or a wider partner
+    // log may have hidden the original predecessor of the first input.
+    auto predecessor = first != s.plan.logs.begin() ? std::prev(first)->end :
+        (s.plan.snapshot ? s.plan.snapshot->end : 0);
+    FileKey target{s.db, {File::MERGED_LOG, predecessor + 1, inputs.back().end, s.term}};
     auto result = co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST, compactOnly);
     if (result != State::Compaction::SKIPPED || s.source.maintenanceStopped || s.paused || s.deleted) co_return;
     // Decoding the first input exhausted the page budget. A concurrent
