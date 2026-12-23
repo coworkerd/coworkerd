@@ -4805,8 +4805,10 @@ private:
                 std::to_string(uint64_t(*durable->sqlDeadline * 1000000)) + "\"";
           }
           if (durable->alarmAtUnixMs) {
+            // The pinned kernel accepts 0..6. The owner keeps the full count for backoff and diagnostics.
+            const auto retryCount = durable->clearAlarm ? 0u : std::min(durable->alarmRetryCount, 6u);
             encoded += ",\"durableAlarm\":{\"scheduledTime\":\"" + std::to_string(durable->alarmAtUnixMs) +
-                "\",\"retryCount\":\"" + std::to_string(durable->clearAlarm ? 0 : durable->alarmRetryCount) +
+                "\",\"retryCount\":\"" + std::to_string(retryCount) +
                 "\",\"clear\":" + (durable->clearAlarm ? "true" : "false") + "}";
           }
           if (!webSocketRegistry.managedObject(durable->namespaceId, durable->objectId).empty())
@@ -15967,7 +15969,8 @@ int run(Launch launch) {
       {&peerAuth, peerCapabilities, runtime.invocationSocketBudget()});
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId,
-      server.placementConfig().durableLog, logPort.enabled()}, server.placementConfig().desiredState.objectStore,
+      server.placementConfig().durableLog, logPort.enabled(), coworkerd::alarmRetryStartForTest()},
+      server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
       [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
   kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;

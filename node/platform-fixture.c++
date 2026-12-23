@@ -74,6 +74,17 @@ std::optional<uint64_t> alarmWallOverrideForTest(uint64_t maximum) {
   return std::nullopt;
 }
 
+std::optional<uint32_t> alarmRetryStartForTest() {
+#ifdef COWORKERD_PLATFORM_FIXTURE
+  if (const auto* setting = std::getenv("COWORKERD_TEST_ALARM_RETRY_START_MS")) {
+    auto start = kj::StringPtr(setting).parseAs<uint32_t>();
+    KJ_REQUIRE(start >= 8 && start <= 2000, "invalid test alarm retry interval");
+    return start;
+  }
+#endif
+  return std::nullopt;
+}
+
 std::string daemonMemorySamplePathForTest() {
 #ifdef COWORKERD_PLATFORM_FIXTURE
   if (const auto* file = std::getenv("COWORKERD_TEST_DAEMON_MEMORY_SAMPLE")) return file;

@@ -5099,6 +5099,53 @@ async function durableThreadedFence(cluster) {
   assert.deepEqual(saved, [1, 2], 'the successor keeps the confirmed write and the flushed tail');
 }
 
+// A scheduler-only test cannot tell whether the kernel accepted the
+// eighth descriptor. Leave the original time in place until v2 succeeds.
+export async function threadedAlarmRetry(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('alarm-retry');
+  const deploy = version => cluster.deploy(tenant, 'alarms', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Alarm extends DurableObject {
+      async fetch(request) {
+        if (request.method === 'POST') await this.ctx.storage.setAlarm(Date.now() + 100);
+        return Response.json({
+          at: await this.ctx.storage.getAlarm(),
+          result: await this.ctx.storage.get('result') ?? null,
+        });
+      }
+      async alarm({ retryCount, isRetry }) {
+        if (${version === 'v1'}) throw new Error('failed before setting a new time');
+        await this.ctx.storage.put('result', { retryCount, isRetry });
+      }
+    }
+    export default { fetch(request, env) {
+      return env.ALARMS.getByName('unchanged').fetch(request);
+    } };
+  `, { version, wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Alarm'] }],
+    durable_objects: { bindings: [{ name: 'ALARMS', class_name: 'Alarm' }] } } });
+  const call = async method => json(await workerCall(cluster, node, tenant, 'alarms', { method }), 200, method);
+  const stats = async () => (await cluster.state(node)).durableLog.alarms;
+  await deploy('v1');
+  const { at } = await call('POST');
+  assert.ok(Number.isSafeInteger(at) && at > 0);
+  await eventually('the throwing handler failed at least eight times', async () => {
+    const state = await stats();
+    assert.ok(state.failed >= 8, JSON.stringify(state));
+    assert.equal(state.extendedRetry, 1);
+    assert.equal(state.scheduled, 1);
+    assert.deepEqual(state.next, []);
+  });
+  assert.deepEqual(await call('GET'), { at, result: null });
+  await deploy('v2');
+  await eventually('the repaired handler runs without a new setAlarm', async () => {
+    assert.deepEqual(await call('GET'), { at: null, result: { retryCount: 6, isRetry: true } });
+    const state = await stats();
+    assert.equal(state.extendedRetry, 0);
+    assert.equal(state.scheduled, 0);
+  }, { timeout: 45000 });
+}
+
 async function threadedAlarmTakeover(cluster) {
   const tenant = await cluster.tenant('threaded-alarm-fence');
   const [entry] = cluster.nodes;
