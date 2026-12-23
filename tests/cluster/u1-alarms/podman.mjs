@@ -149,6 +149,12 @@ class Local extends Cluster {
     return membership.instance;
   }
 
+  async readNodeLogs() {
+    const logs = await Promise.all(this.nodes.map(node =>
+      this.commandWithOutput('podman', ['logs', '--tail', '1000', this.prefix + node])));
+    return logs.flatMap(log => [log.stdout, log.stderr]);
+  }
+
   async replace(node, policy) {
     const id = this.prefix + node;
     assert.ok(this.nodes.includes(node) && this.containers.has(id) && this.volumes.includes(id));
@@ -183,7 +189,9 @@ try {
   await cluster.start();
   await waitForDurableMembership(cluster);
   for (const node of cluster.nodes) await cluster.verify(node, cluster.old);
-  await runU1(cluster, { replace: cluster.replace.bind(cluster), emit, smoke });
+  await runU1(cluster, {
+    replace: cluster.replace.bind(cluster), readNodeLogs: cluster.readNodeLogs.bind(cluster), emit, smoke,
+  });
 } catch (error) {
   process.exitCode = 1;
   console.error('U1 failed', error.message.split('\n')[0].slice(0, 420));

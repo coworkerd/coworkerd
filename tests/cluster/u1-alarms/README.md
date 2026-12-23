@@ -35,5 +35,7 @@ the apparatus using two initial small logs per object. It cannot satisfy the lon
   for every object. It rolls once more to exercise alarms after a cold restart.
 * A pass requires complete, unchanged seed contents, consecutive counters, the original due
   time, every due-time link, a matching outstanding alarm and autonomous ticks in each
-  observation window. Lateness is measured per tick. An empty window needs investigation,
-  even if a late tick eventually arrives. The run does not impose a product lateness limit.
+  observation window. The observer watches local daemon logs for the next scheduled
+  time on every root, allowing an extra three minutes for late takeover before reporting
+  missing evidence. It never probes an object to make it wake up. The final SQL rows
+  prove actual execution and measure lateness. The observation budget is a test limit.

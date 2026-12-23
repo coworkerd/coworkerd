@@ -22,3 +22,19 @@ export function check({ name, firstDue, period, history }, result, windows) {
   return { name, rows: history.length, ticks: lateness.length, counts, maxLateMs: Math.max(...lateness),
     pending: due, lateness };
 }
+
+// A reopened object can report the same alarm again. Retain only the highest
+// scheduled time across owners. Final verification still uses SQL, never logs.
+export function latestSchedules(streams) {
+  const latest = new Map();
+  for (const stream of streams) {
+    for (const line of stream.split('\n')) {
+      if (!line.startsWith('[do-log] {"event":"alarm-set",')) continue;
+      const record = JSON.parse(line.slice('[do-log] '.length));
+      if (record.facet !== 0 || !Number.isSafeInteger(record.atUnixMs)) continue;
+      const key = record.object.slice(0, record.object.lastIndexOf('/'));
+      latest.set(key, Math.max(record.atUnixMs, latest.get(key) ?? 0));
+    }
+  }
+  return latest;
+}

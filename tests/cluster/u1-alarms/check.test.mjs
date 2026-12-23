@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { check } from './check.mjs';
+import { check, latestSchedules } from './check.mjs';
 
 const object = { name: 'self-test', firstDue: 50, period: 10, history: [{ n: 1, value: 'saved' }] };
 const windows = [{ phase: 'old', start: 40, end: 120 }, { phase: 'new', start: 130, end: 200 }];
@@ -33,3 +33,14 @@ for (const [problem, change] of [
     assert.throws(() => check(object, result, windows), assert.AssertionError);
   });
 }
+
+test('a stale schedule, another namespace or a facet cannot establish new root progress', () => {
+  const row = (object, atUnixMs, facet = 0) =>
+    '[do-log] ' + JSON.stringify({ event: 'alarm-set', object, facet, atUnixMs });
+  const latest = latestSchedules([
+    [row('ns/id/9', 130), row('ns/id/9', 150), row('ns/id/9', 180, 1)].join('\n'),
+    [row('other/id/3', 200), row('ns/id/5', 110)].join('\n'),
+  ]);
+  assert.equal(latest.get('ns/id'), 150);
+  assert.equal(latest.get('other/id'), 200);
+});

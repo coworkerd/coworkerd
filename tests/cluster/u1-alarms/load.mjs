@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { shardOwnerOrder } from '../cases.mjs';
 import { json, request, waitForDurableMembership } from '../cluster.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
-import { check } from './check.mjs';
+import { check, latestSchedules } from './check.mjs';
 
 export const policies = {
   merge: '1000,8,33554432,1073741824,300000,86400000',
@@ -21,7 +21,9 @@ function homes(nodes, namespaceId, shards) {
     const shard = Number(id.readBigUInt64BE() % BigInt(shards));
     const [owner, client] = shardOwnerOrder(nodes, namespaceId, shard);
     const prefix = 'do/' + namespaceId + '/objects/' + id.toString('hex') + '/00000000/';
-    if (!selected.has(owner)) selected.set(owner, { name, owner, client, shard, prefix, history: [] });
+    if (!selected.has(owner)) selected.set(owner, {
+      name, owner, client, shard, prefix, alarmKey: namespaceId + '/' + id.toString('hex'), history: [],
+    });
   }
   assert.equal(selected.size, 3);
   return nodes.map(n => selected.get(n));
@@ -39,7 +41,7 @@ function publication(keys, { prefix, name }) {
 
 // replace(node, policy) drains just that node and brings back the target build
 // with the same volume and identity. emit receives only test data.
-export async function runU1(cluster, { replace, emit, smoke = false }) {
+export async function runU1(cluster, { replace, readNodeLogs, emit, smoke = false }) {
   const { nodes } = cluster;
   assert.equal(nodes.length, 3);
   const period = 2000;
@@ -112,6 +114,17 @@ export async function runU1(cluster, { replace, emit, smoke = false }) {
   async function observe(phase) {
     const start = Date.now();
     await delay(hold);
+    // A cold takeover may need another discovery pass (60 s by default). Never
+    // wake an object by reading it to find out whether a late alarm ran.
+    const until = performance.now() + 180000;
+    for (;;) {
+      const latest = latestSchedules(await readNodeLogs());
+      const waiting = objects.filter(o => !(latest.get(o.alarmKey) > start + period));
+      if (!waiting.length) break;
+      emit('waiting-for-reschedule', { phase, waiting: waiting.map(o => o.name) });
+      assert.ok(performance.now() < until, 'no passive evidence of rescheduling during ' + phase);
+      await delay(4000);
+    }
     const window = { phase, start, end: Date.now() };
     windows.push(window);
     emit('quiet', window);
