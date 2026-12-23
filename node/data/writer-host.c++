@@ -1020,9 +1020,9 @@ kj::Promise<void> WriterHost::restoreFacets(Opening expected) {
   });
 
   auto child = root->child.lock();
-  KJ_REQUIRE(root->opening == expected && !root->installing && root->accepting() &&
-      child && !child->ending && !child->draining && child->connection->available(expected->route()),
-      "lost continued root");
+  KJ_REQUIRE(root->opening == expected && !expected->detached->load(std::memory_order_acquire) &&
+      !root->installing && root->accepting() && child && !child->ending && !child->draining &&
+      child->connection->available(expected->route()), "lost continued root");
   auto done = kj::newPromiseAndFulfiller<void>();
   KJ_REQUIRE(reopening.emplace(key, Reopening{
       .namespaceId = root->opening->space.namespaceId, .done = kj::mv(done.promise).fork(), .facets = true}).second);

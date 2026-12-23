@@ -759,7 +759,11 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
 
 kj::Promise<void> ProcessWriters::retire(WriterRoute route) {
   KJ_REQUIRE(ready() && !failed() && running && !running->ended && !running->draining);
-  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  // A cancelled drain can retry after slot removal but before the
+  // caller dropped its child reference. Still check any live replacement.
+  if (it == routes.end()) co_return;
+  auto& slot = *it->second;
   KJ_REQUIRE(slot.route == route && !slot.image.writerCurrent(), "writer still accepting");
   if (!slot.binding) {
     discardUnused(route);
