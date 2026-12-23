@@ -316,12 +316,13 @@ jobs:
     needs: [changes, linux-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # Nine shards reached about 27 minutes. Add a shard when one approaches the 30-minute test step limit.
+    # Ten shards reached the 30-minute test step limit when two cases were added for 0.7.3. Add a shard when one
+    # approaches it again.
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - *checkout
       - *setup-node
