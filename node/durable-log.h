@@ -90,7 +90,8 @@ public:
   ~DurableLog() noexcept(false);
 
   // The members as the node knows them now. A pass that waits for something must not keep a reference into the old ones.
-  void setMembers(MemberTable members) { membership = std::move(members); }
+  void setMembers(MemberTable members);
+  bool compactionAllowed();
   const MemberTable& members() const { return membership; }
 
   // The node's membership epoch, as its records carry it; set at registration and at every new epoch. Once it is
@@ -271,6 +272,9 @@ private:
   kj::Timer& timer;
   kj::LowLevelAsyncIoProvider& lowLevel;
   MemberTable membership;
+  std::string compactionWait(double now) const;
+  bool checkCompaction(double now);
+  std::optional<double> lastCompactionWarning;
   Catalog catalog;
   std::unique_ptr<data::GrowthAccount> growth;
   Hooks hooks;

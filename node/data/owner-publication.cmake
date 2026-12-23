@@ -12,7 +12,7 @@ target_link_libraries(coworkerd-data-owner-publication-test PRIVATE
   coworkerd-data-bucket-history-tests coworkerd-ltx)
 add_test(NAME data-owner-publication COMMAND coworkerd-data-owner-publication-test)
 add_test(NAME data-owner-pressure COMMAND coworkerd-data-owner-publication-test pressure)
-foreach(case cleanup-snapshot cleanup-stop cleanup-record opening-snapshot opening-tiny opening-reader
+foreach(case mixed-version cleanup-snapshot cleanup-stop cleanup-record opening-snapshot opening-tiny opening-reader
     opening-deadline opening-slots opening-slow opening-decoded opening-encoded opening-count opening-run
     opening-stream merge-limit merge-stop merge-crossing-live merge-crossing-successor
     merge-crossing-open merge-crossing-partner merge-changed-inputs

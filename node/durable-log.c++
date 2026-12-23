@@ -475,6 +475,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   nodeEpoch = epoch;
   if (nodeEpochHook) nodeEpochHook(epoch);
   if (!enabled() || !epoch) co_return;
+  compactionAllowed();
   if (peerCount() == 0) {
     log("no-peers", "\"warning\":\"this node has no peer to confirm its Durable Object writes: every write waits for "
                     "this machine's own disk, which costs tens of milliseconds\"");
@@ -603,6 +604,53 @@ uint64_t DurableLog::recordLimitBytes(const DurableLogConfig& config) {
   const auto rawLimit = std::min({uint64_t(capnp::ReaderOptions().traversalLimitInWords * sizeof(capnp::word)),
       uint64_t(RECORD_BYTES_LIMIT), config.peerBufferBytes, uint64_t(UINT32_MAX)});
   return rawLimit > RECORD_HEADROOM_BYTES ? rawLimit - RECORD_HEADROOM_BYTES : 0;
+}
+
+void DurableLog::setMembers(MemberTable members) {
+  membership = std::move(members);
+  if (enabled() && nodeEpoch) compactionAllowed();
+}
+
+std::string DurableLog::compactionWait(double now) const {
+  const auto& table = members();
+  auto self = table.members.find(settings.nodeId);
+  // A failed scan withdraws the timestamp immediately. Bound a stalled
+  // refresh as well: one listing interval plus one TTL for the scan.
+  const bool current = table.compactionListMs >= 0 && now >= table.compactionListMs &&
+      now - table.compactionListMs < table.listIntervalMs + 1000.0 * table.grantedTtlSeconds &&
+      nodeEpoch && registeredEpoch == nodeEpoch && self != table.members.end() &&
+      self->second.epoch == std::to_string(nodeEpoch) && self->second.instance == settings.instance;
+  std::string names;
+  // Membership already applies store time, TTL, grace and the recovery
+  // anchor. A draining owner still counts. Never scan recoveryMembers.
+  for (const auto& [id, member]: table.members) {
+    if (!member.durableProcesses || (member.peerCapabilities & PEER_KEEPS_COVERED_FILES)) continue;
+    if (!names.empty()) names += ", ";
+    names += id;
+  }
+  if (current && names.empty()) return {};
+  std::string reason = "Merges and snapshots wait for ";
+  if (!names.empty()) reason += names + " (older version)";
+  if (!current) reason += names.empty() ? "a current member list" : " and a current member list";
+  return reason + ". Small files keep growing and the limit of 65,536 per database still applies.";
+}
+
+bool DurableLog::compactionAllowed() {
+  return checkCompaction(leaseClockMs());
+}
+
+bool DurableLog::checkCompaction(double now) {
+  auto reason = compactionWait(now);
+  if (reason.empty()) {
+    if (lastCompactionWarning) log("publication-compaction-resumed", "");
+    lastCompactionWarning.reset();
+    return true;
+  }
+  if (!lastCompactionWarning || now - *lastCompactionWarning >= 600000) {
+    log("publication-compaction-paused", "\"warning\":" + quote(reason));
+    lastCompactionWarning = now;
+  }
+  return false;
 }
 
 uint32_t DurableLog::peerCount() const {
@@ -1091,6 +1139,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
   out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"ownerFences\":" << ownerFenceEvents
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
+      << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()) : "")
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
       << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")
       << ",\"startupMarkerFailures\":" << startupMarkerFailures << ",\"startupCleanupFailures\":" << startupCleanupFailures << "}"

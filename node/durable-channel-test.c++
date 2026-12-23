@@ -2090,6 +2090,49 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(duplicate.resumeValidation(first.header, 512, 1, end) && !duplicate.apply(first, nullptr));
   }
 
+  static void compactionGate(kj::AsyncIoContext& io, const std::filesystem::path& directory) {
+    ObjectStoreConfig store;
+    store.backend = "directory"; store.directory = directory / "store"; store.endpoint = "unused";
+    std::vector<std::string> lines;
+    DurableLog log({"node", "instance", directory, {}}, store, io.provider->getNetwork(),
+        io.provider->getTimer(), *io.lowLevelProvider, {},
+        {.line = [&](std::string line) { lines.push_back(std::move(line)); }});
+    log.nodeEpoch = log.registeredEpoch = 7;
+    MemberTable table;
+    table.grantedTtlSeconds = 15;
+    table.listIntervalMs = 10000;
+    table.members["node"] = {"node", "", "7", 0, "active", 0, 0, 1, "instance", PEER_KEEPS_COVERED_FILES};
+    table.members["router"] = {"router", "", "1", 0, "active", 0, 0, 0};
+    log.membership = table;
+    KJ_REQUIRE(!log.compactionWait(1000).empty());
+    log.membership.compactionListMs = 1000;
+    KJ_REQUIRE(log.compactionWait(1000).empty() && !log.compactionWait(26000).empty());
+    log.membership.members.erase("node");
+    KJ_REQUIRE(!log.compactionWait(1000).empty());
+
+    table.members["old"] = {"old", "", "1", 0, "draining"};
+    table.members["older"] = {"older", "", "1", 0};
+    auto now = table.compactionListMs = leaseClockMs();
+    log.membership = table;
+    KJ_REQUIRE(!log.checkCompaction(now) && !log.checkCompaction(now) && lines.size() == 1);
+    KJ_REQUIRE(lines.front().contains("old, older") && lines.front().contains("65,536") &&
+        lines.front().contains("Small files keep growing") &&
+        log.json("{}").contains("\"compactionWait\":\"Merges and snapshots wait for old, older"));
+    log.membership.compactionListMs = now + 599999;
+    KJ_REQUIRE(!log.checkCompaction(now + 599999) && lines.size() == 1);
+    KJ_REQUIRE(!log.checkCompaction(now + 600000) && lines.size() == 2);
+
+    table.members.at("old").peerCapabilities = PEER_KEEPS_COVERED_FILES;
+    table.recoveryMembers["older"] = table.members.at("older");
+    table.members.erase("older");
+    log.setMembers(table);
+    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 3 && lines.back().contains("compaction-resumed") &&
+        log.json("{}").contains("\"compactionWait\":\"\""));
+    table.members["older"] = table.recoveryMembers.at("older");
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 4 && lines.back().contains("older"));
+  }
+
   static void peerConnectCapabilities() {
     auto temp = (std::filesystem::temp_directory_path() / "peer-connect-capabilities-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2099,6 +2142,7 @@ struct DurableLogChannelTest {
     std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
     auto io = kj::setupAsyncIo();
     auto& timer = io.provider->getTimer();
+    compactionGate(io, temp);
     PeerAuth owner({path.string(), 30000}, "owner", timer);
     PeerAuth holder({path.string(), 30000}, "holder", timer);
     kj::HttpHeaderTable::Builder builder;
@@ -2143,9 +2187,9 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(owner.verifyConnectCapabilities(response, {}, Direction::RESPONSE) == 0);
 
     MemberRecord record{"owner", "owner:8934", "active", "owner-instance", 7};
-    record.peerCapabilities = both | future;
+    record.peerCapabilities = both | PEER_KEEPS_COVERED_FILES | future;
     const auto advertised = parseMemberRecord(memberRecordJson(record));
-    KJ_REQUIRE(advertised.has_value() && advertised->peerCapabilities == both);
+    KJ_REQUIRE(advertised.has_value() && advertised->peerCapabilities == (both | PEER_KEEPS_COVERED_FILES));
     const auto oldMember = parseMemberRecord(R"({"nodeId":"holder","epoch":9,"instance":"legacy"})");
     KJ_REQUIRE(oldMember.has_value() && oldMember->peerCapabilities == 0);
     const auto invalid = parseMemberRecord(
