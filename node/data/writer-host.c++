@@ -170,9 +170,16 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<WriterHome> home = std::make_shared<WriterHome>();
   bool preserving = false;
   bool installing = true, draining = false;
+  bool reportedClosed = false, reportedNoAnswer = false;
   std::optional<uint64_t> retired;
   // Declared last: destroyed before the stream, tree and sizes it uses.
   std::optional<kj::Promise<void>> lateClear;
+
+  void missedSnapshot(const char* reason, const char* stage = nullptr) {
+    host.log.log(stage ? "publication-snapshot-timeout" : "publication-snapshot-deferred",
+        "\"database\":" + json::quote(databasePrefix(opening->db())) +
+        ",\"reason\":" + json::quote(reason) + (stage ? ",\"stage\":" + json::quote(stage) : ""));
+  }
 
   Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
     auto& first = *opening;
@@ -560,10 +567,18 @@ struct WriterHost::Writer final: OwnerIO {
           ",\"decision\":" + json::quote(warning.decision) + ",\"reason\":" + json::quote(warning.reason));
     };
     hooks.tenantId = first.space.tenantId;
+    hooks.snapshotSlotDenied = [this] { missedSnapshot("staging-slot-denied"); };
     hooks.prepareSnapshot = [this](uint64_t minimum) -> kj::Promise<UploadSource::Snapshot> {
       auto process = child.lock();
-      if (!process || !process->connection || process->ending || !accepting())
-        co_return UploadSource::Snapshot{};
+      auto unavailable = [&](const char* stage = nullptr) {
+        if (process && process->connection && !process->connection->available(opening->route())) {
+          if (!std::exchange(reportedClosed, true)) missedSnapshot("database-closed");
+        } else if (!std::exchange(reportedNoAnswer, true)) {
+          missedSnapshot("no-answer", stage);
+        }
+        return UploadSource::Snapshot{};
+      };
+      if (!process || !process->connection || process->ending || !accepting()) co_return unavailable();
       auto timeout = host.log.settings.config.confirmTimeoutMs * kj::MILLISECONDS;
       auto until = host.timer.now() + timeout;
       auto stage = "handoff";
@@ -571,7 +586,7 @@ struct WriterHost::Writer final: OwnerIO {
         auto& owner = stream->owner();
         auto pin = co_await host.timer.timeoutAt(until,
             process->connection->pin(opening->route(), owner, host.timer, timeout));
-        if (!pin) co_return UploadSource::Snapshot{};
+        if (!pin) co_return unavailable();
         uint64_t through = 0;
         pin([&](const ltx::Header& h, const ltx::Pages&) { through = h.last; });
         KJ_REQUIRE(through && through >= minimum && accepting(), "wrong live writer position");
@@ -581,10 +596,7 @@ struct WriterHost::Writer final: OwnerIO {
         co_return pin;
       } catch (const kj::Exception& e) {
         if (e.getType() != kj::Exception::Type::OVERLOADED) throw;
-        host.log.log("publication-snapshot-timeout",
-            "\"database\":" + json::quote(databasePrefix(opening->db())) +
-            ",\"stage\":" + json::quote(stage));
-        co_return UploadSource::Snapshot{};
+        co_return unavailable(stage);
       }
     };
     hooks.verifyHistory = [this]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {

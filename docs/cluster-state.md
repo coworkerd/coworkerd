@@ -467,6 +467,11 @@ open. The next warnings come at 1,024, 2,048 and further powers of two until the
 count falls back to 512 or below. For example, `staging-slot-denied` means that a
 tenant or node staging limit deferred work. An unfinished pass reports `in-progress`.
 
+For each open database, `publication-snapshot-deferred` gives the `database`
+and a `reason` of `staging-slot-denied`, `database-closed` or `no-answer`.
+A timeout reports `no-answer` as `publication-snapshot-timeout` with the
+`stage` of the wait. Repeated passes suppress the same reason.
+
 Keep each node ID with exactly one data directory. Never start a second process with
 a copy of the directory, even after its registration expires. Follow the
 [handover rules](durable-data-format.md#63-after-the-owner-is-lost) before retiring a
@@ -527,18 +532,36 @@ It does not require a snapshot. See [facet deletion](durable-data-format.md#21-d
 | Owner upload | Every 30 seconds for changed databases | Create one or more small LTX logs. Split only between commits. A single encoded request is limited to 68 MiB |
 | Partner upload | Missing coverage notice for three partner intervals (90 seconds by default) | Publish records still owed to the bucket. The manual [`takeover-core`](../tests/cluster/faults/takeover-live.mjs) case checks partner publication during takeover |
 | Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs. In the step about one second after an open, 16 small logs are enough | Since 0.7.3 ([#964](https://github.com/coworkerd/coworkerd/pull/964)) the owner combines the logs into one. A pass takes at most 512 files, 64 MiB of files and 32 MiB of pages. It goes ahead even if a due snapshot must wait |
-| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Since 0.7.3 ([#965](https://github.com/coworkerd/coworkerd/pull/965)) the owner reads the image from the running database while writes continue, and publishes it once its position is confirmed. If the process has closed the database, the snapshot waits for a later pass and a due merge goes ahead |
+| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size, or more than 128 small logs are selected for a database up to 256 MiB | Check the rule again at the pinned position and publish the confirmed image |
 
 **0.7.0 to 0.7.2** have neither multi-log merges nor live owner snapshots
 ([#949](https://github.com/coworkerd/coworkerd/issues/949)). Since 0.7.3 the owner checks both about one second after it
-opens a database, and then every 30 seconds ([#999](https://github.com/coworkerd/coworkerd/pull/999)). If both are due,
-the snapshot goes first. Only in the first check, and only for a database above 32 MiB, does the merge go first.
+opens a database, and then every 30 seconds ([#999](https://github.com/coworkerd/coworkerd/pull/999)).
 The thresholds are fixed. The
 [installation guide](guide/install.md#when-the-node-uploads-merges-and-snapshots-a-database) lists the settings that
 do not change them. A store outage can leave more than one interval of writes on disk. Readers check range requests
 against the listed validator.
 
-Closing an owner stops a scheduled merge before its next input and discards the unfinished output.
+On the first compaction turn after open, a snapshot due by bytes takes
+priority through **32 MiB** and one due by count through **256 MiB**.
+Otherwise a due merge goes first. If the copy fails while staging the snapshot
+or streaming it directly to the store, the node gives a due merge priority
+once on the next open. The node remembers up to 256 such databases.
+If a staging slot or reader is unavailable, the owner retries about once a
+second until the turn runs, the regular interval arrives or the owner stops.
+
+Above 256 MiB the opening turn merges the first consecutive run of at least
+two eligible files of at most 4 MiB each. It skips larger files without
+fetching them and ends the run at the next larger file. The ordinary pass
+keeps its usual input limits.
+
+Each scheduled merge takes at most 512 inputs. On the opening turn, after
+five seconds of reads the owner publishes the verified prefix if it contains
+at least two inputs. If the first file exceeds 32 MiB encoded or in decoded
+pages, the owner skips it and starts the read budget at the next eligible
+input. The node remembers up to 256 such file names across reopens. The
+skipped files still count for replay. Closing an owner stops the merge
+before the next input and discards the unfinished output.
 
 **0.7.3 removes no replaced file.** By default the owner neither checks nor logs which files it could remove
 ([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). After an open and after a publication it still

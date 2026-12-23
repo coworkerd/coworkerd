@@ -320,14 +320,13 @@ With lowered thresholds [`publication-merges`](../tests/cluster/faults/publicati
 checks merges on fresh opens, restart and takeover, and [`publication-snapshots`](../tests/cluster/faults/publication-snapshots.case.mjs)
 checks snapshots, restart and takeover, each for a root, a facet and D1.
 A snapshot needs the database open in its process. If it is closed, or the pin or its confirmation
-times out, the owner defers the snapshot for two intervals and takes a due merge in the same pass.
+times out in a regular pass, the owner defers the snapshot for two intervals and takes a due merge in the same pass.
 An idle process closes its database after about ten seconds, before the first regular pass. So about one second
 after an open the owner takes one extra step ([#999](https://github.com/coworkerd/coworkerd/pull/999)), with a merge
 already due at 16 small logs. It uploads no small log and lists no directory.
 [`publication-short-bursts`](../tests/cluster/faults/publication-short-bursts.case.mjs) checks this step.
 A scheduled merge takes at most 512 files, 64 MiB of encoded input and 32 MiB of decoded pages. For a database of
-4 MiB or more without a snapshot it takes only the small logs after the last merged log. Closing the owner stops
-the merge before the next input and leaves it unpublished.
+4 MiB or more without a snapshot it takes only the small logs after the last merged log.
 A pass uploads at most one batch of small logs. A commit that arrives meanwhile does not displace a due merge or
 snapshot ([#1015](https://github.com/coworkerd/coworkerd/pull/1015)).
 [Owner cleanup](#5-deleting) is off by default: where the rules below say prune, 0.7.3 keeps the file.
@@ -338,12 +337,22 @@ The following rules describe the default policy.
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
 | Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | At the final check for position P, selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
+| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
-  The extra step after an open takes the merge first if the database is
-  larger than 32 MiB, because a large snapshot may not finish before an
-  idle process closes the database.
+  On the early turn after open, snapshot priority applies through 32 MiB
+  by bytes and through 256 MiB by count. Otherwise a due merge goes first.
+  A failed opening copy gives a due merge priority once on the next open
+  on that node. The copy ends when staging finishes or, for a streamed
+  snapshot, when publication finishes. Above 256 MiB only the early turn limits
+  a merge to the first consecutive run of at least two eligible files of
+  at most 4 MiB each.
+  If the early turn gets no staging slot or reader, retry about once a second
+  until it runs, the regular pass comes or the owner stops.
+  Each scheduled merge reads at most 512 inputs. The early turn stops before
+  the next input after five seconds of reads and publishes the verified
+  prefix if it has at least two inputs. Closing the owner stops the merge
+  before the next input and leaves the unfinished merge unpublished.
   Verify it before publication. After publishing it, recompute what is
   due from the remaining replay inputs. Never build a merge for logs
   the snapshot already covers. Keep each input until sections 5 and 10
@@ -383,9 +392,10 @@ The following rules describe the default policy.
   count each selected log ending at or before P at its full encoded size.
   A log ending after P contributes nothing at P, even if it starts at or
   before P. It counts from its end position onward while selected, until
-  a snapshot covers it. The logs counted for each snapshot must total at
-  least the size of the database at P. Each owner counts a log toward at
-  most one published snapshot in the history it selects for replay.
+  a snapshot covers it. The count rule can publish an image of at most
+  256 MiB even when the selected logs are smaller than the database at P.
+  Each owner counts a log toward at most one published snapshot in the
+  history it selects for replay.
   If a former owner sent a multipart completion while it held its term,
   its snapshot may arrive under that term after the successor publishes
   at the same end, without counting against the successor. After deferring
