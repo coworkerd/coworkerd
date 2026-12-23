@@ -36,7 +36,7 @@ struct OwnerEvidence {
 class SelectedOwnerCut {
 public:
   static SelectedOwnerCut verify(const VerifiedHistory&, Term serving, const ShardOpenings& holder,
-      OwnerEvidence prefix, uint64_t last);
+      OwnerEvidence prefix, uint64_t last, std::optional<File> higherSnapshot = {});
   const OwnerEvidence& receipt() const { return expected; }
 
 private:

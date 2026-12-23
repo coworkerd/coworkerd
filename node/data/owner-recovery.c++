@@ -131,7 +131,7 @@ void RecoveryJournal::reopen(const state::NamespaceRegistration& registration,
 }
 
 SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term serving,
-    const ShardOpenings& holder, OwnerEvidence prefix, uint64_t last) {
+    const ShardOpenings& holder, OwnerEvidence prefix, uint64_t last, std::optional<File> higherSnapshot) {
   const auto& plan = history.plan();
   KJ_REQUIRE(history.database() == prefix.database && prefix.registered && !prefix.settled &&
       prefix.deletion == DeletionBasis::NONE && last > prefix.published && last >= prefix.exposed &&
@@ -159,6 +159,11 @@ SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term s
       [&](const File& cut) { return cut.term > prefix.term; });
   auto limit = line == plan.cutChain.rend() ? UINT64_MAX : line->start - 1;
   if (plan.snapshot && plan.snapshot->term > prefix.term) limit = std::min(limit, plan.snapshot->end);
+  if (higherSnapshot) {
+    KJ_REQUIRE(higherSnapshot->kind == File::SNAPSHOT && higherSnapshot->term > prefix.term &&
+        current(*higherSnapshot), "foreign snapshot line");
+    limit = std::min(limit, higherSnapshot->end);
+  }
   KJ_REQUIRE(limit == prefix.published, "unproved owner exclusion");
   prefix.settled = last;
   prefix.deletion = DeletionBasis::SUPERSEDED;

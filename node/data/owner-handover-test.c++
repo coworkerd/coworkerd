@@ -721,6 +721,7 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
   auto format = ltx::codec().outputFormat();
   std::string page(4096, 0);
   uint64_t pre = 0, base = 0;
+  std::string differentPre;
   for (uint64_t n = 1; n <= 55; ++n) {
     page[n] = char(n);
     std::string frame(24, 0);
@@ -735,6 +736,12 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
       auto& body = bucket[key(FileKey{db, file})];
       ltx::codec().write({format.version, format.flags, 4096, 1, file.start, n, base, 1000}, pre,
           [&](const ltx::Page& visit) { visit(1, page); }, [&](auto bytes) { body += bytes; });
+      if (n == 36) {
+        // A valid file checksum and the correct end do not excuse a
+        // different predecessor within the local suffix.
+        ltx::codec().write({format.version, format.flags, 4096, 1, file.start, n, base ^ 1, 1000}, pre,
+            [&](const ltx::Page& visit) { visit(1, page); }, [&](auto bytes) { differentPre += bytes; });
+      }
       base = pre;
     }
   }
@@ -793,12 +800,12 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
   originals.add(db, {listing, {}, {}}, true);
   auto expectedTerm = term;
   unsigned reads = 0, large = 0;
-  bool different = false;
+  bool different = false, wrongPredecessor = false;
   originals.read = [&](FileKey id, ListedObject item) -> kj::Promise<std::optional<ltx::Metadata>> {
     KJ_REQUIRE(id.file.term == expectedTerm && item.key == key(id));
     if (id.file.kind != File::SMALL_LOG) ++large;
     ++reads;
-    auto& bytes = bucket.at(item.key);
+    auto& bytes = wrongPredecessor && id.file.start == 19 ? differentPre : bucket.at(item.key);
     auto metadata = ltx::codec().read(bytes.size(), [&](uint64_t at, uint64_t length) {
       return bytes.substr(at, length);
     }, [](auto, auto) {});
@@ -827,6 +834,9 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
     different = true;
     refuse();
     different = false;
+    wrongPredecessor = true;
+    refuse();
+    wrongPredecessor = false;
     auto missing = listing;
     std::erase_if(missing, [&](auto& item) {
       return item.key == key(FileKey{db, {File::SMALL_LOG, 19, 36, term}});
@@ -868,6 +878,7 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
   OwnerInventory second;
   auto& later = second.streams.emplace_back(OwnerInventory::Retained{
       {db, serving, true, 55, 54}, 0, {100}, {{4096, 1, sumOf(page)}}});
+  later.firstPreChecksum = base;
   auto laterBudget = makeNodeUploadBudget(100);
   second.restore(*laterBudget);
   settleReplayedOwner(later, current, holder, history, replay, *laterBudget,
@@ -929,6 +940,21 @@ void snapshotLine() {
   for (uint64_t wrong: {0, 2}) {
     KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(wrong); }) != kj::none);
   }
+
+  // A later, selected snapshot cannot erase the earlier line.
+  replay.clear();
+  File latest{File::SNAPSHOT, 1, 3, head.term};
+  auto replaced = selected({cut.file, first.file, line, snapshot, latest, head}, replay);
+  KJ_REQUIRE(replaced.plan().snapshot == latest);
+  RetainedListing inputs;
+  inputs.streams.emplace(term, RetainedListing::Stream{1, 3});
+  inputs.streams.emplace(serving, RetainedListing::Stream{1, 3});
+  inputs.add(db, {{{key(FileKey{db, snapshot}), 0, "\"v1\"", 1}}, {}, "more"}, true);
+  inputs.add(db, {{{key(FileKey{db, latest}), 0, "\"v1\"", 1}}, {}, {}}, false);
+  auto earlier = inputs.streams.at(term).higherSnapshot;
+  KJ_REQUIRE(earlier == snapshot);
+  auto proof = SelectedOwnerCut::verify(replaced, head.term, holder, {db, term, true, 3, 1}, 3, earlier);
+  KJ_REQUIRE(proof.receipt().settled == 3);
 
   // The answered cut itself can leave the chain after renewal.
   replay.clear();

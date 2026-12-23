@@ -20,6 +20,7 @@ struct RetainedListing {
   struct Stream {
     uint64_t published, exposed;
     std::vector<std::pair<File, ListedObject>> files = {};
+    std::optional<File> higherSnapshot = {};
   };
   std::map<Term, Stream> streams;
   size_t count = 0;

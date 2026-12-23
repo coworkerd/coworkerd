@@ -226,18 +226,36 @@ std::vector<const ListedOwnerFile*> missingInputs(
 void RetainedListing::add(const Database& db, const ObjectListingPage& page, bool first) {
   if (first) {
     count = 0;
-    for (auto& [term, stream]: streams) stream.files.clear();
+    for (auto& [term, stream]: streams) {
+      stream.files.clear();
+      stream.higherSnapshot.reset();
+    }
   }
   auto prefix = databasePrefix(db);
   for (auto& item: page.objects) {
     KJ_REQUIRE(item.key.starts_with(prefix), "foreign database key");
     auto file = parseFileName(std::string_view(item.key).substr(prefix.size()));
     if (!file || file->kind == File::CUT) continue;
-    auto it = streams.find(file->term);
-    if (it == streams.end() || file->end <= it->second.published || file->end > it->second.exposed) continue;
+    // Even a snapshot that does not win replay draws a line. Store it
+    // once at the nearest lower pending term, then propagate downwards.
+    auto it = streams.lower_bound(file->term);
+    if (file->kind == File::SNAPSHOT && it != streams.begin()) {
+      auto& line = std::prev(it)->second.higherSnapshot;
+      if (!line || file->end < line->end) line = file;
+    }
+    if (it == streams.end() || it->first != file->term ||
+        file->end <= it->second.published || file->end > it->second.exposed) continue;
     KJ_REQUIRE(count < MAX_PLANNING_RECORDS, "too many retained owner inputs");
     it->second.files.emplace_back(*file, item);
     ++count;
+  }
+  if (page.nextToken.empty()) {
+    std::optional<File> lowest;
+    for (auto& [term, stream]: std::views::reverse(streams)) {
+      auto& line = stream.higherSnapshot;
+      if (lowest && (!line || lowest->end < line->end)) line = lowest;
+      lowest = line;
+    }
   }
 }
 
@@ -275,6 +293,14 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
       auto result = co_await listing->read({db, file}, item);
       KJ_REQUIRE(live() && result && result->header.first == file.start &&
           result->header.last == file.end, "wrong retained LTX header");
+      // For an overlap starting before the retained suffix, rely on
+      // the create-only old-term name, verified file checksum and equal
+      // end image. Inside the suffix we also know the predecessor.
+      if (file.start > saved.published) {
+        auto offset = file.start - saved.published - 1;
+        auto before = offset ? startup.images.at(offset - 1).checksum : startup.firstPreChecksum;
+        KJ_REQUIRE(result->header.preChecksum == before, "different earlier owner predecessor");
+      }
       originals.push_back({file, {result->header.pageSize, result->header.pageCount,
           result->trailer.postChecksum}});
     }
@@ -292,7 +318,8 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   if (verified < last) {
     auto prefix = saved;
     prefix.published = verified;
-    excluded = SelectedOwnerCut::verify(history, serving, holder, std::move(prefix), last);
+    excluded = SelectedOwnerCut::verify(history, serving, holder, std::move(prefix), last,
+        listing ? listing->streams.at(saved.term).higherSnapshot : std::nullopt);
   } else {
     KJ_REQUIRE(verified == saved.exposed && plan.through >= saved.exposed, "missing earlier owner coverage");
   }
