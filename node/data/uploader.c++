@@ -41,7 +41,7 @@ static bool snapshotDue(const UploadPolicy& policy, const UploadState& state) {
 
 static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state,
     bool opening = false, bool mergeFirst = false) {
-  if (state.mergeOrSnapshotActive) return UploadAction::NONE;
+  if (!state.compactionAllowed || state.mergeOrSnapshotActive) return UploadAction::NONE;
   const bool image = snapshotDue(policy, state);
   const bool preferImage = state.databaseBytes <= BYTE_PRIORITY || snapshotByCount(state);
   if (image && (!opening || (!mergeFirst && preferImage))) return UploadAction::SNAPSHOT;
@@ -1750,6 +1750,7 @@ struct Uploader::State {
     st.idleMs = now - std::min(now, written);
     st.dirty = committed > plan.through;
     st.mergeOrSnapshotActive = compacting;
+    if (!pinned) st.compactionAllowed = source.compactionAllowed();
     auto add = [](uint64_t& total, uint64_t value) { total += std::min(UINT64_MAX - total, value); };
     // A crossing input belongs to a later snapshot. Merge thresholds
     // still count the full file, including a partially replayed suffix.

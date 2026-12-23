@@ -7,6 +7,8 @@
 
 int main() {
   using namespace coworkerd;
+  setenv("COWORKERD_TEST_ALARM_RETRY_START_MS", "16", 1);
+  KJ_REQUIRE(!alarmRetryStartForTest(), "the release executable ignores the test alarm interval");
   setenv("COWORKERD_PLATFORM_FIXTURE", "/unused-platform-fixture", 1);
   setenv("COWORKERD_TEST_DATABASE_ALARM_FIXTURE", "/unused-database-alarm-fixture", 1);
   setenv("COWORKERD_TEST_DISPATCH_GENERATION", "alpha/test", 1);

@@ -91,7 +91,7 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fa
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^node-loop-mailbox-in-flight$'
 # The durable log on its thread, with the control loop's end of it.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -E '^node-loop-mailbox-in-flight$' -R \
-  '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|object-(news|boundary)|peer-(sessions(-end)?|inbox)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
+  '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|object-(news|boundary)|peer-(sessions(-end)?|inbox|connect-capabilities)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
 
 # Registered data sessions share the listener and log loop lifetimes above.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-sessions$'
@@ -102,4 +102,4 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(data-node-p
 
 # A stalled scratch write must leave another owner's flush free to complete.
 # Reopened owners consult the node's shared history of failed copies and oversized inputs.
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-owner-(publication|opening-(decoded|encoded|count|run|stream))$'
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-owner-(publication|mixed-version|opening-(decoded|encoded|count|run|stream))$'

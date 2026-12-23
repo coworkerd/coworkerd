@@ -429,6 +429,8 @@ struct Codec final: ltx::Codec {
 
 struct Store;
 struct Source final: UploadSource {
+  bool allowed = true;
+  bool compactionAllowed() const override { return allowed; }
   Source() { cleanup.recordOnly = false; }
   Store* backend = nullptr;
   Database assigned = db;
@@ -882,6 +884,27 @@ constexpr File merged{File::MERGED_LOG, 1, 2, term};
 constexpr File snapshot{File::SNAPSHOT, 1, 2, term};
 
 std::string name(File file) { return key(FileKey{db, file}); }
+
+void mixedVersionUploads(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  for (bool image: {false, true}) {
+    if (image) p.snapshotFloorBytes = 1;
+    Fixture f(p);
+    f.source.allowed = false;
+    for (auto file: {first, second}) {
+      f.source.history.add(term, 1, char(file.end), 1);
+      f.uploader.tick(1, file.end, 0, Uploader::Trigger::INTERVAL).wait(wait);
+      KJ_REQUIRE(f.store.objects.contains(name(file)));
+    }
+    f.uploader.tick(1, 2, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait);
+    KJ_REQUIRE(!f.source.mergeAttempts && !f.source.preparations && !f.store.begins);
+    // Explicit uploads do not pass through the periodic decision.
+    if (image) f.uploader.upload({db, snapshot}, {}).wait(wait);
+    else f.uploader.upload({db, merged}, {first, second}).wait(wait);
+    KJ_REQUIRE(f.store.objects.contains(name(image ? snapshot : merged)) && f.read().through == 2);
+  }
+}
 
 void boundedMerges(kj::WaitScope& wait) {
   auto p = policy;
@@ -4052,6 +4075,7 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  mixedVersionUploads(io.waitScope);
   boundedMerges(io.waitScope);
   steadyWrites(io.waitScope);
   pendingMerge(io.waitScope);

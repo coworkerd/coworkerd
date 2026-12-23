@@ -5,6 +5,7 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/serving-opens.h"
 #include "data/node-inbound.h"
 #include "data/data-state.h"
 #include "data/shard-state.h"
@@ -38,6 +39,8 @@
 #endif
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -517,9 +520,10 @@ struct DurableLogChannelTest {
       flush();
     };
 
-    const auto name = durableHostName("namespace", "retry", 3);
-    const auto key = "namespace/retry/0";
-    report("retry", wall + 1);
+    const std::string id(64, 'a');
+    const auto name = durableHostName("namespace", id, 3);
+    const auto key = "namespace/" + id + "/0";
+    report(id, wall + 1);
     flush();
     KJ_REQUIRE(attempts.empty());
     ++wall;
@@ -530,12 +534,21 @@ struct DurableLogChannelTest {
     now += 1000;
     flush();
     KJ_REQUIRE(attempts.size() == 2 && attempts.back().alarm.retryCount == 0);
-    for (uint32_t retry = 1; retry <= 6; ++retry) {
+    auto extended = [&] {
+      return schedule.json().find("\"extendedRetry\":1,") != std::string::npos;
+    };
+    auto fail = [&](uint32_t retry, const std::string& reason) {
       const auto count = attempts.size();
-      complete(AlarmOutcome::FAILED);
-      const auto due = schedule.alarms.at(key).notBeforeMs;
-      const double nominal = 2000u << (retry - 1);
+      KJ_REQUIRE(attempts.back().alarm.retryCount == retry - 1 && !attempts.back().alarm.clear);
+      attempts.back().result->fulfill(AlarmResult{AlarmOutcome::FAILED, 0, reason});
+      flush();
+      const auto& state = schedule.alarms.at(key);
+      KJ_REQUIRE(!state.clearing && state.retries == retry && state.atUnixMs == wall);
+      const auto due = state.notBeforeMs;
+      const double nominal = 2000u << (std::min(retry, 10u) - 1);
       KJ_REQUIRE(due - now >= nominal * 0.875 && due - now < nominal * 1.125);
+      KJ_REQUIRE(extended() == (retry > 6));
+      KJ_REQUIRE(schedule.json().contains("\"next\":[]") == (retry > 6));
       now = due - 1;
       flush();
       KJ_REQUIRE(attempts.size() == count);
@@ -543,6 +556,27 @@ struct DurableLogChannelTest {
       flush();
       KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.retryCount == retry &&
           !attempts.back().alarm.clear);
+    };
+    double previous = 0;
+    for (uint32_t retry = 1; retry <= 40; ++retry) {
+      const auto count = attempts.size();
+      const auto start = now;
+      if (retry == 8) report(id, wall);  // Reopening the same time preserves the series.
+      if (retry == 7) {
+        std::ostringstream out;
+        auto* before = std::cout.rdbuf(out.rdbuf());
+        KJ_DEFER(std::cout.rdbuf(before));
+        fail(retry, "handler threw");
+        const auto line = out.str();
+        KJ_REQUIRE(std::count(line.begin(), line.end(), '\n') == 1 &&
+            line.contains("\"event\":\"alarm-extended-retry\"") && line.contains("\"objectId\":\"" + id + "\"") &&
+            line.contains("\"tries\":7,") && line.contains("\"afterMs\":" + std::to_string(uint64_t(now - start))) &&
+            line.contains("\"reason\":\"handler threw\""), line.c_str());
+      } else {
+        fail(retry, "handler threw");
+      }
+      KJ_REQUIRE(now - start >= previous && schedule.alarmRetries == retry);
+      previous = now - start;
       if (retry == 1) {
         complete(AlarmOutcome::DEFERRED);
         KJ_REQUIRE(schedule.alarms.at(key).retries == 1 && attempts.size() == count + 1);
@@ -551,37 +585,66 @@ struct DurableLogChannelTest {
         KJ_REQUIRE(attempts.size() == count + 2 && attempts.back().alarm.retryCount == 1);
       }
     }
-    const auto count = attempts.size();
-    complete(AlarmOutcome::FAILED);
-    KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.clear && schedule.alarmRetries == 6);
-    // A failed clear request (its Worker does not load) stays clearing and is sent again after the last backoff step.
-    complete(AlarmOutcome::FAILED);
-    const auto clearDue = schedule.alarms.at(key).notBeforeMs;
-    KJ_REQUIRE(schedule.alarms.at(key).clearing && schedule.alarms.at(key).retries == 7 && schedule.alarmRetries == 6);
-    KJ_REQUIRE(clearDue - now >= 64000 * 0.875 && clearDue - now < 64000 * 1.125);
-    now = clearDue - 1;
-    flush();
-    KJ_REQUIRE(attempts.size() == count + 1, "a failed clear request is not sent again before its step");
-    now = clearDue;
-    flush();
-    KJ_REQUIRE(attempts.size() == count + 2 && attempts.back().alarm.clear);
-    const auto exhausted = attempts.back().alarm;
-    report("retry", ++wall);
-    flush();
-    KJ_REQUIRE(attempts.size() == count + 2 && !schedule.alarmFireIsCurrent(exhausted),
-        "a replacement schedule must wait for the old dispatch, whose token was invalidated");
-    complete(AlarmOutcome::CLEARED);
-    KJ_REQUIRE(attempts.size() == count + 3 && attempts.back().alarm.retryCount == 0 &&
-        !attempts.back().alarm.clear && schedule.alarmFireIsCurrent(attempts.back().alarm));
-
-    complete(AlarmOutcome::FAILED);
-    now = schedule.alarms.at(key).notBeforeMs;
-    flush();
-    KJ_REQUIRE(attempts.back().alarm.retryCount == 1);
     complete(AlarmOutcome::FIRED);
+    KJ_REQUIRE(!extended() && schedule.alarms.at(key).retries == 0);
     now = schedule.alarms.at(key).notBeforeMs;
     flush();
-    KJ_REQUIRE(attempts.back().alarm.retryCount == 0 && schedule.alarms.at(key).retries == 0);
+    fail(1, "handler threw again");
+
+    // A handler can report a new time before its old write fails.
+    // Each new time gets its own first retry, even after seven changes.
+    for (unsigned i = 0; i < 8; ++i) {
+      report(id, ++wall);
+      complete(AlarmOutcome::FAILED);
+      KJ_REQUIRE(attempts.back().alarm.atUnixMs == wall && !extended());
+      fail(1, "write not confirmed");
+    }
+
+    // Each run reaches the first cold facet. Its refusal escapes the
+    // handler once, so only the ninth run can reach the end.
+    report(id, ++wall);
+    complete(AlarmOutcome::FAILED);
+    std::array<bool, 8> ready{};
+    uint32_t runs = 0;
+    for (;;) {
+      ++runs;
+      auto cold = std::find(ready.begin(), ready.end(), false);
+      if (cold == ready.end()) break;
+      *cold = true;
+      fail(runs, "facet refused");
+    }
+    KJ_REQUIRE(runs == 9 && attempts.back().alarm.retryCount == 8);
+    report(id, 0);  // The handler's confirmed deletion arrives before its reply.
+    complete(AlarmOutcome::FIRED);
+    KJ_REQUIRE(!schedule.alarms.contains(key) && !extended());
+
+    // A request can cancel the waiting retry or replace a running one.
+    auto startExtended = [&] {
+      report(id, wall);
+      flush();
+      for (uint32_t i = 1; i <= 7; ++i) fail(i, "LOAD_FAILED");
+    };
+    startExtended();
+    complete(AlarmOutcome::FAILED);
+    const auto deletedDue = schedule.alarms.at(key).notBeforeMs;
+    const auto beforeDelete = attempts.size();
+    report(id, 0);
+    now = deletedDue;
+    flush();
+    KJ_REQUIRE(!extended() && !schedule.alarms.contains(key) && attempts.size() == beforeDelete);
+
+    startExtended();
+    const auto old = attempts.back().alarm;
+    const auto count = attempts.size();
+    report(id, wall + 50);
+    flush();
+    KJ_REQUIRE(!extended() && !schedule.alarmFireIsCurrent(old));
+    complete(AlarmOutcome::FAILED);
+    KJ_REQUIRE(attempts.size() == count && schedule.alarms.at(key).notBeforeMs == 0);
+    wall += 50;
+    flush();
+    KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.atUnixMs == wall &&
+        attempts.back().alarm.retryCount == 0 && !attempts.back().alarm.clear);
 
     complete(AlarmOutcome::NOT_DUE, wall + 50);
     KJ_REQUIRE(schedule.alarms.at(key).atUnixMs == wall + 50);
@@ -591,7 +654,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(attempts.back().alarm.atUnixMs == wall);
     complete(AlarmOutcome::NOT_DUE);
     KJ_REQUIRE(!schedule.alarms.contains(key) && !schedule.reportedAlarms.contains(name));
-    report("retry", wall);
+    report(id, wall);
     flush();
     const auto beforeStop = attempts.size();
     complete(AlarmOutcome::STOP);
@@ -601,9 +664,42 @@ struct DurableLogChannelTest {
     now += 1000;
     flush();
     KJ_REQUIRE(attempts.size() == beforeStop + 2 && attempts.back().alarm.clear);
+    // A failed load on a STOP clear retries the clear only.
+    complete(AlarmOutcome::FAILED);
+    const auto clearDue = schedule.alarms.at(key).notBeforeMs;
+    KJ_REQUIRE(schedule.alarms.at(key).clearing && !extended());
+    KJ_REQUIRE(clearDue - now >= 64000 * 0.875 && clearDue - now < 64000 * 1.125);
+    now = clearDue - 1;
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeStop + 2);
+    now = clearDue;
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeStop + 3 && attempts.back().alarm.clear);
+    const auto clearing = attempts.back().alarm;
+    report(id, ++wall);
+    flush();
+    KJ_REQUIRE(attempts.size() == beforeStop + 3 && !schedule.alarmFireIsCurrent(clearing));
+    complete(AlarmOutcome::CLEARED);
+    KJ_REQUIRE(attempts.size() == beforeStop + 4 && attempts.back().alarm.retryCount == 0 &&
+        !attempts.back().alarm.clear && schedule.alarmFireIsCurrent(attempts.back().alarm));
+
+    // Lose ownership in extended retry. The new owner's SQL time wins
+    // over the hint and the old owner's late failure.
+    for (uint32_t i = 1; i <= 7; ++i) fail(i, "handler threw");
+    const auto prior = attempts.back().alarm;
+    KJ_REQUIRE(schedule.shardGone("namespace", 0) == 1 && !extended());
+    schedule.adoptHint("namespace", id, 0, 8, "tenant", wall);
+    schedule.alarmReported({"namespace", id, "tenant", 3, 8, 0}, 0, wall + 50);
+    KJ_REQUIRE(!schedule.alarmFireIsCurrent(prior));
+    complete(AlarmOutcome::FAILED);
+    KJ_REQUIRE(!extended() && schedule.alarms.at(key).notBeforeMs == 0);
+    wall += 50;
+    flush();
+    KJ_REQUIRE(attempts.back().alarm.shardEpoch == 8 && attempts.back().alarm.atUnixMs == wall &&
+        attempts.back().alarm.retryCount == 0 && !attempts.back().alarm.clear);
     complete(AlarmOutcome::CLEARED);
     KJ_REQUIRE(!schedule.alarms.contains(key));
-    report("retry", wall);
+    report(id, wall);
     flush();
     const auto beforeParallel = attempts.size();
 
@@ -1103,6 +1199,10 @@ struct DurableLogChannelTest {
     }, reinterpret_cast<uintptr_t>(task));
     return result.get();
   }
+  static void cancelServingOpen(DurableLogPort& port, const std::string& space) {
+    port.dataControl->serving->deleted(space);
+  }
+
   static void coldChain(DurableLogPort& port, const data::Shard& shard) {
     // No grant or takeover has been attempted. The first listing can
     // refuse the shard before there is a proposal to observe.
@@ -2090,6 +2190,153 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(duplicate.resumeValidation(first.header, 512, 1, end) && !duplicate.apply(first, nullptr));
   }
 
+  static void compactionGate(kj::AsyncIoContext& io, const std::filesystem::path& directory) {
+    ObjectStoreConfig store;
+    store.backend = "directory"; store.directory = directory / "store"; store.endpoint = "unused";
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    auto advance = [&](uint32_t ms) {
+      clock.advanceTo(clock.now() + ms * kj::MILLISECONDS);
+      io.waitScope.poll();
+    };
+    std::vector<std::string> lines;
+    DurableLog log({"node", "instance", directory, {}}, store, io.provider->getNetwork(),
+        clock, *io.lowLevelProvider, {},
+        {.line = [&](std::string line) { lines.push_back(std::move(line)); }});
+    log.nodeEpoch = log.registeredEpoch = 7;
+    MemberTable table;
+    table.grantedTtlSeconds = 15;
+    table.listIntervalMs = 10000;
+    table.members["node"] = {"node", "", "7", 0, "active", 0, 0, 1, "instance", PEER_KEEPS_COVERED_FILES};
+    table.members["router"] = {"router", "", "1", 0, "active", 0, 0, 0};
+    log.membership = table;
+    KJ_REQUIRE(!log.compactionWait(1000).reason.empty());
+    log.membership.compactionListMs = 1000;
+    KJ_REQUIRE(log.compactionWait(1000).reason.empty() && !log.compactionWait(26000).reason.empty());
+    log.membership.members.erase("node");
+    KJ_REQUIRE(!log.compactionWait(1000).reason.empty());
+
+    // A brief gap at startup or a failed listing closes the gate and
+    // updates state immediately, without either a warning or a resume.
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.empty() &&
+        log.json("{}").contains("wait for a current member list"));
+    advance(59999);
+    KJ_REQUIRE(lines.empty() && !log.compactionAllowed());
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    advance(60000);
+    KJ_REQUIRE(log.compactionAllowed() && lines.empty());
+
+    table.compactionListMs = leaseClockMs() - 26000;
+    log.setMembers(table);
+    advance(59999);
+    KJ_REQUIRE(lines.empty() && !log.compactionAllowed());
+    advance(1);
+    KJ_REQUIRE(lines.size() == 1 && lines.back().contains("wait for a current member list"));
+    advance(599999);
+    KJ_REQUIRE(lines.size() == 1);
+    advance(1);
+    KJ_REQUIRE(lines.size() == 2);
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    KJ_REQUIRE(lines.size() == 3 && lines.back().contains("compaction-resumed"));
+    lines.clear();
+
+    table.compactionListMs = -1;
+    table.unreadableMembers = "bad-record";
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && log.json("{}").contains("unreadable records for bad-record"));
+    advance(60000);
+    KJ_REQUIRE(lines.size() == 1 && lines.back().contains("bad-record"));
+    table.unreadableMembers.clear();
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 2 && lines.back().contains("compaction-resumed"));
+    lines.clear();
+
+    // A known older owner interrupts the grace period, even if the
+    // table itself is stale. The original one-minute timer is cancelled.
+    table.compactionListMs = -1;
+    log.setMembers(table);
+    advance(30000);
+    table.members["old"] = {"old", "", "1", 0, "draining"};
+    table.members["older"] = {"older", "", "1", 0};
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 1);
+    KJ_REQUIRE(lines.front().contains("old, older") && lines.front().contains("65,536") &&
+        lines.front().contains("Small files keep growing") &&
+        log.json("{}").contains("\"compactionWait\":\"Merges and snapshots wait for old, older"));
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    advance(599999);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 1);
+    advance(1);
+    KJ_REQUIRE(lines.size() == 2);
+
+    // Refresh the last sighting. A clean restart leaves a one-listing
+    // gap, then the same old version returns with another epoch.
+    log.setMembers(table);
+    table.members.at("old").peerCapabilities = PEER_KEEPS_COVERED_FILES;
+    table.members.at("old").state = "active";
+    table.recoveryMembers["older"] = table.members.at("older");
+    table.members.erase("older");
+    advance(10000);
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 2 &&
+        log.json("{}").contains("wait until ") && log.json("{}").contains("an older owner left"));
+    advance(10000);
+    table.members["older"] = table.recoveryMembers.at("older");
+    table.members.at("older").epoch = "2";
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 2 && log.json("{}").contains("older (older version)"));
+
+    // It leaves for good. Neither the previous deadline nor a new local
+    // registration can open the gate early. The recovery address stays.
+    table.members.erase("older");
+    log.setMembers(table);
+    advance(580000);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 3 && lines.back().contains("an older owner left"));
+    log.setNodeEpoch(8).wait(io.waitScope);
+    KJ_REQUIRE(!log.compactionAllowed() && log.json("{}").contains("a current member list"));
+    table.members.at("node").epoch = "8";
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    advance(19999);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 3);
+    advance(1);
+    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 4 && lines.back().contains("compaction-resumed") &&
+        log.json("{}").contains("\"compactionWait\":\"\""));
+
+    // A permanent departure can also expire exactly at the reminder.
+    table.members["older"] = table.recoveryMembers.at("older");
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 5 && lines.back().contains("older"));
+    table.members.erase("older");
+    log.setMembers(table);
+    advance(599999);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 5);
+    advance(1);
+    KJ_REQUIRE(lines.size() == 6 && lines.back().contains("compaction-resumed") && log.compactionAllowed());
+
+    // A registration alone is insufficient, even after the hold expired.
+    log.setNodeEpoch(9).wait(io.waitScope);
+    KJ_REQUIRE(!log.compactionAllowed());
+    table.members.at("node").epoch = "9";
+    table.compactionListMs = -1;
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed());
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    KJ_REQUIRE(log.compactionAllowed() && lines.size() == 6);
+    table.members["older"] = table.recoveryMembers.at("older");
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 7 && lines.back().contains("older"));
+    log.stop().wait(io.waitScope);
+    lines.clear();
+    advance(600000);
+    KJ_REQUIRE(lines.empty());
+  }
+
   static void peerConnectCapabilities() {
     auto temp = (std::filesystem::temp_directory_path() / "peer-connect-capabilities-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2099,6 +2346,7 @@ struct DurableLogChannelTest {
     std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
     auto io = kj::setupAsyncIo();
     auto& timer = io.provider->getTimer();
+    compactionGate(io, temp);
     PeerAuth owner({path.string(), 30000}, "owner", timer);
     PeerAuth holder({path.string(), 30000}, "holder", timer);
     kj::HttpHeaderTable::Builder builder;
@@ -2143,9 +2391,9 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(owner.verifyConnectCapabilities(response, {}, Direction::RESPONSE) == 0);
 
     MemberRecord record{"owner", "owner:8934", "active", "owner-instance", 7};
-    record.peerCapabilities = both | future;
+    record.peerCapabilities = both | PEER_KEEPS_COVERED_FILES | future;
     const auto advertised = parseMemberRecord(memberRecordJson(record));
-    KJ_REQUIRE(advertised.has_value() && advertised->peerCapabilities == both);
+    KJ_REQUIRE(advertised.has_value() && advertised->peerCapabilities == (both | PEER_KEEPS_COVERED_FILES));
     const auto oldMember = parseMemberRecord(R"({"nodeId":"holder","epoch":9,"instance":"legacy"})");
     KJ_REQUIRE(oldMember.has_value() && oldMember->peerCapabilities == 0);
     const auto invalid = parseMemberRecord(
@@ -2161,6 +2409,9 @@ namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
+}
+void cancelServingOpen(DurableLogPort& port, const std::string& space) {
+  DurableLogChannelTest::cancelServingOpen(port, space);
 }
 void coldChain(DurableLogPort& port, const Shard& shard) { DurableLogChannelTest::coldChain(port, shard); }
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
