@@ -53,7 +53,7 @@ def run_in_process(module, arguments):
 
 MOVE_HEADER = script_setting('MOVE_HEADER')
 MOVE_CHECK = script_setting('MOVE_CHECK')
-ASK = 'ask before you touch anything'
+ASK = 'ask in the issues of the project (github.com/coworkerd/coworkerd/issues) before you touch anything'
 NEW_LISTINGS = 'take two new complete listings of this bucket and run again'
 NOT_SEEN = 'the listing does not show what this node itself saw in the bucket'
 
@@ -90,11 +90,14 @@ def stem_of(term, database=0, object_id=OBJECT, namespace=NAMESPACE):
 
 
 def record_bytes(term, number, database=0, object_id=OBJECT, namespace=NAMESPACE, shard=None):
-    """The beginning of a record as the node writes it, then some filler."""
+    """A record with the header that the node writes: the names and numbers of the stream, some
+    fields that the script does not read, the length of the frames; then frames and a digest."""
     if shard is None:
         shard = int(object_id[:16], 16) % 1024
+    frames = b'made-up frames'
     numbers = struct.pack('<IIQQ', database, shard, term, number)
-    return b'COWOWN01' + namespace.encode() + object_id.encode() + numbers + b'\0' * 45 + b'frames'
+    header = b'COWOWN01' + namespace.encode() + object_id.encode() + numbers + b'\0' * 37
+    return header + struct.pack('<Q', len(frames)) + frames + b'\0' * 32
 
 
 class Result:
@@ -169,9 +172,8 @@ class Node:
         return Result(subprocess.run(command, capture_output=True, text=True))
 
     def check_move(self, target, *more):
-        """The check of a finished move: the data directory and --moved, no listing."""
-        command = [sys.executable, '-I', SCRIPT, self.data, '--moved', target, *more]
-        return Result(subprocess.run(command, capture_output=True, text=True))
+        """The check of a finished move, with the two listings as they are now."""
+        return self.run('--moved', target, *more)
 
     def move(self, target, *names):
         """What an operator does by hand: move some files of owner-records to the target."""
@@ -401,7 +403,7 @@ class RefusalsOfTheRule(Case):
     def test_a_still_later_cut_that_begins_before_the_last_commit_handed_out(self):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), cut(3, 4, 1), log(0, 1, 2, 1), log(0, 3, 6, 4))
-        self.node.terms(2, 3, 4)
+        self.node.terms(1, 2, 3, 4)
         self.assert_refused(self.node.run(), may_be_missing(3, 4, 4, 3))
 
     def test_a_late_cut_outside_the_selected_chain_is_refused_although_the_commits_are_there(self):
@@ -501,7 +503,7 @@ class RefusalsOfTheRule(Case):
     def test_a_covering_file_of_a_branch_that_was_given_up_does_not_count(self):
         self.node.stream(4, (1, 6, 0, 0, 0), (1, 2, 3, 4, 5, 6))
         self.node.bucket(cut(1, 1, 0), cut(5, 4, 2), cut(7, 5, 4), log(0, 1, 4, 2), log(0, 5, 8, 2))
-        self.node.terms(4, 5)
+        self.node.terms(2, 4, 5)
         self.assert_refused(self.node.run(), 'cover 1 to 4 only')
 
     def test_a_file_that_reaches_past_the_snapshot_of_a_higher_term_does_not_count(self):
@@ -516,15 +518,16 @@ class RefusalsOfTheRule(Case):
 
     def test_the_term_is_the_newest_of_its_shard(self):
         self.measured_stream()
-        self.node.bucket(cut(5, 3, 1), log(1, 1, 4, 3))
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 4, 2))
         self.node.terms(1, '00000001.end', 2, '00000002.end')
-        self.assert_refused(self.node.run(), 'term 2 is the newest term of shard %d' % SHARD)
+        self.assert_refused(self.node.run(), 'term 2 is the newest term of shard %d: no other node has taken the '
+                            'shard since; this node can still serve it, nothing to do' % SHARD)
 
     def test_the_node_holds_the_holder_file_of_that_term(self):
         self.measured_case()
         self.node.holder(2)
         self.assert_refused(self.node.run(), 'this node is recorded as the holder of that term (%s): it served '
-                            'the term alone and needs these files when it returns; leave the files'
+                            'the term alone and needs this journal when it takes the shard again; leave the files'
                             % ('do-%s-shards-%d-terms-00000002.holder' % (NAMESPACE, SHARD)))
 
     def test_another_kind_of_file_of_the_same_stream(self):
@@ -589,8 +592,18 @@ class ShardAndTermRecords(Case):
         self.assertEqual((result.status, result.err), (1, ''))
         self.assertIn('1 COVERED, 1 DO NOT TOUCH', result.out)
         self.assertIn('namespace %s object %s database 0 term 2' % (gone, OBJECT), result.out)
-        self.assertIn('the term record of term 2 of shard %d is not in the listing: %s' % (SHARD, NEW_LISTINGS),
-                      result.out)
+        self.assertIn('oldest later cut none | the listings have no key of the namespace of this stream: the '
+                      'namespace was deleted, or this is not its bucket; %s\n' % ASK, result.out)
+
+    def test_a_reason_about_the_listing_itself_is_the_only_one_that_is_printed(self):
+        # Without the term record of term 4 the line could also say "begins at 6, not at 5" and
+        # "cover 1 to 3 only: leave the files": advice that fits no listing that lacks lines.
+        self.measured_stream()
+        self.node.bucket(cut(1, 1, 0), cut(6, 4, 1), log(1, 1, 3, 4))
+        self.node.terms(1, 2, 3)
+        result = self.node.run()
+        self.assert_refused(result, 'oldest later cut at 6 in term 4 | the listing has files of term 4 of this '
+                            'database but not the term record of that term: %s\n' % NEW_LISTINGS)
 
     def test_a_listing_that_ends_before_the_term_record_of_the_later_cut(self):
         # The cut at 5 and the merged file are of term 4; the listing ends after terms/00000003.
@@ -611,7 +624,8 @@ class ShardAndTermRecords(Case):
         self.measured_stream()
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3))
         self.node.terms(2, '00000003.end')
-        self.assert_refused(self.node.run(), 'term 2 is the newest term')
+        self.assert_refused(self.node.run(), 'the listing has files of term 3 of this database but not the term '
+                            'record of that term')
 
     def test_an_unknown_shard_count_shows_as_a_shard_number_past_1023(self):
         self.measured_case()
@@ -629,6 +643,14 @@ class ShardAndTermRecords(Case):
         self.node.write(stem_of(2) + '-4.commit', b'x')
         self.measured_bucket()
         self.assert_refused(self.node.run(), 'record 4 does not name this database')
+
+    def test_a_record_that_is_shorter_than_its_header_says(self):
+        self.measured_stream(records=(1, 2, 3))
+        whole = record_bytes(2, 4)
+        self.node.write(stem_of(2) + '-4.commit', whole[:-10])
+        self.measured_bucket()
+        self.assert_refused(self.node.run(), 'record 4 is %d bytes long, its header says %d: the file is not whole'
+                            % (len(whole) - 10, len(whole)))
 
     def test_a_record_of_another_position_under_this_name(self):
         self.measured_stream(records=(1, 2, 3))
@@ -787,7 +809,8 @@ class NamesAndCommands(Case):
                     for name in self.expected_names()]
         self.assertEqual(commands, expected)
         self.assertTrue(lines[-1].startswith(MOVE_CHECK), lines[-1])
-        self.assertEqual(shlex.split(lines[-1][len(MOVE_CHECK):]), ['python3', SCRIPT, spaced, '--moved', target])
+        self.assertEqual(shlex.split(lines[-1][len(MOVE_CHECK):]),
+                         ['python3', SCRIPT, spaced, *self.node.listing_paths(), '--moved', target])
 
     def test_the_list_of_commands_begins_with_a_line_that_says_to_keep_it(self):
         self.measured_case()
@@ -802,8 +825,10 @@ class NamesAndCommands(Case):
         target = os.path.join(self.node.directory, 'aside')
         os.mkdir(target)
         last = self.node.run('--mv', target).out.splitlines()[-1]
-        self.assertEqual(last, '# Before you start the node, run: python3 %s %s --moved %s'
-                         % (shlex.quote(SCRIPT), shlex.quote(self.node.data), shlex.quote(target)))
+        first, second = self.node.listing_paths()
+        self.assertEqual(last, '# Before you start the node, run: python3 %s %s %s %s --moved %s' % (
+            shlex.quote(SCRIPT), shlex.quote(self.node.data), shlex.quote(first), shlex.quote(second),
+            shlex.quote(target)))
 
     def test_nothing_to_move_prints_no_list_at_all(self):
         self.measured_stream()
@@ -828,8 +853,10 @@ class NamesAndCommands(Case):
         check = shlex.split(script.splitlines()[-1][len(MOVE_CHECK):])
         checked = subprocess.run([sys.executable, '-I'] + check[1:], capture_output=True, text=True)
         self.assertEqual((checked.returncode, checked.stderr), (0, ''))
-        self.assertEqual(checked.stdout, 'moved completely: %s (5 files)\n1 streams moved completely, '
-                         '0 MOVED IN PART, 0 other entries in %s\n' % (stem_of(2), target))
+        self.assertEqual(checked.stdout, 'moved completely and covered: %s (5 files)\n'
+                         '1 streams moved completely and covered, 0 MOVED IN PART, 0 MOVED BUT NOT COVERED, '
+                         '2 streams whole in owner-records, 0 BROKEN there, 0 other entries in %s\n'
+                         'the move is complete and right\n' % (stem_of(2), target))
 
     def test_a_list_run_only_in_part_leaves_a_stream_that_is_refused_by_name(self):
         self.measured_case()
@@ -936,7 +963,8 @@ class NamesAndCommands(Case):
             self.assertEqual(os.path.realpath(os.path.dirname(target)), os.path.join(here, 'aside'))
             self.assertTrue(os.path.isabs(source) and os.path.isabs(target), line)
         check = shlex.split(lines[-1][len(MOVE_CHECK):])
-        self.assertTrue(all(os.path.isabs(word) for word in (check[1], check[2], check[4])), check)
+        self.assertEqual(check[5], '--moved')
+        self.assertTrue(all(os.path.isabs(word) for word in check[1:5] + check[6:]), check)
 
     def refused_because_not_empty(self, entry, is_directory=False):
         """mv -n would skip or misplace a file and go on: the stream would be split."""
@@ -957,12 +985,20 @@ class NamesAndCommands(Case):
     def test_a_target_with_a_directory_that_has_the_name_of_a_file_to_move_is_refused(self):
         self.refused_because_not_empty(stem_of(2) + '-2.commit', is_directory=True)
 
-    def test_a_target_with_a_hidden_file_is_refused(self):
-        self.refused_because_not_empty('.keep')
+    def test_a_target_with_a_hidden_file_is_refused_and_the_file_is_named(self):
+        target = os.path.join(self.node.directory, 'made in the Finder')
+        os.mkdir(target)
+        open(os.path.join(target, '.DS_Store'), 'w').close()
+        self.refused_target(target, 'the target directory must be empty: make a new one for this move (%s holds '
+                            '.DS_Store)' % target)
 
 
 class CheckOfAFinishedMove(Case):
-    """--moved DIR compares DIR with owner-records and needs neither the list nor the bucket."""
+    """--moved DIR says "the move is complete and right" only if everything in DIR is a covered
+    stream, whole, and everything left in owner-records is whole."""
+
+    OTHER = 'c' * 64
+    OTHER_SHARD = int(OTHER[:16], 16) % 1024
 
     def setUp(self):
         super().setUp()
@@ -972,42 +1008,89 @@ class CheckOfAFinishedMove(Case):
         self.journal = self.stem + '.recovery'
         self.commits = ['%s-%d.commit' % (self.stem, number) for number in (1, 2, 3, 4)]
 
-    def assert_in_part(self, result, *texts):
+    def names_of(self, term, numbers, **where):
+        stem = stem_of(term, **where)
+        return [stem + '.recovery'] + ['%s-%d.commit' % (stem, number) for number in numbers]
+
+    def other_covered_stream(self):
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), object_id=self.OTHER)
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(1, 1, 4, 3), object_id=self.OTHER)
+        self.node.terms(1, 2, 3, shard=self.OTHER_SHARD)
+        return self.names_of(2, (1, 2, 3, 4), object_id=self.OTHER)
+
+    def summary(self, complete=0, in_part=0, not_covered=0, whole=0, broken=0, foreign=0):
+        return ('%d streams moved completely and covered, %d MOVED IN PART, %d MOVED BUT NOT COVERED, %d streams '
+                'whole in owner-records, %d BROKEN there, %d other entries in %s\n'
+                % (complete, in_part, not_covered, whole, broken, foreign, self.target))
+
+    def assert_right(self, result, **counts):
+        self.assertEqual((result.status, result.err), (0, ''), result.out)
+        self.assertTrue(result.out.endswith(self.summary(**counts) + 'the move is complete and right\n'), result.out)
+
+    def assert_wrong(self, result, *texts, **counts):
         self.assertEqual((result.status, result.err), (1, ''), result.out)
-        self.assertIn('MOVED IN PART: %s: ' % self.stem, result.out)
         for text in texts:
             self.assertIn(text, result.out)
-        self.assertTrue(result.out.endswith('0 streams moved completely, 1 MOVED IN PART, 0 other entries in %s: '
-                                            'do not start the node before this is put right\n' % self.target))
+        self.assertTrue(result.out.endswith(self.summary(**counts) + 'do not start the node before this is put '
+                                            'right\n'), result.out)
+        self.assertNotIn('the move is complete and right', result.out)
 
-    def test_a_complete_move(self):
-        self.measured_stream()
+    def assert_in_part(self, result, *texts):
+        self.assert_wrong(result, 'MOVED IN PART: %s: ' % self.stem, *texts, in_part=1)
+
+    # ---- right
+
+    def test_a_complete_move_of_a_covered_stream(self):
+        self.measured_case()
         self.node.move(self.target, self.journal, *self.commits)
         result = self.node.check_move(self.target)
-        self.assertEqual((result.status, result.err), (0, ''))
-        self.assertEqual(result.out, 'moved completely: %s (5 files)\n1 streams moved completely, 0 MOVED IN PART, '
-                         '0 other entries in %s\n' % (self.stem, self.target))
+        self.assert_right(result, complete=1)
+        self.assertTrue(result.out.startswith('moved completely and covered: %s (5 files)\n' % self.stem))
+
+    def test_a_right_move_of_two_covered_streams(self):
+        self.measured_case()
+        other = self.other_covered_stream()
+        self.node.move(self.target, self.journal, *self.commits, *other)
+        self.assert_right(self.node.check_move(self.target), complete=2)
+
+    def test_a_covered_stream_moved_and_a_refused_stream_left_whole(self):
+        self.measured_case()
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4), object_id=self.OTHER)
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 2, 1), object_id=self.OTHER)
+        self.node.terms(1, 2, 3, shard=self.OTHER_SHARD)
+        self.assertIn('1 COVERED, 1 DO NOT TOUCH', self.node.run().out)
+        self.node.move(self.target, self.journal, *self.commits)
+        self.assert_right(self.node.check_move(self.target), complete=1, whole=1)
+
+    def test_streams_with_nothing_open_and_settled_ones_that_stayed_are_whole(self):
+        self.measured_case()
+        self.node.stream(1, (1, 0, 0, 0, 0), ())
+        self.node.stream(2, (1, 9, 9, 9, 2), (), object_id=self.OTHER)
+        self.node.move(self.target, self.journal, *self.commits)
+        self.assert_right(self.node.check_move(self.target), complete=1, whole=2)
+
+    # ---- moved in part
 
     def test_only_the_recovery_file_was_moved(self):
-        self.measured_stream()
+        self.measured_case()
         self.node.move(self.target, self.journal)
         self.assert_in_part(self.node.check_move(self.target),
                             'still in owner-records: %s and 1 more; ' % ', '.join(self.commits[:3]),
                             'in %s: %s; move the rest or put these back' % (self.target, self.journal))
 
     def test_only_the_records_were_moved(self):
-        self.measured_stream()
+        self.measured_case()
         self.node.move(self.target, *self.commits)
         self.assert_in_part(self.node.check_move(self.target), 'still in owner-records: %s; ' % self.journal,
                             'in %s: %s and 1 more; move the rest' % (self.target, ', '.join(self.commits[:3])))
 
     def test_a_middle_record_was_left(self):
-        self.measured_stream()
+        self.measured_case()
         self.node.move(self.target, self.journal, self.commits[0], self.commits[2], self.commits[3])
         self.assert_in_part(self.node.check_move(self.target), 'still in owner-records: %s; ' % self.commits[1])
 
     def test_the_one_record_above_published_was_moved_and_the_recovery_file_left(self):
-        # A rerun with the listing cannot see this: the stream then looks like one with nothing
+        # A rerun of the main mode cannot see this: the stream then looks like one with nothing
         # open, and the node starts with it. The check sees it, because the stem has a file here.
         self.node.stream(2, (1, 4, 4, 0, 0), (5,))
         self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(0, 1, 4, 2))
@@ -1018,78 +1101,207 @@ class CheckOfAFinishedMove(Case):
                             'in %s: %s-5.commit; move the rest or put these back' % (self.target, self.stem))
 
     def test_a_record_that_is_in_neither_directory(self):
-        self.measured_stream()
+        self.measured_case()
         self.node.move(self.target, self.journal, *self.commits)
         os.remove(os.path.join(self.target, self.commits[2]))
         self.assert_in_part(self.node.check_move(self.target), 'record 3 is in neither directory; ', ASK)
 
     def test_a_recovery_file_that_is_in_neither_directory(self):
-        self.measured_stream()
+        self.measured_case()
         self.node.move(self.target, *self.commits)
         os.remove(os.path.join(self.node.records, self.journal))
         self.assert_in_part(self.node.check_move(self.target), 'its .recovery file is in neither directory; ', ASK)
 
     def test_one_stream_complete_and_another_in_part(self):
-        self.measured_stream()
-        self.node.stream(5, (1, 2, 0, 0, 0), (1, 2))
-        self.node.move(self.target, self.journal, *self.commits)
-        self.node.move(self.target, stem_of(5) + '.recovery')
+        self.measured_case()
+        other = self.other_covered_stream()
+        self.node.move(self.target, self.journal, *self.commits, other[0])
         result = self.node.check_move(self.target)
-        self.assertEqual(result.status, 1)
-        self.assertIn('moved completely: %s (5 files)\n' % self.stem, result.out)
-        self.assertIn('MOVED IN PART: %s: still in owner-records: ' % stem_of(5), result.out)
-        self.assertIn('\n1 streams moved completely, 1 MOVED IN PART, 0 other entries in', result.out)
+        self.assert_wrong(result, 'moved completely and covered: %s (5 files)\n' % self.stem,
+                          'MOVED IN PART: %s: still in owner-records: ' % stem_of(2, object_id=self.OTHER),
+                          complete=1, in_part=1)
+
+    # ---- moved but not covered
+
+    def test_half_of_another_stream_left_behind_is_broken_in_owner_records(self):
+        # Stream X is completely in the target. Of stream Y the .recovery file went to a mistyped
+        # directory and its four records stayed: the node stops at its start.
+        self.measured_case()
+        other = self.other_covered_stream()
+        self.node.move(self.target, self.journal, *self.commits)
+        mistyped = os.path.join(self.node.directory, 'moved asdie')
+        os.mkdir(mistyped)
+        self.node.move(mistyped, other[0])
+        self.assert_wrong(self.node.check_move(self.target),
+                          'BROKEN IN owner-records: the node will not start: %s: its .recovery file is missing (a '
+                          'node says at its start: owner record without its recovery journal)'
+                          % stem_of(2, object_id=self.OTHER), complete=1, broken=1)
+
+    def test_streams_that_were_on_no_list_must_be_put_back(self):
+        # Everything that looks like a stream was moved: the covered one, a settled one, one
+        # with nothing open and one that the main mode marks DO NOT TOUCH.
+        settled, quiet, refused = 'c' * 64, 'd' * 64, 'e' * 64
+        self.measured_case()
+        self.node.stream(4, (1, 7, 7, 7, 2), (), object_id=settled)
+        self.node.stream(4, (1, 9, 9, 0, 0), (), object_id=quiet)
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 9, 4), object_id=quiet)
+        self.node.terms(4, shard=int(quiet[:16], 16) % 1024)
+        self.node.stream(4, (1, 6, 2, 0, 0), (3, 4, 5, 6), object_id=refused)
+        self.node.bucket(cut(1, 1, 0), log(0, 1, 2, 4), object_id=refused)
+        self.node.terms(4, 5, shard=int(refused[:16], 16) % 1024)
+        self.assertIn('1 streams with nothing open, 1 settled, 1 COVERED, 1 DO NOT TOUCH', self.node.run().out)
+        self.node.move(self.target, *os.listdir(self.node.records))
+        back = '; put these files back: '
+        self.assert_wrong(
+            self.node.check_move(self.target),
+            'moved completely and covered: %s (5 files)\n' % self.stem,
+            'MOVED BUT NOT COVERED: %s: it is settled: its .recovery file is a decision of the node and must stay%s'
+            % (stem_of(4, object_id=settled), back),
+            'MOVED BUT NOT COVERED: %s: nothing of it was open: no list names such a stream%s'
+            % (stem_of(4, object_id=quiet), back),
+            'MOVED BUT NOT COVERED: %s: the bucket has no cut of a later term' % stem_of(4, object_id=refused),
+            complete=1, not_covered=3)
+
+    def test_a_stream_of_a_term_that_the_node_served_alone_must_be_put_back(self):
+        # The stream is in the target, its .holder file stayed: the return from that term
+        # needs the journal.
+        self.measured_case()
+        self.node.holder(2)
+        self.node.move(self.target, self.journal, *self.commits)
+        self.assert_wrong(self.node.check_move(self.target),
+                          'MOVED BUT NOT COVERED: %s: this node is recorded as the holder of that term' % self.stem,
+                          'needs this journal when it takes the shard again; leave the files; put these files '
+                          'back: %s and 2 more' % ', '.join(self.commits[:3]), not_covered=1)
+
+    def test_records_in_the_target_that_are_empty_files(self):
+        self.measured_case()
+        self.node.move(self.target, self.journal, *self.commits)
+        for name in self.commits:
+            open(os.path.join(self.target, name), 'w').close()
+        self.assert_wrong(self.node.check_move(self.target), 'MOVED BUT NOT COVERED: %s: record 1 does not name '
+                          'this database' % self.stem, not_covered=1)
+
+    def test_a_record_in_the_target_that_is_cut_short(self):
+        self.measured_case()
+        self.node.move(self.target, self.journal, *self.commits)
+        path = os.path.join(self.target, self.commits[1])
+        whole = open(path, 'rb').read()
+        with open(path, 'wb') as file:
+            file.write(whole[:210])
+        self.assert_wrong(self.node.check_move(self.target), 'record 2 is 210 bytes long, its header says %d: the '
+                          'file is not whole' % len(whole), not_covered=1)
+
+    # ---- what stayed must let the node start
+
+    def test_a_stream_that_stayed_with_a_hole_in_its_records(self):
+        self.measured_case()
+        other = self.other_covered_stream()
+        self.node.move(self.target, self.journal, *self.commits)
+        os.remove(os.path.join(self.node.records, other[2]))
+        self.assert_wrong(self.node.check_move(self.target),
+                          'BROKEN IN owner-records: the node will not start: %s: record 2 is missing (a node says '
+                          'at its start: gap in local owner history)' % stem_of(2, object_id=self.OTHER),
+                          complete=1, broken=1)
+
+    def test_a_stream_that_stayed_with_two_records_above_the_last_commit_handed_out(self):
+        self.measured_case()
+        self.node.stream(2, (1, 4, 0, 0, 0), (1, 2, 3, 4, 5, 6), object_id=self.OTHER)
+        self.node.bucket(cut(1, 1, 0), object_id=self.OTHER)
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        self.node.move(self.target, self.journal, *self.commits)
+        self.assert_wrong(self.node.check_move(self.target), 'BROKEN IN owner-records: the node will not start: %s: '
+                          'there are records up to 6' % stem_of(2, object_id=self.OTHER), complete=1, broken=1)
+
+    # ---- nothing else in the target
 
     def test_a_file_in_the_target_that_is_not_a_file_of_a_stream(self):
-        self.measured_stream()
+        self.measured_case()
         self.node.move(self.target, self.journal, *self.commits)
         open(os.path.join(self.target, 'notes.txt'), 'w').close()
-        result = self.node.check_move(self.target)
-        self.assertEqual((result.status, result.err), (1, ''))
-        self.assertIn('NOT A FILE OF A STREAM: notes.txt in %s: %s\n' % (self.target, ASK), result.out)
-        self.assertIn('1 streams moved completely, 0 MOVED IN PART, 1 other entries in', result.out)
+        self.assert_wrong(self.node.check_move(self.target),
+                          'NOT A FILE OF A STREAM: notes.txt in %s: %s\n' % (self.target, ASK), complete=1, foreign=1)
+
+    def test_a_holder_file_in_the_target(self):
+        self.measured_case()
+        self.node.terms(4)
+        self.node.holder(4)
+        self.node.move(self.target, self.journal, *self.commits, 'do-%s-shards-%d-terms-00000004.holder'
+                       % (NAMESPACE, SHARD))
+        self.assert_wrong(self.node.check_move(self.target), 'NOT A FILE OF A STREAM: do-%s-shards-%d-terms-'
+                          '00000004.holder' % (NAMESPACE, SHARD), complete=1, foreign=1)
 
     def test_a_directory_in_the_target_with_the_name_of_a_record(self):
-        self.measured_stream()
+        self.measured_case()
         self.node.move(self.target, self.journal, self.commits[0], self.commits[1], self.commits[2])
         os.remove(os.path.join(self.node.records, self.commits[3]))
         os.mkdir(os.path.join(self.target, self.commits[3]))
         result = self.node.check_move(self.target)
         self.assertEqual(result.status, 1)
         self.assertIn('NOT A FILE OF A STREAM: %s in' % self.commits[3], result.out)
+        self.assertNotIn('the move is complete and right', result.out)
+
+    # ---- not usable
 
     def test_an_empty_target_is_not_usable(self):
-        self.measured_stream()
-        result = self.node.check_move(self.target)
-        self.assert_unusable(result, 'is empty: nothing was moved to it')
+        self.measured_case()
+        self.assert_unusable(self.node.check_move(self.target), 'is empty: nothing was moved to it')
+
+    def test_after_everything_was_put_back_the_target_is_empty_and_the_check_says_so(self):
+        self.measured_case()
+        self.node.move(self.target, self.journal, *self.commits)
+        self.assert_right(self.node.check_move(self.target), complete=1)
+        for name in os.listdir(self.target):
+            os.rename(os.path.join(self.target, name), os.path.join(self.node.records, name))
+        self.assert_unusable(self.node.check_move(self.target), 'is empty: nothing was moved to it')
+        self.assert_covered(self.node.run())
 
     def test_a_target_that_does_not_exist_is_not_usable(self):
-        self.measured_stream()
+        self.measured_case()
         self.assert_unusable(self.node.check_move(self.target + ' not'), 'is not an existing directory')
 
     def test_a_target_inside_the_data_directory_is_not_usable(self):
-        self.measured_stream()
+        self.measured_case()
         self.assert_unusable(self.node.check_move(self.node.records), 'is inside the data directory')
 
     def test_a_target_that_is_the_real_owner_records_behind_a_link_is_not_usable(self):
-        self.measured_stream()
+        self.measured_case()
         real = os.path.join(self.node.directory, 'elsewhere')
         os.rename(self.node.records, real)
         os.symlink(real, self.node.records)
         self.assert_unusable(self.node.check_move(real), 'is inside the data directory')
 
     def test_a_data_directory_without_owner_records_is_not_usable(self):
+        self.measured_bucket()
         open(os.path.join(self.target, 'x'), 'w').close()
         os.rmdir(self.node.records)
         self.assert_unusable(self.node.check_move(self.target), 'no directory')
 
-    def test_the_check_takes_no_listing_and_no_other_option(self):
-        self.measured_stream()
+    def test_the_check_needs_the_two_listings_and_takes_no_other_option(self):
+        self.measured_case()
         self.node.move(self.target, self.journal, *self.commits)
-        for more in (['listing-1.txt'], ['--files'], ['--mv', self.target]):
+        self.assert_right(self.node.check_move(self.target), complete=1)
+        without = subprocess.run([sys.executable, '-I', SCRIPT, self.node.data, '--moved', self.target],
+                                 capture_output=True, text=True)
+        self.assertEqual((without.returncode, without.stdout), (2, ''))
+        self.assertIn('two listings are needed', without.stderr)
+        for more in (['--files'], ['--mv', self.target]):
             result = self.node.check_move(self.target, *more)
             self.assertEqual((result.status, result.out), (2, ''), more)
-            self.assertIn('--moved takes the data directory and nothing else', result.err)
+            self.assertIn('--moved goes with the data directory and the two listings', result.err)
+
+    def test_listings_that_do_not_show_what_the_node_saw_give_no_result(self):
+        self.measured_case()
+        self.node.stream(2, (1, 9, 9, 0, 0), (), object_id=self.OTHER)
+        self.node.terms(2, shard=self.OTHER_SHARD)
+        self.node.move(self.target, self.journal, *self.commits)
+        self.assert_unusable(self.node.check_move(self.target), NOT_SEEN)
+
+    def test_a_stream_in_the_target_is_a_witness_of_the_listings_too(self):
+        self.measured_case()
+        self.node.move(self.target, self.journal, *self.commits)
+        self.node.keys = [key for key in self.node.keys if '/terms/00000002' not in key]
+        self.assert_unusable(self.node.check_move(self.target), 'the term record of term 2 of shard %d is not listed'
+                             % SHARD)
 
 
 class UnusableCalls(Case):
@@ -1117,6 +1329,10 @@ class UnusableCalls(Case):
         self.assertIn('Do not use it when files of the bucket were removed by hand or by a lifecycle rule.', text)
         self.assertIn('Rely on the check with --moved.', text)
         self.assertIn('names most streams that were moved in part, not all', text)
+        self.assertIn('It says "the move is complete and right" only if all of this holds', text)
+        self.assertIn('A copy of the first listing is no second listing', text)
+        self.assertIn('sudo python3 stale-owner-records.py /var/lib/coworkerd listing-1.txt listing-2.txt --moved DIR',
+                      text)
 
     def test_the_help_says_what_the_script_checks_of_a_listing_and_what_it_cannot_see(self):
         process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
@@ -1173,6 +1389,17 @@ class UnusableCalls(Case):
     def test_the_same_file_given_twice_is_not_two_listings(self):
         first = self.node.listing_paths()[0]
         self.assert_unusable(self.call_with_listings(first, first), 'the two listings are one and the same file')
+
+    def test_a_second_name_of_the_same_file_is_not_a_second_listing(self):
+        self.measured_case()
+        self.node.run()
+        first = self.node.listing_paths()[0]
+        for number, make in enumerate((os.link, os.symlink)):
+            other = os.path.join(self.node.directory, 'other-name-%d.txt' % number)
+            make(first, other)
+            command = [sys.executable, '-I', SCRIPT, self.node.data, first, other]
+            result = Result(subprocess.run(command, capture_output=True, text=True))
+            self.assert_unusable(result, 'the two listings are one and the same file')
 
 
 class WhatTheNodeItselfSaw(Case):
@@ -1654,6 +1881,10 @@ class ReadOnly(unittest.TestCase):
     def setUp(self):
         with open(SCRIPT) as file:
             self.tree = ast.parse(file.read())
+
+    def test_it_is_written_in_the_language_of_python_3_8(self):
+        with open(SCRIPT) as file:
+            ast.parse(file.read(), feature_version=(3, 8))
 
     def test_it_imports_only_modules_that_it_needs_for_reading(self):
         modules = set()
