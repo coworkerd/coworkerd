@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -12,13 +13,14 @@ import { worker, deployment } from './u2-websocket-worker.mjs';
 const { values } = parseArgs({ options: {
   'target-image': { type: 'string' }, 'target-commit': { type: 'string' }, 'target-hashes': { type: 'string' },
   'old-image': { type: 'string' }, 'old-hashes': { type: 'string' }, 'run-dir': { type: 'string' },
+  'log-kinds-dir': { type: 'string' },
   scenario: { type: 'string', multiple: true }, 'history-rounds': { type: 'string', default: '110' },
   smoke: { type: 'boolean', default: false }, 'self-check': { type: 'boolean' }, help: { type: 'boolean' },
 } });
 
 if (values.help) {
   console.log(`node tests/cluster/u2-websocket-acceptance.mjs --target-image LOCAL_TAG --target-commit SHA --target-hashes SHA256_JSON
-    --old-image OLD_RELEASE_IMAGE --old-hashes SHA256_JSON --run-dir NEW_DIRECTORY
+    --old-image OLD_RELEASE_IMAGE --old-hashes SHA256_JSON --run-dir NEW_DIRECTORY --log-kinds-dir VERIFIED_TOOL_DIRECTORY
     [--scenario kill] [--scenario history] [--scenario upgrade] [--smoke --history-rounds 3]
 The driver starts isolated three-node Linux arm64 Podman projects. Full history uses at least 110
 publication rounds for each of two objects. --smoke only validates the fixture and earns no history acceptance.
@@ -78,6 +80,7 @@ const scenarios = values.scenario ?? ['kill', 'history', 'upgrade'];
 const rounds = Number(values['history-rounds']);
 assert.match(target.image ?? '', /^localhost\/cowc1051u2-[a-z0-9.-]+:[a-z0-9.-]+$/);
 assert.ok(values['run-dir'], 'fresh run directory is required');
+assert.ok(values['log-kinds-dir'], 'verified log-kinds directory is required');
 assert.match(target.commit ?? '', /^[0-9a-f]{40}$/);
 assert.ok(new Set(scenarios).size === scenarios.length && scenarios.every(s => ['kill', 'history', 'upgrade'].includes(s)));
 assert.ok(Number.isSafeInteger(rounds) && rounds >= (values.smoke ? 2 : 110));
@@ -96,6 +99,13 @@ if (scenarios.includes('upgrade')) {
 }
 
 const root = resolve(values['run-dir']);
+const logTool = resolve(values['log-kinds-dir']);
+const logToolSource = JSON.parse(await readFile(join(logTool, 'source.json'), 'utf8'));
+assert.equal(logToolSource.pr, 1068);
+assert.match(logToolSource.commit, /^[0-9a-f]{40}$/);
+for (const file of ['log-kinds.py', 'known-kinds.json']) {
+  assert.equal(hash(await readFile(join(logTool, file))), logToolSource.files[file].sha256, `${file} verified source hash`);
+}
 await mkdir(root, { recursive: false, mode: 0o700 });
 const controller = new AbortController();
 process.once('SIGINT', () => controller.abort(new Error('interrupted')));
@@ -106,6 +116,25 @@ async function record(event, details = {}) {
   const data = { at: new Date().toISOString(), event, ...details };
   await appendFile(join(root, 'events.jsonl'), JSON.stringify(data) + '\n');
   console.log(JSON.stringify(data));
+}
+
+async function commandToFile(program, args, file, { collectStderr = true, cwd, env } = {}) {
+  const fd = await open(file, 'wx', 0o600);
+  let errors;
+  try {
+    const child = spawn(program, args, {
+      cwd, env, stdio: ['ignore', fd.fd, collectStderr ? fd.fd : 'pipe'], timeout: 90000, killSignal: 'SIGKILL',
+    });
+    if (!collectStderr) {
+      errors = [];
+      child.stderr.setEncoding('utf8').on('data', part => errors.push(part));
+    }
+    const [code, signal] = await once(child, 'close');
+    if (signal) throw new Error(`${program} interrupted (${signal})`);
+    return { code, stderr: errors?.join('') ?? '' };
+  } finally {
+    await fd.close();
+  }
 }
 
 // Reuse the repository fixture's node config, deployment and membership checks.
@@ -119,18 +148,24 @@ const entrypoint = 'coworkerd-entrypoint';
 const bind = (source, destination) => ['-v', `${source}:${destination}:ro`];
 
 class LocalCluster extends Cluster {
-  constructor(directory, initial) {
+  constructor(directory, initial, scenario) {
     super(directory, undefined, controller.signal, {
       configureNode: () => ({ durableObjects: { processes: 1, peers: 2 } }),
     });
     this.project = `cowc1051u2-${randomBytes(5).toString('hex')}`;
     this.initial = initial;
     this.image = initial.image;
+    this.scenario = scenario;
     this.prefix = this.project + '_';
     this.net = this.prefix + 'backend';
     this.volumes = new Set();
     this.containers = new Set();
     this.nodeArgs = new Map();
+    this.captureCount = new Map();
+    this.capturedContainers = new Set();
+    this.logInputs = [];
+    this.faultWindows = [];
+    this.activeFaults = new Map();
   }
 
   pod(args, options) {
@@ -249,6 +284,7 @@ class LocalCluster extends Cluster {
   }
 
   async stopOwner(node) {
+    this.beginFault(node, 'graceful owner stop');
     const id = this.containerId(node);
     await this.pod(['stop', '--time', '55', id], { timeout: 70000 });
     assert.equal(await this.pod(['inspect', '--format', '{{.State.ExitCode}}', id]), '0', `${node} graceful exit`);
@@ -258,15 +294,18 @@ class LocalCluster extends Cluster {
     const id = this.containerId(node);
     const previous = (await this.state(node)).membership.instance;
     await this.stopOwner(node);
+    await this.captureNode(node);
     await this.pod(['rm', id]);
     this.containers.delete(id);
     await this.launch(node, [...this.nodeArgs.get(node), ...this.product(candidate), 'node']);
     await this.refreshUrl(node);
     await this.ready(node);
     assert.notEqual((await this.state(node)).membership.instance, previous, `${node} new instance`);
+    this.endFault(node);
   }
 
   async killed(node) {
+    this.beginFault(node, 'deliberate SIGKILL');
     const id = this.containerId(node);
     await this.pod(['kill', '--signal', 'KILL', id]);
     await eventually(`${node} is stopped`, async () => {
@@ -282,6 +321,75 @@ class LocalCluster extends Cluster {
     await this.refreshUrl(node);
     await this.ready(node);
     await waitForDurableMembership(this);
+    this.endFault(node);
+  }
+
+  beginFault(node, reason) {
+    assert.ok(!this.activeFaults.has(node), `no overlapping planned fault for ${node}`);
+    const window = { name: 'node-stopped', node, reason, from: new Date().toISOString() };
+    this.activeFaults.set(node, window);
+    this.faultWindows.push(window);
+  }
+
+  endFault(node) {
+    const window = this.activeFaults.get(node);
+    assert.ok(window, `planned stop for ${node}`);
+    window.to = new Date().toISOString();
+    this.activeFaults.delete(node);
+  }
+
+  async captureNode(node) {
+    const id = this.containerId(node);
+    const identity = await this.pod(['inspect', '--format', '{{.Id}}', id], { cleanup: true });
+    if (this.capturedContainers.has(identity)) return;
+    const folder = join(root, 'node-logs', this.scenario);
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    const generation = (this.captureCount.get(node) ?? 0) + 1;
+    this.captureCount.set(node, generation);
+    const file = join(folder, `${node}-${String(generation).padStart(2, '0')}.log`);
+    const result = await commandToFile('podman', ['logs', '--timestamps', id], file, { env: this.env, cwd: this.directory });
+    assert.equal(result.code, 0, `complete log capture for ${node}`);
+    this.capturedContainers.add(identity);
+    this.logInputs.push(`${node}=${file}`);
+    await record('node-log-captured', { scenario: this.scenario, node, generation, file: `${node}-${String(generation).padStart(2, '0')}.log` });
+  }
+
+  async auditLogs(functionalPassed) {
+    const folder = join(root, 'node-logs', this.scenario);
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    for (const node of [...this.activeFaults.keys()]) this.endFault(node);
+    await writeFile(join(folder, 'windows.json'), JSON.stringify(this.faultWindows, null, 2) + '\n', { mode: 0o600 });
+    const missing = [];
+    const captureErrors = [];
+    for (const node of this.nodes) {
+      if (this.containers.has(this.prefix + node)) {
+        try { await this.captureNode(node); }
+        catch (error) { captureErrors.push({ node, message: error.message }); }
+      }
+      else missing.push(node);
+    }
+    if (!this.logInputs.length) {
+      await record('log-audit-unavailable', { scenario: this.scenario, missing, captureErrors });
+      assert.ok(!functionalPassed, 'a passing functional run requires node logs');
+      return;
+    }
+    const windows = this.faultWindows.flatMap(w => ['--window', `${w.name}=${w.from}..${w.to}`]);
+    const tool = join(logTool, 'log-kinds.py');
+    const args = ['-I', tool, ...windows, ...this.logInputs];
+    const table = await commandToFile('python3', args, join(folder, 'log-kinds.txt'), { collectStderr: false });
+    const jsonFile = join(folder, 'log-kinds.json');
+    const machine = await commandToFile('python3', ['-I', tool, '--json', ...windows, ...this.logInputs], jsonFile,
+      { collectStderr: false });
+    const summary = JSON.parse(await readFile(jsonFile, 'utf8'));
+    assert.equal(table.code, machine.code, 'consistent log-kinds output forms');
+    await record('log-audit', { scenario: this.scenario, toolCommit: logToolSource.commit, code: machine.code,
+      nodes: summary.nodes, kinds: summary.kinds.length, newKinds: summary.kinds.filter(row => row.new).length, missing, captureErrors });
+    if (functionalPassed) {
+      assert.equal(missing.length, 0, 'all three node histories captured');
+      assert.equal(captureErrors.length, 0, 'node log capture errors');
+      assert.equal(summary.filesWithoutCoworkerdLines.length, 0, 'all node log generations contain product lines');
+      assert.ok(machine.code === 0 || machine.code === 1, 'log audit completed');
+    }
   }
 
   async nodeLogs(node, since) {
@@ -582,11 +690,12 @@ async function upgradeScenario(cluster, tenant, ledgers) {
 }
 
 const runScenario = { kill: killScenario, history: historyScenario, upgrade: upgradeScenario };
-await record('start', { target, old, scenarios, smoke: values.smoke, rounds });
+await record('start', { target, old, scenarios, smoke: values.smoke, rounds, logToolSource });
 for (const name of scenarios) {
   const initial = name === 'upgrade' ? old : target;
-  const cluster = new LocalCluster(await mkdtemp(join(root, `${name}-cluster-`)), initial);
+  const cluster = new LocalCluster(await mkdtemp(join(root, `${name}-cluster-`)), initial, name);
   const ledgers = [];
+  let failure;
   await record('scenario-start', { scenario: name, project: cluster.project, initial });
   try {
     // Images must be available locally from the separately verified build/release step.
@@ -598,16 +707,22 @@ for (const name of scenarios) {
     await runScenario[name](cluster, tenant, ledgers);
     await record('scenario-pass', { scenario: name, objects: ledgers.map(item => ({ name: item.name, acknowledged: item.rows.length })) });
   } catch (error) {
+    failure = error;
     await record('scenario-fail', { scenario: name, message: error.message, acknowledged: ledgers.map(item => ({ name: item.name, count: item.rows.length })) });
     await cluster.diagnosticsFor(name, error).catch(diagnostic => console.error(diagnostic));
-    throw error;
   } finally {
     for (const item of ledgers) item.socket?.terminate();
+    try { await cluster.auditLogs(!failure); }
+    catch (error) {
+      await record('log-audit-fail', { scenario: name, message: error.message });
+      failure ??= error;
+    }
     try { await cluster.close(); }
     catch (error) {
       await record('scenario-cleanup-fail', { scenario: name, message: error.message });
-      throw error;
+      failure ??= error;
     }
+    if (failure) throw failure;
   }
 }
 await record('complete', { target: target.commit, smoke: values.smoke });
