@@ -96,6 +96,7 @@ struct Disk final: OwnerIO {
         return highest && epoch == leasedTerm;
       }, {}};
     result.cleanup.recordOnly = false;
+    result.compactionAllowed = [] { return true; };
     return result;
   }
 };
@@ -1638,6 +1639,59 @@ SeededLogs seedLogs(unsigned count, Disk& disk, Registry& objects, uint32_t page
   std::ranges::sort(listing, {}, &ListedObject::key);
   objects.initial.emplace(key(FileKey{db, cut}), "cut");
   return logs;
+}
+
+void mixedVersionMaintenance(kj::WaitScope& wait, bool snapshot) {
+  Disk disk;
+  Registry objects;
+  constexpr unsigned count = 64;
+  auto [listing, pages, chain] = seedLogs(count, disk, objects);
+  auto image = coldHistory(objects.initial, count);
+  auto budget = makeNodeUploadBudget();
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  RecoveredDatabase tip{count, chain.back(), 512, 1};
+  OwnerLog owner(db, record, tip, {512, pages}, defaultPendingLimits(1000), disk, ltx::checksums(), *budget);
+  disk.registration = LiveFacet{db, term, binding};
+  bool allowed = false;
+  unsigned pins = 0;
+  auto hooks = disk.hooks();
+  hooks.point = {};
+  hooks.compactionAllowed = [&] { return allowed; };
+  hooks.prepareSnapshot = [&](uint64_t n) {
+    ++pins;
+    return overwriteSnapshot(n);
+  };
+  auto policy = livePolicy;
+  if (snapshot) policy.snapshotFloorBytes = 1;
+  LiveStore store(objects.replies);
+  store.files = objects.initial;
+  OwnerPublication source(db, record, binding, tip, holder, owner, disk, hooks);
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  source.firstOpen(writer, listing, image.plan(), image.fileEnds());
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  OwnerMaintenance task(source, writer, policy);
+  std::string failure;
+  task.start(timer, [&](kj::Exception&& e) { failure = e.getDescription().cStr(); });
+  auto advance = [&](unsigned seconds) {
+    disk.nowMs += seconds * 1000;
+    timer.advanceTo(timer.now() + seconds * kj::SECONDS);
+    wait.poll();
+    task.exclusive([] { return kj::READY_NOW; }).wait(wait);
+    KJ_REQUIRE(failure.empty(), failure.c_str());
+  };
+  advance(1);
+  advance(29);
+  KJ_REQUIRE(!pins && store.refetched.empty() && !store.parts && store.files == objects.initial);
+  // No write, reopen or restart. Only the member view changes.
+  allowed = true;
+  advance(30);
+  task.stop();
+  task.join().wait(wait);
+  auto kind = snapshot ? File::SNAPSHOT : File::MERGED_LOG;
+  KJ_REQUIRE(pins == unsigned(snapshot) && store.files.contains(key(FileKey{db, {kind, 1, count, term}})));
+  KJ_REQUIRE(coldHistory(store.files, count, snapshot).checksum() == chain.back());
+  owner.stopConfirming();
 }
 
 void openingSlots(kj::WaitScope& wait) {
@@ -4181,6 +4235,11 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string_view(argv[1]) == "pressure") {
     idleReopen(wait, true);
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "mixed-version") {
+    mixedVersionMaintenance(wait, false);
+    mixedVersionMaintenance(wait, true);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "opening-slots") {

@@ -11,8 +11,10 @@ using PeerCapabilities = uint64_t;
 constexpr PeerCapabilities PEER_PROTECTED_APPEND = 1ull << 0;
 constexpr PeerCapabilities PEER_MULTIPART_WAL = 1ull << 1;
 constexpr PeerCapabilities PEER_SOCKET_HANDOFF = 1ull << 2;
+// Advertised in membership only. This is a property of the node, not a stream option.
+constexpr PeerCapabilities PEER_KEEPS_COVERED_FILES = 1ull << 3;
 constexpr PeerCapabilities KNOWN_PEER_CAPABILITIES =
-    PEER_PROTECTED_APPEND | PEER_MULTIPART_WAL | PEER_SOCKET_HANDOFF;
+    PEER_PROTECTED_APPEND | PEER_MULTIPART_WAL | PEER_SOCKET_HANDOFF | PEER_KEEPS_COVERED_FILES;
 
 inline std::optional<PeerCapabilities> parsePeerCapabilities(std::string_view text) {
   if (text.empty()) return std::nullopt;
