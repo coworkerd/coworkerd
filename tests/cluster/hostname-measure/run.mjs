@@ -12,11 +12,13 @@ import { claimed, path, hosts, probe, traffic, summarize } from './probe.mjs';
 
 const [kernel,tool,sampler,out,delayText,filesText,mode='hostname',release] = process.argv.slice(2).map((a,i) => i<4 ? resolve(a) : a);
 const latency = Number(delayText), count = Number(filesText);
-assert.ok(['hostname','trial'].includes(mode));
+assert.ok(['hostname','trial','tool'].includes(mode));
+const wide = mode === 'tool';
 const trial = mode === 'trial';
-if (trial) assert.ok(['30-150','15-150','30-50'].includes(delayText+'-'+filesText));
+if (wide) assert.ok(!release && latency===30 && count===150);
+else if (trial) assert.ok(['30-150','15-150','30-50'].includes(delayText+'-'+filesText));
 else assert.ok([5,30].includes(latency) && [5,150].includes(count));
-const deployDelay = !trial && latency===30 && count===150 ? 5 : latency;
+const deployDelay = mode==='hostname' && latency===30 && count===150 ? 5 : latency;
 const { measuredEntrypoint, StoreRates } = await import(sampler);
 const source = release ? 'dda7eae0abf0' : 'ec169a7123b10268f4bebda63dc8e9640751b687';
 await mkdir(out, { mode: 0o700 });
@@ -57,11 +59,10 @@ async function project() {
   const update = await cluster.api(t.path,{method:'PATCH',body:{hostnames:[claimed]},timeout:60000});
   await cluster.waitForChange(t.path,update.change,{timeout:60000});
   const files = Object.fromEntries(Array.from({length:count-1},(_,i)=>['assets/f'+i+'.txt','asset '+i+'\n']));
-  const submit = () => cluster.deploy(t,'probe',
-    "export default {fetch(){return new Response('alfa/probe:v1')}};", {
-      version:'v1',wrangler:{assets:{directory:'./assets'}},files,
-    });
-  return { t, submit };
+  const main = "export default {fetch(){return new Response('alfa/probe:v1')}};";
+  const wrangler = {assets:{directory:'./assets'}};
+  const submit = () => cluster.deploy(t,'probe',main,{version:'v1',wrangler,files});
+  return { t, submit, main, wrangler, files };
 }
 
 async function relayTrace() {
@@ -105,10 +106,14 @@ async function measureDeployment() {
   emit('trial-summary',{ attempts, puts:results.map(r=>r.put), hashes,
     allUnavailable:results.every(r=>r.put.status===503 && r.put.code==='TRIAL_UNAVAILABLE') });
   assert.ok(hashes.length<=1,'different definitions tried');
+  await verifyDeployment(t,results.some(r=>r.put.status===200));
+}
+
+async function verifyDeployment(t,accepted) {
   const worker = await cluster.api(t.path+'/workers/probe',{token:t.token,timeout:60000,
-    status:results.some(r=>r.put.status===200) ? 200 : 404});
+    status:accepted ? 200 : 404});
   emit('worker',{active:worker.activeVersion??null, versions:worker.versions?.length??0, code:worker.code});
-  if (results.some(r=>r.put.status===200)) {
+  if (accepted) {
     assert.equal(worker.activeVersion,'v1');
     const reply=await probe(cluster.urls[node],false,'path',0,performance.now());
     emit('readback',reply);
@@ -116,6 +121,50 @@ async function measureDeployment() {
     assert.ok(reply.matched);
   }
   await inventory();
+}
+
+// Separate operator path, no prior deployment or other traffic in this cell.
+async function measureTool() {
+  const { adapt } = await import('../../../cli/adapter.mjs');
+  const { t, main, wrangler, files } = await project();
+  const root = join(dir,'project');
+  const config = join(root,'wrangler.json');
+  const output = join(dir,'package');
+  await mkdir(join(root,'assets'),{recursive:true});
+  await writeFile(join(root,'index.js'),main);
+  await writeFile(config,JSON.stringify({name:'probe',main:'index.js',compatibility_date:'2026-10-01',...wrangler}));
+  for (const [name,content] of Object.entries(files)) await writeFile(join(root,name),content);
+  await adapt({config,output,workerId:'probe',versionId:'v1',pathPrefix:path});
+  await cluster.command('chmod',['-R','a+rX',output]);
+  const timeoutMs=15000;
+  await observer.quiet(cluster,'before-tool');
+  const started=Date.now();
+  let answer,error;
+  try {
+    const report=await cluster.compose(['run','--rm','-T','--no-deps',
+      '-e','COWORKERD_STORAGE_ENDPOINT=http://api-delay:8333','tool','upsert','--tenant',t.name,
+      '--manifest','/work/manifest.json','--max-retries','0','--trial-timeout-ms',String(timeoutMs)],
+      {timeout:180000,env:{COWORKERD_PROJECT_DIR:output}});
+    answer=JSON.parse(report);
+  } catch (e) { error=e; }
+  const ended=Date.now();
+  const state=await cluster.state(node);
+  const trace=await relayTrace();
+  save('relay-1.json',JSON.stringify(trace)+'\n');
+  const trials=trialEvidence(state,0,trace);
+  emit('tool-result',{started,ended,timeoutMs,trials,held:state.durableShards.held.count,peak:observer.peak,
+    committed:!!answer?.change,attempts:answer?.attempts,changed:answer?.changed,
+    toolStart:answer?.startedAtUnixMs,committedAt:answer?.committedAtUnixMs});
+  if (error) throw error;
+  assert.equal(answer.attempts,1);
+  assert.ok(answer.changed && answer.change);
+  await cluster.waitForChange(t.path,answer.change,{timeout:60000});
+  await verifyDeployment(t,true);
+  assert.equal(trials.length,1);
+  assert.equal(trials[0].timeoutMs,timeoutMs);
+  assert.ok(trials[0].ok && trials[0].dispatched);
+  assert.ok(trace.every(r=>r.delay===latency && (r.wait===undefined || r.wait>=latency)));
+  assert.ok(trace.some(r=>r.from==='api' && r.type==='modules' && r.method==='PUT' && r.at>=started));
 }
 
 async function deploy() {
@@ -230,7 +279,8 @@ try {
   emit('store',{source,info});
   observer.start(await container('storage'));
   observing=true;
-  if (trial) await measureDeployment();
+  if (wide) await measureTool();
+  else if (trial) await measureDeployment();
   else await measureTraffic();
 } finally {
   try {

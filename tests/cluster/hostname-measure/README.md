@@ -57,6 +57,7 @@ run_measurement "$dir/final-30-150" 30 150 trial
 run_measurement "$dir/release-30-150" 30 150 trial "$release_dir"
 run_measurement "$dir/final-15-150" 15 150 trial
 run_measurement "$dir/final-30-50" 30 50 trial
+run_measurement "$dir/final-tool" 30 150 tool
 run_measurement "$dir/release-hostname" 30 150 hostname "$release_dir"
 ```
 
@@ -74,3 +75,10 @@ successful deployments and count distinct module keys in the store.
 
 The hostname cell retains the original 5 ms deployment and switch to 30 ms
 before installing routes. It does not run the three trial submissions.
+
+The separate tool cell performs one operator deployment on a fresh final
+fixture. It uses the same adapter input and compares the resulting node
+definition hash with the ordinary attempts. The Compose tool points to the
+same 30 ms relay as the API. It uses `upsert --trial-timeout-ms 15000` with
+zero retries. This setting belongs to the internal tool with direct store
+access. Ordinary tenant deployment via the API has no such option.
