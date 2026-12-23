@@ -587,6 +587,10 @@ void superseded(const kj::Directory& dir) {
   put(dir, frame, bytes);
   files.reload();
   KJ_REQUIRE(!dir.exists(frame) && !dir.exists(head) && !files.lookup(at(0, root)));
+  // Crash after the records are gone, before head removal.
+  put(dir, head, progress);
+  files.reload();
+  KJ_REQUIRE(!dir.exists(head) && !files.lookup(at(0, root)));
   files.reload();
   reject([&] { files.append(record(3, root), false, 2); });
   reject([&] { files.uploadedFor(shard, term, "", 1); });

@@ -115,6 +115,7 @@ struct PartnerOriginal {
   File file;
   uint64_t checksum;
   uint32_t pageSize, pageCount;
+  bool agreesWithReplay = true;
 };
 
 // A verified predecessor or selected same-term file. A higher-term
@@ -125,6 +126,7 @@ struct PartnerImage {
   uint32_t pageSize;
   uint64_t supersededFrom = 0;
   std::vector<PartnerOriginal> originals = {};
+  bool snapshot = false;
 };
 struct PartnerListedFile {
   std::string name, etag;  // relative name and the validator returned by LIST
@@ -209,6 +211,8 @@ public:
   // Only after a durable refusal and a verified higher-term exclusion.
   // Persist the exact bound before reclaiming the remaining suffix.
   virtual kj::Promise<void> supersede(PartnerPosition) { KJ_FAIL_REQUIRE("no local settlement store"); }
+  // Report only durable settlements, or a conflict that prevents one.
+  virtual void reportSettlement(const PartnerPosition&, uint64_t first, const char* proof, bool conflict) {}
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
   // Permanent, node-wide and idempotent. Resolve only after the decision

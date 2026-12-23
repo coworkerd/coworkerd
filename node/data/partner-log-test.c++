@@ -304,10 +304,16 @@ struct Fake final: PartnerIO, TestCodec {
   bool failMarkRead = false, failImageRead = false, cycleListing = false;
   bool later = false, retired = false;
   std::optional<PartnerImage> evidenceForOld;
-  kj::Promise<bool> hasSuccessor(Shard, Term) override { return later; }
+  using Report = std::tuple<uint64_t, uint64_t, std::string, bool>;
+  std::vector<Report> reports;
+  void reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof, bool conflict) override {
+    reports.emplace_back(first, end.through, proof, conflict);
+  }
+  kj::Promise<bool> hasSuccessor(Shard, Term term) override { return later && term == old; }
   kj::Promise<std::optional<PartnerImage>> verifyRetained(PartnerPosition pos, uint64_t held,
       std::vector<PartnerListedFile> files) override {
     if (!held) return verifyChain(std::move(pos), std::move(files));
+    if (pos.database != db && held == 1 && !pos.through) return std::optional{PartnerImage{}};
     KJ_REQUIRE(later && held == 3 && pos.term == old);
     ++verified;
     return evidenceForOld;
@@ -6105,6 +6111,52 @@ void releaseEarlierScope(kj::WaitScope& wait) {
   }
 }
 
+void snapshotConflict(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record next{2};
+  next.proven = true;
+  confirmed(next.send(log).wait(wait), 2);
+  confirmed(Record{3}.send(log).wait(wait), 3);
+  io.later = true;
+  PartnerImage proof{};
+  proof.snapshot = true;
+  proof.supersededFrom = 1;
+  // Even with no original at 2, a conflict at 3 blocks the entire settlement.
+  proof.originals.push_back({{File::SMALL_LOG, 3, 3, old}, checksumBit | 42, pageSize, 3});
+  io.evidenceForOld = proof;
+  fails(log.tick(90000), wait, "different original partner image");
+  std::vector<Fake::Report> expected{{3, 3, "original", true}};
+  KJ_REQUIRE(io.reports == expected && io.durable.size() == 2 && !io.retired &&
+      io.attempts.empty() && io.fences.empty());
+}
+
+void samePartnerNewTerm(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record next{2};
+  next.proven = true;
+  confirmed(next.send(log).wait(wait), 2);
+  confirmed(Record{3}.send(log).wait(wait), 3);
+  Database other{onShard(shard.number, 'c'), 0};
+  confirmed(Record{1, other}.send(log, 89999).wait(wait), 1, other);
+  io.later = true;
+  PartnerImage proof{};
+  proof.supersededFrom = 2;
+  io.evidenceForOld = proof;
+  io.imageRead.hold = true;
+  auto scan = log.tick(90000);
+  KJ_REQUIRE(!scan.poll(wait) && io.listed == 1);
+  confirmed(Record{1, db, old + 1}.send(log, 90000).wait(wait), 1, db, old + 1);
+  io.imageRead.release();
+  scan.wait(wait);
+  wait.poll();
+  KJ_REQUIRE(io.retired && io.fenced(shard, old) && !io.fenced(shard, old + 1));
+  KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == other &&
+      io.durable.size() == 1 && io.durable.begin()->second.term == old + 1);
+  confirmed(Record{2, db, old + 1}.send(log, 90001).wait(wait), 2, db, old + 1);
+}
+
 void earlierPartner(kj::WaitScope& wait) {
   for (auto from: {0u, 1u, 2u, 3u}) {
     Fake io;
@@ -6116,12 +6168,15 @@ void earlierPartner(kj::WaitScope& wait) {
     io.later = true;
     PartnerImage proof{};
     proof.supersededFrom = from;
+    proof.snapshot = from == 1;
     // No exclusion: original covered by a merge. Snapshot: covers
     // everything. A cut can start at the first or second held commit.
     if (!from || from == 3) {
       auto end = from ? 2u : 3u;
       proof.originals.push_back({{File::SMALL_LOG, 2, end, old}, checksumBit | end, pageSize, end});
     }
+    if (proof.snapshot)
+      proof.originals.push_back({{File::SMALL_LOG, 2, 2, old}, checksumBit | 2, pageSize, 2});
     io.evidenceForOld = proof;
     if (from == 2) {
       io.failFence = true;
@@ -6132,7 +6187,12 @@ void earlierPartner(kj::WaitScope& wait) {
     log.tick(90001).wait(wait);
     KJ_REQUIRE(io.durable.empty() && io.attempts.empty() && io.hints.empty());
     KJ_REQUIRE(io.retired == (from != 0) && io.streams[0].notifiedThrough == 0);
-    KJ_REQUIRE(io.streams[0].uploadedThrough == (from ? std::max(1u, from - 1) : 3u));
+    auto published = !from ? 3u : from == 2 ? 1u : 2u;
+    KJ_REQUIRE(io.streams[0].uploadedThrough == published);
+    std::vector<Fake::Report> expected;
+    if (published >= 2) expected.emplace_back(2, published, "original", false);
+    if (from) expected.emplace_back(published + 1, 3, from == 1 ? "snapshot" : "cut", false);
+    KJ_REQUIRE(io.reports == expected);
     if (from) fails(log.finish(shard, old, successor, {}, 1), wait, "local settlement cannot vote");
     log.leavePermanently().wait(wait);
   }
@@ -6152,8 +6212,11 @@ void earlierPartner(kj::WaitScope& wait) {
   io.evidenceForOld = proof;
   fails(log.tick(150000), wait, "different original partner image");
   KJ_REQUIRE(io.verified == 2 && io.durable.size() == 2 && io.attempts.empty());
+  fails(log.tick(180000), wait, "unverified partner layout");
+  KJ_REQUIRE(io.verified == 2 && io.reports.size() == 1 && std::get<3>(io.reports.front()));
+  io.files.erase("2-2");
   io.evidenceForOld->originals[0].pageCount = 3;
-  log.tick(180000).wait(wait);
+  log.tick(210000).wait(wait);
   KJ_REQUIRE(io.verified == 3 && io.durable.empty() && !io.retired && io.attempts.empty());
 }
 
@@ -6608,6 +6671,8 @@ int main() {
   closedFacetBeforeFirstPage(wait);
   releaseEarlierScope(wait);
   earlierPartner(wait);
+  snapshotConflict(wait);
+  samePartnerNewTerm(wait);
   ineligibleNames(wait);
   lateFileBeyondCut(wait);
   prunedCutDuringVerification(wait);

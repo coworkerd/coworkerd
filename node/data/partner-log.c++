@@ -229,6 +229,8 @@ struct Stream: Prefix {
   Prefix published;
   // Coverage reaching this record ends its predecessor read early.
   uint64_t verifying = 0;
+  std::string capture;
+  std::optional<std::pair<uint64_t, uint64_t>> original;
   kj::Own<kj::PromiseFulfiller<void>> bypass;
 
   void covered(uint64_t n, std::optional<uint64_t> checksum, std::optional<uint32_t> size = {}) {
@@ -913,6 +915,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(row.uploadedThrough >= n && (!owner || row.notifiedThrough >= n));
       // Only independent proof can cut a publisher wait short. Its own
       // trim must let the publisher return the slot before the scan resumes.
+      if (stream.original && n >= stream.original->first) {
+        auto& [first, last] = *stream.original;
+        if (!owner) io.reportSettlement(id.position(std::min(last, n)), first, "original", false);
+        if (last <= n) stream.original.reset();
+        else first = n + 1;
+      }
       stream.observe(row, owner);
       discardThrough(stream, stream.bucket);
       // Persist the greatest queued notice before a local trim waiting
@@ -1079,9 +1087,15 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return result;
   }
 
+  void remember(const StreamId& id, std::string stamp) {
+    if (inconclusive.size() >= 1024) inconclusive.erase(inconclusive.begin());
+    inconclusive.insert_or_assign(id, std::move(stamp));
+  }
+
   // Durable §3: a reader holding no term of the database reads only names
   // that two successive complete listings agree on. Page breaks may differ.
-  kj::Promise<std::optional<PartnerImage>> readPredecessor(StreamId id, uint64_t n, uint64_t held) {
+  kj::Promise<std::optional<PartnerImage>> readPredecessor(StreamId id, Stream& stream,
+      uint64_t n, uint64_t held) {
     std::optional<std::vector<std::string>> previous;
     for (;;) {
       std::vector<PartnerListedFile> files;
@@ -1109,10 +1123,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         }
         if (agrees) {
           auto result = co_await io.verifyRetained(id.position(n), held, std::move(files));
-          if (!result) {
-            if (inconclusive.size() >= 1024) inconclusive.erase(inconclusive.begin());
-            inconclusive.emplace(id, std::move(stamp));
-          }
+          if (!result) remember(id, std::move(stamp));
+          else stream.capture = std::move(stamp);
           co_return result;
         }
       }
@@ -1131,7 +1143,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     stream.bypass = kj::mv(wake.fulfiller);
     KJ_DEFER(stream.bypass = nullptr);
     std::optional<PartnerImage> image;
-    co_await readPredecessor(id, first - 1, held).then([&image](std::optional<PartnerImage> result) {
+    co_await readPredecessor(id, stream, first - 1, held).then([&image](std::optional<PartnerImage> result) {
       image = std::move(result);
     }).exclusiveJoin(kj::mv(wake.promise));
     co_return image;
@@ -1149,7 +1161,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   // Supersession is not a publication. Fence the whole term and let
   // close() start its other uploads before retiring this exact suffix.
-  kj::Promise<void> supersede(const StreamId& id, Stream& stream, uint64_t from) {
+  kj::Promise<void> supersede(const StreamId& id, Stream& stream, uint64_t from,
+      bool snapshot, uint64_t checkedThrough) {
     co_await requestClose(id.scope(), id.term);
     while (stream.trimming) co_await stream.trimming->addBranch();
     if (stream.deleted) co_return;
@@ -1163,10 +1176,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     KJ_REQUIRE(row.has_value() && io.fenced(id.scope(), id.term), "unfenced partner settlement");
     stream.observe(*row);
     if (stream.bucket >= stream.through) co_return;
+    // An admitted append may have settled during the fence. Recheck
+    // its own original before applying the exclusion to a longer suffix.
+    if (row->durable.through != checkedThrough) co_return;
     KJ_REQUIRE(row->firstRetained >= from && row->lastRetained == stream.through,
         "unproven partner suffix");
-    co_await io.supersede(id.position(stream.through));
+    co_await io.supersede(row->durable);
     stream.superseded = true;
+    io.reportSettlement(row->durable, row->firstRetained, snapshot ? "snapshot" : "cut", false);
   }
 
   kj::Promise<void> publish(const StreamId& id, Stream& stream, Prefix& published,
@@ -1256,8 +1273,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           }
           std::optional<PartnerImage> image;
           std::exception_ptr failure;
+          auto checkedThrough = successor ? stream.through : 0;
           try {
-            image = co_await verifyPredecessor(id, stream, first, successor ? stream.through : 0);
+            image = co_await verifyPredecessor(id, stream, first, checkedThrough);
           } catch (...) {
             failure = std::current_exception();
           }
@@ -1270,21 +1288,34 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           KJ_REQUIRE(image.has_value(), "unverified partner layout");
           if (successor) {
             auto through = first - 1;
+            bool gap = false;
             for (auto& original: image->originals) {
               auto& file = original.file;
-              if (file.start - 1 > through) break;
               KJ_REQUIRE(file.term == id.term && file.end >= first && file.end <= stream.through &&
-                  (!image->supersededFrom || file.end < image->supersededFrom), "invalid partner proof");
+                  (image->snapshot || !image->supersededFrom || file.end < image->supersededFrom),
+                  "invalid partner proof");
               auto local = read(id, file.end);
               auto changes = decode(local.payload.pageSize, local.payload.frames);
-              KJ_REQUIRE(changes.has_value() && changes->count == original.pageCount &&
-                  local.postChecksum == original.checksum && local.payload.pageSize == original.pageSize,
-                  "different original partner image");
-              through = std::max(through, file.end);
+              if (!original.agreesWithReplay || !changes || changes->count != original.pageCount ||
+                  local.postChecksum != original.checksum || local.payload.pageSize != original.pageSize) {
+                remember(id, std::move(stream.capture));
+                io.reportSettlement(id.position(file.end), std::max(first, file.start), "original", true);
+                KJ_FAIL_REQUIRE("different original partner image");
+              }
+              // Originals arrive in start order. Compare even beyond
+              // a hole, but never credit a noncontiguous publication
+              // or classify a known original as an excluded record.
+              if (file.start - 1 > through) gap = true;
+              if (!gap) through = std::max(through, file.end);
+            }
+            if (gap && image->snapshot) {
+              remember(id, std::move(stream.capture));
+              KJ_FAIL_REQUIRE("noncontiguous partner originals under snapshot");
             }
             if (through >= first) {
               auto lastHeld = read(id, through);
               published.covered(through, lastHeld.postChecksum, lastHeld.payload.pageSize);
+              stream.original.emplace(first, through);
               if (!firstTrim) firstTrim.emplace(cover(id, stream, through, false));
             }
             auto from = image->supersededFrom;
@@ -1294,7 +1325,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
                 firstTrim.reset();
               }
               if (through > stream.bucket) co_await cover(id, stream, through, false);
-              co_await supersede(id, stream, from);
+              co_await supersede(id, stream, from, image->snapshot, checkedThrough);
               co_return;
             }
             if (through >= first) continue;
@@ -1309,13 +1340,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
             auto record = read(id, held);
             KJ_REQUIRE(image->through > held || record.postChecksum == image->checksum,
                 "broken partner chain");
+            stream.original.emplace(first, held);
             if (!firstTrim) firstTrim.emplace(cover(id, stream, held, false));
             published.covered(held, record.postChecksum, record.payload.pageSize);
             continue;
           }
           KJ_REQUIRE(first - 1 == published.bucket && image->checksum == front.preChecksum,
               "broken partner chain");
-          published.covered(first - 1, image->checksum, image->pageSize);
+          if (first > 1) published.covered(first - 1, image->checksum, image->pageSize);
         }
         if (id.database.number == 0) {
           if (!live(ns)) {

@@ -564,7 +564,22 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
   auto result = run();
   KJ_REQUIRE(result.has_value(), "lost partner evidence behind compaction");
   if (kind == File::SNAPSHOT) {
-    KJ_REQUIRE(result->supersededFrom == 1 && result->originals.empty());
+    KJ_REQUIRE(result->snapshot && result->supersededFrom == 1 && result->originals.size() == 1);
+    KJ_REQUIRE(result->originals.front().checksum == s.post && result->originals.front().agreesWithReplay);
+    auto& earlier = s.files.at(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    ++earlier.revision;
+    earlier.bytes.clear();
+    ltx::codec().write({format.version, format.flags, 4096, 100, 2, 2, s.firstSum, 1000}, s.firstSum,
+        [&](const ltx::Page& page) {
+      for (uint32_t n = 1; n <= 100; ++n)
+        page(n, std::string_view(s.firstImage).substr((n - 1) * 4096, 4096));
+    }, [&](auto bytes) { earlier.bytes += bytes; });
+    auto conflict = run();
+    KJ_REQUIRE(conflict.has_value() && conflict->snapshot && conflict->originals.size() == 1 &&
+        !conflict->originals.front().agreesWithReplay);
+    s.files.erase(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    auto pruned = run();
+    KJ_REQUIRE(pruned.has_value() && pruned->snapshot && pruned->originals.empty());
   } else {
     KJ_REQUIRE(result->supersededFrom == 3 && result->originals.size() == 1);
     auto& published = result->originals.front();

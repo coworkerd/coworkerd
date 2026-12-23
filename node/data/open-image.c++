@@ -132,10 +132,10 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
   uint64_t excluded = 0;
   for (auto& cut: plan.cutChain)
     if (cut.term > term && (!excluded || cut.start < excluded)) excluded = cut.start;
-  if (plan.snapshot && plan.snapshot->term > term) excluded = 1;
   PartnerImage proof = point.value_or(PartnerImage{});
-  proof.supersededFrom = excluded;
-  if (excluded && excluded <= previous + 1) return proof;
+  proof.snapshot = plan.snapshot && plan.snapshot->term > term;
+  proof.supersededFrom = proof.snapshot ? 1 : excluded;
+  if (!proof.snapshot && excluded && excluded <= previous + 1) return proof;
 
   // A merge's range is not proof of the old term. Look up its original
   // endpoints in this capture only, never an excluded or later file.
@@ -176,16 +176,22 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
     }, [](uint32_t, std::string_view) {});
     auto& h = input.header;
     requireStorage(h.first == file->start && h.last == file->end, "mismatched original partner file");
-    if (auto end = history.fileEnds().find(file->end); end != history.fileEnds().end())
-      requireStorage(end->second.pageSize == h.pageSize && end->second.pageCount == h.pageCount &&
-          end->second.checksum == input.trailer.postChecksum, "different partner endpoint");
-    proof.originals.push_back({*file, input.trailer.postChecksum, h.pageSize, h.pageCount});
+    auto end = history.fileEnds().find(file->end);
+    bool agrees = end == history.fileEnds().end() || (end->second.pageSize == h.pageSize &&
+        end->second.pageCount == h.pageCount && end->second.checksum == input.trailer.postChecksum);
+    proof.originals.push_back({*file, input.trailer.postChecksum, h.pageSize, h.pageCount, agrees});
   }
   std::ranges::sort(proof.originals, {}, [](const PartnerOriginal& value) {
-    return std::pair(value.file.end, value.file.start);
+    return std::pair(value.file.start, value.file.end);
   });
-  if (proof.originals.empty() || proof.originals.front().file.start - 1 > previous)
-    return plan.through == previous ? point : std::nullopt;
+  // An original inside the snapshot must still agree when present.
+  // An absent original cannot invalidate an independently verified line.
+  if (proof.snapshot) return proof;
+  if (proof.originals.empty() || proof.originals.front().file.start - 1 > previous) {
+    if (point && point->through > previous) return point;
+    if (plan.through != previous) return std::nullopt;
+    return proof;
+  }
   return proof;
 }
 
