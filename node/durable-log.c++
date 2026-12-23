@@ -591,6 +591,7 @@ kj::Promise<void> DurableLog::start() {
 
 kj::Promise<void> DurableLog::stop() {
   stopped = true;
+  compactionReminder = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   if (epochChanging) co_await epochChange->addBranch();
   // Each journal mutation synchronizes its own files before it returns.
@@ -611,7 +612,7 @@ void DurableLog::setMembers(MemberTable members) {
   if (enabled() && nodeEpoch) compactionAllowed();
 }
 
-std::string DurableLog::compactionWait(double now) const {
+DurableLog::CompactionWait DurableLog::compactionWait(double now) const {
   const auto& table = members();
   auto self = table.members.find(settings.nodeId);
   // A failed scan withdraws the timestamp immediately. Bound a stalled
@@ -632,25 +633,48 @@ std::string DurableLog::compactionWait(double now) const {
   std::string reason = "Merges and snapshots wait for ";
   if (!names.empty()) reason += names + " (older version)";
   if (!current) reason += names.empty() ? "a current member list" : " and a current member list";
-  return reason + ". Small files keep growing and the limit of 65,536 per database still applies.";
+  return {reason + ". Small files keep growing and the limit of 65,536 per database still applies.",
+      !names.empty()};
 }
 
 bool DurableLog::compactionAllowed() {
-  return checkCompaction(leaseClockMs());
-}
-
-bool DurableLog::checkCompaction(double now) {
-  auto reason = compactionWait(now);
-  if (reason.empty()) {
-    if (lastCompactionWarning) log("publication-compaction-resumed", "");
-    lastCompactionWarning.reset();
+  if (stopped) return false;
+  auto wait = compactionWait(leaseClockMs());
+  if (wait.reason.empty()) {
+    if (compactionNotice != CompactionNotice::OPEN) {
+      compactionReminder = nullptr;
+      if (compactionNotice != CompactionNotice::GRACE) log("publication-compaction-resumed", "");
+      compactionNotice = CompactionNotice::OPEN;
+    }
     return true;
   }
-  if (!lastCompactionWarning || now - *lastCompactionWarning >= 600000) {
-    log("publication-compaction-paused", "\"warning\":" + quote(reason));
-    lastCompactionWarning = now;
+  // Delay only the diagnostic. An older owner appearing during the
+  // grace period or after a list-only warning needs an immediate line.
+  if (wait.older && compactionNotice != CompactionNotice::OLDER) {
+    warnCompaction(wait);
+  } else if (compactionNotice == CompactionNotice::OPEN) {
+    compactionNotice = CompactionNotice::GRACE;
+  } else {
+    return false;
   }
+  compactionReminder = repeatCompactionWarning().eagerlyEvaluate(nullptr);
   return false;
+}
+
+void DurableLog::warnCompaction(const CompactionWait& wait) {
+  log("publication-compaction-paused", "\"warning\":" + quote(wait.reason));
+  compactionNotice = wait.older ? CompactionNotice::OLDER : CompactionNotice::LIST;
+}
+
+// One timer per waiting node. Failed listings may never publish another
+// table and an idle node may have no open database to call us again.
+kj::Promise<void> DurableLog::repeatCompactionWarning() {
+  for (;;) {
+    co_await timer.afterDelay((compactionNotice == CompactionNotice::GRACE ? 60 : 600) * kj::SECONDS);
+    auto wait = compactionWait(leaseClockMs());
+    if (wait.reason.empty()) co_return;
+    warnCompaction(wait);
+  }
 }
 
 uint32_t DurableLog::peerCount() const {
@@ -1139,7 +1163,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
   out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"ownerFences\":" << ownerFenceEvents
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
-      << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()) : "")
+      << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()).reason : "")
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
       << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")
       << ",\"startupMarkerFailures\":" << startupMarkerFailures << ",\"startupCleanupFailures\":" << startupCleanupFailures << "}"

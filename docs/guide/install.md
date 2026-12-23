@@ -1469,8 +1469,10 @@ draining nodes. Small logs continue to upload up to the existing limit of 65,536
 logs plus exclusions per database. Explicit operations such as a restore can still run.
 
 Check `durableLog.compactionWait` in the node state. An empty string means there is no
-compatibility hold. The node logs `publication-compaction-paused` with the reason on entry
-and every ten minutes while waiting, and `publication-compaction-resumed` when it can proceed.
+compatibility hold. An older owner triggers an immediate `publication-compaction-paused`
+warning. If only the member list is missing, incomplete or stale, the hold appears in state
+immediately and the node warns after one continuous minute. Warnings repeat every ten minutes.
+After a warning, the node logs `publication-compaction-resumed` when it can proceed.
 A failed or incomplete member scan holds compaction. A stalled scan does too once the last
 good scan is a listing interval plus one TTL old.
 

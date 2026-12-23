@@ -2093,9 +2093,14 @@ struct DurableLogChannelTest {
   static void compactionGate(kj::AsyncIoContext& io, const std::filesystem::path& directory) {
     ObjectStoreConfig store;
     store.backend = "directory"; store.directory = directory / "store"; store.endpoint = "unused";
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    auto advance = [&](uint32_t ms) {
+      clock.advanceTo(clock.now() + ms * kj::MILLISECONDS);
+      io.waitScope.poll();
+    };
     std::vector<std::string> lines;
     DurableLog log({"node", "instance", directory, {}}, store, io.provider->getNetwork(),
-        io.provider->getTimer(), *io.lowLevelProvider, {},
+        clock, *io.lowLevelProvider, {},
         {.line = [&](std::string line) { lines.push_back(std::move(line)); }});
     log.nodeEpoch = log.registeredEpoch = 7;
     MemberTable table;
@@ -2104,23 +2109,57 @@ struct DurableLogChannelTest {
     table.members["node"] = {"node", "", "7", 0, "active", 0, 0, 1, "instance", PEER_KEEPS_COVERED_FILES};
     table.members["router"] = {"router", "", "1", 0, "active", 0, 0, 0};
     log.membership = table;
-    KJ_REQUIRE(!log.compactionWait(1000).empty());
+    KJ_REQUIRE(!log.compactionWait(1000).reason.empty());
     log.membership.compactionListMs = 1000;
-    KJ_REQUIRE(log.compactionWait(1000).empty() && !log.compactionWait(26000).empty());
+    KJ_REQUIRE(log.compactionWait(1000).reason.empty() && !log.compactionWait(26000).reason.empty());
     log.membership.members.erase("node");
-    KJ_REQUIRE(!log.compactionWait(1000).empty());
+    KJ_REQUIRE(!log.compactionWait(1000).reason.empty());
 
+    // A brief gap at startup or a failed listing closes the gate and
+    // updates state immediately, without either a warning or a resume.
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.empty() &&
+        log.json("{}").contains("wait for a current member list"));
+    advance(59999);
+    KJ_REQUIRE(lines.empty() && !log.compactionAllowed());
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    advance(60000);
+    KJ_REQUIRE(log.compactionAllowed() && lines.empty());
+
+    table.compactionListMs = leaseClockMs() - 26000;
+    log.setMembers(table);
+    advance(59999);
+    KJ_REQUIRE(lines.empty() && !log.compactionAllowed());
+    advance(1);
+    KJ_REQUIRE(lines.size() == 1 && lines.back().contains("wait for a current member list"));
+    advance(599999);
+    KJ_REQUIRE(lines.size() == 1);
+    advance(1);
+    KJ_REQUIRE(lines.size() == 2);
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    KJ_REQUIRE(lines.size() == 3 && lines.back().contains("compaction-resumed"));
+    lines.clear();
+
+    // A known older owner interrupts the grace period, even if the
+    // table itself is stale. The original one-minute timer is cancelled.
+    table.compactionListMs = -1;
+    log.setMembers(table);
+    advance(30000);
     table.members["old"] = {"old", "", "1", 0, "draining"};
     table.members["older"] = {"older", "", "1", 0};
-    auto now = table.compactionListMs = leaseClockMs();
-    log.membership = table;
-    KJ_REQUIRE(!log.checkCompaction(now) && !log.checkCompaction(now) && lines.size() == 1);
+    log.setMembers(table);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 1);
     KJ_REQUIRE(lines.front().contains("old, older") && lines.front().contains("65,536") &&
         lines.front().contains("Small files keep growing") &&
         log.json("{}").contains("\"compactionWait\":\"Merges and snapshots wait for old, older"));
-    log.membership.compactionListMs = now + 599999;
-    KJ_REQUIRE(!log.checkCompaction(now + 599999) && lines.size() == 1);
-    KJ_REQUIRE(!log.checkCompaction(now + 600000) && lines.size() == 2);
+    table.compactionListMs = leaseClockMs();
+    log.setMembers(table);
+    advance(599999);
+    KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 1);
+    advance(1);
+    KJ_REQUIRE(lines.size() == 2);
 
     table.members.at("old").peerCapabilities = PEER_KEEPS_COVERED_FILES;
     table.recoveryMembers["older"] = table.members.at("older");
@@ -2131,6 +2170,10 @@ struct DurableLogChannelTest {
     table.members["older"] = table.recoveryMembers.at("older");
     log.setMembers(table);
     KJ_REQUIRE(!log.compactionAllowed() && lines.size() == 4 && lines.back().contains("older"));
+    log.stop().wait(io.waitScope);
+    lines.clear();
+    advance(600000);
+    KJ_REQUIRE(lines.empty());
   }
 
   static void peerConnectCapabilities() {

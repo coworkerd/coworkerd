@@ -272,9 +272,15 @@ private:
   kj::Timer& timer;
   kj::LowLevelAsyncIoProvider& lowLevel;
   MemberTable membership;
-  std::string compactionWait(double now) const;
-  bool checkCompaction(double now);
-  std::optional<double> lastCompactionWarning;
+  struct CompactionWait {
+    std::string reason;
+    bool older = false;
+  };
+  CompactionWait compactionWait(double now) const;
+  enum class CompactionNotice { OPEN, GRACE, LIST, OLDER };
+  CompactionNotice compactionNotice = CompactionNotice::OPEN;
+  void warnCompaction(const CompactionWait& wait);
+  kj::Promise<void> repeatCompactionWarning();
   Catalog catalog;
   std::unique_ptr<data::GrowthAccount> growth;
   Hooks hooks;
@@ -330,6 +336,7 @@ private:
   uint64_t startupCleanupFailures = 0;
   uint64_t startupPeakRssBytes = 0;
   uint64_t diskLimitBytes = 0;
+  kj::Promise<void> compactionReminder = nullptr;
   kj::TaskSet tasks{*this};
 };
 
