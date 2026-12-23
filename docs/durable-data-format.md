@@ -483,8 +483,10 @@ For clients there are two kinds of failure, with different errors: refused befor
 
 The live owner has no local cache of encoded small logs. Allow for bucket
 reads of the merge inputs even on the node that uploaded them. Each input
-must match the chain. Keep the owner and partner journals until their
-obligations are settled. Section 7 covers local database files.
+must match the chain. A merged log starts one commit past the end of the
+preceding file selected for replay, so it can start inside its first input.
+Keep the owner and partner journals until their obligations are settled.
+Section 7 covers local database files.
 
 ## 5. Deleting
 

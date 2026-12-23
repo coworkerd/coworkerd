@@ -2489,6 +2489,47 @@ void crossingPages(kj::WaitScope& wait) {
       f.image(combined).header.preChecksum == checksum(h.states[2]) && f.image(combined).pages == h.states[4]);
 }
 
+void crossingResize(kj::WaitScope& wait) {
+  auto p = policy;
+  p.mergeCount = 2;
+  Fixture f(p);
+  f.source.cleanup.recordOnly = true;
+  auto& h = f.source.history;
+  // Only the snapshot boundary at 2 has a different page size from the
+  // end of [2,3]. Looking back to 1 would miss the resize at 3.
+  h.add(term, 1, 'a', 1, 1024);
+  h.add(term, 1, 'b', 1, 512);
+  h.add(term, 2, 'd', 2, 1024);
+  h.states.back()[1] = std::string(1024, 'c');
+  h.commits.back().postChecksum = checksum(h.states.back());
+  h.add(term, 1, 'e', 2, 1024);
+  h.add(term, 1, 'f', 2, 1024);
+  const File crossing{File::MERGED_LOG, 2, 3, term};
+  const File last{File::MERGED_LOG, 4, 5, term};
+  const File combined{File::MERGED_LOG, 3, 5, term};
+  putImageFile(f, snapshot);
+  putImageFile(f, crossing);
+  putImageFile(f, last);
+  f.codec.files.images.at(f.store.objects.at(name(last))).pages.erase(2);
+  f.source.uploadedThrough = 5;
+  const std::array listing{f.store.metadata(name(snapshot)), f.store.metadata(name(crossing)),
+      f.store.metadata(name(last))};
+  f.uploader.firstOpen(listing, f.read());
+  auto tick = [&] { f.uploader.tick(2048, 5, 0, Uploader::Trigger::COMPACTION_ONLY).wait(wait); };
+  // The later rewrite of page 1 must not hide an incomplete resize.
+  auto& pages = f.codec.files.images.at(f.store.objects.at(name(crossing))).pages;
+  auto missing = pages.extract(1);
+  rejects(tick);
+  KJ_REQUIRE(!f.store.begins);
+  pages.insert(std::move(missing));
+  tick();
+  auto plan = f.read();
+  const auto& output = f.image(combined);
+  KJ_REQUIRE(plan.snapshot == snapshot && plan.logs == std::vector{combined} &&
+      output.header.preChecksum == checksum(h.states[2]) && output.header.pageSize == 1024 &&
+      output.header.pageCount == 2 && output.pages == h.states[5]);
+}
+
 void deferredPartnerCount(kj::WaitScope& wait) {
   constexpr unsigned width = 32768;
   Fixture fixture;
@@ -4034,6 +4075,7 @@ int main() {
   }
 #ifdef UPLOADER_REPLAY_TEST
   crossingPages(io.waitScope);
+  crossingResize(io.waitScope);
   deferredPartnerCount(io.waitScope);
   openingSingleton(io.waitScope);
   delayedSnapshot(io.waitScope);
