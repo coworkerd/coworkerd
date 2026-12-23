@@ -302,6 +302,51 @@ void oneClock(kj::WaitScope& wait) {
       "sampler and writer used different clocks");
 }
 
+void recoveryBackoff(kj::WaitScope& wait) {
+  struct Capture final: kj::ExceptionCallback {
+    std::vector<std::string> warnings;
+    void logMessage(kj::LogSeverity level, const char*, int, int, kj::String&& message) override {
+      if (level == kj::LogSeverity::WARNING) warnings.emplace_back(message.cStr());
+    }
+  } capture;
+  Writer w;
+  auto& n = w.node;
+  unsigned attempts = 0;
+  bool pending = true, succeed = false;
+  UsageDriver driver(w, {60000, 1, 1000}, n.sources(), n.timer, [&] { return n.now; },
+      {[&] { return pending; }, [&]() -> kj::Promise<void> {
+        ++attempts;
+        KJ_REQUIRE(succeed, "missing usage successor", attempts);
+        pending = false;
+        co_return;
+      }});
+  auto loop = driver.run();
+  w.advance(wait, loop, 0);
+  check(attempts == 1, "recovery did not start");
+  for (unsigned seconds: {1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60, 60, 60}) {
+    auto before = attempts;
+    w.advance(wait, loop, seconds * 1000 - 1);
+    check(attempts == before, "early recovery retry");
+    w.advance(wait, loop, 1);
+    check(attempts == before + 1, "missed recovery retry");
+  }
+  // The last retry was at 543 s. Warn at 600 s without an extra store request.
+  w.advance(wait, loop, 56999);
+  check(capture.warnings.empty(), "early recovery warning");
+  w.advance(wait, loop, 1);
+  check(attempts == 15 && capture.warnings.size() == 1 &&
+      capture.warnings[0].contains("missing usage successor") && capture.warnings[0].contains("attempts = 15"),
+      "missing latest recovery failure");
+  w.advance(wait, loop, 3000);
+  check(attempts == 16, "warning changed recovery schedule");
+  succeed = true;
+  w.advance(wait, loop, 60000);
+  check(!pending && attempts == 17 && w.sweeps.size() == 1, "writer did not resume");
+  w.advance(wait, loop, 600000);
+  check(capture.warnings.size() == 1, "repeated recovery warning");
+  driver.flushNow().wait(wait);
+}
+
 void schedule(kj::WaitScope& wait) {
   Writer w;
   auto& n = w.node;
@@ -484,6 +529,7 @@ int main() {
   fileOnly(wait);
   loadAdmission(wait);
   oneClock(wait);
+  recoveryBackoff(wait);
   schedule(wait);
   drain(wait);
   cancelledDrain(wait);
