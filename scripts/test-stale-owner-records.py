@@ -36,6 +36,7 @@ def script_setting(name):
 
 
 MOVE_HEADER = script_setting('MOVE_HEADER')
+MOVE_CHECK = script_setting('MOVE_CHECK')
 ASK = 'ask before you touch anything'
 DO_NOT_MOVE = 'Move nothing of a stream that is marked DO NOT TOUCH.'
 
@@ -122,6 +123,16 @@ class Node:
             file.write(self.listing_text() if listing is None else listing)
         command = [sys.executable, '-I', SCRIPT, *options, self.data, path]
         return Result(subprocess.run(command, capture_output=True, text=True))
+
+    def check_move(self, target, *more):
+        """The check of a finished move: the data directory and --moved, no listing."""
+        command = [sys.executable, '-I', SCRIPT, self.data, '--moved', target, *more]
+        return Result(subprocess.run(command, capture_output=True, text=True))
+
+    def move(self, target, *names):
+        """What an operator does by hand: move some files of owner-records to the target."""
+        for name in names:
+            os.rename(os.path.join(self.records, name), os.path.join(target, name))
 
 
 class Case(unittest.TestCase):
@@ -627,10 +638,12 @@ class NamesAndCommands(Case):
         self.assertEqual(result.status, 1)
         lines = result.out.splitlines()
         self.assertEqual(lines[0], MOVE_HEADER)
-        commands = [shlex.split(line) for line in lines[1:]]
+        commands = [shlex.split(line) for line in lines[1:-1]]
         expected = [['mv', '-n', '--', os.path.join(spaced, 'owner-records', name), os.path.join(target, name)]
                     for name in self.expected_names()]
         self.assertEqual(commands, expected)
+        self.assertTrue(lines[-1].startswith(MOVE_CHECK), lines[-1])
+        self.assertEqual(shlex.split(lines[-1][len(MOVE_CHECK):]), ['python3', SCRIPT, spaced, '--moved', target])
 
     def test_the_list_of_commands_begins_with_a_line_that_says_to_keep_it(self):
         self.measured_case()
@@ -638,7 +651,15 @@ class NamesAndCommands(Case):
         os.mkdir(target)
         lines = self.node.run('--mv', target).out.splitlines()
         self.assertTrue(lines[0].startswith('# Keep this list.'), lines[0])
-        self.assertEqual([line.split()[0] for line in lines[1:]], ['mv'] * 5)
+        self.assertEqual([line.split()[0] for line in lines[1:-1]], ['mv'] * 5)
+
+    def test_the_list_ends_with_the_command_that_checks_the_move_before_the_node_starts(self):
+        self.measured_case()
+        target = os.path.join(self.node.directory, 'aside')
+        os.mkdir(target)
+        last = self.node.run('--mv', target).out.splitlines()[-1]
+        self.assertEqual(last, '# Before you start the node, run: python3 %s %s --moved %s'
+                         % (shlex.quote(SCRIPT), shlex.quote(self.node.data), shlex.quote(target)))
 
     def test_nothing_to_move_prints_no_list_at_all(self):
         self.measured_stream()
@@ -660,6 +681,11 @@ class NamesAndCommands(Case):
         self.assertEqual(sorted(os.listdir(target)), sorted(self.expected_names()))
         self.assertEqual(set(os.listdir(self.node.records)), before - set(self.expected_names()))
         self.assertEqual(self.node.run('--files').out, '')
+        check = shlex.split(script.splitlines()[-1][len(MOVE_CHECK):])
+        checked = subprocess.run([sys.executable, '-I'] + check[1:], capture_output=True, text=True)
+        self.assertEqual((checked.returncode, checked.stderr), (0, ''))
+        self.assertEqual(checked.stdout, 'moved completely: %s (5 files)\n1 streams moved completely, '
+                         '0 MOVED IN PART, 0 other entries in %s\n' % (stem_of(2), target))
 
     def test_a_list_run_only_in_part_leaves_a_stream_that_is_refused_by_name(self):
         self.measured_case()
@@ -696,8 +722,168 @@ class NamesAndCommands(Case):
         open(target, 'w').close()
         self.refused_target(target, 'is not an existing directory')
 
+    def refused_because_not_empty(self, entry, is_directory=False):
+        """mv -n would skip or misplace a file and go on: the stream would be split."""
+        target = os.path.join(self.node.directory, 'aside')
+        os.mkdir(target)
+        if is_directory:
+            os.mkdir(os.path.join(target, entry))
+        else:
+            open(os.path.join(target, entry), 'w').close()
+        self.refused_target(target, 'the target directory must be empty: make a new one for this move')
+
+    def test_a_target_that_already_holds_a_middle_record_is_refused(self):
+        self.refused_because_not_empty(stem_of(2) + '-2.commit')
+
+    def test_a_target_that_already_holds_the_recovery_file_is_refused(self):
+        self.refused_because_not_empty(stem_of(2) + '.recovery')
+
+    def test_a_target_with_a_directory_that_has_the_name_of_a_file_to_move_is_refused(self):
+        self.refused_because_not_empty(stem_of(2) + '-2.commit', is_directory=True)
+
+    def test_a_target_with_a_hidden_file_is_refused(self):
+        self.refused_because_not_empty('.keep')
+
+
+class CheckOfAFinishedMove(Case):
+    """--moved DIR compares DIR with owner-records and needs neither the list nor the bucket."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.node.directory, 'moved aside')
+        os.mkdir(self.target)
+        self.stem = stem_of(2)
+        self.journal = self.stem + '.recovery'
+        self.commits = ['%s-%d.commit' % (self.stem, number) for number in (1, 2, 3, 4)]
+
+    def assert_in_part(self, result, *texts):
+        self.assertEqual((result.status, result.err), (1, ''), result.out)
+        self.assertIn('MOVED IN PART: %s: ' % self.stem, result.out)
+        for text in texts:
+            self.assertIn(text, result.out)
+        self.assertTrue(result.out.endswith('0 streams moved completely, 1 MOVED IN PART, 0 other entries in %s: '
+                                            'do not start the node before this is put right\n' % self.target))
+
+    def test_a_complete_move(self):
+        self.measured_stream()
+        self.node.move(self.target, self.journal, *self.commits)
+        result = self.node.check_move(self.target)
+        self.assertEqual((result.status, result.err), (0, ''))
+        self.assertEqual(result.out, 'moved completely: %s (5 files)\n1 streams moved completely, 0 MOVED IN PART, '
+                         '0 other entries in %s\n' % (self.stem, self.target))
+
+    def test_only_the_recovery_file_was_moved(self):
+        self.measured_stream()
+        self.node.move(self.target, self.journal)
+        self.assert_in_part(self.node.check_move(self.target),
+                            'still in owner-records: %s and 1 more; ' % ', '.join(self.commits[:3]),
+                            'in %s: %s; move the rest or put these back' % (self.target, self.journal))
+
+    def test_only_the_records_were_moved(self):
+        self.measured_stream()
+        self.node.move(self.target, *self.commits)
+        self.assert_in_part(self.node.check_move(self.target), 'still in owner-records: %s; ' % self.journal,
+                            'in %s: %s and 1 more; move the rest' % (self.target, ', '.join(self.commits[:3])))
+
+    def test_a_middle_record_was_left(self):
+        self.measured_stream()
+        self.node.move(self.target, self.journal, self.commits[0], self.commits[2], self.commits[3])
+        self.assert_in_part(self.node.check_move(self.target), 'still in owner-records: %s; ' % self.commits[1])
+
+    def test_the_one_record_above_published_was_moved_and_the_recovery_file_left(self):
+        # A rerun with the listing cannot see this: the stream then looks like one with nothing
+        # open, and the node starts with it. The check sees it, because the stem has a file here.
+        self.node.stream(2, (1, 4, 4, 0, 0), (5,))
+        self.node.bucket(cut(1, 1, 0), cut(5, 3, 1), log(0, 1, 4, 2))
+        self.node.terms(2, 3)
+        self.node.move(self.target, self.stem + '-5.commit')
+        self.assertEqual(self.node.run().out, '1 streams with nothing open, 0 settled, 0 COVERED, 0 DO NOT TOUCH\n')
+        self.assert_in_part(self.node.check_move(self.target), 'still in owner-records: %s; ' % self.journal,
+                            'in %s: %s-5.commit; move the rest or put these back' % (self.target, self.stem))
+
+    def test_a_record_that_is_in_neither_directory(self):
+        self.measured_stream()
+        self.node.move(self.target, self.journal, *self.commits)
+        os.remove(os.path.join(self.target, self.commits[2]))
+        self.assert_in_part(self.node.check_move(self.target), 'record 3 is in neither directory; ', ASK)
+
+    def test_a_recovery_file_that_is_in_neither_directory(self):
+        self.measured_stream()
+        self.node.move(self.target, *self.commits)
+        os.remove(os.path.join(self.node.records, self.journal))
+        self.assert_in_part(self.node.check_move(self.target), 'its .recovery file is in neither directory; ', ASK)
+
+    def test_one_stream_complete_and_another_in_part(self):
+        self.measured_stream()
+        self.node.stream(5, (1, 2, 0, 0, 0), (1, 2))
+        self.node.move(self.target, self.journal, *self.commits)
+        self.node.move(self.target, stem_of(5) + '.recovery')
+        result = self.node.check_move(self.target)
+        self.assertEqual(result.status, 1)
+        self.assertIn('moved completely: %s (5 files)\n' % self.stem, result.out)
+        self.assertIn('MOVED IN PART: %s: still in owner-records: ' % stem_of(5), result.out)
+        self.assertIn('\n1 streams moved completely, 1 MOVED IN PART, 0 other entries in', result.out)
+
+    def test_a_file_in_the_target_that_is_not_a_file_of_a_stream(self):
+        self.measured_stream()
+        self.node.move(self.target, self.journal, *self.commits)
+        open(os.path.join(self.target, 'notes.txt'), 'w').close()
+        result = self.node.check_move(self.target)
+        self.assertEqual((result.status, result.err), (1, ''))
+        self.assertIn('NOT A FILE OF A STREAM: notes.txt in %s: %s\n' % (self.target, ASK), result.out)
+        self.assertIn('1 streams moved completely, 0 MOVED IN PART, 1 other entries in', result.out)
+
+    def test_a_directory_in_the_target_with_the_name_of_a_record(self):
+        self.measured_stream()
+        self.node.move(self.target, self.journal, self.commits[0], self.commits[1], self.commits[2])
+        os.remove(os.path.join(self.node.records, self.commits[3]))
+        os.mkdir(os.path.join(self.target, self.commits[3]))
+        result = self.node.check_move(self.target)
+        self.assertEqual(result.status, 1)
+        self.assertIn('NOT A FILE OF A STREAM: %s in' % self.commits[3], result.out)
+
+    def test_an_empty_target_is_not_usable(self):
+        self.measured_stream()
+        result = self.node.check_move(self.target)
+        self.assert_unusable(result, 'is empty: nothing was moved to it')
+
+    def test_a_target_that_does_not_exist_is_not_usable(self):
+        self.measured_stream()
+        self.assert_unusable(self.node.check_move(self.target + ' not'), 'is not an existing directory')
+
+    def test_a_target_inside_the_data_directory_is_not_usable(self):
+        self.measured_stream()
+        self.assert_unusable(self.node.check_move(self.node.records), 'is inside the data directory')
+
+    def test_a_data_directory_without_owner_records_is_not_usable(self):
+        open(os.path.join(self.target, 'x'), 'w').close()
+        os.rmdir(self.node.records)
+        self.assert_unusable(self.node.check_move(self.target), 'no directory')
+
+    def test_the_check_takes_no_listing_and_no_other_option(self):
+        self.measured_stream()
+        self.node.move(self.target, self.journal, *self.commits)
+        for more in (['listing.txt'], ['--files'], ['--mv', self.target]):
+            result = self.node.check_move(self.target, *more)
+            self.assertEqual((result.status, result.out), (2, ''), more)
+            self.assertIn('--moved takes the data directory and nothing else', result.err)
+
 
 class UnusableCalls(Case):
+    def test_an_option_may_stand_before_between_or_after_the_two_paths(self):
+        self.measured_case()
+        listing = os.path.join(self.node.directory, 'listing.txt')
+        expected = self.node.run('--files').out
+        self.assertEqual(len(expected.splitlines()), 5)
+        for order in ([self.node.data, '--files', listing], [self.node.data, listing, '--files']):
+            process = subprocess.run([sys.executable, '-I', SCRIPT] + order, capture_output=True, text=True)
+            self.assertEqual((process.returncode, process.stdout), (0, expected), order)
+
+    def test_the_data_directory_alone_is_not_enough(self):
+        process = subprocess.run([sys.executable, '-I', SCRIPT, self.node.data], capture_output=True, text=True)
+        self.assertEqual((process.returncode, process.stdout), (2, ''))
+        self.assertIn('the listing is missing', process.stderr)
+
     def test_the_help_says_where_the_script_must_not_be_used(self):
         process = subprocess.run([sys.executable, '-I', SCRIPT, '--help'], capture_output=True, text=True)
         text = ' '.join(process.stdout.split())
@@ -705,6 +891,8 @@ class UnusableCalls(Case):
         self.assertIn('Do not use it on a cluster where a 0.7.2 node ran after the first merge or snapshot of a '
                       '0.7.3 node.', text)
         self.assertIn('Do not use it when files of the bucket were removed by hand or by a lifecycle rule.', text)
+        self.assertIn('Rely on the check with --moved.', text)
+        self.assertIn('names most streams that were moved in part, not all', text)
         self.assertIn(DO_NOT_MOVE, text)
 
     def test_no_arguments(self):

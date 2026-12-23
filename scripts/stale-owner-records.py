@@ -39,16 +39,31 @@ that was given up. D1 databases are database 0 of one object of their namespace 
 the same way.
 
 --files prints the names of the files of the covered streams, one per line; --mv DIR prints the
-commands that move them to DIR (it does not run them; DIR must exist outside the data directory).
-KEEP THAT LIST: it is the only record of what was moved. A node with a stream moved only in part
-stops when it starts, and its message does not name the stream:
+commands that move them to DIR (it does not run them; DIR must exist outside the data directory
+and be EMPTY: make a new one for every move). KEEP THAT LIST: it is the only record of what was
+moved. Exit status: 0 no stream is marked DO NOT TOUCH, 1 at least one is, 2 the call or the
+listing is not usable (then no verdict is printed). Move nothing of a stream that is marked DO NOT
+TOUCH.
+
+After the move and BEFORE the node starts, check the move (no listing in this mode):
+
+    sudo python3 stale-owner-records.py /var/lib/coworkerd --moved DIR
+
+It compares DIR with owner-records, by the names of the files and the .recovery files in DIR, and
+needs neither the list nor the bucket. For every stream with a file in DIR, all its .recovery and
+.commit files must be in DIR and none left in owner-records, and DIR must hold nothing else. It
+prints "moved completely" or "MOVED IN PART" per stream. Exit status: 0 everything in DIR is a
+completely moved stream, 1 a stream is moved in part or DIR holds something else, 2 a directory
+is not usable or DIR is empty.
+
+A node with a stream moved only in part stops when it starts, and its message does not name the
+stream:
     "owner record without its recovery journal"   a .recovery file was moved, records were not
     "missing exposed owner tail"                  records were moved, the .recovery file was not
     "gap in local owner history"                  some records in the middle were moved
-Run the script again: it marks such a stream DO NOT TOUCH and names it. Then move the rest by the
-list, or put the files back.
-Exit status: 0 no stream is marked DO NOT TOUCH, 1 at least one is, 2 the call or the listing is
-not usable (then no verdict is printed). Move nothing of a stream that is marked DO NOT TOUCH.
+Rely on the check with --moved. Running the script again with the listing names most streams that
+were moved in part, not all: a stream of which only the one record above "published" was moved
+looks like a stream with nothing open, and the node starts with it.
 """
 import argparse
 import bisect
@@ -86,6 +101,7 @@ NODE_SAYS_NO_TAIL = 'missing exposed owner tail'
 NODE_SAYS_GAP = 'gap in local owner history'
 MOVE_HEADER = ('# Keep this list. It is the only record of what was moved; '
                'a stream moved only in part stops the node when it starts.')
+MOVE_CHECK = '# Before you start the node, run: '
 
 HEX64 = '[0-9a-f]{64}'
 HEX16 = '[0-9a-f]{16}'
@@ -150,6 +166,11 @@ class StreamFiles:
     def movable_names(self, stem):
         """The .recovery file and every record, and nothing else, in the order of a sorted directory."""
         return sorted([stem + '.recovery'] + list(self.records.values()))
+
+    def present_names(self, stem):
+        """Every name of the stream that is there, in the order of a sorted directory."""
+        recovery = [stem + '.recovery'] if self.has_recovery else []
+        return sorted(recovery + list(self.records.values()) + self.others)
 
 
 class BucketDatabase:
@@ -631,14 +652,16 @@ def stream_line(verdict, files, recovery, database, term):
         ' | ' + remarks if remarks else '')
 
 
-def move_lines(root, target, names):
-    """The plain names of the covered streams' files, or the commands that move them, one per
-    line, under a line that tells the operator to keep them."""
+def move_lines(data_directory, target, names):
+    """The plain names of the covered streams' files, or the commands that move them: one per
+    line, under a line that says to keep them and above the command that checks the move."""
     if target is None or not names:
         return names
+    root = os.path.join(data_directory, 'owner-records')
     commands = ['mv -n -- %s %s' % (shlex.quote(os.path.join(root, name)), shlex.quote(os.path.join(target, name)))
                 for name in names]
-    return [MOVE_HEADER] + commands
+    check = ['python3', sys.argv[0], data_directory, '--moved', target]
+    return [MOVE_HEADER] + commands + [MOVE_CHECK + ' '.join(shlex.quote(word) for word in check)]
 
 
 def is_inside(path, directory):
@@ -650,15 +673,32 @@ def is_inside(path, directory):
         return True
 
 
-def check_target(target, data_directory):
-    """--mv must name an existing directory outside the data directory: a file moved to another
+def check_outside(option, target, data_directory):
+    """The directory of a move must exist outside the data directory: a file moved to another
     place inside it would still be the node's."""
+    if not os.path.isdir(target):
+        raise Unusable('%s: %s is not an existing directory' % (option, target))
+    if is_inside(target, data_directory):
+        raise Unusable('%s: %s is inside the data directory %s' % (option, target, data_directory))
+
+
+def check_target(target, data_directory):
+    """--mv must name an EMPTY directory outside the data directory.
+
+    "mv -n" does not replace a file that is already there, and on many systems it says nothing
+    and reports success: the list would go on and split the stream. An entry of the directory
+    with a destination's name can also change where a file lands. So nothing may be there.
+    """
     if target is None:
         return
-    if not os.path.isdir(target):
-        raise Unusable('--mv: %s is not an existing directory' % target)
-    if is_inside(target, data_directory):
-        raise Unusable('--mv: %s is inside the data directory %s' % (target, data_directory))
+    check_outside('--mv', target, data_directory)
+    try:
+        entries = os.listdir(target)
+    except OSError as error:
+        raise Unusable('--mv: cannot read %s: %s' % (target, error))
+    if entries:
+        raise Unusable('--mv: the target directory must be empty: make a new one for this move '
+                       '(%s holds %d entries)' % (target, len(entries)))
 
 
 def judge_stream(root, stem, files, listing, names):
@@ -714,7 +754,7 @@ def report(arguments, out):
         movable.extend(names_to_move)
     names_only = arguments.files or arguments.mv is not None
     if names_only:
-        verdict_lines = move_lines(root, arguments.mv, movable)
+        verdict_lines = move_lines(arguments.data_directory, arguments.mv, movable)
     else:
         verdict_lines.append('%d streams with nothing open, %d settled, %d COVERED, %d DO NOT TOUCH'
                              % (counts['quiet'], counts['settled'], counts['good'], counts['bad']))
@@ -727,18 +767,104 @@ def report(arguments, out):
     return 1 if counts['bad'] else 0
 
 
+# ---------------------------------------------------------------------------------------------
+# The check of a finished move
+
+
+def some_names(names):
+    """A few names of a list and how many more there are."""
+    shown = ', '.join(names[:3])
+    return shown if len(names) <= 3 else '%s and %d more' % (shown, len(names) - 3)
+
+
+def is_regular_file(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def moved_stream_problem(target, stem, moved, left):
+    """Why the stream is not completely in the target directory, or None.
+
+    moved: its files in the target directory; left: its files still in owner-records, or None.
+    """
+    in_target = 'in %s: %s' % (target, some_names(moved.present_names(stem)))
+    if left is not None:
+        return 'still in owner-records: %s; %s; move the rest or put these back' % (
+            some_names(left.present_names(stem)), in_target)
+    if not moved.has_recovery:
+        return 'its .recovery file is in neither directory; %s; %s' % (in_target, ASK)
+    try:
+        recovery = read_recovery(target, stem, parse_stem(stem)[0])
+    except Unreadable as error:
+        return 'its .recovery file %s; %s; %s' % (error, in_target, ASK)
+    missing = first_missing_record(moved.records, recovery)
+    if missing:
+        return 'record %d is in neither directory; %s; %s' % (missing, in_target, ASK)
+    return None
+
+
+def check_move(data_directory, target, out):
+    """--moved: compare the directory of a finished move with owner-records; return the exit
+    status. It reads names and the .recovery files in the target directory, nothing else."""
+    root = os.path.join(data_directory, 'owner-records')
+    if not os.path.isdir(root):
+        raise Unusable('no directory ' + root)
+    check_outside('--moved', target, data_directory)
+    try:
+        moved_names = sorted(os.listdir(target))
+        left_streams = group_names(os.listdir(root))[0]
+    except OSError as error:
+        raise Unusable('cannot read a directory: %s' % error)
+    if not moved_names:
+        raise Unusable('--moved: %s is empty: nothing was moved to it; is it the directory of the move?' % target)
+    moved_streams = group_names(moved_names)[0]
+    stream_names = set()
+    for stem, moved in moved_streams.items():
+        stream_names.update(moved.movable_names(stem) if moved.has_recovery else moved.records.values())
+    foreign = [name for name in moved_names
+               if name not in stream_names or not is_regular_file(os.path.join(target, name))]
+    in_part = 0
+    for stem in sorted(moved_streams):
+        moved = moved_streams[stem]
+        problem = moved_stream_problem(target, stem, moved, left_streams.get(stem))
+        if problem:
+            in_part += 1
+            print('MOVED IN PART: %s: %s' % (stem, problem), file=out)
+        else:
+            print('moved completely: %s (%d files)' % (stem, len(moved.present_names(stem))), file=out)
+    for name in foreign:
+        print('NOT A FILE OF A STREAM: %s in %s: %s' % (name, target, ASK), file=out)
+    passed = not in_part and not foreign
+    print('%d streams moved completely, %d MOVED IN PART, %d other entries in %s%s' % (
+        len(moved_streams) - in_part, in_part, len(foreign), target,
+        '' if passed else ': do not start the node before this is put right'), file=out)
+    return 0 if passed else 1
+
+
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('data_directory', help="the stopped node's data directory (it holds owner-records/)")
-    parser.add_argument('listing', help='output of: aws s3 ls --recursive s3://BUCKET/PREFIX/do/')
+    parser.add_argument('listing', nargs='?',
+                        help='output of: aws s3 ls --recursive s3://BUCKET/PREFIX/do/ (not with --moved)')
     parser.add_argument('--files', action='store_true', help='print only the file names of the covered streams')
-    parser.add_argument('--mv', metavar='DIR', help='print only the commands that move them to DIR')
-    return parser.parse_args(argv)
+    parser.add_argument('--mv', metavar='DIR', help='print only the commands that move them to the empty DIR')
+    parser.add_argument('--moved', metavar='DIR', help='check a finished move to DIR against owner-records')
+    # Intermixed: an option may stand between or after the two paths, as in the first version.
+    arguments = parser.parse_intermixed_args(argv)
+    if arguments.moved is None and arguments.listing is None:
+        parser.error('the listing is missing')
+    if arguments.moved is not None and (arguments.listing is not None or arguments.files or arguments.mv is not None):
+        parser.error('--moved takes the data directory and nothing else: no listing, no --files, no --mv')
+    return arguments
 
 
 def main(argv=None):
     arguments = parse_arguments(argv)
     try:
+        if arguments.moved is not None:
+            return check_move(arguments.data_directory, arguments.moved, sys.stdout)
         return report(arguments, sys.stdout)
     except Unusable as error:
         print(error, file=sys.stderr)
