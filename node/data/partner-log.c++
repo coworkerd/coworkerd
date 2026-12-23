@@ -1291,22 +1291,36 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
             bool gap = false;
             for (auto& original: image->originals) {
               auto& file = original.file;
-              KJ_REQUIRE(file.term == id.term && file.end >= first && file.end <= stream.through &&
+              KJ_REQUIRE(file.term == id.term && file.end >= first && file.start <= checkedThrough &&
                   (image->snapshot || !image->supersededFrom || file.end < image->supersededFrom),
                   "invalid partner proof");
-              auto local = read(id, file.end);
-              auto changes = decode(local.payload.pageSize, local.payload.frames);
-              if (!original.agreesWithReplay || !changes || changes->count != original.pageCount ||
-                  local.postChecksum != original.checksum || local.payload.pageSize != original.pageSize) {
+              // §4.3 fixes the content of each position in this term. An
+              // original can extend past our last record. Compare only
+              // like boundaries and never credit an append after capture.
+              auto last = std::min(file.end, checkedThrough);
+              bool matches = original.agreesWithReplay;
+              if (file.start >= first && read(id, file.start).preChecksum != original.preChecksum)
+                matches = false;
+              if (file.end <= checkedThrough) {
+                auto local = read(id, file.end);
+                auto changes = decode(local.payload.pageSize, local.payload.frames);
+                if (!changes || changes->count != original.pageCount || local.postChecksum != original.checksum ||
+                    local.payload.pageSize != original.pageSize) matches = false;
+              }
+              if (!matches) {
                 remember(id, std::move(stream.capture));
-                io.reportSettlement(id.position(file.end), std::max(first, file.start), "original", true);
+                io.reportSettlement(id.position(last), std::max(first, file.start), "original", true);
                 KJ_FAIL_REQUIRE("different original partner image");
+              }
+              if (file.end > checkedThrough && file.start < first && !original.replayEnd) {
+                remember(id, std::move(stream.capture));
+                KJ_FAIL_REQUIRE("unverified overlapping partner original");
               }
               // Originals arrive in start order. Compare even beyond
               // a hole, but never credit a noncontiguous publication
               // or classify a known original as an excluded record.
               if (file.start - 1 > through) gap = true;
-              if (!gap) through = std::max(through, file.end);
+              if (!gap) through = std::max(through, last);
             }
             if (gap && image->snapshot) {
               remember(id, std::move(stream.capture));

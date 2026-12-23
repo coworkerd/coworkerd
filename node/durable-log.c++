@@ -1088,11 +1088,27 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, uint6
             ",\"reason\":" + quote(reason));
 }
 
+void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint64_t first,
+    const char* proof, bool conflict) {
+  if (conflict) ++partnerSettlements.conflicts;
+  else if (std::string_view(proof) == "original") ++partnerSettlements.original;
+  else if (std::string_view(proof) == "cut") ++partnerSettlements.cut;
+  else if (std::string_view(proof) == "snapshot") ++partnerSettlements.snapshot;
+  log(conflict ? "partner-settlement-conflict" : "partner-settled",
+      "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
+      ",\"database\":" + json::quote(databasePrefix(end.database)) +
+      ",\"first\":" + std::to_string(first) + ",\"last\":" + std::to_string(end.through) +
+      ",\"proof\":" + json::quote(proof));
+}
+
 std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
   std::ostringstream out;
   const auto [activeFiles, queuedFiles] = rebuildFileWorkers ? rebuildFileWorkers->load() : std::pair<size_t, size_t>{};
   out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"ownerFences\":" << ownerFenceEvents
+      << ",\"partnerSettlements\":{\"original\":" << partnerSettlements.original
+      << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot
+      << ",\"conflicts\":" << partnerSettlements.conflicts << "}"
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
       << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")

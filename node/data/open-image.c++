@@ -119,7 +119,11 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
   requireStorage(std::holds_alternative<ReadPlan>(result), "invalid partner history");
   auto& plan = capture.plan = std::get<ReadPlan>(std::move(result));
   std::optional<PartnerImage> point;
+  std::map<std::string, PartnerOriginal> selected;
   auto observe = [&](const File& file, const AppliedFile& image) {
+    if (held && file.term == term && file.end > previous && file.start <= held)
+      selected.emplace(fileName(file), PartnerOriginal{file, image.checks.preChecksum,
+          image.checks.actualAfterApply, image.pageSize, image.pageCount, true});
     if (file.end == previous || (!point && file.term == term && file.end > previous &&
         file.start - 1 <= previous))
       point = PartnerImage{file.end, image.checks.actualAfterApply, image.pageSize};
@@ -142,23 +146,15 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
   std::set<std::string> rejected;
   for (auto& entry: plan.excluded)
     if (entry.file.term == term) rejected.insert(fileName(entry.file));
-  std::map<std::string, ChainEnd> selected;
-  auto remember = [&](const File& file) {
-    if (file.term == term && file.end > previous && file.end <= held)
-      selected.emplace(fileName(file), history.fileEnds().at(file.end));
-  };
-  if (plan.snapshot) remember(*plan.snapshot);
-  for (auto& file: plan.logs) remember(file);
   for (auto& item: capture.objects) {
     auto name = std::string_view(item.key).substr(prefix.size());
     auto file = parseFileName(name);
     if (!file || file->kind == File::CUT || file->term != term ||
-        file->end <= previous || file->end > held || file->end > plan.through ||
+        file->end <= previous || file->start > held || file->end > plan.through ||
         (excluded && file->end >= excluded) || rejected.contains(std::string(name))) continue;
     requireStorage(proof.originals.size() < MAX_PLANNING_RECORDS, "too many original partner files");
     if (auto found = selected.find(std::string(name)); found != selected.end()) {
-      auto& end = found->second;
-      proof.originals.push_back({*file, end.checksum, end.pageSize, end.pageCount});
+      proof.originals.push_back(found->second);
       continue;
     }
     live();
@@ -179,7 +175,8 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
     auto end = history.fileEnds().find(file->end);
     bool agrees = end == history.fileEnds().end() || (end->second.pageSize == h.pageSize &&
         end->second.pageCount == h.pageCount && end->second.checksum == input.trailer.postChecksum);
-    proof.originals.push_back({*file, input.trailer.postChecksum, h.pageSize, h.pageCount, agrees});
+    proof.originals.push_back({*file, h.preChecksum, input.trailer.postChecksum, h.pageSize,
+        h.pageCount, end != history.fileEnds().end(), agrees});
   }
   std::ranges::sort(proof.originals, {}, [](const PartnerOriginal& value) {
     return std::pair(value.file.start, value.file.end);

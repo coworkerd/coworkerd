@@ -550,7 +550,7 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
       page(n, std::string_view(s.expected).substr((n - 1) * 4096, 4096));
   }, [&](auto bytes) { object.bytes += bytes; });
   ObjectStore store(t.config, io.provider->getNetwork(), io.provider->getTimer());
-  auto run = [&](uint64_t before = 1) {
+  auto run = [&](uint64_t before = 1, uint64_t held = 3, uint64_t boundary = 3) {
     auto prefix = databasePrefix(db);
     auto page = s.listPage(prefix, 1000, "").wait(io.waitScope);
     std::vector<PartnerListedFile> files;
@@ -559,8 +559,42 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
     auto fs = kj::newDiskFilesystem();
     auto scratch = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(t.directory.c_str()),
         kj::WriteMode::MODIFY);
-    return stagePartnerPrefix(db, old, before, files, store, *scratch->createTemporary(), io.waitScope, [] {}, 3);
+    if (boundary != 3) {
+      for (auto& item: files)
+        if (item.name == fileName({File::CUT, 3, 3, term, old}))
+          item.name = fileName({File::CUT, boundary, boundary, term, old});
+    }
+    return stagePartnerPrefix(db, old, before, files, store, *scratch->createTemporary(), io.waitScope, [] {}, held);
   };
+  // The old uploader can include commit 3 even when this partner
+  // stopped at 2. Check both a selected endpoint at 3 and a hidden one.
+  {
+    auto original = s.files.extract(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    auto replacement = s.files.extract(key(FileKey{db, {kind, 1, 2, term}}));
+    const File batch{File::SMALL_LOG, 2, 3, old};
+    auto install = [&](File file) {
+      auto& bytes = s.files[key(FileKey{db, file})].bytes;
+      ltx::codec().write({format.version, format.flags, 4096, 100, file.start, file.end,
+          file.start == 2 ? s.firstSum : 0, 1000}, s.post, [&](const ltx::Page& page) {
+        for (uint32_t n = 1; n <= 100; ++n)
+          page(n, std::string_view(s.expected).substr((n - 1) * 4096, 4096));
+      }, [&](auto chunk) { bytes += chunk; });
+    };
+    install(batch);
+    for (uint64_t end: {3, 5}) {
+      File compacted{kind, 1, end, term};
+      install(compacted);
+      auto partial = run(1, 2, 4);
+      KJ_REQUIRE(partial.has_value() && partial->originals.size() == 1, "missed a partially held batch");
+      auto& checked = partial->originals.front();
+      KJ_REQUIRE(checked.file == batch && checked.preChecksum == s.firstSum &&
+          checked.agreesWithReplay && checked.replayEnd == (end == 3));
+      s.files.erase(key(FileKey{db, compacted}));
+    }
+    s.files.erase(key(FileKey{db, batch}));
+    s.files.insert(std::move(original));
+    s.files.insert(std::move(replacement));
+  }
   auto result = run();
   KJ_REQUIRE(result.has_value(), "lost partner evidence behind compaction");
   if (kind == File::SNAPSHOT) {

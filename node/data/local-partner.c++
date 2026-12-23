@@ -2,7 +2,6 @@
 #include "../durable-log.h"
 #include "support.h"
 #include "terms.h"
-#include "json.h"
 
 #include <kj/vector.h>
 #include <exception>
@@ -183,11 +182,7 @@ kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::str
 
 void LocalPartner::reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof,
     bool conflict) {
-  log.log(conflict ? "partner-settlement-conflict" : "partner-settled",
-      "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
-      ",\"database\":" + json::quote(databasePrefix(end.database)) +
-      ",\"first\":" + std::to_string(first) + ",\"last\":" + std::to_string(end.through) +
-      ",\"proof\":" + json::quote(proof));
+  log.reportPartnerSettlement(end, first, proof, conflict);
 }
 
 bool LocalPartner::diskFull() const {

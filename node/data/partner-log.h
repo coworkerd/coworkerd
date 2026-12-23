@@ -113,9 +113,9 @@ struct PartnerNamespace {
 // Image endpoints of eligible original files hidden by a later merge.
 struct PartnerOriginal {
   File file;
-  uint64_t checksum;
+  uint64_t preChecksum, checksum;
   uint32_t pageSize, pageCount;
-  bool agreesWithReplay = true;
+  bool replayEnd = false, agreesWithReplay = true;
 };
 
 // A verified predecessor or selected same-term file. A higher-term
