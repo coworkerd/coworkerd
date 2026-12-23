@@ -13,8 +13,9 @@ if (['read','ping','measure'].includes(mode)) {
 } else {
   const target = Number(mode);
   let latency = Number(process.argv[3]);
-  assert.ok([5,30].includes(latency) && [5,30].includes(target));
+  assert.ok([5,15,30].includes(latency) && [5,15,30].includes(target));
   const events = [];
+  const modules = new Map();
   createServer((req, res) => {
     const from = /^(node|api)-delay:8333$/.exec(req.headers.host)?.[1];
     if (!from) return res.writeHead(400).end();
@@ -23,6 +24,10 @@ if (['read','ping','measure'].includes(mode)) {
       (key.includes('/hostnames/') ? 'claim' : 'other');
     const delay = latency;
     const record = { from, type, delay, method: req.method, at: Date.now() };
+    if (type === 'modules') {
+      if (!modules.has(key)) modules.set(key, modules.size);
+      record.id = modules.get(key);
+    }
     const start = performance.now();
     events.push(record);
     async function forward() {

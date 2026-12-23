@@ -37,3 +37,40 @@ run #1068 on the node, recording its single normal stop. Check the whole-store
 sample intervals, quiet rate, CPU settings, peak rate, held shards, module GET
 counts and any transport failures. A capture failure leaves the project for
 inspection. The script never manages a virtual machine.
+
+## First deployment and retries for #1082
+
+Use the same CLI and fixtures. The optional release directory is the unpacked
+`coworkerd-0.7.2-linux-arm64` package. Verify its archive against the release
+checksums and run `sha256sum -c SHA256SUMS` inside it first. The driver uses
+the release Dockerfile and entrypoint with its six shipped files in both
+services and checks their hashes in each running container. Omitting that
+argument selects the checkout build and the matching kernel as above.
+
+```sh
+runner=tests/cluster/hostname-measure
+node --test "$runner"/*.test.mjs
+run_measurement() {
+  node "$runner/run.mjs" "$kernel" "$tool" "$dir/store-rate.mjs" "$@"
+}
+run_measurement "$dir/final-30-150" 30 150 trial
+run_measurement "$dir/release-30-150" 30 150 trial "$release_dir"
+run_measurement "$dir/final-15-150" 15 150 trial
+run_measurement "$dir/final-30-50" 30 50 trial
+run_measurement "$dir/release-hostname" 30 150 hostname "$release_dir"
+```
+
+Each trial cell keeps one delay for both clients from startup. The first
+two cells make three submissions of alfa/probe@v1 on the same node, tenant
+and store. The other trial cells each make a single submission. Each
+submission follows a 30 s interval without client traffic for measuring the
+store. Compare the API PUTs with the new recentTrials entries and definition
+hashes. A successful idempotent response need not run another trial.
+Relay records use opaque sequential numbers to distinguish module keys.
+Count node GETs started during each trial, with upstream response headers
+observed by the deadline and overall. A relay response alone cannot prove
+that the node consumed the bytes. Check the final active version, read back
+successful deployments and count distinct module keys in the store.
+
+The hostname cell retains the original 5 ms deployment and switch to 30 ms
+before installing routes. It does not run the three trial submissions.

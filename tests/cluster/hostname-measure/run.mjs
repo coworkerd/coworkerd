@@ -1,20 +1,24 @@
-// Measure #1031 on an isolated Compose project. No product timers change.
+// Measure #1031 and #1082 on an isolated Compose project. No product timers change.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { Cluster } from '../cluster.mjs';
+import { MeasuredCluster } from './images.mjs';
+import { deploymentPuts, trialEvidence } from './trials.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
 import { claimed, path, hosts, probe, traffic, summarize } from './probe.mjs';
 
-const [kernel,tool,sampler,out,delayText,filesText] = process.argv.slice(2).map((a,i) => i<4 ? resolve(a) : a);
+const [kernel,tool,sampler,out,delayText,filesText,mode='hostname',release] = process.argv.slice(2).map((a,i) => i<4 ? resolve(a) : a);
 const latency = Number(delayText), count = Number(filesText);
-assert.ok([5,30].includes(latency) && [5,150].includes(count));
-const deployDelay = latency===30 && count===150 ? 5 : latency;
+assert.ok(['hostname','trial'].includes(mode));
+const trial = mode === 'trial';
+if (trial) assert.ok(['30-150','15-150','30-50'].includes(delayText+'-'+filesText));
+else assert.ok([5,30].includes(latency) && [5,150].includes(count));
+const deployDelay = !trial && latency===30 && count===150 ? 5 : latency;
 const { measuredEntrypoint, StoreRates } = await import(sampler);
-const source = 'ec169a7123b10268f4bebda63dc8e9640751b687';
+const source = release ? 'dda7eae0abf0' : 'ec169a7123b10268f4bebda63dc8e9640751b687';
 await mkdir(out, { mode: 0o700 });
 const save = (name,value) => writeFileSync(join(out,name), value, { flag: 'wx', mode: 0o600 });
 const emit = (event,data) => {
@@ -24,11 +28,12 @@ const emit = (event,data) => {
 };
 const dir = await mkdtemp(join(tmpdir(), 'measure-'));
 const overlay = join(dir,'compose-delay.json');
-const cluster = new Cluster(dir,kernel,AbortSignal.timeout(15*60000),{
+const cluster = new MeasuredCluster(dir,kernel,AbortSignal.timeout(15*60000),{
   composeOverlay:overlay, singleNode:true,
   configureNode:()=>({storage:{endpoint:'http://node-delay:8333',
     credentialsFile:'/var/lib/coworkerd-secrets/server.json'}}),
 });
+if (release) cluster.release = resolve(release);
 const node = cluster.nodes[0];
 const observer = new StoreRates(join(out,'rates.jsonl'),emit);
 const store = join(dir,'storage.sh');
@@ -47,15 +52,75 @@ await writeFile(overlay, JSON.stringify({ services:{
   apiserver:{depends_on,environment:{COWORKERD_STORAGE_ENDPOINT:'http://api-delay:8333'}},
 }}));
 
-async function deploy() {
+async function project() {
   const t = await cluster.tenant('alfa');
   const update = await cluster.api(t.path,{method:'PATCH',body:{hostnames:[claimed]},timeout:60000});
   await cluster.waitForChange(t.path,update.change,{timeout:60000});
   const files = Object.fromEntries(Array.from({length:count-1},(_,i)=>['assets/f'+i+'.txt','asset '+i+'\n']));
-  const version = await cluster.deploy(t,'probe',
+  const submit = () => cluster.deploy(t,'probe',
     "export default {fetch(){return new Response('alfa/probe:v1')}};", {
-      wrangler:{assets:{directory:'./assets'}},files,
+      version:'v1',wrangler:{assets:{directory:'./assets'}},files,
     });
+  return { t, submit };
+}
+
+async function relayTrace() {
+  const data = await cluster.compose(['exec','-T','delay','node','/relay.mjs','read'],{maxBuffer:32<<20});
+  return JSON.parse(data);
+}
+
+async function measureDeployment() {
+  const { t, submit } = await project();
+  const attempts = latency===30 && count===150 ? 3 : 1;
+  const api = await container('apiserver');
+  const results = [];
+  let previous = 0;
+  for (let i=1; i<=attempts; i++) {
+    await observer.quiet(cluster,'before-deploy-'+i);
+    const started = Date.now();
+    let position, error;
+    try { position = await submit(); }
+    catch (e) { error = e; }
+    const state = await cluster.state(node);
+    const trace = await relayTrace();
+    save('relay-'+i+'.json',JSON.stringify(trace)+'\n');
+    const puts = deploymentPuts(readLog(api));
+    if (puts.length!==i && error) throw error;
+    assert.equal(puts.length,i,'expected one deployment PUT per invocation');
+    const put = puts.at(-1);
+    assert.ok(put.observedAtUnixMs>=started);
+    const trials = trialEvidence(state,previous,trace);
+    previous = state.trialLoads;
+    const result = { i, started, put, trials, held:state.durableShards.held.count, peak:observer.peak,
+      cliSucceeded:!error, position:!!position };
+    emit('trial-attempt',result);
+    results.push(result);
+    if (error && (!put.code || put.status<400 || !error.message.includes(put.code))) throw error;
+    assert.equal(!error,put.status===200);
+    assert.ok(trace.length && trace.every(r=>r.delay===latency));
+    assert.ok(trace.every(r=>r.wait===undefined || r.wait>=latency));
+    if (position) await cluster.waitForChange(t.path,position,{timeout:60000});
+  }
+  const hashes = [...new Set(results.flatMap(r=>r.trials.map(t=>t.definitionHash)))];
+  emit('trial-summary',{ attempts, puts:results.map(r=>r.put), hashes,
+    allUnavailable:results.every(r=>r.put.status===503 && r.put.code==='TRIAL_UNAVAILABLE') });
+  assert.ok(hashes.length<=1,'different definitions tried');
+  const worker = await cluster.api(t.path+'/workers/probe',{token:t.token,timeout:60000,
+    status:results.some(r=>r.put.status===200) ? 200 : 404});
+  emit('worker',{active:worker.activeVersion??null, versions:worker.versions?.length??0, code:worker.code});
+  if (results.some(r=>r.put.status===200)) {
+    assert.equal(worker.activeVersion,'v1');
+    const reply=await probe(cluster.urls[node],false,'path',0,performance.now());
+    emit('readback',reply);
+    assert.equal(reply.status,200);
+    assert.ok(reply.matched);
+  }
+  await inventory();
+}
+
+async function deploy() {
+  const { t, submit } = await project();
+  const version = await submit();
   await cluster.waitForChange(t.path, version,{timeout:60000});
   if (deployDelay !== latency) {
     const active=await cluster.compose(['exec','-T','delay','node','/relay.mjs','measure']);
@@ -67,6 +132,10 @@ async function deploy() {
     method:'PUT',token:t.token,body:{routes},timeout:60000,
   });
   await cluster.waitForChange(t.path,route.change,{timeout:60000});
+  return inventory();
+}
+
+async function inventory() {
   const {keys} = await fixtureStore(cluster,'list','tenants/alfa/');
   const filesInStore = keys.filter(k=>/^tenants\/alfa\/modules\/[a-f0-9]{64}$/.test(k));
   const dirs = new Set(filesInStore.map(k=>k.split('/modules/')[0]));
@@ -77,13 +146,18 @@ async function deploy() {
   return filesInStore.toSorted();
 }
 
-function capture(id,service) {
+function readLog(id) {
   const result=spawnSync('sh',['-c','exec podman logs --timestamps "$1" 2>&1','logs',id],
     {encoding:'utf8',timeout:60000,maxBuffer:64<<20});
   assert.equal(result.status,0);
   assert.match(result.stdout,/^\d{4}-\d\d-\d\dT/m);
-  save(service+'.log',result.stdout);
   return result.stdout;
+}
+
+function capture(id,service) {
+  const raw=readLog(id);
+  save(service+'.log',raw);
+  return raw;
 }
 async function container(service) {
   const id = await cluster.compose(['ps','-a','-q',service],{cleanup:true});
@@ -118,17 +192,7 @@ async function closeAndCount() {
   assert.equal(await cluster.command('docker',['inspect','--format','{{.State.ExitCode}}',id],{cleanup:true}),'0');
 }
 
-let observing = false, counted = false;
-emit('start',{latency,count,project:cluster.project});
-try {
-  await cluster.start();
-  const build=await cluster.compose(['exec','-T',node,'coworkerd','--version']);
-  assert.ok(build.includes('source '+source));
-  const info=await cluster.compose(['exec','-T','storage','sh','-ec',
-    'nproc; cat /sys/fs/cgroup/cpu.max; grep ^Cpus_allowed_list: /proc/self/status']);
-  emit('store',{source,info});
-  observer.start(await container('storage'));
-  observing=true;
+async function measureTraffic() {
   const files=await deploy();
   const url=cluster.urls[node];
   for (const route of Object.keys(hosts)) {
@@ -142,7 +206,7 @@ try {
   const stats=summarize(result.rows);
   const held=(await cluster.state(node)).durableShards.held.count;
   emit('traffic',{elapsed:result.elapsed,held,...stats});
-  const trace=JSON.parse(await cluster.compose(['exec','-T','delay','node','/relay.mjs','read'],{maxBuffer:32<<20}));
+  const trace=await relayTrace();
   save('store.json',JSON.stringify(trace)+'\n');
   const selected=trace.filter(r=>r.at>=result.at && r.at<result.at+300000);
   const gets=selected.filter(r=>r.from==='node' && r.method==='GET' && r.type==='modules');
@@ -154,6 +218,20 @@ try {
   const {keys}=await fixtureStore(cluster,'list','tenants/alfa/');
   assert.deepEqual(keys.filter(k=>/^tenants\/alfa\/modules\/[a-f0-9]{64}$/.test(k)).sort(),files);
   assert.equal(stats.hostname.bad+stats.path.bad,0);
+}
+
+let observing = false, counted = false;
+emit('start',{mode,source,latency,deployDelay,count,project:cluster.project});
+try {
+  await cluster.start();
+  emit('build',await cluster.verifyImages(source));
+  const info=await cluster.compose(['exec','-T','storage','sh','-ec',
+    'nproc; cat /sys/fs/cgroup/cpu.max; grep ^Cpus_allowed_list: /proc/self/status']);
+  emit('store',{source,info});
+  observer.start(await container('storage'));
+  observing=true;
+  if (trial) await measureDeployment();
+  else await measureTraffic();
 } finally {
   try {
     if (cluster.started) {
