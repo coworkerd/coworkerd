@@ -983,6 +983,7 @@ private:
     }
     std::map<std::string, Member> next;
     std::set<std::pair<std::string, uint64_t>> seen;
+    std::string unreadable;
     bool listedSelf = false;
     for (const auto& live : current) {
       if (live.id == serverId) {
@@ -991,7 +992,11 @@ private:
       }
       seen.insert({live.id, live.epoch});
       auto record = co_await addressOf(live.id, live.epoch);
-      if (!record) continue;
+      if (!record) {
+        if (!unreadable.empty()) unreadable += ", ";
+        unreadable += live.id;
+        continue;
+      }
       next[live.id] = {live.id, record->address, std::to_string(live.epoch), record->startedAtUnixMs,
           live.draining ? "draining" : "active", live.heartbeatUnixMs, live.ageMs, record->durableProcesses,
           record->instance, record->peerCapabilities, record->interNodeGeneration};
@@ -1012,6 +1017,7 @@ private:
     logMemberChanges(serverId, state.members, next, state.lists, state);
     // A skipped live record can belong to an older node. Do not treat
     // that as its departure, or a pre-registration scan as a new view.
+    state.unreadableMembers = std::move(unreadable);
     state.compactionListMs = sample.dateUnixMs && listedSelf && listedEpoch == epoch &&
         !state.selfExpired && !state.identityTaken && !state.stopping &&
         next.size() == seen.size() + 1 ? began : -1;

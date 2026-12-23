@@ -282,7 +282,9 @@ private:
   CompactionWait compactionWait(double now) const;
   enum class CompactionNotice { OPEN, GRACE, LIST, OLDER };
   CompactionNotice compactionNotice = CompactionNotice::OPEN;
+  std::optional<kj::TimePoint> olderOwnerUntil;
   void warnCompaction(const CompactionWait& wait);
+  void resumeCompaction();
   kj::Promise<void> repeatCompactionWarning();
   Catalog catalog;
   std::unique_ptr<data::GrowthAccount> growth;

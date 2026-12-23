@@ -995,7 +995,7 @@ uint64_t ProcessWriters::pendingBytes() const {
 // Wait for the ordered CLOSE before replacing any files. An unbound
 // facet is already installed. Verify unchanged images of previously
 // attached ancestors again, root last so a failure takes the cold path.
-kj::Promise<void> ProcessWriters::reloadTree(WriterRoute route) {
+kj::Promise<bool> ProcessWriters::reloadTree(WriterRoute route) {
   using Binding = std::pair<std::string, std::shared_ptr<bool>>;
   // The channel outlives this operation, but a drain can remove or
   // replace an individual slot while any CLOSE is outstanding.
@@ -1003,12 +1003,12 @@ kj::Promise<void> ProcessWriters::reloadTree(WriterRoute route) {
     auto it = routes.find(binding.first);
     KJ_REQUIRE(ready() && running && !running->ended && !running->broken && !running->draining &&
         it != routes.end() && it->second->image.writerBound == binding.second &&
-        !it->second->retirement && it->second->image.writerCurrent(), "expired home reload");
+        it->second->image.writerCurrent(), "expired home reload");
     return *it->second;
   };
   auto key = route.objectName + "/0";
   auto& root = *routes.at(key);
-  if (!root.reload) co_return;
+  if (!root.reload) co_return false;
   Binding first{key, root.image.writerBound};
   co_await root.reload->closed.addBranch();
   KJ_REQUIRE(current(first).closed);
@@ -1022,14 +1022,22 @@ kj::Promise<void> ProcessWriters::reloadTree(WriterRoute route) {
       if (!before.reload) before.reload.emplace(Slot::Retirement{});
       co_await before.reload->closed.addBranch();
     }
-    auto& member = current(*i);
-    KJ_REQUIRE(member.closed);
-    // A write before SELECT or a confirmation that landed before CLOSE
-    // changed the prefix. Leave the root closed for the normal verified
-    // reinstall on reservation. Never copy the original image over it.
-    if (member.history.current().through != member.image.image->history.plan().through) co_return;
-    KJ_REQUIRE(co_await reopenIdle(i->first, 0) != nullptr, "could not reuse closed read-only image", i->first.c_str());
+    KJ_REQUIRE(current(*i).closed);
   }
+  // Do not start copying until every delivery lane has settled. Even
+  // a different sibling or a late confirmation can require a new ledger.
+  for (auto& binding: closed) {
+    auto& member = current(binding);
+    // An actor reset can retire a binding after a refused write. It
+    // must drain with its old ledger even if no commit advanced it.
+    if (member.retirement || member.history.current().through != member.image.image->history.plan().through)
+      co_return true;
+  }
+  for (auto i = closed.rbegin(); i != closed.rend(); ++i) {
+    current(*i);
+    if (!co_await reopenIdle(i->first, 0)) co_return true;
+  }
+  co_return false;
 }
 
 // The process can evict an idle home after reserve() but before the

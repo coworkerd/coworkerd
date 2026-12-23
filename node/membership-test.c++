@@ -1372,10 +1372,10 @@ void testRouteRefresh() {
   KJ_REQUIRE(!published && store.objects.contains(key) && complete);
   store.put(key, "unreadable");
   membership->refreshMembers().wait(io.waitScope);
-  KJ_REQUIRE(!published && !complete);
+  KJ_REQUIRE(!published && !complete && membership->view().unreadableMembers == peer.nodeId);
   store.objects.erase(key);
   membership->refreshMembers().wait(io.waitScope);
-  KJ_REQUIRE(!published && complete);
+  KJ_REQUIRE(!published && complete && membership->view().unreadableMembers.empty());
   // A failed LIST retains routing state but must withdraw compatibility.
   store.failListing = true;
   auto failure = kj::runCatchingExceptions([&] { membership->refreshMembers().wait(io.waitScope); });

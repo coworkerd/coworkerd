@@ -401,7 +401,6 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
       network(networkParam),
       timer(timerParam),
       lowLevel(lowLevelParam),
-      membership(std::move(membershipParam)),
       growth(std::make_unique<data::GrowthAccount>(data::GrowthLimits{.objectBytes = settings.config.objectBytes})),
       hooks(std::move(hooksParam)) {
   settings.config.validate();
@@ -414,6 +413,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
     store.emplace(storeConfig, network, timer);
     workerStoreConfig = storeConfig;
   }
+  setMembers(std::move(membershipParam));
 }
 
 DurableLog::~DurableLog() noexcept(false) {
@@ -626,9 +626,21 @@ uint64_t DurableLog::recordLimitBytes(const DurableLogConfig& config) {
   return rawLimit > RECORD_HEADROOM_BYTES ? rawLimit - RECORD_HEADROOM_BYTES : 0;
 }
 
+static bool olderOwner(const Member& member) {
+  return member.durableProcesses && !(member.peerCapabilities & PEER_KEEPS_COVERED_FILES);
+}
+
 void DurableLog::setMembers(MemberTable members) {
   membership = std::move(members);
-  if (enabled() && nodeEpoch) compactionAllowed();
+  if (!enabled()) return;
+  // A clean restart can remove the last old heartbeat for one listing.
+  // Remember sightings across local re-registration. Reading the state or
+  // running another database's pass must never extend this interval.
+  if (std::any_of(membership.members.begin(), membership.members.end(),
+      [](const auto& entry) { return olderOwner(entry.second); })) {
+    olderOwnerUntil = timer.now() + 600 * kj::SECONDS;
+  }
+  if (nodeEpoch) compactionAllowed();
 }
 
 DurableLog::CompactionWait DurableLog::compactionWait(double now) const {
@@ -644,16 +656,28 @@ DurableLog::CompactionWait DurableLog::compactionWait(double now) const {
   // Membership already applies store time, TTL, grace and the recovery
   // anchor. A draining owner still counts. Never scan recoveryMembers.
   for (const auto& [id, member]: table.members) {
-    if (!member.durableProcesses || (member.peerCapabilities & PEER_KEEPS_COVERED_FILES)) continue;
+    if (!olderOwner(member)) continue;
     if (!names.empty()) names += ", ";
     names += id;
   }
-  if (current && names.empty()) return {};
-  std::string reason = "Merges and snapshots wait for ";
-  if (!names.empty()) reason += names + " (older version)";
-  if (!current) reason += names.empty() ? "a current member list" : " and a current member list";
+  const auto observed = timer.now();
+  const bool recent = olderOwnerUntil && observed < *olderOwnerUntil;
+  if (current && names.empty() && !recent) return {};
+  std::string reason = "Merges and snapshots wait ";
+  if (!names.empty()) {
+    reason += "for " + names + " (older version)";
+  } else if (recent) {
+    // Only the displayed estimate uses wall time. The hold uses the monotonic timer.
+    auto until = realClockUnixMs() + (*olderOwnerUntil - observed) / kj::MILLISECONDS;
+    reason += "until " + std::to_string(until) + " (Unix ms) because an older owner left";
+  }
+  if (!current) {
+    if (!names.empty() || recent) reason += " and ";
+    reason += "for a current member list";
+    if (!table.unreadableMembers.empty()) reason += " (unreadable records for " + table.unreadableMembers + ")";
+  }
   return {reason + ". Small files keep growing and the limit of 65,536 per database still applies.",
-      !names.empty()};
+      !names.empty() || recent};
 }
 
 bool DurableLog::compactionAllowed() {
@@ -662,8 +686,7 @@ bool DurableLog::compactionAllowed() {
   if (wait.reason.empty()) {
     if (compactionNotice != CompactionNotice::OPEN) {
       compactionReminder = nullptr;
-      if (compactionNotice != CompactionNotice::GRACE) log("publication-compaction-resumed", "");
-      compactionNotice = CompactionNotice::OPEN;
+      resumeCompaction();
     }
     return true;
   }
@@ -680,6 +703,11 @@ bool DurableLog::compactionAllowed() {
   return false;
 }
 
+void DurableLog::resumeCompaction() {
+  if (compactionNotice != CompactionNotice::GRACE) log("publication-compaction-resumed", "");
+  compactionNotice = CompactionNotice::OPEN;
+}
+
 void DurableLog::warnCompaction(const CompactionWait& wait) {
   log("publication-compaction-paused", "\"warning\":" + quote(wait.reason));
   compactionNotice = wait.older ? CompactionNotice::OLDER : CompactionNotice::LIST;
@@ -691,7 +719,11 @@ kj::Promise<void> DurableLog::repeatCompactionWarning() {
   for (;;) {
     co_await timer.afterDelay((compactionNotice == CompactionNotice::GRACE ? 60 : 600) * kj::SECONDS);
     auto wait = compactionWait(leaseClockMs());
-    if (wait.reason.empty()) co_return;
+    if (wait.reason.empty()) {
+      // The ten minutes can end between listings, before the next pass.
+      resumeCompaction();
+      co_return;
+    }
     warnCompaction(wait);
   }
 }
