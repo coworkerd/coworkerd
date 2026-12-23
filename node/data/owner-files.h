@@ -63,6 +63,7 @@ struct OwnerInventory {
     // Keep the exact request until the worker acknowledges the final sync.
     mutable std::optional<OwnerCoverage> pendingTrim = {};
     mutable uint64_t trimmed = 0;
+    uint64_t firstPreChecksum = 0;  // predecessor of the first retained commit
   };
   std::vector<Retained> streams;
   std::vector<FileKey> credits;

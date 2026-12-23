@@ -1,4 +1,5 @@
 #include "owner-handover.h"
+#include "bucket-open.h"
 #include "retained-put.h"
 #include "replay-job.h"
 #include "support.h"
@@ -572,8 +573,9 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
     auto verified = f.capture().wait(wait);
     std::vector<ReplayedFile> files{{first.file, {512, 1, sumOf(initial)}},
         {range, {512, 1, verified->history.checksum()}}};
+    ShardOpenings holder{{db.object.namespaceId, 0}, 1, term + 1};
     auto settle = [&] {
-      settleReplayedOwner(saved, term + 1, cut.file, verified->history,
+      settleReplayedOwner(saved, term + 1, holder, verified->history,
           files, *budget, worker.local, worker.live).wait(wait);
     };
     files.back().second.checksum ^= 1;
@@ -707,7 +709,7 @@ VerifiedHistory selected(std::vector<File> files, std::vector<ReplayedFile>& rep
 
 // Three partner logs end at 54. The old owner has one more record.
 // Check the decoded page and both independent journal positions.
-void partnerPrefix(kj::WaitScope& wait) {
+void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool renewed = false) {
   auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
   RecoveryJournal journal(*dir, db, term);
   journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
@@ -719,6 +721,7 @@ void partnerPrefix(kj::WaitScope& wait) {
   auto format = ltx::codec().outputFormat();
   std::string page(4096, 0);
   uint64_t pre = 0, base = 0;
+  std::string differentPre;
   for (uint64_t n = 1; n <= 55; ++n) {
     page[n] = char(n);
     std::string frame(24, 0);
@@ -733,8 +736,36 @@ void partnerPrefix(kj::WaitScope& wait) {
       auto& body = bucket[key(FileKey{db, file})];
       ltx::codec().write({format.version, format.flags, 4096, 1, file.start, n, base, 1000}, pre,
           [&](const ltx::Page& visit) { visit(1, page); }, [&](auto bytes) { body += bytes; });
+      if (n == 36) {
+        // A valid file checksum and the correct end do not excuse a
+        // different predecessor within the local suffix.
+        ltx::codec().write({format.version, format.flags, 4096, 1, file.start, n, base ^ 1, 1000}, pre,
+            [&](const ltx::Page& visit) { visit(1, page); }, [&](auto bytes) { differentPre += bytes; });
+      }
       base = pre;
     }
+  }
+  File next{File::SMALL_LOG, 55, 55, serving};
+  if (cover) {
+    // Two terms reuse 55. The late term-7 log is fenced out even if its
+    // endpoint matches. Only the term-8 file can settle the second stream.
+    auto write = [&](File file) {
+      auto& body = bucket[key(FileKey{db, file})];
+      ltx::codec().write({format.version, format.flags, 4096, 1, 55, 55, base, 1001}, sumOf(page),
+          [&](const ltx::Page& visit) { visit(1, page); }, [&](auto bytes) { body += bytes; });
+    };
+    write({File::SMALL_LOG, 55, 55, term});
+    page[55] = 0;
+    auto& merged = bucket[key(FileKey{db, {File::MERGED_LOG, 1, 54, term}})];
+    ltx::codec().write({format.version, format.flags, 4096, 1, 1, 54, 0, 1000}, base,
+        [&](const ltx::Page& visit) { visit(1, page); }, [&](auto bytes) { merged += bytes; });
+    page[55] = 'z';
+    write(next);
+    auto& body = bucket[key(FileKey{db, *cover})];
+    ltx::codec().write({format.version, format.flags, 4096, 1, 1, 55, 0, 1001}, sumOf(page),
+        [&](const ltx::Page& visit) { visit(1, page); }, [&](auto bytes) { body += bytes; });
+    opening = {File::CUT, 56, 56, Term{10}, serving};
+    bucket[key(FileKey{db, opening})] = "cut";
   }
   stream.evidence = records.evidence();
   auto total = stream.bytes.front() * 55;
@@ -759,20 +790,104 @@ void partnerPrefix(kj::WaitScope& wait) {
     return AppliedFile{{true, h.preChecksum, post, sumOf(image)}, h.pageSize, h.pageCount, 1};
   });
   auto& history = std::get<VerifiedHistory>(selection);
-  KJ_REQUIRE(history.plan().through == 54 && replay.size() == 3 && stream.evidence.exposed == 55);
-  settleReplayedOwner(stream, serving, opening, history, replay, *budget,
-      [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+  KJ_REQUIRE(history.plan().through == (cover ? 55 : 54) &&
+      replay.size() == (cover ? 1 : 3) && stream.evidence.exposed == 55);
+  ShardOpenings holder{{db.object.namespaceId, 0}, 1, opening.term};
+  holder.answered({db, opening}, opening.term);
+  RetainedListing originals;
+  originals.streams.emplace(term, RetainedListing::Stream{0, 55});
+  originals.streams.emplace(serving, RetainedListing::Stream{54, 55});
+  originals.add(db, {listing, {}, {}}, true);
+  auto expectedTerm = term;
+  unsigned reads = 0, large = 0;
+  bool different = false, wrongPredecessor = false;
+  originals.read = [&](FileKey id, ListedObject item) -> kj::Promise<std::optional<ltx::Metadata>> {
+    KJ_REQUIRE(id.file.term == expectedTerm && item.key == key(id));
+    if (id.file.kind != File::SMALL_LOG) ++large;
+    ++reads;
+    auto& bytes = wrongPredecessor && id.file.start == 19 ? differentPre : bucket.at(item.key);
+    auto metadata = ltx::codec().read(bytes.size(), [&](uint64_t at, uint64_t length) {
+      return bytes.substr(at, length);
+    }, [](auto, auto) {});
+    if (different && id.file.end == 54) metadata.trailer.postChecksum ^= 1;
+    return std::optional(metadata);
+  };
+  auto local = [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
     if (auto proof = std::get_if<OwnerCoverage>(&action)) {
       records.published(proof->accepted, proof->previous);
     } else {
       records.reclaim(std::get<SelectedOwnerCut>(action));
     }
     return std::make_shared<const OwnerFileReply>(OwnerFileReply{records.evidence()});
-  }, [] { return true; }).wait(wait);
+  };
+  auto current = opening.term;
+  auto settle = [&] {
+    reads = 0;
+    settleReplayedOwner(stream, current, holder, history, replay, *budget, local,
+        [] { return true; }, &originals).wait(wait);
+  };
+  auto refuse = [&] {
+    KJ_REQUIRE(kj::runCatchingExceptions(settle) != kj::none && !journal.read().published &&
+        !stream.pendingTrim && !stream.trimmed && records.read(1) && !budget->reserve(db, current, 1));
+  };
+  if (cover) {
+    different = true;
+    refuse();
+    different = false;
+    wrongPredecessor = true;
+    refuse();
+    wrongPredecessor = false;
+    auto missing = listing;
+    std::erase_if(missing, [&](auto& item) {
+      return item.key == key(FileKey{db, {File::SMALL_LOG, 19, 36, term}});
+    });
+    auto gap = missing;
+    std::erase_if(gap, [&](auto& item) {
+      return item.key == key(FileKey{db, {File::MERGED_LOG, 1, 54, term}});
+    });
+    originals.add(db, {gap, {}, {}}, true);
+    refuse();
+    KJ_REQUIRE(!large);
+    // A lost trim reply must retry exactly this file. With a complete
+    // small-log chain the old merge is never read. With a gap it is.
+    auto& inputs = cover->kind == File::SNAPSHOT ? missing : listing;
+    originals.add(db, {inputs, {}, {}}, true);
+    stream.pendingTrim = OwnerCoverage{{db, {File::SMALL_LOG, 1, 18, term}}, 0};
+    records.published(stream.pendingTrim->accepted, 0);
+  }
+  if (renewed) {
+    // Fail the first attempt after answering, before any trim.
+    stream.images[53].checksum ^= 1;
+    refuse();
+    stream.images[53].checksum ^= 1;
+    holder.partnersChanged(current, current + 1);
+    ++current;
+  }
+  settle();
+  bool fallback = cover && cover->kind == File::SNAPSHOT;
+  KJ_REQUIRE(large == unsigned(fallback) && reads == (fallback ? 2 : cover ? 3 : 0));
   for (int n = 1; n <= 54; ++n) KJ_REQUIRE(image.at(n) == n);
   auto saved = journal.read();
-  KJ_REQUIRE(!image.at(55) && saved.exposed == 55 && saved.published == 54 && saved.settled == 55 &&
-      saved.deletion == DeletionBasis::SUPERSEDED && !records.read(55) && budget->reserve(db, serving, total));
+  KJ_REQUIRE(image.at(55) == (cover ? 'z' : 0) && saved.exposed == 55 && saved.published == 54 &&
+      saved.settled == 55 && saved.deletion == DeletionBasis::SUPERSEDED && !records.read(55) &&
+      budget->reserve(db, serving, total));
+  if (!cover) return;
+
+  expectedTerm = serving;
+  reads = 0;
+  OwnerInventory second;
+  auto& later = second.streams.emplace_back(OwnerInventory::Retained{
+      {db, serving, true, 55, 54}, 0, {100}, {{4096, 1, sumOf(page)}}});
+  later.firstPreChecksum = base;
+  auto laterBudget = makeNodeUploadBudget(100);
+  second.restore(*laterBudget);
+  settleReplayedOwner(later, current, holder, history, replay, *laterBudget,
+      [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+    auto& proof = std::get<OwnerCoverage>(action);
+    KJ_REQUIRE(proof.accepted.file == next && proof.previous == 54);
+    return std::make_shared<const OwnerFileReply>(OwnerFileReply{{db, serving, true, 55, 55}});
+  }, [] { return true; }, &originals).wait(wait);
+  KJ_REQUIRE(reads == 1 && later.trimmed == 55 && laterBudget->reserve(db, current, 100));
 }
 
 void firstHigherLine() {
@@ -785,8 +900,10 @@ void firstHigherLine() {
   auto history = selected({cut.file, first.file, line, {File::SMALL_LOG, 2, 3, serving}, head}, replay);
   auto& chain = history.plan().cutChain;
   KJ_REQUIRE(chain.size() == 3 && chain[0] == head && chain[1] == line && history.plan().through == 3);
+  ShardOpenings holder{{db.object.namespaceId, 0}, 1, current};
+  holder.answered({db, head}, current);
   auto verify = [&](uint64_t published) {
-    return SelectedOwnerCut::verify(history, current, head, {db, term, true, 3, published}, 3);
+    return SelectedOwnerCut::verify(history, current, holder, {db, term, true, 3, published}, 3);
   };
   KJ_REQUIRE(verify(1).receipt().settled == 3);
   for (uint64_t published: {0, 2}) {
@@ -794,6 +911,58 @@ void firstHigherLine() {
     KJ_REQUIRE(error != kj::none &&
         KJ_ASSERT_NONNULL(error).getDescription().contains("unproved owner exclusion"));
   }
+  holder.partnersChanged(current, current + 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(1); }) != kj::none);
+  ++current;
+  KJ_REQUIRE(verify(1).receipt().settled == 3);
+  holder.release();
+  holder.acquire(++current);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(1); }) != kj::none);
+  holder.answered({db, {File::CUT, 4, 4, current, serving}}, current);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(1); }) != kj::none);
+}
+
+void snapshotLine() {
+  // The higher snapshot fences the cut at 2. A later opening at 4
+  // cannot by itself explain why the old owner lost records 2 and 3.
+  File line{File::CUT, 2, 2, serving, term};
+  File snapshot{File::SNAPSHOT, 1, 1, 9};
+  File head{File::CUT, 4, 4, 10, serving};
+  std::vector<ReplayedFile> replay;
+  auto history = selected({cut.file, first.file, line, snapshot, {File::SMALL_LOG, 2, 3, 9}, head}, replay);
+  ShardOpenings holder{{db.object.namespaceId, 0}, 1, head.term};
+  holder.answered({db, head}, head.term);
+  KJ_REQUIRE(history.plan().snapshot == snapshot && history.plan().cutChain.size() == 1);
+  auto verify = [&](uint64_t published) {
+    return SelectedOwnerCut::verify(history, head.term, holder, {db, term, true, 3, published}, 3);
+  };
+  KJ_REQUIRE(verify(1).receipt().settled == 3);
+  for (uint64_t wrong: {0, 2}) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(wrong); }) != kj::none);
+  }
+
+  // A later, selected snapshot cannot erase the earlier line.
+  replay.clear();
+  File latest{File::SNAPSHOT, 1, 3, head.term};
+  auto replaced = selected({cut.file, first.file, line, snapshot, latest, head}, replay);
+  KJ_REQUIRE(replaced.plan().snapshot == latest);
+  RetainedListing inputs;
+  inputs.streams.emplace(term, RetainedListing::Stream{1, 3});
+  inputs.streams.emplace(serving, RetainedListing::Stream{1, 3});
+  inputs.add(db, {{{key(FileKey{db, snapshot}), 0, "\"v1\"", 1}}, {}, "more"}, true);
+  inputs.add(db, {{{key(FileKey{db, latest}), 0, "\"v1\"", 1}}, {}, {}}, false);
+  auto earlier = inputs.streams.at(term).higherSnapshot;
+  KJ_REQUIRE(earlier == snapshot);
+  auto proof = SelectedOwnerCut::verify(replaced, head.term, holder, {db, term, true, 3, 1}, 3, earlier);
+  KJ_REQUIRE(proof.receipt().settled == 3);
+
+  // The answered cut itself can leave the chain after renewal.
+  replay.clear();
+  auto renewed = selected({cut.file, first.file, line, snapshot}, replay);
+  ShardOpenings original{{db.object.namespaceId, 0}, 1, serving};
+  original.answered({db, line}, serving);
+  original.partnersChanged(serving, 9);
+  KJ_REQUIRE(SelectedOwnerCut::verify(renewed, 9, original, {db, term, true, 3, 1}, 3).receipt().settled == 3);
 }
 
 enum class Cleanup { NORMAL, PARTIAL, INDEX_ONLY };
@@ -848,12 +1017,14 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
     // Construct the durable state between two removals. The terminal
     // position outlives the only file that established admission 3.
     records.published(first, 0);
-    auto proof = SelectedOwnerCut::verify(history, serving, opening, journal.read(), 3);
+    ShardOpenings holder{{db.object.namespaceId, 0}, 1, serving};
+    holder.answered({db, opening}, serving);
+    auto proof = SelectedOwnerCut::verify(history, serving, holder, journal.read(), 3);
     journal.settle(proof);
     auto shorter = expected;
     shorter.settled = 0;
     shorter.deletion = DeletionBasis::NONE;
-    auto wrong = SelectedOwnerCut::verify(history, serving, opening, shorter, 2);
+    auto wrong = SelectedOwnerCut::verify(history, serving, holder, shorter, 2);
     KJ_REQUIRE(kj::runCatchingExceptions([&] { journal.settle(wrong); }) != kj::none);
     dir->remove(last);
     if (cleanup == Cleanup::INDEX_ONLY) dir->remove(kj::Path::parse(kj::str(stem.c_str(), "-2.commit")));
@@ -863,7 +1034,9 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   } else {
     unsigned calls = 0;
     auto settle = [&](const VerifiedHistory& selected, const File& answered) {
-      settleReplayedOwner(stream, serving, answered, selected, replay, *budget,
+      ShardOpenings holder{{db.object.namespaceId, 0}, 1, answered.term};
+      holder.answered({db, answered}, answered.term);
+      settleReplayedOwner(stream, serving, holder, selected, replay, *budget,
           [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
         ++calls;
         OwnerFileJob job{*epoch, epoch, space, db, term, 0, action};
@@ -952,6 +1125,56 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   handover.verify(old, next).wait(wait);
 }
 
+// The later merge hides 11 only. Validate its original before crediting
+// the still-selected 12, without reading either 10 or 12 again.
+void partialMerge(kj::WaitScope& wait) {
+  File base{File::SMALL_LOG, 1, 10, term};
+  File hidden{File::SMALL_LOG, 11, 11, term};
+  File visible{File::SMALL_LOG, 12, 12, term};
+  File merge{File::MERGED_LOG, 1, 11, serving};
+  File head{File::CUT, 13, 13, 9, term};
+  std::vector<File> files{cut.file, base, hidden, visible, merge, head};
+  std::vector<ReplayedFile> replay;
+  auto history = selected(files, replay);
+  KJ_REQUIRE(replay.size() == 2 && replay[0].first == merge && replay[1].first == visible);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
+  journal.expose(12);
+  journal.published({db, base});
+  OwnerInventory inventory;
+  auto& stream = inventory.streams.emplace_back(OwnerInventory::Retained{
+      journal.read(), 0, {100, 100}, {replay[0].second, replay[1].second}});
+  stream.firstPreChecksum = sumOf(std::string(512, 'a' + 10));
+  auto budget = makeNodeUploadBudget(200);
+  inventory.restore(*budget);
+  ShardOpenings holder{{db.object.namespaceId, 0}, 1, head.term};
+  holder.answered({db, head}, head.term);
+  ObjectListingPage page;
+  for (auto& file: files) page.objects.push_back({key(FileKey{db, file}), 0, "\"v1\"", 1});
+  std::ranges::sort(page.objects, {}, &ListedObject::key);
+  RetainedListing originals;
+  originals.streams.emplace(term, RetainedListing::Stream{10, 12});
+  originals.add(db, page, true);
+  unsigned reads = 0;
+  originals.read = [&](FileKey id, ListedObject) -> kj::Promise<std::optional<ltx::Metadata>> {
+    KJ_REQUIRE(id.file == hidden && ++reads == 1);
+    auto format = ltx::codec().outputFormat();
+    return std::optional(ltx::Metadata{{format.version, format.flags, 512, 1, 11, 11,
+        stream.firstPreChecksum, 1000}, {}, {stream.images.front().checksum, 1}});
+  };
+  settleReplayedOwner(stream, head.term, holder, history, replay, *budget,
+      [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+    auto& proof = std::get<OwnerCoverage>(action);
+    KJ_REQUIRE(proof.previous == journal.read().published &&
+        proof.accepted.file == (proof.previous == 10 ? hidden : visible));
+    journal.published(proof.accepted);
+    return std::make_shared<const OwnerFileReply>(OwnerFileReply{journal.read()});
+  }, [] { return true; }, &originals).wait(wait);
+  KJ_REQUIRE(reads == 1 && journal.read().published == 12 && stream.trimmed == 12 &&
+      budget->reserve(db, head.term, 200));
+}
+
 void selectedReplay(kj::WaitScope& wait) {
   std::vector<ReplayedFile> replay;
   auto history = selected({cut.file, first.file, {File::SMALL_LOG, 2, 2, term},
@@ -966,7 +1189,9 @@ void selectedReplay(kj::WaitScope& wait) {
   auto budget = makeNodeUploadBudget(200);
   inventory.restore(*budget);
   auto settle = [&] {
-    settleReplayedOwner(stream, serving, history.plan().cutChain.front(), history, replay, *budget,
+    ShardOpenings holder{{db.object.namespaceId, 0}, 1, serving};
+    holder.answered({db, history.plan().cutChain.front()}, serving);
+    settleReplayedOwner(stream, serving, holder, history, replay, *budget,
         [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
       journal.published(std::get<OwnerCoverage>(action).accepted);
       return std::make_shared<const OwnerFileReply>(OwnerFileReply{journal.read()});
@@ -990,8 +1215,13 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string_view(argv[1]) == "selected-replay") {
     selectedReplay(io.waitScope);
+    partialMerge(io.waitScope);
     partnerPrefix(io.waitScope);
+    partnerPrefix(io.waitScope, File{File::MERGED_LOG, 1, 55, Term{9}});
+    partnerPrefix(io.waitScope, File{File::SNAPSHOT, 1, 55, Term{9}});
+    partnerPrefix(io.waitScope, {}, true);
     firstHigherLine();
+    snapshotLine();
     selectedSuffix(io.waitScope, Cleanup::NORMAL);
     selectedSuffix(io.waitScope, Cleanup::PARTIAL);
     selectedSuffix(io.waitScope, Cleanup::INDEX_ONLY);
