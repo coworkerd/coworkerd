@@ -106,10 +106,11 @@ class LocalCluster extends Cluster {
     const path = join(root, `${name}-failure.txt`);
     let log = `${error.stack ?? error}\n`;
     if (this.started) {
-      for (const args of [['ps', '-a'], ['logs', '--no-color', '--tail', '300']]) {
-        try { log += `\n${await this.compose(args, { cleanup: true, timeout: 15000 })}\n`; }
-        catch (capture) { log += `\n${capture.message}\n`; }
-      }
+      const options = { cleanup: true, timeout: 15000 };
+      try { log += `\n${await this.command('podman', ['ps', '-a', '--filter', `label=com.docker.compose.project=${this.project}`], options)}\n`; }
+      catch (capture) { log += `\n${capture.message}\n`; }
+      try { log += `\n${await this.compose(['logs', '--no-color', '--tail', '300'], options)}\n`; }
+      catch (capture) { log += `\n${capture.message}\n`; }
     }
     await writeFile(path, log, { mode: 0o600 });
   }
@@ -136,14 +137,22 @@ class LocalCluster extends Cluster {
   }
 
   async killed(node) {
-    const id = await this.compose(['ps', '-a', '-q', node]);
-    assert.ok(id && !id.includes('\n'), `one container for ${node}`);
+    const id = await this.containerId(node);
     await this.compose(['kill', '-s', 'SIGKILL', node]);
     await eventually(`${node} is stopped`, async () => {
       const state = JSON.parse(await this.command('podman', ['inspect', '--format', '{{json .State}}', id]));
       assert.equal(state.Running, false);
       assert.equal(state.ExitCode, 137);
     });
+    return id;
+  }
+
+  async containerId(node) {
+    assert.ok(this.nodes.includes(node) || node === 'apiserver');
+    const id = await this.command('podman', ['ps', '-a', '-q',
+      '--filter', `label=com.docker.compose.project=${this.project}`,
+      '--filter', `label=com.docker.compose.service=${node}`]);
+    assert.ok(id && !id.includes('\n'), `one container for ${node}`);
     return id;
   }
 
@@ -155,8 +164,7 @@ class LocalCluster extends Cluster {
   }
 
   async nodeLogs(node, since) {
-    const id = await this.compose(['ps', '-q', node]);
-    assert.ok(id && !id.includes('\n'), `one running container for ${node}`);
+    const id = await this.containerId(node);
     return this.command('podman', ['logs', '--since', since, id], { maxBuffer: 16 * 1024 * 1024 });
   }
 }
