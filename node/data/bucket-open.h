@@ -185,6 +185,7 @@ struct OpenInputs {
   std::function<kj::Promise<std::optional<ltx::Metadata>>(
       FileKey, ListedObject, const ltx::Codec&, ltx::Page)> read;
   std::function<kj::Promise<void>(FileKey, bool after)> cut = {};
+  std::function<void(size_t)> planned = {};
 };
 
 template <typename Objects, typename Progress = ListingProgress>
@@ -199,6 +200,9 @@ public:
         formatBody(state::formatOnlyBody(expected.format)), checkLatest(std::move(checkLatest)),
         openings(openings), inputs(std::move(inputs)) {}
 
+  void planned(size_t files) override {
+    if (inputs && inputs->planned) inputs->planned(files);
+  }
   ListingSpace listingSpace() const override {
     checkLive();
     KJ_REQUIRE(inputs.has_value() && !inputs->listing.tenantId.empty(), "missing open scratch account");

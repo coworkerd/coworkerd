@@ -88,7 +88,8 @@ struct ProcessWriters::Slot {
     kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
     kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
   };
-  std::optional<Retirement> retirement;
+  std::optional<Retirement> retirement, reload;
+  std::optional<kj::ForkedPromise<void>> copying;
   struct Clear {
     uint64_t ticket;
     FinishClear finish;
@@ -230,6 +231,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   ProcessWriters& process;
   kj::AsyncIoStream& socket;
   std::function<uint64_t()> deadline;
+  std::function<kj::Promise<void>()> selectLimit;
+  std::function<void()> channelLost;
+  kj::PromiseFulfillerPair<void> lost = kj::newPromiseAndFulfiller<void>();
+  kj::ForkedPromise<void> disconnected = kj::mv(lost.promise).fork();
   kj::PromiseFulfillerPair<void> failure = kj::newPromiseAndFulfiller<void>();
   std::map<uint64_t, Lane> deliveries;
   struct PendingRead {
@@ -272,8 +277,29 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   kj::Canceler io;
   kj::TaskSet tasks{*this};
 
-  Channel(ProcessWriters& process, kj::AsyncIoStream& socket, std::function<uint64_t()> deadline)
-      : process(process), socket(socket), deadline(std::move(deadline)) {}
+  Channel(ProcessWriters& process, kj::AsyncIoStream& socket, std::function<uint64_t()> deadline,
+      std::function<kj::Promise<void>()> selectLimit, std::function<void()> channelLost)
+      : process(process), socket(socket), deadline(std::move(deadline)), selectLimit(std::move(selectLimit)),
+        channelLost(std::move(channelLost)) {}
+
+  // Stop admission immediately. The read loop still owns the complete
+  // deliveries and their grants until they settle or the child is reaped.
+  void failed(const char* reason) {
+    if (std::exchange(broken, true)) return;
+    if (!ended && !draining)
+      KJ_LOG(WARNING, "durable writer channel ended", process.pid, process.generation, reason);
+    // A failed channel cannot supply the remaining CLOSE receipts.
+    // Settle only reload waiters here. Retirements still require proof.
+    for (auto& [_, slot]: process.routes) {
+      if (slot->reload) {
+        auto& signal = slot->reload->done.fulfiller;
+        if (signal->isWaiting()) signal->reject(KJ_EXCEPTION(DISCONNECTED, "channel ended during home close"));
+        slot->reload.reset();
+      }
+    }
+    if (!ended && channelLost) channelLost();
+    lost.fulfiller->fulfill();
+  }
 
   // A tryRead with minimum one never holds an invisible partial
   // header. Let ready continuations run before taking this snapshot.
@@ -294,6 +320,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     }
     tail.resize(used);
     ended = true;
+    failed("reaped");
     io.cancel("durable process reaped");
   }
 
@@ -307,10 +334,17 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       }
       try {
         auto n = co_await io.wrap(socket.tryRead(dst + used, 1, size - used));
-        if (!n) break;
+        if (!n) {
+          failed("EOF");
+          break;
+        }
         used += n;
-      } catch (...) {
-        if (!ended) throw;
+      } catch (kj::Exception& error) {
+        if (!ended) {
+          if (error.getType() != kj::Exception::Type::DISCONNECTED) throw;
+          failed("read disconnected");
+          break;
+        }
       }
     }
     co_return used;
@@ -365,7 +399,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       if (error.getType() != kj::Exception::Type::DISCONNECTED) throw;
       // Failure to return an ACK must not discard later complete
       // messages already sent by the child.
-      broken = true;
+      failed("write disconnected");
     }
   }
   kj::Promise<void> send(Slot* authority, std::string reply) {
@@ -388,6 +422,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       lane.closed = true;
       asked.erase(slot.open);
       if (slot.retirement) slot.retirement->done.fulfiller->fulfill();
+      if (slot.reload) slot.reload->done.fulfiller->fulfill();
       checkDrained();
       co_return;
     }
@@ -525,10 +560,11 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   }
 };
 
-kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline) {
+kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline,
+    std::function<kj::Promise<void>()> selectLimit, std::function<void()> channelLost) {
   KJ_REQUIRE(!negotiated && !stopped);
   KJ_DEFER(disconnect());
-  Channel channel(*this, socket, std::move(deadline));
+  Channel channel(*this, socket, std::move(deadline), std::move(selectLimit), std::move(channelLost));
   running = &channel;
   KJ_DEFER(running = nullptr);
   co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
@@ -665,6 +701,15 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
   if (it == routes.end()) return kj::none;
   auto& slot = *it->second;
   if (slot.route != route || !slot.open || slot.unconfirmed) return kj::none;
+  // A refused idle SELECT released its receipt. The file worker may
+  // still own this database until it sees that cancellation.
+  if (slot.copying)
+    return slot.copying->addBranch().exclusiveJoin(running->disconnected.addBranch());
+  // The install can finish just before the refusal requests CLOSE.
+  // Even if a parked socket names an earlier open, fence this one
+  // until the ordered receipt or channel loss.
+  if (slot.reload && !slot.closed)
+    return slot.reload->closed.addBranch().exclusiveJoin(running->disconnected.addBranch());
   auto lane = running->deliveries.find(slot.open);
   if (lane != running->deliveries.end() && lane->second.closing) {
     if (!lane->second.closed) return lane->second.tail.addBranch();
@@ -733,7 +778,14 @@ kj::Promise<void> ProcessWriters::retire(WriterRoute route) {
 kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {
   KJ_REQUIRE(route.facet && running && ready());
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
-  KJ_REQUIRE(slot.route == route && !slot.clear && slot.open);
+  KJ_REQUIRE(slot.route == route && !slot.clear);
+  // A deferred selection can finish before any request uses its binding.
+  // DELETE or CLEAR may be the first operation after the join.
+  if (!slot.binding) {
+    discardUnused(route);
+    co_return;
+  }
+  KJ_REQUIRE(slot.open);
   auto& lane = running->deliveries.at(slot.open);
   KJ_REQUIRE(lane.closing, "facet is still in use");
   co_await lane.tail.addBranch();
@@ -769,7 +821,7 @@ std::optional<uint32_t> ProcessWriters::cutForTest() {
   // Give the live child EOF on the reply channel. Keep reading already
   // sent commands and let the normal process exit settle their grants.
   running->socket.shutdownWrite();
-  running->broken = true;
+  running->failed("test cut");
   return pid;
 }
 
@@ -940,6 +992,46 @@ uint64_t ProcessWriters::pendingBytes() const {
   return total;
 }
 
+// Wait for the ordered CLOSE before replacing any files. An unbound
+// facet is already installed. Verify unchanged images of previously
+// attached ancestors again, root last so a failure takes the cold path.
+kj::Promise<void> ProcessWriters::reloadTree(WriterRoute route) {
+  using Binding = std::pair<std::string, std::shared_ptr<bool>>;
+  // The channel outlives this operation, but a drain can remove or
+  // replace an individual slot while any CLOSE is outstanding.
+  auto current = [&](const Binding& binding) -> Slot& {
+    auto it = routes.find(binding.first);
+    KJ_REQUIRE(ready() && running && !running->ended && !running->broken && !running->draining &&
+        it != routes.end() && it->second->image.writerBound == binding.second &&
+        !it->second->retirement && it->second->image.writerCurrent(), "expired home reload");
+    return *it->second;
+  };
+  auto key = route.objectName + "/0";
+  auto& root = *routes.at(key);
+  if (!root.reload) co_return;
+  Binding first{key, root.image.writerBound};
+  co_await root.reload->closed.addBranch();
+  KJ_REQUIRE(current(first).closed);
+  std::vector<Binding> closed;
+  for (auto i = routes.lower_bound(key); i != routes.end() && i->second->route.objectName == route.objectName; ++i) {
+    if (i->second->binding) closed.emplace_back(i->first, i->second->image.writerBound);
+  }
+  for (auto i = closed.rbegin(); i != closed.rend(); ++i) {
+    auto& before = current(*i);
+    if (!before.closed) {
+      if (!before.reload) before.reload.emplace(Slot::Retirement{});
+      co_await before.reload->closed.addBranch();
+    }
+    auto& member = current(*i);
+    KJ_REQUIRE(member.closed);
+    // A write before SELECT or a confirmation that landed before CLOSE
+    // changed the prefix. Leave the root closed for the normal verified
+    // reinstall on reservation. Never copy the original image over it.
+    if (member.history.current().through != member.image.image->history.plan().through) co_return;
+    KJ_REQUIRE(co_await reopenIdle(i->first, 0) != nullptr, "could not reuse closed read-only image", i->first.c_str());
+  }
+}
+
 // The process can evict an idle home after reserve() but before the
 // event reaches it. Never give a new open the old receiver or its proof.
 // A read-only binding has not changed the selected prefix. With a live
@@ -951,16 +1043,27 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
         !bindings.contains(binding);
   };
   if (!live() || !old.closed || !old.receiver.get() || old.binding == binding || old.retirement ||
-      old.route.facet || old.openingFacet || old.clear || old.unconfirmed || old.reopening ||
+      (binding && old.route.facet) || old.openingFacet || old.clear || old.unconfirmed || old.reopening ||
       old.image.image->physical) co_return nullptr;
   auto lane = running->deliveries.find(old.open);
   if (lane == running->deliveries.end() || !lane->second.closed) co_return nullptr;
   auto token = old.image.writerBound;
-  old.reopening = true;  // A failed installation requires the full drain path.
+  old.reopening = true;
+  KJ_DEFER({
+    // A cancelled copy cannot be selected. Fence this already closed
+    // slot for a full drain, never a replacement that reused its key.
+    auto it = routes.find(key);
+    if (it != routes.end() && it->second->image.writerBound == token) {
+      auto& slot = *it->second;
+      slot.reopening = false;
+      if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
+    }
+  });
   auto through = old.history.current().through;
   if (through != old.image.image->history.plan().through) {
     // The callback detaches and destroys this slot. Only a fresh writer
     // installed for this dispatch can answer the outstanding SELECT.
+    if (!binding) co_return nullptr;
     auto reinstall = old.reports.reinstall;
     auto route = old.route;
     if (!reinstall || !co_await reinstall() || !live()) co_return nullptr;
@@ -972,8 +1075,13 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
     co_return next.image.writerBound;
   }
   if (!old.reports.reopen || !old.receiver->retireReadOnly()) co_return nullptr;
-  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image});
-  auto next = co_await old.reports.reopen(receipt);
+  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image, !binding});
+  auto copy = old.reports.reopen(receipt).fork();
+  // Keep only a completion barrier, never the receipt that permits the
+  // copy to commit. A later reservation must drain even on copy failure.
+  // A tree reload is already joined through ServingOpens.
+  if (binding) old.copying = copy.addBranch().ignoreResult().catch_([](kj::Exception&&) {}).fork();
+  auto next = co_await copy.addBranch();
   auto found = routes.find(key);
   if (!next || !live() || found == routes.end() || found->second->image.writerBound != token ||
       next->image != old.image.image || next->holder != old.image.holder ||
@@ -1018,6 +1126,17 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     out.byte(static_cast<uint8_t>(action));
     out.byte(0);
     if (action == Action::SELECT) {
+      // One budget from arrival, including a previous CLOSE, registry
+      // work and an idle reinstall. Only the wait can time out. Never
+      // race the publication of a binding against the refusal reply.
+      auto limit = running
+          ? running->selectLimit().exclusiveJoin(running->disconnected.addBranch()).fork()
+          : kj::ForkedPromise<void>(nullptr);
+      auto wait = [&](kj::Promise<void> work) {
+        auto done = work.then([] { return true; });
+        if (!running) return done;
+        return done.exclusiveJoin(limit.addBranch().then([] { return false; }));
+      };
       WriterRoute route{in.text(), in.text(), in.text(), in.word(), in.word(), in.text()};
       in.end();
       auto key = route.objectName + "/" + std::to_string(route.facet);
@@ -1041,7 +1160,20 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         parent.openingFacet = true;
         KJ_DEFER(parent.openingFacet = false);
         try {
-          co_await parent.reports.openFacet(route.facet, route.name);
+          if (!co_await wait(parent.reports.openFacet(route.facet, route.name))) {
+            // LocalFacet retains a failed initialization on the actor tree.
+            // Discard only that tree, leaving every other home running.
+            if (live()) {
+              auto& root = *routes.at(route.objectName + "/0");
+              if (!root.closed && !root.reload) {
+                root.reload.emplace(Slot::Retirement{});
+                if (root.reports.retireSockets) root.reports.retireSockets();
+                running->askClose(root);
+              }
+            }
+            out.bytes.back() = 1;
+            co_return std::move(out.bytes);
+          }
         } catch (const kj::Exception&) {
           out.bytes.back() = 1;
           co_return std::move(out.bytes);
@@ -1060,7 +1192,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           // Only this open's deliveries precede its CLOSE. Other roots
           // keep serving while SELECT waits for that precise receipt.
           auto token = found->second->image.writerBound;
-          co_await lane->second.tail.addBranch();
+          if (!co_await wait(lane->second.tail.addBranch())) {
+            out.bytes.back() = 1;
+            co_return std::move(out.bytes);
+          }
           found = routes.find(key);
           if (found == routes.end() || found->second->image.writerBound != token ||
               bindings.contains(binding)) {
@@ -1072,7 +1207,9 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       if (found->second->closed) {
         std::shared_ptr<bool> token;
         try {
-          token = co_await reopenIdle(key, binding);
+          auto open = reopenIdle(key, binding);
+          if (running) open = open.exclusiveJoin(limit.addBranch().then([] { return std::shared_ptr<bool>{}; }));
+          token = co_await kj::mv(open);
         } catch (const kj::Exception&) {
           out.bytes.back() = 1;
           co_return std::move(out.bytes);

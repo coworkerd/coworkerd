@@ -583,6 +583,35 @@ UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
   return {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT};
 }
 
+// A SELECT has a short waiter on LOG. Its installation has the same
+// lifetime and the same join point as a first root or a continued tree.
+kj::Promise<void> NodeControl::selectFacet(std::shared_ptr<const WriterOpening> parent, uint32_t slot,
+    kj::Promise<void> bind) {
+  auto& db = parent->db();
+  auto& shard = parent->winner.shard;
+  auto held = openings.at({shard.namespaceId, shard.number});
+  auto& pin = held->writers.at({db.object.objectId, db.number});
+  KJ_REQUIRE(heldTerm(shard) == parent->term() && held->winner == parent->winner &&
+      pin->opening == parent && pin->current() && parent->owns() && !parent->admission.expired() &&
+      parent->served->load() && !parent->detached->load(), "inactive facet selection");
+  OpeningKey key{db.object.objectId, 0};
+  auto& weak = held->routing[key];
+  KJ_REQUIRE(weak.expired(), "another installation owns this tree");
+  auto route = std::make_shared<RootRoute>(RootRoute{
+      std::shared_ptr<const WriterDispatch>(parent, &parent->process), {}});
+  auto work = bind.catch_([object = db.object.objectId](kj::Exception&& error) {
+    KJ_LOG(WARNING, "facet installation failed", object.c_str(), error);
+    return kj::Promise<void>(kj::mv(error));
+  });
+  auto install = held->installs.wrap(kj::mv(work)).attach(kj::defer([held, key, term = held->term] {
+    if (held->term == term) held->routing.erase(key);
+  }));
+  serving->start(kj::mv(install), route, parent->space.tenantId, db.object.namespaceId, db.object.objectId,
+      parent->process.processId, parent->process.generation);
+  weak = route;
+  return route->opening.wait(slot);
+}
+
 // The process is chosen after openObject(). Only the selected, ready
 // generation can request this installation. Concurrent reservations
 // share one cut, one local slot and one set of LOG-side accounts.
@@ -591,11 +620,12 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   catalog::NamespaceOwner selected;
   auto check = co_await checkRootSelection(node, target, epoch, false, &selected);
   if (!check.ready) co_return check;
-  if (!node->serving->current(processId, generation)) {
+  auto unavailable = [] {
     DurableLog::ObjectReady gone{false, 503, "DO_UNAVAILABLE", "writer generation is unavailable"};
     gone.channelMissing = true;
-    co_return gone;
-  }
+    return gone;
+  };
+  if (!node->serving->current(processId, generation)) co_return unavailable();
   auto held = node->openings.at({target.namespaceId, target.shard});
   OpeningKey key{target.objectId, 0};
   auto& weak = held->routing[key];
@@ -614,7 +644,9 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     if (auto pin = held->writers.find(key); pin != held->writers.end()) {
       if (!pin->second->opening->detached->load(std::memory_order_acquire)) {
         if (!matches(pin->second->opening->process)) co_return busy;
-        if (!held->mayHavePreserved) co_return co_await checkRoot(node, target, epoch, true);
+        auto child = std::next(pin);
+        if (!held->mayHavePreserved && (child == held->writers.end() || child->first.first != target.objectId))
+          co_return co_await checkRoot(node, target, epoch, true);
         continued = pin->second->opening;
       } else {
         previous = pin->second;
@@ -650,6 +682,7 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   auto installed = co_await route->opening.wait().then(
       [] { return true; }, [](kj::Exception&&) { return false; });
   if (!installed) {
+    if (!node->serving->current(processId, generation)) co_return unavailable();
     failed.notReady = co_await refreshedOpening(node->tenants, node->dispatch, selected,
         held->winner.shard, held->term, {target.namespaceId, target.objectId});
     co_return failed;
@@ -1168,6 +1201,8 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
       handle->database.object == db.object && handle->database.number > db.number &&
       handle->binding && handle->binding->parent == db.number &&
       record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
+  if (auto route = held->routing.at({db.object.objectId, 0}).lock())
+    route->opening.selecting(handle->database.number);
   KJ_REQUIRE(co_await currentOwner(held->winner) && current(), "expired facet owner");
   FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), current);
   auto number = co_await registry.resolve(*handle->binding, FacetAccess::LOOKUP);
@@ -1366,6 +1401,9 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
         return result;
       });
     }
+  };
+  inputs.planned = [route](size_t files) {
+    if (auto active = route.lock()) active->opening.planned(files);
   };
   if (observed) {
     inputs.cut = [&](FileKey file, bool after) {
