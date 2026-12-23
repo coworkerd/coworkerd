@@ -12,6 +12,7 @@ import { claimed, path, hosts, probe, traffic, summarize } from './probe.mjs';
 const [kernel,tool,sampler,out,delayText,filesText] = process.argv.slice(2).map((a,i) => i<4 ? resolve(a) : a);
 const latency = Number(delayText), count = Number(filesText);
 assert.ok([5,30].includes(latency) && [5,150].includes(count));
+const deployDelay = latency===30 && count===150 ? 5 : latency;
 const { measuredEntrypoint, StoreRates } = await import(sampler);
 const source = 'ec169a7123b10268f4bebda63dc8e9640751b687';
 await mkdir(out, { mode: 0o700 });
@@ -37,7 +38,7 @@ await writeFile(store,measuredEntrypoint(await readFile(join(cluster.productRoot
 await chmod(store,0o755);
 await writeFile(overlay, JSON.stringify({ services:{
   storage:{volumes:[mount(store,'/usr/local/bin/coworkerd-storage')]},
-  delay:{image:'node:22-trixie',user:'10001:10001',command:['node','/relay.mjs',String(latency)],
+  delay:{image:'node:22-trixie',user:'10001:10001',command:['node','/relay.mjs',String(latency),String(deployDelay)],
     volumes:[mount(join(import.meta.dirname,'relay.mjs'),'/relay.mjs')],
     networks:{backend:{aliases:['node-delay','api-delay']}},
     depends_on:{init:{condition:'service_completed_successfully'}},
@@ -56,6 +57,11 @@ async function deploy() {
       wrangler:{assets:{directory:'./assets'}},files,
     });
   await cluster.waitForChange(t.path, version,{timeout:60000});
+  if (deployDelay !== latency) {
+    const active=await cluster.compose(['exec','-T','delay','node','/relay.mjs','measure']);
+    assert.equal(active,String(latency));
+    emit('switch-before-routes',{deployDelay,latency});
+  }
   const routes = Object.values(hosts).map(host => ({host:host==='localhost'?'*':host,pathPrefix:path}));
   const route = await cluster.api(t.path+'/workers/probe/routes', {
     method:'PUT',token:t.token,body:{routes},timeout:60000,
@@ -143,6 +149,7 @@ try {
   const waits=selected.map(r=>r.wait).filter(Number.isFinite).toSorted((a,b)=>a-b);
   emit('relay',{requests:selected.length,filesRead:gets.length,failed:selected.filter(r=>r.failed).length,
     errors5xx:selected.filter(r=>r.status>=500).length,addedMin:waits[0],addedMedian:waits[Math.floor(waits.length/2)]});
+  assert.ok(selected.every(r => r.delay===latency));
   assert.ok(waits[0]>=latency && gets.length>=count);
   const {keys}=await fixtureStore(cluster,'list','tenants/alfa/');
   assert.deepEqual(keys.filter(k=>/^tenants\/alfa\/modules\/[a-f0-9]{64}$/.test(k)).sort(),files);

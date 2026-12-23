@@ -18,7 +18,10 @@ combinations its own new directory and time slot. One local node and one
 SeaweedFS instance start fresh per cell. Both node and API storage clients go
 through the delay relay. It preserves signed requests and measures the added
 wait separately from the storage and network response. Initialization uses
-the regular fixture. The tenant has one entry module plus 4 or 149 distinct
+the regular fixture. In the 30 ms / 150-file cell only, deployment at 30 ms
+failed with TRIAL_UNAVAILABLE. This driver uses 5 ms for setup of that cell
+and switches to 30 ms before installing the two routes. It checks every
+request in the timed window against the target delay. The tenant has one entry module plus 4 or 149 distinct
 static assets, checked by LIST, and two routes to the same Worker.
 
 After warming the two routes and measuring a quiet interval, send a pair of
