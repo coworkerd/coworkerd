@@ -326,7 +326,7 @@ a writer that supports snapshots.
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
 | Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
+| Snapshot | Selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes, or include more than 128 small logs for a database of at most 256 MiB at P. While the database has no snapshot, merged logs count toward the 128 as well | The owner checks again at the pinned position, uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
   On the early turn after open, snapshot priority applies through 32 MiB
@@ -383,6 +383,9 @@ a writer that supports snapshots.
   before P. It counts from its end position onward while selected, until
   a snapshot covers it. The count rule can publish an image of at most
   256 MiB even when the selected logs are smaller than the database at P.
+  It counts the selected small logs and, while the database has no
+  snapshot, the selected merged logs as well: 129 merged logs of one
+  upload each then make a snapshot due.
   Each owner counts a log toward at most one published snapshot in the
   history it selects for replay.
   If a former owner sent a multipart completion while it held its term,

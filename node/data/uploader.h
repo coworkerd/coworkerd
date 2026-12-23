@@ -18,7 +18,8 @@
 // docs/durable-data-format.md §§2, 4, 5, 6.5, 8, 10–12. Defaults are a
 // 30 s upload interval, 64 small logs or 32 MiB for a merge, and a snapshot
 // at max(database bytes, 4 MiB) of selected logs or more than 128 selected
-// small logs for a database of at most 256 MiB. Idle delay defaults to
+// small logs (selected logs of either kind while there is no snapshot)
+// for a database of at most 256 MiB. Idle delay defaults to
 // five minutes. Retention defaults to zero or 7 days for D1.
 // Idleness makes a merge of small logs due and merges only those. Merged
 // logs are merged with each other by count or bytes alone.
@@ -35,7 +36,9 @@ struct UploadState {
   uint64_t mergedCount, mergedBytes;  // merged logs beyond the snapshot
   uint64_t sinceUploadMs, idleMs;
   bool dirty, mergeOrSnapshotActive;
-  uint64_t selectedSmallLogs = 0;  // Independent of the eligible merge window.
+  // Small logs or, while there is no snapshot, logs of either kind.
+  // Independent of the eligible merge window.
+  uint64_t selectedSmallLogs = 0;
   bool compactionAllowed = true;
 };
 enum class UploadAction { NONE, SMALL_LOG, MERGE, SNAPSHOT };

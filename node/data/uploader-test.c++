@@ -2642,12 +2642,14 @@ void crossingResize(kj::WaitScope& wait) {
       output.header.pageCount == 2 && output.pages == h.states[5]);
 }
 
-void deferredPartnerCount(kj::WaitScope& wait) {
+void deferredPartnerCount(kj::WaitScope& wait, bool hasSnapshot) {
   constexpr unsigned width = 32768;
   Fixture fixture;
   fixture.source.cleanup.recordOnly = true;
   auto& h = fixture.source.history;
   for (unsigned n = 1; n <= 132; ++n) h.add(term, 1, char(n), 1, width);
+  // With a snapshot only the small logs count toward a copy by count.
+  if (hasSnapshot) putImageFile(fixture, {File::SNAPSHOT, 1, 1, term});
   putImageFile(fixture, merged);
   putImageFile(fixture, {File::MERGED_LOG, 3, 4, term});
   for (unsigned n = 5; n <= 132; ++n) putImageFile(fixture, {File::SMALL_LOG, n, n, term});
@@ -2666,6 +2668,14 @@ void deferredPartnerCount(kj::WaitScope& wait) {
   h.commits.back().postChecksum = checksum(h.states.back());
   gate.fulfiller->fulfill();
   preparing.wait(wait);
+  const File image{File::SNAPSHOT, 1, 133, term};
+  if (!hasSnapshot) {
+    // Without a snapshot the two merged logs count as well. At the pinned
+    // position the bytes no longer suffice and the 130 logs carry the copy.
+    KJ_REQUIRE(fixture.source.preparations == 1 && fixture.store.begins == 1 &&
+        fixture.read().snapshot == image, fixture.source.preparations, fixture.store.begins);
+    return;
+  }
   KJ_REQUIRE(!fixture.store.begins);
 
   // A partner's [1,3] replaces [1,2] at the same encoded size and
@@ -2676,7 +2686,6 @@ void deferredPartnerCount(kj::WaitScope& wait) {
   KJ_REQUIRE(fixture.store.objects.at(name(late)).size() == fixture.store.objects.at(name(merged)).size() &&
       plan.logs.size() == 130 && plan.logs.front() == late && plan.through == 132);
   fixture.uploader.tick(256 * width, 133, 0).wait(wait);
-  const File image{File::SNAPSHOT, 1, 133, term};
   KJ_REQUIRE(fixture.source.preparations == 2 && fixture.read().snapshot == image,
       fixture.source.preparations, fixture.source.mergeAttempts);
 }
@@ -3249,6 +3258,59 @@ void selectedSmallLogs(kj::WaitScope& wait) {
       KJ_REQUIRE(store.objects.size() == (scenario == RETAINED ? end + 1 : 1));
       f.uploader.tick(128 * MiB, end, 0).wait(wait);
       KJ_REQUIRE(store.begins == 1 && f.read().through == end);
+    }
+  }
+}
+
+void logCountWithoutSnapshot(kj::WaitScope& wait) {
+  // A database of 4 MiB or more without a snapshot never merges its merged
+  // logs with each other. Until its first snapshot they count toward the
+  // snapshot by count like small logs: here each holds one upload. With a
+  // snapshot only the small logs count.
+  enum Case { AT_LIMIT, OVER_LIMIT, WITH_SNAPSHOT };
+  for (auto scenario : {AT_LIMIT, OVER_LIMIT, WITH_SNAPSHOT}) {
+    Fixture f;
+    auto& source = f.source;
+    auto& h = source.history;
+    auto& store = f.store;
+    const uint64_t end = scenario == OVER_LIMIT ? 129 : 128;
+    for (uint64_t i = 1; i <= end; ++i) h.add(term, 1, char(i), 1);
+    std::vector<coworkerd::ListedObject> listing;
+    auto put = [&](File file) {
+      const auto& last = h.commits.at(file.end - 1);
+      store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
+          h.commits.at(file.start - 1).preChecksum, last.payload.unixMs}, last.postChecksum,
+          [&](const ltx::Page& emit) { emit(1, h.states.at(file.end).at(1)); });
+      listing.push_back(store.metadata(name(file)));
+    };
+    const File base{File::SNAPSHOT, 1, 1, term};
+    if (scenario == WITH_SNAPSHOT) {
+      // 63 merged and 64 small logs follow the snapshot: 127 selected logs.
+      put(base);
+      for (uint64_t i = 2; i <= end; ++i) put({i <= 64 ? File::MERGED_LOG : File::SMALL_LOG, i, i, term});
+    } else {
+      for (uint64_t i = 1; i <= end; ++i) put({File::MERGED_LOG, i, i, term});
+    }
+    auto selected = f.read();
+    KJ_REQUIRE(selected.snapshot.has_value() == (scenario == WITH_SNAPSHOT) &&
+        selected.logs.size() == (scenario == WITH_SNAPSHOT ? 127 : end) && selected.through == end);
+    source.uploadedThrough = end;
+    f.uploader.firstOpen(listing, selected);
+    f.uploader.tick(4 * MiB, end, 0).wait(wait);
+    auto after = f.read();
+    if (scenario == AT_LIMIT) {
+      KJ_REQUIRE(!source.preparations && !source.mergeAttempts && !store.begins && !store.reads &&
+          store.objects.size() == end, source.preparations, source.mergeAttempts);
+    } else if (scenario == OVER_LIMIT) {
+      const File image{File::SNAPSHOT, 1, end, term};
+      KJ_REQUIRE(source.preparations == 1 && source.snapshots == 1 && !source.mergeAttempts &&
+          !store.reads && after.snapshot == image, source.preparations, source.mergeAttempts);
+    } else {
+      // The 64 small logs are due for a merge by their own count instead.
+      const File combined{File::MERGED_LOG, 65, end, term};
+      KJ_REQUIRE(!source.preparations && source.mergeAttempts == 1 && store.readFiles.size() == 64 &&
+          store.readFiles.front().start == 65 && store.objects.contains(name(combined)) &&
+          after.snapshot == base, source.preparations, source.mergeAttempts, store.readFiles.size());
     }
   }
 }
@@ -4193,7 +4255,8 @@ int main() {
 #ifdef UPLOADER_REPLAY_TEST
   crossingPages(io.waitScope);
   crossingResize(io.waitScope);
-  deferredPartnerCount(io.waitScope);
+  deferredPartnerCount(io.waitScope, true);
+  deferredPartnerCount(io.waitScope, false);
   openingSingleton(io.waitScope);
   delayedSnapshot(io.waitScope);
   uploadPressure(io.waitScope);
@@ -4209,8 +4272,10 @@ int main() {
   latePartnerPut(io.waitScope);
   idleAfterPruning(io.waitScope);
   selectedSmallLogs(io.waitScope);
+  logCountWithoutSnapshot(io.waitScope);
 #else
   selectedSmallLogs(io.waitScope);
+  logCountWithoutSnapshot(io.waitScope);
   competingCompletions(io.waitScope);
   listedProgress(io.waitScope, false);
   listedProgress(io.waitScope, true);

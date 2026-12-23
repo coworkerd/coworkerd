@@ -1757,7 +1757,9 @@ struct Uploader::State {
       auto size = files.at(fileName(file)).size;
       if (!pinned || file.end <= *pinned) {
         add(st.selectedLogBytes, size);
-        if (file.kind == File::SMALL_LOG) ++st.selectedSmallLogs;
+        // Until the first snapshot merged logs count too: a large
+        // database does not merge them with each other (below).
+        if (file.kind == File::SMALL_LOG || !plan.snapshot) ++st.selectedSmallLogs;
       }
       // A small database may merge its merged logs again. Without a
       // snapshot, large databases only merge the trailing small logs:
