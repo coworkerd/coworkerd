@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { request, waitForDurableMembership } from '../cluster.mjs';
 import { place } from '../faults/takeover-live.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
+import { waitForPartners } from './partners.mjs';
 import { advanced, candidate, compacted, diff, each, names, release, removals, requireSeed,
   rounds, verifyRows, view } from './proof.mjs';
 
@@ -131,9 +132,10 @@ export async function measure(cluster,{emit,save,fail,smoke}) {
   async function roll(label,tag) {
     await list(label+'-before');
     for (const node of cluster.nodes) {
-      await cluster.roll(node,tag);
+      await cluster.roll(node,tag,label+'-'+node);
       await compare(label+'-'+node);
       await list(label+'-'+node);
+      await waitForPartners(cluster,label+'-'+node+'-readback',emit);
     }
   }
 

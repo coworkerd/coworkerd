@@ -119,3 +119,48 @@ test('the Worker writes four independent SQLite histories and rejects mutations'
     }
   } finally { for(const db of files)db.close(); }
 });
+
+import { sample, checkViews, checkTerms, waitForPartners } from './partners.mjs';
+
+function live() {
+  const nodes=['node-1','node-2','node-3'];
+  const namespaceId='b'.repeat(64);
+  const members=nodes.map(nodeId=>({nodeId,epoch:'1',durableProcesses:1,state:'active'}));
+  const views=Object.fromEntries(nodes.map(node=>[node,sample({
+    membership:{members,epoch:'1',instance:node,leaseStatus:'active',selfExpired:false},
+    durableShards:{held:{count:0,namespaces:{}}},durableLog:{data:{shortfalls:[]}},
+  })]));
+  views['node-1'].held={count:1,namespaces:{[namespaceId]:{
+    count:1,shards:[{shard:5,epoch:'2',nodeEpoch:'1'}],
+  }}};
+  const key='do/'+namespaceId+'/shards/5/terms/00000002';
+  const record={nodeId:'node-1',nodeEpoch:'1',instance:'node-1',partners:[]};
+  return {nodes,views,key,record,namespaceId};
+}
+
+test('an unreadable node, missing array or stale membership never admits a stop', async()=>{
+  const {nodes,views}=live();
+  assert.deepEqual(checkViews(views,nodes).counts,{'node-1':1,'node-2':0,'node-3':0});
+  for (const missing of [undefined,null,{},'']) {
+    views['node-2'].shortfalls=missing;
+    assert.throws(()=>checkViews(views,nodes),/missing durableLog.data.shortfalls/);
+  }
+  views['node-2'].shortfalls=[];
+  views['node-2'].members[0].epoch='33';
+  assert.throws(()=>checkViews(views,nodes),/peer generation/);
+  await assert.rejects(waitForPartners({nodes,state:async()=>{throw Error('unreadable');}},
+    'test',()=>{}),/unreadable/);
+});
+
+test('cross-check the partnerless shard with the installed term and the right owner',()=>{
+  const {nodes,views,namespaceId,key,record}=live();
+  const records={[key]:record};
+  assert.throws(()=>checkTerms(checkViews(views,nodes),records),/missing from shortfalls/);
+  views['node-1'].shortfalls=[{namespaceId,shard:5,openTerm:'2',recordedPartners:0,defaultPartners:2}];
+  assert.equal(checkTerms(checkViews(views,nodes),records)[0].partners.length,0);
+  record.partners=['node-2','node-3'];
+  assert.throws(()=>checkTerms(checkViews(views,nodes),records),/disagrees/);
+  assert.equal(checkTerms(checkViews(views,nodes),{...records,[key+'.end']:{}}),undefined);
+  views['node-1'].shortfalls=[];
+  assert.equal(checkTerms(checkViews(views,nodes),records)[0].partners.length,2);
+});

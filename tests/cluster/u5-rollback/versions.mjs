@@ -4,6 +4,7 @@ import { copyFile, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Cluster, waitForDurableMembership } from '../cluster.mjs';
 import { removeFixtureImage } from '../image-cleanup.mjs';
+import { waitForPartners } from './partners.mjs';
 import { candidate, release } from './proof.mjs';
 
 const binaries = ['coworkerd', 'coworkerd-launcher', 'coworkerd-apiserver', 'coworkerd-threaded',
@@ -142,8 +143,9 @@ export class RollingCluster extends Cluster {
     return span;
   }
 
-  async roll(node,tag) {
+  async roll(node,tag,step='503-normal-stop') {
     assert.ok(this.nodes.includes(node) && [release,candidate].includes(tag));
+    await waitForPartners(this,step+'-before',this.emit);
     const span=await this.stopAndCount(node);
     await this.readAudit(); // Fix the departing node's last DELETE to the old package.
     this.versions[node]=tag;
@@ -154,6 +156,9 @@ export class RollingCluster extends Cluster {
     await waitForDurableMembership(this);
     await this.verify(node);
     span.end=Date.now();
+    // The authenticated state reply and current generation establish
+    // membership and liveness. Start the shortfall clock immediately.
+    await waitForPartners(this,step+'-rejoined',this.emit);
   }
 
   async finish() {
@@ -178,7 +183,12 @@ export class RollingCluster extends Cluster {
     }
     try { await super.close(); }
     finally {
-      if (this.oldBuilt) await removeFixtureImage(this.command.bind(this),this.oldImage,this.project);
+      if (this.oldBuilt) {
+        // super.close() already removed the temporary working directory.
+        const command = (program, args, options) =>
+          this.command(program, args, { ...options, cwd: import.meta.dirname });
+        await removeFixtureImage(command, this.oldImage, this.project);
+      }
     }
   }
 }

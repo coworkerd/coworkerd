@@ -26,7 +26,7 @@ const save=(name,data)=>writeFile(join(out,name+'.json'),JSON.stringify(data)+'\
 function emit(event,data) {
   const line=JSON.stringify({at:Date.now(),event,data});
   appendFileSync(join(out,'timeline.jsonl'),line+'\n',{mode:0o600});
-  if(event!=='ack') console.log('U5',line);
+  if(!['ack','partner-sample','partner-terms'].includes(event)) console.log('U5',line);
 }
 const logs=new Logs(out,tool,emit);
 const cluster=new RollingCluster(await mkdtemp(join(tmpdir(),'u5-')), {old,kernel,logs,emit});
@@ -65,7 +65,11 @@ try {
       await save('delete-replies',cluster.deletes);
     }
   } finally {
-    await cluster.close();
+    try { await cluster.close(); }
+    catch(error) {
+      await fail('teardown',{error:String(error.message).slice(0,500)});
+      await save('teardown-failure',{error:error.stack});
+    }
   }
 }
 emit('finished',{smoke,incident,streams:logs.files.size});

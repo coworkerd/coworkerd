@@ -54,3 +54,15 @@ the snapshot, merge and full idle interval checks and cannot count as U5.
   table, contents and observed removals with the command and duration.
 
 This standalone measurement has no suite registration or CI changes.
+
+## Readiness for each stop
+
+Immediately before stopping a node, on rejoin after every member sees the
+restarted node and it answers the authenticated state request, and after
+Worker readback, inspect all three nodes. Require a complete active membership
+with current epochs, valid held shard counts and an explicit empty
+`durableLog.data.shortfalls` array everywhere. Record each sample, including
+the first empty response time and the separate duration including verification
+against the installed OPEN terms. A partnerless installed term must appear
+with zero recorded partners. Abort on missing or unreadable data. A changed
+term needs a new sample. Inspect nonempty samples and report discrepancies.
