@@ -5,6 +5,7 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/serving-opens.h"
 #include "data/node-inbound.h"
 #include "data/data-state.h"
 #include "data/shard-state.h"
@@ -1103,6 +1104,10 @@ struct DurableLogChannelTest {
     }, reinterpret_cast<uintptr_t>(task));
     return result.get();
   }
+  static void cancelServingOpen(DurableLogPort& port, const std::string& space) {
+    port.dataControl->serving->deleted(space);
+  }
+
   static void coldChain(DurableLogPort& port, const data::Shard& shard) {
     // No grant or takeover has been attempted. The first listing can
     // refuse the shard before there is a proposal to observe.
@@ -2309,6 +2314,9 @@ namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
+}
+void cancelServingOpen(DurableLogPort& port, const std::string& space) {
+  DurableLogChannelTest::cancelServingOpen(port, space);
 }
 void coldChain(DurableLogPort& port, const Shard& shard) { DurableLogChannelTest::coldChain(port, shard); }
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
