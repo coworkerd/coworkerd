@@ -117,6 +117,13 @@ If you still need to read the reply, use `await writer.close()` on the socket's
 writable stream to finish sending and keep reading. Neither close call confirms
 that the server processed a request.
 
+After `await new Response(socket.readable).text()` or
+`await new Response(socket.readable).arrayBuffer()`, call `await socket.close()`.
+These reads consume the entire reply but leave the socket open. If the server
+is waiting for you to finish sending, `await socket.closed` can wait until the
+idle timeout. With the default `allowHalfOpen: false`, reading to the end
+with a stream reader or a `for await` loop closes the sending side automatically.
+
 **Wait for the final reply when the protocol provides one.** In the example,
 `await client.query(...)` reads the answer before the client closes. If you
 close the socket without waiting for an answer, the node has at most
