@@ -1,0 +1,15 @@
+{
+  "name": "coworkerd-tcp-tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "esbuild": "0.28.1",
+    "ioredis": "5.11.1",
+    "mysql2": "3.27.0",
+    "pg": "8.23.1",
+    "workerd": "1.20260921.1"
+  },
+  "scripts": {
+    "test": "node upstream.mjs"
+  }
+}
