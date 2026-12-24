@@ -1198,7 +1198,7 @@ The node that owns a database writes its history to the bucket. These thresholds
 gives the `database` with the most small logs after its last snapshot or merge, and their `count`. The count normally stays
 below about 64. Above 512 the node logs `publication-small-log-backlog`, and again at 1,024, 2,048 and so on. If a snapshot
 has to wait, the node logs `publication-snapshot-deferred` or `publication-snapshot-timeout` with the `reason`. The release
-notes have [a command that counts them from the bucket](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#before-you-start), in step 3 there.
+notes have [a command that counts them from the bucket](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#before-you-start), in step 3 there.
 
 **Opening a database with many small logs takes long.** The node reads them one after the other. The open goes on when the
 client gives up, and the next request joins it. All requests that still wait are executed when the database opens. So
@@ -1494,15 +1494,15 @@ and the new fields of calls between nodes are additions, but a cluster with node
 **From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Databases that are
 written often and have many small files need between some minutes and more than an hour after the upgrade until they answer.
 The other databases work meanwhile, and no data is lost. The release notes say
-[how to estimate the time](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#how-long-will-it-take).
+[how to estimate the time](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#how-long-will-it-take).
 
 Upgrade before a database has 65,536 small files: 0.7.2 then stops uploading it and can no longer open it
 ([#949](https://github.com/coworkerd/coworkerd/issues/949)). A database that is written all the time gets there in about
 23 days. An object that goes idle between its uses gets there in 8 to 15 days with one use every 11 to 20 seconds. The
 release notes have
-[a command that counts the files](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#before-you-start), in step 3 there.
+[a command that counts the files](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#before-you-start), in step 3 there.
 0.7.3 can open a database with up to 262,144 small files. The first open reads
-[every file once](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#how-long-databases-need-to-open).
+[every file once](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#how-long-databases-need-to-open).
 
 1. **Check `membership.livenessGraceMs`** on every node. It must be more than `membership.heartbeatIntervalMs` plus
    2,150 ms, or the 0.7.3 node refuses to start and names the smallest accepted value. The defaults are fine. If you
@@ -1520,8 +1520,8 @@ release notes have
    or is lost, so an upgrade that goes from node to node without a pause avoids it.
 
 The 0.7.3 release notes say [how much room the first merges and snapshots need in the
-bucket](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#how-much-room-the-bucket-needs) and [what to watch
-afterwards](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3.md#watch-these-after-the-upgrade).
+bucket](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#how-much-room-the-bucket-needs) and [what to watch
+afterwards](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#watch-these-after-the-upgrade).
 
 **From 0.7.0 or 0.7.1 to 0.7.3.** There is no in-place upgrade. 0.7.2 and 0.7.3 use bucket format 2: they do not read a
 bucket or a node data directory created by 0.7.0 or 0.7.1, and 0.7.0 and 0.7.1 do not read theirs. Data kept in 0.7.0
