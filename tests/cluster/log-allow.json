@@ -67,6 +67,12 @@
   },
   {
     "issue": 980,
+    "case": "durable-threaded-retirement",
+    "max": 1,
+    "pattern": "node/workerd.log workerd/jsg/util.c++:323: error: e = (remote):0: overloaded: remote exception: the node could not restore the durable object's WebSockets"
+  },
+  {
+    "issue": 980,
     "case": "threaded-sql-transaction-limit",
     "max": 3,
     "pattern": "node/workerd.log workerd/jsg/util.c++:323: error: e = workerd/util/sqlite.c++:2716: failed: SQLite failed; dbErrorMessage(err, db) = database or disk is full: SQLITE_FULL"

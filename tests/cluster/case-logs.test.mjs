@@ -288,6 +288,22 @@ test('the health probe reset from #1026 fails even cases with known HTTP errors'
   }
 });
 
+// hold-socket-adopt prevents one adoption. The second hold delays an already accepted reply.
+test('durable-threaded-retirement allows one exact restoration failure in the child log', () => {
+  const name = 'durable-threaded-retirement';
+  const line = "workerd/jsg/util.c++:323: error: e = (remote):0: overloaded: remote exception: the node could not restore the durable object's WebSockets";
+  const finding = { source: 'node-1/workerd.log', kind: 'error', line };
+  const report = row(name, []);
+  report.files['node-1'].findings.push(finding);
+  const logs = new CaseLogs();
+  logs.check(report);
+  assert.throws(() => logs.check(report), /#980 exceeds max 1/);
+  assert.throws(() => new CaseLogs().check({ ...report, name: 'another-case' }), /Case logs failed/);
+  assert.throws(() => new CaseLogs().check(row(name, [{ ...finding, source: 'node-1' }])), /Case logs failed/);
+  finding.line += ' unexpectedly';
+  assert.throws(() => new CaseLogs().check(report), /Case logs failed/);
+});
+
 test('exceptions require an exact case, source, severity and whole diagnostic', () => {
   const logs = new CaseLogs(null, null, [rule]);
   logs.check(row('kill', [hit]));
