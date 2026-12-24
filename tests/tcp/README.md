@@ -5,9 +5,10 @@ without a node, relay or object store. A pass here covers only the upstream runt
 
 Use Node.js 22.5 or later, OpenSSL, and a running Podman service with Linux containers.
 The first run downloads the official Redis 7, PostgreSQL 16 and MySQL 8.4 images.
-From this directory run
+Each client goes through the same Wrangler adapter as `cowctl deploy`. From this directory run
 
 ```sh
+npm ci --prefix ../../cli --ignore-scripts
 npm ci --ignore-scripts
 npm test
 ```
@@ -24,7 +25,7 @@ transport of the same session. It fails if either differs or a command times out
 
 | Client | Server evidence | Settings |
 | --- | --- | --- |
-| pg | The current backend's row in `pg_stat_ssl` | Resolve the `workerd` export of `pg-cloudflare`. Use `ssl: true` for the TLS upgrade. |
+| pg | The current backend's row in `pg_stat_ssl` | Wrangler resolves the `workerd` export of `pg-cloudflare`. Use `ssl: true` for the TLS upgrade. |
 | mysql2 | The session's `Ssl_cipher` is empty for plain TCP and populated for TLS | Use `disableEval: true` and the server's own public key for plain authentication. The TLS query uses `rejectUnauthorized: true`. |
 | ioredis | `CLIENT INFO` reports the server's plain or TLS listener port | No reconnects. Send `QUIT` before disposing of the client. |
 
