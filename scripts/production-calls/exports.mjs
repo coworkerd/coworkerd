@@ -25,6 +25,7 @@ function loadsAdapter(decl) {
       expr.expression.name.text === 'catch') expr = expr.expression.expression;
   if (!ts.isCallExpression(expr) || expr.expression.kind !== ts.SyntaxKind.ImportKeyword) return false;
   const arg = expr.arguments[0];
+  if (ts.isStringLiteral(arg)) return arg.text === '../adapter.mjs';
   const url = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(arg) ? arg.expression : arg)?.valueDeclaration;
   return url?.initializer?.arguments?.[0]?.text === '../adapter.mjs';
 }
@@ -34,15 +35,19 @@ function follow(symbol) {
   used.add(symbol);
   if (symbol.flags & ts.SymbolFlags.Alias) return follow(checker.getAliasedSymbol(symbol));
   const d = symbol.valueDeclaration;
-  if (!d || ![command, ...modules].includes(relative('.', d.getSourceFile().fileName))) return;
+  // Importing a namespace does not make every declaration in its file live.
+  if (!d || ts.isSourceFile(d) || ![command, ...modules].includes(relative('.', d.getSourceFile().fileName))) return;
   if (ts.isBindingElement(d) && loadsAdapter(d.parent.parent)) follow(cli.get((d.propertyName ?? d.name).text));
   ts.forEachChild(d, visit);
 }
 
 function visit(node) {
   if (ts.isShorthandPropertyAssignment(node)) follow(checker.getShorthandAssignmentValueSymbol(node));
-  if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) &&
-      loadsAdapter(checker.getSymbolAtLocation(node.expression)?.valueDeclaration)) follow(cli.get(node.name.text));
+  if (ts.isPropertyAccessExpression(node)) {
+    follow(checker.getSymbolAtLocation(node.name));
+    if (ts.isIdentifier(node.expression) && loadsAdapter(checker.getSymbolAtLocation(node.expression)?.valueDeclaration))
+      follow(cli.get(node.name.text));
+  }
   if (ts.isIdentifier(node) && node.parent.name !== node) follow(checker.getSymbolAtLocation(node));
   ts.forEachChild(node, visit);
 }

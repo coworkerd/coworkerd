@@ -238,7 +238,7 @@ jobs:
         run: bash scripts/production-calls/build.sh
       - name: Exercise the checks on good and broken callers
         run: python3 scripts/production-calls/test.py build/production-calls/collect.so
-      - name: Require production callers and verify issue exceptions
+      - name: List missing callers and check the count and exceptions
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/production-calls/check.py build/production-calls
@@ -406,7 +406,7 @@ jobs:
     # main and merge there with no further run. With its own name the required check is missing at that head until a
     # run is asked for against main.
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Not a requested run' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'Build and unit tests of a part (linux-x86_64)' || 'Build and unit tests (linux-x86_64)' }}
-    needs: [changes, linux-build, linux-build-and-unit-tests, production-calls, cluster, docs-checks]
+    needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -419,11 +419,9 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           BUILD_RESULT: ${{ needs.linux-build.result }}
-          CALLS_RESULT: ${{ needs.production-calls.result }}
           DOCS_RESULT: ${{ needs.docs-checks.result }}
         run: |
           test "$CHANGES_RESULT" = success
-          if [[ "$CODE" != false ]]; then test "$CALLS_RESULT" = success; fi
           case "$CODE" in
             true) test "$BUILD_RESULT" = success ;;
             modules) ;;

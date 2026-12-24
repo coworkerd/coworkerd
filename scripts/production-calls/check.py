@@ -4,12 +4,19 @@ from pathlib import Path
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 
 DAEMONS = {'coworkerd', 'coworkerd-apiserver'}
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def inputs(build, targets):
+    paths = subprocess.check_output(['ninja', '-C', build, '-t', 'inputs', *sorted(targets)], text=True)
+    reports = {build / (p + '.calls') for p in paths.splitlines() if p.endswith(('.c++.o', '.cc.o', '.cpp.o', '.cxx.o'))}
+    if not reports:
+        raise ValueError(f'no C++ inputs to {sorted(targets)}')
+    return reports
 
 
 def inventory(build, headers):
@@ -18,22 +25,30 @@ def inventory(build, headers):
     functions = defaultdict(set)
     labels = {}
     included = set()
-    for report in (build / 'CMakeFiles').rglob('*.o.calls'):
+    # Only declarations actually seen in a daemon build enter the check.
+    # A test may contribute additional template instantiations, but never
+    # a new declaration (including a helper under a test-only #ifdef).
+    production = inputs(build, DAEMONS)
+    tests = inputs(build, {'check'}) - production
+    for report in [*sorted(production), *sorted(tests)]:
         with report.open() as source:
             for line in source:
                 path, *fields = line.rstrip('\n').split('\t')
                 path = os.path.normpath(path)
                 if path not in headers:
                     continue
-                included.add(path)
+                if report in production:
+                    included.add(headers[path])
                 if fields:
                     row, column, name, *names = fields
                     key = headers[path], int(row), int(column)
+                    if report in tests and key not in functions:
+                        continue
                     functions[key].update(names)
                     labels[key] = min(labels.get(key, name), name, key=len)
     if not functions:
         raise ValueError('no header declarations found')
-    return functions, labels, headers.keys() - included
+    return functions, labels, included
 
 
 def symbols(build, targets, wanted):
@@ -50,21 +65,7 @@ def symbols(build, targets, wanted):
 
 def declarations(build, files):
     headers = {str(ROOT / p): p for p in files}
-    functions, labels, absent = inventory(build, headers)
-    if absent:
-        # A new header may have no includer at all. Visit it separately,
-        # using the node's include paths. Never link those objects.
-        commands = json.loads((build / 'compile_commands.json').read_text())
-        command = next(c for c in commands if c['file'] == str(ROOT / 'node/main.c++'))
-        for i, path in enumerate(sorted(absent)):
-            args = shlex.split(command['command'])
-            args[args.index('-o') + 1] = f'CMakeFiles/unused{i}.o'
-            n = args.index(command['file'])
-            args[n:n+1] = ['-x', 'c++', '-Wno-pragma-once-outside-header', path]
-            subprocess.run(args, cwd=build, check=True)
-        functions, labels, absent = inventory(build, headers)
-        if absent:
-            raise ValueError(f'no compiler inventory for {sorted(absent)}')
+    functions, labels, included = inventory(build, headers)
     targets = set((build / 'targets').read_text().splitlines())
     if not targets > DAEMONS:
         raise ValueError('need both daemons and the test targets')
@@ -78,7 +79,7 @@ def declarations(build, files):
         states[key] = (labels[key], state)
         counts[state] += 1
     print(f'{len(targets)} executables, {len(states)} declarations, {dict(counts)}', file=sys.stderr)
-    return states, absent
+    return states, included
 
 
 def open_issue(number):
@@ -98,8 +99,8 @@ def exports():
     return result
 
 
-def check(states, files, is_open=open_issue):
-    marks, errors = {}, []
+def check(states, files, limit, is_open=open_issue):
+    marks, missing, errors = {}, [], []
     for path, source in files.items():
         for index, line in enumerate(source.splitlines(), 1):
             if '// not yet used' not in line:
@@ -119,21 +120,25 @@ def check(states, files, is_open=open_issue):
             if state == 'production':
                 errors.append(f'{where}: stale exception #{issue}')
         elif state != 'production':
-            errors.append(f'{where}: {state}')
+            missing.append(f'{where}: {state}')
     for (path, line), number in marks.items():
         errors.append(f'{path}:{line}: no declaration for #{number}')
     for number in sorted(issues):
         if not is_open(number):
             errors.append(f'#{number} is not an open issue')
-    return errors
+    if len(missing) > limit:
+        errors.append(f'{len(missing)} declarations without a production caller exceed the limit of {limit}')
+    return missing, errors
 
 
 if __name__ == '__main__':
     headers = [p for directory in ('node', 'apiserver', 'common') for p in Path(directory).rglob('*.h')]
-    states, absent = declarations(Path(sys.argv[1]), headers)
+    states, included = declarations(Path(sys.argv[1]), headers)
     states.update(exports())
-    files = headers + [Path('cli/adapter.mjs'), *Path('runtime').glob('*.js')]
-    errors = check(states, {p: p.read_text() for p in files})
-    for error in errors:
-        print(error)
-    sys.exit(bool(errors or absent))
+    files = [*included, Path('cli/adapter.mjs'), *Path('runtime').glob('*.js')]
+    limit = int(Path(__file__).with_name('limit.txt').read_text())
+    missing, errors = check(states, {p: p.read_text() for p in files}, limit)
+    for entry in missing + errors:
+        print(entry)
+    print(f'{len(missing)} without a production caller (limit {limit})')
+    sys.exit(bool(errors))

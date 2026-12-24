@@ -98,7 +98,7 @@ release). Publish within the 90 days; after that, the release workflow has to ru
 The `CI` workflow runs on pushes to `main` and, for a pull request, when a run is asked for with the `run-ci` label
 ([Asking for the hosted run](#asking-for-the-hosted-run)), on GitHub-hosted Ubuntu 24.04 x86_64
 and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
-the Linux build, unit tests, production caller check and every [cluster integration shard](tests/cluster/README.md). The shards start when
+the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md). The shards start when
 a build job of their own has uploaded the daemons; they do not wait for the unit tests.
 A pull request that changes only documents (`docs/` and `*.md`, except for `docs/guide/compat.md`,
 `docs/bucket-format.md`, `docs/cluster-state.md` and `docs/durable-data-format.md`, which the cluster checks) runs a document check instead of the builds and the cluster, and the
@@ -107,7 +107,7 @@ A pull request that changes only modules of 0.7 that nothing calls yet (files be
 `apiserver/state/` and `node/catalog/`, with or without documents) runs the builds and the unit tests and skips the
 cluster; the required check passes on the Linux build and unit tests. A cut-over pull request of 0.7 ends this for the
 directories it wires in.
-A pull request whose base is not `main` is a part of a larger one: it runs the Linux build, unit tests and production caller check
+A pull request whose base is not `main` is a part of a larger one: it runs the Linux build and the unit tests only
 (the document check, when it changes only documents) and reports them as
 **`Build and unit tests of a part (linux-x86_64)`**. That name does not satisfy the required check: when the base of
 such a pull request is changed to `main`, ask for a new run. The cluster and the macOS build run for the pull request
@@ -200,19 +200,26 @@ contains the two executables and their allowlist, so the hosted job does not run
 
 ### Checking production callers
 
-The parallel Linux job builds the daemons and the executables of `check` at `-O0` with one section per
-function. Clang records declaration locations in `node/`, `apiserver/` and `common/`, including functions
-with no emitted code. After the linker drops unused sections, `llvm-nm` must find a matching symbol in
-at least one daemon. Instantiations of one template share a declaration. Overloads are checked separately.
-This shows that a path is linked. A runtime switch can still leave it inactive.
+The **Production callers** job reports every missing production caller. Until the list is empty this job
+runs alongside the required checks and does not decide their result. It fails if the number grows beyond
+[`limit.txt`](scripts/production-calls/limit.txt). When removing entries, lower that count in the same
+pull request. Use the Linux count, since other platforms can compile different code.
+
+The job builds both daemons and the executables of `check` at `-O0` with one section per function.
+Ninja identifies the translation units of the daemons. Clang records the header declarations they see
+under `node/`, `apiserver/` and `common/`, including functions with no emitted code. A helper belongs
+in a separate fixture header or behind a test-only compile flag if only tests need it.
+After the linker drops unused sections, `llvm-nm` looks for each declaration in the daemons and the
+tests. Instantiations of one template share a declaration. Overloads are checked separately.
+A symbol can survive even when a runtime switch leaves the path inactive.
 
 The same job follows references to exports in `cli/adapter.mjs` and `runtime/*.js` from the commands and
 the embedded platform classes. Vendored R2 modules are outside this check. For work awaiting a connection,
 put `// not yet used: #123` on the line with the name or immediately above it, replacing 123 with its open
 issue. Remove the comment once the caller exists. CI rejects stale comments and closed issues.
 
-On Ubuntu with the build prerequisites above, add `libclang-19-dev`, `llvm-19-dev` and an authenticated
-`gh` for reading issues. Run from the repository root.
+On Ubuntu 24.04 with the build prerequisites above, use Clang 19, `libclang-19-dev`, `llvm-19-dev`,
+Ninja 1.11 or newer and an authenticated `gh` for reading issues. Run from the repository root.
 
 ```sh
 npm ci --prefix scripts/production-calls --ignore-scripts

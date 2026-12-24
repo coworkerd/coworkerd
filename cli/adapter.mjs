@@ -11,6 +11,7 @@ import { unstable_readConfig, experimental_readRawConfig, unstable_defaultWrangl
 // as the upload of `wrangler deploy`).
 import { buildAssetManifest } from "miniflare";
 
+export const cli = fileURLToPath(new URL("./node_modules/wrangler/wrangler-dist/cli.js", import.meta.url));
 const dependencies = fileURLToPath(new URL("./node_modules", import.meta.url));
 const pinned = JSON.parse(readFileSync(new URL("./node_modules/wrangler/package.json", import.meta.url), "utf8"));
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
@@ -126,7 +127,7 @@ export function classify(raw, { redirected = false } = {}) {
   }
   return { rejected, ignored };
 }
-
+export const unsupported = (raw, options) => classify(raw, options).rejected;
 // Wrangler's deploy redirect: a build tool (e.g. the Cloudflare Vite plugin) writes .wrangler/deploy/config.json next to
 // the user's configuration, naming the configuration to deploy; `wrangler deploy` run in that directory follows it.
 function redirect(projectDir) {
