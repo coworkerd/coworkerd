@@ -1,5 +1,6 @@
 // Where tenant code may connect to: see egress-destination.h.
 #include "egress-destination.h"
+#include "egress-connection.h"
 #include "event-loop.h"
 #include "native-resource-plan.h"
 #include "support.h"
@@ -232,8 +233,8 @@ std::optional<Authority> parseAuthority(const std::string& text) {
 }
 
 ClusterEntry parseClusterEntry(const std::string& text) {
-  if (auto value = parseRange(text)) return {value, ""};
-  if (auto [host, port] = splitHostPort(text); validHost(host)) return {std::nullopt, host};
+  if (auto value = parseRange(text)) return {value, "", std::nullopt};
+  if (auto [host, port] = splitHostPort(text); validHost(host)) return {std::nullopt, host, parsePort(port)};
   return {};
 }
 
@@ -258,7 +259,7 @@ EgressDestinations::EgressDestinations(const EgressConfig& config, kj::Network& 
     auto entry = parseClusterEntry(text);
     KJ_REQUIRE(entry.valid(), "invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
     if (entry.range) staticCluster.ranges.push_back(*entry.range);
-    else configuredNames.push_back(entry.name);
+    else configuredNames.push_back(entry);
   }
   if (!this->lookup) this->lookup = [this](std::string host) { return systemLookup(std::move(host)); };
   auto ready = kj::newPromiseAndFulfiller<void>();
@@ -375,19 +376,37 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     }
     freeifaddrs(interfaces);
   }
-  std::set<std::string> names(configuredNames.begin(), configuredNames.end());
+  std::set<std::string> names, namesWithPort;
+  std::set<uint16_t> ports;
+  const auto addName = [&](const std::string& name, std::optional<uint16_t> port) {
+    names.insert(name);
+    if (port) namesWithPort.insert(name);
+  };
+  for (const auto& entry : configuredNames) {
+    addName(entry.name, entry.port);
+    if (entry.port) ports.insert(*entry.port);
+  }
   for (const auto& endpoint : clusterEndpoints()) {
     std::string text = endpoint;
-    if (auto scheme = text.find("://"); scheme != std::string::npos) text = text.substr(scheme + 3);
+    std::optional<uint16_t> port;
+    if (auto scheme = text.find("://"); scheme != std::string::npos) {
+      port = lower(text.substr(0, scheme)) == "https" ? 443 : 80;
+      text = text.substr(scheme + 3);
+    }
     if (auto slash = text.find('/'); slash != std::string::npos) text.resize(slash);
     if (text.starts_with('[')) {
-      if (auto close = text.find(']'); close != std::string::npos)
+      if (auto close = text.find(']'); close != std::string::npos) {
         if (auto address = parseIp(text.substr(1, close - 1))) next.addresses.insert(*address);
+        if (close + 1 < text.size()) if (auto given = parsePort(text.substr(close + 2))) port = given;
+      }
+      if (port) ports.insert(*port);
       continue;
     }
-    auto [host, port] = splitHostPort(text);
+    auto [host, digits] = splitHostPort(text);
+    if (auto given = parsePort(digits)) port = given;
+    if (port) ports.insert(*port);
     if (auto address = parseIp(host)) next.addresses.insert(*address);
-    else if (validHost(host)) names.insert(host);
+    else if (validHost(host)) addName(host, port);
   }
   // Every name at once, each within CLUSTER_NAME_RESOLUTION_MS. A name that does not resolve now keeps the addresses it
   // had: the set never shrinks on a failure.
@@ -411,6 +430,18 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     while (name.ends_with('.')) name.pop_back();  // as parseAuthority() has a tenant's
     currentNames.insert(std::move(name));
   }
+  // An unresolved name has an address that is not in the set. On these ports a destination could be that one.
+  const bool hiding = std::any_of(failed.begin(), failed.end(), [&](const auto& one) { return namesWithPort.contains(one.first); });
+  hidingPorts = hiding ? ports : std::set<uint16_t>();
+  std::string portsText;
+  for (auto port : ports) portsText += (portsText.empty() ? "" : ",") + std::to_string(port);
+  for (const auto& [name, problem] : failed)
+    if (unresolvedNames.insert(name).second) nameReport(name, problem, namesWithPort.contains(name) ? portsText : "");
+  std::erase_if(unresolvedNames, [&](const std::string& name) {
+    if (failed.contains(name)) return false;
+    if (names.contains(name)) nameReport(name, "", "");  // else the cluster no longer has it
+    return true;
+  });
   refreshedSignature = signature;
   clusterRefreshedAtUnixMs = wallTimeMsForTest();
   ++clusterRefreshes;
@@ -424,6 +455,24 @@ bool EgressDestinations::markReady() {
 }
 
 // ---- Connecting -------------------------------------------------------------------------------------------------
+kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& destination, uint16_t port,
+    const std::vector<Address>& addresses, const Rule& rule, kj::TimePoint deadline, View view) {
+  if (view == View::CURRENT) {
+    while (endpointsSignature() != refreshedSignature) {
+      if (co_await refreshed(deadline)) continue;
+      result.reason = "timeout";
+      co_return;
+    }
+    if (hidingPorts.contains(port) || (!destination.literal && currentNames.contains(destination.host))) {
+      result.denied = true;
+      result.reason = "cluster";
+      co_return;
+    }
+  }
+  result.reason = refusal(addresses, cluster, rule);
+  result.denied = !result.reason.empty();
+}
+
 kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority destination, uint16_t port, Rule rule,
     kj::TimePoint deadline, View view) {
   Opened result;
@@ -450,22 +499,9 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
   }
   // Every address the name has now is checked; the connection goes only to these.
   result.address = addresses.front().text();
-  if (view == View::CURRENT) {
-    if (!co_await refreshed(deadline)) {
-      result.reason = "timeout";
-      co_return kj::mv(result);
-    }
-    // A name with changing addresses can give the tenant one that the last refresh did not see.
-    if (!destination.literal && currentNames.contains(destination.host)) {
-      result.denied = true;
-      result.reason = "cluster";
-      co_return kj::mv(result);
-    }
-  }
-  if (result.reason = refusal(addresses, cluster, rule); !result.reason.empty()) {
-    result.denied = true;
-    co_return kj::mv(result);
-  }
+  co_await judge(result, destination, port, addresses, rule, deadline, view);
+  if (!result.reason.empty()) co_return kj::mv(result);
+  std::vector<Address> connected;
   for (const auto& address : addresses) {
     sockaddr_storage storage{};
     uint length;
@@ -496,6 +532,7 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
       if (upstream.get() != nullptr) stream = kj::mv(stream).attach(kj::mv(upstream));
       result.stream = kj::mv(stream);
       result.address = address.text();
+      connected = {address};
       result.reason.clear();
       break;
     } catch (const kj::Exception& error) {
@@ -509,14 +546,22 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
       result.unroutable = text.contains(strerror(EHOSTUNREACH)) || text.contains(strerror(ENETUNREACH));
     }
   }
+  if (view == View::CURRENT && !connected.empty()) {
+    // The members may have changed while it was dialled.
+    co_await judge(result, destination, port, connected, rule, deadline, view);
+    if (!result.reason.empty()) {
+      resetOnClose(*result.stream);
+      result.stream = nullptr;
+    }
+  }
   co_return kj::mv(result);
 }
 
 bool EgressDestinations::publicAddressConfigured() const {
   const auto isPublic = [](const Address& address) { return classify(address, {}).empty(); };
   for (const auto& range : staticCluster.ranges) if (isPublic(range.base)) return true;
-  for (const auto& name : configuredNames) {
-    auto known = clusterNames.find(name);
+  for (const auto& entry : configuredNames) {
+    auto known = clusterNames.find(entry.name);
     if (known != clusterNames.end() && std::any_of(known->second.begin(), known->second.end(), isPublic)) return true;
   }
   return false;
@@ -526,7 +571,7 @@ std::string EgressDestinations::clusterJson() const {
   std::ostringstream out;
   out << "{\"refreshes\":" << clusterRefreshes << ",\"backgroundRefreshes\":" << backgroundRefreshes
       << ",\"refreshedAtUnixMs\":" << clusterRefreshedAtUnixMs
-      << ",\"names\":" << clusterNames.size() << ",\"ranges\":" << cluster.ranges.size() << ",\"addresses\":[";
+      << ",\"names\":" << clusterNames.size() << ",\"unresolvedNames\":" << unresolvedNames.size() << ",\"ranges\":" << cluster.ranges.size() << ",\"addresses\":[";
   size_t index = 0;
   for (const auto& address : cluster.addresses) {
     if (index == 64) { out << ",\"...\""; break; }

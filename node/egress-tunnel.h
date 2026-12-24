@@ -60,7 +60,6 @@ private:
   bool unacknowledged();
   void bound(kj::Duration limit);
   void wake();
-  void reset();
 
   kj::Own<kj::AsyncIoStream> target;
   kj::Timer& timer;

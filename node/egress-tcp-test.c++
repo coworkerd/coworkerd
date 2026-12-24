@@ -29,6 +29,7 @@ public:
   explicit Redirect(kj::Network& real, kj::WaitScope& wait): real(real), wait(wait) {}
   std::vector<std::string> dialled;
   std::map<std::string, std::string> targets;  // "ADDRESS PORT" to a real address, or "hang", "unroutable"
+  std::function<void()> onDial = [] {};
   kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr text, uint) override {
     KJ_FAIL_REQUIRE("a name or an address's text reached the dialling", text);
   }
@@ -36,6 +37,7 @@ public:
     DialRecorder recorder;
     kj::runCatchingExceptions([&] { recorder.getSockaddr(sockaddr, length); });
     dialled.push_back(recorder.dialled.at(0));
+    onDial();
     auto found = targets.find(dialled.back());
     KJ_REQUIRE(found != targets.end(), "the fixture has no such target", dialled.back().c_str());
     return kj::heap<Target>(found->second, real, wait);
@@ -319,7 +321,7 @@ void addresses(bool grant) {
     for (const auto& endpoint : {egress::table::CLUSTER_NODE, egress::table::CLUSTER_STORE, egress::table::CLUSTER_CONTROL_PLANE,
              egress::table::CLUSTER_CONTROL_NAME, egress::table::CLUSTER_CONTROL_NAMED})
       KJ_REQUIRE(f.refusal(std::string(endpoint) + ":" + port) == denied("cluster"), endpoint, port.c_str());
-  // A name of the cluster that gives the tenant another address than the node saw.
+  // A name of the cluster is refused as a name.
   f.names.addresses[egress::table::CLUSTER_CONTROL_NAME] = {OTHER_PUBLIC};
   KJ_REQUIRE(f.refusal(std::string(egress::table::CLUSTER_CONTROL_NAME) + ".:5432") == denied("cluster"));
   KJ_REQUIRE(recorder.dialled.empty());
@@ -795,7 +797,7 @@ void tenants() {
     KJ_REQUIRE(f.soon(f.receive(*remote)).bytes == "hello");
     std::string error;
     fetchStatus(f, "neighbour/api", error);
-    KJ_REQUIRE(error == "EGRESS_FAILED: connect", "fetch() goes as far as before", error.c_str());
+    KJ_REQUIRE(error == "EGRESS_FAILED: connect", "the neighbour's fetch() goes on", error.c_str());
     fetchStatus(f, "customer/api", error);
     KJ_REQUIRE(error == "EGRESS_FAILED: connect", "the limits of raw connections are not fetch()'s", error.c_str());
   };
@@ -880,50 +882,93 @@ void members() {
   DialRecorder recorder;
   Fixture f(options, &recorder);
   KJ_REQUIRE(f.refusal("5.6.9.9:5432") == DIALLED);
-  // The new member's address counts for the first connection after it is known. fetch() keeps the last set.
+  // The new member's address counts for the first connection after it is known.
   f.endpoints.push_back("5.6.9.9:8934");
   KJ_REQUIRE(f.refusal("5.6.9.9:5432") == denied("cluster"));
   f.endpoints.push_back("node-9.cluster.test:8934");
   f.names.addresses["node-9.cluster.test"] = {"5.6.9.10"};
   KJ_REQUIRE(f.refusal("5.6.9.10:5432") == denied("cluster"));
   KJ_REQUIRE(f.refusal("5.6.9.11:5432") == DIALLED);
-  // The endpoints change again while a refresh runs.
-  auto slow = kj::newPromiseAndFulfiller<void>();
-  auto gate = slow.promise.fork();
-  bool held = true;
-  Names later;
-  Options second = options;
-  // A refresh that does not finish in time: refused, never judged against the old set. The second lookup of the cluster's
-  // names hangs until the gate opens.
-  struct Hanging final: public kj::Network {
-    kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr, uint) override { KJ_UNREACHABLE; }
-    kj::Own<kj::NetworkAddress> getSockaddr(const void*, uint) override { KJ_FAIL_REQUIRE("dialled"); }
-    kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>, kj::ArrayPtr<const kj::StringPtr>) override { KJ_UNREACHABLE; }
-  } nowhere;
-  kj::HttpHeaderTable table;
-  std::vector<std::string> endpoints = {"5.6.7.1:8934"};
-  egress::EgressDestinations destinations(second.config, nowhere, f.timer, [&] { return endpoints; }, {},
-      [&](std::string host) -> kj::Promise<std::vector<egress::Address>> {
-        if (host == "new.cluster.test" && held) co_await gate.addBranch();
-        co_return std::vector<egress::Address>{egress::parseIp("5.6.9.12").value()};
-      });
-  destinations.refreshCluster().wait(f.wait);
-  KJ_REQUIRE(destinations.markReady());
-  const auto judge = [&](egress::EgressDestinations::View view) {
-    return destinations.open(egress::parseAuthority("5.6.9.12").value(), 5432, [](egress::Reach) { return std::string(); },
-        f.timer.now() + 200 * kj::MILLISECONDS, view).wait(f.wait);
+  // A refresh that does not finish in time: refused, not judged by an older set.
+  f.names.silent = {"node-10.cluster.test"};
+  f.endpoints.push_back("node-10.cluster.test:8934");
+  recorder.dialled.clear();
+  KJ_REQUIRE(f.refusal("5.6.9.11:5432") == "502 EGRESS_FAILED: timeout | coworkerd; error=connection_timeout");
+  KJ_REQUIRE(recorder.dialled.empty());
+}
+
+// The members change between the decision and the connection.
+void joinedWhileDialling() {
+  Options options;
+  options.config.timeoutMs = 1000;
+  for (const std::string joining : {"5.6.9.12:8934", "5.6.9.9:8934", "node-9.cluster.test:8934"}) {
+    Fixture f(options);
+    auto target = f.listen();
+    // Two addresses, and the first one does not answer.
+    f.names.addresses["tenant.test"] = {"5.6.9.11", "5.6.9.12"};
+    f.names.silent = {"node-9.cluster.test"};
+    f.network.targets = {{"5.6.9.11 5432", "unroutable"}, {"5.6.9.12 5432", target.address}};
+    f.network.onDial = [&] { if (f.network.dialled.size() == 2) f.endpoints.push_back(joining); };
+    auto client = f.connect("tenant.test:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    KJ_REQUIRE((f.network.dialled == std::vector<std::string>{"5.6.9.11 5432", "5.6.9.12 5432"}));
+    if (joining == "5.6.9.9:8934") {
+      KJ_REQUIRE(client.status == 200, "another address joined");
+      f.send(*client.stream, record("hello") + END);
+      KJ_REQUIRE(f.soon(f.receive(*remote)).bytes == "hello");
+      continue;
+    }
+    KJ_REQUIRE(client.error == (joining == "5.6.9.12:8934" ? "EGRESS_DENIED: cluster" : "EGRESS_FAILED: timeout"), client.error.c_str());
+    auto got = f.soon(f.receive(*remote));
+    KJ_REQUIRE(got.reset && got.bytes.empty(), "the target sees a reset, and no byte of the script");
+  }
+}
+
+// A name of the cluster that does not resolve: what it could hide is refused, and nothing else.
+void unresolvedName() {
+  const auto count = [](Fixture& f, const std::string& text) {
+    size_t found = 0;
+    const auto lines = f.logs.str();
+    for (size_t at = lines.find(text); at != std::string::npos; at = lines.find(text, at + 1)) ++found;
+    return found;
   };
-  using View = egress::EgressDestinations::View;
-  endpoints.push_back("new.cluster.test:8934");
-  // The configured name has this address already in this fixture.
-  KJ_REQUIRE(judge(View::LAST).reason == "cluster");
-  auto late = judge(View::CURRENT);
-  KJ_REQUIRE(late.stream.get() == nullptr && !late.denied && late.reason == "timeout", late.reason.c_str());
-  held = false;
-  slow.fulfiller->fulfill();
-  f.pause(20);
-  auto now = judge(View::CURRENT);
-  KJ_REQUIRE(now.denied && now.reason == "cluster");
+  const std::string gone = "\"event\":\"cluster-name\",\"name\":\"gone.cluster.test\",\"resolved\":";
+  {
+    Options options;
+    options.config.clusterAddresses.push_back("gone.cluster.test:8941");
+    DialRecorder recorder;
+    Fixture f(options, &recorder);
+    for (const std::string port : {"8934", "8940", "8941", "9000"}) KJ_REQUIRE(f.refusal("1.1.1.1:" + port) == denied("cluster"), port.c_str());
+    KJ_REQUIRE(f.refusal("tenant.test:8934") == denied("cluster") && recorder.dialled.empty());
+    for (const std::string port : {"5432", "443", "6379"}) KJ_REQUIRE(f.refusal("1.1.1.1:" + port) == DIALLED, port.c_str());
+    KJ_REQUIRE(f.service.json().find("\"unresolvedNames\":1,") != std::string::npos);
+    // One line, however often it is tried again.
+    f.endpoints.push_back("5.6.9.9:8934");
+    KJ_REQUIRE(f.refusal("1.1.1.1:5432") == DIALLED);
+    KJ_REQUIRE(f.names.asked["gone.cluster.test"] == 2 && count(f, gone + "false,\"reason\":") == 1);
+    KJ_REQUIRE(f.said("\"tcpPortsRefused\":\"8934,8940,8941,9000\""));
+    f.names.addresses["gone.cluster.test"] = {"5.6.9.13"};
+    f.endpoints.push_back("5.6.9.10:8934");
+    KJ_REQUIRE(f.refusal("1.1.1.1:8934") == DIALLED && f.refusal("5.6.9.13:5432") == denied("cluster"));
+    KJ_REQUIRE(count(f, gone + "true}") == 1 && count(f, gone) == 2);
+    KJ_REQUIRE(f.service.json().find("\"unresolvedNames\":0,") != std::string::npos);
+  }
+  {
+    // Without a port there is nothing to tell a destination by.
+    Options options;
+    options.config.clusterAddresses.push_back("gone.cluster.test");
+    DialRecorder recorder;
+    Fixture f(options, &recorder);
+    KJ_REQUIRE(f.refusal("1.1.1.1:8934") == DIALLED);
+    KJ_REQUIRE(count(f, gone + "false,\"reason\":") == 1 && f.said("\"tcpPortsRefused\":\"\""));
+  }
+  {
+    // An endpoint's port can be the one of its scheme.
+    DialRecorder recorder;
+    Fixture f({}, &recorder);
+    f.endpoints.push_back("https://store.cluster.test/bucket");
+    KJ_REQUIRE(f.refusal("1.1.1.1:443") == denied("cluster") && f.refusal("1.1.1.1:5432") == DIALLED);
+  }
 }
 
 }  // namespace
@@ -943,5 +988,7 @@ int main(int argc, char** argv) {
   else if (mode == "failures") failures();
   else if (mode == "tenants") tenants();
   else if (mode == "members") members();
+  else if (mode == "joined-while-dialling") joinedWhileDialling();
+  else if (mode == "unresolved-name") unresolvedName();
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());
 }

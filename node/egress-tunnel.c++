@@ -1,5 +1,6 @@
 // One tunnel between the kernel and a target: see egress-tunnel.h.
 #include "egress-tunnel.h"
+#include "egress-connection.h"
 
 #include <kj/debug.h>
 
@@ -26,15 +27,7 @@ Tunnel::Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Timer& timer, Times times,
     : target(kj::mv(target)), timer(timer), times(times), moved(std::move(moved)), lastMoved(timer.now()) {}
 
 Tunnel::~Tunnel() noexcept(false) {
-  if (target.get() != nullptr && !scriptEnded) reset();
-}
-
-void Tunnel::reset() {
-  // close() then sends a reset. A socket whose connection is gone already may refuse the option, and needs none.
-  kj::runCatchingExceptions([this] {
-    const struct linger now { .l_onoff = 1, .l_linger = 0 };
-    target->setsockopt(SOL_SOCKET, SO_LINGER, &now, sizeof(now));
-  });
+  if (target.get() != nullptr && !scriptEnded) resetOnClose(*target);
 }
 
 void Tunnel::wake() {
@@ -275,7 +268,7 @@ kj::Promise<void> Tunnel::settle() {
   if (!delivered && (result.empty() || result == "cut")) result = targetGone ? "reset" : "timeout";
   // A target that never takes the rest: an ordinary close would leave that to the system, for as long as the target
   // likes and beyond every limit of the node.
-  if (!scriptEnded || !delivered) reset();
+  if (!scriptEnded || !delivered) resetOnClose(*target);
   target = nullptr;
 }
 

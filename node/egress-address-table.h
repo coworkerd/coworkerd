@@ -131,9 +131,11 @@ inline std::string asHost(const std::string& address) {
 struct Names {
   std::map<std::string, std::vector<std::string>> addresses = {{CLUSTER_CONTROL_NAME, {CLUSTER_CONTROL_NAMED}}};
   std::map<std::string, unsigned> asked;
+  std::set<std::string> silent;  // no answer comes
   Lookup lookup() {
     return [this](std::string host) -> kj::Promise<std::vector<Address>> {
       ++asked[host];
+      if (silent.contains(host)) return kj::NEVER_DONE;
       auto found = addresses.find(host);
       if (found == addresses.end()) return KJ_EXCEPTION(FAILED, "the fixture knows no such name");
       std::vector<Address> out;
