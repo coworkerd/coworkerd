@@ -207,14 +207,15 @@ COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --no-private-net
 New calls are refused within seconds. The node also resets the tenant's open
 raw TCP connections to private addresses.
 
-**Then restart the nodes one after the other.** A call that is already running
+**Then restart all nodes one after the other.** A call that is already running
 keeps the grant for `fetch()` until it ends. So do open WebSockets and Durable
-Objects at work, for 90 seconds and longer in our test. A restart ends them.
+Objects at work, for 90 seconds and longer in our test. Restarting one node ends
+only what runs there, and up to about 30 seconds after the restart begins.
 
 **The same holds when you delete a tenant.** New requests are refused at once,
 but requests, open WebSockets and Durable Objects that are still running can
 go on calling out with `fetch()`, to public addresses and, with the grant, to
-private ones. Restart the nodes one after the other if you do not trust the
+private ones. Restart all nodes one after the other if you do not trust the
 tenant.
 
 ## Grant access to a dedicated test tenant

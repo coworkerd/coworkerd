@@ -1343,7 +1343,7 @@ a tenant's routes may use only the hostnames registered to it, or paths starting
 [control plane API](https://github.com/coworkerd/coworkerd/blob/main/docs/control-plane-api.md), section 6, describes each step and what a failure answers.
 
 **What is still running of a deleted tenant can go on calling out with `fetch()`:** requests, open WebSockets and Durable
-Objects at work, until they end. If you do not trust the tenant, [restart the nodes one after the
+Objects at work, until they end. If you do not trust the tenant, [restart all nodes one after the
 other](outbound-tcp.md#take-the-grant-back) after you delete it.
 
 **Deploying with `cowctl`**: in the directory of a wrangler project, `cowctl init --tenant T` and `cowctl deploy`, then `logs`, `versions`, `rollback`, `secret put` and `usage` --
