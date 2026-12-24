@@ -102,11 +102,19 @@ public:
     std::string address;                // the one connected to; of a refusal the first the name has, "" without any
     bool denied = false;                // a refusal by the policy (EGRESS_DENIED), else a failure (EGRESS_FAILED)
     std::string reason;
+    bool unroutable = false;            // the reason is "connect", and there is no way to the address
+  };
+  // Which set of the cluster's addresses a destination is judged against when the endpoints have changed since the last
+  // refresh, because a member has just joined.
+  enum class View {
+    LAST,     // the set as it stands, while a refresh runs in the background
+    CURRENT,  // the set after a refresh that saw the present endpoints; without one before the deadline, "timeout".
+              // A name of the cluster is refused by itself then, whatever addresses it has at the moment.
   };
   // Resolves the host once unless it is an address, checks every address against the cluster's own, the built-in
   // classes and `rule`, and connects to the first checked one that answers, all before `deadline`. Waits for the first
   // refresh of the cluster's addresses. Policy and network failures are results, not exceptions.
-  kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline);
+  kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline, View view = View::LAST);
 
   // Refreshes the cluster's addresses, resolving their names.
   kj::Promise<void> refreshCluster();
@@ -114,6 +122,8 @@ public:
   bool markReady();
 
   const Cluster& clusterAddresses() const { return cluster; }
+  // Whether egress.clusterAddresses holds a public address, as far as its names have resolved.
+  bool publicAddressConfigured() const;
   std::string clusterJson() const;
   std::string dnsJson() const;
 
@@ -122,6 +132,7 @@ private:
   kj::Promise<std::vector<Address>> resolve(const std::string& host);
   std::string endpointsSignature();
   void refreshIfChanged();
+  kj::Promise<bool> refreshed(kj::TimePoint deadline);
 
   const uint32_t dnsCacheMs;
   kj::Network& network;
@@ -130,13 +141,14 @@ private:
   std::shared_ptr<InvocationSocketBudget> sockets;
   Lookup lookup;
   std::shared_ptr<std::atomic<uint32_t>> resolvers = std::make_shared<std::atomic<uint32_t>>(0);
-  uint64_t resolverWaits = 0, backgroundRefreshes = 0;
+  uint64_t resolverWaits = 0, backgroundRefreshes = 0, failedRefreshes = 0;
   Cluster staticCluster, cluster;
   std::string refreshedSignature;
   kj::Maybe<kj::ForkedPromise<void>> refreshing;
   bool refreshSettled = false;
   std::vector<std::string> configuredNames;
   std::map<std::string, std::vector<Address>> clusterNames;
+  std::set<std::string> currentNames;  // of the last refresh, resolved or not
   uint64_t clusterRefreshes = 0, clusterRefreshedAtUnixMs = 0;
   std::string clusterLastError;
   kj::ForkedPromise<void> readyPromise = nullptr;

@@ -1,0 +1,889 @@
+#include "egress.h"
+#include "egress-address-table.h"
+#include "native-resource-plan.h"
+
+#include <kj/debug.h>
+#include <kj/timer.h>
+
+#include <sys/socket.h>
+
+#include <algorithm>
+#include <functional>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+// The node's side of the contract for raw TCP, against a plain client on a Unix socket in place of the kernel. The client
+// writes and reads the request, the answer and the records as bytes, with no code of the node.
+namespace {
+using namespace coworkerd;
+using egress::table::DialRecorder;
+using egress::table::Names;
+
+const std::string PUBLIC = "1.1.1.1", OTHER_PUBLIC = "5.6.7.0", PRIVATE = "10.0.0.5";
+
+// Dials what the table says in place of the checked address. The rest is what the node does.
+class Redirect final: public kj::Network {
+public:
+  explicit Redirect(kj::Network& real, kj::WaitScope& wait): real(real), wait(wait) {}
+  std::vector<std::string> dialled;
+  std::map<std::string, std::string> targets;  // "ADDRESS PORT" to a real address, or "hang", "unroutable"
+  kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr text, uint) override {
+    KJ_FAIL_REQUIRE("a name or an address's text reached the dialling", text);
+  }
+  kj::Own<kj::NetworkAddress> getSockaddr(const void* sockaddr, uint length) override {
+    DialRecorder recorder;
+    kj::runCatchingExceptions([&] { recorder.getSockaddr(sockaddr, length); });
+    dialled.push_back(recorder.dialled.at(0));
+    auto found = targets.find(dialled.back());
+    KJ_REQUIRE(found != targets.end(), "the fixture has no such target", dialled.back().c_str());
+    return kj::heap<Target>(found->second, real, wait);
+  }
+  kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>, kj::ArrayPtr<const kj::StringPtr>) override {
+    KJ_UNREACHABLE;
+  }
+private:
+  struct Target final: public kj::NetworkAddress {
+    Target(std::string to, kj::Network& real, kj::WaitScope&): to(std::move(to)), real(real) {}
+    kj::Promise<kj::Own<kj::AsyncIoStream>> connect() override {
+      if (to == "hang") return kj::NEVER_DONE;
+      if (to == "unroutable") return KJ_EXCEPTION(DISCONNECTED, "connect()", strerror(EHOSTUNREACH));
+      return real.parseAddress(to.c_str()).then([](kj::Own<kj::NetworkAddress> address) {
+        auto connecting = address->connect();
+        return connecting.attach(kj::mv(address));
+      });
+    }
+    kj::Promise<kj::AuthenticatedStream> connectAuthenticated() override { KJ_UNREACHABLE; }
+    kj::Own<kj::ConnectionReceiver> listen() override { KJ_UNREACHABLE; }
+    kj::Own<kj::NetworkAddress> clone() override { KJ_UNREACHABLE; }
+    kj::String toString() override { return kj::str(to.c_str()); }
+    const std::string to;
+    kj::Network& real;
+  };
+  kj::Network& real;
+  kj::WaitScope& wait;
+};
+
+std::string record(const std::string& content) {
+  std::string out;
+  for (int shift : {24, 16, 8, 0}) out.push_back(static_cast<char>(content.size() >> shift & 0xff));
+  return out + content;
+}
+const std::string END = record("");
+std::string pattern(size_t size) {
+  std::string out(size, 0);
+  for (size_t i = 0; i < size; ++i) out[i] = static_cast<char>('a' + (i * 7 + i / 251) % 26);
+  return out;
+}
+std::string records(const std::string& content) {
+  std::string out;
+  for (size_t at = 0; at < content.size(); at += 16384) out += record(content.substr(at, 16384));
+  return out;
+}
+
+struct Received {
+  std::string bytes;
+  bool reset = false;  // and not an end of data
+};
+struct Relayed {
+  std::string content;
+  bool ended = false, torn = false, more = false;
+};
+Relayed parse(const std::string& bytes) {
+  Relayed out;
+  size_t at = 0;
+  while (at < bytes.size()) {
+    if (out.ended) { out.more = true; break; }
+    if (bytes.size() - at < 4) { out.torn = true; break; }
+    size_t size = 0;
+    for (int i = 0; i < 4; ++i) size = size << 8 | static_cast<unsigned char>(bytes[at + i]);
+    at += 4;
+    KJ_REQUIRE(size <= 16384, "a longer record than the contract allows", size);
+    if (size == 0) { out.ended = true; continue; }
+    if (bytes.size() - at < size) { out.torn = true; break; }
+    out.content += bytes.substr(at, size);
+    at += size;
+  }
+  return out;
+}
+
+struct Options {
+  EgressConfig config = [] {
+    EgressConfig c;
+    c.systemTrustStore = false;
+    c.dnsCacheMs = 0;
+    c.clusterAddresses = egress::table::configuredClusterAddresses();
+    c.tcpPublicPorts = c.tcpPrivatePorts = {{1, 65535}};
+    c.tcpConcurrency = c.tcpConnectsPerSecond = 0;
+    return c;
+  }();
+  bool grant = true, durable = false;
+  std::function<EgressDebit(const EgressInvocation&)> charge = [](const EgressInvocation&) { return EgressDebit::charged; };
+  std::function<void(EgressRoute&, const EgressInvocation&)> route = [](EgressRoute&, const EgressInvocation&) {};
+  std::shared_ptr<NativeExecutionByteBudget> memory;
+  std::shared_ptr<InvocationSocketBudget> sockets;
+};
+
+struct Fixture;
+// The kernel's end.
+struct Client {
+  kj::Own<kj::AsyncIoStream> stream;
+  uint status = 0;
+  std::string error, proxyStatus;
+  std::string early;  // bytes that came with the answer
+};
+
+struct Fixture {
+  explicit Fixture(Options given = {}, kj::Network* other = nullptr)
+      : options(std::move(given)), logs(), original(std::cout.rdbuf(logs.rdbuf())), io(kj::setupAsyncIo()), wait(io.waitScope),
+        timer(io.provider->getTimer()), network(io.provider->getNetwork(), wait),
+        service(options.config, "fixture", other ? *other : static_cast<kj::Network&>(network), timer, table,
+            [this] { return endpoints; },
+            [this](const std::string& token) -> std::optional<EgressSource> {
+              if (token == "fixture") return EgressSource{"copy", 1, options.durable};
+              return std::nullopt;
+            },
+            [this](const EgressInvocation& invocation) {
+              EgressRoute route;
+              route.charge = [this](const EgressInvocation& caller) { ++charges; return options.charge(caller); };
+              route.privateNetwork = options.grant;
+              options.route(route, invocation);
+              return route;
+            },
+            [this](const std::string& tenant, uint64_t bytes) { metered[tenant] += bytes; }, options.memory, options.sockets,
+            names.lookup()),
+        updates(service.run().eagerlyEvaluate(nullptr)) {
+    names.addresses["tenant.test"] = {PUBLIC};
+  }
+  ~Fixture() { std::cout.rdbuf(original); }
+
+  // A real target. Its receive buffer can be a small one.
+  struct Target {
+    kj::Own<kj::ConnectionReceiver> receiver;
+    std::string address;
+  };
+  Target listen(int receiveBuffer = 0) {
+    auto receiver = io.provider->getNetwork().parseAddress("127.0.0.1:0").wait(wait)->listen();
+    if (receiveBuffer) receiver->setsockopt(SOL_SOCKET, SO_RCVBUF, &receiveBuffer, sizeof(receiveBuffer));
+    const auto address = "127.0.0.1:" + std::to_string(receiver->getPort());
+    return {kj::mv(receiver), address};
+  }
+  void send(kj::AsyncOutputStream& to, const std::string& bytes) {
+    to.write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(bytes.data()), bytes.size())).wait(wait);
+  }
+  std::string source(const std::string& worker = "customer/api", const std::string& fields = "") {
+    return "fixture {\"workerId\":\"" + worker + "\",\"versionId\":\"v2\",\"invocationId\":\"one\"" + fields + "}";
+  }
+  Client open(const std::string& authority, std::string header) {
+    auto pipe = io.provider->newTwoWayPipe();
+    servers.add(service.serve(kj::mv(pipe.ends[0])).eagerlyEvaluate([](kj::Exception&& e) { KJ_LOG(ERROR, e); }));
+    Client client{kj::mv(pipe.ends[1]), 0, {}, {}, {}};
+    send(*client.stream, "CONNECT " + authority + " HTTP/1.1\r\n" +
+        (header.empty() ? "" : "x-coworkerd-egress-source: " + header + "\r\n") + "\r\n");
+    return client;
+  }
+  void answer(Client& client) {
+    std::string text;
+    while (text.find("\r\n\r\n") == std::string::npos) {
+      char buffer[4096];
+      const auto size = timer.timeoutAfter(20 * kj::SECONDS, client.stream->tryRead(buffer, 1, sizeof(buffer))).wait(wait);
+      KJ_REQUIRE(size > 0, "no answer", text.c_str());
+      text.append(buffer, size);
+    }
+    const auto end = text.find("\r\n\r\n");
+    client.early = text.substr(end + 4);
+    std::istringstream lines(text.substr(0, end));
+    std::string line, version;
+    std::getline(lines, line);
+    std::istringstream(line) >> version >> client.status;
+    unsigned lengths = 0;
+    while (std::getline(lines, line)) {
+      if (line.ends_with('\r')) line.pop_back();
+      const auto colon = line.find(": ");
+      auto name = egress::lower(line.substr(0, colon));
+      if (name == "x-coworkerd-egress-error") client.error = line.substr(colon + 2);
+      if (name == "proxy-status") client.proxyStatus = line.substr(colon + 2);
+      if (name == "content-length") { ++lengths; KJ_REQUIRE(line.substr(colon + 2) == "0", "a refusal has no body"); }
+      KJ_REQUIRE(name != "transfer-encoding");
+    }
+    if (client.status == 200) KJ_REQUIRE(client.error.empty() && client.proxyStatus.empty() && lengths == 0 && client.early.empty());
+    else KJ_REQUIRE(client.early.empty());
+  }
+  Client connect(const std::string& authority, const std::string& worker = "customer/api") {
+    auto client = open(authority, source(worker));
+    answer(client);
+    return client;
+  }
+  // "STATUS ERROR | PROXY-STATUS" of a refusal.
+  std::string refusal(const std::string& authority, const std::string& worker = "customer/api") {
+    auto client = connect(authority, worker);
+    return std::to_string(client.status) + " " + client.error + " | " + client.proxyStatus;
+  }
+  kj::Promise<Received> receive(kj::AsyncInputStream& from, size_t portion = 65536, kj::Duration pause = 0 * kj::MILLISECONDS,
+      size_t most = kj::maxValue) {
+    Received out;
+    auto buffer = kj::heapArray<char>(portion);
+    while (out.bytes.size() < most) {
+      if (pause > 0 * kj::MILLISECONDS) co_await timer.afterDelay(pause);
+      size_t size = 0;
+      try {
+        size = co_await from.tryRead(buffer.begin(), 1, kj::min(portion, most - out.bytes.size()));
+      } catch (const kj::Exception& error) {
+        KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
+        out.reset = true;
+      }
+      if (size == 0) break;
+      out.bytes.append(buffer.begin(), size);
+    }
+    co_return out;
+  }
+  template <typename T> T soon(kj::Promise<T> promise, kj::Duration limit = 8 * kj::SECONDS) {
+    return timer.timeoutAfter(limit, kj::mv(promise)).wait(wait);
+  }
+  void pause(uint64_t ms) { timer.afterDelay(ms * kj::MILLISECONDS).wait(wait); }
+  // Waits for the log line of a connection that has ended, and gives its rule.
+  std::string ended(size_t count = 1) {
+    const auto until = timer.now() + 8 * kj::SECONDS;
+    while (true) {
+      std::vector<std::string> rules;
+      std::istringstream log(logs.str());
+      for (std::string line; std::getline(log, line);) {
+        if (line.find("\"result\":\"allowed\"") == std::string::npos || line.find("\"kind\":\"tcp\"") == std::string::npos) continue;
+        const auto at = line.find("\"rule\":") + 7;
+        rules.push_back(line.substr(at, line.find(',', at) - at));
+      }
+      if (rules.size() >= count) { KJ_REQUIRE(rules.size() == count); return rules.back(); }
+      const auto lines = logs.str();
+      KJ_REQUIRE(timer.now() < until, "no line for a connection that has ended", lines.c_str());
+      pause(2);
+    }
+  }
+  bool said(const std::string& text) { return logs.str().find(text) != std::string::npos; }
+
+  Options options;
+  std::ostringstream logs;
+  std::streambuf* original;
+  kj::AsyncIoContext io;
+  kj::WaitScope& wait;
+  kj::Timer& timer;
+  kj::HttpHeaderTable table;
+  std::vector<std::string> endpoints = egress::table::clusterEndpoints();
+  Names names;
+  Redirect network;
+  std::map<std::string, uint64_t> metered;
+  unsigned charges = 0;
+  EgressService service;
+  kj::Promise<void> updates;
+  kj::Vector<kj::Promise<void>> servers;
+};
+
+// ---- Which destinations ---------------------------------------------------------------------------------------
+std::string denied(const std::string& reason) {
+  const bool general = reason == "port" || reason == "default-deny" || reason == "url" || reason == "outbound-worker";
+  return "403 EGRESS_DENIED: " + reason + " | coworkerd; error=" + (general ? "http_request_denied" : "destination_ip_prohibited");
+}
+const std::string DIALLED = "502 EGRESS_FAILED: connect | coworkerd; error=connection_refused";
+
+void addresses(bool grant) {
+  Options options;
+  options.grant = grant;
+  DialRecorder recorder;
+  Fixture f(options, &recorder);
+  for (const auto& row : egress::table::rows()) {
+    const auto& reason = grant ? row.withGrant : row.withoutGrant;
+    f.names.addresses["tenant.test"] = {row.address};
+    for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test"), std::string("Tenant.Test.")}) {
+      recorder.dialled.clear();
+      f.names.asked.erase("tenant.test");
+      const auto answer = f.refusal(host + ":5432");
+      KJ_REQUIRE(answer == (reason.empty() ? DIALLED : denied(reason)), host.c_str(), row.address.c_str(), answer.c_str(), reason.c_str());
+      KJ_REQUIRE(f.names.asked["tenant.test"] == (host[0] == 't' || host[0] == 'T' ? 1u : 0u), "one lookup for a name", host.c_str());
+      if (reason.empty()) {
+        const auto checked = egress::parseIp(row.address).value().text() + " 5432";
+        KJ_REQUIRE(recorder.dialled == std::vector<std::string>{checked}, "the checked address is dialled", host.c_str());
+      } else {
+        KJ_REQUIRE(recorder.dialled.empty(), "a refused address was dialled", host.c_str());
+      }
+    }
+    if (reason.empty()) continue;
+    for (const auto& both : {std::vector<std::string>{PUBLIC, row.address}, std::vector<std::string>{row.address, PUBLIC}}) {
+      f.names.addresses["tenant.test"] = both;
+      KJ_REQUIRE(f.refusal("tenant.test:5432") == denied(reason), row.address.c_str());
+      KJ_REQUIRE(recorder.dialled.empty());
+    }
+  }
+  recorder.dialled.clear();
+  // The cluster's own addresses on their own ports too.
+  for (const std::string port : {"5432", "8934", "8940", "9000", "443"})
+    for (const auto& endpoint : {egress::table::CLUSTER_NODE, egress::table::CLUSTER_STORE, egress::table::CLUSTER_CONTROL_PLANE,
+             egress::table::CLUSTER_CONTROL_NAME, egress::table::CLUSTER_CONTROL_NAMED})
+      KJ_REQUIRE(f.refusal(std::string(endpoint) + ":" + port) == denied("cluster"), endpoint, port.c_str());
+  // A name of the cluster that gives the tenant another address than the node saw.
+  f.names.addresses[egress::table::CLUSTER_CONTROL_NAME] = {OTHER_PUBLIC};
+  KJ_REQUIRE(f.refusal(std::string(egress::table::CLUSTER_CONTROL_NAME) + ".:5432") == denied("cluster"));
+  KJ_REQUIRE(recorder.dialled.empty());
+}
+
+// What is no HOST:PORT, and what only the system's resolver takes for an address.
+void authorities() {
+  DialRecorder recorder;
+  Fixture f({}, &recorder);
+  f.names.addresses["127.1"] = f.names.addresses["0x7f000002"] = {"127.0.0.2"};
+  for (const std::string host : {"127.1", "0x7f000002", "127.0.0.2.", "[::ffff:127.0.0.2]"})
+    KJ_REQUIRE(f.refusal(host + ":5432") == denied("loopback"), host.c_str());
+  for (const std::string host : {"1.1.1.1", "1.1.1.1:", "1.1.1.1:0", "1.1.1.1:65536", "1.1.1.1:+80", "1.1.1.1:5432x", "tenant.test",
+           "[::1]", "::1:5432", "[1.1.1.1]:5432", "user@1.1.1.1:5432", ":5432", "a..b:5432", "http://1.1.1.1:5432", "1.1.1.1:5432/x"})
+    KJ_REQUIRE(f.refusal(host) == denied("url"), host.c_str());
+  KJ_REQUIRE(recorder.dialled.empty());
+}
+
+// The port lists: each for its kind of address, port 25 in neither, and the grant opens no public port.
+void ports() {
+  struct Case {
+    std::vector<PortRange> publicPorts, privatePorts;
+    bool grant;
+    std::string policy, address;
+    uint16_t port;
+    std::string reason;  // "" where it is dialled
+  };
+  const std::vector<PortRange> all = {{1, 65535}}, none;
+  const std::vector<Case> cases = {
+    // The default configuration.
+    {none, none, false, "public", PUBLIC, 443, "port"}, {none, none, true, "public", PUBLIC, 443, "port"},
+    {none, none, true, "public", PRIVATE, 443, "port"}, {none, none, true, "public", PUBLIC, 5432, "port"},
+    {none, none, true, "public", "127.0.0.1", 5432, "port"},
+    // A port in the other list only.
+    {{{5432, 5432}}, none, true, "public", PUBLIC, 5432, ""}, {{{5432, 5432}}, none, true, "public", PRIVATE, 5432, "port"},
+    {none, {{5432, 5432}}, true, "public", PUBLIC, 5432, "port"}, {none, {{5432, 5432}}, true, "public", PRIVATE, 5432, ""},
+    // The grant is needed for a private address, and adds nothing on a public one.
+    {{{5432, 5432}}, {{5432, 5432}}, false, "public", PRIVATE, 5432, "private-network"},
+    {{{5432, 5432}}, {{6379, 6379}}, true, "public", PUBLIC, 6379, "port"},
+    {{{5432, 5432}}, {{6379, 6379}}, true, "public", PUBLIC, 443, "port"},
+    {{{5432, 5432}}, {{6379, 6379}}, false, "public", PUBLIC, 5432, ""},
+    // Ranges.
+    {{{9000, 9100}}, none, false, "public", PUBLIC, 8999, "port"}, {{{9000, 9100}}, none, false, "public", PUBLIC, 9000, ""},
+    {{{9000, 9100}}, none, false, "public", PUBLIC, 9100, ""}, {{{9000, 9100}}, none, false, "public", PUBLIC, 9101, "port"},
+    // Port 25, whatever the lists say.
+    {all, all, true, "public", PUBLIC, 25, "port"}, {all, all, true, "public", PRIVATE, 25, "port"},
+    {{{25, 25}}, {{25, 25}}, true, "public", PUBLIC, 25, "port"}, {{{24, 26}}, none, true, "public", PUBLIC, 26, ""},
+    // deny closes the public addresses, also with the grant.
+    {all, all, true, "deny", PUBLIC, 5432, "default-deny"}, {all, all, false, "deny", PUBLIC, 5432, "default-deny"},
+    {all, all, true, "deny", PRIVATE, 5432, ""}, {all, all, false, "deny", PRIVATE, 5432, "private-network"},
+  };
+  for (const auto& test : cases) {
+    Options options;
+    options.config.tcpPublicPorts = test.publicPorts;
+    options.config.tcpPrivatePorts = test.privatePorts;
+    options.config.defaultPolicy = test.policy;
+    options.grant = test.grant;
+    DialRecorder recorder;
+    Fixture f(options, &recorder);
+    f.names.addresses["tenant.test"] = {test.address};
+    for (const std::string host : {test.address, std::string("tenant.test")}) {
+      recorder.dialled.clear();
+      const auto answer = f.refusal(host + ":" + std::to_string(test.port));
+      KJ_REQUIRE(answer == (test.reason.empty() ? DIALLED : denied(test.reason)), host.c_str(), test.port, test.grant, answer.c_str());
+      KJ_REQUIRE(recorder.dialled.size() == (test.reason.empty() ? 1u : 0u));
+    }
+  }
+}
+
+// ---- The other refusals ---------------------------------------------------------------------------------------
+void refusals() {
+  {
+    Options options;
+    options.config.timeoutMs = 60;
+    Fixture f(options);
+    auto closed = f.listen();
+    f.network.targets = {{"1.1.1.1 1", closed.address}, {"1.1.1.1 2", "hang"}, {"1.1.1.1 3", "unroutable"}};
+    closed.receiver = nullptr;
+    KJ_REQUIRE(f.refusal("nowhere.test:1") == "502 EGRESS_FAILED: dns | coworkerd; error=dns_error");
+    KJ_REQUIRE(f.refusal("1.1.1.1:1") == "502 EGRESS_FAILED: connect | coworkerd; error=connection_refused");
+    KJ_REQUIRE(f.refusal("1.1.1.1:2") == "502 EGRESS_FAILED: timeout | coworkerd; error=connection_timeout");
+    KJ_REQUIRE(f.refusal("1.1.1.1:3") == "502 EGRESS_FAILED: connect | coworkerd; error=destination_ip_unroutable");
+    KJ_REQUIRE(f.charges == 4, "each request costs one subrequest");
+    for (const std::string header : {"", "other {\"workerId\":\"customer/api\",\"versionId\":\"v2\"}", "fixture", "fixture {}"}) {
+      auto client = f.open("1.1.1.1:1", header);
+      f.answer(client);
+      KJ_REQUIRE(client.status == 403 && client.error == "EGRESS_DENIED: unknown-source" &&
+          client.proxyStatus == "coworkerd; error=http_request_denied");
+    }
+    KJ_REQUIRE(f.charges == 4);
+    // A refusal closes nothing else: the same service still serves fetch().
+    KJ_REQUIRE(f.service.json().find("\"totals\":{\"requests\":0,") != std::string::npos, "fetch()'s counts are its own");
+  }
+  struct Case { EgressDebit debit; const char* answer; };
+  for (const auto& test : {
+      Case{EgressDebit::exhausted, "429 SUBREQUEST_BUDGET_EXHAUSTED: this invocation has no remaining subrequests | coworkerd; error=http_request_denied"},
+      Case{EgressDebit::expired, "410 LEASE_EXPIRED: the calling invocation has ended | coworkerd; error=http_request_denied"},
+      Case{EgressDebit::unknownSource, "403 EGRESS_DENIED: unknown-source | coworkerd; error=http_request_denied"},
+      Case{EgressDebit::outboundUnavailable, "503 EGRESS_FAILED: outbound-unavailable | coworkerd; error=http_request_denied"}}) {
+    Options options;
+    options.charge = [&](const EgressInvocation&) { return test.debit; };
+    Fixture f(options);
+    KJ_REQUIRE(f.refusal("tenant.test:5432") == test.answer);
+    KJ_REQUIRE(f.names.asked.count("tenant.test") == 0 && f.network.dialled.empty());
+  }
+  {
+    Options options;
+    options.config.mode = "off";
+    Fixture f(options);
+    KJ_REQUIRE(f.refusal("tenant.test:5432") == "403 EGRESS_DENIED: mode-off | coworkerd; error=http_request_denied");
+    KJ_REQUIRE(f.charges == 0 && f.names.asked.count("tenant.test") == 0);
+  }
+  {
+    // An attached outbound Worker: refused before a name is resolved. Its own connections are not, and take its own
+    // tenant's grant, but count against the customer.
+    Options options;
+    auto operation = std::make_shared<OutboundEgressOperation>();
+    operation->source = {"customer", "customer/api", "v2"};
+    options.route = [&](EgressRoute& route, const EgressInvocation& invocation) {
+      if (invocation.execution.worker == "platform/policy") {
+        route.operation = operation;
+        return;
+      }
+      route.policyWorker = "platform/policy";
+      route.policy = [](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge&) -> EgressPolicyDispatch {
+        KJ_FAIL_REQUIRE("a raw connection must not start the outbound Worker");
+      };
+    };
+    Fixture f(options);
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    KJ_REQUIRE(f.refusal("tenant.test:5432") == denied("outbound-worker"));
+    KJ_REQUIRE(f.refusal("127.0.0.1:5432") == denied("outbound-worker"));
+    KJ_REQUIRE(f.names.asked.count("tenant.test") == 0 && f.network.dialled.empty());
+    auto client = f.connect("tenant.test:5432", "platform/policy");
+    const auto state = f.service.json();
+    KJ_REQUIRE(client.status == 200 && state.find("\"customer\":{\"connects\":3,\"opened\":1,\"open\":1") != std::string::npos, state.c_str());
+  }
+}
+
+// ---- The bytes, the counts and the lines ----------------------------------------------------------------------
+void bytes() {
+  Fixture f;
+  auto target = f.listen();
+  f.network.targets = {{"1.1.1.1 5432", target.address}};
+  auto client = f.connect("Tenant.Test:5432");
+  KJ_REQUIRE(client.status == 200);
+  auto remote = target.receiver->accept().wait(f.wait);
+  const auto there = pattern(100000), back = pattern(150000);
+  auto arrived = f.receive(*remote).eagerlyEvaluate(nullptr);
+  auto answered = f.receive(*client.stream).eagerlyEvaluate(nullptr);
+  f.send(*client.stream, records(there) + record("x") + END);
+  auto got = f.soon(kj::mv(arrived));
+  KJ_REQUIRE(got.bytes == there + "x" && !got.reset, "the script's end is the target's end");
+  f.send(*remote, back);
+  remote->shutdownWrite();
+  auto relayed = parse(f.soon(kj::mv(answered)).bytes);
+  KJ_REQUIRE(relayed.content == back && relayed.ended && !relayed.more, "the other direction goes on after the script's end");
+  KJ_REQUIRE(f.ended() == "null");
+  KJ_REQUIRE(f.metered["customer"] == 250001 && f.metered.size() == 1, "content only, not the lengths");
+  const auto lines = f.logs.str();
+  KJ_REQUIRE(f.said("\"tenant\":\"customer\",\"workerId\":\"customer/api\",\"versionId\":\"v2\",\"processId\":\"copy:1\",\"method\":\"CONNECT\","
+      "\"scheme\":\"tcp\",\"host\":\"tenant.test\",\"port\":5432,\"address\":\"1.1.1.1\",\"result\":\"allowed\",\"rule\":null,\"status\":200,"
+      "\"requestBytes\":100001,\"responseBytes\":150000,"), lines.c_str());
+  KJ_REQUIRE(f.said("\"event\":\"ready\"") && f.said("\"tcpPublicPorts\":\"1-65535\",\"tcpPrivatePorts\":\"1-65535\""));
+  const auto state = f.service.json();
+  KJ_REQUIRE(state.find("\"tcp\":{\"publicPorts\":\"1-65535\",\"privatePorts\":\"1-65535\",\"idleMs\":900000,") != std::string::npos);
+  KJ_REQUIRE(state.find("\"customer\":{\"connects\":1,\"opened\":1,\"open\":0,\"maxOpen\":1,\"refused\":{},\"ended\":{\"closed\":1},"
+      "\"requestBytes\":100001,\"responseBytes\":150000,") != std::string::npos, state.c_str());
+}
+
+// ---- How a connection ends ------------------------------------------------------------------------------------
+// Seen from the script, each with a reader that reads at once and with one that reads late.
+void ends() {
+  const auto data = pattern(40000);
+  enum Form { NORMAL, CUT, NORMAL_AFTER_SCRIPT, CUT_AFTER_SCRIPT };
+  for (const bool late : {false, true}) {
+    for (const auto form : {NORMAL, CUT, NORMAL_AFTER_SCRIPT, CUT_AFTER_SCRIPT}) {
+      Fixture f;
+      auto target = f.listen();
+      f.network.targets = {{"1.1.1.1 5432", target.address}};
+      auto client = f.connect("1.1.1.1:5432");
+      auto remote = target.receiver->accept().wait(f.wait);
+      kj::Maybe<kj::Promise<Received>> reading;
+      if (!late) reading = f.receive(*client.stream).eagerlyEvaluate(nullptr);
+      if (form == NORMAL_AFTER_SCRIPT || form == CUT_AFTER_SCRIPT) {
+        f.send(*client.stream, record("question") + END);
+        auto got = f.soon(f.receive(*remote));
+        KJ_REQUIRE(got.bytes == "question" && !got.reset);
+      }
+      f.send(*remote, data);
+      // The late reader finds the end already there, and here the node has closed as well in three of the forms.
+      if (form == CUT || form == CUT_AFTER_SCRIPT) {
+        f.pause(50);  // a reset must not overtake the data on its way to the node
+        const struct linger now { .l_onoff = 1, .l_linger = 0 };
+        remote->setsockopt(SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+        remote = nullptr;
+      } else {
+        remote->shutdownWrite();
+      }
+      if (late) {
+        f.pause(100);
+        reading = f.receive(*client.stream).eagerlyEvaluate(nullptr);
+      }
+      if (form == NORMAL) {
+        // The other direction is still open. The script's end closes the tunnel.
+        f.pause(50);
+        f.send(*client.stream, record("thanks") + END);
+        auto got = f.soon(f.receive(*remote));
+        KJ_REQUIRE(got.bytes == "thanks" && !got.reset);
+      }
+      auto got = parse(f.soon(kj::mv(KJ_ASSERT_NONNULL(reading))).bytes);
+      const bool cut = form == CUT || form == CUT_AFTER_SCRIPT;
+      KJ_REQUIRE(got.content == data && got.ended == !cut && !got.torn && !got.more, late, int(form), got.content.size(), got.ended);
+      KJ_REQUIRE(f.ended() == (cut ? "\"reset\"" : "null"), late, int(form));
+    }
+  }
+}
+
+// Seen from the target: only a script that ended its side gives it an end.
+void targetSees() {
+  const auto data = pattern(200000);
+  for (const std::string how : {"close", "cut", "cut-in-a-record", "protocol", "after-end"}) {
+    for (const bool slow : {false, true}) {
+      Fixture f;
+      auto target = f.listen(slow ? 4096 : 0);
+      f.network.targets = {{"1.1.1.1 5432", target.address}};
+      auto client = f.connect("1.1.1.1:5432");
+      auto remote = target.receiver->accept().wait(f.wait);
+      auto arrived = f.receive(*remote, slow ? 4096 : 65536, (slow ? 2 : 0) * kj::MILLISECONDS).eagerlyEvaluate(nullptr);
+      std::string sent = records(data);
+      if (how == "close" || how == "after-end") sent += END;
+      if (how == "after-end") sent += "x";
+      if (how == "cut-in-a-record") sent += record("incomplete").substr(0, 9);
+      if (how == "protocol") sent += std::string("\0\0\x40\x01", 4) + "too long";
+      f.send(*client.stream, sent);
+      client.stream = nullptr;  // at once: a socket that is closed still holds what was written to it
+      auto got = f.soon(kj::mv(arrived), 20 * kj::SECONDS);
+      const bool normal = how == "close" || how == "after-end";
+      if (how != "protocol" || !slow) KJ_REQUIRE(got.bytes == data, how.c_str(), slow, got.bytes.size());
+      KJ_REQUIRE(got.reset == !normal, how.c_str(), slow);
+      KJ_REQUIRE(f.ended() == (how == "close" ? "null" : how.starts_with("cut") ? "\"cut\"" : "\"protocol\""), how.c_str());
+      KJ_REQUIRE(data.starts_with(got.bytes));
+    }
+  }
+  // A target that answers everything stops reading when nobody takes the answers. They are taken until it has all.
+  for (const bool cut : {false, true}) {
+    Fixture f;
+    auto target = f.listen(4096);
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    size_t echoed = 0;
+    auto echo = [&]() -> kj::Promise<void> {
+      kj::byte buffer[1000];
+      while (true) {
+        size_t size = 0;
+        try {
+          size = co_await remote->tryRead(buffer, 1, sizeof(buffer));
+          echoed += size;
+          if (size > 0) co_await remote->write(kj::arrayPtr(buffer, size));
+        } catch (const kj::Exception&) {
+          size = 0;
+        }
+        if (size == 0) co_return;
+      }
+    };
+    auto echoing = echo().eagerlyEvaluate(nullptr);
+    const auto since = f.timer.now();
+    f.send(*client.stream, records(data) + (cut ? "" : END));
+    client.stream = nullptr;
+    f.soon(kj::mv(echoing), 20 * kj::SECONDS);
+    KJ_REQUIRE(f.ended() == (cut ? "\"cut\"" : "null") && echoed > 0, echoed);
+    KJ_REQUIRE(f.timer.now() - since < 10 * kj::SECONDS, "not given up after egress.timeoutMs");
+  }
+}
+
+// What a target does not take: egress.timeoutMs after the script has gone, a second when the node ends the tunnel.
+void limits() {
+  const auto data = pattern(200000);
+  for (const std::string how : {"cut", "close", "idle", "drain", "owner-lost"}) {
+    Options options;
+    bool held = true;
+    options.durable = how == "owner-lost";
+    options.route = [&](EgressRoute& route, const EgressInvocation&) { if (how == "owner-lost") route.held = [&] { return held; }; };
+    options.config.timeoutMs = 2500;
+    if (how == "idle") options.config.tcpIdleMs = 300;
+    Fixture f(options);
+    auto target = f.listen(4096);
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    // The target reads nothing at all. Whatever the sockets do not hold stays with the client.
+    const auto sent = records(data + data + data + data + data) + (how == "close" ? END : "");
+    auto writing = client.stream->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(sent.data()), sent.size()))
+        .eagerlyEvaluate([](kj::Exception&&) {});
+    f.pause(100);
+    const auto since = f.timer.now();
+    auto ending = kj::Promise<void>(kj::READY_NOW);
+    if (how == "cut" || how == "close") { writing = nullptr; client.stream = nullptr; }
+    if (how == "drain") ending = f.service.endConnections("drain").eagerlyEvaluate(nullptr);
+    if (how == "owner-lost") held = false;
+    const auto rule = f.ended();
+    const auto took = (f.timer.now() - since) / kj::MILLISECONDS;
+    KJ_REQUIRE(rule == (how == "cut" || how == "close" ? "\"timeout\"" : "\"" + how + "\""), how.c_str(), rule.c_str());
+    if (how == "cut" || how == "close") KJ_REQUIRE(took >= 2300 && took < 4000, how.c_str(), took);
+    else KJ_REQUIRE(took >= 900 && took < 2300, how.c_str(), took);
+    ending.wait(f.wait);
+    auto got = f.soon(f.receive(*remote));
+    KJ_REQUIRE(got.reset, "the rest is missing, and the target must know", how.c_str());
+    if (how == "drain") KJ_REQUIRE(f.refusal("1.1.1.1:5432") == "502 EGRESS_FAILED: drain | coworkerd; error=connection_limit_reached");
+    if (how != "cut" && how != "close") {
+      writing = nullptr;
+      KJ_REQUIRE(!parse(f.soon(f.receive(*client.stream)).bytes).ended, "the script sees a lost connection");
+    }
+  }
+  // The node ends a quiet tunnel: both sides know at once, and an end that was told before stays one.
+  for (const bool scriptEnded : {false, true}) {
+    Options options;
+    options.config.tcpIdleMs = 200;
+    Fixture f(options);
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    // Traffic in either direction keeps it open.
+    for (int i = 0; i < 6; ++i) {
+      f.pause(80);
+      if (i % 2) f.send(*client.stream, record("ping"));
+      else f.send(*remote, "pong");
+    }
+    KJ_REQUIRE(!f.said("\"kind\":\"tcp\""));
+    if (scriptEnded) f.send(*client.stream, END);
+    auto got = f.soon(f.receive(*remote));
+    KJ_REQUIRE(got.bytes == "pingpingping" && got.reset == !scriptEnded, scriptEnded);
+    auto back = parse(f.soon(f.receive(*client.stream)).bytes);
+    KJ_REQUIRE(back.content == "pongpongpong" && !back.ended, "an idle connection is lost, not ended");
+    KJ_REQUIRE(f.ended() == "\"idle\"");
+  }
+}
+
+void reset(kj::Own<kj::AsyncIoStream>& remote) {
+  const struct linger now { .l_onoff = 1, .l_linger = 0 };
+  remote->setsockopt(SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+  remote = nullptr;
+}
+
+// The target fails while the script is not looking.
+void failures() {
+  // It resets while the node writes to it: the error is the write's, and a read then finds only an end of data.
+  for (int round = 0; round < 40; ++round) {
+    Fixture f;
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    const auto sent = records(pattern(400000));
+    auto writing = client.stream->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(sent.data()), sent.size()))
+        .eagerlyEvaluate([](kj::Exception&&) {});
+    f.send(*remote, "partial answer");
+    if (round % 4) f.pause(round % 4);
+    reset(remote);
+    auto got = parse(f.soon(f.receive(*client.stream)).bytes);
+    KJ_REQUIRE(!got.ended, "a reset is no end", round);
+    KJ_REQUIRE(f.ended() == "\"reset\"");
+  }
+  // It ends normally, and resets when the script goes on sending: the end stands, and the connection closes.
+  {
+    Fixture f;
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    f.send(*remote, "answer");
+    remote->shutdownWrite();
+    f.pause(30);
+    reset(remote);
+    f.pause(30);
+    kj::runCatchingExceptions([&] { f.send(*client.stream, record("late")); });
+    auto got = parse(f.soon(f.receive(*client.stream)).bytes);
+    KJ_REQUIRE(got.content == "answer" && got.ended && !got.more);
+    KJ_REQUIRE(f.ended() == "\"reset\"");
+  }
+  // It resets while the script takes nothing: who waits only for the end is told, after egress.timeoutMs.
+  {
+    Options options;
+    options.config.timeoutMs = 500;
+    Fixture f(options);
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    const auto much = pattern(8 << 20);
+    auto writing = remote->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(much.data()), much.size()))
+        .eagerlyEvaluate([](kj::Exception&&) {});
+    f.pause(200);
+    writing = nullptr;
+    reset(remote);
+    KJ_REQUIRE(f.ended() == "\"reset\"");
+    auto got = parse(f.soon(f.receive(*client.stream)).bytes);
+    KJ_REQUIRE(!got.ended && much.starts_with(got.content));
+  }
+}
+
+// ---- Limits, and one tenant beside another --------------------------------------------------------------------
+kj::uint fetchStatus(Fixture& f, const std::string& worker, std::string& error);
+
+void tenants() {
+  const std::string busy = "429 EGRESS_DENIED: concurrency-limit | coworkerd; error=connection_limit_reached";
+  const std::string fast = "429 EGRESS_DENIED: rate-limit | coworkerd; error=connection_limit_reached";
+  const auto others = [](Fixture& f, Fixture::Target& target) {
+    auto client = f.connect("1.1.1.1:5432", "neighbour/api");
+    KJ_REQUIRE(client.status == 200);
+    auto remote = target.receiver->accept().wait(f.wait);
+    f.send(*client.stream, record("hello") + END);
+    KJ_REQUIRE(f.soon(f.receive(*remote)).bytes == "hello");
+    std::string error;
+    fetchStatus(f, "neighbour/api", error);
+    KJ_REQUIRE(error == "EGRESS_FAILED: connect", "fetch() goes as far as before", error.c_str());
+    fetchStatus(f, "customer/api", error);
+    KJ_REQUIRE(error == "EGRESS_FAILED: connect", "the limits of raw connections are not fetch()'s", error.c_str());
+  };
+  {
+    Options options;
+    options.config.tcpConcurrency = 2;
+    Fixture f(options);
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    std::vector<Client> open;
+    std::vector<kj::Own<kj::AsyncIoStream>> remotes;
+    for (int i = 0; i < 2; ++i) {
+      open.push_back(f.connect("1.1.1.1:5432"));
+      KJ_REQUIRE(open.back().status == 200);
+      remotes.push_back(target.receiver->accept().wait(f.wait));
+    }
+    for (int i = 0; i < 5; ++i) KJ_REQUIRE(f.refusal("1.1.1.1:5432") == busy);
+    KJ_REQUIRE(f.service.json().find("\"suppressedLines\":4") != std::string::npos, "one line a second for a tenant at its limit");
+    others(f, target);
+    // A place is free when the target's connection is closed, not when the script's is.
+    f.send(*open[0].stream, END);
+    remotes[0]->shutdownWrite();
+    KJ_REQUIRE(f.ended(2) == "null");
+    KJ_REQUIRE(f.connect("1.1.1.1:5432").status == 200);
+  }
+  {
+    Options options;
+    options.config.tcpConnectsPerSecond = 3;
+    Fixture f(options);
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    std::vector<Client> open;
+    for (int i = 0; i < 3; ++i) {
+      open.push_back(f.connect("1.1.1.1:5432"));
+      KJ_REQUIRE(open.back().status == 200);
+      target.receiver->accept().wait(f.wait);
+    }
+    KJ_REQUIRE(f.refusal("1.1.1.1:5432") == fast);
+    others(f, target);
+    f.pause(400);
+    KJ_REQUIRE(f.connect("1.1.1.1:5432").status == 200);
+  }
+  // The node's share: a quarter of the descriptors, a quarter of the memory.
+  for (const bool descriptors : {true, false}) {
+    Options options;
+    if (descriptors) options.sockets = std::make_shared<InvocationSocketBudget>(16);
+    else options.memory = std::make_shared<NativeExecutionByteBudget>(4 * 2 * (2 * (16384 + 4) + 4096));
+    Fixture f(options);
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto one = f.connect("1.1.1.1:5432"), two = f.connect("1.1.1.1:5432", "neighbour/api");
+    KJ_REQUIRE(one.status == 200 && two.status == 200);
+    KJ_REQUIRE(f.refusal("1.1.1.1:5432", "third/api") == std::string("502 EGRESS_FAILED: ") +
+        (descriptors ? "node descriptors" : "node egress memory") + " | coworkerd; error=connection_limit_reached");
+    std::string error;
+    fetchStatus(f, "third/api", error);
+    KJ_REQUIRE(error == "EGRESS_FAILED: connect", "three quarters are left for fetch()", error.c_str());
+    one.stream = nullptr;
+    f.ended();
+    KJ_REQUIRE(f.connect("1.1.1.1:5432", "third/api").status == 200);
+  }
+}
+
+kj::uint fetchStatus(Fixture& f, const std::string& worker, std::string& error) {
+  auto pipe = f.io.provider->newTwoWayPipe();
+  auto served = f.service.serve(kj::mv(pipe.ends[0])).eagerlyEvaluate(nullptr);
+  auto client = kj::newHttpClient(f.table, *pipe.ends[1]);
+  kj::HttpHeaders headers(f.table);
+  headers.addPtr("x-coworkerd-egress-source"_kj, kj::str(f.source(worker).c_str()));
+  auto response = client->request(kj::HttpMethod::GET, "http://1.1.1.1/", headers).response.wait(f.wait);
+  error.clear();
+  response.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    if (name == "x-coworkerd-egress-error") error = value.cStr();
+  });
+  return response.statusCode;
+}
+
+// ---- A node that has just joined ------------------------------------------------------------------------------
+void members() {
+  Options options;
+  options.config.timeoutMs = 400;
+  DialRecorder recorder;
+  Fixture f(options, &recorder);
+  KJ_REQUIRE(f.refusal("5.6.9.9:5432") == DIALLED);
+  // The new member's address counts for the first connection after it is known. fetch() keeps the last set.
+  f.endpoints.push_back("5.6.9.9:8934");
+  KJ_REQUIRE(f.refusal("5.6.9.9:5432") == denied("cluster"));
+  f.endpoints.push_back("node-9.cluster.test:8934");
+  f.names.addresses["node-9.cluster.test"] = {"5.6.9.10"};
+  KJ_REQUIRE(f.refusal("5.6.9.10:5432") == denied("cluster"));
+  KJ_REQUIRE(f.refusal("5.6.9.11:5432") == DIALLED);
+  // The endpoints change again while a refresh runs.
+  auto slow = kj::newPromiseAndFulfiller<void>();
+  auto gate = slow.promise.fork();
+  bool held = true;
+  Names later;
+  Options second = options;
+  // A refresh that does not finish in time: refused, never judged against the old set. The second lookup of the cluster's
+  // names hangs until the gate opens.
+  struct Hanging final: public kj::Network {
+    kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr, uint) override { KJ_UNREACHABLE; }
+    kj::Own<kj::NetworkAddress> getSockaddr(const void*, uint) override { KJ_FAIL_REQUIRE("dialled"); }
+    kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>, kj::ArrayPtr<const kj::StringPtr>) override { KJ_UNREACHABLE; }
+  } nowhere;
+  kj::HttpHeaderTable table;
+  std::vector<std::string> endpoints = {"5.6.7.1:8934"};
+  egress::EgressDestinations destinations(second.config, nowhere, f.timer, [&] { return endpoints; }, {},
+      [&](std::string host) -> kj::Promise<std::vector<egress::Address>> {
+        if (host == "new.cluster.test" && held) co_await gate.addBranch();
+        co_return std::vector<egress::Address>{egress::parseIp("5.6.9.12").value()};
+      });
+  destinations.refreshCluster().wait(f.wait);
+  KJ_REQUIRE(destinations.markReady());
+  const auto judge = [&](egress::EgressDestinations::View view) {
+    return destinations.open(egress::parseAuthority("5.6.9.12").value(), 5432, [](egress::Reach) { return std::string(); },
+        f.timer.now() + 200 * kj::MILLISECONDS, view).wait(f.wait);
+  };
+  using View = egress::EgressDestinations::View;
+  endpoints.push_back("new.cluster.test:8934");
+  // The configured name has this address already in this fixture.
+  KJ_REQUIRE(judge(View::LAST).reason == "cluster");
+  auto late = judge(View::CURRENT);
+  KJ_REQUIRE(late.stream.get() == nullptr && !late.denied && late.reason == "timeout", late.reason.c_str());
+  held = false;
+  slow.fulfiller->fulfill();
+  f.pause(20);
+  auto now = judge(View::CURRENT);
+  KJ_REQUIRE(now.denied && now.reason == "cluster");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  KJ_REQUIRE(argc == 2);
+  const std::string mode = argv[1];
+  if (mode == "addresses" || mode == "addresses-without-grant") addresses(mode == "addresses");
+  else if (mode == "authorities") authorities();
+  else if (mode == "ports") ports();
+  else if (mode == "refusals") refusals();
+  else if (mode == "bytes") bytes();
+  else if (mode == "ends") ends();
+  else if (mode == "target-sees") targetSees();
+  else if (mode == "limits") limits();
+  else if (mode == "failures") failures();
+  else if (mode == "tenants") tenants();
+  else if (mode == "members") members();
+  else KJ_FAIL_REQUIRE("unknown case", mode.c_str());
+}

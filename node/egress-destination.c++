@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -341,8 +342,25 @@ void EgressDestinations::refreshIfChanged() {
   ++backgroundRefreshes;
   refreshing = refreshCluster().then([this]() { refreshSettled = true; }, [this](kj::Exception&& error) {
     refreshSettled = true;
+    ++failedRefreshes;
     clusterLastError = error.getDescription().cStr();
   }).fork();
+}
+
+// Waits until the set is one of the endpoints as they are now. False when that takes too long or fails.
+kj::Promise<bool> EgressDestinations::refreshed(kj::TimePoint deadline) {
+  const auto failures = failedRefreshes;
+  while (endpointsSignature() != refreshedSignature) {
+    refreshIfChanged();
+    bool late = false;
+    try {
+      co_await timer.timeoutAt(deadline, KJ_ASSERT_NONNULL(refreshing).addBranch());
+    } catch (const kj::Exception&) {
+      late = true;
+    }
+    if (late || failedRefreshes != failures) co_return false;
+  }
+  co_return true;
 }
 
 kj::Promise<void> EgressDestinations::refreshCluster() {
@@ -388,6 +406,11 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     if (known != clusterNames.end()) next.addresses.insert(known->second.begin(), known->second.end());
   }
   cluster = std::move(next);
+  currentNames.clear();
+  for (auto name : names) {
+    while (name.ends_with('.')) name.pop_back();  // as parseAuthority() has a tenant's
+    currentNames.insert(std::move(name));
+  }
   refreshedSignature = signature;
   clusterRefreshedAtUnixMs = wallTimeMsForTest();
   ++clusterRefreshes;
@@ -402,10 +425,19 @@ bool EgressDestinations::markReady() {
 
 // ---- Connecting -------------------------------------------------------------------------------------------------
 kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority destination, uint16_t port, Rule rule,
-    kj::TimePoint deadline) {
+    kj::TimePoint deadline, View view) {
   Opened result;
-  co_await readyPromise.addBranch();
-  refreshIfChanged();
+  if (view == View::CURRENT) {
+    try {
+      co_await timer.timeoutAt(deadline, readyPromise.addBranch());
+    } catch (const kj::Exception&) {
+      result.reason = "timeout";
+    }
+    if (!result.reason.empty()) co_return kj::mv(result);
+  } else {
+    co_await readyPromise.addBranch();
+    refreshIfChanged();
+  }
   std::vector<Address> addresses;
   if (destination.literal) addresses = {*destination.literal};
   else {
@@ -418,6 +450,18 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
   }
   // Every address the name has now is checked; the connection goes only to these.
   result.address = addresses.front().text();
+  if (view == View::CURRENT) {
+    if (!co_await refreshed(deadline)) {
+      result.reason = "timeout";
+      co_return kj::mv(result);
+    }
+    // A name with changing addresses can give the tenant one that the last refresh did not see.
+    if (!destination.literal && currentNames.contains(destination.host)) {
+      result.denied = true;
+      result.reason = "cluster";
+      co_return kj::mv(result);
+    }
+  }
   if (result.reason = refusal(addresses, cluster, rule); !result.reason.empty()) {
     result.denied = true;
     co_return kj::mv(result);
@@ -461,9 +505,21 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
       }
       result.reason = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "connect";
       if (result.reason == "timeout") break;
+      const auto text = error.getDescription();
+      result.unroutable = text.contains(strerror(EHOSTUNREACH)) || text.contains(strerror(ENETUNREACH));
     }
   }
   co_return kj::mv(result);
+}
+
+bool EgressDestinations::publicAddressConfigured() const {
+  const auto isPublic = [](const Address& address) { return classify(address, {}).empty(); };
+  for (const auto& range : staticCluster.ranges) if (isPublic(range.base)) return true;
+  for (const auto& name : configuredNames) {
+    auto known = clusterNames.find(name);
+    if (known != clusterNames.end() && std::any_of(known->second.begin(), known->second.end(), isPublic)) return true;
+  }
+  return false;
 }
 
 std::string EgressDestinations::clusterJson() const {
