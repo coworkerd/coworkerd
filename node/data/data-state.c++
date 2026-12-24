@@ -37,6 +37,12 @@ void DataAccounting::PendingWrites::include(uint64_t excess) {
   heldBytes += excess;
 }
 
+void DataAccounting::observeSmallLogs(const Database& db, uint64_t count) {
+  if (!count || count < maximum.count) return;
+  auto prefix = databasePrefix(db);
+  if (count > maximum.count || prefix < maximum.database) maximum = {count, std::move(prefix)};
+}
+
 void DataAccounting::addRetained(const SizeHistory& history, uint32_t shardCount, uint64_t through) {
   auto excess = history.pendingShrink(through);
   if (!excess) return;
@@ -75,6 +81,12 @@ std::string dataStateJson(std::span<const OpenDataState> open,
   result << "{\"shortfalls\":[" << shortfalls.view() << "],\"pending\":";
   if (accounting) result << '[' << pending.view() << ']';
   else result << "null";
+  result << ",\"maxSmallLogs\":";
+  if (accounting) {
+    const auto& peak = accounting->maxSmallLogs();
+    result << "{\"count\":" << peak.count << ",\"database\":"
+           << (peak.count ? json::quote(peak.database) : "null") << '}';
+  } else result << "null";
   result << ",\"waiting\":[";
   for (const auto& wait: waiting) {
     if (&wait != waiting.data()) result << ',';

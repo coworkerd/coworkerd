@@ -946,6 +946,48 @@ void testPublishHintsBeforeUploadBorrowAndReplacement(kj::WaitScope& wait) {
   }
 }
 
+void testOldHints(kj::WaitScope& wait, bool recording) {
+  FakeHintStore store;
+  FakeAlarmSource source;
+  source.ownedTerm = 2;
+  store.setLatest(SHARD_A, 2);
+  for (uint64_t n = 1; n <= 5000; ++n)
+    store.createOnce({SHARD_A, OBJ_1, 1, n, n}).wait(wait);
+  auto alarm = ConfirmedAlarm::forCleanup();
+  if (alarm) {
+    alarm->attach(5000);
+    alarm->reported({});
+  }
+  unsigned records = 0, ensures = 0;
+  HintCleanup cleanup;
+  cleanup.record = [&](HintCleanup::Action action, const std::string& name) {
+    if (action == HintCleanup::Action::REMOVE) ++records;
+    else {
+      // The exact hint is on a later page than the first removal.
+      KJ_REQUIRE(name == key(AlarmHint{SHARD_A, OBJ_1, 2, 5001, 5001}));
+      ++ensures;
+    }
+  };
+  for (uint64_t n = 5001; n <= (recording ? 5001u : 5100u); ++n) {
+    AlarmHint next{SHARD_A, OBJ_1, 2, n, n};
+    if (alarm) {
+      alarm->committed(n, n);
+      alarm->reported(n);
+    }
+    KJ_REQUIRE(publishOwnerHint(store, source, next, SHARD_COUNT).wait(wait));
+    KJ_REQUIRE(store.objects.contains(key(next)));
+    if (alarm) {
+      auto state = alarm->candidate(n);
+      KJ_REQUIRE(state.has_value());
+      reconcileHints(store, source, SHARD_A, {NS_A, OBJ_1}, 2, *state, SHARD_COUNT, cleanup).wait(wait);
+      alarm->reconciled();
+    }
+  }
+  KJ_REQUIRE(records == (recording ? 5000u : 0u) && ensures == unsigned(recording) && !store.totalRemoveCalls,
+      records, ensures);
+  KJ_REQUIRE(store.objectListCalls == (recording ? 6u : 0u) && !store.shardListCalls, store.objectListCalls);
+}
+
 void testConfirmedAlarm(kj::WaitScope& wait) {
   ConfirmedAlarm alarm;
   alarm.attach(4);
@@ -3971,9 +4013,14 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 }  // namespace
 }  // namespace coworkerd::data
 
-int main() {
+int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  if (argc == 2 && std::string_view(argv[1]) == "record") {
+    coworkerd::data::testOldHints(wait, true);
+    return 0;
+  }
+  coworkerd::data::testOldHints(wait, false);
   coworkerd::data::testRejectedContinuation(io);
   coworkerd::data::testAlarmRestartProgress(io);
   coworkerd::data::testHintFormattingGenerationLeaseAndPlacement(wait);

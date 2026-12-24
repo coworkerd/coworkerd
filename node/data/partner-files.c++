@@ -1,4 +1,5 @@
 #include "partner-disk.h"
+#include "settlement-links.h"
 
 #include <algorithm>
 #include <bit>
@@ -222,10 +223,12 @@ void PartnerFiles::reload() {
   pending.clear();
   deleted.clear();
   fences.clear();
+  superseded.clear();
   closed = false;
   directory.sync();
   struct Group {
     bool head = false;
+    uint64_t supersededThrough = 0;
     std::vector<uint64_t> entries;
   };
   std::map<std::string, Group> groups;
@@ -243,6 +246,15 @@ void PartnerFiles::reload() {
       fences.insert(id);
     } else if (name.ends_with(".head")) {
       groups[name.substr(0, name.size() - 5)].head = true;
+    } else if (name.ends_with(".superseded")) {
+      load(directory, name);
+      name.resize(name.size() - std::string_view(".superseded").size());
+      auto at = name.rfind('.');
+      KJ_REQUIRE(at != name.npos, "malformed partner settlement");
+      auto n = number(std::string_view(name).substr(at + 1));
+      auto& group = groups[name.substr(0, at)];
+      KJ_REQUIRE(n && !group.supersededThrough, "duplicate partner settlement");
+      group.supersededThrough = n;
     } else if (name.ends_with(".record")) {
       name.resize(name.size() - 7);
       auto at = name.rfind('.');
@@ -253,6 +265,27 @@ void PartnerFiles::reload() {
     }
   }
   for (auto& [id, group]: groups) {
+    if (auto bound = group.supersededThrough) {
+      auto pos = position(id);
+      auto prefix = scope({pos.database.object.namespaceId, pos.shard}, pos.term);
+      KJ_REQUIRE(fences.contains(prefix), "partner settlement without a refusal");
+      if (group.head) {
+        PartnerRecovery row{pos, 0, 0};
+        KJ_REQUIRE(!load(directory, id + ".head", &row) && !row.closedThrough &&
+            row.durable.through == bound, "different partner settlement bound");
+      }
+      for (auto n: group.entries) KJ_REQUIRE(n <= bound, "record beyond partner settlement");
+      KJ_REQUIRE(group.head || group.entries.empty(), "settlement lost its head");
+      if (group.head) {
+        for (auto n: group.entries) directory.tryRemove(path(id, n));
+        directory.sync();
+        directory.tryRemove(kj::Path::parse((id + ".head").c_str()));
+        directory.sync();
+      }
+      superseded.insert(prefix);
+      deleted.insert(id);
+      continue;
+    }
     KJ_REQUIRE(group.head, "partner records without an index");
     Stream next{{position(id), 0, 0}, {}, {}};
     auto& row = next.row;
@@ -432,6 +465,7 @@ PartnerPage PartnerFiles::uploadedFor(Shard shard, Term term, std::string cursor
     (void)position(cursor);
     KJ_REQUIRE(cursor.starts_with(prefix), "different partner finish scope");
   }
+  KJ_REQUIRE(!superseded.contains(prefix), "local settlement cannot vote");
   auto outstanding = pending.lower_bound(prefix);
   KJ_REQUIRE(outstanding == pending.end() || !outstanding->starts_with(prefix), "unfinished partner scope");
   PartnerPage page{"", shard, term, {}, {}};
@@ -508,6 +542,41 @@ void PartnerFiles::settleDeleted(const PartnerPosition& pos) {
   if (!prior.settledThrough) remove(directory, id, prior, row.durable.through);
   index(id, std::move(next));
   ready = true;
+}
+
+std::string PartnerFiles::supersede(const PartnerPosition& pos, const kj::Directory& stack) {
+  Shard shard{pos.database.object.namespaceId, pos.shard};
+  KJ_REQUIRE(fenced(shard, pos.term), "missing partner refusal");
+  auto id = stream(pos);
+  auto row = previous(pos).row;
+  KJ_REQUIRE(!row.closedThrough && row.durable.through == pos.through &&
+      row.lastRetained && row.lastRetained == pos.through, "different partner settlement bound");
+  // A partial set of links grants no authority. Retrying the same
+  // record after an interruption must find the very same inode.
+  std::string archive;
+  try {
+    SettlementLinks links(stack, SUPERSEDED);
+    for (auto n = row.uploadedThrough; n < pos.through;) links.add(directory, path(id, ++n));
+    archive = links.sync();
+  } catch (...) {
+    KJ_LOG(WARNING, "partner settlement refused after archive link or sync failure",
+        SUPERSEDED, pos.shard, pos.term, row.firstRetained, pos.through);
+    throw;
+  }
+  // The receipt names the whole remaining suffix. Persist it before
+  // reclaiming any frames and retire the head only after their sync.
+  ready = false;
+  save(directory, id + "." + std::to_string(pos.through) + ".superseded");
+  remove(directory, id, row, pos.through);
+  directory.tryRemove(kj::Path::parse((id + ".head").c_str()));
+  directory.sync();
+  superseded.insert(scope(shard, pos.term));
+  deleted.insert(id);
+  roster.erase(id);
+  pending.erase(id);
+  streams.erase(id);
+  ready = true;
+  return archive;
 }
 
 void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status status) {

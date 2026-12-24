@@ -260,6 +260,7 @@ async function returnedOwner(cluster, fixture, read) {
 export function lifetime(kind) {
   const options = {
     nodeEnvironment: node => ({
+      COWORKERD_RECORD_CLEANUP_FOR_TEST: '1',
       COWORKERD_UPLOAD_POLICY_FOR_TEST: kind === 'database' && node === burstOwner
         ? '30000,16,33554432,235520,300000,0' : '1000,2,33554432,163840,6000,1000',
     }),

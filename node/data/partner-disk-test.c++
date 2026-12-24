@@ -1,4 +1,5 @@
 #include "partner-disk.h"
+#include "settlement-links.h"
 #include "owner-files.h"
 #include "test-bucket-replay.h"
 #include "node-finish.h"
@@ -342,6 +343,65 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
   auto& wait = io.waitScope;
   std::string cursor;
   auto path = root / "finish";
+  {
+    namespace fs = std::filesystem;
+    auto stack = root / "settlement";
+    auto archive = stack / "partner-superseded";
+    fs::create_directories(stack);
+    std::ofstream(archive) << "blocked";
+    unsigned warnings = 0;
+    std::vector<std::string> events;
+    DurableLog::Hooks hooks;
+    hooks.line = [&](std::string line) {
+      if (line.find("partner-settle") != std::string::npos) events.push_back(line);
+      if (line.find("partner-archive-cleanup-failed") != std::string::npos) ++warnings;
+    };
+    DurableLog log({"receiver", "restart", stack, {}}, store, io.provider->getNetwork(),
+        io.provider->getTimer(), *io.lowLevelProvider, {}, std::move(hooks));
+    log.setNodeEpoch(1).wait(wait);
+    log.start().wait(wait);
+    log.restoreJournals().wait(wait);
+    KJ_REQUIRE(warnings == 1 && fs::is_regular_file(archive));
+    Disk disk(log.partnerQueue(), ownerRecordBytes(4120));
+    disk.appendAndFlush(record(1), true, 1).wait(wait);
+    disk.appendAndFlush(record(2), false, 2).wait(wait);
+    disk.fenceAndFlush(shard, term).wait(wait);
+    auto refused = [&] {
+      reject([&] { disk.supersede(at(2)).wait(wait); });
+      KJ_REQUIRE(disk.fenced(shard, term) && disk.lookup(at(0))->firstRetained == 1 &&
+          disk.lookup(at(0))->lastRetained == 2);
+    };
+    refused();
+    fs::remove(archive);
+    auto fsys = kj::newDiskFilesystem();
+    auto dir = fsys->getRoot().openSubdir(fsys->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
+    auto day = SettlementLinks::today();
+    auto folder = [&](int ago) {
+      SettlementLinks links(*dir, "partner-superseded", day - std::chrono::days(ago));
+      return stack / links.sync();
+    };
+    auto today = folder(0), seven = folder(7), eight = folder(8);
+    fs::path first, second;
+    for (auto& entry: fs::directory_iterator(stack / "partner-records")) {
+      if (entry.path().string().ends_with(".1.record")) first = entry.path();
+      if (entry.path().string().ends_with(".2.record")) second = entry.path();
+    }
+    KJ_REQUIRE(!first.empty() && !second.empty());
+    auto conflict = today / second.filename();
+    std::ofstream(conflict) << "different";
+    refused();
+    KJ_REQUIRE(fs::equivalent(first, today / first.filename()) && !fs::equivalent(second, conflict));
+    fs::remove(conflict);
+    auto directory = disk.supersede(at(2)).wait(wait);
+    KJ_REQUIRE(stack / directory == today);
+    log.reportPartnerSettlement(at(2), 1, "cut", false, directory);
+    log.reportPartnerSettlement(at(4), 4, "original", false, {});
+    KJ_REQUIRE(events.size() == 2 && events[0].find(directory) != std::string::npos &&
+        events[1].find("directory") == std::string::npos);
+    KJ_REQUIRE(!fs::exists(first) && !fs::exists(second) && fs::exists(conflict) && !disk.lookup(at(0)));
+    SettlementLinks::expire(stack, "partner-superseded", day);
+    KJ_REQUIRE(fs::exists(seven) && !fs::exists(eight) && fs::exists(conflict));
+  }
   std::filesystem::create_directories(path);
   for (unsigned round = 0; round < 2; ++round) {
     DurableLog log({"receiver", "restart", path, {}}, store, io.provider->getNetwork(),
@@ -350,7 +410,18 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
     log.start().wait(wait);
     log.restoreJournals().wait(wait);
     Peer peer(log.partnerQueue(), ownerRecordBytes(4120));
-    if (!round) overlap(wait, peer);
+    if (!round) {
+      overlap(wait, peer);
+      log.reportPartnerSettlement(at(2), 1, "cut", false);
+      log.reportPartnerSettlement(at(3), 3, "snapshot", false);
+      log.reportPartnerSettlement(at(4), 4, "original", false);
+      log.reportPartnerSettlement(at(5), 5, "original", true);
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":1,\"cut\":1,\"snapshot\":1,\"conflicts\":1}") !=
+          std::string::npos);
+    } else {
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":0,\"cut\":0,\"snapshot\":0,\"conflicts\":0}") !=
+          std::string::npos);
+    }
     continuation(wait, peer, cursor);
   }
   for (unsigned round = 0; round < 3; ++round) {

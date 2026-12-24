@@ -14,13 +14,15 @@ class BucketRemoval final {
   using Names = BucketNamespaces<Objects>;
   using Record = state::NamespaceRegistration;
   using Registry = BucketRegistry<Objects>;
+  using Target = typename Writer::RemovalTarget;
+  using Receipt = std::shared_ptr<const PublishedTenant>;
 
 public:
   explicit BucketRemoval(Writer& writer): writer(writer) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketRemoval);
 
   kj::Promise<void> removeTenant(std::string id, uint64_t started = Writer::nowUnixMs()) {
-    return tenant(std::move(id), started, false);
+    return join({std::move(id), {}, {}}, started).ignoreResult();
   }
 
   kj::Promise<void> removeNamespace(std::string tenant, Record::Kind kind, std::string id,
@@ -30,21 +32,12 @@ public:
 
   // A retired registration or a permanent tenant deletion can finish
   // cleanup without a release revision. Neither supplies an API receipt.
-  kj::Promise<std::optional<PublishedTenant>> releaseNamespace(std::string tenant, Record::Kind kind,
+  kj::Promise<Receipt> releaseNamespace(std::string tenant, Record::Kind kind,
       std::string id, uint64_t started) {
     KJ_REQUIRE(state::validTenantId(tenant) && (tenant != DEFAULT_TENANT || !writer.servesApi()),
         "invalid tenant for namespace removal");
-    std::optional<PublishedTenant> receipt;
-    co_await request([&](Names& names) -> kj::Promise<void> {
-      auto record = co_await names.registration(id);
-      if (!record) co_return;
-      requireStorage(record->tenantId == tenant && record->kind == kind, "namespace identity mismatch");
-      // The conditional mark checks this id against every winning base.
-      // Only the revision removing it after purge returns its quota. The
-      // local stop hook and the earlier deletion notice cannot do so.
-      co_await names.removeExact(*record, started, &receipt);
-    });
-    co_return std::move(receipt);
+    Target target{std::move(tenant), kind, std::move(id)};
+    co_return co_await join(std::move(target), started);
   }
 
   // Each maintenance call handles one candidate. A bare tenant reservation
@@ -100,7 +93,7 @@ public:
     KJ_REQUIRE(sweep.namespaceId() == id, "wrong orphan candidate");
     busy = true;
     KJ_DEFER(busy = false);
-    pending.emplace(std::move(id), co_await writer.take());
+    pending.emplace(std::move(id), co_await writer.take(Writer::Use::REMOVAL));
     co_await writer.storage.checkWriter();
     bool removed = co_await sweepCandidate(sweep, checks, ageMs, windowMs);
     writer.requireReady();
@@ -123,7 +116,7 @@ public:
     // A late revision is terminal for that publisher. Re-read the
     // registration, mark and current tenant through a fresh operation.
     if (pending->stream.get() && pending->stream->names.uncertain) pending->stream = nullptr;
-    if (!pending->stream.get()) pending->stream = co_await writer.take();
+    if (!pending->stream.get()) pending->stream = co_await writer.take(Writer::Use::REMOVAL);
     auto& names = pending->stream->names;
     auto record = co_await names.registration(pending->id);
     if (record && (co_await names.deleted(pending->id)) && !(co_await names.toolPending(*record))) {
@@ -139,6 +132,44 @@ public:
 
 private:
   Writer& writer;
+
+  // Hold the operation independently of the first request. Cancelling
+  // the last branch drops the fork and abandons any uncertain stream.
+  kj::Promise<Receipt> join(Target target, uint64_t started) {
+    writer.requireReady();
+    auto& active = writer.removals;
+    auto [it, first] = active.try_emplace(std::move(target));
+    auto& work = it->second;
+    ++work.waiters;
+    KJ_DEFER(if (!--work.waiters) active.erase(it));
+    if (first) {
+      work.result = kj::evalLater([&owner = writer, key = it->first, started]() mutable {
+        return perform(owner, std::move(key), started);
+      }).fork();
+    }
+    co_return co_await work.result.addBranch();
+  }
+
+  static kj::Promise<Receipt> perform(Writer& owner, Target target, uint64_t started) {
+    BucketRemoval operation(owner);
+    if (!target.kind) {
+      co_await operation.tenant(std::move(target.tenant), started, false);
+      co_return nullptr;
+    }
+    std::optional<PublishedTenant> receipt;
+    co_await operation.request([&](Names& names) -> kj::Promise<void> {
+      auto record = co_await names.registration(target.id);
+      if (!record) co_return;
+      requireStorage(record->tenantId == target.tenant && record->kind == *target.kind, "namespace identity mismatch");
+      // The conditional mark checks this id against every winning base.
+      // Only the revision removing it after purge returns its quota. The
+      // local stop hook and the earlier deletion notice cannot do so.
+      co_await names.removeExact(*record, started, &receipt);
+    });
+    if (!receipt) co_return nullptr;
+    co_return std::make_shared<const PublishedTenant>(std::move(*receipt));
+  }
+
   struct Pending {
     std::string id;
     kj::Own<typename Writer::Stream> stream;
@@ -212,7 +243,7 @@ private:
   // definite refusal. Let the caller see the original exception details.
   template <typename Action>
   kj::Promise<void> request(Action action) {
-    auto stream = co_await writer.take();
+    auto stream = co_await writer.take(Writer::Use::REMOVAL);
     co_await writer.storage.checkWriter();
     co_await action(stream->names);
     writer.requireReady();

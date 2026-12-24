@@ -35,6 +35,7 @@ struct PlatformDefinitions {
 
 PlatformDefinitions loadPlatformDefinitions();
 std::optional<uint64_t> alarmWallOverrideForTest(uint64_t maximum);
+std::optional<uint32_t> alarmRetryStartForTest();
 std::string daemonMemorySamplePathForTest();
 // Synchronously gates only the fixture executable's calling (CONTROL) thread.
 bool pauseControlForTest();

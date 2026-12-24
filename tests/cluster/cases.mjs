@@ -587,7 +587,8 @@ async function sqlAtomicity(cluster) {
 }
 
 // The namespace's random id decides the owner, so `limit` has to leave chance no say: with 36 databases on three nodes,
-// one run in 450 found fewer than five for one of them. A tenant's quota has to allow the limit.
+// one run in 450 found fewer than five for one of them. Allow room in the tenant's namespace quota for
+// all attempts plus any Worker classes deployed before or after them.
 export async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candidates = cluster.nodes } = {}) {
   const databases = new Map([...counts.keys()].map(node => [node, []]));
   let change;
@@ -602,7 +603,13 @@ export async function createDatabaseHomes(cluster, tenant, counts, { limit = 64,
       selected.push({ ...database, path, owner });
     }
   }
-  for (const [node, count] of counts) assert.equal(databases.get(node).length, count, `database placement on ${node}`);
+  for (const [node, count] of counts) {
+    const found = databases.get(node).length;
+    if (found < count) {
+      const result = found === 0 ? 'no database' : `${found} of ${count} requested databases`;
+      assert.fail(`After ${limit} attempts, ${result} landed on ${node}`);
+    }
+  }
   // The last serial creation includes all the earlier names in this tenant.
   await cluster.waitForChange(tenant.path, change);
   return { databases, change };
@@ -2941,7 +2948,7 @@ async function threadedSqlProcessMemory(cluster) {
 
 async function threadedDatabaseAccounting(cluster) {
   const [threaded, secondOwner] = cluster.nodes;
-  const tenant = await cluster.tenant('sql-accounting', { durableObjectNamespaces: 64 });
+  const tenant = await cluster.tenant('sql-accounting', { durableObjectNamespaces: 64 + 1 }); // Echo
   const databaseWorker = `${tenant.name}/__databases`;
   const platformWorker = `${tenant.name}/:platform`;
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[secondOwner, 1], [threaded, 1]]));
@@ -4431,7 +4438,7 @@ const refusalTestMailboxBytes = 8 * 1024;
 async function durableAdmissionRefusal(cluster) {
   await waitForDurableMembership(cluster);
   const [objectOwner, databaseOwner] = cluster.nodes;
-  const tenant = await cluster.tenant('durable-refusal', { durableObjectNamespaces: 64 });
+  const tenant = await cluster.tenant('durable-refusal', { durableObjectNamespaces: 64 + 1 }); // Counter
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[databaseOwner, 1]]));
   const [db] = databases.get(databaseOwner);
   await cluster.deploy(tenant, 'counter', `
@@ -4773,7 +4780,8 @@ async function durableAdmissionRefusal(cluster) {
 async function durableCopyReservationRefusal(cluster) {
   const [owner, ingress] = cluster.nodes;
   await waitForDurableMembership(cluster);
-  const tenant = await cluster.tenant('copy-reservation-refusal', { durableObjectNamespaces: 64 });
+  // Both counter-fetch and counter-rpc register a Counter namespace.
+  const tenant = await cluster.tenant('copy-reservation-refusal', { durableObjectNamespaces: 64 + 2 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
   const sql = sql => request(cluster.urls.apiserver, `${db.path}/query`, {
@@ -5089,6 +5097,53 @@ async function durableThreadedFence(cluster) {
   // Both partners had flushed the second write. Finishing the old term
   // publishes it even though that owner could no longer return success.
   assert.deepEqual(saved, [1, 2], 'the successor keeps the confirmed write and the flushed tail');
+}
+
+// A scheduler-only test cannot tell whether the kernel accepted the
+// eighth descriptor. Leave the original time in place until v2 succeeds.
+export async function threadedAlarmRetry(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('alarm-retry');
+  const deploy = version => cluster.deploy(tenant, 'alarms', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Alarm extends DurableObject {
+      async fetch(request) {
+        if (request.method === 'POST') await this.ctx.storage.setAlarm(Date.now() + 100);
+        return Response.json({
+          at: await this.ctx.storage.getAlarm(),
+          result: await this.ctx.storage.get('result') ?? null,
+        });
+      }
+      async alarm({ retryCount, isRetry }) {
+        if (${version === 'v1'}) throw new Error('failed before setting a new time');
+        await this.ctx.storage.put('result', { retryCount, isRetry });
+      }
+    }
+    export default { fetch(request, env) {
+      return env.ALARMS.getByName('unchanged').fetch(request);
+    } };
+  `, { version, wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Alarm'] }],
+    durable_objects: { bindings: [{ name: 'ALARMS', class_name: 'Alarm' }] } } });
+  const call = async method => json(await workerCall(cluster, node, tenant, 'alarms', { method }), 200, method);
+  const stats = async () => (await cluster.state(node)).durableLog.alarms;
+  await deploy('v1');
+  const { at } = await call('POST');
+  assert.ok(Number.isSafeInteger(at) && at > 0);
+  await eventually('the throwing handler failed at least eight times', async () => {
+    const state = await stats();
+    assert.ok(state.failed >= 8, JSON.stringify(state));
+    assert.equal(state.extendedRetry, 1);
+    assert.equal(state.scheduled, 1);
+    assert.deepEqual(state.next, []);
+  });
+  assert.deepEqual(await call('GET'), { at, result: null });
+  await deploy('v2');
+  await eventually('the repaired handler runs without a new setAlarm', async () => {
+    assert.deepEqual(await call('GET'), { at: null, result: { retryCount: 6, isRetry: true } });
+    const state = await stats();
+    assert.equal(state.extendedRetry, 0);
+    assert.equal(state.scheduled, 0);
+  }, { timeout: 45000 });
 }
 
 async function threadedAlarmTakeover(cluster) {

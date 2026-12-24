@@ -2,8 +2,9 @@
 
 namespace coworkerd::data {
 
-PartnerWorker::PartnerWorker(kj::Own<const kj::Directory> directory, std::shared_ptr<PartnerFileIndex> view)
-    : directory(kj::mv(directory)), files(*this->directory), view(std::move(view)) {
+PartnerWorker::PartnerWorker(kj::Own<const kj::Directory> stack, kj::Own<const kj::Directory> directory,
+    std::shared_ptr<PartnerFileIndex> view)
+    : stack(kj::mv(stack)), directory(kj::mv(directory)), files(*this->directory), view(std::move(view)) {
   this->view->install(files);
   usable = true;
 }
@@ -42,6 +43,10 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
     } else if (auto* settlement = std::get_if<PartnerSettlement>(&mutation)) {
       files.settleDeleted(settlement->position);
       view->publish(files, settlement->position);
+    } else if (auto* settled = std::get_if<PartnerSupersession>(&mutation)) {
+      auto archive = files.supersede(settled->position, *stack);
+      view->publish(files, settled->position);
+      return archive;
     } else if (auto* discard = std::get_if<PartnerDiscard>(&mutation)) {
       files.discard(discard->position, discard->status);
       view->publish(files, discard->position);
@@ -88,6 +93,12 @@ kj::Promise<void> PartnerDisk::closeDeleted(PartnerPosition pos) {
 
 kj::Promise<void> PartnerDisk::settleDeleted(PartnerPosition pos) {
   return queue.submit(PartnerSettlement{std::move(pos)}).ignoreResult();
+}
+
+kj::Promise<std::string> PartnerDisk::supersede(PartnerPosition pos) {
+  return queue.submit(PartnerSupersession{std::move(pos)}).then([](PartnerResult reply) {
+    return std::get<std::string>(std::move(reply));
+  });
 }
 
 kj::Promise<void> PartnerDisk::discardDeleted(PartnerPosition pos) {

@@ -269,7 +269,8 @@ struct DurableShards::Registered final: Routes {
     auto shard = grant->shard();
     Key key{shard.namespaceId, shard.number};
     KJ_REQUIRE(!current(key) && !pending.contains(key), "restore route already opening");
-    return select(key, session, std::move(grant));
+    const char* step = "restore";
+    co_return co_await select(key, session, step, std::move(grant));
   }
 
   // Independent of the acquisition session, which maintenance cancels.
@@ -306,33 +307,69 @@ struct DurableShards::Registered final: Routes {
   }
 
   kj::Promise<ShardRoute> resolve(Key key, uint64_t expected) override {
-    auto it = pending.find(key);
-    auto flight = it == pending.end() ? nullptr : it->second.lock();
+    if (service.closing) return mismatch();
     if (expected) {
-      // A peer can read the term between its conditional PUT and OPEN.
-      // It may join that proposal, but cannot start a selection.
+      // Only a proposal dispatched by this registration can be joined
+      // or settled on behalf of a numbered forward.
       auto sent = unresolved.find(key);
-      if (!flight || sent == unresolved.end() || sent->second.proposal.number != expected)
-        co_return mismatch();
+      if (sent == unresolved.end()) {
+        revisit(key);
+        return mismatch();
+      }
+      if (sent->second.proposal.number != expected ||
+          sent->second.proposal.owner != data::Member{service.settings.nodeId, service.ownEpoch()} ||
+          sent->second.proposal.instance != service.membership.instance) return mismatch();
     }
-    if (!flight) {
-      flight = std::make_shared<Flight>(Flight{select(key, session).fork()});
-      pending[key] = flight;
-    } else {
+    if (auto it = pending.find(key); it != pending.end()) {
       ++service.waits;
+      return it->second.addBranch();
     }
-    KJ_DEFER({
-      auto it = pending.find(key);
-      if (it != pending.end() && flight.use_count() == 1 && it->second.lock() == flight)
-        pending.erase(it);
-    });
-    co_return co_await flight->work.addBranch();
+    auto result = kj::newPromiseAndFulfiller<ShardRoute>();
+    auto& work = pending.emplace(key, kj::mv(result.promise).fork()).first->second;
+    auto waiter = work.addBranch();
+    selections.add(settle(std::move(key), session, expected, kj::mv(result.fulfiller)));
+    return waiter;
   }
 
+  void stopSelections() override { selections.clear(); }
+
 private:
-  struct Flight { kj::ForkedPromise<ShardRoute> work; };
+  // Only the first insertion wakes discovery. A failed pass leaves the
+  // key for the next periodic pass without scheduling a tight retry loop.
+  std::set<Key> revisits;
+  void revisit(const Key& key) {
+    if (revisits.insert(key).second) {
+      if (auto control = service.dataControl.lock()) control->alarms.requestDiscovery();
+    }
+  }
+
+  // The task owns the selection. Waiters share only its result.
+  kj::Promise<void> settle(Key key, std::weak_ptr<const uint8_t> original, uint64_t expected,
+      kj::Own<kj::PromiseFulfiller<ShardRoute>> result) {
+    const char* step = "grant";
+    auto report = [&](const char* event, const std::string& reason = {}) {
+      auto fields = "\"step\":" + json::quote(step);
+      if (!reason.empty()) fields += ",\"reason\":" + json::quote(reason);
+      service.log(event, key.first, key.second, fields);
+    };
+    auto warning = service.timer.afterDelay(60 * kj::SECONDS)
+        .then([&] { report("selection-slow"); }).eagerlyEvaluate(nullptr);
+    KJ_DEFER(if (!original.expired()) pending.erase(key));
+    auto unattended = [&] { return !original.expired() && !pending.at(key).hasBranches(); };
+    try {
+      auto route = co_await select(key, original, step, {}, 2, expected);
+      if (route.kind == ShardRoute::Kind::REFUSE && unattended())
+        report("selection-failed", route.reason.empty() ? route.code : route.reason);
+      result->fulfill(kj::mv(route));
+    } catch (kj::Exception& e) {
+      if (unattended()) report("selection-failed", e.getDescription().cStr());
+      result->reject(kj::mv(e));
+    }
+    if (!original.expired() && unresolved.contains(key) && !current(key)) revisit(key);
+  }
+
   DurableShards& service;
-  std::map<Key, std::weak_ptr<Flight>> pending;
+  std::map<Key, kj::ForkedPromise<ShardRoute>> pending;
   std::shared_ptr<const uint8_t> session = std::make_shared<const uint8_t>();
   // The same connection history follows successive OPENs of one
   // registration. Cancel the task before destroying any of its borrows.
@@ -476,7 +513,7 @@ private:
       co_await grant->scanAlarmHints(epoch);
     // Include partner changes within one live membership epoch, which
     // the lost-owner sweep deliberately skips.
-    if (epoch > 1 && current({shard.namespaceId, shard.number}) == epoch) {
+    if (data::testAlarmCleanup() && epoch > 1 && current({shard.namespaceId, shard.number}) == epoch) {
       try {
         co_await grant->retireLocator(epoch, {}, recordLocator(shard, epoch));
       } catch (kj::Exception& error) {
@@ -490,11 +527,11 @@ private:
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
-      if (control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return;
+      if (!data::testAlarmCleanup() || control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return;
     }
     auto grant = co_await service.dataGrant(clue.shard);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
-      co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));
+      if (data::testAlarmCleanup()) co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));
       co_return;
     }
     data::TermChecks checks;
@@ -517,21 +554,38 @@ private:
 
   bool scanShards = true;
 
-  kj::Promise<void> considerIdle(data::Shard shard, data::Member self) {
+  kj::Promise<void> considerIdle(data::Shard shard, data::Member self, bool targeted) {
+    Key key{shard.namespaceId, shard.number};
+    if (switching(key) || (targeted && pending.contains(key))) co_return;
     auto grant = co_await service.dataGrant(shard);
     auto terms = grant->terms({});
     co_await terms.checkMarker();
     auto tip = co_await terms.tip(shard);
     auto& latest = tip.term;
-    if (tip.damaged || tip.exhausted() || !latest || !grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
-    auto owner = observed.find(latest->owner.nodeId);
-    if (owner != observed.end() && owner->second == std::to_string(latest->owner.nodeEpoch) &&
-        !tip.end) co_return;
-    // The ordinary route rereads the bucket membership, checks the
-    // successor's rank and joins any concurrent foreground acquisition.
-    if (!grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
+    if (tip.damaged || tip.exhausted() || !grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
+    if (targeted && pending.contains(key)) co_return;
+    if (latest) {
+      auto owner = observed.find(latest->owner.nodeId);
+      if (latest->owner != self && owner != observed.end() &&
+          owner->second == std::to_string(latest->owner.nodeEpoch) && !tip.end) {
+        revisits.erase(key);
+        co_return;
+      }
+    } else if (!unresolved.contains(key)) {
+      // A forward alone cannot propose a first term.
+      revisits.erase(key);
+      co_return;
+    }
+    if (switching(key) || current(key)) co_return;
+    if (targeted) {
+      // The node owns settlement. Drop only our waiter so a slow selection
+      // cannot hold up this pass or the next locator search.
+      (void)resolve(key, 0);
+      co_return;
+    }
+    // The full sweep still waits for the ordinary foreground route.
     auto route = co_await service.route(shard.namespaceId, shard.number);
-    if (route.kind == ShardRoute::Kind::REFUSE) scanShards = true;
+    if (route.kind == ShardRoute::Kind::REFUSE && !revisits.contains(key)) scanShards = true;
   }
 
   kj::Promise<void> discover(uint32_t concurrency) {
@@ -539,6 +593,39 @@ private:
     const data::Member self{service.settings.nodeId, service.ownEpoch()};
     std::weak_ptr<const uint8_t> original = session;
     auto live = [&] { return !original.expired() && service.eligible() && service.ownEpoch() == self.nodeEpoch; };
+    auto control = service.dataControl.lock();
+    KJ_REQUIRE(bool(control) && control->revocations);
+    auto visit = [&](std::vector<data::Shard> page, bool targeted = false) -> kj::Promise<void> {
+      auto work = [&]() -> kj::Promise<void> {
+        while (!page.empty() && live()) {
+          auto shard = std::move(page.back());
+          page.pop_back();
+          Key key{shard.namespaceId, shard.number};
+          // The full sweep must not retry a failed targeted visit in the same pass.
+          if (targeted != revisits.contains(key)) continue;
+          if (current(key)) {
+            revisits.erase(key);
+            continue;
+          }
+          // Keep a positive deletion visible after the grant lookup unwinds.
+          auto watch = control->revocations->watch(key.first);
+          try {
+            co_await considerIdle(std::move(shard), self, targeted);
+          } catch (kj::Exception& error) {
+            if (!live()) co_return;
+            if (!control->revocations->isNamespaceDeleted(key.first)) {
+              if (!revisits.contains(key)) scanShards = true;
+              service.taskFailed(kj::mv(error));
+            }
+          }
+          if (live() && control->revocations->isNamespaceDeleted(key.first)) revisits.erase(key);
+        }
+      };
+      kj::Vector<kj::Promise<void>> readers;
+      for (size_t i = 0, n = std::min<size_t>(concurrency, page.size()); i < n; ++i)
+        readers.add(work());
+      co_await kj::joinPromises(readers.releaseAsArray());
+    };
     auto locators = data::makeLocatorStore(*service.store, live);
     std::set<Key> seen;
     size_t read = 0;
@@ -574,28 +661,17 @@ private:
       if (active < concurrency) jobs.add(drain());
     });
     if (!jobs.isEmpty()) co_await jobs.onEmpty();
-    if (live()) service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read));
+    if (!live()) co_return;
+    service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read));
+    // Snapshot before yielding. OPEN and new requests can modify the set.
+    if (!revisits.empty()) {
+      std::vector<data::Shard> batch;
+      for (auto& [ns, number]: revisits) batch.push_back({ns, number});
+      co_await visit(std::move(batch), true);
+    }
     if (!live() || !std::exchange(scanShards, false)) co_return;
     KJ_ON_SCOPE_FAILURE(scanShards = true);
-    co_await data::visitShardGroups(*service.store, live, [&](std::vector<data::Shard> page) -> kj::Promise<void> {
-      auto work = [&]() -> kj::Promise<void> {
-        while (!page.empty() && live()) {
-          auto shard = std::move(page.back());
-          page.pop_back();
-          if (current({shard.namespaceId, shard.number})) continue;
-          try {
-            co_await considerIdle(std::move(shard), self);
-          } catch (kj::Exception& error) {
-            scanShards = true;
-            service.taskFailed(kj::mv(error));
-          }
-        }
-      };
-      kj::Vector<kj::Promise<void>> readers;
-      for (size_t i = 0, n = std::min<size_t>(concurrency, page.size()); i < n; ++i)
-        readers.add(work());
-      co_await kj::joinPromises(readers.releaseAsArray());
-    });
+    co_await data::visitShardGroups(*service.store, live, visit);
   }
 
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,
@@ -605,6 +681,7 @@ private:
     if (status != data::Takeover::OPEN || current(key) != proposal.number)
       return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected term could not open");
     unresolved.erase(key);
+    revisits.erase(key);
     auto& self = proposal.owner;
     const std::string reason = proposal.number == 1 ? "first" : "takeover";
     // The kernel name and SQLite path follow the original opening.
@@ -645,8 +722,8 @@ private:
     co_return opened(key, attempt->proposal, answer->status);
   }
 
-  kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original,
-      std::shared_ptr<data::RestoreGrant> restore = {}, unsigned reselections = 2) {
+  kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original, const char*& step,
+      std::shared_ptr<data::RestoreGrant> restore = {}, unsigned reselections = 2, uint64_t expected = 0) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations && control->routes,
         "incomplete shard authority");
@@ -660,17 +737,20 @@ private:
     auto ticket = control->peers.ticket(self);
     auto live = [this, original, ticket, self, instance, control, key] {
       auto& view = service.membership;
-      return !original.expired() && !ticket.expired() && service.eligible() &&
+      return !original.expired() && !ticket.expired() && !service.closing && service.eligible() &&
           (!control->routes->departure || control->routes->departure->mayOpenOrOwnShard()) &&
           service.ownEpoch() == self.nodeEpoch && view.instance == instance && control->peers.ready(self) &&
           !control->revocations->isNamespaceDeleted(key.first);
     };
     if (auto it = returning.find(key); it != returning.end()) {
-      if (it->second->proposal.owner == self && it->second->proposal.instance == instance)
+      if (it->second->proposal.owner == self && it->second->proposal.instance == instance) {
+        step = "resume";
         co_return co_await resume(key, it->second);
+      }
       returning.erase(it);
     }
     std::unique_ptr<data::NodeGrant> grant;
+    step = "grant";
     if (restore) grant = data::NodeGrant::forRestore(control, self, *service.store, live, std::move(restore));
     else grant = co_await service.dataGrant(shard);
     KJ_REQUIRE(live() && grant->live());
@@ -687,14 +767,17 @@ private:
     };
     auto terms = grant->terms(members->bind(shard, claim.checks()));
     // R1. Never select fresh bytes while a sole-holder PUT may land.
+    step = "receipts";
     for (auto& receipt: co_await grant->proposals()) {
       auto proof = control->revocations->begin(shard, receipt.number);
       auto replay = grant->terms(claim.checks(proof));
       auto outcome = co_await replay.propose(receipt, {});
+      KJ_REQUIRE(live());
       if (outcome == data::TermStore::Creation::MATCH && receipt.owner == self) {
         unresolved.try_emplace(key, Dispatched{receipt, {}, proof});
       }
     }
+    step = "tip";
     auto tip = co_await terms.tip(shard);
     KJ_REQUIRE(live());
     if (tip.damaged || tip.exhausted()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE",
@@ -707,8 +790,11 @@ private:
           (latest->number == sent.number && (tip.end || *latest != sent))))) {
         unresolved.erase(pendingPut);
       } else if (!latest || latest->number < sent.number) {
+        step = "replay";
         auto replay = grant->terms(claim.checks(pendingPut->second.proof));
-        if (co_await replay.propose(sent, {}) != data::TermStore::Creation::MATCH) {
+        auto outcome = co_await replay.propose(sent, {});
+        KJ_REQUIRE(live());
+        if (outcome != data::TermStore::Creation::MATCH) {
           unresolved.erase(key);
           co_return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "lost proposal");
         }
@@ -716,10 +802,17 @@ private:
         latest = tip.term;
       }
     }
+    if (expected) {
+      auto sent = unresolved.find(key);
+      if (sent == unresolved.end() || !latest || tip.end || latest->number != expected ||
+          *latest != sent->second.proposal) co_return mismatch();
+    }
+    step = "membership";
     auto snapshot = co_await members->routingView(shard);
     if (latest && latest->owner != self) {
       // The drain marker can precede the release by the time it takes
       // to finish calls and publish their writes. No event has been sent.
+      step = "release";
       co_await data::awaitRelease(tip, snapshot, [&](unsigned ms) -> kj::Promise<void> {
         co_await service.timer.afterDelay(ms * kj::MILLISECONDS);
         KJ_REQUIRE(live() && grant->live(), "expired during maintenance");
@@ -738,6 +831,7 @@ private:
       auto it = view.members.find(m.nodeId);
       return it == view.members.end() || it->second.epoch != std::to_string(m.nodeEpoch);
     })) {
+      step = "refresh";
       co_await inputs.refreshMembers();
       KJ_REQUIRE(live() && grant->live(), "expired during member refresh");
     }
@@ -785,7 +879,9 @@ private:
         data::Term prior{latest->number};
         auto fence = control->revocations->hold(shard, prior);
         control->revocations->revokeTerm(shard, prior);
+        step = "handover";
         auto proof = co_await grant->handover(*latest, data::NodeGrant::HandoverMode::DROPPED);
+        step = "inventory";
         auto inventory = co_await control->port.departureInventory(self);
         auto stopped = [&] {
           return live() && grant->live() && !control->openings.contains(key) &&
@@ -800,9 +896,12 @@ private:
               !tip.validator.empty() && now.validator == tip.validator, "lost dropped owner");
           co_await send();
         }};
+        step = "publish";
         co_await publisher.publishDatabases(inventory.retained);
+        step = "verify";
         co_await proof.verify(*latest);
         KJ_REQUIRE(stopped(), "expired dropped term handover");
+        step = "end";
         tip = co_await terms.end(*latest, data::EndMark::CONTINUED, true);
         if (tip.damaged || !tip.end || tip.end->writer != self || tip.term != latest)
           co_return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "term ended elsewhere");
@@ -831,14 +930,16 @@ private:
       auto& directory = inputs.directory;
       KJ_REQUIRE(bool(directory) && inputs.departure && !control->restoredAt.expired(),
           "missing partnered startup inventory");
+      step = "directory";
       KJ_REQUIRE(co_await directory->newest(self.nodeId) == current, "obsolete returning registration");
       KJ_REQUIRE(!(co_await directory->retired(self.nodeId)), "retired returning owner");
       KJ_REQUIRE(directory->boundNodeId() == self.nodeId && directory->recorded(*originalOwner) &&
           directory->recorded(current) && live() && grant->live(), "unverified partnered return");
     }
     claim.selection = std::move(ordered);
-    claim.sending = [this, key, originalOwner, proof = claim.candidate](
+    claim.sending = [this, key, original, originalOwner, proof = claim.candidate](
         const data::TermRecord& proposal, bool sending) {
+      KJ_REQUIRE(!original.expired(), "obsolete selection");
       if (sending) {
         auto [it, fresh] = unresolved.emplace(key, Dispatched{proposal, originalOwner, proof});
         KJ_REQUIRE(fresh || it->second.proposal == proposal,
@@ -854,8 +955,10 @@ private:
           *inputs.directory, state::NodeRegistration{self.nodeId, instance, self.nodeEpoch},
           *inputs.departure, *latest, proposal, std::move(work), inputs.policy);
       KJ_REQUIRE(returning.emplace(key, attempt).second);
+      step = "resume";
       co_return co_await resume(key, std::move(attempt));
     }
+    step = "acquire";
     auto answer = co_await grant->acquire(*members, std::move(claim), std::move(finish), proposal, inputs.policy);
     KJ_REQUIRE(live());
     // A departing registration can disappear between S2 and the
@@ -863,10 +966,13 @@ private:
     // sources in the same flight, before any request has been sent.
     if (answer.status == data::Takeover::INELIGIBLE && reselections && !grant->restoring() &&
         tip.end && tip.end->kind == data::EndMark::RELEASED && !unresolved.contains(key))
-      co_return co_await select(key, original, {}, reselections - 1);
+      co_return co_await select(key, original, step, {}, reselections - 1);
     if (answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
     co_return opened(key, proposal, answer.status);
   }
+
+  // Cancel before the maps and session used by settle() are destroyed.
+  kj::TaskSet selections{service};
 };
 
 kj::Promise<std::optional<int64_t>> DurableShards::restoreDatabase(catalog::CatalogSource& source,
