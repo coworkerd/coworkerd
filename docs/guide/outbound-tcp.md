@@ -212,11 +212,14 @@ keeps the grant for `fetch()` until it ends. So do open WebSockets and Durable
 Objects at work, for 90 seconds and longer in our test. Restarting one node ends
 only what runs there, and up to about 30 seconds after the restart begins.
 
-**The same holds when you delete a tenant.** New requests are refused at once,
-but requests, open WebSockets and Durable Objects that are still running can
+**The same holds when you delete a tenant.** New requests are refused within
+seconds, but requests, open WebSockets and Durable Objects that are still running can
 go on calling out with `fetch()`, to public addresses and, with the grant, to
 private ones. Restart all nodes one after the other if you do not trust the
 tenant.
+
+**And when you attach an outbound Worker.** `fetch()` of what is already running
+goes past it until it ends.
 
 ## Grant access to a dedicated test tenant
 
