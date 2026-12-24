@@ -1117,7 +1117,8 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   job.registration = other;
   reject([&] { run(); });
   job.registration = ticket;
-  bool marked = true;
+  bool marked = true, interrupted = false;
+  Database drained{root.object, 4};
   unsigned reads = 0;
   Handover verify{space.shards,
     [&](TermRecord record, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
@@ -1128,7 +1129,10 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
       job.read = OwnerIndexJob::Read{result.index, db, epoch};
       return run().evidence.value();
     },
-    [&](std::string name) -> kj::Promise<bool> { return marked && name == key(FacetKey{facet, true}); }};
+    [&](std::string name) -> kj::Promise<bool> {
+      return (marked && name == key(FacetKey{facet, true})) ||
+          (interrupted && name == key(FacetKey{drained, true}));
+    }};
   reject([&] { verify.verify(old).wait(wait); });
   live.published({root, {File::SMALL_LOG, 1, 1, term}}, 0);
   marked = false;
@@ -1137,6 +1141,35 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   reads = 0;
   verify.verify(old).wait(wait);
   expect(reads == 35, "skipped frozen stream");
+
+  // The permanent mark landed after publication but the owner stopped
+  // before saving its settlement. Require the exact file-worker receipt.
+  interrupted = true;
+  reject([&] { verify.verify(old).wait(wait); });
+  RecoveryJournal drainedJournal(*dir, drained, term);
+  unsigned attempts = 0;
+  verify.settlePublishedFacet = [&](FacetKey mark, Term epoch) -> kj::Promise<OwnerEvidence> {
+    expect(mark == FacetKey{drained, true} && epoch == term, "settled a different facet");
+    if (++attempts == 1) {
+      auto wrong = drainedJournal.read();
+      wrong.settled = 1;
+      wrong.deletion = DeletionBasis::FACET;
+      ++wrong.term;
+      return wrong;
+    }
+    OwnerFileJob save{*ticket, ticket, space, drained, term, shard, mark};
+    auto reply = save.run(path);
+    save.verify(reply);
+    return reply.evidence;
+  };
+  reject([&] { verify.verify(old).wait(wait); });
+  verify.verify(old).wait(wait);
+  verify.verify(old).wait(wait);
+  auto saved = drainedJournal.read();
+  expect(attempts == 2 && saved.settled == 1 && saved.published == 1 &&
+      saved.deletion == DeletionBasis::FACET, "lost or repeated marked facet settlement");
+  interrupted = false;
+  reject([&] { verify.verify(old).wait(wait); });
   job.read.reset();
   auto different = job;
   different.space.namespaceId = std::string(64, 'f');

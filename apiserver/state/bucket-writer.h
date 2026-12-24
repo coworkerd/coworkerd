@@ -6,10 +6,16 @@
 #include "state/bucket-changes.h"
 
 #include <kj/debug.h>
+#include <kj/timer.h>
 
 #include <chrono>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace coworkerd::control {
@@ -28,6 +34,7 @@ public:
     uint64_t minimumAgeMs, readBudget;
     std::function<bool()> canWrite;
     Stop stopNamespace;
+    kj::Timer* timer = nullptr;
   };
 
   BucketWriter(Objects& objects, state::Bucket expected, state::MemberFeatures local, Options options)
@@ -60,6 +67,7 @@ public:
   // A burst reaches this bound when eight operations are still waiting
   // for the store. Later edits wait for a slot, not a new writer id.
   static constexpr size_t MAX_STREAMS = 8;
+  static constexpr size_t MAX_REMOVALS = 3;
 
   kj::Promise<void> pruneChanges() {
     requireReady();
@@ -287,11 +295,13 @@ private:
     }
     ~Stream() noexcept(false) {
       if (pool) {
+        if (removing) --pool->removing;
         --pool->allocated;
         pool->notifyAvailable();
       }
     }
     BucketWriter* pool = nullptr;
+    bool removing = false;
     state::PagedChangeStore changes;
     state::ChangeWriter confirmations{changes};
     BucketClaims<Objects> claims;
@@ -300,10 +310,24 @@ private:
   // Reads use the stateless TenantStore::read and list paths. A large list
   // or many simultaneous reads cannot allocate new publication streams.
   Stream reader{*this};
-  size_t allocated = 0;
+  size_t allocated = 0, removing = 0;
   kj::ForkedPromise<void> available = nullptr;
   kj::Own<kj::PromiseFulfiller<void>> signal;
   std::vector<kj::Own<Stream>> idle;
+
+  // The HTTP handler creates a BucketRemoval per request. Share only
+  // explicit requests on this writer, never infer authority from a name.
+  struct RemovalTarget {
+    std::string tenant;
+    std::optional<state::NamespaceRegistration::Kind> kind;  // absent for the whole tenant
+    std::string id;
+    auto operator<=>(const RemovalTarget&) const = default;
+  };
+  struct Removal {
+    size_t waiters = 0;
+    kj::ForkedPromise<std::shared_ptr<const PublishedTenant>> result = nullptr;
+  };
+  std::map<RemovalTarget, Removal> removals;
 
   kj::Promise<void> stageContent(const std::string& id, std::vector<state::CodeObject>& content) {
     for (const auto& object: content)
@@ -340,13 +364,27 @@ private:
 
   void recycle(kj::Own<Stream> stream) {
     if (stopped) return;
+    if (std::exchange(stream->removing, false)) --removing;
     idle.push_back(kj::mv(stream));
     notifyAvailable();
   }
 
-  kj::Promise<kj::Own<Stream>> take() {
+  enum class Use { WRITE, REMOVAL };
+
+  kj::Promise<kj::Own<Stream>> take(Use use = Use::WRITE) {
     requireReady();
-    while (idle.empty() && allocated == MAX_STREAMS) {
+    const bool removal = use == Use::REMOVAL;
+    std::optional<kj::Promise<void>> warning;
+    while ((idle.empty() && allocated == MAX_STREAMS) || (removal && removing == MAX_REMOVALS)) {
+      // One timer for the entire wait, including wakeups won by another
+      // caller. Returning, stopping or cancelling destroys the timer.
+      if (options.timer && !warning) {
+        warning.emplace(options.timer->afterDelay(10 * kj::SECONDS).then([this, removal] {
+          std::cerr << R"([control] {"event":"write-stream-wait","afterMs":10000,"operation":")"
+                    << (removal ? "removal" : "write") << R"(","busy":)" << allocated - idle.size()
+                    << R"(,"removals":)" << removing << '}' << std::endl;
+        }).eagerlyEvaluate(nullptr));
+      }
       if (!signal.get()) {
         auto pair = kj::newPromiseAndFulfiller<void>();
         available = pair.promise.fork();
@@ -355,14 +393,19 @@ private:
       co_await available.addBranch();
       requireReady();
     }
+    kj::Own<Stream> stream;
     if (idle.empty()) {
-      auto stream = kj::heap<Stream>(*this);
+      stream = kj::heap<Stream>(*this);
       stream->pool = this;
       ++allocated;
-      co_return kj::mv(stream);
+    } else {
+      stream = kj::mv(idle.back());
+      idle.pop_back();
     }
-    auto stream = kj::mv(idle.back());
-    idle.pop_back();
+    if (removal) {
+      stream->removing = true;
+      ++removing;
+    }
     co_return kj::mv(stream);
   }
 

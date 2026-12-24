@@ -72,6 +72,8 @@ public:
     // attached to that exact object, term and process generation.
     std::function<void(const DurableLog::ObjectIdentity&, const std::string&, uint64_t)> retireSockets =
         [](const auto&, const auto&, uint64_t) {};
+    // A refused facet needs a fresh home, including any parked sockets.
+    std::function<void(const DurableLog::ObjectIdentity&)> resetHome = [](const auto&) {};
     // The store's format marker is not the one that was accepted (guardRoot()).
     std::function<void()> rootChanged = []() {};
   };
@@ -208,6 +210,7 @@ public:
   kj::Promise<void> drainChannel(const std::string& processId);
   // Set once by the data entry point before launching a process.
   void useWriterChannels();
+  bool writerCurrent(const std::string& processId, uint64_t generation) const;
   void writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd);
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
@@ -326,6 +329,7 @@ private:
   kj::ForkedPromise<void> standsStill = standing.promise.fork();  // done once the log has been silent for too long
   LoopEnd<DurableLogPort> end;
   kj::Promise<void> watching;
+  kj::TaskSet servingOpens{*this};
   std::thread thread;
   kj::Promise<void> contactDataPeer(data::Member local, std::string id);
   std::map<std::string, kj::Promise<void>> contacting;

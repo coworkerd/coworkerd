@@ -104,6 +104,7 @@ struct Handover {
   // Read the exact stream's RecoveryJournal on its file worker.
   std::function<kj::Promise<OwnerEvidence>(Database, Term)> read;
   std::function<kj::Promise<bool>(std::string)> exists;
+  std::function<kj::Promise<OwnerEvidence>(FacetKey, Term)> settlePublishedFacet = {};
 
   kj::Promise<void> verify(TermRecord old, std::optional<TermRecord> successor = {}) const {
     size_t offset = 0;
@@ -146,7 +147,19 @@ struct Handover {
           KJ_REQUIRE(proof.published >= stream.through, "unpublished owner stream");
         }
         if (db.number) {
-          bool deleted = co_await exists(key(FacetKey{db, true}));
+          FacetKey mark{db, true};
+          bool deleted = co_await exists(key(mark));
+          // The writer drains before marking. A crash can leave a fully
+          // published stream with no upload debt and no local settlement.
+          if (deleted && !proof.settled) {
+            KJ_REQUIRE(proof.registered && proof.published == stream.through && bool(settlePublishedFacet),
+                "cannot settle marked facet");
+            auto expected = proof;
+            expected.settled = stream.through;
+            expected.deletion = DeletionBasis::FACET;
+            proof = co_await settlePublishedFacet(mark, stream.term);
+            KJ_REQUIRE(proof == expected, "different facet settlement receipt");
+          }
           KJ_REQUIRE(deleted == bool(proof.settled), "facet mark and settlement disagree");
         }
       }

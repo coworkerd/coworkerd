@@ -1,4 +1,5 @@
 #include "durable-log-port.h"
+#include "data/serving-opens.h"
 
 #include "event-loop.h"
 #include "data/node-sessions.h"
@@ -501,10 +502,15 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(
     }, object, epoch, processId, generation, definition, writerChannels);
   };
   auto answer = co_await ask();
-  if (answer.needsRoot) {
+  // A ready root can still be selecting a facet. After joining it,
+  // the ordered CLOSE may have left a changed image to reinstall.
+  // Allow that one transition before dispatch, never replay a request.
+  while (answer.needsRoot) {
+    bool joiningFacets = !answer.notReady;
     auto ready = co_await data::prepareRoot(dataControl, object, epoch, processId, generation);
     if (!ready.ready) co_return ObjectReservation{std::move(ready), {}};
     answer = co_await ask();
+    if (!joiningFacets || !answer.notReady) break;
   }
   if (answer.ready) {
     auto current = co_await data::checkRoot(dataControl, object, epoch, true);
@@ -548,12 +554,14 @@ kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vecto
 }
 
 kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
+  if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
     return side.processEnded(processId);
   }, processId);
 }
 
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
+  if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
     return side.writerHost().rotate(processId);
   }, processId);

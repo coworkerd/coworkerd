@@ -42,7 +42,7 @@ public:
           KJ_LOG(WARNING, "could not prune prior usage row");
       } catch (const kj::Exception& error) {
         if (!isStorageFailure(error) && !isWriteOutcomeUnknown(error)) throw;
-        KJ_LOG(WARNING, "could not prune prior usage row");
+        if (fence.held(id.nodeId)) KJ_LOG(WARNING, "could not prune prior usage row");
       }
     }
     co_return fence.held(id.nodeId);
