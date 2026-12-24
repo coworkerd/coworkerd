@@ -6,11 +6,11 @@
 #include <kj/timer.h>
 
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -92,8 +92,34 @@ using Rule = std::function<std::string(Reach)>;
 // refusal. The unconditional denials come before the rule.
 std::string refusal(const std::vector<Address>& addresses, const Cluster& cluster, const Rule& rule);
 
+// Places for lookups. Each lookup that runs holds one, and with it a thread, until the system's resolver has answered,
+// whoever still waits for the answer: the place goes back with the last copy of it, on any thread.
+using Place = std::shared_ptr<void>;
+class LookupPlaces final: public std::enable_shared_from_this<LookupPlaces> {
+public:
+  // `most` in all, and `each` for the lookups of one tenant.
+  LookupPlaces(uint32_t most, uint32_t each): most(most), each(each) {}
+  // A tenant's lookups take their turn in order. A free place goes to the tenant that holds the fewest.
+  kj::Promise<Place> take(kj::Timer& timer, std::string tenant);
+  struct Summary { uint64_t running, tenants, waits; };
+  Summary summary() const;
+
+private:
+  struct Tenant {
+    uint32_t running = 0;
+    std::set<uint64_t> waiting;
+  };
+  Place turn(const std::string& tenant, uint64_t ticket);
+  void release(const std::string& tenant, std::optional<uint64_t> ticket);
+  const uint32_t most, each;
+  mutable std::mutex mutex;
+  uint32_t running = 0;
+  uint64_t tickets = 0, waits = 0;
+  std::map<std::string, Tenant> tenants;  // that have a lookup now
+};
+
 // How a name is resolved: a promise of every address it has now. Replaced only by tests.
-using Lookup = std::function<kj::Promise<std::vector<Address>>(std::string host)>;
+using Lookup = std::function<kj::Promise<std::vector<Address>>(std::string host, Place place)>;
 
 class EgressDestinations {
 public:
@@ -126,9 +152,10 @@ public:
   };
   // Resolves the host once unless it is an address, checks every address against the cluster's own, the built-in
   // classes and `rule`, and connects to the first checked one that answers, all before `deadline`. Waits for the first
-  // refresh of the cluster's addresses. Policy and network failures are results, not exceptions.
+  // refresh of the cluster's addresses. Policy and network failures are results, not exceptions. `tenant`: whose lookups
+  // this one counts with (LookupPlaces).
   kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline,
-      View view = View::BACKGROUND);
+      View view = View::BACKGROUND, std::string tenant = "");
 
   // Whether an open raw connection to `address` would be refused now, by what the last refresh knew: the refusal's name, or
   // "". A name that does not resolve now closes no open connection.
@@ -155,8 +182,7 @@ public:
   std::string dnsJson() const;
 
 private:
-  kj::Promise<std::vector<Address>> systemLookup(std::string host);
-  kj::Promise<std::vector<Address>> resolve(const std::string& host);
+  kj::Promise<std::vector<Address>> resolve(const std::string& host, const std::string& tenant);
   std::string endpointsSignature();
   void refreshIfChanged();
   bool startRefresh();
@@ -173,8 +199,9 @@ private:
   std::function<std::vector<std::string>()> clusterEndpoints;
   std::shared_ptr<InvocationSocketBudget> sockets;
   Lookup lookup;
-  std::shared_ptr<std::atomic<uint32_t>> resolvers = std::make_shared<std::atomic<uint32_t>>(0);
-  uint64_t resolverWaits = 0, backgroundRefreshes = 0, failedRefreshes = 0;
+  // The cluster's names have places of their own, where each name counts as a tenant does.
+  const std::shared_ptr<LookupPlaces> tenantPlaces, clusterPlaces;
+  uint64_t backgroundRefreshes = 0, failedRefreshes = 0;
   Cluster staticCluster, cluster;
   std::string refreshedSignature;
   kj::Maybe<kj::ForkedPromise<void>> refreshing;

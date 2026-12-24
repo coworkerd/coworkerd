@@ -28,7 +28,9 @@ constexpr size_t DNS_CACHE_ENTRIES = 4096;
 // threads at most at once (a lookup beyond them waits for one to end, within its caller's deadline; a thread a deadline
 // abandoned counts until it ends).
 constexpr uint32_t CLUSTER_NAME_RESOLUTION_MS = 2000;
-constexpr uint32_t RESOLVER_THREADS = 16;
+constexpr uint32_t TENANT_LOOKUPS = 32, LOOKUPS_OF_ONE_TENANT = 8;
+constexpr uint32_t CLUSTER_LOOKUPS = 16, LOOKUPS_OF_ONE_NAME = 4;
+kj::Promise<std::vector<Address>> systemLookup(std::string host, Place place);
 // Where a node's ingress and its peer listener are unless the configuration says otherwise (listenAddress,
 // peerListenAddress). The control plane's port needs no such rule: when it listens on every address it registers those of all
 // its interfaces, up to 64, and when it listens on one, only that one answers (controlAddresses() in apiserver/main.c++).
@@ -315,29 +317,73 @@ EgressDestinations::EgressDestinations(const EgressConfig& config, kj::Network& 
     std::function<std::vector<std::string>()> clusterEndpoints, std::shared_ptr<InvocationSocketBudget> sockets,
     Lookup lookup)
     : dnsCacheMs(config.dnsCacheMs), network(network), timer(timer), clusterEndpoints(std::move(clusterEndpoints)),
-      sockets(std::move(sockets)), lookup(std::move(lookup)) {
+      sockets(std::move(sockets)), lookup(lookup ? std::move(lookup) : Lookup(systemLookup)),
+      tenantPlaces(std::make_shared<LookupPlaces>(TENANT_LOOKUPS, LOOKUPS_OF_ONE_TENANT)),
+      clusterPlaces(std::make_shared<LookupPlaces>(CLUSTER_LOOKUPS, LOOKUPS_OF_ONE_NAME)) {
   for (const auto& text : config.clusterAddresses) {
     auto entry = requireClusterEntry(text);
     if (entry.range) staticCluster.ranges.push_back(*entry.range);
     else configuredNames.push_back(entry);
   }
-  if (!this->lookup) this->lookup = [this](std::string host) { return systemLookup(std::move(host)); };
   auto ready = kj::newPromiseAndFulfiller<void>();
   readyPromise = ready.promise.fork();
   readyFulfiller = kj::mv(ready.fulfiller);
 }
 
-// ---- Resolution (the node's own; getaddrinfo off the event loop, at most RESOLVER_THREADS threads at once) ------
-kj::Promise<std::vector<Address>> EgressDestinations::systemLookup(std::string host) {
-  if (resolvers->load() >= RESOLVER_THREADS) ++resolverWaits;
-  while (resolvers->load() >= RESOLVER_THREADS) co_await timer.afterDelay(5 * kj::MILLISECONDS);
-  resolvers->fetch_add(1);
+// ---- Resolution (the node's own; getaddrinfo off the event loop, on a thread for each lookup that has a place) ------
+LookupPlaces::Summary LookupPlaces::summary() const {
+  std::lock_guard lock(mutex);
+  return {running, tenants.size(), waits};
+}
+
+kj::Promise<Place> LookupPlaces::take(kj::Timer& timer, std::string tenant) {
+  const auto self = shared_from_this();
+  uint64_t ticket;
+  {
+    std::lock_guard lock(mutex);
+    ticket = ++tickets;
+    tenants[tenant].waiting.insert(ticket);
+  }
+  KJ_DEFER(release(tenant, ticket));
+  auto place = turn(tenant, ticket);
+  if (!place) {
+    std::lock_guard lock(mutex);
+    ++waits;
+  }
+  while (!place) {
+    co_await timer.afterDelay(5 * kj::MILLISECONDS);
+    place = turn(tenant, ticket);
+  }
+  co_return place;
+}
+
+Place LookupPlaces::turn(const std::string& tenant, uint64_t ticket) {
+  std::unique_lock lock(mutex);
+  auto& mine = tenants.at(tenant);
+  if (running >= most || mine.running >= each || *mine.waiting.begin() != ticket) return nullptr;
+  for (const auto& [name, other] : tenants) if (!other.waiting.empty() && other.running < mine.running) return nullptr;
+  ++running;
+  ++mine.running;
+  lock.unlock();
+  return Place(this, [self = shared_from_this(), tenant](void*) { self->release(tenant, std::nullopt); });
+}
+
+// Of a lookup that has ended, or of a ticket that waits no more.
+void LookupPlaces::release(const std::string& tenant, std::optional<uint64_t> ticket) {
+  std::lock_guard lock(mutex);
+  auto found = tenants.find(tenant);
+  if (ticket) found->second.waiting.erase(*ticket);
+  else --running, --found->second.running;
+  if (found->second.running == 0 && found->second.waiting.empty()) tenants.erase(found);
+}
+
+namespace {
+kj::Promise<std::vector<Address>> systemLookup(std::string host, Place place) {
   auto pair = kj::newPromiseAndCrossThreadFulfiller<std::vector<Address>>();
   // Held through a shared_ptr: the thread's state must be destructible without throwing (KJ's Own may throw).
   auto fulfiller = std::make_shared<kj::Own<kj::CrossThreadPromiseFulfiller<std::vector<Address>>>>(kj::mv(pair.fulfiller));
-  std::thread([host = std::move(host), fulfiller, counter = resolvers]() mutable {
-    // The thread counts until it ends, whoever still waits for its answer.
-    struct Release { std::shared_ptr<std::atomic<uint32_t>>& counter; ~Release() { counter->fetch_sub(1); } } release{counter};
+  // The thread has the place until it ends, whoever still waits for its answer. One that cannot start gives it back.
+  std::thread([host = std::move(host), fulfiller, place = std::move(place)]() {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -357,22 +403,23 @@ kj::Promise<std::vector<Address>> EgressDestinations::systemLookup(std::string h
     if (addresses.empty()) (*fulfiller)->reject(KJ_EXCEPTION(FAILED, "name resolution gave no address"));
     else (*fulfiller)->fulfill(kj::mv(addresses));
   }).detach();
-  co_return co_await kj::mv(pair.promise);
+  return kj::mv(pair.promise);
 }
+}  // namespace
 
-kj::Promise<std::vector<Address>> EgressDestinations::resolve(const std::string& host) {
-  const double now = monotonicTimeMs();
-  if (dnsCacheMs > 0) {
+kj::Promise<std::vector<Address>> EgressDestinations::resolve(const std::string& host, const std::string& tenant) {
+  const auto cached = [&] {
     auto found = dnsCache.find(host);
-    if (found != dnsCache.end() && found->second.second > now) {
-      ++dnsHits;
-      co_return found->second.first;
-    }
-  }
+    return dnsCacheMs > 0 && found != dnsCache.end() && found->second.second > monotonicTimeMs() ? &found->second.first : nullptr;
+  };
+  if (auto* known = cached()) { ++dnsHits; co_return *known; }
+  auto place = co_await tenantPlaces->take(timer, tenant);
+  // Another lookup of the name may have answered meanwhile.
+  if (auto* known = cached()) { ++dnsHits; co_return *known; }
   ++dnsLookups;
   std::vector<Address> addresses;
   try {
-    addresses = co_await lookup(host);
+    addresses = co_await lookup(host, kj::mv(place));
     KJ_REQUIRE(!addresses.empty(), "name resolution gave no address");
   } catch (const kj::Exception&) {
     ++dnsFailures;
@@ -499,7 +546,9 @@ kj::Promise<void> EgressDestinations::refreshOnce() {
   std::map<std::string, std::string> failed;
   kj::Vector<kj::Promise<void>> lookups;
   for (const auto& name : names) {
-    auto answer = lookup(name).then([](std::vector<Address> addresses) {
+    auto answer = clusterPlaces->take(timer, name).then([this, name](Place place) {
+      return lookup(name, kj::mv(place));
+    }).then([](std::vector<Address> addresses) {
       KJ_REQUIRE(!addresses.empty(), "name resolution gave no address");
       return addresses;
     });
@@ -590,7 +639,7 @@ std::string EgressDestinations::refusedNow(const std::vector<Address>& addresses
 }
 
 kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority destination, uint16_t port, Rule rule,
-    kj::TimePoint deadline, View view) {
+    kj::TimePoint deadline, View view, std::string tenant) {
   Opened result;
   if (view == View::CURRENT) {
     try {
@@ -607,7 +656,7 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
   if (destination.literal) addresses = {*destination.literal};
   else {
     try {
-      addresses = co_await timer.timeoutAt(deadline, resolve(destination.host));
+      addresses = co_await timer.timeoutAt(deadline, resolve(destination.host, tenant));
     } catch (const kj::Exception& error) {
       result.reason = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "dns";
     }
@@ -706,10 +755,11 @@ std::string EgressDestinations::clusterJson() const {
 }
 
 std::string EgressDestinations::dnsJson() const {
+  const auto tenants = tenantPlaces->summary(), names = clusterPlaces->summary();
   std::ostringstream out;
   out << "{\"lookups\":" << dnsLookups << ",\"cacheHits\":" << dnsHits << ",\"failures\":" << dnsFailures
-      << ",\"entries\":" << dnsCache.size() << ",\"resolverThreads\":" << resolvers->load()
-      << ",\"resolverWaits\":" << resolverWaits << "}";
+      << ",\"entries\":" << dnsCache.size() << ",\"resolverThreads\":" << tenants.running + names.running
+      << ",\"resolverWaits\":" << tenants.waits + names.waits << ",\"resolverTenants\":" << tenants.tenants << "}";
   return out.str();
 }
 

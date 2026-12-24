@@ -225,7 +225,7 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
   if (!closing.empty()) co_return refuse(response, *c, {FAILED, closing, 502, "connection_limit_reached"});
 
   auto opened = co_await destinations.open(std::move(*destination), *port, rule(*port, c->privateNetwork),
-      timer.now() + config.timeoutMs * kj::MILLISECONDS, EgressDestinations::View::CURRENT);
+      timer.now() + config.timeoutMs * kj::MILLISECONDS, EgressDestinations::View::CURRENT, c->tenant);
   c->address = opened.address;
   if (!opened.stream) {
     if (opened.denied) co_return refuse(response, *c, {DENIED, opened.reason, 403,

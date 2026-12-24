@@ -1231,6 +1231,34 @@ kj::uint fetchStatus(Fixture& f, const std::string& worker, std::string& error) 
   return response.statusCode;
 }
 
+// The lookups of a tenant count together: of its raw connections, of its fetch(), and of an outbound Worker for it.
+void lookupPlaces() {
+  Options options;
+  auto operation = std::make_shared<OutboundEgressOperation>();
+  operation->source = {"customer", "customer/api", "v2"};
+  options.route = [&](EgressRoute& route, const EgressInvocation& invocation) {
+    if (invocation.execution.worker == "platform/policy") route.operation = operation;
+  };
+  DialRecorder recorder;
+  Fixture f(options, &recorder);
+  const auto slow = [](int i) { return "slow-" + std::to_string(i) + ".test"; };
+  for (int i = 0; i < 10; ++i) f.names.silent.insert(slow(i));
+  std::vector<Client> clients;
+  const auto raw = [&](int i, const std::string& worker) { clients.push_back(f.open(slow(i) + ":5432", f.source(worker))); f.pause(20); };
+  for (int i = 0; i < 7; ++i) raw(i, i % 3 == 0 ? "customer/api" : i % 3 == 1 ? "customer/other" : "platform/policy");
+  auto pipe = f.io.provider->newTwoWayPipe();
+  f.servers.add(f.service->serve(kj::mv(pipe.ends[0])).eagerlyEvaluate([](kj::Exception&&) {}));
+  f.send(*pipe.ends[1], "GET http://" + slow(7) + "/ HTTP/1.1\r\nx-coworkerd-egress-source: " + f.source() + "\r\n\r\n");
+  f.pause(20);
+  raw(8, "platform/policy");
+  raw(9, "customer/api");
+  for (int i = 0; i < 10; ++i) KJ_REQUIRE(f.names.asked[slow(i)] == (i < 8 ? 1 : 0), i);
+  KJ_REQUIRE(f.refusal("tenant.test:5432", "neighbour/api") == DIALLED && f.refusal("tenant.test:5432", "platform/api") == DIALLED);
+  clients[0].stream = nullptr;
+  f.pause(50);
+  KJ_REQUIRE(f.names.asked[slow(8)] == 1 && f.names.asked[slow(9)] == 0);
+}
+
 // ---- A node that has just joined ------------------------------------------------------------------------------
 void members() {
   Options options;
@@ -1381,5 +1409,6 @@ int main(int argc, char** argv) {
   else if (mode == "members") members();
   else if (mode == "joined-while-dialling") joinedWhileDialling();
   else if (mode == "unresolved-name") unresolvedName();
+  else if (mode == "lookup-places") lookupPlaces();
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());
 }

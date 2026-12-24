@@ -613,7 +613,8 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     ex.host = d.host.host;
     ex.port = d.port;
     ex.websocket = headers.isWebSocket();
-    auto opened = co_await destinations.open(d.host, d.port, rule(d.port, plan.privateNetwork), deadline);
+    auto opened = co_await destinations.open(d.host, d.port, rule(d.port, plan.privateNetwork), deadline,
+        EgressDestinations::View::BACKGROUND, ex.tenant);
     ex.address = opened.address;
     if (!opened.stream) {
       if (opened.denied) co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", opened.reason, 403);

@@ -1047,9 +1047,10 @@ struct Refreshed {
       : io(kj::setupAsyncIo()), endpoints(std::move(endpoints)), destinations(EgressConfig{}, network, io.provider->getTimer(),
             [this] { return this->endpoints; }, nullptr, std::move(lookup)) {}
   // The refusal's reason, "connect" for a destination that was dialled.
-  kj::Promise<std::string> open(std::string address, egress::EgressDestinations::View view = egress::EgressDestinations::View::BACKGROUND) {
+  kj::Promise<std::string> open(std::string address, egress::EgressDestinations::View view = egress::EgressDestinations::View::BACKGROUND,
+      std::string tenant = "a", kj::Duration limit = 5 * kj::SECONDS) {
     auto opened = co_await destinations.open(egress::parseAuthority(address).value(), 443, [](egress::Reach) { return std::string(); },
-        io.provider->getTimer().now() + 5 * kj::SECONDS, view);
+        io.provider->getTimer().now() + limit, view, tenant);
     co_return opened.reason;
   }
   kj::AsyncIoContext io;
@@ -1077,14 +1078,17 @@ void unresolvedName() {
 void oneRefresh() {
   using Answer = std::vector<egress::Address>;
   std::vector<kj::Own<kj::PromiseFulfiller<Answer>>> asked;
-  Refreshed f([&](std::string) {
+  Refreshed f([&](std::string, egress::Place) {
     auto pair = kj::newPromiseAndFulfiller<Answer>();
     asked.push_back(kj::mv(pair.fulfiller));
     return kj::mv(pair.promise);
   }, {"moving.cluster.test"});
-  const auto answer = [&](size_t at, const char* address) { asked.at(at)->fulfill(Answer{egress::parseIp(address).value()}); };
-  const auto refresh = [&] { return f.destinations.refreshCluster().eagerlyEvaluate(nullptr); };
   auto& wait = f.io.waitScope;
+  const auto answer = [&](size_t at, const char* address) {
+    wait.poll();
+    asked.at(at)->fulfill(Answer{egress::parseIp(address).value()});
+  };
+  const auto refresh = [&] { return f.destinations.refreshCluster().eagerlyEvaluate(nullptr); };
   auto first = refresh();
   answer(0, "5.6.9.1");
   first.wait(wait);
@@ -1105,6 +1109,68 @@ void oneRefresh() {
   answer(2, "5.6.9.3");
   KJ_REQUIRE(raw.wait(wait) == "cluster" && f.open("5.6.9.3").wait(wait) == "cluster" && f.open("5.6.9.9").wait(wait) == "cluster");
   KJ_REQUIRE(f.open("5.6.9.2").wait(wait) == "connect" && asked.size() == 3);
+}
+
+// The cluster's names have lookup places of their own, and a tenant at most eight of the others. A lookup holds its place
+// until the resolver has answered, whoever still waits for it.
+void lookupPlaces() {
+  using Answer = std::vector<egress::Address>;
+  using View = egress::EgressDestinations::View;
+  struct Asked { std::string host; egress::Place place; kj::Own<kj::PromiseFulfiller<Answer>> answer; };
+  std::vector<Asked> slow;
+  std::map<std::string, unsigned> asked;
+  Refreshed f([&](std::string host, egress::Place place) -> kj::Promise<Answer> {
+    ++asked[host];
+    KJ_REQUIRE(host != "broken.test", "no thread");
+    if (!host.starts_with("slow-")) return Answer{egress::parseIp(host == "store.cluster.test" ? "5.6.9.1" : "1.1.1.1").value()};
+    auto pair = kj::newPromiseAndFulfiller<Answer>();
+    slow.push_back({host, std::move(place), kj::mv(pair.fulfiller)});
+    return kj::mv(pair.promise);
+  }, {"https://store.cluster.test/bucket"});
+  auto& wait = f.io.waitScope;
+  const auto pause = [&](uint64_t ms) { f.io.provider->getTimer().afterDelay(ms * kj::MILLISECONDS).wait(wait); };
+  const auto dns = [&](const std::string& text) { return f.destinations.dnsJson().find(text) != std::string::npos; };
+  const auto answer = [&](size_t at) {
+    slow.at(at).answer->fulfill(Answer{egress::parseIp("1.1.1.1").value()});
+    slow.erase(slow.begin() + at);
+    pause(30);
+  };
+  f.destinations.refreshCluster().wait(wait);
+  f.destinations.markReady();
+  kj::Vector<kj::Promise<std::string>> held;
+  for (unsigned i = 0; i < 200; ++i)
+    held.add(f.open("slow-" + std::to_string(i) + ".test", i % 2 ? View::CURRENT : View::BACKGROUND, "a", 60 * kj::SECONDS).eagerlyEvaluate(nullptr));
+  pause(30);
+  KJ_REQUIRE(slow.size() == 8 && slow[7].host == "slow-7.test", slow.size());
+  for (const auto view : {View::BACKGROUND, View::CURRENT}) {
+    KJ_REQUIRE(f.open("other.test", view, "b").wait(wait) == "connect" && f.open("1.1.1.1", view, "b").wait(wait) == "connect");
+    f.endpoints.push_back("5.6.9.9:8934");
+    KJ_REQUIRE(f.open("5.6.9.1", view, "b").wait(wait) == "cluster");
+  }
+  f.destinations.refreshCluster().wait(wait);
+  KJ_REQUIRE(asked["store.cluster.test"] >= 3 && dns("\"resolverThreads\":8,") && dns("\"resolverTenants\":1}"));
+  // In their order, one for one.
+  answer(0);
+  KJ_REQUIRE(held[0].wait(wait) == "connect" && slow.size() == 8 && slow[7].host == "slow-8.test");
+  // One that waits leaves at its own time, and takes no place with it.
+  KJ_REQUIRE(f.open("slow-late.test", View::CURRENT, "a", 50 * kj::MILLISECONDS).wait(wait) == "timeout" && !asked.contains("slow-late.test"));
+  // Nobody waits any more, and the eight still run.
+  held.clear();
+  KJ_REQUIRE(f.open("quick.test", View::BACKGROUND, "a", 50 * kj::MILLISECONDS).wait(wait) == "timeout" && dns("\"resolverThreads\":8,"));
+  slow.clear();
+  KJ_REQUIRE(f.open("quick.test").wait(wait) == "connect" && f.open("broken.test").wait(wait) == "dns");
+  KJ_REQUIRE(dns("\"resolverThreads\":0,") && dns("\"resolverTenants\":0}"));
+  // Thirty-two in all. The next free place is for the tenant that holds the fewest.
+  for (const std::string tenant : {"c", "d", "e", "g", "h"})
+    for (unsigned i = 0; i < 10; ++i)
+      held.add(f.open("slow-" + tenant + std::to_string(i) + ".test", View::BACKGROUND, tenant, 60 * kj::SECONDS).eagerlyEvaluate(nullptr));
+  pause(30);
+  KJ_REQUIRE(slow.size() == 32 && slow[31].host == "slow-g7.test");
+  f.destinations.refreshCluster().wait(wait);
+  for (unsigned i = 0; i < 2; ++i) {
+    answer(0);
+    KJ_REQUIRE(slow.size() == 32 && slow[31].host == "slow-h" + std::to_string(i) + ".test", slow[31].host.c_str());
+  }
 }
 
 // 64:ff9b:1:XXXX::/96 with every XXXX: the IPv4 address after it decides. And whatever stands in the other bits, an address
@@ -1209,6 +1275,7 @@ int main(int argc, char** argv) {
   else if (mode == "unresolved-name") unresolvedName();
   else if (mode == "one-refresh") oneRefresh();
   else if (mode == "local-nat64") localNat64();
+  else if (mode == "lookup-places") lookupPlaces();
   else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();

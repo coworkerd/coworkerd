@@ -197,10 +197,10 @@ struct Names {
   std::set<std::string> silent;  // no answer comes
   std::function<void(const std::string&)> onAsk = [](const std::string&) {};
   Lookup lookup() {
-    return [this](std::string host) -> kj::Promise<std::vector<Address>> {
+    return [this](std::string host, Place place) -> kj::Promise<std::vector<Address>> {
       ++asked[host];
       onAsk(host);
-      if (silent.contains(host)) return kj::NEVER_DONE;
+      if (silent.contains(host)) return kj::Promise<std::vector<Address>>(kj::NEVER_DONE).attach(kj::mv(place));
       auto found = addresses.find(host);
       if (found == addresses.end()) return KJ_EXCEPTION(FAILED, "the fixture knows no such name");
       std::vector<Address> out;
