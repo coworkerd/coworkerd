@@ -112,10 +112,13 @@ all the data.
 
 Use `await client.end()` for `pg` or `mysql2` and `await client.quit()` for
 `ioredis`. The example closes the client in `finally` even if the query fails.
-For a raw socket, use `await socket.close()` when done in both directions.
-If you still need to read the reply, use `await writer.close()` on the socket's
-writable stream to finish sending and keep reading. Neither close call confirms
-that the server processed a request.
+
+**Await each write and close in order.** On a raw socket, use
+`await writer.write(data)`, then `await writer.close()` to finish sending.
+Read any final reply, then call `await socket.close()`. Closing the socket
+while the write or the writer's close is pending can cut the write short even
+if `socket.close()` resolves. Neither close confirms that the server
+processed the request.
 
 After `await new Response(socket.readable).text()` or
 `await new Response(socket.readable).arrayBuffer()`, call `await socket.close()`.
@@ -222,6 +225,19 @@ Check DNS from each node. If your control plane uses a different address from
 the image default `apiserver:8940`, set `COWORKERD_CONTROL_ADDRESS` to its
 actual host and port on every node. Keep the cluster exclusions in place.
 The node logs `"resolved":true` when the name resolves again.
+
+## Reading the connection log
+
+For a finished connection, look for the node's `[egress]` line with
+`"kind":"tcp"`. Its `rule` field can say `reset` or `cut` even when a TLS
+query succeeded. In [client trials](https://github.com/coworkerd/coworkerd/issues/1004#issuecomment-8041355933),
+Redis and PostgreSQL could start closing before the client's TLS alert
+arrived. MySQL sent a FIN without a TLS alert. All six queries returned
+the expected result.
+
+Check the application's reply and errors to determine whether the operation
+succeeded. The end rule alone cannot establish data loss. In particular,
+a client can report a connection error after returning a successful result.
 
 ## If TLS fails
 
