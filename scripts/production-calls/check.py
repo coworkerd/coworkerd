@@ -1,5 +1,5 @@
 """Check header declarations against the symbols kept by the linker."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 import json
 import os
@@ -99,8 +99,9 @@ def exports():
     return result
 
 
-def check(states, files, limit, is_open=open_issue):
+def check(states, files, expected, is_open=open_issue):
     marks, missing, errors = {}, [], []
+    measured = Counter()
     for path, source in files.items():
         for index, line in enumerate(source.splitlines(), 1):
             if '// not yet used' not in line:
@@ -121,13 +122,23 @@ def check(states, files, limit, is_open=open_issue):
                 errors.append(f'{where}: stale exception #{issue}')
         elif state != 'production':
             missing.append(f'{where}: {state}')
+            measured[f'{path} {name}'] += 1
     for (path, line), number in marks.items():
         errors.append(f'{path}:{line}: no declaration for #{number}')
     for number in sorted(issues):
         if not is_open(number):
             errors.append(f'#{number} is not an open issue')
-    if len(missing) > limit:
-        errors.append(f'{len(missing)} declarations without a production caller exceed the limit of {limit}')
+    if len(missing) != len(expected):
+        direction = 'above' if len(missing) > len(expected) else 'below'
+        errors.append(f'{len(missing)} without a production caller, {direction} the recorded count of {len(expected)}')
+    if expected != sorted(expected):
+        errors.append('limit.txt must be sorted by path and name')
+    # Overloads can share a printed name. Keep their multiplicity.
+    recorded = Counter(expected)
+    for entry in sorted((measured - recorded).elements()):
+        errors.append(f'new missing caller: {entry}')
+    for entry in sorted((recorded - measured).elements()):
+        errors.append(f'no longer measured: {entry}')
     return missing, errors
 
 
@@ -136,9 +147,9 @@ if __name__ == '__main__':
     states, included = declarations(Path(sys.argv[1]), headers)
     states.update(exports())
     files = [*included, Path('cli/adapter.mjs'), *Path('runtime').glob('*.js')]
-    limit = int(Path(__file__).with_name('limit.txt').read_text())
-    missing, errors = check(states, {p: p.read_text() for p in files}, limit)
+    expected = Path(__file__).with_name('limit.txt').read_text().splitlines()
+    missing, errors = check(states, {p: p.read_text() for p in files}, expected)
     for entry in missing + errors:
         print(entry)
-    print(f'{len(missing)} without a production caller (limit {limit})')
+    print(f'{len(missing)} without a production caller ({len(expected)} recorded)')
     sys.exit(bool(errors))

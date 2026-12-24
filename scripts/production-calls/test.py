@@ -61,20 +61,27 @@ inline int testHook() { return 8; }
 
     def test_limit(self):
         state = {('a.h', 1, 1): ('f', 'test only'), ('b.js', 2, 1): ('g', 'unused export')}
-        missing, errors = check.check(state, {}, 2)
+        recorded = ['a.h f', 'b.js g']
+        missing, errors = check.check(state, {}, recorded)
         self.assertEqual(missing, ['a.h:1:1: f: test only', 'b.js:2:1: g: unused export'])
         self.assertEqual(errors, [])
-        self.assertIn('exceed', check.check(state, {}, 1)[1][0])
-        self.assertEqual(check.check({}, {}, 2), ([], []))
+        self.assertIn('above', check.check(state, {}, recorded[:1])[1][0])
+        self.assertIn('below', check.check({}, {}, recorded)[1][0])
+        self.assertIn('sorted', check.check(state, {}, recorded[::-1])[1][0])
+        self.assertEqual(check.check(state, {}, ['a.h old', 'b.js g'])[1],
+                         ['new missing caller: a.h f', 'no longer measured: a.h old'])
+        state['a.h', 3, 1] = ('f', 'unused')
+        self.assertIn('new missing caller: a.h f', check.check(state, {}, recorded)[1])
+        self.assertEqual(check.check(state, {}, ['a.h f', *recorded])[1], [])
 
     def test_exceptions(self):
         marked = {'file.h': '// not yet used: #123\nvoid f();'}
         state = {('file.h', 2, 6): ('f', 'test only')}
-        self.assertEqual(check.check(state, marked, 0, lambda n: n == '123'), ([], []))
-        self.assertIn('not an open issue', check.check(state, marked, 3, lambda n: False)[1][0])
-        self.assertIn('no declaration', check.check({}, marked, 3)[1][0])
+        self.assertEqual(check.check(state, marked, [], lambda n: n == '123'), ([], []))
+        self.assertIn('not an open issue', check.check(state, marked, [], lambda n: False)[1][0])
+        self.assertIn('no declaration', check.check({}, marked, [])[1][0])
         state['file.h', 2, 6] = ('f', 'production')
-        self.assertIn('stale', check.check(state, marked, 3, lambda n: True)[1][0])
+        self.assertIn('stale', check.check(state, marked, [], lambda n: True)[1][0])
 
     def test_javascript(self):
         with TemporaryDirectory() as temp:
