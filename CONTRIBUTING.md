@@ -75,6 +75,11 @@ Each Linux runner builds once with `scripts/release.sh` and the dispatched commi
 the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
 The cluster suite uses the saved image and the packaged `cowctl`. Cases that require test hooks replace
 only the node daemon with `coworkerd-platform-test` in an image derived from the saved image.
+For each architecture the suite runs in eleven groups side by side, shared out as in the hosted checks. Each group
+has a runner of its own, loads the saved image there and checks it against its record and the package. The two
+system call cases run on the runner that built the image. One failed group means no tested assets and no draft.
+With `verify_only` the workflow builds and tests without creating a draft, and only then can it be dispatched from
+a branch other than `main`.
 After both architectures pass, the workflow verifies the assets and assembles the multi-arch image index from the two
 saved images. It keeps the index's OCI layout as the artifact `image-layout` of the run (90 days), attaches the two
 packages, the two records and one `SHA256SUMS` to a draft for the tested commit, and ends the draft's notes with the

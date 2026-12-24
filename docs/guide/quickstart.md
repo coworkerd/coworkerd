@@ -1,6 +1,6 @@
 # Coworkerd quickstart
 
-> For release 0.7.2.
+> For release 0.7.3.
 > From a wrangler project to the first request: start the cluster -> the administrator creates a tenant and a credential -> `cowctl init --tenant` -> `cowctl deploy` -> `curl` ->
 > `cowctl logs` -> a new version -> `cowctl rollback` -> `cowctl secret put` -> `cowctl usage`.
 > Installation details, bare-metal deployment and configuration are in [installing and running](install.md); which wrangler features work is in the [compatibility scope](compat.md); errors are in [error codes](errors.md).
@@ -13,8 +13,8 @@ a Worker's full name is `tenant/Worker`, so two tenants can each have a Worker c
 - **Docker Engine 28 or newer** and the Docker Compose plugin (Docker Desktop on the Mac has both; on Linux take a Compose that supports volume `subpath` and the healthcheck's `start_interval`, which the compose file uses; this page was run with Docker 29.2 and Compose 5.1);
 - **Node.js 22.5 or newer** (`node --version`): the wrangler that `cowctl deploy` runs requires Node.js 22, and `cowctl`'s adapter uses `path.matchesGlob`, which Node.js has since 22.5;
 - `curl`;
-- your architecture's package from [release v0.7.2](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.2) and the checksums: `coworkerd-0.7.2-linux-<arch>.tar.gz`,
-  `SHA256SUMS`. A Mac (Apple silicon) uses `arm64`; most Linux servers use `amd64`. The image, `ghcr.io/coworkerd/coworkerd:0.7.2`, is pulled by the first `docker compose up`.
+- your architecture's package from [release v0.7.3](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.3) and the checksums: `coworkerd-0.7.3-linux-<arch>.tar.gz`,
+  `SHA256SUMS`. A Mac (Apple silicon) uses `arm64`; most Linux servers use `amd64`. The image, `ghcr.io/coworkerd/coworkerd:0.7.3`, is pulled by the first `docker compose up`.
 
 ## 1. Start the cluster (well under a minute)
 
@@ -22,8 +22,8 @@ The commands below use the ARM64 package. For AMD64, replace `arm64` with `amd64
 
 ```bash
 shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.2-linux-arm64.tar.gz
-cd coworkerd-0.7.2-linux-arm64
+tar -xzf coworkerd-0.7.3-linux-arm64.tar.gz
+cd coworkerd-0.7.3-linux-arm64
 export COWORKERD_PACKAGE="$PWD" PATH="$PWD/bin:$PATH"
 (cd docker && docker compose up -d --wait)
 ```
@@ -287,8 +287,8 @@ cowctl status
 
 ```text
 $ cowctl status
-control plane http://127.0.0.1:18090: coworkerd-apiserver 0.7.2 (source <package source>); tenant acme
-node-1  active  coworkerd 0.7.2 (summary 2.0 s old)
+control plane http://127.0.0.1:18090: coworkerd-apiserver 0.7.3 (source <package source>); tenant acme
+node-1  active  coworkerd 0.7.3 (summary 2.0 s old)
 ```
 
 `source` identifies the commit used to build the control plane. The summary age shows

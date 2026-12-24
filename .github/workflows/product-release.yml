@@ -20,21 +20,27 @@ defaults:
     shell: bash
 
 concurrency:
-  group: product-release-${{ inputs.version }}
+  # A run that only verifies creates nothing. It neither waits behind the release run of its version nor holds one up.
+  group: ${{ inputs.verify_only && format('product-release-verify-{0}', github.run_id) || format('product-release-{0}', inputs.version) }}
 
 env:
   VERSION: ${{ inputs.version }}
   COWORKERD_BUILD_CONTAINER: coworkerd-release-toolchain
   COWORKERD_BUILD_JOBS: '4'
   WRANGLER_SEND_METRICS: 'false'
+  # The cluster suite runs in as many groups as the hosted checks (the shards of ci.yml), shared out by
+  # `tests/cluster/run.mjs --shard`. Keep this and the list of groups in the cluster job equal to that number.
+  CLUSTER_GROUPS: '11'
 
 jobs:
   package:
-    if: github.repository == 'coworkerd/coworkerd' && github.ref == 'refs/heads/main'
+    # Only a run that creates no draft may start from another branch than main.
+    if: github.repository == 'coworkerd/coworkerd' && (github.ref == 'refs/heads/main' || inputs.verify_only)
     name: Build and test ${{ matrix.kernel-arch }}
     runs-on: ${{ matrix.runner }}
-    # The cluster suite alone takes about two and a quarter hours on either runner.
-    timeout-minutes: 240
+    # Build, package and unit tests: on 2026-12-24 the cluster step began in minute 42 (x86_64) and 45 (arm64) of
+    # this job. The two system-call rounds follow here; the rest of the suite runs in the groups of the job below.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -126,7 +132,7 @@ jobs:
           for fixture in coworkerd-platform-test coworkerd-data-ox-keys; do
             docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/$fixture" "$RUNNER_TEMP/cluster-fixtures/"
           done
-      - name: Run the cluster suite against the saved release image
+      - name: Run the system call cases against the saved release image
         id: cluster
         env:
           COWORKERD_CLUSTER_BIN_DIR: ${{ runner.temp }}/cluster-fixtures
@@ -150,9 +156,7 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/cluster-results.log"
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce \
             2>&1 | tee -a "$RUNNER_TEMP/cluster-results.log"
-          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" | tee -a "$RUNNER_TEMP/cluster-results.log"
           awk '/^PASS syscalls-/ { print }' "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
-          tail -n 2 "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,6 +164,134 @@ jobs:
           name: product-cluster-failure-${{ matrix.arch }}-${{ github.run_attempt }}
           path: build/cluster-diagnostics/
           if-no-files-found: error
+      - name: Verify the built assets and pack the cluster fixtures
+        working-directory: ${{ runner.temp }}/product-release
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          # A tar keeps the fixtures executable. An artifact alone does not.
+          tar -cf cluster-fixtures.tar -C "$RUNNER_TEMP/cluster-fixtures" coworkerd-platform-test coworkerd-data-ox-keys
+      - name: Hand the assets and the fixtures to the cluster groups
+        # Not yet the tested assets: `product-release-<arch>` is uploaded by the job `tested`, after every group.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}-image.tar.gz
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.json
+            ${{ runner.temp }}/product-release/SHA256SUMS
+            ${{ runner.temp }}/product-release/cluster-fixtures.tar
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 3
+
+  cluster:
+    needs: package
+    name: Cluster suite ${{ matrix.target.kernel-arch }} (group ${{ matrix.group }})
+    runs-on: ${{ matrix.target.runner }}
+    # One group of the hosted checks takes 20 to 27 minutes with the same share of the suite. In one job, one case
+    # after another, 230 of the 242 cases took 197 minutes on x86_64 and 220 took 194 on arm64 (2026-12-24), which
+    # is 19 to 20 minutes for each of eleven groups. The limit only stops a group that hangs.
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - {arch: amd64, kernel-arch: linux-x86_64, runner: ubuntu-24.04}
+          - {arch: arm64, kernel-arch: linux-arm64, runner: ubuntu-24.04-arm}
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    env:
+      ARCH: ${{ matrix.target.arch }}
+      KERNEL_ARCH: ${{ matrix.target.kernel-arch }}
+      GROUP: ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check release inputs and pin
+        id: pin
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION" == "$(node -p 'require("./cli/package.json").version')" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(docker info --format '{{.Architecture}}')" == "$(uname -m)" ]]
+          [[ "${{ strategy.job-total }}" == "$((2 * CLUSTER_GROUPS))" ]]
+          printf 'OUT=%s/product-release\nUNPACK=%s/unpacked-product-release\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          digest=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --sha256)
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Cache the pinned kernel archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/kernel/${{ steps.pin.outputs.sha256 }}
+          key: kernel-${{ matrix.target.kernel-arch }}-${{ steps.pin.outputs.sha256 }}
+      - name: Take the assets and the fixtures of this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate-${{ matrix.target.arch }}
+          path: ${{ runner.temp }}/product-release
+      - name: Install CLI dependencies
+        run: npm ci --prefix cli --registry=https://registry.npmjs.org
+      - name: Load the release image and check it against its record and the package
+        run: |
+          (cd "$OUT" && sha256sum --check --strict SHA256SUMS)
+          name="coworkerd-$VERSION-linux-$ARCH"
+          image="ghcr.io/coworkerd/coworkerd:$VERSION"
+          mkdir -p "$UNPACK" "$RUNNER_TEMP/cluster-fixtures" "$RUNNER_TEMP/image-files"
+          tar -xzf "$OUT/$name.tar.gz" -C "$UNPACK"
+          tar -xf "$OUT/cluster-fixtures.tar" -C "$RUNNER_TEMP/cluster-fixtures"
+          docker load -i "$OUT/$name-image.tar.gz"
+          [[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$(jq -er .image.id "$OUT/$name.json")" ]]
+          [[ "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" == "linux/$ARCH" ]]
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/opt/coworkerd/bin/." "$RUNNER_TEMP/image-files/"
+          for file in coworkerd coworkerd-apiserver coworkerd-launcher coworkerd-threaded coworkerd-syscalls-{startup,steady}.txt; do
+            cmp "$UNPACK/$name/bin/$file" "$RUNNER_TEMP/image-files/$file"
+          done
+      - name: Run this group of the cluster suite against the release image
+        id: cluster
+        env:
+          COWORKERD_CLUSTER_BIN_DIR: ${{ runner.temp }}/cluster-fixtures
+        run: |
+          name="coworkerd-$VERSION-linux-$ARCH"
+          export COWORKERD_CLUSTER_RELEASE_IMAGE="ghcr.io/coworkerd/coworkerd:$VERSION"
+          export COWORKERD_CLUSTER_COWCTL="$UNPACK/$name/bin/cowctl"
+          kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH")
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" --shard "$GROUP/$CLUSTER_GROUPS" \
+            | tee "$RUNNER_TEMP/cluster-results.log"
+          tail -n 2 "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload cluster failure diagnostics
+        if: failure() && steps.cluster.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-cluster-failure-${{ matrix.target.arch }}-group-${{ matrix.group }}-${{ github.run_attempt }}
+          path: build/cluster-diagnostics/
+          if-no-files-found: error
+
+  tested:
+    # Runs only when both builds and every group of both architectures passed: one red group means no tested assets
+    # for either architecture, and so no draft.
+    needs: [package, cluster]
+    name: Tested assets ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    # It copies three files from one artifact of the run to another.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Take the assets that the groups tested
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate-${{ matrix.arch }}
+          path: ${{ runner.temp }}/product-release
       - name: Verify the tested assets before uploading
         working-directory: ${{ runner.temp }}/product-release
         run: sha256sum --check --strict SHA256SUMS
@@ -177,7 +309,7 @@ jobs:
 
   draft:
     if: ${{ !inputs.verify_only }}
-    needs: package
+    needs: [package, cluster, tested]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

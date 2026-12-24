@@ -377,6 +377,7 @@ struct Attempt {
     auto directory = co_await scan(sent);
     live();
     auto& plan = directory.plan;
+  store.planned(directory.objects.size());
     auto head = plan.cutChain.empty() ? nullptr : &plan.cutChain.front();
     if (answered) {
       cut = *answered;
@@ -384,7 +385,7 @@ struct Attempt {
           "inconsistent holder answer");
       KJ_REQUIRE((head && *head == cut) ||
           ((!head || head->term < cut.term) && plan.snapshot &&
-              plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start),
+              snapshotCoversCut(*plan.snapshot, cut, term)),
           "lost opening boundary");
       co_return directory;
     }
@@ -586,6 +587,7 @@ kj::Promise<std::optional<OpenedDatabase>> Attempt::replay(std::set<std::string>
   auto directory = co_await select(cut);
   live();
   auto& plan = directory.plan;
+  store.planned(directory.objects.size());
   Image image{*this, changed, 0, {}};
   if (install && changed.empty() && !co_await image.recover(plan, directory.objects)) local.reset();
   live();

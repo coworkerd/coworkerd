@@ -8,7 +8,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
-  threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
+  threadedAlarmRetry, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { CaseLogs } from './case-logs.mjs';
 import { bucketCensus } from './bucket-census.mjs';
@@ -622,6 +622,10 @@ function defaultSuites() {
         budgetLifetime: { tenant: 'live-request-timers', leaseMs: 30_000 },
       },
     })),
+    { selected: [['durable-threaded-alarm-retry', threadedAlarmRetry]], options: {
+      singleNode: true, alarmRetryStartMs: 16,
+      configureNode: () => ({ durableObjects: { peers: 0 } }),
+    } },
     // Alarm tracing needs a one-second wall limit on every node.
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },

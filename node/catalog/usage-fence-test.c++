@@ -1,4 +1,5 @@
 #include "usage-fence.h"
+#include "usage-driver.h"
 #include "state/fresh-bucket.h"
 #include "support.h"
 
@@ -293,6 +294,148 @@ void cancelled(kj::WaitScope& wait) {
     UsageRowKey written{"n", "x", hour, deleting ? 3u : 2u};
     check(decodeUsageRecord(written, s.data.at(key(written))).requests == (deleting ? 8u : 4u),
         "seeded before late mutation");
+  }
+}
+
+// Kill the old writer after the reservation. Let the store apply the
+// mutation before the restart, during settlement, or not at all.
+void restartService(kj::WaitScope& wait) {
+  for (bool deleting: {false, true}) for (int applied: {0, 1, 2}) {
+    Fixture f;
+    auto& s = f.store;
+    s.data[key(row)] = encodeUsageRecord(row, {5});
+    auto apply = [&] {
+      if (deleting) s.data.erase(key(row));
+      else s.data.emplace(key(secondRow), encodeUsageRecord(secondRow, {7}));
+    };
+    {
+      auto old = f.writer(f.fresh());
+      auto usage = old.open(now, 1).wait(wait);
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      (deleting ? s.prune : s.gate) = &gate.promise;
+      usage->ledger().charge("x", hour, {2});
+      auto write = flushUsageBatch(usage->ledger(), 1);
+      check(!write.poll(wait) && !f.journal().ends_with("clean\n"), "missing crash intent");
+    }
+    if (applied == 1) apply();
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    Fence owner(s, f.dir, f.bucket, "n", [&] { return f.owns; }, true);
+    auto lists = s.lists;
+    auto usage = owner.openForService(now, 1, clock).wait(wait);
+    check(owner.recovering() && !owner.held("n") && s.lists == lists, "dirty start waited on storage");
+    UsageId id{"n", hour, "x"};
+    usage->ledger().charge("x", hour, {1});
+    auto recovery = owner.recover();
+    check(!recovery.poll(wait) && s.lists == lists, "settled before the request deadline");
+    s.failedRead = key(deleting ? row : secondRow);
+    clock.advanceTo(clock.now() + 75 * kj::SECONDS);
+    refuses([&] { recovery.wait(wait); }, "failed exact GET admitted writer");
+    check(owner.recovering() && !f.journal().ends_with("clean\n"), "failed read lost intent");
+    s.failedRead.clear();
+    if (applied == 2 && !deleting) s.inspect = apply;  // old PUT wins after the miss
+    owner.recover().wait(wait);
+    s.inspect = {};
+    if (applied == 2 && deleting) apply();
+    check(owner.held("n") && !owner.recovering() && f.journal().ends_with("clean\n"), "writer did not resume");
+    if (!deleting && !applied) apply();  // too late to displace the seed
+    check(usage->ledger().flush(id).wait(wait), "new charges did not flush");
+    UsageRowKey third{"n", "x", hour, 3};
+    check(decodeUsageRecord(third, s.data.at(key(third))).requests == (deleting || applied ? 8u : 6u),
+        "recovery lost or counted a row twice");
+  }
+}
+
+void liveService(kj::WaitScope& wait) {
+  for (bool deleting: {false, true}) {
+    Fixture f;
+    auto& s = f.store;
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    Fence owner(s, f.dir, f.bucket, "n", [&] { return f.owns; }, true);
+    auto usage = owner.openForService(now, 1, clock).wait(wait);
+    UsageSources sources{[] { return std::map<std::string, uint64_t>(); },
+        [] { return std::map<std::string, uint64_t>(); },
+        []() -> kj::Promise<std::string> { co_return R"({"tenants":{}})"; }};
+    UsageDriver driver(*usage, {60000, 1, 1000}, std::move(sources), clock, [] { return now; },
+        {[&] { return owner.recovering(); }, [&] { return owner.recover(); }});
+    auto loop = driver.run();
+    check(!loop.poll(wait), "usage task ended at startup");
+    s.data[key(row)] = encodeUsageRecord(row, {5});
+    s.inspect = [&] { s.ambiguous = !deleting || s.data.contains(key(secondRow)); };
+    driver.request("x");
+    clock.advanceTo(clock.now() + 60 * kj::SECONDS);
+    check(!loop.poll(wait) && owner.recovering(), "missed ambiguous mutation");
+    s.inspect = {};
+    s.ambiguous = false;
+    if (!deleting) s.data.erase(key(secondRow));  // PUT did not land
+    driver.request("x");
+    clock.advanceTo(clock.now() + 75 * kj::SECONDS);
+    check(!loop.poll(wait) && !owner.recovering() && !usage->ledger().dirtyCount(), "live writer stayed paused");
+    UsageRowKey third{"n", "x", hour, 3};
+    check(decodeUsageRecord(third, s.data.at(key(third))).requests == 7, "lost frozen or queued charge");
+    driver.flushNow().wait(wait);
+  }
+}
+
+void serviceTimeout(kj::WaitScope& wait) {
+  for (bool lose: {false, true}) {
+    Fixture f;
+    auto& s = f.store;
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    Fence owner(s, f.dir, f.bucket, "n", [&] { return f.owns; }, true);
+    auto usage = owner.openForService(now, 1, clock).wait(wait);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    s.gate = &gate.promise;
+    auto write = dispatch(owner, false);
+    check(!write.poll(wait), "write did not wait for a response");
+    clock.advanceTo(clock.now() + 35 * kj::SECONDS);
+    refuses([&] { write.wait(wait); }, "unanswered write succeeded");
+    check(owner.recovering(), "timeout did not pause publication");
+    auto settlement = owner.recover();
+    clock.advanceTo(clock.now() + 74 * kj::SECONDS);
+    check(!settlement.poll(wait) && !s.data.contains(key(row)), "retried before the quiet period");
+    f.owns = !lose;
+    clock.advanceTo(clock.now() + kj::SECONDS);
+    if (lose) {
+      refuses([&] { settlement.wait(wait); }, "lost writer settled intent");
+      check(!s.data.contains(key(row)) && !f.journal().ends_with("clean\n"), "lost owner published");
+    } else {
+      settlement.wait(wait);
+      check(decodeUsageRecord(row, s.data.at(key(row))).requests == 3, "timeout lost live bytes");
+    }
+  }
+}
+
+void serviceRetention(kj::WaitScope& wait) {
+  for (bool deleting: {false, true}) {
+    Fixture f;
+    auto& s = f.store;
+    auto older = key(UsageRetentionKey{"n", hour});
+    auto body = formatOnlyBody(f.bucket.format);
+    {
+      if (deleting) {
+        s.data[seal] = body;
+        s.data[older] = body;
+      }
+      auto old = f.writer(f.fresh());
+      old.open(now, 1).wait(wait);
+      old.excludeBefore("n", next).wait(wait);
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      s.gate = &gate.promise;
+      if (deleting) {
+        auto remove = old.remove(older);
+        check(!remove.poll(wait), "expected a pending marker deletion");
+      } else {
+        auto create = old.createOnce(seal, body);
+        check(!create.poll(wait), "expected a pending marker");
+      }
+    }
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    Fence owner(s, f.dir, f.bucket, "n", [&] { return f.owns; }, true);
+    auto usage = owner.openForService(now, 1, clock).wait(wait);
+    clock.advanceTo(clock.now() + 75 * kj::SECONDS);
+    owner.recover().wait(wait);
+    usage->sweep(now).wait(wait);
+    check(s.data.contains(seal) && !s.data.contains(older), "recovery lowered the retention bound");
   }
 }
 
@@ -619,6 +762,10 @@ int main() {
   limits(wait);
   cancelled(wait);
   ambiguous(wait);
+  restartService(wait);
+  liveService(wait);
+  serviceTimeout(wait);
+  serviceRetention(wait);
   sealing(wait);
   loss(wait);
   lateListing(wait);
