@@ -813,6 +813,10 @@ kj::Promise<void> EgressService::run() {
                 << ",\"defaultPolicy\":\"" << impl->config.defaultPolicy << "\",\"tcpPublicPorts\":\""
                 << portListText(impl->config.tcpPublicPorts) << "\",\"tcpPrivatePorts\":\"" << portListText(impl->config.tcpPrivatePorts)
                 << "\"}" << std::endl;
+      if (const auto ports = impl->destinations.otherNodePorts(); !ports.empty())
+        std::cout << "[egress] {\"serverId\":\"" << jsonEscape(impl->serverId) << "\",\"event\":\"warning\",\"ports\":\"" << ports
+                  << "\",\"warning\":\"the nodes listen on ports other than 8930 and 8934: list every address of every node in "
+                     "egress.clusterAddresses, since a node knows only its own addresses and the advertised ones of the others\"}" << std::endl;
       if (!impl->config.tcpPublicPorts.empty() && !impl->destinations.publicAddressConfigured())
         std::cout << "[egress] {\"serverId\":\"" << jsonEscape(impl->serverId) << "\",\"event\":\"warning\",\"warning\":\"egress."
                      "tcpPublicPorts opens ports, and egress.clusterAddresses holds no public address: a node cannot see its own "

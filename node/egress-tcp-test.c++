@@ -127,6 +127,7 @@ struct Options {
     return c;
   }();
   bool grant = true, durable = false;
+  std::vector<std::string> endpoints = egress::table::clusterEndpoints();
   std::function<EgressDebit(const EgressInvocation&)> charge = [](const EgressInvocation&) { return EgressDebit::charged; };
   std::function<void(EgressRoute&, const EgressInvocation&)> route = [](EgressRoute&, const EgressInvocation&) {};
   std::shared_ptr<NativeExecutionByteBudget> memory;
@@ -282,7 +283,7 @@ struct Fixture {
   kj::WaitScope& wait;
   kj::Timer& timer;
   kj::HttpHeaderTable table;
-  std::vector<std::string> endpoints = egress::table::clusterEndpoints();
+  std::vector<std::string> endpoints = options.endpoints;
   Names names;
   Redirect network;
   std::map<std::string, uint64_t> metered;
@@ -399,6 +400,31 @@ void ports() {
       const auto answer = f.refusal(host + ":" + std::to_string(test.port));
       KJ_REQUIRE(answer == (test.reason.empty() ? DIALLED : denied(test.reason)), host.c_str(), test.port, test.grant, answer.c_str());
       KJ_REQUIRE(recorder.dialled.size() == (test.reason.empty() ? 1u : 0u));
+    }
+  }
+}
+
+// The nodes' own ports on private addresses, and what a node says at its start when they are not the default ones.
+void nodePorts() {
+  for (const auto& listening : egress::table::nodePorts()) {
+    for (const bool grant : {true, false}) {
+      Options options;
+      options.grant = grant;
+      options.endpoints = listening.endpoints;
+      DialRecorder recorder;
+      Fixture f(options, &recorder);
+      for (const auto& row : listening.rows) {
+        const bool own = row.address == "fd00::5432", open = row.address == "1.1.1.1";
+        const std::string reason = own ? "cluster" : open ? "" : !grant ? "private-network" : row.tcpRefused ? "cluster" : "";
+        f.names.addresses["tenant.test"] = {row.address};
+        for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test")}) {
+          const auto answer = f.refusal(host + ":" + std::to_string(row.port));
+          KJ_REQUIRE(answer == (reason.empty() ? DIALLED : denied(reason)), host.c_str(), row.address.c_str(), row.port, grant, answer.c_str());
+        }
+      }
+      const bool other = listening.endpoints[0] == "0.0.0.0:8080";
+      KJ_REQUIRE(f.said("list every address of every node") == other);
+      if (other) KJ_REQUIRE(f.said("\"event\":\"warning\",\"ports\":\"80,443,8080\""));
     }
   }
 }
@@ -1244,6 +1270,7 @@ int main(int argc, char** argv) {
   if (mode == "addresses" || mode == "addresses-without-grant") addresses(mode == "addresses");
   else if (mode == "authorities") authorities();
   else if (mode == "ports") ports();
+  else if (mode == "node-ports") nodePorts();
   else if (mode == "refusals") refusals();
   else if (mode == "bytes") bytes();
   else if (mode == "ends") ends();

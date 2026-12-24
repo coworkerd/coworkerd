@@ -448,7 +448,7 @@ target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local
 foreach(case response unavailable thrown off stalled reservation background-reservation private-grant without-private-grant
     timeout untagged-timeout tagged-overloaded depth head no-content not-modified
     head-wire no-content-wire not-modified-wire source-ownership expired-event actor-budget held-socket deadlines
-    addresses addresses-without-grant changed-name short-forms)
+    addresses addresses-without-grant node-ports changed-name short-forms)
   add_test(NAME node-outbound-egress-${case} COMMAND coworkerd-egress-outbound-test ${case})
   set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
 endforeach()
@@ -480,7 +480,7 @@ add_executable(coworkerd-egress-tcp-test EXCLUDE_FROM_ALL
   node/egress-tcp-test.c++ node/egress.c++ node/egress-destination.c++
   node/egress-records.c++ node/egress-tunnel.c++ node/egress-tcp.c++)
 target_link_libraries(coworkerd-egress-tcp-test PRIVATE common kj-tls-local)
-foreach(case addresses addresses-without-grant authorities ports refusals bytes ends target-sees answers reset-pause limits leaving killed failures tenants members
+foreach(case addresses addresses-without-grant authorities ports node-ports refusals bytes ends target-sees answers reset-pause limits leaving killed failures tenants members
     joined-while-dialling unresolved-name)
   add_test(NAME node-egress-tcp-${case} COMMAND coworkerd-egress-tcp-test ${case})
   set_tests_properties(node-egress-tcp-${case} PROPERTIES TIMEOUT 60)

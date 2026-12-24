@@ -106,12 +106,15 @@ public:
     bool unroutable = false;            // the reason is "connect", and there is no way to the address
   };
   enum class View {
-    BACKGROUND,  // a change of the endpoints starts a refresh in the background
+    // For fetch(). A change of the endpoints starts a refresh in the background. A private address is refused on the
+    // default ports of the nodes' daemons.
+    BACKGROUND,
     // For raw connections. A destination is judged by a set that a refresh has made of the present endpoints, once before
     // it is dialled, and the address that was connected to once more before it is handed out. Without such a set before
     // the deadline the result is "timeout". A name of the cluster is refused as a name. While a name of the cluster does
-    // not resolve, every destination on a port of the cluster's endpoints is refused: it could be that one. The
-    // connection resets when it is closed (egress-connection.h).
+    // not resolve, every destination on a port of the cluster's endpoints is refused: it could be that one. A private
+    // address is refused on every port where the nodes' daemons listen. The connection resets when it is closed
+    // (egress-connection.h).
     CURRENT,
   };
   // Resolves the host once unless it is an address, checks every address against the cluster's own, the built-in
@@ -130,6 +133,8 @@ public:
   bool markReady();
 
   const Cluster& clusterAddresses() const { return cluster; }
+  // The ports of the nodes' daemons that are not the default ones, "8080,8081".
+  std::string otherNodePorts() const;
   // Whether egress.clusterAddresses holds a public address, as far as its names have resolved.
   bool publicAddressConfigured() const;
   std::string clusterJson() const;
@@ -162,6 +167,7 @@ private:
   std::set<std::string> currentNames;  // of the last refresh, resolved or not
   std::set<std::string> unresolvedNames;
   std::set<uint16_t> hidingPorts;      // where an address could be the one of an unresolved name
+  std::set<uint16_t> nodePorts;        // of the nodes' daemons: the default ones, this node's listeners' and the members'
   NameReport nameReport = [](const auto&, const auto&, const auto&) {};
   uint64_t clusterRefreshes = 0, clusterRefreshedAtUnixMs = 0;
   std::string clusterLastError;

@@ -929,9 +929,10 @@ void sourceOwnership() {
 
 // ---- Where fetch() reaches (egress-address-table.h) -----------------------------------------------------------
 struct Destinations {
-  explicit Destinations(bool grant, egress::Lookup lookup)
+  explicit Destinations(bool grant, egress::Lookup lookup,
+      std::vector<std::string> endpoints = egress::table::clusterEndpoints())
       : io(kj::setupAsyncIo()), service(configuration(), "fixture", network, io.provider->getTimer(), headers,
-            egress::table::clusterEndpoints, process, [grant](const EgressInvocation&) {
+            [endpoints = std::move(endpoints)] { return endpoints; }, process, [grant](const EgressInvocation&) {
               EgressRoute route;
               route.charge = [](const EgressInvocation&) { return EgressDebit::charged; };
               route.privateNetwork = grant;
@@ -1001,6 +1002,26 @@ void addresses(bool grant) {
   KJ_REQUIRE(own == "cluster" || own == "loopback", own.c_str());  // a host without IPv6 has no such interface
 }
 
+// The nodes' own ports on private addresses.
+void nodePorts() {
+  for (const auto& listening : egress::table::nodePorts()) {
+    for (const bool grant : {true, false}) {
+      egress::table::Names names;
+      Destinations destinations(grant, names.lookup(), listening.endpoints);
+      for (const auto& row : listening.rows) {
+        const bool own = row.address == "fd00::5432", open = row.address == "1.1.1.1";
+        const std::string expected = own ? "cluster" : !grant ? open ? row.port == 443 ? "" : "port" : "private-network" :
+            row.fetchRefused ? "cluster" : "";
+        names.addresses["tenant.test"] = {row.address};
+        for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test")}) {
+          const auto refused = destinations.fetch(host + ":" + std::to_string(row.port));
+          KJ_REQUIRE(refused == expected, host.c_str(), row.address.c_str(), row.port, grant, refused.c_str(), expected.c_str());
+        }
+      }
+    }
+  }
+}
+
 // Every address of a permitted name is a candidate, in the resolver's order; a name's next lookup is judged anew.
 void changedName() {
   egress::table::Names names;
@@ -1045,6 +1066,7 @@ int main(int argc, char** argv) {
   else if (mode == "source-ownership") sourceOwnership();
   else if (mode == "addresses" || mode == "addresses-without-grant") addresses(mode == "addresses");
   else if (mode == "changed-name") changedName();
+  else if (mode == "node-ports") nodePorts();
   else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();

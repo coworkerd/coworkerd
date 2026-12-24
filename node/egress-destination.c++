@@ -29,6 +29,9 @@ constexpr size_t DNS_CACHE_ENTRIES = 4096;
 // abandoned counts until it ends).
 constexpr uint32_t CLUSTER_NAME_RESOLUTION_MS = 2000;
 constexpr uint32_t RESOLVER_THREADS = 16;
+// Where a node's ingress and its peer listener are unless the configuration says otherwise (listenAddress,
+// peerListenAddress).
+const std::set<uint16_t> DEFAULT_NODE_PORTS = {8930, 8934};
 
 std::optional<Address> fromSockaddr(const sockaddr* value) {
   Address address;
@@ -375,7 +378,7 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     freeifaddrs(interfaces);
   }
   std::set<std::string> names, namesWithPort;
-  std::set<uint16_t> ports;
+  std::set<uint16_t> ports, daemons = DEFAULT_NODE_PORTS;
   const auto addName = [&](const std::string& name, std::optional<uint16_t> port) {
     names.insert(name);
     if (port) namesWithPort.insert(name);
@@ -387,22 +390,34 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
   for (const auto& endpoint : clusterEndpoints()) {
     std::string text = endpoint;
     std::optional<uint16_t> port;
+    const bool store = text.find("://") != std::string::npos;  // the nodes' own endpoints are no URLs
     if (auto scheme = text.find("://"); scheme != std::string::npos) {
       port = lower(text.substr(0, scheme)) == "https" ? 443 : 80;
       text = text.substr(scheme + 3);
     }
     if (auto slash = text.find('/'); slash != std::string::npos) text.resize(slash);
+    // An address alone, as a control plane announces its own: the last group of an IPv6 one is no port.
+    if (auto address = parseIp(text)) {
+      next.addresses.insert(*address);
+      if (port) ports.insert(*port);
+      continue;
+    }
+    const auto addPort = [&] {
+      if (!port) return;
+      ports.insert(*port);
+      if (!store) daemons.insert(*port);
+    };
     if (text.starts_with('[')) {
       if (auto close = text.find(']'); close != std::string::npos) {
         if (auto address = parseIp(text.substr(1, close - 1))) next.addresses.insert(*address);
         if (close + 1 < text.size()) if (auto given = parsePort(text.substr(close + 2))) port = given;
       }
-      if (port) ports.insert(*port);
+      addPort();
       continue;
     }
     auto [host, digits] = splitHostPort(text);
     if (auto given = parsePort(digits)) port = given;
-    if (port) ports.insert(*port);
+    addPort();
     if (auto address = parseIp(host)) next.addresses.insert(*address);
     else if (validHost(host)) addName(host, port);
   }
@@ -431,6 +446,7 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
   // An unresolved name has an address that is not in the set. On these ports a destination could be that one.
   const bool hiding = std::any_of(failed.begin(), failed.end(), [&](const auto& one) { return namesWithPort.contains(one.first); });
   hidingPorts = hiding ? ports : std::set<uint16_t>();
+  nodePorts = std::move(daemons);
   std::string portsText;
   for (auto port : ports) portsText += (portsText.empty() ? "" : ",") + std::to_string(port);
   for (const auto& [name, problem] : failed)
@@ -468,7 +484,14 @@ kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& des
       co_return;
     }
   }
-  result.reason = refusal(addresses, cluster, rule);
+  // A node does not know every address of the other nodes, so no private address is open on the ports of their daemons.
+  // For fetch() these are the default ones only: a service of the tenant's own may well share a port that an operator has
+  // chosen, 8080 or 80. Asked last, so that it only adds refusals.
+  const auto& daemons = view == View::CURRENT ? nodePorts : DEFAULT_NODE_PORTS;
+  result.reason = refusal(addresses, cluster, [&](Reach reach) {
+    auto refused = rule(reach);
+    return refused.empty() && reach == Reach::PRIVATE && daemons.contains(port) ? std::string("cluster") : refused;
+  });
   result.denied = !result.reason.empty();
 }
 
@@ -552,6 +575,13 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
     if (!result.reason.empty()) result.stream = nullptr;
   }
   co_return kj::mv(result);
+}
+
+std::string EgressDestinations::otherNodePorts() const {
+  std::string out;
+  for (auto port : nodePorts)
+    if (!DEFAULT_NODE_PORTS.contains(port)) out += (out.empty() ? "" : ",") + std::to_string(port);
+  return out;
 }
 
 bool EgressDestinations::publicAddressConfigured() const {
