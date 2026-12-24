@@ -86,6 +86,10 @@ const store = createServer(async (req, res) => {
     objects.set(key, bytes);
     return reply(200);
   }
+  if (req.method === 'DELETE') {
+    objects.delete(key);
+    return reply(204);
+  }
   const bytes = objects.get(key);
   if (!bytes) return reply(404, '<Error><Code>NoSuchKey</Code></Error>');
   res.setHeader('etag', tag(bytes));
@@ -143,7 +147,7 @@ try {
   const selections = ['initial', 'final', 'shared', 'single', 'existing', 'new']
     .flatMap(kind => [1, 2].map(n => 'selection-' + kind + '-' + n));
   selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
-  const scenarios = sweep ? ['reload-fault-sweep'] : [...selections,
+  const scenarios = sweep ? ['reload-fault-sweep'] : ['takeover-queue', ...selections,
     'reload-fault-first', 'reload-fault-later', 'reload-fault-cancel-first', 'reload-fault-cancel-later',
     'reload-wide', 'reload-broken', 'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset',
@@ -224,6 +228,7 @@ try {
       }
     }
     assert.deepEqual(await closed, [0, null], errors);
+    if (scenario === 'takeover-queue') continue;
     if (scenario === 'pruned-facet') {
       const events = [];
       for await (const line of lines) {

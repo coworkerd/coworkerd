@@ -9,6 +9,7 @@
 #include "../durable-shards.h"
 #include "../durable-log-port.h"
 #include "../alarm-schedule.h"
+#include "../recovery-gate.h"
 #include "json.h"
 
 #include <cstdlib>
@@ -99,20 +100,23 @@ struct DurableShards::Registered final: Routes {
     // A heartbeat timestamp alone does not require a fresh LIST for
     // every shard. The address cache can wake a check but cannot select
     // a partner. Each binding rereads complete ordered bucket membership.
-    std::map<std::string, std::string> active;
+    std::map<std::string, ObservedMember> present;
     for (auto& [id, member]: service.membership.members)
-      if (member.state == "active" && member.durableProcesses) active.emplace(id, member.epoch);
-    if (active == observed) return;
+      if (member.durableProcesses && (member.state == "active" || member.state == "draining"))
+        present.emplace(id, ObservedMember{member.epoch, member.state == "active"});
+    if (present == observed) return;
     // A registration can disappear before its term gets a locator.
-    // A peer disconnect or a new address alone cannot trigger takeover.
+    // A drain can wake a scan while the owner is still protected. Keep
+    // watching that epoch so its departure also wakes a fresh scan.
     if (std::any_of(observed.begin(), observed.end(), [&](auto& prior) {
-      auto member = active.find(prior.first);
-      return member == active.end() || member->second != prior.second;
+      auto member = present.find(prior.first);
+      return member == present.end() || member->second.epoch != prior.second.epoch ||
+          (prior.second.active && !member->second.active);
     })) {
       scanShards = true;
       if (auto control = service.dataControl.lock()) control->alarms.requestDiscovery();
     }
-    observed = std::move(active);
+    observed = std::move(present);
     for (auto& [_, owner]: serving) owner->schedule.wake();
   }
 
@@ -357,7 +361,7 @@ private:
     KJ_DEFER(if (!original.expired()) pending.erase(key));
     auto unattended = [&] { return !original.expired() && !pending.at(key).hasBranches(); };
     try {
-      auto route = co_await select(key, original, step, {}, 2, expected);
+      auto route = co_await select(key, original, step, {}, expected);
       if (route.kind == ShardRoute::Kind::REFUSE && unattended())
         report("selection-failed", route.reason.empty() ? route.code : route.reason);
       result->fulfill(kj::mv(route));
@@ -440,7 +444,12 @@ private:
     }
   };
   std::map<Key, std::unique_ptr<Serving>> serving;
-  std::map<std::string, std::string> observed;
+  struct ObservedMember {
+    std::string epoch;
+    bool active;
+    bool operator==(const ObservedMember&) const = default;
+  };
+  std::map<std::string, ObservedMember> observed;
 
   void monitor(const Key& key, std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) override {
     // OwnerRestart can also OPEN a reserved copy. Only checkRoot can
@@ -566,8 +575,8 @@ private:
     if (targeted && pending.contains(key)) co_return;
     if (latest) {
       auto owner = observed.find(latest->owner.nodeId);
-      if (latest->owner != self && owner != observed.end() &&
-          owner->second == std::to_string(latest->owner.nodeEpoch) && !tip.end) {
+      if (latest->owner != self && owner != observed.end() && owner->second.active &&
+          owner->second.epoch == std::to_string(latest->owner.nodeEpoch) && !tip.end) {
         revisits.erase(key);
         co_return;
       }
@@ -722,8 +731,36 @@ private:
     co_return opened(key, attempt->proposal, answer->status);
   }
 
+  // One FIFO on CONTROL for foreground and discovery, across all namespaces.
+  // Only the node-owned selection waits here, never each request for the shard.
+  static constexpr unsigned MAX_TAKEOVERS = 8;
+  RecoveryGate takeovers{service.timer, MAX_TAKEOVERS};
+
   kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original, const char*& step,
-      std::shared_ptr<data::RestoreGrant> restore = {}, unsigned reselections = 2, uint64_t expected = 0) {
+      std::shared_ptr<data::RestoreGrant> restore = {}, uint64_t expected = 0) {
+    auto route = co_await choose(key, original, step, restore, expected, false);
+    if (route) co_return std::move(*route);
+
+    step = "takeover-queue";
+    auto permit = co_await takeovers.acquire();
+    KJ_REQUIRE(!original.expired() && !service.closing && service.eligible(), "expired queued takeover");
+    // A turn carries no authority. Discard the first lookup and start from
+    // the grant again. Include that read and any reselection in one deadline.
+    // Cancellation releases the permit but leaves dispatched bytes for replay.
+    auto timeout = service.timer.afterDelay(60 * kj::SECONDS).then([]() -> std::optional<ShardRoute> {
+      return ShardRoute::refuse(503, "DO_SHARD_WAITING", "shard takeover timed out");
+    });
+    auto result = co_await choose(key, original, step, std::move(restore), expected, true)
+        .exclusiveJoin(kj::mv(timeout));
+    KJ_REQUIRE(result.has_value());
+    co_return std::move(*result);
+  }
+
+  // An empty result asks select() for a takeover turn. Forwarding and a
+  // first term without a predecessor need no place in the queue.
+  kj::Promise<std::optional<ShardRoute>> choose(Key key, std::weak_ptr<const uint8_t> original,
+      const char*& step, std::shared_ptr<data::RestoreGrant> restore, uint64_t expected,
+      bool admitted, unsigned reselections = 2) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations && control->routes,
         "incomplete shard authority");
@@ -744,6 +781,7 @@ private:
     };
     if (auto it = returning.find(key); it != returning.end()) {
       if (it->second->proposal.owner == self && it->second->proposal.instance == instance) {
+        if (!admitted) co_return std::nullopt;
         step = "resume";
         co_return co_await resume(key, it->second);
       }
@@ -769,6 +807,7 @@ private:
     // R1. Never select fresh bytes while a sole-holder PUT may land.
     step = "receipts";
     for (auto& receipt: co_await grant->proposals()) {
+      if (!admitted && receipt.number > 1) co_return std::nullopt;
       auto proof = control->revocations->begin(shard, receipt.number);
       auto replay = grant->terms(claim.checks(proof));
       auto outcome = co_await replay.propose(receipt, {});
@@ -790,6 +829,7 @@ private:
           (latest->number == sent.number && (tip.end || *latest != sent))))) {
         unresolved.erase(pendingPut);
       } else if (!latest || latest->number < sent.number) {
+        if (!admitted && sent.number > 1) co_return std::nullopt;
         step = "replay";
         auto replay = grant->terms(claim.checks(pendingPut->second.proof));
         auto outcome = co_await replay.propose(sent, {});
@@ -858,6 +898,7 @@ private:
       auto number = latest && !tip.end && latest->owner == *selected ? latest->number : 0;
       co_return forward(view, *selected, number);
     }
+    if (latest && !admitted) co_return std::nullopt;
     // A protected return can stall after its taken mark. Retain the
     // directory checks on a subsequent attempt to finish that handover.
     bool restart = latest && latest->owner.nodeId == self.nodeId && latest->owner != self &&
@@ -949,6 +990,10 @@ private:
       }
     };
     if (restart && !originalOwner) {
+      // A sole-holder return can outlive a turn. Keep its exact proposal,
+      // but let NodeGrant::attempt read members afresh on every acquire.
+      // OwnerRestart must still settle a release to a later successor.
+      claim.selection.reset();
       auto work = returnWork();
       auto attempt = std::make_shared<Return>(proposal, std::move(grant), std::move(members));
       attempt->restart.emplace(*attempt->grant, *attempt->members, std::move(claim), std::move(finish),
@@ -966,7 +1011,7 @@ private:
     // sources in the same flight, before any request has been sent.
     if (answer.status == data::Takeover::INELIGIBLE && reselections && !grant->restoring() &&
         tip.end && tip.end->kind == data::EndMark::RELEASED && !unresolved.contains(key))
-      co_return co_await select(key, original, step, {}, reselections - 1);
+      co_return co_await choose(key, original, step, {}, 0, admitted, reselections - 1);
     if (answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
     co_return opened(key, proposal, answer.status);
   }

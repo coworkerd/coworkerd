@@ -3147,6 +3147,120 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
   return kj::mv(fixture);
 }
 
+// Hold the actual end-mark check after selection, on the real route path.
+// Only the shard service sees the artificial clock.
+void takeoverQueue(kj::AsyncIoContext& io, kj::TimerImpl& clock, DurableShards& shards,
+    DurableLogPort& port, AlarmSchedule& alarms, coworkerd::MembershipView& membership,
+    ObjectStore& objects, uint64_t format, RouteProbe& probe, FinishProbe& checks) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  const auto& ns = scope.namespaceId;
+  auto shard = [&](uint32_t i) { return Shard{ns, i}; };
+  auto route = [&](uint32_t i) { return shards.route(ns, i); };
+  auto await = [&](auto&& promise) {
+    return timer.timeoutAfter(3 * kj::SECONDS, kj::mv(promise)).wait(wait);
+  };
+  auto write = [&](uint32_t i, uint64_t term) {
+    TermRecord old{shard(i), term, probe.peer, "other", std::string(32, 'a'), {self.nodeId}, 1};
+    KJ_REQUIRE(objects.createOnce(key(TermKey{shard(i), term, TermKey::TERM}),
+        encodeTerm(old, format)).wait(wait).created);
+  };
+  for (uint32_t i = 1; i <= 13; ++i) write(i, 1);
+  std::array<Hold, 9> gates;
+  unsigned starts = 0, active = 0, peak = 0;
+  std::vector<uint32_t> opened;
+  KJ_DEFER({
+    shards.closeLocalRoutes();
+    checks.beforeMarker = {};
+    shards.onShardTaken({});
+    probe.pause = nullptr;
+  });
+  shards.onShardTaken([&](const std::string&, uint32_t i, uint64_t, uint64_t, uint64_t) {
+    opened.push_back(i);
+  });
+  checks.beforeMarker = [&]() -> kj::Promise<void> {
+    peak = std::max(peak, ++active);
+    KJ_DEFER(--active);
+    if (starts < gates.size()) {
+      auto& gate = gates[starts++];
+      gate.entered.fulfiller->fulfill();
+      co_await kj::mv(gate.gate.promise);
+    }
+  };
+  std::vector<kj::Promise<ShardRoute>> held;
+  for (unsigned i = 0; i < 8; ++i) {
+    held.push_back(route(i + 1));
+    await(gates[i].entered.promise);
+    if (!i) clock.advanceTo(clock.now() + 30 * kj::SECONDS);
+  }
+  KJ_REQUIRE(active == 8);
+  auto queue = [&](uint32_t i) {
+    Hold seen;
+    probe.pause = &seen;
+    auto request = route(i);
+    await(seen.entered.promise);
+    seen.gate.fulfiller->fulfill();
+    return request;
+  };
+  // The old owner comes back with a later term during the wait.
+  auto changed = queue(9);
+  KJ_REQUIRE(objects.createOnce(key(TermKey{shard(9), 1, TermKey::END}),
+      encodeEnd({shard(9), 1, probe.peer, EndMark::RELEASED}, format)).wait(wait).created);
+  write(9, 2);
+  auto id = probe.peer.nodeId;
+  auto record = memberRecordJson({id, "127.0.0.1:4567", "active", "other", 8, 1, 1, 1, 0, INTER_NODE_GENERATION});
+  auto heartbeat = memberHeartbeatKey(id, 8);
+  KJ_REQUIRE(objects.createOnce(memberRegistrationKey(id, 8), record).wait(wait).created);
+  KJ_REQUIRE(objects.createOnce(heartbeat, record).wait(wait).created);
+  membership.members[id] = {id, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1, "other", 0, INTER_NODE_GENERATION};
+  auto forward = await(route(13));
+  KJ_REQUIRE(forward.kind == ShardRoute::Kind::FORWARD && forward.nodeId == id && forward.epoch == 1);
+  KJ_REQUIRE(!changed.poll(wait));
+  KJ_REQUIRE(starts == 8 && peak == 8, starts, peak);
+  // Only the first turn expires. Its blocked operation must be cancelled.
+  clock.advanceTo(clock.now() + 30 * kj::SECONDS);
+  auto timeout = await(held.front());
+  KJ_REQUIRE(timeout.status == 503 && timeout.code == "DO_SHARD_WAITING" && !gates[0].gate.fulfiller->isWaiting());
+  auto fresh = await(changed);
+  KJ_REQUIRE(fresh.kind == ShardRoute::Kind::FORWARD && fresh.nodeId == id && fresh.epoch == 2);
+  objects.remove(heartbeat).wait(wait);
+  membership.members.erase(id);
+
+  // Retry the expired shard. Queue three distinct keys and abandon the
+  // first waiter for one. Only one turn can run through this backlog.
+  auto retry = route(1);
+  await(gates[8].entered.promise);
+  auto first = queue(12);
+  (void)queue(10);
+  auto joined = route(10);
+  auto last = queue(11);
+  gates[8].gate.fulfiller->fulfill();
+  for (auto* request: {&retry, &first, &joined, &last})
+    KJ_REQUIRE(await(*request).kind == ShardRoute::Kind::LOCAL);
+  KJ_REQUIRE((opened == std::vector<uint32_t>{1, 12, 10, 11}) && active == 7 && peak == 8);
+  for (unsigned i = 1; i < 8; ++i) {
+    gates[i].gate.fulfiller->fulfill();
+    KJ_REQUIRE(await(held[i]).kind == ShardRoute::Kind::LOCAL);
+  }
+  KJ_REQUIRE(shards.heldCount() == 11 && !active);
+  for (unsigned i = 1; i <= 12; ++i) {
+    if (i != 9) { KJ_REQUIRE(shards.heldShardEpoch(ns, i) == 2); }
+  }
+
+  // Consume the early wake, then observe the actual departure separately.
+  membership.members[id] = {id, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1, "other", 0, INTER_NODE_GENERATION};
+  port.setMembers(membership);
+  membership.members.at(id).state = "draining";
+  port.setMembers(membership);
+  KJ_REQUIRE(discoveryRequested(alarms));
+  await(discoverOnce(alarms));
+  port.setMembers(membership);
+  KJ_REQUIRE(!discoveryRequested(alarms));
+  membership.members.erase(id);
+  port.setMembers(membership);
+  KJ_REQUIRE(discoveryRequested(alarms));
+}
+
 void nodePortTest(std::string_view mode) {
   if (mode == "process-end") {
     auto io = kj::setupAsyncIo();
@@ -3279,7 +3393,7 @@ void nodePortTest(std::string_view mode) {
   bool maintaining = false;
   const bool idleSelection = scenario == "selection-idle-1";
   kj::TimerImpl selectionClock(timer.now());
-  DurableShards shards({"owner"}, config, network, idleSelection ? selectionClock : timer,
+  DurableShards shards({"owner"}, config, network, idleSelection || scenario == "takeover-queue" ? selectionClock : timer,
       membership, [&] { return maintaining; });
   AlarmSchedule alarms({"owner", {}}, config, network, timer, membership, {});
   auto thread = std::this_thread::get_id();
@@ -3550,6 +3664,12 @@ void nodePortTest(std::string_view mode) {
   }
   if (lifetime) {
     registerOwner(wait, objects, expected.format);
+    if (scenario == "takeover-queue") {
+      takeoverQueue(io, selectionClock, shards, port, alarms, membership, objects, expected.format,
+          routeProbe, namespaces.probe);
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     auto waitForRead = [&] {
       auto gate = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
       char signal;
