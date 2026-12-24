@@ -1814,7 +1814,8 @@ each busy node. No confirmed write was lost there.
    curl http://127.0.0.1:8930/__coworkerd/ready        # repeat it until it prints ready
    ```
 
-   **If the node does not start, do not repeat this block. Go back as described [below](#going-back-to-073).** If a
+   The line `exchanged, coworkerd started` only says that systemd started the program. The node is up when the next command
+   prints `ready`. **If the node does not start, do not repeat this block. Go back as described [below](#going-back-to-073).** If a
    `bin.before` is left from an earlier upgrade, look at it with `/opt/coworkerd/bin.before/coworkerd --version` and move it
    away first.
 4. **Repeat the command of step 2 until the four conditions are true.** Then go on with the next node.
@@ -2037,8 +2038,10 @@ what is wrong with them. It does not show the list of cluster addresses.
 **This line of the log shows what the node really uses,** for example `"tcpPrivatePorts":"5432"`. `clusterRanges` is the
 number of addresses and networks in your list of cluster addresses. Names are not in this number.
 
-**A private port also needs the grant of the tenant.** The administrator gives it, here with the credential in
-`~/.cowctl/admin` as in the [quickstart](quickstart.md):
+**A private port also needs the grant of the tenant.** The grant opens more than this port: `fetch()` of the tenant then
+reaches private addresses on every port, and public ones too, also with `egress.defaultPolicy` set to `deny`. Note which
+tenants you give it to. The administrator gives it, here with the credential in `~/.cowctl/admin` as in the
+[quickstart](quickstart.md):
 
 ```bash
 COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --private-network
@@ -2056,6 +2059,13 @@ COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --private-networ
 `COWORKERD_EGRESS_CLUSTER_ADDRESSES` are not protected there: put them into `egress.clusterAddresses` of the file. With
 Compose and no configuration file of your own (`COWORKERD_CONFIG`), 0.7.3 has no place for them, so this protection does not
 exist there.
+
+**Take back a grant that you gave only for a TCP port.** It stays after you go back, and on 0.7.3 it still opens private
+addresses for `fetch()`:
+
+```bash
+COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --no-private-network
+```
 
 A node refuses `connect()` again as soon as it runs 0.7.3. Go one node at a time, with the four conditions between two nodes,
 then the control plane.
