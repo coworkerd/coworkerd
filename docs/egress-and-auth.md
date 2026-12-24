@@ -28,8 +28,9 @@ The threaded kernel binds an isolate's global outbound to the Worker's full name
 **The cluster's own addresses** are every interface address of the node, its listen, peer and advertised addresses, every member's advertised address, the object storage endpoint, the addresses every control plane registers in object storage (`members/control-plane-<id>`, written before startup completes, renewed every 10 s, removed on clean shutdown, pruned after 24 hours; nodes read the 16 most recently renewed registrations with their existing `members/` listing before opening tenant ingress, cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s), and `egress.clusterAddresses` -- addresses, CIDRs or names, for the control plane, load balancers and networks a node cannot see by itself. The node refreshes this set every 5 seconds and when membership changes. It resolves names in parallel, allowing up to 2 s per name. A `fetch()` request uses the current set without waiting for a refresh. For raw TCP the node checks the destination again after connecting, refreshing the set if membership changed.
 
 On private addresses, ports 8930 and 8934 are reserved for both `fetch()`
-and raw TCP. Raw TCP also refuses the node's actual listening ports and
-port 8934 on public addresses. Follow the [cluster address checklist](guide/outbound-tcp.md#cluster-addresses)
+and raw TCP. Raw TCP also refuses configured ingress ports on private
+addresses. It refuses 8934 and configured peer ports on all addresses.
+Follow the [cluster address checklist](guide/outbound-tcp.md#cluster-addresses)
 on every node, including additional addresses, DNS aliases and NAT64 prefixes.
 
 **Private networks for `fetch()`** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)

@@ -17,11 +17,16 @@ only the encryption status of its own connection and a constant.
 For the upgrade procedure, see **From 0.7.3 to 0.7.4** in the
 [installation guide](install.md).
 
-Before upgrading, review the [cluster addresses](#cluster-addresses) on
-each node. Run `coworkerd check` with the 0.7.4 binary and the configuration
-and environment the node will use. For a node with a configuration file,
-run `coworkerd check --config FILE` with the path to that file. Correct
-any invalid entries before starting the node.
+Review the [cluster addresses](#cluster-addresses) on each node.
+
+- **Your own configuration file.** Run `coworkerd check --config FILE`
+  with the 0.7.4 binary, the path to that file and the node's environment.
+  Correct any invalid entries before starting the node.
+- **Compose with the generated configuration.** The image writes the file
+  at startup using `COWORKERD_CONTROL_ADDRESS`. The node adds any entries
+  from `COWORKERD_EGRESS_CLUSTER_ADDRESSES`. There is no separate file
+  check. If you set the latter variable, check the first lines of each
+  node's startup log for an invalid entry.
 
 Stay in your existing Compose directory and keep your own
 `docker-compose.yml`. Set `COWORKERD_VERSION=0.7.4` in `.env`. Add these
@@ -55,7 +60,13 @@ Stop using outbound TCP before rolling back.
   `tcpConnectsPerSecond` or `tcpIdleMs` in the file, remove those fields
   too. The 0.7.3 schema does not recognize them.
 
-Keep the cluster address exclusions in place.
+**Preserve the address exclusions before starting 0.7.3.** That version
+ignores `COWORKERD_EGRESS_CLUSTER_ADDRESSES`. Move entries that rely on
+this variable into `egress.clusterAddresses` in each node's configuration
+file. Write IPv6 addresses alone, without brackets or a port. For example,
+use `2001:db8::1` because 0.7.3 rejects `[2001:db8::1]:8940`. If you
+cannot carry the exclusions over, withdraw private network grants before
+rolling back.
 
 ## Cluster addresses
 
@@ -66,8 +77,9 @@ store. These exclusions apply on every port.
 Membership supplies one advertised address per node. On private addresses,
 both `fetch()` and raw TCP refuse ports 8930 and 8934. If a tenant's
 internal service uses either port, move it to a different port. Raw TCP
-also refuses the node's configured listening ports. Port 8934 is always
-closed to raw TCP on both public and private addresses.
+also refuses the configured ingress port on private addresses. Port 8934
+and all configured peer ports are closed to raw TCP on both public and
+private addresses.
 
 **List the cluster's other addresses and aliases on every node.** Set
 `COWORKERD_EGRESS_CLUSTER_ADDRESSES` to a comma-separated list of the
@@ -92,6 +104,8 @@ Use `ADDRESS`, `CIDR` or `HOST[:PORT]`. Write a bare IPv6 address as
 `2001:db8::1` and an IPv6 address with a port as `[2001:db8::1]:8940`.
 A port on a hostname does not limit the exclusion to that port. URLs,
 address ranges written with a hyphen and invalid ports prevent startup.
+A hostname whose last label is entirely numeric, such as `rack.7` or
+`storage.01:9000`, also prevents startup even if DNS resolves it.
 Both startup and `coworkerd check --config FILE` identify the offending
 entry and suggest a correction. For example, the diagnostic starts with
 `the entry "10.0.0.1-10.0.0.9" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid:`.
@@ -105,7 +119,8 @@ raw TCP connections on that node until the first successful lookup.
 
 The node rechecks open connections. When it cuts a connection, the
 remote service sees a reset. Check the `rule` field in the node's
-`[egress]` connection log.
+`[egress]` connection log for policy changes and other reasons a
+connection ended.
 
 | Rule | What changed |
 | --- | --- |
@@ -113,6 +128,10 @@ remote service sees a reset. Check the `rule` field in the node's
 | `grant-withdrawn` | The tenant lost the private network grant required for this connection. |
 | `outbound-worker` | An administrator attached an outbound Worker to the tenant. |
 | `cluster` | The destination became a cluster address. |
+| `owner-lost` | The node lost ownership of the Durable Object's shard. |
+| `idle` | No traffic crossed the connection for the configured idle interval. |
+| `drain` | The node closed connections during shutdown. |
+| `timeout` | The connection could not open in time or the relay could not finish delivering data before the deadline. |
 
 **Known limitation in 0.7.4.** On a node serving more than 256 tenants,
 deleting a tenant may leave an existing connection open until it closes
@@ -321,6 +340,21 @@ opened it returns or throws. For a connection used by one event, close the
 client in `finally`, as in the PostgreSQL example. Otherwise it can remain
 open until the script closes it, the object ends or the idle timeout expires.
 
+For a long-lived `pg` client, register an error listener when you create
+the client. A connection can fail between events, when no query is waiting
+to report the error. For example, if you keep the client in `this.client`,
+discard the failed client so the next event can open a new one.
+
+```js
+client.on('error', () => {
+  if (this.client === client) this.client = undefined;
+  console.error('PostgreSQL connection lost');
+});
+```
+
+Handle errors from individual queries separately. A connection error alone
+does not tell you whether a write committed.
+
 Keeping a database connection open across events can delay a deployment.
 While the old object still holds the connection, requests for the new version
 can receive `503 DO_VERSION_DRAINING`. The first such refusal starts the
@@ -368,6 +402,14 @@ provide this guarantee. In PostgreSQL, compare and update in one atomic
 statement for that object. Once PostgreSQL accepts a higher number, it
 rejects lower or equal numbers. Until then, an earlier request still in
 flight can arrive first.
+
+**Without replication partners, the comparison alone is insufficient.
+After losing a node, terminate its database sessions before resuming writes.**
+
+If the recovered counter is behind, a request still in flight from the
+lost node can carry a higher number and overwrite a newer value. An old
+instance that can confirm on its own can also use the retry in `publish`
+to assign a higher number to an obsolete value.
 
 ### Example for a separate test database
 
@@ -461,7 +503,9 @@ another node takes ownership. The new owner continues from the confirmed
 counter unless data was lost. Without partners, an owner can confirm on its
 own disk. This includes a single node or the remaining node of a two-node
 cluster. After a machine pause, that owner can still confirm locally until
-it learns the time from the object store.
+it learns the time from the object store. If that instance calls
+`publish`, it can read the newer number from PostgreSQL, confirm a higher
+one locally and replace the newer value on retry.
 
 The comparison orders values for one object in this table. It provides no
 ordering across objects. Use an idempotency key if repeating a logical
