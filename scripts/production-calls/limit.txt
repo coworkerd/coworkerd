@@ -244,6 +244,7 @@ node/data/owner-recovery.h coworkerd::data::RecordBorrows::closed
 node/data/owner-recovery.h coworkerd::data::RecoveryJournal::inherit
 node/data/owner-recovery.h coworkerd::data::RecoveryJournal::registered
 node/data/owner-recovery.h coworkerd::data::RecoveryJournal::retained
+node/data/owner-recovery.h coworkerd::data::SettlementHooks::requireComplete
 node/data/owner-recovery.h coworkerd::data::borrowRecovered
 node/data/owner-stream.h coworkerd::data::OwnerStreamFor::publish
 node/data/owner-stream.h coworkerd::data::OwnerStreamFor::publishRange
