@@ -316,6 +316,7 @@ node/durable-log-port.h coworkerd::DurableLogPort::writerAttached
 node/durable-log.h coworkerd::DurableLog::Catalog::active
 node/durable-log.h coworkerd::DurableLog::ownerFenced
 node/durable-log.h coworkerd::parseDurableHostName
+node/egress-records.h coworkerd::egress::RecordWriter::hasEnded
 node/egress.h coworkerd::EgressService::egressBytes
 node/execution-budget-returns.h coworkerd::ExecutionBudgetReturns::size
 node/execution-completions.h coworkerd::ExecutionCompletions::size
