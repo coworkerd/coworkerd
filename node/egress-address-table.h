@@ -133,6 +133,10 @@ inline std::vector<Row> rows() {
   for (const auto* address : {"64:ff9b:1:808:8:800:808:808", "64:ff9b:1:8:8:808:808:808", "64:ff9b:1:0:8:808:8ff:1",
            "64:ff9b:1::808:808", "64:ff9b:1::100:808:808"})
     out.push_back({address, "", ""});
+  // An address that ends in two zero octets is the prefix's own bits, and an address with no other reading is refused.
+  for (const auto* address : {"64:ff9b:1:a::808:808", "64:ff9b:1:7f00::808:808", "64:ff9b:1:a9fe::808:808", "64:ff9b:1:506::101:101"})
+    out.push_back({address, "", ""});
+  always("reserved", {"64:ff9b:1::", "64:ff9b:1:a::", "64:ff9b:1::808:0"});
   // 10.0.0.5 behind prefixes of 48, 56 and 64 bits, with 8s after it.
   granted({"64:ff9b:1:a00:0:500:808:808", "64:ff9b:1:a:0:5:808:808", "64:ff9b:1:0:a:0:508:808"});
   // The neighbours of the refused ranges are public.

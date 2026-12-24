@@ -63,8 +63,10 @@ Range range(const char* text) {
 // 6to4 carry one. The local-use NAT64 prefix 64:ff9b:1::/48 may carry one at any of the places RFC 6052 allows inside
 // it (a /48, /56, /64 or /96 translator prefix), and which one a translator uses is not known here, so every reading
 // counts, and an address that reads as several is judged by all of them. The bits after the address should be zero, but a
-// translator ignores them (RFC 6052, section 2.2), so they only tell what is no reading: with other bits after it, an
-// address in 0.0.0.0/8, which is nobody's, is the zeroes in front of a longer prefix's address. None for any other address.
+// translator ignores them (RFC 6052, section 2.2). Two readings are none, but bits of a longer prefix: an address in
+// 0.0.0.0/8, which is nobody's, with other bits after it, and one that ends in two zero octets, so that the fourth group of
+// a prefix 64:ff9b:1:XXXX::/96 may have any value. A prefix with bits in the fifth or sixth group cannot be told from an
+// address there, and it can be refused for that. None for any other address.
 std::vector<Address> carried(const Address& address) {
   if (!address.v6) return {};
   static const Range MAPPED = range("::ffff:0:0/96"), NAT64 = range("64:ff9b::/96"), LOCAL_NAT64 = range("64:ff9b:1::/48"),
@@ -84,6 +86,7 @@ std::vector<Address> carried(const Address& address) {
   for (const auto& [bytes, after] : READINGS) {
     Address one;
     for (size_t i = 0; i < bytes.size(); ++i) one.bytes[i] = address.bytes[bytes[i]];
+    if (one.bytes[2] == 0 && one.bytes[3] == 0) continue;
     if (one.bytes[0] == 0 && std::any_of(after.begin(), after.end(), [&](int at) { return address.bytes[at] != 0; })) continue;
     if (std::find(inner.begin(), inner.end(), one) == inner.end()) inner.push_back(one);
   }

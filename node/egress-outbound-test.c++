@@ -9,10 +9,12 @@
 #include <kj/debug.h>
 #include <kj/timer.h>
 
+#include <array>
 #include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 
@@ -1105,6 +1107,38 @@ void oneRefresh() {
   KJ_REQUIRE(f.open("5.6.9.2").wait(wait) == "connect" && asked.size() == 3);
 }
 
+// 64:ff9b:1:XXXX::/96 with every XXXX: the IPv4 address after it decides. And whatever stands in the other bits, an address
+// that a prefix of any length finds is seen.
+void localNat64() {
+  const std::vector<std::string> open = {"8.8.8.8", "1.1.1.1", "1.0.0.1", "93.184.216.34", "223.255.0.1"},
+      refused = {"127.0.0.1", "169.254.169.254", "10.0.0.5", "192.168.1.1", "100.64.0.1", "5.6.7.1"};
+  const std::array<std::array<size_t, 4>, 4> places = {{{6, 7, 9, 10}, {7, 9, 10, 11}, {9, 10, 11, 12}, {12, 13, 14, 15}}};
+  egress::Cluster cluster;
+  cluster.addresses.insert(egress::parseIp("5.6.7.1").value());
+  const auto refusal = [&](const egress::Address& address) {
+    return egress::refusal({address}, cluster, [](egress::Reach reach) { return std::string(reach == egress::Reach::PRIVATE ? "private-network" : ""); });
+  };
+  const auto put = [&](egress::Address& address, size_t length, const std::string& v4) {
+    const auto inner = egress::parseIp(v4).value();
+    for (size_t i = 0; i < 4; ++i) address.bytes[places[length][i]] = inner.bytes[i];
+  };
+  const auto prefix = egress::parseIp("64:ff9b:1::").value();
+  for (unsigned group = 0; group < 65536; ++group) {
+    auto address = prefix;
+    address.bytes[6] = group >> 8;
+    address.bytes[7] = group & 0xff;
+    for (const auto& v4 : open) { put(address, 3, v4); KJ_REQUIRE(refusal(address).empty(), address.text().c_str()); }
+    for (const auto& v4 : refused) { put(address, 3, v4); KJ_REQUIRE(!refusal(address).empty(), address.text().c_str()); }
+  }
+  std::mt19937_64 random(7);
+  for (unsigned round = 0; round < 400000; ++round) {
+    auto address = prefix;
+    for (size_t at = 6; at < 16; ++at) if (at != 8 && random() % 3) address.bytes[at] = random();
+    put(address, round % 4, refused[random() % refused.size()]);
+    KJ_REQUIRE(!refusal(address).empty(), address.text().c_str(), round);
+  }
+}
+
 // The nodes' own ports on private addresses.
 void nodePorts() {
   for (const auto& listening : egress::table::nodePorts()) {
@@ -1174,6 +1208,7 @@ int main(int argc, char** argv) {
   else if (mode == "cluster-entries") clusterEntries();
   else if (mode == "unresolved-name") unresolvedName();
   else if (mode == "one-refresh") oneRefresh();
+  else if (mode == "local-nat64") localNat64();
   else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();
