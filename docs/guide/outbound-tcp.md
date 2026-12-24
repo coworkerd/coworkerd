@@ -3,8 +3,8 @@
 For a fresh test cluster, use the **0.7.4 image and its matching Compose
 package** with the default local ports. For an existing cluster, follow
 [the upgrade steps below](#upgrading-an-existing-cluster).
-The nodes take their settings from the
-environment. The only project files below belong to the Worker.
+The nodes take their settings from the environment. The only project
+files below belong to the Worker.
 **0.7.3 refuses all outbound TCP connections.**
 
 Use a test PostgreSQL server on a separate private host reachable from every node.
@@ -13,6 +13,9 @@ image. Have a read-only role `reader` on a database named `demo`. The query read
 only the encryption status of its own connection and a constant.
 
 ## Upgrading an existing cluster
+
+For the upgrade procedure, see **From 0.7.3 to 0.7.4** in the
+[installation guide](install.md).
 
 Before upgrading, review the [cluster addresses](#cluster-addresses) on
 each node. Run `coworkerd check` with the 0.7.4 binary and the configuration
@@ -81,19 +84,41 @@ the existing exclusions, including the control plane address.
 For individual hosts, list their addresses. Excluding an entire subnet
 also blocks unrelated services on it, including your database.
 
-Use only `ADDRESS`, `CIDR` or `HOST[:PORT]`. Write IPv6 addresses without
-brackets. A port on a hostname does not limit the exclusion to that port.
-URLs, address ranges and invalid ports prevent startup. Make sure that
-each node can resolve every name. [An unresolved name without a port](#check-cluster-names)
-blocks all raw TCP on that node until the first successful lookup.
+When nodes listen on nondefault ports, the startup log includes an
+`[egress]` warning with the ports. List **every address of every node**
+in `egress.clusterAddresses` or `COWORKERD_EGRESS_CLUSTER_ADDRESSES`.
 
-The node rechecks open TCP connections. It cuts the connection when any
-of the following changes occur. The remote service sees a reset.
+Use `ADDRESS`, `CIDR` or `HOST[:PORT]`. Write a bare IPv6 address as
+`2001:db8::1` and an IPv6 address with a port as `[2001:db8::1]:8940`.
+A port on a hostname does not limit the exclusion to that port. URLs,
+address ranges written with a hyphen and invalid ports prevent startup.
+Both startup and `coworkerd check --config FILE` identify the offending
+entry and suggest a correction. For example, the diagnostic starts with
+`the entry "10.0.0.1-10.0.0.9" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid:`.
+Correct the entry and run the check again.
 
-- The tenant is deleted.
-- An administrator revokes the private network grant needed for the connection.
-- An administrator attaches an outbound Worker to the tenant.
-- The destination becomes a cluster address.
+Make sure every node can resolve every name.
+[An unresolved name without a port](#check-cluster-names) blocks new
+raw TCP connections on that node until the first successful lookup.
+
+### When an open connection ends
+
+The node rechecks open connections. When it cuts a connection, the
+remote service sees a reset. Check the `rule` field in the node's
+`[egress]` connection log.
+
+| Rule | What changed |
+| --- | --- |
+| `tenant-deleted` | The tenant was deleted. New connections can fail with `EGRESS_DENIED: tenant-deleted`. |
+| `grant-withdrawn` | The tenant lost the private network grant required for this connection. |
+| `outbound-worker` | An administrator attached an outbound Worker to the tenant. |
+| `cluster` | The destination became a cluster address. |
+
+**Known limitation in 0.7.4.** On a node serving more than 256 tenants,
+deleting a tenant may leave an existing connection open until it closes
+or is idle for 15 minutes by default. If access must end immediately,
+revoke access at the destination and terminate the tenant's active sessions
+there. Verify that the sessions have ended.
 
 ## Set up the nodes
 
@@ -445,19 +470,25 @@ operation must have only one effect.
 ## Check cluster names
 
 For `EGRESS_DENIED: cluster`, check the [cluster addresses](#cluster-addresses)
-and reserved ports first. Check `egress.cluster.unresolvedNames` in the
-state of the node that refused the connection. If the count is above zero,
-look for the `[egress]` event `cluster-name` with `"resolved":false`.
-It names the entry that failed to resolve.
+and reserved ports first.
+
+For `EGRESS_DENIED: cluster-name-unresolved` (403), check
+`egress.cluster.unresolvedNames` in the refusing node's state. Look for
+the `[egress]` event `cluster-name` with `"resolved":false`. The `name`
+field identifies the failed lookup.
 
 - **Name without a port.** Until the first successful lookup, the node
-  refuses all raw TCP connections for every tenant, on every port.
+  refuses new raw TCP connections for every tenant on every port. Look
+  for `"tcpPortsRefused":"all"`. The log's `source` identifies
+  `egress.clusterAddresses` or `a control plane's registration`.
+  The state field `egress.cluster.tcpClosedBy` lists each name and source
+  responsible for closing all ports.
 - **Name with a port.** While the name fails to resolve, the node refuses
-  raw TCP connections from every tenant to all cluster endpoint ports at
-  every address. Check `tcpPortsRefused` in the log. The list includes
-  the node and control plane ports (by default 8930, 8934 and 8940) and
-  the object store port. If the store uses port 443, the restriction also
-  covers unrelated servers on 443.
+  new raw TCP connections to all cluster endpoint ports at every address.
+  Check `tcpPortsRefused` in the log. The list includes the node and control
+  plane ports (by default 8930, 8934 and 8940) and the object store port.
+  If the store uses port 443, the restriction also covers unrelated servers
+  on 443.
 
 These DNS restrictions apply to raw TCP. The usual `fetch()` rules
 still apply, including the reserved ports on private addresses.

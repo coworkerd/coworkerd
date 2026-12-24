@@ -65,17 +65,21 @@ Upgrade every node before opening ports. Use the same lists on every node.
 See the [PostgreSQL walkthrough](guide/outbound-tcp.md) and the
 [per-tenant and node limits](guide/outbound-tcp.md#connection-limits).
 
-**Open connections.** The node rechecks raw TCP connections and resets
-them if the tenant is deleted, a required private network grant is revoked,
+**Open connections.** The node rechecks raw TCP connections and normally
+resets them if the tenant is deleted, a required private network grant is revoked,
 the tenant gets an outbound Worker or the destination becomes a cluster
-address.
+address. See the [connection log rules](guide/outbound-tcp.md#when-an-open-connection-ends)
+and the tenant deletion limitation on nodes serving more than 256 tenants.
 
-**Unresolved cluster endpoints.** Check `egress.cluster.unresolvedNames`
-in the node state. A cluster name without a port blocks all raw TCP on
-that node until it first resolves. While a name with a port fails to
-resolve, the node refuses raw TCP on every cluster endpoint port for
-all tenants and destinations (`EGRESS_DENIED: cluster`). If the object
-store uses port 443, this includes unrelated servers on 443. These DNS
+**Unresolved cluster endpoints.** For `EGRESS_DENIED: cluster`, check the
+cluster exclusions. For `EGRESS_DENIED: cluster-name-unresolved` (403),
+check `egress.cluster.unresolvedNames` in the node state. A cluster name
+without a port blocks all new raw TCP connections on that node until it
+first resolves. The node lists these names and their sources in
+`egress.cluster.tcpClosedBy` and logs `"tcpPortsRefused":"all"`.
+While a name with a port fails to resolve, the node refuses new raw TCP
+connections on every cluster endpoint port for all tenants and destinations.
+If the object store uses port 443, this includes unrelated servers on 443. These DNS
 restrictions do not change `fetch()`. The node logs the affected name.
 For a name with a port, look for an entry like this.
 
