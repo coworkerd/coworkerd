@@ -169,6 +169,13 @@ can receive `503 DO_VERSION_DRAINING`. The first such refusal starts the
 old object is still active at the deadline, the node resets it and ends its
 remaining sessions. See [how a new version takes effect](durable-objects.md).
 
+For a single query, prefer `await client.end()` in `finally` over keeping a
+client on the object. In [three PostgreSQL deployment trials](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040811234),
+the new version answered about 30 seconds after the first refusal when the
+object kept the connection open. When the handler closed the connection,
+each trial still saw one refusal, but the next status check succeeded in
+under a second. Allow for a brief refusal even when you close promptly.
+
 Before permanently retiring an unreachable node, follow the
 [retirement procedure in the installation guide](install.md#tenant-storage-permissions-in-07).
 
