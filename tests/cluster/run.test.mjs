@@ -20,6 +20,7 @@ import { listPages, recorder } from './storage/census.mjs';
 import { createServer } from 'node:http';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
+import { warmPeerSessions } from './live-request-load.mjs';
 import { waitForTrialSession } from './websocket-resource-admission.mjs';
 
 const prefix = 'websocket-maximum-message-';
@@ -62,6 +63,64 @@ test('cluster startup waits for a partner to list the owner before the first cas
   };
   await cluster.start();
   assert.ok(ownerListed, 'API registration and the owner’s own listing are insufficient');
+});
+
+test('lease capacity warms once and waits for the same requests to drain', async t => {
+  const pair = nodes.slice(0, 2);
+  const urls = pair.map(node => `http://${node}/lease-load/idle`);
+  const requests = [0, 0];
+  const reads = [0, 0];
+  const output = [];
+  t.mock.method(console, 'log', line => output.push(line));
+  t.mock.method(globalThis, 'fetch', async url => {
+    ++requests[urls.indexOf(url)];
+    return { status: 200, text: async () => 'ready' };
+  });
+  const cluster = {
+    forwardingLoopCount: async () => 2,
+    state: async node => {
+      const i = pair.indexOf(node);
+      return {
+        forwardingPeerConnections: { [pair[1 - i]]: { connected: 2, connecting: 0 } },
+        placement: { proxyingIngress: ++reads[i] === 1 && i === 0 ? 32 : 0, inFlight: { roots: 0 } },
+      };
+    },
+  };
+  await warmPeerSessions(cluster, pair, urls);
+  assert.deepEqual(requests, [64, 64]);
+  assert.deepEqual(reads, [2, 2]);
+  assert.equal(output.length, 1);
+  const { firstSample, idleAfterReplyMs } = JSON.parse(output[0]).leaseWarmup;
+  assert.deepEqual(firstSample.nodes.map(s => [s.node, s.placement.proxyingIngress, s.placement.inFlight.roots]),
+    [['node-1', 32, 0], ['node-2', 0, 0]]);
+  assert.ok(firstSample.afterReplyMs >= 0 && idleAfterReplyMs > firstSample.afterReplyMs);
+});
+
+test('lease capacity reports the blocked node, peer, counters and outstanding work', async t => {
+  const response = t.mock.method(globalThis, 'fetch', async () => ({ status: 200, text: async () => 'ready' }));
+  const pair = nodes.slice(0, 2);
+  const urls = pair.map(node => `http://${node}/lease-load/idle`);
+  const cluster = {
+    forwardingLoopCount: async () => 2,
+    state: async node => ({
+      forwardingPeerConnections: { [node === 'node-1' ? 'node-2' : 'node-1']: { connected: 2, connecting: 0 } },
+      placement: { proxyingIngress: 0, inFlight: { roots: node === 'node-2' ? 1 : 0 } },
+      processes: { entries: [{ processId: 'p0', inFlight: node === 'node-2' ? 1 : 0 }] },
+      leases: node === 'node-2' ? [{ treeId: 'tree-7', invocationId: 'call-8' }] : [],
+    }),
+  };
+  await assert.rejects(warmPeerSessions(cluster, pair, urls, 0),
+    /"node":"node-2","peer":"node-1".*"roots":1.*"processId":"p0","inFlight":1.*tree-7.*call-8/);
+
+  const blocked = cluster.state;
+  let reads = 0;
+  cluster.state = async node => {
+    if (node === 'node-1' && ++reads === 2) throw new Error('state unavailable');
+    return blocked(node);
+  };
+  await assert.rejects(warmPeerSessions(cluster, pair, urls), /node-1 state failed: state unavailable.*tree-7.*call-8/);
+  response.mock.mockImplementation(async () => ({ status: 503, text: async () => 'not ready' }));
+  await assert.rejects(warmPeerSessions(cluster, pair, urls), /503/);
 });
 
 test('forwarding loops ignore only tasks that exited during enumeration', async t => {
