@@ -56,7 +56,7 @@ function logs(keys, prefix, level) {
 
 export async function publicationFixture(cluster) {
   await waitForDurableMembership(cluster);
-  const tenant = await cluster.tenant('publication');
+  const tenant = await cluster.tenant('publication', { durableObjectNamespaces: 64 + 1 }); // Ledger
   await cluster.deploy(tenant, 'probe', worker, { wrangler: {
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Ledger'] }],
     durable_objects: { bindings: [{ name: 'DB', class_name: 'Ledger' }] },

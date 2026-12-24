@@ -115,6 +115,8 @@ struct PublicationHooks {
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
   std::function<kj::Promise<void>(uint64_t)> reconcile = {};
   std::function<void(SmallLogWarning)> warnSmallLogs = {};
+  std::function<void()> snapshotSlotDenied = {};
+  std::function<bool()> compactionAllowed = {};
 
   // The live writer always pins asynchronously, even when a particular
   // kernel or open must defer the request.
@@ -125,6 +127,8 @@ struct PublicationHooks {
     KJ_REQUIRE(bool(prepareSnapshot), "missing PublicationHooks.prepareSnapshot");
     KJ_REQUIRE(bool(verifyHistory), "missing PublicationHooks.verifyHistory");
     KJ_REQUIRE(bool(warnSmallLogs), "missing PublicationHooks.warnSmallLogs");
+    KJ_REQUIRE(bool(snapshotSlotDenied), "missing PublicationHooks.snapshotSlotDenied");
+    KJ_REQUIRE(bool(compactionAllowed), "missing PublicationHooks.compactionAllowed");
     if (recordCleanup) {
       KJ_REQUIRE(bool(abandoned), "missing PublicationHooks.abandoned");
       KJ_REQUIRE(bool(cleanup.prune), "missing PublicationHooks.cleanup.prune");
@@ -170,8 +174,7 @@ public:
     if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut->term) {
       KJ_REQUIRE(plan.cutChain.front() == *cut, "wrong opening cut");
     } else {
-      KJ_REQUIRE(plan.snapshot.has_value() && plan.snapshot->term >= cut->term &&
-          plan.snapshot->term <= term && plan.snapshot->end >= cut->start &&
+      KJ_REQUIRE(plan.snapshot.has_value() && snapshotCoversCut(*plan.snapshot, *cut, term) &&
           plan.snapshot->end <= through, "missing answered cut");
     }
     ends = inherited;
@@ -201,6 +204,7 @@ public:
     KJ_REQUIRE(through == last && log.drained(), "incomplete owner drain");
   }
 
+  bool compactionAllowed() const override { return hooks.compactionAllowed && hooks.compactionAllowed(); }
   uint64_t monotonicMs() const override { return io.monotonicMs(); }
   OwnerLog::Publication publication() const { return log.publication(); }
   void resample(uint64_t& bytes, uint64_t& committed, uint64_t& written) const override {
@@ -212,6 +216,9 @@ public:
   std::string_view stagingTenant() const override { return hooks.tenantId; }
   void warnSmallLogs(SmallLogWarning warning) override {
     if (hooks.warnSmallLogs) hooks.warnSmallLogs(warning);
+  }
+  void snapshotSlotDenied() override {
+    if (hooks.snapshotSlotDenied) std::exchange(hooks.snapshotSlotDenied, {})();
   }
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
@@ -296,7 +303,7 @@ public:
     return hooks.point || target.end > through ||
         (ends.contains(target.end) && ends.at(target.end).unixMs.has_value());
   }
-  kj::Promise<void> prepareMerge(uint64_t predecessor, std::span<const File> inputs) override;
+  kj::Promise<bool> prepareMerge(uint64_t predecessor, std::span<const File> inputs) override;
   uint64_t chainChecksum(const Database& scope, uint64_t position) override {
     if (!position) {
       KJ_REQUIRE(scope == db && leaseValid(term));

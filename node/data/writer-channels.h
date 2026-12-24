@@ -15,6 +15,9 @@ inline ProcessPool::DurableChannel writerChannels(DurableLogPort& port) {
     .drain = [&port](const std::string& channel) { return port.drainChannel(channel); },
     .spawned = [&port](const std::string& channel, uint64_t generation, uint32_t pid, kj::OwnFd fd) {
       port.writerStarted(channel, generation, pid, kj::mv(fd));
+    },
+    .current = [&port](const std::string& processId, uint64_t generation) {
+      return port.writerCurrent(processId, generation);
     }
   };
 }

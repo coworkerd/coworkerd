@@ -30,7 +30,7 @@
 name: ${COWORKERD_PROJECT:-coworkerd}
 
 # COWORKERD_IMAGE_REPOSITORY: a registry of your own that holds a copy of the image (docs/guide/install.md, section 2).
-x-image: &image ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.2}
+x-image: &image ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.3}
 
 x-node: &node
   image: *image
@@ -46,7 +46,9 @@ x-node: &node
     interval: 5s
     timeout: 3s
     retries: 3
-    start_period: 60s
+    # Reading 2,000 code objects and 200 namespace registrations at
+    # 30 ms per request takes over 78 s before the node can be ready.
+    start_period: 120s
     start_interval: 1s
 
 x-node-environment: &node-environment

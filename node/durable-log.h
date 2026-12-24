@@ -36,6 +36,7 @@ namespace coworkerd {
 
 namespace data {
 struct WriterOpening;
+struct PartnerPosition;
 struct IdleClose;
 struct ReplayJob;
 struct ReplayReply;
@@ -95,7 +96,8 @@ public:
   ~DurableLog() noexcept(false);
 
   // The members as the node knows them now. A pass that waits for something must not keep a reference into the old ones.
-  void setMembers(MemberTable members) { membership = std::move(members); }
+  void setMembers(MemberTable members);
+  bool compactionAllowed();
   const MemberTable& members() const { return membership; }
 
   // The node's membership epoch, as its records carry it; set at registration and at every new epoch. Once it is
@@ -139,6 +141,8 @@ public:
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> rescanOwners();
   bool holdsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();
+  void reportPartnerSettlement(const data::PartnerPosition&, uint64_t first, const char* proof,
+      bool conflict, const std::string& directory = {});
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   kj::Promise<data::DepartureInventory> departureInventory(data::SessionStart);
@@ -275,6 +279,17 @@ private:
   kj::Timer& timer;
   kj::LowLevelAsyncIoProvider& lowLevel;
   MemberTable membership;
+  struct CompactionWait {
+    std::string reason;
+    bool older = false;
+  };
+  CompactionWait compactionWait(double now) const;
+  enum class CompactionNotice { OPEN, GRACE, LIST, OLDER };
+  CompactionNotice compactionNotice = CompactionNotice::OPEN;
+  std::optional<kj::TimePoint> olderOwnerUntil;
+  void warnCompaction(const CompactionWait& wait);
+  void resumeCompaction();
+  kj::Promise<void> repeatCompactionWarning();
   Catalog catalog;
   std::unique_ptr<data::GrowthAccount> growth;
   Hooks hooks;
@@ -296,6 +311,9 @@ private:
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
+  struct {
+    uint64_t original = 0, cut = 0, snapshot = 0, conflicts = 0;
+  } partnerSettlements;
   std::shared_ptr<NodeLease> lease;
   std::function<void(uint64_t epoch)> leaseEnded;
   uint64_t leaseLostEpoch = 0;
@@ -329,6 +347,7 @@ private:
   uint64_t startupCleanupFailures = 0;
   uint64_t startupPeakRssBytes = 0;
   uint64_t diskLimitBytes = 0;
+  kj::Promise<void> compactionReminder = nullptr;
   kj::TaskSet tasks{*this};
 };
 

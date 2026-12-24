@@ -510,10 +510,15 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(
     }, object, epoch, processId, generation, definition, writerChannels);
   };
   auto answer = co_await ask();
-  if (answer.needsRoot) {
+  // A ready root can still be selecting a facet. After joining it,
+  // the ordered CLOSE may have left a changed image to reinstall.
+  // Allow that one transition before dispatch, never replay a request.
+  while (answer.needsRoot) {
+    bool joiningFacets = !answer.notReady;
     auto ready = co_await data::prepareRoot(dataControl, object, epoch, processId, generation);
     if (!ready.ready) co_return ObjectReservation{std::move(ready), {}};
     answer = co_await ask();
+    if (!joiningFacets || !answer.notReady) break;
   }
   if (answer.ready) {
     auto current = co_await data::checkRoot(dataControl, object, epoch, true);

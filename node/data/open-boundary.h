@@ -159,10 +159,10 @@ private:
     KJ_REQUIRE(current, "open term superseded");
     live();
   }
-  static bool covers(const ReadPlan& plan, const File& cut, bool answered) {
+  bool covers(const ReadPlan& plan, const File& cut, bool answered) const {
     if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut.term)
       return plan.cutChain.front() == cut;
-    return answered && plan.snapshot && plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start;
+    return answered && plan.snapshot && snapshotCoversCut(*plan.snapshot, cut, term);
   }
   void acknowledge(const File& cut) {
     live();

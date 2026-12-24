@@ -47,9 +47,7 @@ public:
       try {
         auto point = readPartnerPrefix(std::move(config), std::filesystem::current_path(),
             pos.database, pos.term, pos.through, files, [] {});
-        std::optional<PartnerImage> image;
-        if (point) image = PartnerImage{point->image.through, point->checksum, point->image.pageSize};
-        done->fulfill(std::move(image));
+        done->fulfill(std::move(point));
       } catch (...) {
         done->reject(kj::getCaughtExceptionAsKj());
       }

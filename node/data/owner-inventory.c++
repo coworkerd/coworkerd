@@ -184,6 +184,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       auto entry = OwnerFiles(*directory, saved.database, saved.term, *retained.shard).read(n);
       KJ_REQUIRE(entry.has_value() && (!prior || *prior == entry->preChecksum),
           "broken local owner chain");
+      if (!prior) retained.firstPreChecksum = entry->preChecksum;
       retained.bytes.push_back(ownerRecordBytes(entry->payload.frames.size()));
       if (mode != Scan::HANDOVER) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
       prior = entry->postChecksum;

@@ -683,15 +683,17 @@ struct ServerConfig {
     segmentIntervalMs @4 :UInt32 = 30000;
     # No effect (#989). Small logs are written by time, not by size.
     segmentBytes @5 :UInt64 = 16777216;
-    # No effect, all three (#989). The thresholds are fixed: small logs are merged at 64 of them, at 32 MiB or after
-    # five idle minutes, and a snapshot is written once the logs that a cold open would replay after the last one reach
-    # the larger of 4 MiB and the database's size. Time alone writes no snapshot. Parts are 8 MiB, or more for an
-    # image that would need more than 10,000 of them.
+    # No effect, all three (#989). The thresholds are fixed: small logs are merged at 64 of them (at 16 in the step
+    # about one second after an open), at 32 MiB or after five idle minutes. A snapshot is written once the logs that a
+    # cold open would replay after the last one reach the larger of 4 MiB and the database's size, or once they include
+    # more than 128 small logs in a database of at most 256 MiB; until a database has its first snapshot, merged logs
+    # count as well. Time alone writes no snapshot. Parts are 8 MiB, or more for an image that would need more than
+    # 10,000 of them.
     snapshotBytes @6 :UInt64 = 67108864;
     snapshotIntervalMs @7 :UInt32 = 86400000;
     snapshotPartBytes @8 :UInt64 = 16777216;
-    # This machine's Durable Object files are a cache: the files of cold objects whose changes are all in a segment are
-    # removed once they take more than diskBytes. 0: half of the filesystem the stack is on, measured at startup.
+    # Once this machine's Durable Object files and logs take diskBytes, the node refuses records from the owners it is a
+    # partner of. No file is removed to make room (#952). 0: half of the filesystem the stack is on, measured at startup.
     diskBytes @9 :UInt64 = 0;
     # What one node buffers for the owners it is a peer of. Past it the owners' writes are refused, so their callers get
     # STORAGE_UNAVAILABLE rather than an unbounded buffer here.

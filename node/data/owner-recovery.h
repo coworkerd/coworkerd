@@ -14,6 +14,7 @@
 namespace coworkerd::data {
 
 class VerifiedHistory;
+class ShardOpenings;
 
 // Local evidence for one immutable (database, term) stream. Coverage is
 // independent of confirmation, possible exposure and terminal settlement.
@@ -34,8 +35,8 @@ struct OwnerEvidence {
 // this request. Carry the exact expected receipt across the worker queue.
 class SelectedOwnerCut {
 public:
-  static SelectedOwnerCut verify(const VerifiedHistory&, Term serving, const File& answered,
-      OwnerEvidence prefix, uint64_t last);
+  static SelectedOwnerCut verify(const VerifiedHistory&, Term serving, const ShardOpenings& holder,
+      OwnerEvidence prefix, uint64_t last, std::optional<File> higherSnapshot = {});
   const OwnerEvidence& receipt() const { return expected; }
 
 private:
