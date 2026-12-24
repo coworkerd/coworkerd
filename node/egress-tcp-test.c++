@@ -500,6 +500,8 @@ void bytes() {
       "\"requestBytes\":100001,\"responseBytes\":150000,") != std::string::npos, state.c_str());
 }
 
+void reset(kj::Own<kj::AsyncIoStream>& remote);
+
 // ---- How a connection ends ------------------------------------------------------------------------------------
 // Seen from the script, each with a reader that reads at once and with one that reads late.
 void ends() {
@@ -664,6 +666,71 @@ void answers() {
     KJ_REQUIRE(!reset, int(kind));
     KJ_REQUIRE(f.ended() == "null" && f.timer.now() - since < 10 * kj::SECONDS, int(kind));
   }
+}
+
+// After a cut the target's program gets time to read before the reset comes: within the limits, reading on meanwhile, with
+// the place taken until the connection is closed, and not when the target is gone. A normal end is not held up.
+void resetPause() {
+  const auto busy = "429 EGRESS_DENIED: concurrency-limit | coworkerd; error=connection_limit_reached";
+  for (const std::string how : {"cut", "answered", "gone", "short-limit", "drain"}) {
+    Options options;
+    options.config.tcpConcurrency = 1;
+    if (how == "short-limit") options.config.timeoutMs = 25;
+    Fixture f(options);
+    const auto since = [&timer = f.timer](kj::TimePoint start) { return static_cast<int64_t>((timer.now() - start) / kj::MILLISECONDS); };
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    f.send(*client.stream, record("hello"));
+    auto ending = kj::Promise<void>(kj::READY_NOW);
+    const auto started = f.timer.now();
+    if (how == "drain") ending = f.service->endConnections("drain").eagerlyEvaluate(nullptr);
+    else client.stream = nullptr;
+    KJ_REQUIRE(f.soon(f.receive(*remote, 5, 0 * kj::MILLISECONDS, 5)).bytes == "hello");
+    // The target's system has acknowledged what its program has read.
+    const auto read = f.timer.now();
+    if (how == "gone") {
+      reset(remote);
+      KJ_REQUIRE(f.ended() == "\"cut\"" && since(read) < 45, since(read));
+      continue;
+    }
+    auto rest = f.receive(*remote).eagerlyEvaluate(nullptr);
+    if (how == "cut") KJ_REQUIRE(f.refusal("1.1.1.1:5432") == busy, "the place is taken until the reset");
+    if (how == "answered") {
+      f.pause(20);
+      f.send(*remote, pattern(1000));
+    }
+    auto end = f.soon(kj::mv(rest));
+    KJ_REQUIRE(end.reset && end.bytes.empty(), how.c_str());
+    if (how == "short-limit") KJ_REQUIRE(since(read) < 45, "the pause lies inside egress.timeoutMs", since(read));
+    else KJ_REQUIRE(since(read) >= 45, how.c_str(), since(read));
+    if (how == "drain") {
+      f.soon(kj::mv(ending), 1 * kj::SECONDS);
+      KJ_REQUIRE(since(started) < 1000);
+      continue;
+    }
+    f.ended();
+    if (how == "answered") KJ_REQUIRE(f.metered["customer"] == 1005, "what the target sends meanwhile is read");
+    if (how == "cut") KJ_REQUIRE(f.connect("1.1.1.1:5432").status == 200);
+  }
+  // The place after a normal end, which waits for the acknowledgement alone. That can itself take 40 ms and more. The
+  // shortest of a few, because the machine that runs this may be busy.
+  int64_t shortest = 1000;
+  for (int i = 0; i < 10; ++i) {
+    Fixture f;
+    auto target = f.listen();
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    const auto started = f.timer.now();
+    f.send(*client.stream, record("hello") + END);
+    client.stream = nullptr;
+    auto got = f.soon(f.receive(*remote));
+    KJ_REQUIRE(got.bytes == "hello" && !got.reset && f.ended() == "null");
+    shortest = std::min(shortest, static_cast<int64_t>((f.timer.now() - started) / kj::MILLISECONDS));
+  }
+  KJ_REQUIRE(shortest < 95, "a normal end waits for the acknowledgement only", shortest);
 }
 
 // What a target does not take: egress.timeoutMs after the script has gone, a second when the node ends the tunnel.
@@ -1100,6 +1167,7 @@ int main(int argc, char** argv) {
   else if (mode == "ends") ends();
   else if (mode == "target-sees") targetSees();
   else if (mode == "answers") answers();
+  else if (mode == "reset-pause") resetPause();
   else if (mode == "limits") limits();
   else if (mode == "leaving") leaving();
   else if (mode == "failures") failures();

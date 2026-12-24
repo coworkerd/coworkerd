@@ -28,6 +28,10 @@ public:
   };
   // What the target has to take when the node ends a tunnel itself: a new owner must not wait for an old connection.
   static constexpr kj::Duration NODE_END_LIMIT = 1 * kj::SECONDS;
+  // Between the target's acknowledgement and the reset after a cut. A program that finds the last bytes and the reset in
+  // one wake-up can take them for a normal end (a Node.js server does), so an idle one gets the time to read the bytes
+  // first. No guarantee: one that is busy for longer still can. A protocol has to mark the end of its data itself.
+  static constexpr kj::Duration RESET_PAUSE = 50 * kj::MILLISECONDS;
 
   // `moved`: content as it passes, in either direction.
   Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Timer& timer, Times times, std::function<void(bool toTarget, size_t)> moved);
