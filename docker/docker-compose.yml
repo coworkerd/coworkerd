@@ -55,6 +55,11 @@ x-node-environment: &node-environment
   COWORKERD_STORAGE_ENDPOINT: http://storage:8333
   COWORKERD_MANAGEMENT_TOKEN: ${COWORKERD_MANAGEMENT_TOKEN:-}
   COWORKERD_PROCESS_COUNT: ${COWORKERD_PROCESS_COUNT:-1}
+  # Raw TCP of tenant code, closed unless a list names a port: ports and ranges separated by commas (5432,9000-9100).
+  # List the cluster's own public addresses in the third one (ADDRESS, CIDR or HOST[:PORT]). An empty value sets nothing.
+  COWORKERD_EGRESS_TCP_PUBLIC_PORTS: ${COWORKERD_EGRESS_TCP_PUBLIC_PORTS:-}
+  COWORKERD_EGRESS_TCP_PRIVATE_PORTS: ${COWORKERD_EGRESS_TCP_PRIVATE_PORTS:-}
+  COWORKERD_EGRESS_CLUSTER_ADDRESSES: ${COWORKERD_EGRESS_CLUSTER_ADDRESSES:-}
 
 services:
   storage:

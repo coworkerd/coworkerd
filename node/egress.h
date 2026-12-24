@@ -65,6 +65,9 @@ struct EgressRoute {
   // the same tenant and attachment used for dispatch.
   std::function<EgressCharge(const EgressInvocation&)> charge;
   bool privateNetwork = false;
+  // For a durable process: whether this node still holds the caller's object, as far as the node knows by itself. Raw
+  // connections ask it while they are open. Empty for stateless calls.
+  std::function<bool()> held;
   std::shared_ptr<OutboundEgressOperation> operation;
   std::string policyWorker;
   uint64_t attachmentRevision = 0;
@@ -93,6 +96,12 @@ public:
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody, Response& response) override;
+  // Serves the egress socket: request() for fetch(), and CONNECT for raw TCP (egress-tcp.h), which needs more of its
+  // connection than a kj::HttpServer in front of this service would leave it (egress-connection.h).
+  kj::Promise<void> listen(kj::ConnectionReceiver& socket);
+  kj::Promise<void> serve(kj::Own<kj::AsyncIoStream> connection);
+  // The node leaves: ends the raw connections, and resolves when their targets know it, after a second at most.
+  kj::Promise<void> endConnections(std::string reason);
 
   // Refreshes the cluster's addresses (resolving their names) every few seconds; the first refresh completes before
   // any request is checked.

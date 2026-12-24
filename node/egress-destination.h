@@ -73,6 +73,7 @@ std::optional<uint16_t> parsePort(const std::string& text);  // 1 to 65535
 struct ClusterEntry {
   std::optional<Range> range;
   std::string name;
+  std::optional<uint16_t> port;  // of a name
   bool valid() const { return range || !name.empty(); }
 };
 ClusterEntry parseClusterEntry(const std::string& text);
@@ -102,18 +103,35 @@ public:
     std::string address;                // the one connected to; of a refusal the first the name has, "" without any
     bool denied = false;                // a refusal by the policy (EGRESS_DENIED), else a failure (EGRESS_FAILED)
     std::string reason;
+    bool unroutable = false;            // the reason is "connect", and there is no way to the address
+  };
+  enum class View {
+    BACKGROUND,  // a change of the endpoints starts a refresh in the background
+    // For raw connections. A destination is judged by a set that a refresh has made of the present endpoints, once before
+    // it is dialled, and the address that was connected to once more before it is handed out. Without such a set before
+    // the deadline the result is "timeout". A name of the cluster is refused as a name. While a name of the cluster does
+    // not resolve, every destination on a port of the cluster's endpoints is refused: it could be that one. The
+    // connection resets when it is closed (egress-connection.h).
+    CURRENT,
   };
   // Resolves the host once unless it is an address, checks every address against the cluster's own, the built-in
   // classes and `rule`, and connects to the first checked one that answers, all before `deadline`. Waits for the first
   // refresh of the cluster's addresses. Policy and network failures are results, not exceptions.
-  kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline);
+  kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline,
+      View view = View::BACKGROUND);
 
   // Refreshes the cluster's addresses, resolving their names.
   kj::Promise<void> refreshCluster();
+  // Called when a name of the cluster stops resolving, with the problem and the ports that raw connections do not get
+  // meanwhile ("" for a name without a port), and when it resolves again, with neither.
+  using NameReport = std::function<void(const std::string& name, const std::string& problem, const std::string& ports)>;
+  void reportNames(NameReport report) { nameReport = std::move(report); }
   // After the first refresh: lets the waiting connections go on. True the first time.
   bool markReady();
 
   const Cluster& clusterAddresses() const { return cluster; }
+  // Whether egress.clusterAddresses holds a public address, as far as its names have resolved.
+  bool publicAddressConfigured() const;
   std::string clusterJson() const;
   std::string dnsJson() const;
 
@@ -122,6 +140,10 @@ private:
   kj::Promise<std::vector<Address>> resolve(const std::string& host);
   std::string endpointsSignature();
   void refreshIfChanged();
+  kj::Promise<bool> refreshed(kj::TimePoint deadline);
+  // Puts a refusal into `result`, or leaves its reason empty.
+  kj::Promise<void> judge(Opened& result, const Authority& destination, uint16_t port, const std::vector<Address>& addresses,
+      const Rule& rule, kj::TimePoint deadline, View view);
 
   const uint32_t dnsCacheMs;
   kj::Network& network;
@@ -130,13 +152,17 @@ private:
   std::shared_ptr<InvocationSocketBudget> sockets;
   Lookup lookup;
   std::shared_ptr<std::atomic<uint32_t>> resolvers = std::make_shared<std::atomic<uint32_t>>(0);
-  uint64_t resolverWaits = 0, backgroundRefreshes = 0;
+  uint64_t resolverWaits = 0, backgroundRefreshes = 0, failedRefreshes = 0;
   Cluster staticCluster, cluster;
   std::string refreshedSignature;
   kj::Maybe<kj::ForkedPromise<void>> refreshing;
   bool refreshSettled = false;
-  std::vector<std::string> configuredNames;
+  std::vector<ClusterEntry> configuredNames;
   std::map<std::string, std::vector<Address>> clusterNames;
+  std::set<std::string> currentNames;  // of the last refresh, resolved or not
+  std::set<std::string> unresolvedNames;
+  std::set<uint16_t> hidingPorts;      // where an address could be the one of an unresolved name
+  NameReport nameReport = [](const auto&, const auto&, const auto&) {};
   uint64_t clusterRefreshes = 0, clusterRefreshedAtUnixMs = 0;
   std::string clusterLastError;
   kj::ForkedPromise<void> readyPromise = nullptr;
