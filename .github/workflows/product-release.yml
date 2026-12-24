@@ -38,7 +38,8 @@ jobs:
     if: github.repository == 'coworkerd/coworkerd' && (github.ref == 'refs/heads/main' || inputs.verify_only)
     name: Build and test ${{ matrix.kernel-arch }}
     runs-on: ${{ matrix.runner }}
-    # Build, package and unit tests took 42 to 46 minutes on either runner (12-24), before the cluster suite.
+    # Build, package and unit tests: on 2026-12-24 the cluster step began in minute 42 (x86_64) and 45 (arm64) of
+    # this job. The two system-call rounds follow here; the rest of the suite runs in the groups of the job below.
     timeout-minutes: 90
     strategy:
       fail-fast: false
