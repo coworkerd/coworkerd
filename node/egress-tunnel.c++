@@ -269,10 +269,13 @@ kj::Promise<void> Tunnel::discard() {
 }
 
 kj::Promise<void> Tunnel::settle() {
-  const bool bothEnded = script == Side::ENDED && remote == Side::ENDED;
-  if (!targetGone && !bothEnded && deadline != kj::none)
-    co_await acknowledged().exclusiveJoin(discard()).exclusiveJoin(untilDeadline());
-  if (!scriptEnded) reset();
+  bool delivered = false;
+  if (!targetGone && deadline != kj::none)
+    co_await acknowledged().then([&] { delivered = true; }).exclusiveJoin(discard()).exclusiveJoin(untilDeadline());
+  if (!delivered && (result.empty() || result == "cut")) result = targetGone ? "reset" : "timeout";
+  // A target that never takes the rest: an ordinary close would leave that to the system, for as long as the target
+  // likes and beyond every limit of the node.
+  if (!scriptEnded || !delivered) reset();
   target = nullptr;
 }
 

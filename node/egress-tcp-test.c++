@@ -599,14 +599,21 @@ void targetSees() {
 
 // A script that writes, ends and closes at once, against targets that answer: unread answers must not cost it a byte.
 void answers() {
+  enum Kind { A_FEW, ALL, ALL_THROUGH_SMALL_BUFFERS };
   const auto shortly = pattern(200000), much = pattern(4 << 20);
-  for (const bool echo : {false, true}) {
-    const auto& data = echo ? much : shortly;
+  for (const auto kind : {A_FEW, ALL, ALL_THROUGH_SMALL_BUFFERS}) {
+    const bool echo = kind != A_FEW;
+    const auto& data = kind == ALL ? much : shortly;
     Fixture f;
-    auto target = f.listen(echo ? 0 : 4096);
+    auto target = f.listen(kind == ALL ? 0 : 4096);
     f.network.targets = {{"1.1.1.1 5432", target.address}};
     auto client = f.connect("1.1.1.1:5432");
     auto remote = target.receiver->accept().wait(f.wait);
+    if (kind == ALL_THROUGH_SMALL_BUFFERS) {
+      // Nothing else can hold the answers: the target stops receiving as soon as nobody reads them.
+      const int size = 4096;
+      remote->setsockopt(SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+    }
     std::string got;
     bool reset = false;
     // Goes on reading when its answers find nobody any more.
@@ -633,22 +640,23 @@ void answers() {
     };
     auto serving = serve().eagerlyEvaluate(nullptr);
     // A script that did not read while it writes several megabytes would hold itself up.
-    auto reading = echo ? f.receive(*client.stream).ignoreResult().eagerlyEvaluate(nullptr) : kj::Promise<void>(kj::READY_NOW);
+    auto reading = kind == ALL ? f.receive(*client.stream).ignoreResult().eagerlyEvaluate(nullptr) : kj::Promise<void>(kj::READY_NOW);
     const auto sent = records(data) + END;
     f.soon(client.stream->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(sent.data()), sent.size())), 20 * kj::SECONDS);
     reading = nullptr;
     client.stream = nullptr;
     const auto since = f.timer.now();
     f.soon(kj::mv(serving), 20 * kj::SECONDS);
-    KJ_REQUIRE(got == data && !reset, echo, got.size(), reset);
-    KJ_REQUIRE(f.ended() == "null" && f.timer.now() - since < 10 * kj::SECONDS, echo);
+    KJ_REQUIRE(got == data && !reset, int(kind), got.size(), reset);
+    KJ_REQUIRE(f.ended() == "null" && f.timer.now() - since < 10 * kj::SECONDS, int(kind));
   }
 }
 
 // What a target does not take: egress.timeoutMs after the script has gone, a second when the node ends the tunnel.
 void limits() {
   const auto data = pattern(200000);
-  for (const std::string how : {"cut", "close", "idle", "drain", "owner-lost"}) {
+  for (const std::string how : {"cut", "close", "both-ended", "idle", "drain", "owner-lost"}) {
+    const bool scriptGone = how == "cut" || how == "close" || how == "both-ended";
     Options options;
     bool held = true;
     options.durable = how == "owner-lost";
@@ -661,25 +669,26 @@ void limits() {
     auto client = f.connect("1.1.1.1:5432");
     auto remote = target.receiver->accept().wait(f.wait);
     // The target reads nothing at all. Whatever the sockets do not hold stays with the client.
-    const auto sent = records(data + data + data + data + data) + (how == "close" ? END : "");
+    const auto sent = records(data) + (how == "close" || how == "both-ended" ? END : "");
+    if (how == "both-ended") remote->shutdownWrite();
     auto writing = client.stream->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(sent.data()), sent.size()))
         .eagerlyEvaluate([](kj::Exception&&) {});
     f.pause(100);
     const auto since = f.timer.now();
     auto ending = kj::Promise<void>(kj::READY_NOW);
-    if (how == "cut" || how == "close") { writing = nullptr; client.stream = nullptr; }
+    if (scriptGone) { writing = nullptr; client.stream = nullptr; }
     if (how == "drain") ending = f.service.endConnections("drain").eagerlyEvaluate(nullptr);
     if (how == "owner-lost") held = false;
     const auto rule = f.ended();
     const auto took = (f.timer.now() - since) / kj::MILLISECONDS;
-    KJ_REQUIRE(rule == (how == "cut" || how == "close" ? "\"timeout\"" : "\"" + how + "\""), how.c_str(), rule.c_str());
-    if (how == "cut" || how == "close") KJ_REQUIRE(took >= 2300 && took < 4000, how.c_str(), took);
+    KJ_REQUIRE(rule == (scriptGone ? "\"timeout\"" : "\"" + how + "\""), how.c_str(), rule.c_str());
+    if (scriptGone) KJ_REQUIRE(took >= 2300 && took < 4000, how.c_str(), took);
     else KJ_REQUIRE(took >= 900 && took < 2300, how.c_str(), took);
     ending.wait(f.wait);
     auto got = f.soon(f.receive(*remote));
     KJ_REQUIRE(got.reset, "the rest is missing, and the target must know", how.c_str());
     if (how == "drain") KJ_REQUIRE(f.refusal("1.1.1.1:5432") == "502 EGRESS_FAILED: drain | coworkerd; error=connection_limit_reached");
-    if (how != "cut" && how != "close") {
+    if (!scriptGone) {
       writing = nullptr;
       KJ_REQUIRE(!parse(f.soon(f.receive(*client.stream)).bytes).ended, "the script sees a lost connection");
     }
