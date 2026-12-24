@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { checkLog } from './takeover-publish.mjs';
-import { eventually, json, request } from '../cluster.mjs';
+import { durableAnswer, eventually, json, notReady, request } from '../cluster.mjs';
 import { historyOf, readChains, termName } from './ownership-chain.mjs';
 import { active, deploy, place, stop } from './takeover-live.mjs';
 import lookup from './owner-lookup.case.mjs';
@@ -17,6 +17,15 @@ export function checkPublished(root, pending, held) {
   const digest = createHash('sha256').update(bytes).digest('hex');
   assert.ok(pending.traffic.events.some(e => e.method === 'PUT' && e.key === entry.key &&
     e.status === 200 && e.end < held.start && e.digest === digest), 'E1: no upload before end');
+}
+
+async function readAfterEnd(cluster, node, root, winner) {
+  const label = `E2 ${winner} via ${node} after term 1`;
+  await eventually(label, async () => {
+    const reply = await request(cluster.urls[node], root.route, { timeout: 20000 });
+    const body = durableAnswer(reply, label, ['DO_SHARD_WAITING', 'DO_RECOVERING']);
+    assert.deepEqual(body, { id: root.object, value: root.value }, `${label}: HTTP 200 ${reply.text}, expected ${root.value}`);
+  }, { timeout: 50000 });
 }
 
 // Both signed PUTs come from real daemons. Keep the first in the relay
@@ -46,7 +55,7 @@ async function run(cluster, barriers) {
     const held = await eventually('E1 pending continued', async () => {
       const { events } = JSON.parse(await command('trace'));
       const proposal = events.find(e => e.key === key && e.fault === 'defer');
-      assert.ok(proposal?.lost);
+      if (!proposal?.lost) notReady('deferred end has not lost its sender yet');
       return proposal;
     }, { timeout: 90000, interval: 500 });
     const pending = await snapshot();
@@ -59,12 +68,7 @@ async function run(cluster, barriers) {
     await cluster.compose(['start', partner]);
     await cluster.refreshUrl(partner);
     await active(cluster, partner, [partner]);
-    const read = async node => eventually('E2 read through ' + winner, async () => {
-      const reply = await request(cluster.urls[node], root.route, { timeout: 20000 });
-      assert.notEqual(reply.status, 503);
-      assert.deepEqual(json(reply, 200, winner), expected);
-    }, { timeout: 50000 });
-    await read(partner);
+    await readAfterEnd(cluster, partner, root, winner);
     if (winner === 'taken') await command('arm', key, 'deliver');
     const after = await snapshot();
     const chain = historyOf(readChains(after.entries), root);
@@ -78,7 +82,7 @@ async function run(cluster, barriers) {
     assert.deepEqual([puts[0].status, rival.status], winner === 'continued' ? [200, 412] : [412, 200]);
     await gate.restore();
     await active(cluster, owner, hosts);
-    await read(owner);
+    await readAfterEnd(cluster, owner, root, winner);
   }
 }
 

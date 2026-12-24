@@ -703,7 +703,8 @@ include(tests/cluster/faults/tests.cmake)
 add_test(NAME cluster-ownership-chain COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/ownership-chain.test.mjs")
 add_test(NAME cluster-project-selection COMMAND "${COWORKERD_TEST_NODE}" --test
-  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/run.test.mjs")
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/run.test.mjs"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/probes.test.mjs")
 add_test(NAME accepting-http-cpu-profile COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/main-thread-profile/accepting-perf.test.mjs")
 add_test(NAME node-compact-invocation-json COMMAND coworkerd-node-contract-test compact-invocation-json)

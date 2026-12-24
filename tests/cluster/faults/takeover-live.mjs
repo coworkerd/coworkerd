@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { eventually, json, request } from '../cluster.mjs';
+import { eventually, json, notReady, request } from '../cluster.mjs';
 import { withBarriers } from './barriers.mjs';
 import { fixtureProcesses } from './register.mjs';
 import { oxKeys } from './ox.mjs';
@@ -60,10 +60,15 @@ export async function stop(barriers, node, operation, position, detail) {
 export async function active(cluster, node, expected) {
   return eventually('active members on ' + node, async () => {
     const { membership } = await cluster.state(node);
+    if (membership.selfExpired || membership.leaseStatus !== 'active') notReady(`${node} lease ${membership.leaseStatus}`);
     assert.equal(membership.selfExpired, false);
     assert.equal(membership.leaseStatus, 'active');
     const members = membership.members.filter(m => m.state === 'active' && m.durableProcesses > 0);
-    assert.deepEqual(members.map(m => m.nodeId).sort(), [...expected].sort());
+    const seen = members.map(m => m.nodeId).sort();
+    if (seen.length !== expected.length || !expected.every(id => seen.includes(id))) {
+      notReady(`${node} sees ${seen}, waiting for ${expected}`);
+    }
+    assert.deepEqual(seen, [...expected].sort());
     const self = members.find(m => m.nodeId === node);
     assert.equal(self.epoch, membership.epoch);
     return { nodeId: node, epoch: self.epoch };
