@@ -1,10 +1,12 @@
 #include "egress.h"
+#include "egress-address-table.h"
 #include "egress-lease.h"
 #include "rpc-error.h"
 
 #include <kj/debug.h>
 #include <kj/timer.h>
 
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -567,6 +569,110 @@ void sourceOwnership() {
   KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
 }
 
+// ---- Where fetch() reaches (egress-address-table.h) -----------------------------------------------------------
+struct Destinations {
+  explicit Destinations(bool grant, egress::Lookup lookup)
+      : io(kj::setupAsyncIo()), service(configuration(), "fixture", network, io.provider->getTimer(), headers,
+            egress::table::clusterEndpoints, process, [grant](const EgressInvocation&) {
+              EgressRoute route;
+              route.charge = [](const EgressInvocation&) { return EgressDebit::charged; };
+              route.privateNetwork = grant;
+              return route;
+            }, {}, {}, {}, std::move(lookup)),
+        updates(service.run().eagerlyEvaluate(nullptr)) {}
+  static EgressConfig configuration() {
+    EgressConfig config;
+    config.systemTrustStore = false;
+    config.dnsCacheMs = 0;
+    config.clusterAddresses = egress::table::configuredClusterAddresses();
+    return config;
+  }
+  // The refusal's name, "" when the request got as far as the dialling, which connects to nothing here.
+  std::string fetch(const std::string& authority) {
+    network.dialled.clear();
+    kj::NullStream body;
+    Capture response;
+    service.request(kj::HttpMethod::GET, kj::str("http://", authority.c_str(), "/"), sourceHeaders(headers, false),
+        body, response).wait(io.waitScope);
+    if (response.error == "EGRESS_FAILED: connect") {
+      KJ_REQUIRE(!network.dialled.empty() && response.status == 502, authority.c_str());
+      return "";
+    }
+    KJ_REQUIRE(network.dialled.empty(), "a refused destination was dialled", authority.c_str(), response.error.c_str());
+    KJ_REQUIRE(response.error.starts_with("EGRESS_DENIED: ") && response.status == 403,
+        authority.c_str(), response.error.c_str());
+    return response.error.substr(strlen("EGRESS_DENIED: "));
+  }
+  kj::AsyncIoContext io;
+  kj::HttpHeaderTable headers;
+  egress::table::DialRecorder network;
+  EgressService service;
+  kj::Promise<void> updates;
+};
+
+void addresses(bool grant) {
+  egress::table::Names names;
+  Destinations destinations(grant, names.lookup());
+  for (const auto& row : egress::table::rows()) {
+    const auto& expected = grant ? row.withGrant : row.withoutGrant;
+    names.addresses["tenant.test"] = {row.address};
+    for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test"), std::string("Tenant.Test.")}) {
+      names.asked.erase("tenant.test");
+      const auto refused = destinations.fetch(host);
+      KJ_REQUIRE(refused == expected, host.c_str(), row.address.c_str(), grant, refused.c_str(), expected.c_str());
+      KJ_REQUIRE(names.asked["tenant.test"] == (host[0] == 't' || host[0] == 'T' ? 1u : 0u), "one lookup for a name", host.c_str());
+      if (expected.empty()) {
+        const auto text = egress::parseIp(row.address).value().text() + " 80";
+        KJ_REQUIRE(destinations.network.dialled == std::vector<std::string>{text}, "the checked address is dialled", host.c_str());
+      }
+    }
+    // A name with a permitted and a refused address is refused, in either order.
+    if (expected.empty()) continue;
+    for (const auto& both : {std::vector<std::string>{"1.1.1.1", row.address}, std::vector<std::string>{row.address, "1.1.1.1"}}) {
+      names.addresses["tenant.test"] = both;
+      const auto refused = destinations.fetch("tenant.test");
+      KJ_REQUIRE(refused == expected, row.address.c_str(), refused.c_str(), expected.c_str());
+    }
+  }
+  // A cluster address is refused on every port, not only on its own.
+  for (const std::string port : {"80", "443", "5432", "8934", "8940", "9000"})
+    for (const auto& endpoint : {egress::table::CLUSTER_NODE, egress::table::CLUSTER_STORE, egress::table::CLUSTER_CONTROL_PLANE,
+             egress::table::CLUSTER_CONTROL_NAME, egress::table::CLUSTER_CONTROL_NAMED})
+      KJ_REQUIRE(destinations.fetch(std::string(endpoint) + ":" + port) == "cluster", endpoint, port.c_str());
+  const auto own = destinations.fetch("[::1]");
+  KJ_REQUIRE(own == "cluster" || own == "loopback", own.c_str());  // a host without IPv6 has no such interface
+}
+
+// Every address of a permitted name is a candidate, in the resolver's order; a name's next lookup is judged anew.
+void changedName() {
+  egress::table::Names names;
+  Destinations destinations(true, names.lookup());
+  names.addresses["tenant.test"] = {"1.1.1.1", "2600::1", "10.0.0.5"};
+  KJ_REQUIRE(destinations.fetch("tenant.test:8443") == "");
+  KJ_REQUIRE((destinations.network.dialled == std::vector<std::string>{"1.1.1.1 8443", "2600::1 8443", "10.0.0.5 8443"}));
+  names.addresses["tenant.test"] = {"169.254.169.254"};
+  KJ_REQUIRE(destinations.fetch("tenant.test:8443") == "metadata");
+}
+
+// What the system's resolver takes for an address, though it is not written as one, is judged like any other.
+void shortForms() {
+  Destinations destinations(true, {});
+  for (const char* host : {"127.1", "127.0.1", "2130706434", "0x7f.0.0.2", "0x7f000002", "127.0.0.2."}) {
+    const auto refused = destinations.fetch(host);
+    KJ_REQUIRE(refused == "loopback" || refused == "cluster", host, refused.c_str());
+  }
+  // A leading zero is octal for some resolvers and decimal for others: what was judged is what is dialled.
+  if (destinations.fetch("0177.0.0.2").empty())
+    KJ_REQUIRE(destinations.network.dialled == std::vector<std::string>{"177.0.0.2 80"});
+  KJ_REQUIRE(destinations.fetch("0") == "unspecified");
+  KJ_REQUIRE(destinations.fetch("0xa9fea9fe") == "metadata");
+  for (const char* host : {"", ":80", "[]", "[::1", "::1", "[127.0.0.1]", "[::1]80", "user@1.1.1.1", "1.1.1.1:0",
+           "1.1.1.1:65536", "1.1.1.1:+80", "a..b", ".", "-a", "1.1.1.1:80:80"})
+    KJ_REQUIRE(destinations.fetch(host) == "url", host);
+  const auto zone = destinations.fetch("[fe80::7%25lo0]");
+  KJ_REQUIRE(zone == "url" || zone == "link-local", zone.c_str());  // some systems parse the zone, which is not kept
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -575,6 +681,9 @@ int main(int argc, char** argv) {
   if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
   else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
   else if (mode == "source-ownership") sourceOwnership();
+  else if (mode == "addresses" || mode == "addresses-without-grant") addresses(mode == "addresses");
+  else if (mode == "changed-name") changedName();
+  else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();
   else if (mode == "held-socket") heldSocket();
