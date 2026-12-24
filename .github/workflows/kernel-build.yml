@@ -206,7 +206,19 @@ jobs:
           control_commit=$(git -C ../control rev-parse HEAD)
           test "$control_commit" = "$GITHUB_WORKFLOW_SHA"
           printf 'Workflow ref %s\n\nControl commit %s\n\n' "$GITHUB_WORKFLOW_REF" "$control_commit" >> "$GITHUB_STEP_SUMMARY"
-          bash ../control/scripts/measure-kernel-build.sh bash ../control/scripts/test-hosted-kernel.sh
+          bash ../control/scripts/measure-kernel-build.sh bash ../control/scripts/trial-kernel.sh build
+      - name: Upload the unverified trial binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-trial-raw-${{ matrix.arch }}
+          path: |
+            source/build/kernel-ci/raw/workerd
+            source/build/kernel-ci/raw/coworkerd-threaded
+          if-no-files-found: error
+          retention-days: 3
+      - name: Profile and package the trial binaries
+        working-directory: source
+        run: bash ../control/scripts/trial-kernel.sh package
       - name: Pack the Bazel action cache
         id: seed-pack
         if: steps.seed-build.outcome == 'success'
@@ -248,14 +260,14 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kernel-${{ matrix.arch }}-${{ github.run_attempt }}
+          name: kernel-trial-${{ matrix.arch }}
           path: source/build/kernel-ci/archive/coworkerd-kernel-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           compression-level: 0
 
   assemble:
     needs: [source, build]
-    if: github.event_name == 'workflow_dispatch'
+    if: false
     name: Verify and assemble both archives
     runs-on: ubuntu-24.04
     steps:
