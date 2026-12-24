@@ -1,6 +1,7 @@
 #pragma once
 
 #include "writer-admission.h"
+#include <kj/io.h>
 
 #include <cerrno>
 #include <sys/socket.h>

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { applyMigrations, compareMigrations, createMigration, migrationBody, migrationFiles,
-  migrationSettings, unsupported, durableObjectsOf } from "../adapter.mjs";
+  migrationSettings, classify, durableObjectsOf } from "../adapter.mjs";
 
 async function fixture(fn) {
   const directory = await mkdtemp(join(tmpdir(), "cowctl-migrations-"));
@@ -61,13 +61,13 @@ test("configuration priority and adapter migration metadata", () => fixture(asyn
   assert.deepEqual(await migrationSettings({ database: "books", configPath: path }), { directory: join(directory, "schema"), table: "ledger" });
   assert.deepEqual(await migrationSettings({ database: "books", configPath: path, cwd: directory, dir: "override", table: "custom" }), { directory: join(directory, "override"), table: "custom" });
   config.d1_databases[0].migrations_pattern = "schema/*.sql";
-  assert.deepEqual(unsupported(config), []);
+  assert.deepEqual(classify(config).rejected, []);
   const durable = durableObjectsOf(config, ["sample"]);
   assert.deepEqual(durable.durableObjects, [{ binding: "DB", className: "__coworkerdSqlDatabase", database: "books" }]);
   await writeFile(path, JSON.stringify(config));
   await assert.rejects(migrationSettings({ database: "books", configPath: path }), /migrations_pattern/);
   config.d1_databases[0].unknown = true;
-  assert(unsupported(config).includes("d1_databases[0].unknown"));
+  assert(classify(config).rejected.includes("d1_databases[0].unknown"));
 }));
 
 test("existing CLI entry points retain version, help and usage failures", () => {
