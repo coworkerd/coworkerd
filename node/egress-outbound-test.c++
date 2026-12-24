@@ -1071,6 +1071,40 @@ void unresolvedName() {
   }
 }
 
+// Refreshes that are asked for at the same time are one, so no older answer takes the place of a newer one.
+void oneRefresh() {
+  using Answer = std::vector<egress::Address>;
+  std::vector<kj::Own<kj::PromiseFulfiller<Answer>>> asked;
+  Refreshed f([&](std::string) {
+    auto pair = kj::newPromiseAndFulfiller<Answer>();
+    asked.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }, {"moving.cluster.test"});
+  const auto answer = [&](size_t at, const char* address) { asked.at(at)->fulfill(Answer{egress::parseIp(address).value()}); };
+  const auto refresh = [&] { return f.destinations.refreshCluster().eagerlyEvaluate(nullptr); };
+  auto& wait = f.io.waitScope;
+  auto first = refresh();
+  answer(0, "5.6.9.1");
+  first.wait(wait);
+  f.destinations.markReady();
+  auto timed = refresh();
+  f.endpoints.push_back("5.6.9.9:8934");
+  auto raw = f.open("5.6.9.3", egress::EgressDestinations::View::CURRENT).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(f.open("5.6.9.1").wait(wait) == "cluster");
+  auto again = refresh();
+  wait.poll();
+  KJ_REQUIRE(asked.size() == 2, "a refresh beside a running one", asked.size());
+  answer(1, "5.6.9.2");
+  timed.wait(wait);
+  again.wait(wait);
+  // That one began before the member joined: the raw connection waits for the next.
+  wait.poll();
+  KJ_REQUIRE(asked.size() == 3 && !raw.poll(wait));
+  answer(2, "5.6.9.3");
+  KJ_REQUIRE(raw.wait(wait) == "cluster" && f.open("5.6.9.3").wait(wait) == "cluster" && f.open("5.6.9.9").wait(wait) == "cluster");
+  KJ_REQUIRE(f.open("5.6.9.2").wait(wait) == "connect" && asked.size() == 3);
+}
+
 // The nodes' own ports on private addresses.
 void nodePorts() {
   for (const auto& listening : egress::table::nodePorts()) {
@@ -1139,6 +1173,7 @@ int main(int argc, char** argv) {
   else if (mode == "node-ports") nodePorts();
   else if (mode == "cluster-entries") clusterEntries();
   else if (mode == "unresolved-name") unresolvedName();
+  else if (mode == "one-refresh") oneRefresh();
   else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();

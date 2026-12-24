@@ -131,7 +131,7 @@ public:
   kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline,
       View view = View::BACKGROUND);
 
-  // Refreshes the cluster's addresses, resolving their names.
+  // Refreshes the cluster's addresses, resolving their names, or waits for the refresh that is running.
   kj::Promise<void> refreshCluster();
   // Called when a name of the cluster stops resolving, with the problem and the ports that raw connections do not get
   // meanwhile ("" for none, "all" with the `source` of the name), and when it resolves again, with the name alone.
@@ -154,6 +154,8 @@ private:
   kj::Promise<std::vector<Address>> resolve(const std::string& host);
   std::string endpointsSignature();
   void refreshIfChanged();
+  bool startRefresh();
+  kj::Promise<void> refreshOnce();
   kj::Promise<bool> refreshed(kj::TimePoint deadline);
   // Puts a refusal into `result`, or leaves its reason empty.
   kj::Promise<void> judge(Opened& result, const Authority& destination, uint16_t port, const std::vector<Address>& addresses,

@@ -393,16 +393,28 @@ std::string EgressDestinations::endpointsSignature() {
 // starts a refresh and is judged against the set as it is until that refresh ends: no connection waits for one (but the
 // first, which every connection waits for: open()).
 void EgressDestinations::refreshIfChanged() {
-  if (endpointsSignature() == refreshedSignature) return;
+  if (endpointsSignature() != refreshedSignature && startRefresh()) ++backgroundRefreshes;
+}
+
+// Every refresh starts here, and none beside another: one that began earlier and ends later would put an older set back.
+// False when one is running, which the caller joins.
+bool EgressDestinations::startRefresh() {
   // A settled refresh is released here, never from its own continuation (KJ's fork must outlive that).
   if (refreshSettled) { refreshing = kj::none; refreshSettled = false; }
-  if (refreshing != kj::none) return;
-  ++backgroundRefreshes;
-  refreshing = refreshCluster().then([this]() { refreshSettled = true; }, [this](kj::Exception&& error) {
+  if (refreshing != kj::none) return false;
+  refreshing = refreshOnce().then([this]() { refreshSettled = true; }, [this](kj::Exception&& error) {
     refreshSettled = true;
     ++failedRefreshes;
     clusterLastError = error.getDescription().cStr();
   }).fork();
+  return true;
+}
+
+kj::Promise<void> EgressDestinations::refreshCluster() {
+  startRefresh();
+  const auto failures = failedRefreshes;
+  co_await KJ_ASSERT_NONNULL(refreshing).addBranch();
+  KJ_REQUIRE(failedRefreshes == failures, "the cluster's addresses could not be refreshed", clusterLastError.c_str());
 }
 
 // Waits for the refresh that the present endpoints call for, or for the one that is running. False when that takes too
@@ -419,7 +431,7 @@ kj::Promise<bool> EgressDestinations::refreshed(kj::TimePoint deadline) {
   co_return !late && failedRefreshes == failures;
 }
 
-kj::Promise<void> EgressDestinations::refreshCluster() {
+kj::Promise<void> EgressDestinations::refreshOnce() {
   const auto signature = endpointsSignature();
   Cluster next = staticCluster;
   // This node's own interfaces: whatever it listens on is reachable there.

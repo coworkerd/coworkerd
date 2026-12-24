@@ -448,7 +448,7 @@ target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local
 foreach(case response unavailable thrown off stalled reservation background-reservation private-grant without-private-grant
     timeout untagged-timeout tagged-overloaded depth head no-content not-modified
     head-wire no-content-wire not-modified-wire source-ownership expired-event actor-budget held-socket deadlines
-    addresses addresses-without-grant node-ports cluster-entries unresolved-name changed-name short-forms)
+    addresses addresses-without-grant node-ports cluster-entries unresolved-name one-refresh changed-name short-forms)
   add_test(NAME node-outbound-egress-${case} COMMAND coworkerd-egress-outbound-test ${case})
   set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
 endforeach()
