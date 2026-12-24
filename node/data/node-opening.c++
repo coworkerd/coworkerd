@@ -262,6 +262,9 @@ struct OpenedShard {
   std::set<std::string> locatorReports;  // in progress or reported in this term
   bool draining = false;
   std::optional<uint64_t> returningFrom;
+  // The previous holder of a partnered term is a source of local hints
+  // only. It cannot certify publication of a sole term.
+  std::optional<Member> partneredPredecessor;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
@@ -1141,6 +1144,7 @@ kj::Promise<Takeover> NodePartners::change() {
     held->failures = {};
     held->owners.clear();
     held->returningFrom.reset();
+    held->partneredPredecessor.reset();
     held->winner = std::move(next);
     held->term = term;
     held->locatorReports.clear();
@@ -1157,7 +1161,8 @@ kj::Promise<Takeover> NodePartners::change() {
   co_return result;
 }
 
-void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom) {
+void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom,
+    std::optional<Member> partneredPredecessor) {
   auto& held = node->openings[{shard.namespaceId, shard.number}];
   if (held) {
     KJ_REQUIRE(!held->draining && held->winner == proposal, "stale or competing OPEN");
@@ -1167,6 +1172,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
   held->proof = node->revocations->hold(shard, held->term);
   held->restore = restore;
   held->returningFrom = returningFrom;
+  held->partneredPredecessor = std::move(partneredPredecessor);
   node->port.refreshDataPeers();
 }
 
@@ -1554,6 +1560,13 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(prior.owner.nodeId == local.nodeId && prior.owner.nodeEpoch < local.nodeEpoch &&
         prior.number + 1 == held->winner.number);
     co_await privateImage.restore({node->peers.bucket(), prior.owner, prior.number});
+    handoff = Handoff::PROCESS_RESTART;
+  } else if (held->partneredPredecessor && request.process && !db.number && !restore &&
+      !recoverEarlier && !held->cuts.answeredCut(db) && !held->cuts.pendingCut(db, term)) {
+    // Only a fresh process root may consult the predecessor's receipts.
+    // The normal listing, cut and selected endpoint checks still apply.
+    co_await privateImage.restore({node->peers.bucket(), *held->partneredPredecessor,
+        held->winner.number - 1});
     handoff = Handoff::PROCESS_RESTART;
   }
   std::optional<LocalPosition> reused;

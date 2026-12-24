@@ -604,13 +604,18 @@ private:
     }
   }
 
-  kj::Promise<void> activateCandidate(bool starting, uint32_t attempt) {
+  kj::Promise<void> activateCandidate(bool starting, uint32_t attempt,
+      std::optional<StoppedEpoch> predecessor = {}) {
     const auto& record = *gatedCandidate;
     KJ_REQUIRE(record.epoch && !state.stopping, "membership epoch unavailable");
     KJ_REQUIRE(!starting || timer.now() < startupDeadline, "membership startup timeout");
     auto activation = admission->activate(store, record, timer, config.createSettleMs);
     auto active = co_await (starting ? timer.timeoutAt(startupDeadline, kj::mv(activation)) : kj::mv(activation));
     KJ_REQUIRE(active && !state.stopping && admission->current(record), "node epoch admission lost");
+    // The epoch callbacks can start routing immediately. Publish the
+    // hint with this registration and clear it on any later admission.
+    state.stoppedPredecessor = std::move(predecessor);
+    if (state.stoppedPredecessor) state.restartAdmission = "superseded";
     adopt(record.epoch, attempt);
     gatedCandidate.reset();
   }
@@ -680,11 +685,12 @@ private:
         conflict(false, "epoch " + std::to_string(self.latest()) + " of this id was registered by another process");
       }
       auto use = identityUse(self, listing.dateUnixMs, config.ttlSeconds);
-      bool supersede = false;
+      std::optional<StoppedEpoch> supersede;
       if (starting && !epoch && admission && admission->predecessor) {
         auto old = std::exchange(admission->predecessor, {});
         state.restartAdmission = "fallback";
-        if (!replayed) supersede = co_await matchesPredecessor(self, listing.dateUnixMs, *old);
+        if (!replayed && co_await matchesPredecessor(self, listing.dateUnixMs, *old))
+          supersede = std::move(old);
       }
       if (use.inUse && !supersede) {
         co_await waitForIdentity(use, starting);
@@ -697,8 +703,7 @@ private:
       record.epoch = next;
       if (admission) {
         if (!gatedCandidate || gatedCandidate->epoch != next) gatedCandidate = std::move(record);
-        co_await activateCandidate(starting, attempt);
-        if (supersede) state.restartAdmission = "superseded";
+        co_await activateCandidate(starting, attempt, std::move(supersede));
         co_return;
       }
       auto result = co_await bounded(store.create(key, memberRecordJson(record)));

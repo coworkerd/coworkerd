@@ -957,6 +957,12 @@ private:
       KJ_REQUIRE(!(co_await directory->retired(self.nodeId)), "retired returning owner");
       KJ_REQUIRE(directory->boundNodeId() == self.nodeId && directory->recorded(*originalOwner) &&
           directory->recorded(current) && live() && grant->live(), "unverified partnered return");
+      const auto& stopped = view.stoppedPredecessor;
+      if (stopped && stopped->epoch + 1 == current.epoch && stopped->epoch == originalOwner->epoch &&
+          stopped->node == originalOwner->nodeId && stopped->instance == originalOwner->instance &&
+          proposal.number > 1 && !grant->restoring()) {
+        claim.partneredPredecessor = data::Member{stopped->node, stopped->epoch};
+      }
     }
     claim.selection = std::move(ordered);
     claim.sending = [this, key, original, originalOwner, proof = claim.candidate](

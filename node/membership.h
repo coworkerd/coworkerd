@@ -208,6 +208,8 @@ struct MembershipView: MemberTable {
   uint64_t registrations = 0;
   uint64_t startupCollisionWaitMs = 0;
   std::string restartAdmission = "ordinary";
+  // Only the immediately following registration may consult these cache hints.
+  std::optional<StoppedEpoch> stoppedPredecessor = {};
   std::string lastError;
   // This Server announced its exit; its member value says so once
   // `drainAnnounce` is "announced". No new epoch is registered while draining.

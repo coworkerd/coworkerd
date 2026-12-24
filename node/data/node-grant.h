@@ -35,6 +35,8 @@ struct NodeClaim {
   // The term module repeats that read immediately before a fresh PUT.
   std::optional<std::vector<Member>> selection = {};
   NamespaceRevocations::Proof candidate = {};
+  // Cache selection only, never the sole-holder upload proof passed to takeOver().
+  std::optional<Member> partneredPredecessor = {};
   void begin(const TermRecord& proposal) {
     KJ_REQUIRE(bool(revocations), "missing candidate registry");
     if (!candidate) candidate = revocations->begin(proposal.shard, proposal.number);
@@ -211,8 +213,9 @@ private:
         std::move(markDue), uploadedSoleTerm, policy);
     if (result.status == Takeover::OPEN) {
       auto current = [&] { return !store.fenced(proposal); };
-      if (!co_await adopt(proposal.number, claim.candidate, current,
-          [&] { rememberOpen(proposal, uploadedSoleTerm); })) result.status = Takeover::SUPERSEDED;
+      auto install = [&] { rememberOpen(proposal, uploadedSoleTerm, claim.partneredPredecessor); };
+      if (!co_await adopt(proposal.number, claim.candidate, current, install))
+        result.status = Takeover::SUPERSEDED;
     }
     if (node->waits) {
       if (result.lastOpen) node->waits->observeTakeover(store.lastOpen(result.lastOpen), result);
@@ -285,7 +288,8 @@ private:
       std::function<void()> displaced = {}) const;
   bool canAcquire(const TermRecord&) const;
   bool stopped(const TermRecord&, Purpose = Purpose::SERVE) const;
-  void rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom);
+  void rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom,
+      std::optional<Member> partneredPredecessor);
   kj::Promise<OpenedDatabase> joinOpening(NodeOpen request);
   kj::Promise<OpenedDatabase> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);
 

@@ -782,7 +782,8 @@ void testProtectedRestart() {
     auto blocked = s.membership(boot);
     auto starting = blocked->start().eagerlyEvaluate(nullptr);
     pumpUntil(s.io, [&] { return blocked->view().identityWaits > 0; }, 2000, "ordinary identity check");
-    KJ_REQUIRE(blocked->view().restartAdmission == "fallback" && s.creates.size() == 1);
+    KJ_REQUIRE(blocked->view().restartAdmission == "fallback" && !blocked->view().stoppedPredecessor &&
+        s.creates.size() == 1);
   }
   s.close();
   s.store.put(heartbeat, original);
@@ -794,10 +795,20 @@ void testProtectedRestart() {
   s.store.onDelete = [&](const std::string& key) {
     if (key == heartbeat) { KJ_REQUIRE(s.store.objects.contains(memberHeartbeatKey("west", 2))); }
   };
+  bool notified = false;
+  live->onEpochChange([&] {
+    auto& view = live->view();
+    notified = view.epoch == "2" && view.restartAdmission == "superseded" &&
+        view.stoppedPredecessor && view.stoppedPredecessor->epoch == 1;
+  });
   live->start().wait(wait);
+  KJ_REQUIRE(notified, "protected predecessor missing at epoch notification");
   KJ_REQUIRE(live->view().epoch == "2" && live->view().identityWaits == 0 &&
       live->view().restartAdmission == "superseded" && s.creates.size() == 2 &&
       !s.store.objects.contains(heartbeat) && !s.store.objects.contains(marker), "failed protected return");
+  auto& predecessor = live->view().stoppedPredecessor;
+  KJ_REQUIRE(predecessor.has_value() && predecessor->node == "west" && predecessor->epoch == 1 &&
+      predecessor->instance == parseMemberRecord(original)->instance);
   live->stop().wait(wait);
   KJ_REQUIRE(!s.store.objects.contains(memberHeartbeatKey("west", 2)));
 }
