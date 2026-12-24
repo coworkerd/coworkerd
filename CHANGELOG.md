@@ -23,10 +23,9 @@ time. See the [0.7.4 release notes](docs/releases/0.7.4.md).
   [#991](https://github.com/coworkerd/coworkerd/issues/991), [#1106](https://github.com/coworkerd/coworkerd/pull/1106)
 - `fetch()` to a private address on port 8930 or 8934 is refused, also with the private network grant. These are the ports
   of the nodes. [#1111](https://github.com/coworkerd/coworkerd/pull/1111)
-- More forms of private addresses inside IPv6 addresses are recognised. Behind a NAT64 translator with a prefix inside
-  `64:ff9b:1::/48`, some public addresses are refused, also for `fetch()`, unless it is a /96 prefix whose fifth and sixth
-  groups are zero. [#1111](https://github.com/coworkerd/coworkerd/pull/1111),
-  [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
+- Behind a NAT64 translator with a /64 prefix inside `64:ff9b:1::/48`, or a /96 prefix there whose fifth or sixth group is
+  not zero, public addresses are refused that 0.7.3 let pass, with some prefixes all of them, also for `fetch()`.
+  [#1111](https://github.com/coworkerd/coworkerd/pull/1111), [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
 - A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP together, and all tenants together 32. More
   lookups wait. [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
 - A node does not start with a wrong entry in `egress.clusterAddresses` or in the new variable

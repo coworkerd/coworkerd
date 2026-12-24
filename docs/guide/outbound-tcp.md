@@ -91,7 +91,8 @@ the existing exclusions, including the control plane address.
 - Each node's additional public addresses and the private addresses of
   nodes that use nondefault ports.
 - DNS names and aliases for cluster services whose addresses can change.
-- The full prefix of each NAT64 translator in your network.
+- The full prefix of each NAT64 translator in your network. Tenants then
+  reach nothing through that translator, public addresses included.
 - Further private addresses of the object store.
 - The address of a new control plane, before you add it.
 

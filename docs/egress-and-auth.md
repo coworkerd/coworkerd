@@ -32,6 +32,8 @@ and raw TCP. Raw TCP also refuses configured ingress ports on private
 addresses. It refuses 8934 and configured peer ports on all addresses.
 Follow the [cluster address checklist](guide/outbound-tcp.md#cluster-addresses)
 on every node, including additional addresses, DNS aliases and NAT64 prefixes.
+Once the prefix of a translator is listed, tenants reach nothing through it,
+public addresses included.
 
 **Private networks for `fetch()`** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)
 require the administrator-set tenant record `egress.privateNetwork: true`. A grant also permits public
