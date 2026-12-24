@@ -131,7 +131,13 @@ a clean TLS shutdown.
 close the socket without waiting for an answer, the node has at most
 `egress.timeoutMs` (30 seconds by default) to deliver the remaining bytes.
 The clock starts at close. Progress does not restart it. A slow server may
-receive only part of the message and then see a connection reset.
+receive only part of the message before the node resets the connection.
+
+**Check the message length or end marker.** A server that reads the last
+available bytes and the reset together may report a normal end of stream
+even when the message is incomplete. If you design your own protocol,
+have the receiver check the expected length or an explicit end marker
+before accepting a message.
 
 Enter the test role's password at the hidden prompt. The deployment names the
 secret without including its value in the project.

@@ -75,8 +75,15 @@ the name resolves again.
 **Closing without a reply.** Once the sender closes the socket, the node has at
 most `egress.timeoutMs` (30 s by default) to deliver any remaining bytes. Further
 progress does not extend the deadline. A slow receiver may get only a prefix
-followed by a reset. When the protocol provides a final response, read it
-before closing to confirm that the server received the request.
+followed by a reset. The receiving application can still report a normal end
+of stream. Check the message length or end marker at the receiver. When the
+protocol provides a final response, read it before closing.
+
+On a cut, the [TCP contract](https://github.com/coworkerd/coworkerd/issues/950#issuecomment-8037388188)
+specifies a 50 ms pause after the target acknowledges the data and before the
+node sends the reset. The pause counts against the existing deadline and
+helps the receiver distinguish a reset from a normal end. It provides no
+delivery guarantee. A normal close has no such pause.
 
 ### Limits and metering for HTTP and WebSocket
 
