@@ -62,6 +62,79 @@ test('ownership-end-race waits for the previous term to finish', async t => {
   assert.equal(probe.calls(), 5);
 });
 
+const connectError = code => new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+
+test('only a just-started partner waits for a refused connection, once per start', async t => {
+  const log = t.mock.method(console, 'log', () => {});
+  let attempts = 0;
+  const probe = race(t, () => refusal('DO_SHARD_WAITING'), state => {
+    if (++attempts === 1) throw connectError('ECONNREFUSED');
+    return Response.json(state);
+  });
+  await probe.run();
+  assert.equal(attempts, 3);
+  assert.equal(log.mock.callCount(), 2);
+  assert.match(log.mock.calls[0].arguments[0], /listener waits for ECONNREFUSED: 1$/);
+  assert.match(log.mock.calls[1].arguments[0], /listener waits for ECONNREFUSED: 0$/);
+});
+
+for (const [name, answer, error] of [
+  ['redirect', () => new Response(null, { status: 302, headers: { location: '/somewhere' } }), /HTTP 302/],
+  ['503', () => refusal('DO_RECOVERING'), /HTTP 503.*DO_RECOVERING/s],
+  ['malformed 200', () => new Response('broken'), /HTTP 200.*broken/s],
+  ['wrong epoch', state => Response.json({ membership: { ...state.membership, epoch: 'wrong' } }), /wrong/],
+  ['reset', () => { throw connectError('ECONNRESET'); }, error => error.cause.cause.code === 'ECONNRESET'],
+]) {
+  test('the first partner state stops on ' + name, async t => {
+    let attempts = 0;
+    const probe = race(t, assert.fail, state => ++attempts === 1 ? answer(state) : Response.json(state));
+    await assert.rejects(probe.run(), error);
+    assert.equal(attempts, 1);
+    assert.equal(probe.calls(), 0);
+  });
+}
+
+test('a pending membership reply ends the listener wait for good', async t => {
+  let attempts = 0;
+  const probe = race(t, assert.fail, state => {
+    ++attempts;
+    state.membership.leaseStatus = 'pending';
+    return Response.json(state);
+  }, () => { throw connectError('ECONNREFUSED'); });
+  await assert.rejects(probe.run(), error => error.cause.cause.code === 'ECONNREFUSED');
+  assert.equal(attempts, 1);
+  assert.equal(probe.calls(), 0);
+});
+
+for (const phase of ['retry delay', 'in-flight request']) {
+  test('the 30 s partner deadline reports elapsed time during the ' + phase, async t => {
+    const deadline = new AbortController();
+    const timeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, 'timeout', ms => ms === 30000 ? deadline.signal : timeout(ms));
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => elapsed);
+    let attempts = 0;
+    const probe = race(t, assert.fail, async (_, signal) => {
+      ++attempts;
+      setImmediate().then(() => {
+        elapsed = 30007;
+        deadline.abort(new DOMException('Timed out', 'TimeoutError'));
+      });
+      if (phase === 'retry delay') throw connectError('ECONNREFUSED');
+      await setImmediate();
+      signal.throwIfAborted();
+    });
+    const waits = phase === 'retry delay' ? 1 : 0;
+    await assert.rejects(probe.run(), error => {
+      assert.match(error.message, new RegExp(`state timed out after 30007 ms .*waits: ${waits}`));
+      if (phase === 'in-flight request') assert.equal(error.cause.cause, deadline.signal.reason);
+      return true;
+    });
+    assert.equal(attempts, 1);
+    assert.equal(probe.calls(), 0);
+  });
+}
+
 function fixture(nodes = [owner]) {
   return {
     nodes, urls,
@@ -76,8 +149,8 @@ function fixture(nodes = [owner]) {
 }
 
 // Exercise both end orders with the real case, including its upload, chain
-// and competing PUT checks. Only the first read through the partner varies.
-function race(t, first) {
+// and competing PUT checks. Vary the state probe or the first durable read.
+function race(t, first, listener = state => Response.json(state), later = state => state) {
   const cluster = fixture([owner, 'node-2']);
   const log = readFileSync(new URL('../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url));
   const digest = createHash('sha256').update(log).digest('hex');
@@ -89,11 +162,12 @@ function race(t, first) {
     root = place({ name: 'race-' + winner, namespaceId, shards: 1 }, winner, cluster.nodes);
     return root;
   };
-  cluster.state = async () => ({ membership: {
+  const state = () => ({ membership: {
     selfExpired: false, leaseStatus: 'active', epoch: '1',
     members: (stopped ? root.order.slice(1) : cluster.nodes).map(nodeId =>
       ({ nodeId, epoch: '1', state: 'active', durableProcesses: 1 })),
   } });
+  cluster.state = async () => stopped ? later(state()) : state();
   cluster.refreshUrl = async () => {};
   cluster.compose = async args => {
     const [old, next] = root.order;
@@ -119,7 +193,13 @@ function race(t, first) {
     step() {}, clientResult() {}, reach() {},
     hold: () => ({ stop() { stopped = true; }, release() {}, restore() { stopped = false; } }),
   };
-  t.mock.method(globalThis, 'fetch', async (url, { method, body }) => {
+  t.mock.method(globalThis, 'fetch', async (url, { method, body, redirect, signal }) => {
+    if (url.endsWith('/__coworkerd/state')) {
+      assert.equal(stopped, true);
+      assert.equal(url, urls[root.order[1]] + '/__coworkerd/state');
+      assert.equal(redirect, 'manual');
+      return listener(state(), signal);
+    }
     if (method === 'POST') value = JSON.parse(body);
     else if (++calls === 1) return first(root.object);
     return Response.json({ id: root.object, value });

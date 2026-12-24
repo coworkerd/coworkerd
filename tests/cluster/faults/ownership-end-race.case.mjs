@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { checkLog } from './takeover-publish.mjs';
 import { durableAnswer, eventually, json, notReady, request } from '../cluster.mjs';
 import { historyOf, readChains, termName } from './ownership-chain.mjs';
@@ -17,6 +18,38 @@ export function checkPublished(root, pending, held) {
   const digest = createHash('sha256').update(bytes).digest('hex');
   assert.ok(pending.traffic.events.some(e => e.method === 'PUT' && e.key === entry.key &&
     e.status === 200 && e.end < held.start && e.digest === digest), 'E1: no upload before end');
+}
+
+// Only the first state request after Compose starts the partner can race
+// its listener. Give active() that very answer, even if membership still lags.
+async function firstPartnerState(cluster, node) {
+  const start = performance.now();
+  const deadline = AbortSignal.timeout(30000);
+  const headers = { authorization: `Bearer ${cluster.management}` };
+  let waits = 0;
+  try {
+    for (;;) {
+      deadline.throwIfAborted();
+      let response;
+      try {
+        response = await fetch(cluster.urls[node] + '/__coworkerd/state', {
+          headers, redirect: 'manual', signal: AbortSignal.any([deadline, AbortSignal.timeout(5000)]),
+        });
+      } catch (error) {
+        if (error.cause?.code !== 'ECONNREFUSED') throw error;
+        ++waits;
+        await delay(200, undefined, { signal: deadline });
+        continue;
+      }
+      return json({ status: response.status, text: await response.text() }, 200, `${node} state`);
+    }
+  } catch (error) {
+    if (!deadline.aborted) throw error;
+    throw new Error(`${node} state timed out after ${Math.round(performance.now() - start)} ms (waits: ${waits})`,
+      { cause: error });
+  } finally {
+    console.log(`ownership-end-race: ${node} listener waits for ECONNREFUSED: ${waits}`);
+  }
 }
 
 async function readAfterEnd(cluster, node, root, winner) {
@@ -67,7 +100,14 @@ async function run(cluster, barriers) {
     if (winner === 'continued') await command('arm', key, 'race');
     await cluster.compose(['start', partner]);
     await cluster.refreshUrl(partner);
-    await active(cluster, partner, [partner]);
+    let first = true;
+    await active({
+      state(node) {
+        if (!first) return cluster.state(node);
+        first = false;
+        return firstPartnerState(cluster, node);
+      },
+    }, partner, [partner]);
     await readAfterEnd(cluster, partner, root, winner);
     if (winner === 'taken') await command('arm', key, 'deliver');
     const after = await snapshot();
