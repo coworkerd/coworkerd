@@ -200,10 +200,122 @@ observed success on v2. The deployment time is separate.
 The next check succeeded after a single refusal when the handler closed
 its client. With the connection still open, each switch took about 30 seconds.
 
-Before permanently retiring an unreachable node, follow the
-[retirement procedure in the installation guide](install.md#tenant-storage-permissions-in-07).
+## Ordering updates to PostgreSQL from a Durable Object
 
-<!-- #1005: Add the confirmed overlap conditions and the tested PostgreSQL example here. -->
+If a shard moves while its previous owner is still running, two instances of
+one object can send requests to the same database. A client library may
+reconnect after the original connection closes. The same overlap can affect
+`fetch()`. The [maintainer's review](https://github.com/coworkerd/coworkerd/issues/1109#issuecomment-8040022271)
+found no fixed upper bound on the overlap. An idle timeout gives no such
+bound while the old instance still has work. Follow the
+[retirement procedure in the installation guide](install.md#tenant-storage-permissions-in-07)
+before permanently retiring an unreachable node.
+
+For one object's latest value, **confirm a new sequence number in the
+object's own storage before every external write**. If confirmation fails,
+send nothing. A counter kept in memory or assigned by a Worker cannot
+provide this guarantee. In PostgreSQL, compare and update in one atomic
+statement for that object. Once PostgreSQL accepts a higher number, it
+rejects lower or equal numbers. Until then, an earlier request still in
+flight can arrive first.
+
+### Example for a separate test database
+
+Use a dedicated table for one object namespace. The read-only role in the
+walkthrough above cannot run this example. Create this table as its owner
+and grant the example's database role only the required SELECT, INSERT and
+UPDATE privileges on it.
+
+```sql
+CREATE TABLE object_value (
+  object_id text PRIMARY KEY,
+  seq bigint NOT NULL,
+  value text NOT NULL
+);
+```
+
+Use a fresh [Durable Object class](durable-objects.md#1-write-a-class)
+with access to `this.ctx`. Its SQLite table `counter` must be unused.
+The counter in the linked tutorial has a different schema.
+
+For a value that is still current, call `await this.publish(client, value)`
+inside the object with a connected `pg` client and a text value. Close the
+client in `finally`. Keep these helpers internal. Never accept a sequence
+number from the caller. The example rejects concurrent publications on
+the same instance.
+
+```js
+async nextNumber(floor = 0) {
+  const sql = this.ctx.storage.sql;
+  sql.exec("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
+  const { n } = sql.exec(`
+    INSERT INTO counter (id, n) VALUES (1, ? + 1)
+    ON CONFLICT (id) DO UPDATE SET n = max(counter.n + 1, excluded.n)
+    RETURNING n`, floor).one();
+  if (!Number.isSafeInteger(n)) throw new Error("Counter out of range");
+  await this.ctx.storage.sync();
+  return n;
+}
+
+async applyValue(client, n, value) {
+  const result = await client.query(`
+    INSERT INTO object_value (object_id, seq, value) VALUES ($1, $2, $3)
+    ON CONFLICT (object_id) DO UPDATE SET seq = excluded.seq, value = excluded.value
+    WHERE object_value.seq < excluded.seq`, [this.ctx.id.toString(), n, value]);
+  return result.rowCount;
+}
+
+async publish(client, value) {
+  if (this.publishing) throw new Error("Update in progress");
+  this.publishing = true;
+  try {
+    const n = await this.nextNumber();
+    if (await this.applyValue(client, n, value) === 1) return n;
+
+    const { rows } = await client.query(
+      "SELECT seq FROM object_value WHERE object_id = $1", [this.ctx.id.toString()]);
+    const floor = Number(rows[0]?.seq);
+    if (!Number.isSafeInteger(floor)) throw new Error("Missing or invalid sequence");
+    const retry = await this.nextNumber(floor);
+    if (await this.applyValue(client, retry, value) !== 1) {
+      throw new Error("Value changed again");
+    }
+    return retry;
+  } finally {
+    this.publishing = false;
+  }
+}
+```
+
+By default, a Durable Object waits for confirmation of preceding storage
+writes before `connect()` and before each socket write, just as it does
+for `fetch()`. Writes using `allowUnconfirmed` opt out of this wait.
+Keep the explicit `await this.ctx.storage.sync()` so that a failed
+confirmation stops the update before the object sends it to PostgreSQL.
+
+In a three-node trial using an open `pg` connection, PostgreSQL logged
+the query only after the partners could reply, even without `sync()`.
+With `allowUnconfirmed`, it logged the query while replies were still
+on hold. In a separate check, sequence 2 changed one row. When sequence 1
+arrived later, it changed zero rows and the newer value remained.
+
+PostgreSQL reports zero changed rows without throwing an error. Even the
+current instance can see this if a permanently lost node was retired before
+its last updates reached the store. The recovered counter may then lag
+behind PostgreSQL. For a still-current update, `publish` reads the stored
+number, confirms a number above it and retries once. Never assign a new
+number to an obsolete value just because its delivery was late.
+
+With replication partners, an old owner cannot confirm a new number after
+another node takes ownership. The new owner continues from the confirmed
+counter unless data was lost. Without partners, an owner can confirm on its
+own disk. This includes a single node or the remaining node of a two-node
+cluster. After a machine pause, that owner can still confirm locally until
+it learns the time from the object store.
+
+The comparison orders values for one object in this table. It provides no
+ordering across objects. Use an idempotency key if repeating a logical
+operation must have only one effect.
 
 ## If the node reports `EGRESS_DENIED: cluster`
 
