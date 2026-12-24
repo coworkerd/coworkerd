@@ -564,23 +564,26 @@ kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& des
       result.reason = "timeout";
       co_return;
     }
-    // Nobody but the nodes uses the peer port, so it is closed on public addresses too: a node's second one, for example.
-    if (peerPorts.contains(port) || (!destination.literal && currentNames.contains(destination.host))) result.reason = "cluster";
-    result.denied = !result.reason.empty();
-    if (result.denied) co_return;
   }
-  // A node does not know every address of the other nodes, so no private address is open on the ports of their daemons.
-  // For fetch() these are the default ones only: a service of the tenant's own may well share a port that an operator has
-  // chosen, 8080 or 80. Asked last, so that it only adds refusals.
-  const auto& daemons = view == View::CURRENT ? nodePorts : DEFAULT_NODE_PORTS;
-  result.reason = refusal(addresses, cluster, [&](Reach reach) {
-    auto refused = rule(reach);
-    return refused.empty() && reach == Reach::PRIVATE && daemons.contains(port) ? std::string("cluster") : refused;
-  });
+  if (view == View::CURRENT && !destination.literal && currentNames.contains(destination.host)) result.reason = "cluster";
+  else result.reason = refusedNow(addresses, port, rule, view);
   // What is left could be the address of a name of the cluster that does not resolve.
   if (view == View::CURRENT && result.reason.empty() && (!closingNames.empty() || hidingPorts.contains(port)))
     result.reason = "cluster-name-unresolved";
   result.denied = !result.reason.empty();
+}
+
+std::string EgressDestinations::refusedNow(const std::vector<Address>& addresses, uint16_t port, const Rule& rule, View view) const {
+  // Nobody but the nodes uses the peer port, so it is closed on public addresses too: a node's second one, for example.
+  if (view == View::CURRENT && peerPorts.contains(port)) return "cluster";
+  // A node does not know every address of the other nodes, so no private address is open on the ports of their daemons.
+  // For fetch() these are the default ones only: a service of the tenant's own may well share a port that an operator has
+  // chosen, 8080 or 80. Asked last, so that it only adds refusals.
+  const auto& daemons = view == View::CURRENT ? nodePorts : DEFAULT_NODE_PORTS;
+  return refusal(addresses, cluster, [&](Reach reach) {
+    auto refused = rule(reach);
+    return refused.empty() && reach == Reach::PRIVATE && daemons.contains(port) ? std::string("cluster") : refused;
+  });
 }
 
 kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority destination, uint16_t port, Rule rule,

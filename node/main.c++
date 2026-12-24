@@ -1281,6 +1281,20 @@ public:
     return result;
   }
 
+  // For the raw connections of a tenant whose call was admitted with revision `admitted` of its manifest. An older one here
+  // says nothing.
+  std::optional<coworkerd::EgressStanding> egressStanding(const std::string& tenant, uint64_t admitted) const {
+    if (workerLoads) {
+      const auto now = tenantCatalog ? tenantCatalog->installedRuntime().standing(tenant) : std::nullopt;
+      if (!now || (!now->deleted && now->revision < admitted)) return std::nullopt;
+      return coworkerd::EgressStanding{now->deleted, now->privateNetwork, now->outbound};
+    }
+    if (!tenants) return std::nullopt;
+    if (tenants->deleting(tenant) || tenants->removedFromCatalog(tenant)) return coworkerd::EgressStanding{true};
+    const auto* record = tenants->tenant(tenant);
+    if (!record) return std::nullopt;
+    return coworkerd::EgressStanding{false, record->privateNetwork, tenants->outbound(tenant) || tenants->outboundUnavailable(tenant)};
+  }
   coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation,
       const OutboundContext& context) {
     const bool attached = context.attachment || context.unavailable;
@@ -16114,6 +16128,16 @@ int run(Launch launch) {
         if (invocation.durable) route.held = [&shards, &membership, shard = context.durableShard]() {
           const auto& view = membership->view();
           return !view.selfExpired && !view.identityTaken && (!shard || shards.stillHolds(shard->first, shard->second));
+        };
+        route.standing = [&server, role = context.role, tenant = coworkerd::tenantOf(invocation.execution.worker),
+            admitted = context.source ? context.source->tenant()->manifest.revision : 0]() {
+          auto now = server.egressStanding(tenant, admitted);
+          if (role) {
+            // An outbound Worker's own connections pass no other one by. They end with the customer whose request they are for.
+            if (now) now->outbound = false;
+            if (auto customer = server.egressStanding(role->source.tenant, 0); customer && customer->deleted) return customer;
+          }
+          return now;
         };
         if (context.role) {
           route.operation = context.role->operation;

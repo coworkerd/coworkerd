@@ -60,6 +60,12 @@ struct EgressPolicyDispatch {
   std::string version;
 };
 
+// What the node knows at this moment of the tenant whose code holds a raw connection.
+struct EgressStanding {
+  bool deleted = false, privateNetwork = false;
+  bool outbound = false;  // an outbound Worker is attached
+};
+
 struct EgressRoute {
   // Select the source once. Debit after resource admission, against
   // the same tenant and attachment used for dispatch.
@@ -68,6 +74,10 @@ struct EgressRoute {
   // For a durable process: whether this node still holds the caller's object, as far as the node knows by itself. Raw
   // connections ask it while they are open. Empty for stateless calls.
   std::function<bool()> held;
+  // The call goes on with what it was admitted with, and raw connections outlive what was decided then: they ask this when
+  // they are opened and while they are open. From memory alone. Nothing when the node knows nothing now, which changes
+  // nothing.
+  std::function<std::optional<EgressStanding>()> standing;
   std::shared_ptr<OutboundEgressOperation> operation;
   std::string policyWorker;
   uint64_t attachmentRevision = 0;

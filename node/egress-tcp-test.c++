@@ -843,6 +843,77 @@ void limits() {
   }
 }
 
+// What was decided when a connection was opened is asked again while it is open. It ends for each reason by its name, after
+// two looks that say so, and for nothing else.
+void withdrawn() {
+  using Standing = std::optional<EgressStanding>;
+  const Standing granted = EgressStanding{false, true, false}, deleted = EgressStanding{true}, ungranted = EgressStanding{},
+      policy = EgressStanding{false, true, true};
+  struct Case { std::string address, reason; Standing now; std::string member, next; };
+  for (const auto& one : std::vector<Case>{
+           {PRIVATE, "tenant-deleted", deleted, "", "tenant-deleted"}, {PUBLIC, "tenant-deleted", deleted, "", "tenant-deleted"},
+           {PRIVATE, "outbound-worker", policy, "", "outbound-worker"}, {PUBLIC, "outbound-worker", policy, "", "outbound-worker"},
+           {PRIVATE, "grant-withdrawn", ungranted, "", "private-network"},
+           {PRIVATE, "cluster", granted, PRIVATE + ":8934", "cluster"}, {PUBLIC, "cluster", granted, PUBLIC + ":8934", "cluster"},
+           {PUBLIC, "cluster", granted, "5.6.9.9:5432", "cluster"}}) {
+    Standing now = granted;
+    Options options;
+    options.route = [&](EgressRoute& route, const EgressInvocation&) { route.standing = [&] { return now; }; };
+    Fixture f(options);
+    auto target = f.listen();
+    f.network.targets = {{one.address + " 5432", target.address}};
+    auto client = f.connect(one.address + ":5432");
+    KJ_REQUIRE(client.status == 200, client.error.c_str());
+    auto remote = target.receiver->accept().wait(f.wait);
+    f.pause(600);
+    KJ_REQUIRE(!f.said("\"kind\":\"tcp\""));
+    now = one.now;
+    if (!one.member.empty()) f.endpoints.push_back(one.member);
+    const auto since = f.timer.now();
+    const auto status = one.reason == "outbound-worker" || one.reason == "tenant-deleted" ? "http_request_denied" : "destination_ip_prohibited";
+    KJ_REQUIRE(f.refusal(one.address + ":5432") == "403 EGRESS_DENIED: " + one.next + " | coworkerd; error=" + status, one.reason.c_str());
+    KJ_REQUIRE(f.ended() == "\"" + one.reason + "\"", one.reason.c_str());
+    const auto took = (f.timer.now() - since) / kj::MILLISECONDS;
+    KJ_REQUIRE(took >= 230 && took < 1500, "two looks", took);
+    KJ_REQUIRE(f.soon(f.receive(*remote)).reset, one.reason.c_str());
+    KJ_REQUIRE(!parse(f.soon(f.receive(*client.stream)).bytes).ended, "the script sees a lost connection");
+    KJ_REQUIRE(f.service->json().find("\"ended\":{\"" + one.reason + "\":1}") != std::string::npos);
+  }
+  // Goes on: nothing is known for a while, a single look says something else, the grant goes and the address needs none,
+  // a call that has none, the cluster changes elsewhere, and a name of the cluster stops resolving.
+  for (const std::string how : {"unknown", "one-look", "public", "nothing-asked", "elsewhere", "unresolved"}) {
+    Standing now = granted;
+    unsigned wrong = 0;
+    Options options;
+    options.route = [&](EgressRoute& route, const EgressInvocation&) {
+      if (how != "nothing-asked") route.standing = [&]() -> Standing { return wrong && wrong-- % 2 ? deleted : now; };
+    };
+    Fixture f(options);
+    f.names.addresses["later.cluster.test"] = {"5.6.9.20"};
+    const auto address = how == "public" ? PUBLIC : PRIVATE;
+    auto target = f.listen();
+    f.network.targets = {{address + " 5432", target.address}, {"5.6.9.21 5432", target.address}};
+    auto client = f.connect(address + ":5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    if (how == "unknown") now = std::nullopt;
+    if (how == "one-look") wrong = 5;
+    if (how == "public") now = ungranted;
+    if (how == "elsewhere" || how == "unresolved") {
+      f.endpoints.push_back(how == "elsewhere" ? "10.0.0.6:8934" : "http://gone.cluster.test:5432");
+      const auto refused = f.refusal("5.6.9.21:5432");
+      KJ_REQUIRE((refused == denied("cluster-name-unresolved")) == (how == "unresolved"), refused.c_str());
+    }
+    const auto before = f.logs.str().size();
+    f.pause(1600);
+    KJ_REQUIRE(f.logs.str().find("\"address\":\"" + address + "\"", before) == std::string::npos, how.c_str());
+    f.send(*client.stream, record("still") + END);
+    remote->shutdownWrite();
+    auto got = f.soon(f.receive(*remote));
+    KJ_REQUIRE(got.bytes == "still" && !got.reset, how.c_str());
+    KJ_REQUIRE(wrong == 0);
+  }
+}
+
 // The node's process is killed, by the system or by hand: none of its code runs any more, and the system closes the
 // connection. The target must see that nobody ended it.
 void killed() {
@@ -1302,6 +1373,7 @@ int main(int argc, char** argv) {
   else if (mode == "answers") answers();
   else if (mode == "reset-pause") resetPause();
   else if (mode == "limits") limits();
+  else if (mode == "withdrawn") withdrawn();
   else if (mode == "leaving") leaving();
   else if (mode == "killed") killed();
   else if (mode == "failures") failures();

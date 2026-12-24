@@ -121,8 +121,7 @@ public:
     // not resolve, every destination on a port of the cluster's endpoints is refused as "cluster-name-unresolved": it could
     // be that one; and every destination, while a name without a port has not resolved once since the start. A private
     // address is refused on every port where the nodes' daemons listen, and any address on the ports where they listen for
-    // each other. The connection resets when it is closed
-    // (egress-connection.h).
+    // each other. The connection resets when it is closed (egress-connection.h).
     CURRENT,
   };
   // Resolves the host once unless it is an address, checks every address against the cluster's own, the built-in
@@ -130,6 +129,12 @@ public:
   // refresh of the cluster's addresses. Policy and network failures are results, not exceptions.
   kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline,
       View view = View::BACKGROUND);
+
+  // Whether an open raw connection to `address` would be refused now, by what the last refresh knew: the refusal's name, or
+  // "". A name that does not resolve now closes no open connection.
+  std::string refusedNow(const Address& address, uint16_t port, const Rule& rule) const {
+    return refusedNow({address}, port, rule, View::CURRENT);
+  }
 
   // Refreshes the cluster's addresses, resolving their names, or waits for the refresh that is running.
   kj::Promise<void> refreshCluster();
@@ -157,6 +162,7 @@ private:
   bool startRefresh();
   kj::Promise<void> refreshOnce();
   kj::Promise<bool> refreshed(kj::TimePoint deadline);
+  std::string refusedNow(const std::vector<Address>& addresses, uint16_t port, const Rule& rule, View view) const;
   // Puts a refusal into `result`, or leaves its reason empty.
   kj::Promise<void> judge(Opened& result, const Authority& destination, uint16_t port, const std::vector<Address>& addresses,
       const Rule& rule, kj::TimePoint deadline, View view);

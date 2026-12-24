@@ -68,7 +68,8 @@ private:
   std::string limit(Ledger& ledger);
   void refuse(kj::HttpService::ConnectResponse& response, Connection& connection, Refusal refusal);
   void log(Connection& connection);
-  kj::Promise<void> watchHeld(Connection& connection);
+  std::string objection(const Connection& connection) const;
+  kj::Promise<void> watch(Connection& connection);
   kj::Promise<void> finish(kj::Own<Connection> connection);
 
   const EgressConfig config;

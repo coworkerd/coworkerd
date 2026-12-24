@@ -23,9 +23,9 @@ constexpr uint16_t SMTP_PORT = 25;
 constexpr uint64_t NODE_SHARE = 4;
 constexpr uint64_t DESCRIPTORS = 2;  // the kernel's connection and the target's
 constexpr uint64_t BYTES = 2 * (MAX_RECORD_BYTES + RECORD_LENGTH_BYTES) + 4096;
-// A tunnel of an object that this node no longer holds is ended after this many looks that say so.
-constexpr auto HELD_INTERVAL = 250 * kj::MILLISECONDS;
-constexpr unsigned HELD_MISSES = 2;
+// An open tunnel is ended when this many looks one after another give the same reason.
+constexpr auto LOOK_INTERVAL = 250 * kj::MILLISECONDS;
+constexpr unsigned LOOKS = 2;
 constexpr double LIMIT_LINE_INTERVAL_MS = 1000;
 
 bool contains(const std::vector<PortRange>& ports, uint16_t port) {
@@ -83,6 +83,8 @@ struct EgressTcp::Connection {
   const double startedAt = monotonicTimeMs();
   std::shared_ptr<Ledger> ledger;
   std::function<bool()> held;
+  std::function<std::optional<EgressStanding>()> standing;
+  bool privateNetwork = false;
   // In the order of release, last to first: the tunnel (its target's descriptor), then what it counted against.
   kj::Own<NativeExecutionByteCredit> memory;
   kj::Own<Slot> slot;
@@ -184,6 +186,7 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
   // cannot use up the others' connections. The grant is the outbound Worker's own.
   if (plan.operation) c->tenant = plan.operation->source.tenant;
   c->held = std::move(plan.held);
+  c->standing = std::move(plan.standing);
   auto& ledger = ledgers[c->tenant];
   if (!ledger) ledger = std::make_shared<Ledger>();
   c->ledger = ledger;
@@ -208,8 +211,11 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
     case EgressDebit::expired:
       co_return refuse(response, *c, {"LEASE_EXPIRED", "the calling invocation has ended", 410, "http_request_denied"});
   }
+  const auto now = c->standing ? c->standing() : std::nullopt;
+  if (now && now->deleted) co_return refuse(response, *c, {DENIED, "tenant-deleted", 403, "http_request_denied"});
+  c->privateNetwork = plan.privateNetwork && (!now || now->privateNetwork);
   // An outbound Worker sees requests, and a raw connection would pass it by.
-  if (plan.policy) co_return refuse(response, *c, {DENIED, "outbound-worker", 403, "http_request_denied"});
+  if (plan.policy || (now && now->outbound)) co_return refuse(response, *c, {DENIED, "outbound-worker", 403, "http_request_denied"});
   if (auto refused = limit(*c->ledger); !refused.empty())
     co_return refuse(response, *c, {DENIED, refused, 429, "connection_limit_reached"});
   c->slot = kj::heap<Slot>(c->ledger);
@@ -218,7 +224,7 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
     co_return refuse(response, *c, {DENIED, "port", 403, "http_request_denied"});
   if (!closing.empty()) co_return refuse(response, *c, {FAILED, closing, 502, "connection_limit_reached"});
 
-  auto opened = co_await destinations.open(std::move(*destination), *port, rule(*port, plan.privateNetwork),
+  auto opened = co_await destinations.open(std::move(*destination), *port, rule(*port, c->privateNetwork),
       timer.now() + config.timeoutMs * kj::MILLISECONDS, EgressDestinations::View::CURRENT);
   c->address = opened.address;
   if (!opened.stream) {
@@ -239,7 +245,7 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
         (toTarget ? c.ledger->toTargetBytes : c.ledger->toScriptBytes) += bytes;
         if (metered) metered(c.tenant, bytes);
       });
-  c->watching = watchHeld(*c).eagerlyEvaluate(nullptr);
+  c->watching = watch(*c).eagerlyEvaluate(nullptr);
   // Until here a kernel that hangs up ends this coroutine, and with it the lookup or the dialling.
   socket.startTunnel();
   response.accept(200, "OK", kj::HttpHeaders(headerTable));
@@ -255,16 +261,30 @@ kj::Promise<void> EgressTcp::finish(kj::Own<Connection> c) {
   log(*c);
 }
 
-// An object can go on running here for a while after its shard went to another node: nothing tells its process, and only
-// its next write is refused. Its connections must not go on beside those of the new owner. The node's own knowledge is
-// asked, never the object store.
-kj::Promise<void> EgressTcp::watchHeld(Connection& c) {
-  if (!c.held) co_return;
-  for (unsigned misses = 0; misses < HELD_MISSES;) {
-    co_await timer.afterDelay(HELD_INTERVAL);
-    misses = c.held() ? 0 : misses + 1;
+// Why this connection would not be opened now, "" when it would. The node's own knowledge is asked, never the object store,
+// and what it does not know at this moment is no reason.
+std::string EgressTcp::objection(const Connection& c) const {
+  // An object can go on running here for a while after its shard went to another node: nothing tells its process, and only
+  // its next write is refused. Its connections must not go on beside those of the new owner.
+  if (c.held && !c.held()) return "owner-lost";
+  const auto now = c.standing ? c.standing() : std::nullopt;
+  if (now && now->deleted) return "tenant-deleted";
+  if (now && now->outbound) return "outbound-worker";
+  const auto address = parseIp(c.address);
+  if (!address) return "";
+  const auto refused = destinations.refusedNow(*address, c.port, rule(c.port, c.privateNetwork && (!now || now->privateNetwork)));
+  return refused == "private-network" ? "grant-withdrawn" : refused;
+}
+
+kj::Promise<void> EgressTcp::watch(Connection& c) {
+  std::string reason;
+  for (unsigned looks = 0; looks < LOOKS;) {
+    co_await timer.afterDelay(LOOK_INTERVAL);
+    auto found = objection(c);
+    looks = found.empty() ? 0 : found == reason ? looks + 1 : 1;
+    reason = std::move(found);
   }
-  c.tunnel->end("owner-lost");
+  c.tunnel->end(std::move(reason));
 }
 
 kj::Promise<void> EgressTcp::endAll(std::string reason) {
