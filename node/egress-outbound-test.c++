@@ -440,23 +440,26 @@ private:
 };
 
 struct BodyRelay {
-  static constexpr auto LIMIT = 100 * kj::MILLISECONDS;
-  explicit BodyRelay(Policy::Handler answer = {}, bool overRpc = false, TargetIdentity* identity = nullptr)
+  // Also the limit for connecting, TLS and the response headers together, which a busy machine has to keep. Only the
+  // cases that wait for it get the short one.
+  static constexpr auto LIMIT = 500 * kj::MILLISECONDS;
+  explicit BodyRelay(bool reachesLimit, Policy::Handler answer = {}, bool overRpc = false,
+      TargetIdentity* identity = nullptr)
       : answer(std::move(answer)), overRpc(overRpc), identity(identity), timer(io.provider->getTimer()),
         runtime(io.provider->newTwoWayPipe()), outbound(io.provider->newTwoWayPipe()),
         script(kj::mv(runtime.ends[0])), target(kj::mv(outbound.ends[0])), network(kj::mv(outbound.ends[1])),
         factory(streams, builder, capnp::HttpOverCapnpFactory::LEVEL_2), table(builder.build()),
-        service(configuration(identity), "fixture", network, timer, *table, [] { return std::vector<std::string>{}; }, process,
+        service(configuration(reachesLimit, identity), "fixture", network, timer, *table, [] { return std::vector<std::string>{}; }, process,
             [this](const EgressInvocation&) { return route(); }),
         updates(service.run().eagerlyEvaluate(nullptr)), server(timer, *table, service) {
     if (identity) unlink(identity->path);  // the service has read it
   }
 
-  static EgressConfig configuration(TargetIdentity* identity) {
+  static EgressConfig configuration(bool reachesLimit, TargetIdentity* identity) {
     EgressConfig config;
     config.systemTrustStore = false;
     if (identity) config.caFile = identity->path;
-    config.timeoutMs = LIMIT / kj::MILLISECONDS;
+    if (reachesLimit) config.timeoutMs = LIMIT / kj::MILLISECONDS;
     return config;
   }
   EgressRoute route() {
@@ -552,6 +555,11 @@ const BodyCase& bodyCase(const std::string& name) {
   KJ_FAIL_REQUIRE("unknown relayed body", name.c_str());
 }
 
+bool reachesLimit(const BodyCase& test) {
+  const std::string name = test.name;
+  return name.starts_with("pause") || name == "call-never-ends";
+}
+
 void check(const BodyCase& test, const Message& message) {
   KJ_REQUIRE(message.body == test.received, test.name, message.head.c_str(), message.body.c_str());
   KJ_REQUIRE(message.closed != test.whole, test.name, "a cut body's connection closes, a whole one's stays");
@@ -559,7 +567,7 @@ void check(const BodyCase& test, const Message& message) {
 
 // The target's answer to the script; `upgrade`: an ordinary answer to a WebSocket handshake.
 void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity = nullptr) {
-  BodyRelay relay({}, false, identity);
+  BodyRelay relay(reachesLimit(test), {}, false, identity);
   auto& wait = relay.io.waitScope;
   relay.serve();
   relay.sendRequest("GET", upgrade ? "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
@@ -577,7 +585,7 @@ void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity =
 // lost (`cut-connection`) or falls silent in the middle of the body. When the script's own body stream fails, the
 // runtime itself sends the end mark, which is a whole body to the node; no case here stands for that.
 void uploadBody(const BodyCase& test, TargetIdentity* identity = nullptr) {
-  BodyRelay relay({}, false, identity);
+  BodyRelay relay(reachesLimit(test), {}, false, identity);
   auto& wait = relay.io.waitScope;
   relay.serve();
   relay.sendRequest("POST", kj::str(test.header, "\r\n\r\n", test.sent));
@@ -629,7 +637,8 @@ void outboundBody(const BodyCase& test, bool overRpc) {
   const std::string bytes = name.starts_with("empty") ? "" : "0123456789";
   kj::Timer* timer = nullptr;
   const kj::HttpHeaderTable* table = nullptr;
-  BodyRelay relay([&](const kj::HttpHeaders&, kj::HttpService::Response& response) -> kj::Promise<void> {
+  BodyRelay relay(reachesLimit(test), [&](const kj::HttpHeaders&, kj::HttpService::Response& response)
+      -> kj::Promise<void> {
     auto output = response.send(200, "OK", kj::HttpHeaders(*table), length);
     if (!bytes.empty()) co_await output->write(kj::StringPtr(bytes.c_str()).asBytes());
     if (test.whole && !name.starts_with("call")) co_return;
@@ -656,7 +665,7 @@ void outboundBody(const BodyCase& test, bool overRpc) {
 
 // The exchange is dropped in the middle of a body: no error passes through the relay, only its destruction.
 void cancelledBody(const std::string& path) {
-  BodyRelay relay(path == "outbound" ? Policy::Handler([&relay](const kj::HttpHeaders&, kj::HttpService::Response& response)
+  BodyRelay relay(false, path == "outbound" ? Policy::Handler([&relay](const kj::HttpHeaders&, kj::HttpService::Response& response)
       -> kj::Promise<void> {
     auto output = response.send(200, "OK", kj::HttpHeaders(*relay.table), kj::none);
     co_await output->write("0123456789"_kjb);
