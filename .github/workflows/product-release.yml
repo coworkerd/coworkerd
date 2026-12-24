@@ -190,9 +190,9 @@ jobs:
     needs: package
     name: Cluster suite ${{ matrix.target.kernel-arch }} (group ${{ matrix.group }})
     runs-on: ${{ matrix.target.runner }}
-    # One group of the hosted checks takes 20 to 27 minutes with the same share of the suite. The whole suite in one
-    # job took 3 h 17 min for 232 of the 242 cases on x86_64 and 3 h 14 min for 222 on arm64 (12-24), which is 19 to
-    # 20 minutes for each of eleven groups. The limit only stops a group that hangs.
+    # One group of the hosted checks takes 20 to 27 minutes with the same share of the suite. In one job, one case
+    # after another, 230 of the 242 cases took 197 minutes on x86_64 and 220 took 194 on arm64 (2026-12-24), which
+    # is 19 to 20 minutes for each of eleven groups. The limit only stops a group that hangs.
     timeout-minutes: 50
     strategy:
       fail-fast: false
@@ -308,9 +308,8 @@ jobs:
           overwrite: true
 
   draft:
-    # The draft is created from main alone, also now that a run that only verifies may start from another branch.
-    if: ${{ !inputs.verify_only && github.ref == 'refs/heads/main' }}
-    needs: tested
+    if: ${{ !inputs.verify_only }}
+    needs: [package, cluster, tested]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
