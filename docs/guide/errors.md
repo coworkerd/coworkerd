@@ -336,7 +336,8 @@ subrequest too. These codes differ from `fetch()`:
 | `TLS: <reason>` | The connection was made and the TLS handshake failed | See the reasons in [outbound TCP](outbound-tcp.md#if-tls-fails) |
 
 An open connection breaks when the node learns that the tenant is deleted, that its private network grant is withdrawn, that
-an outbound Worker is attached, or that the target has become an address of the cluster.
+an outbound Worker is attached, or that the target has become an address of the cluster. This holds for raw TCP connections
+only: a call that is already running [keeps the grant for `fetch()`](outbound-tcp.md#take-the-grant-back).
 
 **A node that does not start** with `the entry "..." of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not
 valid` has a wrong entry in that list. Two kinds of them worked in 0.7.3, in `egress.clusterAddresses` of the configuration

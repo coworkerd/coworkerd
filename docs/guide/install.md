@@ -1342,6 +1342,10 @@ a tenant's routes may use only the hostnames registered to it, or paths starting
 **Deleting a tenant** (`cowctl tenant delete T`, which asks for confirmation, or without a terminal needs `--yes`): the tenant stops serving, its namespaces and credentials are removed, and the permanent deletion mark keeps its id from being used again. Export its usage first ([usage retention and export](#usage-retention-and-export-in-07)). An interrupted deletion is finished by running `cowctl tenant delete T` again;
 [control plane API](https://github.com/coworkerd/coworkerd/blob/main/docs/control-plane-api.md), section 6, describes each step and what a failure answers.
 
+**What is still running of a deleted tenant can go on calling out with `fetch()`:** requests, open WebSockets and Durable
+Objects at work, until they end. If you do not trust the tenant, [restart the nodes one after the
+other](outbound-tcp.md#take-the-grant-back) after you delete it.
+
 **Deploying with `cowctl`**: in the directory of a wrangler project, `cowctl init --tenant T` and `cowctl deploy`, then `logs`, `versions`, `rollback`, `secret put` and `usage` --
 see the [quickstart](quickstart.md). It talks only to the control plane and needs neither the address nor the credentials of object storage, only the tenant credential; which wrangler features work is in the [compatibility scope](compat.md).
 
@@ -2067,6 +2071,9 @@ addresses for `fetch()`:
 COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --no-private-network
 ```
 
+New calls are refused within seconds. Calls, WebSockets and Durable Objects that are already running keep the grant for
+`fetch()` until their node restarts, which the next steps do.
+
 A node refuses `connect()` again as soon as it runs 0.7.3. Go one node at a time, with the four conditions between two nodes,
 then the control plane.
 
@@ -2395,7 +2402,9 @@ yours has another name, set `COWORKERD_CONTROL_ADDRESS`.
 
 **Open connections are judged again.** When a node learns that the tenant is deleted, that its grant is withdrawn, that an
 outbound Worker is attached, or that the target has become an address of the cluster, it ends the connection, and the
-target sees a reset. `rule` in the log is then `tenant-deleted`, `grant-withdrawn`, `outbound-worker` or `cluster`.
+target sees a reset. `rule` in the log is then `tenant-deleted`, `grant-withdrawn`, `outbound-worker` or `cluster`. For
+`fetch()` a call that is already running keeps the grant: [take it back and restart the
+nodes](outbound-tcp.md#take-the-grant-back).
 
 **Certificates for TLS** are the same as for HTTPS. When it starts, the node logs an `[egress]` line with
 `"event":"trust-roots"` and their number, and a warning if there are none.

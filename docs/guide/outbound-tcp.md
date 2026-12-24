@@ -66,7 +66,8 @@ this variable into `egress.clusterAddresses` in each node's configuration
 file. Write IPv6 addresses alone, without brackets or a port. For example,
 use `2001:db8::1` because 0.7.3 rejects `[2001:db8::1]:8940`. If you
 cannot carry the exclusions over, withdraw private network grants before
-rolling back.
+rolling back. The restart of each node then ends the calls that still
+[keep the grant for `fetch()`](#take-the-grant-back).
 
 ## Cluster addresses
 
@@ -144,7 +145,7 @@ connection ended.
 | Rule | What changed |
 | --- | --- |
 | `tenant-deleted` | The tenant was deleted. New connections can fail with `EGRESS_DENIED: tenant-deleted`. |
-| `grant-withdrawn` | The tenant lost the private network grant required for this connection. |
+| `grant-withdrawn` | The tenant lost the private network grant required for this connection. For `fetch()` see [below](#take-the-grant-back). |
 | `outbound-worker` | An administrator attached an outbound Worker to the tenant. |
 | `cluster` | The destination became a cluster address. |
 | `owner-lost` | The node lost ownership of the Durable Object's shard. |
@@ -196,6 +197,25 @@ the node's port permission.
 | --- | --- |
 | `EGRESS_DENIED: private-network` | The tenant lacks the private network grant, even if the port is open. Check the grant for the tenant running the Worker. |
 | `EGRESS_DENIED: port` | Check that `tcpPrivatePorts` on the node includes the database port. If the list is empty, check the [Compose mappings](#upgrading-an-existing-cluster). |
+
+## Take the grant back
+
+```sh
+COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --no-private-network
+```
+
+New calls are refused within seconds. The node also resets the tenant's open
+raw TCP connections to private addresses.
+
+**Then restart the nodes one after the other.** A call that is already running
+keeps the grant for `fetch()` until it ends. So do open WebSockets and Durable
+Objects at work, for 90 seconds and longer in our test. A restart ends them.
+
+**The same holds when you delete a tenant.** New requests are refused at once,
+but requests, open WebSockets and Durable Objects that are still running can
+go on calling out with `fetch()`, to public addresses and, with the grant, to
+private ones. Restart the nodes one after the other if you do not trust the
+tenant.
 
 ## Grant access to a dedicated test tenant
 
@@ -604,6 +624,7 @@ Keep certificate verification enabled.
 ## Clean up
 
 After testing, remove the example Worker and withdraw the test tenant's grant.
+Recreating the nodes below ends whatever still [keeps the grant](#take-the-grant-back).
 
 ```sh
 cowctl remove --versions --yes
