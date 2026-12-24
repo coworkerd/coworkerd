@@ -499,15 +499,37 @@ tool() {
 }
 
 healthcheck() {
-  local role=${1:-node} listen status
+  local role=${1:-node} listen status started=$SECONDS LC_ALL=C
   case $role in
     node) listen=${COWORKERD_LISTEN_ADDRESS:-0.0.0.0:8930} ;;
     apiserver) listen=${COWORKERD_CONTROL_LISTEN_ADDRESS:-0.0.0.0:8940} ;;
     *) fail "healthcheck takes node or apiserver, not $role" ;;
   esac
   exec 3<>"/dev/tcp/127.0.0.1/${listen##*:}" || exit 1
-  printf 'GET /__coworkerd/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-  IFS= read -r -t 5 status <&3 || exit 1
+  printf 'GET /__coworkerd/ready HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+  IFS= read -r -t 5 -n 4096 status <&3 || exit 1
+  (( ${#status} < 4096 )) || exit 1
+  # Closing with unread bytes can reset a healthy server's connection.
+  # Both endpoints send short text with Content-Length and may keep the
+  # connection open. Bound the headers and body together, and never change
+  # the status verdict for a truncated or stalled reply. Compose allows
+  # three seconds, so don't start another one-second read after two.
+  local line left=16384 length=16384 REPLY
+  shopt -s nocasematch
+  while (( left > 0 && SECONDS - started < 2 )) &&
+      IFS= read -r -t 1 -n "$left" line <&3; do
+    left=$((left - ${#line} - 1))
+    if [[ -z $line || $line == $'\r' ]]; then
+      if (( length < left )); then left=$length; fi
+      if (( left > 0 && SECONDS - started < 2 )); then
+        IFS= read -r -d '' -t 1 -n "$left" <&3 || :
+      fi
+      break
+    fi
+    if [[ $line =~ ^Content-Length:[[:blank:]]*([0-9]{1,5})[[:space:]]*$ ]]; then
+      length=$((10#${BASH_REMATCH[1]}))
+    fi
+  done
   [[ $status == *" 200 "* ]]
 }
 

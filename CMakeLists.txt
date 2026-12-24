@@ -520,6 +520,10 @@ add_test(NAME example-outbound-allowlist COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/examples/outbound-allowlist/policy.test.mjs")
 set_tests_properties(example-outbound-allowlist PROPERTIES TIMEOUT 10)
 
+add_test(NAME docker-healthcheck COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/docker/healthcheck.test.mjs")
+set_tests_properties(docker-healthcheck PROPERTIES TIMEOUT 20)
+
 foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
     committed-503 committed-503-read-back 503-read-back init init-retried literal-cleanup bucket)
   add_test(NAME node-storage-check-${case} COMMAND "${COWORKERD_TEST_NODE}"
