@@ -62,8 +62,9 @@ Range range(const char* text) {
 // The IPv4 addresses an IPv6 form carries, judged in its place: an IPv4-mapped address, NAT64's well-known prefix and
 // 6to4 carry one. The local-use NAT64 prefix 64:ff9b:1::/48 may carry one at any of the places RFC 6052 allows inside
 // it (a /48, /56, /64 or /96 translator prefix), and which one a translator uses is not known here, so every reading
-// whose other bits are as RFC 6052 requires -- bits 64 to 71 zero and the bits after the address zero -- counts, and
-// an address that reads as several is judged by all of them. None for any other address.
+// counts, and an address that reads as several is judged by all of them. The bits after the address should be zero, but a
+// translator ignores them (RFC 6052, section 2.2), so they only tell what is no reading: with other bits after it, an
+// address in 0.0.0.0/8, which is nobody's, is the zeroes in front of a longer prefix's address. None for any other address.
 std::vector<Address> carried(const Address& address) {
   if (!address.v6) return {};
   static const Range MAPPED = range("::ffff:0:0/96"), NAT64 = range("64:ff9b::/96"), LOCAL_NAT64 = range("64:ff9b:1::/48"),
@@ -73,17 +74,17 @@ std::vector<Address> carried(const Address& address) {
   if (!LOCAL_NAT64.contains(address)) return {};
   if (address.bytes[8] != 0) return {};  // RFC 6052: the byte at bits 64 to 71 is zero in every embedding
   std::vector<Address> inner;
-  // {the bytes of the address} with {the bytes that must be zero after it}, by translator prefix length.
+  // {the bytes of the address} with {the bytes after it}, by translator prefix length.
   static const std::vector<std::pair<std::array<int, 4>, std::array<int, 5>>> READINGS = {
     {{6, 7, 9, 10}, {11, 12, 13, 14, 15}},   // /48
     {{7, 9, 10, 11}, {12, 13, 14, 15, 8}},   // /56
     {{9, 10, 11, 12}, {13, 14, 15, 8, 8}},   // /64
     {{12, 13, 14, 15}, {8, 8, 8, 8, 8}},     // /96 (nothing follows it)
   };
-  for (const auto& [bytes, zeroes] : READINGS) {
-    if (!std::all_of(zeroes.begin(), zeroes.end(), [&](int at) { return address.bytes[at] == 0; })) continue;
+  for (const auto& [bytes, after] : READINGS) {
     Address one;
     for (size_t i = 0; i < bytes.size(); ++i) one.bytes[i] = address.bytes[bytes[i]];
+    if (one.bytes[0] == 0 && std::any_of(after.begin(), after.end(), [&](int at) { return address.bytes[at] != 0; })) continue;
     if (std::find(inner.begin(), inner.end(), one) == inner.end()) inner.push_back(one);
   }
   return inner;

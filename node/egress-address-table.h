@@ -45,14 +45,21 @@ inline std::vector<std::string> configuredClusterAddresses() {
 }
 
 // The IPv6 forms that carry an IPv4 address: mapped, NAT64's well-known prefix, 6to4, and the local-use NAT64 prefix
-// with each translator prefix length that fits into it (RFC 6052, section 2.2).
-inline std::vector<std::string> carrying(const std::string& v4) {
+// with each translator prefix length that fits into it (RFC 6052, section 2.2). `suffix`: with other bits after the address,
+// which a translator ignores.
+inline std::vector<std::string> carrying(const std::string& v4, bool suffix = false) {
   const auto inner = parseIp(v4).value();
   auto form = [&](const char* prefix, std::array<int, 4> places) {
     auto outer = parseIp(prefix).value();
     for (size_t i = 0; i < 4; ++i) outer.bytes[places[i]] = inner.bytes[i];
     return outer.text();
   };
+  if (suffix) {
+    // The last 32 bits read as a public address by themselves, or the last bit alone is set.
+    return {form("64:ff9b:1::808:808", {6, 7, 9, 10}), form("64:ff9b:1::808:808", {7, 9, 10, 11}),
+        form("64:ff9b:1::8:808", {9, 10, 11, 12}), form("64:ff9b:1::1", {6, 7, 9, 10}), form("64:ff9b:1::1", {7, 9, 10, 11}),
+        form("64:ff9b:1::1", {9, 10, 11, 12})};
+  }
   return {form("::ffff:0:0", {12, 13, 14, 15}), form("64:ff9b::", {12, 13, 14, 15}), form("2002::", {2, 3, 4, 5}),
       form("64:ff9b:1::", {6, 7, 9, 10}), form("64:ff9b:1::", {7, 9, 10, 11}), form("64:ff9b:1::", {9, 10, 11, 12}),
       form("64:ff9b:1::", {12, 13, 14, 15})};
@@ -114,6 +121,16 @@ inline std::vector<Row> rows() {
   for (const auto& form : carrying("169.254.169.254")) out.push_back({form, "metadata", "metadata"});
   for (const auto& form : carrying(CLUSTER_NODE)) out.push_back({form, "cluster", "cluster"});
   for (const auto& form : carrying("0.0.0.1")) out.push_back({form, "unspecified", "unspecified"});
+  for (const auto& form : carrying("127.0.0.2", true)) out.push_back({form, "loopback", "loopback"});
+  for (const auto& form : carrying("169.254.169.254", true)) out.push_back({form, "metadata", "metadata"});
+  for (const auto& form : carrying(CLUSTER_NODE, true)) out.push_back({form, "cluster", "cluster"});
+  // 8.8.8.8 behind translator prefixes of 48, 56, 64 and 96 bits, with other bits after it. The shorter readings of the last
+  // three begin with the zeroes in front of it and are none.
+  for (const auto* address : {"64:ff9b:1:808:8:800:808:808", "64:ff9b:1:8:8:808:808:808", "64:ff9b:1:0:8:808:8ff:1",
+           "64:ff9b:1::808:808", "64:ff9b:1::100:808:808"})
+    out.push_back({address, "", ""});
+  // 10.0.0.5 behind prefixes of 48, 56 and 64 bits, with 8s after it.
+  granted({"64:ff9b:1:a00:0:500:808:808", "64:ff9b:1:a:0:5:808:808", "64:ff9b:1:0:a:0:508:808"});
   // The neighbours of the refused ranges are public.
   for (const auto* address : {"1.1.1.1", "5.6.7.0", "5.6.9.0", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0",
            "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0", "172.15.255.255", "172.32.0.0",
