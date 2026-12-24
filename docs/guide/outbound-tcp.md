@@ -94,12 +94,17 @@ export default {
 JS
 ```
 
-**Close the connection before returning.** If a script writes and returns without
-closing, the node cannot tell whether the script finished sending. It resets the
-connection, so the server can report a broken connection even after receiving
-the last write. Await `socket.close()` for a raw socket, `client.end()` for `pg`
-or `mysql2`, and `client.quit()` for `ioredis`. The example uses `finally` so
-it also closes the connection if the query fails.
+**Finish writing before returning.** If a script returns with its sending side
+still open, the node cannot tell whether the script finished sending. It resets
+the connection, so the server can report a broken connection even after receiving
+all the data.
+
+Use `await client.end()` for `pg` or `mysql2` and `await client.quit()` for
+`ioredis`. The example closes the client in `finally` even if the query fails.
+For a raw socket, use `await socket.close()` when done in both directions.
+If you still need to read the reply, use `await writer.close()` on the socket's
+writable stream to finish sending and keep reading. Neither close call confirms
+that the server processed a request. Read the response if you need that confirmation.
 
 Enter the test role's password at the hidden prompt. The deployment names the
 secret without including its value in the project.
@@ -115,8 +120,36 @@ done
 ```
 
 Expect `{"value":42,"encrypted":true}` from each ingress. If only some requests
-succeed, compare the port lists and DNS answers on the nodes. For a TLS failure,
-check the certificate name and trust chain. Keep certificate verification enabled.
+succeed, compare the port lists and DNS answers on the nodes.
+
+## If TLS fails
+
+PostgreSQL upgrades an open TCP connection. In this mode, `opened` confirms the
+TCP connection and the TLS handshake starts at `startTls()`. With direct TLS,
+`opened` waits for the handshake to succeed. Both modes verify the certificate
+and require TLS 1.2 or later.
+
+Look for `(TLS: <reason>)` in the connection error. A client library may wrap
+the error. The [TCP contract, section 4](https://github.com/coworkerd/coworkerd/issues/950#issuecomment-8037388188)
+defines these reasons.
+
+| Reason | What to check |
+| --- | --- |
+| `unknown issuer` | The issuing CA is not trusted under the node's current set of roots. Check that the server sends the intermediate certificates and that every node trusts the root CA. |
+| `name mismatch` | Check the certificate against the host passed to `connect()` or the server name supplied at upgrade. SNI and name verification both drop one trailing dot. |
+| `certificate expired` | Check the expiry dates in the server's certificate chain and renew expired certificates. |
+| `timeout` | The handshake took longer than 15 seconds and the connection closed. Check that the service speaks the expected protocol on this port. The handshake has its own deadline, separate from `egress.timeoutMs`. |
+| `no trust roots` | The Worker process has no usable trust roots. Check the root count in each node's startup log and the trust settings below. |
+| `unread plaintext` | Plaintext remains unread at `startTls()`. Read the complete protocol response before starting the upgrade. |
+| `handshake failed` | For other handshake errors, check the server's TLS logs and supported protocol versions. |
+
+The environment-only example assumes the image already trusts the server's CA.
+For a private CA, set `egress.caFile` in each [node configuration](install.md)
+to a PEM file readable inside that node. At startup the node loads this file.
+It also loads system roots when `egress.systemTrustStore` is enabled.
+Keep certificate verification enabled.
+
+## Clean up
 
 After testing, remove the example Worker and withdraw the test tenant's grant.
 
