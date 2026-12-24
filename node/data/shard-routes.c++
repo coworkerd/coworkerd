@@ -78,7 +78,11 @@ struct DurableShards::Registered final: Routes {
     KJ_REQUIRE(bool(control));
     // No shard is owned yet. Check the same callbacks installed at OPEN
     // without starting a schedule or requesting a grant.
-    scheduleHooks(nullptr).requireComplete();
+    auto hooks = scheduleHooks(nullptr);
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+    if (auto omit = data::test::startupFault.schedule) omit(hooks);
+#endif
+    hooks.requireComplete();
     control->alarms.useRegisteredAlarms(
         [this](uint32_t concurrency) { return discover(concurrency); },
         [this](std::string ns, uint32_t number, uint64_t term) {

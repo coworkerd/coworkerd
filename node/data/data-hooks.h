@@ -63,12 +63,15 @@ struct DataHooks {
   catalog::NamespaceDispatch& dispatch;
   catalog::TenantAccess& tenants;
   NodeRecovery recovery;
-  // optional: a standalone log without registered routes cannot call peers.
+  // The node requires both for registered routes. A standalone log
+  // without those routes can leave them empty and cannot call peers.
   PeerLookup lookup = {};
   std::shared_ptr<const RouteInputs> routes = {};
 
   void requireComplete() const {
-    KJ_REQUIRE(bool(checkMarker) && lookup && routes, "incomplete writer channel hooks");
+    KJ_REQUIRE(bool(checkMarker), "missing DataHooks.checkMarker");
+    KJ_REQUIRE(bool(lookup), "missing DataHooks.lookup");
+    KJ_REQUIRE(bool(routes), "missing DataHooks.routes");
   }
 };
 

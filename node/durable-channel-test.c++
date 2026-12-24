@@ -5,7 +5,6 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
-#include "data/test-node-port.h"
 #include "data/serving-opens.h"
 #include "data/node-inbound.h"
 #include "data/data-state.h"
@@ -2414,9 +2413,6 @@ struct DurableLogChannelTest {
 
 namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
-void setPublicationFault(DurableLogPort& port, test::PublicationFault fault) {
-  DurableLogChannelTest::onLog(port, [fault](DurableLog&) { test::publicationFault = fault; });
-}
 bool discoveryRequested(AlarmSchedule& alarms) { return DurableLogChannelTest::discoveryRequested(alarms); }
 kj::Promise<void> discoverOnce(AlarmSchedule& alarms) { return DurableLogChannelTest::discoverOnce(alarms); }
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {

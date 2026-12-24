@@ -33,7 +33,11 @@ struct FacetHooks {
   std::function<kj::Promise<void>(Database)> settle;
 
   void requireComplete() const {
-    KJ_REQUIRE(bool(live) && latest && open && stop && settle, "incomplete facet owner hooks");
+    KJ_REQUIRE(bool(live), "missing FacetHooks.live");
+    KJ_REQUIRE(bool(latest), "missing FacetHooks.latest");
+    KJ_REQUIRE(bool(open), "missing FacetHooks.open");
+    KJ_REQUIRE(bool(stop), "missing FacetHooks.stop");
+    KJ_REQUIRE(bool(settle), "missing FacetHooks.settle");
   }
 };
 

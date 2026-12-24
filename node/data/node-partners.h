@@ -92,7 +92,13 @@ public:
     std::function<void(const kj::Exception&)> failed;
 
     void requireComplete() const {
-      KJ_REQUIRE(bool(current) && fenced && report && wait && nonce && now && failed, "incomplete partner schedule");
+      KJ_REQUIRE(bool(current), "missing PartnerSchedule<>::Hooks.current");
+      KJ_REQUIRE(bool(fenced), "missing PartnerSchedule<>::Hooks.fenced");
+      KJ_REQUIRE(bool(report), "missing PartnerSchedule<>::Hooks.report");
+      KJ_REQUIRE(bool(wait), "missing PartnerSchedule<>::Hooks.wait");
+      KJ_REQUIRE(bool(nonce), "missing PartnerSchedule<>::Hooks.nonce");
+      KJ_REQUIRE(bool(now), "missing PartnerSchedule<>::Hooks.now");
+      KJ_REQUIRE(bool(failed), "missing PartnerSchedule<>::Hooks.failed");
       KJ_REQUIRE(bool(lookup) == bool(take), "incomplete idle acquisition");
     }
   };

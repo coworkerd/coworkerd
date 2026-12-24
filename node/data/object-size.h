@@ -180,8 +180,15 @@ struct ObjectSizeHooks {
   std::function<std::shared_ptr<void>(const Object&)> pinDeletion = {};
 
   void requireComplete() const {
-    KJ_REQUIRE(bool(current) && facets && local && cold && coldVersion && install && update && remove && pinDeletion,
-        "incomplete owner size accounting");
+    KJ_REQUIRE(bool(current), "missing ObjectSizeHooks.current");
+    KJ_REQUIRE(bool(facets), "missing ObjectSizeHooks.facets");
+    KJ_REQUIRE(bool(local), "missing ObjectSizeHooks.local");
+    KJ_REQUIRE(bool(cold), "missing ObjectSizeHooks.cold");
+    KJ_REQUIRE(bool(coldVersion), "missing ObjectSizeHooks.coldVersion");
+    KJ_REQUIRE(bool(install), "missing ObjectSizeHooks.install");
+    KJ_REQUIRE(bool(update), "missing ObjectSizeHooks.update");
+    KJ_REQUIRE(bool(remove), "missing ObjectSizeHooks.remove");
+    KJ_REQUIRE(bool(pinDeletion), "missing ObjectSizeHooks.pinDeletion");
   }
 };
 

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "shard-routes.h"
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+#include "test-node-port.h"
+#endif
 #include "../durable-log-port.h"
 #include "../process-pool.h"
 
@@ -34,6 +37,9 @@ ProcessPool::DurableChannel bindWriterChannels(DurableShards& shards, DurableLog
       [&catalog] { return catalog.checkMarker(); }, catalog.dispatch(), catalog.tenants(), recovery,
       [&catalog](const state::NodeRegistration& member) { return catalog.admittedNode(member); },
       std::make_shared<const RouteInputs>(std::move(routes))};
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+  if (auto omit = test::startupFault.data) omit(hooks);
+#endif
   hooks.requireComplete();
   bindDataHooks(shards, port, alarms, std::move(hooks));
   return writerChannels(port);

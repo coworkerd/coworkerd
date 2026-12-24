@@ -644,9 +644,6 @@ struct WriterHost::Writer final: OwnerIO {
     hooks.latest = [this](Term term) { return latest(term, true); };
     hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
-#ifdef COWORKERD_DURABLE_CHANNEL_TEST
-    if (test::publicationFault) test::publicationFault(hooks);
-#endif
     return hooks;
   }
 
@@ -802,13 +799,33 @@ WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure
 WriterHost::~WriterHost() noexcept = default;
 
 void WriterHost::requireComplete() {
-  KJ_REQUIRE(bool(latest) && measure && selectFacet && openFacet && stopFacet && reinstall &&
-      reconsider && resetHome, "incomplete writer host");
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+  const auto& fault = test::startupFault;
+  if (fault.host) fault.host(*this);
+#endif
+  KJ_REQUIRE(bool(latest), "missing WriterHost.latest");
+  KJ_REQUIRE(bool(measure), "missing WriterHost.measure");
+  KJ_REQUIRE(bool(selectFacet), "missing WriterHost.selectFacet");
+  KJ_REQUIRE(bool(openFacet), "missing WriterHost.openFacet");
+  KJ_REQUIRE(bool(stopFacet), "missing WriterHost.stopFacet");
+  KJ_REQUIRE(bool(reinstall), "missing WriterHost.reinstall");
+  KJ_REQUIRE(bool(reconsider), "missing WriterHost.reconsider");
+  KJ_REQUIRE(bool(resetHome), "missing WriterHost.resetHome");
   Writer writer(*this);
-  writer.publicationHooks().requireComplete(testRecordCleanup());
-  writer.accounting().requireComplete();
-  writer.facetHooks().requireComplete();
-  writer.deliveryHooks().requireComplete();
+  auto publication = writer.publicationHooks();
+  auto accounting = writer.accounting();
+  auto facet = writer.facetHooks();
+  auto delivery = writer.deliveryHooks();
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+  if (fault.publication) fault.publication(publication);
+  if (fault.accounting) fault.accounting(accounting);
+  if (fault.facet) fault.facet(facet);
+  if (fault.delivery) fault.delivery(delivery);
+#endif
+  publication.requireComplete(testRecordCleanup());
+  accounting.requireComplete();
+  facet.requireComplete();
+  delivery.requireComplete();
 }
 
 kj::Promise<void> WriterHost::install(Opening input) {

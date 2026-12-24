@@ -24,7 +24,11 @@ public:
     std::function<kj::Promise<void>()> retry;
 
     void requireComplete() const {
-      KJ_REQUIRE(bool(resolve) && current && submit && reply && retry, "incomplete owner delivery hooks");
+      KJ_REQUIRE(bool(resolve), "missing OwnerDelivery::Hooks.resolve");
+      KJ_REQUIRE(bool(current), "missing OwnerDelivery::Hooks.current");
+      KJ_REQUIRE(bool(submit), "missing OwnerDelivery::Hooks.submit");
+      KJ_REQUIRE(bool(reply), "missing OwnerDelivery::Hooks.reply");
+      KJ_REQUIRE(bool(retry), "missing OwnerDelivery::Hooks.retry");
     }
   };
 
