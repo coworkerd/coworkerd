@@ -25,14 +25,25 @@ unset COWORKERD_EGRESS_TCP_PUBLIC_PORTS
 export COWORKERD_EGRESS_TCP_PRIVATE_PORTS=5432
 ```
 
+The two port lists accept comma-separated ports and ranges such as `5432,6379,9000-9100`. A nonempty list
+replaces the corresponding configured list. An unset or empty variable leaves
+that list unchanged. The image defaults to both lists empty.
+
+`COWORKERD_EGRESS_CLUSTER_ADDRESSES` adds comma-separated IP addresses, CIDRs
+or hostnames to the cluster exclusions. Write IPv6 addresses without brackets.
+A hostname may include a port, but the exclusion applies to every port.
+A malformed list stops startup and the error names the variable.
+
 In this shell follow [quickstart, sections 0 and 1](quickstart.md) with the matching
 package and the three-node profile. Save the administrator credential as in section 2
 and stop before creating a tenant. Use the same environment whenever recreating nodes.
 
-**Every node must have the same port lists.** Compare the effective lists in each
-node's startup log before deploying. Expect only 5432 on private addresses and no
-public TCP ports. If the lists differ, a tenant's connection may work on one node
-and fail on another.
+**Every node must have the same port lists.** Before deploying, compare the
+`[egress]` ready line in each node's startup log. The authenticated management
+endpoint `GET /__coworkerd/state` also shows the effective lists. Expect
+`egress.tcp.privatePorts` to be `"5432"` and `egress.tcp.publicPorts` to be
+`""`. If the lists differ, a tenant's connection may work on one node and fail
+on another.
 
 ## Grant access to a dedicated test tenant
 
