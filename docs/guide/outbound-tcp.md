@@ -105,8 +105,8 @@ export default {
 JS
 ```
 
-**Finish writing before returning.** If a script returns with its sending side
-still open, the node cannot tell whether the script finished sending. It resets
+**Finish writing before returning.** If a Worker invocation ends with its sending
+side still open, the node cannot tell whether the script finished sending. It resets
 the connection, so the server can report a broken connection even after receiving
 all the data.
 
@@ -147,7 +147,16 @@ needs the same private network grant as the Worker in this example. If the
 tenant has an outbound Worker attached, the node refuses raw connections
 from both callers with `EGRESS_DENIED: outbound-worker`.
 
-<!-- #1005: Reserve this section for the confirmed lifetime and tested PostgreSQL example. -->
+A Worker's connection ends with the invocation. In a Durable Object, the
+connection belongs to the object. It can stay open after the event that
+opened it returns or throws. For a connection used by one event, close the
+client in `finally`, as in the PostgreSQL example. Otherwise it can remain
+open until the script closes it, the object ends or the idle timeout expires.
+
+Before permanently retiring an unreachable node, follow the
+[retirement procedure in the installation guide](install.md#tenant-storage-permissions-in-07).
+
+<!-- #1005: Add the confirmed overlap conditions and the tested PostgreSQL example here. -->
 
 ## If the node reports `EGRESS_DENIED: cluster`
 
