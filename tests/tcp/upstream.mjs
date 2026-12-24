@@ -40,33 +40,37 @@ async function test(name) {
     pg: { POSTGRES_USER: 'fixture', POSTGRES_PASSWORD: password },
     mysql2: { MYSQL_DATABASE: 'fixture', MYSQL_USER: 'fixture', MYSQL_PASSWORD: password,
               MYSQL_ROOT_PASSWORD: randomBytes(24).toString('hex') },
-    ioredis: {},
+    ioredis: { REDISCLI_AUTH: password },
   }[name];
   writeFileSync(join(dir, 'server.env'), Object.entries(env).map(([k, v]) => k + '=' + v).join('\n'));
-  writeFileSync(join(dir, 'redis.conf'), [
+  if (name === 'ioredis') writeFileSync(join(dir, 'redis.conf'), [
     'requirepass ' + password, 'tls-port 6380', 'tls-cert-file /tmp/server.pem',
     'tls-key-file /tmp/server.key', 'tls-ca-cert-file /tmp/ca.pem', 'tls-auth-clients no',
   ].join('\n'));
   const published = [port, secure].filter(Boolean).flatMap(p => ['-p', '127.0.0.1::' + p]);
   const id = pod('create', '--network', network, ...published, '--env-file', 'server.env', '--entrypoint', 'sh',
     'docker.io/library/' + image, '-ec',
-    `chmod 600 /tmp/server.key /tmp/redis.conf
+    `chmod 600 /tmp/server.key
      chmod 644 /tmp/server.pem /tmp/ca.pem
-     chown "$1" /tmp/server.key /tmp/redis.conf
+     chown "$1" /tmp/server.key
+     if [ -f /tmp/redis.conf ]; then chmod 600 /tmp/redis.conf; chown "$1" /tmp/redis.conf; fi
      shift
      exec docker-entrypoint.sh "$@"`,
     'setup', user, ...options[name]);
   try {
-    for (const f of ['server.key', 'server.pem', 'ca.pem', 'redis.conf']) pod('cp', f, id + ':/tmp/' + f);
+    const files = ['server.key', 'server.pem', 'ca.pem'];
+    if (name === 'ioredis') files.push('redis.conf');
+    for (const f of files) pod('cp', f, id + ':/tmp/' + f);
     pod('start', id);
     const ready = {
-      pg: ['pg_isready', '-h', '127.0.0.1', '-U', 'fixture'],
-      mysql2: ['mysqladmin', '--protocol=tcp', 'ping'],
+      pg: ['sh', '-ec', 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U fixture -Atc "SELECT 1"'],
+      mysql2: ['sh', '-ec', 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --protocol=tcp -u fixture -Nse "SELECT 1"'],
       ioredis: ['redis-cli', 'ping'],
     }[name];
     for (let i = 0; ; i++) {
       try {
-        pod('exec', id, ...ready);
+        const reply = pod('exec', id, ...ready);
+        if (reply !== (name === 'ioredis' ? 'PONG' : '1')) throw new Error('Server not ready');
         break;
       } catch {
         if (i === 60 || pod('inspect', '--format', '{{.State.Running}}', id) !== 'true') {
