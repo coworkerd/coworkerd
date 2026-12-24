@@ -133,6 +133,25 @@ done
 Expect `{"value":42,"encrypted":true}` from each ingress. If only some requests
 succeed, compare the port lists and DNS answers on the nodes.
 
+## If the node reports `EGRESS_DENIED: cluster`
+
+Check whether the database address belongs to the cluster or appears in its
+exclusions. Also check `egress.cluster.unresolvedNames` in the state of the node
+that refused the connection. If the count is above zero, look for the
+`[egress]` event `cluster-name` with `"resolved":false`. It names the host that
+failed to resolve and lists the affected ports in `tcpPortsRefused`.
+
+While a cluster endpoint with a port fails to resolve, that node refuses raw TCP
+connections to **all cluster endpoint ports at every address**. These include
+the node and control plane ports (by default 8930, 8934 and 8940) and the object
+store port. Other ports still follow the usual rules. An unresolved name listed
+without a port does not trigger this restriction on its own.
+
+Check DNS from each node. If your control plane uses a different address from
+the image default `apiserver:8940`, set `COWORKERD_CONTROL_ADDRESS` to its
+actual host and port on every node. Keep the cluster exclusions in place.
+The node logs `"resolved":true` when the name resolves again.
+
 ## If TLS fails
 
 PostgreSQL upgrades an open TCP connection. In this mode, `opened` confirms the
