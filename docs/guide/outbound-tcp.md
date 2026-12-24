@@ -123,6 +123,8 @@ These reads consume the entire reply but leave the socket open. If the server
 is waiting for you to finish sending, `await socket.closed` can wait until the
 idle timeout. With the default `allowHalfOpen: false`, reading to the end
 with a stream reader or a `for await` loop closes the sending side automatically.
+A resolved `socket.close()` alone does not tell you whether the server saw
+a clean TLS shutdown.
 
 **Wait for the final reply when the protocol provides one.** In the example,
 `await client.query(...)` reads the answer before the client closes. If you
@@ -159,6 +161,13 @@ connection belongs to the object. It can stay open after the event that
 opened it returns or throws. For a connection used by one event, close the
 client in `finally`, as in the PostgreSQL example. Otherwise it can remain
 open until the script closes it, the object ends or the idle timeout expires.
+
+Keeping a database connection open across events can delay a deployment.
+While the old object still holds the connection, requests for the new version
+can receive `503 DO_VERSION_DRAINING`. The first such refusal starts the
+`durableObjects.versionDrainTimeoutMs` timer (30 seconds by default). If the
+old object is still active at the deadline, the node resets it and ends its
+remaining sessions. See [how a new version takes effect](durable-objects.md).
 
 Before permanently retiring an unreachable node, follow the
 [retirement procedure in the installation guide](install.md#tenant-storage-permissions-in-07).
