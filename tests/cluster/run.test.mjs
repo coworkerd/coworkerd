@@ -70,6 +70,8 @@ test('lease capacity warms once and waits for the same requests to drain', async
   const urls = pair.map(node => `http://${node}/lease-load/idle`);
   const requests = [0, 0];
   const reads = [0, 0];
+  const output = [];
+  t.mock.method(console, 'log', line => output.push(line));
   t.mock.method(globalThis, 'fetch', async url => {
     ++requests[urls.indexOf(url)];
     return { status: 200, text: async () => 'ready' };
@@ -87,6 +89,11 @@ test('lease capacity warms once and waits for the same requests to drain', async
   await warmPeerSessions(cluster, pair, urls);
   assert.deepEqual(requests, [64, 64]);
   assert.deepEqual(reads, [2, 2]);
+  assert.equal(output.length, 1);
+  const { firstSample, idleAfterReplyMs } = JSON.parse(output[0]).leaseWarmup;
+  assert.deepEqual(firstSample.nodes.map(s => [s.node, s.placement.proxyingIngress, s.placement.inFlight.roots]),
+    [['node-1', 32, 0], ['node-2', 0, 0]]);
+  assert.ok(firstSample.afterReplyMs >= 0 && idleAfterReplyMs > firstSample.afterReplyMs);
 });
 
 test('lease capacity reports the blocked node, peer, counters and outstanding work', async t => {

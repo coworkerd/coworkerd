@@ -52,19 +52,23 @@ export async function warmPeerSessions(cluster, nodes, urls, timeout = 30_000) {
     assert.deepEqual(await request(url, ''), { status: 200, text: 'ready' });
   })));
 
-  const describe = states => JSON.stringify(states.map((state, i) => {
+  const lastReplyAt = performance.now();
+  const counters = (state, i) => {
     const peer = nodes[1 - i];
     const { proxyingIngress, inFlight, active } = state.placement;
     return {
       node: nodes[i], peer, expectedConnected: loops[i],
       forwardingPeerConnections: state.forwardingPeerConnections[peer] ?? null,
       placement: { proxyingIngress, inFlight, active },
-      processes: state.processes.entries.map(({ processId, inFlight }) => ({ processId, inFlight })),
-      leases: state.leases.map(({ treeId, invocationId }) => ({ treeId, invocationId })),
     };
-  }));
-  const deadline = performance.now() + timeout;
-  let states;
+  };
+  const describe = states => JSON.stringify(states.map((state, i) => ({
+    ...counters(state, i),
+    processes: state.processes.entries.map(({ processId, inFlight }) => ({ processId, inFlight })),
+    leases: state.leases.map(({ treeId, invocationId }) => ({ treeId, invocationId })),
+  })));
+  const deadline = lastReplyAt + timeout;
+  let states, firstSample;
   do {
     const readTimeout = Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now())));
     states = await Promise.all(nodes.map(async node => {
@@ -75,11 +79,16 @@ export async function warmPeerSessions(cluster, nodes, urls, timeout = 30_000) {
         throw new Error(`${node} state failed: ${cause.message}.${last}`, { cause });
       }
     }));
+    const afterReplyMs = Math.round(performance.now() - lastReplyAt);
+    firstSample ??= { afterReplyMs, nodes: states.map(counters) };
     if (states.every((state, i) => {
       const peer = state.forwardingPeerConnections[nodes[1 - i]];
       return peer?.connected === loops[i] && peer.connecting === 0 &&
         state.placement.proxyingIngress === 0 && state.placement.inFlight.roots === 0;
-    })) return;
+    })) {
+      console.log(JSON.stringify({ leaseWarmup: { firstSample, idleAfterReplyMs: afterReplyMs } }));
+      return;
+    }
 
     const remaining = deadline - performance.now();
     if (remaining > 0) await delay(Math.min(200, remaining), undefined, { signal: cluster.signal });
