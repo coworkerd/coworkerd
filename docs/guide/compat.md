@@ -1,6 +1,6 @@
 # Coworkerd compatibility scope: which features of a wrangler project work
 
-> For release 0.7.2. See the release notes for changes from 0.7.1. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
+> For release 0.7.3. See the release notes for changes from 0.7.2. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
 > `cowctl deploy` uses wrangler to read the configuration and build the project, then converts it into a Coworkerd code bundle; unsupported configuration keys are listed together at conversion and refused -- rule files in the asset directory after the build, compatibility dates and flags at upload --, never silently ignored.
 
 ## 1. What works
@@ -22,7 +22,7 @@
 | Entry points | A default export of an object with `fetch`, or a class extending `WorkerEntrypoint`; a named entry point (the `entrypoint` of a Service Binding) serves `fetch` and the class's methods. A plain object entry point has `fetch` only |
 | HTTP event duration | A connected HTTP client can receive a streamed response of any duration. The Worker's CPU limit still applies. A TCP write-side shutdown ends the exchange once the Worker has read the body. A client that still needs the response must keep both sides open. If an unread body hides the shutdown, a reset or TCP keepalive detects the disconnect. |
 | `ctx.waitUntil` | After the response completes or ingress observes a disconnect, registered work and its Binding calls share one 30-second drain. A Worker called through a Binding has at most 30 seconds after its own response. After a client leaves, code that ignores `request.signal` can keep running for up to 30 seconds while `waitUntil` work is alive. |
-| Durable Object alarms | Each alarm attempt has a 15-minute wall limit. The usual alarm retry rules apply. |
+| Durable Object alarms | Each alarm attempt has a 15-minute wall limit. After six failed retries the owner keeps trying with longer delays. The handler sees `retryCount` capped at 6. |
 | `import { env } from "cloudflare:workers"` at the module's top level | Gets the variables and secrets |
 | Inbound WebSocket | A `fetch` handler answers an upgrade with `new Response(null, { status: 101, webSocket })`: the client end of a `WebSocketPair` whose other end the Worker accepted, or a WebSocket it opened with `fetch()` (outgoing, through the node's egress); text and binary messages up to 32 MiB and close frames with their code and reason pass both ways, and the subprotocol the Worker names (`Sec-WebSocket-Protocol`) reaches the client; section 3 has the limits |
 | `durable_objects`, `migrations` | `durable_objects.bindings` -- `name` and `class_name`, with a `script_name` only when it names the Worker itself (a class of another Worker is refused) -- and `migrations`, applied in order: `new_sqlite_classes` and `new_classes` (both declare a SQLite class), `renamed_classes`, `deleted_classes`, `tag`; `transferred_classes` is refused. `env.NAME` is the class's namespace: `idFromName`, `newUniqueId`, `idFromString`, `get`, `getByName`; a stub has `fetch`, WebSocket upgrades included, and the class has `ctx.storage.sql`, the key-value methods and transactions. An object runs on the node that owns its shard, wherever its call comes from, and keeps its data on that node's disk; after another node takes the shard over, the object is rebuilt from its snapshot, log segments and surviving peer tail; section 3 has the differences |
@@ -104,6 +104,12 @@ with code `ERR_METHOD_NOT_IMPLEMENTED` and message `The child_process.spawn meth
 The runtime's
 `module.builtinModules` inventory alone does not establish that each entry imports.
 
+**Outbound TCP is refused.** `node:net`, `node:tls` and `cloudflare:sockets` load, but every outgoing
+connection fails: `net.connect()`, `tls.connect()` and `connect()` from `cloudflare:sockets`, to any address
+and with any egress setting. Database, cache and SSH clients that open their own TCP connection do not work.
+A Worker reaches the network through `fetch()` and WebSocket clients
+([#950](https://github.com/coworkerd/coworkerd/issues/950)).
+
 On the legacy registry, `import.meta.url` is absent. On the new registry it is `file:///bundle/`
 followed by the module's name. `createRequire()` returns a builtin's CommonJS default export,
 not its ES module namespace; this is checked for `node:buffer` and `node:stream` on both registries.
@@ -125,7 +131,7 @@ holds two of them: `email-routing-template` and `x402-proxy-template`. The other
 
 The [Durable Object guide](durable-objects.md) shows migrations, IDs, fetch, methods, WebSockets and alarms. A class's env contains variables, secrets, DO and D1 bindings, without Service Bindings. Each object-to-object call costs the calling event one subrequest when it has an active allowance. The callee has its own allowance and inherits a live HTTP or alarm lease when available. Other object-to-object calls start a bounded tree. Both paths allow up to eight hops. Permanent loss of every holder before upload can lose confirmed data. An outage can extend the usual 30-second upload interval. After takeover, shard locators and alarm hints let the owner find cold objects without client traffic. `batch` statements run in one transaction, rolled back on any statement failure; `exec` keeps earlier lines and stops at its first failure. The template counts above are the stateless baseline, not a rerun against all 0.5 features.
 
-The shard owner serializes alarm handlers for each object. Each shard owner gives a failed schedule up to six retries and confirms its conditional deletion after the last failure. A takeover starts the retry count again.
+The shard owner serializes alarm handlers for each object. After six retries the owner keeps the alarm and [retries more slowly](durable-objects.md#5-alarms), up to about 17 minutes between attempts. A takeover starts the retry count again.
 
 Threaded Durable Object trees eligible for retirement close after about ten seconds of idleness. A tree with a standard WebSocket has an idle deadline between 70 and 140 seconds, after which the socket closes with the tree. Pending operations can each defer retirement for up to 15 minutes from their start. A threaded node keeps hibernatable WebSockets accepted by a root or facet after retirement and answers protocol pings and configured automatic replies without opening the tree. Application messages reach the accepting actor through owner admission. Deleting a facet closes connections accepted by that facet and its descendants. A shard fence closes parked connections on the previous owner.
 

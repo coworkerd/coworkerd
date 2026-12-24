@@ -15,17 +15,22 @@ public:
   // writer must fail startup, never select this constructor.
   UsageDriver(const MembershipConfig&, UsageSettings, UsageSources, kj::Timer&, std::function<uint64_t()> wallMs);
 
+  struct Recovery {
+    std::function<bool()> pending;
+    std::function<kj::Promise<void>()> settle;
+  };
+
   template <typename Writer> requires requires(Writer& w) { w.ledger(); }
   UsageDriver(Writer& writer, UsageSettings settings, UsageSources sources, kj::Timer& timer,
-      std::function<uint64_t()> wallMs)
+      std::function<uint64_t()> wallMs, Recovery recovery = {})
       : UsageDriver(&writer.ledger(), [&writer](uint64_t now) { return writer.sweep(now); },
-            settings, std::move(sources), timer, std::move(wallMs)) {}
+            settings, std::move(sources), timer, std::move(wallMs)) { this->recovery = std::move(recovery); }
   KJ_DISALLOW_COPY_AND_MOVE(UsageDriver);
 
   void request(const std::string& tenant) { if (!closing) sampler.request(tenant); }
   void egress(const std::string& tenant, uint64_t bytes) { if (!closing) sampler.egress(tenant, bytes); }
-  // Only file membership can construct a driver without a row writer.
-  bool admitsLoad() const { return !closing && (!ledger || ledger->admitsLoad()); }
+  // A pending intent pauses publication only. Keep collecting charges.
+  bool admitsLoad() const { return !closing && (!ledger || recovering() || ledger->admitsLoad()); }
   kj::Promise<void> run();
   // Called after the pool closes. Stop both timers, join any outstanding
   // work, take the last sample and try every dirty identity.
@@ -46,6 +51,8 @@ private:
 
   TenantAccounting* const ledger;
   Sweep sweep;
+  Recovery recovery;
+  bool recovering() const { return recovery.pending && recovery.pending(); }
   UsageSettings settings;
   kj::Timer& timer;
   std::function<uint64_t()> wallMs;
@@ -64,7 +71,7 @@ private:
   kj::Promise<void> samplesLoop();
   kj::Promise<void> writerLoop();
   kj::Promise<void> sample();
-  kj::Promise<void> write(bool final);
+  kj::Promise<void> write(bool catchUp);
 };
 
 }  // namespace coworkerd::catalog

@@ -8,10 +8,12 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
-  threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
+  threadedAlarmRetry, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { bucketCensus } from './bucket-census.mjs';
 import { addFaultCases } from './faults/register.mjs';
+import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
+import { partitionOptions, runPartition } from './faults/partition.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
@@ -182,7 +184,7 @@ function defaultSuites() {
       placements: [{ workerId: placementStreamWorker, nodeId: 'node-3' }],
     },
   };
-  return [
+  const suites = [
     // The generation check stops and restarts a member under short membership timeouts.
     { selected: [['membership-generation', membershipGeneration]], options: {
       membership: { ttlSeconds: 8, heartbeatIntervalMs: 1000, livenessGraceMs: 3500,
@@ -457,14 +459,12 @@ function defaultSuites() {
     ...Object.entries(durableGatedCases).map(([name, { test, weight, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
       publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode, holdPeerAcks = true }]) => {
-      return {
-        selected: [[name, test]], weight,
-        options: {
-          durableFixtureNodes: nodes, holdPeerAcks, membership, confirmTimeoutMs, versionDrainTimeoutMs,
-          controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture,
-          databaseAlarmFixture, publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode,
-        },
+      const options = {
+        durableFixtureNodes: nodes, holdPeerAcks, membership, confirmTimeoutMs, versionDrainTimeoutMs,
+        controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
+        publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode,
       };
+      return { selected: [[name, test]], weight, options };
     }),
     ...Object.entries(placementCases).map(([name, { test, cpuPermilleOnThird, placements, fourNodes }]) => ({
       selected: [[name, test]],
@@ -621,6 +621,10 @@ function defaultSuites() {
         budgetLifetime: { tenant: 'live-request-timers', leaseMs: 30_000 },
       },
     })),
+    { selected: [['durable-threaded-alarm-retry', threadedAlarmRetry]], options: {
+      singleNode: true, alarmRetryStartMs: 16,
+      configureNode: () => ({ durableObjects: { peers: 0 } }),
+    } },
     // Alarm tracing needs a one-second wall limit on every node.
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
@@ -832,7 +836,24 @@ function defaultSuites() {
       configureNode: node => ({ ingressPlacement: false,
         durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
     } },
+    { selected: [['first-smoke', runFirstSmoke]], options: firstSmokeOptions },
+    { selected: [['partition-quorum', runPartition]], weight: 2, options: partitionOptions() },
+    { selected: [['outbound-worker-headers', outboundWorkerHeaders]], options: {
+      singleNode: true, nodeEnvironment: () => ({ COWORKERD_LEASE_TTL_MS: '1000' }),
+      configureNode: () => ({ processPool: { count: 1 }, egress: { defaultPolicy: 'deny', timeoutMs: 10_000 } }),
+    } },
+    { selected: [['outbound-worker-resources', outboundWorkerResources]], options: outboundResourceOptions },
+    { selected: [['outbound-worker-measure', outboundWorkerMeasure]], weight: 2, options: outboundMeasureOptions },
+    { selected: [['live-request-lease-capacity', liveRequestCapacity]], weight: 2, options: {
+      configureNode: node => node === 'node-3' ? {} : ({
+        ingressPlacement: true,
+        placement: { homeProbability: 1 },
+        processPool: { count: 1 },
+        quarantineProcesses: 0, durableObjects: { processes: 0 },
+      }),
+    } },
   ];
+  return suites;
 }
 
 export async function main(args, executeSuite = runSuite) {
@@ -843,10 +864,10 @@ export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
   let suites = defaultSuites();
   const namedOnly = [
-    'first-smoke', 'partition-quorum', 'durable-drain-traffic-50ms',
+    'durable-drain-traffic-50ms',
     'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
-    'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting', 'live-request-lease-capacity',
-    'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-measure',
+    'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
+    'outbound-worker-cold-cancel',
     'syscalls-observe', 'syscalls-enforce',
   ];
   await addFaultCases(suites, undefined, namedOnly);
@@ -854,9 +875,11 @@ export async function main(args, executeSuite = runSuite) {
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
+    '       node tests/cluster/run.mjs --list-named-only',
     `Cases: ${[...names, ...namedOnly].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
+  if (args[0] === '--list-named-only' && args.length === 1) return console.log(namedOnly.join('\n'));
   const invalid = () => {
     console.error(help);
     process.exitCode = 2;
@@ -884,23 +907,8 @@ export async function main(args, executeSuite = runSuite) {
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
   } else if (args.length === 2 && !list && selection === 'durable-drain-traffic-50ms') {
     const suite = suites.find(({ selected }) => selected[0][0] === 'durable-drain-traffic');
-    const test = suite.selected[0][1];
-    suites = [{ ...suite, selected: [[selection, cluster => test(cluster, 50)]] }];
-  } else if (args.length === 2 && !list && selection === 'partition-quorum') {
-    const { partitionOptions, runPartition } = await import('./faults/partition.mjs');
-    suites = [{ selected: [[selection, runPartition]], options: partitionOptions() }];
-  } else if (args.length === 2 && !list && selection === 'first-smoke') {
-    const { firstSmokeOptions, runFirstSmoke } = await import('./faults/first-smoke.mjs');
-    suites = [{ selected: [[selection, runFirstSmoke]], options: firstSmokeOptions }];
-  } else if (args.length === 2 && !list && selection === 'outbound-worker-headers') {
-    suites = [{selected: [[selection, outboundWorkerHeaders]], options: {
-      singleNode: true, nodeEnvironment: () => ({COWORKERD_LEASE_TTL_MS: '1000'}),
-      configureNode: () => ({processPool: {count: 1}, egress: {defaultPolicy: 'deny', timeoutMs: 10_000}}),
-    }}];
-  } else if (args.length === 2 && !list && selection === 'outbound-worker-resources') {
-    suites = [{ selected: [[selection, outboundWorkerResources]], options: outboundResourceOptions }];
-  } else if (args.length === 2 && !list && selection === 'outbound-worker-measure') {
-    suites = [{selected: [[selection, outboundWorkerMeasure]], options: outboundMeasureOptions}];
+    const [[, runDrain]] = suite.selected;
+    suites = [{ ...suite, selected: [[selection, cluster => runDrain(cluster, 50)]] }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-cold-cancel') {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
@@ -912,18 +920,6 @@ export async function main(args, executeSuite = runSuite) {
     }}];
   } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
     suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAccountingOptions }];
-  } else if (args.length === 2 && !list && selection === 'live-request-lease-capacity') {
-    suites = [{
-      selected: [[selection, liveRequestCapacity]],
-      options: {
-        configureNode: node => node === 'node-3' ? {} : ({
-          ingressPlacement: true,
-          placement: { homeProbability: 1 },
-          processPool: { count: 1 },
-          quarantineProcesses: 0, durableObjects: { processes: 0 },
-        }),
-      },
-    }];
   } else if (args.length === 2 && !list && ['syscalls-observe', 'syscalls-enforce'].includes(selection)) {
     const enforce = selection === 'syscalls-enforce';
     suites = [{
@@ -1001,7 +997,7 @@ export async function main(args, executeSuite = runSuite) {
     console.log(`${selectedNames.length} executed, ${failed} failed`);
     const missing = census.report();
     const file = process.env.COWORKERD_CLUSTER_CENSUS_FILE;
-    if (file) await writeFile(file, JSON.stringify({ shard, missing }) + '\n');
+    if (file) await writeFile(file, JSON.stringify({ shard, missing, coverage: census.coverage }) + '\n');
   } finally {
     for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);

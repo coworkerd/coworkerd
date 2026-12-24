@@ -145,7 +145,7 @@ void protectedReturn(kj::WaitScope& wait, VoluntaryDepartureController& admissio
   LocatorRecovery<Store> peer(store, {
     [&](const Member& owner) { return ownerLost(members, owner); },
     [&](TermRecord) -> kj::Promise<void> { ++attempts; return kj::READY_NOW; },
-    {}});
+    [](AlarmLocator) -> kj::Promise<bool> { KJ_FAIL_REQUIRE("unexpected replacement probe during discovery"); }});
   auto discover = [&] { peer.follow(termLocator(old)).wait(wait); };
   discover();
   auto next = old;

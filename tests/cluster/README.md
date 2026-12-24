@@ -43,8 +43,8 @@ node tests/cluster/run.mjs --help
 
 ### First deployment on a fresh bucket
 
-Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
-This named-only case uses one fresh project, the packaged init command and one node. It creates
+The CI suite runs `first-smoke` in a fresh project with the packaged init command and one node.
+Run it by name with `node tests/cluster/run.mjs "$kernel" first-smoke`. It creates
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
 Both clients run inside the private relay. Compose passes the archive and credential through
 the upload process environment. Upload, trial, ingress and storage share one event clock.
@@ -100,9 +100,28 @@ background work that outlives a case. Storage faults still target the store itse
 After stopping the nodes and API server, the runner drains the relay and lists every page
 of the bucket. A final key missing from the write record fails the check. The last step
 reports each undocumented key and its writing cases and exits unsuccessfully if any were
-found. Unwritten patterns are informational. A named run or shard reports its own gaps.
-Set `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. CI takes the intersection
-of all shard reports in the required Linux job.
+found. The relay uses the signing access key to identify a node or the API server. The
+native storage check and initialization use those same identities. JS fixtures that borrow
+either identity set an unsigned marker in `storage/s3-request.mjs` which the relay strips.
+Marked and unknown writers count as fixtures. Their writes still undergo layout checks.
+
+A named run or shard reports coverage by pattern, writer and case. Set
+`COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. Only the required Linux job
+enforces coverage across all shards. Each successful shard replaces its own report on
+a partial rerun. The full set is still required. Run `node tests/cluster/merge-census.mjs census`
+with the reports in `census/`, `GITHUB_REPOSITORY` set and an authenticated `gh`.
+A pattern without a node or API server write fails with its source documents unless
+`bucket-exceptions.txt` lists the exact pattern and one open issue number (`#123`) on a
+line. Delete the entry when a daemon writes the pattern or the layout removes it.
+The merge rejects obsolete, duplicate and closed exceptions. Two patterns always require
+node writes in their own cases: `log1-` in `publication-merges` and `snapshot-` in
+`publication-snapshots`. The `publication-short-bursts` and `publication-steady-writes` cases must each
+write their own snapshot. The latter writes one object continuously at the default 30-second interval
+and checks for a snapshot within two intervals of crossing the byte threshold.
+Neither its snapshot nor one from point-in-time restore can stand in for
+`publication-snapshots` in the merged check. Each lifetime case also checks its own project:
+its nodes must write every documented `do/` kind, including keys removed before teardown.
+Other projects and fixture writes cannot fill a gap in that case.
 
 The [bucket layout](../../docs/bucket-format.md#4-layout) and [database layout](../../docs/durable-data-format.md#2-layout)
 use fenced `bucket-keys` listings. Give each full key its own line, with at least two spaces
@@ -351,9 +370,10 @@ To measure the transport cost of 10,000 idle, open HTTP requests across two exec
 node tests/cluster/run.mjs "$kernel" live-request-lease-capacity
 ```
 
-Run the capacity case explicitly on a Linux Docker host that can sustain 5,000 concurrent invocations on each
-execution node. It verifies both the forwarded and executing counts, then compares peer RPC messages per second
-and Linux main-thread CPU for each node before and during the held requests.
+The Linux CI shards also run the capacity case. A named run needs a Linux Docker host that can sustain 5,000
+concurrent invocations on each execution node. The case verifies both the forwarded and executing counts, then
+compares peer RPC messages per second and Linux main-thread CPU before and during the held requests. Both sample
+windows start after request setup traffic settles.
 
 ### Expected failures with threaded durable storage
 
@@ -923,13 +943,19 @@ design, because the syscall tables come only with a published archive.
 | `fatal-attribution` (test kernel) | A confirmed fatal exit fails to route the tenant's next call to quarantine, a peer fails to apply the suspect mark, a repeat exit affects the ordinary process, an unrelated tenant fails to recover, shared-cage exhaustion marks the last allocator, an exit through V8's own API check or one during the load stays unattributed, or V8's diagnostic is missing. |
 | `log-quota` | A node keeps too many log lines per second, discards another tenant's lines, keeps an older line over the tenant's byte budget, or returns a shortened line without `truncated: true`. |
 | `tenant-log-delivery` | A stateless Worker's last `waitUntil()` log survives a delayed POST. An unanswered POST closes within the response drain limit, and a CPU abort releases another in-flight POST on the same process generation. |
+| `durable-cache-preview` | Four databases on three nodes exceed a small disk limit. Match pressure reports to the writes, check that their local files remain and read back the values. Actual reclamation and recovery after removal remain open in #952. |
 | `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
-| `durable-drain-traffic` | Issue a read and a write every 500 ms through the third node across five stops and returns of a non-owner partner. Check every first response, a pair while offline, the exact counter, an admitted call on the draining node, lease removal and the unchanged term. On machines with spare capacity, run `durable-drain-traffic-50ms` by name for the same checks every 50 ms. |
+| `durable-drain-traffic` | Issue a read and a write every 500 ms through the third node across five stops and returns of a non-owner partner. Check every first response, a pair while offline, the exact counter, an admitted call on the draining node, lease removal and the unchanged term. The named-only `durable-drain-traffic-50ms` project runs the same checks every 50 ms through the Durable acceptance measurement workflow (`scope: drain-50ms`). Automatic shard coverage awaits the confirmation-rate work in #983 and #985. |
 | `durable-drain-finish` | In the isolated project, kill the owner after a partner announces drain. Require a takeover and a confirmed increment while that partner still drains. |
 | `durable-rolling-release` | Stop each node for maintenance while another node serves the same object. Count and print retries, up to three per request explicitly refused before execution. Check the owner's release, the successor and the absence of a takeover mark. |
 | `durable-change-partners` | Stop and restart a partner. Count and print retries under the same rule as rolling release. Check a continuation by the same owner and registration, the same live object instance and the same cut. |
 | `durable-continuation` | Change partners while a hibernatable WebSocket is parked and answering auto-responses. Wake the same socket and check its attachment. Add an ordinary WebSocket and change partners twice under facet reads and writes. Check both instance IDs, both connections, the owner registration and all cuts. Count retries as in rolling release. |
 | `durable-sole-return` | Write while alone, kill the owner, bring back both peers and check for refusals and an unchanged chain. The returned owner continues the term and reads only the original value. |
+| `durable-retained-facet-return` | Kill the only node before its facet log reaches the bucket. Check continuation of the old term and the last confirmed root and facet values on restart. |
+| `durable-retained-facet-departure` | Stop the restarted node before any object request. Check release and publication of the old facet log while stopped, then read both values after another start. |
+| `durable-deleted-facet-return` | Delete a facet, kill the only node and restart. Check the root value, the permanent mark and an empty database at a new number when reusing the name. |
+| `writer-facet-deletion-return` | Hold the permanent facet mark's reply and kill the only node before it can settle the local stream. Restart on the same volume and check continuation, the sibling, a fresh number for the reused name and no writes to the deleted database. |
+| `writer-facet-select` | Hold a cold facet listing past the SELECT budget with no partners. Check a neighbor, a joined retry, deletion and clear, then recovery after killing the node during the open and after installation. |
 | `durable-old-directory` | Start a separate node process with the cluster binding of a format-1 directory and check the refusal and unchanged binding. |
 | `durable-store-pause-lease-return`, `durable-store-pause-lease-return-short`, `durable-owner-pause-lease-return-short`, `durable-store-pause-lease-return-single-node`, `durable-store-pause-lease-return-websocket` | The object store, or only the shard owner's node, is paused for twice the time after which a member is removed, with the node defaults and with short membership settings. Every paused node registers a new epoch in the same process. Every node must then serve the object written before the pause again without a restart, keep serving it, and accept a new write that every node reads. The single-node case runs the same checks on one node, where the owner's term has no partners. In the WebSocket case a client holds a hibernating WebSocket to the object across the pause; afterwards no node still waits for writers of the earlier registration, and a new WebSocket reaches the object. |
 | `durable-takeover` | After the owner is killed during concurrent writes, another live node must take ownership in a later epoch and recover every write for which the client received a complete success response. Writes without such a response may survive or be lost. The case detects premature acknowledgements that lead to lost writes in the run. It measures neither a recovery deadline nor survival after multiple node losses. |
@@ -940,6 +966,7 @@ design, because the syscall tables come only with a published archive.
 | `durable-threaded-takeover` | The owner-loss workload runs on three threaded nodes, with positive peer acknowledgements held at the moment of owner loss. Every fully acknowledged write must survive takeover. |
 | `durable-platform-definition` | A separate node executable installs fixture definitions for two tenants. Ordinary bindings reach the shard owner's build across two builds. Copy tokens show warm reuse within a tenant and isolation across tenants. A platform object runs an alarm, reopens after idle release, and recovers every acknowledged SQL write after owner loss. |
 | `durable-threaded-fence` | A paused old owner has positive acknowledgements withheld until a live node acquires a higher shard epoch. Releasing the acknowledgements before the confirmation deadline must never return success to that old owner's write. The old owner drops the fenced term. The successor reads the earlier confirmed value and the second write flushed by both partners. |
+| `durable-threaded-alarm-retry` | With a 16 ms initial delay in the test daemon, a handler throws before rescheduling at least eight times. Deploying the repair lets the same alarm fire through the real kernel with `retryCount` 6 and clears the extended retry. |
 | `durable-threaded-alarm-fence` | A nonretrying abort clears its schedule, and a constructor exception consumes retries with backoff. When both partners flush an alarm clear and hold their replies through takeover, the old owner cannot return success. The successor recovers both that clear and a previously confirmed clear. An untouched schedule on the same shard fires exactly once, and a rescheduled alarm does not fire at its old time. |
 | `durable-threaded-object-sqlite-heap` | A 1 MiB fixture rolls back synchronous and asynchronous SQL transactions, including a caught refusal followed by a KV write. A single refused write preserves the object for a later write. A rollback of earlier writes or pending alarm changes fails the response and preserves confirmed storage. The fixture checks two idle trims on an open ordinary WebSocket, then opens objects one at a time to measure 256 simultaneously open connections. It checks idle and close credits and confirmation for an object with a retained cursor. |
 | `durable-threaded-object-sqlite-process-memory` | A live ArrayBuffer consumes shared process headroom. A larger SQL allocation rolls back with a retryable `OVERLOADED` exception and the original connection still serves a read. |

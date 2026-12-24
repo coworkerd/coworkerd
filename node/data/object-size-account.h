@@ -235,14 +235,16 @@ inline ObjectSizeHooks bindGrowth(GrowthAccount& account, ObjectSizeHooks hooks,
 // decision and settlement of every old stream release the namespace.
 // Registration absence is proof only for a previously verified binding.
 inline kj::Promise<void> releaseNamespaceSizes(GrowthAccount& account, state::NamespaceReader& reader,
-    state::NamespaceRegistration known, std::function<kj::Promise<void>()> settle) {
+    state::NamespaceRegistration known, std::function<kj::Promise<void>(DeletionBasis)> settle) {
   auto& id = known.namespaceId;
   KJ_REQUIRE(!id.empty() && !known.tenantId.empty() && settle);
+  auto basis = DeletionBasis::NAMESPACE;
   if (!co_await reader.deleted(id)) {
+    basis = DeletionBasis::REGISTRATION_GONE;
     auto registration = co_await reader.registration(id);
     KJ_REQUIRE(!registration, "namespace deletion is not confirmed");
   }
-  co_await settle();
+  co_await settle(basis);
   account.removeNamespace(id);
 }
 

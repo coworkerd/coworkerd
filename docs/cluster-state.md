@@ -76,7 +76,7 @@ term record's nonce in 32 lowercase hexadecimal digits.
 | `do/<namespace>/shards/<shard>/alarms/<object>/<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
 | `alarm-wake/<node>/<nodeEpoch:10 decimal>/<namespace>/<shard>/<term>-<nonce:32>` | Empty locator for discovery, present before the first confirmation even on a shard with no alarms | The opening owner |
 | `do/<namespace>/objects/<object>/facets/<db>` | Permanent number, parent and exact name. Deletion adds a term-specific request and then a permanent `.deleted` mark | The shard owner |
-| [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts, logs and snapshots. Partners can publish small logs. Restore writes a new target |
+| [Database files and cuts](durable-data-format.md#2-layout) | Immutable cut markers and LTX files. See [database layout](durable-data-format.md#2-layout) | The owner writes cuts and logs. Partners can publish small logs. Restore writes a new target. See [snapshot availability](#storage-operations-and-policy) |
 | `nodes/<node>/durable-usage` | What that node's Durable Objects of each tenant hold, as it last published them (the `durableObjectBytes` quota, section 12) | The node itself |
 | `nodes/<node>/usage-rows/<tenant>/<hour>/<revision:10 decimal>` | Absolute counts for one tenant on that node | That node under the writer fence |
 | `nodes/<node>/usage-retention/<hour>` | The first retained hour ([bucket format §12](bucket-format.md#12-what-nodes-write-about-themselves)) | A writer holding the node fence |
@@ -92,7 +92,7 @@ claims have a `current` hint. It supplies a starting sequence, never ownership.
 
 | Identity | May | For |
 | --- | --- | --- |
-| `node-<nodeId>` | Read the bucket marker and registered features, change hints, tenant and namespace registrations, hostname claims, manifests and tenant code ([bucket format §4](bucket-format.md#4-layout)). List the prefixes needed for discovery. Read and list `members/`, `nodes/` and `do/`. Write and delete its own `members/<nodeId>/*` (including `probe/check-…`), `nodes/<nodeId>/probe/*`, `nodes/<nodeId>/usage-rows/*`, `nodes/<nodeId>/usage-retention/*` and `nodes/<nodeId>/durable-usage`. Write `do/*/shards/*` and `do/*/objects/*` for ownership, alarm hints, facet registrations, cuts and LTX files. Allow conditional reads, multipart upload, completion, listing and abort for database files. Across owners, list and write `alarm-wake/*` for empty alarm locators and predecessor cleanup without read access. See [the durable data format](durable-data-format.md) | That node |
+| `node-<nodeId>` | Read the bucket marker and registered features, change hints, tenant and namespace registrations, hostname claims, manifests and tenant code ([bucket format §4](bucket-format.md#4-layout)). List the prefixes needed for discovery. Read and list `members/`, `nodes/` and `do/`. Write and delete its own `members/<nodeId>/*` (including `probe/check-…`), `nodes/<nodeId>/probe/*`, `nodes/<nodeId>/usage-rows/*`, `nodes/<nodeId>/usage-retention/*` and `nodes/<nodeId>/durable-usage`. Write `do/*/shards/*` and `do/*/objects/*` for ownership, alarm hints, facet registrations, cuts and LTX files. Allow conditional reads, multipart upload, completion, listing and abort for database files. Across owners, list and write `alarm-wake/*` for empty alarm locators without read access. See [the durable data format](durable-data-format.md) | That node |
 | `deploy` | Everything | The control plane and its operations tool |
 
 A node therefore cannot change what is deployed, cannot read tenant credentials, and cannot write another node's membership, suspects or usage; the Durable Object shards' objects are every node's to write, since any node may take a shard over, and ownership rests on create-if-absent and data publication on epoch fencing; the policy does not protect Durable Object data against a compromised node. Every prefix in the policy ends with `/`, so that `node-1` cannot write below `node-10`. On bare metal the store's identities are configured by hand to the same effect; `coworkerd check storage` reports whether a node's identity is held to it ([installing and running](guide/install.md), section 4). [Egress and authentication](egress-and-auth.md) describes the identities and how requests are signed.
@@ -467,6 +467,23 @@ The node's `durableLog.data.waiting` identifies missing answers. `shortfalls` co
 recorded partners with the current default. A shortfall alone does not mean writes have
 stopped. `pending` reports databases awaiting confirmation under an open term.
 
+`durableLog.data.maxSmallLogs` reports the largest number of small logs selected for
+replay after the latest snapshot or merge among this node's live and retained writer
+streams. `count` is a number and `database` is the corresponding bucket prefix. A tie
+uses the first prefix in lexical order. A zero count has a null database. The whole
+field is null when the writer sample is unavailable. Reading state does no bucket I/O.
+
+Above 512 small logs the node emits `publication-small-log-backlog` with `database`,
+`smallLogs`, `decision` and `reason`. An inherited backlog produces one warning at
+open. The next warnings come at 1,024, 2,048 and further powers of two until the
+count falls back to 512 or below. For example, `staging-slot-denied` means that a
+tenant or node staging limit deferred work. An unfinished pass reports `in-progress`.
+
+For each open database, `publication-snapshot-deferred` gives the `database`
+and a `reason` of `staging-slot-denied`, `database-closed` or `no-answer`.
+A timeout reports `no-answer` as `publication-snapshot-timeout` with the
+`stage` of the wait. Repeated passes suppress the same reason.
+
 Keep each node ID with exactly one data directory. Never start a second process with
 a copy of the directory, even after its registration expires. Follow the
 [handover rules](durable-data-format.md#63-after-the-owner-is-lost) before retiring a
@@ -508,35 +525,69 @@ log to hide a checksum failure could return the wrong state.
 
 On first access the owner establishes the history it can recover. It confirms a cut
 marking the first commit of its term before serving that database. Late files from a
-previous term cannot extend the selected prefix past that boundary. The owner can
-reuse a local SQLite image only at a verified position. An open following a process
-restart discards changes beyond the recorded prefix and verifies the image before
-applying subsequent history. A machine restart requires rebuilding the image.
+previous term cannot extend the selected prefix past that boundary. A local image can
+be reused only at a verified position. Plan for a cold open after a node restart even when the database files
+remain on disk ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 Keep all owner and partner logs until the node settles their obligations.
 
 Deleting a facet first requires a request for that number and term, then a fresh
 authority check and confirmation of the permanent mark. The request alone cannot
 free the name. Before writing its own cut a successor checks for pending deletion
 and any prior evidence excluding it. Reusing a name takes a number above every
-previous allocation. `deleteAll()` instead commits a change to the same database
-and leaves a small snapshot. See [facet deletion](durable-data-format.md#21-deleting-a-facet).
+previous allocation. `deleteAll()` clears the same database with an ordinary write.
+It does not require a snapshot. See [facet deletion](durable-data-format.md#21-deleting-a-facet).
 
 ### Storage operations and policy
 
 | Operation | Default trigger | Effect |
 | --- | --- | --- |
 | Owner upload | Every 30 seconds for changed databases | Create one or more small LTX logs. Split only between commits. A single encoded request is limited to 68 MiB |
-| Partner upload | Missing coverage notice for three upload intervals | Publish records still owed to the bucket |
-| Merge | At least 64 selected small logs or 32 MiB of them | Combine selected inputs in a merged log |
-| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size at the pinned position | Write a verified image from one read transaction. If a merge is also due, take the snapshot first and reassess the remaining logs |
+| Partner upload | Missing coverage notice for three partner intervals (90 seconds by default) | Publish records still owed to the bucket. The manual [`takeover-core`](../tests/cluster/faults/takeover-live.mjs) case checks partner publication during takeover |
+| Merge | At least 64 selected small logs or 32 MiB of them, or five minutes idle with pending small logs. In the step about one second after an open, 16 small logs are enough. Idleness merges small logs only: merged logs are merged with each other at 64 of them (16 in that step after an open) or 32 MiB of them. A database of 4 MiB or more that has no snapshot does not merge its merged logs with each other | Since 0.7.3 ([#964](https://github.com/coworkerd/coworkerd/pull/964)) the owner combines the logs into one. A pass takes at most 512 files, 64 MiB of files and 32 MiB of pages. It goes ahead even if a due snapshot must wait |
+| Snapshot | Selected log bytes reach the larger of 4 MiB and the database size, or more than 128 small logs are selected for a database up to 256 MiB (merged logs count as well while the database has no snapshot) | Check the rule again at the pinned position and publish the confirmed image |
 
-A store outage can leave more than one interval of writes on disk. Large files can use
-multipart uploads. Readers check range requests against the listed validator. Cleanup
-verifies replacement and current authority before deleting inputs and respects retention.
-These thresholds and cache policy can change independently of the
-[fixed format](durable-data-format.md#91-fixed-in-format-2).
+**0.7.0 to 0.7.2** have neither multi-log merges nor live owner snapshots
+([#949](https://github.com/coworkerd/coworkerd/issues/949)). Since 0.7.3 the owner checks both about one second after it
+opens a database, and then every 30 seconds ([#999](https://github.com/coworkerd/coworkerd/pull/999)).
+The thresholds are fixed. The
+[installation guide](guide/install.md#when-the-node-uploads-merges-and-snapshots-a-database) lists the settings that
+do not change them. A store outage can leave more than one interval of writes on disk. Readers check range requests
+against the listed validator.
 
-D1 keeps history for seven days by default. Ordinary objects default to no extra history.
+On the first compaction turn after open, a snapshot due by bytes takes
+priority through **32 MiB** and one due by count through **256 MiB**.
+Otherwise a due merge goes first. If the copy fails while staging the snapshot
+or streaming it directly to the store, the node gives a due merge priority
+once on the next open. The node remembers up to 256 such databases.
+If a staging slot or reader is unavailable, the owner retries about once a
+second until the turn runs, the regular interval arrives or the owner stops.
+
+Above 256 MiB the opening turn merges the first consecutive run of at least
+two eligible files of at most 4 MiB each. It skips larger files without
+fetching them and ends the run at the next larger file. The ordinary pass
+keeps its usual input limits.
+
+Each scheduled merge takes at most 512 inputs. On the opening turn, after
+five seconds of reads the owner publishes the verified prefix if it contains
+at least two inputs. If the first file exceeds 32 MiB encoded or in decoded
+pages, the owner skips it and starts the read budget at the next eligible
+input. The node remembers up to 256 such file names across reopens. The
+skipped files still count for replay. Closing an owner stops the merge
+before the next input and discards the unfinished output.
+
+**0.7.3 removes no replaced file.** By default the owner neither checks nor logs which files it could remove
+([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). After an open and after a publication it still
+lists the directory and plans the replay again. Allow space for the inputs, the merged logs and the snapshots
+([#987](https://github.com/coworkerd/coworkerd/issues/987)). Tests that need records of the candidates set
+`COWORKERD_RECORD_CLEANUP_FOR_TEST=1` when the node starts. Two cases with lowered thresholds on three nodes
+check a root, a facet and D1. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+checks merges on first open, after restart and after takeover, and that the original keys remain.
+[`publication-snapshots`](../tests/cluster/faults/publication-snapshots.case.mjs)
+checks that a successor opens the latest snapshot plus one log.
+Parts of abandoned multipart uploads [stay in the bucket](durable-data-format.md#8-file-contents) too.
+
+Default retention is seven days for D1 and zero for ordinary objects. Retention
+affects which restore points are available even while the files remain in the bucket.
 A [D1 restore](guide/databases.md#11-restore-to-a-published-point) reads a published point
 and creates a new target. A write still awaiting upload may already be visible to the
 live database. It cannot yet be selected from the bucket for restore.
@@ -546,6 +597,7 @@ live database. It cannot yet be selected from the bucket for restore.
 The root database holds the alarm time. On takeover the successor records due-now hints
 for the affected roots before opening. The owner checks SQLite and ownership before
 dispatching. A hint can outlive an alarm and a confirmed alarm can precede its hint.
+Old hints and locators accumulate ([#954](https://github.com/coworkerd/coworkerd/issues/954)).
 The locator lets a successor discover the shard without waiting for a request.
 Recovery and a missing holder can delay delivery. Make the handler safe to retry.
 See [alarms](guide/durable-objects.md#5-alarms).
@@ -570,6 +622,9 @@ work or a busy connection can defer the checkpoint.
   the other nodes. Reads and non-growing transactions remain possible over the limit.
   Each node publishes its local bytes to `nodes/<id>/durable-usage` and reads the other
   members' reports every `durableObjects.usagePublishMs` (one hour by default).
+  Releasing a deleted namespace's charge also wakes this loop. The counter
+  `durableLog.storage.releasePublishes` counts successful publications triggered by
+  these wakeups. Several releases can share one publication.
   A report excludes reservations and bytes learned from other nodes. The tenant total
   can lag remote commits. Check `durableLog.storage` on the owner for its local bytes,
   estimated total, last applied quota and refusal count.

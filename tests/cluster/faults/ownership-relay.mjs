@@ -17,22 +17,35 @@ function omitEnd(xml, key) {
     '<KeyCount>' + (Number(count) - removed) + '</KeyCount>');
 }
 
-// Only the first PUT to an armed term or end key is affected. Retain the
+// Only the first PUT to an armed key triggers a fault. Retain the
 // original signed request in memory, never in the trace. Independent GETs
 // still reach the store while the first create is waiting for a retry.
 export function ownershipRelay(storage) {
   const plans = new Map();
   const blocked = new Map();
   const pending = new Map();
-  let hidden, repaired, deletionKey, replay;
+  let hidden, repaired, deletionKey, replay, listing;
   const events = [];
   let seq = 0, overflow = false;
   function control(req, res) {
     if (req.method === 'POST') {
       const { searchParams } = new URL(req.url, 'http://localhost');
       const key = searchParams.get('key'), fault = searchParams.get('fault');
-      if (!/^do\/[0-9a-f]{64}\/shards\/\d+\/terms\/[0-9a-f]{8}(\.end)?$/.test(key) ||
-          plans.has(key)) return res.writeHead(400).end();
+      if (fault === 'hold-list' && !listing &&
+          /^do\/[0-9a-f]{64}\/objects\/[0-9a-f]{64}\/[0-9a-f]{8}\/$/.test(key)) {
+        listing = { key, ...Promise.withResolvers() };
+        return res.writeHead(204).end();
+      }
+      if (fault === 'release-list' && listing?.key === key) {
+        listing.resolve();
+        listing = undefined;
+        return res.writeHead(204).end();
+      }
+      const term = /^do\/[0-9a-f]{64}\/shards\/\d+\/terms\/[0-9a-f]{8}(\.end)?$/.test(key);
+      const facet = /^do\/[0-9a-f]{64}\/objects\/[0-9a-f]{64}\/facets\/[0-9a-f]{8}\.deleted$/.test(key);
+      if (plans.has(key) || !(term || (facet && ['landed', 'resume'].includes(fault)))) {
+        return res.writeHead(400).end();
+      }
       const held = pending.get(key);
       if (held && ['deliver', 'retry', 'race'].includes(fault)) {
         // The client has already lost its reply. Delivery is independent
@@ -136,6 +149,11 @@ export function ownershipRelay(storage) {
       }
 
       try {
+        if (event.method === 'LIST' && listing?.key === key) {
+          event.held = ++seq;
+          await listing.promise;
+          if (outgoing.destroyed) return;
+        }
         // R1: until the fixture has stopped the old daemon, no reply,
         // including one to a timeout retry, may resolve its receipt.
         if (blocked.has(key)) {

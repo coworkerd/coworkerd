@@ -11,6 +11,12 @@ namespace coworkerd::data::probe {
 
 using Disk = ProbeSlot;
 
+inline OpenEvent commitEvent(std::string operation, const Commit& commit, std::string partner = {}) {
+  return {std::move(operation), std::move(partner), {}, static_cast<uint64_t>(commit.payload.unixMs),
+      commit.payload.frames.size(), commit.number, commit.preChecksum, commit.postChecksum,
+      commit.payload.pageSize};
+}
+
 // One actual kernel delivery in the isolated fixture. The
 // frame copy is private to the case and never goes on the event pipe.
 struct Delivery final: OwnerIO {
@@ -19,11 +25,13 @@ struct Delivery final: OwnerIO {
   const kj::ReadableFile& image;
   OpenObserve observe;
   PublicationPoint prefix;
+  bool observeFlush;
   uint64_t number = 0, before = 0, after = 0;
 
   Delivery(Disk& local, const kj::Directory& directory, const kj::ReadableFile& image,
-      OpenObserve observe, PublicationPoint prefix)
-      : local(local), directory(directory), image(image), observe(std::move(observe)), prefix(std::move(prefix)) {}
+      OpenObserve observe, PublicationPoint prefix, bool observeFlush = false)
+      : local(local), directory(directory), image(image), observe(std::move(observe)), prefix(std::move(prefix)),
+        observeFlush(observeFlush) {}
 
   uint64_t recordBytes(const CommitFrames& data) const override { return data.frames.size(); }
   bool openAndLeased(const TermRecord& record) const override {
@@ -36,12 +44,13 @@ struct Delivery final: OwnerIO {
     number = commit.number;
     before = commit.preChecksum;
     after = commit.postChecksum;
-    if (observe) co_await observe({"commit", {}, {}, 0, 0, number, before, after, commit.payload.pageSize});
+    if (observe) co_await observe(commitEvent("commit", commit));
     auto path = prefix.image.through ? "delivered.frames" : (number == 1 ? "first.frames" : "second.frames");
     auto copy = directory.openFile(kj::Path({path}), kj::WriteMode::CREATE);
     copy->writeAll(kj::arrayPtr(commit.payload.frames.data(), commit.payload.frames.size()).asBytes());
     copy->sync();
     directory.sync();
+    if (observeFlush) co_await observe(commitEvent("flush", commit));
   }
   std::string oldPage(uint64_t through, uint32_t page) override {
     KJ_REQUIRE(through == prefix.image.through && page && page <= prefix.image.pageCount);

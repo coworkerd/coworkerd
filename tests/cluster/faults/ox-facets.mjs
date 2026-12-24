@@ -19,9 +19,34 @@ export const coldFacetWorker = `
   export class Note extends DurableObject {
     opened = crypto.randomUUID();
 
+    webSocketMessage(socket, data) { socket.send(data); }
+
     async fetch(request) {
       const action = new URL(request.url).pathname.split('/').at(-1);
       const reply = values => Response.json({ opened: this.opened, values });
+      if (request.headers.has('upgrade')) {
+        const [client, socket] = Object.values(new WebSocketPair());
+        if (action === 'park') this.ctx.acceptWebSocket(socket);
+        else {
+          socket.accept();
+          socket.addEventListener('message', event => socket.send(event.data));
+        }
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      if (action === 'commit') {
+        await this.ctx.storage.put('value', 'committed');
+        return reply('committed');
+      }
+      if (action === 'root') return reply(await this.ctx.storage.get('value') ?? null);
+      if (action === 'catch') {
+        const child = this.ctx.facets.get('left', () => ({ class: this.ctx.exports.Page }));
+        try {
+          await child.fetch(request.url);
+        } catch (error) {
+          return reply([error.message, await this.ctx.storage.get('value')]);
+        }
+        throw new Error('cold facet selected before release');
+      }
       if (action === 'delete') {
         this.ctx.facets.delete('left');
         return reply('deleted');
@@ -57,7 +82,7 @@ export async function checkColdFacets({ url, namespaceId, admin, restart, getObj
   assert.match(namespaceId, /^[0-9a-f]{64}$/);
   const opened = new Map();
   async function call(name, action, expected) {
-    const response = await fetch(`${url}/${name}/${action}`, {
+    const response = await fetch(`${url()}/${name}/${action}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000),
     });
     const text = await response.text();

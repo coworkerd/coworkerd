@@ -186,6 +186,11 @@ struct MemberTable {
   // cache, never an authority for placement or a proof that a missing process died.
   std::map<std::string, Member> recoveryMembers;
   bool recoveryHistoryIncomplete = false;
+  // Lease clock at the start of the last complete, dated member scan.
+  // A retained table can still route requests after a failed LIST, but
+  // cannot establish compatibility for automatic merges and snapshots.
+  double compactionListMs = -1;
+  std::string unreadableMembers;  // Live IDs skipped in the last published scan.
 };
 
 // All access takes place on the Server's KJ event loop. Request handling only

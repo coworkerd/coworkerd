@@ -69,7 +69,10 @@ public:
   // Resolve on CONTROL before opening a term store. The grant and its
   // pending operations belong to this shard service and end before it.
   kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard, uint64_t serving = 0);
-  void closeLocalRoutes() { closing = true; }
+  void closeLocalRoutes() {
+    closing = true;
+    if (routes) routes->stopSelections();
+  }
   void monitorRestored(std::unique_ptr<data::NodeGrant>, const data::TermRecord&);
 
   // On CONTROL. Only a definite non-owner result before copying is empty.
@@ -138,6 +141,7 @@ private:
     virtual uint64_t current(const Key&) const = 0;
     virtual bool switching(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
+    virtual void stopSelections() = 0;
     virtual void drop() = 0;
     virtual kj::Promise<void> maintain(double deadline, Released&, bool restart) = 0;
     virtual void membersChanged() = 0;
@@ -145,7 +149,6 @@ private:
     virtual void pendingWrite(const data::Shard&, uint64_t term) = 0;
   };
   struct Registered;
-  std::unique_ptr<Routes> routes;
   std::function<kj::Promise<ShardRoute>(data::Shard)> readOnly;
   std::set<std::string> restoring;
   static std::string termNonce();
@@ -184,6 +187,8 @@ private:
   uint64_t releases = 0, releaseFailures = 0, dropped = 0, drops = 0;
   uint64_t waits = 0;
   std::string lastRelease = "null", lastDrop = "null";
+  // Destroy outstanding route work before its store and callbacks.
+  std::unique_ptr<Routes> routes;
 };
 
 }  // namespace coworkerd

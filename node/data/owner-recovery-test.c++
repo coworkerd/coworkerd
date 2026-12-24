@@ -874,10 +874,57 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
   }
   reject([&] { OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NONE); });
   expect(records.read(2).has_value(), "unproven namespace removal lost a record");
-  OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE);
+  auto budget = makeNodeUploadBudget(first + second + 1);
+  auto hold = budget->reserve(root, term, second);
+  hold->commit(2);
+  hold->flushed();
+  hold->expose();
+  hold.reset();
+  auto other = root;
+  other.object.namespaceId = std::string(64, 'f');
+  budget->recover(other, term, 1, first, false);
+  auto pending = budget->reserve(root, term, 1);
+  // A registration can restore the full debt before installing any writer.
+  auto restored = makeNodeUploadBudget(first + second);
+  OwnerInventory::load(path).restore(*restored);
+  expect(!restored->reserve(other, term, 1), "missing restored owner debt");
+  // A corrupt journal in a neighboring namespace must not be opened.
+  auto unrelated = kj::Path::parse(kj::str(ownerStem(other, term).c_str(), ".recovery"));
+  dir->openFile(unrelated, kj::WriteMode::CREATE)->writeAll(kj::str("broken").asBytes());
+  auto reclaim = [&](DeletionBasis basis) {
+    std::vector<OwnerEvidence> receipts;
+    OwnerInventory::reclaimNamespace(path, root.object.namespaceId, basis, &receipts);
+    return receipts;
+  };
+  auto settled = reclaim(DeletionBasis::NAMESPACE);
+  expect(dir->openFile(unrelated)->readAllText() == "broken", "changed unrelated owner journal");
+  reject([&] { OwnerInventory::load(path); });  // Startup still checks every namespace.
+  dir->remove(unrelated);
   auto closed = journal.read();
+  expect(settled == std::vector<OwnerEvidence>{closed}, "wrong terminal receipt");
+  restored->reclaimed(settled.front());
+  expect(bool(restored->reserve(other, term, first + second)), "restored account retained trimmed debt");
+  reject([&] { budget->reclaimed(saved); });
+  reject([&] { budget->reclaimed(closed); });
+  pending.reset();
+  expect(!budget->reserve(other, term, second), "premature upload credit");
+  budget->reclaimed(closed);
+  auto retry = reclaim(DeletionBasis::REGISTRATION_GONE);
+  expect(retry == settled, "lost receipt after trimming");
+  budget->reclaimed(retry.front());
+  expect(budget->reserve(other, term, second + 1) && !budget->reserve(root, term, 1),
+      "deleted stream still charged or accepting");
+  expect(!budget->reserve(other, term, second + 2), "released a neighbor's upload charge");
   expect(closed.deletion == DeletionBasis::NAMESPACE && closed.settled == 2 &&
       !records.read(1) && !records.read(2), "deleted namespace retained owner debt");
+  // A terminal watermark alone cannot cover a missing final facet admission.
+  RecoveryJournal child(*dir, facet, term);
+  child.registered(space);
+  child.settle(1, DeletionBasis::NAMESPACE);
+  reject([&] { reclaim(DeletionBasis::NAMESPACE); });
+  // Departure needs no live receipt and can still skip this settled journal.
+  OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE);
+  expect(child.read().settled == 1 && !child.read().exposed, "departure invented an admission");
 }
 
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
@@ -1070,7 +1117,8 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   job.registration = other;
   reject([&] { run(); });
   job.registration = ticket;
-  bool marked = true;
+  bool marked = true, interrupted = false;
+  Database drained{root.object, 4};
   unsigned reads = 0;
   Handover verify{space.shards,
     [&](TermRecord record, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
@@ -1081,7 +1129,10 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
       job.read = OwnerIndexJob::Read{result.index, db, epoch};
       return run().evidence.value();
     },
-    [&](std::string name) -> kj::Promise<bool> { return marked && name == key(FacetKey{facet, true}); }};
+    [&](std::string name) -> kj::Promise<bool> {
+      return (marked && name == key(FacetKey{facet, true})) ||
+          (interrupted && name == key(FacetKey{drained, true}));
+    }};
   reject([&] { verify.verify(old).wait(wait); });
   live.published({root, {File::SMALL_LOG, 1, 1, term}}, 0);
   marked = false;
@@ -1090,6 +1141,35 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   reads = 0;
   verify.verify(old).wait(wait);
   expect(reads == 35, "skipped frozen stream");
+
+  // The permanent mark landed after publication but the owner stopped
+  // before saving its settlement. Require the exact file-worker receipt.
+  interrupted = true;
+  reject([&] { verify.verify(old).wait(wait); });
+  RecoveryJournal drainedJournal(*dir, drained, term);
+  unsigned attempts = 0;
+  verify.settlePublishedFacet = [&](FacetKey mark, Term epoch) -> kj::Promise<OwnerEvidence> {
+    expect(mark == FacetKey{drained, true} && epoch == term, "settled a different facet");
+    if (++attempts == 1) {
+      auto wrong = drainedJournal.read();
+      wrong.settled = 1;
+      wrong.deletion = DeletionBasis::FACET;
+      ++wrong.term;
+      return wrong;
+    }
+    OwnerFileJob save{*ticket, ticket, space, drained, term, shard, mark};
+    auto reply = save.run(path);
+    save.verify(reply);
+    return reply.evidence;
+  };
+  reject([&] { verify.verify(old).wait(wait); });
+  verify.verify(old).wait(wait);
+  verify.verify(old).wait(wait);
+  auto saved = drainedJournal.read();
+  expect(attempts == 2 && saved.settled == 1 && saved.published == 1 &&
+      saved.deletion == DeletionBasis::FACET, "lost or repeated marked facet settlement");
+  interrupted = false;
+  reject([&] { verify.verify(old).wait(wait); });
   job.read.reset();
   auto different = job;
   different.space.namespaceId = std::string(64, 'f');

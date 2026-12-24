@@ -15,6 +15,9 @@ inline ProcessPool::DurableChannel writerChannels(DurableLogPort& port) {
     .drain = [&port](const std::string& channel) { return port.drainChannel(channel); },
     .spawned = [&port](const std::string& channel, uint64_t generation, uint32_t pid, kj::OwnFd fd) {
       port.writerStarted(channel, generation, pid, kj::mv(fd));
+    },
+    .current = [&port](const std::string& processId, uint64_t generation) {
+      return port.writerCurrent(processId, generation);
     }
   };
 }
@@ -27,10 +30,12 @@ template <typename LiveCatalog>
 ProcessPool::DurableChannel bindWriterChannels(DurableShards& shards, DurableLogPort& port,
     AlarmSchedule& alarms, state::Bucket expected, LiveCatalog& catalog, NodeRecovery recovery,
     RouteInputs routes) {
-  bindDataHooks(shards, port, alarms, {std::move(expected),
+  DataHooks hooks{std::move(expected),
       [&catalog] { return catalog.checkMarker(); }, catalog.dispatch(), catalog.tenants(), recovery,
       [&catalog](const state::NodeRegistration& member) { return catalog.admittedNode(member); },
-      std::make_shared<const RouteInputs>(std::move(routes))});
+      std::make_shared<const RouteInputs>(std::move(routes))};
+  hooks.requireComplete();
+  bindDataHooks(shards, port, alarms, std::move(hooks));
   return writerChannels(port);
 }
 

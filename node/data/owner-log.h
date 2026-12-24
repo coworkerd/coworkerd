@@ -254,6 +254,9 @@ public:
   // Only after durable cut settlement and reclamation, including at
   // startup. Close the stream without manufacturing bucket coverage.
   virtual void recoverSuperseded(const OwnerEvidence&) = 0;
+  // After all local writers have stopped and the file worker has
+  // persisted the terminal namespace decision for this exact stream.
+  virtual void reclaimed(const OwnerEvidence&) = 0;
   // Terminal accounting after verified deletion (§§2, 10). This grants
   // no upload, confirmation, withdrawal or reuse of a number. The budget
   // and recovery adapter must outlive the operation.
@@ -326,6 +329,7 @@ public:
   OwnerLog(Database, TermRecord, RecoveredDatabase, ltx::Sidecar, PendingLimits, OwnerIO&,
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
+  uint64_t monotonicMs() const;
   Pending pending() const;
   // Numbered commits beyond the confirmed prefix, without unused admission
   // tickets. A client timeout does not release the underlying charge.
@@ -388,6 +392,15 @@ public:
   // At most limit consecutive records strictly after the cursor, skipping
   // already uploaded history. Never expose an unregistered facet.
   std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
+
+  // Read the released position without copying or retaining its WAL payload.
+  struct ReleasedEnd {
+    uint32_t pageSize;
+    uint64_t checksum;
+    uint32_t pageCount;
+    int64_t unixMs;
+  };
+  ReleasedEnd releasedEnd(const Database&, Term, uint64_t position) const;
 
   // A large periodic batch may be measured on a worker. Weak handles
   // let a snapshot retire the suffix without pinning the whole backlog.

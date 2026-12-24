@@ -65,30 +65,87 @@ export function readPatterns(document) {
   return patterns;
 }
 
-export function bucketCensus(patterns = ['bucket-format', 'cluster-state', 'durable-data-format'].flatMap(name =>
-  readPatterns(readFileSync(new URL(`../../docs/${name}.md`, import.meta.url), 'utf8')))) {
+export function layouts() {
+  const documents = new Map();
+  for (const name of ['bucket-format', 'cluster-state', 'durable-data-format']) {
+    const file = `docs/${name}.md`;
+    for (const pattern of readPatterns(readFileSync(new URL('../../' + file, import.meta.url), 'utf8'))) {
+      if (!documents.has(pattern)) documents.set(pattern, []);
+      documents.get(pattern).push(file);
+    }
+  }
+  return documents;
+}
+
+export function addWriters(coverage, pattern, writers) {
+  const all = coverage[pattern] ??= {};
+  for (const [writer, cases] of Object.entries(writers)) {
+    assert.ok(['node', 'apiserver', 'fixture'].includes(writer), 'invalid census writer');
+    assert.ok(Array.isArray(cases) && cases.length && cases.every(name => typeof name === 'string' && name.length),
+      'missing census case');
+    const names = all[writer] ??= [];
+    for (const name of cases) if (!names.includes(name)) names.push(name);
+  }
+}
+
+// Restore also writes snapshots. Only the dedicated live-owner cases
+// establish that the background publisher produced each kind of file.
+export function publicationCase(pattern) {
+  if (pattern.includes('/log1-')) return 'publication-merges';
+  if (pattern.includes('/snapshot-')) return 'publication-snapshots';
+}
+
+export function reportCoverage(patterns, coverage, selection) {
+  const missing = [];
+  for (const pattern of [...patterns].sort()) {
+    const writers = coverage[pattern] ?? {};
+    for (const [writer, cases] of Object.entries(writers)) console.log(`${pattern} ${writer}: ${cases.sort().join(', ')}`);
+    const required = publicationCase(pattern);
+    if (required ? !writers.node?.includes(required) : !writers.node && !writers.apiserver) missing.push(pattern);
+  }
+  console.log(`${missing.length} unwritten bucket patterns ${selection}`);
+  return missing;
+}
+
+export function bucketCensus(patterns = [...layouts().keys()]) {
   const rules = [...new Set(patterns)].map(pattern => [pattern, compile(pattern)]);
-  const missing = new Set(patterns);
+  const coverage = Object.create(null);
   const errors = [];
   return {
+    coverage,
     record({ writes, final }, cases) {
       const keys = new Map(writes);
       for (const key of final) {
         if (!keys.has(key)) errors.push(`unrecorded final key ${JSON.stringify(key)} in ${cases.join(', ')}`);
       }
+      // Only this project's own node writes can meet a publication or
+      // lifetime requirement. Include keys removed before teardown.
+      const required = new Map();
+      for (const name of cases) {
+        // Each snapshot case needs its own node write.
+        const proofCase = ['publication-short-bursts', 'publication-steady-writes'].includes(name)
+          ? 'publication-snapshots' : name;
+        const kinds = patterns.filter(pattern => name.startsWith('lifetime-')
+          ? pattern.startsWith('do/') : publicationCase(pattern) === proofCase);
+        if (kinds.length) required.set(name, new Set(kinds));
+      }
       let removed = 0;
       const retained = new Set(final);
-      for (const [key, names] of keys) {
+      for (const [key, writers] of keys) {
         if (!retained.has(key)) ++removed;
         const match = rules.find(([, matches]) => matches(key));
-        if (match) missing.delete(match[0]);
-        else errors.push(`undocumented key ${JSON.stringify(key)} written by ${names.join(', ')}`);
+        if (match) {
+          addWriters(coverage, match[0], writers);
+          for (const name of writers.node ?? []) required.get(name)?.delete(match[0]);
+        } else errors.push(`undocumented key ${JSON.stringify(key)} written by ${Object.values(writers).flat().join(', ')}`);
+      }
+      for (const [name, kinds] of required) {
+        for (const kind of kinds) errors.push(name + ' wrote no ' + kind);
       }
       console.log(`Bucket census: ${keys.size} distinct writes, ${removed} removed, ${final.length} final`);
     },
     report() {
-      const gaps = [...missing].sort();
-      console.log(`${gaps.length} unwritten bucket patterns in this selection`);
+      const gaps = reportCoverage(new Set(patterns), coverage, 'in this selection');
       for (const pattern of gaps) console.log('  ' + pattern);
       if (errors.length) throw new Error('Bucket census failed\n' + errors.join('\n'));
       return gaps;

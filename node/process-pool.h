@@ -195,6 +195,8 @@ public:
     // The registered writer receiver checks the pid from posix_spawn
     // against HELLO. Only one receiver owns the inherited descriptor.
     std::function<void(const std::string&, uint64_t, uint32_t, kj::OwnFd)> spawned = {};
+    // CONTROL has observed a loss before the next admission requests rotation.
+    std::function<bool(const std::string&, uint64_t)> current;
 
     struct WalProbe {
       kj::StringPtr expected;

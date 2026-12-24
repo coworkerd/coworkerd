@@ -178,6 +178,11 @@ struct ObjectSizeHooks {
   // accepting permanent deletion and local settlement.
   std::function<void(const Database&)> remove = {};
   std::function<std::shared_ptr<void>(const Object&)> pinDeletion = {};
+
+  void requireComplete() const {
+    KJ_REQUIRE(bool(current) && facets && local && cold && coldVersion && install && update && remove && pinDeletion,
+        "incomplete owner size accounting");
+  }
 };
 
 // One per object on the owner's event loop. Prepare before entering the

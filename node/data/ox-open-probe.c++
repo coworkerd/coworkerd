@@ -6,10 +6,13 @@
 #include "owner-stream.h"
 #include "owner-writes.h"
 #include "bucket-terms.h"
+#include "cached-position.h"
+#include "upload-pruning.h"
 #include "support.h"
 #include "state/fresh-bucket.h"
 
 #include <kj/async-io.h>
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 
@@ -50,7 +53,41 @@ struct ObservedListing {
   }
 };
 
-void run() {
+// Exercise the dormant DELETE branch only in the disposable native bucket.
+// The real pruning code performs the replacement and term checks.
+struct PruneSource final: UploadSource {
+  ShardOpenings& holder;
+  Disk& slot;
+  Database db;
+  std::function<kj::Promise<bool>(Term)> readLatest;
+
+  PruneSource(ShardOpenings& holder, Disk& slot, Database db,
+      std::function<kj::Promise<bool>(Term)> readLatest)
+      : holder(holder), slot(slot), db(std::move(db)), readLatest(std::move(readLatest)) {
+    cleanup.recordOnly = false;
+  }
+  bool cutAnswered(const Database& database, Term term) const override {
+    return database == db && holder.cutAnswered(database, term);
+  }
+  bool leaseValid(Term term) const override {
+    return slot.openAndLeased(term) && holder.owns(db, term);
+  }
+  kj::Promise<bool> latest(Term term) override { return readLatest(term); }
+  uint64_t monotonicMs() const override { KJ_UNREACHABLE; }
+  bool prefixInBucket(const Database&, Term, uint64_t) const override { KJ_UNREACHABLE; }
+  kj::Promise<void> ensureHint(AlarmHint) override { KJ_UNREACHABLE; }
+  void commits(const FileKey&, const std::function<void(const Commit&)>&) override { KJ_UNREACHABLE; }
+  std::optional<std::string> localLog(const FileKey&) override { KJ_UNREACHABLE; }
+  void cacheLog(const FileKey&, std::string) override { KJ_UNREACHABLE; }
+  void evictLog(const FileKey&) override { KJ_UNREACHABLE; }
+  uint64_t chainChecksum(const Database&, uint64_t) override { KJ_UNREACHABLE; }
+  uint32_t chainPageSize(const Database&, uint64_t) override { KJ_UNREACHABLE; }
+  void snapshot(const Database&, const Visit&) override { KJ_UNREACHABLE; }
+  void published(const FileKey&) override { KJ_UNREACHABLE; }
+  bool abandoned(const MultipartCandidate&) const override { KJ_UNREACHABLE; }
+};
+
+void run(uint32_t shardCount) {
   ObjectStoreConfig config;
   auto port = line();
   KJ_REQUIRE(port.find_first_not_of("0123456789") == std::string::npos);
@@ -62,14 +99,17 @@ void run() {
   state::Bucket expected{std::stoull(line()), line()};
   auto ns = line(), object = line();
   Database db{{ns, object}, 0};
-  Shard shard{ns, shardOf(object, 1)};
+  Shard shard{ns, shardOf(object, shardCount)};
   auto instance = line();
   Term epoch{std::stoull(line())};
   auto action = line();
   bool orphan = action == "orphan";
   bool paired = action == "paired" || orphan;
   bool drain = action == "partner-drain";
-  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain);
+  bool broken = action == "broken";
+  bool persist = action == "persist";
+  bool prune = action == "prune";
+  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain || broken || persist || prune);
   std::optional<probe::PartnerProcess> partner;
   if (paired) partner.emplace(expected, db, instance, epoch, orphan);
   auto io = kj::setupAsyncIo();
@@ -119,7 +159,7 @@ void run() {
 
   Disk local;
   local.term = epoch;
-  ShardOpenings holder(shard, 1, epoch);
+  ShardOpenings holder(shard, shardCount, epoch);
   TermChecks checks{};
   checks.marker = check;
   checks.active = []() -> kj::Promise<bool> { return true; };
@@ -136,12 +176,63 @@ void run() {
   BucketOpenStore store(listing, local, db, epoch, expected, latest, holder);
 
   OpenBoundary boundary(db, epoch, holder, local, check, observe);
+  if (broken) {
+    auto failure = kj::runCatchingExceptions([&] { boundary.select(store).wait(wait); });
+    auto description = KJ_ASSERT_NONNULL(failure, "served a broken history").getDescription();
+    KJ_REQUIRE(description.contains("cannot resolve database history"), "unexpected recovery failure");
+    boundary.emit({"recovery-error", "cannot resolve database history"}).wait(wait);
+    return;
+  }
   auto directory = boundary.select(store).wait(wait);
   auto fs = kj::newDiskFilesystem();
   auto nextImage = fs->getCurrent().replaceFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
   auto image = stageOpening(directory, db, boundary, objects, nextImage->get(), wait);
-  local.save(verifiedPosition(image));
-  if (action != "open") {
+  auto point = verifiedPosition(image);
+  if (persist) {
+    const auto& plan = image.plan();
+    KJ_REQUIRE(!plan.logs.empty() && image.boundary().has_value(), "missing verified persisted endpoint");
+    FileKey file{db, plan.logs.back()};
+    auto name = key(file);
+    auto listed = std::ranges::find(directory.objects, name, &ListedObject::key);
+    KJ_REQUIRE(listed != directory.objects.end());
+    auto boot = CachedPosition::boot();
+    KJ_REQUIRE(!boot.empty(), "missing native boot identity");
+    CachedPosition cache{expected, {"owner", 1}, epoch, LocalCheckpoint{point,
+        VerifiedEndpoint{file, listed->etag, listed->size, point.checksum,
+          image.boundary()->pageSize, image.boundary()->pageCount}}};
+    auto live = [&] { boundary.live(); };
+    cache.run(fs->getCurrent(), db, boot, live);
+    cache.save.reset();
+    auto readBack = cache.run(fs->getCurrent(), db, boot, live);
+    KJ_REQUIRE(readBack.has_value() && readBack->position == point && readBack->endpoint.has_value() &&
+        readBack->endpoint->key == file && readBack->endpoint->etag == listed->etag);
+    boundary.emit({"position-saved", name, listed->etag, 0, listed->size, point.through}).wait(wait);
+  }
+  local.save(point);
+  if (prune) {
+    // The selected snapshot covers one real small log. Feed only that log
+    // as the victim page, retaining the complete captured cut and cover.
+    File victim{File::SMALL_LOG, 1, 1, epoch};
+    File cover{File::SNAPSHOT, 1, 1, epoch};
+    const auto find = [&](File file) -> const ListedObject& {
+      auto found = std::ranges::find(directory.objects, key(FileKey{db, file}), &ListedObject::key);
+      KJ_REQUIRE(found != directory.objects.end(), "missing pruning witness");
+      return *found;
+    };
+    const auto& listed = find(cover);
+    CoverageState carry;
+    carry.cutChain = directory.plan.cutChain;
+    carry.snapshot = ListedFile{cover, listed.lastModifiedUnixMs, listed.pageDateUnixMs};
+    KJ_REQUIRE(directory.plan.snapshot == cover && point.through == 1);
+    auto adapter = makeUploadStore(objects, state::formatOnlyBody(expected.format));
+    PruneSource source(holder, local, db, latest);
+    bool paused = false, deleted = false;
+    pruneUploads({db, epoch, 0, *adapter, source, bucketReadRules(), paused, deleted}, {find(victim)}, carry).wait(wait);
+    auto reply = objects.get(key(FileKey{db, victim})).wait(wait);
+    KJ_REQUIRE(reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey");
+    boundary.emit({"covered-delete", key(FileKey{db, victim})}).wait(wait);
+  }
+  if (action != "open" && !persist && !prune) {
     auto record = terms.latest(shard).wait(wait);
     KJ_REQUIRE(record.has_value() && latest(epoch).wait(wait) && image.boundary());
     if (paired) {
@@ -152,7 +243,7 @@ void run() {
     auto prefix = *image.boundary();
     prefix.term = epoch;
     Delivery delivery(local, fs->getCurrent(), nextImage->get(),
-        [&](OpenEvent event) { return boundary.emit(std::move(event)); }, {prefix, image.checksum()});
+        [&](OpenEvent event) { return boundary.emit(std::move(event)); }, {prefix, image.checksum()}, orphan);
     auto pinned = [&](const ltx::Page& visit) {
       auto lock = 0x40000000u / prefix.pageSize + 1;
       for (uint64_t n = 1; n <= prefix.pageCount; ++n) {
@@ -173,6 +264,7 @@ void run() {
     auto notification = kj::newPromiseAndFulfiller<void>();
     auto inherited = kj::newPromiseAndFulfiller<void>();
     std::shared_ptr<OwnerDelivery> outbound;
+    std::shared_ptr<const Commit> orphaned;
     OwnerLog* log = nullptr;
     if (paired) {
       link.emplace(io, partner->takeSocket(), expected, *record);
@@ -182,14 +274,35 @@ void run() {
         },
         [&](bool) { return delivery.openAndLeased(*record); },
         [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
+          const auto* append = std::get_if<OwnerTransfer::Append>(&job->message);
+          if (orphan && append) {
+            KJ_REQUIRE(!orphaned);
+            orphaned = append->record;
+            co_await boundary.emit(probe::commitEvent("partner-send", *orphaned, job->target.registration.memberId));
+          }
           auto reply = co_await link->transfer(job, [&] { return delivery.openAndLeased(*record); })
               .catch_([&](kj::Exception&& error) -> kj::Promise<TransferReply> {
             if (failed.fulfiller->isWaiting()) failed.fulfiller->reject(error.clone());
             return kj::mv(error);
           });
-          if (std::holds_alternative<OwnerTransfer::Append>(job->message) &&
-              reply.kind != TransferReply::CONFIRMED && failed.fulfiller->isWaiting()) {
-            failed.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired append did not confirm"));
+          const auto receivedAt = orphan && append ? probe::fixtureMonotonicNs() : 0;
+          if (append) {
+            if (reply.kind != TransferReply::CONFIRMED && failed.fulfiller->isWaiting()) {
+              failed.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired append did not confirm"));
+            }
+            if (orphan) {
+              KJ_REQUIRE(reply.kind == TransferReply::CONFIRMED && reply.through == orphaned->number && reply.current());
+              auto id = job->target.registration.memberId;
+              {
+                std::ofstream stamp("owner.ack-ns");
+                stamp << receivedAt;
+                stamp.close();
+                KJ_REQUIRE(bool(stamp));
+              }
+              // The parent reads the peer's independently reopened journal bytes at this receipt.
+              co_await boundary.emit(probe::commitEvent("partner-flush", *orphaned, id));
+              co_await boundary.emit(probe::commitEvent("partner-ack", *orphaned, id));
+            }
           }
           if (auto notice = std::get_if<PartnerPosition>(&job->message)) {
             KJ_REQUIRE(reply.kind == TransferReply::NONE);
@@ -253,7 +366,12 @@ void run() {
       KJ_REQUIRE(guard->history.confirmed(db, epoch, delivery.number));
       guard->sizes.sizeChanged(guard->history);
     }
-    boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
+    if (orphan) {
+      KJ_REQUIRE(bool(orphaned) && orphaned->number == delivery.number);
+      boundary.emit(probe::commitEvent("confirmed", *orphaned)).wait(wait);
+    } else {
+      boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
+    }
     if (orphan) {
       // End this owner and the peer after the client's confirmation.
       // Only the inherited prefix may have been advertised.
@@ -274,9 +392,17 @@ void run() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
-    run();
+    KJ_REQUIRE(argc <= 2, "expected an optional shard count");
+    uint64_t shardCount = 1;
+    if (argc == 2) {
+      std::string_view value(argv[1]);
+      KJ_REQUIRE(!value.empty() && value.find_first_not_of("0123456789") == std::string_view::npos);
+      shardCount = std::stoull(argv[1]);
+      KJ_REQUIRE(shardCount > 0 && shardCount <= UINT32_MAX);
+    }
+    run(static_cast<uint32_t>(shardCount));
   } catch (const kj::Exception& error) {
     auto name = std::string_view(error.getFile());
     std::cerr << "isolated first open failed at " << name.substr(name.find_last_of('/') + 1)

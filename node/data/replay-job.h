@@ -12,6 +12,10 @@
 
 namespace coworkerd::data {
 
+// The worker writes pages in one direction only. A read on the other
+// direction observes the receiver going away, even during a store read.
+kj::Promise<void> watchPageReceiver(kj::AsyncInputStream&, kj::Canceler&);
+
 // One selected file per recovery job. An empty selection requests a
 // checkpoint. Only the worker writes the private, unlinked staging file.
 // A new scan after a validator change starts with no such file.
@@ -36,6 +40,9 @@ struct ReplayJob {
   // A returning holder verifies the existing chain without making
   // any cut or preparing an image for service.
   bool prior = false;
+  // A current owner already has an answered cut. Do not wait for
+  // concurrent small publications to stop changing the directory.
+  bool liveMerge = false;
   std::optional<CachedPosition> position = {};
   std::optional<WalCursor> storeCursor = {};
   // One bounded batch of verified, recovered pages. The kernel's

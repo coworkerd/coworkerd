@@ -14,6 +14,7 @@
 namespace coworkerd::data {
 
 class VerifiedHistory;
+class ShardOpenings;
 
 // Local evidence for one immutable (database, term) stream. Coverage is
 // independent of confirmation, possible exposure and terminal settlement.
@@ -34,8 +35,8 @@ struct OwnerEvidence {
 // this request. Carry the exact expected receipt across the worker queue.
 class SelectedOwnerCut {
 public:
-  static SelectedOwnerCut verify(const VerifiedHistory&, Term serving, const File& answered,
-      OwnerEvidence prefix, uint64_t last);
+  static SelectedOwnerCut verify(const VerifiedHistory&, Term serving, const ShardOpenings& holder,
+      OwnerEvidence prefix, uint64_t last, std::optional<File> higherSnapshot = {});
   const OwnerEvidence& receipt() const { return expected; }
 
 private:
@@ -142,6 +143,10 @@ struct SettlementHooks {
   // Persist the accepted range in the log's recovery index. Only
   // contiguous coverage advances RecoveryJournal::published.
   std::function<kj::Promise<void>(FileKey)> recordCoverage;
+
+  void requireComplete() const {
+    KJ_REQUIRE(bool(stop) && load && save && exists && recordCoverage, "incomplete owner settlement");
+  }
 };
 
 // Bind the owner log's DeletionRecovery, DeletedStream, DeletionProof and
@@ -152,7 +157,9 @@ public:
   OwnerSettlement(Database db, Term term, state::NamespaceReader& namespaces,
       RecordBorrows& borrows, SettlementHooks hooks)
       : db(std::move(db)), term(term), namespaces(namespaces), borrows(borrows),
-        hooks(std::move(hooks)) {}
+        hooks(std::move(hooks)) {
+    this->hooks.requireComplete();
+  }
 
   // Report independent store answers even during a deletion check. The
   // budget alone decides when the last in-use bytes can be released.

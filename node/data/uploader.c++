@@ -9,6 +9,8 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -19,18 +21,37 @@
 
 namespace coworkerd::data {
 
-static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state) {
-  if (state.mergeOrSnapshotActive) return UploadAction::NONE;
-  if (state.selectedLogBytes &&
-      state.selectedLogBytes >= std::max(state.databaseBytes, policy.snapshotFloorBytes))
-    return UploadAction::SNAPSHOT;
-  if (state.smallCount && (state.smallCount >= policy.mergeCount || state.smallBytes >= policy.mergeBytes ||
+// Each idle reopen pays for every selected file again. Shorten just
+// that replay window without raising any configured threshold.
+static uint64_t mergeCount(const UploadPolicy& policy, bool opening) {
+  return opening ? std::min<uint64_t>(16, policy.mergeCount) : policy.mergeCount;
+}
+
+static constexpr uint64_t BYTE_PRIORITY = 32ull << 20;
+static constexpr uint64_t COUNT_PRIORITY = 256ull << 20;
+
+static bool snapshotByCount(const UploadState& state) {
+  return state.databaseBytes <= COUNT_PRIORITY && state.selectedSmallLogs > 128;
+}
+
+static bool snapshotDue(const UploadPolicy& policy, const UploadState& state) {
+  return snapshotByCount(state) ||
+      (state.selectedLogBytes && state.selectedLogBytes >= std::max(state.databaseBytes, policy.snapshotFloorBytes));
+}
+
+static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state,
+    bool opening = false, bool mergeFirst = false) {
+  if (!state.compactionAllowed || state.mergeOrSnapshotActive) return UploadAction::NONE;
+  const bool image = snapshotDue(policy, state);
+  const bool preferImage = state.databaseBytes <= BYTE_PRIORITY || snapshotByCount(state);
+  if (image && (!opening || (!mergeFirst && preferImage))) return UploadAction::SNAPSHOT;
+  auto count = mergeCount(policy, opening);
+  if (state.smallCount && (state.smallCount >= count || state.smallBytes >= policy.mergeBytes ||
       (!state.dirty && state.idleMs >= policy.idleMs)))
     return UploadAction::MERGE;
-  if (state.mergedCount > 1 && (state.mergedCount >= policy.mergeCount ||
-      state.mergedBytes >= policy.mergeBytes || (!state.dirty && state.idleMs >= policy.idleMs)))
+  if (state.mergedCount > 1 && (state.mergedCount >= count || state.mergedBytes >= policy.mergeBytes))
     return UploadAction::MERGE;
-  return UploadAction::NONE;
+  return image ? UploadAction::SNAPSHOT : UploadAction::NONE;
 }
 
 UploadAction nextUpload(const UploadPolicy& policy, const UploadState& state) {
@@ -157,7 +178,7 @@ public:
       if (!parsed) continue;
       auto file = std::get_if<FileKey>(&*parsed);
       if (file && file->database == db)
-        result.uploads.push_back({*file, std::move(item.uploadId), item.initiatedUnixMs});
+        result.uploads.push_back({*file, std::move(item.uploadId), item.initiatedUnixMs, page.dateUnixMs});
     }
     co_return result;
   }
@@ -484,7 +505,11 @@ public:
 // completion, abort and exact-name resolution after an uncertain PUT.
 struct Multipart {
   UploadStore& store;
-  std::map<std::string, std::string> outstanding;
+  struct Attempt {
+    std::string id;
+    bool completionSent = false;
+  };
+  std::map<std::string, Attempt> outstanding;
   std::optional<std::pair<FileKey, std::string>> transferring;
 
   // Publication is settled by an exact lookup. Keep the discard alive
@@ -499,8 +524,13 @@ struct Multipart {
   // Expiry and a retry may both be waiting for the same abort. Never
   // hold an iterator across either request or erase a successor's id.
   std::optional<std::string> pending(const std::string& name) const {
-    if (auto it = outstanding.find(name); it != outstanding.end()) return it->second;
+    if (auto it = outstanding.find(name); it != outstanding.end()) return it->second.id;
     return std::nullopt;
+  }
+
+  bool stoppedBeforeComplete(const std::string& name, const std::string& id) const {
+    auto it = outstanding.find(name);
+    return it != outstanding.end() && it->second.id == id && !it->second.completionSent;
   }
 
   void settled(const std::string& name, const std::string& id) {
@@ -516,9 +546,9 @@ struct Multipart {
     co_await store.abort(file, id);
   }
 
-  kj::Promise<uint64_t> publish(FileKey file, std::shared_ptr<Staged> scratch,
+  kj::Promise<std::optional<uint64_t>> publish(FileKey file, std::shared_ptr<Staged> scratch,
       std::function<bool()> live, std::function<void()> checkWrite, RestoreUploader::Stage stage,
-      std::function<kj::Promise<void>()> confirm = {}) {
+      std::function<kj::Promise<void>()> confirm = {}, std::function<bool()> stopped = {}) {
     auto& output = *scratch;
     // Preserve the upload id across cancellation and failed probes. A new
     // attempt must settle the old one before starting another upload.
@@ -549,8 +579,12 @@ struct Multipart {
       requireStorage(attempt < 2, "multipart publication not confirmed");
       if (confirm) co_await confirm();
       checkWrite();
+      // The initial HEAD can span owner close. Settle a prior upload
+      // above, but admit no new merge after stop. Once begun, keep the
+      // whole publication, including any uncertain completion retries.
+      if (!attempt && stopped && stopped()) co_return std::nullopt;
       auto id = co_await store.begin(file);
-      outstanding[name] = id;
+      outstanding[name] = {id};
       transferring.emplace(file, id);
       KJ_DEFER(transferring.reset());
       std::vector<std::string> tags;
@@ -582,6 +616,7 @@ struct Multipart {
       if (confirm) co_await confirm();
       checkWrite();
       try {
+        outstanding.at(name).completionSent = true;
         co_await store.complete(file, id, std::move(tags));
       } catch (const kj::Exception& error) {
         if (!isWriteOutcomeUnknown(error) && !isWriteConflict(error)) throw;
@@ -695,16 +730,83 @@ struct Uploader::State {
   // the survivor bound through a lost answer until we install a fresh plan.
   size_t postDeleteRecords = 0;
   static size_t records(const ReadPlan& p) { return p.logs.size() + p.excluded.size(); }
-  bool canAppend() const {
-    return records(plan) < MAX_PLANNING_RECORDS && postDeleteRecords < MAX_PLANNING_RECORDS;
+  bool canAppend(size_t limit = UPLOAD_PRESSURE_RECORDS) const {
+    return records(plan) < limit && postDeleteRecords < limit;
   }
-  uint64_t lastUpload = source.monotonicMs(), retryImageAt = 0;
+  // One warning for an inherited backlog, then at the next powers of two.
+  static constexpr uint64_t FIRST_WARNING = 513;
+  uint64_t smallLogs = 0, nextWarning = FIRST_WARNING;
+  struct Decision {
+    const char* action;
+    const char* reason;
+  } last = {"open", "inherited"};
+  // A verified replay can select a different chain at the same tip.
+  // Only suppress the rejected target while its selection is unchanged.
+  std::optional<File> rejectedMerge;
+  void install(ReadPlan selected) {
+    if (rejectedMerge && (selected.snapshot != plan.snapshot || selected.logs != plan.logs))
+      rejectedMerge.reset();
+    plan = std::move(selected);
+    // Only the selected suffix after the last merge is part of the
+    // backlog. Keep node state reads constant time per open database.
+    const auto& logs = plan.logs;
+    smallLogs = std::find_if(logs.rbegin(), logs.rend(), [](const File& file) {
+      return file.kind != File::SMALL_LOG;
+    }) - logs.rbegin();
+    if (smallLogs < FIRST_WARNING) nextWarning = FIRST_WARNING;
+  }
+  UploadAction firstAction(const UploadState& st, bool compactOnly) const {
+    // At capacity, shrink the published prefix before admitting more logs.
+    return !compactOnly && canAppend() ? nextUpload(policy, st) : nextCompaction(policy, st, compactOnly, mergeFirst);
+  }
+  uint64_t lastUpload = source.monotonicMs(), retryImageAt = 0, retryMergeAt = 0;
+  bool retryOpening = false;
+  // A reader lost during every copy must still leave a turn for a merge.
+  // Save one turn per database and consume it once, across owner lifetimes.
+  bool mergeFirst = false;
+  bool failedCopy(bool remember) {
+    static std::mutex lock;
+    static std::array<std::string, 256> recent;
+    static unsigned cursor = 0;
+    auto name = databasePrefix(db);
+    std::lock_guard guard(lock);
+    auto it = std::find(recent.begin(), recent.end(), name);
+    if (it != recent.end()) {
+      if (!remember) it->clear();
+      return true;
+    }
+    if (remember) recent[cursor++ % recent.size()] = std::move(name);
+    return false;
+  }
+  // Bound both the selected input and page expansion. Four concurrent
+  // timer merges can hold at most 128 MiB of decoded page payload.
+  static constexpr uint64_t MAX_MERGE_PAGES_BYTES = 32ull << 20;
+  // Allow a final small log to cross the default 32 MiB byte trigger.
+  static constexpr uint64_t MAX_MERGE_INPUT = 64ull << 20;
+  uint64_t mergeAfter = 0;
+  // The warning history is also a bounded hint across reopens. Only a
+  // matching immutable key can skip a read. Never change the replay plan.
+  bool skipOversized(const File& file, const char* limit) {
+    static std::mutex lock;
+    static std::array<std::pair<std::string, uint64_t>, 256> recent;
+    static unsigned cursor = 0;
+    auto entry = std::pair{key(FileKey{db, file}), files.at(fileName(file)).size};
+    {
+      std::lock_guard guard(lock);
+      bool known = std::find(recent.begin(), recent.end(), entry) != recent.end();
+      if (!known && !limit) return false;
+      mergeAfter = file.end;
+      if (known) return true;
+      recent[cursor++ % recent.size()] = entry;
+    }
+    KJ_LOG(WARNING, "skipping oversized merge input", entry.first.c_str(), file.start, file.end, limit);
+    return true;
+  }
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
   bool openingSweep = false;
-  // Avoid preparing the same growing image on every timer when neither
-  // its position nor the selected log bytes have advanced.
-  struct DeferredImage { uint64_t through, logBytes; };
+  // A late partner file can change the count at the same position and size.
+  struct DeferredImage { uint64_t through, logBytes, smallLogs; };
   std::optional<DeferredImage> deferred;
 
   // Only the pruning module knows which proofs passed the final probes,
@@ -714,8 +816,13 @@ struct Uploader::State {
     State& owner;
     UploadStore& inner;
     explicit PruningStore(State& owner): owner(owner), inner(owner.store) {}
+    // A rejected preview also yields the next tick to compaction. Never
+    // reserve survivor capacity or install a hypothetical replay plan.
+    void previewRemoval(const File& file) override {
+      owner.beforeRemoval(file, false);
+    }
     kj::Promise<void> remove(FileKey file) override {
-      auto proposed = owner.beforeRemoval(file.file);
+      auto proposed = owner.beforeRemoval(file.file, true);
       // An interrupted DELETE might already have removed the object.
       // Leave a fresh scan pending even if this coroutine is cancelled.
       auto prior = owner.openingSweep;
@@ -727,7 +834,7 @@ struct Uploader::State {
       if (it == owner.files.end()) co_return;
       it->second.removed = true;
       owner.replan = true;
-      if (proposed && proposed->through == owner.plan.through) owner.plan = std::move(*proposed);
+      if (proposed && proposed->through == owner.plan.through) owner.install(std::move(*proposed));
       if (file.file.kind == File::SMALL_LOG) owner.source.evictLog(file);
     }
     kj::Promise<ObjectListingPage> list(Database db, std::string token) override {
@@ -834,18 +941,18 @@ struct Uploader::State {
   // A wide partner log can hide several shorter merges. Reserve the
   // expanded output before issuing DELETE. If neither names nor positions
   // leave a spare slot for a concurrent PUT, plan the survivors exactly.
-  std::optional<ReadPlan> beforeRemoval(const File& file) {
+  std::optional<ReadPlan> beforeRemoval(const File& file, bool reserve) {
     if (file.kind != File::SMALL_LOG) return {};
     auto it = std::lower_bound(plan.logs.begin(), plan.logs.end(), file.end,
         [](const File& log, uint64_t end) { return log.end < end; });
     if (it == plan.logs.end() || *it != file) return {};
     if (files.size() <= MAX_PLANNING_RECORDS) {
-      postDeleteRecords = files.size() - 1;
+      if (reserve) postDeleteRecords = files.size() - 1;
       return {};
     }
     auto base = plan.snapshot ? plan.snapshot->end : 0;
     if (plan.through - base < MAX_PLANNING_RECORDS - plan.excluded.size()) {
-      postDeleteRecords = plan.through - base + plan.excluded.size();
+      if (reserve) postDeleteRecords = plan.through - base + plan.excluded.size();
       return {};
     }
     auto result = replay(files, fileName(file));
@@ -856,7 +963,7 @@ struct Uploader::State {
       openingSweep = false;
       requireCapacity(false, "pending upload needs the last replay record");
     }
-    postDeleteRecords = records(*surviving);
+    if (reserve) postDeleteRecords = records(*surviving);
     return std::move(*surviving);
   }
 
@@ -889,7 +996,7 @@ struct Uploader::State {
       for (auto& log : next.logs) confirm(log);
       if (pendingSmall && pendingSmall->file.file.end <= through) pendingSmall.reset();
     }
-    plan = std::move(next);
+    install(std::move(next));
     if (reason != Selection::PUBLICATION) postDeleteRecords = 0;
     return std::nullopt;
   }
@@ -1096,7 +1203,19 @@ struct Uploader::State {
     }
   };
 
-  kj::Promise<void> small(FileKey file, const RetainedPack* retained = nullptr) {
+  kj::Promise<void> startSmall(FileKey file, const RetainedPack* retained, bool periodic) {
+    key(file);  // Validate the identity and range before consuming any input.
+    checkWrite();
+    KJ_REQUIRE(!uploading && file.file.start - 1 <= plan.through, "out of order upload");
+    uploading = true;
+    KJ_DEFER(uploading = false);
+    auto started = source.monotonicMs();
+    auto before = plan.through;
+    co_await small(std::move(file), retained, periodic);
+    if (plan.through > before) lastUpload = started;
+  }
+
+  kj::Promise<void> small(FileKey file, const RetainedPack* retained, bool periodic) {
     if (pendingSmall && plan.through >= pendingSmall->file.file.end) pendingSmall.reset();
     if (pendingSmall && file.file.end > plan.through) {
       // A later tick may include more commits. Settle the previous PUT
@@ -1114,7 +1233,7 @@ struct Uploader::State {
       result.log.header.pageSize = precedingSize(file.file.start);
       auto pages = co_await (*retained)([&](const Commit& commit) { result.add(file, commit); });
       result.finish(file, codec, policy.singleRequestBytes, std::move(pages));
-      co_await putSmall(file, std::move(result));
+      co_await putSmall(file, std::move(result), periodic);
       co_return;
     }
 
@@ -1134,6 +1253,8 @@ struct Uploader::State {
     for (auto end: batch->ends) {
       // A concurrent snapshot can retire part or all of the next request.
       if (paused || deleted || plan.through >= file.file.end) co_return;
+      // A split timer upload can reach the pressure threshold mid-batch.
+      if (periodic && !canAppend()) co_return;
       if (end <= plan.through) continue;
       checkWrite();
       FileKey part{db, {File::SMALL_LOG, plan.through + 1, end, term}};
@@ -1154,11 +1275,11 @@ struct Uploader::State {
 #ifdef MEASURE_UPLOAD_PAGES
       uploadPages = batch->usage;
 #endif
-      co_await putSmall(part, std::move(*result));
+      co_await putSmall(part, std::move(*result), periodic);
     }
   }
 
-  kj::Promise<void> putSmall(FileKey file, Packed result) {
+  kj::Promise<void> putSmall(FileKey file, Packed result, bool periodic) {
     if (paused || deleted || file.file.end <= plan.through) co_return;
     KJ_REQUIRE(file.file.start == 1 || result.log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
         "bad small log pre-checksum");
@@ -1168,7 +1289,8 @@ struct Uploader::State {
     checkWrite();
     // A DELETE can have reserved the last slot during a hint or an
     // earlier part of this split upload. Check each new PUT at admission.
-    requireCapacity(canAppend(), "small upload exceeds replay record limit");
+    if (periodic && !canAppend()) co_return;
+    requireCapacity(canAppend(MAX_PLANNING_RECORDS), "small upload exceeds replay record limit");
     pendingSmall.emplace(std::move(file), std::move(result.bytes));
     co_await sendSmall(false);
   }
@@ -1176,24 +1298,35 @@ struct Uploader::State {
   // Workers never borrow a coroutine frame. The decoder, accumulator
   // and file live through the last outstanding call after cancellation.
   struct Merge {
+    struct WindowFull {};
+    uint64_t remaining = UINT64_MAX;
+    bool full = false;
     Log log;
     ltx::Metadata meta;
     uint32_t size = 0, lastPage = 0;
-    void decode(const ltx::Codec& codec, uint64_t length, const ltx::ReadRange& read) {
+    void decode(const ltx::Codec& codec, uint64_t length, const ltx::ReadRange& read) try {
       size = lastPage = 0;
+      // Keep the current file separate until its last page and trailer
+      // fit. Even a resize or an overwrite cannot change the prefix on
+      // overflow. Both maps share the same decoded byte budget.
+      decltype(log.pages) pending;
       meta = codec.read(length, read, [&](uint32_t page, std::string_view bytes) {
-        // The codec streams pages before returning the header. Reset on
-        // the first new-width page and verify that width against the header.
         if (!size) {
           KJ_REQUIRE(bytes.size() >= 512 && bytes.size() <= 65536, "invalid merge page size");
           size = bytes.size();
-          if (log.header.pageSize && size != log.header.pageSize) log.pages.clear();
         }
         KJ_REQUIRE(page > lastPage && bytes.size() == size && page != 1 + 0x40000000u / size,
             "invalid merge page");
+        if (bytes.size() > remaining) throw WindowFull{};
+        remaining -= bytes.size();
         lastPage = page;
-        log.pages[page] = bytes;
+        pending.emplace(page, bytes);
       });
+      if (log.header.pageSize && meta.header.pageSize != log.header.pageSize) log.pages.clear();
+      for (const auto& entry: pending) log.pages.erase(entry.first);
+      log.pages.merge(pending);
+    } catch (const WindowFull&) {
+      full = true;
     }
   };
 
@@ -1223,18 +1356,48 @@ struct Uploader::State {
     });
   }
 
-  kj::Promise<void> merge(File target, std::vector<File> inputs, std::shared_ptr<Staged> output,
-      std::shared_ptr<StagingPermit> permit) {
+  // An absent end skips an oversized first file. Zero ends the turn
+  // without publishing. A positive end covers only verified inputs.
+  kj::Promise<std::optional<uint64_t>> merge(File target, const std::vector<File>& inputs,
+      std::shared_ptr<Staged> output, std::shared_ptr<StagingPermit> permit, bool scheduled, bool opening) {
     auto state = std::make_shared<Merge>();
+    if (scheduled) state->remaining = MAX_MERGE_PAGES_BYTES;
     auto& log = state->log;
     log.header.pageSize = precedingSize(target.start);
     auto through = target.start - 1;
+    const auto started = source.monotonicMs();
     for (const auto& file : inputs) {
+      if (scheduled && source.maintenanceStopped) co_return 0;
+      // Finish the verified prefix before the next use replaces this owner.
+      if (opening && log.header.first && source.monotonicMs() - started >= 5000) {
+        if (through == inputs.front().end) {
+          last.reason = "opening-time-limit";
+          co_return 0;
+        }
+        target.end = through;
+        break;
+      }
       KJ_REQUIRE((file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) &&
           file.term <= term && file.end > through && file.end <= target.end &&
-          file.start <= through + 1 && (through != target.start - 1 || file.start == target.start),
+          file.start <= through + 1 && (scheduled || log.header.first || file.start == target.start),
           "invalid merge span");
       co_await input({db, file}, state, permit);
+      if (scheduled && source.maintenanceStopped) co_return 0;
+      if (state->full) {
+        last.reason = "decoded-page-limit";
+        if (!log.header.first) {
+          skipOversized(file, "decoded pages");
+          co_return std::nullopt;
+        }
+        // The crossing file is still eligible for the next window.
+        // Copying a single file would not shorten the selected chain.
+        if (through == inputs.front().end) {
+          mergeAfter = through;
+          co_return 0;
+        }
+        target.end = through;
+        break;
+      }
       const auto& meta = state->meta;
       auto size = state->size, lastPage = state->lastPage;
       const auto& h = meta.header;
@@ -1242,12 +1405,19 @@ struct Uploader::State {
           h.pageSize <= 65536 && (h.pageSize & (h.pageSize - 1)) == 0 &&
           (!size || size == h.pageSize) && lastPage <= h.pageCount, "merge header mismatch");
       bool resized = log.header.pageSize && h.pageSize != log.header.pageSize;
-      if (resized && !size) log.pages.clear();
       if (file.start == through + 1) {
         KJ_REQUIRE(h.preChecksum == source.chainChecksum(db, through), "bad merge pre-checksum");
       }
       KJ_REQUIRE(meta.trailer.postChecksum == source.chainChecksum(db, file.end), "bad merge post-checksum");
-      if (!log.header.first) log.header = h;
+      if (!log.header.first) {
+        log.header = h;
+        // Replay can enter a log in the middle. Its original header
+        // describes the whole file, but we publish only the suffix.
+        if (file.start < target.start) {
+          log.header.first = target.start;
+          log.header.preChecksum = source.chainChecksum(db, through);
+        }
+      }
       log.header.pageSize = h.pageSize;
       log.header.last = h.last;
       log.header.timestampMs = h.timestampMs;
@@ -1261,10 +1431,12 @@ struct Uploader::State {
       encode(codec, state->log, [&](std::string_view bytes) { output->append(bytes); });
       output->flush();
     });
+    co_return through;
   }
 
   enum class SnapshotEnd { EXACT, AT_LEAST };
-  kj::Promise<void> compact(FileKey, std::vector<File>, SnapshotEnd);
+  enum class Compaction { PUBLISHED, DEFERRED, NO_PIN, SKIPPED };
+  kj::Promise<Compaction> compact(FileKey, std::vector<File>, SnapshotEnd, bool compactOnly = false);
 
   // Keep every snapshot boundary. Merges are relevant only to the small
   // logs on this page. Split before any DELETE if the range is too wide
@@ -1374,6 +1546,9 @@ struct Uploader::State {
     captured.rewind();
     std::vector<Capture::Item> victims;
     while (co_await captured.read()) for (auto& item: captured.batch) {
+      // Skip only as a victim. Its bytes still exist and the full capture
+      // must still feed replay selection and proofs for other files.
+      if (source.cleanup.reportedFile(item.ref.file)) continue;
       victims.push_back(std::move(item));
       if (victims.size() == 1000) {
         co_await prunePage(victims, covers, boundaries, progress);
@@ -1387,6 +1562,7 @@ struct Uploader::State {
   // log names next, then prune victims from precisely that same listing.
   kj::Promise<void> sweep(std::shared_ptr<StagingPermit> permit) {
     openingSweep = true;
+    const bool prune = source.cleanup.enabled();
     auto prefix = databasePrefix(db);
     // Either planner can find the gap. Compare only the last commit reached,
     // never the later file that exposed it. A moved gap leaves the sweep
@@ -1423,7 +1599,7 @@ struct Uploader::State {
           if (file->kind == File::CUT || file->kind == File::SNAPSHOT) names.push_back(relative);
           if (file->kind == File::CUT && file->term <= term && source.cutAnswered(db, file->term))
             progress.ownerCut = item;
-          if (file->kind == File::SNAPSHOT || file->kind == File::MERGED_LOG) covers.append(*file, item);
+          if (prune && (file->kind == File::SNAPSHOT || file->kind == File::MERGED_LOG)) covers.append(*file, item);
           if (covers.full()) co_await covers.flush();
         }
         planner->add(names);
@@ -1494,11 +1670,14 @@ struct Uploader::State {
       files = std::move(directory);
       replan = false;
       co_await source.saveCoverage();
-      // Smaller directories always fit a single victim. Larger ones
-      // must also admit every narrowed query before any page is applied.
-      if (covers.size() > MAX_PLANNING_RECORDS)
-        co_await visitPages(captured, covers, boundaries, nullptr);
-      co_await visitPages(captured, covers, boundaries, &progress);
+      // A late partner PUT still needs the refreshed plan above even
+      // when this stream has no cleanup to run.
+      if (prune) {
+        // Larger directories must admit every narrowed query before any page is applied.
+        if (covers.size() > MAX_PLANNING_RECORDS)
+          co_await visitPages(captured, covers, boundaries, nullptr);
+        co_await visitPages(captured, covers, boundaries, &progress);
+      }
       co_await captured.close();
       co_await covers.close();
       afterPruning();
@@ -1508,14 +1687,17 @@ struct Uploader::State {
   }
 
   kj::Promise<void> sweepOpening() {
+    last = {"sweep", "in-progress"};
     auto permit = std::make_shared<StagingPermit>(source.stagingTenant(), space, source.disposeScratch());
     if (!*permit) {
+      last.reason = "staging-slot-denied";
       openingSweep = true;
       co_return;
     }
     compacting = true;
     KJ_DEFER(compacting = false);
     co_await sweep(permit);
+    last.reason = openingSweep ? "moving-gap" : "completed";
   }
 
   kj::Promise<bool> snapshot(File& target, std::shared_ptr<Staged> output,
@@ -1530,9 +1712,9 @@ struct Uploader::State {
       read = true;
       if (mode == SnapshotEnd::AT_LEAST) {
         const uint64_t bytes = uint64_t{h.pageCount} * h.pageSize;
-        auto eligible = measure(bytes, h.last, 0, h.last).selectedLogBytes;
-        if (eligible < std::max(bytes, policy.snapshotFloorBytes)) {
-          deferred = DeferredImage{h.last, eligible};
+        auto eligible = measure(bytes, h.last, 0, h.last);
+        if (!snapshotDue(policy, eligible)) {
+          deferred = DeferredImage{h.last, eligible.selectedLogBytes, eligible.selectedSmallLogs};
           due = false;
           return;
         }
@@ -1567,13 +1749,26 @@ struct Uploader::State {
     st.idleMs = now - std::min(now, written);
     st.dirty = committed > plan.through;
     st.mergeOrSnapshotActive = compacting;
+    if (!pinned) st.compactionAllowed = source.compactionAllowed();
     auto add = [](uint64_t& total, uint64_t value) { total += std::min(UINT64_MAX - total, value); };
     // A crossing input belongs to a later snapshot. Merge thresholds
     // still count the full file, including a partially replayed suffix.
     for (auto& file : plan.logs) {
       auto size = files.at(fileName(file)).size;
-      if (!pinned || file.end <= *pinned) add(st.selectedLogBytes, size);
-      if (file.kind == File::SMALL_LOG) {
+      if (!pinned || file.end <= *pinned) {
+        add(st.selectedLogBytes, size);
+        // Until the first snapshot merged logs count too: a large
+        // database does not merge them with each other (below).
+        if (file.kind == File::SMALL_LOG || !plan.snapshot) ++st.selectedSmallLogs;
+      }
+      // A small database may merge its merged logs again. Without a
+      // snapshot, large databases only merge the trailing small logs:
+      // never rewrite their level-one image on the next threshold.
+      if (file.end <= mergeAfter ||
+          (!plan.snapshot && databaseBytes >= (4ull << 20) && file.kind != File::SMALL_LOG)) {
+        st.smallCount = st.mergedCount = 0;
+        st.smallBytes = st.mergedBytes = 0;
+      } else if (file.kind == File::SMALL_LOG) {
         ++st.smallCount;
         add(st.smallBytes, size);
       } else {
@@ -1581,9 +1776,15 @@ struct Uploader::State {
         add(st.mergedBytes, size);
       }
     }
-    if (!pinned && now < retryImageAt) st.selectedLogBytes = 0;
-    if (!pinned && deferred && std::max(committed, plan.through) <= deferred->through &&
-        st.selectedLogBytes == deferred->logBytes) st.selectedLogBytes = 0;
+    if (now < retryMergeAt) {
+      st.smallCount = st.mergedCount = 0;
+      st.smallBytes = st.mergedBytes = 0;
+    }
+    if (!pinned && (now < retryImageAt || (deferred &&
+        std::max(committed, plan.through) <= deferred->through &&
+        st.selectedLogBytes == deferred->logBytes && st.selectedSmallLogs == deferred->smallLogs))) {
+      st.selectedLogBytes = st.selectedSmallLogs = 0;
+    }
     return st;
   }
 };
@@ -1601,7 +1802,7 @@ Uploader::~Uploader() = default;
 
 void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& plan) {
   auto& s = *state;
-  s.plan = plan;
+  s.install(plan);
   s.postDeleteRecords = 0;
   s.replan = false;
   s.openingSweep = true;
@@ -1612,6 +1813,18 @@ void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& pla
   for (const auto& log : plan.logs) {
     KJ_REQUIRE(s.files.contains(fileName(log)), "missing selected log metadata");
   }
+  s.mergeFirst = s.failedCopy(false);
+  checkSmallLogs();
+}
+
+uint64_t Uploader::smallLogs() const { return state->smallLogs; }
+bool Uploader::takeOpeningRetry() { return std::exchange(state->retryOpening, false); }
+
+void Uploader::checkSmallLogs() {
+  auto& s = *state;
+  if (s.smallLogs < s.nextWarning) return;
+  s.nextWarning = std::bit_ceil(s.smallLogs + 1);
+  s.source.warnSmallLogs({s.smallLogs, s.last.action, s.last.reason});
 }
 
 bool Uploader::active(const MultipartCandidate& candidate) const {
@@ -1622,19 +1835,36 @@ bool Uploader::active(const MultipartCandidate& candidate) const {
 
 kj::Promise<void> Uploader::expire() {
   auto& s = *state;
+  if (!s.source.cleanup.enabled()) co_return;
   std::string keyMarker, idMarker;
   ListingProgress listing;
   do {
     s.checkLease();
     auto page = co_await s.store.multipart(s.db, keyMarker, idMarker);
     listing.advance(page.nextKeyMarker, page.nextUploadIdMarker);
-    for (const auto& candidate : page.uploads) {
+    for (auto& candidate : page.uploads) {
       const auto& file = candidate.key.file;
       if (candidate.key.database != s.db || file.term > s.term ||
           (file.kind != File::MERGED_LOG && file.kind != File::SNAPSHOT) ||
-          candidate.id.empty() || active(candidate) || !s.source.abandoned(candidate)) continue;
+          candidate.id.empty()) continue;
       auto name = fileName(file);
-      s.checkLease();
+      auto& mode = s.source.cleanup;
+      auto abandoned = [&] {
+        if (mode.recordOnly && mode.reported.uploads.contains({name, candidate.id})) return false;
+        candidate.stoppedBeforeComplete = s.transfer.stoppedBeforeComplete(name, candidate.id);
+        return !active(candidate) && s.source.abandoned(candidate);
+      };
+      if (!abandoned()) continue;
+      if (!(co_await s.source.latest(s.term))) co_return;
+      s.checkWrite();
+      if (!abandoned()) continue;
+      if (mode.recordOnly) {
+        if (mode.expire) {
+          mode.expire(candidate);
+          mode.reported.uploads.emplace(name, candidate.id);
+        }
+        continue;
+      }
       bool aborted = co_await s.store.abort(candidate.key, candidate.id);
       if (!aborted) co_await s.store.probe(candidate.key);
       s.transfer.settled(name, candidate.id);
@@ -1649,6 +1879,7 @@ kj::Promise<void> Uploader::deleteFacet() {
 }
 
 kj::Promise<void> Uploader::prune(std::vector<ListedObject> page, CoverageState& carry) {
+  if (!state->source.cleanup.enabled()) co_return;
   // A second sweep must not replace an outstanding DELETE's reservation.
   KJ_REQUIRE(!state->compacting, "compaction already running");
   state->compacting = true;
@@ -1662,43 +1893,95 @@ kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs, Retai
   auto& s = *state;
   KJ_REQUIRE(file.database == s.db && file.file.term == s.term && file.file.kind != File::CUT,
       "wrong database, term or upload kind");
-  key(file);  // Validate the identity and range before consuming any input.
   if (file.file.kind == File::SMALL_LOG) {
-    s.checkWrite();
-    KJ_REQUIRE(!s.uploading && inputs.empty() && file.file.start - 1 <= s.plan.through, "out of order upload");
-    s.uploading = true;
-    KJ_DEFER(s.uploading = false);
-    auto started = s.source.monotonicMs();
-    auto before = s.plan.through;
-    co_await s.small(std::move(file), retained ? &retained : nullptr);
-    if (s.plan.through > before) s.lastUpload = started;
+    KJ_REQUIRE(inputs.empty(), "unexpected small log inputs");
+    s.last = {"small-log", "explicit-upload"};
+    co_await s.startSmall(std::move(file), retained ? &retained : nullptr, false);
+    checkSmallLogs();
     co_return;
   }
+  key(file);
   co_await s.compact(std::move(file), std::move(inputs), State::SnapshotEnd::EXACT);
 }
 
-kj::Promise<void> Uploader::State::compact(
-    FileKey file, std::vector<File> inputs, SnapshotEnd mode) {
+kj::Promise<Uploader::State::Compaction> Uploader::State::compact(
+    FileKey file, std::vector<File> inputs, SnapshotEnd mode, bool compactOnly) {
   checkWrite();
   KJ_REQUIRE(!compacting, "compaction already running");
+  last = {file.file.kind == File::MERGED_LOG ? "merge" : "snapshot", "in-progress"};
+  if (compactOnly && !source.canCompactWithoutReplay(file.file, inputs)) {
+    last.reason = "needs-replay";
+    co_return Compaction::DEFERRED;
+  }
   compacting = true;
   KJ_DEFER(compacting = false);
+  if (file.file.kind == File::MERGED_LOG) {
+    KJ_REQUIRE(file.file.start - 1 <= plan.through, "merge would leave a gap");
+    if (mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
+      last.reason = "stopped";
+      co_return Compaction::DEFERRED;
+    }
+    if (mode == SnapshotEnd::AT_LEAST && rejectedMerge == file.file &&
+        !source.canCompactWithoutReplay(file.file, inputs)) {
+      last.reason = "changed-merge-inputs";
+      co_return Compaction::DEFERRED;
+    }
+    try {
+      bool prepared = co_await source.prepareMerge(file.file.start - 1, inputs);
+      // A cancelled replay did not install the predecessor of this prefix.
+      if (mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
+        last.reason = "stopped";
+        co_return Compaction::DEFERRED;
+      }
+      if (!prepared && mode == SnapshotEnd::AT_LEAST) {
+        rejectedMerge = file.file;
+        openingSweep = true;  // Refresh the selection before trying again.
+      }
+      KJ_REQUIRE(prepared, "changed merge inputs");
+      retryMergeAt = 0;
+    } catch (...) {
+      retryMergeAt = source.monotonicMs() + 2 * policy.intervalMs;
+      throw;
+    }
+    checkWrite();
+  }
   auto permit = std::make_shared<StagingPermit>(source.stagingTenant(), space, source.disposeScratch());
   if (!*permit) {
     requireCapacity(mode == SnapshotEnd::AT_LEAST, "no compaction staging slot");
-    co_return;
+    last.reason = "staging-slot-denied";
+    retryOpening = compactOnly;
+    if (file.file.kind == File::SNAPSHOT) source.snapshotSlotDenied();
+    co_return Compaction::DEFERRED;
   }
   auto output = std::make_shared<Staged>(permit);
+  UploadSource::Snapshot pinned;
   if (file.file.kind == File::SNAPSHOT) {
     KJ_REQUIRE(inputs.empty(), "snapshot does not take log inputs");
-    auto pinned = co_await source.prepareSnapshot(db, file.file.end);
+    KJ_ON_SCOPE_FAILURE(if (compactOnly) failedCopy(true));
+    // A successful pin below the threshold has a separate eligibility
+    // check. Let the very next log make that image eligible.
+    try {
+      pinned = co_await source.prepareSnapshot(db, file.file.end);
+    } catch (...) {
+      retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
+      throw;
+    }
     if (!pinned) {
+      if (compactOnly) retryOpening = true;
+      else retryImageAt = source.monotonicMs() + 2 * policy.intervalMs;
       KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
-      co_return;
+      last.reason = "no-pin";
+      co_return Compaction::NO_PIN;
     }
     checkWrite();
     try {
-      if (!co_await snapshot(file.file, output, mode, pinned)) co_return;
+      if (!co_await snapshot(file.file, output, mode, pinned)) {
+        last.reason = "below-pinned-threshold";
+        co_return Compaction::DEFERRED;
+      }
+      // A staged image is independent. A streaming upload may read the
+      // transaction again on retry, so retain that pin until publication.
+      if (!output->stream) pinned = {};
       retryImageAt = 0;
     } catch (const kj::Exception& error) {
       if (error.getType() == kj::Exception::Type::OVERLOADED && isStorageFailure(error)) {
@@ -1709,16 +1992,39 @@ kj::Promise<void> Uploader::State::compact(
     }
     checkWrite();
   } else {
-    KJ_REQUIRE(file.file.start - 1 <= plan.through, "merge would leave a gap");
-    co_await merge(file.file, inputs, output, permit);
+    auto end = co_await merge(file.file, inputs, output, permit, mode == SnapshotEnd::AT_LEAST, compactOnly);
+    if (!end) co_return Compaction::SKIPPED;
+    if (!*end) {
+      if (source.maintenanceStopped) last.reason = "stopped";
+      co_return Compaction::DEFERRED;
+    }
+    file.file.end = *end;
+    while (inputs.back().end > *end) inputs.pop_back();
   }
+  // Only a streamed snapshot still needs its reader through publication.
+  KJ_ON_SCOPE_FAILURE(if (compactOnly && pinned) failedCopy(true));
   co_await ensureTailHints(file.file.end);
+  if (file.file.kind == File::MERGED_LOG && mode == SnapshotEnd::AT_LEAST && source.maintenanceStopped) {
+    last.reason = "stopped";
+    co_return Compaction::DEFERRED;
+  }
   auto size = co_await transfer.publish(file, output, [this] { return source.leaseValid(term); },
-      [this] { checkWrite(); }, [this](auto work) { return source.stage(std::move(work)); });
+      [this] { checkWrite(); }, [this](auto work) { return source.stage(std::move(work)); }, {},
+      [this, scheduledMerge = file.file.kind == File::MERGED_LOG && mode == SnapshotEnd::AT_LEAST] {
+        return scheduledMerge && source.maintenanceStopped;
+      });
+  if (!size) {
+    last.reason = "stopped";
+    co_return Compaction::DEFERRED;
+  }
+  pinned = {};
   co_await source.stage([output] { output->close(); });
-  if (paused || deleted) co_return;
+  if (paused || deleted) {
+    last.reason = "stopped";
+    co_return Compaction::DEFERRED;
+  }
   checkLease();
-  remember(file, size);
+  remember(file, *size);
   co_await source.saveCoverage();
   if (file.file.kind == File::MERGED_LOG) {
     // Keep cache retirement independent of retention and pruning I/O.
@@ -1727,7 +2033,9 @@ kj::Promise<void> Uploader::State::compact(
   }
   // A partner may have landed its first PUT since the opening scan.
   // Include even unseen overlaps in the normal multi-cover pruning pass.
-  co_await sweep(permit);
+  if (!compactOnly) co_await sweep(permit);
+  last.reason = "published";
+  co_return Compaction::PUBLISHED;
 }
 
 kj::Promise<void> Uploader::sweep() {
@@ -1735,15 +2043,16 @@ kj::Promise<void> Uploader::sweep() {
   return state->sweepOpening();
 }
 
-bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written) const {
+bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written, Trigger trigger) const {
   auto& s = *state;
   if (s.paused || s.deleted) return false;
-  if (s.openingSweep && !s.compacting) return true;
+  const bool compactOnly = trigger == Trigger::COMPACTION_ONLY;
+  if (!compactOnly && s.openingSweep && !s.compacting) return true;
   auto st = s.measure(bytes, committed, written);
   // This is a timer eligibility check. Explicit publication never moves
   // the periodic deadline.
   st.sinceUploadMs = s.policy.intervalMs;
-  return (s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st)) != UploadAction::NONE;
+  return s.firstAction(st, compactOnly) != UploadAction::NONE;
 }
 
 kj::Promise<void> Uploader::uploadDue(uint64_t committed, Trigger trigger) {
@@ -1753,12 +2062,16 @@ kj::Promise<void> Uploader::uploadDue(uint64_t committed, Trigger trigger) {
   if (trigger == Trigger::ON_DEMAND && now - std::min(now, s.lastUpload) < s.policy.intervalMs) co_return;
   auto before = s.plan.through;
   FileKey key{s.db, {File::SMALL_LOG, before + 1, committed, s.term}};
-  co_await upload(std::move(key), {});
+  co_await s.startSmall(std::move(key), nullptr, true);
 }
 
 kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written,
     Trigger trigger) {
   auto& s = *state;
+  KJ_DEFER(checkSmallLogs());
+  KJ_ON_SCOPE_FAILURE(s.last.reason = "failed");
+  s.last = {"none", "below-threshold"};
+  s.retryOpening = false;
   auto sample = [&] {
     s.source.resample(databaseBytes, committed, written);
     auto current = s.measure(databaseBytes, committed, written);
@@ -1766,17 +2079,21 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
     return current;
   };
   auto st = sample();
-  // At capacity, shrink the published prefix before admitting more logs.
-  auto next = [&] { return s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st); };
-  if (next() == UploadAction::SMALL_LOG) {
+  const bool compactOnly = trigger == Trigger::COMPACTION_ONLY;
+  if (s.firstAction(st, compactOnly) == UploadAction::SMALL_LOG) {
+    s.last = {"small-log", "in-progress"};
     if (s.uploading) co_return;
     co_await uploadDue(committed, trigger);
+    s.last.reason = "below-compaction-threshold";
     st = sample();
   }
+  // The pass has had its one chance to upload a small log. A commit
+  // released during PUT or LIST must not displace a due compaction.
+  auto next = [&] { return nextCompaction(s.policy, st, compactOnly, s.mergeFirst); };
   // Opening and periodic cleanup share one walk (and one retry). In
   // particular, a moving gap defers all pruning until the next pass.
-  bool cleanup = trigger == Trigger::CLEANUP;
-  if ((s.openingSweep || cleanup) && !s.compacting && !s.paused && !s.deleted &&
+  bool cleanup = trigger == Trigger::CLEANUP && s.source.cleanup.enabled();
+  if (!compactOnly && (s.openingSweep || cleanup) && !s.compacting && !s.paused && !s.deleted &&
       (cleanup || next() != UploadAction::SNAPSHOT)) {
     co_await s.sweepOpening();
     if (s.openingSweep) co_return;
@@ -1784,21 +2101,74 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
   }
   if (s.paused || s.deleted) co_return;
   auto action = next();
+  if (action == UploadAction::NONE && s.source.monotonicMs() < s.retryMergeAt)
+    s.last = {"merge", "retry-backoff"};
   if (action == UploadAction::SNAPSHOT) {
     FileKey target{s.db, {File::SNAPSHOT, 1, std::max(committed, s.plan.through), s.term}};
-    co_await s.compact(std::move(target), {}, State::SnapshotEnd::AT_LEAST);
-  } else if (action == UploadAction::MERGE) {
-    auto inputs = s.plan.logs;
-    // Ordinary merges compact the small suffix. Recombine level 1 only
-    // when it accumulates, or when finishing an idle database.
-    if ((st.dirty || st.idleMs < s.policy.idleMs) && st.smallCount &&
-        (st.mergedCount < 2 || (st.mergedCount < s.policy.mergeCount && st.mergedBytes < s.policy.mergeBytes))) {
-      auto firstSmall = std::find_if(inputs.begin(), inputs.end(),
-          [](const File& file) { return file.kind == File::SMALL_LOG; });
-      inputs.erase(inputs.begin(), firstSmall);
+    auto result = co_await s.compact(std::move(target), {}, State::SnapshotEnd::AT_LEAST, compactOnly);
+    if (result != State::Compaction::NO_PIN || compactOnly || s.paused || s.deleted) co_return;
+    // The pin can wait across a small PUT. Recompute the merge inputs
+    // after releasing the snapshot permit, respecting both retry clocks.
+    st = sample();
+    action = next();
+  }
+  unsigned available = 512;
+  while (action == UploadAction::MERGE && available > 1) {
+    // Start at the oldest eligible input so that repeated byte-limited
+    // passes never strand a small-log prefix behind a newer merge.
+    auto first = s.plan.logs.end() - (st.smallCount + st.mergedCount);
+    auto count = mergeCount(s.policy, compactOnly);
+    bool smallOnly = st.smallCount &&
+        (st.mergedCount < 2 || (st.mergedCount < count && st.mergedBytes < s.policy.mergeBytes));
+    auto sizeOf = [&](const File& f) { return s.files.at(fileName(f)).size; };
+    const bool shortRun = compactOnly && st.databaseBytes > COUNT_PRIORITY;
+    const uint64_t limit = shortRun ? 4ull << 20 : State::MAX_MERGE_PAGES_BYTES;
+    auto fits = [&](const File& f) {
+      return (!smallOnly || f.kind == File::SMALL_LOG) && sizeOf(f) <= limit;
+    };
+    bool skipped = false;
+    for (; first != s.plan.logs.end(); ++first) {
+      if (smallOnly && first->kind != File::SMALL_LOG) continue;
+      // A singleton before a large file must not consume the opening
+      // turn. Keep looking for a useful run in the same forward scan.
+      auto second = std::next(first);
+      if (shortRun && (!fits(*first) || second == s.plan.logs.end())) continue;
+      if (compactOnly && second != s.plan.logs.end() && !fits(*second)) continue;
+      if (!s.skipOversized(*first, sizeOf(*first) > State::MAX_MERGE_PAGES_BYTES ? "encoded bytes" : nullptr))
+        break;
+      skipped = true;
+      s.last = {"merge", "oversized-input"};
     }
-    FileKey target{s.db, {File::MERGED_LOG, inputs.front().start, inputs.back().end, s.term}};
-    co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST);
+    if (first == s.plan.logs.end()) co_return;
+    auto last = first;
+    auto remaining = State::MAX_MERGE_INPUT;
+    // Tiny logs can fit thousands of remote reads under the byte cap.
+    for (; last != s.plan.logs.end() && last - first < available; ++last) {
+      if (!fits(*last)) break;
+      auto size = sizeOf(*last);
+      if (size > remaining) break;
+      remaining -= size;
+    }
+    if (skipped && std::next(first) == last) co_return;
+    if (std::next(first) == last && (first->kind == File::MERGED_LOG ||
+        (last != s.plan.logs.end() && sizeOf(*last) > std::min(remaining, State::MAX_MERGE_PAGES_BYTES)))) {
+      s.mergeAfter = first->end;
+      s.last = {"merge", "single-input"};
+      co_return;
+    }
+    std::vector<File> inputs(first, last);
+    // Use the end selected by replay. A snapshot or a wider partner
+    // log may have hidden the original predecessor of the first input.
+    auto predecessor = first != s.plan.logs.begin() ? std::prev(first)->end :
+        (s.plan.snapshot ? s.plan.snapshot->end : 0);
+    FileKey target{s.db, {File::MERGED_LOG, predecessor + 1, inputs.back().end, s.term}};
+    auto result = co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST, compactOnly);
+    if (result != State::Compaction::SKIPPED || s.source.maintenanceStopped || s.paused || s.deleted) co_return;
+    // Decoding the first input exhausted the page budget. A concurrent
+    // PUT may have changed the suffix. Start its own five seconds there.
+    --available;
+    st = sample();
+    action = next();
   }
 }
 

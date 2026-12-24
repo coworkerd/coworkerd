@@ -289,6 +289,7 @@ public:
     if (state.stopping) co_return;
     // Heartbeats and registration end before the objects go: once removed, they never come back from this process.
     state.stopping = true;
+    state.compactionListMs = -1;
     state.leaseStatus = "stopping";
     // Closed before the heartbeat goes: nothing is confirmed under this epoch once others can see that it ended.
     nodeLease->close(epoch, "the membership stopped");
@@ -512,6 +513,7 @@ private:
   void identityTakenBy(std::string reason) {
     if (state.identityTaken) return;
     state.identityTaken = true;
+    state.compactionListMs = -1;
     state.identityTakenReason = reason;
     state.leaseStatus = "identity-taken";
     nodeLease->close(epoch, "another process holds this node's id");
@@ -720,6 +722,7 @@ private:
 
   void adopt(uint64_t number, uint32_t attempt) {
     KJ_REQUIRE(!state.stopping, "membership stopped during registration");
+    state.compactionListMs = -1;
     epoch = number;
     state.epoch = std::to_string(number);
     nodeLease->begin(number);
@@ -951,6 +954,8 @@ private:
   // One listing of members/: the member table, this id's newer epochs, this epoch's own heartbeat, the clock,
   // and (after publishing the new member table) control-plane address registrations.
   kj::Promise<void> listMembers(bool starting = false) {
+    const auto began = leaseClockMs();
+    const auto listedEpoch = epoch;
     auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
     // The recovery anchor: once this node could not list the store for longer than the TTL, the staleness that
     // built up while it was blind is not counted -- an outage of the whole cluster stopped the others' heartbeats too.
@@ -1030,11 +1035,20 @@ private:
     }
     std::map<std::string, Member> next;
     std::set<std::pair<std::string, uint64_t>> seen;
+    std::string unreadable;
+    bool listedSelf = false;
     for (const auto& live : current) {
-      if (live.id == serverId) continue;
+      if (live.id == serverId) {
+        listedSelf = live.epoch == listedEpoch;
+        continue;
+      }
       seen.insert({live.id, live.epoch});
       auto record = co_await addressOf(live.id, live.epoch);
-      if (!record) continue;
+      if (!record) {
+        if (!unreadable.empty()) unreadable += ", ";
+        unreadable += live.id;
+        continue;
+      }
       next[live.id] = {live.id, record->address, std::to_string(live.epoch), record->startedAtUnixMs,
           live.draining ? "draining" : "active", live.heartbeatUnixMs, live.ageMs, record->durableProcesses,
           record->instance, record->peerCapabilities, record->interNodeGeneration};
@@ -1053,6 +1067,12 @@ private:
     noteGenerationMismatches(next, false);
     state.lastListMembers = next.size();
     logMemberChanges(serverId, state.members, next, state.lists, state);
+    // A skipped live record can belong to an older node. Do not treat
+    // that as its departure, or a pre-registration scan as a new view.
+    state.unreadableMembers = std::move(unreadable);
+    state.compactionListMs = sample.dateUnixMs && listedSelf && listedEpoch == epoch &&
+        !state.selfExpired && !state.identityTaken && !state.stopping &&
+        next.size() == seen.size() + 1 ? began : -1;
     state.members.swap(next);
     for (const auto& [id, member] : next) state.rememberForRecovery(member);
     for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
@@ -1179,6 +1199,7 @@ private:
         ++state.listFailures;
         listFailedSinceOk = true;
         state.watchConnected = false;
+        if (std::exchange(state.compactionListMs, -1) >= 0 && membersCallback) membersCallback();
         state.controlPlanes.noteListingFailure();
         failed("listing", error);
       }
@@ -1223,6 +1244,7 @@ private:
     noteLease();
     if (state.selfExpired || state.identityTaken || !epoch) return;
     state.selfExpired = true;
+    state.compactionListMs = -1;
     ++state.selfExpiries;
     state.selfExpiredAtUnixMs = nowUnixMs();
     state.leaseStatus = "expired";

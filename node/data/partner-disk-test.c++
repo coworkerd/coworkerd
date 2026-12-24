@@ -1,17 +1,22 @@
 #include "partner-disk.h"
+#include "settlement-links.h"
 #include "owner-files.h"
 #include "test-bucket-replay.h"
+#include "departure-store.h"
 #include "node-finish.h"
 #include "node-grant.h"
 #include "node-opening.h"
 #include "ox-local.h"
 #include "partner-publication.h"
+#include "json.h"
 #include "../durable-log.h"
 #include "../durable-log-port.h"
 
 #include <capnp/message.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 
 namespace coworkerd::data {
 namespace {
@@ -342,6 +347,65 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
   auto& wait = io.waitScope;
   std::string cursor;
   auto path = root / "finish";
+  {
+    namespace fs = std::filesystem;
+    auto stack = root / "settlement";
+    auto archive = stack / "partner-superseded";
+    fs::create_directories(stack);
+    std::ofstream(archive) << "blocked";
+    unsigned warnings = 0;
+    std::vector<std::string> events;
+    DurableLog::Hooks hooks;
+    hooks.line = [&](std::string line) {
+      if (line.find("partner-settle") != std::string::npos) events.push_back(line);
+      if (line.find("partner-archive-cleanup-failed") != std::string::npos) ++warnings;
+    };
+    DurableLog log({"receiver", "restart", stack, {}}, store, io.provider->getNetwork(),
+        io.provider->getTimer(), *io.lowLevelProvider, {}, std::move(hooks));
+    log.setNodeEpoch(1).wait(wait);
+    log.start().wait(wait);
+    log.restoreJournals().wait(wait);
+    KJ_REQUIRE(warnings == 1 && fs::is_regular_file(archive));
+    Disk disk(log.partnerQueue(), ownerRecordBytes(4120));
+    disk.appendAndFlush(record(1), true, 1).wait(wait);
+    disk.appendAndFlush(record(2), false, 2).wait(wait);
+    disk.fenceAndFlush(shard, term).wait(wait);
+    auto refused = [&] {
+      reject([&] { disk.supersede(at(2)).wait(wait); });
+      KJ_REQUIRE(disk.fenced(shard, term) && disk.lookup(at(0))->firstRetained == 1 &&
+          disk.lookup(at(0))->lastRetained == 2);
+    };
+    refused();
+    fs::remove(archive);
+    auto fsys = kj::newDiskFilesystem();
+    auto dir = fsys->getRoot().openSubdir(fsys->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
+    auto day = SettlementLinks::today();
+    auto folder = [&](int ago) {
+      SettlementLinks links(*dir, "partner-superseded", day - std::chrono::days(ago));
+      return stack / links.sync();
+    };
+    auto today = folder(0), seven = folder(7), eight = folder(8);
+    fs::path first, second;
+    for (auto& entry: fs::directory_iterator(stack / "partner-records")) {
+      if (entry.path().string().ends_with(".1.record")) first = entry.path();
+      if (entry.path().string().ends_with(".2.record")) second = entry.path();
+    }
+    KJ_REQUIRE(!first.empty() && !second.empty());
+    auto conflict = today / second.filename();
+    std::ofstream(conflict) << "different";
+    refused();
+    KJ_REQUIRE(fs::equivalent(first, today / first.filename()) && !fs::equivalent(second, conflict));
+    fs::remove(conflict);
+    auto directory = disk.supersede(at(2)).wait(wait);
+    KJ_REQUIRE(stack / directory == today);
+    log.reportPartnerSettlement(at(2), 1, "cut", false, directory);
+    log.reportPartnerSettlement(at(4), 4, "original", false, {});
+    KJ_REQUIRE(events.size() == 2 && events[0].find(directory) != std::string::npos &&
+        events[1].find("directory") == std::string::npos);
+    KJ_REQUIRE(!fs::exists(first) && !fs::exists(second) && fs::exists(conflict) && !disk.lookup(at(0)));
+    SettlementLinks::expire(stack, "partner-superseded", day);
+    KJ_REQUIRE(fs::exists(seven) && !fs::exists(eight) && fs::exists(conflict));
+  }
   std::filesystem::create_directories(path);
   for (unsigned round = 0; round < 2; ++round) {
     DurableLog log({"receiver", "restart", path, {}}, store, io.provider->getNetwork(),
@@ -350,7 +414,18 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
     log.start().wait(wait);
     log.restoreJournals().wait(wait);
     Peer peer(log.partnerQueue(), ownerRecordBytes(4120));
-    if (!round) overlap(wait, peer);
+    if (!round) {
+      overlap(wait, peer);
+      log.reportPartnerSettlement(at(2), 1, "cut", false);
+      log.reportPartnerSettlement(at(3), 3, "snapshot", false);
+      log.reportPartnerSettlement(at(4), 4, "original", false);
+      log.reportPartnerSettlement(at(5), 5, "original", true);
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":1,\"cut\":1,\"snapshot\":1,\"conflicts\":1}") !=
+          std::string::npos);
+    } else {
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":0,\"cut\":0,\"snapshot\":0,\"conflicts\":0}") !=
+          std::string::npos);
+    }
     continuation(wait, peer, cursor);
   }
   for (unsigned round = 0; round < 3; ++round) {
@@ -621,9 +696,16 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   };
 
   size_t page = 0;
+  unsigned proposals = 0;
+  claim.waitToDispatch = [&]() -> kj::Promise<void> {
+    KJ_REQUIRE(retry && (remote || page == records.size()) && ++proposals == 1,
+        "sent an opening before collecting all local finish pages");
+    KJ_REQUIRE((co_await terms.latest(shard)) != next, "candidate was already published");
+    for (size_t i = 0; i < records.size(); ++i) co_await checkHint(i, nextTerm, 0, true);
+  };
   NodeFinish finish{io.provider->getTimer(), 2 * kj::SECONDS,
     [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }, 1,
-    [&](const PartnerPage& answer) -> kj::Promise<void> {
+    [&](const std::string& cursor, const PartnerPage& answer) -> kj::Promise<void> {
       KJ_REQUIRE(!pins && answer.shard == shard && answer.term == previous &&
           answer.nodeId == local.nodeId && answer.next.empty() == (page == 1) &&
           answer.databases == std::vector{records.at(page).database});
@@ -636,12 +718,21 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       } else {
         co_await checkHint(0, nextTerm, 0, true);
       }
+      if (retry) {
+        const auto& database = answer.databases.front();
+        std::cout << "ox-finish-page {\"node\":" << json::quote(answer.nodeId)
+                  << ",\"term\":" << answer.term
+                  << ",\"cursor\":" << json::quote(cursor)
+                  << ",\"next\":" << json::quote(answer.next)
+                  << ",\"databases\":[{\"object\":" << json::quote(database.object.objectId)
+                  << ",\"number\":" << database.number << "}]}" << std::endl;
+      }
       if (++page == 2 && !retry) KJ_FAIL_REQUIRE("lost last partner page");
     }};
   if (remote) {
     auto target = remote->dataPeer("peer").value();
     KJ_REQUIRE(target.registration.clusterId == cluster && target.registration.known.contains("fixture"));
-    finish.afterLocal = [](const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
+    finish.afterLocal = [](const std::string&, const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
     // Generation 3 sends only the term to finish. Ask about the missing
     // second term, including on retries where the first already ended.
     auto wrong = next;
@@ -706,7 +797,8 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   }
   auto result = grant.acquire(members, claim, finish, next).wait(wait);
   KJ_REQUIRE(page == (remote ? 0 : 2) && result.required == 1 && result.received == unsigned(retry) &&
-      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry));
+      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry) &&
+      proposals == unsigned(retry));
   auto created = terms.latest(shard).wait(wait) == next;
   if (!retry) {
     KJ_REQUIRE(result.status == Takeover::WAITING && !created);
@@ -715,6 +807,26 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     }
     checkHint(0, nextTerm, 0, !withdrew).wait(wait);
     checkHint(1, nextTerm, 0, false).wait(wait);
+    if (!remote && !autonomous) {
+      // The full daemon uses its general before-start HTTP response.
+      // Exercise the structured native refusal with the real failed finish.
+      auto fs = kj::newDiskFilesystem();
+      auto identity = fs->getCurrent().openSubdir(kj::Path({"waiting-identity"}), kj::WriteMode::CREATE);
+      identity->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE)->writeAll(kj::str(cluster.c_str()));
+      auto departure = makeDepartureStore(KJ_SYSCALL_FD(::open("waiting-identity", O_DIRECTORY | O_RDONLY | O_CLOEXEC)),
+          {format, cluster}, local.nodeId, [] { return true; });
+      ShardWaitTracker tracker(local.nodeId, *departure, local.nodeEpoch);
+      tracker.recoverAdmissionState().wait(wait);
+      auto predecessor = terms.lastOpen(result.lastOpen);
+      tracker.observeTakeover(predecessor, result);
+      auto response = tracker.checkRequest(shard);
+      KJ_REQUIRE(response.action == ShardRequestAction::WAIT_ERROR && !response.writesAllowed);
+      auto record = objects.get(key(TermKey{shard, nextTerm, TermKey::TERM})).wait(wait);
+      KJ_REQUIRE(record.status == 404 && objectErrorCode(record.bytes) == "NoSuchKey");
+      std::cout << "ox-finish-wait {\"status\":" << tracker.statusJson()
+                << ",\"response\":{\"status\":" << response.httpStatus << ",\"body\":" << response.errorJson
+                << "},\"candidateStatus\":" << record.status << '}' << std::endl;
+    }
     return;
   }
   KJ_REQUIRE(result.status == Takeover::OPEN && created && !terms.ended(shard, next.number).wait(wait));

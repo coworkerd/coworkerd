@@ -5,6 +5,17 @@ The isolated native worker exercises first open and a single-owner write.
 Results from this worker alone cannot establish takeover or recovery after
 a host restart.
 
+Linux CI runs the native bucket probes on a disposable S3 store. The
+driver [native-bucket.mjs](native-bucket.mjs) takes the build directory with
+`coworkerd-durable-channel-test`, `coworkerd-data-ox-keys` and
+`coworkerd-data-ox-open` from the same source tree.
+The takeover probe checks the structured native refusal after a dropped
+finish page, then checks recovery when the complete pages are available.
+The covered-file case uses a new disposable root with a real log and a
+verified snapshot. It checks the replacement validator, last term read,
+and exact DELETE on the wire. The partner journal case compares the
+independent peer flush stamp with the owner's receipt stamp on the same host.
+
 ## Cold facet deletion and clear in the daemon
 
 Deploy `coldFacetWorker` from [ox-facets.mjs](ox-facets.mjs) on a fresh
@@ -15,9 +26,10 @@ id of `Note` from the tenant API. The node and the threaded kernel must
 both speak private WAL revision 5.
 
 Call `checkColdFacets({ url, namespaceId, admin, restart, getObject })`
-with the public Worker URL without a trailing slash. Supply three
-operations from the isolated fixture.
+with these operations from the isolated fixture.
 
+- `url()` supplies the current public Worker URL without a trailing slash.
+  Compose may publish a different host port when the node restarts.
 - `admin(path, method)` returns the parsed management response for the
   path under `/__coworkerd/`, defaulting to GET.
 - `restart()` stops the node cleanly, waits for exit, then starts the
@@ -471,12 +483,12 @@ The native process uses a real bucket registration, a fixture tenant view
 and the shared namespace dispatch. Each receipt carries the exact
 `registration`, deletion `mark`, term `key` and proposal `nonce`.
 
-- `term-create-before` waits inside the grant before final membership and
-  fence checks. No conditional term PUT has left yet.
+- With `beforeDispatch: true`, `term-create-before` waits inside the grant before
+  final membership and fence checks. Deletion here prevents the conditional term PUT.
 - `term-create-after` waits after confirming the exact winner and before
   the grant returns to its second namespace check.
 - For either hold, confirm the exact namespace deletion in the bucket and
-  then release the hold. The term may land. There must be no OPEN or locator.
+  then release the hold. A term already created must remain, with no OPEN or locator.
 - With `adopted: true`, wait for `namespace-pinned` instead. Confirm deletion
   and release. This case retains the already published OPEN and locator.
 

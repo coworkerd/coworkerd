@@ -1,4 +1,5 @@
 #include "alarm-hints.h"
+#include "confirmed-alarm.h"
 #include "state/keys.h"
 
 #include <kj/async-io.h>
@@ -943,6 +944,119 @@ void testPublishHintsBeforeUploadBorrowAndReplacement(kj::WaitScope& wait) {
     KJ_REQUIRE(store.hintsFor(SHARD_A, OBJ_FACET_ONLY).empty());
     KJ_REQUIRE(store.totalCreateCalls == 3, "distinct facet-only object must issue zero creates");
   }
+}
+
+void testOldHints(kj::WaitScope& wait, bool recording) {
+  FakeHintStore store;
+  FakeAlarmSource source;
+  source.ownedTerm = 2;
+  store.setLatest(SHARD_A, 2);
+  for (uint64_t n = 1; n <= 5000; ++n)
+    store.createOnce({SHARD_A, OBJ_1, 1, n, n}).wait(wait);
+  auto alarm = ConfirmedAlarm::forCleanup();
+  if (alarm) {
+    alarm->attach(5000);
+    alarm->reported({});
+  }
+  unsigned records = 0, ensures = 0;
+  HintCleanup cleanup;
+  cleanup.record = [&](HintCleanup::Action action, const std::string& name) {
+    if (action == HintCleanup::Action::REMOVE) ++records;
+    else {
+      // The exact hint is on a later page than the first removal.
+      KJ_REQUIRE(name == key(AlarmHint{SHARD_A, OBJ_1, 2, 5001, 5001}));
+      ++ensures;
+    }
+  };
+  for (uint64_t n = 5001; n <= (recording ? 5001u : 5100u); ++n) {
+    AlarmHint next{SHARD_A, OBJ_1, 2, n, n};
+    if (alarm) {
+      alarm->committed(n, n);
+      alarm->reported(n);
+    }
+    KJ_REQUIRE(publishOwnerHint(store, source, next, SHARD_COUNT).wait(wait));
+    KJ_REQUIRE(store.objects.contains(key(next)));
+    if (alarm) {
+      auto state = alarm->candidate(n);
+      KJ_REQUIRE(state.has_value());
+      reconcileHints(store, source, SHARD_A, {NS_A, OBJ_1}, 2, *state, SHARD_COUNT, cleanup).wait(wait);
+      alarm->reconciled();
+    }
+  }
+  KJ_REQUIRE(records == (recording ? 5000u : 0u) && ensures == unsigned(recording) && !store.totalRemoveCalls,
+      records, ensures);
+  KJ_REQUIRE(store.objectListCalls == (recording ? 6u : 0u) && !store.shardListCalls, store.objectListCalls);
+}
+
+void testConfirmedAlarm(kj::WaitScope& wait) {
+  ConfirmedAlarm alarm;
+  alarm.attach(4);
+  KJ_REQUIRE(!alarm.candidate(4));
+  alarm.reported(7000);
+  KJ_REQUIRE(alarm.candidate(4)->dueUnixMs == 7000);
+  alarm.committed(5, {});
+  // An unrelated transaction with no setter does not clear an alarm.
+  KJ_REQUIRE(!alarm.candidate(4) && !alarm.candidate(5));
+  alarm.committed(6, 8000);
+  KJ_REQUIRE(!alarm.candidate(6));
+  alarm.reported(8000);
+  KJ_REQUIRE(!alarm.candidate(5) && alarm.candidate(6)->dueUnixMs == 8000);
+  alarm.committed(7, {});
+  alarm.reported({});
+  KJ_REQUIRE(!alarm.candidate(6) && !alarm.candidate(7)->dueUnixMs);
+
+  FakeHintStore store;
+  FakeAlarmSource source;
+  source.ownedTerm = 2;
+  source.dbs[OBJ_1] = AuthoritativeDb::synced(7, {});
+  const AlarmHint old{SHARD_A, OBJ_1, 2, 6, 8000};
+  const AlarmHint later{SHARD_A, OBJ_1, 2, 8, 9000};
+  store.setLatest(SHARD_A, 2);
+  for (auto h: {old, later}) store.createOnce(h).wait(wait);
+  std::vector<std::string> names;
+  HintCleanup cleanup;
+  std::vector<std::string> ensure;
+  cleanup.record = [&](HintCleanup::Action action, const std::string& name) {
+    (action == HintCleanup::Action::ENSURE ? ensure : names).push_back(name);
+  };
+  auto reconcile = [&] {
+    reconcileHints(store, source, SHARD_A, {NS_A, OBJ_1}, 2, *alarm.candidate(7),
+        SHARD_COUNT, cleanup).wait(wait);
+  };
+  cleanup.latest = []() -> kj::Promise<bool> { co_return false; };
+  reconcile();
+  KJ_REQUIRE(names.empty());
+  cleanup.latest = []() -> kj::Promise<bool> { co_return true; };
+  reconcile();
+  KJ_REQUIRE(names.size() == 1 && names.front() == key(old) && store.totalRemoveCalls == 0);
+  alarm.reconciled();
+  KJ_REQUIRE(!alarm.candidate(7));
+
+  // Reopen with a pending alarm and no exact hint in the new term.
+  source.ownedTerm = 3;
+  source.dbs[OBJ_1] = AuthoritativeDb::synced(8, 9000);
+  store.setLatest(SHARD_A, 3);
+  const AlarmHint replacement{SHARD_A, OBJ_1, 3, 8, 9000};
+  store.objects.erase(key(old));
+  names.clear();
+  reconcileHints(store, source, SHARD_A, {NS_A, OBJ_1}, 3, {8, 9000}, SHARD_COUNT, cleanup).wait(wait);
+  KJ_REQUIRE(ensure.size() == 1 && ensure.front() == key(replacement));
+  KJ_REQUIRE(names.size() == 1 && names.front() == key(later));
+  KJ_REQUIRE(store.objects.contains(key(later)) && !store.objects.contains(key(replacement)) &&
+      store.totalRemoveCalls == 0 && store.totalCreateCalls == 2);
+
+  // A delayed cancellation with a newer setter outstanding is ambiguous.
+  alarm.committed(8, 9000);
+  alarm.reported({});
+  alarm.reported(9000);
+  KJ_REQUIRE(!alarm.candidate(8));
+  alarm.attach(8);
+  alarm.reported(0);
+  KJ_REQUIRE(alarm.candidate(8)->dueUnixMs == 0);
+  alarm.committed(9, 1000);
+  alarm.committed(10, 2000);
+  alarm.reported(2000);
+  KJ_REQUIRE(!alarm.candidate(10));
 }
 
 void testReconcileOrderingLocalVsUploadedNamespaceDeletionAndErrors(kj::WaitScope& wait) {
@@ -2452,6 +2566,13 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
         alwaysValidLease(), 4).wait(wait);
     hintStore.markOpenInBucket(SHARD_A, 6);
 
+    std::vector<std::string> candidates;
+    retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, loc6, confirmOpen,
+        readTermOwner, {loc5, loc6, locHigher, locOtherShard},
+        [&](const std::string& name) { candidates.push_back(name); }).wait(wait);
+    KJ_REQUIRE(candidates.size() == 1 && candidates.front() == key(loc5));
+    KJ_REQUIRE(locStore.objects.contains(key(loc5)));
+
     // Hold old delete of loc5 across term 7 publication and OPEN!
     locStore.holdRemoves = true;
     auto retireP = retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, loc6,
@@ -3892,15 +4013,21 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 }  // namespace
 }  // namespace coworkerd::data
 
-int main() {
+int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  if (argc == 2 && std::string_view(argv[1]) == "record") {
+    coworkerd::data::testOldHints(wait, true);
+    return 0;
+  }
+  coworkerd::data::testOldHints(wait, false);
   coworkerd::data::testRejectedContinuation(io);
   coworkerd::data::testAlarmRestartProgress(io);
   coworkerd::data::testHintFormattingGenerationLeaseAndPlacement(wait);
   coworkerd::data::testEarliestDueAcrossPagesSplitObjectsAndColdObjects(wait);
   coworkerd::data::testMarkDueTakeoverBoundedCountsLeaseExpiryAndFacets(wait);
   coworkerd::data::testPublishHintsBeforeUploadBorrowAndReplacement(wait);
+  coworkerd::data::testConfirmedAlarm(wait);
   coworkerd::data::testReconcileOrderingLocalVsUploadedNamespaceDeletionAndErrors(wait);
   coworkerd::data::testSnapshotAndMergedLogSeparateBucketModels(wait);
   coworkerd::data::testCancelReconcileTakeoverAndReplacement(wait);

@@ -83,6 +83,7 @@ std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
   auto& plan = std::get<ReadPlan>(result);
   uint64_t checksum = 0;
   std::optional<PageBoundary> previousImage;
+  FileEnds ends;
   auto failed = rules.verify(plan, [&](const File& file) {
     FileKey id{db, file};
     auto name = key(id);
@@ -103,10 +104,11 @@ std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
     if (!validPageJoin(previousImage, id, checked)) checked.checks.valid = false;
     previousImage = PageBoundary{db, file.term, file.end, checked.pageSize, checked.pageCount};
     checksum = checked.checks.actualAfterApply;
+    ends.emplace(file.end, ChainEnd{checked.pageSize, checksum, checked.pageCount, checked.unixMs});
     return checked.checks;
   });
   if (failed) return *failed;
-  return VerifiedHistory(std::move(db), std::move(plan), checksum, std::move(previousImage));
+  return VerifiedHistory(std::move(db), std::move(plan), checksum, std::move(previousImage), std::move(ends));
 }
 
 }  // namespace coworkerd::data

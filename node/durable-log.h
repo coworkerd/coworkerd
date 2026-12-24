@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "data/cache-preview.h"
 #include "coworkerd.capnp.h"
 #include "deployment.h"
 #include "membership.h"
@@ -9,6 +10,7 @@
 #include "root-objects.h"
 #include "tenants.h"
 
+#include <kj/debug.h>
 #include <kj/async-io.h>
 #include <kj/refcount.h>
 
@@ -34,12 +36,14 @@ namespace coworkerd {
 
 namespace data {
 struct WriterOpening;
+struct PartnerPosition;
 struct IdleClose;
 struct ReplayJob;
 struct ReplayReply;
 struct OwnerFileJob;
 struct OwnerFileReply;
 struct OwnerInventory;
+class NodeUploadBudget;
 struct OwnerIndexJob;
 struct OwnerIndexReply;
 struct SessionStart;
@@ -77,17 +81,23 @@ public:
     uint32_t peerTimeoutMs = 2000;
   };
   struct Hooks {
-    // Takes the log's lines. Without it they go to the standard output.
+    // optional: a standalone log writes to standard output. The port must forward lines.
     std::function<void(std::string line)> line;
-    // The existing channel-loss fixture names one exact process generation.
-    std::function<std::optional<uint32_t>(const std::string&)> cutWriterForTest;
+    // optional: a standalone log has no writer inventory. The port supplies it even when empty.
+    std::function<data::CacheInventory()> idleImages;
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(line), "missing DurableLog::Hooks.line");
+      KJ_REQUIRE(bool(idleImages), "missing DurableLog::Hooks.idleImages");
+    }
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, MemberTable membership, Hooks hooks);
   ~DurableLog() noexcept(false);
 
   // The members as the node knows them now. A pass that waits for something must not keep a reference into the old ones.
-  void setMembers(MemberTable members) { membership = std::move(members); }
+  void setMembers(MemberTable members);
+  bool compactionAllowed();
   const MemberTable& members() const { return membership; }
 
   // The node's membership epoch, as its records carry it; set at registration and at every new epoch. Once it is
@@ -131,10 +141,13 @@ public:
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> rescanOwners();
   bool holdsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();
+  void reportPartnerSettlement(const data::PartnerPosition&, uint64_t first, const char* proof,
+      bool conflict, const std::string& directory = {});
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   kj::Promise<data::DepartureInventory> departureInventory(data::SessionStart);
-  kj::Promise<void> reclaimOwners(data::SessionStart, std::string, data::DeletionBasis);
+  kj::Promise<void> reclaimOwners(data::SessionStart, std::string, data::DeletionBasis,
+      std::shared_ptr<data::NodeUploadBudget> uploads = {});
   // Establish local disk and log state before admission.
   kj::Promise<void> start();
   // Start background work on the log loop.
@@ -243,7 +256,6 @@ private:
   class FileWorker;
   class RebuildFileWorkers;
   kj::Promise<void> rotateNodeEpoch(uint64_t epoch);
-  kj::Promise<void> watchWriterCutForTest();
   kj::Promise<void> sampleDiskUsage();
   kj::Promise<void> diskUsageLoop();
   uint32_t peerCount() const;
@@ -252,7 +264,8 @@ private:
 
   // ---- Durable Object storage per tenant ----
   kj::Promise<void> usageLoop();
-  kj::Promise<void> publishUsage();
+  kj::Own<kj::PromiseFulfiller<void>> usageWake;
+  kj::Promise<void> publishUsage(bool afterRelease);
   kj::Promise<void> readUsage();
   template <typename Function>
   auto runRebuildFileJob(const std::string& objectName, Function work);
@@ -266,6 +279,17 @@ private:
   kj::Timer& timer;
   kj::LowLevelAsyncIoProvider& lowLevel;
   MemberTable membership;
+  struct CompactionWait {
+    std::string reason;
+    bool older = false;
+  };
+  CompactionWait compactionWait(double now) const;
+  enum class CompactionNotice { OPEN, GRACE, LIST, OLDER };
+  CompactionNotice compactionNotice = CompactionNotice::OPEN;
+  std::optional<kj::TimePoint> olderOwnerUntil;
+  void warnCompaction(const CompactionWait& wait);
+  void resumeCompaction();
+  kj::Promise<void> repeatCompactionWarning();
   Catalog catalog;
   std::unique_ptr<data::GrowthAccount> growth;
   Hooks hooks;
@@ -287,11 +311,13 @@ private:
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
+  struct {
+    uint64_t original = 0, cut = 0, snapshot = 0, conflicts = 0;
+  } partnerSettlements;
   std::shared_ptr<NodeLease> lease;
   std::function<void(uint64_t epoch)> leaseEnded;
   uint64_t leaseLostEpoch = 0;
   std::filesystem::path peerAckGateForTest;
-  std::filesystem::path cutChannelForTest;
   uint32_t heldPeerAcksForTest = 0;
   uint64_t threadedHomeOpenSamples = 0, threadedHomeOpenMaxNs = 0;
   uint64_t threadedHomeCheckpointSamples = 0, threadedHomeCheckpointMaxNs = 0;
@@ -300,6 +326,7 @@ private:
   std::map<std::string, std::map<std::string, uint64_t>> publishedBytes;  // nodeId -> tenant -> bytes
   double lastUsagePublishMs = 0, lastUsageReadMs = 0;
   uint64_t usagePublishes = 0, usagePublishFailures = 0, usageReads = 0;
+  uint64_t releasePublishes = 0;
   bool stopped = false;
   std::set<std::string> pendingRebuildFiles;
 
@@ -308,6 +335,8 @@ private:
   uint64_t checkpoints = 0, rootInstalls = 0;
   uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0;
   uint64_t objectFailures = 0, quotaRefusals = 0, leaseLosses = 0;
+  data::CacheInventory reportedImages;
+  bool previewFaultLogged = false;
   uint64_t diskUsedBytes = 0, filesDropped = 0;
   double confirmMsTotal = 0;
   std::vector<double> confirmSamples;
@@ -318,6 +347,7 @@ private:
   uint64_t startupCleanupFailures = 0;
   uint64_t startupPeakRssBytes = 0;
   uint64_t diskLimitBytes = 0;
+  kj::Promise<void> compactionReminder = nullptr;
   kj::TaskSet tasks{*this};
 };
 

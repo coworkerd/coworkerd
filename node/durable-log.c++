@@ -1,7 +1,9 @@
 #include "durable-log.h"
 #include "data/replay-job.h"
+#include "data/upload-test-policy.h"
 #include "data/writer-host.h"
 #include "data/owner-files.h"
+#include "data/settlement-links.h"
 #include "data/departure-store.h"
 #include "data/owner-handover.h"
 #include "data/partner-disk.h"
@@ -229,7 +231,7 @@ public:
           kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
       root->sync();
       auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
-      partners = std::make_unique<data::PartnerWorker>(kj::mv(directory), partnerView);
+      partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView);
       return inventory;
     });
   }
@@ -311,6 +313,17 @@ public:
     // Release the discarded jobs' cross-thread fulfillers outside the lock.
   }
 
+  // LOG still owns the sole caller for this name. A worker that has
+  // already taken the job keeps it and its physical exclusion. Drop a
+  // queued job before admitting a successor, and destroy its cross-thread
+  // fulfiller after releasing the mutex, as in stop().
+  void cancelQueued(const std::string& objectName) {
+    std::list<Job> discarded;
+    std::lock_guard lock(mutex);
+    auto it = std::ranges::find(jobs, objectName, &Job::objectName);
+    if (it != jobs.end()) discarded.splice(discarded.end(), jobs, it);
+  }
+
   void enqueue(const std::string& objectName, kj::Function<void()> work) {
     {
       std::lock_guard lock(mutex);
@@ -388,16 +401,18 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
       network(networkParam),
       timer(timerParam),
       lowLevel(lowLevelParam),
-      membership(std::move(membershipParam)),
       growth(std::make_unique<data::GrowthAccount>(data::GrowthLimits{.objectBytes = settings.config.objectBytes})),
       hooks(std::move(hooksParam)) {
   settings.config.validate();
+  (void)data::testUploadPolicy();
+  (void)data::testUploadTipOnly();
+  (void)data::testRecordCleanup();
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
-  if (const auto* v = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); v != nullptr) cutChannelForTest = v;
   if (enabled(settings, storeConfig)) {
     store.emplace(storeConfig, network, timer);
     workerStoreConfig = storeConfig;
   }
+  setMembers(std::move(membershipParam));
 }
 
 DurableLog::~DurableLog() noexcept(false) {
@@ -460,6 +475,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   nodeEpoch = epoch;
   if (nodeEpochHook) nodeEpochHook(epoch);
   if (!enabled() || !epoch) co_return;
+  compactionAllowed();
   if (peerCount() == 0) {
     log("no-peers", "\"warning\":\"this node has no peer to confirm its Durable Object writes: every write waits for "
                     "this machine's own disk, which costs tens of milliseconds\"");
@@ -566,7 +582,25 @@ kj::Promise<void> DurableLog::start() {
     diskLimitBytes = code ? (8ull << 30) : space.capacity / 2;
   }
   if (!logWorker) logWorker = std::make_unique<FileWorker>();
+  try {
+    co_await logWorker->submit([stack = settings.stackDirectory] {
+      data::SettlementLinks::expire(stack, data::OwnerFiles::SUPERSEDED);
+      return true;
+    });
+  } catch (const kj::Exception& error) {
+    log("owner-archive-cleanup-failed", "\"directory\":" + quote(data::OwnerFiles::SUPERSEDED) +
+        ",\"reason\":" + quote(error.getDescription().cStr()));
+  }
   co_await sampleDiskUsage();
+  try {
+    co_await logWorker->submit([stack = settings.stackDirectory] {
+      data::SettlementLinks::expire(stack, data::PartnerFiles::SUPERSEDED);
+      return true;
+    });
+  } catch (...) {
+    log("partner-archive-cleanup-failed", "\"level\":\"warning\",\"directory\":" +
+        quote(data::PartnerFiles::SUPERSEDED));
+  }
   startupPeakRssBytes = peakResidentBytes();
   startupReady = true;
   log("started", "\"trusted\":" + std::string(diskTrusted ? "true" : "false") + ",\"reason\":" + quote(startupNote) +
@@ -575,6 +609,7 @@ kj::Promise<void> DurableLog::start() {
 
 kj::Promise<void> DurableLog::stop() {
   stopped = true;
+  compactionReminder = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   if (epochChanging) co_await epochChange->addBranch();
   // Each journal mutation synchronizes its own files before it returns.
@@ -590,6 +625,108 @@ uint64_t DurableLog::recordLimitBytes(const DurableLogConfig& config) {
   return rawLimit > RECORD_HEADROOM_BYTES ? rawLimit - RECORD_HEADROOM_BYTES : 0;
 }
 
+static bool olderOwner(const Member& member) {
+  return member.durableProcesses && !(member.peerCapabilities & PEER_KEEPS_COVERED_FILES);
+}
+
+void DurableLog::setMembers(MemberTable members) {
+  membership = std::move(members);
+  if (!enabled()) return;
+  // A clean restart can remove the last old heartbeat for one listing.
+  // Remember sightings across local re-registration. Reading the state or
+  // running another database's pass must never extend this interval.
+  if (std::any_of(membership.members.begin(), membership.members.end(),
+      [](const auto& entry) { return olderOwner(entry.second); })) {
+    olderOwnerUntil = timer.now() + 600 * kj::SECONDS;
+  }
+  if (nodeEpoch) compactionAllowed();
+}
+
+DurableLog::CompactionWait DurableLog::compactionWait(double now) const {
+  const auto& table = members();
+  auto self = table.members.find(settings.nodeId);
+  // A failed scan withdraws the timestamp immediately. Bound a stalled
+  // refresh as well: one listing interval plus one TTL for the scan.
+  const bool current = table.compactionListMs >= 0 && now >= table.compactionListMs &&
+      now - table.compactionListMs < table.listIntervalMs + 1000.0 * table.grantedTtlSeconds &&
+      nodeEpoch && registeredEpoch == nodeEpoch && self != table.members.end() &&
+      self->second.epoch == std::to_string(nodeEpoch) && self->second.instance == settings.instance;
+  std::string names;
+  // Membership already applies store time, TTL, grace and the recovery
+  // anchor. A draining owner still counts. Never scan recoveryMembers.
+  for (const auto& [id, member]: table.members) {
+    if (!olderOwner(member)) continue;
+    if (!names.empty()) names += ", ";
+    names += id;
+  }
+  const auto observed = timer.now();
+  const bool recent = olderOwnerUntil && observed < *olderOwnerUntil;
+  if (current && names.empty() && !recent) return {};
+  std::string reason = "Merges and snapshots wait ";
+  if (!names.empty()) {
+    reason += "for " + names + " (older version)";
+  } else if (recent) {
+    // Only the displayed estimate uses wall time. The hold uses the monotonic timer.
+    auto until = realClockUnixMs() + (*olderOwnerUntil - observed) / kj::MILLISECONDS;
+    reason += "until " + std::to_string(until) + " (Unix ms) because an older owner left";
+  }
+  if (!current) {
+    if (!names.empty() || recent) reason += " and ";
+    reason += "for a current member list";
+    if (!table.unreadableMembers.empty()) reason += " (unreadable records for " + table.unreadableMembers + ")";
+  }
+  return {reason + ". Small files keep growing and the limit of 65,536 per database still applies.",
+      !names.empty() || recent};
+}
+
+bool DurableLog::compactionAllowed() {
+  if (stopped) return false;
+  auto wait = compactionWait(leaseClockMs());
+  if (wait.reason.empty()) {
+    if (compactionNotice != CompactionNotice::OPEN) {
+      compactionReminder = nullptr;
+      resumeCompaction();
+    }
+    return true;
+  }
+  // Delay only the diagnostic. An older owner appearing during the
+  // grace period or after a list-only warning needs an immediate line.
+  if (wait.older && compactionNotice != CompactionNotice::OLDER) {
+    warnCompaction(wait);
+  } else if (compactionNotice == CompactionNotice::OPEN) {
+    compactionNotice = CompactionNotice::GRACE;
+  } else {
+    return false;
+  }
+  compactionReminder = repeatCompactionWarning().eagerlyEvaluate(nullptr);
+  return false;
+}
+
+void DurableLog::resumeCompaction() {
+  if (compactionNotice != CompactionNotice::GRACE) log("publication-compaction-resumed", "");
+  compactionNotice = CompactionNotice::OPEN;
+}
+
+void DurableLog::warnCompaction(const CompactionWait& wait) {
+  log("publication-compaction-paused", "\"warning\":" + quote(wait.reason));
+  compactionNotice = wait.older ? CompactionNotice::OLDER : CompactionNotice::LIST;
+}
+
+// One timer per waiting node. Failed listings may never publish another
+// table and an idle node may have no open database to call us again.
+kj::Promise<void> DurableLog::repeatCompactionWarning() {
+  for (;;) {
+    co_await timer.afterDelay((compactionNotice == CompactionNotice::GRACE ? 60 : 600) * kj::SECONDS);
+    auto wait = compactionWait(leaseClockMs());
+    if (wait.reason.empty()) {
+      // The ten minutes can end between listings, before the next pass.
+      resumeCompaction();
+      co_return;
+    }
+    warnCompaction(wait);
+  }
+}
+
 uint32_t DurableLog::peerCount() const {
   uint32_t live = 0;
   for (const auto& [id, member] : membership.members) {
@@ -597,23 +734,6 @@ uint32_t DurableLog::peerCount() const {
     ++live;
   }
   return std::min(settings.config.peers, live);
-}
-
-kj::Promise<void> DurableLog::watchWriterCutForTest() {
-  while (!stopped) {
-    std::error_code error;
-    const auto size = std::filesystem::file_size(cutChannelForTest, error);
-    if (!error && size > 0 && size <= 128) {
-      std::string processId;
-      KJ_IF_SOME(readError, kj::runCatchingExceptions([&] { processId = readFile(cutChannelForTest); })) {
-        log("channel-test-trigger-read-failed", "\"reason\":" + quote(readError.getDescription().cStr()));
-      }
-      auto pid = hooks.cutWriterForTest(processId);
-      if (pid) log("channel-cut-for-test", "\"processId\":" + quote(processId) + ",\"pid\":" +
-          std::to_string(*pid));
-    }
-    co_await timer.afterDelay(100 * kj::MILLISECONDS);
-  }
 }
 
 void DurableLog::leaseSettled() {
@@ -642,22 +762,79 @@ kj::Promise<void> DurableLog::waitForPeerAckGateForTest() {
 // Account for both journals and the database cache without delaying
 // journal writes. A sample is never authority to discard a file.
 kj::Promise<void> DurableLog::sampleDiskUsage() {
-  diskUsedBytes = co_await backgroundValue([root = settings.stackDirectory] {
+  auto inventory = [&] { return hooks.idleImages ? hooks.idleImages() : data::CacheInventory{}; };
+  // Preview failures must never leave the FULL check with an old total.
+  std::optional<data::CacheSample> preview;
+  try {
+    preview.emplace(inventory());
+  } catch (...) {
+    // No inventory for this pass. Still measure every file.
+  }
+  const bool inventoryReady = preview.has_value();
+  auto sample = co_await backgroundValue([root = settings.stackDirectory, cache = std::move(preview)]() mutable {
     uint64_t total = 0;
+    auto observe = [&](const auto& file, uint64_t size, bool regular) {
+      if (!cache || cache->files.empty()) return;
+      try {
+        cache->observe(file.path().lexically_relative(root), size, regular);
+      } catch (...) {
+        cache.reset();  // Never report from a partial measurement.
+      }
+    };
     for (auto name: {"do", "owner-records", "partner-records"}) {
+      const bool database = std::string_view(name) == "do";
       auto directory = root / name;
       if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory))) continue;
       for (auto& file: std::filesystem::recursive_directory_iterator(directory)) {
-        if (!std::filesystem::is_regular_file(file.symlink_status())) continue;
+        bool regular = std::filesystem::is_regular_file(file.symlink_status());
+        if (!regular) {
+          if (database) observe(file, 0, false);
+          continue;
+        }
         std::error_code code;
         auto size = file.file_size(code);
         if (code == std::errc::no_such_file_or_directory) continue;
         KJ_REQUIRE(!code, "could not measure a database file", code.message().c_str());
         total += size;
+        if (database) observe(file, size, true);
       }
     }
-    return total;
+    return std::pair(total, std::move(cache));
   });
+  diskUsedBytes = sample.first;
+  // Report once per outage, on the log loop and after accounting. A
+  // broken log sink must not fail the sample or suppress the next retry.
+  auto fault = [&](const char* stage) {
+    if (previewFaultLogged) return;
+    try {
+      log("database-preview-failed", "\"stage\":" + quote(stage));
+      previewFaultLogged = true;
+    } catch (...) {
+      // Retry the diagnostic on the next failed pass.
+    }
+  };
+  if (!sample.second) {
+    fault(inventoryReady ? "observe" : "inventory");
+    co_return;
+  }
+  if (sample.second->files.empty()) {
+    previewFaultLogged = false;
+    co_return;
+  }
+  try {
+    auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+    sample.second->preview(inventory(), now, diskUsedBytes, diskLimitBytes, reportedImages,
+        [&](const auto& path, const auto& image, uint64_t age, uint64_t bytes, const char* reason) {
+      log("database-would-evict", "\"database\":" + quote(image.database) + ",\"path\":" + quote(path.string()) +
+          ",\"term\":\"" + std::to_string(image.term) + "\",\"through\":\"" + std::to_string(image.through) +
+          "\",\"idleMs\":" + std::to_string(age) + ",\"reason\":" + quote(reason) +
+          ",\"usedBytes\":\"" + std::to_string(diskUsedBytes) + "\",\"diskBytes\":\"" +
+          std::to_string(diskLimitBytes) + "\",\"estimatedBytes\":\"" + std::to_string(bytes) + "\"");
+    });
+    previewFaultLogged = false;
+  } catch (...) {
+    fault("report");
+  }
 }
 
 kj::Promise<void> DurableLog::diskUsageLoop() {
@@ -674,7 +851,6 @@ kj::Promise<void> DurableLog::diskUsageLoop() {
 
 kj::Promise<void> DurableLog::run() {
   if (!enabled()) co_await kj::Promise<void>(kj::NEVER_DONE);
-  if (!cutChannelForTest.empty() && hooks.cutWriterForTest) tasks.add(watchWriterCutForTest());
   tasks.add(diskUsageLoop());
   tasks.add(usageLoop());
   co_await kj::Promise<void>(kj::NEVER_DONE);
@@ -686,11 +862,17 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work)
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   KJ_REQUIRE(pendingRebuildFiles.insert(objectName).second, "database file job already active");
-  auto release = kj::defer([this, objectName] { pendingRebuildFiles.erase(objectName); });
-  auto result = rebuildFileWorkers->submit(objectName, std::move(work)).attach(kj::mv(release)).fork();
-  // Keep the completion gate alive when ownership cancels the caller's branch.
+  auto release = kj::defer([this, objectName] {
+    rebuildFileWorkers->cancelQueued(objectName);
+    pendingRebuildFiles.erase(objectName);
+  });
+  // Reject competing live callers. A process replacement can cancel
+  // the caller while its file job is still running. Let the successor
+  // queue behind that job: RebuildFileWorkers excludes the same name
+  // until the old worker has released the file, even on failure.
+  auto result = rebuildFileWorkers->submit(objectName, std::move(work)).fork();
   tasks.add(result.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
-  return result.addBranch();
+  return result.addBranch().attach(kj::mv(release));
 }
 
 data::PartnerQueue DurableLog::partnerQueue() {
@@ -715,11 +897,29 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
   KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner file job");
-  return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory]() {
+  auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory]() {
     KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "lost owner before disk dispatch");
     return std::make_shared<const data::OwnerFileReply>(job->run(root));
   });
+  auto cut = std::get_if<data::SelectedOwnerCut>(&job->action);
+  if (!cut) return result;
+  const auto& saved = cut->receipt();
+  auto fields = "\"shard\":" + std::to_string(job->shard) + ",\"term\":" + std::to_string(job->term) +
+      ",\"database\":" + quote(data::databasePrefix(job->db)) +
+      ",\"first\":" + std::to_string(saved.published + 1) + ",\"last\":" + std::to_string(saved.settled) +
+      ",\"proof\":\"line-without-original\"";
+  // A caller may leave while the worker still owns the settlement.
+  auto logged = result.then([this, fields](std::shared_ptr<const data::OwnerFileReply> reply)
+      -> kj::Promise<std::shared_ptr<const data::OwnerFileReply>> {
+    if (!reply->archived.empty()) log("owner-settled", fields + ",\"directory\":" + quote(reply->archived));
+    return reply;
+  }, [this, fields](kj::Exception&& error) -> kj::Promise<std::shared_ptr<const data::OwnerFileReply>> {
+    log("owner-settlement-failed", fields + ",\"reason\":" + quote(error.getDescription().cStr()));
+    return kj::mv(error);
+  }).fork();
+  tasks.add(logged.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
+  return logged.addBranch();
 }
 
 kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLog::ownerIndex(
@@ -754,16 +954,20 @@ kj::Promise<data::DepartureInventory> DurableLog::departureInventory(data::Sessi
   });
 }
 
-kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::string id, data::DeletionBasis basis) {
+kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::string id, data::DeletionBasis basis,
+    std::shared_ptr<data::NodeUploadBudget> uploads) {
   KJ_REQUIRE(start.current() && start.local.nodeId == settings.nodeId && start.local.nodeEpoch == nodeEpoch &&
       registeredAt(nodeEpoch) && lease && enabled() && !stopped && logWorker, "inactive departure");
-  return logWorker->submit([start = std::move(start), lease = lease, stack = settings.stackDirectory,
-      id = std::move(id), basis] {
+  auto settled = co_await logWorker->submit([start, lease = lease, stack = settings.stackDirectory,
+      id = std::move(id), basis, live = bool(uploads)] {
     KJ_REQUIRE(start.current() && lease->judge(start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "expired namespace reclamation");
-    data::OwnerInventory::reclaimNamespace(stack, id, basis);
-    return true;
-  }).ignoreResult();
+    std::vector<data::OwnerEvidence> receipts;
+    data::OwnerInventory::reclaimNamespace(stack, id, basis, live ? &receipts : nullptr);
+    return receipts;
+  });
+  KJ_REQUIRE(start.current() && holdsDataEpoch(start.local.nodeEpoch), "expired namespace settlement");
+  if (uploads) for (auto& row: settled) uploads->reclaimed(row);
 }
 
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
@@ -772,12 +976,22 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
       "expired or unrelated database recovery");
-  // A term can be revoked within a still live registration. Publication
-  // receipts also check the exact opening on the worker before saving.
-  KJ_REQUIRE(job->publishedCursor.has_value() == bool(publisher) &&
+  // A term can be revoked within a still live registration. Both receipt
+  // writes and read-only merge replays must retain the exact opening.
+  KJ_REQUIRE(!job->liveMerge || (job->prior && !job->position && !job->publishedCursor &&
+      !job->seed && !job->input && !job->staging), "unrelated live merge replay");
+  KJ_REQUIRE((job->publishedCursor.has_value() || job->liveMerge) == bool(publisher) &&
       (!publisher || (publisher->db() == job->db && publisher->term() == job->term &&
-          publisher->start.local == job->owner && publisher->owns())), "unrelated receipt producer");
+          publisher->start.local == job->owner && publisher->owns())), "unrelated publication producer");
   auto name = data::databasePrefix(job->db);
+  // This replay only reads the bucket. Keep the database gate available
+  // to RECORD while the worker verifies the inherited files.
+  if (job->liveMerge) name = "merge-history:" + name;
+  // Background verification reads the bucket and replaces "position".
+  // It must not occupy the gate needed by the next WAL RECORD, which
+  // replaces "wal-cursor". CachedPosition serializes the final cursor
+  // comparison and rename with RECORD under the same database lock.
+  if (job->publishedCursor) name = "publication-receipt:" + name;
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
@@ -789,8 +1003,8 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   });
 }
 
-// Hold the database's rebuild gate through completion even if CONTROL
-// abandons the request. No later selection may race this installation.
+// Queue under the physical database name so a new generation cannot
+// race an installation abandoned by CONTROL.
 kj::Promise<void> DurableLog::prepareWriterImage(
     std::shared_ptr<const data::WriterOpening> opening, std::weak_ptr<const data::IdleClose> idle) {
   auto& owner = opening->start.local;
@@ -816,6 +1030,11 @@ kj::Promise<void> DurableLog::prepareWriterImage(
 // open. Cancellation releases the wait but not the active worker slot.
 kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
     PartnerPosition pos, std::vector<PartnerListedFile> files) {
+  return verifyRetained(std::move(pos), 0, std::move(files));
+}
+
+kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyRetained(
+    PartnerPosition pos, uint64_t held, std::vector<PartnerListedFile> files) {
   auto auth = active.at(pos.database.object.namespaceId).authority;
   KJ_REQUIRE(current(auth) && log.lease && validTerm(pos.term) &&
       pos.shard == shardOf(pos.database.object.objectId, auth.registration.shards));
@@ -823,16 +1042,14 @@ kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
   if (!log.rebuildFileWorkers)
     log.rebuildFileWorkers = std::make_unique<DurableLog::RebuildFileWorkers>(log.settings.config.rebuildConcurrency);
   auto result = co_await log.runRebuildFileJob(tag, [auth, lease = log.lease, pool = log.rebuildFileWorkers.get(),
-      pos = std::move(pos), files = std::move(files), config = log.workerStoreConfig,
+      pos = std::move(pos), held, files = std::move(files), config = log.workerStoreConfig,
       root = log.settings.stackDirectory]() mutable -> std::optional<PartnerImage> {
     auto live = [&] {
       KJ_REQUIRE(pool->running() && auth.start.current() &&
           lease->judge(auth.start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD &&
           !auth.revocations->isNamespaceDeleted(auth.registration.namespaceId), "lost partner prefix authority");
     };
-    auto point = readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live);
-    if (!point) return std::nullopt;
-    return PartnerImage{point->image.through, point->checksum, point->image.pageSize};
+    return readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live, held);
   });
   KJ_REQUIRE(current(auth), "stale partner verification");
   co_return result;
@@ -877,18 +1094,29 @@ uint64_t DurableLog::tenantBytes(const std::string& tenant) const {
 }
 
 kj::Promise<void> DurableLog::usageLoop() {
+  auto interval = std::max<uint32_t>(settings.config.usagePublishMs, 1000) * kj::MILLISECONDS;
+  auto next = timer.now();
+  bool afterRelease = false;
   for (;;) {
+    bool periodic = timer.now() >= next;
+    // Arm before taking the snapshot. A release during a PUT or peer GET
+    // must wake the same publisher without racing the older snapshot.
+    auto wake = kj::newPromiseAndFulfiller<void>();
+    usageWake = kj::mv(wake.fulfiller);
     try {
-      co_await publishUsage();
+      co_await publishUsage(afterRelease);
       co_await readUsage();
     } catch (const kj::Exception& error) {
       log("usage-failed", "\"error\":" + quote(std::string(error.getDescription().cStr())));
     }
-    co_await timer.afterDelay(std::max<uint32_t>(settings.config.usagePublishMs, 1000) * kj::MILLISECONDS);
+    // An extra publication must not postpone the scheduled peer read.
+    if (periodic) next = timer.now() + interval;
+    afterRelease = co_await kj::mv(wake.promise).then([] { return true; })
+        .exclusiveJoin(timer.atTime(next).then([] { return false; }));
   }
 }
 
-kj::Promise<void> DurableLog::publishUsage() {
+kj::Promise<void> DurableLog::publishUsage(bool afterRelease) {
   if (!enabled()) co_return;
   eventLoopTrace::Span build(eventLoopTrace::USAGE_BUILD);
   std::map<std::string, uint64_t> mine;
@@ -907,6 +1135,7 @@ kj::Promise<void> DurableLog::publishUsage() {
   try {
     co_await store->put(nodeDurableUsageKey(settings.nodeId), out.str());
     ++usagePublishes;
+    if (afterRelease) ++releasePublishes;
     lastUsagePublishMs = monotonicTimeMs();
     publishedBytes[settings.nodeId] = std::move(mine);
   } catch (const kj::Exception& error) {
@@ -981,12 +1210,30 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, uint6
             ",\"reason\":" + quote(reason));
 }
 
+void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint64_t first,
+    const char* proof, bool conflict, const std::string& directory) {
+  if (conflict) ++partnerSettlements.conflicts;
+  else if (std::string_view(proof) == "original") ++partnerSettlements.original;
+  else if (std::string_view(proof) == "cut") ++partnerSettlements.cut;
+  else if (std::string_view(proof) == "snapshot") ++partnerSettlements.snapshot;
+  log(conflict ? "partner-settlement-conflict" : "partner-settled",
+      "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
+      ",\"database\":" + json::quote(databasePrefix(end.database)) +
+      ",\"first\":" + std::to_string(first) + ",\"last\":" + std::to_string(end.through) +
+      ",\"proof\":" + json::quote(proof) +
+      (directory.empty() ? "" : ",\"directory\":" + json::quote(directory)));
+}
+
 std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
   std::ostringstream out;
   const auto [activeFiles, queuedFiles] = rebuildFileWorkers ? rebuildFileWorkers->load() : std::pair<size_t, size_t>{};
   out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"ownerFences\":" << ownerFenceEvents
+      << ",\"partnerSettlements\":{\"original\":" << partnerSettlements.original
+      << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot
+      << ",\"conflicts\":" << partnerSettlements.conflicts << "}"
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
+      << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()).reason : "")
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
       << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")
       << ",\"startupMarkerFailures\":" << startupMarkerFailures << ",\"startupCleanupFailures\":" << startupCleanupFailures << "}"
@@ -1013,6 +1260,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << "},\"recovery\":{\"recordLimitRefusals\":" << recordLimitRefusals
       << ",\"objectFailures\":" << objectFailures << "},\"alarms\":" << alarms
       << ",\"storage\":{\"quotaRefusals\":" << quotaRefusals << ",\"publishes\":" << usagePublishes
+      << ",\"releasePublishes\":" << releasePublishes
       << ",\"publishFailures\":" << usagePublishFailures << ",\"reads\":" << usageReads
       << ",\"tenants\":[";
   bool first = true;

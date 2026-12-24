@@ -1,4 +1,5 @@
 #include "durable-log-port.h"
+#include "data/serving-opens.h"
 
 #include "event-loop.h"
 #include "data/node-sessions.h"
@@ -129,13 +130,12 @@ kj::Promise<void> LogSide::countTurns() {
 
 DurableLog::Hooks LogSide::asking() {
   DurableLog::Hooks hooks;
-  hooks.cutWriterForTest = [this](const std::string& channel) {
-    return writers ? writers->cutForTest(channel) : std::nullopt;
-  };
+  hooks.idleImages = [this] { return writers ? writers->idleImages() : data::CacheInventory{}; };
   hooks.line = [&shared = shared](std::string line) {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();
   };
+  hooks.requireComplete();
   return hooks;
 }
 
@@ -203,12 +203,23 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   dataBound = data.has_value();
   requestedEpoch = nodeEpoch;
   KJ_REQUIRE(!data || data->current(), "registration changed before log startup");
+  if (data) {
+    // Check the real assembly before recovery, then leave the host lazy.
+    // The state endpoint reports no pending sample until its first use.
+    KJ_REQUIRE(!writers, "writer host used before log startup");
+    writerHost().requireComplete();
+    writers.reset();
+  }
   co_await log.setNodeEpoch(nodeEpoch);
   co_await log.start();
   if (data) {
     KJ_REQUIRE(co_await restoreOwners(*data, false), "expired startup inventory");
     bindSessions(std::move(*data));
-    if (log.enabled()) commands.add(partnerClock());
+    if (log.enabled()) {
+      commands.add(partnerClock());
+      if (auto* path = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); path && *path)
+        commands.add(writerHost().watchWriterCutForTest(path));
+    }
   }
   started.fulfiller->fulfill();
   if (peers) peers->serve(*shared.peerInbox);
@@ -500,10 +511,15 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(
     }, object, epoch, processId, generation, definition, writerChannels);
   };
   auto answer = co_await ask();
-  if (answer.needsRoot) {
+  // A ready root can still be selecting a facet. After joining it,
+  // the ordered CLOSE may have left a changed image to reinstall.
+  // Allow that one transition before dispatch, never replay a request.
+  while (answer.needsRoot) {
+    bool joiningFacets = !answer.notReady;
     auto ready = co_await data::prepareRoot(dataControl, object, epoch, processId, generation);
     if (!ready.ready) co_return ObjectReservation{std::move(ready), {}};
     answer = co_await ask();
+    if (!joiningFacets || !answer.notReady) break;
   }
   if (answer.ready) {
     auto current = co_await data::checkRoot(dataControl, object, epoch, true);
@@ -547,12 +563,14 @@ kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vecto
 }
 
 kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
+  if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
     return side.processEnded(processId);
   }, processId);
 }
 
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
+  if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
     return side.writerHost().rotate(processId);
   }, processId);

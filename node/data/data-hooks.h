@@ -3,6 +3,8 @@
 #include "control-peers.h"
 #include "retirement-view.h"
 
+#include <kj/debug.h>
+
 #include <map>
 #include <set>
 #include <vector>
@@ -37,6 +39,7 @@ struct TermRecord;
 struct OwnerInventory;
 class NodeUploadBudget;
 class WriterQuotas;
+class ServingOpens;
 class ShardWaitTracker;
 class OpenScratch;
 
@@ -60,8 +63,13 @@ struct DataHooks {
   catalog::NamespaceDispatch& dispatch;
   catalog::TenantAccess& tenants;
   NodeRecovery recovery;
+  // optional: a standalone log without registered routes cannot call peers.
   PeerLookup lookup = {};
   std::shared_ptr<const RouteInputs> routes = {};
+
+  void requireComplete() const {
+    KJ_REQUIRE(bool(checkMarker) && lookup && routes, "incomplete writer channel hooks");
+  }
 };
 
 struct NodeControl {
@@ -88,6 +96,7 @@ struct NodeControl {
   RetirementView retirements = {};
   std::shared_ptr<ShardWaitTracker> waits = {};
   std::shared_ptr<WriterQuotas> quotas = {};
+  std::shared_ptr<ServingOpens> serving = {};
   // Survives rotation of the registration and all short-lived grants.
   std::map<std::pair<std::string, uint32_t>, EndDispatch> ending = {};
   // Keep the last partnered PUT per shard across cancellation, OPEN
@@ -98,7 +107,11 @@ struct NodeControl {
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();
+  kj::Promise<void> selectFacet(std::shared_ptr<const WriterOpening> parent, uint32_t slot,
+      kj::Promise<uint32_t> bind);
+  kj::Promise<void> restoreFacets(std::shared_ptr<const WriterOpening> root);
   uint64_t heldTerm(const Shard&) const;
+  bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<OpenedShard>> openings = {};

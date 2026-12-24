@@ -818,9 +818,16 @@ std::vector<EvaluatedMember> MemberStateDirectory::evaluate(double nowMonotonicM
   return out;
 }
 
+void NodeSummaryPublisherHooks::requireComplete() const {
+  KJ_REQUIRE(bool(nowMonotonicMs) && nowUnixMs && isLive && epoch && structuralFingerprint &&
+      buildSummary && writeSummary, "incomplete node summary publisher");
+}
+
 NodeSummaryPublisher::NodeSummaryPublisher(kj::Timer& timer, NodeSummaryPublisherHooks hooks,
     NodeSummaryPublisherConfig config)
-    : timer(timer), hooks(std::move(hooks)), config(config) {}
+    : timer(timer), hooks(std::move(hooks)), config(config) {
+  this->hooks.requireComplete();
+}
 
 void NodeSummaryPublisher::notify() {
   if (wake && wake->isWaiting()) wake->fulfill();
@@ -854,7 +861,7 @@ bool NodeSummaryPublisher::shouldWrite(double now, const std::string& currentEpo
 
 double NodeSummaryPublisher::nextWakeDelayMs() const {
   double delay = static_cast<double>(config.checkIntervalMs);
-  if (!hooks.isLive || !hooks.isLive()) return delay;
+  if (!hooks.isLive()) return delay;
   const double now = hooks.nowMonotonicMs();
   const auto currentEpoch = hooks.epoch();
   const auto currentFingerprint = hooks.structuralFingerprint();
@@ -891,7 +898,7 @@ void NodeSummaryPublisher::recordFailure(const std::string& currentEpoch, std::s
 }
 
 kj::Promise<bool> NodeSummaryPublisher::publishOnce() {
-  if (inFlight || !hooks.isLive || !hooks.isLive()) co_return false;
+  if (inFlight || !hooks.isLive()) co_return false;
   const auto currentEpoch = hooks.epoch();
   if (currentEpoch.empty()) co_return false;
   inFlight = true;
@@ -945,7 +952,7 @@ kj::Promise<bool> NodeSummaryPublisher::publishOnce() {
 }
 
 kj::Promise<bool> NodeSummaryPublisher::pollOnce() {
-  if (inFlight || !hooks.isLive || !hooks.isLive()) co_return false;
+  if (inFlight || !hooks.isLive()) co_return false;
   const double now = hooks.nowMonotonicMs();
   const auto currentEpoch = hooks.epoch();
   const auto currentFingerprint = hooks.structuralFingerprint();
@@ -955,7 +962,7 @@ kj::Promise<bool> NodeSummaryPublisher::pollOnce() {
 
 kj::Promise<void> NodeSummaryPublisher::run() {
   while (true) {
-    if (hooks.isLive && hooks.isLive()) {
+    if (hooks.isLive()) {
       const double now = hooks.nowMonotonicMs();
       const auto currentEpoch = hooks.epoch();
       const auto currentFingerprint = hooks.structuralFingerprint();

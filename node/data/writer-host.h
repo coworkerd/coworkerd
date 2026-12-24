@@ -29,6 +29,8 @@ struct WriterDispatch {
   // Only the registry owner supplies the association between the durable
   // database number and this process's local SQLite slot.
   std::shared_ptr<const FacetHandle> facet = {};
+  // A replacement root restores these selections before dispatch.
+  std::vector<std::shared_ptr<const FacetHandle>> restore = {};
   WriterRoute route(const Database&, Term) const;
   std::optional<uint32_t> socketFacet(const std::string& process, uint64_t gen, uint32_t slot) const;
 };
@@ -74,23 +76,30 @@ public:
   using Latest = std::function<kj::Promise<bool>(Opening, bool publishing)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
   using Reinstall = std::function<kj::Promise<bool>(Opening)>;
+  using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet, Reinstall,
-      OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)>);
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet, Reinstall,
+      OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)> reconsider,
+      std::function<void(Opening)> resetHome);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
+  void requireComplete();
   kj::Promise<void> install(Opening);
-  kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
+  kj::Promise<uint32_t> bindFacet(Opening, uint32_t slot, std::string name);
+  kj::Promise<void> restoreFacets(Opening);
+  kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd,
+      std::function<void()> channelLost);
   kj::Promise<void> reaped(std::string channel);
-  std::optional<uint32_t> cutForTest(const std::string& channel);
+  kj::Promise<void> watchWriterCutForTest(std::filesystem::path path);
   kj::Promise<void> rotate(const std::string& channel);
   kj::Maybe<kj::Promise<void>> pendingOpen(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);
+  CacheInventory idleImages() const;
   Pending unconfirmed(DataAccounting&) const;
   kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
   std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
@@ -100,6 +109,8 @@ public:
   kj::Promise<void> quiesce(std::shared_ptr<const TermRecord>, std::string partner);
   kj::Promise<uint64_t> drain(Opening, bool continuing, std::function<void(Opening)> retireSockets);
   void closePreserved(const TermRecord&);
+  bool charged(const std::string& id) const { return registrations.contains(id); }
+  kj::Promise<void> releaseDeleted(SessionStart start, std::string id, std::shared_ptr<NodeUploadBudget> uploads);
   void forget(Opening);
   kj::Promise<void> settleFenced(SessionStart, std::shared_ptr<const TermRecord>, std::function<bool()> current);
   // Before a later registration of this daemon scans the journals. False
@@ -111,7 +122,7 @@ public:
 
 private:
   struct Writer;
-  kj::Promise<void> restoreFacets(std::string key, std::shared_ptr<Writer> root);
+  std::optional<uint32_t> cutForTest(const std::string& channel);
   struct Process;
   Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);
   // An idle CLOSE ends a SQLite binding, not the requests already
@@ -124,7 +135,7 @@ private:
   struct Reopening {
     std::string namespaceId;
     kj::ForkedPromise<void> done;
-    bool closing = false;
+    bool closing = false, facets = false;
   };
   std::map<std::string, Reopening> reopening;
   std::optional<kj::TimePoint> ending;
@@ -139,13 +150,17 @@ private:
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
   Measure measure;
+  SelectFacet selectFacet;
   OpenFacet openFacet;
   StopFacet stopFacet;
   Reinstall reinstall;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
-  std::function<void(Opening)> reconsider;
+  std::function<void(Opening)> reconsider, resetHome;
   GrowthAccount& growth;
+  // Keep the verified identity after the last writer has been evicted.
+  std::map<std::string, state::NamespaceRegistration> registrations;
+  CacheInventory retiredImages;
   std::map<std::string, std::shared_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from
   // any older generation must never reach a replacement.

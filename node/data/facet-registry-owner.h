@@ -31,6 +31,10 @@ struct FacetHooks {
   // After a permanent mark, persist any terminal owner settlement and
   // schedule ordinary directory cleanup. Retrying this must be safe.
   std::function<kj::Promise<void>(Database)> settle;
+
+  void requireComplete() const {
+    KJ_REQUIRE(bool(live) && latest && open && stop && settle, "incomplete facet owner hooks");
+  }
 };
 
 enum class ClearResult { REFUSED, CONFIRMED, UNKNOWN };
@@ -56,8 +60,8 @@ public:
       : objects(objects), object(std::move(object)), term(term), holder(holder), sizes(sizes),
         hooks(std::move(hooks)), registry(objects, this->object, bucket, [this] { return live(); }),
         body(state::formatOnlyBody(bucket.format)) {
-    KJ_REQUIRE(bool(this->hooks.live) && live() && this->hooks.latest && this->hooks.open &&
-        this->hooks.stop && this->hooks.settle);
+    this->hooks.requireComplete();
+    KJ_REQUIRE(live());
     handles.emplace(0, std::make_shared<FacetHandle>(FacetHandle{{this->object, 0}, term, 0, 0, {}}));
     if (auto batch = holder.pendingFacets(this->object, term); batch && !batch->awaitingClear) {
       for (auto& db: batch->remaining) sizes.deleting(db);

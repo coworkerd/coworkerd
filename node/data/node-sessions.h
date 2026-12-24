@@ -21,6 +21,11 @@ public:
     std::function<PeerEvents&(const std::string&)> events;
     std::function<PeerRegistrations::Pair(const std::string&)> registrations;
     std::function<bool()> currentEpoch;
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(table) && dial && retained && events && registrations && currentEpoch,
+          "incomplete data session binding");
+    }
   };
 
   NodeSessions(state::Bucket expected, Member local, std::string instance, Hooks hooks,
@@ -28,9 +33,7 @@ public:
       : binding(std::make_shared<Binding>(Binding{std::move(expected), std::move(local),
             std::move(instance), std::move(hooks), generation,
             std::make_shared<PeerEvents::Observe>(std::move(observe))})) {
-    const auto& installed = binding->hooks;
-    KJ_REQUIRE(bool(installed.table) && installed.dial && installed.retained && installed.events &&
-        installed.registrations && installed.currentEpoch, "incomplete data session binding");
+    binding->hooks.requireComplete();
   }
   KJ_DISALLOW_COPY_AND_MOVE(NodeSessions);
 

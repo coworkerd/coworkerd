@@ -1,4 +1,5 @@
 #include "lazy-open.h"
+#include "cache-preview.h"
 #include "upload-pruning.h"
 
 #include <kj/debug.h>
@@ -514,9 +515,9 @@ void sharedScratch(kj::WaitScope& wait) {
 
 void capacityErrors(kj::WaitScope& wait) {
   for (bool measure : {false, true}) {
-    Generated f(65537, false);
+    Generated f(MAX_PLANNING_RECORDS + 1, false);
     auto e = measure ? rejected(f.measure(), wait) : rejected(f.open(), wait);
-    expect(e.getType() == kj::Exception::Type::OVERLOADED && f.lists == 66 &&
+    expect(e.getType() == kj::Exception::Type::OVERLOADED && f.lists == (f.logs + 999) / 1000 &&
         f.creates.empty() && !f.installs && !f.serves && !f.resets, "resource limit reported as damage");
   }
 }
@@ -1006,6 +1007,61 @@ void checkpointOrder(kj::WaitScope& wait) {
   }
 }
 
+void evictionPreview() {
+  CacheInventory inventory{
+    {"do/a.sqlite", {"newer", 3, 7, 100}}, {"do/b.sqlite", {"older", 4, 8, 90}},
+    {"do/changed.sqlite", {"changed", 2, 1, 0}}, {"do/open.sqlite", {"open", 2, 1, 0}},
+    {"do/wal.sqlite", {"pending", 2, 1, 0}}, {"do/link.sqlite", {"link", 2, 1, 0}},
+    {"do/future.sqlite", {"future", 2, 1, 400000}}};
+  CacheSample sample(inventory);
+  for (auto& [path, _]: inventory) sample.observe(path, 10, true);
+  sample.observe("do/b.sqlite-wal", 6, true);
+  sample.observe("do/b.sqlite-shm", 2, true);
+  sample.observe("do/b.sqlite-journal", 1, true);
+  sample.observe("do/b.sqlite.tmp", 50, true);
+  sample.observe("do/untracked.sqlite", 100, true);
+  sample.observe("do/wal.sqlite-wal-pending", 0, true);
+  sample.observe("do/link.sqlite-wal", 0, false);
+  inventory.erase("do/open.sqlite");
+  ++inventory.at("do/changed.sqlite").term;
+  auto preview = [&](uint64_t now, uint64_t used, uint64_t limit = 100) {
+    std::string result;
+    CacheInventory reported;
+    sample.preview(inventory, now, used, limit, reported, [&](const auto& path, const IdleImage& image,
+        uint64_t age, uint64_t bytes, const char* why) {
+      expect(inventory.at(path) == image && age == now - image.sinceMs, "wrong eviction identity");
+      result += image.database + ":" + why + ":" + std::to_string(bytes) + " ";
+    });
+    return result;
+  };
+  expect(preview(101, 100, 0).empty(), "disabled pressure limit");
+  expect(preview(300089, 99).empty(), "early expiry");
+  expect(preview(300090, 99) == "older:idle:19 ", "idle boundary");
+  expect(preview(101, 100) == "older:pressure:19 ", "FULL includes equality");
+  expect(preview(101, 118) == "older:pressure:19 ", "pressure overshoot");
+  expect(preview(300090, 119) == "older:idle:19 newer:pressure:10 ", "still full after expiry");
+  expect(preview(101, 500) == "older:pressure:19 newer:pressure:10 ", "unsafe pressure candidate");
+  CacheInventory reported;
+  auto pass = [&](uint64_t used) {
+    std::string rows;
+    sample.preview(inventory, 101, used, 100, reported, [&](auto&, const auto& image, auto...) {
+      rows += image.database;
+    });
+    return rows;
+  };
+  expect(pass(100) == "older" && pass(100).empty(), "repeat pressure report");
+  expect(pass(99).empty() && pass(100).empty(), "pressure cutoff reset the report");
+  auto absent = inventory.extract("do/b.sqlite");
+  expect(pass(100) == "newer", "missing older image blocked a new report");
+  inventory.insert(std::move(absent));
+  expect(pass(119).empty(), "temporary absence reset the report");
+  ++inventory.at("do/b.sqlite").term;
+  ++sample.files.at("do/b.sqlite").image.term;
+  expect(pass(100) == "older", "changed image suppressed");
+  reported.erase("do/b.sqlite");
+  expect(pass(100) == "older", "reinstalled image suppressed");
+}
+
 void eviction(kj::WaitScope& wait) {
   LocalPosition last{t1, 4, 10};
   Fixture older, newer, active, dirty, wrong, unknown, opening;
@@ -1449,9 +1505,12 @@ void selection(kj::WaitScope& wait) {
   expect(linked.creates == std::vector{File{File::CUT, 3, 3, t3, t2}}, "skipped highest linked predecessor");
   linked.bucket.erase(key(FileKey{linked.db, *linked.answer}));
   rejected(linked.measure(Handoff::SAME_PROCESS), wait);
-  linked.put({File::SNAPSHOT, 1, 2, t3}, {512, 2, 0, fake.sum("ac"), {{1, 'a'}, {2, 'c'}}});
+  linked.put({File::SNAPSHOT, 1, 1, t3}, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}});
   rejected(linked.open(Handoff::SAME_PROCESS), wait);
   expect(linked.serves == 1 && linked.creates.size() == 1, "lost cut without a covering snapshot");
+  linked.put({File::SNAPSHOT, 1, 2, t3}, {512, 2, 0, fake.sum("ac"), {{1, 'a'}, {2, 'c'}}});
+  expect(linked.open(Handoff::SAME_PROCESS).wait(wait) == LocalPosition{t3, 2, fake.sum("ac")} &&
+      linked.serves == 2 && linked.creates.size() == 1, "snapshot did not cover the inherited prefix");
 }
 
 // Two small logs each span two shorter aged merges. The fake encoding
@@ -1752,6 +1811,7 @@ int main(int argc, char** argv) {
   pendingPartnerChange(wait);
   staleSlots(wait);
   checkpointOrder(wait);
+  evictionPreview();
   eviction(wait);
   changedPages(wait);
   listingRaces(wait);

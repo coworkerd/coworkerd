@@ -391,10 +391,33 @@ kj::Promise<void> removeFacet(PruningContext s) {
   } while (!token.empty());
 }
 
+// Proofs can exceed the planning budget in aggregate. Report each slice
+// under the original file name, never a synthetic subrange.
+static void reportProof(const PruningContext& s, File victim, const Covered& proof) {
+  auto& mode = s.source.cleanup;
+  if (!mode.recordOnly || !mode.prune) return;
+  for (const auto& cover : proof.contributors) mode.prune({s.db, victim}, &cover.file);
+}
+
+static kj::Promise<void> removeCovered(const PruningContext& s, FileKey victim) {
+  checkWrite(s);
+  auto& mode = s.source.cleanup;
+  if (mode.recordOnly) {
+    s.store.previewRemoval(victim.file);
+    if (mode.prune) {
+      mode.prune(victim, nullptr);
+      mode.reported.files.insert(fileName(victim.file));
+    }
+    co_return;
+  }
+  co_await s.store.remove(victim);
+}
+
 kj::Promise<void> pruneWideLog(PruningContext s, ListedFile victim, const CoverageState& boundaries,
     ReplayCovers replay) {
   checkWrite(s);
   KJ_REQUIRE(victim.file.kind == File::SMALL_LOG, "only small logs can combine covers");
+  if (s.source.cleanup.reportedFile(victim.file)) co_return;
   CoverageState::Slices parts(victim);
   while (!parts.page().empty()) {
     const auto page = parts.page();
@@ -423,14 +446,14 @@ kj::Promise<void> pruneWideLog(PruningContext s, ListedFile victim, const Covera
       // keep an earlier slice while switching to a new capture.
       auto evidence = co_await checkProof(s, *s.progress, proofs.front(), carry);
       if (evidence != Evidence::PRESENT) co_return;
+      reportProof(s, victim.file, proofs.front());
     }
     parts.accept(proofs);
   }
   auto decision = parts.finish();
   if (!s.progress || decision.range != Retention::EXPIRED || decision.obsolete != victim.file) co_return;
   if (!(co_await s.source.latest(s.term))) co_return;
-  checkWrite(s);
-  co_await s.store.remove(FileKey{s.db, victim.file});
+  co_await removeCovered(s, {s.db, victim.file});
 }
 
 kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page, CoverageState& carry) {
@@ -464,6 +487,7 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
     KJ_REQUIRE(candidates.size() <= remaining.size(), "too many pruning candidates");
     bool restart = false;
     for (auto& pair : candidates) {
+      if (s.source.cleanup.reportedFile(pair.obsolete)) continue;
       auto evidence = co_await checkProof(s, progress, pair, carry);
       if (evidence == Evidence::DEFER) continue;
       if (evidence == Evidence::RESELECT) {
@@ -479,9 +503,8 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
         break;
       }
       if (!(co_await s.source.latest(s.term))) co_return;
-      FileKey old{s.db, pair.obsolete};
-      checkWrite(s);
-      co_await s.store.remove(old);
+      reportProof(s, pair.obsolete, pair);
+      co_await removeCovered(s, {s.db, pair.obsolete});
     }
     if (!restart) co_return;
   }

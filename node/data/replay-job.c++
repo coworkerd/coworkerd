@@ -31,6 +31,20 @@ std::array<kj::OwnFd, 2> pageStream() {
   return result;
 }
 
+// The worker holds the database file gate until it returns. If CONTROL
+// closes its end of the page stream, interrupt even a stalled store read
+// so the next generation need not wait for the store timeout.
+struct PageSource {
+  ObjectStore& objects;
+  kj::Canceler reads;
+  auto headObject(std::string key) {
+    return reads.wrap(objects.headObject(std::move(key)));
+  }
+  auto getRange(std::string key, uint64_t at, uint64_t size, std::string etag) {
+    return reads.wrap(objects.getRange(std::move(key), at, size, std::move(etag)));
+  }
+};
+
 void sendBytes(int fd, const void* data, size_t bytes, const std::function<void()>& live) {
   auto cursor = static_cast<const char*>(data);
   while (bytes) {
@@ -75,6 +89,13 @@ kj::Own<const kj::File> stage(const ReplayFd& previous, const std::filesystem::p
 }
 
 }  // namespace
+
+kj::Promise<void> watchPageReceiver(kj::AsyncInputStream& peer, kj::Canceler& reads) {
+  kj::byte unused;
+  // A close with unread pages can give ECONNRESET instead of EOF.
+  co_await peer.tryRead(&unused, 1, 1).ignoreResult().catch_([](kj::Exception&&) {});
+  reads.cancel("database opening stopped reading pages");
+}
 
 kj::Own<kj::ReadableFile> ReplayResult::reader() const {
   return kj::newDiskReadableFile(KJ_SYSCALL_FD(fcntl(*file, F_DUPFD_CLOEXEC, 0)));
@@ -154,12 +175,23 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     // to agree, and use only the later scan's metadata for replay.
     OpenBoundary::Directory capture;
     auto scan = [&] {
-      auto listing = objects.list(prefix).wait(io.waitScope);
-      live();
-      return std::move(listing.objects);
+      // A stopped live merge drops its weak attempt even though the
+      // rebuild worker retains the gate. Check it before every page.
+      std::vector<ListedObject> entries;
+      ListingProgress listing;
+      std::string token;
+      do {
+        live();
+        auto page = objects.listPage(prefix, 1000, std::move(token)).wait(io.waitScope);
+        live();
+        listing.advance(page.nextToken);
+        for (auto& item: page.objects) entries.push_back(std::move(item));
+        token = std::move(page.nextToken);
+      } while (!token.empty());
+      return entries;
     };
     capture.objects = scan();
-    for (;;) {
+    while (!job.liveMerge) {
       auto next = scan();
       bool stable = std::ranges::equal(capture.objects, next, {}, &ListedObject::key, &ListedObject::key);
       capture.objects = std::move(next);
@@ -240,7 +272,10 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     sendBytes(output, &header, sizeof(header), live);
     sendBytes(output, bytes.data(), bytes.size(), live);
   };
-  reply->metadata = readSelected(objects, {job.db, input.file}, input.item, ltx::codec(), deliver, io.waitScope, live);
+  PageSource source{objects, {}};
+  auto peer = io.lowLevelProvider->wrapInputFd(output);
+  auto closed = watchPageReceiver(*peer, source.reads).eagerlyEvaluate(nullptr);
+  reply->metadata = readSelected(source, {job.db, input.file}, input.item, ltx::codec(), deliver, io.waitScope, live);
   if (!reply->metadata) {
     reply->staging.reset();
   } else KJ_IF_SOME(file, image) {

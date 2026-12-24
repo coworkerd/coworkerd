@@ -196,7 +196,26 @@ async alarm({ retryCount, isRetry }) {
 
 `setAlarm`, `getAlarm` and `deleteAlarm` store the time in the object's database, replicated and recovered with it. The shard owner schedules due alarms and invokes `alarm(alarmInfo)` as an event. A successful handler's unchanged alarm is deleted; setting another time preserves that new alarm. A throwing handler is retried with backoff; a class without a handler has its alarm removed.
 
-Each object runs one alarm handler at a time. A failed handler gets up to six retries on the firing owner, with delays of about 2, 4, 8, 16, 32 and 64 seconds. A Worker whose code cannot be loaded (`LOAD_FAILED` with category `evaluation` or `limit`) counts as a failed handler: if it still cannot be loaded at the final retry, the alarm is cleared, and the clearing is tried about every 64 seconds until the Worker loads. `package-unavailable`, capacity and recovery deferrals leave the retry count unchanged. When the handler opts out of retries or reaches the final failed retry, the owner clears that schedule through the same confirmation path as other storage writes. A new owner starts its own retry count, so handlers must tolerate repeated delivery across takeover. Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
+Each object runs one alarm handler at a time. On failure the owner retries after about 2, 4, 8, 16, 32 and 64 seconds.
+If the sixth retry fails, the owner keeps the alarm. The next delays are about 128, 256, 512 and 1,024 seconds.
+Retries then continue about every 17 minutes. The scheduler adds jitter to spread the load across objects.
+The handler sees `alarmInfo.retryCount` stay at 6 on subsequent retries. The owner keeps counting failures.
+
+A thrown exception, an uncaught refusal from a facet or D1, a failed write confirmation and a Worker load failure
+(`LOAD_FAILED` with category `evaluation` or `limit`) can all lead to this backoff. A missing package, admission
+deferral or pending rebuild leaves the count unchanged. A successful handler, a new scheduled time or a new owner
+starts the count over. If a handler fails before setting its next alarm, repeated failures accumulate against
+the same time. If the owner has already received a new time from the handler, a late failure of the old
+attempt cannot extend the delay for that new time. A handler that explicitly opts out of retries still
+requests a confirmed conditional clear.
+
+Check `durableLog.alarms.extendedRetry` in node state for the number of alarms past six failed retries.
+These alarms are omitted from the `next` list. Each further failure logs `alarm-extended-retry` with the full object ID, attempt count (`tries`), next delay
+(`afterMs`) and any reason. Deploy a repaired handler or call `ctx.storage.deleteAlarm()` from a request to
+the object to stop repeated failures. After a repair the next retry may still be about 17 minutes away.
+To run sooner, set a different time from a request, for example `await ctx.storage.setAlarm(Date.now())`.
+
+Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
 
 The alarm time lives in the root database, number 0. A facet cannot set an alarm. Before opening
 each term the owner publishes a locator for the shard, even if no alarm exists yet. After loss
@@ -229,7 +248,7 @@ appears late, check whether the shard is waiting for takeover before retrying wo
 | Resident objects | 4,096 resident object trees per durable process by default. `durableObjects.residentObjects: 0` removes the configured process-wide count limit |
 | Object bytes | 10 GiB (10,737,418,240 bytes), configurable with `durableObjects.objectBytes`. Includes the root, live facets (even when closed) and reserved growth |
 | Tenant namespaces | 16 by default (`durableObjectNamespaces`), counting DO class namespaces, D1 databases and deleting namespaces |
-| Tenant bytes | 10 GiB by default (`durableObjectBytes`), using lagging per-node summaries; deleting namespaces / databases stop counting |
+| Tenant bytes | 10 GiB by default (`durableObjectBytes`). Remote usage estimates can lag. After a node settles a deleted namespace and publishes the lower total, a peer can take one of its own `usagePublishMs` intervals to read it |
 | Logs | 256 KiB per event before truncation; the tenant's line rate, line size and buffer limits also apply |
 
 A threaded durable process starts home threads as placements need them. Each home owns
@@ -432,6 +451,19 @@ record the corresponding stock change. Check each outcome before retrying. Put c
 that must succeed together in one transaction in one database. Deleting and recreating
 a facet under the same name gives it a new database number.
 
+Opening a cold facet can take time while the node reads its database. The first call
+waits for up to three seconds or three fifths of `durableObjects.confirmTimeoutMs`,
+whichever is shorter. If that time runs out, the facet call throws `STORAGE_UNAVAILABLE`.
+The Worker can catch the error and finish its request. If it escapes, the HTTP caller
+can see `RESULT_UNCERTAIN` because the Worker may already have written other data.
+
+The node continues opening the facet in the background. Later requests to this object
+wait outside the durable process for that open. Once per slow open, the node closes
+the affected object's WebSockets, including hibernating ones, and resets the object
+and its facets. Clients must reconnect. Their new connections also wait for the open.
+The constructors can run again and state held only in memory is lost. The reset
+preserves confirmed writes. Other objects keep their state and connections.
+
 `await this.ctx.storage.deleteAll()` clears the current database and deletes every stored
 facet below it, at any depth. On the root this includes all facets. On a facet it leaves
 siblings and ancestors alone. After a confirmed clear, reusing a descendant name starts
@@ -448,17 +480,21 @@ A retry also removes new data and facets added between attempts.
 ### What recovery reads
 
 The owner uploads per-database LTX logs, normally every 30 seconds. A partner that misses
-upload notices can upload independently. Large histories are merged or replaced by verified
-snapshots. `deleteAll()` is a write that leaves a small snapshot. The upload interval is
-not a bound on the amount of data awaiting upload during an outage.
+upload notices can upload independently. An outage can leave more than one interval of writes
+on disk. A `deleteAll()` clear is an ordinary write. It does not guarantee a snapshot.
 
-A new owner opens a database on demand. It verifies the selected snapshot and continuous log
-history, then fixes the point where its own history begins with a cut marker. Late files from
-the previous owner cannot extend that prefix. After a process restart, the node can reuse a
-cached image that matches the recorded term, commit and checksum. It discards any later
-local changes and replays subsequent logs. A mismatch requires rebuilding from the bucket.
-After a machine restart or power loss, the node rebuilds from the bucket even if that same
-image is still on disk. The class constructor runs again and volatile fields are lost.
+Since 0.7.3 the owner also merges those logs and writes snapshots of the whole database
+([when it does](install.md#when-the-node-uploads-merges-and-snapshots-a-database)). A cold open reads the
+newest snapshot and the files after it. A database without a snapshot is replayed from its
+first commit. That includes a database with less than 4 MiB of logs and at most 128 logs, small and merged together, and
+it can include a very large database that is used only in short bursts
+([#997](https://github.com/coworkerd/coworkerd/issues/997)).
+Allow for the cost of a cold open after a process restart, and after every idle time of about ten seconds. Local files can
+remain on disk without being reused ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+
+A new owner verifies the selected snapshot, if any, and the continuous log history that
+follows it. A cut marker fixes where its own history begins. Late files from the previous
+owner cannot extend that prefix. The class constructor runs again and volatile fields are lost.
 
 Upload frequency, merge and snapshot thresholds, cache management and retention are policies.
 The [reading rules](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md)

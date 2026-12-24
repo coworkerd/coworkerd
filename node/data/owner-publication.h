@@ -5,6 +5,7 @@
 #include "facet-registry.h"
 #include "replay-job.h"
 
+#include <algorithm>
 #include <deque>
 
 namespace coworkerd::data {
@@ -38,6 +39,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
 
   void published(const OwnerCoverage&, const OwnerEvidence&);
+  bool busy() const { return running || closing; }
   void recorded(WalCursor, PublicationPoint);
   // Stop both producers first. Losing the drain waiter does not abandon
   // the worker. A retry joins it, and destruction revokes its attempt.
@@ -92,14 +94,15 @@ private:
 };
 
 struct PublicationHooks {
+  // optional: only facets require proof. RegisteredOwner supplies it at open.
   std::function<std::optional<LiveFacet>()> registration;
-  // History and snapshot queries need an index of inherited positions
-  // and commits accepted by this OwnerLog. Index the latter when flush
-  // starts. Sequential small logs only need the covered prefix below.
+  // optional: live writers resolve positions from verified ends and the released WAL.
   std::function<PublicationPoint(uint64_t)> point;
   std::function<kj::Promise<void>(AlarmHint)> hint;
+  // optional: synchronous source for a caller with an explicit point index.
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
+  // optional: only the cleanup recording fixture classifies abandoned uploads.
   std::function<bool(const MultipartCandidate&)> abandoned;
   // Pin a confirmed position at or after the request. The actual read
   // transaction may start later. Return an empty visitor to defer.
@@ -107,7 +110,42 @@ struct PublicationHooks {
   // own its immutable pin through the last worker read, even on cancel.
   std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
   std::string tenantId = {};
+  // optional: prune and expire report candidates only when recording is enabled.
+  UploadCleanup cleanup = {};
+  std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
+  std::function<kj::Promise<void>(uint64_t)> reconcile = {};
+  std::function<void(SmallLogWarning)> warnSmallLogs = {};
+  std::function<void()> snapshotSlotDenied = {};
+  std::function<bool()> compactionAllowed = {};
+
+  // The live writer always pins asynchronously, even when a particular
+  // kernel or open must defer the request.
+  void requireComplete(bool recordCleanup) const {
+    KJ_REQUIRE(bool(latest), "missing PublicationHooks.latest");
+    KJ_REQUIRE(bool(hint), "missing PublicationHooks.hint");
+    KJ_REQUIRE(bool(reconcile), "missing PublicationHooks.reconcile");
+    KJ_REQUIRE(bool(prepareSnapshot), "missing PublicationHooks.prepareSnapshot");
+    KJ_REQUIRE(bool(verifyHistory), "missing PublicationHooks.verifyHistory");
+    KJ_REQUIRE(bool(warnSmallLogs), "missing PublicationHooks.warnSmallLogs");
+    KJ_REQUIRE(bool(snapshotSlotDenied), "missing PublicationHooks.snapshotSlotDenied");
+    KJ_REQUIRE(bool(compactionAllowed), "missing PublicationHooks.compactionAllowed");
+    if (recordCleanup) {
+      KJ_REQUIRE(bool(abandoned), "missing PublicationHooks.abandoned");
+      KJ_REQUIRE(bool(cleanup.prune), "missing PublicationHooks.cleanup.prune");
+      KJ_REQUIRE(bool(cleanup.expire), "missing PublicationHooks.cleanup.expire");
+    }
+  }
 };
+
+// A current, verified owner has fenced earlier terms. In the same term
+// require evidence from this uploader. A quiet connection proves nothing.
+inline bool expiredOwnerUpload(Term current, const MultipartCandidate& item) {
+  constexpr uint64_t day = 24 * 60 * 60 * 1000;
+  auto term = item.key.file.term;
+  return validTerm(term) && (term < current || (term == current && item.stoppedBeforeComplete)) &&
+      item.initiatedUnixMs && item.pageDateUnixMs >= item.initiatedUnixMs &&
+      item.pageDateUnixMs - item.initiatedUnixMs >= day;
+}
 
 // One source per open owner log. The holder, log and local I/O outlive
 // the source. Stop publication on lease loss even during a listing.
@@ -118,14 +156,17 @@ public:
       PublicationHooks hooks)
       : db(std::move(db)), term{record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
-        through(recovered.through), end{recovered.pageSize, recovered.checksum} {
+        through(recovered.through), recoveredEnd{recovered.pageSize, recovered.checksum} {
+    KJ_REQUIRE(!this->name || this->hooks.registration, "missing PublicationHooks.registration");
+    cleanup = std::move(this->hooks.cleanup);
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
 
   // Pass the complete verified plan, including its cut chain, before
   // publishing or starting maintenance. A reopen may have no local tail.
   template <class Writer>
-  void firstOpen(Writer& writer, std::span<const ListedObject> logs, const ReadPlan& plan) {
+  void firstOpen(Writer& writer, std::span<const ListedObject> logs, const ReadPlan& plan,
+      const FileEnds& inherited = {}) {
     auto cut = holder.answeredCut(db);
     KJ_REQUIRE(!opened && leaseValid(term) && cut && through == plan.through, "unverified opening");
     // Retention can prune the answered cut within the same term. Only a
@@ -133,9 +174,13 @@ public:
     if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut->term) {
       KJ_REQUIRE(plan.cutChain.front() == *cut, "wrong opening cut");
     } else {
-      KJ_REQUIRE(plan.snapshot.has_value() && plan.snapshot->term >= cut->term &&
-          plan.snapshot->term <= term && plan.snapshot->end >= cut->start &&
+      KJ_REQUIRE(plan.snapshot.has_value() && snapshotCoversCut(*plan.snapshot, *cut, term) &&
           plan.snapshot->end <= through, "missing answered cut");
+    }
+    ends = inherited;
+    if (through) {
+      auto [it, added] = ends.emplace(through, recoveredEnd);
+      KJ_REQUIRE(it->second.agrees(recoveredEnd) && ends.rbegin()->first == through, "wrong recovered endpoint");
     }
     writer.firstOpen(logs, plan);
     opened = true;
@@ -159,6 +204,7 @@ public:
     KJ_REQUIRE(through == last && log.drained(), "incomplete owner drain");
   }
 
+  bool compactionAllowed() const override { return hooks.compactionAllowed && hooks.compactionAllowed(); }
   uint64_t monotonicMs() const override { return io.monotonicMs(); }
   OwnerLog::Publication publication() const { return log.publication(); }
   void resample(uint64_t& bytes, uint64_t& committed, uint64_t& written) const override {
@@ -168,9 +214,19 @@ public:
     written = state.lastWriteMs;
   }
   std::string_view stagingTenant() const override { return hooks.tenantId; }
+  void warnSmallLogs(SmallLogWarning warning) override {
+    if (hooks.warnSmallLogs) hooks.warnSmallLogs(warning);
+  }
+  void snapshotSlotDenied() override {
+    if (hooks.snapshotSlotDenied) std::exchange(hooks.snapshotSlotDenied, {})();
+  }
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }
+  // A successful PUT can still be waiting for its local coverage sync.
+  bool settledAt(uint64_t last) const {
+    return !saving && pending.empty() && through == last && ready();
+  }
   // An idle reopened facet has no flush to initiate this verification.
   kj::Promise<bool> ensureReady() {
     if (name && cutAnswered(db, term) && !registered()) co_await io.ensureFacet(db, term);
@@ -193,7 +249,16 @@ public:
       pending.pop_front();
     }
   }
+  kj::Promise<void> reconcileAlarms() {
+    if (!db.number && hooks.reconcile && !saving && pending.empty() && ready() &&
+        publication().confirmed == through) return hooks.reconcile(through);
+    return kj::READY_NOW;
+  }
   bool cleanupEnabled() const { return bool(hooks.abandoned); }
+  void stopMaintenance() {
+    maintenanceStopped = true;
+    if (stopReplay) stopReplay->fulfill(nullptr);
+  }
   kj::Promise<bool> current() { return latest(term); }
   bool cutAnswered(const Database& scope, Term epoch) const override {
     return opened && scope == db && leaseValid(term) && holder.cutAnswered(db, epoch);
@@ -231,6 +296,14 @@ public:
   std::optional<std::string> localLog(const FileKey&) override { return {}; }
   void cacheLog(const FileKey&, std::string) override {}
   void evictLog(const FileKey&) override {}
+  bool canCompactWithoutReplay(const File& target, std::span<const File> inputs) const override {
+    if (target.kind == File::MERGED_LOG) return hasMergeEnds(target.start - 1, inputs);
+    // A reused tip can lack its commit time. A new WAL commit already
+    // supplies its own time even when the opening skipped older logs.
+    return hooks.point || target.end > through ||
+        (ends.contains(target.end) && ends.at(target.end).unixMs.has_value());
+  }
+  kj::Promise<bool> prepareMerge(uint64_t predecessor, std::span<const File> inputs) override;
   uint64_t chainChecksum(const Database& scope, uint64_t position) override {
     if (!position) {
       KJ_REQUIRE(scope == db && leaseValid(term));
@@ -249,9 +322,40 @@ public:
   }
   kj::Promise<Snapshot> prepareSnapshot(const Database& scope, uint64_t minimum) override {
     KJ_REQUIRE(scope == db && ready(), "snapshot outside open owner");
-    if (!hooks.point) co_return Snapshot{};
+    if (!hooks.point && !hooks.prepareSnapshot) co_return Snapshot{};
     auto position = publication().confirmed;
-    if (position < minimum) co_return Snapshot{};
+    if (position < minimum && hooks.point) co_return Snapshot{};
+    position = std::max(position, minimum);
+    if (!hooks.point) {
+      // The kernel may choose a later commit. While the handoff is
+      // outstanding a small PUT can retire it inside a larger range.
+      KJ_REQUIRE(!handoff);
+      handoff = position;
+      KJ_DEFER(handoff.reset(); retired.clear());
+      auto live = co_await hooks.prepareSnapshot(position);
+      if (!live) co_return Snapshot{};
+      ltx::Header h{};
+      live([&](const ltx::Header& header, const ltx::Pages&) { h = header; });
+      KJ_REQUIRE(ready() && h.last && h.last >= position && h.last <= publication().confirmed,
+          "unconfirmed live snapshot");
+      auto end = retired.contains(h.last) ? retired.at(h.last) : chainEnd(db, h.last);
+      if (!end.unixMs) {
+        KJ_REQUIRE(bool(hooks.verifyHistory));
+        auto history = co_await hooks.verifyHistory();
+        KJ_REQUIRE(ready() && history && history->history.database() == db);
+        auto& files = history->history.fileEnds();
+        KJ_REQUIRE(files.contains(h.last) && files.at(h.last).agrees(end), "unverified snapshot time");
+        end = files.at(h.last);
+      }
+      KJ_REQUIRE(end.unixMs.has_value() && end.pageCount == h.pageCount && end.pageSize == h.pageSize,
+          "different pinned image");
+      h.timestampMs = *end.unixMs;
+      pinnedEnd = std::pair{h.last, end};
+      co_return [this, h, live = std::move(live)](const Visit& visit) {
+        KJ_REQUIRE(ready(), "lost owner before snapshot");
+        live([&](const ltx::Header&, const ltx::Pages& pages) { visit(h, pages); });
+      };
+    }
     Snapshot pinned = hooks.snapshot;
     if (hooks.prepareSnapshot) pinned = co_await hooks.prepareSnapshot(position);
     if (!pinned) co_return Snapshot{};
@@ -283,27 +387,40 @@ public:
     auto& f = file.file;
     KJ_REQUIRE(f.kind != File::CUT && prefixInBucket(file.database, f.term, f.start - 1),
         "unrelated or discontinuous publication");
-    if (f.end <= through) return;
+    if (f.end <= through) {
+      if (f.kind == File::SNAPSHOT) {
+        if (pinnedEnd && pinnedEnd->first == f.end) ends.emplace(*pinnedEnd);
+        if (ends.contains(f.end)) ends.erase(ends.begin(), ends.lower_bound(f.end));
+      }
+      return;
+    }
     ChainEnd next;
-    if (f.kind == File::SNAPSHOT) {
+    if (!hooks.point && f.kind == File::SNAPSHOT) {
+      next = chainEnd(db, f.end);
+    } else if (f.kind == File::SNAPSHOT) {
       // A snapshot answer (including a completed listing after a lost
       // PUT) can precede local flush. Verify the admitted endpoint and
       // let the log defer confirmation and the refund until that flush.
       auto verified = point(db, f.end);
       next = {verified.image.pageSize, verified.checksum};
     } else {
-      auto last = log.unuploaded(f.end - 1, 1);
-      KJ_REQUIRE(!last.empty() && last.front().database == db && last.front().term == term &&
-          last.front().number == f.end, "coverage outside released prefix");
+      auto last = log.releasedEnd(db, term, f.end);
       // uploaded() can retire the last record before the uploader
       // packs the suffix. Save exactly this boundary, not the newest
       // flushed WAL position, which may be several commits ahead.
-      next = {last.front().payload.pageSize, last.front().postChecksum};
+      next = {last.pageSize, last.checksum, last.pageCount, last.unixMs};
+      if (handoff && *handoff < f.end) {
+        for (auto n = std::max(through + 1, *handoff); n < f.end; ++n) {
+          retired.emplace(n, chainEnd(db, n));
+        }
+      }
     }
+    auto [at, added] = ends.emplace(f.end, next);
+    KJ_REQUIRE(at->second.agrees(next), "different published endpoint");
     if (persist) pending.emplace_back(file, through);
     else log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
-    end = next;
+    if (f.kind == File::SNAPSHOT) ends.erase(ends.begin(), ends.lower_bound(f.end));
     through = f.end;
   }
   bool abandoned(const MultipartCandidate& candidate) const override {
@@ -319,20 +436,26 @@ private:
   OwnerLog& log;
   OwnerIO& io;
   PublicationHooks hooks;
+  // Borrowed from the single active prepareMerge coroutine on LOG.
+  kj::PromiseFulfiller<std::shared_ptr<const PriorHistory>>* stopReplay = nullptr;
   uint64_t through;
-  struct ChainEnd {
-    uint32_t pageSize;
-    uint64_t checksum;
-  };
-  ChainEnd end;
+  ChainEnd recoveredEnd;
+  FileEnds ends;
+  std::optional<uint64_t> handoff;
+  FileEnds retired;
+  std::optional<std::pair<uint64_t, ChainEnd>> pinnedEnd;
   Persist persist;
   bool saving = false;
   std::deque<std::pair<FileKey, uint64_t>> pending;
   bool opened = false;
 
+  bool hasMergeEnds(uint64_t predecessor, std::span<const File> inputs) const {
+    return hooks.point || ((!predecessor || ends.contains(predecessor)) &&
+        std::ranges::all_of(inputs, [&](const File& file) { return ends.contains(file.end); }));
+  }
+
   bool registered() const {
     if (!name) return true;
-    if (!hooks.registration) return false;
     auto proof = hooks.registration();
     return proof && proof->database == db && proof->term == term && proof->name == *name;
   }
@@ -341,9 +464,16 @@ private:
       auto value = point(scope, position);
       return {value.image.pageSize, value.checksum};
     }
-    KJ_REQUIRE(position && position == through && prefixInBucket(scope, term, position),
-        "missing verified publication boundary");
-    return end;
+    KJ_REQUIRE(position && prefixInBucket(scope, term, std::min(position, through)),
+        "inactive publication boundary");
+    if (pinnedEnd && pinnedEnd->first == position) return pinnedEnd->second;
+    if (position <= through) {
+      auto it = ends.find(position);
+      KJ_REQUIRE(it != ends.end(), "missing verified publication boundary");
+      return it->second;
+    }
+    auto tail = log.releasedEnd(db, term, position);
+    return {tail.pageSize, tail.checksum, tail.pageCount, tail.unixMs};
   }
   PublicationPoint point(const Database& scope, uint64_t position) const {
     KJ_REQUIRE(scope == db && leaseValid(term) && position && hooks.point);

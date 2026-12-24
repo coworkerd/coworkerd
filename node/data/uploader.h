@@ -10,14 +10,19 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
 
 // docs/durable-data-format.md §§2, 4, 5, 6.5, 8, 10–12. Defaults are a
 // 30 s upload interval, 64 small logs or 32 MiB for a merge, and a snapshot
-// at max(database bytes, 4 MiB) of logs selected by the reader. Idle
-// delay defaults to five minutes. Retention defaults to zero or 7 days for D1.
+// at max(database bytes, 4 MiB) of selected logs or more than 128 selected
+// small logs (selected logs of either kind while there is no snapshot)
+// for a database of at most 256 MiB. Idle delay defaults to
+// five minutes. Retention defaults to zero or 7 days for D1.
+// Idleness makes a merge of small logs due and merges only those. Merged
+// logs are merged with each other by count or bytes alone.
 namespace coworkerd::data {
 
 class UploadScratch;
@@ -31,23 +36,62 @@ struct UploadState {
   uint64_t mergedCount, mergedBytes;  // merged logs beyond the snapshot
   uint64_t sinceUploadMs, idleMs;
   bool dirty, mergeOrSnapshotActive;
+  // Small logs or, while there is no snapshot, logs of either kind.
+  // Independent of the eligible merge window.
+  uint64_t selectedSmallLogs = 0;
+  bool compactionAllowed = true;
 };
 enum class UploadAction { NONE, SMALL_LOG, MERGE, SNAPSHOT };
 UploadAction nextUpload(const UploadPolicy&, const UploadState&);
+
+struct SmallLogWarning {
+  uint64_t count;
+  const char* decision;
+  const char* reason;
+};
 
 struct MultipartCandidate {
   FileKey key;
   std::string id;
   uint64_t initiatedUnixMs;
+  uint64_t pageDateUnixMs = 0;
+  // Set only for the exact local attempt after it stopped before Complete.
+  bool stoppedBeforeComplete = false;
 };
 struct MultipartCandidates {
   std::vector<MultipartCandidate> uploads;
   std::string nextKeyMarker, nextUploadIdMarker;
 };
 
+// Background cleanup only. A writer still resolves its own uncertain PUT,
+// and an explicit facet deletion still removes its marked directory.
+struct UploadCleanup {
+  bool recordOnly = true;
+  // Only this open stream remembers completed reports. Eviction releases
+  // both sets. Reopening can report the same names once again.
+  struct Reports {
+    std::set<std::string> files;
+    std::set<std::pair<std::string, std::string>> uploads;  // file name and upload ID
+  } reported;
+  bool reportedFile(const File& file) const {
+    return recordOnly && !reported.files.empty() && reported.files.contains(fileName(file));
+  }
+
+  // Emit proofs incrementally for wide ranges. Only the final call (null
+  // witness) identifies a candidate that passed every check.
+  std::function<void(const FileKey&, const File*)> prune;
+  std::function<void(const MultipartCandidate&)> expire;
+  // A record-only stream without reporters has no proof work.
+  bool enabled() const { return !recordOnly || prune || expire; }
+};
+
 class UploadSource {
 public:
+  UploadCleanup cleanup;
+  bool maintenanceStopped = false;
   virtual ~UploadSource() = default;
+  // Only scheduled work needs a current view of the other owners.
+  virtual bool compactionAllowed() const { return false; }
   virtual uint64_t monotonicMs() const = 0;
   // Confirm the opening cut and all commits preceding the proposed small
   // log. No database file write or prune until the cut is answered (§6.5).
@@ -71,6 +115,12 @@ public:
   virtual std::optional<std::string> localLog(const FileKey&) = 0;
   virtual void cacheLog(const FileKey&, std::string bytes) = 0;
   virtual void evictLog(const FileKey&) = 0;
+  // A local restart can skip decoding a selected prefix. Resolve any
+  // missing ends before the first merge that needs them.
+  virtual bool canCompactWithoutReplay(const File&, std::span<const File>) const { return true; }
+  // False when a completed replay no longer supplies these ends.
+  // Transient failures throw and remain eligible for retry.
+  virtual kj::Promise<bool> prepareMerge(uint64_t, std::span<const File>) { return true; }
   virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
   // Same verified chain as chainChecksum, after a nonzero commit, even
   // for an empty database. Fail if unavailable. The WAL may be retired.
@@ -106,6 +156,8 @@ public:
     return kj::READY_NOW;
   }
   virtual kj::Promise<void> saveCoverage() { return kj::READY_NOW; }
+  virtual void warnSmallLogs(SmallLogWarning) {}
+  virtual void snapshotSlotDenied() {}
   // Require positive evidence of expiry and inactivity for this exact id.
   virtual bool abandoned(const MultipartCandidate&) const = 0;
 };
@@ -133,6 +185,8 @@ public:
   virtual kj::Promise<bool> abort(FileKey, std::string id) = 0;  // false only for NoSuchUpload
   virtual kj::Promise<MultipartCandidates> multipart(Database, std::string keyMarker,
       std::string uploadIdMarker) = 0;
+  // Check the hypothetical survivors without reserving a DELETE.
+  virtual void previewRemoval(const File&) {}
   virtual kj::Promise<void> remove(FileKey) = 0;
 
   // A request is scoped to one numbered facet and one term (§2.1).
@@ -204,14 +258,20 @@ public:
       const ReadRules&, const ltx::Checksums&, std::shared_ptr<UploadScratch> = {});
   ~Uploader();
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
-  // Include late partner files by listing again after a merge or snapshot.
+  // The opening turn leaves the directory sweep to the regular timer.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
+  // Selected small logs after the most recent snapshot or merge.
+  uint64_t smallLogs() const;
+  void checkSmallLogs();
   // Use the monotonic clock, the last write and the maintained log window.
   // A second merge combines accumulated merged logs under the log1- prefix.
-  bool due(uint64_t databaseBytes, uint64_t committedThrough, uint64_t lastWriteMonotonicMs) const;
-  enum class Trigger { ON_DEMAND, INTERVAL, CLEANUP };
+  enum class Trigger { ON_DEMAND, INTERVAL, CLEANUP, COMPACTION_ONLY };
+  bool due(uint64_t databaseBytes, uint64_t committedThrough, uint64_t lastWriteMonotonicMs,
+      Trigger trigger = Trigger::INTERVAL) const;
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs, Trigger trigger = Trigger::ON_DEMAND);
+  // Only an unavailable reader or staging slot re-arms the opening turn.
+  bool takeOpeningRetry();
   // A late snapshot, listing or cleanup must not block the next log.
   kj::Promise<void> uploadDue(uint64_t committedThrough, Trigger trigger = Trigger::ON_DEMAND);
   // Refresh the directory even when no further writes trigger compaction.

@@ -39,11 +39,11 @@ struct Store {
   std::function<void()> afterRange = [] {};
 
   Database database = db;
-  Store() {
-    image.resize(WIDTH * PAGES);
+  explicit Store(uint32_t pages = PAGES) {
+    image.resize(WIDTH * pages);
     std::mt19937 gen(4);
     for (auto& b : image) b = char(gen());
-    add(1, PAGES);
+    add(1, pages);
   }
 
   void add(uint64_t through, uint32_t count, bool corrupt = false) {
@@ -712,6 +712,13 @@ int main() {
   kj::WaitScope wait(loop);
   auto dir = kj::newDiskDirectory(KJ_SYSCALL_FD(open(std::filesystem::temp_directory_path().c_str(),
       O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
+  // The codec can ask for more than the restore worker holds. The
+  // store enforces the window limit on every GET, including replay.
+  {
+    Store large(256);
+    auto restored = large.lookup(*dir).wait(wait);
+    KJ_REQUIRE(bool(restored) && restored->image.checksum == large.post && restored->image.pageCount == 256);
+  }
   firstDestination(wait, *dir);
   selectHistory(wait, *dir);
   failClosed(wait, *dir);

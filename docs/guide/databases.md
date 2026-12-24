@@ -335,8 +335,10 @@ the restored data. `env.DB.dump()` remains unsupported; export is a CLI operatio
 cowctl d1 delete books --yes
 ```
 
-A database marked deleting stops accepting queries and stops counting against the tenant's storage quota. In this
-release, deletion leaves its data in the object store and reserves its name.
+A database marked deleting stops accepting queries. Once the purge finishes, you can
+reuse the name with a new namespace ID ([`namespace-purge`](https://github.com/coworkerd/coworkerd/blob/v0.7.2/tests/cluster/faults/namespace-purge.case.mjs)).
+Each node releases the database’s storage charge after confirming deletion and settling its old writes.
+A peer can take one `usagePublishMs` interval to read the lower total.
 
 ## 10. Failure and consistency
 
@@ -414,7 +416,7 @@ cowctl d1 time-travel restore books --bookmark BOOKMARK --to books-restored --ye
 ```
 
 The latest point in `info` can lag a successful SQL write or import. Restore uses the ends
-of eligible logs and snapshots already in the bucket. While small logs are retained, points
+of eligible logs and snapshots already in the bucket. While small logs remain eligible, points
 are typically about 30 seconds apart. There is no interpolation within a file. A copy can
 include a write whose caller never received confirmation, even one a later takeover excludes
 from the source.
@@ -441,10 +443,12 @@ After showing a completed result, the CLI removes that command's local operation
 again without an explicit id creates a new operation and is refused because the destination name already exists.
 
 The control plane reserves the new name and namespace with the original request, operation ID
-and resolved source point. A restoring database cannot serve requests. Source pruning
-continues. Activation requires verification of the complete destination image against the
+and resolved source point. A restoring database cannot serve requests. A reservation does not extend
+source retention. Restore points can expire even though 0.7.3 leaves
+the source files in place ([#987](https://github.com/coworkerd/coworkerd/issues/987)).
+Activation requires verification of the complete destination image against the
 reserved point. Its history starts when the first destination file was written. Earlier
-timestamps are refused, even after that file is pruned.
+timestamps are refused.
 
 Retry with the same operation ID and request after interruption. If activation succeeded
 but the reply was lost, the active destination's receipt identifies the completed copy even

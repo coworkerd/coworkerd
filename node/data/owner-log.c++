@@ -452,6 +452,24 @@ public:
     account.charges.clear();
   }
 
+  void reclaimed(const OwnerEvidence& saved) override {
+    KJ_REQUIRE(saved.registered && saved.settled && saved.settled >= saved.published &&
+        saved.settled >= saved.exposed && (saved.deletion == DeletionBasis::NAMESPACE ||
+        saved.deletion == DeletionBasis::REGISTRATION_GONE), "missing namespace settlement");
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(saved.database, saved.term));
+    if (it == accounts.end()) return;  // All records already covered.
+    auto& account = it->second;
+    KJ_REQUIRE(!account.reservations && !account.checking() && !account.fencePending &&
+        account.highWater <= saved.settled && account.deletion != Deletion::SUPERSEDED,
+        "unsettled namespace upload");
+    // No exposure or publication is implied by a durable discard.
+    account.highWater = saved.settled;
+    account.deletion = Deletion::SETTLED;
+    for (auto& [number, debit]: account.charges) used -= debit.bytes;
+    account.charges.clear();
+  }
+
   void recoverDeletion(const DeletedStream& target) override {
     if (!target.through) throw std::invalid_argument("missing deletion endpoint");
     std::lock_guard lock(mutex);
@@ -1048,12 +1066,19 @@ kj::Promise<void> OwnerLog::reached(const Database& db, Term term, uint64_t thro
   KJ_REQUIRE(state->db == db && state->term == term, "unrelated confirmation position");
   if (through <= state->confirmed) return kj::READY_NOW;
   auto paf = kj::newPromiseAndFulfiller<void>();
+  // Timed-out handoffs must not accumulate on a stalled confirmation.
+  for (auto it = state->waiters.begin(); it != state->waiters.end();) {
+    if (it->second->isWaiting()) ++it;
+    else it = state->waiters.erase(it);
+  }
   state->waiters.emplace(through, kj::mv(paf.fulfiller));
   return kj::mv(paf.promise);
 }
 
+uint64_t OwnerLog::monotonicMs() const { return state->io.monotonicMs(); }
+
 Pending OwnerLog::pending() const {
-  return state->ledger->pending(state->io.monotonicMs());
+  return state->ledger->pending(monotonicMs());
 }
 
 Pending OwnerLog::unconfirmed() const {
@@ -1225,6 +1250,20 @@ std::vector<std::weak_ptr<const Commit>> OwnerLog::uploadIndex(uint64_t first, u
   result.reserve(last - first + 1);
   for (auto n = first - 1; n < last;) result.emplace_back(s.at(++n).commit);
   return result;
+}
+
+OwnerLog::ReleasedEnd OwnerLog::releasedEnd(const Database& db, Term term, uint64_t position) const {
+  auto& s = *state;
+  if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");
+  if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
+  KJ_REQUIRE(position > s.bucket && position <= s.local, "unreleased publication boundary");
+  auto& item = *s.at(position).commit;
+  KJ_REQUIRE(item.database == db && item.term == term && item.number == position,
+      "unrelated publication boundary");
+  auto& payload = item.payload;
+  const auto pages = bigEndian(payload.frames.data() + payload.frames.size() -
+      (FRAME_HEADER + payload.pageSize) + 4);
+  return {payload.pageSize, item.postChecksum, pages, payload.unixMs};
 }
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {

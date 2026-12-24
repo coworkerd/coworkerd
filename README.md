@@ -19,11 +19,11 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 - **a declarative control plane** -- the `/v1` API of `coworkerd-apiserver` (tenants, credentials, quotas, versions,
   routes, secrets, logs, usage), and `cowctl`, a thin command line that deploys wrangler projects;
 - **Durable Objects and D1** -- SQLite classes with shard ownership, peer confirmation, uploaded history and recovery, plus hibernation, alarms and method calls;
-- **one bucket for desired state and durable history** -- membership, code, tenant manifests, ownership, logs and snapshots. A confirmed tail can remain on the owner and its peers before upload; nodes also keep recovered files, logs and recent usage locally.
+- **one bucket for desired state and durable history** -- membership, code, tenant manifests, ownership and each database's logs and snapshots, which its owner compacts while the database is in use. Replaced files stay in the bucket for now ([#987](https://github.com/coworkerd/coworkerd/issues/987)). A confirmed tail can remain on the owner and its peers before upload; nodes also keep recovered files, logs and recent usage locally.
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.7.2
+## Status: 0.7.3
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
 `coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. The container image, for both
@@ -49,6 +49,10 @@ records and end marks, data file names carry no generation, and the control keys
 starts on a fresh bucket and fresh node directories, and does not read those of 0.7.0 or 0.7.1; data kept in them
 does not carry over. The container image now comes only from GitHub Container Registry. See the
 [0.7.2 release notes](docs/releases/0.7.2.md).
+0.7.3 compacts databases in the bucket: the owner merges a database's logs and writes snapshots while it is in use.
+In 0.7.0 to 0.7.2 this never happened. There a database can no longer be opened once it has 65,536 small files, and a
+database in steady use gets there in about 8 to 23 days. Upgrade every node of a 0.7.2 cluster, in place and one node at a time.
+See the [0.7.3 release notes](docs/releases/0.7.3.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 
@@ -78,11 +82,11 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.7.2 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.3 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.7.2-linux-arm64.tar.gz
-cd coworkerd-0.7.2-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.3-linux-arm64.tar.gz
+cd coworkerd-0.7.3-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 

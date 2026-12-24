@@ -271,6 +271,8 @@ struct NodeSummaryPublisherHooks {
   std::function<std::string()> structuralFingerprint;
   std::function<kj::Promise<BuiltNodeSummary>()> buildSummary;
   std::function<kj::Promise<void>(std::string)> writeSummary;
+
+  void requireComplete() const;
 };
 
 class NodeSummaryPublisher {

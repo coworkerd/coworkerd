@@ -4,9 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { eventually } from '../cluster.mjs';
 import { firstSmokeOptions } from './first-smoke.mjs';
-import { withBarriers } from './barriers.mjs';
-import { fixtureProcesses } from './register.mjs';
 import { oxKeys } from './ox.mjs';
+import { checkCold } from './restart-evidence.mjs';
 
 export function root(namespaceId) {
   return createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('namedatabase').digest('hex');
@@ -64,7 +63,8 @@ export function checkIsolation(sources, points, results) {
   })));
 }
 
-async function run(cluster, barriers, parser) {
+async function run(cluster, barriers) {
+  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
   const [node] = cluster.nodes;
   const sources = [];
   const select = 'SELECT id, value FROM ledger ORDER BY id';
@@ -119,6 +119,14 @@ async function run(cluster, barriers, parser) {
   const files = sources.map(({ id }) => publication(records, id, node, before.membership.epoch));
   const results = [];
   for (const [i, { name, id, query, api }] of sources.entries()) {
+    const prefix = 'do/' + id + '/objects/' + root(id) + '/';
+    const { events } = await trace();
+    for (const event of events) {
+      if (event.client !== 'node' || event.start <= stopped || !event.key.startsWith(prefix)) continue;
+      const step = barriers.step(node, 'bucket-' + event.method, prefix, 1);
+      barriers.observe(step, { key: event.key, status: event.status, start: event.start, end: event.end });
+    }
+    checkCold(barriers.events, prefix);
     const { point, ...evidence } = files[i];
     console.log('Source publication', { name, ...evidence, revision: point.revision });
     barriers.observe(barriers.step(node, 'source-file', id, 1), evidence);
@@ -133,15 +141,10 @@ async function run(cluster, barriers, parser) {
   console.log('Both first SQL reads and public bookmarks matched the distinct source images');
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { runSuite } = await import('../run.mjs');
-  const directory = process.argv[2];
-  assert.ok(directory, 'expected a kernel directory');
-  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
-  const name = 'combined-preview';
-  const probe = cluster => withBarriers(name, barriers => run(cluster, barriers, parser),
-    { signal: cluster.signal, processes: fixtureProcesses(cluster) });
-  const options = { ...firstSmokeOptions,
-    composeOverlay: fileURLToPath(new URL('./combined-preview.yml', import.meta.url)) };
-  process.exitCode = await runSuite([[name, probe]], directory, new AbortController().signal, options);
-}
+export default {
+  name: 'combined-preview', run,
+  options: {
+    ...firstSmokeOptions,
+    composeOverlay: fileURLToPath(new URL('./combined-preview.yml', import.meta.url)),
+  },
+};

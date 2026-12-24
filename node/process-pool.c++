@@ -3707,11 +3707,19 @@ public:
     }
     rotation.reset();
   }
+  // Admission still needs the current generation to request a channel
+  // rotation. A successful HTTP probe alone cannot make it serve objects.
+  std::string_view reportedState(const ProcessGeneration& p) const {
+    if (p.logged && p.state == "ready" && !KJ_ASSERT_NONNULL(durableChannel).current(p.id, p.generation))
+      return "channel-ended";
+    return p.state;
+  }
+
   std::string generationJson(const std::shared_ptr<ProcessGeneration>& p) const {
     if (!p) return "null";
     std::ostringstream out;
     out << std::setprecision(17) << "{\"generation\":" << p->generation << ",\"pid\":" << p->pid << ",\"socket\":\"" << p->socketName << "\""
-        << ",\"state\":\"" << p->state << "\",\"inFlight\":" << p->inFlight << ",\"dispatchedCount\":" << p->dispatched
+        << ",\"state\":\"" << reportedState(*p) << "\",\"inFlight\":" << p->inFlight << ",\"dispatchedCount\":" << p->dispatched
         << ",\"openContexts\":" << p->openContexts.size() << ",\"backgroundContexts\":" << p->backgroundContexts()
         << ",\"binarySha256\":\"" << hasher.lookup(p->binary) << "\",\"residentBytes\":" << MemoryWatermark::residentBytes(p->pid)
         << ",\"spawnedAtUnixMs\":" << p->spawnedAtUnixMs << ",\"readyAtUnixMs\":" << p->readyAtUnixMs
@@ -3946,7 +3954,7 @@ uint32_t ProcessPool::resetDurable(const std::string& reason) {
 
 void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
   KJ_IF_SOME(endpoint, channel) {
-    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain,
+    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain && endpoint.current,
         "a durable process needs a registered writer receiver");
   }
   impl->durableChannel = kj::mv(channel);
@@ -4441,7 +4449,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
     out << "{\"processId\":\"" << s.id << "\",\"processClass\":\"" << processClass(s)
         << "\",\"generation\":" << (p ? p->generation : s.generation) << ",\"pid\":" << (p ? p->pid : 0)
         << ",\"residentBytes\":" << residentBytes(p ? p->pid : 0)
-        << ",\"state\":\"" << (p ? p->state : "starting") << "\",\"restartCount\":" << s.restarts << ",\"exitCount\":" << s.exits
+        << ",\"state\":\"" << (p ? impl->reportedState(*p) : "starting") << "\",\"restartCount\":" << s.restarts << ",\"exitCount\":" << s.exits
         << ",\"cpuTerminatedRequests\":" << s.cpuTerminatedRequests << ",\"cpuInvalidatedIsolates\":" << s.cpuInvalidatedIsolates
         << ",\"cpuReloadedIsolates\":" << s.cpuReloadedIsolates
         << ",\"probeAttempts\":" << (p ? p->probeAttempts : 0)
@@ -4546,7 +4554,7 @@ std::string ProcessPool::summaryFingerprint() const {
   for (const auto& s : impl->slots) {
     auto p = s.current;
     out << s.id << ':' << processClass(s) << ':' << (p ? p->generation : s.generation) << ':'
-        << (p ? p->pid : 0) << ':' << (p ? p->state : "starting") << ':' << s.restarts << ':' << s.rotations << ':'
+        << (p ? p->pid : 0) << ':' << (p ? impl->reportedState(*p) : "starting") << ':' << s.restarts << ':' << s.rotations << ':'
         << (p ? p->spawnedAtUnixMs : 0) << ':' << (p ? impl->hasher.lookup(p->binary) : "") << ';';
   }
   return out.str();
@@ -4596,7 +4604,7 @@ kj::Promise<ProcessPool::SummarySnapshot> ProcessPool::summarySnapshot() const {
     procs << "{\"processId\":\"" << s.id << "\",\"processClass\":\"" << processClass(s)
           << "\",\"generation\":" << (p ? p->generation : s.generation)
           << ",\"pid\":" << (p ? p->pid : 0)
-          << ",\"state\":\"" << (p ? p->state : "starting")
+          << ",\"state\":\"" << (p ? impl->reportedState(*p) : "starting")
           << "\",\"residentBytes\":" << residentBytes(p ? p->pid : 0)
           << ",\"inFlight\":" << (p ? p->inFlight : 0)
           << ",\"restartCount\":" << s.restarts
@@ -4716,7 +4724,7 @@ ProcessPool::DrainState ProcessPool::drainState(double since, uint32_t periodMs)
     result.backgroundContexts += p->backgroundContexts();
     result.contextsVisible = result.contextsVisible && p->contextsVisible;
     generations << (n++ ? "," : "") << "{\"processId\":\"" << p->id << "\",\"generation\":" << p->generation
-        << ",\"pid\":" << p->pid << ",\"state\":\"" << p->state << "\",\"inFlight\":" << p->inFlight
+        << ",\"pid\":" << p->pid << ",\"state\":\"" << impl->reportedState(*p) << "\",\"inFlight\":" << p->inFlight
         << ",\"openContexts\":" << p->openContexts.size() << ",\"backgroundContexts\":" << p->backgroundContexts()
         << ",\"contextAccounting\":\"" << (p->durable ? "not-applicable-to-durable" : "invocation") << '"'
         << ",\"contextsVisible\":" << (p->contextsVisible ? "true" : "false") << ",\"drained\":" << (drained ? "true" : "false") << "}";
@@ -4789,7 +4797,7 @@ kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
     const bool fresh = snapshot && snapshot->observedMs >= std::max(since, p->lastCallFinishedAt);
     if (p->inFlight == 0 && fresh && !snapshot->active && !snapshot->background && !snapshot->unknown) return;
     remaining << (count++ ? "," : "") << "{\"processId\":\"" << p->id << "\",\"generation\":" << p->generation
-              << ",\"pid\":" << p->pid << ",\"state\":\"" << p->state << "\",\"inFlight\":" << p->inFlight
+              << ",\"pid\":" << p->pid << ",\"state\":\"" << impl->reportedState(*p) << "\",\"inFlight\":" << p->inFlight
               << ",\"nativeSnapshotFresh\":" << (fresh ? "true" : "false");
     if (snapshot) remaining << ",\"nativeObservedAtMonotonicMs\":" << snapshot->observedMs << ",\"nativeActive\":" << snapshot->active
                             << ",\"nativeBackground\":" << snapshot->background << ",\"nativeUnknown\":" << snapshot->unknown;

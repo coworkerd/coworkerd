@@ -23,7 +23,7 @@ struct NodeFinish {
   // Same ordinary page size as the partner drain. Tests can force a
   // continuation and observe or drop the reply before CONTROL uses it.
   uint32_t localPageSize = 32;
-  std::function<kj::Promise<void>(const PartnerPage&)> afterLocal = {};
+  std::function<kj::Promise<void>(const std::string& cursor, const PartnerPage&)> afterLocal = {};
 
   using Submit = std::function<kj::Promise<FinishReply>(std::shared_ptr<const FinishTransfer>)>;
   PartnerRound::Hooks bind(const TermRecord&, const state::Bucket&,
