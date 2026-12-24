@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "egress-destination.h"
 #include "invocation-contract.h"
 #include "outbound-policy.h"
 
@@ -79,14 +80,15 @@ public:
   // `clusterEndpoints`: the cluster's own HOST[:PORT]s this node knows (members, the object store, its own
   // listeners), asked at every refresh. `source`: the process holding an egress token, if any.
   // `route`: selects the caller's debit and policy before DNS or upstream I/O. `metered`: each part of
-  // either body as it passes, for the tenant's usage (TenantUsage::egress).
+  // either body as it passes, for the tenant's usage (TenantUsage::egress). `lookup`: replaced only by tests.
   EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
       std::function<EgressRoute(const EgressInvocation&)> route,
       std::function<void(const std::string& tenant, uint64_t bytes)> metered = {},
       std::shared_ptr<NativeExecutionByteBudget> memory = {},
-      std::shared_ptr<InvocationSocketBudget> sockets = {});
+      std::shared_ptr<InvocationSocketBudget> sockets = {},
+      egress::Lookup lookup = {});
   ~EgressService() noexcept(false);
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,

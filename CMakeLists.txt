@@ -161,6 +161,7 @@ add_library(coworkerd-node OBJECT
   node/storage-probe.c++
   node/storage-format-probe.c++
   node/egress.c++
+  node/egress-destination.c++
   node/peer-auth.c++
   node/blob-store.c++
   node/v8-sandbox.c++
@@ -437,11 +438,12 @@ foreach(case order turns closed signal value question question-closed second-ask
   set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
 endforeach()
 add_executable(coworkerd-egress-outbound-test EXCLUDE_FROM_ALL
-  node/egress-outbound-test.c++ node/egress.c++)
+  node/egress-outbound-test.c++ node/egress.c++ node/egress-destination.c++)
 target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local)
 foreach(case response unavailable thrown off stalled reservation background-reservation private-grant without-private-grant
     timeout untagged-timeout tagged-overloaded depth head no-content not-modified
-    head-wire no-content-wire not-modified-wire source-ownership expired-event actor-budget held-socket deadlines)
+    head-wire no-content-wire not-modified-wire source-ownership expired-event actor-budget held-socket deadlines
+    addresses addresses-without-grant changed-name short-forms)
   add_test(NAME node-outbound-egress-${case} COMMAND coworkerd-egress-outbound-test ${case})
   set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
 endforeach()

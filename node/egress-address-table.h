@@ -1,0 +1,175 @@
+#pragma once
+
+// Tests only: which addresses tenant code reaches, and which none does whatever it was granted. Each kind of outbound
+// connection runs the same rows, once with the address as written and once through a name that resolves to it.
+#include "egress-destination.h"
+
+#include <kj/debug.h>
+
+#include <ifaddrs.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace coworkerd::egress::table {
+
+struct Row {
+  std::string address;
+  std::string withGrant;     // the refusal's name with the private-network grant, "" where it is permitted
+  std::string withoutGrant;  // and without it
+};
+
+// What the tests' configuration names as the cluster's own. Each is a public address, or one the grant would open, so
+// that only the list refuses it.
+inline const char* const CLUSTER_NODE = "5.6.7.1";
+inline const char* const CLUSTER_NODE_V6 = "2600:1234::7";
+inline const char* const CLUSTER_NODE_PRIVATE = "10.9.8.7";
+inline const char* const CLUSTER_STORE = "5.6.7.2";
+inline const char* const CLUSTER_CONTROL_PLANE = "5.6.7.3";
+inline const char* const CLUSTER_CONTROL_NAME = "control.cluster.test";
+inline const char* const CLUSTER_CONTROL_NAMED = "5.6.7.5";
+inline std::vector<std::string> clusterEndpoints() {
+  return {std::string(CLUSTER_NODE) + ":8934", "[" + std::string(CLUSTER_NODE_V6) + "]:8934",
+      std::string(CLUSTER_NODE_PRIVATE) + ":8934", "http://" + std::string(CLUSTER_STORE) + ":9000/bucket",
+      std::string(CLUSTER_CONTROL_PLANE) + ":8940"};
+}
+inline std::vector<std::string> configuredClusterAddresses() {
+  return {"5.6.7.4", "5.6.8.0/24", "2600:1234:1::/48", std::string(CLUSTER_CONTROL_NAME) + ":8940"};
+}
+
+// The IPv6 forms that carry an IPv4 address: mapped, NAT64's well-known prefix, 6to4, and the local-use NAT64 prefix
+// with each translator prefix length that fits into it (RFC 6052, section 2.2).
+inline std::vector<std::string> carrying(const std::string& v4) {
+  const auto inner = parseIp(v4).value();
+  auto form = [&](const char* prefix, std::array<int, 4> places) {
+    auto outer = parseIp(prefix).value();
+    for (size_t i = 0; i < 4; ++i) outer.bytes[places[i]] = inner.bytes[i];
+    return outer.text();
+  };
+  return {form("::ffff:0:0", {12, 13, 14, 15}), form("64:ff9b::", {12, 13, 14, 15}), form("2002::", {2, 3, 4, 5}),
+      form("64:ff9b:1::", {6, 7, 9, 10}), form("64:ff9b:1::", {7, 9, 10, 11}), form("64:ff9b:1::", {9, 10, 11, 12}),
+      form("64:ff9b:1::", {12, 13, 14, 15})};
+}
+
+// The machine's own interfaces belong to the cluster, whatever their class: a row may be one of them (a tunnel's).
+inline std::set<Address> ownInterfaces() {
+  std::set<Address> out;
+  ifaddrs* interfaces = nullptr;
+  KJ_REQUIRE(getifaddrs(&interfaces) == 0);
+  for (auto* entry = interfaces; entry != nullptr; entry = entry->ifa_next) {
+    if (entry->ifa_addr == nullptr) continue;
+    char text[NI_MAXHOST] = {};
+    const auto length = entry->ifa_addr->sa_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+    if (entry->ifa_addr->sa_family != AF_INET && entry->ifa_addr->sa_family != AF_INET6) continue;
+    KJ_REQUIRE(getnameinfo(entry->ifa_addr, length, text, sizeof(text), nullptr, 0, NI_NUMERICHOST) == 0);
+    if (auto address = parseIp(std::string(text).substr(0, std::string(text).find('%')))) out.insert(*address);
+  }
+  freeifaddrs(interfaces);
+  return out;
+}
+
+inline std::vector<Row> rows() {
+  std::vector<Row> out;
+  auto always = [&](const char* name, std::initializer_list<const char*> addresses) {
+    for (const auto* address : addresses) out.push_back({address, name, name});
+  };
+  auto granted = [&](std::initializer_list<const char*> addresses) {
+    for (const auto* address : addresses) out.push_back({address, "", "private-network"});
+  };
+  always("cluster", {CLUSTER_NODE, CLUSTER_NODE_V6, CLUSTER_NODE_PRIVATE, CLUSTER_STORE, CLUSTER_CONTROL_PLANE,
+      CLUSTER_CONTROL_NAMED, "5.6.7.4", "5.6.8.0", "5.6.8.255", "2600:1234:1::", "2600:1234:1:ffff:ffff:ffff:ffff:ffff"});
+  always("metadata", {"169.254.169.254", "169.254.170.2", "169.254.169.253", "100.100.100.200", "168.63.129.16",
+      "fd00:ec2::254", "fd00:ec2::253", "fd00:ec2::123", "fd00:ec2::23", "fd20:ce::254", "fd00:a9fe:a9fe::1",
+      "fd00:c1::a9fe:a9fe"});
+  // The node's own interface, which comes before the class.
+  always("cluster", {"127.0.0.1"});
+  always("loopback", {"127.0.0.2", "127.0.0.0", "127.255.255.255"});
+  always("link-local", {"169.254.0.0", "169.254.7.7", "169.254.255.255", "fe80::", "fe80::7:7",
+      "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"});
+  always("unspecified", {"0.0.0.0", "0.0.0.1", "0.255.255.255", "::"});
+  always("reserved", {"192.0.0.0", "192.0.0.255", "192.0.2.0", "192.0.2.255", "198.51.100.0", "198.51.100.255",
+      "203.0.113.0", "203.0.113.255", "192.88.99.0", "192.88.99.255", "224.0.0.0", "239.255.255.255", "240.0.0.0",
+      "255.255.255.255",
+      "2001::", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+      "3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", "100::", "100::ffff:ffff:ffff:ffff", "ff00::",
+      "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      // Outside 2000::/3: its neighbours, IPv4-compatible and IPv4-translated addresses, and what the local-use NAT64
+      // prefix holds that is no embedding.
+      "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "4000::", "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "::7f00:2",
+      "::ffff:0:7f00:2", "64:ff9b:1:0:100::"});
+  granted({"10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.255.255", "192.168.0.0", "192.168.255.255",
+      "100.64.0.0", "100.127.255.255", "198.18.0.0", "198.19.255.255", "fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "fec0::", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"});
+  for (const auto& form : carrying("127.0.0.2")) out.push_back({form, "loopback", "loopback"});
+  for (const auto& form : carrying("169.254.169.254")) out.push_back({form, "metadata", "metadata"});
+  for (const auto& form : carrying(CLUSTER_NODE)) out.push_back({form, "cluster", "cluster"});
+  for (const auto& form : carrying("0.0.0.1")) out.push_back({form, "unspecified", "unspecified"});
+  // The neighbours of the refused ranges are public.
+  for (const auto* address : {"1.1.1.1", "5.6.7.0", "5.6.9.0", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0",
+           "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0", "172.15.255.255", "172.32.0.0",
+           "192.167.255.255", "192.169.0.0", "198.17.255.255", "198.20.0.0", "223.255.255.255", "2600::1",
+           "2001:4860:4860::8888", "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db9::", "::ffff:1.1.1.1", "64:ff9b::101:101",
+           "2002:101:101::1"})
+    out.push_back({address, "", ""});
+  const auto own = ownInterfaces();
+  for (auto& row : out) if (own.contains(parseIp(row.address).value())) row.withGrant = row.withoutGrant = "cluster";
+  return out;
+}
+
+// HOST for a request: an IPv6 address stands in brackets.
+inline std::string asHost(const std::string& address) {
+  return address.find(':') == std::string::npos ? address : "[" + address + "]";
+}
+
+// Resolves the names it holds, and counts the questions.
+struct Names {
+  std::map<std::string, std::vector<std::string>> addresses = {{CLUSTER_CONTROL_NAME, {CLUSTER_CONTROL_NAMED}}};
+  std::map<std::string, unsigned> asked;
+  Lookup lookup() {
+    return [this](std::string host) -> kj::Promise<std::vector<Address>> {
+      ++asked[host];
+      auto found = addresses.find(host);
+      if (found == addresses.end()) return KJ_EXCEPTION(FAILED, "the fixture knows no such name");
+      std::vector<Address> out;
+      for (const auto& text : found->second) out.push_back(parseIp(text).value());
+      return out;
+    };
+  }
+};
+
+// Records what would be dialled, and connects to nothing.
+class DialRecorder final: public kj::Network {
+public:
+  std::vector<std::string> dialled;  // "ADDRESS PORT"
+  kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr text, uint) override {
+    KJ_FAIL_REQUIRE("a name or an address's text reached the dialling", text);
+  }
+  kj::Own<kj::NetworkAddress> getSockaddr(const void* sockaddr, uint) override {
+    Address address;
+    const auto* any = static_cast<const struct sockaddr*>(sockaddr);
+    address.v6 = any->sa_family == AF_INET6;
+    uint16_t port;
+    if (address.v6) {
+      const auto* in = static_cast<const sockaddr_in6*>(sockaddr);
+      memcpy(address.bytes.data(), &in->sin6_addr, 16);
+      port = ntohs(in->sin6_port);
+    } else {
+      const auto* in = static_cast<const sockaddr_in*>(sockaddr);
+      memcpy(address.bytes.data(), &in->sin_addr, 4);
+      port = ntohs(in->sin_port);
+    }
+    dialled.push_back(address.text() + " " + std::to_string(port));
+    KJ_FAIL_REQUIRE("the fixture connects to nothing");
+  }
+  kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>, kj::ArrayPtr<const kj::StringPtr>) override {
+    KJ_UNREACHABLE;
+  }
+};
+
+}  // namespace coworkerd::egress::table
