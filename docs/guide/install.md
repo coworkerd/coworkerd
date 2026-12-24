@@ -1278,7 +1278,7 @@ starts and names them ([#989](https://github.com/coworkerd/coworkerd/issues/989)
 | `uploadRetryMs` / `uploadRetryMaxMs` | `500` / `30000` | **No effect.** Accepted (`uploadRetryMaxMs` at least `uploadRetryMs`). A failed upload is tried again at a later pass |
 | `recoverParallelism` | `4` | Downloads in flight per recovery; range 1–16 |
 | `rebuildConcurrency` | `4` | Concurrent rebuilds doing work per node, range 1–64. Foreground and alarm recoveries share the slots. Collecting evidence or waiting for a holder releases the rebuild slot |
-| `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200. After a restart of the cluster it goes on checking the shards of former owners at this interval, with requests to the object store. `600000` makes these fewer; the price is that an alarm on a shard that lost its owner can be up to about 10 minutes late (by the code, not measured) ([#1120](https://github.com/coworkerd/coworkerd/issues/1120)) |
+| `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200. After a restart of the cluster it goes on checking the shards of former owners at this interval, with requests to the object store. `600000` makes these fewer. The price: an alarm that is only found by this check, because its shard lost the owner, can come later. We did not measure how late ([#1120](https://github.com/coworkerd/coworkerd/issues/1120)) |
 | `alarmTakeoverConcurrency` | `4` | Such shards a node takes over at once; range 1–4 |
 | `versionDrainTimeoutMs` | `30000` | Time from the first refused request for the new definition to a targeted reset of the old threaded tree. The node can replace an unresponsive durable process after a further `confirmTimeoutMs` |
 | `residentObjects` | `4096` | Target idle object-tree eviction per durable process; `0` unlimited; active trees can exceed the target |
@@ -1661,8 +1661,9 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
 ### From 0.7.3 to 0.7.4
 
 **Do not upgrade yet if your nodes reach the internet through a NAT64 translator with a /64 prefix inside
-`64:ff9b:1::/48`,** or with a /96 prefix there whose fifth or sixth group is not zero, such as `64:ff9b:1:a:b:c::/96`. 0.7.4
-refuses public addresses there that 0.7.3 let pass, with some prefixes all of them, also for `fetch()`. The usual prefix `64:ff9b::/96` is not concerned.
+`64:ff9b:1::/48`,** or with a /96 prefix there whose fifth or sixth group is not zero, such as `64:ff9b:1:a:b:c::/96`.
+0.7.4 refuses public addresses there that 0.7.3 let pass, with some prefixes all of them, also for `fetch()`. The usual
+prefix `64:ff9b::/96` is not concerned.
 
 Keep the bucket and the node directories. Upgrade one node at a time, then the control plane. The format of the bucket and
 the calls between nodes do not change, so nodes of both versions can be in one cluster during the upgrade. That is what the
