@@ -34,7 +34,9 @@ jobs:
     name: Build and test ${{ matrix.kernel-arch }}
     runs-on: ${{ matrix.runner }}
     # The cluster suite alone takes about two and a quarter hours on either runner.
-    timeout-minutes: 240
+    # The cluster suite runs in one job here, one case after another: 242 cases took 3 h 26 min on x86_64 and about
+    # 3 h 32 min on arm64 on 2026-12-24, after 42 to 46 min for the build and the unit tests. A hosted job ends at 360.
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
