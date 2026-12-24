@@ -666,7 +666,7 @@ struct TenantCatalog::State {
     for (;;) {
       if (!manifest) co_return LookupError::NOT_FOUND;
       if (manifest->tenantId != id || !manifest->revision || manifest->revision < load.minimum) {
-        load.failure.kind = "revision-mismatch";
+        load.failure.kind = TrialDiagnostic::storedRevisionFailure(*manifest, id, load.minimum);
         co_return LookupError::STORAGE_UNAVAILABLE;
       }
       if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
@@ -705,8 +705,10 @@ struct TenantCatalog::State {
       if (!confirm) break;
       auto latest = co_await readManifest(id, load);
       if (!latest) co_return LookupError::NOT_FOUND;
-      if (latest->tenantId != id || latest->revision < manifest->revision)
+      if (latest->tenantId != id || latest->revision < manifest->revision) {
+        load.failure.kind = TrialDiagnostic::storedRevisionFailure(*latest, id, manifest->revision);
         co_return LookupError::STORAGE_UNAVAILABLE;
+      }
       if (latest->status == "active") {
         for (auto& claim : next->verified)
           if (ownsHostname(claim, *latest)) confirmedOwner(claim.hostname);

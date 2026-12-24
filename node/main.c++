@@ -12333,6 +12333,9 @@ private:
     const double deadline = started + request.timeoutMs;
     const auto& config = server.placementConfig();
     TrialVerdict verdict;
+    auto logPrefix = [&] {
+      return coworkerd::catalog::trialLogPrefix(config.serverId, request.workerId, request.versionId);
+    };
     std::string proposalLog;
     std::string invocationId, processId, entrypoint = "null", culprit;
     uint64_t generation = 0;
@@ -12359,7 +12362,7 @@ private:
         if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared)) {
           proposalLog = failure.fields(error->code);
           if (error->status == 400) {
-            std::cout << R"([trial-load] {"ok":false,"status":400)" << proposalLog << '}' << std::endl;
+            std::cout << logPrefix() << R"(,"ok":false,"status":400)" << proposalLog << '}' << std::endl;
             co_return std::nullopt;
           }
         } else {
@@ -12588,8 +12591,7 @@ private:
     auto answer = out.str();
     server.recordTrial(verdict.category, dispatched, coldLoad, answer);
     // The log line names the category and the message's length, never the message.
-    std::cout << "[trial-load] {\"nodeId\":\"" << jsonEscape(config.serverId) << "\",\"target\":\"" << request.workerId << "@"
-              << request.versionId << "\",\"definitionHash\":\"" << request.definitionHash << "\",\"ok\":" << (ok ? "true" : "false")
+    std::cout << logPrefix() << R"(,"definitionHash":")" << request.definitionHash << "\",\"ok\":" << (ok ? "true" : "false")
               << ",\"category\":" << quoted(verdict.category) << ",\"limit\":" << quoted(verdict.limit)
               << proposalLog << ",\"messageBytes\":" << verdict.message.size() << ",\"dispatched\":" << (dispatched ? "true" : "false")
               << ",\"invocationId\":" << quoted(invocationId) << ",\"processId\":" << quoted(processId)

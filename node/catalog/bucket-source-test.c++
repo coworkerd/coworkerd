@@ -3164,6 +3164,24 @@ void restoreBeforePoll(kj::WaitScope& wait) {
       "restore accepted a revision below its minimum");
 }
 
+void coldTrialFailures(kj::WaitScope& wait) {
+  Fixture fresh("fresh");
+  auto pin = versionPin(readDefinition(fresh.add("app", "one", package("fresh", fresh.contents))));
+  auto expect = [&](CatalogLimits limits, const char* kind) {
+    Node n(wait, limits);
+    Gateway gateway(n);
+    TrialDiagnostic failure;
+    auto result = gateway.ingress.trial(pin, fresh.tenant, &failure).wait(wait);
+    auto& refusal = std::get<Refusal>(result);
+    check(refusal.status == 503 && refusal.retryable && refusal.code == "STORAGE_UNAVAILABLE" &&
+        failure.fields(refusal.code) == std::string(R"(,"proposalFailure":")") + kind +
+            R"(","refusalCode":"STORAGE_UNAVAILABLE")", "wrong cold trial diagnostic");
+  };
+  expect(defaultCatalogLimits(60000), "base-not-found");
+  expect({3, 4, 100, 0, 2500, 10}, "miss-limit");
+  expect({1, 4, 100, 2, 2500, 10}, "cache-full");
+}
+
 void trialBeforePoll(kj::WaitScope& wait) {
   Node n(wait);
   auto pin = versionPin(readDefinition(n.add("site", "one", package("a", n.contents), true)));
@@ -3183,18 +3201,23 @@ void trialBeforePoll(kj::WaitScope& wait) {
       resident->revision->view()->manifest == n.tenant, "trial missed the uploaded base or installed its edit");
   TrialDiagnostic failure;
   auto old = ingress.trial(pin, initial, &failure).wait(wait);
-  check(failure.fields("INVALID_TRIAL") ==
+  auto& invalid = std::get<Refusal>(old);
+  check(invalid.status == 400 && invalid.code == "INVALID_TRIAL", "older trial replaced the resident revision");
+  check(trialLogPrefix("node-1", pin.workerId, pin.versionId) ==
+      R"([trial-load] {"nodeId":"node-1","target":"a/site@one")", "missing trial identity");
+  check(failure.fields(invalid.code) ==
       R"(,"proposalFailure":"revision-mismatch","refusalCode":"INVALID_TRIAL")", "missing revision diagnostic");
-  check(std::get<Refusal>(old).status == 400, "older trial replaced the resident revision");
   ++edit.computation[0];
   auto wrong = ingress.trial(pin, edit, &failure).wait(wait);
   check(failure.fields() == R"(,"proposalFailure":"computation-mismatch")", "missing computation diagnostic");
   check(std::get<Refusal>(wrong).code == "INVALID_TRIAL", "accepted a different computation");
   ++edit.revision;
-  auto future = ingress.trial(pin, edit).wait(wait);
+  auto future = ingress.trial(pin, edit, &failure).wait(wait);
   auto missing = std::get_if<Refusal>(&future);
   check(missing && missing->status == 503 && missing->retryable && resident == n.live.consumers().current("a"),
       "an unconfirmed newer base changed the installed Worker");
+  check(failure.fields(missing->code) ==
+      R"(,"proposalFailure":"base-behind","refusalCode":"STORAGE_UNAVAILABLE")", "missing older stored base diagnostic");
   n.store.errors[key(TenantIdKey{"a", false})] = {502, "private store response"};
   auto failed = ingress.trial(pin, edit, &failure).wait(wait);
   auto error = std::get_if<Refusal>(&failed);
@@ -4607,6 +4630,7 @@ int main(int argc, char** argv) {
   deploymentStatus(wait);
   generationDemand();
   restoreBeforePoll(wait);
+  coldTrialFailures(wait);
   trialBeforePoll(wait);
   firstTrialDuringRefresh(wait);
   trialPlacement(wait);

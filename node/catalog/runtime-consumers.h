@@ -210,12 +210,16 @@ kj::Promise<std::optional<std::variant<RuntimeRequest, Refusal>>> prepareRuntime
   // then fence any local invalidation that raced this read.
   const auto& base = trial.base->view()->manifest;
   auto fresh = co_await store.read(base.tenantId);
-  if (!fresh || fresh->status != "active" || fresh->tenantId != base.tenantId) {
-    if (diagnostic) diagnostic->kind = "base-unavailable";
+  if (!fresh || fresh->status != "active") {
+    if (diagnostic) diagnostic->kind = fresh ? "base-unavailable" : "base-not-found";
     co_return std::nullopt;
   }
-  if (fresh->revision != base.revision || fresh->computation != base.computation) {
-    if (diagnostic) diagnostic->kind = fresh->revision != base.revision ? "revision-mismatch" : "computation-mismatch";
+  if (fresh->tenantId != base.tenantId || fresh->revision != base.revision) {
+    if (diagnostic) diagnostic->kind = TrialDiagnostic::storedRevisionFailure(*fresh, base.tenantId, base.revision);
+    co_return std::nullopt;
+  }
+  if (fresh->computation != base.computation) {
+    if (diagnostic) diagnostic->kind = "computation-mismatch";
     co_return std::nullopt;
   }
   if (!trial.current(runtime) || !ready(trial.base->view())) co_return std::nullopt;
