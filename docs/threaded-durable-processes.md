@@ -502,10 +502,10 @@ After node death or ownership loss the client reconnects and storage recovers th
 Preserve one scheduled alarm stored per object as its source of truth. Compare the scheduled timestamp and
 firing token before entry and before clearing, and commit the clear through the same storage gate when the
 schedule was neither changed nor deleted by the handler. Stale hints and platform/rebuild refusals never
-authorize handler execution. Target six retries after an initial failed handler with nominal delays 2, 4, 8,
-16, 32 and 64 s. Preserve jitter around those delays. Key the retry
-series to the schedule. Stop retrying that schedule after the sixth failed retry and conditionally clear it
-through confirmed storage, keeping an alarm set by newer work. Treat loss of reply as uncertain and retain
+authorize handler execution. Retry a failed schedule with nominal delays of 2, 4, 8, 16, 32 and 64 seconds,
+then 128, 256, 512 and 1,024 seconds. Keep retrying at that last interval. Spread retries with jitter and keep
+the jitter stable for each object at the longest interval. Only an explicit stop requests a conditional clear
+after failure. A newer scheduled time supersedes the old retry series. Treat loss of reply as uncertain and retain
 at-least-once behavior on owner change.
 
 ### Database compatibility and deadlines
@@ -555,20 +555,16 @@ wherever they can outlast the deadline.
 The four points below were open when the design was written. Each ends with what the review of the design
 decided.
 
-- **Retry exhaustion.** The issue says six retries are already enforced. In `DurableLog::fireAlarm`'s
-  `FAILED` branch, `countedRetries` saturates at six and `backoff` continues to grow. The JS wrapper's
-  exception branch reports `failed` and leaves the alarm set. The node passes `retries`, which continues
-  incrementing, as the handler's `retryCount`. A permanently throwing shipped alarm may
-  therefore run again after the sixth retry on one healthy owner. Settle whether the new cap applies per
-  stable owner or must survive takeover. An in-memory firing token or retry counter cannot enforce a
-  cluster-wide cap after a crash. A durable count, if required, needs an explicitly reviewed SQLite metadata
-  representation, schedule identity, rollback compatibility and a definition for ambiguous in-flight failures.
-  [Node scheduler](../node/alarm-schedule.c++) · [Alarm wrapper](https://github.com/coworkerd/coworkerd/blob/6f0c75fa55447c1a519a45de4a6d4a018f24254b/runtime/runtime.js).
+- **Alarm retries.** A failed confirmation, including confirmation of the alarm clear itself, or an uncaught
+  refusal from another object can look like a handler exception. Ending the retry series after six retries
+  could permanently lose a recurring job during a temporary outage.
 
-  **Decided.** The cap counts on the owner that fires the alarm, in memory. After the sixth failed retry of a
-  schedule that owner clears it through confirmed storage, as "Lifecycle and alarms" describes. A takeover
-  starts the count again, and alarms stay at-least-once. There is no durable counter and no new metadata.
-  Deferrals and refusals by the platform do not count as retries.
+  **Decided for 0.7.3 ([#1061](https://github.com/coworkerd/coworkerd/issues/1061)).** The
+  [owner scheduler](../node/alarm-schedule.c++) keeps the alarm on `FAILED`, including Worker evaluation
+  and load-limit failures. It caps the delay at about 17 minutes. The count belongs to the current owner
+  and schedule in memory. A takeover starts it again without changing durable metadata. Admission deferrals,
+  rebuild waits and package unavailability leave the count unchanged. An explicit `STOP` still requests a
+  conditional clear through confirmed storage.
 - **CPU time and leases.** The node defaults its invocation-tree lease to 30 seconds. The ordinary threaded
   path already clamps its descriptor CPU to five minutes, but inheriting a 30 s call-tree lease can prevent
   the caller from observing even a 30 s D1 timeout or using a 5 min DO budget. The control plane SQL
@@ -678,7 +674,8 @@ rollover cases.
 
 ### 3. Move hibernation, alarms and class migration onto the durable host
 
-**Depends on step 2.** The alarm cap is the one decided under "Decisions taken in review".
+**Depends on step 2.** The owner continues retrying as described under "Decisions taken in review".
+The kernel receives at most 6 for `retryCount`. The owner uses the full count for scheduling and logs.
 
 **Scope and deletion.** Implement the timed lifecycle for sockets and other blockers, hand sockets to the
 node for parking, and route wakes and alarms through validated opens. Retire child-owned parked socket
@@ -693,7 +690,7 @@ namespace deletion and named/anonymous facet semantics.
 operations with overlapping 15 min windows and close/wake races. Assert ordered socket handoff and the
 correct epoch, close/error handling, constructor count, attachments/tags and auto-response timestamps.
 Assert automatic frames allocate no actor or mailbox slot. Test single-alarm execution, failed-then-retried
-schedule, exhaustion, a superseding schedule while an alarm runs, and deferral with no retry consumed.
+schedule, extended retries, a superseding schedule while an alarm runs, and deferral with no retry consumed.
 Prove independently runnable alarms can exceed two on one node. Assert that class rename preserves
 namespace identity and deletion rejects an old-generation open.
 

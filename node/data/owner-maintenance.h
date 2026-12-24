@@ -6,8 +6,8 @@
 
 namespace coworkerd::data {
 
-// One LOG event loop and one timer per open stream. Stopping wakes only
-// the timer. In particular, it cannot cancel an uncertain PUT or let drain
+// One LOG event loop and one timer per open stream. Stopping wakes the
+// timer and ends merge reads. It cannot cancel an uncertain PUT or let drain
 // overtake a coverage receipt that is still going to disk.
 class OwnerMaintenance final: private kj::TaskSet::ErrorHandler {
 public:
@@ -30,6 +30,7 @@ public:
 
   void stop() {
     if (std::exchange(stopped, true)) return;
+    source.stopMaintenance();
     if (cancel) cancel->fulfill();
   }
 
@@ -83,12 +84,22 @@ private:
     auto state = source.publication();
     if (interval > kj::SECONDS &&
         writer.due(state.databaseBytes, state.released, state.lastWriteMs, Uploader::Trigger::COMPACTION_ONLY)) {
-      co_await timer.afterDelay(kj::SECONDS);
-      if (!stopped && !explicitDone && timer.now() < next) jobs.add(pass(Pass::COMPACTION_ONLY));
+      while (!stopped && timer.now() < next) {
+        co_await timer.atTime(std::min(next, timer.now() + kj::SECONDS));
+        if (stopped || timer.now() >= next) break;
+        if (explicitDone) continue;
+        waiting.reset();
+        jobs.add(pass(Pass::COMPACTION_ONLY));
+        // Let the ordinary tick upload even if the opening pass is still busy.
+        co_await idle().exclusiveJoin(timer.atTime(next));
+        if (maintaining || !writer.takeOpeningRetry()) break;
+      }
     }
     while (!stopped) {
       if (timer.now() < next) co_await timer.atTime(next);
       next = timer.now() + interval;
+      // An outstanding full pass may span many independent small uploads.
+      if (!stopped && busy()) writer.checkSmallLogs();
       if (stopped || explicitDone || uploading) continue;
       if (jobs.isEmpty()) waiting.reset();
       // While a snapshot, listing or expiry is waiting on I/O the
@@ -108,7 +119,7 @@ private:
     if (stopped) co_return;
     if (!co_await source.ensureReady() || stopped) co_return;
     auto state = source.publication();
-    bool cleanup = mode == Pass::REGULAR &&
+    bool cleanup = mode == Pass::REGULAR && source.cleanup.enabled() &&
         started - std::min(started, cleaned) >= std::max(policy.intervalMs, policy.idleMs);
     // Charge the attempt even if a listing fails. Ordinary upload ticks
     // must not become full cleanup retries until the next idle interval.

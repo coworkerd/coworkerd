@@ -30,6 +30,13 @@ public:
     addRetained(history, shardCount, log.confirmedThrough(size.database, size.term));
   }
 
+  void observeSmallLogs(const Database&, uint64_t count);
+  struct Maximum {
+    uint64_t count = 0;
+    std::string database;
+  };
+  const Maximum& maxSmallLogs() const { return maximum; }
+
   // If the log is detached, retain its exact cumulative position with
   // the history. Never reconstruct it from a caller's reply.
   void addRetained(const SizeHistory&, uint32_t shardCount, uint64_t confirmedThrough);
@@ -42,6 +49,7 @@ public:
   PendingWrites pending(const Shard&, Term) const;
 
 private:
+  Maximum maximum;
   std::map<std::tuple<std::string, uint32_t, Term>, PendingWrites> byTerm;
 };
 

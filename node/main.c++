@@ -982,8 +982,8 @@ public:
           object->dataEpoch == root.dataEpoch && object->shardEpoch == root.shardEpoch;
     });
   }
-  uint32_t goAwayObject(const DurableTarget& target) {
-    return goAwayWhere("definition-changed", [&](const Relay& relay) {
+  uint32_t goAwayObject(const auto& target, const std::string& cause = "definition-changed") {
+    return goAwayWhere(cause, [&](const Relay& relay) {
       const auto* object = relay.durableIdentity();
       return object && object->namespaceId == target.namespaceId &&
           object->objectId == target.objectId && object->dataEpoch == target.dataEpoch &&
@@ -4805,8 +4805,10 @@ private:
                 std::to_string(uint64_t(*durable->sqlDeadline * 1000000)) + "\"";
           }
           if (durable->alarmAtUnixMs) {
+            // The pinned kernel accepts 0..6. The owner keeps the full count for backoff and diagnostics.
+            const auto retryCount = durable->clearAlarm ? 0u : std::min(durable->alarmRetryCount, 6u);
             encoded += ",\"durableAlarm\":{\"scheduledTime\":\"" + std::to_string(durable->alarmAtUnixMs) +
-                "\",\"retryCount\":\"" + std::to_string(durable->clearAlarm ? 0 : durable->alarmRetryCount) +
+                "\",\"retryCount\":\"" + std::to_string(retryCount) +
                 "\",\"clear\":" + (durable->clearAlarm ? "true" : "false") + "}";
           }
           if (!webSocketRegistry.managedObject(durable->namespaceId, durable->objectId).empty())
@@ -15824,7 +15826,7 @@ int run(Launch launch) {
   const auto peerCapabilities = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR") != nullptr &&
           std::getenv("COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF") != nullptr
       ? coworkerd::PeerCapabilities(0) : coworkerd::PEER_SOCKET_HANDOFF;
-  membership->setPeerCapabilities(peerCapabilities);
+  membership->setPeerCapabilities(peerCapabilities | coworkerd::PEER_KEEPS_COVERED_FILES);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
   std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
@@ -15883,14 +15885,14 @@ int run(Launch launch) {
       }));
       membership->installEpochAdmission(admission->membership);
 
-      // This format has no legacy hourly totals. The journal still has to
-      // exclude every unsettled mutation before opening the row writer.
+      // A pending mutation delays only publication. Sampling starts with the node.
       usageFence.emplace(*objects, stackDirectory, bucket, local.memberId, owns, true);
-      auto open = usageFence->open(wallMs(), serverConfig.usage.retentionHours)
+      auto open = usageFence->openForService(wallMs(), serverConfig.usage.retentionHours, timer)
           .then([&writer](std::unique_ptr<WriterFence::Ledger> ready) { writer = std::move(ready); });
       open.exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
       if (shuttingDown) return 0;
-      usage.emplace(*writer, serverConfig.usage, std::move(sources), timer, wallMs);
+      usage.emplace(*writer, serverConfig.usage, std::move(sources), timer, wallMs,
+          catalog::UsageDriver::Recovery{[&] { return usageFence->recovering(); }, [&] { return usageFence->recover(); }});
     } else {
       usage.emplace(serverConfig.membership, serverConfig.usage, std::move(sources), timer, wallMs);
     }
@@ -15967,9 +15969,12 @@ int run(Launch launch) {
       {&peerAuth, peerCapabilities, runtime.invocationSocketBudget()});
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId,
-      server.placementConfig().durableLog, logPort.enabled()}, server.placementConfig().desiredState.objectStore,
+      server.placementConfig().durableLog, logPort.enabled(), coworkerd::alarmRetryStartForTest()},
+      server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
       [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
+  // First opens borrow both the alarm schedule and the log port.
+  KJ_DEFER(shards.closeLocalRoutes());
   kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
   if (logPort.enabled()) {
     KJ_REQUIRE(deployment && admission && departure && departure->recovered(),
@@ -16012,6 +16017,7 @@ int run(Launch launch) {
       .retireSockets = [&server](const auto& root, const auto& process, uint64_t generation) {
         server.webSockets().retireSockets(root, process, generation);
       },
+      .resetHome = [&server](const auto& root) { server.webSockets().goAwayObject(root, "actor-reset"); },
       .rootChanged = [&rootGuard]() { if (rootGuard) rootGuard->fence(); }});
   runtime.setDurableChannel(kj::mv(durableChannel), server.placementConfig().durableLog);
   shards.onShardGone([&server, &logPort, &alarmSchedule](const std::string& namespaceId, uint32_t shard,

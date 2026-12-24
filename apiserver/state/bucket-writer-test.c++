@@ -3,6 +3,8 @@
 #include "registration-response.h"
 #include "../../node/catalog/bucket-reader.h"
 
+#include <sstream>
+
 template class coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
 template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::getTenant(
     coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string,
@@ -552,7 +554,13 @@ void overlap(kj::WaitScope& wait) {
 void boundedWriters(kj::WaitScope& wait) {
   for (bool cancel: {false, true}) {
     Objects o(MemberFeatures::CONTROL_PLANE);
-    Writer api(o, o.marker, o.local, options(o));
+    kj::TimerImpl clock{kj::origin<kj::TimePoint>()};
+    auto config = options(o);
+    config.timer = &clock;
+    Writer api(o, o.marker, o.local, std::move(config));
+    std::ostringstream log;
+    auto sink = std::cerr.rdbuf(log.rdbuf());
+    KJ_DEFER(std::cerr.rdbuf(sink));
     auto id = [](size_t i) { return "tenant" + std::to_string(i); };
     constexpr auto limit = Writer::MAX_STREAMS;
     for (size_t i = 0; i <= limit; ++i) seed(o, id(i));
@@ -573,6 +581,15 @@ void boundedWriters(kj::WaitScope& wait) {
     }
     auto next = api.publish(id(limit), update);
     check(!next.poll(wait) && o.events == before, "queued request touched the store");
+    clock.advanceTo(clock.now() + 9999 * kj::MILLISECONDS);
+    check(!next.poll(wait) && log.str().empty(), "early stream warning");
+    clock.advanceTo(clock.now() + kj::MILLISECONDS);
+    check(!next.poll(wait) && log.str() ==
+        R"([control] {"event":"write-stream-wait","afterMs":10000,"operation":"write","busy":8,"removals":0})" "\n",
+        "missing or unsafe stream warning");
+    auto once = log.str();
+    clock.advanceTo(clock.now() + 20 * kj::SECONDS);
+    check(!next.poll(wait) && log.str() == once, "repeated stream warning");
     auto previous = decodeManifest(o.data.at(key(ManifestKey{id(limit - 1), 2})), id(limit - 1), 2).writer;
     if (cancel) {
       operations.pop_back();
@@ -592,6 +609,8 @@ void boundedWriters(kj::WaitScope& wait) {
     check(!waiting.poll(wait), "waiter got an occupied slot");
     api.stop();
     failed(wait, kj::mv(waiting));
+    clock.advanceTo(clock.now() + 11 * kj::SECONDS);
+    check(!held.poll(wait) && log.str() == once, "stopped waiter logged");
   }
 }
 

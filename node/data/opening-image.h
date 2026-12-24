@@ -209,6 +209,21 @@ public:
         reopen && candidate && candidate->position == job.point ? cursor : std::nullopt);
     logsForOwner = std::make_shared<const std::vector<ListedObject>>(logs.begin(), logs.end());
   }
+  // An ordered tree reset can retire a ledger without advancing it.
+  // The owner retains O8's private immutable image, never the process's
+  // writable SQLite file. Publish the same evidence to the new slot.
+  void reuse(std::shared_ptr<const ReplayResult> prior, LocalCheckpoint check,
+      const std::vector<ListedObject>& logs) {
+    live();
+    KJ_REQUIRE(!measuring && !image && !saved && !job.staging && !candidate && !prior->physical &&
+        prior->history.database() == job.db && verifiedPosition(prior->history) == check.position &&
+        logs.size() == prior->history.plan().logs.size(), "different verified facet");
+    job.point = check.position;
+    saved = std::move(check);
+    image = std::move(prior);
+    logsForOwner = std::make_shared<const std::vector<ListedObject>>(logs);
+    serve();
+  }
   void serve() override {
     live();
     KJ_REQUIRE(bool(image) && !prepared);
@@ -230,7 +245,7 @@ public:
       local.rememberCut(*cut);
       local.acknowledgeCut(*cut);
     }
-    local.save(std::move(*saved), synced->verified.value());
+    local.save(std::move(*saved), image->recovered.sidecar);
     saved.reset();
   }
   const std::shared_ptr<const std::vector<ListedObject>>& window() const { return logsForOwner; }
