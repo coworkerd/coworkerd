@@ -1,14 +1,27 @@
 #include "egress.h"
+#include "egress-address-table.h"
 #include "egress-lease.h"
+#include "log-cleaning.h"
 #include "rpc-error.h"
 
+#include <capnp/compat/http-over-capnp.h>
+#include <kj/compat/tls.h>
 #include <kj/debug.h>
 #include <kj/timer.h>
 
+#include <array>
+#include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <random>
 #include <sstream>
 #include <string>
+
+#include <openssl/ec.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#include <unistd.h>
 
 namespace {
 using namespace coworkerd;
@@ -31,7 +44,9 @@ public:
 class Capture final: public kj::HttpService::Response {
   class Sink final: public kj::AsyncOutputStream {
   public:
-    explicit Sink(std::string& bytes): bytes(bytes) {}
+    explicit Sink(Capture& owner): owner(owner), bytes(owner.bytes) {}
+    ~Sink() { if (!aborted) owner.ended = true; }
+    void abortWrite(kj::Exception&&) override { owner.aborted = aborted = true; }
     kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
       bytes.append(reinterpret_cast<const char*>(data.begin()), data.size());
       return kj::READY_NOW;
@@ -42,10 +57,14 @@ class Capture final: public kj::HttpService::Response {
     }
     kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
   private:
+    Capture& owner;
     std::string& bytes;
+    bool aborted = false;
   };
 public:
   uint status = 0;
+  // A writer dropped without abortWrite() ends its body, as KJ's HTTP writers do.
+  bool ended = false, aborted = false;
   std::string bytes, error, contentLength, etag;
   kj::Maybe<uint64_t> announced;
   kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders& headers,
@@ -57,7 +76,7 @@ public:
       if (name == "x-coworkerd-egress-error") error = value.cStr();
       if (name == "etag" || name == "ETag") etag = value.cStr();
     });
-    return kj::heap<Sink>(bytes);
+    return kj::heap<Sink>(*this);
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_UNREACHABLE; }
 };
@@ -356,6 +375,350 @@ void expiredEvent() {
   KJ_REQUIRE(debitEgressEvent(event, nullptr, true, false, 99) == EgressDebit::expired);
 }
 
+// ---- The bodies fetch() carries, whole and cut -----------------------------------------------------------------
+// Both connections are real and their bytes are compared: a chunked body that lacks its end mark, on a connection
+// that then closes, is all a receiver has to tell a cut body from a whole one.
+class OneDestination final: public kj::Network {
+  class Address final: public kj::NetworkAddress {
+  public:
+    explicit Address(OneDestination& owner): owner(owner) {}
+    kj::Promise<kj::Own<kj::AsyncIoStream>> connect() override { return kj::mv(owner.connection); }
+    kj::Own<kj::ConnectionReceiver> listen() override { KJ_UNREACHABLE; }
+    kj::Own<kj::NetworkAddress> clone() override { KJ_UNREACHABLE; }
+    kj::String toString() override { return kj::str("the fixture's destination"); }
+  private:
+    OneDestination& owner;
+  };
+public:
+  explicit OneDestination(kj::Own<kj::AsyncIoStream> connection): connection(kj::mv(connection)) {}
+  kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr, uint) override { KJ_UNREACHABLE; }
+  kj::Own<kj::NetworkAddress> getSockaddr(const void*, uint) override { return kj::heap<Address>(*this); }
+  kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>,
+      kj::ArrayPtr<const kj::StringPtr>) override { KJ_UNREACHABLE; }
+private:
+  kj::Own<kj::AsyncIoStream> connection;
+};
+
+// The destination's TLS identity, made anew by each run: the repository holds no key, and none expires in it.
+class TargetIdentity {
+  template <typename T> using Owned = std::unique_ptr<T, void (*)(T*)>;
+public:
+  TargetIdentity() {
+    Owned<EVP_PKEY> key(EVP_EC_gen("P-256"), EVP_PKEY_free);
+    Owned<X509> made(X509_new(), X509_free);
+    KJ_REQUIRE(key.get() && made.get(), "cannot make the fixture's certificate");
+    auto* name = X509_get_subject_name(made.get());
+    Owned<X509_EXTENSION> address(X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, "IP:1.1.1.1"),
+        X509_EXTENSION_free);
+    KJ_REQUIRE(address.get() && X509_set_version(made.get(), 2) && ASN1_INTEGER_set(X509_get_serialNumber(made.get()), 1) &&
+        X509_gmtime_adj(X509_getm_notBefore(made.get()), -3600) && X509_gmtime_adj(X509_getm_notAfter(made.get()), 3600) &&
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("fixture"), -1, -1, 0) &&
+        X509_set_issuer_name(made.get(), name) && X509_set_pubkey(made.get(), key.get()) &&
+        X509_add_ext(made.get(), address.get(), -1) && X509_sign(made.get(), key.get(), EVP_sha256()),
+        "cannot make the fixture's certificate");
+    const auto certificate = pem([&](BIO* out) { return PEM_write_bio_X509(out, made.get()); });
+    kj::TlsKeypair pair{kj::TlsPrivateKey(kj::StringPtr(pem([&](BIO* out) {
+      return PEM_write_bio_PrivateKey(out, key.get(), nullptr, nullptr, 0, nullptr, nullptr);
+    }).c_str())), kj::TlsCertificate(kj::StringPtr(certificate.c_str()))};
+    kj::TlsContext::Options options;
+    options.useSystemTrustStore = false;
+    options.defaultKeypair = pair;
+    context = kj::heap<kj::TlsContext>(kj::mv(options));
+    const int file = mkstemp(path);
+    KJ_REQUIRE(file >= 0 && write(file, certificate.data(), certificate.size()) == ssize_t(certificate.size()) &&
+        close(file) == 0, "cannot write the fixture's certificate");
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(TargetIdentity);
+  kj::Own<kj::TlsContext> context;
+  char path[32] = "/tmp/egress-target-XXXXXX";  // the certificate, for egress.caFile
+private:
+  template <typename Write>
+  static std::string pem(Write&& write) {
+    Owned<BIO> out(BIO_new(BIO_s_mem()), [](BIO* bio) { BIO_free(bio); });
+    KJ_REQUIRE(out.get() && write(out.get()) == 1, "cannot encode the fixture's certificate");
+    char* bytes = nullptr;
+    const auto size = BIO_get_mem_data(out.get(), &bytes);
+    return std::string(bytes, size);
+  }
+};
+
+struct BodyRelay {
+  // Also the limit for connecting, TLS and the response headers together, which a busy machine has to keep. Only the
+  // cases that wait for it get the short one.
+  static constexpr auto LIMIT = 500 * kj::MILLISECONDS;
+  explicit BodyRelay(bool reachesLimit, Policy::Handler answer = {}, bool overRpc = false,
+      TargetIdentity* identity = nullptr)
+      : answer(std::move(answer)), overRpc(overRpc), identity(identity), timer(io.provider->getTimer()),
+        runtime(io.provider->newTwoWayPipe()), outbound(io.provider->newTwoWayPipe()),
+        script(kj::mv(runtime.ends[0])), target(kj::mv(outbound.ends[0])), network(kj::mv(outbound.ends[1])),
+        factory(streams, builder, capnp::HttpOverCapnpFactory::LEVEL_2), table(builder.build()),
+        service(configuration(reachesLimit, identity), "fixture", network, timer, *table, [] { return std::vector<std::string>{}; }, process,
+            [this](const EgressInvocation&) { return route(); }),
+        updates(service.run().eagerlyEvaluate(nullptr)), server(timer, *table, service) {
+    if (identity) unlink(identity->path);  // the service has read it
+  }
+
+  static EgressConfig configuration(bool reachesLimit, TargetIdentity* identity) {
+    EgressConfig config;
+    config.systemTrustStore = false;
+    if (identity) config.caFile = identity->path;
+    if (reachesLimit) config.timeoutMs = LIMIT / kj::MILLISECONDS;
+    return config;
+  }
+  EgressRoute route() {
+    EgressRoute route;
+    route.charge = [](const EgressInvocation&) { return EgressDebit::charged; };
+    if (answer) route.policy = [this](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge&) {
+      kj::Own<kj::HttpService> policy = kj::heap<Policy>(answer);
+      if (overRpc) policy = factory.capnpToKj(factory.kjToCapnp(kj::mv(policy)));
+      return EgressPolicyDispatch{kj::mv(policy), "v1"};
+    };
+    return route;
+  }
+  void serve() { serving = server.listenHttp(kj::mv(runtime.ends[1])).eagerlyEvaluate([](kj::Exception&&) {}); }
+  void sendRequest(kj::StringPtr method, kj::StringPtr headersAndBody) {
+    script->write(kj::str(method, identity ? " https" : " http", "://1.1.1.1/ HTTP/1.1\r\nHost: 1.1.1.1\r\n"
+        "x-coworkerd-egress-source: fixture "
+        "{\"workerId\":\"customer/api\",\"versionId\":\"v2\",\"invocationId\":\"ordinary\"}\r\n", headersAndBody).asBytes())
+        .wait(io.waitScope);
+    if (identity) {
+      wire = kj::mv(target);
+      target = identity->context->wrapServer(kj::Own<kj::AsyncIoStream>(wire.get(), kj::NullDisposer::instance))
+          .wait(io.waitScope);
+    }
+  }
+
+  Policy::Handler answer;
+  bool overRpc;
+  TargetIdentity* identity;
+  kj::AsyncIoContext io = kj::setupAsyncIo();
+  kj::Timer& timer;
+  kj::TwoWayPipe runtime, outbound;
+  kj::Own<kj::AsyncIoStream> wire;            // under `target` when that speaks TLS
+  kj::Own<kj::AsyncIoStream> script, target;  // the runtime's end of its connection, the destination's of its own
+  OneDestination network;
+  capnp::ByteStreamFactory streams;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory;
+  kj::Own<kj::HttpHeaderTable> table;
+  EgressService service;
+  kj::Promise<void> updates;
+  kj::HttpServer server;
+  kj::Promise<void> serving = nullptr;
+};
+
+struct Message {
+  std::string head, body;
+  bool closed = false;
+};
+
+// Reads one message as its receiver would: to the end of its body, or until the connection closes.
+kj::Promise<void> receive(kj::AsyncIoStream& from, Message& message) {
+  std::string wire;
+  kj::byte buffer[4096];
+  while (true) {
+    const auto size = co_await from.tryRead(buffer, 1, sizeof(buffer));
+    if (size == 0) { message.closed = true; co_return; }
+    wire.append(reinterpret_cast<const char*>(buffer), size);
+    const auto end = wire.find("\r\n\r\n");
+    if (end == std::string::npos) continue;
+    message.head = wire.substr(0, end + 2);
+    message.body = wire.substr(end + 4);
+    const auto length = message.head.find("Content-Length: ");
+    if (length == std::string::npos ? message.body.ends_with("0\r\n\r\n")
+        : message.body.size() >= std::stoul(message.head.substr(length + 16))) co_return;
+  }
+}
+
+struct BodyCase { const char* name; const char* header; const char* sent; const char* received; bool whole; };
+constexpr BodyCase BODY_CASES[] = {
+  {"whole", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n0\r\n\r\n", "a\r\n0123456789\r\n0\r\n\r\n", true},
+  {"whole-length", "Content-Length: 10", "0123456789", "0123456789", true},
+  {"empty", "Transfer-Encoding: chunked", "0\r\n\r\n", "0\r\n\r\n", true},
+  {"empty-length", "Content-Length: 0", "", "", true},
+  {"cut-inside-chunk", "Transfer-Encoding: chunked", "14\r\n0123456789", "a\r\n0123456789\r\n", false},
+  {"cut-between-chunks", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  {"cut-length", "Content-Length: 20", "0123456789", "0123456789", false},
+  {"cut-connection", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  // Over TLS a connection can end without the message that closes the session.
+  {"cut-without-notice", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  {"pause", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  {"pause-length", "Content-Length: 20", "0123456789", "0123456789", false},
+  // An outbound Worker's answer only: how its stream and its call end. A failing call releases its stream first,
+  // which alone looks like the end of the body.
+  {"call-fails", "", "0123456789", "a\r\n0123456789\r\n", false},
+  {"call-fails-after-stream", "", "0123456789", "a\r\n0123456789\r\n", false},
+  {"call-fails-length", "Content-Length: 20", "0123456789", "0123456789", false},
+  {"call-ends-after-stream", "", "0123456789", "a\r\n0123456789\r\n0\r\n\r\n", true},
+  {"call-never-ends", "", "0123456789", "a\r\n0123456789\r\n0\r\n\r\n", true},
+};
+
+const BodyCase& bodyCase(const std::string& name) {
+  for (auto& test : BODY_CASES) if (name == test.name) return test;
+  KJ_FAIL_REQUIRE("unknown relayed body", name.c_str());
+}
+
+bool reachesLimit(const BodyCase& test) {
+  const std::string name = test.name;
+  return name.starts_with("pause") || name == "call-never-ends";
+}
+
+void check(const BodyCase& test, const Message& message) {
+  KJ_REQUIRE(message.body == test.received, test.name, message.head.c_str(), message.body.c_str());
+  KJ_REQUIRE(message.closed != test.whole, test.name, "a cut body's connection closes, a whole one's stays");
+}
+
+// The target's answer to the script; `upgrade`: an ordinary answer to a WebSocket handshake.
+void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity = nullptr) {
+  BodyRelay relay(reachesLimit(test), {}, false, identity);
+  auto& wait = relay.io.waitScope;
+  relay.serve();
+  relay.sendRequest("GET", upgrade ? "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+      "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n" : "\r\n");
+  relay.target->write(kj::str("HTTP/1.1 200 OK\r\n", test.header, "\r\n\r\n", test.sent).asBytes()).wait(wait);
+  if (std::string(test.name) == "cut-without-notice") relay.wire->shutdownWrite();
+  else if (std::string(test.name).starts_with("cut")) relay.target->shutdownWrite();
+  Message script;
+  receive(*relay.script, script).wait(wait);
+  KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 "), script.head.c_str());
+  check(test, script);
+}
+
+// The script's body on its way to the target. The node sees only the runtime's connection: it ends for writing, is
+// lost (`cut-connection`) or falls silent in the middle of the body. When the script's own body stream fails, the
+// runtime itself sends the end mark, which is a whole body to the node; no case here stands for that.
+void uploadBody(const BodyCase& test, TargetIdentity* identity = nullptr) {
+  BodyRelay relay(reachesLimit(test), {}, false, identity);
+  auto& wait = relay.io.waitScope;
+  relay.serve();
+  relay.sendRequest("POST", kj::str(test.header, "\r\n\r\n", test.sent));
+  Message target;
+  kj::Promise<void> answer = kj::READY_NOW;
+  if (std::string(test.name).starts_with("pause")) {
+    // The wait for an answer has the same limit and began earlier. Only a target that answers first, and keeps
+    // sending, lets the upload reach its own limit while the exchange goes on. It stops only once it sees the cut.
+    answer = [](kj::AsyncIoStream& stream, const Message& upload, kj::Timer& timer) -> kj::Promise<void> {
+      co_await stream.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"_kjb);
+      while (!upload.closed) {
+        co_await timer.afterDelay(BodyRelay::LIMIT / 5);
+        co_await stream.write("1\r\n.\r\n"_kjb);
+      }
+      co_await stream.write("0\r\n\r\n"_kjb);
+    }(*relay.target, target, relay.timer).eagerlyEvaluate(nullptr);
+  }
+  auto received = receive(*relay.target, target).eagerlyEvaluate(nullptr);
+  if (std::string(test.name).starts_with("cut")) {
+    while (target.body != test.received) relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    if (std::string(test.name) == "cut-connection") relay.script = nullptr;
+    else relay.script->shutdownWrite();
+  }
+  received.wait(wait);
+  KJ_REQUIRE(target.head.starts_with("POST / "), target.head.c_str());
+  check(test, target);
+  if (!test.whole && relay.script.get() != nullptr) {
+    // The end of the upload's direction leaves the other one open: the target's answer still reaches the script.
+    if (std::string(test.name).starts_with("cut"))
+      relay.target->write("HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\nno"_kjb).wait(wait);
+    Message script;
+    receive(*relay.script, script).wait(wait);
+    KJ_REQUIRE(script.body.ends_with(script.head.starts_with("HTTP/1.1 400 ") ? "no" : "0\r\n\r\n"),
+        script.head.c_str(), script.body.c_str());
+  } else if (test.whole) {
+    relay.target->write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"_kjb).wait(wait);
+    Message script;
+    receive(*relay.script, script).wait(wait);
+    KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 ") && script.body == "ok", script.head.c_str());
+  }
+}
+
+// An outbound Worker's answer to the script, from a service of this process or over the RPC that carries it in a
+// node. The RPC keeps the stream open until the call returns, so there `call-never-ends` is a pause, not an end.
+void outboundBody(const BodyCase& test, bool overRpc) {
+  const std::string name = test.name, header = test.header;
+  kj::Maybe<uint64_t> length;
+  if (header.starts_with("Content-Length: ")) length = std::stoul(header.substr(16));
+  const std::string bytes = name.starts_with("empty") ? "" : "0123456789";
+  kj::Timer* timer = nullptr;
+  const kj::HttpHeaderTable* table = nullptr;
+  BodyRelay relay(reachesLimit(test), [&](const kj::HttpHeaders&, kj::HttpService::Response& response)
+      -> kj::Promise<void> {
+    auto output = response.send(200, "OK", kj::HttpHeaders(*table), length);
+    if (!bytes.empty()) co_await output->write(kj::StringPtr(bytes.c_str()).asBytes());
+    if (test.whole && !name.starts_with("call")) co_return;
+    if (name.starts_with("pause")) co_await kj::Promise<void>(kj::NEVER_DONE);
+    co_await timer->afterDelay(BodyRelay::LIMIT / 10);
+    if (name == "call-fails-after-stream" || test.whole) {
+      output = nullptr;
+      co_await timer->afterDelay(BodyRelay::LIMIT / 10);
+    }
+    if (name == "call-ends-after-stream") co_return;
+    if (name == "call-never-ends") co_await kj::Promise<void>(kj::NEVER_DONE);
+    KJ_FAIL_REQUIRE("the outbound Worker's answer failed");
+  }, overRpc);
+  timer = &relay.timer;
+  table = relay.table.get();
+  auto& wait = relay.io.waitScope;
+  relay.serve();
+  relay.sendRequest("GET", "\r\n");
+  Message script;
+  receive(*relay.script, script).wait(wait);
+  KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 "), script.head.c_str());
+  check(test, script);
+}
+
+// The exchange is dropped in the middle of a body: no error passes through the relay, only its destruction.
+void cancelledBody(const std::string& path) {
+  BodyRelay relay(false, path == "outbound" ? Policy::Handler([&relay](const kj::HttpHeaders&, kj::HttpService::Response& response)
+      -> kj::Promise<void> {
+    auto output = response.send(200, "OK", kj::HttpHeaders(*relay.table), kj::none);
+    co_await output->write("0123456789"_kjb);
+    co_await kj::Promise<void>(kj::NEVER_DONE);
+  }) : Policy::Handler());
+  class Upload final: public kj::AsyncInputStream {
+  public:
+    kj::Promise<size_t> tryRead(void* buffer, size_t, size_t) override {
+      if (sent) return kj::NEVER_DONE;
+      sent = true;
+      memcpy(buffer, "0123456789", 10);
+      return size_t(10);
+    }
+  private:
+    bool sent = false;
+  } upload;
+  kj::NullStream none;
+  auto& wait = relay.io.waitScope;
+  auto headers = sourceHeaders(*relay.table, false);
+  Capture response;
+  Message target;
+  const bool uploads = path == "upload";
+  auto received = receive(*relay.target, target).eagerlyEvaluate(nullptr);
+  auto exchange = relay.service.request(uploads ? kj::HttpMethod::POST : kj::HttpMethod::GET, "http://1.1.1.1/", headers,
+      uploads ? static_cast<kj::AsyncInputStream&>(upload) : none, response).eagerlyEvaluate(nullptr);
+  if (path == "response")
+    relay.target->write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n"_kjb).wait(wait);
+  while (uploads ? target.body.empty() : response.bytes.empty()) relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  KJ_REQUIRE(!response.ended && !response.aborted && !target.closed);
+  exchange = nullptr;
+  if (uploads) {
+    received.wait(wait);
+    KJ_REQUIRE(target.closed && target.body == "a\r\n0123456789\r\n", target.body.c_str());
+  } else {
+    KJ_REQUIRE(response.aborted && !response.ended && response.bytes == "0123456789");
+  }
+}
+
+void relayedBody(const std::string& path, const std::string& name) {
+  if (path.ends_with("-tls")) {
+    TargetIdentity identity;
+    if (path == "response-tls") responseBody(bodyCase(name), false, &identity);
+    else uploadBody(bodyCase(name), &identity);
+  } else if (name == "cancelled") cancelledBody(path);
+  else if (path == "response" || path == "refused-upgrade") responseBody(bodyCase(name), path == "refused-upgrade");
+  else if (path == "upload") uploadBody(bodyCase(name));
+  else if (path == "outbound" || path == "outbound-rpc") outboundBody(bodyCase(name), path == "outbound-rpc");
+  else KJ_FAIL_REQUIRE("unknown relay path", path.c_str());
+}
+
 void heldSocket() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
@@ -567,14 +930,358 @@ void sourceOwnership() {
   KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
 }
 
+// ---- Where fetch() reaches (egress-address-table.h) -----------------------------------------------------------
+struct Destinations {
+  explicit Destinations(bool grant, egress::Lookup lookup,
+      std::vector<std::string> endpoints = egress::table::clusterEndpoints())
+      : io(kj::setupAsyncIo()), service(configuration(), "fixture", network, io.provider->getTimer(), headers,
+            [endpoints = std::move(endpoints)] { return endpoints; }, process, [grant](const EgressInvocation&) {
+              EgressRoute route;
+              route.charge = [](const EgressInvocation&) { return EgressDebit::charged; };
+              route.privateNetwork = grant;
+              return route;
+            }, {}, {}, {}, std::move(lookup)),
+        updates(service.run().eagerlyEvaluate(nullptr)) {}
+  static EgressConfig configuration() {
+    EgressConfig config;
+    config.systemTrustStore = false;
+    config.dnsCacheMs = 0;
+    config.clusterAddresses = egress::table::configuredClusterAddresses();
+    return config;
+  }
+  // The refusal's name, "" when the request got as far as the dialling, which connects to nothing here.
+  std::string fetch(const std::string& authority) {
+    network.dialled.clear();
+    kj::NullStream body;
+    Capture response;
+    service.request(kj::HttpMethod::GET, kj::str("http://", authority.c_str(), "/"), sourceHeaders(headers, false),
+        body, response).wait(io.waitScope);
+    if (response.error == "EGRESS_FAILED: connect") {
+      KJ_REQUIRE(!network.dialled.empty() && response.status == 502, authority.c_str());
+      return "";
+    }
+    KJ_REQUIRE(network.dialled.empty(), "a refused destination was dialled", authority.c_str(), response.error.c_str());
+    KJ_REQUIRE(response.error.starts_with("EGRESS_DENIED: ") && response.status == 403,
+        authority.c_str(), response.error.c_str());
+    return response.error.substr(strlen("EGRESS_DENIED: "));
+  }
+  kj::AsyncIoContext io;
+  kj::HttpHeaderTable headers;
+  egress::table::DialRecorder network;
+  EgressService service;
+  kj::Promise<void> updates;
+};
+
+void addresses(bool grant) {
+  egress::table::Names names;
+  Destinations destinations(grant, names.lookup());
+  for (const auto& row : egress::table::rows()) {
+    const auto& expected = grant ? row.withGrant : row.withoutGrant;
+    names.addresses["tenant.test"] = {row.address};
+    for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test"), std::string("Tenant.Test.")}) {
+      names.asked.erase("tenant.test");
+      const auto refused = destinations.fetch(host);
+      KJ_REQUIRE(refused == expected, host.c_str(), row.address.c_str(), grant, refused.c_str(), expected.c_str());
+      KJ_REQUIRE(names.asked["tenant.test"] == (host[0] == 't' || host[0] == 'T' ? 1u : 0u), "one lookup for a name", host.c_str());
+      if (expected.empty()) {
+        const auto text = egress::parseIp(row.address).value().text() + " 80";
+        KJ_REQUIRE(destinations.network.dialled == std::vector<std::string>{text}, "the checked address is dialled", host.c_str());
+      }
+    }
+    // A name with a permitted and a refused address is refused, in either order.
+    if (expected.empty()) continue;
+    for (const auto& both : {std::vector<std::string>{"1.1.1.1", row.address}, std::vector<std::string>{row.address, "1.1.1.1"}}) {
+      names.addresses["tenant.test"] = both;
+      const auto refused = destinations.fetch("tenant.test");
+      KJ_REQUIRE(refused == expected, row.address.c_str(), refused.c_str(), expected.c_str());
+    }
+  }
+  // A cluster address is refused on every port, not only on its own.
+  for (const std::string port : {"80", "443", "5432", "8934", "8940", "9000"})
+    for (const auto& endpoint : {egress::table::CLUSTER_NODE, egress::table::CLUSTER_STORE, egress::table::CLUSTER_CONTROL_PLANE,
+             egress::table::CLUSTER_CONTROL_NAME, egress::table::CLUSTER_CONTROL_NAMED})
+      KJ_REQUIRE(destinations.fetch(std::string(endpoint) + ":" + port) == "cluster", endpoint, port.c_str());
+  const auto own = destinations.fetch("[::1]");
+  KJ_REQUIRE(own == "cluster" || own == "loopback", own.c_str());  // a host without IPv6 has no such interface
+}
+
+// Entries of the operator's list: one that is not valid stops the start, and the check reports it with the same words.
+void clusterEntries() {
+  for (const std::string entry : {"5.6.7.4", "5.6.8.0/24", "10.1.2.3/8", "2600::5", "[2600::5]", "[fd00:1::5]:8930", "2600:1234:1::/48", "::ffff:5.6.7.6", "10.0.0.5:8934",
+           "control-plane", "control-plane:8940", "cp.example.com", "CP.Example.com:443", "node-1.internal.", "node_1", "n1.example.c0m"}) {
+    EgressConfig config = Destinations::configuration();
+    config.clusterAddresses = {entry};
+    EgressService::check(config);
+  }
+  const std::string without = "write the host alone", port = " is no port from 1 to 65535; write the host alone or HOST:PORT: ",
+      neither = "it is neither an address nor a name; write every address as an entry of its own, or a network such as 10.0.0.0/24",
+      brackets = "write an IPv6 address alone or as [ADDRESS]:PORT", network = "it is no network; write ADDRESS/BITS, such as 10.0.0.0/24",
+      any = "write an address, a network such as 10.0.0.0/24, or a name, with or without a port";
+  for (const auto& [entry, advice] : std::vector<std::pair<std::string, std::string>>{
+           {"https://cp.example.com", "it is a URL; " + without + ": cp.example.com"},
+           {"http://10.0.0.5:9000/bucket", "it is a URL; " + without + ": 10.0.0.5:9000"}, {"https://*.example.com", "it is a URL; " + without},
+           {"10.0.0.1-10.0.0.9", neither}, {"10.0.0", neither}, {"10.0.0.256", neither}, {"10.0.0.5.6", neither}, {"10.0.0.5.", neither},
+           {"node2.example:89340", "\"89340\"" + port + "node2.example"}, {"node2.example:abc", "\"abc\"" + port + "node2.example"},
+           {"node2.example:8934/x", "\"8934/x\"" + port + "node2.example"}, {"10.0.0.5:0", "\"0\"" + port + "10.0.0.5"},
+           {"node2.example:", "\"\"" + port + "node2.example"},
+           {"[2600::5]:89340", brackets + ": 2600::5"}, {"[2600::5", brackets + ": 2600::5"}, {"[2600::5]/64", brackets + ": 2600::5"}, {"2600:1:2:3:4:5:6:7:8934", brackets + ": 2600:1:2:3:4:5:6:7"},
+           {"10.0.0.0/33", network}, {"node2.example/24", network}, {"2600::5/200", network}, {"*.example.com", any}, {"", any}}) {
+    EgressConfig config = Destinations::configuration();
+    config.clusterAddresses = {"5.6.7.4", entry};
+    auto io = kj::setupAsyncIo();
+    egress::table::DialRecorder network;
+    const std::string expected = "the entry \"" + entry + "\" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not "
+        "valid: " + advice;
+    auto checked = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&] { EgressService::check(config); }), entry.c_str());
+    auto started = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&] {
+      egress::EgressDestinations(config, network, io.provider->getTimer(), [] { return std::vector<std::string>(); }, nullptr);
+    }), entry.c_str());
+    KJ_REQUIRE(checked.getDescription() == expected.c_str(), checked.getDescription(), expected.c_str());
+    KJ_REQUIRE(cleanReason(started.getDescription().cStr()) == cleanReason(checked.getDescription().cStr()), started.getDescription());
+  }
+}
+
+// The destinations alone, for what a refresh of the cluster's addresses does.
+struct Refreshed {
+  explicit Refreshed(egress::Lookup lookup, std::vector<std::string> endpoints)
+      : io(kj::setupAsyncIo()), endpoints(std::move(endpoints)), destinations(EgressConfig{}, network, io.provider->getTimer(),
+            [this] { return this->endpoints; }, nullptr, std::move(lookup)) {}
+  // The refusal's reason, "connect" for a destination that was dialled.
+  kj::Promise<std::string> open(std::string address, egress::EgressDestinations::View view = egress::EgressDestinations::View::BACKGROUND,
+      std::string tenant = "a", kj::Duration limit = 5 * kj::SECONDS) {
+    auto opened = co_await destinations.open(egress::parseAuthority(address).value(), 443, [](egress::Reach) { return std::string(); },
+        io.provider->getTimer().now() + limit, view, tenant);
+    co_return opened.reason;
+  }
+  kj::AsyncIoContext io;
+  std::vector<std::string> endpoints;
+  egress::table::DialRecorder network;
+  egress::EgressDestinations destinations;
+};
+
+// A name of the cluster keeps the addresses that it had when a later lookup fails or gives none.
+void unresolvedName() {
+  egress::table::Names names;
+  names.addresses["was.cluster.test"] = {"5.6.9.13"};
+  Refreshed f(names.lookup(), {"gone.cluster.test", "was.cluster.test"});
+  for (const std::string later : {"resolves", "fails", "is empty"}) {
+    if (later == "fails") names.addresses.erase("was.cluster.test");
+    if (later == "is empty") names.addresses["was.cluster.test"] = {};
+    f.destinations.refreshCluster().wait(f.io.waitScope);
+    f.destinations.markReady();
+    KJ_REQUIRE(f.open("1.1.1.1").wait(f.io.waitScope) == "connect", later.c_str());
+    KJ_REQUIRE(f.open("5.6.9.13").wait(f.io.waitScope) == "cluster", later.c_str());
+  }
+}
+
+// Refreshes that are asked for at the same time are one, so no older answer takes the place of a newer one.
+void oneRefresh() {
+  using Answer = std::vector<egress::Address>;
+  std::vector<kj::Own<kj::PromiseFulfiller<Answer>>> asked;
+  Refreshed f([&](std::string, egress::Place) {
+    auto pair = kj::newPromiseAndFulfiller<Answer>();
+    asked.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }, {"moving.cluster.test"});
+  auto& wait = f.io.waitScope;
+  const auto answer = [&](size_t at, const char* address) {
+    wait.poll();
+    asked.at(at)->fulfill(Answer{egress::parseIp(address).value()});
+  };
+  const auto refresh = [&] { return f.destinations.refreshCluster().eagerlyEvaluate(nullptr); };
+  auto first = refresh();
+  answer(0, "5.6.9.1");
+  first.wait(wait);
+  f.destinations.markReady();
+  auto timed = refresh();
+  f.endpoints.push_back("5.6.9.9:8934");
+  auto raw = f.open("5.6.9.3", egress::EgressDestinations::View::CURRENT).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(f.open("5.6.9.1").wait(wait) == "cluster");
+  auto again = refresh();
+  wait.poll();
+  KJ_REQUIRE(asked.size() == 2, "a refresh beside a running one", asked.size());
+  answer(1, "5.6.9.2");
+  timed.wait(wait);
+  again.wait(wait);
+  // That one began before the member joined: the raw connection waits for the next.
+  wait.poll();
+  KJ_REQUIRE(asked.size() == 3 && !raw.poll(wait));
+  answer(2, "5.6.9.3");
+  KJ_REQUIRE(raw.wait(wait) == "cluster" && f.open("5.6.9.3").wait(wait) == "cluster" && f.open("5.6.9.9").wait(wait) == "cluster");
+  KJ_REQUIRE(f.open("5.6.9.2").wait(wait) == "connect" && asked.size() == 3);
+}
+
+// The cluster's names have lookup places of their own, and a tenant at most eight of the others. A lookup holds its place
+// until the resolver has answered, whoever still waits for it.
+void lookupPlaces() {
+  using Answer = std::vector<egress::Address>;
+  using View = egress::EgressDestinations::View;
+  struct Asked { std::string host; egress::Place place; kj::Own<kj::PromiseFulfiller<Answer>> answer; };
+  std::vector<Asked> slow;
+  std::map<std::string, unsigned> asked;
+  Refreshed f([&](std::string host, egress::Place place) -> kj::Promise<Answer> {
+    ++asked[host];
+    KJ_REQUIRE(host != "broken.test", "no thread");
+    if (!host.starts_with("slow-")) return Answer{egress::parseIp(host == "store.cluster.test" ? "5.6.9.1" : "1.1.1.1").value()};
+    auto pair = kj::newPromiseAndFulfiller<Answer>();
+    slow.push_back({host, std::move(place), kj::mv(pair.fulfiller)});
+    return kj::mv(pair.promise);
+  }, {"https://store.cluster.test/bucket"});
+  auto& wait = f.io.waitScope;
+  const auto pause = [&](uint64_t ms) { f.io.provider->getTimer().afterDelay(ms * kj::MILLISECONDS).wait(wait); };
+  const auto dns = [&](const std::string& text) { return f.destinations.dnsJson().find(text) != std::string::npos; };
+  const auto answer = [&](size_t at) {
+    slow.at(at).answer->fulfill(Answer{egress::parseIp("1.1.1.1").value()});
+    slow.erase(slow.begin() + at);
+    pause(30);
+  };
+  f.destinations.refreshCluster().wait(wait);
+  f.destinations.markReady();
+  kj::Vector<kj::Promise<std::string>> held;
+  for (unsigned i = 0; i < 200; ++i)
+    held.add(f.open("slow-" + std::to_string(i) + ".test", i % 2 ? View::CURRENT : View::BACKGROUND, "a", 60 * kj::SECONDS).eagerlyEvaluate(nullptr));
+  pause(30);
+  KJ_REQUIRE(slow.size() == 8 && slow[7].host == "slow-7.test", slow.size());
+  for (const auto view : {View::BACKGROUND, View::CURRENT}) {
+    KJ_REQUIRE(f.open("other.test", view, "b").wait(wait) == "connect" && f.open("1.1.1.1", view, "b").wait(wait) == "connect");
+    f.endpoints.push_back("5.6.9.9:8934");
+    KJ_REQUIRE(f.open("5.6.9.1", view, "b").wait(wait) == "cluster");
+  }
+  f.destinations.refreshCluster().wait(wait);
+  KJ_REQUIRE(asked["store.cluster.test"] >= 3 && dns("\"resolverThreads\":8,") && dns("\"resolverTenants\":1}"));
+  // In their order, one for one.
+  answer(0);
+  KJ_REQUIRE(held[0].wait(wait) == "connect" && slow.size() == 8 && slow[7].host == "slow-8.test");
+  // One that waits leaves at its own time, and takes no place with it.
+  KJ_REQUIRE(f.open("slow-late.test", View::CURRENT, "a", 50 * kj::MILLISECONDS).wait(wait) == "timeout" && !asked.contains("slow-late.test"));
+  // Nobody waits any more, and the eight still run.
+  held.clear();
+  KJ_REQUIRE(f.open("quick.test", View::BACKGROUND, "a", 50 * kj::MILLISECONDS).wait(wait) == "timeout" && dns("\"resolverThreads\":8,"));
+  slow.clear();
+  KJ_REQUIRE(f.open("quick.test").wait(wait) == "connect" && f.open("broken.test").wait(wait) == "dns");
+  KJ_REQUIRE(dns("\"resolverThreads\":0,") && dns("\"resolverTenants\":0}"));
+  // Thirty-two in all. The next free place is for the tenant that holds the fewest.
+  for (const std::string tenant : {"c", "d", "e", "g", "h"})
+    for (unsigned i = 0; i < 10; ++i)
+      held.add(f.open("slow-" + tenant + std::to_string(i) + ".test", View::BACKGROUND, tenant, 60 * kj::SECONDS).eagerlyEvaluate(nullptr));
+  pause(30);
+  KJ_REQUIRE(slow.size() == 32 && slow[31].host == "slow-g7.test");
+  // Every place of the tenants is taken, and the cluster's names are asked for at once all the same.
+  const auto before = asked["store.cluster.test"];
+  const auto since = f.io.provider->getTimer().now();
+  f.destinations.refreshCluster().wait(wait);
+  const auto took = (f.io.provider->getTimer().now() - since) / kj::MILLISECONDS;
+  KJ_REQUIRE(asked["store.cluster.test"] == before + 1 && took < 1000, asked["store.cluster.test"] - before, took);
+  for (unsigned i = 0; i < 2; ++i) {
+    answer(0);
+    KJ_REQUIRE(slow.size() == 32 && slow[31].host == "slow-h" + std::to_string(i) + ".test", slow[31].host.c_str());
+  }
+}
+
+// 64:ff9b:1:XXXX::/96 with every XXXX: the IPv4 address after it decides. And whatever stands in the other bits, an address
+// that a prefix of any length finds is seen.
+void localNat64() {
+  const std::vector<std::string> open = {"8.8.8.8", "1.1.1.1", "1.0.0.1", "93.184.216.34", "223.255.0.1"},
+      refused = {"127.0.0.1", "169.254.169.254", "10.0.0.5", "192.168.1.1", "100.64.0.1", "5.6.7.1"};
+  const std::array<std::array<size_t, 4>, 4> places = {{{6, 7, 9, 10}, {7, 9, 10, 11}, {9, 10, 11, 12}, {12, 13, 14, 15}}};
+  egress::Cluster cluster;
+  cluster.addresses.insert(egress::parseIp("5.6.7.1").value());
+  const auto refusal = [&](const egress::Address& address) {
+    return egress::refusal({address}, cluster, [](egress::Reach reach) { return std::string(reach == egress::Reach::PRIVATE ? "private-network" : ""); });
+  };
+  const auto put = [&](egress::Address& address, size_t length, const std::string& v4) {
+    const auto inner = egress::parseIp(v4).value();
+    for (size_t i = 0; i < 4; ++i) address.bytes[places[length][i]] = inner.bytes[i];
+  };
+  const auto prefix = egress::parseIp("64:ff9b:1::").value();
+  for (unsigned group = 0; group < 65536; ++group) {
+    auto address = prefix;
+    address.bytes[6] = group >> 8;
+    address.bytes[7] = group & 0xff;
+    for (const auto& v4 : open) { put(address, 3, v4); KJ_REQUIRE(refusal(address).empty(), address.text().c_str()); }
+    for (const auto& v4 : refused) { put(address, 3, v4); KJ_REQUIRE(!refusal(address).empty(), address.text().c_str()); }
+  }
+  std::mt19937_64 random(7);
+  for (unsigned round = 0; round < 400000; ++round) {
+    auto address = prefix;
+    for (size_t at = 6; at < 16; ++at) if (at != 8 && random() % 3) address.bytes[at] = random();
+    put(address, round % 4, refused[random() % refused.size()]);
+    KJ_REQUIRE(!refusal(address).empty(), address.text().c_str(), round);
+  }
+}
+
+// The nodes' own ports on private addresses.
+void nodePorts() {
+  for (const auto& listening : egress::table::nodePorts()) {
+    for (const bool grant : {true, false}) {
+      egress::table::Names names;
+      Destinations destinations(grant, names.lookup(), listening.endpoints);
+      for (const auto& row : listening.rows) {
+        const bool own = row.address == "fd00::5432", open = row.address == "1.1.1.1" || row.address == "2600::1";
+        const bool listed = row.port == 80 || row.port == 443;  // egress.publicPorts
+        const std::string expected = own ? "cluster" : !grant ? open ? listed ? "" : "port" : "private-network" :
+            row.fetchRefused ? "cluster" : "";
+        names.addresses["tenant.test"] = {row.address};
+        for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test")}) {
+          const auto refused = destinations.fetch(host + ":" + std::to_string(row.port));
+          KJ_REQUIRE(refused == expected, host.c_str(), row.address.c_str(), row.port, grant, refused.c_str(), expected.c_str());
+        }
+      }
+    }
+  }
+}
+
+// Every address of a permitted name is a candidate, in the resolver's order; a name's next lookup is judged anew.
+void changedName() {
+  egress::table::Names names;
+  Destinations destinations(true, names.lookup());
+  names.addresses["tenant.test"] = {"1.1.1.1", "2600::1", "10.0.0.5"};
+  KJ_REQUIRE(destinations.fetch("tenant.test:8443") == "");
+  KJ_REQUIRE((destinations.network.dialled == std::vector<std::string>{"1.1.1.1 8443", "2600::1 8443", "10.0.0.5 8443"}));
+  names.addresses["tenant.test"] = {"169.254.169.254"};
+  KJ_REQUIRE(destinations.fetch("tenant.test:8443") == "metadata");
+}
+
+// What the system's resolver takes for an address, though it is not written as one, is judged like any other.
+void shortForms() {
+  Destinations destinations(true, {});
+  for (const char* host : {"127.1", "127.0.1", "2130706434", "0x7f.0.0.2", "0x7f000002", "127.0.0.2."}) {
+    const auto refused = destinations.fetch(host);
+    KJ_REQUIRE(refused == "loopback" || refused == "cluster", host, refused.c_str());
+  }
+  // A leading zero is octal for some resolvers and decimal for others: what was judged is what is dialled.
+  if (destinations.fetch("0177.0.0.2").empty())
+    KJ_REQUIRE(destinations.network.dialled == std::vector<std::string>{"177.0.0.2 80"});
+  KJ_REQUIRE(destinations.fetch("0") == "unspecified");
+  KJ_REQUIRE(destinations.fetch("0xa9fea9fe") == "metadata");
+  for (const char* host : {"", ":80", "[]", "[::1", "::1", "[127.0.0.1]", "[::1]80", "user@1.1.1.1", "1.1.1.1:0",
+           "1.1.1.1:65536", "1.1.1.1:+80", "a..b", ".", "-a", "1.1.1.1:80:80"})
+    KJ_REQUIRE(destinations.fetch(host) == "url", host);
+  const auto zone = destinations.fetch("[fe80::7%25lo0]");
+  KJ_REQUIRE(zone == "url" || zone == "link-local", zone.c_str());  // some systems parse the zone, which is not kept
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
   const std::string mode = argv[1];
+  if (const auto colon = mode.find(':'); colon != std::string::npos) {
+    relayedBody(mode.substr(0, colon), mode.substr(colon + 1));
+    return 0;
+  }
   if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
   else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
   else if (mode == "source-ownership") sourceOwnership();
+  else if (mode == "addresses" || mode == "addresses-without-grant") addresses(mode == "addresses");
+  else if (mode == "changed-name") changedName();
+  else if (mode == "node-ports") nodePorts();
+  else if (mode == "cluster-entries") clusterEntries();
+  else if (mode == "unresolved-name") unresolvedName();
+  else if (mode == "one-refresh") oneRefresh();
+  else if (mode == "local-nat64") localNat64();
+  else if (mode == "lookup-places") lookupPlaces();
+  else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();
   else if (mode == "held-socket") heldSocket();

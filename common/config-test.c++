@@ -5,7 +5,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -220,6 +222,61 @@ void egressConfiguration(Fixture& fixture) {
   try { fixture.load(R"({"egress":{"timeoutMs":0}})"); }
   catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
   KJ_REQUIRE(refusal.find("egress.timeoutMs") != std::string::npos);
+
+  // Raw TCP: closed unless a list names a port.
+  KJ_REQUIRE(defaults.tcpPublicPorts.empty() && defaults.tcpPrivatePorts.empty());
+  KJ_REQUIRE(defaults.tcpIdleMs == 900000 && defaults.tcpConcurrency == 256 && defaults.tcpConnectsPerSecond == 100);
+  const auto refused = [](const std::function<void()>& attempt) {
+    try { attempt(); }
+    catch (const kj::Exception& error) { return std::string(error.getDescription().cStr()); }
+    return std::string();
+  };
+  const char* const image = R"({"egress":{"clusterAddresses":["apiserver:8940"],"tcpPublicPorts":["5432","9000-9100"],
+      "tcpPrivatePorts":["1-65535"],"tcpIdleMs":1000,"tcpConcurrency":2,"tcpConnectsPerSecond":3}})";
+  const auto tcp = fixture.load(image).egress;
+  KJ_REQUIRE((tcp.tcpPublicPorts == std::vector<coworkerd::PortRange>{{5432, 5432}, {9000, 9100}}));
+  KJ_REQUIRE((tcp.tcpPrivatePorts == std::vector<coworkerd::PortRange>{{1, 65535}}));
+  KJ_REQUIRE(tcp.tcpIdleMs == 1000 && tcp.tcpConcurrency == 2 && tcp.tcpConnectsPerSecond == 3);
+  KJ_REQUIRE(coworkerd::portListText(tcp.tcpPublicPorts) == "5432,9000-9100" && coworkerd::portListText({}).empty());
+  const std::vector<std::string> bad = {"", " ", "0", "65536", "99999", "123456", "-1", "+5", "5432 ", "0x50", "http", "all", "*",
+      "80-", "-80", "80-79", "80-90-100", "0-10", "80-65536", "80..90", "5432;6379"};
+  for (const auto& text : bad)
+    for (const std::string list : {"tcpPublicPorts", "tcpPrivatePorts"})
+      KJ_REQUIRE(refused([&] { fixture.load("{\"egress\":{\"" + list + "\":[\"" + text + "\"]}}"); }).find("egress." + list) !=
+          std::string::npos, list.c_str(), text.c_str());
+  KJ_REQUIRE(!refused([&] { fixture.load(R"({"egress":{"tcpIdleMs":0}})"); }).empty());
+
+  // The environment: the port lists replace the file's, the cluster addresses add to them.
+  std::map<std::string, std::string> variables;
+  const auto environment = [&](const char* name) -> const char* {
+    auto found = variables.find(name);
+    return found == variables.end() ? nullptr : found->second.c_str();
+  };
+  const auto with = [&](std::map<std::string, std::string> values) {
+    variables = std::move(values);
+    auto config = fixture.load(image).egress;
+    coworkerd::applyEgressEnvironment(config, environment);
+    return config;
+  };
+  for (const auto& unchanged : {with({}), with({{"COWORKERD_EGRESS_TCP_PUBLIC_PORTS", ""}, {"COWORKERD_EGRESS_TCP_PRIVATE_PORTS", ""},
+           {"COWORKERD_EGRESS_CLUSTER_ADDRESSES", ""}})})
+    KJ_REQUIRE(unchanged.tcpPublicPorts == tcp.tcpPublicPorts && unchanged.tcpPrivatePorts == tcp.tcpPrivatePorts &&
+        unchanged.clusterAddresses == tcp.clusterAddresses);
+  const auto changed = with({{"COWORKERD_EGRESS_TCP_PUBLIC_PORTS", "5432,6379, 9000-9100"}, {"COWORKERD_EGRESS_TCP_PRIVATE_PORTS", "3306"},
+      {"COWORKERD_EGRESS_CLUSTER_ADDRESSES", "203.0.113.7, lb.example.com:443,10.9.0.0/16"}});
+  KJ_REQUIRE(coworkerd::portListText(changed.tcpPublicPorts) == "5432,6379,9000-9100" && coworkerd::portListText(changed.tcpPrivatePorts) == "3306");
+  KJ_REQUIRE((changed.clusterAddresses == std::vector<std::string>{"apiserver:8940", "203.0.113.7", "lb.example.com:443", "10.9.0.0/16"}),
+      "the control plane's address that the image writes stays in the list");
+  for (const std::string name : {"COWORKERD_EGRESS_TCP_PUBLIC_PORTS", "COWORKERD_EGRESS_TCP_PRIVATE_PORTS"}) {
+    for (const auto& text : bad) {
+      if (text.empty() || text == "5432 ") continue;  // unset, and a space beside an item
+      for (const auto& list : {text, "5432," + text, text + ",5432"})
+        KJ_REQUIRE(refused([&] { with({{name, list}}); }).find(name) != std::string::npos, name.c_str(), list.c_str());
+    }
+    for (const char* list : {",", "5432,", ",5432", "5432,,6379"})
+      KJ_REQUIRE(refused([&] { with({{name, list}}); }).find(name) != std::string::npos, name.c_str(), list);
+  }
+  KJ_REQUIRE(!refused([&] { with({{"COWORKERD_EGRESS_CLUSTER_ADDRESSES", "10.0.0.1,"}}); }).empty());
 }
 
 // With the object store's membership the grace must exceed the heartbeat interval by more than 2,150 ms. The

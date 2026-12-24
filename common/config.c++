@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <tuple>
 
@@ -503,10 +504,69 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   KJ_REQUIRE(e.defaultPolicy == "public" || e.defaultPolicy == "deny", "egress.defaultPolicy must be public or deny",
       e.defaultPolicy.c_str());
   KJ_REQUIRE(e.timeoutMs > 0, "egress.timeoutMs must be positive");
+  for (auto port : egress.getTcpPublicPorts()) e.tcpPublicPorts.push_back(parsePortRange(port.cStr(), "egress.tcpPublicPorts"));
+  for (auto port : egress.getTcpPrivatePorts()) e.tcpPrivatePorts.push_back(parsePortRange(port.cStr(), "egress.tcpPrivatePorts"));
+  e.tcpIdleMs = egress.getTcpIdleMs();
+  e.tcpConcurrency = egress.getTcpConcurrency();
+  e.tcpConnectsPerSecond = egress.getTcpConnectsPerSecond();
+  KJ_REQUIRE(e.tcpIdleMs > 0, "egress.tcpIdleMs must be positive");
   // The peer listener's authentication.
   result.peerAuth = {root.getPeerAuth().getKeyFile().cStr(), root.getPeerAuth().getWindowMs()};
   KJ_REQUIRE(result.peerAuth.windowMs >= 1000 && result.peerAuth.windowMs <= 600000, "peerAuth.windowMs must be 1000 to 600000");
   return result;
+}
+
+PortRange parsePortRange(const std::string& text, const char* setting) {
+  const auto port = [&](const std::string& digits) -> uint16_t {
+    const bool number = !digits.empty() && digits.size() <= 5 &&
+        std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; });
+    const int value = number ? std::stoi(digits) : 0;
+    KJ_REQUIRE(value >= 1 && value <= 65535, "a port must be 1 to 65535, a range FIRST-LAST", setting, text.c_str());
+    return static_cast<uint16_t>(value);
+  };
+  const auto dash = text.find('-');
+  PortRange range{port(text.substr(0, dash)), 0};
+  range.last = dash == std::string::npos ? range.first : port(text.substr(dash + 1));
+  KJ_REQUIRE(range.first <= range.last, "a range of ports must not run backwards", setting, text.c_str());
+  return range;
+}
+
+std::string portListText(const std::vector<PortRange>& ports) {
+  std::string out;
+  for (const auto& range : ports) {
+    if (!out.empty()) out += ',';
+    out += std::to_string(range.first);
+    if (range.last != range.first) out += "-" + std::to_string(range.last);
+  }
+  return out;
+}
+
+void applyEgressEnvironment(EgressConfig& config, const std::function<const char*(const char*)>& get) {
+  const auto items = [&](const char* name) -> std::optional<std::vector<std::string>> {
+    const char* value = get(name);
+    if (value == nullptr || !*value) return std::nullopt;
+    std::vector<std::string> out;
+    const std::string text = value;
+    for (size_t at = 0;; ) {
+      const auto comma = text.find(',', at);
+      auto item = text.substr(at, comma == std::string::npos ? comma : comma - at);
+      const auto first = item.find_first_not_of(" \t"), last = item.find_last_not_of(" \t");
+      KJ_REQUIRE(first != std::string::npos, "an empty item in a list separated by commas", name, value);
+      out.push_back(item.substr(first, last - first + 1));
+      if (comma == std::string::npos) return out;
+      at = comma + 1;
+    }
+  };
+  for (auto [name, ports] : {std::pair("COWORKERD_EGRESS_TCP_PUBLIC_PORTS", &config.tcpPublicPorts),
+           std::pair("COWORKERD_EGRESS_TCP_PRIVATE_PORTS", &config.tcpPrivatePorts)}) {
+    if (auto given = items(name)) {
+      std::vector<PortRange> parsed;
+      for (const auto& item : *given) parsed.push_back(parsePortRange(item, name));
+      *ports = std::move(parsed);
+    }
+  }
+  if (auto given = items("COWORKERD_EGRESS_CLUSTER_ADDRESSES"))
+    config.clusterAddresses.insert(config.clusterAddresses.end(), given->begin(), given->end());
 }
 
 }  // namespace coworkerd

@@ -88,7 +88,7 @@ void selection(kj::WaitScope& wait) {
   check(lookups == 8, "repeated selection");
 }
 
-std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t memory) {
+std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t memory, std::string label = "v") {
   auto t = view(id, revision);
   auto& m = t->manifest;
   m.defaultLimits = {8, memory, 17, 20};
@@ -101,7 +101,7 @@ std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t
   for (std::string name : {"app", "child"}) {
     auto& w = m.workers[name];
     VersionDefinition v;
-    v.versionId = "v";
+    v.versionId = label;
     v.mainModule = "main.js";
     v.compatibilityDate = "2025-01-01";
     v.contentHash = package.key.hash;
@@ -112,8 +112,8 @@ std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t
       v.subrequestLimit = 4;
     }
     auto def = state::definition(id, name, v);
-    w.versions["v"] = {def.key.hash, revision};
-    w.active = ManifestPointer{"v", def.key.hash, {9, 0}};
+    w.versions[label] = {def.key.hash, revision};
+    w.active = ManifestPointer{label, def.key.hash, {9, 0}};
     objects->push_back(def);
   }
   t->content = objects;
@@ -278,6 +278,35 @@ void changes() {
   runtime.evict("a");
   runtime.evict("c");
   check(runtime.maxNamedMemoryMiB() == 0 && !runtime.finish(unrelated, {}, false), "late eviction reply");
+}
+
+// What open connections are judged by. Only a change of the grant, of the attachment or a deletion shows in it.
+void standings() {
+  RuntimeConsumers runtime;
+  auto publish = [&](uint64_t revision, bool grant, bool outbound, std::string version = "v") {
+    auto next = loaded("a", revision, 64, version);
+    auto& m = next->manifest;
+    m.privateNetwork = grant;
+    m.outbound.reset();
+    if (outbound) m.outbound.emplace().worker = "b/app";
+    runtime.publish(next, {});
+    return runtime.standing("a");
+  };
+  auto same = [](const std::optional<RuntimeConsumers::Standing>& now, uint64_t revision, bool grant, bool outbound) {
+    return now && !now->deleted && now->revision == revision && now->privateNetwork == grant && now->outbound == outbound;
+  };
+  check(!runtime.standing("a"), "an unknown tenant has a standing");
+  check(same(publish(1, true, false), 1, true, false), "the grant is missing");
+  check(same(publish(2, true, false), 2, true, false), "a new revision changed the grant");
+  check(same(publish(3, true, false, "w"), 3, true, false), "a deployment changed the grant");
+  // A refresh takes the tenant out for a moment, and so does the cache when it is full.
+  runtime.evict("a");
+  check(!runtime.standing("a"), "an absent tenant has a standing");
+  check(same(publish(4, true, false), 4, true, false) && same(publish(5, false, false), 5, false, false) &&
+      same(publish(6, true, true), 6, true, true), "a change did not show");
+  runtime.deleted("a", {});
+  check(runtime.standing("a")->deleted && !runtime.standing("b"), "a deletion did not show");
+  check(same(publish(7, true, false), 7, true, false), "an installed tenant looks deleted");
 }
 
 void updateOrders() {
@@ -1328,6 +1357,7 @@ int main() {
   boundPair();
   policyChecks();
   changes();
+  standings();
   delayedBinds();
   updateOrders();
   versions();
