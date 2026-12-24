@@ -274,6 +274,20 @@ function row(name, findings, shard = '1/2') {
 const rule = { issue: 980, case: 'kill', max: 1, pattern: 'node kj/http.c++:123: error: peer gone' };
 const hit = { source: 'node-1', line: 'kj/http.c++:123: error: peer gone stack: coworkerd@12ab' };
 
+test('the health probe reset from #1026 fails even cases with known HTTP errors', () => {
+  const line = 'kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = ' +
+    'kj/async-io-unix.c++:571: disconnected: ::read(fd, buffer, maxBytes): Connection reset by peer';
+  assert.equal(failureKind(line), 'error');
+  const logs = new CaseLogs();
+  for (const name of new Set(['probe', ...logs.entries.map(entry => entry.case)])) {
+    for (const source of ['node-1', 'apiserver']) {
+      const report = row(name, []);
+      report.services[source].findings.push({ source, kind: 'error', line });
+      assert.throws(() => logs.check(report), { message: `Case logs failed for ${name}\n${source}: ${line}` });
+    }
+  }
+});
+
 test('exceptions require an exact case, source, severity and whole diagnostic', () => {
   const logs = new CaseLogs(null, null, [rule]);
   logs.check(row('kill', [hit]));
