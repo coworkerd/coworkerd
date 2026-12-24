@@ -834,9 +834,7 @@ uint64_t EgressService::egressBytes(const std::string& tenant) const {
 }
 
 void EgressService::check(const EgressConfig& config) {
-  for (const auto& text : config.clusterAddresses) {
-    KJ_REQUIRE(parseClusterEntry(text).valid(), "invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
-  }
+  for (const auto& text : config.clusterAddresses) requireClusterEntry(text);
 }
 
 }  // namespace coworkerd

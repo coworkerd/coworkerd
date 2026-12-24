@@ -119,6 +119,32 @@ std::pair<std::string, std::string> splitHostPort(const std::string& text) {
   return {lower(text.substr(0, colon)), text.substr(colon + 1)};
 }
 
+// No name ends in a number: such a host is an address, or nothing.
+bool endsInNumber(std::string host) {
+  while (host.ends_with('.')) host.pop_back();
+  const auto last = host.substr(host.rfind('.') + 1);
+  return !last.empty() && std::all_of(last.begin(), last.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// What is wrong with a cluster entry that is not valid, and what to write instead.
+std::string entryAdvice(const std::string& text) {
+  const auto instead = [](const std::string& entry) { return parseClusterEntry(entry).valid() ? ": " + entry : std::string(); };
+  if (auto scheme = text.find("://"); scheme != std::string::npos) {
+    auto host = text.substr(scheme + 3);
+    return "it is a URL; write the host alone" + instead(host.substr(0, host.find('/')));
+  }
+  auto [host, port] = splitHostPort(text);
+  const auto colons = std::count(text.begin(), text.end(), ':');
+  if (text.starts_with('[') || (colons > 1 && parseIp(host)))
+    return "write an IPv6 address alone or as [ADDRESS]:PORT" + instead(host.empty() ? text.substr(1, text.find(']') - 1) : host);
+  if (colons == 1 && parseClusterEntry(host).valid())
+    return "\"" + port + "\" is no port from 1 to 65535; write the host alone or HOST:PORT" + instead(host);
+  if (text.find('/') != std::string::npos) return "it is no network; write ADDRESS/BITS, such as 10.0.0.0/24";
+  if (validHost(host) && endsInNumber(host))
+    return "it is neither an address nor a name; write every address as an entry of its own, or a network such as 10.0.0.0/24";
+  return "write an address, a network such as 10.0.0.0/24, or a name, with or without a port";
+}
+
 }  // namespace
 
 std::string lower(std::string value) {
@@ -249,8 +275,25 @@ std::optional<Authority> parseAuthority(const std::string& text) {
 
 ClusterEntry parseClusterEntry(const std::string& text) {
   if (auto value = parseRange(text)) return {plain(*value), "", std::nullopt};
-  if (auto [host, port] = splitHostPort(text); validHost(host)) return {std::nullopt, host, parsePort(port)};
-  return {};
+  if (text.starts_with('[')) {
+    auto given = parseAuthority(text);
+    if (!given || !(given->port.empty() || parsePort(given->port))) return {};
+    return {plain(Range{*given->literal, 128}), "", std::nullopt};
+  }
+  auto [host, digits] = splitHostPort(text);
+  const auto port = parsePort(digits);
+  if (!validHost(host) || (endsInNumber(host) && !parseIp(host)) || (text.find(':') != std::string::npos && !port)) return {};
+  return {std::nullopt, host, port};
+}
+
+ClusterEntry requireClusterEntry(const std::string& text) {
+  auto entry = parseClusterEntry(text);
+  if (!entry.valid()) {
+    kj::throwFatalException(kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__,
+        kj::str("the entry \"", text.c_str(), "\" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid: ",
+            entryAdvice(text).c_str())));
+  }
+  return entry;
 }
 
 std::string refusal(const std::vector<Address>& addresses, const Cluster& cluster, const Rule& rule) {
@@ -271,8 +314,7 @@ EgressDestinations::EgressDestinations(const EgressConfig& config, kj::Network& 
     : dnsCacheMs(config.dnsCacheMs), network(network), timer(timer), clusterEndpoints(std::move(clusterEndpoints)),
       sockets(std::move(sockets)), lookup(std::move(lookup)) {
   for (const auto& text : config.clusterAddresses) {
-    auto entry = parseClusterEntry(text);
-    KJ_REQUIRE(entry.valid(), "invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
+    auto entry = requireClusterEntry(text);
     if (entry.range) staticCluster.ranges.push_back(*entry.range);
     else configuredNames.push_back(entry);
   }

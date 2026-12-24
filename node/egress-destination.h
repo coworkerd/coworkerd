@@ -79,6 +79,8 @@ struct ClusterEntry {
   bool valid() const { return range || !name.empty(); }
 };
 ClusterEntry parseClusterEntry(const std::string& text);
+// Throws for an entry that is not valid, and says what to write instead.
+ClusterEntry requireClusterEntry(const std::string& text);
 
 // What a rule decides about: the addresses that no unconditional denial covers are public or private ones.
 enum class Reach { PUBLIC, PRIVATE };

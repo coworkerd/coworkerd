@@ -42,7 +42,7 @@ inline std::vector<std::string> clusterEndpoints() {
       CLUSTER_CONTROL_PLANE, "[::ffff:" + CLUSTER_MAPPED[0] + "]:8934", "::ffff:" + CLUSTER_MAPPED[1]};
 }
 inline std::vector<std::string> configuredClusterAddresses() {
-  return {"5.6.7.4", "5.6.8.0/24", "2600:1234:1::/48", "2002:505:505::/48", "64:ff9b::505:506",
+  return {"5.6.7.4", "5.6.8.0/24", "2600:1234:1::/48", "2002:505:505::/48", "64:ff9b::505:506", "[2600:1234:2::7]:8930",
       "::ffff:" + CLUSTER_MAPPED[2], "::ffff:" + CLUSTER_MAPPED[3] + "/120", std::string(CLUSTER_CONTROL_NAME) + ":8940"};
 }
 
@@ -93,7 +93,7 @@ inline std::vector<Row> rows() {
     for (const auto* address : addresses) out.push_back({address, "", "private-network"});
   };
   always("cluster", {CLUSTER_NODE, CLUSTER_NODE_V6, CLUSTER_NODE_PRIVATE, CLUSTER_STORE, CLUSTER_CONTROL_PLANE,
-      CLUSTER_CONTROL_NAMED, "5.6.7.4", "5.6.8.0", "5.6.8.255", "2600:1234:1::", "2600:1234:1:ffff:ffff:ffff:ffff:ffff"});
+      CLUSTER_CONTROL_NAMED, "5.6.7.4", "5.6.8.0", "5.6.8.255", "2600:1234:2::7", "2600:1234:1::", "2600:1234:1:ffff:ffff:ffff:ffff:ffff"});
   for (const auto& address : CLUSTER_MAPPED) out.push_back({address, "cluster", "cluster"});
   for (const auto& form : carrying(CLUSTER_MAPPED[2])) out.push_back({form, "cluster", "cluster"});
   // An address of the cluster can itself carry an IPv4 address, which is not the cluster's.

@@ -1,6 +1,7 @@
 #include "egress.h"
 #include "egress-address-table.h"
 #include "egress-lease.h"
+#include "log-cleaning.h"
 #include "rpc-error.h"
 
 #include <capnp/compat/http-over-capnp.h>
@@ -1002,6 +1003,42 @@ void addresses(bool grant) {
   KJ_REQUIRE(own == "cluster" || own == "loopback", own.c_str());  // a host without IPv6 has no such interface
 }
 
+// Entries of the operator's list: one that is not valid stops the start, and the check reports it with the same words.
+void clusterEntries() {
+  for (const std::string entry : {"5.6.7.4", "5.6.8.0/24", "10.1.2.3/8", "2600::5", "[2600::5]", "[fd00:1::5]:8930", "2600:1234:1::/48", "::ffff:5.6.7.6", "10.0.0.5:8934",
+           "control-plane", "control-plane:8940", "cp.example.com", "CP.Example.com:443", "node-1.internal.", "node_1", "n1.example.c0m"}) {
+    EgressConfig config = Destinations::configuration();
+    config.clusterAddresses = {entry};
+    EgressService::check(config);
+  }
+  const std::string without = "write the host alone", port = " is no port from 1 to 65535; write the host alone or HOST:PORT: ",
+      neither = "it is neither an address nor a name; write every address as an entry of its own, or a network such as 10.0.0.0/24",
+      brackets = "write an IPv6 address alone or as [ADDRESS]:PORT", network = "it is no network; write ADDRESS/BITS, such as 10.0.0.0/24",
+      any = "write an address, a network such as 10.0.0.0/24, or a name, with or without a port";
+  for (const auto& [entry, advice] : std::vector<std::pair<std::string, std::string>>{
+           {"https://cp.example.com", "it is a URL; " + without + ": cp.example.com"},
+           {"http://10.0.0.5:9000/bucket", "it is a URL; " + without + ": 10.0.0.5:9000"}, {"https://*.example.com", "it is a URL; " + without},
+           {"10.0.0.1-10.0.0.9", neither}, {"10.0.0", neither}, {"10.0.0.256", neither}, {"10.0.0.5.6", neither}, {"10.0.0.5.", neither},
+           {"node2.example:89340", "\"89340\"" + port + "node2.example"}, {"node2.example:abc", "\"abc\"" + port + "node2.example"},
+           {"node2.example:8934/x", "\"8934/x\"" + port + "node2.example"}, {"10.0.0.5:0", "\"0\"" + port + "10.0.0.5"},
+           {"node2.example:", "\"\"" + port + "node2.example"},
+           {"[2600::5]:89340", brackets + ": 2600::5"}, {"[2600::5", brackets + ": 2600::5"}, {"[2600::5]/64", brackets + ": 2600::5"}, {"2600:1:2:3:4:5:6:7:8934", brackets + ": 2600:1:2:3:4:5:6:7"},
+           {"10.0.0.0/33", network}, {"node2.example/24", network}, {"2600::5/200", network}, {"*.example.com", any}, {"", any}}) {
+    EgressConfig config = Destinations::configuration();
+    config.clusterAddresses = {"5.6.7.4", entry};
+    auto io = kj::setupAsyncIo();
+    egress::table::DialRecorder network;
+    const std::string expected = "the entry \"" + entry + "\" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not "
+        "valid: " + advice;
+    auto checked = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&] { EgressService::check(config); }), entry.c_str());
+    auto started = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&] {
+      egress::EgressDestinations(config, network, io.provider->getTimer(), [] { return std::vector<std::string>(); }, nullptr);
+    }), entry.c_str());
+    KJ_REQUIRE(checked.getDescription() == expected.c_str(), checked.getDescription(), expected.c_str());
+    KJ_REQUIRE(cleanReason(started.getDescription().cStr()) == cleanReason(checked.getDescription().cStr()), started.getDescription());
+  }
+}
+
 // The nodes' own ports on private addresses.
 void nodePorts() {
   for (const auto& listening : egress::table::nodePorts()) {
@@ -1068,6 +1105,7 @@ int main(int argc, char** argv) {
   else if (mode == "addresses" || mode == "addresses-without-grant") addresses(mode == "addresses");
   else if (mode == "changed-name") changedName();
   else if (mode == "node-ports") nodePorts();
+  else if (mode == "cluster-entries") clusterEntries();
   else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();
