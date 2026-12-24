@@ -47,16 +47,18 @@ when enabled. The node verifies HTTPS destinations against the system's root cer
 
 ### Outbound TCP
 
-With a matching TCP-capable kernel and node, `connect()` uses the same egress
-service as `fetch()`. The node opens a TCP connection and relays bytes. For
-direct TLS and for upgrades with `startTls()`, the kernel verifies the server
-certificate using the trust roots the node supplies at startup.
+In the 0.7.4 image, `connect()` uses the same egress service as `fetch()`.
+The node opens a TCP connection and relays bytes. For direct TLS and for
+upgrades with `startTls()`, the kernel verifies the server certificate using
+the trust roots the node supplies at startup.
 
 Both TCP port lists start empty. Public addresses require `defaultPolicy: public`
 and a port in `egress.tcpPublicPorts`. Private addresses require the tenant's
 `egress.privateNetwork` grant and a port in `egress.tcpPrivatePorts`. The grant
 alone opens no TCP ports. The unconditional refusals above still apply.
-Use the same lists on every node. See the [PostgreSQL walkthrough](guide/outbound-tcp.md).
+Upgrade every node before opening ports. Use the same lists on every node.
+See the [PostgreSQL walkthrough](guide/outbound-tcp.md) and the
+[per-tenant and node limits](guide/outbound-tcp.md#connection-limits).
 
 **Unresolved cluster endpoints.** While a cluster name with a port fails to
 resolve, the affected node refuses raw TCP on every cluster endpoint port

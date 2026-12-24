@@ -1,14 +1,37 @@
 # Connect a Worker to private PostgreSQL
 
-This walkthrough is for the forthcoming image with outbound TCP and its matching
-Compose package. **0.7.3 refuses all outbound TCP connections.** Use a fresh test
-cluster on the default local ports. The nodes take their settings from the environment.
-The only project files below belong to the Worker.
+Use the **0.7.4 image and its matching Compose package** on a fresh test
+cluster with the default local ports. The nodes take their settings from the
+environment. The only project files below belong to the Worker.
+**0.7.3 refuses all outbound TCP connections.**
 
 Use a test PostgreSQL server on a separate private host reachable from every node.
 Its DNS name must resolve to that host and match a TLS certificate trusted by the
 image. Have a read-only role `reader` on a database named `demo`. The query reads
 only the encryption status of its own connection and a constant.
+
+## Upgrading an existing cluster
+
+Keep both TCP port lists empty until **every node** runs 0.7.4 with its
+matching kernel. Then enable the same ports on every node. Changing only
+`COWORKERD_VERSION` in an older Compose package selects the image, but the
+old Compose file does not pass the TCP settings to the nodes.
+
+Use the 0.7.4 Compose package. If you maintain a customized copy of the
+older `docker-compose.yml`, add these three lines inside the existing
+`x-node-environment` mapping. Check that each node inherits that mapping.
+
+```yaml
+  COWORKERD_EGRESS_TCP_PUBLIC_PORTS: ${COWORKERD_EGRESS_TCP_PUBLIC_PORTS:-}
+  COWORKERD_EGRESS_TCP_PRIVATE_PORTS: ${COWORKERD_EGRESS_TCP_PRIVATE_PORTS:-}
+  COWORKERD_EGRESS_CLUSTER_ADDRESSES: ${COWORKERD_EGRESS_CLUSTER_ADDRESSES:-}
+```
+
+Before rolling back to 0.7.3, stop using outbound TCP, clear both TCP
+port lists and remove the `egress.tcp*` fields from any node configuration
+files. These are `tcpPublicPorts`, `tcpPrivatePorts`, `tcpConcurrency`,
+`tcpConnectsPerSecond` and `tcpIdleMs` under `egress`. Keep cluster
+address exclusions in place.
 
 ## Set up the nodes
 
@@ -34,7 +57,7 @@ or hostnames to the cluster exclusions. Write IPv6 addresses without brackets.
 A hostname may include a port, but the exclusion applies to every port.
 A malformed list stops startup and the error names the variable.
 
-In this shell follow [quickstart, sections 0 and 1](quickstart.md) with the matching
+In this shell follow [quickstart, sections 0 and 1](quickstart.md) with the 0.7.4
 package and the three-node profile. Save the administrator credential as in section 2
 and stop before creating a tenant. Use the same environment whenever recreating nodes.
 
@@ -157,6 +180,29 @@ done
 
 Expect `{"value":42,"encrypted":true}` from each ingress. If only some requests
 succeed, compare the port lists and DNS answers on the nodes.
+
+## Connection limits
+
+Workers and Durable Objects of the same tenant share these limits on
+each node. The defaults apply to plain TCP and TLS together.
+
+| Setting | Default | What it limits |
+| --- | ---: | --- |
+| `egress.tcpConcurrency` | 256 | Concurrent connections per tenant on this node |
+| `egress.tcpConnectsPerSecond` | 100 | New connection attempts per second per tenant on this node |
+| `egress.tcpIdleMs` | 900000 | The node closes a connection after 15 minutes without traffic in either direction |
+
+After checking its own resource budgets, the node charges the invocation
+one subrequest per new connection attempt. A refusal because of a port
+rule, an attached outbound Worker or a tenant limit still counts. Sending
+more data on the same connection costs no additional subrequests.
+
+The tenant's slot stays in use until the node closes the connection to
+the target. Returning from the handler or resolving `socket.close()`
+can happen earlier. Across all tenants, TCP connections together may
+use at most one quarter of the node's file descriptor budget and one
+quarter of its memory budget for requests. A node can therefore refuse
+a connection before the tenant reaches 256.
 
 ## Connections from Durable Objects
 
