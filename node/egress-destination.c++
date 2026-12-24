@@ -348,20 +348,18 @@ void EgressDestinations::refreshIfChanged() {
   }).fork();
 }
 
-// Waits until the set is one of the endpoints as they are now. False when that takes too long or fails.
+// Waits for the refresh that the present endpoints call for, or for the one that is running. False when that takes too
+// long or fails. Whether they have changed again meanwhile is for judge() to see.
 kj::Promise<bool> EgressDestinations::refreshed(kj::TimePoint deadline) {
   const auto failures = failedRefreshes;
-  while (endpointsSignature() != refreshedSignature) {
-    refreshIfChanged();
-    bool late = false;
-    try {
-      co_await timer.timeoutAt(deadline, KJ_ASSERT_NONNULL(refreshing).addBranch());
-    } catch (const kj::Exception&) {
-      late = true;
-    }
-    if (late || failedRefreshes != failures) co_return false;
+  refreshIfChanged();
+  bool late = false;
+  try {
+    co_await timer.timeoutAt(deadline, KJ_ASSERT_NONNULL(refreshing).addBranch());
+  } catch (const kj::Exception&) {
+    late = true;
   }
-  co_return true;
+  co_return !late && failedRefreshes == failures;
 }
 
 kj::Promise<void> EgressDestinations::refreshCluster() {
@@ -458,6 +456,7 @@ bool EgressDestinations::markReady() {
 kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& destination, uint16_t port,
     const std::vector<Address>& addresses, const Rule& rule, kj::TimePoint deadline, View view) {
   if (view == View::CURRENT) {
+    // Again when a member has joined while the refresh ran.
     while (endpointsSignature() != refreshedSignature) {
       if (co_await refreshed(deadline)) continue;
       result.reason = "timeout";
