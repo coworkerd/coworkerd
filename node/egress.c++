@@ -260,14 +260,34 @@ struct EgressService::Impl {
     co_return;
   }
 
+  // A dropped HTTP body writer ends a chunked body as if it were complete. Declared in a copy, this aborts the
+  // destination however the copy ends early: a failed read or write, the read's limit, or its cancellation, which
+  // runs no catch block. The copy calls cancel() on it once the body is whole.
+  static auto abortUnlessWhole(kj::AsyncOutputStream& to) {
+    return kj::defer([to = &to] { to->abortWrite(KJ_EXCEPTION(DISCONNECTED, "the relayed body ended early")); });
+  }
+
   // Copies `size` bytes or until the end, counting what was written; each read waits at most timeoutMs.
+  // `upload`: the target's connection under `to`. HTTP/1.1 has no mark for a cut body, so when the source fails the
+  // target learns of it from the end of that direction, and may still answer. Otherwise it could wait for the rest
+  // of the body, and the exchange for the end of its answer, without a limit.
   kj::Promise<void> pump(kj::AsyncInputStream& from, kj::AsyncOutputStream& to, uint64_t& counted, Counts& counts, bool request,
-      const std::string& tenant) {
+      const std::string& tenant, kj::AsyncIoStream* upload = nullptr) {
     auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
+    auto cut = abortUnlessWhole(to);
     while (true) {
-      const size_t read = co_await timer.timeoutAfter(config.timeoutMs * kj::MILLISECONDS,
-          from.tryRead(buffer.begin(), 1, buffer.size()));
-      if (read == 0) co_return;
+      size_t read = 0;
+      try {
+        read = co_await timer.timeoutAfter(config.timeoutMs * kj::MILLISECONDS,
+            from.tryRead(buffer.begin(), 1, buffer.size()));
+      } catch (const kj::Exception&) {
+        if (upload) kj::runCatchingExceptions([&] { upload->shutdownWrite(); });
+        throw;
+      }
+      if (read == 0) {
+        cut.cancel();
+        co_return;
+      }
       co_await to.write(buffer.first(read));
       counted += read;
       (request ? counts.requestBytes : counts.responseBytes) += read;
@@ -340,6 +360,8 @@ struct EgressService::Impl {
       return socket;
     }
     kj::Promise<void> whenDone() { return kj::mv(completion.promise); }
+    // The policy's call returned without an error, so the end of its body is a real one.
+    void callReturned() { returned.fulfiller->fulfill(); }
     bool started = false;
   private:
     void mark(uint status) {
@@ -359,10 +381,18 @@ struct EgressService::Impl {
     }
     kj::Promise<void> copy(kj::Own<kj::AsyncInputStream> input, kj::Own<kj::AsyncOutputStream> output) {
       auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
+      auto cut = abortUnlessWhole(*output);
+      const auto limit = owner.config.timeoutMs * kj::MILLISECONDS;
       while (true) {
-        auto size = co_await owner.timer.timeoutAfter(owner.config.timeoutMs * kj::MILLISECONDS,
-            input->tryRead(buffer.begin(), 1, buffer.size()));
-        if (size == 0) co_return;
+        auto size = co_await owner.timer.timeoutAfter(limit, input->tryRead(buffer.begin(), 1, buffer.size()));
+        if (size == 0) {
+          // A failing call drops its stream first, which also reads as an end here; its error then cancels this
+          // copy. A call reports its failure at once: one that still runs after the limit has only background work
+          // left and does not hold back the end of a whole body.
+          co_await returned.promise.exclusiveJoin(owner.timer.afterDelay(limit));
+          cut.cancel();
+          co_return;
+        }
         co_await output->write(buffer.first(size));
       }
     }
@@ -372,7 +402,8 @@ struct EgressService::Impl {
     Counts& counts;
     kj::HttpMethod method;
     kj::PromiseFulfillerPair<void> completion = kj::newPromiseAndFulfiller<void>();
-    kj::Promise<void> transfer = kj::READY_NOW;
+    kj::PromiseFulfillerPair<void> returned = kj::newPromiseAndFulfiller<void>();
+    kj::Promise<void> transfer = kj::READY_NOW;  // destroyed first: it uses the members above
   };
 
   kj::Promise<void> handle(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -510,7 +541,8 @@ struct EgressService::Impl {
         headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
           if (!startsWithText(name, "x-coworkerd-egress")) policyHeaders.add(kj::str(name), kj::str(value));
         });
-        auto call = selected.service->request(method, url, policyHeaders, requestBody, tracked);
+        auto call = selected.service->request(method, url, policyHeaders, requestBody, tracked)
+            .then([&tracked] { tracked.callReturned(); });
         co_await kj::joinPromisesFailFast(kj::arr(kj::mv(call), tracked.whenDone()));
         log(ex, &counts);
         co_return;
@@ -623,7 +655,7 @@ struct EgressService::Impl {
     auto expected = requestBody.tryGetLength();
     auto call = client->request(method, d.target.c_str(), upstreamHeaders, expected);
     // The request body goes out while the response is awaited (a destination may answer before it read it all).
-    auto sent = pump(requestBody, *call.body, ex.requestBytes, counts, true, ex.tenant)
+    auto sent = pump(requestBody, *call.body, ex.requestBytes, counts, true, ex.tenant, stream.get())
         .then([body = kj::mv(call.body)]() mutable { body = nullptr; }).fork();
     kj::HttpClient::Response upstream;
     std::string failed;

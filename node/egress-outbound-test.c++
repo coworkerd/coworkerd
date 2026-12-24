@@ -3,6 +3,7 @@
 #include "egress-lease.h"
 #include "rpc-error.h"
 
+#include <capnp/compat/http-over-capnp.h>
 #include <kj/debug.h>
 #include <kj/timer.h>
 
@@ -33,7 +34,9 @@ public:
 class Capture final: public kj::HttpService::Response {
   class Sink final: public kj::AsyncOutputStream {
   public:
-    explicit Sink(std::string& bytes): bytes(bytes) {}
+    explicit Sink(Capture& owner): owner(owner), bytes(owner.bytes) {}
+    ~Sink() { if (!aborted) owner.ended = true; }
+    void abortWrite(kj::Exception&&) override { owner.aborted = aborted = true; }
     kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
       bytes.append(reinterpret_cast<const char*>(data.begin()), data.size());
       return kj::READY_NOW;
@@ -44,10 +47,14 @@ class Capture final: public kj::HttpService::Response {
     }
     kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
   private:
+    Capture& owner;
     std::string& bytes;
+    bool aborted = false;
   };
 public:
   uint status = 0;
+  // A writer dropped without abortWrite() ends its body, as KJ's HTTP writers do.
+  bool ended = false, aborted = false;
   std::string bytes, error, contentLength, etag;
   kj::Maybe<uint64_t> announced;
   kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders& headers,
@@ -59,7 +66,7 @@ public:
       if (name == "x-coworkerd-egress-error") error = value.cStr();
       if (name == "etag" || name == "ETag") etag = value.cStr();
     });
-    return kj::heap<Sink>(bytes);
+    return kj::heap<Sink>(*this);
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_UNREACHABLE; }
 };
@@ -356,6 +363,280 @@ void expiredEvent() {
   KJ_REQUIRE(debitEgressEvent(event, &lease, true, false, 99) == EgressDebit::expired);
   KJ_REQUIRE(lease.budget.remaining == 1);
   KJ_REQUIRE(debitEgressEvent(event, nullptr, true, false, 99) == EgressDebit::expired);
+}
+
+// ---- The bodies fetch() carries, whole and cut -----------------------------------------------------------------
+// Both connections are real and their bytes are compared: a chunked body that lacks its end mark, on a connection
+// that then closes, is all a receiver has to tell a cut body from a whole one.
+class OneDestination final: public kj::Network {
+  class Address final: public kj::NetworkAddress {
+  public:
+    explicit Address(OneDestination& owner): owner(owner) {}
+    kj::Promise<kj::Own<kj::AsyncIoStream>> connect() override { return kj::mv(owner.connection); }
+    kj::Own<kj::ConnectionReceiver> listen() override { KJ_UNREACHABLE; }
+    kj::Own<kj::NetworkAddress> clone() override { KJ_UNREACHABLE; }
+    kj::String toString() override { return kj::str("the fixture's destination"); }
+  private:
+    OneDestination& owner;
+  };
+public:
+  explicit OneDestination(kj::Own<kj::AsyncIoStream> connection): connection(kj::mv(connection)) {}
+  kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr, uint) override { KJ_UNREACHABLE; }
+  kj::Own<kj::NetworkAddress> getSockaddr(const void*, uint) override { return kj::heap<Address>(*this); }
+  kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>,
+      kj::ArrayPtr<const kj::StringPtr>) override { KJ_UNREACHABLE; }
+private:
+  kj::Own<kj::AsyncIoStream> connection;
+};
+
+struct BodyRelay {
+  static constexpr auto LIMIT = 100 * kj::MILLISECONDS;
+  explicit BodyRelay(Policy::Handler answer = {}, bool overRpc = false)
+      : answer(std::move(answer)), overRpc(overRpc), timer(io.provider->getTimer()),
+        runtime(io.provider->newTwoWayPipe()), outbound(io.provider->newTwoWayPipe()),
+        script(kj::mv(runtime.ends[0])), target(kj::mv(outbound.ends[0])), network(kj::mv(outbound.ends[1])),
+        factory(streams, builder, capnp::HttpOverCapnpFactory::LEVEL_2), table(builder.build()),
+        service(configuration(), "fixture", network, timer, *table, [] { return std::vector<std::string>{}; }, process,
+            [this](const EgressInvocation&) { return route(); }),
+        updates(service.run().eagerlyEvaluate(nullptr)), server(timer, *table, service) {}
+
+  static EgressConfig configuration() {
+    EgressConfig config;
+    config.systemTrustStore = false;
+    config.timeoutMs = LIMIT / kj::MILLISECONDS;
+    return config;
+  }
+  EgressRoute route() {
+    EgressRoute route;
+    route.charge = [](const EgressInvocation&) { return EgressDebit::charged; };
+    if (answer) route.policy = [this](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge&) {
+      kj::Own<kj::HttpService> policy = kj::heap<Policy>(answer);
+      if (overRpc) policy = factory.capnpToKj(factory.kjToCapnp(kj::mv(policy)));
+      return EgressPolicyDispatch{kj::mv(policy), "v1"};
+    };
+    return route;
+  }
+  void serve() { serving = server.listenHttp(kj::mv(runtime.ends[1])).eagerlyEvaluate([](kj::Exception&&) {}); }
+  void sendRequest(kj::StringPtr method, kj::StringPtr headersAndBody) {
+    script->write(kj::str(method, " http://1.1.1.1/ HTTP/1.1\r\nHost: 1.1.1.1\r\nx-coworkerd-egress-source: fixture "
+        "{\"workerId\":\"customer/api\",\"versionId\":\"v2\",\"invocationId\":\"ordinary\"}\r\n", headersAndBody).asBytes())
+        .wait(io.waitScope);
+  }
+
+  Policy::Handler answer;
+  bool overRpc;
+  kj::AsyncIoContext io = kj::setupAsyncIo();
+  kj::Timer& timer;
+  kj::TwoWayPipe runtime, outbound;
+  kj::Own<kj::AsyncIoStream> script, target;  // the runtime's end of its connection, the destination's of its own
+  OneDestination network;
+  capnp::ByteStreamFactory streams;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory;
+  kj::Own<kj::HttpHeaderTable> table;
+  EgressService service;
+  kj::Promise<void> updates;
+  kj::HttpServer server;
+  kj::Promise<void> serving = nullptr;
+};
+
+struct Message {
+  std::string head, body;
+  bool closed = false;
+};
+
+// Reads one message as its receiver would: to the end of its body, or until the connection closes.
+kj::Promise<void> receive(kj::AsyncIoStream& from, Message& message) {
+  std::string wire;
+  kj::byte buffer[4096];
+  while (true) {
+    const auto size = co_await from.tryRead(buffer, 1, sizeof(buffer));
+    if (size == 0) { message.closed = true; co_return; }
+    wire.append(reinterpret_cast<const char*>(buffer), size);
+    const auto end = wire.find("\r\n\r\n");
+    if (end == std::string::npos) continue;
+    message.head = wire.substr(0, end + 2);
+    message.body = wire.substr(end + 4);
+    const auto length = message.head.find("Content-Length: ");
+    if (length == std::string::npos ? message.body.ends_with("0\r\n\r\n")
+        : message.body.size() >= std::stoul(message.head.substr(length + 16))) co_return;
+  }
+}
+
+struct BodyCase { const char* name; const char* header; const char* sent; const char* received; bool whole; };
+constexpr BodyCase BODY_CASES[] = {
+  {"whole", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n0\r\n\r\n", "a\r\n0123456789\r\n0\r\n\r\n", true},
+  {"whole-length", "Content-Length: 10", "0123456789", "0123456789", true},
+  {"empty", "Transfer-Encoding: chunked", "0\r\n\r\n", "0\r\n\r\n", true},
+  {"empty-length", "Content-Length: 0", "", "", true},
+  {"cut-inside-chunk", "Transfer-Encoding: chunked", "14\r\n0123456789", "a\r\n0123456789\r\n", false},
+  {"cut-between-chunks", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  {"cut-length", "Content-Length: 20", "0123456789", "0123456789", false},
+  {"cut-connection", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  {"pause", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  {"pause-length", "Content-Length: 20", "0123456789", "0123456789", false},
+  // An outbound Worker's answer only: how its stream and its call end. A failing call releases its stream first,
+  // which alone looks like the end of the body.
+  {"call-fails", "", "0123456789", "a\r\n0123456789\r\n", false},
+  {"call-fails-after-stream", "", "0123456789", "a\r\n0123456789\r\n", false},
+  {"call-fails-length", "Content-Length: 20", "0123456789", "0123456789", false},
+  {"call-ends-after-stream", "", "0123456789", "a\r\n0123456789\r\n0\r\n\r\n", true},
+  {"call-never-ends", "", "0123456789", "a\r\n0123456789\r\n0\r\n\r\n", true},
+};
+
+const BodyCase& bodyCase(const std::string& name) {
+  for (auto& test : BODY_CASES) if (name == test.name) return test;
+  KJ_FAIL_REQUIRE("unknown relayed body", name.c_str());
+}
+
+void check(const BodyCase& test, const Message& message) {
+  KJ_REQUIRE(message.body == test.received, test.name, message.head.c_str(), message.body.c_str());
+  KJ_REQUIRE(message.closed != test.whole, test.name, "a cut body's connection closes, a whole one's stays");
+}
+
+// The target's answer to the script; `upgrade`: an ordinary answer to a WebSocket handshake.
+void responseBody(const BodyCase& test, bool upgrade) {
+  BodyRelay relay;
+  auto& wait = relay.io.waitScope;
+  relay.serve();
+  relay.sendRequest("GET", upgrade ? "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+      "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n" : "\r\n");
+  relay.target->write(kj::str("HTTP/1.1 200 OK\r\n", test.header, "\r\n\r\n", test.sent).asBytes()).wait(wait);
+  if (std::string(test.name).starts_with("cut")) relay.target->shutdownWrite();
+  Message script;
+  receive(*relay.script, script).wait(wait);
+  KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 "), script.head.c_str());
+  check(test, script);
+}
+
+// The script's body on its way to the target. The node sees only the runtime's connection: it ends for writing, is
+// lost (`cut-connection`) or falls silent in the middle of the body. When the script's own body stream fails, the
+// runtime itself sends the end mark, which is a whole body to the node; no case here stands for that.
+void uploadBody(const BodyCase& test) {
+  BodyRelay relay;
+  auto& wait = relay.io.waitScope;
+  relay.serve();
+  relay.sendRequest("POST", kj::str(test.header, "\r\n\r\n", test.sent));
+  Message target;
+  kj::Promise<void> answer = kj::READY_NOW;
+  if (std::string(test.name).starts_with("pause")) {
+    // The wait for an answer has the same limit and began earlier. Only a target that answers first, and keeps
+    // sending, lets the upload reach its own limit while the exchange goes on. It stops only once it sees the cut.
+    answer = [](kj::AsyncIoStream& stream, const Message& upload, kj::Timer& timer) -> kj::Promise<void> {
+      co_await stream.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"_kjb);
+      while (!upload.closed) {
+        co_await timer.afterDelay(BodyRelay::LIMIT / 5);
+        co_await stream.write("1\r\n.\r\n"_kjb);
+      }
+      co_await stream.write("0\r\n\r\n"_kjb);
+    }(*relay.target, target, relay.timer).eagerlyEvaluate(nullptr);
+  }
+  auto received = receive(*relay.target, target).eagerlyEvaluate(nullptr);
+  if (std::string(test.name).starts_with("cut")) {
+    while (target.body != test.received) relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    if (std::string(test.name) == "cut-connection") relay.script = nullptr;
+    else relay.script->shutdownWrite();
+  }
+  received.wait(wait);
+  KJ_REQUIRE(target.head.starts_with("POST / "), target.head.c_str());
+  check(test, target);
+  if (!test.whole && relay.script.get() != nullptr) {
+    // The end of the upload's direction leaves the other one open: the target's answer still reaches the script.
+    if (std::string(test.name).starts_with("cut"))
+      relay.target->write("HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\nno"_kjb).wait(wait);
+    Message script;
+    receive(*relay.script, script).wait(wait);
+    KJ_REQUIRE(script.body.ends_with(script.head.starts_with("HTTP/1.1 400 ") ? "no" : "0\r\n\r\n"),
+        script.head.c_str(), script.body.c_str());
+  } else if (test.whole) {
+    relay.target->write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"_kjb).wait(wait);
+    Message script;
+    receive(*relay.script, script).wait(wait);
+    KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 ") && script.body == "ok", script.head.c_str());
+  }
+}
+
+// An outbound Worker's answer to the script, from a service of this process or over the RPC that carries it in a
+// node. The RPC keeps the stream open until the call returns, so there `call-never-ends` is a pause, not an end.
+void outboundBody(const BodyCase& test, bool overRpc) {
+  const std::string name = test.name, header = test.header;
+  kj::Maybe<uint64_t> length;
+  if (header.starts_with("Content-Length: ")) length = std::stoul(header.substr(16));
+  const std::string bytes = name.starts_with("empty") ? "" : "0123456789";
+  kj::Timer* timer = nullptr;
+  const kj::HttpHeaderTable* table = nullptr;
+  BodyRelay relay([&](const kj::HttpHeaders&, kj::HttpService::Response& response) -> kj::Promise<void> {
+    auto output = response.send(200, "OK", kj::HttpHeaders(*table), length);
+    if (!bytes.empty()) co_await output->write(kj::StringPtr(bytes.c_str()).asBytes());
+    if (test.whole && !name.starts_with("call")) co_return;
+    if (name.starts_with("pause")) co_await kj::Promise<void>(kj::NEVER_DONE);
+    co_await timer->afterDelay(BodyRelay::LIMIT / 10);
+    if (name == "call-fails-after-stream" || test.whole) {
+      output = nullptr;
+      co_await timer->afterDelay(BodyRelay::LIMIT / 10);
+    }
+    if (name == "call-ends-after-stream") co_return;
+    if (name == "call-never-ends") co_await kj::Promise<void>(kj::NEVER_DONE);
+    KJ_FAIL_REQUIRE("the outbound Worker's answer failed");
+  }, overRpc);
+  timer = &relay.timer;
+  table = relay.table.get();
+  auto& wait = relay.io.waitScope;
+  relay.serve();
+  relay.sendRequest("GET", "\r\n");
+  Message script;
+  receive(*relay.script, script).wait(wait);
+  KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 "), script.head.c_str());
+  check(test, script);
+}
+
+// The exchange is dropped in the middle of a body: no error passes through the relay, only its destruction.
+void cancelledBody(const std::string& path) {
+  BodyRelay relay(path == "outbound" ? Policy::Handler([&relay](const kj::HttpHeaders&, kj::HttpService::Response& response)
+      -> kj::Promise<void> {
+    auto output = response.send(200, "OK", kj::HttpHeaders(*relay.table), kj::none);
+    co_await output->write("0123456789"_kjb);
+    co_await kj::Promise<void>(kj::NEVER_DONE);
+  }) : Policy::Handler());
+  class Upload final: public kj::AsyncInputStream {
+  public:
+    kj::Promise<size_t> tryRead(void* buffer, size_t, size_t) override {
+      if (sent) return kj::NEVER_DONE;
+      sent = true;
+      memcpy(buffer, "0123456789", 10);
+      return size_t(10);
+    }
+  private:
+    bool sent = false;
+  } upload;
+  kj::NullStream none;
+  auto& wait = relay.io.waitScope;
+  auto headers = sourceHeaders(*relay.table, false);
+  Capture response;
+  Message target;
+  const bool uploads = path == "upload";
+  auto received = receive(*relay.target, target).eagerlyEvaluate(nullptr);
+  auto exchange = relay.service.request(uploads ? kj::HttpMethod::POST : kj::HttpMethod::GET, "http://1.1.1.1/", headers,
+      uploads ? static_cast<kj::AsyncInputStream&>(upload) : none, response).eagerlyEvaluate(nullptr);
+  if (path == "response")
+    relay.target->write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n"_kjb).wait(wait);
+  while (uploads ? target.body.empty() : response.bytes.empty()) relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  KJ_REQUIRE(!response.ended && !response.aborted && !target.closed);
+  exchange = nullptr;
+  if (uploads) {
+    received.wait(wait);
+    KJ_REQUIRE(target.closed && target.body == "a\r\n0123456789\r\n", target.body.c_str());
+  } else {
+    KJ_REQUIRE(response.aborted && !response.ended && response.bytes == "0123456789");
+  }
+}
+
+void relayedBody(const std::string& path, const std::string& name) {
+  if (name == "cancelled") cancelledBody(path);
+  else if (path == "response" || path == "refused-upgrade") responseBody(bodyCase(name), path == "refused-upgrade");
+  else if (path == "upload") uploadBody(bodyCase(name));
+  else if (path == "outbound" || path == "outbound-rpc") outboundBody(bodyCase(name), path == "outbound-rpc");
+  else KJ_FAIL_REQUIRE("unknown relay path", path.c_str());
 }
 
 void heldSocket() {
@@ -678,6 +959,10 @@ void shortForms() {
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
   const std::string mode = argv[1];
+  if (const auto colon = mode.find(':'); colon != std::string::npos) {
+    relayedBody(mode.substr(0, colon), mode.substr(colon + 1));
+    return 0;
+  }
   if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
   else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
   else if (mode == "source-ownership") sourceOwnership();
