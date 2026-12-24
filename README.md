@@ -50,8 +50,8 @@ starts on a fresh bucket and fresh node directories, and does not read those of 
 does not carry over. The container image now comes only from GitHub Container Registry. See the
 [0.7.2 release notes](docs/releases/0.7.2.md).
 0.7.3 compacts databases in the bucket: the owner merges a database's logs and writes snapshots while it is in use.
-In 0.7.0 to 0.7.2 this never happened. There a database can no longer be opened once it has 65,536 small files, and a busy
-one gets there in about 8 to 45 days. Upgrade every node of a 0.7.2 cluster, in place and one node at a time.
+In 0.7.0 to 0.7.2 this never happened. There a database can no longer be opened once it has 65,536 small files, and a
+database in steady use gets there in about 8 to 23 days. Upgrade every node of a 0.7.2 cluster, in place and one node at a time.
 See the [0.7.3 release notes](docs/releases/0.7.3.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.

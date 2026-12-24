@@ -686,8 +686,9 @@ struct ServerConfig {
     # No effect, all three (#989). The thresholds are fixed: small logs are merged at 64 of them (at 16 in the step
     # about one second after an open), at 32 MiB or after five idle minutes. A snapshot is written once the logs that a
     # cold open would replay after the last one reach the larger of 4 MiB and the database's size, or once they include
-    # more than 128 small logs in a database of at most 256 MiB. Time alone writes no snapshot. Parts are 8 MiB, or more
-    # for an image that would need more than 10,000 of them.
+    # more than 128 small logs in a database of at most 256 MiB; until a database has its first snapshot, merged logs
+    # count as well. Time alone writes no snapshot. Parts are 8 MiB, or more for an image that would need more than
+    # 10,000 of them.
     snapshotBytes @6 :UInt64 = 67108864;
     snapshotIntervalMs @7 :UInt32 = 86400000;
     snapshotPartBytes @8 :UInt64 = 16777216;
