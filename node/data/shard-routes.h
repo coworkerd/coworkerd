@@ -43,14 +43,11 @@ kj::Promise<void> visitShardGroups(Store& store, Live live, Visit visit) {
 struct RouteInputs {
   kj::Duration finishTimeout;
   PartnerPolicy policy = {};
-  // Isolated fixture only. The bucket remains the source of all marks.
-  std::function<kj::Promise<void>(const ObjectListing&)> observeListing = {};
   // Same recorded registrations and recovered departure intent as startup.
   std::shared_ptr<state::NodeDirectory> directory = {};
   std::shared_ptr<VoluntaryDepartureController> departure = {};
+  // optional: a fixed membership view cannot refresh a missing peer.
   std::function<kj::Promise<void>()> refreshMembers = {};
-  // Isolated fixture only. Advance a child-side retirement between pins.
-  std::function<void(const Database&)> beforeFacetDrain = {};
 };
 
 }  // namespace coworkerd::data

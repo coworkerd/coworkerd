@@ -5358,6 +5358,7 @@ public:
     std::unique_ptr<HandoffRead> pendingClientRead, pendingWorkerRead;
   };
   struct Hooks {
+    // optional: a pass-through relay has no execution or lifecycle reports.
     std::function<void(coworkerd::WebSocketFrameObservation)> message; // each message toward the Worker
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
     std::function<void(bool)> ended;         // true when the client transport was lost without a close frame
@@ -15991,7 +15992,7 @@ int run(Launch launch) {
     auto finishTimeout = server.placementConfig().durableLog.confirmTimeoutMs * kj::MILLISECONDS;
     durableChannel = coworkerd::data::bindWriterChannels(shards, logPort, alarmSchedule,
         binding->checked(), deployment->catalog(), {*io.lowLevelProvider, *scratch},
-        {finishTimeout, {}, {}, admission->directory, departure,
+        {finishTimeout, {}, admission->directory, departure,
             [&membership] { return membership->refreshMembers(); }});
   }
   if (!runtime.durableProcesses() && membership->view().backend == "objectStore")

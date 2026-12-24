@@ -7,6 +7,7 @@
 #include "ox-file-peer.h"
 
 #include <kj/filesystem.h>
+#include <ctime>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -14,6 +15,12 @@
 namespace coworkerd::data::probe {
 
 inline const Member partner{"second", 2};
+
+inline uint64_t fixtureMonotonicNs() {
+  struct timespec now{};
+  KJ_SYSCALL(clock_gettime(CLOCK_MONOTONIC, &now));
+  return uint64_t(now.tv_sec) * 1000000000 + uint64_t(now.tv_nsec);
+}
 
 class Receipt: public FilePeer {
 public:
@@ -52,6 +59,7 @@ public:
     KJ_REQUIRE(row.has_value() && row->uploadedThrough == commit.number - 1 &&
         row->uploadedChecksum == commit.preChecksum && row->lastRetained == commit.number);
     save("partner.frames", reopened.read(position).payload.frames);
+    save("partner.flush-ns", std::to_string(fixtureMonotonicNs()));
     number = commit.number;
     after = commit.postChecksum;
     return kj::READY_NOW;

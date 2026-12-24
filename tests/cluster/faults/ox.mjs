@@ -273,9 +273,11 @@ async function remoteTakeover(binary, cwd, settings, signal) {
 
 // Each input is a real one-page SQLite commit with a distinct view.
 export async function oxTakeover(binary, keys, {
-  port, bucket, accessKey, secretKey, list, signal, remote = false, autonomous = false,
+  port, bucket, accessKey, secretKey, list, signal, remote = false, autonomous = false, onFinishPage, onWaiting,
 }) {
   assert(!(remote && autonomous), 'choose one holder scenario');
+  const observe = onFinishPage || onWaiting;
+  assert.ok(!observe || (!remote && !autonomous), 'finish observation requires the local fixture');
   signal?.throwIfAborted();
   checkBucketInputs(port, bucket, accessKey, secretKey, list);
   const { DatabaseSync } = await import('node:sqlite');
@@ -323,13 +325,18 @@ export async function oxTakeover(binary, keys, {
       }
     } else {
       const child = spawn(resolve(binary), [autonomous ? 'data-port-recover' : 'data-port-finish'], {
-        cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', 'ignore', 'inherit'],
+        cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', observe ? 'pipe' : 'ignore', 'inherit'],
       });
-      const [[code]] = await Promise.all([
+      const [[code], , output] = await Promise.all([
         once(child, 'close'),
         pipeline([settings], child.stdin),
+        observe ? text(child.stdout) : '',
       ]);
       assert.equal(code, 0, 'partner takeover failed');
+      for (const line of output.split('\n')) {
+        if (onFinishPage && line.startsWith('ox-finish-page ')) onFinishPage(JSON.parse(line.slice('ox-finish-page '.length)));
+        if (onWaiting && line.startsWith('ox-finish-wait ')) onWaiting(JSON.parse(line.slice('ox-finish-wait '.length)));
+      }
     }
     for (const [id, value] of cases) {
       const db = new DatabaseSync(resolve(cwd, id + '.sqlite'), { readOnly: true });
@@ -405,7 +412,8 @@ export async function oxFirstTerm(binary, keys, {
   checkBucketInputs(port, bucket, accessKey, secretKey, list);
   const term = { namespaceId: 'a'.repeat(64), shard: 3, term: '1' };
   const position = oxShardPosition(term);
-  const operations = ['term-create-before', 'term-create-after'];
+  assert.ok(!race?.beforeDispatch || !race.adopted, 'choose one deletion barrier');
+  const operations = race?.beforeDispatch ? ['term-create-before'] : ['term-create-before', 'term-create-after'];
   if (race?.adopted) operations.push('namespace-pinned');
   operations.push('namespace-relinquished');
   const channel = race && oxReceiver(race.barriers, race.node);
@@ -672,7 +680,7 @@ export async function oxFirstTerm(binary, keys, {
   const files = ['cut', 'snapshot', 'small-log', 'merged-log'];
   const authority = records.filter(({ parsed }) =>
     !(race && parsed?.namespaceId === term.namespaceId && files.includes(parsed.kind)));
-  const expected = [{ kind: 'term', ...term }];
+  const expected = race?.beforeDispatch ? [] : [{ kind: 'term', ...term }];
   if (!race || race.adopted) {
     expected.push({ kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1',
       presence: logWriter ? winner : 'b'.repeat(32) });

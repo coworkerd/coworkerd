@@ -1,4 +1,4 @@
-// Runs only in the backend of an isolated three-node case.
+// Runs only in the backend of an isolated cluster case.
 import assert from 'node:assert/strict';
 import { ownershipRelay } from './ownership-relay.mjs';
 import { readFile } from 'node:fs/promises';
@@ -49,7 +49,7 @@ else if (process.argv[2] === 'seed') {
   assert.equal(reply.status, 204, 'failed to arm ownership fault');
 } else {
   const relay = ownershipRelay({ host: 'storage', port: 8333 });
-  for (const index of [1, 2, 3]) {
+  for (const index of [1, 2, 3, 4]) {
     createServer(relay.listener('node-' + index)).listen(8334 + index);
   }
   createServer(relay.control).listen(8765, '127.0.0.1');

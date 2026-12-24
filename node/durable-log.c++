@@ -408,7 +408,6 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
   (void)data::testUploadTipOnly();
   (void)data::testRecordCleanup();
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
-  if (const auto* v = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); v != nullptr) cutChannelForTest = v;
   if (enabled(settings, storeConfig)) {
     store.emplace(storeConfig, network, timer);
     workerStoreConfig = storeConfig;
@@ -737,23 +736,6 @@ uint32_t DurableLog::peerCount() const {
   return std::min(settings.config.peers, live);
 }
 
-kj::Promise<void> DurableLog::watchWriterCutForTest() {
-  while (!stopped) {
-    std::error_code error;
-    const auto size = std::filesystem::file_size(cutChannelForTest, error);
-    if (!error && size > 0 && size <= 128) {
-      std::string processId;
-      KJ_IF_SOME(readError, kj::runCatchingExceptions([&] { processId = readFile(cutChannelForTest); })) {
-        log("channel-test-trigger-read-failed", "\"reason\":" + quote(readError.getDescription().cStr()));
-      }
-      auto pid = hooks.cutWriterForTest(processId);
-      if (pid) log("channel-cut-for-test", "\"processId\":" + quote(processId) + ",\"pid\":" +
-          std::to_string(*pid));
-    }
-    co_await timer.afterDelay(100 * kj::MILLISECONDS);
-  }
-}
-
 void DurableLog::leaseSettled() {
   if (stopped || !lease || !nodeEpoch || !registeredAt(nodeEpoch) || leaseLostEpoch == nodeEpoch) return;
   if (lease->judge(nodeEpoch).verdict != LeaseTracker::Verdict::EXPIRED) return;
@@ -869,7 +851,6 @@ kj::Promise<void> DurableLog::diskUsageLoop() {
 
 kj::Promise<void> DurableLog::run() {
   if (!enabled()) co_await kj::Promise<void>(kj::NEVER_DONE);
-  if (!cutChannelForTest.empty() && hooks.cutWriterForTest) tasks.add(watchWriterCutForTest());
   tasks.add(diskUsageLoop());
   tasks.add(usageLoop());
   co_await kj::Promise<void>(kj::NEVER_DONE);

@@ -47,7 +47,7 @@ private:
   public:
     Receiver(Inbound& route, DataConnection source)
         : FinishReceiver(std::move(source)), route(route),
-          appends(AppendReceiver::bind(route.side.partner().journal(), {
+          appends(AppendReceiver::bindNode(route.side.partner().journal(), {
             binding.expected, binding.remote,
             [this](rpc::Sender::Reader owner) { return accepts(owner); },
             [this](const PartnerPosition&) { return current(); },

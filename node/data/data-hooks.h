@@ -3,6 +3,8 @@
 #include "control-peers.h"
 #include "retirement-view.h"
 
+#include <kj/debug.h>
+
 #include <map>
 #include <set>
 #include <vector>
@@ -61,8 +63,13 @@ struct DataHooks {
   catalog::NamespaceDispatch& dispatch;
   catalog::TenantAccess& tenants;
   NodeRecovery recovery;
+  // optional: a standalone log without registered routes cannot call peers.
   PeerLookup lookup = {};
   std::shared_ptr<const RouteInputs> routes = {};
+
+  void requireComplete() const {
+    KJ_REQUIRE(bool(checkMarker) && lookup && routes, "incomplete writer channel hooks");
+  }
 };
 
 struct NodeControl {

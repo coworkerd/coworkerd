@@ -46,7 +46,8 @@ public:
   static constexpr const char* OVERLOAD_REASON = "Service overloaded; retry later.";
   static constexpr const char* FRAME_CAPACITY_REASON = WEBSOCKET_FRAME_CAPACITY_REASON;
   struct Hooks {
-    // Policy publication does not gate the frame into workerd.
+    // optional: untracked relays have no policy or limit reports. The
+    // limit comes from the local process or a remote lookup.
     std::function<void(WebSocketFrameObservation)> message;
     std::function<std::string()> limitCode;
     std::function<kj::Promise<std::string>()> lookupLimit;
@@ -55,7 +56,7 @@ public:
     bool budgetWorkerReceive = false;
     bool preserveHandoffReads = false;
     bool clientReceiveBudgeted = false;
-    // A non-null gate owns only this frame. Recheck in the send turn.
+    // optional: durable frames recheck ownership in the send turn.
     std::function<kj::Maybe<kj::Promise<bool>>()> beforeFrame;
   };
   struct State {

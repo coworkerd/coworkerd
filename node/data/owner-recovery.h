@@ -143,6 +143,10 @@ struct SettlementHooks {
   // Persist the accepted range in the log's recovery index. Only
   // contiguous coverage advances RecoveryJournal::published.
   std::function<kj::Promise<void>(FileKey)> recordCoverage;
+
+  void requireComplete() const {
+    KJ_REQUIRE(bool(stop) && load && save && exists && recordCoverage, "incomplete owner settlement");
+  }
 };
 
 // Bind the owner log's DeletionRecovery, DeletedStream, DeletionProof and
@@ -153,7 +157,9 @@ public:
   OwnerSettlement(Database db, Term term, state::NamespaceReader& namespaces,
       RecordBorrows& borrows, SettlementHooks hooks)
       : db(std::move(db)), term(term), namespaces(namespaces), borrows(borrows),
-        hooks(std::move(hooks)) {}
+        hooks(std::move(hooks)) {
+    this->hooks.requireComplete();
+  }
 
   // Report independent store answers even during a deletion check. The
   // budget alone decides when the last in-use bytes can be released.

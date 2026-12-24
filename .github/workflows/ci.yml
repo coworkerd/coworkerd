@@ -123,6 +123,8 @@ jobs:
       - &install-cli
         name: Install CLI dependencies
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
+      - name: Check cluster case and module reachability
+        run: node scripts/check-cluster-coverage.mjs
       - name: Test syscall trace parsing and cluster diagnostics
         run: |
           python3 scripts/test-syscall-trace.py

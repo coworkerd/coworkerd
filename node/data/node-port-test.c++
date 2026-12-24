@@ -20,6 +20,7 @@
 #include "shard-routes.h"
 #include "ox-write-probe.h"
 #include "test-writer-timeouts.h"
+#include "test-node-port.h"
 #include "test-owner-recovery.h"
 #include "bucket-members.h"
 #include "../alarm-schedule.h"
@@ -474,9 +475,17 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
     auto failed = kj::runCatchingExceptions([&] { opened = open().wait(wait).status == Takeover::OPEN; });
     if (registry->isNamespaceDeleted(scope.namespaceId)) {
       KJ_REQUIRE(!opened && !observed && !terms.ended(scope, 1).wait(wait));
-      // The create landed, but a deleted namespace has no serving tip.
-      KJ_REQUIRE(terms.record(scope, 1).wait(wait) == next);
-      KJ_REQUIRE(kj::runCatchingExceptions([&] { terms.latest(scope).wait(wait); }) != kj::none);
+      if (receipts->sequence == 1) {
+        // Deletion while the pre-dispatch barrier was held must prevent the PUT.
+        auto record = objects.get(key(TermKey{scope, 1, TermKey::TERM})).wait(wait);
+        KJ_REQUIRE(record.status == 404 && objectErrorCode(record.bytes) == "NoSuchKey");
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { terms.latest(scope).wait(wait); }) != kj::none);
+      } else {
+        // After a completed conditional PUT the original term must remain,
+        // but a deleted namespace has no serving tip.
+        KJ_REQUIRE(receipts->sequence == 2 && terms.record(scope, 1).wait(wait) == next);
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { terms.latest(scope).wait(wait); }) != kj::none);
+      }
       return;
     }
     KJ_IF_SOME(error, failed) { kj::throwRecoverableException(kj::mv(error)); }
@@ -2487,6 +2496,7 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
+void setPublicationFault(DurableLogPort&, test::PublicationFault);
 bool discoveryRequested(AlarmSchedule&);
 kj::Promise<void> discoverOnce(AlarmSchedule&);
 void coldChain(DurableLogPort&, const Shard&);
@@ -3155,7 +3165,8 @@ void nodePortTest(std::string_view mode) {
   if (mode == "data-port") activeRootTest();
   const bool remote = mode == "data-port-remote";
   const bool autonomous = mode == "data-port-recover";
-  const bool boundary = mode == "object-boundary";
+  const bool startup = mode == "startup-hooks" || mode == "startup-hooks-record";
+  const bool boundary = mode == "object-boundary" || startup;
   bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
   bool lifetime = mode == "data-port-lifetime";
@@ -3208,6 +3219,47 @@ void nodePortTest(std::string_view mode) {
     config.endpoint = "unused";
   }
   ObjectStore objects(config, network, timer);
+  if (mode == "data-port-retirement") {
+    // The parent has joined every process of the isolated remote takeover,
+    // and will not launch the old prior owner again. Read its actual bucket.
+    std::string cluster, id, reason, requester, timestamp;
+    std::getline(std::cin, cluster);
+    std::getline(std::cin, id);
+    std::getline(std::cin, reason);
+    std::getline(std::cin, requester);
+    std::getline(std::cin, timestamp);
+    auto marker = objects.get("cluster/bucket").wait(wait);
+    KJ_REQUIRE(marker.status == 200 && state::decodeBucket(marker.bytes) == (state::Bucket{xs::FORMAT, cluster}));
+    KJ_REQUIRE(id == "prior", "only the isolated prior owner may be retired");
+    struct ExcludedPrior final: NodeExclusion {
+      ObjectStore& store;
+      uint64_t excluded;
+      bool durable = false;
+      explicit ExcludedPrior(ObjectStore& store, uint64_t excluded): store(store), excluded(excluded) {}
+      std::optional<uint64_t> excludedSinceMs(const std::string& id) const override {
+        KJ_REQUIRE(id == "prior" && excluded);
+        return excluded;
+      }
+      kj::Promise<MembershipView> currentMembership(std::string id) override {
+        KJ_REQUIRE(id == "prior");
+        auto listing = co_await store.list(memberPrefix(id));
+        KJ_REQUIRE(listing.dateUnixMs && listing.objects.empty(), "prior owner still has a bucket membership");
+        co_return MembershipView{listing.dateUnixMs, {}, false};
+      }
+      void noteRetirementDurable(const std::string& id) override {
+        KJ_REQUIRE(id == "prior" && !durable);
+        durable = true;
+      }
+    } exclusion(objects, marker.dateUnixMs);
+    auto store = makeRetirementStore(objects, xs::FORMAT);
+    Retirement decision{id, reason, requester, std::stoull(timestamp)};
+    std::cout << retirementPrompt({id, false}) << std::endl;
+    refused(retireUnreachableNode(*store, exclusion, decision, {true, false}), wait);
+    KJ_REQUIRE(!readRetirement(objects, id, xs::FORMAT).wait(wait) && !exclusion.durable);
+    KJ_REQUIRE(retireUnreachableNode(*store, exclusion, decision, {true, true}).wait(wait) == decision);
+    KJ_REQUIRE(exclusion.durable && !mayRegister(*store, id).wait(wait));
+    return;
+  }
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
   if (!bucket && !boundary) {
     sessionDemand(wait, expected);
@@ -3295,20 +3347,65 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
+  struct Live {
+    DataHooks& hooks;
+    kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
+    catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
+    catalog::TenantAccess& tenants() { return hooks.tenants; }
+    std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {
+      return hooks.lookup ? hooks.lookup(member) : std::nullopt;
+    }
+  } live{hooks};
+  if (startup) {
+    fail = false;
+    struct Fault { const char* member; test::PublicationFault omit; bool recordOnly = false; };
+    // The last port starts on the same empty directory with the intact
+    // live assembly. No shard, database, child or snapshot is requested.
+    for (auto [name, omit, recordOnly]: std::initializer_list<Fault>{
+        {"prepareSnapshot", [](PublicationHooks& h) { h.prepareSnapshot = {}; }},
+        {"verifyHistory", [](PublicationHooks& h) { h.verifyHistory = {}; }},
+        {"warnSmallLogs", [](PublicationHooks& h) { h.warnSmallLogs = {}; }},
+        {"snapshotSlotDenied", [](PublicationHooks& h) { h.snapshotSlotDenied = {}; }},
+        {"compactionAllowed", [](PublicationHooks& h) { h.compactionAllowed = {}; }},
+        {"abandoned", [](PublicationHooks& h) { h.abandoned = {}; }, true},
+        {"cleanup.prune", [](PublicationHooks& h) { h.cleanup.prune = {}; }, true},
+        {"cleanup.expire", [](PublicationHooks& h) { h.cleanup.expire = {}; }, true},
+        {"latest", [](PublicationHooks& h) { h.latest = {}; }},
+        {"hint", [](PublicationHooks& h) { h.hint = {}; }},
+        {"reconcile", [](PublicationHooks& h) { h.reconcile = {}; }},
+        {nullptr, nullptr}}) {
+      if (recordOnly && mode != "startup-hooks-record") continue;
+      DurableShards routes({"owner"}, config, network, timer, membership, [] { return false; });
+      AlarmSchedule schedule({"owner", {}}, config, network, timer, membership, {});
+      PeerAuth auth({}, "owner", timer);
+      DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease, {&auth});
+      auto channel = bindWriterChannels(routes, port, schedule, expected, live, recovery, {2 * kj::SECONDS});
+      if (omit) {
+        setPublicationFault(port, omit);
+        auto error = kj::runCatchingExceptions([&] { port.start(1).wait(wait); });
+        KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains(kj::str("missing PublicationHooks.", name)),
+            "wrong startup failure", name);
+        KJ_REQUIRE(!std::filesystem::exists(std::filesystem::path(root) / "partner-records"));
+      } else {
+        port.start(1).wait(wait);
+        KJ_REQUIRE(std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
+        KJ_REQUIRE(port.stop(0).wait(wait));
+      }
+    }
+    return;
+  }
   RouteProbe routeProbe;
-  std::function<void(const Database&)> beforeFacetDrain;
+  auto& beforeFacetDrain = test::beforeFacetDrain;
+  KJ_DEFER(test::observeListing = {}; beforeFacetDrain = {};);
   std::unique_ptr<VoluntaryDepartureStore> maintenanceDisk;
   if (mode == "data-port-log" || dropped || lifetime) {
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
     routeProbe.afterDispatch = &namespaces.probe;
-    auto inputs = std::make_shared<RouteInputs>(RouteInputs{
-        2 * kj::SECONDS, {}, [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
+    auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
+    test::observeListing = [&](const ObjectListing& listing) { return routeProbe.observe(listing); };
     if (dropped || scenario == "drain") {
-      inputs->beforeFacetDrain = [&](const Database& db) {
-        if (beforeFacetDrain) beforeFacetDrain(db);
-      };
       struct Directory final: state::NodeDirectory {
         state::NodeRegistration entry{"owner", "one", 1};
         std::optional<std::string> boundNodeId() const override { return entry.nodeId; }
@@ -3444,15 +3541,6 @@ void nodePortTest(std::string_view mode) {
     std::cout << expected.clusterId << std::endl;
   }
   PeerAuth auth(remote ? PeerAuthConfig{"peer.json", 30000} : PeerAuthConfig{}, "owner", timer);
-  struct Live {
-    DataHooks& hooks;
-    kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
-    catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
-    catalog::TenantAccess& tenants() { return hooks.tenants; }
-    std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {
-      return hooks.lookup ? hooks.lookup(member) : std::nullopt;
-    }
-  } live{hooks};
   DurableLog::Settings settings{"owner", "one", root, {}};
   const bool reload = lifetime && scenario.starts_with("reload-");
   const bool slowFacet = lifetime && (scenario.starts_with("slow-facet") || scenario == "facet-eof");
@@ -4479,8 +4567,8 @@ void nodePortTest(std::string_view mode) {
           membership.grantedTtlSeconds = 60;
           membership.livenessGraceMs = 1000;
           routeProbe.afterDispatch = &namespaces.probe;
-          auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS, {},
-              [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
+          auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
+          test::observeListing = [&](const ObjectListing& listing) { return routeProbe.observe(listing); };
           route = routeRestartTest(wait, objects, expected, root, scope, *io.lowLevelProvider,
               replacement, *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; }, catalog.refusePin);
           nextHooks.routes = std::move(inputs);

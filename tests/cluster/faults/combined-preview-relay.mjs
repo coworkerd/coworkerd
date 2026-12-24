@@ -67,9 +67,10 @@ export function previewRelay(host, port) {
   const state = () => {
     const trace = snapshot();
     if (trace.overflow || invalid) throw Error('incomplete database trace');
-    return trace.events.filter(e => e.method === 'PUT' && (
-      (e.client === 'node' && (e.key.startsWith('do/') || e.key.startsWith('alarm-wake/'))) ||
-      (e.client === 'api' && e.key.startsWith('namespaces/'))))
+    return trace.events.filter(e =>
+      (e.client === 'node' && e.key.startsWith('do/')) ||
+      (e.method === 'PUT' && ((e.client === 'node' && e.key.startsWith('alarm-wake/')) ||
+        (e.client === 'api' && e.key.startsWith('namespaces/')))))
       .map(e => ({ ...e, file: files.get(e.start) }));
   };
   return { node, init: relay('init', host, port), api: relay('api', host, port),
