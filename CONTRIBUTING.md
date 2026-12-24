@@ -98,8 +98,8 @@ release). Publish within the 90 days; after that, the release workflow has to ru
 The `CI` workflow runs on pushes to `main` and, for a pull request, when a run is asked for with the `run-ci` label
 ([Asking for the hosted run](#asking-for-the-hosted-run)), on GitHub-hosted Ubuntu 24.04 x86_64
 and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
-the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md). The shards start when
-a build job of their own has uploaded the daemons; they do not wait for the unit tests.
+the Linux build, unit tests, ThreadSanitizer and every [cluster integration shard](tests/cluster/README.md).
+The shards start as soon as their own build job uploads the daemons.
 A pull request that changes only documents (`docs/` and `*.md`, except for `docs/guide/compat.md`,
 `docs/bucket-format.md`, `docs/cluster-state.md` and `docs/durable-data-format.md`, which the cluster checks) runs a document check instead of the builds and the cluster, and the
 required check passes on that.
@@ -107,7 +107,7 @@ A pull request that changes only modules of 0.7 that nothing calls yet (files be
 `apiserver/state/` and `node/catalog/`, with or without documents) runs the builds and the unit tests and skips the
 cluster; the required check passes on the Linux build and unit tests. A cut-over pull request of 0.7 ends this for the
 directories it wires in.
-A pull request whose base is not `main` is a part of a larger one: it runs the Linux build and the unit tests only
+A pull request whose base is not `main` is a part of a larger one. It runs the Linux build, unit tests and ThreadSanitizer
 (the document check, when it changes only documents) and reports them as
 **`Build and unit tests of a part (linux-x86_64)`**. That name does not satisfy the required check: when the base of
 such a pull request is changed to `main`, ask for a new run. The cluster and the macOS build run for the pull request
@@ -116,7 +116,9 @@ of the base branch before it reaches `main`; a base branch with no pull request 
 Both runners build the daemons with `scripts/build.sh` and run the `check` target. The Ubuntu runner also builds the
 Linux launcher. Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
 from public GitHub and CLI dependencies from the public npm registry (`cli/package-lock.json`). CTest fails on an
-empty suite or any failed test. CI verifies that the JUnit report contains executed tests with no failures or skips.
+empty suite or any failed test. Each unit job starts with an empty ccache directory and runs up to two tests at
+a time (`CTEST_PARALLEL_LEVEL=2`). CI compares the JUnit names and counts with the full CTest listing taken before the
+run. Missing, extra, failed and skipped tests fail the job.
 
 To run the same checks locally on Ubuntu 24.04 x86-64 or arm64, install a current Node.js 22 release and run the
 commands below from the repository root. Clang 19 uses the GCC 14 standard library headers for C++23 `<print>`
@@ -133,7 +135,7 @@ bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="$kernel/workerd" -DCOWORKERD_TES
 cmake --build build --target check
 ```
 
-The Linux CI job also runs ingress routing, forwarding-loop, peer journal, and durable log thread CTests under Clang 19
+A separate Linux job runs ingress routing, forwarding-loop, peer journal, and durable log thread CTests under Clang 19
 ThreadSanitizer. To run this focused check on Ubuntu 24.04, install `llvm-19` and `libclang-rt-19-dev`
 in addition to the build dependencies above and run `CXX=clang++-19 bash scripts/check-routing-tsan.sh`.
 The script checks the sanitizer runtime, builds the node contract, forwarding-loop, and durability
