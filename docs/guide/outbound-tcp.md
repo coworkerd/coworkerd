@@ -136,12 +136,41 @@ all the data.
 Use `await client.end()` for `pg` or `mysql2` and `await client.quit()` for
 `ioredis`. The example closes the client in `finally` even if the query fails.
 
-**Await each write and close in order.** On a raw socket, use
-`await writer.write(data)`, then `await writer.close()` to finish sending.
-Read any final reply, then call `await socket.close()`. Closing the socket
-while the write or the writer's close is pending can cut the write short even
-if `socket.close()` resolves. Neither close confirms that the server
-processed the request.
+Enter the test role's password at the hidden prompt. The deployment names the
+secret without including its value in the project.
+
+```sh
+cowctl init --tenant pg-demo --token-file "$HOME/.cowctl/pg-demo"
+cowctl secret put PG_PASSWORD
+cowctl deploy --secret PG_PASSWORD
+for port in 18080 18081 18082; do
+  curl --fail --show-error --silent "http://127.0.0.1:$port/pg-demo/pg-check"
+  echo
+done
+```
+
+Expect `{"value":42,"encrypted":true}` from each ingress. If only some requests
+succeed, compare the port lists and DNS answers on the nodes.
+
+## Closing a raw socket
+
+**Await each write and close in order.** In 0.7.4, closing a raw socket
+while a write or the writer's close is pending can leave the server with
+[only part of the data or even zero bytes](https://github.com/coworkerd/coworkerd/issues/1110#issuecomment-8041592743).
+The server can still see a normal end of stream and `socket.close()` can
+still resolve successfully. Neither confirms that the server processed
+the request.
+
+For a protocol that finishes sending before it reads the final reply,
+use this order on an open socket. Await every write if there are several.
+
+```js
+const writer = socket.writable.getWriter();
+await writer.write(data);
+await writer.close();
+// Read the final reply here if the protocol provides one.
+await socket.close();
+```
 
 After `await new Response(socket.readable).text()` or
 `await new Response(socket.readable).arrayBuffer()`, call `await socket.close()`.
@@ -164,22 +193,6 @@ available bytes and the reset together may report a normal end of stream
 even when the message is incomplete. If you design your own protocol,
 have the receiver check the expected length or an explicit end marker
 before accepting a message.
-
-Enter the test role's password at the hidden prompt. The deployment names the
-secret without including its value in the project.
-
-```sh
-cowctl init --tenant pg-demo --token-file "$HOME/.cowctl/pg-demo"
-cowctl secret put PG_PASSWORD
-cowctl deploy --secret PG_PASSWORD
-for port in 18080 18081 18082; do
-  curl --fail --show-error --silent "http://127.0.0.1:$port/pg-demo/pg-check"
-  echo
-done
-```
-
-Expect `{"value":42,"encrypted":true}` from each ingress. If only some requests
-succeed, compare the port lists and DNS answers on the nodes.
 
 ## Connection limits
 

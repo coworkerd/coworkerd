@@ -74,6 +74,12 @@ in the node state. Look for an entry like this in the node log.
 The example shows the relevant fields. The node logs `"resolved":true` when
 the name resolves again.
 
+**Closing a raw socket in 0.7.4.** Use `await writer.write(data)` for each
+write, then `await writer.close()`, then `await socket.close()`. If you
+close the socket too early, the target may receive only part of the data
+or zero bytes. The target can still see a normal end of stream, and
+`socket.close()` can still resolve. See the [example](guide/outbound-tcp.md#closing-a-raw-socket).
+
 **Closing without a reply.** Once the sender closes the socket, the node has at
 most `egress.timeoutMs` (30 s by default) to deliver any remaining bytes. Further
 progress does not extend the deadline. A slow receiver may get only a prefix
