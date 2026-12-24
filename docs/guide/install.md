@@ -1,8 +1,8 @@
 # Installing and running Coworkerd
 
-> For release 0.7.2. A 0.7.2 cluster starts on a fresh bucket with fresh node directories: it cannot read or convert a
-> 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1 (section 9).
-> Keep the buckets and node directories of different versions separate. Data kept in 0.7.0 or 0.7.1 does not carry over.
+> For release 0.7.3. A cluster on 0.7.2 is upgraded in place, one node at a time (section 9). 0.7.3 cannot read or
+> convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from those versions it starts on a fresh
+> bucket with fresh node directories, and data kept in them does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
 > and [deployment checks](#checking-a-tenant-deployment-in-07).
@@ -18,19 +18,19 @@ nodes keep recovered SQLite files and an append log. The bucket address, marker 
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.7.2](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.2).
+Download the files for your architecture from [release v0.7.3](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.3).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.7.2-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.2-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.2-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
+| `coworkerd-0.7.3-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.3-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.3-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.2` in GitHub Container Registry, one index
+The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.3` in GitHub Container Registry, one index
 for `linux/amd64` and `linux/arm64`, and the Compose file pulls it on the first start. Use the version's tag:
 `ghcr.io/coworkerd/coworkerd:latest` moves to each new release. The release page and `image.index` in the release
-record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.2@sha256:<digest>` in `.env`
+record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.3@sha256:<digest>` in `.env`
 (section 2); Docker then pulls the image by its digest.
 
 The package:
@@ -78,10 +78,10 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify and unpack the package (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the lines of files you did not download; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.2-linux-amd64.tar.gz
-cd coworkerd-0.7.2-linux-amd64/docker
+tar -xzf coworkerd-0.7.3-linux-amd64.tar.gz
+cd coworkerd-0.7.3-linux-amd64/docker
 
-# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.2; --wait waits until the ingress is ready (usually 10-30 seconds)
+# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.3; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
@@ -92,7 +92,7 @@ the image into that registry. `--all` copies the index with both architectures, 
 digest or fails:
 
 ```bash
-skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.2 docker://registry.example.com/coworkerd:0.7.2
+skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.3 docker://registry.example.com/coworkerd:0.7.3
 ```
 
 Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
@@ -145,7 +145,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.2 version` |
+| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.3 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -156,7 +156,7 @@ To change the image, ports, tokens or the project directory, copy `.env.example`
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `COWORKERD_IMAGE_REPOSITORY` | `ghcr.io/coworkerd/coworkerd` | The image repository the services start: a registry of your own that holds a copy (section 2, "A host that cannot reach `ghcr.io`") |
-| `COWORKERD_VERSION` | `0.7.2` | The tag the services start, the version; `0.7.2@sha256:<digest>` starts exactly the image of that digest (section 1) |
+| `COWORKERD_VERSION` | `0.7.3` | The tag the services start, the version; `0.7.3@sha256:<digest>` starts exactly the image of that digest (section 1) |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -178,7 +178,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.2}
+    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.3}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -714,7 +714,7 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-No command registers features in 0.7.2. For a future upgrade, first install readers
+No command registers features in 0.7.3. For a future upgrade, first install readers
 on every member, then register the feature. Each writer must observe the registration
 in a complete check, wait **longer than one full check interval** on its monotonic
 clock and recheck the marker and registration before its first incompatible write.
@@ -1145,12 +1145,75 @@ after a write can leave the outcome unknown. Use [an operation ID for safe retri
 Split a bulk import into smaller transactions when one transaction changes too many pages.
 CPU, memory, object and tenant limits also apply. The default owner upload interval is
 30 seconds. A partner missing coverage notices can upload after three intervals.
-Folding the WAL into the SQLite database file does not shorten bucket history.
-Live owners gained multi-log merges after 0.7.2 ([#964](https://github.com/coworkerd/coworkerd/pull/964)).
-They do not yet write snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)).
-Allow time to replay the full history on a cold open. A restart can require downloading
-that history again even if local files remain ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+Folding the WAL into the SQLite database file does not shorten bucket history. Merges and
+snapshots do ([below](#when-the-node-uploads-merges-and-snapshots-a-database)). A cold open
+reads the newest snapshot and the files after it, or the whole history if there is no snapshot.
+A restart can require downloading a database again even if local files remain
+([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 Preserve the logs across restarts. See [storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
+
+### When the node uploads, merges and snapshots a database
+
+The node that owns a database writes its history to the bucket. These thresholds are fixed in
+0.7.3. No setting changes them.
+
+| File | Written when |
+| --- | --- |
+| Small log | Every 30 seconds while the database is written, or once for each use if the object goes idle in between. A database that was not written gets none. Several files when the changes do not fit one 68 MiB request |
+| Merged log | A cold open would read 64 small logs, or 32 MiB of them, or small logs are left after five minutes without a write. In the step right after an open, 16 small logs are enough. The merge after five minutes without a write takes small logs only. Merged logs are merged with each other when a cold open would read 64 of them (16 in the step right after an open) or 32 MiB of them. A database of 4 MiB or more that has no snapshot yet does not merge its merged logs with each other |
+| Snapshot | The files a cold open would read after the last snapshot reach the size of the database, and at least 4 MiB. Or they include more than 128 small logs, and the database has at most 256 MiB. While a database has no snapshot yet, logs of either kind count toward the 128 |
+
+- **Compaction starts when the owner opens a database.** About one second later the owner takes one step, if one is due.
+  Regular passes follow every 30 seconds while the node keeps the database, also after the object has gone idle. Writes
+  that arrive meanwhile do not delay a step that is due. A database that nobody has used since its owner started stays as
+  it is until its next request or alarm.
+- **If a snapshot and a merge are both due, a regular pass takes the snapshot first.** In the step right after an open, the
+  snapshot goes first in a database up to 32 MiB, and in one up to 256 MiB with more than 128 small logs (logs of either
+  kind while it has no snapshot yet). Otherwise a due merge goes first. If the copy for a snapshot fails, the next open
+  does a due merge first, once.
+- **A snapshot is copied from the running object.** An idle object closes its database after about ten seconds. If it is
+  closed when a regular pass comes, the pass merges files that are due and leaves the snapshot for later. The step after
+  an open gives objects that are active only in short bursts their merges and snapshots. If no place is free or the
+  database cannot be read then, the owner tries again about once a second until the next regular pass.
+- **A very large database that is used only in short bursts can go without a snapshot.** The copy must finish before the
+  object closes its database. In our tests a copy took 1.5 s for 36 MiB, 2.7 s for 100 MiB and 6.3 s for 207 MiB. The
+  upload goes on after the close, except for a snapshot that does not fit into the temporary space
+  ([#997](https://github.com/coworkerd/coworkerd/issues/997)).
+- **Work per pass.** A merge takes at most 512 files, 64 MiB of files and 32 MiB of database pages. A long history above
+  256 MiB needs several passes, 30 seconds apart. The merge in the step after an open reads for about five seconds and
+  publishes what it has. Above 256 MiB it takes only neighbouring files of at most 4 MiB each. A snapshot is one
+  compressed copy of the whole database, uploaded in parts of 8 MiB or more. Writes continue meanwhile. A node runs at
+  most four merges or snapshots at once, and two per tenant.
+- **Temporary space.** Merges and snapshots use files in `/tmp`: together at most a quarter of the space that was free
+  when the node started, and half of that per tenant. A snapshot that does not fit is uploaded without a temporary copy.
+  At startup the node warns `upload scratch per tenant may not fit the largest snapshot or restore` when that can happen.
+  With the default `objectBytes` it warns when `/tmp` has less than about 88 GiB free. The warning needs no action.
+- **0.7.3 removes no replaced file from the bucket.** A merged log or a snapshot is written next to the files it replaces,
+  and those stay. Buckets keep growing until a later version removes them
+  ([#987](https://github.com/coworkerd/coworkerd/issues/987)). If a node stops during an upload, its
+  parts stay too. You can set a lifecycle rule on the bucket that ends incomplete multipart uploads after seven days.
+  An upload of a node normally takes seconds or minutes.
+
+**Check that databases are compacted.** In the state of a node (`GET /__coworkerd/state`), `durableLog.data.maxSmallLogs`
+gives the `database` with the most small logs after its last snapshot or merge, and their `count`. The count normally stays
+below about 64. Above 512 the node logs `publication-small-log-backlog`, and again at 1,024, 2,048 and so on. If a snapshot
+has to wait, the node logs `publication-snapshot-deferred` or `publication-snapshot-timeout` with the `reason`. The release
+notes have [a command that counts them from the bucket](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#before-you-start), in step 3 there.
+
+**Opening a database with many small logs takes long.** The node reads them one after the other. The open goes on when the
+client gives up, and the next request joins it. All requests that still wait are executed when the database opens. So
+repeat only reads, or requests that may safely run more than once. After 60 seconds without a request the open goes on only
+if the node has room for it: four such opens, and two per tenant. A node opens at most `rebuildConcurrency` databases at the
+same time, and the others wait in line.
+
+The keys `segmentBytes`, `snapshotBytes`, `snapshotIntervalMs`, `snapshotPartBytes`, `uploadRetryMs` and
+`uploadRetryMaxMs` look as if they set these thresholds. They have no effect, and neither do `recoverTimeoutMs` and
+`idleCheckpointMs`. If your configuration sets any of these eight, even to its default, the node logs one warning when it
+starts and names them ([#989](https://github.com/coworkerd/coworkerd/issues/989)):
+
+```text
+[server] {"event":"warning","subject":"durableObjects","reason":"These settings have no effect in this release: segmentBytes, snapshotBytes"}
+```
 
 ### Durable Objects and local storage
 
@@ -1162,17 +1225,20 @@ Preserve the logs across restarts. See [storage operations and policy](https://g
 | `maxHomes` | `0` (derived) | Safety ceiling for home threads in each threaded durable process. At 0, request one home per MiB of process memory, from 512 to 16,384. An explicit ceiling accepts 1–16,384. Host task limits may lower either ceiling. |
 | `peers` | `2` | Accepted (at most 8) and shown in the state endpoint; the number of partners comes from the number of members (two with three nodes, three from four nodes), not from this key |
 | `confirmTimeoutMs` | `5000` | Confirmation deadline; range 100–29000 ms |
-| `recoverTimeoutMs` | `30000` | Accepted (at least 1000 ms) and shown in the state endpoint; no effect in this release |
-| `segmentIntervalMs` / `segmentBytes` | `30000` / `16777216` | `segmentIntervalMs` is the interval of a partner's log pass (at least 100 ms); `segmentBytes` is accepted (at least 64 KiB) and has no effect in this release |
-| `snapshotBytes` / `snapshotIntervalMs` | `67108864` / `86400000` | Accepted; no effect in this release |
-| `snapshotPartBytes` | `16777216` | Accepted (64 KiB–256 MiB); no effect in this release |
+| `recoverTimeoutMs` | `30000` | **No effect.** Accepted (at least 1000 ms) and shown in the state endpoint |
+| `segmentIntervalMs` | `30000` | The interval of a partner's log pass (at least 100 ms). It does not change the owner's upload interval, which is 30 seconds |
+| `segmentBytes` | `16777216` | **No effect.** Accepted (at least 64 KiB). Small logs are written by time, not by size: [the fixed thresholds](#when-the-node-uploads-merges-and-snapshots-a-database) |
+| `snapshotBytes` | `67108864` | **No effect.** Accepted (at least 1 MiB). A snapshot is due at the size of the database, and at least 4 MiB: [the fixed thresholds](#when-the-node-uploads-merges-and-snapshots-a-database) |
+| `snapshotIntervalMs` | `86400000` | **No effect.** Accepted. No snapshot is written because of time alone: [the fixed thresholds](#when-the-node-uploads-merges-and-snapshots-a-database) |
+| `snapshotPartBytes` | `16777216` | **No effect.** Accepted (64 KiB–256 MiB). Parts are 8 MiB, or more for a database above about 78 GiB |
 | `diskBytes` | `0` | `0` chooses half the capacity of the stack's filesystem at startup; not half its free space |
 | `peerBufferBytes` | `268435456` | Enters only the single-record limit below |
 | `objectBytes` | `10737418240` | 10 GiB per object including its facet databases, based on reported checkpoint / open / close sizes |
-| `checkpointBytes` / `idleCheckpointMs` | `4194304` / `10000` | Checkpoint threshold 4 MiB; `idleCheckpointMs` is accepted and has no effect in this release |
+| `checkpointBytes` | `4194304` | WAL size at which SQLite's checkpoint runs, 4 MiB |
+| `idleCheckpointMs` | `10000` | **No effect.** Accepted |
 | `sqlDatabaseSpillBytes` | `1073741824` | Uncommitted WAL plus live SQLite temporary files for one threaded platform database. Range 64 KiB–1 TiB |
 | `sqlProcessSpillBytes` | `0` | Combined spill in one persistent durable process. `0` uses four times the per-database limit (4 GiB with defaults). Explicit range 64 KiB–4 TiB |
-| `uploadRetryMs` / `uploadRetryMaxMs` | `500` / `30000` | Accepted; no effect in this release |
+| `uploadRetryMs` / `uploadRetryMaxMs` | `500` / `30000` | **No effect.** Accepted (`uploadRetryMaxMs` at least `uploadRetryMs`). A failed upload is tried again at a later pass |
 | `recoverParallelism` | `4` | Downloads in flight per recovery; range 1–16 |
 | `rebuildConcurrency` | `4` | Concurrent rebuilds doing work per node, range 1–64. Foreground and alarm recoveries share the slots. Collecting evidence or waiting for a holder releases the rebuild slot |
 | `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200 |
@@ -1216,7 +1282,8 @@ across `do/` and both journals reaches the effective `diskBytes` limit, the node
 `FULL` to incoming partner records even if the filesystem still has free space.
 Writes that need a partner acknowledgement can stall when every partner is full.
 Neither idle time nor disk pressure triggers database file eviction
-([#952](https://github.com/coworkerd/coworkerd/issues/952)).
+([#952](https://github.com/coworkerd/coworkerd/issues/952)). Once a minute the node logs the files that could go as
+`database-would-evict`, with their size and age. It removes none of them.
 
 **Tenants** are the platform's users: the administrator (the platform) creates a tenant with the admin credential, registers hostnames for it, sets its quota, and then issues it a tenant credential; the tenant deploys its own Workers with its own credential.
 `cowctl tenant create|list|get|update|delete` and `cowctl credential create|list|revoke` are the administrator's subcommands (see sections 2 and 11 of the [quickstart](quickstart.md));
@@ -1424,23 +1491,55 @@ again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && r
 bool(settled) == bool(basis)`. Start such a directory with 0.7.1. The inter-node generation is unchanged
 and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
-**From 0.7.0 or 0.7.1 to 0.7.2.** There is no in-place upgrade. 0.7.2 uses bucket format 2: it does not read a bucket
-or a node data directory created by 0.7.0 or 0.7.1, and 0.7.0 and 0.7.1 do not read its bucket. Data kept in 0.7.0
+**From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Databases that are
+written often and have many small files need between some minutes and more than an hour after the upgrade until they answer.
+The other databases work meanwhile, and no data is lost. The release notes say
+[how to estimate the time](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#how-long-will-it-take).
+
+Upgrade before a database has 65,536 small files: 0.7.2 then stops uploading it and can no longer open it
+([#949](https://github.com/coworkerd/coworkerd/issues/949)). A database that is written all the time gets there in about
+23 days. An object that goes idle between its uses gets there in 8 to 15 days with one use every 11 to 20 seconds. The
+release notes have
+[a command that counts the files](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#before-you-start), in step 3 there.
+0.7.3 can open a database with up to 262,144 small files. The first open reads
+[every file once](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#how-long-databases-need-to-open).
+
+1. **Check `membership.livenessGraceMs`** on every node. It must be more than `membership.heartbeatIntervalMs` plus
+   2,150 ms, or the 0.7.3 node refuses to start and names the smallest accepted value. The defaults are fine. If you
+   have to raise it, raise it on every node and on the control plane before the upgrade.
+2. **Replace the whole package on a node, not single files.** The image holds everything. On bare metal, the node, its
+   execution kernel, the launcher and the system call allowlist belong together. A 0.7.2 node cannot run Durable
+   Objects on the 0.7.3 kernel, and a 0.7.3 node on the 0.7.2 kernel never writes a snapshot.
+3. **Upgrade node by node** by the procedure below, and wait for readiness each time. Then upgrade the control plane
+   (`docker compose up -d apiserver`).
+4. **Upgrade every node, and do not start 0.7.2 on this bucket again.** Nodes of both versions accept each other: the
+   inter-node generation is still 3. But a partner that still runs 0.7.2 can refuse to read a database past 65,536 files,
+   and the database then stays closed. And a 0.7.2 node removes files that a merge or a snapshot replaced. 0.7.3 keeps
+   them ([#987](https://github.com/coworkerd/coworkerd/issues/987)).
+   This happens when a 0.7.2 node takes a database over from a 0.7.3 node. A node keeps its databases until it stops
+   or is lost, so an upgrade that goes from node to node without a pause avoids it.
+
+The 0.7.3 release notes say [how much room the first merges and snapshots need in the
+bucket](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#how-much-room-the-bucket-needs) and [what to watch
+afterwards](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#watch-these-after-the-upgrade).
+
+**From 0.7.0 or 0.7.1 to 0.7.3.** There is no in-place upgrade. 0.7.2 and 0.7.3 use bucket format 2: they do not read a
+bucket or a node data directory created by 0.7.0 or 0.7.1, and 0.7.0 and 0.7.1 do not read theirs. Data kept in 0.7.0
 or 0.7.1 does not carry over: tenants, credentials, secrets and deployments are created again through the new
 control plane.
 
 1. **Stop the cluster**: every node and the control plane. With Compose, `docker compose --profile cluster down`.
-2. **Create a new bucket, or take an empty one, and a new data directory for every node.** 0.7.2 does not use the
+2. **Create a new bucket, or take an empty one, and a new data directory for every node.** 0.7.3 does not use the
    old bucket and directories; keep them only to go back to the old version. With the bundled Compose files,
    `docker compose --profile cluster down -v` removes the bundled store's bucket, the node directories and the
    `secrets` volume, so the next start generates new credentials. Remove the volumes of nodes added with a Compose
    file of their own as well.
-3. **Apply the storage policy of 0.7.2** (section 4, "Object storage identities" and
+3. **Apply the storage policy of 0.7.3** (section 4, "Object storage identities" and
    [tenant storage permissions](#tenant-storage-permissions-in-07)). A node's identity lists and writes
    `alarm-wake/*`, where 0.7.1 granted `alarm-wake/by-owner/*`. Compose's `secrets` step applies the policy at
    every start. On a store of your own, check it with `coworkerd check storage` before admitting nodes.
-4. **Start 0.7.2.** With Compose, run `docker compose up -d --wait` (`--profile cluster` for three nodes) in the
-   `docker/` directory of the 0.7.2 package: `init` sets the new bucket up. On bare metal, set the new bucket up by
+4. **Start 0.7.3.** With Compose, run `docker compose up -d --wait` (`--profile cluster` for three nodes) in the
+   `docker/` directory of the 0.7.3 package: `init` sets the new bucket up. On bare metal, set the new bucket up by
    [fresh setup](#fresh-setup-for-07), then start the control plane and the nodes.
 5. **Deploy the Workers again**: create the tenants and their credentials, put the secrets and deploy each Worker
    ([quickstart](quickstart.md), sections 2 and 3).
@@ -1498,7 +1597,7 @@ stop before upgrading the last node and observe the others first.
 When a node detects a returning older owner, it stops starting automatic merges and
 snapshots. Work already in progress can finish, and published files remain.
 
-**Within 0.7.2** nodes restart and are replaced one at a time by the procedure below. A node that logs
+**Within 0.7.2 and 0.7.3** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
 show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.

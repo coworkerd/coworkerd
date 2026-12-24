@@ -483,12 +483,14 @@ The owner uploads per-database LTX logs, normally every 30 seconds. A partner th
 upload notices can upload independently. An outage can leave more than one interval of writes
 on disk. A `deleteAll()` clear is an ordinary write. It does not guarantee a snapshot.
 
-Live owners can merge multiple logs on builds that include [#964](https://github.com/coworkerd/coworkerd/pull/964).
-This excludes 0.7.2 and earlier releases.
-They do not yet publish snapshots ([#949](https://github.com/coworkerd/coworkerd/issues/949)). Without an eligible snapshot,
-a cold open must replay the log chain from commit 1. Allow for that cost even after a
-process restart. Local files can remain on disk without being reused
-([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+Since 0.7.3 the owner also merges those logs and writes snapshots of the whole database
+([when it does](install.md#when-the-node-uploads-merges-and-snapshots-a-database)). A cold open reads the
+newest snapshot and the files after it. A database without a snapshot is replayed from its
+first commit. That includes a database with less than 4 MiB of logs and at most 128 logs, small and merged together, and
+it can include a very large database that is used only in short bursts
+([#997](https://github.com/coworkerd/coworkerd/issues/997)).
+Allow for the cost of a cold open after a process restart, and after every idle time of about ten seconds. Local files can
+remain on disk without being reused ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 
 A new owner verifies the selected snapshot, if any, and the continuous log history that
 follows it. A cut marker fixes where its own history begins. Late files from the previous
