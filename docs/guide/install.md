@@ -2038,8 +2038,10 @@ what is wrong with them. It does not show the list of cluster addresses.
 **This line of the log shows what the node really uses,** for example `"tcpPrivatePorts":"5432"`. `clusterRanges` is the
 number of addresses and networks in your list of cluster addresses. Names are not in this number.
 
-**A private port also needs the grant of the tenant.** It opens private addresses for `fetch()` as well. The administrator
-gives it, here with the credential in `~/.cowctl/admin` as in the [quickstart](quickstart.md):
+**A private port also needs the grant of the tenant.** The grant opens more than this port: `fetch()` of the tenant then
+reaches private addresses on every port, and public ones too, also with `egress.defaultPolicy` set to `deny`. Note which
+tenants you give it to. The administrator gives it, here with the credential in `~/.cowctl/admin` as in the
+[quickstart](quickstart.md):
 
 ```bash
 COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --private-network
