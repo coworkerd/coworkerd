@@ -789,7 +789,23 @@ struct ServerConfig {
     systemTrustStore @8 :Bool = true;
     # The cluster's addresses the node cannot see on its own (the control plane, a load balancer): HOST[:PORT],
     # an address or a CIDR. Denied like the object store and the members' addresses, whatever the port.
+    # COWORKERD_EGRESS_CLUSTER_ADDRESSES adds to it.
     clusterAddresses @9 :List(Text);
+    # Raw TCP connections (connect() from cloudflare:sockets, node:net and node:tls): the ports open to tenants, each
+    # "5432" or a range "9000-9100". Both lists are empty by default, and then every connection is refused. Port 25 is
+    # refused whatever they say. The environment's COWORKERD_EGRESS_TCP_PUBLIC_PORTS and
+    # COWORKERD_EGRESS_TCP_PRIVATE_PORTS, separated by commas, replace them.
+    # Ports on public addresses, for every tenant (none with defaultPolicy deny). The privateNetwork grant adds none.
+    # List the cluster's own public addresses in clusterAddresses first: a node cannot see one behind a NAT.
+    tcpPublicPorts @10 :List(Text);
+    # Ports on private networks, for tenants with the privateNetwork grant.
+    tcpPrivatePorts @11 :List(Text);
+    # A connection without traffic for this long is ended.
+    tcpIdleMs @12 :UInt32 = 900000;
+    # Per tenant and node: open connections, and new ones per second. 0 disables the corresponding limit. All
+    # connections of a node together take at most a quarter of its descriptors and of its memory for requests.
+    tcpConcurrency @13 :UInt32 = 256;
+    tcpConnectsPerSecond @14 :UInt32 = 100;
   }
 
   struct PeerAuthConfig {
