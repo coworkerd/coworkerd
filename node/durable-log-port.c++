@@ -206,6 +206,7 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   if (data) {
     // Check the real assembly before recovery, then leave the host lazy.
     // The state endpoint reports no pending sample until its first use.
+    KJ_REQUIRE(!writers, "writer host used before log startup");
     writerHost().requireComplete();
     writers.reset();
   }
