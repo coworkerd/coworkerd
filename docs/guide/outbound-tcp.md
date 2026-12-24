@@ -1,7 +1,9 @@
 # Connect a Worker to private PostgreSQL
 
-Use the **0.7.4 image and its matching Compose package** on a fresh test
-cluster with the default local ports. The nodes take their settings from the
+For a fresh test cluster, use the **0.7.4 image and its matching Compose
+package** with the default local ports. For an existing cluster, follow
+[the upgrade steps below](#upgrading-an-existing-cluster).
+The nodes take their settings from the
 environment. The only project files below belong to the Worker.
 **0.7.3 refuses all outbound TCP connections.**
 
@@ -18,14 +20,11 @@ and environment the node will use. For a node with a configuration file,
 run `coworkerd check --config FILE` with the path to that file. Correct
 any invalid entries before starting the node.
 
-Keep both TCP port lists empty until **every node** runs 0.7.4 with its
-matching kernel. Then enable the same ports on every node. Changing only
-`COWORKERD_VERSION` in an older Compose package selects the image, but the
-old Compose file does not pass the TCP settings to the nodes.
-
-Use the 0.7.4 Compose package. If you maintain a customized copy of the
-older `docker-compose.yml`, add these three lines inside the existing
-`x-node-environment` mapping. Check that each node inherits that mapping.
+Stay in your existing Compose directory and keep your own
+`docker-compose.yml`. Set `COWORKERD_VERSION=0.7.4` in `.env`. Add these
+three lines to the existing `x-node-environment` mapping, matching the
+indentation of the neighboring entries. Check that each node inherits
+that mapping.
 
 ```yaml
   COWORKERD_EGRESS_TCP_PUBLIC_PORTS: ${COWORKERD_EGRESS_TCP_PUBLIC_PORTS:-}
@@ -33,11 +32,27 @@ older `docker-compose.yml`, add these three lines inside the existing
   COWORKERD_EGRESS_CLUSTER_ADDRESSES: ${COWORKERD_EGRESS_CLUSTER_ADDRESSES:-}
 ```
 
-Before rolling back to 0.7.3, stop using outbound TCP, clear both TCP
-port lists and remove the `egress.tcp*` fields from any node configuration
-files. These are `tcpPublicPorts`, `tcpPrivatePorts`, `tcpConcurrency`,
-`tcpConnectsPerSecond` and `tcpIdleMs` under `egress`. Keep cluster
-address exclusions in place.
+Changing the version alone selects the new image. If you set the TCP
+variables only in `.env` and omit the mappings above, Compose silently
+leaves them out of the nodes' environment. The ports stay closed by default.
+
+Keep both TCP port lists empty until **every node** runs 0.7.4 with its
+matching kernel. Then enable the same ports on every node and
+[check the startup logs](#check-the-effective-ports).
+
+### Rolling back to 0.7.3
+
+Stop using outbound TCP before rolling back.
+
+- **Environment variables.** You can leave both port lists in `.env` and
+  keep the Compose mappings. Version 0.7.3 ignores the TCP variables.
+- **Configuration files.** Remove `tcpPublicPorts` and `tcpPrivatePorts`
+  from `egress` before starting 0.7.3. These fields prevent both the nodes
+  and the control plane from starting. If you set `tcpConcurrency`,
+  `tcpConnectsPerSecond` or `tcpIdleMs` in the file, remove those fields
+  too. The 0.7.3 schema does not recognize them.
+
+Keep the cluster address exclusions in place.
 
 ## Cluster addresses
 
@@ -97,16 +112,27 @@ The two port lists accept comma-separated ports and ranges such as `5432,6379,90
 replaces the corresponding configured list. An unset or empty variable leaves
 that list unchanged. The image defaults to both lists empty.
 
-In this shell follow [quickstart, sections 0 and 1](quickstart.md) with the 0.7.4
-package and the three-node profile. Save the administrator credential as in section 2
-and stop before creating a tenant. Use the same environment whenever recreating nodes.
+For a fresh cluster, follow [quickstart, sections 0 and 1](quickstart.md)
+in this shell with the 0.7.4 package and the three-node profile. Save the
+administrator credential as in section 2 and stop before creating a tenant.
+Use the same environment whenever recreating nodes.
 
-**Every node must have the same port lists.** Before deploying, compare the
-`[egress]` ready line in each node's startup log. The authenticated management
-endpoint `GET /__coworkerd/state` also shows the effective lists. Expect
-`egress.tcp.privatePorts` to be `"5432"` and `egress.tcp.publicPorts` to be
-`""`. If the lists differ, a tenant's connection may work on one node and fail
-on another.
+### Check the effective ports
+
+In each node's startup log, find the `[egress]` line with `"event":"ready"`.
+For this example, check for `"tcpPrivatePorts":"5432"` and
+`"tcpPublicPorts":""`. If the lists differ between nodes, a connection
+may work on one node and fail on another. The authenticated management
+endpoint `GET /__coworkerd/state` reports the same lists under
+`egress.tcp.privatePorts` and `egress.tcp.publicPorts`.
+
+A connection to the private database needs both the tenant grant and
+the node's port permission.
+
+| Connection error | What to check |
+| --- | --- |
+| `EGRESS_DENIED: private-network` | The tenant lacks the private network grant, even if the port is open. Check the grant for the tenant running the Worker. |
+| `EGRESS_DENIED: port` | Check that `tcpPrivatePorts` on the node includes the database port. If the list is empty, check the [Compose mappings](#upgrading-an-existing-cluster). |
 
 ## Grant access to a dedicated test tenant
 
