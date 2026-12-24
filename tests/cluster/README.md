@@ -71,9 +71,10 @@ fail the trace before the runner's 4 MiB output limit.
 ### Running shards
 
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
-setup or teardown exits nonzero. Linux pull-request CI runs ten shards on separate Ubuntu runners,
-using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
-sequentially. Cases that share a Compose project stay in their original order on the same shard.
+setup or teardown exits nonzero. [Linux pull-request CI](../../.github/workflows/ci.yml) assigns each shard
+to a separate Ubuntu runner. All shards use the same daemons and verified kernel from the Linux build.
+Each shard runs its projects sequentially. Cases that share a Compose project stay in their original order
+on the same shard.
 The required Linux check passes when the Linux build, unit tests and every shard pass.
 
 ```sh
@@ -99,7 +100,9 @@ and leaves a partial line for the next read. It skips Worker history and PID fil
 
 CI shards with `COWORKERD_CLUSTER_LOG_FILE` set fail a case on a missing source, a collection
 error or an unexpected KJ `error` or `fatal` diagnostic. Both `[log-dropped]` and the
-`[do-log]` event `lines-dropped` count as collection errors.
+`[do-log]` event `lines-dropped` count as collection errors. A `[do-log]` line without a valid
+JSON object is a `malformed-do-log` finding. The reader keeps the source and original line
+and continues scanning the remaining lines and nodes.
 
 The shards also fail on unexpected `[do-log]` events `task-failed`, `delivery-failed`,
 `object-operation-failed`, `usage-failed`, `usage-publish-failed`, `disk-usage-failed`

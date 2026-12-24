@@ -18,6 +18,9 @@ test('KJ errors and fatal diagnostics and the durable background failures count'
   assert.equal(failureKind('__kj/async.c++:91: error: failed'), 'error');
   assert.equal(failureKind('/src/api.c++:123: fatal: lost'), 'fatal');
   assert.equal(failureKind('[do-log] {"event":"task-failed","step":"request"}'), 'task-failed');
+  for (const line of ['[do-log] not json', '[do-log] null', '[do-log] {"event":"task-failed"']) {
+    assert.equal(failureKind(line), 'malformed-do-log', line);
+  }
   for (const step of ['background', 'request-late', 'Request']) {
     assert.equal(failureKind(`[do-log] {"event":"object-operation-failed","step":"${step}"}`),
       'object-operation-failed');
@@ -31,6 +34,49 @@ test('KJ errors and fatal diagnostics and the durable background failures count'
     '[do-log] {"event":"ok","error":"task-failed"}', '[other] {"event":"task-failed"}']) {
     assert.equal(failureKind(line), undefined, line);
   }
+});
+
+test('malformed do-log lines keep their source and do not hide later lines or nodes', async t => {
+  const dir = scratch(t);
+  const report = join(dir, 'report.jsonl');
+  const nodes = ['node-1', 'node-2'];
+  const file = node => join(dir, node, 'workerd.log');
+  for (const node of nodes) {
+    mkdirSync(join(dir, node));
+    writeFileSync(file(node), '');
+  }
+  const torn = '[do-log] {"event":"task-failed"';
+  const later = 'kj/a.c++:2: error: later';
+  const cluster = {
+    nodes,
+    compose() { return [...nodes, 'apiserver'].join('\n'); },
+    command(command, args) {
+      const before = JSON.parse(args.at(-1));
+      return JSON.stringify(Object.fromEntries(nodes.map(node =>
+        [node, nodeLogs(join(dir, node), node, before?.[node])])));
+    },
+    composeLines(args, read) {
+      if (args.at(-1) !== 'node-1') return;
+      const at = args[args.indexOf('--since') + 1];
+      read(at + ' [do-log] null');
+      read(at + ' ' + later);
+    },
+  };
+  await assert.rejects(new CaseLogs(report, '1/2').run(cluster, 'torn', () => {
+    appendFileSync(file('node-1'), torn + '\n' + later + '\n');
+    appendFileSync(file('node-2'), later + '\n');
+  }), error => error.message.includes(`node-1/workerd.log: ${torn}`));
+  const { files, services, gaps } = JSON.parse(readFileSync(report, 'utf8'));
+  assert.deepEqual(gaps, []);
+  assert.deepEqual(files['node-1'].findings, [
+    { source: 'node-1/workerd.log', kind: 'malformed-do-log', line: torn },
+    { source: 'node-1/workerd.log', kind: 'error', line: later },
+  ]);
+  assert.deepEqual(files['node-2'].findings, [{ source: 'node-2/workerd.log', kind: 'error', line: later }]);
+  assert.deepEqual(services['node-1'].findings, [
+    { source: 'node-1', kind: 'malformed-do-log', line: '[do-log] null' },
+    { source: 'node-1', kind: 'error', line: later },
+  ]);
 });
 
 test('partial lines carry over by byte offset through a rotation', t => {

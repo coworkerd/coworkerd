@@ -11,7 +11,15 @@ export function failureKind(line) {
   if (kj) return kj[1];
   if (line.startsWith('[log-dropped] ')) return 'lines-dropped';
   if (!line.startsWith('[do-log] ')) return;
-  const { event, step } = JSON.parse(line.slice(9));
+  let record;
+  try {
+    record = JSON.parse(line.slice(9));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return 'malformed-do-log';
+  }
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) return 'malformed-do-log';
+  const { event, step } = record;
   // node/main.c++ also records foreground 5xx responses here. The case
   // checks those responses, including deliberate output gate refusals.
   if (event === 'object-operation-failed' && step === 'request') return 'request';
