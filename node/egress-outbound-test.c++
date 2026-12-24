@@ -1009,8 +1009,9 @@ void nodePorts() {
       egress::table::Names names;
       Destinations destinations(grant, names.lookup(), listening.endpoints);
       for (const auto& row : listening.rows) {
-        const bool own = row.address == "fd00::5432", open = row.address == "1.1.1.1";
-        const std::string expected = own ? "cluster" : !grant ? open ? row.port == 443 ? "" : "port" : "private-network" :
+        const bool own = row.address == "fd00::5432", open = row.address == "1.1.1.1" || row.address == "2600::1";
+        const bool listed = row.port == 80 || row.port == 443;  // egress.publicPorts
+        const std::string expected = own ? "cluster" : !grant ? open ? listed ? "" : "port" : "private-network" :
             row.fetchRefused ? "cluster" : "";
         names.addresses["tenant.test"] = {row.address};
         for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test")}) {

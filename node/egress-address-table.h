@@ -126,8 +126,8 @@ inline std::vector<Row> rows() {
   return out;
 }
 
-// The ports of the nodes' own daemons on private addresses, which may be another node's: refused as "cluster" for a tenant
-// with the grant. Without it the answer is the one for any private address.
+// The ports of the nodes' own daemons, on addresses that may be another node's: refused as "cluster" for a tenant with the
+// grant. Without it fetch() has its answer for any private address.
 struct PortRow {
   std::string address;
   uint16_t port;
@@ -140,22 +140,23 @@ struct Listening {
 inline std::vector<Listening> nodePorts() {
   return {
     // The defaults, the store on a port of its own, and a control plane that announces addresses without a port.
-    {{"0.0.0.0:8930", "10.9.8.7:8934", "http://5.6.7.2:9000/bucket", "fd00::5432", CLUSTER_CONTROL_PLANE}, {
+    {{"ingress://0.0.0.0:8930", "0.0.0.0:8934", "10.9.8.7:8934", "http://5.6.7.2:9000/bucket", "fd00::5432", CLUSTER_CONTROL_PLANE}, {
       {"10.0.0.5", 8930, true, true}, {"10.0.0.5", 8934, true, true}, {"192.168.7.7", 8930, true, true},
       {"fc00::5", 8930, true, true}, {"::ffff:10.0.0.5", 8934, true, true}, {"64:ff9b::a00:5", 8930, true, true},
       {"10.0.0.5", 80, false, false}, {"10.0.0.5", 443, false, false}, {"10.0.0.5", 5432, false, false},
       {"10.0.0.5", 8080, false, false}, {"10.0.0.5", 9000, false, false}, {"10.0.0.5", 8940, false, false},
-      {"1.1.1.1", 8930, false, false}, {"1.1.1.1", 8934, false, false},
+      {"1.1.1.1", 8930, false, false}, {"1.1.1.1", 8934, false, true}, {"2600::1", 8934, false, true},
       {"fd00::5432", 5432, true, true},  // the control plane's address, and no port 5432
     }},
     // Ports that an operator has chosen, and that a tenant's own service may have too.
-    {{"0.0.0.0:8080", "10.9.8.7:443", "[::]:80", "https://5.6.7.2"}, {
-      {"10.0.0.5", 8080, false, true}, {"10.0.0.5", 443, false, true}, {"10.0.0.5", 80, false, true},
-      {"fc00::5", 8080, false, true}, {"10.0.0.5", 8930, true, true}, {"10.0.0.5", 8934, true, true},
-      {"10.0.0.5", 5432, false, false}, {"1.1.1.1", 8080, false, false}, {"1.1.1.1", 443, false, false},
+    {{"ingress://0.0.0.0:8080", "[::]:80", "10.9.8.7:7000", "https://5.6.7.2"}, {
+      {"10.0.0.5", 8080, false, true}, {"fc00::5", 8080, false, true}, {"1.1.1.1", 8080, false, false},
+      {"10.0.0.5", 80, false, true}, {"1.1.1.1", 80, false, true}, {"10.0.0.5", 7000, false, true}, {"1.1.1.1", 7000, false, true},
+      {"10.0.0.5", 8930, true, true}, {"10.0.0.5", 8934, true, true}, {"1.1.1.1", 8934, false, true},
+      {"10.0.0.5", 443, false, false}, {"10.0.0.5", 5432, false, false}, {"1.1.1.1", 443, false, false},
     }},
     // The store alone on 443: its port says nothing about the nodes'.
-    {{"0.0.0.0:8930", "https://5.6.7.2"}, {{"10.0.0.5", 443, false, false}, {"10.0.0.5", 8930, true, true}}},
+    {{"ingress://0.0.0.0:8930", "https://5.6.7.2"}, {{"10.0.0.5", 443, false, false}, {"10.0.0.5", 8930, true, true}}},
   };
 }
 

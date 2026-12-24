@@ -15842,7 +15842,8 @@ int run(Launch launch) {
   membership->setPeerCapabilities(peerCapabilities | coworkerd::PEER_KEEPS_COVERED_FILES);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
-  std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
+  std::vector<std::string> ownEndpoints = {std::string(coworkerd::egress::INGRESS_SCHEME) + "://" + launch.listenAddress,
+      serverConfig.peerListenAddress,
       serverConfig.membership.advertisedAddress, serverConfig.desiredState.objectStore.endpoint};
   for (const auto& [peerId, address] : serverConfig.peers) ownEndpoints.push_back(address);
   using Deployment = catalog::NodeDeployment<coworkerd::ObjectStore>;

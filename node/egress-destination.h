@@ -29,6 +29,8 @@ struct InvocationSocketBudget;
 namespace egress {
 
 constexpr size_t MAX_HOST_BYTES = 253;
+// Marks this node's ingress among the cluster's endpoints: "ingress://HOST:PORT".
+constexpr const char* INGRESS_SCHEME = "ingress";
 
 std::string lower(std::string value);
 
@@ -93,7 +95,9 @@ using Lookup = std::function<kj::Promise<std::vector<Address>>(std::string host)
 
 class EgressDestinations {
 public:
-  // `clusterEndpoints`: the cluster's own HOST[:PORT]s and URLs this node knows, asked at every refresh.
+  // `clusterEndpoints`: what this node knows of the cluster, asked at every refresh. HOST:PORT is a peer listener (its own
+  // and the members'), ingress://HOST:PORT its own ingress, any other URL the object store, and an address alone a
+  // control plane's.
   EgressDestinations(const EgressConfig& config, kj::Network& network, kj::Timer& timer,
       std::function<std::vector<std::string>()> clusterEndpoints, std::shared_ptr<InvocationSocketBudget> sockets,
       Lookup lookup = {});
@@ -113,7 +117,8 @@ public:
     // it is dialled, and the address that was connected to once more before it is handed out. Without such a set before
     // the deadline the result is "timeout". A name of the cluster is refused as a name. While a name of the cluster does
     // not resolve, every destination on a port of the cluster's endpoints is refused: it could be that one. A private
-    // address is refused on every port where the nodes' daemons listen. The connection resets when it is closed
+    // address is refused on every port where the nodes' daemons listen, and any address on the ports where they listen for
+    // each other. The connection resets when it is closed
     // (egress-connection.h).
     CURRENT,
   };
@@ -168,6 +173,7 @@ private:
   std::set<std::string> unresolvedNames;
   std::set<uint16_t> hidingPorts;      // where an address could be the one of an unresolved name
   std::set<uint16_t> nodePorts;        // of the nodes' daemons: the default ones, this node's listeners' and the members'
+  std::set<uint16_t> peerPorts;        // those of them where the nodes listen for each other
   NameReport nameReport = [](const auto&, const auto&, const auto&) {};
   uint64_t clusterRefreshes = 0, clusterRefreshedAtUnixMs = 0;
   std::string clusterLastError;

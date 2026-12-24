@@ -414,17 +414,20 @@ void nodePorts() {
       DialRecorder recorder;
       Fixture f(options, &recorder);
       for (const auto& row : listening.rows) {
-        const bool own = row.address == "fd00::5432", open = row.address == "1.1.1.1";
-        const std::string reason = own ? "cluster" : open ? "" : !grant ? "private-network" : row.tcpRefused ? "cluster" : "";
+        const bool open = row.address == "1.1.1.1" || row.address == "2600::1";
+        const bool peers = row.tcpRefused && listening.rows.end() != std::find_if(listening.rows.begin(), listening.rows.end(),
+            [&](const auto& other) { return other.address == "1.1.1.1" && other.port == row.port && other.tcpRefused; });
+        const std::string reason = peers || row.address == "fd00::5432" ? "cluster" : open ? "" : !grant ? "private-network" :
+            row.tcpRefused ? "cluster" : "";
         f.names.addresses["tenant.test"] = {row.address};
         for (const std::string host : {egress::table::asHost(row.address), std::string("tenant.test")}) {
           const auto answer = f.refusal(host + ":" + std::to_string(row.port));
           KJ_REQUIRE(answer == (reason.empty() ? DIALLED : denied(reason)), host.c_str(), row.address.c_str(), row.port, grant, answer.c_str());
         }
       }
-      const bool other = listening.endpoints[0] == "0.0.0.0:8080";
+      const bool other = listening.endpoints[0] == "ingress://0.0.0.0:8080";
       KJ_REQUIRE(f.said("list every address of every node") == other);
-      if (other) KJ_REQUIRE(f.said("\"event\":\"warning\",\"ports\":\"80,443,8080\""));
+      if (other) KJ_REQUIRE(f.said("\"event\":\"warning\",\"ports\":\"80,7000,8080\""));
     }
   }
 }
@@ -1240,7 +1243,7 @@ void unresolvedName() {
     KJ_REQUIRE(f.said("\"tcpPortsRefused\":\"8934,8940,8941,9000\""));
     f.names.addresses["gone.cluster.test"] = {"5.6.9.13"};
     f.endpoints.push_back("5.6.9.10:8934");
-    KJ_REQUIRE(f.refusal("1.1.1.1:8934") == DIALLED && f.refusal("5.6.9.13:5432") == denied("cluster"));
+    KJ_REQUIRE(f.refusal("1.1.1.1:9000") == DIALLED && f.refusal("5.6.9.13:5432") == denied("cluster"));
     KJ_REQUIRE(count(f, gone + "true}") == 1 && count(f, gone) == 2);
     KJ_REQUIRE(f.service->json().find("\"unresolvedNames\":0,") != std::string::npos);
   }
@@ -1250,7 +1253,7 @@ void unresolvedName() {
     options.config.clusterAddresses.push_back("gone.cluster.test");
     DialRecorder recorder;
     Fixture f(options, &recorder);
-    KJ_REQUIRE(f.refusal("1.1.1.1:8934") == DIALLED);
+    KJ_REQUIRE(f.refusal("1.1.1.1:9000") == DIALLED);
     KJ_REQUIRE(count(f, gone + "false,\"reason\":") == 1 && f.said("\"tcpPortsRefused\":\"\""));
   }
   {

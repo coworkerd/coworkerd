@@ -30,8 +30,10 @@ constexpr size_t DNS_CACHE_ENTRIES = 4096;
 constexpr uint32_t CLUSTER_NAME_RESOLUTION_MS = 2000;
 constexpr uint32_t RESOLVER_THREADS = 16;
 // Where a node's ingress and its peer listener are unless the configuration says otherwise (listenAddress,
-// peerListenAddress).
-const std::set<uint16_t> DEFAULT_NODE_PORTS = {8930, 8934};
+// peerListenAddress). The control plane's port needs no such rule: when it listens on every address it registers those of all
+// its interfaces, up to 64, and when it listens on one, only that one answers (controlAddresses() in apiserver/main.c++).
+constexpr uint16_t DEFAULT_PEER_PORT = 8934;
+const std::set<uint16_t> DEFAULT_NODE_PORTS = {8930, DEFAULT_PEER_PORT};
 
 std::optional<Address> fromSockaddr(const sockaddr* value) {
   Address address;
@@ -378,7 +380,7 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     freeifaddrs(interfaces);
   }
   std::set<std::string> names, namesWithPort;
-  std::set<uint16_t> ports, daemons = DEFAULT_NODE_PORTS;
+  std::set<uint16_t> ports, daemons = DEFAULT_NODE_PORTS, peers = {DEFAULT_PEER_PORT};
   const auto addName = [&](const std::string& name, std::optional<uint16_t> port) {
     names.insert(name);
     if (port) namesWithPort.insert(name);
@@ -389,11 +391,12 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
   }
   for (const auto& endpoint : clusterEndpoints()) {
     std::string text = endpoint;
+    std::string scheme;
     std::optional<uint16_t> port;
-    const bool store = text.find("://") != std::string::npos;  // the nodes' own endpoints are no URLs
-    if (auto scheme = text.find("://"); scheme != std::string::npos) {
-      port = lower(text.substr(0, scheme)) == "https" ? 443 : 80;
-      text = text.substr(scheme + 3);
+    if (auto end = text.find("://"); end != std::string::npos) {
+      scheme = lower(text.substr(0, end));
+      text = text.substr(end + 3);
+      if (scheme != INGRESS_SCHEME) port = scheme == "https" ? 443 : 80;
     }
     if (auto slash = text.find('/'); slash != std::string::npos) text.resize(slash);
     // An address alone, as a control plane announces its own: the last group of an IPv6 one is no port.
@@ -405,7 +408,8 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     const auto addPort = [&] {
       if (!port) return;
       ports.insert(*port);
-      if (!store) daemons.insert(*port);
+      if (scheme.empty()) peers.insert(*port);
+      if (scheme.empty() || scheme == INGRESS_SCHEME) daemons.insert(*port);
     };
     if (text.starts_with('[')) {
       if (auto close = text.find(']'); close != std::string::npos) {
@@ -447,6 +451,7 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
   const bool hiding = std::any_of(failed.begin(), failed.end(), [&](const auto& one) { return namesWithPort.contains(one.first); });
   hidingPorts = hiding ? ports : std::set<uint16_t>();
   nodePorts = std::move(daemons);
+  peerPorts = std::move(peers);
   std::string portsText;
   for (auto port : ports) portsText += (portsText.empty() ? "" : ",") + std::to_string(port);
   for (const auto& [name, problem] : failed)
@@ -478,7 +483,8 @@ kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& des
       result.reason = "timeout";
       co_return;
     }
-    if (hidingPorts.contains(port) || (!destination.literal && currentNames.contains(destination.host))) {
+    // Nobody but the nodes uses the peer port, so it is closed on public addresses too: a node's second one, for example.
+    if (peerPorts.contains(port) || hidingPorts.contains(port) || (!destination.literal && currentNames.contains(destination.host))) {
       result.denied = true;
       result.reason = "cluster";
       co_return;
