@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+## 0.7.4 (2026-12-25)
+
+0.7.4 lets Workers and Durable Objects open TCP connections to the outside. No port is open until you list it. It also
+repairs `fetch()` bodies that broke off and looked complete. The bucket does not change. Upgrade from 0.7.3, one node at a
+time. See the [0.7.4 release notes](docs/releases/0.7.4.md).
+
+- Workers and Durable Objects can open TCP connections with `connect()` from `cloudflare:sockets`, `node:net` and
+  `node:tls`, plain or with TLS. Every connection is refused until its port is in `egress.tcpPublicPorts` or
+  `egress.tcpPrivatePorts`. Private addresses also need the tenant's private network grant. Port 25 and the cluster's own
+  addresses stay closed. An open connection ends when the tenant is deleted or loses the grant. The kernel is
+  `kernel-3003c27446eb-run-51631265178-1`.
+  [#950](https://github.com/coworkerd/coworkerd/issues/950), [#992](https://github.com/coworkerd/coworkerd/issues/992), [#1004](https://github.com/coworkerd/coworkerd/issues/1004), [#1108](https://github.com/coworkerd/coworkerd/pull/1108),
+  [coworkerd/workerd#100](https://github.com/coworkerd/workerd/pull/100)
+- New settings `egress.tcpPublicPorts`, `egress.tcpPrivatePorts`, `egress.tcpIdleMs`, `egress.tcpConcurrency` and
+  `egress.tcpConnectsPerSecond`, and new environment variables `COWORKERD_EGRESS_TCP_PUBLIC_PORTS`,
+  `COWORKERD_EGRESS_TCP_PRIVATE_PORTS` and `COWORKERD_EGRESS_CLUSTER_ADDRESSES`, also in the Compose file. 0.7.3 does not
+  start with one of the new settings in its configuration file. [#1108](https://github.com/coworkerd/coworkerd/pull/1108)
+- `fetch()` and TCP connections use the same code to resolve a name, check every address and connect.
+  [#991](https://github.com/coworkerd/coworkerd/issues/991), [#1106](https://github.com/coworkerd/coworkerd/pull/1106)
+- `fetch()` to a private address on port 8930 or 8934 is refused, also with the private network grant. These are the ports
+  of the nodes. [#1111](https://github.com/coworkerd/coworkerd/pull/1111)
+- Behind a NAT64 translator with a /64 prefix inside `64:ff9b:1::/48`, or a /96 prefix there whose fifth or sixth group is
+  not zero, public addresses are refused that 0.7.3 let pass, with some prefixes all of them, also for `fetch()`.
+  [#1111](https://github.com/coworkerd/coworkerd/pull/1111), [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
+- A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP together, and all tenants together 32. More
+  lookups wait. [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
+- A node does not start with a wrong entry in `egress.clusterAddresses` or in the new variable
+  `COWORKERD_EGRESS_CLUSTER_ADDRESSES`. In the file two kinds worked in 0.7.3: a host with a wrong port, such as `node2.example:89340`, and a name whose last part is a number, such as
+  `storage.01`. A URL, a range and an incomplete address protected nothing. `coworkerd check --config FILE` finds them.
+  [#1111](https://github.com/coworkerd/coworkerd/pull/1111)
+- A `fetch()` body without a `Content-Length` that breaks off now arrives as broken. In 0.7.0 to 0.7.3 it looked complete.
+  This concerns answers, answers of an outbound Worker, uploads that pause, and downloads that are passed on untouched. An
+  answer that pauses for longer than `egress.timeoutMs` now fails. An upload whose stream fails in the script is not
+  repaired ([#1112](https://github.com/coworkerd/coworkerd/issues/1112)). [#1111](https://github.com/coworkerd/coworkerd/pull/1111)
+- A node refuses to start when a hook that publishes data to the bucket is not connected, and names it.
+  [#961](https://github.com/coworkerd/coworkerd/issues/961), [#975](https://github.com/coworkerd/coworkerd/pull/975)
+- The health check of the image reads the whole answer. Before, it could close the connection early, and the service then
+  logged a connection reset. [#1026](https://github.com/coworkerd/coworkerd/issues/1026), [#1099](https://github.com/coworkerd/coworkerd/pull/1099)
+- Tests: the lease capacity case sends its warm-up burst once and waits until it has drained.
+  [#1014](https://github.com/coworkerd/coworkerd/issues/1014), [#1101](https://github.com/coworkerd/coworkerd/pull/1101)
+- CI checks that a workflow reaches every cluster case. [#960](https://github.com/coworkerd/coworkerd/issues/960), [#977](https://github.com/coworkerd/coworkerd/pull/977)
+
 ## 0.7.3 (2026-12-24)
 
 0.7.3 compacts databases in the bucket. In 0.7.0 to 0.7.2 no merge of several logs and no snapshot by a running owner

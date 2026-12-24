@@ -1,8 +1,8 @@
 # Installing and running Coworkerd
 
-> For release 0.7.3. A cluster on 0.7.2 is upgraded in place, one node at a time (section 9). 0.7.3 cannot read or
-> convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from those versions it starts on a fresh
-> bucket with fresh node directories, and data kept in them does not carry over.
+> For release 0.7.4. A cluster on 0.7.3 is upgraded in place, one node at a time (section 9). A cluster on 0.7.2 goes
+> to 0.7.3 first. 0.7.4 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
+> those versions it starts on a fresh bucket with fresh node directories, and data kept in them does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
 > and [deployment checks](#checking-a-tenant-deployment-in-07).
@@ -18,19 +18,19 @@ nodes keep recovered SQLite files and an append log. The bucket address, marker 
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.7.3](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.3).
+Download the files for your architecture from [release v0.7.4](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.4).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.7.3-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.3-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.3-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
+| `coworkerd-0.7.4-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.4-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.4-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.3` in GitHub Container Registry, one index
+The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.4` in GitHub Container Registry, one index
 for `linux/amd64` and `linux/arm64`, and the Compose file pulls it on the first start. Use the version's tag:
 `ghcr.io/coworkerd/coworkerd:latest` moves to each new release. The release page and `image.index` in the release
-record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.3@sha256:<digest>` in `.env`
+record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.4@sha256:<digest>` in `.env`
 (section 2); Docker then pulls the image by its digest.
 
 The package:
@@ -41,7 +41,7 @@ The package:
 | `lib/` | `lib/cowctl/`: `cowctl` and the wrangler adapter with their dependencies |
 | `docker/` | The compose file `docker-compose.yml`, `docker-compose.sandbox.yml` (section 3), `entrypoint.sh` for the Coworkerd services, `storage-entrypoint.sh` for storage, the `Dockerfile`, `.env.example`, and `examples/hello/`: the example project the compose `tool` service mounts by default |
 | `examples/` | `hello-world`, `durable-counter` (the quickstart's Durable Object counter with one D1 query, section 9 of the quickstart) and two official Cloudflare templates |
-| `docs/` | This document, the quickstart, the compatibility scope, the error codes, the databases guide and the Durable Objects guide |
+| `docs/` | This document, the quickstart, the compatibility scope, the error codes, the databases guide, the Durable Objects guide and the guide to outbound TCP |
 | `INSTALL.md` | A copy of this document; read it first after unpacking |
 | `VERSION` | What `coworkerd --version` prints |
 | `SHA256SUMS` | The SHA-256 of every file in the package |
@@ -78,10 +78,10 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify and unpack the package (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the lines of files you did not download; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.3-linux-amd64.tar.gz
-cd coworkerd-0.7.3-linux-amd64/docker
+tar -xzf coworkerd-0.7.4-linux-amd64.tar.gz
+cd coworkerd-0.7.4-linux-amd64/docker
 
-# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.3; --wait waits until the ingress is ready (usually 10-30 seconds)
+# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.4; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
@@ -92,7 +92,7 @@ the image into that registry. `--all` copies the index with both architectures, 
 digest or fails:
 
 ```bash
-skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.3 docker://registry.example.com/coworkerd:0.7.3
+skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.4 docker://registry.example.com/coworkerd:0.7.4
 ```
 
 Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
@@ -145,7 +145,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.3 version` |
+| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.4 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -156,13 +156,15 @@ To change the image, ports, tokens or the project directory, copy `.env.example`
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `COWORKERD_IMAGE_REPOSITORY` | `ghcr.io/coworkerd/coworkerd` | The image repository the services start: a registry of your own that holds a copy (section 2, "A host that cannot reach `ghcr.io`") |
-| `COWORKERD_VERSION` | `0.7.3` | The tag the services start, the version; `0.7.3@sha256:<digest>` starts exactly the image of that digest (section 1) |
+| `COWORKERD_VERSION` | `0.7.4` | The tag the services start, the version; `0.7.4@sha256:<digest>` starts exactly the image of that digest (section 1) |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
 | `COWORKERD_MANAGEMENT_TOKEN` | empty: the one `secrets` generated | Your own management token (16-4096 visible characters, no spaces); used from the control plane to the nodes and by the nodes' management endpoints |
 | `COWORKERD_ADMIN_CREDENTIAL` | empty: the one `secrets` generated | Your own admin credential for `/v1` (same rules); used by `cowctl`'s administrator subcommands, do not give it to tenants |
 | `COWORKERD_PROCESS_COUNT` | `1` | Ordinary workerd processes per node (plus 2 quarantine processes, see `quarantineProcesses` in section 5) |
+| `COWORKERD_EGRESS_TCP_PUBLIC_PORTS`, `COWORKERD_EGRESS_TCP_PRIVATE_PORTS` | empty: no port is open | The ports that tenant code may reach by raw TCP, on public and on private addresses, such as `5432,6379,9000-9100` ("Outbound TCP" in section 11) |
+| `COWORKERD_EGRESS_CLUSTER_ADDRESSES` | empty | More addresses of the cluster that tenant code must not reach: addresses, networks such as `10.1.0.0/16`, or `HOST[:PORT]`, separated by commas. Fill it in before you open a port. An entry that is none of these stops the start |
 | `COWORKERD_PROJECT_DIR` | `./examples/hello` | The local directory mounted at `/work` in the `tool` container (the project to deploy) |
 | `COWORKERD_PROJECT` | `coworkerd` | The compose project name (to tell several clusters on one machine apart) |
 
@@ -178,7 +180,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.3}
+    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.4}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -186,6 +188,9 @@ services:
       COWORKERD_STORAGE_ENDPOINT: http://storage:8333
       COWORKERD_MANAGEMENT_TOKEN: ${COWORKERD_MANAGEMENT_TOKEN:-}
       COWORKERD_PROCESS_COUNT: ${COWORKERD_PROCESS_COUNT:-1}
+      COWORKERD_EGRESS_TCP_PUBLIC_PORTS: ${COWORKERD_EGRESS_TCP_PUBLIC_PORTS:-}
+      COWORKERD_EGRESS_TCP_PRIVATE_PORTS: ${COWORKERD_EGRESS_TCP_PRIVATE_PORTS:-}
+      COWORKERD_EGRESS_CLUSTER_ADDRESSES: ${COWORKERD_EGRESS_CLUSTER_ADDRESSES:-}
       COWORKERD_NODE_ID: node-4
       COWORKERD_PEER_ADDRESS: node-4-peer:8934
       COWORKERD_PEER_LISTEN_ADDRESS: node-4-peer:8934
@@ -714,7 +719,7 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-No command registers features in 0.7.3. For a future upgrade, first install readers
+No command registers features in 0.7.4. For a future upgrade, first install readers
 on every member, then register the feature. Each writer must observe the registration
 in a complete check, wait **longer than one full check interval** on its monotonic
 clock and recheck the marker and registration before its first incompatible write.
@@ -753,6 +758,34 @@ WantedBy=multi-user.target
 ```bash
 systemctl daemon-reload && systemctl enable --now coworkerd
 curl http://127.0.0.1:8930/__coworkerd/ready        # ready
+```
+
+**A unit for the control plane** `/etc/systemd/system/coworkerd-apiserver.service`, on a machine of its own or beside a node.
+Its environment file has `COWORKERD_MANAGEMENT_TOKEN` and `COWORKERD_ADMIN_CREDENTIAL` (mode 0600). A node's unit sets
+`KillSignal`, `KillMode` and `TimeoutStopSec`, because a node has child processes and needs up to 30 seconds to drain. The
+control plane has neither, so systemd's defaults are right for it:
+
+```ini
+[Unit]
+Description=Coworkerd control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=coworkerd
+Group=coworkerd
+EnvironmentFile=/etc/coworkerd/control-env
+ExecStart=/opt/coworkerd/bin/coworkerd-apiserver --config /etc/coworkerd/control.json
+Restart=on-failure
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now coworkerd-apiserver
+curl http://127.0.0.1:8940/__coworkerd/ready        # {"ready":true}
 ```
 
 At startup the node prints one line with the effective configuration (`[server] {"event":"configuration",...}`; credentials and tokens show only whether they are set); without a token it does not start, unless `management.allowWithoutToken` is `true`, and then it prints a warning (`[server] {"event":"management",...}`).
@@ -826,9 +859,12 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `usage.sampleIntervalMs` | `1000` | Sampling interval for resident isolate time. |
 | `egress.mode` | `on` | Outgoing requests of tenant code (section 11): `on` goes through this node's egress service; `off` refuses every outgoing request at the policy point (`EGRESS_DENIED: egress-off`). The environment variable `COWORKERD_EGRESS_MODE` overrides it |
 | `egress.defaultPolicy` / `egress.publicPorts` | `public` / `[80, 443]` | Direct egress without a private-network grant: `public` permits public addresses on these ports; `deny` permits none. The environment variable `COWORKERD_EGRESS_DEFAULT_POLICY` overrides the policy. An attached outbound Worker's physical fetch uses its own tenant's grant |
-| `egress.clusterAddresses` | none | Cluster addresses the node cannot see itself (load balancers, the nodes' other networks): `HOST[:PORT]`, an address or a CIDR; like object storage, the members and the control planes registered in object storage, tenants may not reach them |
+| `egress.clusterAddresses` | none | Cluster addresses the node cannot see itself (load balancers, the nodes' other networks): an address, a network such as `10.1.0.0/16`, `HOST[:PORT]`, or `[ADDRESS]:PORT` for IPv6. An entry that is none of these stops the start, and the error says what to write instead; like object storage, the members and the control planes registered in object storage, tenants may not reach them. The environment variable `COWORKERD_EGRESS_CLUSTER_ADDRESSES` adds to the list |
 | `egress.timeoutMs` / `concurrency` / `requestsPerSecond` | `30000` / `0` / `0` | The timeout of each outgoing request, and the per-tenant limits on outgoing concurrency and request starts per second on each node. Each limit is off at `0` |
-| `egress.dnsCacheMs` / `caFile` / `systemTrustStore` | `10000` / none / `true` | How long a resolution result may be reused at most (`0`: resolve every time); extra PEM certificates trusted for HTTPS destinations; whether the system's root certificates are trusted |
+| `egress.dnsCacheMs` / `caFile` / `systemTrustStore` | `10000` / none / `true` | How long a resolution result may be reused at most (`0`: resolve every time); extra PEM certificates trusted for HTTPS destinations and for TLS over raw TCP; whether the system's root certificates are trusted |
+| `egress.tcpPublicPorts` / `egress.tcpPrivatePorts` | none / none | The ports open to raw TCP connections of tenant code ("Outbound TCP" in section 11), on public addresses and on private ones. Each entry is a string, a port or a range: `["5432", "9000-9100"]`. The environment variables `COWORKERD_EGRESS_TCP_PUBLIC_PORTS` and `COWORKERD_EGRESS_TCP_PRIVATE_PORTS` replace the lists |
+| `egress.tcpIdleMs` | `900000` | A raw TCP connection without traffic for this long is ended |
+| `egress.tcpConcurrency` / `egress.tcpConnectsPerSecond` | `256` / `100` | Open raw TCP connections, and new ones per second, for each tenant on each node. `0` turns the limit off |
 | `peerAuth.keyFile` / `peerAuth.windowMs` | none / `30000` | The cluster key file (section 12): when set, peer connections are signed and only signed ones accepted; the time window. The environment variable `COWORKERD_PEER_KEY_FILE` overrides it |
 | `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `10000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 2,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
@@ -881,6 +917,7 @@ If stateless calls to the same Worker share a promise, a CPU limit that interrup
 `COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_ROTATION_DRAIN_TIMEOUT_MS`, `COWORKERD_ROTATION_TERM_GRACE_MS`,
 `COWORKERD_ROTATION_BINARY_CHECK_MS`, `COWORKERD_ROTATION_RETRY_MS`,
 `COWORKERD_SANDBOX_MODE`, `COWORKERD_SANDBOX_SYSCALLS`, `COWORKERD_SANDBOX_ALLOWLIST`, `COWORKERD_SANDBOX_SYSCALLS_STEADY`, `COWORKERD_SANDBOX_STEADY_ALLOWLIST`, `COWORKERD_EGRESS_MODE`, `COWORKERD_EGRESS_DEFAULT_POLICY`,
+`COWORKERD_EGRESS_TCP_PUBLIC_PORTS`, `COWORKERD_EGRESS_TCP_PRIVATE_PORTS`, `COWORKERD_EGRESS_CLUSTER_ADDRESSES` (this one adds to the file's list),
 and for the Workers' logs `COWORKERD_TENANT_LOG_BUFFER_BYTES`, `COWORKERD_WORKER_LOG_TOTAL_BYTES`, `COWORKERD_WORKER_LOG_LINES_PER_SECOND`, `COWORKERD_WORKER_LOG_MAX_LINE_BYTES`, `COWORKERD_WORKERD_LOG_MAX_BYTES`, `COWORKERD_WORKERD_LOG_FILES`.
 Some settings have no field in the file and are set only this way: `COWORKERD_LEASE_TTL_MS` for preparation, WebSocket message leases and bounded actor-originated trees (default `30000`) and the legacy overrides described under [invocation budgets](#invocation-budgets);
 the limits on a package's assets, `COWORKERD_ASSET_MAX_COUNT` (`20000`), `COWORKERD_ASSET_MAX_FILE_BYTES` (25 MiB) and `COWORKERD_ASSET_MAX_TOTAL_BYTES` (100 MiB); and the log buffers `COWORKERD_LOG_BUFFER_BYTES` and `COWORKERD_WORKERD_LOG_BUFFER_BYTES` (4 MiB each).
@@ -890,7 +927,7 @@ Names ending in `_FOR_TEST` are for tests only.
 `COWORKERD_STORAGE_ENDPOINT` (these two are required), `COWORKERD_STORAGE_BUCKET`, `COWORKERD_STORAGE_REGION`,
 `COWORKERD_STORAGE_CREDENTIALS_FILE` (by default `server.json`, the node's own identity, in the secrets directory), `COWORKERD_SECRETS_KEY_FILE` (by default `secrets-key.json` there; the node does not start without it),
 `COWORKERD_PEER_KEY_FILE` (by default `cluster-key.json` there, used when present), `COWORKERD_PEER_ADDRESS`, `COWORKERD_LISTEN_ADDRESS`, `COWORKERD_PEER_LISTEN_ADDRESS`,
-`COWORKERD_PROCESS_COUNT`, `COWORKERD_STACK_DIR`, and `COWORKERD_CONTROL_ADDRESS` (the control plane's address, written into `egress.clusterAddresses`, default `apiserver:8940`);
+`COWORKERD_PROCESS_COUNT`, `COWORKERD_STACK_DIR`, and `COWORKERD_CONTROL_ADDRESS` (the control plane's address, written into `egress.clusterAddresses`, default `apiserver:8940`; `COWORKERD_EGRESS_CLUSTER_ADDRESSES` adds further ones);
 with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give the same configuration. The secrets directory is `COWORKERD_SECRETS_DIR` (default `/var/lib/coworkerd-secrets`); either way the management token, `COWORKERD_MANAGEMENT_TOKEN` or else the secrets directory's `management-token`, reaches the node through its environment, so it takes precedence over a file's `management.token`.
 
 ### Usage retention and export in 0.7
@@ -1155,7 +1192,7 @@ Preserve the logs across restarts. See [storage operations and policy](https://g
 ### When the node uploads, merges and snapshots a database
 
 The node that owns a database writes its history to the bucket. These thresholds are fixed in
-0.7.3. No setting changes them.
+0.7.4. No setting changes them.
 
 | File | Written when |
 | --- | --- |
@@ -1188,7 +1225,7 @@ The node that owns a database writes its history to the bucket. These thresholds
   when the node started, and half of that per tenant. A snapshot that does not fit is uploaded without a temporary copy.
   At startup the node warns `upload scratch per tenant may not fit the largest snapshot or restore` when that can happen.
   With the default `objectBytes` it warns when `/tmp` has less than about 88 GiB free. The warning needs no action.
-- **0.7.3 removes no replaced file from the bucket.** A merged log or a snapshot is written next to the files it replaces,
+- **0.7.4 removes no replaced file from the bucket.** A merged log or a snapshot is written next to the files it replaces,
   and those stay. Buckets keep growing until a later version removes them
   ([#987](https://github.com/coworkerd/coworkerd/issues/987)). If a node stops during an upload, its
   parts stay too. You can set a lifecycle rule on the bucket that ends incomplete multipart uploads after seven days.
@@ -1241,7 +1278,7 @@ starts and names them ([#989](https://github.com/coworkerd/coworkerd/issues/989)
 | `uploadRetryMs` / `uploadRetryMaxMs` | `500` / `30000` | **No effect.** Accepted (`uploadRetryMaxMs` at least `uploadRetryMs`). A failed upload is tried again at a later pass |
 | `recoverParallelism` | `4` | Downloads in flight per recovery; range 1–16 |
 | `rebuildConcurrency` | `4` | Concurrent rebuilds doing work per node, range 1–64. Foreground and alarm recoveries share the slots. Collecting evidence or waiting for a holder releases the rebuild slot |
-| `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200 |
+| `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200. After a restart of the cluster it goes on checking the shards of former owners at this interval, with requests to the object store. `600000` makes these fewer. The price: an alarm that is only found by this check, because its shard lost the owner, can come later. We did not measure how late ([#1120](https://github.com/coworkerd/coworkerd/issues/1120)) |
 | `alarmTakeoverConcurrency` | `4` | Such shards a node takes over at once; range 1–4 |
 | `versionDrainTimeoutMs` | `30000` | Time from the first refused request for the new definition to a targeted reset of the old threaded tree. The node can replace an unresponsive durable process after a further `confirmTimeoutMs` |
 | `residentObjects` | `4096` | Target idle object-tree eviction per durable process; `0` unlimited; active trees can exceed the target |
@@ -1491,6 +1528,8 @@ again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && r
 bool(settled) == bool(basis)`. Start such a directory with 0.7.1. The inter-node generation is unchanged
 and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
+**From 0.7.3 to 0.7.4** upgrade in place, one node at a time: [the steps](#from-073-to-074).
+
 **From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Databases that are
 written often and have many small files need between some minutes and more than an hour after the upgrade until they answer.
 The other databases work meanwhile, and no data is lost. The release notes say
@@ -1597,7 +1636,7 @@ stop before upgrading the last node and observe the others first.
 When a node detects a returning older owner, it stops starting automatic merges and
 snapshots. Work already in progress can finish, and published files remain.
 
-**Within 0.7.2 and 0.7.3** nodes restart and are replaced one at a time by the procedure below. A node that logs
+**Within 0.7.2 to 0.7.4** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
 show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
@@ -1608,7 +1647,7 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   Within `drainTimeoutMs` it waits for calls to finish, closes workerd and publishes outstanding Durable Object writes. A successor can take over each released shard immediately.
   If the lease or time runs out, successors use the normal recovery procedure for unreleased shards. The node writes usage, removes its heartbeat and drain marker, and exits. Its node ID remains reusable.
   A second SIGTERM exits immediately. Compose allows 45 seconds (`stop_grace_period`).
-- **Upgrading nodes** uses the same maintenance procedure. Set `COWORKERD_VERSION` to the new version and pull the image (`docker compose pull node-1`), run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
+- **Upgrading nodes** uses the same maintenance procedure. Do it when neither the nodes nor the object store are busy, and [count the replaced processes](#count-the-replaced-processes) before each next node. Set `COWORKERD_VERSION` to the new version and pull the image (`docker compose pull node-1`), run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
   Shards can move during the upgrade. This release offers no operator command for protected restart or permanent retirement.
   Keep at least two nodes in membership. Have the front load balancer remove a node when readiness turns 503. Clients should retry `503 SERVER_DRAINING` and connection failures on another node.
 - To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.
@@ -1618,6 +1657,521 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   `processes.sandbox.pendingRestart` says the new one is used only after a restart; so replace it together with the node, then restart the node. When the prerequisites are met through an AppArmor profile (section 4),
   which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
 - **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, product source revision, full workerd fork commit and launcher SHA-256. The release JSON record includes the matching kernel archive tag and digest. The state endpoint reports the fork commit as `version.workerdCommit`.
+
+### From 0.7.3 to 0.7.4
+
+**Do not upgrade yet if your nodes reach the internet through a NAT64 translator with a /64 prefix inside
+`64:ff9b:1::/48`,** or with a /96 prefix there whose fifth or sixth group is not zero, such as `64:ff9b:1:a:b:c::/96`.
+0.7.4 refuses public addresses there that 0.7.3 let pass, with some prefixes all of them, also for `fetch()`. The usual
+prefix `64:ff9b::/96` is not concerned.
+
+Keep the bucket and the node directories. Upgrade one node at a time, then the control plane. The format of the bucket and
+the calls between nodes do not change, so nodes of both versions can be in one cluster during the upgrade. That is what the
+code of both versions says. What was measured stands on the
+[release page](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.4).
+
+Every stop of a node takes its objects away until another node has their shards. The 0.7.3 guide says [how long that
+took and what to do when a stop gets stuck](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#every-stop-of-a-node-takes-its-objects-away-for-a-time).
+
+**A write that ended with an uncertain result or without an answer may have been stored.** Requests to the objects of a node
+fail while it is replaced, writes too. In one upgrade under heavy load, 4,478 of 8,452 writes without a confirmation were in
+fact there. So before a client tries such a write again, it has to read first, or use an idempotency key. A refusal with
+`dispatched: false` was not started and may be tried again at once ([error codes](errors.md)).
+
+**Upgrade when neither the nodes nor the object store are busy.** Look at the CPU of both first. This holds for every rolling
+restart, not only for this version. When writes are confirmed too slowly, a node can replace the process of all its Durable
+Objects again and again, about every 25 seconds ([#1001](https://github.com/coworkerd/coworkerd/issues/1001)). 0.7.3 does the
+same. In two equal upgrades on quiet machines this did not happen, and more than 95 % of the writes were confirmed again in
+the first minute after the last node was replaced. On a machine that was full with other work, the writes came back only when
+the traffic stopped, after 14 minutes. Stopping the write traffic for a minute ends it. How far one would have to lower it,
+nobody has measured. [Below](#count-the-replaced-processes) is how to see it.
+
+**Check the present configuration with 0.7.4 before you stop anything.** 0.7.4 does not start with a wrong entry in the list
+of cluster addresses. On 0.7.3 that is `egress.clusterAddresses` in the configuration file. The image writes the file itself
+and puts `COWORKERD_CONTROL_ADDRESS` there. The variable `COWORKERD_EGRESS_CLUSTER_ADDRESSES` is new in 0.7.4. [How to write
+an entry](#the-clusters-own-addresses) is in section 11.
+
+**Two kinds of entries worked in 0.7.3 and stop the start of 0.7.4,** so they can stop a cluster that worked well:
+
+- **A host with a wrong port:** `node2.example:89340`, `node2.example:` or `10.0.0.5:`. 0.7.3 used the host and ignored the
+  port.
+- **A name whose last part is a number:** `storage.01` or `rack.7:9000`, which is possible in a hosts file. List its address
+  instead.
+
+A range such as `10.0.0.1-10.0.0.9`, an incomplete address such as `10.0.0`, and `https://NAME` stop the start too. They
+protected nothing in 0.7.3. The check of step 1 finds all of them before anything is stopped.
+
+Step 1 does this while the node goes on running. The check opens no port, takes no lock and leaves the node's directory
+alone. In the bucket it writes one small object below `members/<nodeId>/probe/` and removes it again. The last line has to
+end with `"ok":true`. If it does not, the line with `"ok":false` gives the reason. For a bad entry it is:
+
+```text
+[check] {"check":"egress","ok":false,"reason":"the entry \"node2.example:89340\" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid: \"89340\" is no port from 1 to 65535; write the host alone or HOST:PORT: node2.example"}
+```
+
+It names one entry at a time, so run the check again after each correction. The end of the line depends on the entry:
+
+| Entry | The end of the line |
+| --- | --- |
+| `node2.example:89340` | `"89340" is no port from 1 to 65535; write the host alone or HOST:PORT: node2.example` |
+| `node2.example:`, `10.0.0.5:` | `"" is no port from 1 to 65535; write the host alone or HOST:PORT:` and the host |
+| `storage.01`, `rack.7:9000`, `10.0.0.1-10.0.0.9`, `10.0.0` | `it is neither an address nor a name; write every address as an entry of its own, or a network such as 10.0.0.0/24` |
+| `https://cp.example.com` | `it is a URL; write the host alone: cp.example.com` |
+| `10.1.0.0/33` | `it is no network; write ADDRESS/BITS, such as 10.0.0.0/24` |
+
+**Before you stop the next node,** all four conditions have to be true:
+
+- The node that you just started is a member and answers.
+- Every node that stays, also the one that you just started, has been up for at least one minute.
+- `shortfalls` is 0 on every node.
+- The sum of the shards over all nodes is back near its value before the stop.
+
+Then [count the replaced processes](#count-the-replaced-processes).
+
+The command that prints the state says `no state from` a node that is down or still starting, or when the token is wrong. If
+that lasts longer than a minute, look at the end of the log of that node: `sudo journalctl -u coworkerd -n 20`, or
+`docker compose logs --tail 20 node-1`.
+
+**A node under systemd that stays `failed`:** with a mistake in its configuration it fails five times quickly, and then
+systemd does not start it any more (`Start request repeated too quickly`). Correct the file, then:
+
+```bash
+sudo systemctl reset-failed coworkerd
+sudo systemctl start coworkerd
+```
+
+#### Count the replaced processes
+
+Do this on every node before you stop the next one, in every rolling restart. The command counts how often the node has
+replaced the process of its Durable Objects in the last two minutes because an object was stuck. That happens when a write is
+confirmed too slowly. A deployment can cause it once too, when an object does not let go of its old version, so do not deploy
+meanwhile.
+
+Under systemd, on the machine of each node:
+
+```bash
+sudo journalctl -u coworkerd --since "2 minutes ago" | grep -c '"event":"start".*"reason":"object-definition-drain"'
+```
+
+With Compose:
+
+```bash
+for n in node-1 node-2 node-3; do
+  echo "$n $(docker compose logs --no-color --since 2m $n | grep -c '"event":"start".*"reason":"object-definition-drain"')"
+done
+```
+
+- **0 or 1** is fine. Go on.
+- **2 or more:** count again after a minute. If the number does not fall, **stop here and do not replace the next node.** Stop
+  the write traffic for a minute. In our test it ended at once. The number covers two minutes, so it falls a little later. Go
+  on when it is 0 or 1 on every node.
+
+In a rolling upgrade without trouble there were none at all. In the one that got stuck there were about five in two minutes on
+each busy node. No confirmed write was lost there.
+
+#### Nodes under systemd
+
+1. **Check the configuration of every node.** Lay the new files beside the old ones and run the check of the new version with
+   the environment of the unit. On arm64 the package ends in `arm64`:
+
+   ```bash
+   tar -xzf coworkerd-0.7.4-linux-amd64.tar.gz
+   sudo rm -rf /opt/coworkerd/bin.new
+   sudo cp -a coworkerd-0.7.4-linux-amd64/bin /opt/coworkerd/bin.new
+   sudo chown -R root:root /opt/coworkerd/bin.new
+   sudo systemd-run --quiet --pipe --wait --collect --uid=coworkerd --gid=coworkerd \
+     -p EnvironmentFile=/etc/coworkerd/env sh -c \
+     'exec /opt/coworkerd/bin.new/coworkerd check --config /etc/coworkerd/config.json 2>/dev/null' | grep '^\[check\]'
+   ```
+
+   If your unit sets variables with `Environment=`, add each with `-p Environment=NAME=VALUE`. If `sandbox.mode` is
+   `launcher` and your host needs the AppArmor profile of section 4, the line `sandbox` can fail here, because the profile
+   names the launcher in `bin`. The other lines still count.
+2. **Print the state of all nodes** and write down the sum of the shards. Put in the address of each node,
+   and your port if you changed it:
+
+   ```bash
+   TOKEN=$(sudo sed -n 's/^COWORKERD_MANAGEMENT_TOKEN=//p' /etc/coworkerd/env)
+   for a in NODE-1:8930 NODE-2:8930 NODE-3:8930; do
+     curl -s -m 5 -H @- http://$a/__coworkerd/state <<< "Authorization: Bearer $TOKEN" \
+       | python3 -c 'import json,sys,time; s=json.load(sys.stdin); print(s["nodeId"], "| up", int(time.time()-s["server"]["startedAtUnixMs"]/1000), "s | members", len(s["membership"]["members"]), "| shards", s["durableShards"]["held"]["count"], "| shortfalls", len(s["durableLog"]["data"]["shortfalls"]))' 2>/dev/null \
+       || echo "no state from $a"
+   done
+   ```
+
+3. **Upgrade one node.** This stops it, exchanges the whole `bin` and starts it. The node, its kernel, the launcher and the
+   system call allowlist belong together. The old files stay in `bin.before`:
+
+   ```bash
+   sudo sh -c '
+     cd /opt/coworkerd || exit 1
+     [ -d bin ] || { echo "STOPPED, nothing changed: there is no bin. An exchange was interrupted. Go back to 0.7.3."; exit 1; }
+     [ -d bin.new ] || { echo "STOPPED, nothing changed: there is no bin.new. Exchanged already, or step 1 is missing. If $1 does not run: systemctl reset-failed $1; systemctl start $1"; exit 1; }
+     [ ! -e bin.before ] || { echo "STOPPED, nothing changed: there is a bin.before already."; exit 1; }
+     systemctl stop $1 && mv -T bin bin.before && mv -T bin.new bin &&
+       { systemctl reset-failed $1 2>/dev/null; systemctl start $1; } && echo "exchanged, $1 started"
+   ' sh coworkerd
+   curl http://127.0.0.1:8930/__coworkerd/ready        # repeat it until it prints ready
+   ```
+
+   **If the node does not start, do not repeat this block. Go back as described [below](#going-back-to-073).** If a
+   `bin.before` is left from an earlier upgrade, look at it with `/opt/coworkerd/bin.before/coworkerd --version` and move it
+   away first.
+4. **Repeat the command of step 2 until the four conditions are true.** Then go on with the next node.
+5. **Upgrade the control plane after the last node.** If it runs with Compose, see step 5 there. The unit is
+   `coworkerd-apiserver` here, as in section 4. If yours has another name, put it in.
+   - **On the machine of a node,** its files are new already, but the old program goes on running until you restart it:
+
+     ```bash
+     sudo systemctl reset-failed coworkerd-apiserver
+     sudo systemctl restart coworkerd-apiserver
+     ```
+
+   - **On a machine of its own,** exchange `bin` there. On arm64 the package ends in `arm64`:
+
+     ```bash
+     tar -xzf coworkerd-0.7.4-linux-amd64.tar.gz
+     sudo rm -rf /opt/coworkerd/bin.new
+     sudo cp -a coworkerd-0.7.4-linux-amd64/bin /opt/coworkerd/bin.new
+     sudo chown -R root:root /opt/coworkerd/bin.new
+     sudo sh -c '
+       cd /opt/coworkerd || exit 1
+       [ -d bin ] || { echo "STOPPED, nothing changed: there is no bin. An exchange was interrupted. Go back to 0.7.3."; exit 1; }
+       [ -d bin.new ] || { echo "STOPPED, nothing changed: there is no bin.new. Exchanged already, or step 1 is missing. If $1 does not run: systemctl reset-failed $1; systemctl start $1"; exit 1; }
+       [ ! -e bin.before ] || { echo "STOPPED, nothing changed: there is a bin.before already."; exit 1; }
+       systemctl stop $1 && mv -T bin bin.before && mv -T bin.new bin &&
+         { systemctl reset-failed $1 2>/dev/null; systemctl start $1; } && echo "exchanged, $1 started"
+     ' sh coworkerd-apiserver
+     curl http://127.0.0.1:8940/__coworkerd/ready        # repeat it until it prints {"ready":true}
+     ```
+
+6. **Make sure that every node runs 0.7.4:**
+
+   ```bash
+   TOKEN=$(sudo sed -n 's/^COWORKERD_MANAGEMENT_TOKEN=//p' /etc/coworkerd/env)
+   for a in NODE-1:8930 NODE-2:8930 NODE-3:8930; do
+     curl -s -m 5 -H @- http://$a/__coworkerd/state <<< "Authorization: Bearer $TOKEN" \
+       | python3 -c 'import json,sys; s=json.load(sys.stdin); v=s["version"]; print(s["nodeId"], "| version", v["server"], "| source", v["source"])' 2>/dev/null \
+       || echo "no state from $a"
+   done
+   ```
+
+   On the machine of the control plane, the version of the program that really runs:
+
+   ```bash
+   sudo -u coworkerd /proc/$(systemctl show -p MainPID --value coworkerd-apiserver)/exe --version | head -n 2
+   ```
+
+#### Nodes with Compose
+
+Stand in the directory of your installation, with your `.env` in it, not in the directory of the new package. Leave the
+Compose file as it is. Put your ports into the commands if you changed them.
+
+1. **Check the configuration of every node** with the new image, while the nodes run. This changes nothing in `.env`, and
+   Docker loads the new image if it is not there yet. Compose also prints lines about a container that it makes for the check
+   and removes again:
+
+   ```bash
+   for n in node-1 node-2 node-3; do
+     COWORKERD_VERSION=0.7.4 docker compose run --rm --no-deps -T $n sh -c '
+       export COWORKERD_MANAGEMENT_TOKEN=${COWORKERD_MANAGEMENT_TOKEN:-$(cat /var/lib/coworkerd-secrets/management-token)}
+       exec coworkerd check --config ${COWORKERD_CONFIG:-/var/lib/coworkerd/config.json} 2>/dev/null' </dev/null | grep '^\[check\]'
+   done
+   ```
+
+2. **Print the state of all nodes** and write down the sum of the shards:
+
+   ```bash
+   TOKEN=$(docker compose run --rm tool token </dev/null)
+   for p in 18080 18081 18082; do
+     curl -s -m 5 -H @- http://127.0.0.1:$p/__coworkerd/state <<< "Authorization: Bearer $TOKEN" \
+       | python3 -c 'import json,sys,time; s=json.load(sys.stdin); print(s["nodeId"], "| up", int(time.time()-s["server"]["startedAtUnixMs"]/1000), "s | members", len(s["membership"]["members"]), "| shards", s["durableShards"]["held"]["count"], "| shortfalls", len(s["durableLog"]["data"]["shortfalls"]))' 2>/dev/null \
+       || echo "no state from port $p"
+   done
+   ```
+
+3. **Upgrade one node.** Set `COWORKERD_VERSION=0.7.4` in `.env`. If you have no `.env`, make one with this one line. Save
+   the log, which goes away with the old container, load the image and look at what Compose would do:
+
+   ```bash
+   docker compose logs --no-color node-1 > node-1-before-0.7.4.log
+   docker compose pull node-1
+   docker compose --dry-run up -d node-1
+   ```
+
+   Go on only if the line of the container `storage` says `Running`. If it says `Recreate` or `Creating`, you are in the
+   wrong directory. `Recreate` for `secrets`, `init` and the node itself is right: their volumes stay. Always name the node:
+
+   ```bash
+   docker compose up -d node-1
+   ```
+
+4. **Repeat the command of step 2 until the four conditions are true.** Then the same for `node-2`:
+
+   ```bash
+   docker compose logs --no-color node-2 > node-2-before-0.7.4.log
+   docker compose pull node-2
+   docker compose --dry-run up -d node-2
+   ```
+
+   Go on only if the line of the container `storage` says `Running`:
+
+   ```bash
+   docker compose up -d node-2
+   ```
+
+   Wait for the four conditions again. Then `node-3`:
+
+   ```bash
+   docker compose logs --no-color node-3 > node-3-before-0.7.4.log
+   docker compose pull node-3
+   docker compose --dry-run up -d node-3
+   ```
+
+   Go on only if the line of the container `storage` says `Running`:
+
+   ```bash
+   docker compose up -d node-3
+   ```
+
+   And wait for the four conditions once more.
+5. **Upgrade the control plane after the last node.** Set `COWORKERD_VERSION=0.7.4` in `.env` if it is not there yet. Go on
+   after the first command only if the line of `storage` says `Running`:
+
+   ```bash
+   docker compose --dry-run up -d apiserver
+   docker compose up -d apiserver
+   docker compose ps apiserver        # repeat it until it says (healthy)
+   ```
+
+6. **Make sure that every node runs 0.7.4.** Every line has to end with `ok`:
+
+   ```bash
+   NEW=$(docker compose run --rm tool version </dev/null | sed -n 's/^source //p')
+   for n in node-1 node-2 node-3; do
+     docker compose exec -T $n coworkerd --version </dev/null \
+       | awk -v n=$n -v new="$NEW" 'NR==1{v=$2} NR==2{print n, "| version", v, "| source", $2, ($2==new ? "| ok" : "| <== NOT the version that your .env names")}'
+   done
+   ```
+
+   And the control plane:
+
+   ```bash
+   docker compose exec -T apiserver coworkerd-apiserver --version </dev/null | head -n 2
+   ```
+
+#### Opening TCP ports
+
+**Do this only when every node and the control plane run 0.7.4.** Until then a connection works on the upgraded nodes and
+fails on the others. 0.7.3 does not start, neither the node nor the control plane, when its configuration file has one of
+the new `egress.tcp...` settings. The error is `Unknown field; field.getName() = tcpPrivatePorts`, with the name of the
+setting. [Outbound TCP](#outbound-tcp) in section 11 says what to list first.
+
+Check the new settings before you restart the first node, with the command below. The line `egress` shows both port lists, or
+what is wrong with them. It does not show the list of cluster addresses.
+
+- **Under systemd,** add the settings to `/etc/coworkerd/config.json` on every node, for example
+  `"egress": {"tcpPrivatePorts": ["5432"]}`. If there is an `egress` block, add them to it. Check them on each
+  node:
+
+  ```bash
+  sudo systemd-run --quiet --pipe --wait --collect --uid=coworkerd --gid=coworkerd \
+    -p EnvironmentFile=/etc/coworkerd/env sh -c \
+    'exec /opt/coworkerd/bin/coworkerd check --config /etc/coworkerd/config.json 2>/dev/null' | grep '^\[check\]'
+  ```
+
+  Then restart one node at a time, with the four conditions between two nodes:
+
+  ```bash
+  sudo systemctl reset-failed coworkerd
+  sudo systemctl restart coworkerd
+  # Repeat this one until it prints a line. It reads only the log since this start:
+  sudo journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value coworkerd) | grep '\[egress\].*"event":"ready"'
+  ```
+
+- **With Compose,** your own Compose file has to pass the variables on. Add these lines to `x-node-environment`, and to the
+  file of a node that you added yourself. Indent them like the lines beside them:
+
+  ```yaml
+    COWORKERD_EGRESS_TCP_PUBLIC_PORTS: ${COWORKERD_EGRESS_TCP_PUBLIC_PORTS:-}
+    COWORKERD_EGRESS_TCP_PRIVATE_PORTS: ${COWORKERD_EGRESS_TCP_PRIVATE_PORTS:-}
+    COWORKERD_EGRESS_CLUSTER_ADDRESSES: ${COWORKERD_EGRESS_CLUSTER_ADDRESSES:-}
+  ```
+
+  Set the variables in `.env`, and check them:
+
+  ```bash
+  for n in node-1 node-2 node-3; do
+    COWORKERD_VERSION=0.7.4 docker compose run --rm --no-deps -T $n sh -c '
+      export COWORKERD_MANAGEMENT_TOKEN=${COWORKERD_MANAGEMENT_TOKEN:-$(cat /var/lib/coworkerd-secrets/management-token)}
+      exec coworkerd check --config ${COWORKERD_CONFIG:-/var/lib/coworkerd/config.json} 2>/dev/null' </dev/null | grep '^\[check\]'
+  done
+  ```
+
+  Then recreate one node at a time, with the four conditions between two nodes. First `node-1`:
+
+  ```bash
+  docker compose up -d node-1
+  # Repeat this one until it prints a line:
+  docker compose logs --no-color node-1 | grep '\[egress\].*"event":"ready"'
+  ```
+
+  Then `node-2`:
+
+  ```bash
+  docker compose up -d node-2
+  # Repeat this one until it prints a line:
+  docker compose logs --no-color node-2 | grep '\[egress\].*"event":"ready"'
+  ```
+
+  Then `node-3`:
+
+  ```bash
+  docker compose up -d node-3
+  # Repeat this one until it prints a line:
+  docker compose logs --no-color node-3 | grep '\[egress\].*"event":"ready"'
+  ```
+
+  The first command has to say `Recreated` for the node. If it says `Running`, the lines are missing or in the wrong place.
+
+**This line of the log shows what the node really uses,** for example `"tcpPrivatePorts":"5432"`. `clusterRanges` is the
+number of addresses and networks in your list of cluster addresses. Names are not in this number.
+
+**A private port also needs the grant of the tenant.** The administrator gives it, here with the credential in
+`~/.cowctl/admin` as in the [quickstart](quickstart.md):
+
+```bash
+COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --private-network
+```
+
+#### Going back to 0.7.3
+
+**First correct the configuration files** of the nodes and of the control plane. 0.7.3 does not start otherwise:
+
+- Remove every `egress.tcp...` setting, from both.
+- In `egress.clusterAddresses` of a node, write an IPv6 address without brackets and port: `fd00::5` in place of
+  `[fd00::5]:8934`.
+
+**The environment variables can stay, but 0.7.3 does not read them.** Addresses that stand only in
+`COWORKERD_EGRESS_CLUSTER_ADDRESSES` are not protected there: put them into `egress.clusterAddresses` of the file. With
+Compose and no configuration file of your own (`COWORKERD_CONFIG`), 0.7.3 has no place for them, so this protection does not
+exist there.
+
+A node refuses `connect()` again as soon as it runs 0.7.3. Go one node at a time, with the four conditions between two nodes,
+then the control plane.
+
+**Under systemd** the old files are in `bin.before`.
+
+1. **Check the configuration of every node with 0.7.3.** This shows whether something is left that 0.7.3 does not take. The
+   last line has to end with `"ok":true`:
+
+   ```bash
+   sudo systemd-run --quiet --pipe --wait --collect --uid=coworkerd --gid=coworkerd \
+     -p EnvironmentFile=/etc/coworkerd/env sh -c \
+     'exec /opt/coworkerd/bin.before/coworkerd check --config /etc/coworkerd/config.json 2>/dev/null' | grep '^\[check\]'
+   ```
+
+2. **Put the old files back on one node.** This also puts right an exchange that was interrupted:
+
+   ```bash
+   sudo sh -c '
+     cd /opt/coworkerd || exit 1
+     [ -d bin.before ] || { echo "STOPPED, nothing changed: there is no bin.before. If $1 does not run: systemctl reset-failed $1; systemctl start $1"; exit 1; }
+     systemctl stop $1 && { [ ! -d bin ] || { rm -rf bin.new && mv -T bin bin.new; }; } && mv -T bin.before bin &&
+       { systemctl reset-failed $1 2>/dev/null; systemctl start $1; } && echo "the old files are back, $1 started"
+   ' sh coworkerd
+   curl http://127.0.0.1:8930/__coworkerd/ready        # repeat it until it prints ready
+   ```
+
+   Wait for the four conditions, then do the same on the next node.
+3. **The control plane after the last node.** On the machine of a node, its files went back with those of the node:
+
+   ```bash
+   sudo systemctl reset-failed coworkerd-apiserver
+   sudo systemctl restart coworkerd-apiserver
+   ```
+
+   On a machine of its own:
+
+   ```bash
+   sudo sh -c '
+     cd /opt/coworkerd || exit 1
+     [ -d bin.before ] || { echo "STOPPED, nothing changed: there is no bin.before. If $1 does not run: systemctl reset-failed $1; systemctl start $1"; exit 1; }
+     systemctl stop $1 && { [ ! -d bin ] || { rm -rf bin.new && mv -T bin bin.new; }; } && mv -T bin.before bin &&
+       { systemctl reset-failed $1 2>/dev/null; systemctl start $1; } && echo "the old files are back, $1 started"
+   ' sh coworkerd-apiserver
+   curl http://127.0.0.1:8940/__coworkerd/ready        # repeat it until it prints {"ready":true}
+   ```
+
+**With Compose,** in the directory of your installation:
+
+1. **Check the configuration of every node with 0.7.3.** The last line of each node has to end with `"ok":true`:
+
+   ```bash
+   for n in node-1 node-2 node-3; do
+     COWORKERD_VERSION=0.7.3 docker compose run --rm --no-deps -T $n sh -c '
+       export COWORKERD_MANAGEMENT_TOKEN=${COWORKERD_MANAGEMENT_TOKEN:-$(cat /var/lib/coworkerd-secrets/management-token)}
+       exec coworkerd check --config ${COWORKERD_CONFIG:-/var/lib/coworkerd/config.json} 2>/dev/null' </dev/null | grep '^\[check\]'
+   done
+   ```
+
+2. **Go back with one node.** Set `COWORKERD_VERSION=0.7.3` in `.env`. The log goes to a file of another name, so that it does
+   not replace the one from before the upgrade:
+
+   ```bash
+   docker compose logs --no-color node-1 > node-1-0.7.4.log
+   docker compose --dry-run up -d node-1
+   ```
+
+   Go on only if the line of the container `storage` says `Running`:
+
+   ```bash
+   docker compose up -d node-1
+   ```
+
+   Wait for the four conditions. Then `node-2`:
+
+   ```bash
+   docker compose logs --no-color node-2 > node-2-0.7.4.log
+   docker compose --dry-run up -d node-2
+   ```
+
+   Go on only if the line of the container `storage` says `Running`:
+
+   ```bash
+   docker compose up -d node-2
+   ```
+
+   Wait for the four conditions. Then `node-3`:
+
+   ```bash
+   docker compose logs --no-color node-3 > node-3-0.7.4.log
+   docker compose --dry-run up -d node-3
+   ```
+
+   Go on only if the line of the container `storage` says `Running`:
+
+   ```bash
+   docker compose up -d node-3
+   ```
+
+3. **The control plane after the last node.** Go on after the first command only if the line of `storage` says `Running`:
+
+   ```bash
+   docker compose --dry-run up -d apiserver
+   docker compose up -d apiserver
+   docker compose ps apiserver        # repeat it until it says (healthy)
+   ```
+
+**At the end,** the commands of step 6 of the upgrade show the versions here too, unchanged.
+
+#### More requests to the object store afterwards
+
+After any restart of its nodes, a cluster asks the object store more than before, also while nobody uses it, and that does not
+stop by itself ([#1120](https://github.com/coworkerd/coworkerd/issues/1120)). `durableObjects.alarmDiscoveryIntervalMs` in the
+configuration file of every node lowers it, at a price: see its line in the [table of the settings for Durable
+Objects](#durable-objects-and-local-storage). The configuration that the image writes has no place for this setting. With
+Compose it needs a file of your own (`COWORKERD_CONFIG`).
 
 ### Recovery limits
 
@@ -1653,6 +2207,8 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 | A node refuses to start: `membership refuses to start: clock skew` | This machine's clock is more than `membership.clockSkewToleranceMs` (2 s) from the store's `Date`; the reason says by how much and which store. Install NTP |
 | `DO_OWNER_EXPIRED` while readiness is green | The node lost its storage-backed membership lease. Restore storage readability and writes (including free space); nodes re-register automatically. If the owner lost its lease, the successor opens the shard only after the partners of the last term have finished it (or a release or permanent retirement removes that need); until then requests get `503 DO_SHARD_WAITING` and the node's state endpoint names the missing partners. See [Durable Object storage in 0.7](#durable-object-storage-in-07) |
 | A node refuses to start: `membership.livenessGraceMs must be greater than membership.heartbeatIntervalMs + 2150 ms` | Since 0.7.3 the minimum grace is the heartbeat interval plus 2,151 ms. For an interval of 1,000 ms the message gives 3,151 ms as the minimum. The defaults (15 s, 5 s, 10 s) are fine. Before upgrading, raise the grace (or shorten the interval) on every node and on the control plane to the same values -- all nodes and the control plane use one TTL, interval and grace -- then upgrade. The control plane is not refused (it holds no lease). The value is never changed for you |
+| A node refuses to start: `the entry "..." of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid` | Since 0.7.4 a wrong entry stops the start: a host with a wrong port, a name whose last part is a number, a URL, a range, an incomplete address. The end of the message says what to write instead. `coworkerd check --config FILE` shows it without starting the node |
+| A node under systemd stays `failed` after you corrected its configuration: `Start request repeated too quickly` | systemd gives up after five quick failures: `sudo systemctl reset-failed coworkerd`, then `sudo systemctl start coworkerd` |
 | A node refuses to start: `membership nodeId conflict` | Another process holds this `nodeId`: its heartbeat was written again while this one waited. Stop one of them; a node that finds its id taken while it runs exits with 3 |
 | A node refuses to start: `no management token: ...` | Set `COWORKERD_MANAGEMENT_TOKEN` (or `management.token`); compose's `secrets` step generates one. Only a development node may run without, with `management.allowWithoutToken: true` (section 8) |
 | A node or the control plane refuses to start: `0.4 has no etcd: ...` | A configuration from 0.3.x: see "Upgrading from 0.3.x" in section 9 |
@@ -1680,11 +2236,12 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 Tenant code's `fetch()` does not connect to the network from workerd itself -- with the sandbox active the workerd processes have no network interfaces ("Sandbox" in section 4), and without it they reach the network only through this egress configuration -- but goes to **the egress service of the node it runs on**
 (`<stack directory>/run/egress.sock`): the node checks the destination against the policy, resolves names itself, opens the connection itself (it also does the TLS of HTTPS, verified against the system's root certificates),
 counts the bytes, and hands the answer back. When refused or unable to connect, `fetch` throws `EGRESS_DENIED: <rule>` or `EGRESS_FAILED: <category>` (section 4 of the [error codes](errors.md)).
-The egress service strips connection headers and `x-coworkerd-egress*`, sets `Host` to the destination, and regenerates WebSocket handshake headers (preserving the subprotocol); it adds no tenant-identifying header; redirects are followed by `fetch` and each hop is checked again; HTTP, HTTPS and WebSocket are supported.
+The egress service strips connection headers and `x-coworkerd-egress*`, sets `Host` to the destination, and regenerates WebSocket handshake headers (preserving the subprotocol); it adds no tenant-identifying header; redirects are followed by `fetch` and each hop is checked again; HTTP, HTTPS and WebSocket are supported. Raw TCP connections have [rules of their own](#outbound-tcp).
 
 **Refusals no rule can open**: loopback, link-local, the clouds' metadata addresses (169.254.169.254 and others), `0.0.0.0`, reserved and multicast addresses, and **the cluster's own addresses** --
 all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, the addresses every control plane registers in object storage, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
-on any port. When nodes have several networks (for example a public address and an internal one), write all the networks the cluster's nodes are on into `egress.clusterAddresses` (CIDR), because the membership table has only each node's advertised address.
+on any port. Private addresses are also refused on ports 8930 and 8934, the default ports of the nodes, for a tenant with the grant too (`EGRESS_DENIED: cluster`).
+[The cluster's own addresses](#the-clusters-own-addresses) below says what you have to list yourself.
 
 **The default policy** (`egress.defaultPolicy`) applies to physical network requests. `public` allows
 public addresses on `egress.publicPorts` (80 and 443 by default); `deny` allows none. An administrator-set
@@ -1731,18 +2288,125 @@ and use an external network boundary if the application requires narrower addres
 **Names are resolved on the node**: **every** address a resolution yields has to pass the check, and connections go only to the checked addresses; a result is reused for at most `egress.dnsCacheMs` (10 seconds by default; the system resolver
 reports no TTL, so this is the bound), so after a name is pointed at an internal address the next resolution is refused, and requests within the reuse period still go only to the addresses checked back then.
 
+A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP together, and all tenants together at most 32. More lookups wait. The names of the cluster itself are not counted there.
+In the state, `egress.dns` has the running lookups (`resolverThreads`), the tenants that have lookups running or waiting (`resolverTenants`), and how often a lookup had to wait (`resolverWaits`).
+
 Each node can limit a tenant's outgoing requests in flight (`egress.concurrency`) and request starts per second
 (`egress.requestsPerSecond`, a token bucket). Both default to `0`. Set either to a positive value to enable
 that limit on its own. Each tenant has its own counters under those node-wide values; no per-tenant
 configuration override remains. Keep explicit values of `32` and `100` to retain the previous defaults.
 Exceeding a limit returns `EGRESS_DENIED: concurrency-limit` or `EGRESS_DENIED: rate-limit` for that tenant.
 Each request has a timeout (`egress.timeoutMs`, until the response headers arrive and between body reads).
+A body that pauses for longer fails, also one without a `Content-Length`. Before 0.7.4 such a body was cut there and looked complete.
 The bytes of request and response bodies (for WebSocket, the bytes of the messages) count into the tenant's usage: the state endpoint's `egress.tenants.<tenant>` has `requestBytes`, `responseBytes` and their sum
 `egressBytes` (the same bytes count hourly into the tenant's usage rows, the egress bytes of `cowctl usage`), plus `requests`, `allowed`, `denied` (by rule), `failed` (by category) and `inFlight`.
 Each request has a line `[egress] {...}` in the node log (not counted against the tenant's log quota), except that limit refusals are logged at most once a second per tenant, with the count of the lines left out; the state endpoint's `egress.cluster` lists the single addresses currently treated as the cluster's own (the first 64) and counts the CIDR ranges.
 
 **HTTPS certificates**: the node verifies destinations against the system's root certificates (the image has `ca-certificates` installed); add an internal CA with `egress.caFile` (PEM, several certificates allowed).
-To turn egress off: set `egress.mode` to `off` (or `COWORKERD_EGRESS_MODE=off`), and tenant code's `fetch` fails.
+To turn egress off: set `egress.mode` to `off` (or `COWORKERD_EGRESS_MODE=off`), and tenant code's `fetch` and `connect()` fail.
+
+### The cluster's own addresses
+
+**List by hand what a node cannot know,** in `egress.clusterAddresses` or `COWORKERD_EGRESS_CLUSTER_ADDRESSES`, and the same
+on every node:
+
+- load balancers, NAT addresses, further addresses of a node, and ports that the host publishes on its own address
+- further private addresses of the object store
+- the address of a new control plane, before you add it
+- the whole prefix of a NAT64 translator of your own, such as `2001:db8:64::/96`. Tenants then reach nothing through that
+  translator, public addresses included.
+- every address of every node, if the nodes listen on other ports than 8930 and 8934. A node then logs an `[egress]` line
+  with `"event":"warning"` when it starts
+
+List addresses. A listed network also cuts off a database in it, so list a network only if tenants have no target there.
+
+**How to write an entry:** an address, a network such as `10.1.0.0/16`, `HOST[:PORT]`, or `[ADDRESS]:PORT` for IPv6. A wrong
+entry stops the start. Easy to miss:
+
+- **An IPv6 address with a port needs brackets:** `[fd00::5]:8934`. Without them, `fd00::5:8934` is another address, and the
+  node takes it without a word.
+- `10.0.0.1-10` is taken for a name. Write every address as an entry of its own.
+- A name whose last part is a number, such as `storage.01`, is refused. List its address.
+- An entry in the DNS64 form, `64:ff9b::a.b.c.d`, does not cover the IPv4 address itself. List that one.
+
+**Names:**
+
+- **Do not list a name that resolves to shared public addresses,** such as a CDN or the host name of a public object store.
+  Tenants' connections to the same addresses are then refused. The node looks a name up every 5 seconds, and open raw
+  connections to a new address of it are reset.
+- A name that does not resolve closes raw TCP ([below](#outbound-tcp)). This also holds for a control plane that listens on a
+  host name, because it registers that name. When it is gone, its registration counts for about 10 more minutes.
+
+**The port between the nodes:** raw TCP to it is refused for every tenant and at every address. So do not set it to a common
+port such as 443.
+
+### Outbound TCP
+
+`connect()` from `cloudflare:sockets`, `node:net` and `node:tls` go through the same egress service. The node checks the
+address, connects and passes the bytes on. **No port is open by default.** [Outbound TCP](outbound-tcp.md) has an example
+with PostgreSQL.
+
+1. **List the [cluster's own addresses](#the-clusters-own-addresses) first,** those that a node cannot find by itself. If a
+   public port is open and the list has no public address, the node logs a warning when it starts.
+2. **Open the ports,** with the two variables or with the settings of the same meaning in section 5:
+
+   ```sh
+   COWORKERD_EGRESS_TCP_PUBLIC_PORTS=5432,9000-9100
+   COWORKERD_EGRESS_TCP_PRIVATE_PORTS=5432,6379
+   ```
+
+   The public list holds for every tenant. The private list holds for tenants with the `privateNetwork` grant. The grant
+   alone opens no TCP port. Port 25 stays closed. With `egress.defaultPolicy` set to `deny`, no public port is open. The port
+   between the nodes (8934 by default) stays closed at every address, and the port of their ingress at every private one.
+3. **Set the same lists on every node,** and restart the nodes one at a time. If the lists differ, a connection works on
+   one node and fails on another.
+
+An empty variable changes nothing. A variable or a setting that cannot be read stops the start, and the error names it.
+`coworkerd check --config FILE` prints both lists. A running node shows them in its state and in the `[egress]` line with
+`"event":"ready"`.
+
+**Limits.** `egress.tcpConcurrency` and `egress.tcpConnectsPerSecond` hold for each tenant on each node. All connections of
+a node together take at most a quarter of its descriptors and of its memory for requests. `egress.timeoutMs` bounds the
+lookup of the name and the connecting. One `connect()`, also a refused one, counts as one subrequest. The bytes of both
+directions count into the tenant's usage as egress bytes.
+
+**Names of the cluster have to resolve.** While a node cannot resolve one, the address of a target could be the one of that
+name. So the node refuses raw TCP with `EGRESS_DENIED: cluster-name-unresolved`, for every tenant:
+
+- **A name with a port:** on every port that the cluster uses. If your object store uses port 443, that is every raw
+  connection to 443.
+- **A name without a port that has not resolved since the node started:** every raw connection.
+
+`fetch()` goes on, and open connections stay open. The node logs an `[egress]` line with `"event":"cluster-name"`, the name
+and `"resolved":false`. `tcpPortsRefused` has the ports, or `"all"` and then also the `source` of the name. When the name
+resolves again, there is one more line. In the state, `egress.cluster.unresolvedNames` counts these names, and
+`egress.cluster.tcpClosedBy` lists those that close everything. The image expects the control plane at `apiserver:8940`: if
+yours has another name, set `COWORKERD_CONTROL_ADDRESS`.
+
+**Open connections are judged again.** When a node learns that the tenant is deleted, that its grant is withdrawn, that an
+outbound Worker is attached, or that the target has become an address of the cluster, it ends the connection, and the
+target sees a reset. `rule` in the log is then `tenant-deleted`, `grant-withdrawn`, `outbound-worker` or `cluster`.
+
+**Certificates for TLS** are the same as for HTTPS. When it starts, the node logs an `[egress]` line with
+`"event":"trust-roots"` and their number, and a warning if there are none.
+
+**In the state of a node** (`GET /__coworkerd/state`), `egress.tcp` has:
+
+| Field | Meaning |
+| --- | --- |
+| `publicPorts`, `privatePorts` | The lists in effect, such as `"5432,9000-9100"`. `""` means that no port is open |
+| `idleMs`, `concurrency`, `connectsPerSecond` | The settings in effect |
+| `connections` | The connections of the node now, with those that are being opened or ended |
+| `unknownSources` | Calls refused because they did not come from a running Worker process of this node |
+| `tenants.<tenant>.connects`, `opened` | How many connections the tenant asked for, and how many were made |
+| `tenants.<tenant>.open`, `maxOpen` | How many count against `tcpConcurrency` now, and the most so far |
+| `tenants.<tenant>.refused` | Connections that were refused or failed, by reason |
+| `tenants.<tenant>.ended` | Connections that have ended, by reason. `closed` is a normal end, `reset` a reset by the target, `cut` a script that did not close, `idle` the idle time |
+| `tenants.<tenant>.requestBytes`, `responseBytes` | Bytes to the target, and bytes from it |
+| `tenants.<tenant>.suppressedLines` | Refusals by a limit since the last log line for one. The node logs at most one a second for each tenant |
+
+Every connection leaves one `[egress]` line with `"kind":"tcp"` when it is refused or has ended. `rule` says why, and is
+`null` after a normal end.
 
 ## 12. The cluster key and the other credentials
 

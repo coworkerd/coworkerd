@@ -32,6 +32,8 @@ and raw TCP. Raw TCP also refuses configured ingress ports on private
 addresses. It refuses 8934 and configured peer ports on all addresses.
 Follow the [cluster address checklist](guide/outbound-tcp.md#cluster-addresses)
 on every node, including additional addresses, DNS aliases and NAT64 prefixes.
+Once the prefix of a translator is listed, tenants reach nothing through it,
+public addresses included.
 
 **Private networks for `fetch()`** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)
 require the administrator-set tenant record `egress.privateNetwork: true`. A grant also permits public
@@ -45,7 +47,7 @@ node's built-in checks. Customer rate/concurrency and byte accounting stay attri
 There are no node-configured tenant allow/deny lists or per-tenant rate overrides. See section 10 and
 [the runnable example](../examples/outbound-allowlist/README.md).
 
-**Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at an ungranted private address is refused at the next resolution. At most 16 resolutions run at once; one whose request's deadline passed holds its place until the resolver answers. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
+**Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at an ungranted private address is refused at the next resolution. A tenant has at most 8 resolutions running at once, and all tenants together 32; more wait, within their request's deadline. The names of the cluster have 16 places of their own, at most 4 for one name. A resolution whose request's deadline passed holds its place until the resolver answers. In the node state, `egress.dns` has `resolverThreads`, `resolverTenants` and `resolverWaits`. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
 
 **Protocols.** The node uses a separate connection for each HTTP or HTTPS request,
 relays WebSocket messages and supports [outbound TCP](#outbound-tcp) with `connect()`

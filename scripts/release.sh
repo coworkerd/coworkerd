@@ -15,7 +15,8 @@
 #                                                  the Wrangler adapter and its dependencies),
 #                                                  docker/ (compose, entry point, Dockerfile, the hello
 #                                                  example), examples/, docs/ (install, quickstart, compat, errors,
-#                                                  databases, durable-objects), INSTALL.md, VERSION, SHA256SUMS
+#                                                  databases, durable-objects, outbound-tcp), INSTALL.md,
+#                                                  VERSION, SHA256SUMS
 #   coworkerd-<version>-linux-<arch>-image.tar.gz  the image ghcr.io/coworkerd/coworkerd:<version> (`docker load -i`),
 #                                                  not a release file: the release workflow tests it and assembles
 #                                                  the published image index from it
@@ -89,7 +90,7 @@ IFS=$'\t' read -r WORKERD_COMMIT THREADED_SHA256 KERNEL_ARCHIVE <<< "$metadata"
 ALLOWLIST_SUMMARY=$(python3 "$ROOT/scripts/syscall-allowlist-check.py" "$ALLOWLIST" "$THREADED_SHA256") || exit 1
 log "system call allowlist: $ALLOWLIST_SUMMARY"
 
-for page in install quickstart compat errors databases durable-objects; do
+for page in install quickstart compat errors databases durable-objects outbound-tcp; do
   [[ -f $ROOT/docs/guide/$page.md ]] || { echo "docs/guide/$page.md is missing" >&2; exit 1; }
 done
 command -v node >/dev/null && command -v npm >/dev/null || { echo "node and npm are needed to package cowctl" >&2; exit 1; }
@@ -127,7 +128,7 @@ print(json.dumps({"checkOnly": True, "version": version, "architecture": arch, "
     "workerd": {"threadedSha256": threaded_sha, **json.loads(archive)},
     "syscalls": syscalls, "GLIBC_FLOOR": floor,
     "checks": {"threadedExecutable": True, "allowlist": True,
-               "guides": ["install", "quickstart", "compat", "errors", "databases", "durable-objects"],
+               "guides": ["install", "quickstart", "compat", "errors", "databases", "durable-objects", "outbound-tcp"],
                "node": node, "npm": npm}}))
 PY
   exit 0
@@ -178,7 +179,7 @@ cp "$ROOT/docker/Dockerfile" "$ROOT/docker/docker-compose.yml" "$ROOT/docker/doc
 cp "$ROOT/docker/entrypoint.sh" "$ROOT/docker/storage-entrypoint.sh" "$STAGE/docker/"
 chmod 0755 "$STAGE/docker/entrypoint.sh" "$STAGE/docker/storage-entrypoint.sh"
 cp -R "$ROOT/docker/examples/hello" "$STAGE/docker/examples/hello"
-for page in install quickstart compat errors databases durable-objects; do cp "$ROOT/docs/guide/$page.md" "$STAGE/docs/$page.md"; done
+for page in install quickstart compat errors databases durable-objects outbound-tcp; do cp "$ROOT/docs/guide/$page.md" "$STAGE/docs/$page.md"; done
 cp "$STAGE/docs/install.md" "$STAGE/INSTALL.md"
 # The examples: hello-world and two official Cloudflare templates as they are (MIT, LICENSE beside them).
 cp -R "$ROOT/examples" "$STAGE/examples"

@@ -14,8 +14,8 @@ only the encryption status of its own connection and a constant.
 
 ## Upgrading an existing cluster
 
-For the upgrade procedure, see **From 0.7.3 to 0.7.4** in the
-[installation guide](install.md).
+For the upgrade procedure, see
+[From 0.7.3 to 0.7.4](install.md#from-073-to-074) in the installation guide.
 
 Review the [cluster addresses](#cluster-addresses) on each node.
 
@@ -24,9 +24,9 @@ Review the [cluster addresses](#cluster-addresses) on each node.
   Correct any invalid entries before starting the node.
 - **Compose with the generated configuration.** The image writes the file
   at startup using `COWORKERD_CONTROL_ADDRESS`. The node adds any entries
-  from `COWORKERD_EGRESS_CLUSTER_ADDRESSES`. There is no separate file
-  check. If you set the latter variable, check the first lines of each
-  node's startup log for an invalid entry.
+  from `COWORKERD_EGRESS_CLUSTER_ADDRESSES`. The first step of
+  [Nodes with Compose](install.md#nodes-with-compose) checks both with the
+  new image while the nodes keep running.
 
 Stay in your existing Compose directory and keep your own
 `docker-compose.yml`. Set `COWORKERD_VERSION=0.7.4` in `.env`. Add these
@@ -91,7 +91,10 @@ the existing exclusions, including the control plane address.
 - Each node's additional public addresses and the private addresses of
   nodes that use nondefault ports.
 - DNS names and aliases for cluster services whose addresses can change.
-- The full prefix of each NAT64 translator in your network.
+- The full prefix of each NAT64 translator in your network. Tenants then
+  reach nothing through that translator, public addresses included.
+- Further private addresses of the object store.
+- The address of a new control plane, before you add it.
 
 For individual hosts, list their addresses. Excluding an entire subnet
 also blocks unrelated services on it, including your database.
@@ -111,7 +114,23 @@ entry and suggest a correction. For example, the diagnostic starts with
 `the entry "10.0.0.1-10.0.0.9" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid:`.
 Correct the entry and run the check again.
 
-Make sure every node can resolve every name.
+Some entries are accepted but do not do what you may expect. See
+[the cluster's own addresses](install.md#the-clusters-own-addresses).
+
+- `fd00::5:8934` without brackets is another address. Write
+  `[fd00::5]:8934`.
+- `10.0.0.1-10` is taken for a name.
+- `64:ff9b::a.b.c.d` does not cover the IPv4 address itself. List that one.
+- A name on shared public addresses, such as a CDN or a public object
+  store, also refuses tenants' connections to those addresses. Open raw
+  connections to them are reset.
+
+Do not set the port between the nodes to a common port such as 443. Raw TCP
+to that port is refused for every tenant at every address.
+
+Make sure every node can resolve every name. This includes the host name of
+a control plane that listens on one. When that control plane is gone, its
+registration counts for about 10 more minutes.
 [An unresolved name without a port](#check-cluster-names) blocks new
 raw TCP connections on that node until the first successful lookup.
 
@@ -326,6 +345,9 @@ can happen earlier. Across all tenants, TCP connections together may
 use at most one quarter of the node's file descriptor budget and one
 quarter of its memory budget for requests. A node can therefore refuse
 a connection before the tenant reaches 256.
+
+A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP
+together, and all tenants together at most 32. More lookups wait.
 
 ## Connections from Durable Objects
 
