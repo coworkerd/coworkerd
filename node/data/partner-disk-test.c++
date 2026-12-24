@@ -2,17 +2,21 @@
 #include "settlement-links.h"
 #include "owner-files.h"
 #include "test-bucket-replay.h"
+#include "departure-store.h"
 #include "node-finish.h"
 #include "node-grant.h"
 #include "node-opening.h"
 #include "ox-local.h"
 #include "partner-publication.h"
+#include "json.h"
 #include "../durable-log.h"
 #include "../durable-log-port.h"
 
 #include <capnp/message.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 
 namespace coworkerd::data {
 namespace {
@@ -692,9 +696,16 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   };
 
   size_t page = 0;
+  unsigned proposals = 0;
+  claim.waitToDispatch = [&]() -> kj::Promise<void> {
+    KJ_REQUIRE(retry && (remote || page == records.size()) && ++proposals == 1,
+        "sent an opening before collecting all local finish pages");
+    KJ_REQUIRE((co_await terms.latest(shard)) != next, "candidate was already published");
+    for (size_t i = 0; i < records.size(); ++i) co_await checkHint(i, nextTerm, 0, true);
+  };
   NodeFinish finish{io.provider->getTimer(), 2 * kj::SECONDS,
     [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }, 1,
-    [&](const PartnerPage& answer) -> kj::Promise<void> {
+    [&](const std::string& cursor, const PartnerPage& answer) -> kj::Promise<void> {
       KJ_REQUIRE(!pins && answer.shard == shard && answer.term == previous &&
           answer.nodeId == local.nodeId && answer.next.empty() == (page == 1) &&
           answer.databases == std::vector{records.at(page).database});
@@ -707,12 +718,21 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       } else {
         co_await checkHint(0, nextTerm, 0, true);
       }
+      if (retry) {
+        const auto& database = answer.databases.front();
+        std::cout << "ox-finish-page {\"node\":" << json::quote(answer.nodeId)
+                  << ",\"term\":" << answer.term
+                  << ",\"cursor\":" << json::quote(cursor)
+                  << ",\"next\":" << json::quote(answer.next)
+                  << ",\"databases\":[{\"object\":" << json::quote(database.object.objectId)
+                  << ",\"number\":" << database.number << "}]}" << std::endl;
+      }
       if (++page == 2 && !retry) KJ_FAIL_REQUIRE("lost last partner page");
     }};
   if (remote) {
     auto target = remote->dataPeer("peer").value();
     KJ_REQUIRE(target.registration.clusterId == cluster && target.registration.known.contains("fixture"));
-    finish.afterLocal = [](const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
+    finish.afterLocal = [](const std::string&, const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
     // Generation 3 sends only the term to finish. Ask about the missing
     // second term, including on retries where the first already ended.
     auto wrong = next;
@@ -777,7 +797,8 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   }
   auto result = grant.acquire(members, claim, finish, next).wait(wait);
   KJ_REQUIRE(page == (remote ? 0 : 2) && result.required == 1 && result.received == unsigned(retry) &&
-      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry));
+      terms.ended(shard, next.number - 1).wait(wait) && pins == unsigned(retry) && locators == unsigned(retry) &&
+      proposals == unsigned(retry));
   auto created = terms.latest(shard).wait(wait) == next;
   if (!retry) {
     KJ_REQUIRE(result.status == Takeover::WAITING && !created);
@@ -786,6 +807,26 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     }
     checkHint(0, nextTerm, 0, !withdrew).wait(wait);
     checkHint(1, nextTerm, 0, false).wait(wait);
+    if (!remote && !autonomous) {
+      // The full daemon uses its general before-start HTTP response.
+      // Exercise the structured native refusal with the real failed finish.
+      auto fs = kj::newDiskFilesystem();
+      auto identity = fs->getCurrent().openSubdir(kj::Path({"waiting-identity"}), kj::WriteMode::CREATE);
+      identity->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE)->writeAll(kj::str(cluster.c_str()));
+      auto departure = makeDepartureStore(KJ_SYSCALL_FD(::open("waiting-identity", O_DIRECTORY | O_RDONLY | O_CLOEXEC)),
+          {format, cluster}, local.nodeId, [] { return true; });
+      ShardWaitTracker tracker(local.nodeId, *departure, local.nodeEpoch);
+      tracker.recoverAdmissionState().wait(wait);
+      auto predecessor = terms.lastOpen(result.lastOpen);
+      tracker.observeTakeover(predecessor, result);
+      auto response = tracker.checkRequest(shard);
+      KJ_REQUIRE(response.action == ShardRequestAction::WAIT_ERROR && !response.writesAllowed);
+      auto record = objects.get(key(TermKey{shard, nextTerm, TermKey::TERM})).wait(wait);
+      KJ_REQUIRE(record.status == 404 && objectErrorCode(record.bytes) == "NoSuchKey");
+      std::cout << "ox-finish-wait {\"status\":" << tracker.statusJson()
+                << ",\"response\":{\"status\":" << response.httpStatus << ",\"body\":" << response.errorJson
+                << "},\"candidateStatus\":" << record.status << '}' << std::endl;
+    }
     return;
   }
   KJ_REQUIRE(result.status == Takeover::OPEN && created && !terms.ended(shard, next.number).wait(wait));
