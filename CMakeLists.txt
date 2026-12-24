@@ -460,6 +460,12 @@ foreach(case addresses addresses-without-grant authorities ports refusals bytes 
   add_test(NAME node-egress-tcp-${case} COMMAND coworkerd-egress-tcp-test ${case})
   set_tests_properties(node-egress-tcp-${case} PROPERTIES TIMEOUT 60)
 endforeach()
+add_executable(coworkerd-egress-roots-test EXCLUDE_FROM_ALL node/egress-roots-test.c++ node/egress-roots.c++)
+target_link_libraries(coworkerd-egress-roots-test PRIVATE common)
+foreach(case set sealed)
+  add_test(NAME node-egress-roots-${case} COMMAND coworkerd-egress-roots-test ${case})
+  set_tests_properties(node-egress-roots-${case} PROPERTIES TIMEOUT 10)
+endforeach()
 add_executable(coworkerd-egress-records-test EXCLUDE_FROM_ALL node/egress-records-test.c++ node/egress-records.c++)
 target_link_libraries(coworkerd-egress-records-test PRIVATE common)
 foreach(case written torn end-waits read)
@@ -526,7 +532,7 @@ if(COWORKERD_TEST_JUNIT)
 endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
-  DEPENDS coworkerd-egress-outbound-test coworkerd-egress-records-test coworkerd-egress-tcp-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-worker-history-test coworkerd-config-test
+  DEPENDS coworkerd-egress-outbound-test coworkerd-egress-records-test coworkerd-egress-tcp-test coworkerd-egress-roots-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-worker-history-test coworkerd-config-test
     coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test coworkerd-durable-parent-control-test
   USES_TERMINAL)
