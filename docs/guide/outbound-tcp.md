@@ -12,6 +12,12 @@ only the encryption status of its own connection and a constant.
 
 ## Upgrading an existing cluster
 
+Before upgrading, review the [cluster addresses](#cluster-addresses) on
+each node. Run `coworkerd check` with the 0.7.4 binary and the configuration
+and environment the node will use. For a node with a configuration file,
+run `coworkerd check --config FILE` with the path to that file. Correct
+any invalid entries before starting the node.
+
 Keep both TCP port lists empty until **every node** runs 0.7.4 with its
 matching kernel. Then enable the same ports on every node. Changing only
 `COWORKERD_VERSION` in an older Compose package selects the image, but the
@@ -33,14 +39,53 @@ files. These are `tcpPublicPorts`, `tcpPrivatePorts`, `tcpConcurrency`,
 `tcpConnectsPerSecond` and `tcpIdleMs` under `egress`. Keep cluster
 address exclusions in place.
 
+## Cluster addresses
+
+Each node blocks tenant traffic to all its own interface addresses, the
+addresses advertised by cluster members, the control plane and the object
+store. These exclusions apply on every port.
+
+Membership supplies one advertised address per node. On private addresses,
+both `fetch()` and raw TCP refuse ports 8930 and 8934. If a tenant's
+internal service uses either port, move it to a different port. Raw TCP
+also refuses the node's configured listening ports. Port 8934 is always
+closed to raw TCP on both public and private addresses.
+
+**List the cluster's other addresses and aliases on every node.** Set
+`COWORKERD_EGRESS_CLUSTER_ADDRESSES` to a comma-separated list of the
+following entries that apply to your deployment. The image adds them to
+the existing exclusions, including the control plane address.
+
+- Load balancer and NAT addresses, and the host addresses used to publish
+  cluster ports.
+- Each node's additional public addresses and the private addresses of
+  nodes that use nondefault ports.
+- DNS names and aliases for cluster services whose addresses can change.
+- The full prefix of each NAT64 translator in your network.
+
+For individual hosts, list their addresses. Excluding an entire subnet
+also blocks unrelated services on it, including your database.
+
+Use only `ADDRESS`, `CIDR` or `HOST[:PORT]`. Write IPv6 addresses without
+brackets. A port on a hostname does not limit the exclusion to that port.
+URLs, address ranges and invalid ports prevent startup. Make sure that
+each node can resolve every name. [An unresolved name without a port](#check-cluster-names)
+blocks all raw TCP on that node until the first successful lookup.
+
+The node rechecks open TCP connections. It cuts the connection when any
+of the following changes occur. The remote service sees a reset.
+
+- The tenant is deleted.
+- An administrator revokes the private network grant needed for the connection.
+- An administrator attaches an outbound Worker to the tenant.
+- The destination becomes a cluster address.
+
 ## Set up the nodes
 
-1. **List the cluster's own addresses first.** Include public addresses a node cannot
-   discover, such as load balancers, NAT addresses and additional interfaces. Replace
-   the example with your own complete list. The image keeps the control plane address
-   and adds these entries. Do not put the database in this list. It blocks destinations.
-2. Open only private port 5432. Leave the public list unset. Both TCP lists start
-   empty and port 25 always stays closed. These settings do not change `fetch()`.
+Replace the example address with your complete list of cluster addresses.
+Keep the test database outside those exclusions. Open only private port
+5432 and leave the public list unset. Both TCP port lists start empty.
+Port 25 always stays closed. The TCP port lists do not change `fetch()`.
 
 ```sh
 export COWORKERD_EGRESS_CLUSTER_ADDRESSES='203.0.113.10'
@@ -51,11 +96,6 @@ export COWORKERD_EGRESS_TCP_PRIVATE_PORTS=5432
 The two port lists accept comma-separated ports and ranges such as `5432,6379,9000-9100`. A nonempty list
 replaces the corresponding configured list. An unset or empty variable leaves
 that list unchanged. The image defaults to both lists empty.
-
-`COWORKERD_EGRESS_CLUSTER_ADDRESSES` adds comma-separated IP addresses, CIDRs
-or hostnames to the cluster exclusions. Write IPv6 addresses without brackets.
-A hostname may include a port, but the exclusion applies to every port.
-A malformed list stops startup and the error names the variable.
 
 In this shell follow [quickstart, sections 0 and 1](quickstart.md) with the 0.7.4
 package and the three-node profile. Save the administrator credential as in section 2
@@ -376,21 +416,25 @@ The comparison orders values for one object in this table. It provides no
 ordering across objects. Use an idempotency key if repeating a logical
 operation must have only one effect.
 
-## If the node reports `EGRESS_DENIED: cluster`
+## Check cluster names
 
-Check whether the database address belongs to the cluster or appears in its
-exclusions. Also check `egress.cluster.unresolvedNames` in the state of the node
-that refused the connection. If the count is above zero, look for the
-`[egress]` event `cluster-name` with `"resolved":false`. It names the host that
-failed to resolve and lists the affected ports in `tcpPortsRefused`.
+For `EGRESS_DENIED: cluster`, check the [cluster addresses](#cluster-addresses)
+and reserved ports first. Check `egress.cluster.unresolvedNames` in the
+state of the node that refused the connection. If the count is above zero,
+look for the `[egress]` event `cluster-name` with `"resolved":false`.
+It names the entry that failed to resolve.
 
-While a cluster endpoint with a port fails to resolve, that node refuses raw TCP
-connections from **every tenant to all cluster endpoint ports at every address**.
-These include the node and control plane ports (by default 8930, 8934 and 8940)
-and the object store port. If the store uses port 443, the node refuses even
-raw TCP connections to unrelated servers on 443. Other ports and `fetch()`
-keep their usual rules. An unresolved name listed without a port does not
-trigger this restriction on its own.
+- **Name without a port.** Until the first successful lookup, the node
+  refuses all raw TCP connections for every tenant, on every port.
+- **Name with a port.** While the name fails to resolve, the node refuses
+  raw TCP connections from every tenant to all cluster endpoint ports at
+  every address. Check `tcpPortsRefused` in the log. The list includes
+  the node and control plane ports (by default 8930, 8934 and 8940) and
+  the object store port. If the store uses port 443, the restriction also
+  covers unrelated servers on 443.
+
+These DNS restrictions apply to raw TCP. The usual `fetch()` rules
+still apply, including the reserved ports on private addresses.
 
 Check DNS from each node. If your control plane uses a different address from
 the image default `apiserver:8940`, set `COWORKERD_CONTROL_ADDRESS` to its

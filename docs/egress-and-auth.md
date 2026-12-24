@@ -27,6 +27,11 @@ The threaded kernel binds an isolate's global outbound to the Worker's full name
 
 **The cluster's own addresses** are every interface address of the node, its listen, peer and advertised addresses, every member's advertised address, the object storage endpoint, the addresses every control plane registers in object storage (`members/control-plane-<id>`, written before startup completes, renewed every 10 s, removed on clean shutdown, pruned after 24 hours; nodes read the 16 most recently renewed registrations with their existing `members/` listing before opening tenant ingress, cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s), and `egress.clusterAddresses` -- addresses, CIDRs or names, for the control plane, load balancers and networks a node cannot see by itself. The node refreshes this set every 5 seconds and when membership changes. It resolves names in parallel, allowing up to 2 s per name. A `fetch()` request uses the current set without waiting for a refresh. For raw TCP the node checks the destination again after connecting, refreshing the set if membership changed.
 
+On private addresses, ports 8930 and 8934 are reserved for both `fetch()`
+and raw TCP. Raw TCP also refuses the node's actual listening ports and
+port 8934 on public addresses. Follow the [cluster address checklist](guide/outbound-tcp.md#cluster-addresses)
+on every node, including additional addresses, DNS aliases and NAT64 prefixes.
+
 **Private networks for `fetch()`** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)
 require the administrator-set tenant record `egress.privateNetwork: true`. A grant also permits public
 addresses on other ports regardless of the direct default policy. It never opens the unconditional
@@ -60,12 +65,19 @@ Upgrade every node before opening ports. Use the same lists on every node.
 See the [PostgreSQL walkthrough](guide/outbound-tcp.md) and the
 [per-tenant and node limits](guide/outbound-tcp.md#connection-limits).
 
-**Unresolved cluster endpoints.** While a cluster name with a port fails to
-resolve, the affected node refuses raw TCP on every cluster endpoint port
-for all tenants and destinations (`EGRESS_DENIED: cluster`). For example,
-if the object store uses port 443, the node refuses all raw TCP connections to 443.
-This restriction leaves `fetch()` unchanged. Check `egress.cluster.unresolvedNames`
-in the node state. Look for an entry like this in the node log.
+**Open connections.** The node rechecks raw TCP connections and resets
+them if the tenant is deleted, a required private network grant is revoked,
+the tenant gets an outbound Worker or the destination becomes a cluster
+address.
+
+**Unresolved cluster endpoints.** Check `egress.cluster.unresolvedNames`
+in the node state. A cluster name without a port blocks all raw TCP on
+that node until it first resolves. While a name with a port fails to
+resolve, the node refuses raw TCP on every cluster endpoint port for
+all tenants and destinations (`EGRESS_DENIED: cluster`). If the object
+store uses port 443, this includes unrelated servers on 443. These DNS
+restrictions do not change `fetch()`. The node logs the affected name.
+For a name with a port, look for an entry like this.
 
 ```text
 [egress] {"event":"cluster-name","name":"apiserver","resolved":false,"tcpPortsRefused":"443,8930,8934,8940"}
