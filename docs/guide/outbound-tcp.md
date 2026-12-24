@@ -490,9 +490,6 @@ field identifies the failed lookup.
   If the store uses port 443, the restriction also covers unrelated servers
   on 443.
 
-These DNS restrictions apply to raw TCP. The usual `fetch()` rules
-still apply, including the reserved ports on private addresses.
-
 Check DNS from each node. If your control plane uses a different address from
 the image default `apiserver:8940`, set `COWORKERD_CONTROL_ADDRESS` to its
 actual host and port on every node. Keep the cluster exclusions in place.
