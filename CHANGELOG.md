@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.7.3 (2026-12-25)
+## 0.7.3 (2026-12-24)
 
 0.7.3 compacts databases in the bucket. In 0.7.0 to 0.7.2 no merge of several logs and no snapshot by a running owner
 ever happened. At 65,536 small files a database stops uploading, and it can no longer be opened after it closes, after a
