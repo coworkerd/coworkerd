@@ -175,12 +175,27 @@ can receive `503 DO_VERSION_DRAINING`. The first such refusal starts the
 old object is still active at the deadline, the node resets it and ends its
 remaining sessions. See [how a new version takes effect](durable-objects.md).
 
-For a single query, prefer `await client.end()` in `finally` over keeping a
-client on the object. In [three PostgreSQL deployment trials](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040811234),
-the new version answered about 30 seconds after the first refusal when the
-object kept the connection open. When the handler closed the connection,
-each trial still saw one refusal, but the next status check succeeded in
-under a second. Allow for a brief refusal even when you close promptly.
+For a single query, close the client with `await client.end()` in `finally`.
+Even an idle object can briefly refuse a call during deployment. If the
+object refuses a call with `503 DO_VERSION_DRAINING`, wait briefly and retry
+that call. It did not start executing. Check the error code before retrying.
+With `503 DO_CODE_UPDATED`, the call may already have committed writes.
+
+In [three PostgreSQL trials](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040811234)
+on a local three-node cluster, one object closed its client after the query
+and another kept it open across events. Each run used a fresh cluster.
+After deployment, we checked both objects with 250 ms between rounds.
+Each interval runs from the first `DO_VERSION_DRAINING` response to the first
+observed success on v2. The deployment time is separate.
+
+| Run | v2 deploy | Closed, 503 count | Closed, interval | Held, 503 count | Held, interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.575 s | 1 | 0.320 s | 114 | 30.239 s |
+| 2 | 4.533 s | 1 | 0.327 s | 108 | 30.229 s |
+| 3 | 4.599 s | 1 | 0.320 s | 114 | 30.190 s |
+
+The next check succeeded after a single refusal when the handler closed
+its client. With the connection still open, each switch took about 30 seconds.
 
 Before permanently retiring an unreachable node, follow the
 [retirement procedure in the installation guide](install.md#tenant-storage-permissions-in-07).
