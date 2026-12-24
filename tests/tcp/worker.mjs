@@ -19,7 +19,8 @@ export class Probe {
 
 async function dispatch(request, env) {
   const path = new URL(request.url).pathname;
-  const match = /^\/(worker|object)\/(plain|tls)$/.exec(path);
+  // The default Coworkerd route includes the tenant and Worker name.
+  const match = /\/(worker|object)\/(plain|tls)$/.exec(path);
   if (!match) return new Response('Unknown test', { status: 404 });
   if (match[1] === 'object') {
     const id = env.PROBE.idFromName('tcp');
@@ -34,7 +35,7 @@ export default {
   async test(controller, env) {
     for (const caller of ['worker', 'object']) {
       for (const mode of ['plain', 'tls']) {
-        const response = await dispatch(new Request(`https://fixture/${caller}/${mode}`), env);
+        const response = await dispatch(new Request(`https://fixture/tcp/client/${caller}/${mode}`), env);
         const result = await response.json();
         if (result.caller !== caller || result.value !== 42 || result.encrypted !== (mode === 'tls')) {
           throw new Error('Unexpected client result');

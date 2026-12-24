@@ -19,8 +19,9 @@ random IPv4 loopback ports. It generates a one-day CA, a certificate for localho
 temporary passwords. Only the test runtime trusts that CA. The runner removes the servers,
 anonymous volumes, network and temporary files on exit. It leaves downloaded images cached.
 
-For each driver, `workerd test` runs the Worker and calls its Durable Object through a namespace
-binding. Each makes one plain and one TLS connection. The test checks the value 42 and the
+For each driver, `workerd test` dispatches requests under the example route `/tcp/client`.
+The last two path segments select `worker` or `object` and `plain` or `tls`. The Worker calls
+its Durable Object through a namespace binding. Each makes one plain and one TLS connection. The test checks the value 42 and the
 transport of the same session. It fails if either differs or a command times out.
 
 | Client | Server evidence | Settings |
