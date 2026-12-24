@@ -40,7 +40,8 @@ inline std::vector<std::string> clusterEndpoints() {
       std::string(CLUSTER_CONTROL_PLANE) + ":8940"};
 }
 inline std::vector<std::string> configuredClusterAddresses() {
-  return {"5.6.7.4", "5.6.8.0/24", "2600:1234:1::/48", std::string(CLUSTER_CONTROL_NAME) + ":8940"};
+  return {"5.6.7.4", "5.6.8.0/24", "2600:1234:1::/48", "2002:505:505::/48", "64:ff9b::505:506",
+      std::string(CLUSTER_CONTROL_NAME) + ":8940"};
 }
 
 // The IPv6 forms that carry an IPv4 address: mapped, NAT64's well-known prefix, 6to4, and the local-use NAT64 prefix
@@ -84,6 +85,9 @@ inline std::vector<Row> rows() {
   };
   always("cluster", {CLUSTER_NODE, CLUSTER_NODE_V6, CLUSTER_NODE_PRIVATE, CLUSTER_STORE, CLUSTER_CONTROL_PLANE,
       CLUSTER_CONTROL_NAMED, "5.6.7.4", "5.6.8.0", "5.6.8.255", "2600:1234:1::", "2600:1234:1:ffff:ffff:ffff:ffff:ffff"});
+  // An address of the cluster can itself carry an IPv4 address, which is not the cluster's.
+  always("cluster", {"2002:505:505::7", "64:ff9b::505:506"});
+  out.push_back({"5.5.5.5", "", ""});
   always("metadata", {"169.254.169.254", "169.254.170.2", "169.254.169.253", "100.100.100.200", "168.63.129.16",
       "fd00:ec2::254", "fd00:ec2::253", "fd00:ec2::123", "fd00:ec2::23", "fd20:ce::254", "fd00:a9fe:a9fe::1",
       "fd00:c1::a9fe:a9fe"});
@@ -132,9 +136,11 @@ struct Names {
   std::map<std::string, std::vector<std::string>> addresses = {{CLUSTER_CONTROL_NAME, {CLUSTER_CONTROL_NAMED}}};
   std::map<std::string, unsigned> asked;
   std::set<std::string> silent;  // no answer comes
+  std::function<void(const std::string&)> onAsk = [](const std::string&) {};
   Lookup lookup() {
     return [this](std::string host) -> kj::Promise<std::vector<Address>> {
       ++asked[host];
+      onAsk(host);
       if (silent.contains(host)) return kj::NEVER_DONE;
       auto found = addresses.find(host);
       if (found == addresses.end()) return KJ_EXCEPTION(FAILED, "the fixture knows no such name");
