@@ -69,6 +69,7 @@
 #include "memory-observation.h"
 #include "egress.h"
 #include "egress-lease.h"
+#include "egress-roots.h"
 #include "json.h"
 #include "peer-auth.h"
 #include "peer-avoidance.h"
@@ -1246,11 +1247,13 @@ public:
     std::shared_ptr<const WorkerSource> source;
     bool privateNetwork = false;
     bool unavailable = false;
+    std::optional<std::pair<std::string, uint32_t>> durableShard;
   };
   OutboundContext outboundContext(const coworkerd::EgressInvocation& invocation) const {
     OutboundContext result;
     const auto* lease = leases.find(invocation.invocationId);
     const bool matches = lease && lease->matchesExecution(invocation.execution);
+    if (matches) result.durableShard = lease->durableShard;
     if (matches && lease->hasActiveBudget(monotonicTimeMs()) &&
         (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
     if (workerLoads) {
@@ -1278,6 +1281,20 @@ public:
     return result;
   }
 
+  // For the raw connections of a tenant whose call was admitted with revision `admitted` of its manifest. An older one here
+  // says nothing.
+  std::optional<coworkerd::EgressStanding> egressStanding(const std::string& tenant, uint64_t admitted) const {
+    if (workerLoads) {
+      const auto now = tenantCatalog ? tenantCatalog->installedRuntime().standing(tenant) : std::nullopt;
+      if (!now || (!now->deleted && now->revision < admitted)) return std::nullopt;
+      return coworkerd::EgressStanding{now->deleted, now->privateNetwork, now->outbound};
+    }
+    if (!tenants) return std::nullopt;
+    if (tenants->deleting(tenant) || tenants->removedFromCatalog(tenant)) return coworkerd::EgressStanding{true};
+    const auto* record = tenants->tenant(tenant);
+    if (!record) return std::nullopt;
+    return coworkerd::EgressStanding{false, record->privateNetwork, tenants->outbound(tenant) || tenants->outboundUnavailable(tenant)};
+  }
   coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation,
       const OutboundContext& context) {
     const bool attached = context.attachment || context.unavailable;
@@ -3301,6 +3318,7 @@ public:
           allocation->expiresAtMonotonicMs, allocation->pins, allocation->ingressServerId};
       lease.requestLease = allocation->requestLease;
       lease.workerSource = slot->workerSource;
+      lease.durableShard = {target.namespaceId, target.shard};
       leases.add(id, std::move(lease));
       return prepareExecution(std::move(version), sequence, std::move(id), allocation->treeId, "durable", allocation->parentInvocationId,
           allocation->callSequence, allocation->orderSequence, budget.subrequestLimit, allocation->depth,
@@ -3314,6 +3332,7 @@ public:
         : std::make_shared<const VersionPins>(VersionPins{{version->workerId, coworkerd::versionPin(*version)}});
     InvocationLeaseState lease{tree, budget, 0, expires, pins, serverConfig.serverId};
     lease.workerSource = slot->workerSource;
+    lease.durableShard = {target.namespaceId, target.shard};
     if (target.alarmAtUnixMs) {
       lease.requestLease = std::make_shared<coworkerd::RequestLease>(timer);
       lease.requestLease->startFixed(leaseConfig.alarmWallMs * kj::MILLISECONDS);
@@ -15622,6 +15641,10 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << ",\"requestsPerSecond\":" << c.egress.requestsPerSecond << ",\"dnsCacheMs\":" << c.egress.dnsCacheMs
       << ",\"caFile\":" << q(c.egress.caFile) << ",\"systemTrustStore\":" << b(c.egress.systemTrustStore)
       << ",\"clusterAddresses\":" << c.egress.clusterAddresses.size()
+      << ",\"tcpPublicPorts\":" << q(coworkerd::portListText(c.egress.tcpPublicPorts))
+      << ",\"tcpPrivatePorts\":" << q(coworkerd::portListText(c.egress.tcpPrivatePorts))
+      << ",\"tcpIdleMs\":" << c.egress.tcpIdleMs << ",\"tcpConcurrency\":" << c.egress.tcpConcurrency
+      << ",\"tcpConnectsPerSecond\":" << c.egress.tcpConnectsPerSecond
       << "},\"peerAuth\":{\"keyFile\":" << q(c.peerAuth.keyFile) << ",\"windowMs\":" << c.peerAuth.windowMs
       << "},\"forTest\":{\"clockOffsetMs\":" << c.clockOffsetMsForTest << ",\"disableAlreadyPlaced\":" << b(c.disableAlreadyPlacedForTest)
       << ",\"versionResolution\":" << q(d.versionResolutionForTest) << ",\"deploymentApplyDelayMs\":" << d.deploymentApplyDelayMsForTest
@@ -15704,6 +15727,7 @@ int run(Launch launch) {
   // Outbound requests and the peer key, as the file says or these override; the rules are checked here.
   if (const char* mode = std::getenv("COWORKERD_EGRESS_MODE"); mode != nullptr && *mode) serverConfig.egress.mode = mode;
   if (const char* policy = std::getenv("COWORKERD_EGRESS_DEFAULT_POLICY"); policy != nullptr && *policy) serverConfig.egress.defaultPolicy = policy;
+  coworkerd::applyEgressEnvironment(serverConfig.egress, std::getenv);
   if (const char* file = std::getenv("COWORKERD_PEER_KEY_FILE"); file != nullptr && *file) serverConfig.peerAuth.keyFile = file;
   KJ_REQUIRE(serverConfig.egress.mode == "on" || serverConfig.egress.mode == "off", "egress.mode must be on or off");
   KJ_REQUIRE(serverConfig.egress.defaultPolicy == "public" || serverConfig.egress.defaultPolicy == "deny",
@@ -15819,7 +15843,9 @@ int run(Launch launch) {
       *headerTable, suspects, serverConfig.memoryBudgetBytes, std::move(bindingAddresses));
   runtime.setHostCheckOomGuard([&hostCheck]() { return hostCheck.takeOomExposure(); });
   runtime.setExecutionIncarnation(membership->executionIncarnation());
-  if (egressOn) runtime.enableEgress("unix:" + egressSocket);
+  if (egressOn) {
+    runtime.enableEgress("unix:" + egressSocket, coworkerd::egress::handOverTrustRoots(serverConfig.egress));
+  }
   // The heartbeats announce the durable processes: a node without one is no Durable Object shard's default owner.
   membership->setDurableProcesses(runtime.durableProcesses());
   // Protected startup recovery and grouped control application add their
@@ -15830,7 +15856,8 @@ int run(Launch launch) {
   membership->setPeerCapabilities(peerCapabilities | coworkerd::PEER_KEEPS_COVERED_FILES);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
-  std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
+  std::vector<std::string> ownEndpoints = {std::string(coworkerd::egress::INGRESS_SCHEME) + "://" + launch.listenAddress,
+      serverConfig.peerListenAddress,
       serverConfig.membership.advertisedAddress, serverConfig.desiredState.objectStore.endpoint};
   for (const auto& [peerId, address] : serverConfig.peers) ownEndpoints.push_back(address);
   using Deployment = catalog::NodeDeployment<coworkerd::ObjectStore>;
@@ -16091,13 +16118,27 @@ int run(Launch launch) {
         return endpoints;
       },
       [&runtime](const std::string& token) { return runtime.egressSource(token); },
-      [&server, &httpOverCapnpFactory](const coworkerd::EgressInvocation& invocation) {
+      [&server, &httpOverCapnpFactory, &shards, &membership](const coworkerd::EgressInvocation& invocation) {
         const auto context = server.outboundContext(invocation);
         coworkerd::EgressRoute route;
         route.charge = [&server, context](const coworkerd::EgressInvocation& caller) {
           return server.chargeEgress(caller, context);
         };
         route.privateNetwork = context.privateNetwork;
+        if (invocation.durable) route.held = [&shards, &membership, shard = context.durableShard]() {
+          const auto& view = membership->view();
+          return !view.selfExpired && !view.identityTaken && (!shard || shards.stillHolds(shard->first, shard->second));
+        };
+        route.standing = [&server, role = context.role, tenant = coworkerd::tenantOf(invocation.execution.worker),
+            admitted = context.source ? context.source->tenant()->manifest.revision : 0]() {
+          auto now = server.egressStanding(tenant, admitted);
+          if (role) {
+            // An outbound Worker's own connections pass no other one by. They end with the customer whose request they are for.
+            if (now) now->outbound = false;
+            if (auto customer = server.egressStanding(role->source.tenant, 0); customer && customer->deleted) return customer;
+          }
+          return now;
+        };
         if (context.role) {
           route.operation = context.role->operation;
         } else if (context.attachment) {
@@ -16214,7 +16255,6 @@ int run(Launch launch) {
   kj::HttpServer bindingServer(timer, *headerTable, bindingRpc);
   kj::HttpServer peerServer(timer, *headerTable, peerRpc);
   kj::HttpServer sourceServer(timer, *headerTable, source, {.callbacks = source});
-  kj::HttpServer egressServer(timer, *headerTable, egress);
 
   class ControlPeerTaskErrors final: public kj::TaskSet::ErrorHandler {
     void taskFailed(kj::Exception&& error) override {
@@ -16378,7 +16418,7 @@ int run(Launch launch) {
   ingress.exclusiveJoin(bindingServer.listenHttp(*bindingListener))
       .exclusiveJoin(kj::mv(peerService))
       .exclusiveJoin(sourceServer.listenHttp(*sourceListener))
-      .exclusiveJoin(egressOn ? egressServer.listenHttp(*egressListener).exclusiveJoin(egress.run()) : kj::Promise<void>(kj::NEVER_DONE))
+      .exclusiveJoin(egressOn ? egress.listen(*egressListener).exclusiveJoin(egress.run()) : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(peerAuth.run())
       .exclusiveJoin(runtime.run())
       .exclusiveJoin(hostCheck.run(timer))
@@ -16402,7 +16442,10 @@ int run(Launch launch) {
           : desiredState->run().exclusiveJoin(drain.started())
               .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))
-      .exclusiveJoin(drain.done().then([&exitCode](int code) { exitCode = code; }))
+      .exclusiveJoin(drain.done().then([&exitCode, &egress](int code) {
+        exitCode = code;
+        return egress.endConnections("drain");
+      }))
       .wait(waitScope);
   } catch (...) {
     membership->stop().wait(waitScope);
@@ -16470,11 +16513,13 @@ int runSelfCheck(const std::vector<std::string>& args) {
   if (const char* policy = std::getenv("COWORKERD_EGRESS_DEFAULT_POLICY"); policy != nullptr && *policy) c.egress.defaultPolicy = policy;
   if (const char* file = std::getenv("COWORKERD_PEER_KEY_FILE"); file != nullptr && *file) c.peerAuth.keyFile = file;
   try {
+    coworkerd::applyEgressEnvironment(c.egress, std::getenv);
     KJ_REQUIRE(c.egress.mode == "on" || c.egress.mode == "off", "egress.mode must be on or off");
     KJ_REQUIRE(c.egress.defaultPolicy == "public" || c.egress.defaultPolicy == "deny", "egress.defaultPolicy must be public or deny");
     coworkerd::EgressService::check(c.egress);
     report("egress", true, ",\"mode\":\"" + jsonEscape(c.egress.mode) + "\",\"defaultPolicy\":\"" +
-        jsonEscape(c.egress.defaultPolicy) + "\"");
+        jsonEscape(c.egress.defaultPolicy) + "\",\"tcpPublicPorts\":\"" + coworkerd::portListText(c.egress.tcpPublicPorts) +
+        "\",\"tcpPrivatePorts\":\"" + coworkerd::portListText(c.egress.tcpPrivatePorts) + "\"");
   } catch (const kj::Exception& error) {
     report("egress", false, ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
   }

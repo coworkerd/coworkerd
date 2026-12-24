@@ -1,5 +1,6 @@
 // Where tenant code may connect to: see egress-destination.h.
 #include "egress-destination.h"
+#include "egress-connection.h"
 #include "event-loop.h"
 #include "native-resource-plan.h"
 #include "support.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -26,7 +28,14 @@ constexpr size_t DNS_CACHE_ENTRIES = 4096;
 // threads at most at once (a lookup beyond them waits for one to end, within its caller's deadline; a thread a deadline
 // abandoned counts until it ends).
 constexpr uint32_t CLUSTER_NAME_RESOLUTION_MS = 2000;
-constexpr uint32_t RESOLVER_THREADS = 16;
+constexpr uint32_t TENANT_LOOKUPS = 32, LOOKUPS_OF_ONE_TENANT = 8;
+constexpr uint32_t CLUSTER_LOOKUPS = 16, LOOKUPS_OF_ONE_NAME = 4;
+kj::Promise<std::vector<Address>> systemLookup(std::string host, Place place);
+// Where a node's ingress and its peer listener are unless the configuration says otherwise (listenAddress,
+// peerListenAddress). The control plane's port needs no such rule: when it listens on every address it registers those of all
+// its interfaces, up to 64, and when it listens on one, only that one answers (controlAddresses() in apiserver/main.c++).
+constexpr uint16_t DEFAULT_PEER_PORT = 8934;
+const std::set<uint16_t> DEFAULT_NODE_PORTS = {8930, DEFAULT_PEER_PORT};
 
 std::optional<Address> fromSockaddr(const sockaddr* value) {
   Address address;
@@ -55,8 +64,11 @@ Range range(const char* text) {
 // The IPv4 addresses an IPv6 form carries, judged in its place: an IPv4-mapped address, NAT64's well-known prefix and
 // 6to4 carry one. The local-use NAT64 prefix 64:ff9b:1::/48 may carry one at any of the places RFC 6052 allows inside
 // it (a /48, /56, /64 or /96 translator prefix), and which one a translator uses is not known here, so every reading
-// whose other bits are as RFC 6052 requires -- bits 64 to 71 zero and the bits after the address zero -- counts, and
-// an address that reads as several is judged by all of them. None for any other address.
+// counts, and an address that reads as several is judged by all of them. The bits after the address should be zero, but a
+// translator ignores them (RFC 6052, section 2.2). Two readings are none, but bits of a longer prefix: an address in
+// 0.0.0.0/8, which is nobody's, with other bits after it, and one that ends in two zero octets, so that the fourth group of
+// a prefix 64:ff9b:1:XXXX::/96 may have any value. A prefix with bits in the fifth or sixth group cannot be told from an
+// address there, and it can be refused for that. None for any other address.
 std::vector<Address> carried(const Address& address) {
   if (!address.v6) return {};
   static const Range MAPPED = range("::ffff:0:0/96"), NAT64 = range("64:ff9b::/96"), LOCAL_NAT64 = range("64:ff9b:1::/48"),
@@ -66,20 +78,30 @@ std::vector<Address> carried(const Address& address) {
   if (!LOCAL_NAT64.contains(address)) return {};
   if (address.bytes[8] != 0) return {};  // RFC 6052: the byte at bits 64 to 71 is zero in every embedding
   std::vector<Address> inner;
-  // {the bytes of the address} with {the bytes that must be zero after it}, by translator prefix length.
+  // {the bytes of the address} with {the bytes after it}, by translator prefix length.
   static const std::vector<std::pair<std::array<int, 4>, std::array<int, 5>>> READINGS = {
     {{6, 7, 9, 10}, {11, 12, 13, 14, 15}},   // /48
     {{7, 9, 10, 11}, {12, 13, 14, 15, 8}},   // /56
     {{9, 10, 11, 12}, {13, 14, 15, 8, 8}},   // /64
     {{12, 13, 14, 15}, {8, 8, 8, 8, 8}},     // /96 (nothing follows it)
   };
-  for (const auto& [bytes, zeroes] : READINGS) {
-    if (!std::all_of(zeroes.begin(), zeroes.end(), [&](int at) { return address.bytes[at] == 0; })) continue;
+  for (const auto& [bytes, after] : READINGS) {
     Address one;
     for (size_t i = 0; i < bytes.size(); ++i) one.bytes[i] = address.bytes[bytes[i]];
+    if (one.bytes[2] == 0 && one.bytes[3] == 0) continue;
+    if (one.bytes[0] == 0 && std::any_of(after.begin(), after.end(), [&](int at) { return address.bytes[at] != 0; })) continue;
     if (std::find(inner.begin(), inner.end(), one) == inner.end()) inner.push_back(one);
   }
   return inner;
+}
+// An IPv4-mapped address of the cluster is the IPv4 address: the plain form of it is judged as such, and so is every form
+// that carries it.
+Address plain(const Address& address) {
+  static const Range MAPPED = range("::ffff:0:0/96");
+  return MAPPED.contains(address) ? v4At(address, 12) : address;
+}
+Range plain(const Range& given) {
+  return given.bits >= 96 && !plain(given.base).v6 ? Range{plain(given.base), given.bits - 96} : given;
 }
 // What a destination address is judged as: the IPv4 addresses it carries, else itself.
 std::vector<Address> judged(const Address& address) {
@@ -100,6 +122,32 @@ std::pair<std::string, std::string> splitHostPort(const std::string& text) {
   const auto colon = text.rfind(':');
   if (colon == std::string::npos) return {lower(text), ""};
   return {lower(text.substr(0, colon)), text.substr(colon + 1)};
+}
+
+// No name ends in a number: such a host is an address, or nothing.
+bool endsInNumber(std::string host) {
+  while (host.ends_with('.')) host.pop_back();
+  const auto last = host.substr(host.rfind('.') + 1);
+  return !last.empty() && std::all_of(last.begin(), last.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// What is wrong with a cluster entry that is not valid, and what to write instead.
+std::string entryAdvice(const std::string& text) {
+  const auto instead = [](const std::string& entry) { return parseClusterEntry(entry).valid() ? ": " + entry : std::string(); };
+  if (auto scheme = text.find("://"); scheme != std::string::npos) {
+    auto host = text.substr(scheme + 3);
+    return "it is a URL; write the host alone" + instead(host.substr(0, host.find('/')));
+  }
+  auto [host, port] = splitHostPort(text);
+  const auto colons = std::count(text.begin(), text.end(), ':');
+  if (text.starts_with('[') || (colons > 1 && parseIp(host)))
+    return "write an IPv6 address alone or as [ADDRESS]:PORT" + instead(host.empty() ? text.substr(1, text.find(']') - 1) : host);
+  if (colons == 1 && parseClusterEntry(host).valid())
+    return "\"" + port + "\" is no port from 1 to 65535; write the host alone or HOST:PORT" + instead(host);
+  if (text.find('/') != std::string::npos) return "it is no network; write ADDRESS/BITS, such as 10.0.0.0/24";
+  if (validHost(host) && endsInNumber(host))
+    return "it is neither an address nor a name; write every address as an entry of its own, or a network such as 10.0.0.0/24";
+  return "write an address, a network such as 10.0.0.0/24, or a name, with or without a port";
 }
 
 }  // namespace
@@ -231,9 +279,26 @@ std::optional<Authority> parseAuthority(const std::string& text) {
 }
 
 ClusterEntry parseClusterEntry(const std::string& text) {
-  if (auto value = parseRange(text)) return {value, ""};
-  if (auto [host, port] = splitHostPort(text); validHost(host)) return {std::nullopt, host};
-  return {};
+  if (auto value = parseRange(text)) return {plain(*value), "", std::nullopt};
+  if (text.starts_with('[')) {
+    auto given = parseAuthority(text);
+    if (!given || !(given->port.empty() || parsePort(given->port))) return {};
+    return {plain(Range{*given->literal, 128}), "", std::nullopt};
+  }
+  auto [host, digits] = splitHostPort(text);
+  const auto port = parsePort(digits);
+  if (!validHost(host) || (endsInNumber(host) && !parseIp(host)) || (text.find(':') != std::string::npos && !port)) return {};
+  return {std::nullopt, host, port};
+}
+
+ClusterEntry requireClusterEntry(const std::string& text) {
+  auto entry = parseClusterEntry(text);
+  if (!entry.valid()) {
+    kj::throwFatalException(kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__,
+        kj::str("the entry \"", text.c_str(), "\" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid: ",
+            entryAdvice(text).c_str())));
+  }
+  return entry;
 }
 
 std::string refusal(const std::vector<Address>& addresses, const Cluster& cluster, const Rule& rule) {
@@ -252,30 +317,73 @@ EgressDestinations::EgressDestinations(const EgressConfig& config, kj::Network& 
     std::function<std::vector<std::string>()> clusterEndpoints, std::shared_ptr<InvocationSocketBudget> sockets,
     Lookup lookup)
     : dnsCacheMs(config.dnsCacheMs), network(network), timer(timer), clusterEndpoints(std::move(clusterEndpoints)),
-      sockets(std::move(sockets)), lookup(std::move(lookup)) {
+      sockets(std::move(sockets)), lookup(lookup ? std::move(lookup) : Lookup(systemLookup)),
+      tenantPlaces(std::make_shared<LookupPlaces>(TENANT_LOOKUPS, LOOKUPS_OF_ONE_TENANT)),
+      clusterPlaces(std::make_shared<LookupPlaces>(CLUSTER_LOOKUPS, LOOKUPS_OF_ONE_NAME)) {
   for (const auto& text : config.clusterAddresses) {
-    auto entry = parseClusterEntry(text);
-    KJ_REQUIRE(entry.valid(), "invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
+    auto entry = requireClusterEntry(text);
     if (entry.range) staticCluster.ranges.push_back(*entry.range);
-    else configuredNames.push_back(entry.name);
+    else configuredNames.push_back(entry);
   }
-  if (!this->lookup) this->lookup = [this](std::string host) { return systemLookup(std::move(host)); };
   auto ready = kj::newPromiseAndFulfiller<void>();
   readyPromise = ready.promise.fork();
   readyFulfiller = kj::mv(ready.fulfiller);
 }
 
-// ---- Resolution (the node's own; getaddrinfo off the event loop, at most RESOLVER_THREADS threads at once) ------
-kj::Promise<std::vector<Address>> EgressDestinations::systemLookup(std::string host) {
-  if (resolvers->load() >= RESOLVER_THREADS) ++resolverWaits;
-  while (resolvers->load() >= RESOLVER_THREADS) co_await timer.afterDelay(5 * kj::MILLISECONDS);
-  resolvers->fetch_add(1);
+// ---- Resolution (the node's own; getaddrinfo off the event loop, on a thread for each lookup that has a place) ------
+LookupPlaces::Summary LookupPlaces::summary() const {
+  std::lock_guard lock(mutex);
+  return {running, tenants.size(), waits};
+}
+
+kj::Promise<Place> LookupPlaces::take(kj::Timer& timer, std::string tenant) {
+  const auto self = shared_from_this();
+  uint64_t ticket;
+  {
+    std::lock_guard lock(mutex);
+    ticket = ++tickets;
+    tenants[tenant].waiting.insert(ticket);
+  }
+  KJ_DEFER(release(tenant, ticket));
+  auto place = turn(tenant, ticket);
+  if (!place) {
+    std::lock_guard lock(mutex);
+    ++waits;
+  }
+  while (!place) {
+    co_await timer.afterDelay(5 * kj::MILLISECONDS);
+    place = turn(tenant, ticket);
+  }
+  co_return place;
+}
+
+Place LookupPlaces::turn(const std::string& tenant, uint64_t ticket) {
+  std::unique_lock lock(mutex);
+  auto& mine = tenants.at(tenant);
+  if (running >= most || mine.running >= each || *mine.waiting.begin() != ticket) return nullptr;
+  for (const auto& [name, other] : tenants) if (!other.waiting.empty() && other.running < mine.running) return nullptr;
+  ++running;
+  ++mine.running;
+  lock.unlock();
+  return Place(this, [self = shared_from_this(), tenant](void*) { self->release(tenant, std::nullopt); });
+}
+
+// Of a lookup that has ended, or of a ticket that waits no more.
+void LookupPlaces::release(const std::string& tenant, std::optional<uint64_t> ticket) {
+  std::lock_guard lock(mutex);
+  auto found = tenants.find(tenant);
+  if (ticket) found->second.waiting.erase(*ticket);
+  else --running, --found->second.running;
+  if (found->second.running == 0 && found->second.waiting.empty()) tenants.erase(found);
+}
+
+namespace {
+kj::Promise<std::vector<Address>> systemLookup(std::string host, Place place) {
   auto pair = kj::newPromiseAndCrossThreadFulfiller<std::vector<Address>>();
   // Held through a shared_ptr: the thread's state must be destructible without throwing (KJ's Own may throw).
   auto fulfiller = std::make_shared<kj::Own<kj::CrossThreadPromiseFulfiller<std::vector<Address>>>>(kj::mv(pair.fulfiller));
-  std::thread([host = std::move(host), fulfiller, counter = resolvers]() mutable {
-    // The thread counts until it ends, whoever still waits for its answer.
-    struct Release { std::shared_ptr<std::atomic<uint32_t>>& counter; ~Release() { counter->fetch_sub(1); } } release{counter};
+  // The thread has the place until it ends, whoever still waits for its answer. One that cannot start gives it back.
+  std::thread([host = std::move(host), fulfiller, place = std::move(place)]() {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -295,22 +403,23 @@ kj::Promise<std::vector<Address>> EgressDestinations::systemLookup(std::string h
     if (addresses.empty()) (*fulfiller)->reject(KJ_EXCEPTION(FAILED, "name resolution gave no address"));
     else (*fulfiller)->fulfill(kj::mv(addresses));
   }).detach();
-  co_return co_await kj::mv(pair.promise);
+  return kj::mv(pair.promise);
 }
+}  // namespace
 
-kj::Promise<std::vector<Address>> EgressDestinations::resolve(const std::string& host) {
-  const double now = monotonicTimeMs();
-  if (dnsCacheMs > 0) {
+kj::Promise<std::vector<Address>> EgressDestinations::resolve(const std::string& host, const std::string& tenant) {
+  const auto cached = [&] {
     auto found = dnsCache.find(host);
-    if (found != dnsCache.end() && found->second.second > now) {
-      ++dnsHits;
-      co_return found->second.first;
-    }
-  }
+    return dnsCacheMs > 0 && found != dnsCache.end() && found->second.second > monotonicTimeMs() ? &found->second.first : nullptr;
+  };
+  if (auto* known = cached()) { ++dnsHits; co_return *known; }
+  auto place = co_await tenantPlaces->take(timer, tenant);
+  // Another lookup of the name may have answered meanwhile.
+  if (auto* known = cached()) { ++dnsHits; co_return *known; }
   ++dnsLookups;
   std::vector<Address> addresses;
   try {
-    addresses = co_await lookup(host);
+    addresses = co_await lookup(host, kj::mv(place));
     KJ_REQUIRE(!addresses.empty(), "name resolution gave no address");
   } catch (const kj::Exception&) {
     ++dnsFailures;
@@ -334,18 +443,45 @@ std::string EgressDestinations::endpointsSignature() {
 // starts a refresh and is judged against the set as it is until that refresh ends: no connection waits for one (but the
 // first, which every connection waits for: open()).
 void EgressDestinations::refreshIfChanged() {
-  if (endpointsSignature() == refreshedSignature) return;
+  if (endpointsSignature() != refreshedSignature && startRefresh()) ++backgroundRefreshes;
+}
+
+// Every refresh starts here, and none beside another: one that began earlier and ends later would put an older set back.
+// False when one is running, which the caller joins.
+bool EgressDestinations::startRefresh() {
   // A settled refresh is released here, never from its own continuation (KJ's fork must outlive that).
   if (refreshSettled) { refreshing = kj::none; refreshSettled = false; }
-  if (refreshing != kj::none) return;
-  ++backgroundRefreshes;
-  refreshing = refreshCluster().then([this]() { refreshSettled = true; }, [this](kj::Exception&& error) {
+  if (refreshing != kj::none) return false;
+  refreshing = refreshOnce().then([this]() { refreshSettled = true; }, [this](kj::Exception&& error) {
     refreshSettled = true;
+    ++failedRefreshes;
     clusterLastError = error.getDescription().cStr();
   }).fork();
+  return true;
 }
 
 kj::Promise<void> EgressDestinations::refreshCluster() {
+  startRefresh();
+  const auto failures = failedRefreshes;
+  co_await KJ_ASSERT_NONNULL(refreshing).addBranch();
+  KJ_REQUIRE(failedRefreshes == failures, "the cluster's addresses could not be refreshed", clusterLastError.c_str());
+}
+
+// Waits for the refresh that the present endpoints call for, or for the one that is running. False when that takes too
+// long or fails. Whether they have changed again meanwhile is for judge() to see.
+kj::Promise<bool> EgressDestinations::refreshed(kj::TimePoint deadline) {
+  const auto failures = failedRefreshes;
+  refreshIfChanged();
+  bool late = false;
+  try {
+    co_await timer.timeoutAt(deadline, KJ_ASSERT_NONNULL(refreshing).addBranch());
+  } catch (const kj::Exception&) {
+    late = true;
+  }
+  co_return !late && failedRefreshes == failures;
+}
+
+kj::Promise<void> EgressDestinations::refreshOnce() {
   const auto signature = endpointsSignature();
   Cluster next = staticCluster;
   // This node's own interfaces: whatever it listens on is reachable there.
@@ -357,26 +493,66 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     }
     freeifaddrs(interfaces);
   }
-  std::set<std::string> names(configuredNames.begin(), configuredNames.end());
+  std::set<std::string> names, namesWithPort;
+  std::map<std::string, std::string> namesWithoutPort;  // and who names them
+  std::set<uint16_t> ports, daemons = DEFAULT_NODE_PORTS, peers = {DEFAULT_PEER_PORT};
+  const auto addName = [&](const std::string& name, std::optional<uint16_t> port, const char* source) {
+    names.insert(name);
+    if (port) namesWithPort.insert(name);
+    else namesWithoutPort.emplace(name, source);
+  };
+  for (const auto& entry : configuredNames) {
+    addName(entry.name, entry.port, "egress.clusterAddresses");
+    if (entry.port) ports.insert(*entry.port);
+  }
   for (const auto& endpoint : clusterEndpoints()) {
     std::string text = endpoint;
-    if (auto scheme = text.find("://"); scheme != std::string::npos) text = text.substr(scheme + 3);
+    std::string scheme;
+    std::optional<uint16_t> port;
+    if (auto end = text.find("://"); end != std::string::npos) {
+      scheme = lower(text.substr(0, end));
+      text = text.substr(end + 3);
+      if (scheme != INGRESS_SCHEME) port = scheme == "https" ? 443 : 80;
+    }
     if (auto slash = text.find('/'); slash != std::string::npos) text.resize(slash);
-    if (text.starts_with('[')) {
-      if (auto close = text.find(']'); close != std::string::npos)
-        if (auto address = parseIp(text.substr(1, close - 1))) next.addresses.insert(*address);
+    // An address alone, as a control plane announces its own: the last group of an IPv6 one is no port.
+    if (auto address = parseIp(text)) {
+      next.addresses.insert(*address);
+      if (port) ports.insert(*port);
       continue;
     }
-    auto [host, port] = splitHostPort(text);
+    const auto addPort = [&] {
+      if (!port) return;
+      ports.insert(*port);
+      if (scheme.empty()) peers.insert(*port);
+      if (scheme.empty() || scheme == INGRESS_SCHEME) daemons.insert(*port);
+    };
+    if (text.starts_with('[')) {
+      if (auto close = text.find(']'); close != std::string::npos) {
+        if (auto address = parseIp(text.substr(1, close - 1))) next.addresses.insert(*address);
+        if (close + 1 < text.size()) if (auto given = parsePort(text.substr(close + 2))) port = given;
+      }
+      addPort();
+      continue;
+    }
+    auto [host, digits] = splitHostPort(text);
+    if (auto given = parsePort(digits)) port = given;
+    addPort();
     if (auto address = parseIp(host)) next.addresses.insert(*address);
-    else if (validHost(host)) names.insert(host);
+    else if (validHost(host)) addName(host, port, "a control plane's registration");
   }
   // Every name at once, each within CLUSTER_NAME_RESOLUTION_MS. A name that does not resolve now keeps the addresses it
   // had: the set never shrinks on a failure.
   std::map<std::string, std::string> failed;
   kj::Vector<kj::Promise<void>> lookups;
   for (const auto& name : names) {
-    lookups.add(timer.timeoutAfter(CLUSTER_NAME_RESOLUTION_MS * kj::MILLISECONDS, lookup(name)).then(
+    auto answer = clusterPlaces->take(timer, name).then([this, name](Place place) {
+      return lookup(name, kj::mv(place));
+    }).then([](std::vector<Address> addresses) {
+      KJ_REQUIRE(!addresses.empty(), "name resolution gave no address");
+      return addresses;
+    });
+    lookups.add(timer.timeoutAfter(CLUSTER_NAME_RESOLUTION_MS * kj::MILLISECONDS, kj::mv(answer)).then(
         [this, name](std::vector<Address> addresses) { clusterNames[name] = std::move(addresses); },
         [&failed, name](kj::Exception&& error) { failed[name] = error.getDescription().cStr(); }));
   }
@@ -387,7 +563,37 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     auto known = clusterNames.find(name);
     if (known != clusterNames.end()) next.addresses.insert(known->second.begin(), known->second.end());
   }
+  std::set<Address> addresses;
+  for (const auto& address : next.addresses) addresses.insert(plain(address));
+  next.addresses = std::move(addresses);
   cluster = std::move(next);
+  currentNames.clear();
+  for (auto name : names) {
+    while (name.ends_with('.')) name.pop_back();  // as parseAuthority() has a tenant's
+    currentNames.insert(std::move(name));
+  }
+  // An unresolved name has an address that is not in the set. On these ports a destination could be that one.
+  const bool hiding = std::any_of(failed.begin(), failed.end(), [&](const auto& one) { return namesWithPort.contains(one.first); });
+  hidingPorts = hiding ? ports : std::set<uint16_t>();
+  nodePorts = std::move(daemons);
+  peerPorts = std::move(peers);
+  std::string portsText;
+  for (auto port : ports) portsText += (portsText.empty() ? "" : ",") + std::to_string(port);
+  // Nothing at all is known of a name that has not resolved once since the start. With no port to tell by, any destination
+  // could be that one.
+  closingNames.clear();
+  for (const auto& [name, source] : namesWithoutPort)
+    if (failed.contains(name) && !clusterNames.contains(name)) closingNames.emplace(name, source);
+  for (const auto& [name, problem] : failed) {
+    if (!unresolvedNames.insert(name).second) continue;
+    if (auto closing = closingNames.find(name); closing != closingNames.end()) nameReport(name, problem, "all", closing->second);
+    else nameReport(name, problem, namesWithPort.contains(name) ? portsText : "", "");
+  }
+  std::erase_if(unresolvedNames, [&](const std::string& name) {
+    if (failed.contains(name)) return false;
+    if (names.contains(name)) nameReport(name, "", "", "");  // else the cluster no longer has it
+    return true;
+  });
   refreshedSignature = signature;
   clusterRefreshedAtUnixMs = wallTimeMsForTest();
   ++clusterRefreshes;
@@ -401,16 +607,56 @@ bool EgressDestinations::markReady() {
 }
 
 // ---- Connecting -------------------------------------------------------------------------------------------------
+kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& destination, uint16_t port,
+    const std::vector<Address>& addresses, const Rule& rule, kj::TimePoint deadline, View view) {
+  if (view == View::CURRENT) {
+    // Again when a member has joined while the refresh ran.
+    while (endpointsSignature() != refreshedSignature) {
+      if (co_await refreshed(deadline)) continue;
+      result.reason = "timeout";
+      co_return;
+    }
+  }
+  if (view == View::CURRENT && !destination.literal && currentNames.contains(destination.host)) result.reason = "cluster";
+  else result.reason = refusedNow(addresses, port, rule, view);
+  // What is left could be the address of a name of the cluster that does not resolve.
+  if (view == View::CURRENT && result.reason.empty() && (!closingNames.empty() || hidingPorts.contains(port)))
+    result.reason = "cluster-name-unresolved";
+  result.denied = !result.reason.empty();
+}
+
+std::string EgressDestinations::refusedNow(const std::vector<Address>& addresses, uint16_t port, const Rule& rule, View view) const {
+  // Nobody but the nodes uses the peer port, so it is closed on public addresses too: a node's second one, for example.
+  if (view == View::CURRENT && peerPorts.contains(port)) return "cluster";
+  // A node does not know every address of the other nodes, so no private address is open on the ports of their daemons.
+  // For fetch() these are the default ones only: a service of the tenant's own may well share a port that an operator has
+  // chosen, 8080 or 80. Asked last, so that it only adds refusals.
+  const auto& daemons = view == View::CURRENT ? nodePorts : DEFAULT_NODE_PORTS;
+  return refusal(addresses, cluster, [&](Reach reach) {
+    auto refused = rule(reach);
+    return refused.empty() && reach == Reach::PRIVATE && daemons.contains(port) ? std::string("cluster") : refused;
+  });
+}
+
 kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority destination, uint16_t port, Rule rule,
-    kj::TimePoint deadline) {
+    kj::TimePoint deadline, View view, std::string tenant) {
   Opened result;
-  co_await readyPromise.addBranch();
-  refreshIfChanged();
+  if (view == View::CURRENT) {
+    try {
+      co_await timer.timeoutAt(deadline, readyPromise.addBranch());
+    } catch (const kj::Exception&) {
+      result.reason = "timeout";
+    }
+    if (!result.reason.empty()) co_return kj::mv(result);
+  } else {
+    co_await readyPromise.addBranch();
+    refreshIfChanged();
+  }
   std::vector<Address> addresses;
   if (destination.literal) addresses = {*destination.literal};
   else {
     try {
-      addresses = co_await timer.timeoutAt(deadline, resolve(destination.host));
+      addresses = co_await timer.timeoutAt(deadline, resolve(destination.host, tenant));
     } catch (const kj::Exception& error) {
       result.reason = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "dns";
     }
@@ -418,10 +664,9 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
   }
   // Every address the name has now is checked; the connection goes only to these.
   result.address = addresses.front().text();
-  if (result.reason = refusal(addresses, cluster, rule); !result.reason.empty()) {
-    result.denied = true;
-    co_return kj::mv(result);
-  }
+  co_await judge(result, destination, port, addresses, rule, deadline, view);
+  if (!result.reason.empty()) co_return kj::mv(result);
+  std::vector<Address> connected;
   for (const auto& address : addresses) {
     sockaddr_storage storage{};
     uint length;
@@ -450,8 +695,10 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
       auto target = network.getSockaddr(&storage, length);
       auto stream = co_await timer.timeoutAt(deadline, target->connect());
       if (upstream.get() != nullptr) stream = kj::mv(stream).attach(kj::mv(upstream));
+      if (view == View::CURRENT) resetOnClose(*stream);
       result.stream = kj::mv(stream);
       result.address = address.text();
+      connected = {address};
       result.reason.clear();
       break;
     } catch (const kj::Exception& error) {
@@ -461,30 +708,58 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
       }
       result.reason = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "connect";
       if (result.reason == "timeout") break;
+      const auto text = error.getDescription();
+      result.unroutable = text.contains(strerror(EHOSTUNREACH)) || text.contains(strerror(ENETUNREACH));
     }
   }
+  if (view == View::CURRENT && !connected.empty()) {
+    // The members may have changed while it was dialled.
+    co_await judge(result, destination, port, connected, rule, deadline, view);
+    if (!result.reason.empty()) result.stream = nullptr;
+  }
   co_return kj::mv(result);
+}
+
+std::string EgressDestinations::otherNodePorts() const {
+  std::string out;
+  for (auto port : nodePorts)
+    if (!DEFAULT_NODE_PORTS.contains(port)) out += (out.empty() ? "" : ",") + std::to_string(port);
+  return out;
+}
+
+bool EgressDestinations::publicAddressConfigured() const {
+  const auto isPublic = [](const Address& address) { return classify(address, {}).empty(); };
+  for (const auto& range : staticCluster.ranges) if (isPublic(range.base)) return true;
+  for (const auto& entry : configuredNames) {
+    auto known = clusterNames.find(entry.name);
+    if (known != clusterNames.end() && std::any_of(known->second.begin(), known->second.end(), isPublic)) return true;
+  }
+  return false;
 }
 
 std::string EgressDestinations::clusterJson() const {
   std::ostringstream out;
   out << "{\"refreshes\":" << clusterRefreshes << ",\"backgroundRefreshes\":" << backgroundRefreshes
       << ",\"refreshedAtUnixMs\":" << clusterRefreshedAtUnixMs
-      << ",\"names\":" << clusterNames.size() << ",\"ranges\":" << cluster.ranges.size() << ",\"addresses\":[";
+      << ",\"names\":" << clusterNames.size() << ",\"unresolvedNames\":" << unresolvedNames.size() << ",\"ranges\":" << cluster.ranges.size() << ",\"addresses\":[";
   size_t index = 0;
   for (const auto& address : cluster.addresses) {
     if (index == 64) { out << ",\"...\""; break; }
     out << (index++ ? "," : "") << "\"" << address.text() << "\"";
   }
+  out << "],\"tcpClosedBy\":[";
+  for (auto it = closingNames.begin(); it != closingNames.end(); ++it)
+    out << (it == closingNames.begin() ? "" : ",") << "{\"name\":\"" << jsonEscape(it->first) << "\",\"source\":\"" << jsonEscape(it->second) << "\"}";
   out << "],\"lastError\":\"" << jsonEscape(clusterLastError.substr(0, 500)) << "\"}";
   return out.str();
 }
 
 std::string EgressDestinations::dnsJson() const {
+  const auto tenants = tenantPlaces->summary(), names = clusterPlaces->summary();
   std::ostringstream out;
   out << "{\"lookups\":" << dnsLookups << ",\"cacheHits\":" << dnsHits << ",\"failures\":" << dnsFailures
-      << ",\"entries\":" << dnsCache.size() << ",\"resolverThreads\":" << resolvers->load()
-      << ",\"resolverWaits\":" << resolverWaits << "}";
+      << ",\"entries\":" << dnsCache.size() << ",\"resolverThreads\":" << tenants.running + names.running
+      << ",\"resolverWaits\":" << tenants.waits + names.waits << ",\"resolverTenants\":" << tenants.tenants << "}";
   return out.str();
 }
 

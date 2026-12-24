@@ -223,6 +223,14 @@ RuntimeTicket RuntimeConsumers::current(const std::string& id) const {
   return it == loaded.end() ? nullptr : it->second;
 }
 
+std::optional<RuntimeConsumers::Standing> RuntimeConsumers::standing(const std::string& id) const {
+  if (gone.contains(id)) return Standing{true};
+  auto ticket = current(id);
+  if (!ticket) return std::nullopt;
+  const auto& manifest = ticket->revision->view()->manifest;
+  return Standing{false, manifest.revision, manifest.privateNetwork, manifest.outbound.has_value()};
+}
+
 Revision RuntimeConsumers::retain(const Tenant& view) const {
   auto found = current(view->manifest.tenantId);
   if (found && sameRevision(found->revision->view(), view)) return found->revision;
@@ -278,6 +286,7 @@ std::vector<RuntimeTicket> RuntimeConsumers::publish(Tenant view, std::span<cons
       old->revision->view()->manifest.revision > m.revision)) return {};
   auto next = std::make_shared<RuntimeUpdate>(RuntimeUpdate{retain(view), {}});
   if (old) evict(m.tenantId);
+  gone.erase(m.tenantId);
   loaded.emplace(m.tenantId, next);
   maxima.insert(next->revision->maxMemoryMiB());
   std::vector<RuntimeTicket> work{next};
@@ -295,6 +304,7 @@ void RuntimeConsumers::evict(const std::string& id) {
 std::vector<RuntimeTicket> RuntimeConsumers::deleted(const std::string& id,
     std::span<const std::string> callers) {
   evict(id);
+  gone.insert(id);
   std::vector<RuntimeTicket> work;
   refresh(work, id, callers);
   return work;

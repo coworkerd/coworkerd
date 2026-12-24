@@ -144,6 +144,14 @@ public:
   std::vector<RuntimeTicket> deleted(const std::string& id, std::span<const std::string> callers);
   void evict(const std::string& id);
   RuntimeTicket current(const std::string& id) const;
+  // What is known now of a tenant whose calls may still be running. Nothing while it is being read again or is not in the
+  // cache: neither says anything about the tenant. A deletion is known of a tenant that was in the cache when it was found.
+  struct Standing {
+    bool deleted = false;
+    uint64_t revision = 0;
+    bool privateNetwork = false, outbound = false;
+  };
+  std::optional<Standing> standing(const std::string& id) const;
   // Synchronous node status on CONTROL. RuntimeRevision has verified each
   // active definition. No cold reads or retired request snapshots here.
   template <typename Visit>
@@ -163,6 +171,7 @@ public:
 
 private:
   std::map<std::string, RuntimeTicket> loaded;
+  std::set<std::string> gone;  // deleted; an id is not used again
   std::multiset<uint32_t> maxima;
   void refresh(std::vector<RuntimeTicket>& work, const std::string& id,
       std::span<const std::string> callers);

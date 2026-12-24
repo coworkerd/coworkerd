@@ -60,11 +60,24 @@ struct EgressPolicyDispatch {
   std::string version;
 };
 
+// What the node knows at this moment of the tenant whose code holds a raw connection.
+struct EgressStanding {
+  bool deleted = false, privateNetwork = false;
+  bool outbound = false;  // an outbound Worker is attached
+};
+
 struct EgressRoute {
   // Select the source once. Debit after resource admission, against
   // the same tenant and attachment used for dispatch.
   std::function<EgressCharge(const EgressInvocation&)> charge;
   bool privateNetwork = false;
+  // For a durable process: whether this node still holds the caller's object, as far as the node knows by itself. Raw
+  // connections ask it while they are open. Empty for stateless calls.
+  std::function<bool()> held;
+  // The call goes on with what it was admitted with, and raw connections outlive what was decided then: they ask this when
+  // they are opened and while they are open. From memory alone. Nothing when the node knows nothing now, which changes
+  // nothing.
+  std::function<std::optional<EgressStanding>()> standing;
   std::shared_ptr<OutboundEgressOperation> operation;
   std::string policyWorker;
   uint64_t attachmentRevision = 0;
@@ -77,8 +90,8 @@ struct InvocationSocketBudget;
 
 class EgressService final: public kj::HttpService {
 public:
-  // `clusterEndpoints`: the cluster's own HOST[:PORT]s this node knows (members, the object store, its own
-  // listeners), asked at every refresh. `source`: the process holding an egress token, if any.
+  // `clusterEndpoints`: the cluster's own endpoints this node knows (members, the object store, its own listeners), in the
+  // forms of egress::EgressDestinations, asked at every refresh. `source`: the process holding an egress token, if any.
   // `route`: selects the caller's debit and policy before DNS or upstream I/O. `metered`: each part of
   // either body as it passes, for the tenant's usage (TenantUsage::egress). `lookup`: replaced only by tests.
   EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
@@ -93,6 +106,12 @@ public:
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody, Response& response) override;
+  // Serves the egress socket: request() for fetch(), and CONNECT for raw TCP (egress-tcp.h), which needs more of its
+  // connection than a kj::HttpServer in front of this service would leave it (egress-connection.h).
+  kj::Promise<void> listen(kj::ConnectionReceiver& socket);
+  kj::Promise<void> serve(kj::Own<kj::AsyncIoStream> connection);
+  // The node leaves: ends the raw connections, and resolves when their targets know it, after a second at most.
+  kj::Promise<void> endConnections(std::string reason);
 
   // Refreshes the cluster's addresses (resolving their names) every few seconds; the first refresh completes before
   // any request is checked.
