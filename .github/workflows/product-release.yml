@@ -11,6 +11,10 @@ on:
         description: 'Build and test the release packages on both architectures without creating a draft.'
         type: boolean
         default: false
+      rehearse:
+        description: 'On main, send the real assets to a marked, non-versioned rehearsal draft. Excludes verify_only.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,8 +24,8 @@ defaults:
     shell: bash
 
 concurrency:
-  # A run that only verifies creates nothing. It neither waits behind the release run of its version nor holds one up.
-  group: ${{ inputs.verify_only && format('product-release-verify-{0}', github.run_id) || format('product-release-{0}', inputs.version) }}
+  # Neither a verification nor a rehearsal claims a product version.
+  group: ${{ (inputs.verify_only || inputs.rehearse) && format('product-release-verify-{0}', github.run_id) || format('product-release-{0}', inputs.version) }}
 
 env:
   VERSION: ${{ inputs.version }}
@@ -33,9 +37,38 @@ env:
   CLUSTER_GROUPS: '11'
 
 jobs:
+  preflight:
+    if: github.repository == 'coworkerd/coworkerd'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      tag: ${{ steps.notes.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the full release text and links before either build
+        id: notes
+        env:
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+          REHEARSE: ${{ inputs.rehearse }}
+        run: |
+          if [[ "$VERIFY_ONLY" == true && "$REHEARSE" == true ]]; then
+            echo "Choose either verification or rehearsal, not both." >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != refs/heads/main && "$VERIFY_ONLY" != true ]]; then
+            echo "Only verification may run outside main." >&2
+            exit 1
+          fi
+          timeout 45s python3 scripts/release_notes.py "$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+          tag="v$VERSION"
+          if [[ "$REHEARSE" == true ]]; then tag="rehearsal-$GITHUB_RUN_ID"; fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
   package:
-    # Only a run that creates no draft may start from another branch than main.
-    if: github.repository == 'coworkerd/coworkerd' && (github.ref == 'refs/heads/main' || inputs.verify_only)
+    needs: preflight
     name: Build and test ${{ matrix.kernel-arch }}
     runs-on: ${{ matrix.runner }}
     # Build, package and unit tests: on 2026-12-24 the cluster step began in minute 42 (x86_64) and 45 (arm64) of
@@ -62,9 +95,6 @@ jobs:
       - name: Check release inputs and pin
         id: pin
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$VERSION" == "$(node -p 'require("./cli/package.json").version')" ]]
-          test -s "docs/releases/$VERSION.md"
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           [[ "$(docker info --format '{{.Architecture}}')" == "$(uname -m)" ]]
           printf 'OUT=%s/product-release\nUNPACK=%s/unpacked-product-release\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -132,6 +162,13 @@ jobs:
           for fixture in coworkerd-platform-test coworkerd-data-ox-keys; do
             docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/$fixture" "$RUNNER_TEMP/cluster-fixtures/"
           done
+      - name: Verify the built assets and pack the cluster fixtures
+        working-directory: ${{ runner.temp }}/product-release
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          # A tar keeps the fixtures executable. An artifact alone does not.
+          tar -cf cluster-fixtures.tar -C "$RUNNER_TEMP/cluster-fixtures" coworkerd-platform-test coworkerd-data-ox-keys
+          sha256sum cluster-fixtures.tar >> SHA256SUMS
       - name: Run the system call cases against the saved release image
         id: cluster
         env:
@@ -152,11 +189,20 @@ jobs:
           export COWORKERD_CLUSTER_RELEASE_IMAGE="$image"
           export COWORKERD_CLUSTER_COWCTL="$UNPACK/$name/bin/cowctl"
           kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --installed)
-          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-observe \
-            2>&1 | tee "$RUNNER_TEMP/cluster-results.log"
-          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce \
-            2>&1 | tee -a "$RUNNER_TEMP/cluster-results.log"
-          awk '/^PASS syscalls-/ { print }' "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
+          export RELEASE_CANDIDATE
+          RELEASE_CANDIDATE=$(sha256sum "$OUT/SHA256SUMS" | cut -d ' ' -f1)
+          mkdir "$RUNNER_TEMP/reports"
+          export COWORKERD_CLUSTER_REPORT_FILE="$RUNNER_TEMP/reports/syscalls-observe.json"
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-observe
+          export COWORKERD_CLUSTER_REPORT_FILE="$RUNNER_TEMP/reports/syscalls-enforce.json"
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce
+      - name: Keep this attempt's case results and bucket reports
+        if: always() && (steps.cluster.outcome == 'success' || steps.cluster.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-report-${{ matrix.arch }}-syscalls-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -164,12 +210,6 @@ jobs:
           name: product-cluster-failure-${{ matrix.arch }}-${{ github.run_attempt }}
           path: build/cluster-diagnostics/
           if-no-files-found: error
-      - name: Verify the built assets and pack the cluster fixtures
-        working-directory: ${{ runner.temp }}/product-release
-        run: |
-          sha256sum --check --strict SHA256SUMS
-          # A tar keeps the fixtures executable. An artifact alone does not.
-          tar -cf cluster-fixtures.tar -C "$RUNNER_TEMP/cluster-fixtures" coworkerd-platform-test coworkerd-data-ox-keys
       - name: Hand the assets and the fixtures to the cluster groups
         # Not yet the tested assets: `product-release-<arch>` is uploaded by the job `tested`, after every group.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -183,7 +223,6 @@ jobs:
             ${{ runner.temp }}/product-release/cluster-fixtures.tar
           if-no-files-found: error
           compression-level: 0
-          overwrite: true
           retention-days: 3
 
   cluster:
@@ -217,8 +256,6 @@ jobs:
       - name: Check release inputs and pin
         id: pin
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$VERSION" == "$(node -p 'require("./cli/package.json").version')" ]]
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           [[ "$(docker info --format '{{.Architecture}}')" == "$(uname -m)" ]]
           [[ "${{ strategy.job-total }}" == "$((2 * CLUSTER_GROUPS))" ]]
@@ -263,9 +300,18 @@ jobs:
           export COWORKERD_CLUSTER_RELEASE_IMAGE="ghcr.io/coworkerd/coworkerd:$VERSION"
           export COWORKERD_CLUSTER_COWCTL="$UNPACK/$name/bin/cowctl"
           kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH")
-          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" --shard "$GROUP/$CLUSTER_GROUPS" \
-            | tee "$RUNNER_TEMP/cluster-results.log"
-          tail -n 2 "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
+          export RELEASE_CANDIDATE
+          RELEASE_CANDIDATE=$(sha256sum "$OUT/SHA256SUMS" | cut -d ' ' -f1)
+          mkdir "$RUNNER_TEMP/reports"
+          export COWORKERD_CLUSTER_REPORT_FILE="$RUNNER_TEMP/reports/$GROUP.json"
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" --shard "$GROUP/$CLUSTER_GROUPS"
+      - name: Keep this attempt's case results and bucket reports
+        if: always() && (steps.cluster.outcome == 'success' || steps.cluster.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-report-${{ matrix.target.arch }}-${{ matrix.group }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -280,13 +326,25 @@ jobs:
     needs: [package, cluster]
     name: Tested assets ${{ matrix.arch }}
     runs-on: ubuntu-24.04
-    # It copies three files from one artifact of the run to another.
+    permissions:
+      contents: read
+      issues: read
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install dependencies for the runner's --list
+        run: npm ci --prefix cli --ignore-scripts --registry=https://registry.npmjs.org
       - name: Take the assets that the groups tested
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -295,6 +353,23 @@ jobs:
       - name: Verify the tested assets before uploading
         working-directory: ${{ runner.temp }}/product-release
         run: sha256sum --check --strict SHA256SUMS
+      - name: Collect all attempts for this architecture from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-report-${{ matrix.arch }}-*
+          path: ${{ runner.temp }}/reports
+      - name: Require exact case coverage and daemon writes for this candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          node scripts/release-evidence.mjs "$RUNNER_TEMP/product-release" "$RUNNER_TEMP/reports" "$RUNNER_TEMP/summary.json"
+      - name: Keep the verified case and bucket summary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-summary-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/summary.json
+          if-no-files-found: error
       - name: Upload the tested assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -308,8 +383,10 @@ jobs:
           overwrite: true
 
   draft:
-    if: ${{ !inputs.verify_only }}
-    needs: [package, cluster, tested]
+    if: github.ref == 'refs/heads/main' && !inputs.verify_only
+    needs: [preflight, package, cluster, tested]
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -328,7 +405,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v$VERSION"
+          tag="$RELEASE_TAG"
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
           if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" > /dev/null; then
             echo "Tag $tag already exists; use a new version or resolve the existing tag before retrying." >&2
@@ -350,7 +427,7 @@ jobs:
         # draft has to be published within the retention.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: image-layout
+          name: ${{ inputs.rehearse && 'rehearsal-image-layout' || 'image-layout' }}
           path: ${{ runner.temp }}/image-layout
           if-no-files-found: error
           compression-level: 0
@@ -360,12 +437,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INDEX: ${{ steps.assemble.outputs.index }}
+          REHEARSE: ${{ inputs.rehearse }}
         run: |
-          tag="v$VERSION"
+          tag="$RELEASE_TAG"
+          title="Coworkerd $VERSION"
+          if [[ "$REHEARSE" == true ]]; then
+            test "$tag" = "rehearsal-$GITHUB_RUN_ID"
+            title="REHEARSAL ONLY - DO NOT PUBLISH - $title (run $GITHUB_RUN_ID)"
+          else
+            test "$tag" = "v$VERSION"
+          fi
           notes="$RUNNER_TEMP/notes.md"
-          cp "docs/releases/$VERSION.md" "$notes"
-          printf '\n## Container image\n\n`ghcr.io/coworkerd/coworkerd:%s` (`linux/amd64`, `linux/arm64`) is pushed when this release is published. Its index digest is `%s`: pin `ghcr.io/coworkerd/coworkerd@%s` to run exactly this image.\n' \
-            "$VERSION" "$INDEX" "$INDEX" >> "$notes"
+          python3 scripts/release_notes.py "$VERSION" --index "$INDEX" > "$notes"
           url=$(gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
-            --title "Coworkerd $VERSION" --notes-file "$notes" "$RUNNER_TEMP/draft/"*)
-          printf '[Draft %s](%s) from %s, image index `%s`.\n' "$tag" "$url" "$GITHUB_SHA" "$INDEX" >> "$GITHUB_STEP_SUMMARY"
+            --title "$title" --notes-file "$notes" "$RUNNER_TEMP/draft/"*)
+          printf '[Draft %s](%s) from %s, image index %s.\n' "$tag" "$url" "$GITHUB_SHA" "$INDEX" >> "$GITHUB_STEP_SUMMARY"
