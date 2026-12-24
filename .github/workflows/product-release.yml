@@ -35,9 +35,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # The cluster suite alone takes about two and a quarter hours on either runner.
     # The cluster suite runs in one job here, one case after another. On 2026-12-24 the former limit of 240 ended a
-    # run on both architectures: after 42 to 46 min for the build and the unit tests, 232 of 242 cases had run in
-    # 3 h 17 min on x86_64 and 222 in 3 h 14 min on arm64. A hosted job ends at 360.
-    timeout-minutes: 330
+    # run on both architectures in that step: it had begun in minute 42 (x86_64) and 45 (arm64) of the job, and after
+    # 197 and 194 minutes 230 and 220 of the 242 cases had run, besides the two system-call rounds. A hosted job ends
+    # at 360 whatever this says.
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
