@@ -29,7 +29,7 @@ Runtime product: `e3cda7d7a74879e9293cf6a069911b3827d32448` in both arms. The or
 - Fixed threaded child: `2de8ffeaef0ce7274847e1cf779a676706f36517a0f92b2959732beec2f61842`.
 - The ordinary `workerd`, API server and launcher are unchanged between arms; all five hashes are in each result. Pre/post checks match.
 
-The final two `.mjs` fixture snapshots are byte-identical. Run `python3 verify.py` here to verify fixture hashes, outcomes and the final guards from the selected records. Each `.json` contains all lifecycle samples emitted by that run, its status totals, assertion outcome and the SHA-256 of the retained full private log. The latter is retained rather than published with unrelated cluster diagnostics. The run source includes the explicit idle/return assertions; successful completion establishes those assertions were executed.
+The final two `.mjs` fixture snapshots are byte-identical. Run [`python3 verify.py`](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/measurements/296-ordinary-session-reuse/verify.py) in this directory in a `v0.7.3` checkout to verify fixture hashes, outcomes and the final guards from the selected records. Each `.json` contains all lifecycle samples emitted by that run, its status totals, assertion outcome and the SHA-256 of the retained full private log. The latter is retained rather than published with unrelated cluster diagnostics. The run source includes the explicit idle/return assertions; successful completion establishes those assertions were executed.
 
 ## Cause and coverage
 

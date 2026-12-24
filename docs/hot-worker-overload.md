@@ -22,7 +22,7 @@ ten-minute run measured [steady throughput on an M4 VM](hot-worker-sustained.md#
 At 15.0 requests/s, all 900 requests completed. There were zero client `OVERLOADED` and
 `PLACEMENT_EXHAUSTED` responses and zero other client errors. Of the 900 replies, 415 completed
 after offers stopped. The overload p99 was 33.10–35.99 s, compared with 4.47–5.37 s in the
-control windows. [First reading JSONL](hot-worker-overload/arm64.jsonl)
+control windows. [First reading JSONL](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/hot-worker-overload/arm64.jsonl)
 
 ### Calibration and service-rate drift
 
@@ -100,7 +100,7 @@ It also tried three 30 s windows at 14.9 requests/s with controls at 10.8 reques
 window completed after offers stopped. The home reached its 128-root limit and recorded
 1, 41, and 39 internal `OVERLOADED` outcomes. The pilot's overload p99 ranged from 36.13 to
 37.14 s. Later readings use 20 s offers to leave room below the hard limit.
-[Pilot JSONL](hot-worker-overload/arm64-pilot.jsonl)
+[Pilot JSONL](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/hot-worker-overload/arm64-pilot.jsonl)
 
 ## Bracketed readings on an 8-vCPU VM
 
@@ -109,7 +109,7 @@ about 5.0 to 3.4 replies/s around 100 s, during the score. The pre-window rate w
 the post-window rate was 9.10/s. During the fixed-rate overload, the cluster delivered
 9.13–9.27/s over seconds 5–20. All 810 overload requests at 13.5/s completed with zero client
 errors. The per-window p99 ranged from 24.22 to 25.33 s. The next bracket extended the ramp
-to 150 s to score after the shift. [90 s ramp JSONL](hot-worker-overload/arm64-short-ramp.jsonl)
+to 150 s to score after the shift. [90 s ramp JSONL](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/hot-worker-overload/arm64-short-ramp.jsonl)
 
 ### 150-second ramp
 
@@ -117,7 +117,7 @@ The 30 s scores on the two sides of the fixed-rate windows were 272 replies (9.0
 and 279 replies (9.30/s), a 2.6% increase. The offer rate of 10.0/s was 10.3% above the
 pre-window score and 7.5% above the post-window score. Over seconds 5–20, the cluster
 delivered 9.20–9.27/s, making the offer rate about 8–9% higher than the loaded rate.
-The 5.4/s controls also returned every reply. [150 s ramp JSONL](hot-worker-overload/arm64-150s-ramp.jsonl)
+The 5.4/s controls also returned every reply. [150 s ramp JSONL](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/hot-worker-overload/arm64-150s-ramp.jsonl)
 
 | Window | Offers / valid replies | Replies during offers | Replies after stop | p50 / p95 / p99 (s) |
 | --- | ---: | ---: | ---: | ---: |

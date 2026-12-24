@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+// Both the document-only job and CTest run this entry point.
+import '../tests/tenant-operations.test.mjs';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const node = read('./main.c++');

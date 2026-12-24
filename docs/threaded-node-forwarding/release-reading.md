@@ -39,7 +39,7 @@ The [client](../../tests/cluster/database-throughput-client.mjs) checked HTTP 20
 body `[{"value":1}]`. The plain Worker returned this fixed body directly. The
 [database fixture](../../tests/cluster/database-home-worker.js) called one no-op Durable Object by
 name through `fetch`, or read one seeded row through D1 with
-`SELECT value FROM sample WHERE id = 1`. The [driver](release-reading.mjs) selects Worker
+`SELECT value FROM sample WHERE id = 1`. The [driver](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/threaded-node-forwarding/release-reading.mjs) selects Worker
 and object names whose homes match the database shard, then checks local ingress attempts and shard
 ownership. Each build in each round used a fresh three-node cluster. Each load warmed for eight
 seconds and ran for ten. Round two reversed the build and load order.
@@ -62,11 +62,11 @@ columns cover the ten-second measurement. These windows are separate from the ta
 
 ## Reproduce
 
-[Raw identities and windows](release-reading.jsonl) include binary and kernel digests, counters,
+[Raw identities and windows](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/threaded-node-forwarding/release-reading.jsonl) include binary and kernel digests, counters,
 actual timings, connection counts and errors. The two product commits are `4cf4e78ca9e2e8653c55d067465158959101c0d8`
 (v0.6.3) and `30abe606e6a9d951ef68eb80c27f79d6c2230de1` (candidate). Both used Clang 19.1.7, CMake Release
 (`-O3 -DNDEBUG`) and each checkout's own verified arm64 kernel. The driver uses the candidate's
-cluster harness and CLI for both. Run from this checkout on Linux with Node.js 22, the
+cluster harness and CLI for both. Run from a `v0.7.3` checkout on Linux with Node.js 22, the
 [build dependencies](../../CONTRIBUTING.md), a Compose-compatible engine and a quiet host.
 The image tags use the first 12 hex digits of each commit. The candidate is the head of
 [#496](https://github.com/coworkerd/coworkerd/pull/496) used for the measurement. Fetch it
