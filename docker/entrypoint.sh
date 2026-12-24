@@ -499,7 +499,8 @@ tool() {
 }
 
 healthcheck() {
-  local role=${1:-node} listen status started=$SECONDS LC_ALL=C
+  local role=${1:-node} listen status LC_ALL=C
+  local started=$SECONDS now=${EPOCHREALTIME:-}
   case $role in
     node) listen=${COWORKERD_LISTEN_ADDRESS:-0.0.0.0:8930} ;;
     apiserver) listen=${COWORKERD_CONTROL_LISTEN_ADDRESS:-0.0.0.0:8940} ;;
@@ -511,25 +512,36 @@ healthcheck() {
   (( ${#status} < 4096 )) || exit 1
   # Closing with unread bytes can reset a healthy server's connection.
   # Both endpoints send short text with Content-Length and may keep the
-  # connection open. Bound the headers and body together, and never change
-  # the status verdict for a truncated or stalled reply. Compose allows
-  # three seconds, so don't start another one-second read after two.
-  local line left=16384 length=16384 REPLY
+  # connection open. Stop draining at two seconds to leave a second for
+  # Compose. A late status still counts, even when the body stalls.
+  local line left=16384 length=16384 body=false REPLY
+  local timeout=1 remaining deadline
+  if [[ -n $now ]]; then deadline=$(( ${now/./} + 2000000 )); fi
   shopt -s nocasematch
-  while (( left > 0 && SECONDS - started < 2 )) &&
-      IFS= read -r -t 1 -n "$left" line <&3; do
-    left=$((left - ${#line} - 1))
-    if [[ -z $line || $line == $'\r' ]]; then
-      if (( length < left )); then left=$length; fi
-      if (( left > 0 && SECONDS - started < 2 )); then
-        IFS= read -r -d '' -t 1 -n "$left" <&3 || :
-      fi
+  while (( left > 0 )); do
+    if [[ -n $now ]]; then
+      now=$EPOCHREALTIME
+      remaining=$(( deadline - ${now/./} ))
+      (( remaining > 0 )) || break
+      if (( remaining < 1000000 )); then printf -v timeout '0.%06d' "$remaining"; fi
+    elif (( SECONDS - started >= 1 )); then
+      # Bash 3 on older test hosts accepts only whole-second timeouts.
       break
     fi
-    if [[ $line =~ ^Content-Length:[[:blank:]]*([0-9]{1,5})[[:space:]]*$ ]]; then
+    if [[ $body == true ]]; then
+      IFS= read -r -d '' -t "$timeout" -n "$left" <&3 || :
+      break
+    fi
+    IFS= read -r -t "$timeout" -n "$left" line <&3 || break
+    left=$((left - ${#line} - 1))
+    if [[ -z $line || $line == $'\r' ]]; then
+      body=true
+      if (( length < left )); then left=$length; fi
+    elif [[ $line =~ ^Content-Length:[[:blank:]]*([0-9]{1,5})[[:space:]]*$ ]]; then
       length=$((10#${BASH_REMATCH[1]}))
     fi
   done
+  shopt -u nocasematch
   [[ $status == *" 200 "* ]]
 }
 

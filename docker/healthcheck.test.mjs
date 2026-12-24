@@ -57,5 +57,15 @@ test('only a complete status line determines readiness, even if the reply stalls
     probe(role, socket => socket.end('HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nx'), 0),
     probe(role, socket => socket.write('HTTP/1.0 200 OK\r\n'), 0),
     probe(role, () => {}, 1),
+    lateStatus(role),
   ]));
 });
+
+async function lateStatus(role) {
+  const start = performance.now();
+  await probe(role, async socket => {
+    await delay(1900);
+    socket.write('HTTP/1.0 200 OK\r\n');
+  }, 0);
+  assert.ok(performance.now() - start < 2500, role + ' left too little time before Compose stops the probe');
+}
