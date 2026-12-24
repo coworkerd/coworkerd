@@ -6,14 +6,18 @@
 
 namespace coworkerd::egress {
 
-// Closing the stream then resets its connection instead of ending it. A socket whose connection is gone already may
-// refuse the option, and needs none.
-inline void resetOnClose(kj::AsyncIoStream& stream) {
+// How the connection to a target ends when its socket is closed. A raw connection resets from the dialling on, and ends
+// normally only when that is asked for at its normal end. So whatever else closes it is a reset, also the system when the
+// node's process is killed and none of its code runs. A socket whose connection is gone already may refuse the option,
+// and needs none.
+inline void setClose(kj::AsyncIoStream& stream, bool reset) {
   kj::runCatchingExceptions([&] {
-    const struct linger now { .l_onoff = 1, .l_linger = 0 };
-    stream.setsockopt(SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+    const struct linger option { .l_onoff = reset, .l_linger = 0 };
+    stream.setsockopt(SOL_SOCKET, SO_LINGER, &option, sizeof(option));
   });
 }
+inline void resetOnClose(kj::AsyncIoStream& stream) { setClose(stream, true); }
+inline void endOnClose(kj::AsyncIoStream& stream) { setClose(stream, false); }
 
 // A connection of the kernel to the egress socket. KJ's HTTP server drops a connection, and cancels what it is doing for
 // it, as soon as the other side has hung up. That is right for fetch(). A tunnel, though, still has to read what waits in

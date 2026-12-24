@@ -110,7 +110,8 @@ public:
     // For raw connections. A destination is judged by a set that a refresh has made of the present endpoints, once before
     // it is dialled, and the address that was connected to once more before it is handed out. Without such a set before
     // the deadline the result is "timeout". A name of the cluster is refused as a name. While a name of the cluster does
-    // not resolve, every destination on a port of the cluster's endpoints is refused: it could be that one.
+    // not resolve, every destination on a port of the cluster's endpoints is refused: it could be that one. The
+    // connection resets when it is closed (egress-connection.h).
     CURRENT,
   };
   // Resolves the host once unless it is an address, checks every address against the cluster's own, the built-in

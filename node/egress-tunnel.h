@@ -33,9 +33,10 @@ public:
   // first. No guarantee: one that is busy for longer still can. A protocol has to mark the end of its data itself.
   static constexpr kj::Duration RESET_PAUSE = 50 * kj::MILLISECONDS;
 
-  // `moved`: content as it passes, in either direction.
+  // `target`: resets its connection when it is closed (resetOnClose()). `moved`: content as it passes, in either
+  // direction.
   Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Timer& timer, Times times, std::function<void(bool toTarget, size_t)> moved);
-  ~Tunnel() noexcept(false);  // resets the target's connection unless the script's side has ended normally
+  ~Tunnel() noexcept(false);  // resets the target's connection unless the script's side has ended
   KJ_DISALLOW_COPY_AND_MOVE(Tunnel);
 
   // Relays until the kernel's connection has nothing more to give or to get. The caller then closes that at once, and

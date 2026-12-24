@@ -6,9 +6,14 @@
 #include <kj/debug.h>
 #include <kj/timer.h>
 
+#include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <csignal>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -573,6 +578,14 @@ void targetSees() {
       if (how != "protocol" || !slow) KJ_REQUIRE(got.bytes == data, how.c_str(), slow, got.bytes.size());
       KJ_REQUIRE(got.reset == !normal, how.c_str(), slow);
       KJ_REQUIRE(f.ended() == (how == "close" ? "null" : how.starts_with("cut") ? "\"cut\"" : "\"protocol\""), how.c_str());
+      if (normal) {
+        // Nothing comes after the end either: a reset would leave an error in the target's socket.
+        f.pause(20);
+        int error = 0;
+        uint length = sizeof(error);
+        remote->getsockopt(SOL_SOCKET, SO_ERROR, &error, &length);
+        KJ_REQUIRE(error == 0, "a reset behind a normal end", how.c_str(), slow, error);
+      }
       KJ_REQUIRE(data.starts_with(got.bytes));
     }
   }
@@ -800,17 +813,56 @@ void limits() {
   }
 }
 
+// The node's process is killed, by the system or by hand: none of its code runs any more, and the system closes the
+// connection. The target must see that nobody ended it.
+void killed() {
+  for (const bool sending : {false, true}) {
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    KJ_SYSCALL(::bind(listener, reinterpret_cast<sockaddr*>(&address), length));
+    KJ_SYSCALL(::listen(listener, 1));
+    KJ_SYSCALL(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length));
+    const pid_t node = ::fork();
+    KJ_REQUIRE(node >= 0);
+    if (node == 0) {
+      ::close(listener);
+      Fixture f;
+      f.network.targets = {{"1.1.1.1 5432", "127.0.0.1:" + std::to_string(ntohs(address.sin_port))}};
+      auto client = f.connect("1.1.1.1:5432");
+      do {
+        f.send(*client.stream, record("hello"));
+        f.pause(sending ? 1 : 60000);
+      } while (true);
+    }
+    const int target = ::accept(listener, nullptr, nullptr);
+    KJ_REQUIRE(target >= 0);
+    char buffer[5];
+    KJ_REQUIRE(::recv(target, buffer, sizeof(buffer), MSG_WAITALL) == 5);
+    KJ_SYSCALL(::kill(node, SIGKILL));
+    int status = 0;
+    KJ_SYSCALL(::waitpid(node, &status, 0));
+    ssize_t size;
+    while ((size = ::recv(target, buffer, sizeof(buffer), 0)) > 0) {}
+    KJ_REQUIRE(size == -1 && errno == ECONNRESET, "an end of data that nobody told", sending, size);
+    ::close(target);
+    ::close(listener);
+  }
+}
+
 // The node leaves.
 void leaving() {
-  // It stops with connections open: one in use, one whose script has ended its side, and one whose script is gone while
-  // the target has not taken everything.
+  // It stops with connections open: one in use, one whose script has ended its side, and two whose target has not taken
+  // everything, one cut and one ended by its script.
   {
     Fixture f;
     auto target = f.listen(4096);
     f.network.targets = {{"1.1.1.1 5432", target.address}};
     std::vector<Client> clients;
     std::vector<kj::Own<kj::AsyncIoStream>> remotes;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
       clients.push_back(f.connect("1.1.1.1:5432"));
       remotes.push_back(target.receiver->accept().wait(f.wait));
       f.send(*clients[i].stream, record("hello"));
@@ -819,10 +871,14 @@ void leaving() {
     f.send(*clients[1].stream, END);
     f.send(*clients[2].stream, records(pattern(400000)));
     clients[2].stream = nullptr;
+    f.send(*clients[3].stream, records(pattern(400000)) + END);
+    clients[3].stream = nullptr;
     f.pause(50);
     f.stop();
     KJ_REQUIRE(f.soon(f.receive(*remotes[0])).reset, "in use");
     KJ_REQUIRE(!f.soon(f.receive(*remotes[1])).reset, "ended by its script");
+    auto rest = f.soon(f.receive(*remotes[3]));
+    KJ_REQUIRE(!rest.reset && rest.bytes.size() == 400000, "ended by its script, and still on the way", rest.bytes.size());
 #ifdef __linux__
     // With data on the way to a target that takes none, some systems ignore the reset that others make of this close.
     KJ_REQUIRE(f.soon(f.receive(*remotes[2])).reset, "cut by its script");
@@ -1170,6 +1226,7 @@ int main(int argc, char** argv) {
   else if (mode == "reset-pause") resetPause();
   else if (mode == "limits") limits();
   else if (mode == "leaving") leaving();
+  else if (mode == "killed") killed();
   else if (mode == "failures") failures();
   else if (mode == "tenants") tenants();
   else if (mode == "members") members();

@@ -27,7 +27,7 @@ Tunnel::Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Timer& timer, Times times,
     : target(kj::mv(target)), timer(timer), times(times), moved(std::move(moved)), lastMoved(timer.now()) {}
 
 Tunnel::~Tunnel() noexcept(false) {
-  if (target.get() != nullptr && !scriptEnded) resetOnClose(*target);
+  if (target.get() != nullptr && scriptEnded) endOnClose(*target);
 }
 
 void Tunnel::wake() {
@@ -268,9 +268,9 @@ kj::Promise<void> Tunnel::settle() {
   if (!delivered && (result.empty() || result == "cut")) result = targetGone ? "reset" : "timeout";
   if (delivered && !scriptEnded)
     co_await timer.afterDelay(RESET_PAUSE).exclusiveJoin(discard()).exclusiveJoin(untilDeadline());
-  // A target that never takes the rest: an ordinary close would leave that to the system, for as long as the target
-  // likes and beyond every limit of the node.
-  if (!scriptEnded || !delivered) resetOnClose(*target);
+  // Else a reset, also for a target that never takes the rest: an ordinary close would leave that to the system, for as
+  // long as the target likes and beyond every limit of the node.
+  if (scriptEnded && delivered) endOnClose(*target);
   target = nullptr;
 }
 

@@ -529,6 +529,7 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
       auto target = network.getSockaddr(&storage, length);
       auto stream = co_await timer.timeoutAt(deadline, target->connect());
       if (upstream.get() != nullptr) stream = kj::mv(stream).attach(kj::mv(upstream));
+      if (view == View::CURRENT) resetOnClose(*stream);
       result.stream = kj::mv(stream);
       result.address = address.text();
       connected = {address};
@@ -548,10 +549,7 @@ kj::Promise<EgressDestinations::Opened> EgressDestinations::open(Authority desti
   if (view == View::CURRENT && !connected.empty()) {
     // The members may have changed while it was dialled.
     co_await judge(result, destination, port, connected, rule, deadline, view);
-    if (!result.reason.empty()) {
-      resetOnClose(*result.stream);
-      result.stream = nullptr;
-    }
+    if (!result.reason.empty()) result.stream = nullptr;
   }
   co_return kj::mv(result);
 }
