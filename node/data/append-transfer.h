@@ -4,6 +4,8 @@
 #include "partner-log.h"
 #include "inter-node-generation.h"
 
+#include <kj/debug.h>
+
 #include <functional>
 #include <memory>
 #include <utility>
@@ -47,6 +49,10 @@ public:
     // Called from an independent task. OwnerLog::resume can cancel
     // the send which returned this reply.
     std::function<void(std::string, rpc::Position::Reader)> confirm, resume;
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(connect) && current && confirm && resume, "incomplete append sender");
+    }
   };
 
   AppendSender(TermRecord owner, state::Bucket expected, Hooks);
@@ -97,13 +103,23 @@ public:
     std::function<bool(const PartnerPosition&)> current;
     std::function<uint64_t()> nowMs;
     AppendGenerations generations;
+    // optional: a standalone journal needs no CONTROL admission.
     // The node reserves the pending bytes before asking CONTROL about
     // this term. A notice has no frame payload. Keep the returned scope
     // on LOG until the operation has finished or the caller goes away.
     std::function<kj::Promise<kj::Own<void>>(PartnerPosition, std::optional<uint64_t>)> prepare = {};
-    // A completed flush is durable even if its sender lost admission.
+    // optional: only the node rechecks admission after a durable flush.
     std::function<kj::Promise<bool>(PartnerPosition, PartnerReply::Status)> admitted = {};
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(accepts) && current && nowMs, "incomplete append receiver");
+    }
   };
+
+  static AppendReceiver bindNode(PartnerLog& log, Hooks hooks) {
+    KJ_REQUIRE(bool(hooks.prepare) && hooks.admitted, "incomplete node append admission");
+    return bind(log, std::move(hooks));
+  }
 
   // The partner log outlives its receivers. Only standalone tests supply
   // a substitute for PartnerAttempt. Never use the connection as its id.

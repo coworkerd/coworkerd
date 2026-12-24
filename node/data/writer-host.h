@@ -85,13 +85,14 @@ public:
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
+  void requireComplete();
   kj::Promise<void> install(Opening);
   kj::Promise<uint32_t> bindFacet(Opening, uint32_t slot, std::string name);
   kj::Promise<void> restoreFacets(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd,
       std::function<void()> channelLost);
   kj::Promise<void> reaped(std::string channel);
-  std::optional<uint32_t> cutForTest(const std::string& channel);
+  kj::Promise<void> watchWriterCutForTest(std::filesystem::path path);
   kj::Promise<void> rotate(const std::string& channel);
   kj::Maybe<kj::Promise<void>> pendingOpen(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);
@@ -121,6 +122,7 @@ public:
 
 private:
   struct Writer;
+  std::optional<uint32_t> cutForTest(const std::string& channel);
   struct Process;
   Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);
   // An idle CLOSE ends a SQLite binding, not the requests already

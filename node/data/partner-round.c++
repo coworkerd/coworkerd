@@ -52,7 +52,7 @@ PartnerRound::PartnerRound(TermRecord successor, state::Bucket expected, uint32_
             shardOf(object.objectId, shardCount) == scope.number;
       }), successor(std::move(successor)), expected(std::move(expected)), shardCount(shardCount),
       timer(timer), peerTimeout(peerTimeout), hooks(std::move(hooks)) {
-  KJ_REQUIRE(bool(this->hooks.connect) != bool(this->hooks.forward), "ambiguous finish transport");
+  this->hooks.requireComplete();
 }
 
 kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(

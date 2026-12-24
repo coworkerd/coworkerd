@@ -11,9 +11,11 @@ namespace coworkerd {
 // An ordinary HTTP exchange owned entirely by the calling event loop. The
 // hooks are owner-local observers, not control-plane objects sent across loops.
 struct HttpRelayHooks {
+  // optional: only the accepting policy tracks status, completion and late failures.
   std::function<void(unsigned int)> headers;
   std::function<uint64_t()> complete;
   std::function<void(const kj::Exception&, uint64_t)> lateFailure;
+  // optional: only an upgrade owner handles the socket and its settlement.
   std::function<kj::Promise<void>(kj::HttpHeaders, kj::Own<kj::WebSocket>)> webSocket;
   std::function<void(const kj::Exception*)> webSocketSettled;
 };

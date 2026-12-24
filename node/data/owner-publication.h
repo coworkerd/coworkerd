@@ -94,12 +94,15 @@ private:
 };
 
 struct PublicationHooks {
+  // optional: only facets require proof. RegisteredOwner supplies it at open.
   std::function<std::optional<LiveFacet>()> registration;
-  // A pinned image may need a position between file boundaries.
+  // optional: live writers resolve positions from verified ends and the released WAL.
   std::function<PublicationPoint(uint64_t)> point;
   std::function<kj::Promise<void>(AlarmHint)> hint;
+  // optional: synchronous source for a caller with an explicit point index.
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
+  // optional: only the cleanup recording fixture classifies abandoned uploads.
   std::function<bool(const MultipartCandidate&)> abandoned;
   // Pin a confirmed position at or after the request. The actual read
   // transaction may start later. Return an empty visitor to defer.
@@ -107,12 +110,31 @@ struct PublicationHooks {
   // own its immutable pin through the last worker read, even on cancel.
   std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
   std::string tenantId = {};
+  // optional: prune and expire report candidates only when recording is enabled.
   UploadCleanup cleanup = {};
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
   std::function<kj::Promise<void>(uint64_t)> reconcile = {};
   std::function<void(SmallLogWarning)> warnSmallLogs = {};
   std::function<void()> snapshotSlotDenied = {};
   std::function<bool()> compactionAllowed = {};
+
+  // The live writer always pins asynchronously, even when a particular
+  // kernel or open must defer the request.
+  void requireComplete(bool recordCleanup) const {
+    KJ_REQUIRE(bool(latest), "missing PublicationHooks.latest");
+    KJ_REQUIRE(bool(hint), "missing PublicationHooks.hint");
+    KJ_REQUIRE(bool(reconcile), "missing PublicationHooks.reconcile");
+    KJ_REQUIRE(bool(prepareSnapshot), "missing PublicationHooks.prepareSnapshot");
+    KJ_REQUIRE(bool(verifyHistory), "missing PublicationHooks.verifyHistory");
+    KJ_REQUIRE(bool(warnSmallLogs), "missing PublicationHooks.warnSmallLogs");
+    KJ_REQUIRE(bool(snapshotSlotDenied), "missing PublicationHooks.snapshotSlotDenied");
+    KJ_REQUIRE(bool(compactionAllowed), "missing PublicationHooks.compactionAllowed");
+    if (recordCleanup) {
+      KJ_REQUIRE(bool(abandoned), "missing PublicationHooks.abandoned");
+      KJ_REQUIRE(bool(cleanup.prune), "missing PublicationHooks.cleanup.prune");
+      KJ_REQUIRE(bool(cleanup.expire), "missing PublicationHooks.cleanup.expire");
+    }
+  }
 };
 
 // A current, verified owner has fenced earlier terms. In the same term
@@ -135,6 +157,7 @@ public:
       : db(std::move(db)), term{record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
         through(recovered.through), recoveredEnd{recovered.pageSize, recovered.checksum} {
+    KJ_REQUIRE(!this->name || this->hooks.registration, "missing PublicationHooks.registration");
     cleanup = std::move(this->hooks.cleanup);
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
@@ -433,7 +456,6 @@ private:
 
   bool registered() const {
     if (!name) return true;
-    if (!hooks.registration) return false;
     auto proof = hooks.registration();
     return proof && proof->database == db && proof->term == term && proof->name == *name;
   }

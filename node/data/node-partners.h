@@ -80,8 +80,9 @@ public:
   struct Hooks {
     std::function<bool()> current;
     std::function<bool(uint64_t)> fenced;
+    // optional: registered routes already handle idle and foreground acquisition.
     std::function<kj::Promise<std::optional<IdleDispatch>>(Shard)> lookup;
-    // Join foreground acquisition. The term store still checks the live
+    // optional: paired with lookup. The term store still checks the live
     // lease, selection and fence at the conditional write itself.
     std::function<kj::Promise<IdleAcquisition>(IdleDispatch)> take;
     std::function<void(std::optional<TermRecord>, Takeover, uint64_t)> report;
@@ -89,13 +90,17 @@ public:
     std::function<std::string()> nonce;
     std::function<uint64_t()> now;
     std::function<void(const kj::Exception&)> failed;
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(current) && fenced && report && wait && nonce && now && failed, "incomplete partner schedule");
+      KJ_REQUIRE(bool(lookup) == bool(take), "incomplete idle acquisition");
+    }
   };
 
   PartnerSchedule(Shard shard, Member local, Hooks hooks)
       : shard(std::move(shard)), local(std::move(local)), hooks(std::move(hooks)) {
-    const auto& h = this->hooks;
-    KJ_REQUIRE(this->local.nodeEpoch && nodeIdName(this->local.nodeId) &&
-        h.current && h.fenced && bool(h.lookup) == bool(h.take) && h.report && h.wait && h.nonce && h.now && h.failed);
+    this->hooks.requireComplete();
+    KJ_REQUIRE(this->local.nodeEpoch && nodeIdName(this->local.nodeId));
   }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerSchedule);
 

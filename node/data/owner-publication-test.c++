@@ -3930,6 +3930,17 @@ void visibleIndex() {
   expect(restart().empty() && dir.listNames().size() == 1, "durable journal did not prune");
 }
 
+// These coverage checks must never settle a deletion.
+SettlementHooks coverageHooks() {
+  return {
+    []() -> kj::Promise<void> { KJ_UNREACHABLE; },
+    []() -> kj::Promise<OwnerEvidence> { KJ_UNREACHABLE; },
+    [](uint64_t, DeletionBasis) -> kj::Promise<void> { KJ_UNREACHABLE; },
+    [](std::string) -> kj::Promise<bool> { KJ_UNREACHABLE; },
+    {}
+  };
+}
+
 void visibleJournal(kj::WaitScope& wait) {
   FaultDirectory dir;
   RecoveryJournal journal(dir, db, term);
@@ -3943,7 +3954,7 @@ void visibleJournal(kj::WaitScope& wait) {
   auto budget = makeNodeUploadBudget(10);
   budget->recover(db, term, 1, 10, false);
   PublicationRanges ranges(dir, db, term);
-  SettlementHooks hooks;
+  auto hooks = coverageHooks();
   hooks.recordCoverage = [&](FileKey file) -> kj::Promise<void> { ranges.record(file); co_return; };
   RecordBorrows borrows;
   NoDeletion reader;
@@ -3972,7 +3983,7 @@ void individualCredit(kj::WaitScope& wait) {
   budget->recover(db, term, 2, 20, false);
   RecordBorrows borrows;
   NoDeletion reader;
-  SettlementHooks hooks;
+  auto hooks = coverageHooks();
   auto reply = kj::newPromiseAndFulfiller<void>();
   hooks.recordCoverage = [&](FileKey file) -> kj::Promise<void> {
     ranges.record(file);

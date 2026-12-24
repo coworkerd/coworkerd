@@ -2,6 +2,8 @@
 
 #include "owner-transfer.h"
 
+#include <kj/debug.h>
+
 #include <map>
 
 namespace coworkerd::data {
@@ -20,6 +22,10 @@ public:
     Submit submit;
     std::function<void(std::string, TransferReply::Kind, rpc::Position::Reader)> reply;
     std::function<kj::Promise<void>()> retry;
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(resolve) && current && submit && reply && retry, "incomplete owner delivery hooks");
+    }
   };
 
   OwnerDelivery(Database, TermRecord, state::Bucket, Hooks);

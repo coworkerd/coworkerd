@@ -1,4 +1,7 @@
 #include "writer-host.h"
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+#include "test-node-port.h"
+#endif
 #include "serving-opens.h"
 #include "data-state.h"
 #include "facet-registry-owner.h"
@@ -12,6 +15,7 @@
 #include "../durable-shards.h"
 #include "../root-objects.h"
 #include "json.h"
+#include "support.h"
 
 #include <set>
 
@@ -182,7 +186,11 @@ struct WriterHost::Writer final: OwnerIO {
         ",\"reason\":" + json::quote(reason) + (stage ? ",\"stage\":" + json::quote(stage) : ""));
   }
 
-  Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
+  // Building callbacks only captures this writer. Startup can check the
+  // same assembly without opening a database or invoking a callback.
+  explicit Writer(WriterHost& host): host(host) {}
+  Writer(WriterHost& host, Opening input): Writer(host) {
+    opening = std::move(input);
     auto& first = *opening;
     auto& db = first.db();
     auto term = first.term();
@@ -565,23 +573,7 @@ struct WriterHost::Writer final: OwnerIO {
     return bindGrowth(host.growth, std::move(h));
   }
 
-  kj::Promise<void> prepare() {
-    auto& first = *opening;
-    auto& policy = first.process.policy;
-    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
-        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
-        [this](std::string name) { return objects().listPage(std::move(name), 1); },
-        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
-    const auto& plan = first.image->history.plan();
-    if (plan.snapshot || testUploadPolicy()) {
-      host.log.log(plan.snapshot ? "publication-open-snapshot" : "publication-open",
-          "\"database\":" + json::quote(databasePrefix(first.db())) +
-          ",\"snapshotThrough\":" + std::to_string(plan.snapshot ? plan.snapshot->end : 0) +
-          ",\"through\":" + std::to_string(plan.through) +
-          ",\"logs\":" + std::to_string(plan.logs.size()) +
-          ",\"excluded\":" + std::to_string(plan.excluded.size()) +
-          ",\"peakRecords\":" + std::to_string(plan.peakWorkingRecords));
-    }
+  PublicationHooks publicationHooks() {
     PublicationHooks hooks;
     hooks.compactionAllowed = [this] { return host.log.compactionAllowed(); };
     hooks.warnSmallLogs = [this](SmallLogWarning warning) {
@@ -590,7 +582,6 @@ struct WriterHost::Writer final: OwnerIO {
           json::quote(databasePrefix(opening->db())) + ",\"smallLogs\":" + std::to_string(warning.count) +
           ",\"decision\":" + json::quote(warning.decision) + ",\"reason\":" + json::quote(warning.reason));
     };
-    hooks.tenantId = first.space.tenantId;
     hooks.snapshotSlotDenied = [this] { missedSnapshot("staging-slot-denied"); };
     hooks.prepareSnapshot = [this](uint64_t minimum) -> kj::Promise<UploadSource::Snapshot> {
       auto process = child.lock();
@@ -636,8 +627,8 @@ struct WriterHost::Writer final: OwnerIO {
       co_return reply->prior;
     };
     if (testRecordCleanup()) {
-      hooks.abandoned = [term = first.term()](const MultipartCandidate& candidate) {
-        return expiredOwnerUpload(term, candidate);
+      hooks.abandoned = [this](const MultipartCandidate& candidate) {
+        return expiredOwnerUpload(opening->term(), candidate);
       };
       hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
         auto fields = "\"key\":" + json::quote(key(victim));
@@ -653,6 +644,40 @@ struct WriterHost::Writer final: OwnerIO {
     hooks.latest = [this](Term term) { return latest(term, true); };
     hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+    if (test::publicationFault) test::publicationFault(hooks);
+#endif
+    return hooks;
+  }
+
+  OwnerDelivery::Hooks deliveryHooks() {
+    return {host.lookup, [this](bool admitting) {
+        return leased() && (!admitting || (stream && stream->accepting() && accepting()));
+      }, host.submit, [this](std::string partner, TransferReply::Kind kind, rpc::Position::Reader pos) {
+        if (kind == TransferReply::CONFIRMED) stream->owner().confirm(std::move(partner), pos);
+        else if (kind == TransferReply::RESUME) stream->owner().resume(std::move(partner), pos);
+      }, [this] { return host.timer.afterDelay(kj::SECONDS); }};
+  }
+
+  kj::Promise<void> prepare() {
+    auto& first = *opening;
+    auto& policy = first.process.policy;
+    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
+        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
+        [this](std::string name) { return objects().listPage(std::move(name), 1); },
+        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
+    const auto& plan = first.image->history.plan();
+    if (plan.snapshot || testUploadPolicy()) {
+      host.log.log(plan.snapshot ? "publication-open-snapshot" : "publication-open",
+          "\"database\":" + json::quote(databasePrefix(first.db())) +
+          ",\"snapshotThrough\":" + std::to_string(plan.snapshot ? plan.snapshot->end : 0) +
+          ",\"through\":" + std::to_string(plan.through) +
+          ",\"logs\":" + std::to_string(plan.logs.size()) +
+          ",\"excluded\":" + std::to_string(plan.excluded.size()) +
+          ",\"peakRecords\":" + std::to_string(plan.peakWorkingRecords));
+    }
+    auto hooks = publicationHooks();
+    hooks.tenantId = first.space.tenantId;
     auto& base = first.image->recovered.database;
     if (base.pageCount) preimage = first.image->reader();
     std::shared_ptr<OwnerDelivery> outbound;
@@ -660,12 +685,7 @@ struct WriterHost::Writer final: OwnerIO {
       // LOG owns this stream. Only the registration and immutable transfer
       // cross to CONTROL. A draining stream may still send coverage notices.
       outbound = std::make_shared<OwnerDelivery>(first.db(), first.winner, first.start.expected,
-          OwnerDelivery::Hooks{host.lookup, [this](bool admitting) {
-        return leased() && (!admitting || (stream && stream->accepting() && accepting()));
-      }, host.submit, [this](std::string partner, TransferReply::Kind kind, rpc::Position::Reader pos) {
-        if (kind == TransferReply::CONFIRMED) stream->owner().confirm(std::move(partner), pos);
-        else if (kind == TransferReply::RESUME) stream->owner().resume(std::move(partner), pos);
-      }, [this] { return host.timer.afterDelay(kj::SECONDS); }});
+          deliveryHooks());
     }
     auto binding = first.process.facet ? first.process.facet->binding : std::nullopt;
     stream = std::make_shared<OwnerStream>(first.image->history, first.winner, std::move(binding),
@@ -780,6 +800,16 @@ WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure
       lookup(std::move(lookup)), submit(std::move(submit)),
       reconsider(std::move(reconsider)), resetHome(std::move(resetHome)), growth(*log.growth) {}
 WriterHost::~WriterHost() noexcept = default;
+
+void WriterHost::requireComplete() {
+  KJ_REQUIRE(bool(latest) && measure && selectFacet && openFacet && stopFacet && reinstall &&
+      reconsider && resetHome, "incomplete writer host");
+  Writer writer(*this);
+  writer.publicationHooks().requireComplete(testRecordCleanup());
+  writer.accounting().requireComplete();
+  writer.facetHooks().requireComplete();
+  writer.deliveryHooks().requireComplete();
+}
 
 kj::Promise<void> WriterHost::install(Opening input) {
   if (!budget) budget = input->uploads;
@@ -959,6 +989,23 @@ kj::Promise<void> WriterHost::launch(std::string channel, uint64_t generation, u
     return timer.afterDelay(kj::min(budget, 3 * kj::SECONDS));
   }, std::move(channelLost)).attach(kj::defer([target = child.get()] { target->socket = nullptr; })).fork();
   return child->reader.addBranch();
+}
+
+kj::Promise<void> WriterHost::watchWriterCutForTest(std::filesystem::path path) {
+  while (!log.stopped) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (!error && size > 0 && size <= 128) {
+      std::string processId;
+      KJ_IF_SOME(readError, kj::runCatchingExceptions([&] { processId = readFile(path); })) {
+        log.log("channel-test-trigger-read-failed", "\"reason\":" + json::quote(readError.getDescription().cStr()));
+      }
+      auto pid = cutForTest(processId);
+      if (pid) log.log("channel-cut-for-test", "\"processId\":" + json::quote(processId) + ",\"pid\":" +
+          std::to_string(*pid));
+    }
+    co_await timer.afterDelay(100 * kj::MILLISECONDS);
+  }
 }
 
 std::optional<uint32_t> WriterHost::cutForTest(const std::string& channel) {
