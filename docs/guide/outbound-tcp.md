@@ -94,6 +94,13 @@ export default {
 JS
 ```
 
+**Close the connection before returning.** If a script writes and returns without
+closing, the node cannot tell whether the script finished sending. It resets the
+connection, so the server can report a broken connection even after receiving
+the last write. Await `socket.close()` for a raw socket, `client.end()` for `pg`
+or `mysql2`, and `client.quit()` for `ioredis`. The example uses `finally` so
+it also closes the connection if the query fails.
+
 Enter the test role's password at the hidden prompt. The deployment names the
 secret without including its value in the project.
 

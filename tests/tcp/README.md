@@ -30,6 +30,14 @@ transport of the same session. It fails if either differs or a command times out
 | mysql2 | The session's `Ssl_cipher` is empty for plain TCP and populated for TLS | Use `disableEval: true` and the server's own public key for plain authentication. The TLS query uses `rejectUnauthorized: true`. |
 | ioredis | `CLIENT INFO` reports the server's plain or TLS listener port | No reconnects. Send `QUIT` before disposing of the client. |
 
+Each driver explicitly ends its session before returning. The runner compares server
+counts before and after the four queries. It expects four PostgreSQL disconnection
+records, four MySQL QUIT commands from the fixture role and four Redis QUIT calls.
+It fails on a rise in MySQL `Aborted_clients` or a server log reporting a reset,
+unexpected EOF, broken pipe, aborted connection or error reading from a client.
+The runner prints counts only. These application-level observations do not establish
+how a Coworkerd relay ends a connection.
+
 The bundles use compatibility date 2026-07-01 and `nodejs_compat`. mysql2 also passes a
 `checkServerIdentity` callback, so its bundle needs `no_throw_on_not_implemented_tls_options`.
 That flag does not implement the callback. The upstream runtime can log
