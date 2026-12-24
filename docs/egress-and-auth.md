@@ -12,7 +12,7 @@ Egress and authentication depend on each other: opening the network to tenants w
 
 ## 2. The policy point
 
-The threaded kernel binds an isolate's global outbound to the Worker's full name and version when the isolate loads. Tenant code uses it through `fetch()`. It forwards the request to the node's egress service on the Unix socket `<stack>/run/egress.sock`, adding a header with its process's egress token; the node opens the connection itself, TLS included, and relays the answer.
+The threaded kernel binds an isolate's global outbound to the Worker's full name and version when the isolate loads. For `fetch()`, the kernel forwards the request to the node's egress service on the Unix socket `<stack>/run/egress.sock`, adding a header with its process's egress token; the node opens the connection itself, TLS included, and relays the answer.
 
 - **Attribution.** Every workerd generation has its own random egress token. The node accepts a request only with a live process's token and a valid Worker name, and the tenant is the first part of that name; anything else is refused as `unknown-source`.
 - **No identity leaves the node.** The node adds no header of its own and drops its egress headers and the hop-by-hop ones in both directions; a platform service that needs to recognise a tenant uses the tenant's own credentials.
@@ -25,9 +25,9 @@ The threaded kernel binds an isolate's global outbound to the Worker's full name
 
 **Refused whatever a rule says**: the cluster's own addresses on any port; the cloud metadata addresses on the node's list (`169.254.169.254`, `169.254.170.2`, `169.254.169.253`, `100.100.100.200`, `168.63.129.16`, and in IPv6 Amazon's `fd00:ec2::254`, `fd00:ec2::253`, `fd00:ec2::123` and `fd00:ec2::23`, Compute Engine's `fd20:ce::254`, Akamai's `fd00:a9fe:a9fe::1` and Oracle Cloud's `fd00:c1::a9fe:a9fe`); unspecified, loopback and link-local addresses; the reserved ranges on its list -- documentation ranges, multicast and the rest of IPv6 outside the global unicast space among them. An IPv6 metadata address in the unique-local range that is not on the list counts as a private network. An IPv6 form that carries an IPv4 address -- IPv4-mapped, NAT64's well-known prefix `64:ff9b::/96`, 6to4, and the local-use NAT64 prefix `64:ff9b:1::/48` at every place RFC 6052 allows in it -- is judged as that IPv4 address, by every reading when it has several, and each must pass.
 
-**The cluster's own addresses** are every interface address of the node, its listen, peer and advertised addresses, every member's advertised address, the object storage endpoint, the addresses every control plane registers in object storage (`members/control-plane-<id>`, written before startup completes, renewed every 10 s, removed on clean shutdown, pruned after 24 hours; nodes read the 16 most recently renewed registrations with their existing `members/` listing before opening tenant ingress, cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s), and `egress.clusterAddresses` -- addresses, CIDRs or names, for the control plane, load balancers and networks a node cannot see by itself. The set is rebuilt every 5 seconds and whenever the membership changes, in the background: the names in it are resolved in parallel, each for at most 2 s, and a tenant's request is checked against the set as it stands, never waiting for a rebuild.
+**The cluster's own addresses** are every interface address of the node, its listen, peer and advertised addresses, every member's advertised address, the object storage endpoint, the addresses every control plane registers in object storage (`members/control-plane-<id>`, written before startup completes, renewed every 10 s, removed on clean shutdown, pruned after 24 hours; nodes read the 16 most recently renewed registrations with their existing `members/` listing before opening tenant ingress, cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s), and `egress.clusterAddresses` -- addresses, CIDRs or names, for the control plane, load balancers and networks a node cannot see by itself. The node refreshes this set every 5 seconds and when membership changes. It resolves names in parallel, allowing up to 2 s per name. A `fetch()` request uses the current set without waiting for a refresh. For raw TCP the node checks the destination again after connecting, refreshing the set if membership changed.
 
-**Private networks** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)
+**Private networks for `fetch()`** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)
 require the administrator-set tenant record `egress.privateNetwork: true`. A grant also permits public
 addresses on other ports regardless of the direct default policy. It never opens the unconditional
 refusals above, including IPv4 addresses carried inside IPv6. Without a grant, `defaultPolicy: public`
@@ -41,9 +41,44 @@ There are no node-configured tenant allow/deny lists or per-tenant rate override
 
 **Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at an ungranted private address is refused at the next resolution. At most 16 resolutions run at once; one whose request's deadline passed holds its place until the resolver answers. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
 
-**Protocols.** HTTP and HTTPS, each request on a connection of its own, and WebSocket, relayed message by message. The node verifies HTTPS destinations against the system's root certificates (unless `egress.systemTrustStore` is false) and the PEM file `egress.caFile`.
+**Protocols.** The node uses a separate connection for each HTTP or HTTPS request,
+relays WebSocket messages and supports [outbound TCP](#outbound-tcp) with `connect()`
+when enabled. The node verifies HTTPS destinations against the system's root certificates (unless `egress.systemTrustStore` is false) and the PEM file `egress.caFile`.
 
-### Limits and metering
+### Outbound TCP
+
+With a matching TCP-capable kernel and node, `connect()` uses the same egress
+service as `fetch()`. The node opens a TCP connection and relays bytes. For
+direct TLS and for upgrades with `startTls()`, the kernel verifies the server
+certificate using the trust roots the node supplies at startup.
+
+Both TCP port lists start empty. Public addresses require `defaultPolicy: public`
+and a port in `egress.tcpPublicPorts`. Private addresses require the tenant's
+`egress.privateNetwork` grant and a port in `egress.tcpPrivatePorts`. The grant
+alone opens no TCP ports. The unconditional refusals above still apply.
+Use the same lists on every node. See the [PostgreSQL walkthrough](guide/outbound-tcp.md).
+
+**Unresolved cluster endpoints.** While a cluster name with a port fails to
+resolve, the affected node refuses raw TCP on every cluster endpoint port
+for all tenants and destinations (`EGRESS_DENIED: cluster`). For example,
+if the object store uses port 443, the node refuses all raw TCP connections to 443.
+This restriction leaves `fetch()` unchanged. Check `egress.cluster.unresolvedNames`
+in the node state. Look for an entry like this in the node log.
+
+```text
+[egress] {"event":"cluster-name","name":"apiserver","resolved":false,"tcpPortsRefused":"443,8930,8934,8940"}
+```
+
+The example shows the relevant fields. The node logs `"resolved":true` when
+the name resolves again.
+
+**Closing without a reply.** Once the sender closes the socket, the node has at
+most `egress.timeoutMs` (30 s by default) to deliver any remaining bytes. Further
+progress does not extend the deadline. A slow receiver may get only a prefix
+followed by a reset. When the protocol provides a final response, read it
+before closing to confirm that the server received the request.
+
+### Limits and metering for HTTP and WebSocket
 
 - `egress.concurrency` limits requests in flight per tenant and node. A request counts as in flight until its body or WebSocket session ends.
   `egress.requestsPerSecond` limits request starts per tenant and node with a token bucket. Both are off at their default of `0`.
@@ -401,7 +436,10 @@ returned HTTP refusal such as 403 is a normal response. WebSocket upgrades and t
 messages retain the existing relay, backpressure and lifetime rules. Each redirect followed by the
 customer's fetch is a new policy invocation; redirects followed by the policy's own fetch visit the
 node checker directly. Service Bindings, Durable Object calls and D1 keep their own channels.
-`connect()` is already unsupported by `EgressWorker::connect()` and remains refused.
+An attached outbound Worker handles requests. The node refuses `connect()` from
+that tenant's Workers and Durable Objects with `EGRESS_DENIED: outbound-worker`.
+For a connection opened by the outbound Worker itself, the TCP rules in
+section 3 apply to the outbound Worker's own tenant.
 
 ### Failures and policy changes
 

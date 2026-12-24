@@ -115,7 +115,14 @@ Use `await client.end()` for `pg` or `mysql2` and `await client.quit()` for
 For a raw socket, use `await socket.close()` when done in both directions.
 If you still need to read the reply, use `await writer.close()` on the socket's
 writable stream to finish sending and keep reading. Neither close call confirms
-that the server processed a request. Read the response if you need that confirmation.
+that the server processed a request.
+
+**Wait for the final reply when the protocol provides one.** In the example,
+`await client.query(...)` reads the answer before the client closes. If you
+close the socket without waiting for an answer, the node has at most
+`egress.timeoutMs` (30 seconds by default) to deliver the remaining bytes.
+The clock starts at close. Progress does not restart it. A slow server may
+receive only part of the message and then see a connection reset.
 
 Enter the test role's password at the hidden prompt. The deployment names the
 secret without including its value in the project.
@@ -133,6 +140,15 @@ done
 Expect `{"value":42,"encrypted":true}` from each ingress. If only some requests
 succeed, compare the port lists and DNS answers on the nodes.
 
+## Connections from Durable Objects
+
+A Durable Object uses the port lists on the node where it runs. Its tenant
+needs the same private network grant as the Worker in this example. If the
+tenant has an outbound Worker attached, the node refuses raw connections
+from both callers with `EGRESS_DENIED: outbound-worker`.
+
+<!-- #1005: Reserve this section for the confirmed lifetime and tested PostgreSQL example. -->
+
 ## If the node reports `EGRESS_DENIED: cluster`
 
 Check whether the database address belongs to the cluster or appears in its
@@ -142,10 +158,12 @@ that refused the connection. If the count is above zero, look for the
 failed to resolve and lists the affected ports in `tcpPortsRefused`.
 
 While a cluster endpoint with a port fails to resolve, that node refuses raw TCP
-connections to **all cluster endpoint ports at every address**. These include
-the node and control plane ports (by default 8930, 8934 and 8940) and the object
-store port. Other ports still follow the usual rules. An unresolved name listed
-without a port does not trigger this restriction on its own.
+connections from **every tenant to all cluster endpoint ports at every address**.
+These include the node and control plane ports (by default 8930, 8934 and 8940)
+and the object store port. If the store uses port 443, the node refuses even
+raw TCP connections to unrelated servers on 443. Other ports and `fetch()`
+keep their usual rules. An unresolved name listed without a port does not
+trigger this restriction on its own.
 
 Check DNS from each node. If your control plane uses a different address from
 the image default `apiserver:8940`, set `COWORKERD_CONTROL_ADDRESS` to its
