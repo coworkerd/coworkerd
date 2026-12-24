@@ -1166,7 +1166,12 @@ void lookupPlaces() {
       held.add(f.open("slow-" + tenant + std::to_string(i) + ".test", View::BACKGROUND, tenant, 60 * kj::SECONDS).eagerlyEvaluate(nullptr));
   pause(30);
   KJ_REQUIRE(slow.size() == 32 && slow[31].host == "slow-g7.test");
+  // Every place of the tenants is taken, and the cluster's names are asked for at once all the same.
+  const auto before = asked["store.cluster.test"];
+  const auto since = f.io.provider->getTimer().now();
   f.destinations.refreshCluster().wait(wait);
+  const auto took = (f.io.provider->getTimer().now() - since) / kj::MILLISECONDS;
+  KJ_REQUIRE(asked["store.cluster.test"] == before + 1 && took < 1000, asked["store.cluster.test"] - before, took);
   for (unsigned i = 0; i < 2; ++i) {
     answer(0);
     KJ_REQUIRE(slow.size() == 32 && slow[31].host == "slow-h" + std::to_string(i) + ".test", slow[31].host.c_str());
