@@ -32,16 +32,18 @@ inline const char* const CLUSTER_NODE_V6 = "2600:1234::7";
 inline const char* const CLUSTER_NODE_PRIVATE = "10.9.8.7";
 inline const char* const CLUSTER_STORE = "5.6.7.2";
 inline const char* const CLUSTER_CONTROL_PLANE = "5.6.7.3";
+// Written as IPv4-mapped addresses: a member's, a control plane's, the operator's, and the first and last of a network's.
+inline const std::vector<std::string> CLUSTER_MAPPED = {"5.6.7.7", "5.6.7.8", "5.6.7.6", "5.6.10.0", "5.6.10.255"};
 inline const char* const CLUSTER_CONTROL_NAME = "control.cluster.test";
 inline const char* const CLUSTER_CONTROL_NAMED = "5.6.7.5";
 inline std::vector<std::string> clusterEndpoints() {
   return {std::string(CLUSTER_NODE) + ":8934", "[" + std::string(CLUSTER_NODE_V6) + "]:8934",
       std::string(CLUSTER_NODE_PRIVATE) + ":8934", "http://" + std::string(CLUSTER_STORE) + ":9000/bucket",
-      CLUSTER_CONTROL_PLANE};
+      CLUSTER_CONTROL_PLANE, "[::ffff:" + CLUSTER_MAPPED[0] + "]:8934", "::ffff:" + CLUSTER_MAPPED[1]};
 }
 inline std::vector<std::string> configuredClusterAddresses() {
   return {"5.6.7.4", "5.6.8.0/24", "2600:1234:1::/48", "2002:505:505::/48", "64:ff9b::505:506",
-      std::string(CLUSTER_CONTROL_NAME) + ":8940"};
+      "::ffff:" + CLUSTER_MAPPED[2], "::ffff:" + CLUSTER_MAPPED[3] + "/120", std::string(CLUSTER_CONTROL_NAME) + ":8940"};
 }
 
 // The IPv6 forms that carry an IPv4 address: mapped, NAT64's well-known prefix, 6to4, and the local-use NAT64 prefix
@@ -92,6 +94,8 @@ inline std::vector<Row> rows() {
   };
   always("cluster", {CLUSTER_NODE, CLUSTER_NODE_V6, CLUSTER_NODE_PRIVATE, CLUSTER_STORE, CLUSTER_CONTROL_PLANE,
       CLUSTER_CONTROL_NAMED, "5.6.7.4", "5.6.8.0", "5.6.8.255", "2600:1234:1::", "2600:1234:1:ffff:ffff:ffff:ffff:ffff"});
+  for (const auto& address : CLUSTER_MAPPED) out.push_back({address, "cluster", "cluster"});
+  for (const auto& form : carrying(CLUSTER_MAPPED[2])) out.push_back({form, "cluster", "cluster"});
   // An address of the cluster can itself carry an IPv4 address, which is not the cluster's.
   always("cluster", {"2002:505:505::7", "64:ff9b::505:506"});
   out.push_back({"5.5.5.5", "", ""});
@@ -132,7 +136,7 @@ inline std::vector<Row> rows() {
   // 10.0.0.5 behind prefixes of 48, 56 and 64 bits, with 8s after it.
   granted({"64:ff9b:1:a00:0:500:808:808", "64:ff9b:1:a:0:5:808:808", "64:ff9b:1:0:a:0:508:808"});
   // The neighbours of the refused ranges are public.
-  for (const auto* address : {"1.1.1.1", "5.6.7.0", "5.6.9.0", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0",
+  for (const auto* address : {"1.1.1.1", "5.6.7.0", "5.6.9.0", "5.6.9.255", "5.6.11.0", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0",
            "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0", "172.15.255.255", "172.32.0.0",
            "192.167.255.255", "192.169.0.0", "198.17.255.255", "198.20.0.0", "223.255.255.255", "2600::1",
            "2001:4860:4860::8888", "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db9::", "::ffff:1.1.1.1", "64:ff9b::101:101",

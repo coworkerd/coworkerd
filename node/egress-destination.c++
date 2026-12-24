@@ -89,6 +89,15 @@ std::vector<Address> carried(const Address& address) {
   }
   return inner;
 }
+// An IPv4-mapped address of the cluster is the IPv4 address: the plain form of it is judged as such, and so is every form
+// that carries it.
+Address plain(const Address& address) {
+  static const Range MAPPED = range("::ffff:0:0/96");
+  return MAPPED.contains(address) ? v4At(address, 12) : address;
+}
+Range plain(const Range& given) {
+  return given.bits >= 96 && !plain(given.base).v6 ? Range{plain(given.base), given.bits - 96} : given;
+}
 // What a destination address is judged as: the IPv4 addresses it carries, else itself.
 std::vector<Address> judged(const Address& address) {
   auto inner = carried(address);
@@ -239,7 +248,7 @@ std::optional<Authority> parseAuthority(const std::string& text) {
 }
 
 ClusterEntry parseClusterEntry(const std::string& text) {
-  if (auto value = parseRange(text)) return {value, "", std::nullopt};
+  if (auto value = parseRange(text)) return {plain(*value), "", std::nullopt};
   if (auto [host, port] = splitHostPort(text); validHost(host)) return {std::nullopt, host, parsePort(port)};
   return {};
 }
@@ -442,6 +451,9 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     auto known = clusterNames.find(name);
     if (known != clusterNames.end()) next.addresses.insert(known->second.begin(), known->second.end());
   }
+  std::set<Address> addresses;
+  for (const auto& address : next.addresses) addresses.insert(plain(address));
+  next.addresses = std::move(addresses);
   cluster = std::move(next);
   currentNames.clear();
   for (auto name : names) {
