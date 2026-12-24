@@ -597,6 +597,54 @@ void targetSees() {
   }
 }
 
+// A script that writes, ends and closes at once, against targets that answer: unread answers must not cost it a byte.
+void answers() {
+  const auto shortly = pattern(200000), much = pattern(4 << 20);
+  for (const bool echo : {false, true}) {
+    const auto& data = echo ? much : shortly;
+    Fixture f;
+    auto target = f.listen(echo ? 0 : 4096);
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    std::string got;
+    bool reset = false;
+    // Goes on reading when its answers find nobody any more.
+    auto serve = [&]() -> kj::Promise<void> {
+      kj::byte buffer[4096];
+      bool answering = true;
+      if (!echo) co_await remote->write(kj::arrayPtr(buffer, 1000));
+      while (true) {
+        if (!echo) co_await f.timer.afterDelay(3 * kj::MILLISECONDS);
+        size_t size = 0;
+        try {
+          size = co_await remote->tryRead(buffer, 1, sizeof(buffer));
+        } catch (const kj::Exception&) {
+          reset = true;
+        }
+        if (size == 0) co_return;
+        got.append(reinterpret_cast<const char*>(buffer), size);
+        try {
+          if (echo && answering) co_await remote->write(kj::arrayPtr(buffer, size));
+        } catch (const kj::Exception&) {
+          answering = false;
+        }
+      }
+    };
+    auto serving = serve().eagerlyEvaluate(nullptr);
+    // A script that did not read while it writes several megabytes would hold itself up.
+    auto reading = echo ? f.receive(*client.stream).ignoreResult().eagerlyEvaluate(nullptr) : kj::Promise<void>(kj::READY_NOW);
+    const auto sent = records(data) + END;
+    f.soon(client.stream->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(sent.data()), sent.size())), 20 * kj::SECONDS);
+    reading = nullptr;
+    client.stream = nullptr;
+    const auto since = f.timer.now();
+    f.soon(kj::mv(serving), 20 * kj::SECONDS);
+    KJ_REQUIRE(got == data && !reset, echo, got.size(), reset);
+    KJ_REQUIRE(f.ended() == "null" && f.timer.now() - since < 10 * kj::SECONDS, echo);
+  }
+}
+
 // What a target does not take: egress.timeoutMs after the script has gone, a second when the node ends the tunnel.
 void limits() {
   const auto data = pattern(200000);
@@ -881,6 +929,7 @@ int main(int argc, char** argv) {
   else if (mode == "bytes") bytes();
   else if (mode == "ends") ends();
   else if (mode == "target-sees") targetSees();
+  else if (mode == "answers") answers();
   else if (mode == "limits") limits();
   else if (mode == "failures") failures();
   else if (mode == "tenants") tenants();

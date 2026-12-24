@@ -121,8 +121,13 @@ kj::Promise<Tunnel::Side> Tunnel::toKernel(RecordWriter& writer) {
     } catch (const kj::Exception&) {
       failed = true;
     }
-    // Not a conclusion: what the script had sent before is still read (toTarget()).
-    if (failed) co_return Side::GONE;
+    if (failed) {
+      // Not a conclusion: what the script had sent before is still read (toTarget()). The target must be able to take it.
+      remote = Side::GONE;
+      wake();
+      co_await discard();
+      co_return Side::BROKEN;
+    }
     if (size == 0) co_return Side::ENDED;
     moved(false, size);
     lastMoved = timer.now();
@@ -183,7 +188,7 @@ kj::Promise<void> Tunnel::relay(kj::AsyncIoStream& kernel) {
       bound(times.timeout);
       break;
     }
-    // Whole records only, so what the target had sent before is with the kernel.
+    // What the target had sent before is with the kernel by then.
     if (remote == Side::BROKEN || (targetGone && remote == Side::ENDED)) {
       result = "reset";
       break;
@@ -244,20 +249,22 @@ kj::Promise<void> Tunnel::untilDeadline() {
     co_await timer.atTime(kj::min(KJ_ASSERT_NONNULL(deadline), timer.now() + LAST_POLL));
 }
 
-// A target that answers what it reads would stop reading if nobody took its answers.
+// Reads what nobody will get. A target that answers what it reads stops reading when nobody takes its answers, and then
+// never acknowledges the rest. Unread data would also turn an ordinary close into a reset. Returns when the target's
+// connection fails, and never at its end: the target still acknowledges then.
 kj::Promise<void> Tunnel::discard() {
   auto buffer = kj::heapArray<kj::byte>(MAX_RECORD_BYTES);
-  bool failed = false;
-  while (!failed) {
+  while (!targetGone) {
     size_t size = 0;
     try {
       size = co_await target->tryRead(buffer.begin(), 1, buffer.size());
     } catch (const kj::Exception&) {
-      failed = true;
+      targetGone = true;
     }
-    if (failed) break;  // reset: nothing is acknowledged any more
+    if (targetGone) break;
     if (size == 0) co_await kj::Promise<void>(kj::NEVER_DONE);
     moved(false, size);
+    lastMoved = timer.now();
   }
 }
 

@@ -17,6 +17,7 @@
 //
 // A FIN after half of a transfer would look like its end to the target. A reset, though, throws away what the target has
 // not acknowledged. So the tunnel first delivers every whole record that has arrived and waits for the acknowledgement.
+// It waits after an end as well, because a close with unread data from the target is a reset too, and reads on meanwhile.
 namespace coworkerd::egress {
 
 class Tunnel {
