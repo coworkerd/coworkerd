@@ -1,7 +1,7 @@
 // Tenant Workers' outbound requests: see egress.h.
 #include "egress.h"
+#include "egress-destination.h"
 #include "rpc-error.h"
-#include "event-loop.h"
 #include "native-resource-plan.h"
 #include "support.h"
 #include "tenancy.h"
@@ -12,235 +12,39 @@
 #include <kj/debug.h>
 #include <openssl/rand.h>
 
-#include <arpa/inet.h>
-#include <ifaddrs.h>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <strings.h>
-#include <sys/socket.h>
 
 #include <algorithm>
-#include <array>
-#include <atomic>
-#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <set>
 #include <sstream>
-#include <thread>
-#include <tuple>
 #include <variant>
 
 namespace coworkerd {
 namespace {
 
+using namespace egress;
+
 constexpr const char* SOURCE_HEADER = "x-coworkerd-egress-source";
 constexpr const char* ERROR_HEADER = "x-coworkerd-egress-error";
-constexpr size_t MAX_HOST_BYTES = 253;
 constexpr size_t PUMP_BUFFER_BYTES = 65536;
-constexpr size_t DNS_CACHE_ENTRIES = 4096;
-// A cluster name's resolution in a refresh (the names are resolved together, each within this), and the getaddrinfo
-// threads at most at once (a lookup beyond them waits for one to end, within its caller's deadline; a thread a deadline
-// abandoned counts until it ends).
-constexpr uint32_t CLUSTER_NAME_RESOLUTION_MS = 2000;
-constexpr uint32_t RESOLVER_THREADS = 16;
 constexpr uint64_t CLUSTER_REFRESH_MS = 5000;
 // Limit refusals are counted each, but logged at most once a second per tenant (with the count of the others).
 constexpr double LIMIT_LINE_INTERVAL_MS = 1000;
 
 bool sameText(kj::StringPtr a, const char* b) { return strcasecmp(a.cStr(), b) == 0; }
 bool startsWithText(kj::StringPtr a, const char* prefix) { return strncasecmp(a.cStr(), prefix, strlen(prefix)) == 0; }
-std::string lower(std::string value) {
-  for (auto& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return value;
-}
-
-// ---- Addresses and the built-in classes -----------------------------------------------------------------------
-struct Address {
-  bool v6 = false;
-  std::array<uint8_t, 16> bytes{};  // IPv4: the first four
-  bool operator<(const Address& other) const { return std::tie(v6, bytes) < std::tie(other.v6, other.bytes); }
-  bool operator==(const Address& other) const { return v6 == other.v6 && bytes == other.bytes; }
-  std::string text() const {
-    char buffer[INET6_ADDRSTRLEN] = {};
-    inet_ntop(v6 ? AF_INET6 : AF_INET, bytes.data(), buffer, sizeof(buffer));
-    return buffer;
-  }
-};
-std::optional<Address> parseIp(const std::string& text) {
-  Address address;
-  if (inet_pton(AF_INET, text.c_str(), address.bytes.data()) == 1) return address;
-  address.v6 = true;
-  if (inet_pton(AF_INET6, text.c_str(), address.bytes.data()) == 1) return address;
-  return std::nullopt;
-}
-std::optional<Address> fromSockaddr(const sockaddr* value) {
-  Address address;
-  if (value->sa_family == AF_INET) {
-    memcpy(address.bytes.data(), &reinterpret_cast<const sockaddr_in*>(value)->sin_addr, 4);
-    return address;
-  }
-  if (value->sa_family == AF_INET6) {
-    address.v6 = true;
-    memcpy(address.bytes.data(), &reinterpret_cast<const sockaddr_in6*>(value)->sin6_addr, 16);
-    return address;
-  }
-  return std::nullopt;
-}
-Address v4At(const Address& address, size_t offset) {
-  Address inner;
-  memcpy(inner.bytes.data(), address.bytes.data() + offset, 4);
-  return inner;
-}
-
-struct Range {
-  Address base;
-  int bits = 0;
-  bool contains(const Address& address) const {
-    if (address.v6 != base.v6) return false;
-    const int whole = bits / 8, rest = bits % 8;
-    if (memcmp(address.bytes.data(), base.bytes.data(), whole) != 0) return false;
-    if (rest == 0) return true;
-    const uint8_t mask = static_cast<uint8_t>(0xff << (8 - rest));
-    return (address.bytes[whole] & mask) == (base.bytes[whole] & mask);
-  }
-};
-std::optional<Range> parseRange(const std::string& text) {
-  const auto slash = text.find('/');
-  auto address = parseIp(text.substr(0, slash));
-  if (!address) return std::nullopt;
-  const int limit = address->v6 ? 128 : 32;
-  int bits = limit;
-  if (slash != std::string::npos) {
-    const auto digits = text.substr(slash + 1);
-    if (digits.empty() || digits.size() > 3 || !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))
-      return std::nullopt;
-    bits = std::stoi(digits);
-    if (bits > limit) return std::nullopt;
-  }
-  return Range{*address, bits};
-}
-Range range(const char* text) {
-  auto value = parseRange(text);
-  KJ_ASSERT(value.has_value(), "a built-in range", text);
-  return *value;
-}
-
-struct Cluster {
-  std::set<Address> addresses;
-  std::vector<Range> ranges;
-  bool contains(const Address& address) const {
-    return addresses.contains(address) || std::any_of(ranges.begin(), ranges.end(), [&](const Range& r) { return r.contains(address); });
-  }
-};
-
-// The IPv4 addresses an IPv6 form carries, judged in its place: an IPv4-mapped address, NAT64's well-known prefix and
-// 6to4 carry one. The local-use NAT64 prefix 64:ff9b:1::/48 may carry one at any of the places RFC 6052 allows inside
-// it (a /48, /56, /64 or /96 translator prefix), and which one a translator uses is not known here, so every reading
-// whose other bits are as RFC 6052 requires -- bits 64 to 71 zero and the bits after the address zero -- counts, and
-// an address that reads as several is judged by all of them. None for any other address.
-std::vector<Address> carried(const Address& address) {
-  if (!address.v6) return {};
-  static const Range MAPPED = range("::ffff:0:0/96"), NAT64 = range("64:ff9b::/96"), LOCAL_NAT64 = range("64:ff9b:1::/48"),
-      SIX_TO_FOUR = range("2002::/16");
-  if (MAPPED.contains(address) || NAT64.contains(address)) return {v4At(address, 12)};
-  if (SIX_TO_FOUR.contains(address)) return {v4At(address, 2)};
-  if (!LOCAL_NAT64.contains(address)) return {};
-  if (address.bytes[8] != 0) return {};  // RFC 6052: the byte at bits 64 to 71 is zero in every embedding
-  std::vector<Address> inner;
-  // {the bytes of the address} with {the bytes that must be zero after it}, by translator prefix length.
-  static const std::vector<std::pair<std::array<int, 4>, std::array<int, 5>>> READINGS = {
-    {{6, 7, 9, 10}, {11, 12, 13, 14, 15}},   // /48
-    {{7, 9, 10, 11}, {12, 13, 14, 15, 8}},   // /56
-    {{9, 10, 11, 12}, {13, 14, 15, 8, 8}},   // /64
-    {{12, 13, 14, 15}, {8, 8, 8, 8, 8}},     // /96 (nothing follows it)
-  };
-  for (const auto& [bytes, zeroes] : READINGS) {
-    if (!std::all_of(zeroes.begin(), zeroes.end(), [&](int at) { return address.bytes[at] == 0; })) continue;
-    Address one;
-    for (size_t i = 0; i < bytes.size(); ++i) one.bytes[i] = address.bytes[bytes[i]];
-    if (std::find(inner.begin(), inner.end(), one) == inner.end()) inner.push_back(one);
-  }
-  return inner;
-}
-// What a destination address is judged as: the IPv4 addresses it carries, else itself.
-std::vector<Address> judged(const Address& address) {
-  auto inner = carried(address);
-  return inner.empty() ? std::vector<Address>{address} : inner;
-}
-
-// The class of an address (as judged()): "" for a public one; "private-network" for an internal one, which only a
-// tenant's private-network grant opens; any other name is a denial nothing opens (docs/egress-and-auth.md, section 3).
-std::string classify(const Address& address, const Cluster& cluster) {
-  if (cluster.contains(address)) return "cluster";
-  static const std::vector<std::pair<Range, const char*>> V4 = {
-    {range("169.254.169.254/32"), "metadata"}, {range("169.254.170.2/32"), "metadata"},
-    {range("169.254.169.253/32"), "metadata"}, {range("100.100.100.200/32"), "metadata"},
-    {range("168.63.129.16/32"), "metadata"},
-    {range("0.0.0.0/8"), "unspecified"}, {range("127.0.0.0/8"), "loopback"}, {range("169.254.0.0/16"), "link-local"},
-    {range("10.0.0.0/8"), "private-network"}, {range("172.16.0.0/12"), "private-network"},
-    {range("192.168.0.0/16"), "private-network"}, {range("100.64.0.0/10"), "private-network"},
-    {range("198.18.0.0/15"), "private-network"},
-    {range("192.0.0.0/24"), "reserved"}, {range("192.0.2.0/24"), "reserved"}, {range("198.51.100.0/24"), "reserved"},
-    {range("203.0.113.0/24"), "reserved"}, {range("192.88.99.0/24"), "reserved"}, {range("224.0.0.0/4"), "reserved"},
-    {range("240.0.0.0/4"), "reserved"},
-  };
-  // The clouds' IPv6 metadata services sit in the unique-local range, which a private-network grant could otherwise open: Amazon
-  // EC2's instance metadata, DNS and time services, Compute Engine's, Akamai's (Linode) and Oracle Cloud's metadata.
-  static const std::vector<std::pair<Range, const char*>> V6 = {
-    {range("fd00:ec2::254/128"), "metadata"}, {range("fd00:ec2::253/128"), "metadata"}, {range("fd00:ec2::123/128"), "metadata"},
-    {range("fd00:ec2::23/128"), "metadata"}, {range("fd20:ce::254/128"), "metadata"}, {range("fd00:a9fe:a9fe::1/128"), "metadata"},
-    {range("fd00:c1::a9fe:a9fe/128"), "metadata"},
-    {range("::/128"), "unspecified"}, {range("::1/128"), "loopback"}, {range("fe80::/10"), "link-local"},
-    {range("fc00::/7"), "private-network"}, {range("fec0::/10"), "private-network"},
-    {range("2001::/32"), "reserved"}, {range("2001:db8::/32"), "reserved"}, {range("3fff::/20"), "reserved"},
-    {range("100::/64"), "reserved"}, {range("ff00::/8"), "reserved"},
-  };
-  if (!address.v6) {
-    for (const auto& [r, name] : V4) if (r.contains(address)) return name;
-    return "";
-  }
-  // An IPv6 form that carries an IPv4 address is classified by it (callers judge such addresses first).
-  if (auto inner = carried(address); !inner.empty()) {
-    std::string worst = "";
-    for (const auto& one : inner) {
-      auto name = classify(one, cluster);
-      if (!name.empty() && (worst.empty() || worst == "private-network")) worst = name;
-    }
-    return worst;
-  }
-  for (const auto& [r, name] : V6) if (r.contains(address)) return name;
-  // Outside 2000::/3, the global unicast space, nothing is public.
-  if ((address.bytes[0] & 0xe0) != 0x20) return "reserved";
-  return "";
-}
-
-// ---- Rules ----------------------------------------------------------------------------------------------------
-bool validHost(const std::string& host) {
-  if (host.empty() || host.size() > MAX_HOST_BYTES || host.front() == '.' || host.front() == '-') return false;
-  if (host.find("..") != std::string::npos) return false;
-  return std::all_of(host.begin(), host.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
-  });
-}
-std::optional<uint16_t> parsePort(const std::string& text) {
-  if (text.empty() || text.size() > 5 || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
-    return std::nullopt;
-  const int value = std::stoi(text);
-  if (value < 1 || value > 65535) return std::nullopt;
-  return static_cast<uint16_t>(value);
-}
 
 // ---- The destination of a request -----------------------------------------------------------------------------
 struct Destination {
   bool tls = false;
-  std::string scheme, host, authority, target;  // authority: host[:port] as written; target: path and query
+  std::string scheme, authority, target;  // authority: host[:port] as written; target: path and query
+  Authority host;
   uint16_t port = 0;
-  std::optional<Address> literal;
 };
 // The request line's URL in the proxy form: http(s)://authority/path?query (a fragment is never sent). Empty
 // optional with the rule's name on failure.
@@ -257,30 +61,11 @@ std::variant<Destination, std::string> parseDestination(const std::string& url) 
   std::string rest = authorityEnd == std::string::npos ? std::string() : url.substr(authorityEnd);
   if (auto hash = rest.find('#'); hash != std::string::npos) rest.resize(hash);
   d.target = rest.empty() || rest.front() != '/' ? "/" + rest : rest;
-  if (d.authority.empty() || d.authority.find('@') != std::string::npos) return std::string("url");
-  std::string port;
-  if (d.authority.front() == '[') {
-    const auto close = d.authority.find(']');
-    if (close == std::string::npos) return std::string("url");
-    d.host = lower(d.authority.substr(1, close - 1));
-    const auto rest2 = d.authority.substr(close + 1);
-    if (!rest2.empty()) {
-      if (rest2.front() != ':') return std::string("url");
-      port = rest2.substr(1);
-    }
-    d.literal = parseIp(d.host);
-    if (!d.literal || !d.literal->v6) return std::string("url");
-  } else {
-    const auto colon = d.authority.rfind(':');
-    d.host = lower(colon == std::string::npos ? d.authority : d.authority.substr(0, colon));
-    if (colon != std::string::npos) port = d.authority.substr(colon + 1);
-    while (!d.host.empty() && d.host.back() == '.') d.host.pop_back();  // the absolute form of a name
-    d.literal = parseIp(d.host);
-    if (d.literal && d.literal->v6) return std::string("url");
-    if (!d.literal && !validHost(d.host)) return std::string("url");
-  }
-  if (port.empty()) d.port = d.tls ? 443 : 80;
-  else if (auto value = parsePort(port)) d.port = *value;
+  auto host = parseAuthority(d.authority);
+  if (!host) return std::string("url");
+  d.host = std::move(*host);
+  if (d.host.port.empty()) d.port = d.tls ? 443 : 80;
+  else if (auto value = parsePort(d.host.port)) d.port = *value;
   else return std::string("url");
   return d;
 }
@@ -356,16 +141,11 @@ struct EgressService::Impl {
       std::function<std::optional<EgressSource>(const std::string&)> source,
       std::function<EgressRoute(const EgressInvocation&)> route,
       std::function<void(const std::string&, uint64_t)> metered,
-      std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
-      : config(config), serverId(std::move(serverId)), network(network), timer(timer), headerTable(headerTable),
-        clusterEndpoints(std::move(clusterEndpoints)), source(std::move(source)), route(std::move(route)),
-        metered(std::move(metered)), memory(std::move(memory)), sockets(std::move(sockets)) {
-    for (const auto& text : config.clusterAddresses) {
-      // An address or CIDR here is denied as written; a name is resolved at every refresh.
-      if (auto value = parseRange(text)) staticCluster.ranges.push_back(*value);
-      else if (auto [host, port] = splitHostPort(text); validHost(host)) configuredNames.push_back(host);
-      else KJ_FAIL_REQUIRE("invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
-    }
+      std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets, Lookup lookup)
+      : config(config), serverId(std::move(serverId)), timer(timer), headerTable(headerTable),
+        source(std::move(source)), route(std::move(route)),
+        metered(std::move(metered)), memory(std::move(memory)), sockets(sockets),
+        destinations(this->config, network, timer, std::move(clusterEndpoints), sockets, std::move(lookup)) {
     kj::TlsContext::Options options;
     options.useSystemTrustStore = config.systemTrustStore;
     if (!config.caFile.empty()) {
@@ -385,145 +165,6 @@ struct EgressService::Impl {
     }
     options.trustedCertificates = kj::arrayPtr(certificates.data(), certificates.size());
     tls = kj::heap<kj::TlsContext>(kj::mv(options));
-    auto ready = kj::newPromiseAndFulfiller<void>();
-    readyPromise = ready.promise.fork();
-    readyFulfiller = kj::mv(ready.fulfiller);
-  }
-
-  static std::pair<std::string, std::string> splitHostPort(const std::string& text) {
-    if (text.starts_with('[')) return {"", ""};
-    const auto colon = text.rfind(':');
-    if (colon == std::string::npos) return {lower(text), ""};
-    return {lower(text.substr(0, colon)), text.substr(colon + 1)};
-  }
-
-  // ---- Resolution (the node's own; getaddrinfo off the event loop, at most RESOLVER_THREADS threads at once) ----
-  std::shared_ptr<std::atomic<uint32_t>> resolvers = std::make_shared<std::atomic<uint32_t>>(0);
-  uint64_t resolverWaits = 0, backgroundRefreshes = 0;
-  kj::Promise<std::vector<Address>> lookup(std::string host) {
-    if (resolvers->load() >= RESOLVER_THREADS) ++resolverWaits;
-    while (resolvers->load() >= RESOLVER_THREADS) co_await timer.afterDelay(5 * kj::MILLISECONDS);
-    resolvers->fetch_add(1);
-    auto pair = kj::newPromiseAndCrossThreadFulfiller<std::vector<Address>>();
-    // Held through a shared_ptr: the thread's state must be destructible without throwing (KJ's Own may throw).
-    auto fulfiller = std::make_shared<kj::Own<kj::CrossThreadPromiseFulfiller<std::vector<Address>>>>(kj::mv(pair.fulfiller));
-    std::thread([host = std::move(host), fulfiller, counter = resolvers]() mutable {
-      // The thread counts until it ends, whoever still waits for its answer.
-      struct Release { std::shared_ptr<std::atomic<uint32_t>>& counter; ~Release() { counter->fetch_sub(1); } } release{counter};
-      addrinfo hints{};
-      hints.ai_family = AF_UNSPEC;
-      hints.ai_socktype = SOCK_STREAM;
-      hints.ai_flags = AI_ADDRCONFIG;
-      addrinfo* result = nullptr;
-      const int code = getaddrinfo(host.c_str(), nullptr, &hints, &result);
-      if (code != 0) {
-        (*fulfiller)->reject(KJ_EXCEPTION(FAILED, "name resolution failed", gai_strerror(code)));
-        return;
-      }
-      std::vector<Address> addresses;
-      for (auto* entry = result; entry != nullptr; entry = entry->ai_next) {
-        auto address = fromSockaddr(entry->ai_addr);
-        if (address && std::find(addresses.begin(), addresses.end(), *address) == addresses.end()) addresses.push_back(*address);
-      }
-      freeaddrinfo(result);
-      if (addresses.empty()) (*fulfiller)->reject(KJ_EXCEPTION(FAILED, "name resolution gave no address"));
-      else (*fulfiller)->fulfill(kj::mv(addresses));
-    }).detach();
-    co_return co_await kj::mv(pair.promise);
-  }
-  kj::Promise<std::vector<Address>> resolve(const std::string& host) {
-    const double now = monotonicTimeMs();
-    if (config.dnsCacheMs > 0) {
-      auto found = dnsCache.find(host);
-      if (found != dnsCache.end() && found->second.second > now) {
-        ++dnsHits;
-        co_return found->second.first;
-      }
-    }
-    ++dnsLookups;
-    std::vector<Address> addresses;
-    try {
-      addresses = co_await lookup(host);
-    } catch (const kj::Exception&) {
-      ++dnsFailures;
-      throw;
-    }
-    if (config.dnsCacheMs > 0) {
-      if (dnsCache.size() >= DNS_CACHE_ENTRIES) dnsCache.clear();
-      dnsCache[host] = {addresses, monotonicTimeMs() + config.dnsCacheMs};
-    }
-    co_return addresses;
-  }
-
-  // ---- The cluster's own addresses ----
-  // The endpoints as the node knows them now; a request that sees others than the last refresh did (a member joined)
-  // starts a refresh and is judged against the set as it is until that refresh ends: no request waits for one (but the
-  // first, which every request waits for: EgressService::run()).
-  std::string endpointsSignature() {
-    std::string text;
-    for (const auto& endpoint : clusterEndpoints()) text += endpoint + "\n";
-    return text;
-  }
-  kj::Promise<void> fresh() {
-    if (endpointsSignature() == refreshedSignature) return kj::READY_NOW;
-    // A settled refresh is released here, never from its own continuation (KJ's fork must outlive that).
-    if (refreshSettled) { refreshing = kj::none; refreshSettled = false; }
-    if (refreshing == kj::none) {
-      ++backgroundRefreshes;
-      refreshing = refreshCluster().then([this]() { refreshSettled = true; }, [this](kj::Exception&& error) {
-        refreshSettled = true;
-        clusterLastError = error.getDescription().cStr();
-      }).fork();
-    }
-    return kj::READY_NOW;
-  }
-  kj::Promise<void> refreshCluster() {
-    const auto signature = endpointsSignature();
-    Cluster next = staticCluster;
-    // This node's own interfaces: whatever it listens on is reachable there.
-    ifaddrs* interfaces = nullptr;
-    if (getifaddrs(&interfaces) == 0) {
-      for (auto* entry = interfaces; entry != nullptr; entry = entry->ifa_next) {
-        if (entry->ifa_addr == nullptr) continue;
-        if (auto address = fromSockaddr(entry->ifa_addr)) next.addresses.insert(*address);
-      }
-      freeifaddrs(interfaces);
-    }
-    std::set<std::string> names(configuredNames.begin(), configuredNames.end());
-    for (const auto& endpoint : clusterEndpoints()) {
-      std::string text = endpoint;
-      if (auto scheme = text.find("://"); scheme != std::string::npos) text = text.substr(scheme + 3);
-      if (auto slash = text.find('/'); slash != std::string::npos) text.resize(slash);
-      if (text.starts_with('[')) {
-        if (auto close = text.find(']'); close != std::string::npos)
-          if (auto address = parseIp(text.substr(1, close - 1))) next.addresses.insert(*address);
-        continue;
-      }
-      auto [host, port] = splitHostPort(text);
-      if (auto address = parseIp(host)) next.addresses.insert(*address);
-      else if (validHost(host)) names.insert(host);
-    }
-    // Every name at once, each within CLUSTER_NAME_RESOLUTION_MS. A name that does not resolve now keeps the addresses it
-    // had: the set never shrinks on a failure.
-    std::map<std::string, std::string> failed;
-    kj::Vector<kj::Promise<void>> lookups;
-    for (const auto& name : names) {
-      lookups.add(timer.timeoutAfter(CLUSTER_NAME_RESOLUTION_MS * kj::MILLISECONDS, lookup(name)).then(
-          [this, name](std::vector<Address> addresses) { clusterNames[name] = std::move(addresses); },
-          [&failed, name](kj::Exception&& error) { failed[name] = error.getDescription().cStr(); }));
-    }
-    co_await kj::joinPromises(lookups.releaseAsArray());
-    std::string failures;
-    for (const auto& [name, reason] : failed) failures += (failures.empty() ? "" : "; ") + name + ": " + reason;
-    for (const auto& name : names) {
-      auto known = clusterNames.find(name);
-      if (known != clusterNames.end()) next.addresses.insert(known->second.begin(), known->second.end());
-    }
-    cluster = std::move(next);
-    refreshedSignature = signature;
-    clusterRefreshedAtUnixMs = wallTimeMsForTest();
-    ++clusterRefreshes;
-    clusterLastError = failures;
   }
 
   // ---- Limits ----
@@ -542,28 +183,15 @@ struct EgressService::Impl {
   }
 
   // ---- The policy ----
-  // Every resolved and embedded address must pass the built-in classification.
-  // A tenant's explicit private-network grant never opens the unconditional denials.
-  std::string decide(const Destination& d, const std::vector<Address>& addresses,
-      bool privateNetwork = false) const {
-    for (const auto& given : addresses) {
-      if (cluster.contains(given)) return "cluster";
-      for (const auto& address : judged(given)) {
-        const auto builtIn = classify(address, cluster);
-        if (builtIn == "private-network") {
-          if (privateNetwork) continue;
-          return builtIn;
-        }
-        if (!builtIn.empty()) return builtIn;
-        if (privateNetwork) continue;
-        if (config.defaultPolicy == "public") {
-          if (std::find(config.publicPorts.begin(), config.publicPorts.end(), d.port) != config.publicPorts.end()) continue;
-          return "port";
-        }
-        return "default-deny";
-      }
-    }
-    return "";
+  // A tenant's explicit private-network grant opens the private addresses and every public port, never the
+  // unconditional denials (egress::refusal).
+  Rule rule(uint16_t port, bool privateNetwork) const {
+    return [this, port, privateNetwork](Reach reach) -> std::string {
+      if (privateNetwork) return "";
+      if (reach == Reach::PRIVATE) return "private-network";
+      if (config.defaultPolicy != "public") return "default-deny";
+      return std::find(config.publicPorts.begin(), config.publicPorts.end(), port) != config.publicPorts.end() ? "" : "port";
+    };
   }
 
   // ---- One exchange ----
@@ -905,8 +533,6 @@ struct EgressService::Impl {
     }
     // Only physical network requests resolve and check the destination. A
     // policy can answer without resolving the original URL at all.
-    co_await readyPromise.addBranch();
-    co_await fresh();
     auto parsed = parseDestination(url.cStr());
     if (auto* rule = std::get_if<std::string>(&parsed)) {
       // The host the URL names, never its user information, path or query.
@@ -915,74 +541,20 @@ struct EgressService::Impl {
     }
     auto d = std::get<Destination>(kj::mv(parsed));
     ex.scheme = d.scheme;
-    ex.host = d.host;
+    ex.host = d.host.host;
     ex.port = d.port;
     ex.websocket = headers.isWebSocket();
-    std::vector<Address> addresses;
-    if (d.literal) addresses = {*d.literal};
-    else {
-      std::string failed;
-      try {
-        addresses = co_await timer.timeoutAt(deadline, resolve(d.host));
-      } catch (const kj::Exception& error) {
-        failed = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "dns";
-      }
-      if (!failed.empty()) co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, 502);
+    auto opened = co_await destinations.open(d.host, d.port, rule(d.port, plan.privateNetwork), deadline);
+    ex.address = opened.address;
+    if (!opened.stream) {
+      if (opened.denied) co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", opened.reason, 403);
+      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", opened.reason, 502);
     }
-    // Every address the name has now is checked; the connection goes only to these.
-    if (auto refused = decide(d, addresses, plan.privateNetwork); !refused.empty()) {
-      ex.address = addresses.front().text();
-      co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", refused, 403);
-    }
-    kj::Own<kj::AsyncIoStream> stream;
-    std::string failure;
-    for (const auto& address : addresses) {
-      sockaddr_storage storage{};
-      uint length;
-      if (address.v6) {
-        auto* in = reinterpret_cast<sockaddr_in6*>(&storage);
-        in->sin6_family = AF_INET6;
-        in->sin6_port = htons(d.port);
-        memcpy(&in->sin6_addr, address.bytes.data(), 16);
-        length = sizeof(sockaddr_in6);
-      } else {
-        auto* in = reinterpret_cast<sockaddr_in*>(&storage);
-        in->sin_family = AF_INET;
-        in->sin_port = htons(d.port);
-        memcpy(&in->sin_addr, address.bytes.data(), 4);
-        length = sizeof(sockaddr_in);
-      }
-      kj::Own<InvocationSocketCredit> upstream;
-      if (sockets) {
-        upstream = kj::heap<InvocationSocketCredit>(sockets, InvocationSocket::EGRESS_UPSTREAM);
-        if (!upstream->isAcquired()) {
-          failure = "node descriptors";
-          break;
-        }
-      }
-      try {
-        auto target = network.getSockaddr(&storage, length);
-        stream = co_await timer.timeoutAt(deadline, target->connect());
-        if (upstream.get() != nullptr) stream = kj::mv(stream).attach(kj::mv(upstream));
-        ex.address = address.text();
-        break;
-      } catch (const kj::Exception& error) {
-        if (descriptorLimitError(error)) {
-          failure = "node descriptors";
-          break;
-        }
-        failure = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "connect";
-        if (failure == "timeout") break;
-      }
-    }
-    if (!stream) {
-      ex.address = addresses.front().text();
-      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failure.empty() ? "connect" : failure, 502);
-    }
+    auto stream = kj::mv(opened.stream);
     if (d.tls) {
       std::string failed;
       try {
-        stream = co_await timer.timeoutAt(deadline, tls->wrapClient(kj::mv(stream), kj::StringPtr(d.host.c_str())));
+        stream = co_await timer.timeoutAt(deadline, tls->wrapClient(kj::mv(stream), kj::StringPtr(d.host.host.c_str())));
       } catch (const kj::Exception& error) {
         failed = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "tls";
       }
@@ -1096,22 +668,12 @@ struct EgressService::Impl {
         << ",\"requestsPerSecond\":" << config.requestsPerSecond << ",\"dnsCacheMs\":" << config.dnsCacheMs
         << ",\"caFile\":\"" << jsonEscape(config.caFile) << "\",\"trustedCertificates\":" << certificates.size()
         << ",\"systemTrustStore\":" << (config.systemTrustStore ? "true" : "false");
-    out << ",\"cluster\":{\"refreshes\":" << clusterRefreshes << ",\"backgroundRefreshes\":" << backgroundRefreshes
-        << ",\"refreshedAtUnixMs\":" << clusterRefreshedAtUnixMs
-        << ",\"names\":" << clusterNames.size() << ",\"ranges\":" << cluster.ranges.size() << ",\"addresses\":[";
-    size_t index = 0;
-    for (const auto& address : cluster.addresses) {
-      if (index == 64) { out << ",\"...\""; break; }
-      out << (index++ ? "," : "") << "\"" << address.text() << "\"";
-    }
-    out << "],\"lastError\":\"" << jsonEscape(clusterLastError.substr(0, 500)) << "\"},\"dns\":{\"lookups\":" << dnsLookups
-        << ",\"cacheHits\":" << dnsHits << ",\"failures\":" << dnsFailures << ",\"entries\":" << dnsCache.size()
-        << ",\"resolverThreads\":" << resolvers->load() << ",\"resolverWaits\":" << resolverWaits
-        << "},\"totals\":{\"requests\":" << totalRequests << ",\"allowed\":" << totalAllowed << ",\"denied\":" << totalDenied
+    out << ",\"cluster\":" << destinations.clusterJson() << ",\"dns\":" << destinations.dnsJson();
+    out << ",\"totals\":{\"requests\":" << totalRequests << ",\"allowed\":" << totalAllowed << ",\"denied\":" << totalDenied
         << ",\"failed\":" << totalFailed << ",\"unknownSources\":" << unknownSources << ",\"requestBytes\":" << totalRequestBytes
         << ",\"responseBytes\":" << totalResponseBytes << ",\"egressBytes\":" << totalRequestBytes + totalResponseBytes
         << "},\"policy\":" << policyCounts.json() << ",\"tenants\":{";
-    index = 0;
+    size_t index = 0;
     for (const auto& [tenant, ledger] : tenantCounts) {
       const auto& c = *ledger;
       out << (index++ ? "," : "") << "\"" << jsonEscape(tenant) << "\":{\"requests\":" << c.requests << ",\"allowed\":" << c.allowed
@@ -1126,30 +688,17 @@ struct EgressService::Impl {
 
   const EgressConfig config;
   const std::string serverId;
-  kj::Network& network;
   kj::Timer& timer;
   const kj::HttpHeaderTable& headerTable;
-  std::function<std::vector<std::string>()> clusterEndpoints;
   std::function<std::optional<EgressSource>(const std::string&)> source;
   std::function<EgressRoute(const EgressInvocation&)> route;
   std::function<void(const std::string&, uint64_t)> metered;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   std::shared_ptr<InvocationSocketBudget> sockets;
+  EgressDestinations destinations;
   std::vector<kj::TlsCertificate> certificates;
   kj::Own<kj::TlsContext> tls;
   RandomBytes entropy;
-  Cluster staticCluster, cluster;
-  std::string refreshedSignature;
-  kj::Maybe<kj::ForkedPromise<void>> refreshing;
-  bool refreshSettled = false;
-  std::vector<std::string> configuredNames;
-  std::map<std::string, std::vector<Address>> clusterNames;
-  uint64_t clusterRefreshes = 0, clusterRefreshedAtUnixMs = 0;
-  std::string clusterLastError;
-  kj::ForkedPromise<void> readyPromise = nullptr;
-  kj::Own<kj::PromiseFulfiller<void>> readyFulfiller;
-  std::map<std::string, std::pair<std::vector<Address>, double>> dnsCache;
-  uint64_t dnsLookups = 0, dnsHits = 0, dnsFailures = 0;
   std::map<std::string, std::shared_ptr<Counts>> tenantCounts;
   PolicyCounts policyCounts;
   uint64_t totalRequests = 0, totalAllowed = 0, totalDenied = 0, totalFailed = 0, unknownSources = 0;
@@ -1161,9 +710,10 @@ EgressService::EgressService(const EgressConfig& config, std::string serverId, k
     std::function<std::optional<EgressSource>(const std::string&)> source,
     std::function<EgressRoute(const EgressInvocation&)> route,
     std::function<void(const std::string& tenant, uint64_t bytes)> metered,
-    std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
+    std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets,
+    egress::Lookup lookup)
     : impl(kj::heap<Impl>(config, std::move(serverId), network, timer, headerTable, std::move(clusterEndpoints), std::move(source),
-          std::move(route), std::move(metered), std::move(memory), std::move(sockets))) {}
+          std::move(route), std::move(metered), std::move(memory), std::move(sockets), std::move(lookup))) {}
 EgressService::~EgressService() noexcept(false) {}
 
 kj::Promise<void> EgressService::request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -1173,11 +723,11 @@ kj::Promise<void> EgressService::request(kj::HttpMethod method, kj::StringPtr ur
 
 kj::Promise<void> EgressService::run() {
   while (true) {
-    co_await impl->refreshCluster();
-    if (impl->readyFulfiller->isWaiting()) {
-      impl->readyFulfiller->fulfill();
+    co_await impl->destinations.refreshCluster();
+    if (impl->destinations.markReady()) {
+      const auto& cluster = impl->destinations.clusterAddresses();
       std::cout << "[egress] {\"serverId\":\"" << jsonEscape(impl->serverId) << "\",\"event\":\"ready\",\"clusterAddresses\":"
-                << impl->cluster.addresses.size() << ",\"clusterRanges\":" << impl->cluster.ranges.size()
+                << cluster.addresses.size() << ",\"clusterRanges\":" << cluster.ranges.size()
                 << ",\"defaultPolicy\":\"" << impl->config.defaultPolicy << "\"}" << std::endl;
     }
     co_await impl->timer.afterDelay(CLUSTER_REFRESH_MS * kj::MILLISECONDS);
@@ -1193,9 +743,7 @@ uint64_t EgressService::egressBytes(const std::string& tenant) const {
 
 void EgressService::check(const EgressConfig& config) {
   for (const auto& text : config.clusterAddresses) {
-    if (parseRange(text)) continue;
-    auto [host, port] = Impl::splitHostPort(text);
-    KJ_REQUIRE(validHost(host), "invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
+    KJ_REQUIRE(parseClusterEntry(text).valid(), "invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
   }
 }
 

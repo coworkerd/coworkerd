@@ -1,0 +1,149 @@
+#pragma once
+
+#include "config.h"
+
+#include <kj/async-io.h>
+#include <kj/timer.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+// Where tenant code may connect to. Everything between a destination as the tenant wrote it and a connected stream is
+// here, for each kind of outbound connection alike: parsing, the node's own resolution, the classes of addresses, the
+// cluster's own addresses, and dialling. EgressDestinations::open() is the only way to a connection: it dials the
+// addresses it has checked, never a name, and it checks every address a name has.
+namespace coworkerd {
+
+struct InvocationSocketBudget;
+
+namespace egress {
+
+constexpr size_t MAX_HOST_BYTES = 253;
+
+std::string lower(std::string value);
+
+struct Address {
+  bool v6 = false;
+  std::array<uint8_t, 16> bytes{};  // IPv4: the first four
+  bool operator<(const Address& other) const { return std::tie(v6, bytes) < std::tie(other.v6, other.bytes); }
+  bool operator==(const Address& other) const { return v6 == other.v6 && bytes == other.bytes; }
+  std::string text() const;
+};
+std::optional<Address> parseIp(const std::string& text);
+
+struct Range {
+  Address base;
+  int bits = 0;
+  bool contains(const Address& address) const;
+};
+std::optional<Range> parseRange(const std::string& text);  // ADDRESS or CIDR
+
+struct Cluster {
+  std::set<Address> addresses;
+  std::vector<Range> ranges;
+  bool contains(const Address& address) const;
+};
+
+// The class of an address: "" for a public one; "private-network" for an internal one, which only a tenant's
+// private-network grant opens; any other name is a denial nothing opens (docs/egress-and-auth.md, section 3). An IPv6
+// form that carries IPv4 addresses has the class of these.
+std::string classify(const Address& address, const Cluster& cluster);
+
+// The host and port of a destination, from HOST[:PORT] as the tenant wrote it. `host` is lower case, without brackets
+// and without the trailing dots of a name's absolute form; `port` is what follows the colon, unparsed.
+struct Authority {
+  std::string host, port;
+  std::optional<Address> literal;
+};
+std::optional<Authority> parseAuthority(const std::string& text);
+std::optional<uint16_t> parsePort(const std::string& text);  // 1 to 65535
+
+// An egress.clusterAddresses entry: a range, denied as written, or a name, resolved at every refresh. Neither when it
+// is not valid.
+struct ClusterEntry {
+  std::optional<Range> range;
+  std::string name;
+  bool valid() const { return range || !name.empty(); }
+};
+ClusterEntry parseClusterEntry(const std::string& text);
+
+// What a rule decides about: the addresses that no unconditional denial covers are public or private ones.
+enum class Reach { PUBLIC, PRIVATE };
+// "" where the tenant may connect to an address of this reach (on the port the caller has in mind), else the name of
+// the refusal.
+using Rule = std::function<std::string(Reach)>;
+
+// "" when each of `addresses`, and each address one of them carries, may be connected to; else the name of the first
+// refusal. The unconditional denials come before the rule.
+std::string refusal(const std::vector<Address>& addresses, const Cluster& cluster, const Rule& rule);
+
+// How a name is resolved: a promise of every address it has now. Replaced only by tests.
+using Lookup = std::function<kj::Promise<std::vector<Address>>(std::string host)>;
+
+class EgressDestinations {
+public:
+  // `clusterEndpoints`: the cluster's own HOST[:PORT]s and URLs this node knows, asked at every refresh.
+  EgressDestinations(const EgressConfig& config, kj::Network& network, kj::Timer& timer,
+      std::function<std::vector<std::string>()> clusterEndpoints, std::shared_ptr<InvocationSocketBudget> sockets,
+      Lookup lookup = {});
+
+  struct Opened {
+    kj::Own<kj::AsyncIoStream> stream;  // null when refused
+    std::string address;                // the one connected to; of a refusal the first the name has, "" without any
+    bool denied = false;                // a refusal by the policy (EGRESS_DENIED), else a failure (EGRESS_FAILED)
+    std::string reason;
+  };
+  // Resolves the host once unless it is an address, checks every address against the cluster's own, the built-in
+  // classes and `rule`, and connects to the first checked one that answers, all before `deadline`. Waits for the first
+  // refresh of the cluster's addresses. Policy and network failures are results, not exceptions.
+  kj::Promise<Opened> open(Authority destination, uint16_t port, Rule rule, kj::TimePoint deadline);
+
+  // Refreshes the cluster's addresses, resolving their names.
+  kj::Promise<void> refreshCluster();
+  // After the first refresh: lets the waiting connections go on. True the first time.
+  bool markReady();
+
+  const Cluster& clusterAddresses() const { return cluster; }
+  std::string clusterJson() const;
+  std::string dnsJson() const;
+
+private:
+  kj::Promise<std::vector<Address>> systemLookup(std::string host);
+  kj::Promise<std::vector<Address>> resolve(const std::string& host);
+  std::string endpointsSignature();
+  void refreshIfChanged();
+
+  const uint32_t dnsCacheMs;
+  kj::Network& network;
+  kj::Timer& timer;
+  std::function<std::vector<std::string>()> clusterEndpoints;
+  std::shared_ptr<InvocationSocketBudget> sockets;
+  Lookup lookup;
+  std::shared_ptr<std::atomic<uint32_t>> resolvers = std::make_shared<std::atomic<uint32_t>>(0);
+  uint64_t resolverWaits = 0, backgroundRefreshes = 0;
+  Cluster staticCluster, cluster;
+  std::string refreshedSignature;
+  kj::Maybe<kj::ForkedPromise<void>> refreshing;
+  bool refreshSettled = false;
+  std::vector<std::string> configuredNames;
+  std::map<std::string, std::vector<Address>> clusterNames;
+  uint64_t clusterRefreshes = 0, clusterRefreshedAtUnixMs = 0;
+  std::string clusterLastError;
+  kj::ForkedPromise<void> readyPromise = nullptr;
+  kj::Own<kj::PromiseFulfiller<void>> readyFulfiller;
+  std::map<std::string, std::pair<std::vector<Address>, double>> dnsCache;
+  uint64_t dnsLookups = 0, dnsHits = 0, dnsFailures = 0;
+};
+
+}  // namespace egress
+}  // namespace coworkerd
