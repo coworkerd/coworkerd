@@ -44,6 +44,58 @@ function rates(before, after, ticksPerSecond) {
   });
 }
 
+// Keepalives are per forwarding session. Warm the same topology as the load
+// once. A reply can reach the client before the node releases its counters.
+export async function warmPeerSessions(cluster, nodes, urls, timeout = 30_000) {
+  const loops = await Promise.all(nodes.map(node => cluster.forwardingLoopCount(node)));
+  await Promise.all(urls.flatMap(url => Array.from({ length: 64 }, async () => {
+    assert.deepEqual(await request(url, ''), { status: 200, text: 'ready' });
+  })));
+
+  const lastReplyAt = performance.now();
+  const counters = (state, i) => {
+    const peer = nodes[1 - i];
+    const { proxyingIngress, inFlight, active } = state.placement;
+    return {
+      node: nodes[i], peer, expectedConnected: loops[i],
+      forwardingPeerConnections: state.forwardingPeerConnections[peer] ?? null,
+      placement: { proxyingIngress, inFlight, active },
+    };
+  };
+  const describe = states => JSON.stringify(states.map((state, i) => ({
+    ...counters(state, i),
+    processes: state.processes.entries.map(({ processId, inFlight }) => ({ processId, inFlight })),
+    leases: state.leases.map(({ treeId, invocationId }) => ({ treeId, invocationId })),
+  })));
+  const deadline = lastReplyAt + timeout;
+  let states, firstSample;
+  do {
+    const readTimeout = Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now())));
+    states = await Promise.all(nodes.map(async node => {
+      try {
+        return await cluster.state(node, { timeout: readTimeout });
+      } catch (cause) {
+        const last = states ? ` Last complete sample: ${describe(states)}` : '';
+        throw new Error(`${node} state failed: ${cause.message}.${last}`, { cause });
+      }
+    }));
+    const afterReplyMs = Math.round(performance.now() - lastReplyAt);
+    firstSample ??= { afterReplyMs, nodes: states.map(counters) };
+    if (states.every((state, i) => {
+      const peer = state.forwardingPeerConnections[nodes[1 - i]];
+      return peer?.connected === loops[i] && peer.connecting === 0 &&
+        state.placement.proxyingIngress === 0 && state.placement.inFlight.roots === 0;
+    })) {
+      console.log(JSON.stringify({ leaseWarmup: { firstSample, idleAfterReplyMs: afterReplyMs } }));
+      return;
+    }
+
+    const remaining = deadline - performance.now();
+    if (remaining > 0) await delay(Math.min(200, remaining), undefined, { signal: cluster.signal });
+  } while (performance.now() < deadline);
+  assert.fail(`forwarding sessions not idle after ${timeout} ms: ${describe(states)}`);
+}
+
 export async function liveRequestCapacity(cluster) {
   const nodes = cluster.nodes.slice(0, 2);
   const tenant = await cluster.tenant('lease-load');
@@ -56,22 +108,7 @@ export async function liveRequestCapacity(cluster) {
       assert.deepEqual(await request(urls[i], ''), { status: 200, text: 'ready' });
     });
   }
-  // Keepalives are per forwarding session. Start the same peer sessions
-  // before taking the idle sample so it covers the same topology as the load.
-  const loops = await Promise.all(nodes.map(node => cluster.forwardingLoopCount(node)));
-  await eventually('each forwarding loop has an idle peer session', async () => {
-    await Promise.all(urls.flatMap(url => Array.from({ length: 64 }, async () => {
-      assert.deepEqual(await request(url, ''), { status: 200, text: 'ready' });
-    })));
-    const states = await Promise.all(nodes.map(node => cluster.state(node)));
-    for (const [i, state] of states.entries()) {
-      const peer = state.forwardingPeerConnections[nodes[1 - i]];
-      assert.equal(peer?.connected, loops[i]);
-      assert.equal(peer?.connecting, 0);
-      assert.equal(state.placement.proxyingIngress, 0);
-      assert.equal(state.placement.inFlight.roots, 0);
-    }
-  });
+  await warmPeerSessions(cluster, nodes, urls);
   const ticksPerSecond = Number(await cluster.compose(['exec', '-T', nodes[0], 'getconf', 'CLK_TCK']));
   assert.ok(ticksPerSecond > 0);
   // Exclude the asynchronous peer messages that finish opening calls from both samples.
