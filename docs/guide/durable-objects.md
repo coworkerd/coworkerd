@@ -395,10 +395,30 @@ stand in for a release. Before declaring a node permanently lost, prevent it fro
 restarting under that ID and wait for all its membership leases to expire. Keep it excluded
 through any uncertain result. Retirement can sacrifice the only remaining copy.
 
+**Three nodes with both partners unreachable.** Even if the object store
+still answers, the owner may start confirming writes on its own disk alone. In [three-machine tests on 0.7.3](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
+the owner opened a term without partners after about 28 seconds. When that node
+stopped, the remaining nodes could not take over the shard. Requests had to wait for
+the original owner to return. It resumed serving the shard 18 to 22 seconds
+after restarting.
+
+When the node stopped, two confirmed writes existed only on its disk. The
+tests preserved that disk. Permanent loss of the disk before upload would
+have meant losing both writes.
+
 When membership grows, writes can continue while no eligible increase is possible. A returning
 partner needs a full stable interval. As soon as an increase is possible the owner stops old
 confirmations, uploads outstanding data and opens a new term. A failed upload can prolong
 that pause. A partial increase can leave the shard below the default.
+
+### Reads after a machine resumes
+
+Until the first reply from the object store after a machine resumes, the old
+owner can return stale values over WebSockets opened before the pause.
+In the [0.7.3 tests](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
+this happened in 9 of 16 runs over existing WebSockets. The latest stale
+reply observed came 3.5 seconds after the machine resumed. The tests found
+no stale reads over HTTP or in D1 and no missing confirmed writes in any run.
 
 ### Inspect a shard without opening its databases
 
