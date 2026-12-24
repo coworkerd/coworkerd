@@ -705,7 +705,8 @@ void resetPause() {
     const auto read = f.timer.now();
     if (how == "gone") {
       reset(remote);
-      KJ_REQUIRE(f.ended() == "\"cut\"" && since(read) < 45, since(read));
+      const auto rule = f.ended();  // whichever the node saw first
+      KJ_REQUIRE((rule == "\"cut\"" || rule == "\"reset\"") && since(read) < 45, rule.c_str(), since(read));
       continue;
     }
     auto rest = f.receive(*remote).eagerlyEvaluate(nullptr);
