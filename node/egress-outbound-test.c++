@@ -4,14 +4,21 @@
 #include "rpc-error.h"
 
 #include <capnp/compat/http-over-capnp.h>
+#include <kj/compat/tls.h>
 #include <kj/debug.h>
 #include <kj/timer.h>
 
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
+
+#include <openssl/ec.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#include <unistd.h>
 
 namespace {
 using namespace coworkerd;
@@ -389,20 +396,66 @@ private:
   kj::Own<kj::AsyncIoStream> connection;
 };
 
+// The destination's TLS identity, made anew by each run: the repository holds no key, and none expires in it.
+class TargetIdentity {
+  template <typename T> using Owned = std::unique_ptr<T, void (*)(T*)>;
+public:
+  TargetIdentity() {
+    Owned<EVP_PKEY> key(EVP_EC_gen("P-256"), EVP_PKEY_free);
+    Owned<X509> made(X509_new(), X509_free);
+    KJ_REQUIRE(key.get() && made.get(), "cannot make the fixture's certificate");
+    auto* name = X509_get_subject_name(made.get());
+    Owned<X509_EXTENSION> address(X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, "IP:1.1.1.1"),
+        X509_EXTENSION_free);
+    KJ_REQUIRE(address.get() && X509_set_version(made.get(), 2) && ASN1_INTEGER_set(X509_get_serialNumber(made.get()), 1) &&
+        X509_gmtime_adj(X509_getm_notBefore(made.get()), -3600) && X509_gmtime_adj(X509_getm_notAfter(made.get()), 3600) &&
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("fixture"), -1, -1, 0) &&
+        X509_set_issuer_name(made.get(), name) && X509_set_pubkey(made.get(), key.get()) &&
+        X509_add_ext(made.get(), address.get(), -1) && X509_sign(made.get(), key.get(), EVP_sha256()),
+        "cannot make the fixture's certificate");
+    const auto certificate = pem([&](BIO* out) { return PEM_write_bio_X509(out, made.get()); });
+    kj::TlsKeypair pair{kj::TlsPrivateKey(kj::StringPtr(pem([&](BIO* out) {
+      return PEM_write_bio_PrivateKey(out, key.get(), nullptr, nullptr, 0, nullptr, nullptr);
+    }).c_str())), kj::TlsCertificate(kj::StringPtr(certificate.c_str()))};
+    kj::TlsContext::Options options;
+    options.useSystemTrustStore = false;
+    options.defaultKeypair = pair;
+    context = kj::heap<kj::TlsContext>(kj::mv(options));
+    const int file = mkstemp(path);
+    KJ_REQUIRE(file >= 0 && write(file, certificate.data(), certificate.size()) == ssize_t(certificate.size()) &&
+        close(file) == 0, "cannot write the fixture's certificate");
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(TargetIdentity);
+  kj::Own<kj::TlsContext> context;
+  char path[32] = "/tmp/egress-target-XXXXXX";  // the certificate, for egress.caFile
+private:
+  template <typename Write>
+  static std::string pem(Write&& write) {
+    Owned<BIO> out(BIO_new(BIO_s_mem()), [](BIO* bio) { BIO_free(bio); });
+    KJ_REQUIRE(out.get() && write(out.get()) == 1, "cannot encode the fixture's certificate");
+    char* bytes = nullptr;
+    const auto size = BIO_get_mem_data(out.get(), &bytes);
+    return std::string(bytes, size);
+  }
+};
+
 struct BodyRelay {
   static constexpr auto LIMIT = 100 * kj::MILLISECONDS;
-  explicit BodyRelay(Policy::Handler answer = {}, bool overRpc = false)
-      : answer(std::move(answer)), overRpc(overRpc), timer(io.provider->getTimer()),
+  explicit BodyRelay(Policy::Handler answer = {}, bool overRpc = false, TargetIdentity* identity = nullptr)
+      : answer(std::move(answer)), overRpc(overRpc), identity(identity), timer(io.provider->getTimer()),
         runtime(io.provider->newTwoWayPipe()), outbound(io.provider->newTwoWayPipe()),
         script(kj::mv(runtime.ends[0])), target(kj::mv(outbound.ends[0])), network(kj::mv(outbound.ends[1])),
         factory(streams, builder, capnp::HttpOverCapnpFactory::LEVEL_2), table(builder.build()),
-        service(configuration(), "fixture", network, timer, *table, [] { return std::vector<std::string>{}; }, process,
+        service(configuration(identity), "fixture", network, timer, *table, [] { return std::vector<std::string>{}; }, process,
             [this](const EgressInvocation&) { return route(); }),
-        updates(service.run().eagerlyEvaluate(nullptr)), server(timer, *table, service) {}
+        updates(service.run().eagerlyEvaluate(nullptr)), server(timer, *table, service) {
+    if (identity) unlink(identity->path);  // the service has read it
+  }
 
-  static EgressConfig configuration() {
+  static EgressConfig configuration(TargetIdentity* identity) {
     EgressConfig config;
     config.systemTrustStore = false;
+    if (identity) config.caFile = identity->path;
     config.timeoutMs = LIMIT / kj::MILLISECONDS;
     return config;
   }
@@ -418,16 +471,24 @@ struct BodyRelay {
   }
   void serve() { serving = server.listenHttp(kj::mv(runtime.ends[1])).eagerlyEvaluate([](kj::Exception&&) {}); }
   void sendRequest(kj::StringPtr method, kj::StringPtr headersAndBody) {
-    script->write(kj::str(method, " http://1.1.1.1/ HTTP/1.1\r\nHost: 1.1.1.1\r\nx-coworkerd-egress-source: fixture "
+    script->write(kj::str(method, identity ? " https" : " http", "://1.1.1.1/ HTTP/1.1\r\nHost: 1.1.1.1\r\n"
+        "x-coworkerd-egress-source: fixture "
         "{\"workerId\":\"customer/api\",\"versionId\":\"v2\",\"invocationId\":\"ordinary\"}\r\n", headersAndBody).asBytes())
         .wait(io.waitScope);
+    if (identity) {
+      wire = kj::mv(target);
+      target = identity->context->wrapServer(kj::Own<kj::AsyncIoStream>(wire.get(), kj::NullDisposer::instance))
+          .wait(io.waitScope);
+    }
   }
 
   Policy::Handler answer;
   bool overRpc;
+  TargetIdentity* identity;
   kj::AsyncIoContext io = kj::setupAsyncIo();
   kj::Timer& timer;
   kj::TwoWayPipe runtime, outbound;
+  kj::Own<kj::AsyncIoStream> wire;            // under `target` when that speaks TLS
   kj::Own<kj::AsyncIoStream> script, target;  // the runtime's end of its connection, the destination's of its own
   OneDestination network;
   capnp::ByteStreamFactory streams;
@@ -473,6 +534,8 @@ constexpr BodyCase BODY_CASES[] = {
   {"cut-between-chunks", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
   {"cut-length", "Content-Length: 20", "0123456789", "0123456789", false},
   {"cut-connection", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
+  // Over TLS a connection can end without the message that closes the session.
+  {"cut-without-notice", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
   {"pause", "Transfer-Encoding: chunked", "a\r\n0123456789\r\n", "a\r\n0123456789\r\n", false},
   {"pause-length", "Content-Length: 20", "0123456789", "0123456789", false},
   // An outbound Worker's answer only: how its stream and its call end. A failing call releases its stream first,
@@ -495,14 +558,15 @@ void check(const BodyCase& test, const Message& message) {
 }
 
 // The target's answer to the script; `upgrade`: an ordinary answer to a WebSocket handshake.
-void responseBody(const BodyCase& test, bool upgrade) {
-  BodyRelay relay;
+void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity = nullptr) {
+  BodyRelay relay({}, false, identity);
   auto& wait = relay.io.waitScope;
   relay.serve();
   relay.sendRequest("GET", upgrade ? "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
       "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n" : "\r\n");
   relay.target->write(kj::str("HTTP/1.1 200 OK\r\n", test.header, "\r\n\r\n", test.sent).asBytes()).wait(wait);
-  if (std::string(test.name).starts_with("cut")) relay.target->shutdownWrite();
+  if (std::string(test.name) == "cut-without-notice") relay.wire->shutdownWrite();
+  else if (std::string(test.name).starts_with("cut")) relay.target->shutdownWrite();
   Message script;
   receive(*relay.script, script).wait(wait);
   KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 "), script.head.c_str());
@@ -512,8 +576,8 @@ void responseBody(const BodyCase& test, bool upgrade) {
 // The script's body on its way to the target. The node sees only the runtime's connection: it ends for writing, is
 // lost (`cut-connection`) or falls silent in the middle of the body. When the script's own body stream fails, the
 // runtime itself sends the end mark, which is a whole body to the node; no case here stands for that.
-void uploadBody(const BodyCase& test) {
-  BodyRelay relay;
+void uploadBody(const BodyCase& test, TargetIdentity* identity = nullptr) {
+  BodyRelay relay({}, false, identity);
   auto& wait = relay.io.waitScope;
   relay.serve();
   relay.sendRequest("POST", kj::str(test.header, "\r\n\r\n", test.sent));
@@ -632,7 +696,11 @@ void cancelledBody(const std::string& path) {
 }
 
 void relayedBody(const std::string& path, const std::string& name) {
-  if (name == "cancelled") cancelledBody(path);
+  if (path.ends_with("-tls")) {
+    TargetIdentity identity;
+    if (path == "response-tls") responseBody(bodyCase(name), false, &identity);
+    else uploadBody(bodyCase(name), &identity);
+  } else if (name == "cancelled") cancelledBody(path);
   else if (path == "response" || path == "refused-upgrade") responseBody(bodyCase(name), path == "refused-upgrade");
   else if (path == "upload") uploadBody(bodyCase(name));
   else if (path == "outbound" || path == "outbound-rpc") outboundBody(bodyCase(name), path == "outbound-rpc");
