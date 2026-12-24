@@ -41,8 +41,8 @@ jobs:
 
   changes:
     # A pull request that changes only documents skips the builds and the cluster and runs the document check.
-    # A part of a larger pull request (its base is that pull request's branch, not main) runs the Linux build and the
-    # unit tests only. The cluster and the macOS build run for the pull request it belongs to, before that reaches main.
+    # A part of a larger pull request (its base is that pull request's branch, not main) runs the Linux build,
+    # unit tests and ThreadSanitizer. The cluster and macOS run for the pull request it belongs to.
     # The result of a part is reported under a name of its own (see the last job), so it cannot count for main.
     name: Changed paths
     # Every other job needs this one, so a run that another label started does nothing.
@@ -96,8 +96,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
-    # The unit and component tests take 27 to 41 minutes and the routing check
-    # another 13; at 55 a slow runner was cut off inside the last step.
     timeout-minutes: 100
     env:
       CC: clang-19
@@ -115,11 +113,12 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Install Ubuntu build dependencies
+      - &install-ubuntu
+        name: Install Ubuntu build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3 ccache
       - &install-cli
         name: Install CLI dependencies
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
@@ -157,22 +156,37 @@ jobs:
         run: |
           kernel=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)
           printf 'TEST_WORKERD=%s/workerd\n' "$kernel" >> "$GITHUB_ENV"
+      - &unit-cache
+        name: Reuse matching compilations within this job
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
       - &build-daemons
         name: Build daemons
         run: bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="${TEST_WORKERD:-}" -DCOWORKERD_TEST_JUNIT="$PWD/build/test-results.xml"
       - &check-unit-tests
         name: Run unit and component tests
-        run: cmake --build build --target check
+        env:
+          CTEST_PARALLEL_LEVEL: 2
+        run: |
+          ctest --test-dir build --show-only=json-v1 > build/test-list.json
+          cmake --build build --target check
+          ccache --show-stats
       - &report-unit-tests
         name: Report executed tests
         if: success() || (failure() && hashFiles('build/test-results.xml') != '')
         run: |
           python3 - <<'PY'
+          from collections import Counter
+          import json
           import os
           import xml.etree.ElementTree as ET
 
+          with open('build/test-list.json') as source:
+              expected = Counter(test['name'] for test in json.load(source)['tests'])
           root = ET.parse('build/test-results.xml').getroot()
           cases = root.findall('.//testcase')
+          executed = Counter(c.attrib['name'] for c in cases)
           failed = [c for c in cases if c.find('failure') is not None or c.find('error') is not None]
           skipped = [c for c in cases if c.find('skipped') is not None]
           required = ({'node-log-redaction', 'node-child-memory',
@@ -193,8 +207,11 @@ jobs:
                        'node-threaded-durable-placement', 'node-threaded-durable-queues',
                        'node-threaded-durable-fd-limit', 'node-threaded-durable-memory-reservation'}
                       if os.environ['RUNNER_OS'] == 'Linux' else set())
-          missing = required - {c.get('name') for c in cases}
+          missing = required - executed.keys()
           summary = f'CTest: {len(cases)} tests, {len(failed)} failed, {len(skipped)} skipped.'
+          if expected != executed:
+              summary += f' Missing: {sorted((expected - executed).elements())}.'
+              summary += f' Extra: {sorted((executed - expected).elements())}.'
           if missing:
               summary += ' Missing kernel tests: ' + ', '.join(sorted(missing)) + '.'
           print(summary)
@@ -203,12 +220,26 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
               output.write(summary + '\n\nSee [CONTRIBUTING.md](' + guide + ') '
                            'for kernel test prerequisites.\n')
-          if not cases or failed or skipped or missing:
-              raise SystemExit('Expected a nonempty test suite including all required tests, with no failures or skips')
+          if not cases or failed or skipped or missing or expected != executed:
+              raise SystemExit('Expected the full CTest suite including all required tests, with no failures or skips')
           PY
       - name: Check native first-term creation and takeover on S3
         timeout-minutes: 5
         run: node tests/cluster/faults/native-bucket.mjs "$PWD/build"
+
+  linux-routing-tsan:
+    name: Linux ingress routing under ThreadSanitizer
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - *checkout
+      - *install-ubuntu
       - name: Check ingress routing with ThreadSanitizer
         run: |
           # The runtime controls in the script determine whether TSan works on this runner.
@@ -308,7 +339,10 @@ jobs:
         run: |
           openssl_root="$(brew --prefix openssl@3)"
           printf 'OPENSSL_ROOT_DIR=%s\n' "$openssl_root" >> "$GITHUB_ENV"
+      - name: Install ccache
+        run: command -v ccache || HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache
       - *install-cli
+      - *unit-cache
       - *build-daemons
       - *check-unit-tests
       - *report-unit-tests
@@ -378,7 +412,7 @@ jobs:
     # main and merge there with no further run. With its own name the required check is missing at that head until a
     # run is asked for against main.
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Not a requested run' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'Build and unit tests of a part (linux-x86_64)' || 'Build and unit tests (linux-x86_64)' }}
-    needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
+    needs: [changes, linux-build, linux-build-and-unit-tests, linux-routing-tsan, cluster, docs-checks]
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -391,23 +425,25 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           BUILD_RESULT: ${{ needs.linux-build.result }}
+          UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
+          TSAN_RESULT: ${{ needs.linux-routing-tsan.result }}
+          CLUSTER_RESULT: ${{ needs.cluster.result }}
           DOCS_RESULT: ${{ needs.docs-checks.result }}
         run: |
           test "$CHANGES_RESULT" = success
           case "$CODE" in
-            true) test "$BUILD_RESULT" = success ;;
-            modules) ;;
+            true|modules)
+              printf 'Linux build and unit tests: %s\nThreadSanitizer: %s\n' "$UNIT_RESULT" "$TSAN_RESULT"
+              test "$UNIT_RESULT" = success
+              test "$TSAN_RESULT" = success
+              if [[ "$CODE" == true ]]; then
+                printf 'Linux build: %s\nCluster integration tests: %s\n' "$BUILD_RESULT" "$CLUSTER_RESULT"
+                test "$BUILD_RESULT" = success
+                test "$CLUSTER_RESULT" = success
+              fi ;;
             false) test "$DOCS_RESULT" = success ;;
             *) exit 1 ;;
           esac
-      - name: Require a successful Linux build and every cluster shard
-        if: needs.changes.outputs.code == 'true'
-        env:
-          UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
-          CLUSTER_RESULT: ${{ needs.cluster.result }}
-        run: |
-          printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
-          test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
       - name: Check out bucket layouts and census
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -426,10 +462,3 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node tests/cluster/merge-census.mjs census
-      - name: Require a successful Linux build with unit tests where the cluster does not run
-        if: needs.changes.outputs.code == 'modules'
-        env:
-          UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
-        run: |
-          printf 'Linux build and unit tests: %s\n' "$UNIT_RESULT"
-          test "$UNIT_RESULT" = success
