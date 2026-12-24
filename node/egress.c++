@@ -149,10 +149,13 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
         metered(std::move(metered)), memory(std::move(memory)), sockets(sockets),
         destinations(this->config, network, timer, std::move(clusterEndpoints), sockets, std::move(lookup)),
         tcp(this->config, this->serverId, timer, headerTable, destinations, this->route, this->metered, this->memory, sockets) {
-    destinations.reportNames([this](const std::string& name, const std::string& problem, const std::string& ports) {
+    destinations.reportNames([this](const std::string& name, const std::string& problem, const std::string& ports,
+        const std::string& source) {
       std::cout << "[egress] {\"serverId\":\"" << jsonEscape(this->serverId) << "\",\"event\":\"cluster-name\",\"name\":\""
                 << jsonEscape(name) << "\",\"resolved\":" << (problem.empty() ? "true" : "false");
       if (!problem.empty()) std::cout << ",\"reason\":\"" << jsonEscape(problem.substr(0, 300)) << "\",\"tcpPortsRefused\":\"" << ports << "\"";
+      if (!source.empty()) std::cout << ",\"source\":\"" << jsonEscape(source) << "\",\"warning\":\"this name of the cluster has not "
+          "resolved since the node started: every raw TCP connection is refused until it does, since any address could be its own\"";
       std::cout << "}" << std::endl;
     });
     kj::TlsContext::Options options;

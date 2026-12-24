@@ -432,13 +432,15 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     freeifaddrs(interfaces);
   }
   std::set<std::string> names, namesWithPort;
+  std::map<std::string, std::string> namesWithoutPort;  // and who names them
   std::set<uint16_t> ports, daemons = DEFAULT_NODE_PORTS, peers = {DEFAULT_PEER_PORT};
-  const auto addName = [&](const std::string& name, std::optional<uint16_t> port) {
+  const auto addName = [&](const std::string& name, std::optional<uint16_t> port, const char* source) {
     names.insert(name);
     if (port) namesWithPort.insert(name);
+    else namesWithoutPort.emplace(name, source);
   };
   for (const auto& entry : configuredNames) {
-    addName(entry.name, entry.port);
+    addName(entry.name, entry.port, "egress.clusterAddresses");
     if (entry.port) ports.insert(*entry.port);
   }
   for (const auto& endpoint : clusterEndpoints()) {
@@ -475,14 +477,18 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
     if (auto given = parsePort(digits)) port = given;
     addPort();
     if (auto address = parseIp(host)) next.addresses.insert(*address);
-    else if (validHost(host)) addName(host, port);
+    else if (validHost(host)) addName(host, port, "a control plane's registration");
   }
   // Every name at once, each within CLUSTER_NAME_RESOLUTION_MS. A name that does not resolve now keeps the addresses it
   // had: the set never shrinks on a failure.
   std::map<std::string, std::string> failed;
   kj::Vector<kj::Promise<void>> lookups;
   for (const auto& name : names) {
-    lookups.add(timer.timeoutAfter(CLUSTER_NAME_RESOLUTION_MS * kj::MILLISECONDS, lookup(name)).then(
+    auto answer = lookup(name).then([](std::vector<Address> addresses) {
+      KJ_REQUIRE(!addresses.empty(), "name resolution gave no address");
+      return addresses;
+    });
+    lookups.add(timer.timeoutAfter(CLUSTER_NAME_RESOLUTION_MS * kj::MILLISECONDS, kj::mv(answer)).then(
         [this, name](std::vector<Address> addresses) { clusterNames[name] = std::move(addresses); },
         [&failed, name](kj::Exception&& error) { failed[name] = error.getDescription().cStr(); }));
   }
@@ -509,11 +515,19 @@ kj::Promise<void> EgressDestinations::refreshCluster() {
   peerPorts = std::move(peers);
   std::string portsText;
   for (auto port : ports) portsText += (portsText.empty() ? "" : ",") + std::to_string(port);
-  for (const auto& [name, problem] : failed)
-    if (unresolvedNames.insert(name).second) nameReport(name, problem, namesWithPort.contains(name) ? portsText : "");
+  // Nothing at all is known of a name that has not resolved once since the start. With no port to tell by, any destination
+  // could be that one.
+  closingNames.clear();
+  for (const auto& [name, source] : namesWithoutPort)
+    if (failed.contains(name) && !clusterNames.contains(name)) closingNames.emplace(name, source);
+  for (const auto& [name, problem] : failed) {
+    if (!unresolvedNames.insert(name).second) continue;
+    if (auto closing = closingNames.find(name); closing != closingNames.end()) nameReport(name, problem, "all", closing->second);
+    else nameReport(name, problem, namesWithPort.contains(name) ? portsText : "", "");
+  }
   std::erase_if(unresolvedNames, [&](const std::string& name) {
     if (failed.contains(name)) return false;
-    if (names.contains(name)) nameReport(name, "", "");  // else the cluster no longer has it
+    if (names.contains(name)) nameReport(name, "", "", "");  // else the cluster no longer has it
     return true;
   });
   refreshedSignature = signature;
@@ -539,11 +553,9 @@ kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& des
       co_return;
     }
     // Nobody but the nodes uses the peer port, so it is closed on public addresses too: a node's second one, for example.
-    if (peerPorts.contains(port) || hidingPorts.contains(port) || (!destination.literal && currentNames.contains(destination.host))) {
-      result.denied = true;
-      result.reason = "cluster";
-      co_return;
-    }
+    if (peerPorts.contains(port) || (!destination.literal && currentNames.contains(destination.host))) result.reason = "cluster";
+    result.denied = !result.reason.empty();
+    if (result.denied) co_return;
   }
   // A node does not know every address of the other nodes, so no private address is open on the ports of their daemons.
   // For fetch() these are the default ones only: a service of the tenant's own may well share a port that an operator has
@@ -553,6 +565,9 @@ kj::Promise<void> EgressDestinations::judge(Opened& result, const Authority& des
     auto refused = rule(reach);
     return refused.empty() && reach == Reach::PRIVATE && daemons.contains(port) ? std::string("cluster") : refused;
   });
+  // What is left could be the address of a name of the cluster that does not resolve.
+  if (view == View::CURRENT && result.reason.empty() && (!closingNames.empty() || hidingPorts.contains(port)))
+    result.reason = "cluster-name-unresolved";
   result.denied = !result.reason.empty();
 }
 
@@ -665,6 +680,9 @@ std::string EgressDestinations::clusterJson() const {
     if (index == 64) { out << ",\"...\""; break; }
     out << (index++ ? "," : "") << "\"" << address.text() << "\"";
   }
+  out << "],\"tcpClosedBy\":[";
+  for (auto it = closingNames.begin(); it != closingNames.end(); ++it)
+    out << (it == closingNames.begin() ? "" : ",") << "{\"name\":\"" << jsonEscape(it->first) << "\",\"source\":\"" << jsonEscape(it->second) << "\"}";
   out << "],\"lastError\":\"" << jsonEscape(clusterLastError.substr(0, 500)) << "\"}";
   return out.str();
 }

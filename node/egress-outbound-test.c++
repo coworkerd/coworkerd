@@ -1039,6 +1039,38 @@ void clusterEntries() {
   }
 }
 
+// The destinations alone, for what a refresh of the cluster's addresses does.
+struct Refreshed {
+  explicit Refreshed(egress::Lookup lookup, std::vector<std::string> endpoints)
+      : io(kj::setupAsyncIo()), endpoints(std::move(endpoints)), destinations(EgressConfig{}, network, io.provider->getTimer(),
+            [this] { return this->endpoints; }, nullptr, std::move(lookup)) {}
+  // The refusal's reason, "connect" for a destination that was dialled.
+  kj::Promise<std::string> open(std::string address, egress::EgressDestinations::View view = egress::EgressDestinations::View::BACKGROUND) {
+    auto opened = co_await destinations.open(egress::parseAuthority(address).value(), 443, [](egress::Reach) { return std::string(); },
+        io.provider->getTimer().now() + 5 * kj::SECONDS, view);
+    co_return opened.reason;
+  }
+  kj::AsyncIoContext io;
+  std::vector<std::string> endpoints;
+  egress::table::DialRecorder network;
+  egress::EgressDestinations destinations;
+};
+
+// A name of the cluster keeps the addresses that it had when a later lookup fails or gives none.
+void unresolvedName() {
+  egress::table::Names names;
+  names.addresses["was.cluster.test"] = {"5.6.9.13"};
+  Refreshed f(names.lookup(), {"gone.cluster.test", "was.cluster.test"});
+  for (const std::string later : {"resolves", "fails", "is empty"}) {
+    if (later == "fails") names.addresses.erase("was.cluster.test");
+    if (later == "is empty") names.addresses["was.cluster.test"] = {};
+    f.destinations.refreshCluster().wait(f.io.waitScope);
+    f.destinations.markReady();
+    KJ_REQUIRE(f.open("1.1.1.1").wait(f.io.waitScope) == "connect", later.c_str());
+    KJ_REQUIRE(f.open("5.6.9.13").wait(f.io.waitScope) == "cluster", later.c_str());
+  }
+}
+
 // The nodes' own ports on private addresses.
 void nodePorts() {
   for (const auto& listening : egress::table::nodePorts()) {
@@ -1106,6 +1138,7 @@ int main(int argc, char** argv) {
   else if (mode == "changed-name") changedName();
   else if (mode == "node-ports") nodePorts();
   else if (mode == "cluster-entries") clusterEntries();
+  else if (mode == "unresolved-name") unresolvedName();
   else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();

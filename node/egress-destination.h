@@ -118,7 +118,8 @@ public:
     // For raw connections. A destination is judged by a set that a refresh has made of the present endpoints, once before
     // it is dialled, and the address that was connected to once more before it is handed out. Without such a set before
     // the deadline the result is "timeout". A name of the cluster is refused as a name. While a name of the cluster does
-    // not resolve, every destination on a port of the cluster's endpoints is refused: it could be that one. A private
+    // not resolve, every destination on a port of the cluster's endpoints is refused as "cluster-name-unresolved": it could
+    // be that one; and every destination, while a name without a port has not resolved once since the start. A private
     // address is refused on every port where the nodes' daemons listen, and any address on the ports where they listen for
     // each other. The connection resets when it is closed
     // (egress-connection.h).
@@ -133,8 +134,9 @@ public:
   // Refreshes the cluster's addresses, resolving their names.
   kj::Promise<void> refreshCluster();
   // Called when a name of the cluster stops resolving, with the problem and the ports that raw connections do not get
-  // meanwhile ("" for a name without a port), and when it resolves again, with neither.
-  using NameReport = std::function<void(const std::string& name, const std::string& problem, const std::string& ports)>;
+  // meanwhile ("" for none, "all" with the `source` of the name), and when it resolves again, with the name alone.
+  using NameReport = std::function<void(const std::string& name, const std::string& problem, const std::string& ports,
+      const std::string& source)>;
   void reportNames(NameReport report) { nameReport = std::move(report); }
   // After the first refresh: lets the waiting connections go on. True the first time.
   bool markReady();
@@ -173,10 +175,11 @@ private:
   std::map<std::string, std::vector<Address>> clusterNames;
   std::set<std::string> currentNames;  // of the last refresh, resolved or not
   std::set<std::string> unresolvedNames;
+  std::map<std::string, std::string> closingNames;  // close every destination to raw connections, with who names them
   std::set<uint16_t> hidingPorts;      // where an address could be the one of an unresolved name
   std::set<uint16_t> nodePorts;        // of the nodes' daemons: the default ones, this node's listeners' and the members'
   std::set<uint16_t> peerPorts;        // those of them where the nodes listen for each other
-  NameReport nameReport = [](const auto&, const auto&, const auto&) {};
+  NameReport nameReport = [](const auto&, const auto&, const auto&, const auto&) {};
   uint64_t clusterRefreshes = 0, clusterRefreshedAtUnixMs = 0;
   std::string clusterLastError;
   kj::ForkedPromise<void> readyPromise = nullptr;
