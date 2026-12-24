@@ -1,4 +1,5 @@
 #include "restore-source.h"
+#include "temporary-file.h"
 #include "bucket-history.h"
 #include "ltx.h"
 #include "support.h"
@@ -53,7 +54,7 @@ class Listing final: public RestoreSource::Scratch {
 
 public:
   explicit Listing(const kj::Directory& dir)
-      : storage(std::make_unique<Storage>(Storage{dir.createTemporary()})) {}
+      : storage(std::make_unique<Storage>(Storage{temporaryFile(dir)})) {}
   kj::Promise<void> append(Page page) override {
     std::string block;
     for (auto& row : page) {
@@ -265,7 +266,7 @@ public:
   kj::Promise<void> streamImage(const Database& db, std::span<const Part> parts,
       RestoreImageDigest& digest) override {
     KJ_REQUIRE(db == job.database && !parts.empty() && !job.file);
-    auto file = job.dir.createTemporary();
+    auto file = temporaryFile(job.dir);
     std::vector<uint64_t> slots;
     std::optional<PageBoundary> prior;
     auto& sums = ltx::checksums();

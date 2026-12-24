@@ -1,4 +1,5 @@
 #include "departure-store.h"
+#include "temporary-file.h"
 #include "state/fresh-bucket.h"
 #include "support.h"
 
@@ -126,12 +127,12 @@ public:
     KJ_REQUIRE((flags(s) & before) == before, "cannot revoke permanent departure");
     auto bytes = encode(header, s);
     verify();
-    auto file = root->replaceFile(kj::Path({name}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-    file->get().writeAll(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
-    file->get().sync();
+    FileReplacement file(*root, kj::Path({name}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    file.get().writeAll(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+    file.get().sync();
     verify();
     syncPending = true;
-    file->commit();
+    file.commit();
     written = true;
     confirm();
     verify();

@@ -1,4 +1,5 @@
 #include "cached-position.h"
+#include "temporary-file.h"
 #include "support.h"
 
 #include <algorithm>
@@ -73,9 +74,9 @@ bool writeReceipt(const kj::Directory& stack, const Database& db, const kj::Path
     std::string data, const std::function<void()>& live, const std::function<bool()>& matches = {}) {
   data += sha256Hex(data);
   KJ_REQUIRE(data.size() <= MAX_RECEIPT);
-  auto replacement = stack.replaceFile(path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-  replacement->get().writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
-  replacement->get().sync();
+  FileReplacement replacement(stack, path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  replacement.get().writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
+  replacement.get().sync();
   // RECORD and publication run on separate workers. Serialize the
   // compare-and-rename with either replacement of this database. Keep
   // HTTP, staging and both syncs outside the critical section.
@@ -84,7 +85,7 @@ bool writeReceipt(const kj::Directory& stack, const Database& db, const kj::Path
     std::lock_guard lock(locks[std::hash<std::string>{}(databasePrefix(db)) % locks.size()]);
     if (matches && !matches()) return false;
     live();
-    replacement->commit();
+    replacement.commit();
   }
   stack.sync();
   return true;

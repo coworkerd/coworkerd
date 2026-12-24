@@ -1,4 +1,5 @@
 #include "journal-entry.h"
+#include "temporary-file.h"
 
 #include <openssl/evp.h>
 
@@ -62,13 +63,13 @@ void install(const kj::Directory& directory, const kj::Path& name, const Commit&
         "different record at the same position");
   } else {
     KJ_REQUIRE(create, "missing exposed record");
-    auto temp = directory.replaceFile(name, kj::WriteMode::CREATE);
-    auto& file = temp->get();
+    FileReplacement temp(directory, name, kj::WriteMode::CREATE);
+    auto& file = temp.get();
     file.write(0, kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
     file.write(OWNER_HEADER, kj::arrayPtr(frames.data(), frames.size()).asBytes());
     file.write(OWNER_HEADER + frames.size(), kj::arrayPtr(hash.data(), hash.size()));
     file.sync();
-    temp->commit();
+    temp.commit();
   }
   directory.sync();
 }

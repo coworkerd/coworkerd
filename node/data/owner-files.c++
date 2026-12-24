@@ -1,4 +1,5 @@
 #include "owner-files.h"
+#include "temporary-file.h"
 #include "owner-receipt.h"
 #include "replay-job.h"
 #include "settlement-links.h"
@@ -37,10 +38,10 @@ void OwnerFiles::prepare(const state::NamespaceRegistration& space, const File& 
     KJ_REQUIRE(body.size() > 1 && (body[0] == '0' || body[0] == '1'), "damaged owner roster");
     if (body[0] == '0') {
       body[0] = '1';
-      auto next = directory.replaceFile(name, kj::WriteMode::MODIFY);
-      next->get().writeAll(body);
-      next->get().sync();
-      next->commit();
+      FileReplacement next(directory, name, kj::WriteMode::MODIFY);
+      next.get().writeAll(body);
+      next.get().sync();
+      next.commit();
     }
     directory.sync();
   }

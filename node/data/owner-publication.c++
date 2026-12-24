@@ -1,4 +1,5 @@
 #include "owner-publication.h"
+#include "temporary-file.h"
 #include "owner-files.h"
 #include "support.h"
 #include "upload-workers.h"
@@ -175,10 +176,10 @@ void PublicationRanges::save(std::span<const FileKey> ranges) const {
   auto body = name + "\n";
   for (auto& accepted: ranges) body += fileName(accepted.file) + "\n";
   body += sha256Hex(body);
-  auto next = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-  next->get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
-  next->get().sync();
-  next->commit();
+  FileReplacement next(directory, kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  next.get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
+  next.get().sync();
+  next.commit();
   directory.sync();
 }
 

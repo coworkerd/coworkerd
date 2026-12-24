@@ -1,4 +1,5 @@
 #include "open-image.h"
+#include "temporary-file.h"
 
 #include <kj/async-io.h>
 #include <fcntl.h>
@@ -199,7 +200,7 @@ std::optional<PartnerImage> readPartnerPrefix(ObjectStoreConfig config, const st
   auto io = kj::setupAsyncIo();
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
   auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(scratch.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
-  auto staging = directory->createTemporary();
+  auto staging = temporaryFile(*directory);
   auto result = stagePartnerPrefix(db, term, previous, files, objects, *staging, io.waitScope, live, held);
   live();
   return result;
