@@ -69,7 +69,21 @@ alongside them. Use `-DCOWORKERD_TEST_WORKERD="$KERNEL_DIR/workerd"` to test the
 After the release gates are accepted, a maintainer dispatches
 [Prepare Coworkerd release](https://github.com/coworkerd/coworkerd/actions/workflows/product-release.yml)
 from `main` with the version in `cli/package.json`. Before dispatch, confirm the open issues named in
-`docs/releases/<version>.md`.
+`docs/releases/<version>.md`. The first job checks that the file exists, that the version matches and that the text
+including the image section is under 125,000 characters. It checks links to the future tag against the checkout
+and requests the other pages. Run `python3 scripts/release_notes.py <version>` to try these checks locally.
+
+| Dispatch | Branch | Last step |
+| --- | --- | --- |
+| Both switches off | `main` | Create the real draft for `v<version>`. |
+| Only `verify_only` | Any | Check both candidates without writing a draft. |
+| Only `rehearse` | `main` | Send the same notes, assets and image digest to a draft titled **REHEARSAL ONLY - DO NOT PUBLISH** with the run number. |
+
+Rehearse before the release. The rehearsal uses `rehearsal-<run-id>` in place of a version tag and stores the
+index as `rehearsal-image-layout`. The image publishing workflow selects version tags and the production layout.
+Inspect the draft and its five files, record the run link, group and total times, then discard the rehearsal
+draft. Never promote it to a release. Check the arm64 package on three separate arm64 hosts as well. Running the
+cluster groups on one host each does not cover this check.
 
 Each Linux runner builds once with `scripts/release.sh` and the dispatched commit's kernel pin. CTest uses
 the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
@@ -78,8 +92,14 @@ only the node daemon with `coworkerd-platform-test` in an image derived from the
 For each architecture the suite runs in eleven groups side by side, shared out as in the hosted checks. Each group
 has a runner of its own, loads the saved image there and checks it against its record and the package. The two
 system call cases run on the runner that built the image. One failed group means no tested assets and no draft.
-With `verify_only` the workflow builds and tests without creating a draft, and only then can it be dispatched from
-a branch other than `main`.
+
+The `tested` jobs independently compare the executed cases with `tests/cluster/run.mjs --list` and the individual
+shard lists. Each architecture must have one pass per listed case plus `syscalls-observe` and `syscalls-enforce`.
+The eleven store reports must pass the same merged bucket census as CI. The candidate ID is the SHA-256 of
+`SHA256SUMS` covering the package, saved image, build record and fixture archive. The JSON artifacts
+`release-report-<arch>-<group>-<attempt>` keep the case names, outcomes, times and bucket writers.
+`release-summary-<arch>-<attempt>` collects the results, earlier failed attempts and merged census.
+
 After both architectures pass, the workflow verifies the assets and assembles the multi-arch image index from the two
 saved images. It keeps the index's OCI layout as the artifact `image-layout` of the run (90 days), attaches the two
 packages, the two records and one `SHA256SUMS` to a draft for the tested commit, and ends the draft's notes with the
@@ -92,6 +112,20 @@ the run the records name, checks that its only entry is the index the records na
 digest, and pushes it as it is to `ghcr.io/coworkerd/coworkerd:<version>` (and `latest` for the repository's latest
 release). Publish within the 90 days; after that, the release workflow has to run again. Dispatched with a release tag
 (a draft too) and without `push`, it runs the same checks and pushes nothing.
+
+#### After a platform error
+
+- Check the failing job and its first report. Keep a case failure for investigation. A later pass cannot
+  explain a failed assertion.
+- If the platform interrupted a group, use **Re-run failed jobs** in the same run while the candidate
+  artifact is still available (three days). Only failed or incomplete groups can be replaced. Successful
+  groups stay in place. A failed final check can be retried on its own with the same inputs. The check
+  rejects a second successful attempt for a group or any change of run, commit, architecture or candidate.
+- Start a new dispatch from the beginning for a rebuild, any change to source, release text or inputs,
+  expired assets or a missing successful report. Do not combine results from different runs or use
+  **Re-run all jobs** to replace an existing candidate.
+- If the draft job failed, check for a tag, a draft and partial uploads before retrying. Resolve any
+  existing draft first. A new production dispatch needs a free version tag.
 
 ## CI and local unit tests
 

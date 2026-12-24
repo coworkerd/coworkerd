@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
@@ -99,7 +99,7 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
 
-export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false, census) {
+export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false, census, results) {
   let failed = 0;
   let next = 0;
   while (next < selected.length) {
@@ -118,9 +118,11 @@ export async function runSuite(selected, kernel, signal, options, freshAfterFail
         console.log(`RUN ${name}`);
         try {
           await test(cluster);
+          results?.push({ name, passed: true, ms: performance.now() - started });
           console.log(`PASS ${name} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
         } catch (error) {
           ++failed;
+          results?.push({ name, passed: false, ms: performance.now() - started });
           console.error(`FAIL ${name}\n${error.stack}`);
           await cluster.diagnostics(name, error);
           // Close the failed project before running the next case. Never retry a failed case.
@@ -986,21 +988,37 @@ export async function main(args, executeSuite = runSuite) {
   }
   const start = performance.now();
   const kernel = resolve(kernelDirectory);
+  const report = process.env.COWORKERD_CLUSTER_REPORT_FILE;
+  const results = report ? [] : undefined;
+  const census = bucketCensus();
   let failed = 0;
+  let complete = false;
   try {
-    const census = bucketCensus();
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
     for (const { selected, options, freshAfterFailure } of suites) {
       controller.signal.throwIfAborted();
-      failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census);
+      failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure, census, results);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
     const missing = census.report();
     const file = process.env.COWORKERD_CLUSTER_CENSUS_FILE;
     if (file) await writeFile(file, JSON.stringify({ shard, missing, coverage: census.coverage }) + '\n');
+    complete = true;
   } finally {
     for (const [signal, abort] of handlers) process.off(signal, abort);
-    console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);
+    const ms = performance.now() - start;
+    console.log(`Cluster run including setup and cleanup: ${(ms / 1000).toFixed(1)} s`);
+    if (report) {
+      // Only cases that reached a verdict count. A setup, census or teardown error leaves an incomplete run.
+      const passed = results.filter(result => result.passed).length;
+      const failed = results.length - passed;
+      const { GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: attempt, GITHUB_SHA: commit, ARCH: arch,
+        RELEASE_CANDIDATE: candidate, GITHUB_STEP_SUMMARY: summary } = process.env;
+      await writeFile(report, JSON.stringify({ run, attempt, commit, arch, candidate, shard, complete, ms,
+        executed: results.length, passed, failed, cases: results, coverage: census.coverage }) + '\n');
+      if (summary) await appendFile(summary, `${shard ?? selection}: ${results.length} executed, ${passed} passed, ` +
+        `${failed} failed in ${(ms / 1000).toFixed(1)} s${complete ? '' : ' (incomplete)'}\n\n`);
+    }
   }
   if (failed) process.exitCode = 1;
 }
