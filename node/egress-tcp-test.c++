@@ -969,6 +969,31 @@ void failures() {
     KJ_REQUIRE(got.content == "answer" && got.ended && !got.more);
     KJ_REQUIRE(f.ended() == "\"reset\"");
   }
+#ifdef __linux__
+  // The target has ended its side, takes nothing, and then resets. Nothing is acknowledged any more, and a read still
+  // finds the end that the target had told before. (Elsewhere the buffers of the system take everything.)
+  for (const bool cut : {false, true}) {
+    Options options;
+    options.config.tcpConcurrency = 1;
+    Fixture f(options);
+    auto target = f.listen(4096);
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    auto remote = target.receiver->accept().wait(f.wait);
+    f.send(*remote, "answer");
+    remote->shutdownWrite();
+    auto got = parse(f.soon(f.receive(*client.stream, 65536, 0 * kj::MILLISECONDS, 14)).bytes);
+    KJ_REQUIRE(got.content == "answer" && got.ended && !got.more, "the node has read the target's end");
+    f.send(*client.stream, records(pattern(200000)) + (cut ? "" : END));
+    client.stream = nullptr;
+    f.pause(100);
+    KJ_REQUIRE(!f.said("\"kind\":\"tcp\""), "it waits for the acknowledgement");
+    const auto since = f.timer.now();
+    reset(remote);
+    KJ_REQUIRE(f.ended() == "\"reset\"" && f.timer.now() - since < 1 * kj::SECONDS, "the place is free at once", cut);
+    KJ_REQUIRE(f.connect("1.1.1.1:5432").status == 200);
+  }
+#endif
   // It resets while the script takes nothing: who waits only for the end is told, after egress.timeoutMs.
   {
     Options options;

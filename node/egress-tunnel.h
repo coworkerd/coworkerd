@@ -63,6 +63,7 @@ private:
   kj::Promise<void> untilDeadline();
   kj::Promise<void> writeSettled();
   bool unacknowledged();
+  bool over();
   void bound(kj::Duration limit);
   void wake();
 

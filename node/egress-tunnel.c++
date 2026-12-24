@@ -6,6 +6,8 @@
 
 #ifdef __linux__
 #include <linux/sockios.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -214,6 +216,19 @@ kj::Promise<void> Tunnel::relay(kj::AsyncIoStream& kernel) {
   }
 }
 
+// The connection is over, whoever ended it. After the target's own end nothing else tells: a read goes on finding that
+// end, also when a reset has followed it.
+bool Tunnel::over() {
+#ifdef __linux__
+  KJ_IF_SOME(fd, target->getFd()) {
+    tcp_info info{};
+    socklen_t length = sizeof(info);
+    return getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) == 0 && info.tcpi_state == TCP_CLOSE;
+  }
+#endif
+  return false;
+}
+
 bool Tunnel::unacknowledged() {
   KJ_IF_SOME(fd, target->getFd()) {
 #ifdef __linux__
@@ -228,9 +243,17 @@ bool Tunnel::unacknowledged() {
   return false;
 }
 
+// Resolves when the target has acknowledged everything, or can acknowledge nothing any more (targetGone).
 kj::Promise<void> Tunnel::acknowledged() {
   auto interval = FIRST_POLL;
-  while (unacknowledged()) {
+  while (true) {
+    // Asked first: a connection that is over with nothing left has taken it all.
+    const bool dead = over();
+    if (!unacknowledged()) co_return;
+    if (dead) {
+      targetGone = true;
+      co_return;
+    }
     co_await timer.afterDelay(interval);
     interval = kj::min(interval * 2, LAST_POLL);
   }
@@ -264,7 +287,7 @@ kj::Promise<void> Tunnel::discard() {
 kj::Promise<void> Tunnel::settle() {
   bool delivered = false;
   if (!targetGone && deadline != kj::none)
-    co_await acknowledged().then([&] { delivered = true; }).exclusiveJoin(discard()).exclusiveJoin(untilDeadline());
+    co_await acknowledged().then([&] { delivered = !targetGone; }).exclusiveJoin(discard()).exclusiveJoin(untilDeadline());
   if (!delivered && (result.empty() || result == "cut")) result = targetGone ? "reset" : "timeout";
   if (delivered && !scriptEnded)
     co_await timer.afterDelay(RESET_PAUSE).exclusiveJoin(discard()).exclusiveJoin(untilDeadline());
