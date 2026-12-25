@@ -1,7 +1,55 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/server-core.h"
+
+#include "catalog/gateway-ingress.h"
+#include "catalog/trial-input.h"
+#include "catalog/worker-loads.h"
+#include "trial-verdict.h"
+#include "coworkerd.capnp.h"
+#include "config.h"
+#include "deployment.h"
+#include "process-pool.h"
+#include "json.h"
+#include "tenancy.h"
+#include "catalog/availability.h"
+#include "catalog/runtime-consumers.h"
+#include "catalog/worker-source.h"
+#include "state/activation-trial.h"
+#include "state/manifest.h"
+
+#include <capnp/compat/http-over-capnp.h>
+#include <capnp/compat/json.h>
+#include <capnp/message.h>
+#include <kj/array.h>
+#include <kj/async-io.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/string.h>
+#include <kj/time.h>
+#include <kj/timer.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace {
 

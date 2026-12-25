@@ -1,7 +1,62 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/websocket-registry.h"
+#include "serving/server-core.h"
+#include "serving/rejection.h"
+#include "serving/admission-http.h"
+#include "serving/peer-forwarder.h"
+#include "serving/peer-server.h"
+#include "serving/http-forwarder.h"
+#include "serving/trial-service.h"
+#include "serving/ingress-policy.h"
+
+#include "asset-layer.h"
+#include "catalog/gateway-ingress.h"
+#include "event-loop.h"
+#include "forwarding-loop.h"
+#include "reasons.h"
+#include "coworkerd.capnp.h"
+#include "config.h"
+#include "native-resource-plan.h"
+#include "membership.h"
+#include "platform-definition.h"
+#include "deployment.h"
+#include "process-pool.h"
+#include "peer-execution.h"
+#include "request-lease.h"
+#include "tenancy.h"
+#include "catalog/runtime-consumers.h"
+#include "selected-ingress.h"
+
+#include <kj/async-io.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/memory.h>
+#include <kj/one-of.h>
+#include <kj/string.h>
+#include <kj/time.h>
+
+#include <algorithm>
+#include <array>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace {
 
