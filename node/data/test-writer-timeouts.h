@@ -1,6 +1,7 @@
 #pragma once
 
 #include "append-transfer.h"
+#include "facet-registry-owner.h"
 #include "ox-write-probe.h"
 #include "partner-coverage.h"
 #include "process-writers.h"
@@ -57,6 +58,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     std::shared_ptr<ShardOpenings> holder;
     std::unique_ptr<OwnerStream> stream;
     std::unique_ptr<GuardedWrite> guard;
+    std::unique_ptr<FacetTree<ObjectStore>> tree;
     WriteCheck skipped;
     uint64_t id;
     TermRecord winner;
@@ -151,7 +153,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(base, listing, {}));
       RecoveredImage empty{{0, 0, 512, 0}, {512, {}}};
       auto replay = std::make_shared<ReplayResult>(history, empty, ReplayFd{});
-      NodeImage image{replay, holder, cut.file, winner, bucket, [&root] { return root.disk.admitting; },
+      NodeImage image{replay, holder, cut.file, winner, bucket, [&root] { return root.disk.admitting && root.tree->attached(root.tree->root()); },
           [&lease] { return lease.mine(1); }};
       auto policy = writerPolicy({obj.namespaceId, tenant, state::NamespaceRegistration::CLASS, 1024, 1});
       root.stream = std::make_unique<OwnerStream>(history, winner, std::nullopt, *holder, objects,
@@ -168,6 +170,16 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       };
       root.guard = std::make_unique<GuardedWrite>(
           history, cut, *holder, *root.stream, policy, wait, tenant, false, bind);
+      // The tree was opened under a held lease and does nothing in doubt. The writer's messages must not depend on that.
+      root.tree = std::make_unique<FacetTree<ObjectStore>>(objects, obj, term, bucket, *holder, root.guard->sizes,
+          FacetHooks{
+            [&root, &lease] { return !root.tree || lease.judge(1).verdict == LeaseTracker::Verdict::HELD; },
+            [](Term) -> kj::Promise<bool> { KJ_UNREACHABLE; },
+            [](FacetRef) -> kj::Promise<void> { KJ_UNREACHABLE; },
+            [](std::span<const Database>, FacetHooks::Detached) -> kj::Promise<void> { KJ_UNREACHABLE; },
+            [](Database) -> kj::Promise<void> { KJ_UNREACHABLE; }
+          });
+      KJ_REQUIRE(!root.tree->current(root.tree->root()));
       image.ownsWriter = [&root](SizeHistory& h, OwnerLog& log) {
         return &root.stream->sizes() == &h && &root.stream->owner() == &log;
       };

@@ -752,7 +752,7 @@ struct WriterHost::Writer final: OwnerIO {
     NodeImage result{first.image, cuts, first.cut, first.winner, first.start.expected,
         [this] {
           return accepting(false) && (installing || holds->count || holds->dispatched) &&
-              (installing || !parent || root().tree->current(handle()));
+              (installing || !parent || root().tree->attached(handle()));
         },
         [this] { return keeps(); }};
     if (first.process.facet) result.facet = first.process.facet->binding;

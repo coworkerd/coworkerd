@@ -911,20 +911,26 @@ void liveHandles(kj::WaitScope& wait) {
   reject(f.tree.bind(old, 8, "room", FacetAccess::LOOKUP, child), wait);
   auto restored = f.tree.bind(old, 7, "room", FacetAccess::LOOKUP, child).wait(wait);
   expect(restored == child && f.tree.current(child), "changed installed handle on restore");
+  // A lease in doubt holds back the tree and leaves its handles attached.
+  f.live = false;
+  expect(!f.tree.current(child) && !f.tree.current(root) && f.tree.attached(child) && f.tree.attached(root),
+      "detached a facet while the lease is in doubt");
+  reject(f.tree.bind(old, 9, "late", FacetAccess::CREATE), wait);
+  f.live = true;
   f.put(child);
   f.tree.evict(child);
   f.growth.evictDatabase(child->database);
   auto reopened = f.start(wait, old, 7, "room");
   expect(reopened->database == child->database && !f.tree.current(child) &&
-      f.tree.current(reopened) && f.stored(reopened), "reused local handle identity");
+      !f.tree.attached(child) && f.tree.current(reopened) && f.stored(reopened), "reused local handle identity");
   f.tree.remove(root, "room").wait(wait);
-  expect(!f.tree.current(old) && !f.tree.current(reopened) && f.marked(old) && f.marked(child) &&
+  expect(!f.tree.attached(old) && !f.tree.attached(reopened) && f.marked(old) && f.marked(child) &&
       !f.growth.localTenantBytes("tenant"), "explicit delete left a live descendant");
   auto fresh = f.start(wait, root, 42, "room");
   expect(fresh->database.number == 3 && !f.stored(fresh), "reused old number or image");
   reject(f.tree.bind(old, 7, "room", FacetAccess::CREATE), wait);
   holder.release();
-  expect(!f.tree.current(fresh), "released tree still admitted work");
+  expect(!f.tree.current(fresh) && !f.tree.attached(fresh) && !f.tree.attached(root), "released tree still admitted work");
 }
 
 void clearSubtree(kj::WaitScope& wait) {
