@@ -353,7 +353,7 @@ async function run(cluster, barriers) {
     console.log(`Standstill ${label}: ${results.length} calls, ${late.length} waited for the store or failed, ` +
       `${slow.length} took more than ${usualMs} ms, the longest ${Math.max(...results.map(c => c.ms))} ms; ` +
       `the oldest information: ${JSON.stringify(oldest)}`);
-    if (late.length) {
+    if (late.length || slow.length) {
       const { events } = await tell('/events?since=' + (frozenAt - 5000));
       const held = events.filter(e => e.start < released && !(e.end < released));
       // The first request about its database, tenant or hostname that a call found without an answer.
@@ -371,6 +371,8 @@ async function run(cluster, barriers) {
         for (const [entry, count] of answers) console.log(`    ${count} x ${entry}`);
         problems.push(`${label}: ${group}: ${members.length} calls hung, ${times[0]} to ${times.at(-1)} ms`);
       }
+      // Requests about its database that were held during a slow call. They ran beside it.
+      for (const [entry, count] of tally(slow.map(c => `${c.group}: ${reason(c)}`))) console.log(`  slow ${count} x ${entry}`);
     }
     await settled();
     return { frozenAt, results };

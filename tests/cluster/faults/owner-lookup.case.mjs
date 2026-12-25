@@ -7,7 +7,9 @@ import { deploy, place } from './takeover-live.mjs';
 const reader = 'node-3';
 
 // The original owner ranks first again after rejoining. Falling back to
-// rendezvous order must now give a different answer from reading the term.
+// rendezvous order must now give a different answer from the winning term.
+// The non-hosting node reads that term once, after the takeover, and keeps the
+// owner. It holds no shard and searches for none in the background.
 export function checkOwnerLookup(root, before, after) {
   const [first, next] = root.order;
   assert.notEqual(first, next);
@@ -26,8 +28,9 @@ export function checkOwnerLookup(root, before, after) {
     assert.doesNotMatch(event.key, /\/shards\/\d+\/(?:epochs\/|owner$)/, 'legacy epoch lookup');
     assert.ok(['GET', 'LIST', 'HEAD'].includes(event.method), 'non-hosting node wrote ' + event.key);
   }
-  assert.ok(events.some(e => e.start > before.traffic.seq && e.method === 'GET' &&
-    e.key === current && e.status === 200), 'non-hosting node never read the winning term');
+  const reads = events.filter(e => e.method === 'GET' && e.key === current && e.status === 200);
+  assert.ok(reads.some(e => e.start < before.traffic.seq), 'non-hosting node never read the winning term');
+  assert.ok(!reads.some(e => e.start > before.traffic.seq), 'non-hosting node looked for an owner that it had found');
 }
 
 async function run(cluster, barriers) {
