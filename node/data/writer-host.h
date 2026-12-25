@@ -121,6 +121,9 @@ public:
   std::string endingJson() const;
 
 private:
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+  friend void nodePortTest(std::string_view);
+#endif
   struct Writer;
   std::optional<uint32_t> cutForTest(const std::string& channel);
   struct Process;

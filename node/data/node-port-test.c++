@@ -2496,7 +2496,6 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
-void setPublicationFault(DurableLogPort&, test::PublicationFault);
 bool discoveryRequested(AlarmSchedule&);
 kj::Promise<void> discoverOnce(AlarmSchedule&);
 void coldChain(DurableLogPort&, const Shard&);
@@ -3358,38 +3357,94 @@ void nodePortTest(std::string_view mode) {
   } live{hooks};
   if (startup) {
     fail = false;
-    struct Fault { const char* member; test::PublicationFault omit; bool recordOnly = false; };
-    // The last port starts on the same empty directory with the intact
-    // live assembly. No shard, database, child or snapshot is requested.
+    struct Fault { const char* member; test::StartupFault omit; bool recordOnly = false; };
     for (auto [name, omit, recordOnly]: std::initializer_list<Fault>{
-        {"prepareSnapshot", [](PublicationHooks& h) { h.prepareSnapshot = {}; }},
-        {"verifyHistory", [](PublicationHooks& h) { h.verifyHistory = {}; }},
-        {"warnSmallLogs", [](PublicationHooks& h) { h.warnSmallLogs = {}; }},
-        {"snapshotSlotDenied", [](PublicationHooks& h) { h.snapshotSlotDenied = {}; }},
-        {"compactionAllowed", [](PublicationHooks& h) { h.compactionAllowed = {}; }},
-        {"abandoned", [](PublicationHooks& h) { h.abandoned = {}; }, true},
-        {"cleanup.prune", [](PublicationHooks& h) { h.cleanup.prune = {}; }, true},
-        {"cleanup.expire", [](PublicationHooks& h) { h.cleanup.expire = {}; }, true},
-        {"latest", [](PublicationHooks& h) { h.latest = {}; }},
-        {"hint", [](PublicationHooks& h) { h.hint = {}; }},
-        {"reconcile", [](PublicationHooks& h) { h.reconcile = {}; }},
-        {nullptr, nullptr}}) {
+        {"DataHooks.checkMarker", {.data = [](DataHooks& h) { h.checkMarker = {}; }}},
+        {"DataHooks.lookup", {.data = [](DataHooks& h) { h.lookup = {}; }}},
+        {"DataHooks.routes", {.data = [](DataHooks& h) { h.routes = {}; }}},
+        {"PartnerSchedule<>::Hooks.current", {.schedule = [](PartnerSchedule<>::Hooks& h) { h.current = {}; }}},
+        {"PartnerSchedule<>::Hooks.fenced", {.schedule = [](PartnerSchedule<>::Hooks& h) { h.fenced = {}; }}},
+        {"PartnerSchedule<>::Hooks.report", {.schedule = [](PartnerSchedule<>::Hooks& h) { h.report = {}; }}},
+        {"PartnerSchedule<>::Hooks.wait", {.schedule = [](PartnerSchedule<>::Hooks& h) { h.wait = {}; }}},
+        {"PartnerSchedule<>::Hooks.nonce", {.schedule = [](PartnerSchedule<>::Hooks& h) { h.nonce = {}; }}},
+        {"PartnerSchedule<>::Hooks.now", {.schedule = [](PartnerSchedule<>::Hooks& h) { h.now = {}; }}},
+        {"PartnerSchedule<>::Hooks.failed", {.schedule = [](PartnerSchedule<>::Hooks& h) { h.failed = {}; }}},
+        {"DurableLog::Hooks.line", {.log = [](DurableLog::Hooks& h) { h.line = {}; }}},
+        {"DurableLog::Hooks.idleImages", {.log = [](DurableLog::Hooks& h) { h.idleImages = {}; }}},
+        {"WriterHost.latest", {.host = [](WriterHost& h) { h.latest = {}; }}},
+        {"WriterHost.measure", {.host = [](WriterHost& h) { h.measure = {}; }}},
+        {"WriterHost.selectFacet", {.host = [](WriterHost& h) { h.selectFacet = {}; }}},
+        {"WriterHost.openFacet", {.host = [](WriterHost& h) { h.openFacet = {}; }}},
+        {"WriterHost.stopFacet", {.host = [](WriterHost& h) { h.stopFacet = {}; }}},
+        {"WriterHost.reinstall", {.host = [](WriterHost& h) { h.reinstall = {}; }}},
+        {"WriterHost.reconsider", {.host = [](WriterHost& h) { h.reconsider = {}; }}},
+        {"WriterHost.resetHome", {.host = [](WriterHost& h) { h.resetHome = {}; }}},
+        {"ObjectSizeHooks.current", {.accounting = [](ObjectSizeHooks& h) { h.current = {}; }}},
+        {"ObjectSizeHooks.facets", {.accounting = [](ObjectSizeHooks& h) { h.facets = {}; }}},
+        {"ObjectSizeHooks.local", {.accounting = [](ObjectSizeHooks& h) { h.local = {}; }}},
+        {"ObjectSizeHooks.cold", {.accounting = [](ObjectSizeHooks& h) { h.cold = {}; }}},
+        {"ObjectSizeHooks.coldVersion", {.accounting = [](ObjectSizeHooks& h) { h.coldVersion = {}; }}},
+        {"ObjectSizeHooks.install", {.accounting = [](ObjectSizeHooks& h) { h.install = {}; }}},
+        {"ObjectSizeHooks.update", {.accounting = [](ObjectSizeHooks& h) { h.update = {}; }}},
+        {"ObjectSizeHooks.remove", {.accounting = [](ObjectSizeHooks& h) { h.remove = {}; }}},
+        {"ObjectSizeHooks.pinDeletion", {.accounting = [](ObjectSizeHooks& h) { h.pinDeletion = {}; }}},
+        {"FacetHooks.live", {.facet = [](FacetHooks& h) { h.live = {}; }}},
+        {"FacetHooks.latest", {.facet = [](FacetHooks& h) { h.latest = {}; }}},
+        {"FacetHooks.open", {.facet = [](FacetHooks& h) { h.open = {}; }}},
+        {"FacetHooks.stop", {.facet = [](FacetHooks& h) { h.stop = {}; }}},
+        {"FacetHooks.settle", {.facet = [](FacetHooks& h) { h.settle = {}; }}},
+        {"OwnerDelivery::Hooks.resolve", {.delivery = [](OwnerDelivery::Hooks& h) { h.resolve = {}; }}},
+        {"OwnerDelivery::Hooks.current", {.delivery = [](OwnerDelivery::Hooks& h) { h.current = {}; }}},
+        {"OwnerDelivery::Hooks.submit", {.delivery = [](OwnerDelivery::Hooks& h) { h.submit = {}; }}},
+        {"OwnerDelivery::Hooks.reply", {.delivery = [](OwnerDelivery::Hooks& h) { h.reply = {}; }}},
+        {"OwnerDelivery::Hooks.retry", {.delivery = [](OwnerDelivery::Hooks& h) { h.retry = {}; }}},
+        {"PublicationHooks.prepareSnapshot", {.publication = [](PublicationHooks& h) { h.prepareSnapshot = {}; }}},
+        {"PublicationHooks.verifyHistory", {.publication = [](PublicationHooks& h) { h.verifyHistory = {}; }}},
+        {"PublicationHooks.warnSmallLogs", {.publication = [](PublicationHooks& h) { h.warnSmallLogs = {}; }}},
+        {"PublicationHooks.snapshotSlotDenied", {.publication = [](PublicationHooks& h) { h.snapshotSlotDenied = {}; }}},
+        {"PublicationHooks.compactionAllowed", {.publication = [](PublicationHooks& h) { h.compactionAllowed = {}; }}},
+        {"PublicationHooks.latest", {.publication = [](PublicationHooks& h) { h.latest = {}; }}},
+        {"PublicationHooks.hint", {.publication = [](PublicationHooks& h) { h.hint = {}; }}},
+        {"PublicationHooks.reconcile", {.publication = [](PublicationHooks& h) { h.reconcile = {}; }}},
+        {"PublicationHooks.abandoned", {.publication = [](PublicationHooks& h) { h.abandoned = {}; }}, true},
+        {"PublicationHooks.cleanup.prune", {.publication = [](PublicationHooks& h) { h.cleanup.prune = {}; }}, true},
+        {"PublicationHooks.cleanup.expire", {.publication = [](PublicationHooks& h) { h.cleanup.expire = {}; }}, true}}) {
       if (recordOnly && mode != "startup-hooks-record") continue;
-      DurableShards routes({"owner"}, config, network, timer, membership, [] { return false; });
-      AlarmSchedule schedule({"owner", {}}, config, network, timer, membership, {});
-      PeerAuth auth({}, "owner", timer);
-      DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease, {&auth});
-      auto channel = bindWriterChannels(routes, port, schedule, expected, live, recovery, {2 * kj::SECONDS});
-      if (omit) {
-        setPublicationFault(port, omit);
-        auto error = kj::runCatchingExceptions([&] { port.start(1).wait(wait); });
-        KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains(kj::str("missing PublicationHooks.", name)),
-            "wrong startup failure", name);
-        KJ_REQUIRE(!std::filesystem::exists(std::filesystem::path(root) / "partner-records"));
-      } else {
-        port.start(1).wait(wait);
-        KJ_REQUIRE(std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
-        KJ_REQUIRE(port.stop(0).wait(wait));
+      const auto directory = std::filesystem::path(root) / name;
+      KJ_REQUIRE(std::filesystem::create_directory(directory));
+      // Drop the failed port and join LOG before rebuilding the intact
+      // assembly on exactly the same directory, without opening a shard.
+      for (bool broken: {true, false}) {
+        test::startupFault = broken ? omit : test::StartupFault{};
+        KJ_DEFER(test::startupFault = {};);
+        DurableShards routes({"owner"}, config, network, timer, membership, [] { return false; });
+        AlarmSchedule schedule({"owner", {}}, config, network, timer, membership, {});
+        PeerAuth auth({}, "owner", timer);
+        DurableLogPort port({"owner", "one", directory, {}}, config, timer, membership, lease, {&auth});
+        auto bind = [&] {
+          return bindWriterChannels(routes, port, schedule, expected, live, recovery, {2 * kj::SECONDS});
+        };
+        if (broken) {
+          kj::Maybe<kj::Exception> error;
+          if (omit.data || omit.schedule) {
+            error = kj::runCatchingExceptions([&] { bind(); });
+          } else {
+            auto channel = bind();
+            error = kj::runCatchingExceptions([&] { port.start(1).wait(wait); });
+          }
+          KJ_IF_SOME(reason, error) {
+            KJ_REQUIRE(reason.getDescription().endsWith(kj::str("missing ", name)),
+                "wrong startup failure", name, reason.getDescription());
+          } else {
+            KJ_FAIL_REQUIRE("accepted missing startup hook", name);
+          }
+          KJ_REQUIRE(!std::filesystem::exists(directory / "partner-records"));
+        } else {
+          auto channel = bind();
+          port.start(1).wait(wait);
+          KJ_REQUIRE(std::filesystem::is_directory(directory / "partner-records"));
+          KJ_REQUIRE(port.stop(0).wait(wait));
+        }
       }
     }
     return;

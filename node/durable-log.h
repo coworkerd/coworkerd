@@ -81,9 +81,9 @@ public:
     uint32_t peerTimeoutMs = 2000;
   };
   struct Hooks {
-    // optional: a standalone log writes to standard output. The port must forward lines.
+    // The node port requires both hooks. A standalone log can omit
+    // them and write to standard output without a writer inventory.
     std::function<void(std::string line)> line;
-    // optional: a standalone log has no writer inventory. The port supplies it even when empty.
     std::function<data::CacheInventory()> idleImages;
 
     void requireComplete() const {

@@ -1,4 +1,7 @@
 #include "durable-log-port.h"
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+#include "data/test-node-port.h"
+#endif
 #include "data/serving-opens.h"
 
 #include "event-loop.h"
@@ -135,6 +138,9 @@ DurableLog::Hooks LogSide::asking() {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();
   };
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+  if (auto omit = data::test::startupFault.log) omit(hooks);
+#endif
   hooks.requireComplete();
   return hooks;
 }
@@ -311,8 +317,15 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
       }),
       catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) { side.log.setCatalog(std::move(applied)); }),
       end(*this, shared.toControl, timer, *this), watching(watchTurns().eagerlyEvaluate(nullptr)),
-      thread([&shared = shared, start = Start{std::move(settings), store,
-          {members, registrations.update(members)}, std::move(lease), peerSessions}]() mutable {
+      thread([&shared = shared,
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+          fault = data::test::startupFault,
+#endif
+          start = Start{std::move(settings), store,
+              {members, registrations.update(members)}, std::move(lease), peerSessions}]() mutable {
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+        data::test::startupFault = fault;
+#endif
         runLog(shared, std::move(start));
       }) {
   if (peerSessions.auth) peerSigning.emplace(*peerSessions.auth, peerHeaders);
