@@ -1695,10 +1695,11 @@ that took minutes, and with many waiting clients it did not end before the traff
 it](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#every-stop-of-a-node-takes-its-objects-away-for-a-time)).
 A node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that you need to set it.
 
-**If an object or database answers `DO_SHARD_WAITING` for more than a minute, do not stop half way.** A node can have lost
-its connection to the partners of some shards without a sign, for example after its machine stood still for some seconds.
-It shows when the last partner stops, and it does not end by itself
-([#1136](https://github.com/coworkerd/coworkerd/issues/1136)). Only the node that owns the shards logs it. On each node:
+**If an object answers `DO_SHARD_WAITING`, or requests that write to a D1 database end with `RESULT_UNCERTAIN`, for more
+than a minute, do not stop half way.** A node can have lost its connection to the partners of some shards without a
+sign, for example after its machine stood still for some seconds. It shows when the last partner stops, and it does not
+end by itself ([#1136](https://github.com/coworkerd/coworkerd/issues/1136)). Only the node that owns the shards logs it.
+On each node:
 
 ```bash
 sudo journalctl -u coworkerd --since "-2 min" | grep -c "changing shard partners"
