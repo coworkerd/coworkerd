@@ -916,12 +916,15 @@ DataState NodeControl::dataState() const {
       return revocations->isRevoked(row.shard, row.candidate);
     });
   }
+  state.partnerGrants = grants ? grants->json() : "{\"enabled\":false}";
   return state;
 }
 
 bool NodeControl::rotate(uint64_t epoch) {
   auto prior = peers.epoch();
   if (!peers.rotate(epoch)) return false;
+  // No grant outlives the registration it was verified under.
+  if (grants) grants->endNode();
   if (waits) {
     if (epoch) waits->beginLocalEpoch(epoch);
     else waits->expireLocalEpoch(prior);
@@ -937,6 +940,7 @@ bool NodeControl::rotate(uint64_t epoch) {
 
 void NodeControl::ended(uint64_t epoch) {
   if (peers.ended(epoch)) {
+    if (grants) grants->endNode();
     if (waits) waits->expireLocalEpoch(epoch);
     releaseOpenings();
   }

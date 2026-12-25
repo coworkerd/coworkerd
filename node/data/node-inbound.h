@@ -55,6 +55,10 @@ protected:
   kj::Promise<PartnerPage> readPage(FinishRequest, std::string cursor, uint32_t limit) override;
 
 private:
+  // The complete verification of an append or a coverage notice against
+  // the store, and what it read.
+  struct VerifiedWrite;
+  static kj::Promise<VerifiedWrite> verifyWrite(DurableLogPort&, IncomingWrite);
   static kj::Promise<PartnerPage> verify(DurableShards&, std::shared_ptr<NamespaceRevocations>,
       IncomingPage, std::function<bool()> connected);
   DurableShards& shards;

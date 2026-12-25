@@ -66,6 +66,9 @@ public:
   // the caller has finished using its grant.
   std::function<void(const std::string&)> onDeletion;
   void noticeDeletion(const std::string& namespaceId) { revocations.revokeNamespaceDeleted(namespaceId); }
+  // For every tenant that a change notice names, loaded here or not, in
+  // the turn in which the notice is delivered. No wait and no reentry.
+  std::function<void(const std::string& tenantId)> onTenantChange;
   std::shared_ptr<data::NamespaceRevocations> alarmRegistry() const { return revocations.shared_from_this(); }
   state::NamespaceReader& checkedReader() { return reader; }
 

@@ -28,7 +28,7 @@
       "Resource": ["arn:aws:s3:::coworkerd"],
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["members/*", "cluster/features/*", "cluster/changes/*", "hostnames/*", "tenants/*", "do/*", "nodes/*", "alarm-wake/*"]
+          "s3:prefix": ["members/*", "cluster/features/*", "cluster/changes/*", "cluster/retired-nodes/*", "hostnames/*", "tenants/*", "do/*", "nodes/*", "alarm-wake/*"]
         }
       }
     },

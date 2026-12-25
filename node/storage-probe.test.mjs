@@ -262,6 +262,8 @@ try {
         const actions = new Set(input.match(/ -actions=([^ ]+)/)?.[1].split(','));
         for (const key of ['cluster/bucket', 'cluster/format/1', 'cluster/format/do-root-1'])
           assert.ok(actions.has('Read:coworkerd/' + key + '*'), 'missing marker read for ' + key);
+        for (const action of ['Read', 'List'])
+          assert.ok(actions.has(action + ':coworkerd/cluster/retired-nodes/*'), 'missing ' + action + ' for the retired ids');
         assert.ok(!actions.has('Read:coworkerd/cluster/*') && !actions.has('Read:coworkerd/credentials/*'));
       }
       const init = run('bash', [entrypoint, 'init'], {

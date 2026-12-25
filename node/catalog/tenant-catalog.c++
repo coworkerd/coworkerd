@@ -1102,6 +1102,14 @@ bool TenantCatalog::isCurrent(const Tenant& tenant) const {
   return tenant && resident(tenant->manifest.tenantId) == tenant;
 }
 
+std::optional<TenantAccess::Identity> TenantCatalog::identity(const std::string& id) const {
+  auto it = state->residents.find(id);
+  if (it == state->residents.end()) return std::nullopt;
+  if (it->second.unavailable) return Identity{};
+  const auto& manifest = it->second.tenant->manifest;
+  return Identity{manifest.revision, manifest.computation};
+}
+
 void TenantCatalog::pin(const Tenant& tenant) {
   auto it = state->residents.find(tenant->manifest.tenantId);
   KJ_REQUIRE(it != state->residents.end() && !it->second.unavailable, "tenant unavailable for pinning");

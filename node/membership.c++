@@ -151,6 +151,7 @@ public:
   }
 
   std::shared_ptr<NodeLease> lease() override { return nodeLease; }
+  void noteRounds(std::shared_ptr<ControlRounds> value) override { rounds = std::move(value); }
 
   void leaseEnded(uint64_t number) override {
     if (number != epoch || state.stopping || state.selfExpired || state.identityTaken || !nodeLease->summary(number).closed)
@@ -390,6 +391,8 @@ private:
   // (node, epoch) -> its heartbeat's record, read once for its address.
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
   std::shared_ptr<NodeLease> nodeLease;
+  std::shared_ptr<ControlRounds> rounds;
+  bool retirementsUnlisted = false;
   std::function<void(uint64_t epoch, bool lost)> leaseCallback;
   struct NeededLoop {
     std::string name;
@@ -903,6 +906,7 @@ private:
   // and (after publishing the new member table) control-plane address registrations.
   kj::Promise<void> listMembers(bool starting = false) {
     const auto began = leaseClockMs();
+    const auto round = rounds ? std::optional(rounds->begin(ControlRounds::MEMBERS)) : std::nullopt;
     const auto listedEpoch = epoch;
     auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
     // The recovery anchor: once this node could not list the store for longer than the TTL, the staleness that
@@ -1026,6 +1030,9 @@ private:
     for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
     publishMemberDirectory(state);
     if (membersCallback) membersCallback();
+    // Applied above in this turn. By the same rule as compactionListMs, a listing that is undated, skipped an
+    // unreadable live member or ran across an epoch of this node says nothing.
+    if (round && state.compactionListMs >= 0) rounds->applied(*round);
     // Control-plane address registrations ride the same members/ listing, read after the new member table is in place
     // so slow registration GETs never delay placement or takeover updates. During startup, a failed registration GET
     // (other than 404 or a malformed body) fails the start attempt so start() retries within its timeout.
@@ -1126,8 +1133,33 @@ private:
     }
   }
 
+  // One request in each background round, whatever the node holds: a page more only when more ids are retired than one
+  // page names. Only the partner grants of the data plane read it (control-rounds.h). They stay unused without it, so
+  // a store that refuses the listing costs speed and nothing else. It is said once, and again after it had worked.
+  kj::Promise<void> listRetirements() {
+    if (!rounds) co_return;
+    const auto round = rounds->begin(ControlRounds::RETIREMENTS);
+    try {
+      const auto prefix = state::retiredNodesPrefix();
+      auto listing = co_await bounded(store.list(prefix));
+      for (const auto& object : listing.objects) {
+        KJ_REQUIRE(object.key.starts_with(prefix), "retirement listing returned another key");
+        rounds->retired(object.key.substr(prefix.size()));
+      }
+      rounds->applied(round);
+      retirementsUnlisted = false;
+    } catch (const kj::Exception& error) {
+      if (std::exchange(retirementsUnlisted, true)) co_return;
+      std::cout << "[membership] {\"event\":\"warning\",\"subject\":\"retired-nodes\",\"nodeId\":" << quote(serverId)
+                << ",\"reason\":\"This node cannot list cluster/retired-nodes/. Until it can, it checks every write that "
+                   "it takes as a partner against the store in full. Its storage policy needs List on that prefix.\",\"error\":"
+                << quote(error.getDescription().cStr()) << "}" << std::endl;
+    }
+  }
+
   kj::Promise<void> listings() {
     while (true) {
+      co_await listRetirements();
       if (!requested) {
         auto wake = kj::newPromiseAndFulfiller<void>();
         wakeListing = kj::mv(wake.fulfiller);
@@ -1337,6 +1369,12 @@ NodeLease::Judgment NodeLease::judge(uint64_t epoch) {
   double ahead = 0;
   const auto now = read(ahead);
   return {tracker.judge(epoch, now), now};
+}
+
+double NodeLease::nowMs() const {
+  std::lock_guard lock(mutex);
+  double ahead = 0;
+  return read(ahead);
 }
 
 void NodeLease::close(uint64_t epoch, const char* reason) {

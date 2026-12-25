@@ -130,6 +130,7 @@ public:
   std::map<std::string, unsigned> puts;
   std::function<void(const std::string&, const std::string&)> onCreate;
   std::function<std::string(const std::string& prefix)> onList;
+  std::function<kj::Promise<void>(const std::string& prefix)> beforeList;
   // Optional hook invoked on GET for a specific key; returning non-zero overrides the HTTP status, or hold() blocks.
   std::function<kj::Promise<std::optional<uint>>(const std::string& key)> onGet;
   std::function<void(const std::string& key)> onPut;
@@ -170,6 +171,7 @@ public:
       for (std::string item; std::getline(params, item, '&');) {
         if (item.starts_with("prefix=")) prefix = urlDecode(item.substr(7));
       }
+      if (beforeList) co_await beforeList(prefix);
       if (failListing) co_return co_await send(503, "Unavailable", "");
       if (onList) {
         auto next = onList(prefix);
@@ -1387,6 +1389,114 @@ void testRouteRefresh() {
   membership->stop().wait(io.waitScope);
 }
 
+// A listing counts from its start, on the lease clock, and only if it was complete and applied.
+void testControlRounds() {
+  auto io = kj::setupAsyncIo();
+  auto headers = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headers);
+  auto config = testMembershipConfig("127.0.0.1:19901");
+  config.listIntervalMs = 60000;
+  auto membership = newMembership(config, "node-1", config.advertisedAddress, {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headers, store.storeConfig());
+  auto lease = membership->lease();
+  auto rounds = std::make_shared<ControlRounds>([lease] { return lease->nowMs(); });
+  membership->noteRounds(rounds);
+  auto age = [&] { return rounds->ageMs(ControlRounds::MEMBERS); };
+  KJ_REQUIRE(age() < 0);
+  membership->start().wait(io.waitScope);
+  KJ_REQUIRE(age() >= 0 && age() < 5000, "the listing at startup did not count", age());
+  auto running = membership->run();
+  auto& timer = io.provider->getTimer();
+  auto pause = [&] { timer.afterDelay(300 * kj::MILLISECONDS).wait(io.waitScope); };
+
+  // The answer to the address of a new member is held for 300 ms.
+  auto peer = generationPeer(INTER_NODE_GENERATION);
+  const auto key = memberHeartbeatKey(peer.nodeId, peer.epoch);
+  store.put(key, memberRecordJson(peer));
+  store.onGet = [&](const std::string& name) -> kj::Promise<std::optional<uint>> {
+    if (name.find(peer.nodeId) != std::string::npos) co_await timer.afterDelay(300 * kj::MILLISECONDS);
+    co_return std::nullopt;
+  };
+  membership->refreshMembers().wait(io.waitScope);
+  store.onGet = {};
+  KJ_REQUIRE(membership->view().members.contains(peer.nodeId) && age() >= 299, "aged from the last answer", age());
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(age() < 250, "a complete listing did not count", age());
+
+  // Neither a failed listing nor one that had to skip a live member counts.
+  store.failListing = true;
+  pause();
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { membership->refreshMembers().wait(io.waitScope); }) != kj::none);
+  KJ_REQUIRE(age() >= 299, "a failed listing counted", age());
+  store.failListing = false;
+  store.objects.erase(key);  // forget its address, too
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(age() < 250, age());
+  pause();
+  store.put(key, "unreadable");
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(age() >= 299 && membership->view().unreadableMembers == peer.nodeId,
+      "a listing with an unreadable member counted", age());
+  store.objects.erase(key);
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(age() < 250, "listings stopped counting", age());
+
+  // Each background round lists the retired ids too, with one request. Nothing else of the membership depends on it.
+  const auto prefix = state::retiredNodesPrefix();
+  unsigned members = 0, asked = 0, pages = 0;
+  bool refuse = false;
+  pause();
+  store.onList = [&](const std::string& listed) -> std::string {
+    if (listed == MEMBERS_PREFIX) ++members;
+    if (listed != prefix) return {};
+    ++asked;
+    if (refuse) return "again";  // the same position twice ends a listing with an error
+    return pages ? "page-" + std::to_string(pages--) : std::string();
+  };
+  auto round = [&] {
+    const auto before = asked;
+    membership->refreshMembers().wait(io.waitScope);
+    pause();
+    return asked - before;
+  };
+  auto retired = [&] { return rounds->ageMs(ControlRounds::RETIREMENTS); };
+  KJ_REQUIRE(round() == 1 && round() == 1 && members == 2 && retired() >= 0 && retired() < 5000 &&
+      !rounds->isRetired("gone"), "wrong cost of a round", asked, members);
+  store.put(prefix + "gone", "whatever it holds");
+  KJ_REQUIRE(round() == 1 && rounds->isRetired("gone") && !rounds->isRetired("node-1"));
+  store.beforeList = [&](const std::string& listed) -> kj::Promise<void> {
+    if (listed == prefix) co_await timer.afterDelay(200 * kj::MILLISECONDS);
+  };
+  KJ_REQUIRE(round() == 1 && retired() >= 299, "aged from the answer", retired());
+  store.beforeList = {};
+  pages = 2;
+  KJ_REQUIRE(round() == 3 && retired() < 5000, "a listing of several pages did not count");
+  store.objects.erase(prefix + "gone");
+  const auto last = retired();
+  refuse = true;
+  for (int i = 0; i < 3; ++i) round();
+  KJ_REQUIRE(retired() >= last + 899 && age() < 5000 && !membership->view().selfExpired && members == 8,
+      "a listing of the retired ids that failed counted, or it held up the members", retired(), last, members);
+  refuse = false;
+  round();
+  KJ_REQUIRE(retired() < 899 && rounds->isRetired("gone"), "a retirement was forgotten");
+  membership->stop().wait(io.waitScope);
+
+  // The lease clock goes forward by a pause as soon as one answer of the store shows it. What was fresh before the
+  // pause is old then, while the local clock alone would still call it fresh.
+  auto gauge = std::make_shared<StoreTimeGauge>();
+  NodeLease paused(15000, 5000, leaseClockMs, gauge);
+  ControlRounds counted([&] { return paused.nowMs(); });
+  const auto raw = leaseClockMs();
+  const uint64_t date = 1700000000000;
+  gauge->answered(raw, date);
+  for (auto kind : ControlRounds::KINDS) counted.applied(counted.begin(kind));
+  KJ_REQUIRE(!counted.stale(15000).has_value());
+  gauge->answered(raw + 10, date + 60000);
+  KJ_REQUIRE(counted.stale(15000).has_value() && counted.ageMs(ControlRounds::MEMBERS) > 59000,
+      "a pause the store's answers showed", counted.ageMs(ControlRounds::MEMBERS));
+}
+
 void testGenerationLate() {
   testRouteRefresh();
   auto io = kj::setupAsyncIo();
@@ -1888,6 +1998,7 @@ int main(int argc, char** argv) {
     else if (label == "lease-judged-by-two-threads") testLeaseJudgedByTwoThreads();
     else if (label == "lease-clock-store-time") testLeaseClockStoreTime();
     else if (label == "heartbeat-withheld") testHeartbeatWithheld();
+    else if (label == "control-rounds") testControlRounds();
     else if (label == "generation-record") testGenerationRecord();
     else if (label == "generation-wait") testGenerationWait();
     else if (label == "generation-late") testGenerationLate();

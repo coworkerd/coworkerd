@@ -84,7 +84,7 @@ struct Reader final: state::NamespaceReader {
 };
 
 struct Catalog final: catalog::TenantAccess {
-  bool refusePin = false;
+  bool refusePin = false, unloaded = false;
   unsigned pins = 0;
   static catalog::Tenant load(const Shard& shard, std::string id) {
     auto loaded = std::make_shared<catalog::LoadedTenant>();
@@ -123,6 +123,11 @@ struct Catalog final: catalog::TenantAccess {
     KJ_REQUIRE(id == "blue");
     if (beforeLookup) return beforeLookup().then([this] { return catalog::Lookup{loaded}; });
     return catalog::Lookup{loaded};
+  }
+  std::optional<Identity> identity(const std::string& id) const override {
+    if (unloaded || (id != "blue" && !(other && id == other->manifest.tenantId))) return std::nullopt;
+    const auto& manifest = (id == "blue" ? loaded : other)->manifest;
+    return Identity{manifest.revision, manifest.computation};
   }
   bool isCurrent(const catalog::Tenant& tenant) const override {
     return tenant == loaded || (other && tenant == other);
@@ -3108,6 +3113,14 @@ static void activeRootTest() {
   KJ_REQUIRE(nested != nullptr && *nested == *selected);
 }
 
+// No loop of these fixtures brings the node its control information. It is
+// as fresh as it can be here, on a clock that stands still.
+std::shared_ptr<ControlRounds> freshRounds() {
+  auto rounds = std::make_shared<ControlRounds>([] { return 0.0; });
+  for (auto kind: ControlRounds::KINDS) rounds->applied(rounds->begin(kind));
+  return rounds;
+}
+
 // The forwarding listener tests use the same marker, registration lookup and
 // CONTROL dependencies as the node port tests. Keep them alive until LOG exits.
 state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfig& config) {
@@ -3121,8 +3134,12 @@ state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfi
   return bucket;
 }
 
+state::NamespaceRegistration listenerNamespace() { return Reader().record; }
+
+// With `controls`, the node admits the data RPCs of every node they name, reads
+// the namespace from the bucket as a node does and can hold grants.
 kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, const ObjectStoreConfig& config,
-    const state::Bucket& bucket, const std::string& id, uint64_t epoch) {
+    const state::Bucket& bucket, const std::string& id, uint64_t epoch, test::ListenerControls* controls) {
   struct Fixture {
     coworkerd::MembershipView membership;
     Reader reader;
@@ -3137,19 +3154,49 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
     AlarmSchedule alarms;
 
     Fixture(kj::AsyncIoContext& io, const ObjectStoreConfig& config,
-        const state::Bucket& bucket, const std::string& id, uint64_t epoch)
+        const state::Bucket& bucket, const std::string& id, uint64_t epoch, test::ListenerControls* controls)
         : objects(config, io.provider->getNetwork(), io.provider->getTimer()), markers(objects),
           member{id, bucket.clusterId, {}},
-          shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, [] { return false; }),
+          shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership,
+              [controls] { return controls && controls->draining; }),
           alarms({id, {}}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, {}) {
       membership.conditionalPutAtomic = "true";
       membership.epoch = std::to_string(epoch);
     }
   };
-  auto fixture = kj::heap<Fixture>(io, config, bucket, id, epoch);
+  auto fixture = kj::heap<Fixture>(io, config, bucket, id, epoch, controls);
   auto marker = [self = fixture.get()]() -> kj::Promise<void> {
     KJ_REQUIRE(!(co_await xs::check(self->markers, state::Access::READ, self->member)));
   };
+  if (controls) {
+    auto* self = fixture.get();
+    self->reader.bucket = &self->objects;
+    auto lookup = [cluster = bucket.clusterId, controls](const state::NodeRegistration& key)
+        -> std::optional<state::MemberFeatures> {
+      if (!controls->peers.contains(key.nodeId) || key.instance != "instance-" + key.nodeId) return std::nullopt;
+      return state::MemberFeatures{key.nodeId, cluster, {"fixture"}};
+    };
+    controls->rounds = freshRounds();
+    controls->deleteNamespace = [self] { self->dispatch.noticeDeletion(scope.namespaceId); };
+    controls->noticeTenant = [self] { self->dispatch.onTenantChange("blue"); };
+    controls->unloadTenant = [self] { self->tenants.unloaded = true; };
+    controls->editTenant = [self] {
+      auto next = std::make_shared<catalog::LoadedTenant>(*self->tenants.loaded);
+      ++next->manifest.revision;
+      self->tenants.replace(std::move(next));
+    };
+    controls->retirementCounts = [self, id, epoch](std::shared_ptr<NodeControl> control, std::string node)
+        -> kj::Promise<bool> {
+      auto grant = co_await NodeGrant::resolve(std::move(control), scope, {id, epoch}, self->objects, [] { return true; });
+      auto terms = grant->terms({});
+      auto seen = terms.retirementSeen(node);
+      co_return co_await terms.declaredLost(node) || seen;
+    };
+    bindDataHooks(self->shards, port, self->alarms, {bucket, marker, self->dispatch, self->tenants,
+        {*io.lowLevelProvider, self->scratch}, lookup, {}, controls->rounds,
+        [controls] { return controls->catalogRunning; }});
+    return kj::mv(fixture);
+  }
   auto remote = id == "a" ? state::NodeRegistration{"b", "instance-b", 9} :
       state::NodeRegistration{"a", "instance-a", 7};
   bindDataHooks(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
@@ -3347,9 +3394,12 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
+  hooks.rounds = freshRounds();
   struct Live {
     DataHooks& hooks;
     kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
+    bool running() const { return true; }
+    std::shared_ptr<ControlRounds> controlRounds() const { return hooks.rounds; }
     catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
     catalog::TenantAccess& tenants() { return hooks.tenants; }
     std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {

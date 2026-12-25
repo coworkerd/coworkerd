@@ -791,6 +791,174 @@ void discoveryWatch(kj::WaitScope& wait) {
   }
 }
 
+// Both rounds count from their start, on the clock they are given, and
+// only if they succeeded as a whole.
+void controlRounds(kj::WaitScope& wait) {
+  const auto marker = key(Marker::BUCKET);
+  Node n(wait);
+  double now = 1000;
+  auto rounds = std::make_shared<ControlRounds>([&] { return now; });
+  n.live.noteRounds(rounds);
+  using R = ControlRounds;
+  auto age = [&](R::Kind kind) { return rounds->ageMs(kind); };
+  check(age(R::MARKER) < 0 && age(R::CHANGES) < 0 && n.live.controlRounds() == rounds, "a round nobody ran");
+
+  // A marker read that is answered 20 s after it was sent.
+  auto late = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = marker;
+  n.store.gate = &late.promise;
+  auto check1 = n.live.checkMarker();
+  check(!check1.poll(wait) && !n.store.gate, "marker read did not suspend");
+  now += 20000;
+  // A newer check overtakes it, then the old one arrives.
+  n.live.checkMarker().wait(wait);
+  now += 100;
+  late.fulfiller->fulfill();
+  check1.wait(wait);
+  check(age(R::MARKER) == 100, "an older marker check moved the time");
+  n.store.errors[marker] = {503, {}};
+  now += 100;
+  refusedBucket([&] { n.live.checkMarker().wait(wait); });
+  check(age(R::MARKER) == 200, "a failed marker check counted");
+  n.store.errors.clear();
+  auto alone = kj::newPromiseAndFulfiller<void>();
+  n.store.gate = &alone.promise;
+  auto check2 = n.live.checkMarker();
+  check(!check2.poll(wait), "marker read did not suspend");
+  now += 20000;
+  alone.fulfiller->fulfill();
+  check2.wait(wait);
+  check(age(R::MARKER) == 20000, "a marker check aged from its answer");
+
+  // The same for the poll of the change notices.
+  auto held = kj::newPromiseAndFulfiller<void>();
+  n.feed.headGate = &held.promise;
+  auto poll = n.live.poll(8, true, false);
+  check(!poll.poll(wait) && !n.feed.headGate, "discovery did not suspend");
+  now += 20000;
+  held.fulfiller->fulfill();
+  poll.wait(wait);
+  check(age(R::CHANGES) == 20000, "a change poll aged from its answer");
+  n.live.poll(8, true, false).wait(wait);
+  check(age(R::CHANGES) == 0, "a complete change poll did not count");
+  now += 500;
+  n.feed.outage = true;
+  refusedBucket([&] { n.live.poll(8, true, false).wait(wait); });
+  check(age(R::CHANGES) == 500, "a failed change poll counted");
+  n.feed.outage = false;
+  // Without a discovery a poll cannot tell that it reached the end.
+  n.live.poll(8, false, false).wait(wait);
+  check(age(R::CHANGES) == 500, "a poll without a discovery counted");
+  n.live.poll(8, true, false).wait(wait);
+  check(age(R::CHANGES) >= 0 && age(R::CHANGES) <= 500, "polls stopped counting");
+  now += 100;
+  n.live.poll(8, true, false).wait(wait);
+  check(age(R::CHANGES) == 0, "the walk's start outlived its walk");
+  // Entries are gone: this poll counts for nothing.
+  now += 500;
+  n.feed.gapA = true;
+  n.live.poll(8, true, false).wait(wait);
+  check(age(R::CHANGES) == -1 && rounds->missing() && rounds->changesMissed() == 1, "a gap left old notices good");
+
+  // A drain ends both kinds, while the node goes on answering its peers.
+  Node leaving(wait);
+  now = 1000;
+  auto last = std::make_shared<ControlRounds>([&] { return now; });
+  leaving.live.noteRounds(last);
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto drain = kj::newPromiseAndFulfiller<void>();
+  auto driver = leaving.live.run(timer, 5, 8, kj::mv(drain.promise));
+  auto tick = [&] {
+    now += 5;
+    leaving.source.now += 5;
+    timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
+    check(!driver.poll(wait), "driver stopped");
+  };
+  for (int i = 0; i < 4; ++i) tick();
+  check(last->ageMs(R::MARKER) == 0 && last->ageMs(R::CHANGES) == 0, "the driver's rounds did not count");
+  drain.fulfiller->fulfill();
+  for (int i = 0; i < 4; ++i) tick();
+  check(last->ageMs(R::MARKER) == 20 && last->ageMs(R::CHANGES) == 20, "a drained driver went on with its rounds");
+}
+
+// The change list as a bucket holds it.
+struct Notices final: ChangeBucket {
+  std::map<std::string, std::string> objects;
+  static ChangeKey at(char writer, uint64_t sequence) { return {std::string(16, writer), sequence}; }
+  void put(char writer, uint64_t sequence, Change change = {}) {
+    objects[key(at(writer, sequence))] = encodeChange(change);
+  }
+  kj::Promise<bool> createOnce(std::string, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<void> remove(std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<std::string>> read(std::string name) override {
+    auto it = objects.find(name);
+    if (it == objects.end()) co_return std::nullopt;
+    co_return it->second;
+  }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
+      std::string after) override {
+    ObjectListingPage page;
+    auto it = objects.upper_bound(token.empty() ? after : token);
+    for (; it != objects.end() && it->first.starts_with(prefix) && page.objects.size() < limit; ++it)
+      page.objects.push_back({it->first});
+    if (it != objects.end() && it->first.starts_with(prefix)) page.nextToken = page.objects.back().key;
+    co_return page;
+  }
+};
+
+// What the change notices tell a partner about a tenant and a namespace of
+// which this node serves nothing and has loaded nothing.
+void foreignNotices(kj::WaitScope& wait) {
+  struct Watch: Fixture {
+    Notices list;
+    PagedChangeStore changes{list, 1000};
+    Feed cache;
+    Stack stack;
+    integration::SetupStore<Store> markers{store};
+    integration::NodeBucket bucket{markers, stack.proposal, stack.local, stack.directory};
+    std::shared_ptr<data::NamespaceRevocations> revoked = std::make_shared<data::NamespaceRevocations>();
+    LiveCatalog<Store> live;
+    std::shared_ptr<ControlRounds> rounds = std::make_shared<ControlRounds>([] { return 1.0; });
+    Watch(kj::WaitScope& wait): stack(store, wait),
+        live(bucket, source, defaultCatalogLimits(60000), "entry.test", changes,
+            LiveCatalog<Store>::checkedHeads(bucket, changes).wait(wait), *revoked, cache, stack.ledger,
+            [](auto) {}, {1 << 20, [](auto, auto, auto) {}}) {
+      store.publish(active("default"));
+      live.start().wait(wait);
+      live.noteRounds(rounds);
+    }
+  } n(wait);
+  const auto ns = std::string(64, '7');
+  std::vector<std::string> tenants, namespaces;
+  n.live.dispatch().onTenantChange = [&](const std::string& id) { tenants.push_back(id); };
+  n.live.dispatch().onDeletion = [&](const std::string& id) { namespaces.push_back(id); };
+  auto watch = n.revoked->watch(ns);
+  auto poll = [&] { return kj::runCatchingExceptions([&] { n.live.poll(8, true, false).wait(wait); }) == kj::none; };
+  auto fresh = [&] { return n.rounds->ageMs(ControlRounds::CHANGES) == 0; };
+  check(poll() && fresh() && !n.live.tenants().identity("elsewhere"), "no first poll");
+  n.list.put('a', 1, {{{"elsewhere", 9}}, {ns}, {}});
+  check(poll() && fresh() && tenants == std::vector<std::string>{"elsewhere"} &&
+      namespaces == std::vector<std::string>{ns} && n.revoked->isNamespaceDeleted(ns) && !n.rounds->changesMissed(),
+      "a notice about an unloaded tenant was dropped");
+
+  // A kind of entry that this release does not know, though it is well
+  // formed. A later complete poll counts again. The miss stays counted.
+  auto unknown = encodeChange({{{"elsewhere", 10}}, {}, {}});
+  unknown.replace(unknown.find(":2,"), 3, ":3,");
+  n.list.objects[key(Notices::at('a', 2))] = unknown;
+  check(poll() && !fresh() && n.rounds->changesMissed() == 1 && n.rounds->missing(), "an unknown entry was passed over");
+  check(poll() && fresh() && n.rounds->changesMissed() == 1 && !n.rounds->missing() && tenants.size() == 1,
+      "polls stopped counting after an unknown entry");
+  // An entry that is gone.
+  n.list.put('a', 4);
+  check(poll() && !fresh() && n.rounds->changesMissed() == 2, "a hole was passed over");
+  check(poll() && fresh(), "polls stopped counting after a hole");
+  // One that cannot be decoded, until its writer prunes it.
+  n.list.objects[key(Notices::at('a', 5))] = R"({"format":2})";
+  check(!poll() && !fresh() && !poll() && !fresh() && n.rounds->changesMissed() == 4, "an unreadable entry was passed over");
+  n.list.objects.clear();
+}
+
 void catalogTimer(kj::WaitScope& wait) {
   const auto marker = key(Marker::BUCKET);
   const auto system = key(TenantIdKey{"default", false});
@@ -4510,6 +4678,8 @@ int main(int argc, char** argv) {
   markerChecks(wait);
   stoppedLookups(wait);
   discoveryWatch(wait);
+  controlRounds(wait);
+  foreignNotices(wait);
   catalogTimer(wait);
   delayedRefresh(wait);
   liveAdmission(wait);

@@ -118,6 +118,12 @@ void policy() {
     check(answersNeeded(q) == (n == 1 ? 0 : n - n / 2), "answer threshold");
   }
   check(answersNeeded(quorum(7, 5, 4)) == 2, "confirmation override");
+  // §6.3, the grants of a partner. Whatever the numbers, the partners that
+  // have not answered are too few to confirm a write, if none is retired.
+  for (uint32_t p = 1; p <= 8; ++p) {
+    for (uint32_t q = 1; q <= p; ++q) check(p - answersNeeded({p, q}) == q - 1, "a takeover without enough partners");
+  }
+  check(2 - answersNeeded({2, 1}, 1) == 1, "one retired of two leaves a partner that can still confirm");
   invalid([] { answersNeeded({3, 2}, 4); });
   invalid([] { quorum(0); });
   invalid([] { quorum(4, 0); });

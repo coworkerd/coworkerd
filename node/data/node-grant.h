@@ -2,6 +2,7 @@
 
 #include "alarm-hints.h"
 #include "bucket-members.h"
+#include "partner-grant.h"
 #include "partner-links.h"
 #include "data-hooks.h"
 #include "restore-grant.h"
@@ -57,8 +58,10 @@ public:
     KJ_REQUIRE(current && !node->revocations->isNamespaceDeleted(shard.namespaceId) &&
         !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
         "no current tenant for this shard");
-    co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
-        std::move(local), objects, std::move(eligible), std::move(owner->registration)));
+    auto grant = std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
+        std::move(local), objects, std::move(eligible), owner->registration));
+    grant->observeTenant(*owner);
+    co_return grant;
   }
   static std::unique_ptr<NodeGrant> forRestore(std::shared_ptr<NodeControl> node, Member local,
       ObjectStore& objects, std::function<bool()> eligible, std::shared_ptr<RestoreGrant> restore) {
@@ -81,6 +84,10 @@ public:
   }
   state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
   const state::NamespaceRegistration& registration() const { return record; }
+  // The state of the tenant, if every check of this grant so far met the same one.
+  std::optional<catalog::TenantAccess::Identity> tenant() const {
+    return tenantMoved ? std::nullopt : tenantSeen;
+  }
   bool restoring() const { return bool(restore); }
   bool live() const {
     return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible() &&
@@ -114,6 +121,8 @@ public:
       using Chain = ShardWaitTracker::Chain;
       if (node->waits) node->waits->observeChain(shard, tip.damaged ? Chain::DAMAGED :
           tip.exhausted() ? Chain::EXHAUSTED : Chain::HEALTHY);
+      if (node->grants && tip.term && !tip.damaged && tip.term->number > uint64_t(!tip.end))
+        node->grants->endThrough(shard, tip.term->number - !tip.end);
     };
     if (!checks.retired) {
       checks.retired = [this](std::string id) -> kj::Promise<bool> {
@@ -132,8 +141,10 @@ public:
       if (!co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId)) co_return false;
       auto result = co_await node->dispatch.resolve(shard.namespaceId);
       auto owner = std::get_if<catalog::NamespaceOwner>(&result);
-      co_return owner && owner->registration == record && owner->owns(shard) &&
-          co_await node->dispatch.current(*owner) && live();
+      if (!owner || owner->registration != record || !owner->owns(shard) ||
+          !co_await node->dispatch.current(*owner)) co_return false;
+      observeTenant(*owner);
+      co_return live();
     };
     checks.grant = [this](TermChecks::Attempt attempt) {
       if (restore) return restore->create(std::move(attempt));
@@ -303,6 +314,14 @@ private:
   NamespaceRevocations::Proof observation = node->revocations->watch(shard.namespaceId);
   std::shared_ptr<RestoreGrant> restore;
   mutable std::optional<TermRecord> replayedReceipt;
+  mutable std::optional<catalog::TenantAccess::Identity> tenantSeen;
+  mutable bool tenantMoved = false;
+  void observeTenant(const catalog::NamespaceOwner& owner) const {
+    const auto& manifest = owner.tenant->manifest;
+    catalog::TenantAccess::Identity now{manifest.revision, manifest.computation};
+    if (!tenantSeen) tenantSeen = now;
+    else if (tenantSeen != now) tenantMoved = true;
+  }
 };
 
 }  // namespace coworkerd::data
