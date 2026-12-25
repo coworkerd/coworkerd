@@ -816,45 +816,46 @@ without partners survives an epoch change (6.4).
 **Grants of a partner.** The checks of step 3 against the store need not be
 repeated for every append. After one complete verification a partner may admit
 the next appends under its proof, a grant. A grant lives in the memory of one
-process. It covers one owner with its epoch and process instance, one
-inter-node session, one shard and one term, and the revision and computation
-of the tenant that the verification read. It keeps no tenant loaded. A
-verification that met two states of the tenant makes none. A coverage notice
-skips the check of the tip, so it neither uses nor makes one.
+process and ends with the node's registration. It covers one owner with its
+epoch and process instance, one shard and one term. It keeps no tenant
+loaded. A coverage notice skips the check of the tip, so it neither uses nor
+makes one.
 
-A grant never refuses an append. When one of the following conditions fails
-or cannot be decided, the grant ends and the append takes the complete
-verification. Its outcome alone counts.
+An append under a grant does not wait for the store.
 
 - The checks that need no store still pass for each append: the session, both
   registrations, the partner's own lease, its admission, the namespace and the
   object's place in the shard.
-- The partner has seen neither an end mark, a `finish` or a local refusal for
-  the term nor a later term of the shard.
-- No change notice since the start of the verification named the tenant or
-  the namespace. No notice was missing, unreadable or of an unknown kind. If
-  the tenant is loaded, it still has the same revision and computation. If it
-  is not, a notice can be lost, so the grant ends 60 seconds after the tenant
-  was last verified or seen loaded. The first append after 45 seconds goes on
-  under the grant and starts one complete verification beside it. If that
-  reads the same again, under all these conditions, it extends the grant by 60
-  seconds from its own start. If it finds anything else or is refused, the
-  grant ends at once. If the store does not answer, the grant serves out its
-  time. Without an append nothing is read.
-- The partner has read neither the owner's retirement nor its own. After its
-  own it admits no append at all, and it neither sends nor confirms anything
-  for the shards it owns.
-- The marker check has not stopped the node, and the node is not draining.
-- The partner completed its listing of the members, a read of its own
-  retirement record, its marker check and its poll of the change notices.
-  Each of these last rounds began at most 15 seconds ago on the lease clock.
-  A round that failed or was cut short does not count.
+- A grant ends when the partner has seen an end mark, a `finish` or a local
+  refusal for the term, a later term of the shard or the owner's retirement,
+  or when the marker check has stopped the node. The next append takes the
+  complete verification. After a partner has read its own retirement it admits
+  no append at all, and it neither sends nor confirms anything for the shards
+  it owns.
+- A partner refuses the append at once, without a look at the store, when
+  neither its last read of its own retirement record nor the last verification
+  of the term began within 15 seconds on the lease clock. Another partner can
+  confirm. It reads that record with each listing of the members and at least
+  every 5 seconds.
+- Anything else that is old or has changed does not hold up the append. One
+  complete verification runs beside it. This applies when a listing of the
+  members, a marker check or a poll of the change notices has not completed
+  for 15 seconds, when a notice was missing, unreadable or of an unknown kind,
+  when a notice named the tenant or it has another revision or computation than
+  the one verified, and 45 seconds after a tenant that is not loaded was last
+  verified. If the verification is refused or finds another record, the grant
+  ends at once. If it gets no answer within a minute of the first append that
+  went on this way, the next append waits for it.
+
+When no partner has a grant, for example because all of them have just started,
+the write waits until enough of them have verified the term. If the store does
+not answer them in time, the request fails as not confirmed (4.3).
 
 The safety of a takeover does not rest on the checks that a grant leaves out.
 It rests on the durable refusal of step 3 and the count of step 4. Partners
 that neither answered nor are retired number at most Q − 1, too few to
 confirm a write. A retired partner has written no refusal for the successor,
-so it reads its own record in every background round of the membership. An
+so it reads its own record as described above. An
 append that reached the partner's journal before the refusal is written
 first. It may be confirmed, and it is in the bucket before the partner
 answers. A grant is weaker than a complete verification at one point: between
