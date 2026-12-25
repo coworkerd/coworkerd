@@ -369,8 +369,9 @@ async function run(cluster, barriers) {
     return tell('/freeze');
   });
 
-  // A standard WebSocket keeps an object open while nothing is asked of it. A database closes after
-  // about ten seconds and is opened again by the next call: that asks the store.
+  // Not covered: a database that was closed. An object or a D1 database closes about ten seconds after
+  // its last request, and the next one, on the same owner in the same term, still asks the store before
+  // it is open again. Here a standard WebSocket keeps the objects open. Nothing can do that for D1.
   const objects = targets.filter(t => t.kind === 'object');
   await open();
   await delay(62000, undefined, { signal });
