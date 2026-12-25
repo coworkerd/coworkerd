@@ -14,8 +14,8 @@ only the encryption status of its own connection and a constant.
 
 ## Upgrading an existing cluster
 
-For the upgrade procedure, see **From 0.7.3 to 0.7.4** in the
-[installation guide](install.md).
+For the upgrade procedure, see
+[From 0.7.3 to 0.7.4](install.md#from-073-to-074) in the installation guide.
 
 Review the [cluster addresses](#cluster-addresses) on each node.
 
@@ -24,9 +24,9 @@ Review the [cluster addresses](#cluster-addresses) on each node.
   Correct any invalid entries before starting the node.
 - **Compose with the generated configuration.** The image writes the file
   at startup using `COWORKERD_CONTROL_ADDRESS`. The node adds any entries
-  from `COWORKERD_EGRESS_CLUSTER_ADDRESSES`. There is no separate file
-  check. If you set the latter variable, check the first lines of each
-  node's startup log for an invalid entry.
+  from `COWORKERD_EGRESS_CLUSTER_ADDRESSES`. The first step of
+  [Nodes with Compose](install.md#nodes-with-compose) checks both with the
+  new image while the nodes keep running.
 
 Stay in your existing Compose directory and keep your own
 `docker-compose.yml`. Set `COWORKERD_VERSION=0.7.4` in `.env`. Add these
@@ -66,7 +66,8 @@ this variable into `egress.clusterAddresses` in each node's configuration
 file. Write IPv6 addresses alone, without brackets or a port. For example,
 use `2001:db8::1` because 0.7.3 rejects `[2001:db8::1]:8940`. If you
 cannot carry the exclusions over, withdraw private network grants before
-rolling back.
+rolling back. The restart of each node then ends the calls that still
+[keep the grant for `fetch()`](#take-the-grant-back).
 
 ## Cluster addresses
 
@@ -91,7 +92,10 @@ the existing exclusions, including the control plane address.
 - Each node's additional public addresses and the private addresses of
   nodes that use nondefault ports.
 - DNS names and aliases for cluster services whose addresses can change.
-- The full prefix of each NAT64 translator in your network.
+- The full prefix of each NAT64 translator in your network. Tenants then
+  reach nothing through that translator, public addresses included.
+- Further private addresses of the object store.
+- The address of a new control plane, before you add it.
 
 For individual hosts, list their addresses. Excluding an entire subnet
 also blocks unrelated services on it, including your database.
@@ -111,7 +115,23 @@ entry and suggest a correction. For example, the diagnostic starts with
 `the entry "10.0.0.1-10.0.0.9" of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not valid:`.
 Correct the entry and run the check again.
 
-Make sure every node can resolve every name.
+Some entries are accepted but do not do what you may expect. See
+[the cluster's own addresses](install.md#the-clusters-own-addresses).
+
+- `fd00::5:8934` without brackets is another address. Write
+  `[fd00::5]:8934`.
+- `10.0.0.1-10` is taken for a name.
+- `64:ff9b::a.b.c.d` does not cover the IPv4 address itself. List that one.
+- A name on shared public addresses, such as a CDN or a public object
+  store, also refuses tenants' connections to those addresses. Open raw
+  connections to them are reset.
+
+Do not set the port between the nodes to a common port such as 443. Raw TCP
+to that port is refused for every tenant at every address.
+
+Make sure every node can resolve every name. This includes the host name of
+a control plane that listens on one. When that control plane is gone, its
+registration counts for about 10 more minutes.
 [An unresolved name without a port](#check-cluster-names) blocks new
 raw TCP connections on that node until the first successful lookup.
 
@@ -125,7 +145,7 @@ connection ended.
 | Rule | What changed |
 | --- | --- |
 | `tenant-deleted` | The tenant was deleted. New connections can fail with `EGRESS_DENIED: tenant-deleted`. |
-| `grant-withdrawn` | The tenant lost the private network grant required for this connection. |
+| `grant-withdrawn` | The tenant lost the private network grant required for this connection. For `fetch()` see [below](#take-the-grant-back). |
 | `outbound-worker` | An administrator attached an outbound Worker to the tenant. |
 | `cluster` | The destination became a cluster address. |
 | `owner-lost` | The node lost ownership of the Durable Object's shard. |
@@ -177,6 +197,31 @@ the node's port permission.
 | --- | --- |
 | `EGRESS_DENIED: private-network` | The tenant lacks the private network grant, even if the port is open. Check the grant for the tenant running the Worker. |
 | `EGRESS_DENIED: port` | Check that `tcpPrivatePorts` on the node includes the database port. If the list is empty, check the [Compose mappings](#upgrading-an-existing-cluster). |
+
+## Take the grant back
+
+```sh
+COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --no-private-network
+```
+
+New calls are refused within seconds. The node also resets the tenant's open
+raw TCP connections to private addresses. A connection that is still looking up
+its name at that moment can be opened once more: TCP is cut about half a second
+later, `fetch()` completes that one call.
+
+**Then restart all nodes one after the other.** A call that is already running
+keeps the grant for `fetch()` until it ends. So do open WebSockets and Durable
+Objects at work, for 90 seconds and longer in our test. Restarting one node ends
+only what runs there, and up to about 30 seconds after the restart begins.
+
+**The same holds when you delete a tenant.** New requests are refused within
+seconds, but requests, open WebSockets and Durable Objects that are still running can
+go on calling out with `fetch()`, to public addresses and, with the grant, to
+private ones. Restart all nodes one after the other if you do not trust the
+tenant.
+
+**And when you attach an outbound Worker.** `fetch()` of what is already running
+goes past it until it ends.
 
 ## Grant access to a dedicated test tenant
 
@@ -327,6 +372,13 @@ use at most one quarter of the node's file descriptor budget and one
 quarter of its memory budget for requests. A node can therefore refuse
 a connection before the tenant reaches 256.
 
+A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP
+together, and all tenants together at most 32. More lookups wait. So a call that
+looks up many new names at once takes longer than in 0.7.3: 178 ms in place of
+91 ms for 64 names in our test, where each lookup took 20 ms. Four tenants with slow names can still take all
+32 places, and other tenants then wait with their new names. Addresses, names
+that the node has looked up shortly before, and the cluster's own names do not wait.
+
 ## Connections from Durable Objects
 
 A Durable Object uses the port lists on the node where it runs. Its tenant
@@ -334,8 +386,9 @@ needs the same private network grant as the Worker in this example. If the
 tenant has an outbound Worker attached, the node refuses raw connections
 from both callers with `EGRESS_DENIED: outbound-worker`.
 
-A Worker's connection ends with the invocation. In a Durable Object, the
-connection belongs to the object. It can stay open after the event that
+A Worker's connection ends with the invocation, also when the client hangs up. In
+a Durable Object, the connection belongs to the object, and a client that hangs
+up does not end it. It can stay open after the event that
 opened it returns or throws. For a connection used by one event, close the
 client in `finally`, as in the PostgreSQL example. Otherwise it can remain
 open until the script closes it, the object ends or the idle timeout expires.
@@ -582,6 +635,7 @@ Keep certificate verification enabled.
 ## Clean up
 
 After testing, remove the example Worker and withdraw the test tenant's grant.
+Recreating the nodes below ends whatever still [keeps the grant](#take-the-grant-back).
 
 ```sh
 cowctl remove --versions --yes

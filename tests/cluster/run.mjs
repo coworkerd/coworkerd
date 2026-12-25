@@ -16,6 +16,7 @@ import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
 import { partitionOptions, runPartition } from './faults/partition.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
+import { configureNodeAddresses, nodeAddresses } from './node-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import {outboundWorkerExample, outboundExampleOptions} from './outbound-worker-example.mjs';
@@ -533,6 +534,8 @@ function defaultSuites() {
       membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 1000 },
       configureNode: configureControlPlaneAddresses,
     } },
+    // Every node listens on two networks and advertises its address on one of them.
+    { selected: [['node-addresses', nodeAddresses]], options: { configureNode: configureNodeAddresses } },
     // The summary test restricts the control plane to trial loads through a proxy.
     { selected: [['node-state-summary', nodeStateSummary]], options: {
       trialOnlyProxy: true,
