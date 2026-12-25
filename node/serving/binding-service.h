@@ -1,7 +1,80 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/websocket-registry.h"
+#include "serving/server-core.h"
+#include "serving/rejection.h"
+#include "serving/websocket-relay.h"
+#include "serving/admission-http.h"
+#include "serving/peer-forwarder.h"
+#include "serving/peer-server.h"
+#include "serving/binding-dispatch.h"
+#include "serving/durable-dispatch.h"
+
+#include "asset-layer.h"
+#include "caller-lease.h"
+#include "catalog/gateway-ingress.h"
+#include "data/active-root.h"
+#include "invocation-contract.h"
+#include "websocket-handoff-progress.h"
+#include "forwarding-loop.h"
+#include "binding-rpc.h"
+#include "binding-upgrade.h"
+#include "rpc-clock.h"
+#include "reasons.h"
+#include "rpc-error.h"
+#include "coworkerd.capnp.h"
+#include "durable-log.h"
+#include "durable-shards.h"
+#include "parked-websocket.h"
+#include "managed-websocket-delivery.h"
+#include "deployment.h"
+#include "process-pool.h"
+#include "peer-execution.h"
+#include "request-lease.h"
+#include "tenancy.h"
+#include "catalog/availability.h"
+#include "execution-http-events.h"
+#include "ingress-execution-control.h"
+#include "managed-websocket-upload.h"
+#include "selected-ingress.h"
+
+#include <capnp/any.h>
+#include <capnp/compat/http-over-capnp.h>
+#include <capnp/compat/json.h>
+#include <capnp/membrane.h>
+#include <capnp/message.h>
+#include <kj/async-io.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/function.h>
+#include <kj/memory.h>
+#include <kj/refcount.h>
+#include <kj/string.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace {
 

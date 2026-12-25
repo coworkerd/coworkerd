@@ -1,7 +1,83 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/websocket-registry.h"
+#include "serving/server-core.h"
+#include "serving/rejection.h"
+#include "serving/websocket-relay.h"
+#include "serving/peer-forwarder.h"
+#include "serving/peer-server.h"
+#include "serving/binding-dispatch.h"
+
+#include "caller-lease.h"
+#include "catalog/gateway-ingress.h"
+#include "data/active-root.h"
+#include "data/restore-point.h"
+#include "data/node-opening.h"
+#include "invocation-contract.h"
+#include "invocation-leases.h"
+#include "coworkerd.capnp.h"
+#include "config.h"
+#include "sql-http-cancellation.h"
+#include "durable-log.h"
+#include "durable-log-port.h"
+#include "alarm-schedule.h"
+#include "durable-shards.h"
+#include "managed-websocket-delivery.h"
+#include "object-response.h"
+#include "platform-definition.h"
+#include "deployment.h"
+#include "object-store.h"
+#include "process-pool.h"
+#include "json.h"
+#include "peer-execution.h"
+#include "request-lease.h"
+#include "tenancy.h"
+#include "catalog/availability.h"
+#include "catalog/live-catalog.h"
+#include "catalog/namespace-owner.h"
+#include "catalog/runtime-consumers.h"
+#include "catalog/tenant-catalog.h"
+#include "catalog/worker-source.h"
+#include "data/keys.h"
+#include "data/restore-source.h"
+#include "invocation-rejection.h"
+#include "managed-websocket-upload.h"
+#include "peer-capabilities.h"
+#include "state/manifest.h"
+
+#include <capnp/compat/http-over-capnp.h>
+#include <capnp/compat/json.h>
+#include <capnp/message.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/function.h>
+#include <kj/memory.h>
+#include <kj/string.h>
+#include <kj/time.h>
+#include <kj/timer.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <variant>
 
 namespace {
 
