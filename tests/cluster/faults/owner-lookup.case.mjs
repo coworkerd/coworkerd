@@ -13,22 +13,26 @@ const reader = 'node-3';
 export function checkOwnerLookup(root, { found, kept, before, after }) {
   const [first, next] = root.order;
   assert.notEqual(first, next);
-  const current = termName(root, 2);
+  const winners = new Set();
   for (const snap of [found, kept, before, after]) {
     assert.equal(snap.traffic.overflow, false);
     const chain = historyOf(readChains(snap.entries), root);
-    assert.equal(chain.length, 2, 'S2: unexpected change of term');
+    assert.ok(chain.length >= 2, 'S2: no successor');
     assert.equal(chain[0].record.nodeId, first, 'S2: wrong first owner');
     assert.equal(chain[0].end?.kind, 'released', 'E1: maintenance must release');
-    assert.equal(chain[1].record.nodeId, next, 'S2: wrong successor');
-    assert.equal(chain[1].end, undefined, 'S3: incumbent must stay current');
+    // The successor can take the original owner back as a partner. That is another term of the same owner.
+    for (const [i, { record, end }] of chain.entries()) if (i > 0) {
+      assert.equal(record.nodeId, next, 'S2: wrong successor');
+      if (end || i + 1 < chain.length) assert.equal(end?.kind, 'continued', 'S3: incumbent must stay current');
+      winners.add(termName(root, i + 1));
+    }
   }
   const events = after.traffic.events.filter(e => e.node === reader);
   for (const event of events) {
     assert.doesNotMatch(event.key, /\/shards\/\d+\/(?:epochs\/|owner$)/, 'legacy epoch lookup');
     assert.ok(['GET', 'LIST', 'HEAD'].includes(event.method), 'non-hosting node wrote ' + event.key);
   }
-  const reads = events.filter(e => e.method === 'GET' && e.key === current && e.status === 200);
+  const reads = events.filter(e => e.method === 'GET' && winners.has(e.key) && e.status === 200);
   assert.ok(!reads.some(e => e.start > found.traffic.seq && e.start <= kept.traffic.seq),
     'non-hosting node looked for an owner that it had found');
   assert.ok(reads.some(e => e.start > before.traffic.seq), 'non-hosting node never read the winning term');
