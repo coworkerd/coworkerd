@@ -1,7 +1,44 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/launch.h"
+#include "serving/start-configuration.h"
+
+#include "forwarding-loop.h"
+#include "config.h"
+#include "object-state.h"
+#include "object-store.h"
+#include "state/keys.h"
+#include "state/node-bucket.h"
+#include "process-pool.h"
+#include "egress.h"
+#include "peer-auth.h"
+#include "tenancy.h"
+#include "tenant-manifest.h"
+#include "root-objects.h"
+#include "state/bucket-marker.h"
+#include "suspects.h"
+
+#include <kj/async-io.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 

@@ -1,7 +1,38 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/websocket-registry.h"
+#include "serving/server-core.h"
+
+#include "membership.h"
+#include "durable-log-port.h"
+#include "alarm-schedule.h"
+#include "durable-shards.h"
+#include "process-pool.h"
+#include "shutdown-signals.h"
+
+#include <kj/async-io.h>
+#include <kj/async-unix.h>
+#include <kj/async.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/memory.h>
+#include <kj/time.h>
+#include <kj/timer.h>
+
+#include <algorithm>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <utility>
 
 namespace {
 

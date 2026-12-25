@@ -1,7 +1,45 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+
+#include "config.h"
+#include "native-resource-plan.h"
+#include "object-store.h"
+#include "process-pool.h"
+#include "memory-watermark.h"
+#include "v8-sandbox.h"
+
+#include <kj/async-io.h>
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <system_error>
+#include <tuple>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace {
 

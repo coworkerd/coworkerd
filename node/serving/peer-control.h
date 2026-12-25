@@ -1,7 +1,59 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/server-core.h"
+#include "serving/rejection.h"
+#include "serving/admission-http.h"
+#include "serving/peer-forwarder.h"
+#include "serving/peer-server.h"
+#include "serving/binding-dispatch.h"
+#include "serving/durable-dispatch.h"
+#include "serving/binding-service.h"
+#include "serving/ingress-policy.h"
+
+#include "caller-lease.h"
+#include "invocation-contract.h"
+#include "forwarding-loop.h"
+#include "rpc-error.h"
+#include "coworkerd.capnp.h"
+#include "native-resource-plan.h"
+#include "durable-log-port.h"
+#include "deployment.h"
+#include "process-pool.h"
+#include "egress.h"
+#include "peer-auth.h"
+#include "peer-execution.h"
+#include "peer-liveness.h"
+#include "peer-purpose-router.h"
+#include "peer-session-budget.h"
+#include "request-lease.h"
+#include "tenancy.h"
+#include "execution-grant-handoff.h"
+#include "ingress-execution-control.h"
+#include "peer-caller-lease.h"
+#include "selected-ingress.h"
+
+#include <capnp/compat/http-over-capnp.h>
+#include <kj/async-io.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/memory.h>
+#include <kj/string.h>
+
+#include <cstdlib>
+#include <fcntl.h>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 
