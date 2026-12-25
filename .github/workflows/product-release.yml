@@ -1,5 +1,7 @@
 name: Prepare Coworkerd release
 
+# Before this workflow is started, start nightly.yml by hand on the same commit; it has to be green. ThreadSanitizer and
+# macOS run only there.
 on:
   workflow_dispatch:
     inputs:
@@ -28,8 +30,8 @@ env:
   COWORKERD_BUILD_CONTAINER: coworkerd-release-toolchain
   COWORKERD_BUILD_JOBS: '4'
   WRANGLER_SEND_METRICS: 'false'
-  # The cluster suite runs in as many groups as the hosted checks (the shards of ci.yml), shared out by
-  # `tests/cluster/run.mjs --shard`. Keep this and the list of groups in the cluster job equal to that number.
+  # The cluster suite runs in eleven groups for each architecture, shared out by `tests/cluster/run.mjs --shard`. Keep
+  # this and the list of groups in the cluster job equal.
   CLUSTER_GROUPS: '11'
 
 jobs:
@@ -190,9 +192,8 @@ jobs:
     needs: package
     name: Cluster suite ${{ matrix.target.kernel-arch }} (group ${{ matrix.group }})
     runs-on: ${{ matrix.target.runner }}
-    # One group of the hosted checks takes 20 to 27 minutes with the same share of the suite. In one job, one case
-    # after another, 230 of the 242 cases took 197 minutes on x86_64 and 220 took 194 on arm64 (2026-12-24), which
-    # is 19 to 20 minutes for each of eleven groups. The limit only stops a group that hangs.
+    # In one job, one case after another, 230 of the 242 cases took 197 minutes on x86_64 and 220 took 194 on arm64
+    # (2026-12-24), which is 19 to 20 minutes for each of eleven groups. The limit only stops a group that hangs.
     timeout-minutes: 50
     strategy:
       fail-fast: false

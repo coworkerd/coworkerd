@@ -69,7 +69,8 @@ alongside them. Use `-DCOWORKERD_TEST_WORKERD="$KERNEL_DIR/workerd"` to test the
 After the release gates are accepted, a maintainer dispatches
 [Prepare Coworkerd release](https://github.com/coworkerd/coworkerd/actions/workflows/product-release.yml)
 from `main` with the version in `cli/package.json`. Before dispatch, confirm the open issues named in
-`docs/releases/<version>.md`.
+`docs/releases/<version>.md`, and start [`Nightly`](#what-runs-at-night) by hand on the same commit: it has to be
+green.
 
 Each Linux runner builds once with `scripts/release.sh` and the dispatched commit's kernel pin. CTest uses
 the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
@@ -96,10 +97,11 @@ release). Publish within the 90 days; after that, the release workflow has to ru
 ## CI and local unit tests
 
 The `CI` workflow runs on pushes to `main` and, for a pull request, when a run is asked for with the `run-ci` label
-([Asking for the hosted run](#asking-for-the-hosted-run)), on GitHub-hosted Ubuntu 24.04 x86_64
-and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
-the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md). The shards start when
-a build job of their own has uploaded the daemons; they do not wait for the unit tests.
+([Asking for the hosted run](#asking-for-the-hosted-run)), on GitHub-hosted Ubuntu 24.04 x86_64 runners. The required
+**`Build and unit tests (linux-x86_64)`** check waits for the Linux build, both parts of the unit and component tests
+and every [cluster integration shard](tests/cluster/README.md). The shards start when a build job of their own has
+uploaded the daemons; they do not wait for the unit tests. What takes too long for a pull request runs
+[every night](#what-runs-at-night).
 A pull request that changes only documents (`docs/` and `*.md`, except for `docs/guide/compat.md`,
 `docs/bucket-format.md`, `docs/cluster-state.md` and `docs/durable-data-format.md`, which the cluster checks) runs a document check instead of the builds and the cluster, and the
 required check passes on that.
@@ -110,13 +112,39 @@ directories it wires in.
 A pull request whose base is not `main` is a part of a larger one: it runs the Linux build and the unit tests only
 (the document check, when it changes only documents) and reports them as
 **`Build and unit tests of a part (linux-x86_64)`**. That name does not satisfy the required check: when the base of
-such a pull request is changed to `main`, ask for a new run. The cluster and the macOS build run for the pull request
-of the base branch before it reaches `main`; a base branch with no pull request of its own gets neither.
-**`Build and unit tests (macos-arm64)`** reports the macOS job independently.
-Both runners build the daemons with `scripts/build.sh` and run the `check` target. The Ubuntu runner also builds the
-Linux launcher. Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
-from public GitHub and CLI dependencies from the public npm registry (`cli/package-lock.json`). CTest fails on an
-empty suite or any failed test. CI verifies that the JUnit report contains executed tests with no failures or skips.
+such a pull request is changed to `main`, ask for a new run. The cluster runs for the pull request
+of the base branch before it reaches `main`; a base branch with no pull request of its own does not get it.
+Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
+from public GitHub and CLI dependencies from the public npm registry (`cli/package-lock.json`).
+
+Two scripts divide the tests by measured time, so a new test needs no entry anywhere: `scripts/unit-tests.py` gives
+each part of the unit tests whole test programs, and `tests/cluster/run.mjs --shard` gives each shard whole Compose
+projects. The last job compares what ran with the full lists of CTest and of the cluster runner
+(`scripts/check-parts.py`). It fails when a case ran in no part or in two, failed or was skipped.
+`scripts/measure-parts.py` renews the measured times from the logs of green runs; do that when one part has become
+much longer than the others.
+
+The Linux jobs compile through [ccache](https://ccache.dev). Only the job `Compiler cache of main` saves the cache, on
+each push to `main`, and pull requests only read it. The name of the cache contains the compiler, the compile flags and
+the kernel pin, and ccache compares the compiler, the command and the content of every file for each object. A run
+without a cache does the same, only slower.
+
+A push to `main` does not repeat a run: when a green run of a pull request of this repository has tested exactly the
+same tree in full, the run on `main` ends green and links to it (`scripts/find-tested-run.py`). It runs everything
+when there is no such run, for example when `main` moved between the run and the merge, or after a pull request that
+changes only documents.
+
+### What runs at night
+
+The [`Nightly`](.github/workflows/nightly.yml) workflow runs on `main` every night. **A red night is the first work of
+the next day.** Before a release it is started by hand (`gh workflow run nightly.yml`). These checks run there and not on a
+pull request:
+
+- `Ingress routing with ThreadSanitizer (linux-x86_64)`: `scripts/check-routing-tsan.sh`, all of it, with its controls
+  and repetitions.
+- `Build and unit tests (macos-arm64)`: the build with `scripts/build.sh` and the `check` target on macOS 26 arm64.
+
+### Running the checks locally
 
 To run the same checks locally on Ubuntu 24.04 x86-64 or arm64, install a current Node.js 22 release and run the
 commands below from the repository root. Clang 19 uses the GCC 14 standard library headers for C++23 `<print>`
@@ -133,7 +161,7 @@ bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="$kernel/workerd" -DCOWORKERD_TES
 cmake --build build --target check
 ```
 
-The Linux CI job also runs ingress routing, forwarding-loop, peer journal, and durable log thread CTests under Clang 19
+The nightly workflow runs ingress routing, forwarding-loop, peer journal, and durable log thread CTests under Clang 19
 ThreadSanitizer. To run this focused check on Ubuntu 24.04, install `llvm-19` and `libclang-rt-19-dev`
 in addition to the build dependencies above and run `CXX=clang++-19 bash scripts/check-routing-tsan.sh`.
 The script checks the sanitizer runtime, builds the node contract, forwarding-loop, and durability
@@ -246,7 +274,7 @@ Asked for:
   (`node tests/cluster/run.mjs "$kernel" <case>`; the runner gives each node its two-CPU quota). A case that reads
   logs or depends on timing is run three times.
 - **New state that more than one thread reads or writes**: its tests join the ThreadSanitizer set
-  (`scripts/check-routing-tsan.sh`).
+  (`scripts/check-routing-tsan.sh`). Run it before the review: the hosted run does that only at night.
 - **A test of bytes that are stored in the bucket** has one mutation check: break the line the test is there for,
   see the test fail, restore the line. A stored format cannot be corrected after a release; everything else can.
 - **A test that failed once and passed on a repeat** is named in the pull request. The review says whether it is
@@ -280,7 +308,7 @@ gh pr edit <number> --add-label run-ci
   after that needs a new run.
 - An author adds it when the work cannot go on without the Linux or cluster result, for example when a unit of a long
   draft is settled. Say in the pull request what the run is for. Do not ask for one after each push: all pull requests
-  share the hosted machines, and a full run takes about three hours of them.
+  share the hosted machines, and a full run takes 19 of the 20 for about a quarter of an hour.
 - For a pull request from a fork a maintainer adds the label. The run cannot take it off there, so the maintainer
   removes it before asking again.
 
