@@ -126,7 +126,7 @@ Before dispatch, the node selects a route and verifies any required outbound pol
 | 503 | `CACHE_FULL` | true | The node cannot admit another tenant or hostname lookup. Try another node or wait for a slot to become available. |
 | 503 | `WORKER_INVALID` | false | The Worker, a binding or its required outbound policy is unavailable or invalid. Check the entry named in `reason`. |
 
-By default one node admits 256 cold lookups per one-second window. After a restart, traffic for 256 distinct tenants can spend the allowance. A cache hit or a caller joining a load spends none. The 256 tenant slots include the system tenant. A node holding shards for 255 other tenants can have every slot pinned. The node also bounds pending hostname decisions at 256 and caches up to 512 misses for one second. `Retry-After` uses the remaining window at reply time, rounded up to at least one second. It reserves no capacity.
+By default one node admits 256 cold lookups per one-second window. After a restart, traffic for 256 distinct tenants can spend the allowance. A cache hit or a caller joining a load spends none. The 256 tenant slots include the system tenant. A node holding shards for 255 other tenants can have every slot pinned. The node also bounds pending hostname decisions at 256 and keeps up to 512 answers that nobody owns a hostname or a tenant id. Such an answer ends with the change that names it. When one older than a second is used, the node looks again beside the request. `Retry-After` uses the remaining window at reply time, rounded up to at least one second. It reserves no capacity.
 
 ## 2. The control plane (`/v1` and `cowctl`)
 
