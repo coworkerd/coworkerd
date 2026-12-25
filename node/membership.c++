@@ -392,7 +392,6 @@ private:
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
   std::shared_ptr<NodeLease> nodeLease;
   std::shared_ptr<ControlRounds> rounds;
-  bool retirementsUnlisted = false;
   std::function<void(uint64_t epoch, bool lost)> leaseCallback;
   struct NeededLoop {
     std::string name;
@@ -1133,33 +1132,26 @@ private:
     }
   }
 
-  // One request in each background round, whatever the node holds: a page more only when more ids are retired than one
-  // page names. Only the partner grants of the data plane read it (control-rounds.h). They stay unused without it, so
-  // a store that refuses the listing costs speed and nothing else. It is said once, and again after it had worked.
-  kj::Promise<void> listRetirements() {
-    if (!rounds) co_return;
-    const auto round = rounds->begin(ControlRounds::RETIREMENTS);
+  // One key in each background round, whatever the node holds. It runs beside the listing. One that takes longer than a
+  // round is the only one until it ends. Nothing else of the membership depends on the answer.
+  kj::Promise<void> readOwnRetirement(bool& reading) {
+    if (reading || !rounds || !rounds->readOwnRetirement) co_return;
+    reading = true;
+    KJ_DEFER(reading = false);
+    const auto round = rounds->begin(ControlRounds::RETIREMENT);
     try {
-      const auto prefix = state::retiredNodesPrefix();
-      auto listing = co_await bounded(store.list(prefix));
-      for (const auto& object : listing.objects) {
-        KJ_REQUIRE(object.key.starts_with(prefix), "retirement listing returned another key");
-        rounds->retired(object.key.substr(prefix.size()));
-      }
+      co_await bounded(rounds->readOwnRetirement());
       rounds->applied(round);
-      retirementsUnlisted = false;
     } catch (const kj::Exception& error) {
-      if (std::exchange(retirementsUnlisted, true)) co_return;
-      std::cout << "[membership] {\"event\":\"warning\",\"subject\":\"retired-nodes\",\"nodeId\":" << quote(serverId)
-                << ",\"reason\":\"This node cannot list cluster/retired-nodes/. Until it can, it checks every write that "
-                   "it takes as a partner against the store in full. Its storage policy needs List on that prefix.\",\"error\":"
-                << quote(error.getDescription().cStr()) << "}" << std::endl;
+      failed("read of the own retirement", error);
     }
   }
 
   kj::Promise<void> listings() {
+    bool reading = false;
+    kj::TaskSet reads(*this);  // ends with this loop, before what the read asks
     while (true) {
-      co_await listRetirements();
+      reads.add(readOwnRetirement(reading));
       if (!requested) {
         auto wake = kj::newPromiseAndFulfiller<void>();
         wakeListing = kj::mv(wake.fulfiller);

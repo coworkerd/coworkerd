@@ -1,20 +1,19 @@
 #pragma once
 
+#include <kj/async.h>
+
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
-#include <set>
-#include <string>
-#include <utility>
 
 namespace coworkerd {
 
 // How old the control information of this node is (docs/durable-data-format.md
 // §6.3, the grants of a partner). One per node, on CONTROL only.
 //
-// Four rounds bring it to the node: the listing of the members, the listing of
-// the retired node ids, the check of the bucket marker and the poll of the
+// Four rounds bring it to the node: the listing of the members, the read of its
+// own retirement record, the check of the bucket marker and the poll of the
 // change notices. Each kind keeps the START of its newest round that completed
 // and was applied. The answer of a round shows the bucket as of any moment
 // since its start, so nothing younger than the start can be claimed, however
@@ -26,8 +25,8 @@ namespace coworkerd {
 // shown yet is not visible here either.
 class ControlRounds {
 public:
-  enum Kind { MEMBERS, RETIREMENTS, MARKER, CHANGES };
-  static constexpr std::array<Kind, 4> KINDS{MEMBERS, RETIREMENTS, MARKER, CHANGES};
+  enum Kind { MEMBERS, RETIREMENT, MARKER, CHANGES };
+  static constexpr std::array<Kind, 4> KINDS{MEMBERS, RETIREMENT, MARKER, CHANGES};
   // Negative: the clock could not be read. Then nothing is fresh.
   using Clock = std::function<double()>;
 
@@ -65,11 +64,10 @@ public:
   uint64_t changesMissed() const { return misses; }
   bool missing() const { return missed; }
 
-  // Every id that a listing of cluster/retired-nodes/ ever named. Retirement
-  // is for good. Only the presence of the name counts here. Whoever acts on
-  // a retirement still reads and checks the record.
-  void retired(std::string id) { ids.insert(std::move(id)); }
-  bool isRetired(const std::string& id) const { return ids.contains(id); }
+  // Reads this node's own retirement record and takes a verified answer into
+  // the data plane's view, which sets it. The membership runs it once in each
+  // of its background rounds. Empty: nobody needs it, and nothing is read.
+  std::function<kj::Promise<void>()> readOwnRetirement;
 
   double nowMs() const { return clock(); }
 
@@ -94,7 +92,6 @@ private:
   uint64_t generation = 0, misses = 0;
   bool missed = false;
   std::array<double, KINDS.size()> newest{-1, -1, -1, -1};
-  std::set<std::string> ids;
 };
 
 }  // namespace coworkerd

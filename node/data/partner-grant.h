@@ -7,6 +7,7 @@
 #include "terms.h"
 #include "../catalog/tenant-catalog.h"
 #include "../control-rounds.h"
+#include "object-store.h"
 #include "state/namespaces.h"
 
 #include <kj/async.h>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 
 namespace coworkerd::data {
 
@@ -38,8 +40,14 @@ public:
   // A tenant for which this node only keeps copies need not be loaded, and a
   // grant takes no place for it in the catalog. Then nothing but a change
   // notice tells of a change, and a notice can be lost. Such a grant serves
-  // as long as a loaded tenant goes between two checks of its manifest.
+  // as long as a loaded tenant goes between two checks of its manifest,
+  // counted from the last time that its tenant was verified or seen loaded.
   static constexpr double UNLOADED_MS = 60000;
+  // The first append after this time goes on under the grant and starts one
+  // verification beside it. The partners of a term make their grants at the
+  // same write. Without this they would all end at the same write too, and
+  // the client would wait. Nothing happens without an append.
+  static constexpr double RENEW_MS = 45000;
 
   struct Environment {
     std::shared_ptr<NamespaceRevocations> revocations;
@@ -51,6 +59,8 @@ public:
     std::function<bool()> catalogRunning;
     // The node leaves. Its polls stop while it still takes appends.
     std::function<bool()> draining;
+    // Runs a renewal. The tasks end before this table does.
+    std::function<void(kj::Promise<void>)> background;
   };
 
   // Everything of the request that a later append must repeat exactly.
@@ -86,6 +96,7 @@ public:
     state::NamespaceRegistration registration;
     TermRecord term;
     std::optional<catalog::TenantAccess::Identity> tenant;
+    bool operator==(const Proof&) const = default;
   };
 
   // Why an append took the full verification.
@@ -94,20 +105,21 @@ public:
     TERM_ENDED,          // this node knows that the term is over or the namespace deleted
     DRAINING,
     MEMBERS_TOO_OLD,
-    RETIREMENTS_TOO_OLD,
+    RETIREMENT_TOO_OLD,  // the read of this node's own retirement record
     CATALOG_TOO_OLD,     // the marker check or the change poll
     UNKNOWN_CHANGE,      // a change notice was lost, unreadable or of an unknown kind
-    NODE_RETIRED,        // this node, the owner or a partner of the term
-    TENANT_NOT_LOADED,   // its grant served for UNLOADED_MS
+    OWNER_RETIRED,
+    TENANT_NOT_LOADED,   // its grant was not renewed within UNLOADED_MS
     TENANT_CHANGED,      // or was not at one revision throughout the verification
   };
   static constexpr std::array<const char*, 10> REASONS{"noGrant", "termEnded", "draining", "membersTooOld",
-      "retirementsTooOld", "catalogTooOld", "unknownChange", "nodeRetired", "tenantNotLoaded", "tenantChanged"};
+      "retirementTooOld", "catalogTooOld", "unknownChange", "ownerRetired", "tenantNotLoaded", "tenantChanged"};
 
   struct Counters {
     uint64_t hits = 0;      // appends admitted under a grant, no store request
     uint64_t granted = 0, ended = 0;
     uint64_t refused = 0;   // full verifications that refused the append
+    uint64_t renewals = 0, renewalsFailed = 0;  // beside an append, which did not wait
     std::array<uint64_t, REASONS.size()> full{};
     uint64_t verifications() const {
       uint64_t sum = 0;
@@ -117,7 +129,8 @@ public:
   };
 
   explicit PartnerGrants(Environment env): env(std::move(env)) {
-    KJ_REQUIRE(bool(this->env.revocations) && this->env.rounds && this->env.catalogRunning && this->env.draining,
+    KJ_REQUIRE(bool(this->env.revocations) && this->env.rounds && this->env.catalogRunning && this->env.draining &&
+        this->env.background,
         "incomplete partner grants");
   }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerGrants);
@@ -156,7 +169,8 @@ public:
 
   // The one entry for an append. `local` is the caller's own synchronous
   // admission check, which has just passed. `verify` is the complete
-  // verification. It returns what it read and throws to refuse.
+  // verification. It returns what it read and throws to refuse. Both own
+  // what they use, for a renewal goes on when the append is answered.
   template <class Verify>
   kj::Promise<state::NamespaceRegistration> admit(Subject subject, std::string objectId,
       std::function<bool()> local, Verify verify) {
@@ -165,8 +179,11 @@ public:
     Reason why = NO_GRANT;
     if (auto* grant = usable(subject, objectId, why)) {
       ++count.hits;
-      grant->usedMs = env.rounds->nowMs();
-      co_return grant->proof.registration;
+      auto registration = grant->proof.registration;
+      const auto now = grant->usedMs = env.rounds->nowMs();
+      if (now - grant->checkedMs > RENEW_MS && !std::exchange(grant->renewing, true))
+        env.background(renew(grant->serial, std::move(subject), std::move(local), std::move(verify)));
+      co_return registration;
     }
     Attempt attempt(*this, subject, why);
     try {
@@ -192,11 +209,12 @@ public:
     std::string reasons, ages;
     for (size_t i = 0; i < REASONS.size(); ++i) reasons += (i ? "," : "") + field(REASONS[i], count.full[i]);
     // Since the start of the newest applied round. -1: none.
-    constexpr std::array<const char*, ControlRounds::KINDS.size()> names{"members", "retirements", "marker", "changes"};
+    constexpr std::array<const char*, ControlRounds::KINDS.size()> names{"members", "retirement", "marker", "changes"};
     for (auto kind: ControlRounds::KINDS)
       ages += (ages.empty() ? "" : ",") + field(names[kind], int64_t(env.rounds->ageMs(kind)));
     return "{\"enabled\":true," + field("held", held()) + "," + field("hits", count.hits) + "," +
         field("granted", count.granted) + "," + field("ended", count.ended) +
+        "," + field("renewals", count.renewals) + "," + field("renewalsFailed", count.renewalsFailed) +
         ",\"fullVerifications\":{" + field("total", count.verifications()) + "," + field("refused", count.refused) +
         ",\"reasons\":{" + reasons + "}},\"ageMs\":{" + ages + "}}";
   }
@@ -208,12 +226,15 @@ private:
   struct Grant {
     Subject subject;
     Proof proof;
+    uint64_t serial;
     double sinceMs;         // the start of its verification
-    uint64_t misses;        // of change notices, when it started
+    double checkedMs;       // the same, or when its tenant was last seen loaded
     double usedMs;
+    uint64_t misses;        // of change notices, when the verification started
     // Keeps the registry's entries for the namespace and this exact term,
     // so a revocation recorded at any time stays visible to isRevoked().
     NamespaceRevocations::Proof hold;
+    bool renewing = false;
   };
   // One per shard with a grant or a verification in flight.
   struct Slot {
@@ -223,7 +244,7 @@ private:
   };
 
   Environment env;
-  uint64_t node = 0;
+  uint64_t node = 0, serials = 0;
   std::map<Key, Slot> slots;
   Counters count;
   static constexpr size_t SWEEP_MIN = 1024;
@@ -250,23 +271,23 @@ private:
   }
 
   // The one list of what forbids a grant, for its use and for its making.
-  std::optional<Reason> obstacle(const Subject& subject, const Proof& proof, double sinceMs, uint64_t misses) const {
+  std::optional<Reason> obstacle(const Subject& subject, const Proof& proof, double checkedMs, uint64_t misses) const {
     if (env.draining()) return DRAINING;
     if (env.revocations->isRevoked(subject.shard, subject.term)) return TERM_ENDED;
     if (env.rounds->changesMissed() != misses || env.rounds->missing()) return UNKNOWN_CHANGE;
     if (!env.catalogRunning()) return CATALOG_TOO_OLD;
     if (auto kind = env.rounds->stale(FRESH_MS)) {
       return *kind == ControlRounds::MEMBERS ? MEMBERS_TOO_OLD :
-          *kind == ControlRounds::RETIREMENTS ? RETIREMENTS_TOO_OLD : CATALOG_TOO_OLD;
+          *kind == ControlRounds::RETIREMENT ? RETIREMENT_TOO_OLD : CATALOG_TOO_OLD;
     }
-    auto retired = [&](const std::string& id) { return env.retirements.seen(id) || env.rounds->isRetired(id); };
-    // This node is one of the partners.
-    if (retired(subject.sender.registration.memberId) || std::ranges::any_of(proof.term.partners, retired))
-      return NODE_RETIRED;
+    // The caller refuses every append once this node has read its own
+    // retirement. That of another partner needs no answer here: whoever
+    // takes over has the refusals of enough of the others (§6.3, step 4).
+    if (env.retirements.seen(subject.sender.registration.memberId)) return OWNER_RETIRED;
     if (!proof.tenant) return TENANT_CHANGED;
     if (auto loaded = env.tenants.identity(proof.registration.tenantId)) {
       if (loaded != proof.tenant) return TENANT_CHANGED;
-    } else if (!(env.rounds->nowMs() - sinceMs <= UNLOADED_MS)) {
+    } else if (!(env.rounds->nowMs() - checkedMs <= UNLOADED_MS)) {
       return TENANT_NOT_LOADED;
     }
     return std::nullopt;
@@ -290,20 +311,50 @@ private:
     // full verification decides for that request.
     if (!grant.subject.same(subject) || shardOf(objectId, grant.proof.registration.shards) != subject.shard.number)
       return nullptr;
-    if (auto found = obstacle(subject, grant.proof, grant.sinceMs, grant.misses)) {
+    if (auto found = obstacle(subject, grant.proof, grant.checkedMs, grant.misses)) {
       why = *found;
       clear(it);
       return nullptr;
     }
+    if (env.tenants.identity(grant.proof.registration.tenantId)) grant.checkedMs = env.rounds->nowMs();
     return &grant;
   }
 
-  // One full verification. The generations and the registry hold are
-  // taken before its first store request.
+  // Under the rules of a first verification. It extends the grant that
+  // started it, if that is still held and everything read is the same.
+  // Otherwise that grant ends, and the next append is verified in full.
+  // Only where the store gave no answer does the grant serve out its time.
+  template <class Verify>
+  kj::Promise<void> renew(uint64_t serial, Subject subject, std::function<bool()> local, Verify verify) {
+    Attempt attempt(*this, subject);
+    std::optional<Proof> proof;
+    bool answered = true;
+    try {
+      proof = co_await verify();
+    } catch (const kj::Exception& error) {
+      answered = !isStorageFailure(error);
+    } catch (...) {}
+    bool allowed = proof && attempt.allowed(subject, *proof, local);
+    auto it = slots.find(key(subject.shard));
+    if (it != slots.end() && it->second.grant && it->second.grant->serial == serial) {
+      auto& grant = *it->second.grant;
+      if (allowed && grant.proof == *proof) {
+        grant.sinceMs = grant.checkedMs = attempt.sinceMs;
+        grant.renewing = false;
+        co_return;
+      }
+      if (answered) clear(it);
+      else grant.renewing = false;
+    }
+    ++count.renewalsFailed;
+  }
+
+  // One full verification, for an append or to renew. The generations and
+  // the registry hold are taken before its first store request.
   class Attempt {
   public:
-    Attempt(PartnerGrants& table, const Subject& subject, Reason why)
-        : table(table), slot(key(subject.shard)), sinceMs(table.env.rounds->nowMs()), node(table.node),
+    Attempt(PartnerGrants& table, const Subject& subject, std::optional<Reason> why = {})
+        : sinceMs(table.env.rounds->nowMs()), table(table), slot(key(subject.shard)), node(table.node),
           misses(table.env.rounds->changesMissed()),
           hold(table.env.revocations->hold(subject.shard, subject.term)), why(why) {
       ++table.slots[slot].pending;
@@ -311,38 +362,44 @@ private:
     }
     ~Attempt() {
       table.attempts.erase(this);
-      ++table.count.full[why];
+      ++(why ? table.count.full[*why] : table.count.renewals);
       auto it = table.slots.find(slot);
       if (it != table.slots.end() && !--it->second.pending && !it->second.grant) table.slots.erase(it);
     }
     KJ_DISALLOW_COPY_AND_MOVE(Attempt);
 
     // In the turn in which the verification returned.
-    void install(const Subject& subject, const Proof& proof, const std::function<bool()>& local) {
-      auto& entry = table.slots.at(slot);
-      if (node != table.node || entry.over >= subject.term || !local() || !names(proof, subject)) return;
+    bool allowed(const Subject& subject, const Proof& proof, const std::function<bool()>& local) {
+      if (node != table.node || table.slots.at(slot).over >= subject.term || !local() || !names(proof, subject))
+        return false;
       auto found = changed.contains(proof.registration.tenantId) ? std::optional(TENANT_CHANGED) :
           table.obstacle(subject, proof, sinceMs, misses);
-      if (found) {
-        // Without a grant before it, this is why there is still none.
-        if (why == NO_GRANT) why = *found;
-        return;
-      }
+      // Without a grant before it, this is why there is still none.
+      if (found && why == NO_GRANT) why = *found;
+      return !found;
+    }
+
+    void install(const Subject& subject, const Proof& proof, const std::function<bool()>& local) {
+      if (!allowed(subject, proof, local)) return;
+      auto& entry = table.slots.at(slot);
+      // A verification that started later has been here already.
+      if (entry.grant && entry.grant->sinceMs > sinceMs) return;
       if (entry.grant) ++table.count.ended;
-      entry.grant.emplace(Grant{subject, proof, sinceMs, misses, table.env.rounds->nowMs(), std::move(hold)});
+      entry.grant.emplace(Grant{subject, proof, ++table.serials, sinceMs, sinceMs, table.env.rounds->nowMs(), misses,
+          std::move(hold)});
       ++table.count.granted;
       table.sweep();
     }
 
     std::set<std::string> changed;  // tenants that a notice named meanwhile
+    const double sinceMs;
 
   private:
     PartnerGrants& table;
     Key slot;
-    double sinceMs;
     uint64_t node, misses;
     NamespaceRevocations::Proof hold;
-    Reason why;
+    std::optional<Reason> why;  // nothing for a renewal
   };
 };
 

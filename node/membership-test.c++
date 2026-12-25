@@ -130,7 +130,6 @@ public:
   std::map<std::string, unsigned> puts;
   std::function<void(const std::string&, const std::string&)> onCreate;
   std::function<std::string(const std::string& prefix)> onList;
-  std::function<kj::Promise<void>(const std::string& prefix)> beforeList;
   // Optional hook invoked on GET for a specific key; returning non-zero overrides the HTTP status, or hold() blocks.
   std::function<kj::Promise<std::optional<uint>>(const std::string& key)> onGet;
   std::function<void(const std::string& key)> onPut;
@@ -171,7 +170,6 @@ public:
       for (std::string item; std::getline(params, item, '&');) {
         if (item.starts_with("prefix=")) prefix = urlDecode(item.substr(7));
       }
-      if (beforeList) co_await beforeList(prefix);
       if (failListing) co_return co_await send(503, "Unavailable", "");
       if (onList) {
         auto next = onList(prefix);
@@ -1441,45 +1439,47 @@ void testControlRounds() {
   membership->refreshMembers().wait(io.waitScope);
   KJ_REQUIRE(age() < 250, "listings stopped counting", age());
 
-  // Each background round lists the retired ids too, with one request. Nothing else of the membership depends on it.
-  const auto prefix = state::retiredNodesPrefix();
-  unsigned members = 0, asked = 0, pages = 0;
+  // Each background round reads this node's own retirement once, however the listing ends. Without anybody who needs
+  // it nothing is read.
+  unsigned reads = 0;
   bool refuse = false;
   pause();
-  store.onList = [&](const std::string& listed) -> std::string {
-    if (listed == MEMBERS_PREFIX) ++members;
-    if (listed != prefix) return {};
-    ++asked;
-    if (refuse) return "again";  // the same position twice ends a listing with an error
-    return pages ? "page-" + std::to_string(pages--) : std::string();
+  auto retirement = [&] { return rounds->ageMs(ControlRounds::RETIREMENT); };
+  KJ_REQUIRE(retirement() < 0);
+  rounds->readOwnRetirement = [&]() -> kj::Promise<void> {
+    ++reads;
+    co_await timer.afterDelay(200 * kj::MILLISECONDS);
+    KJ_REQUIRE(!refuse, "no answer");
   };
   auto round = [&] {
-    const auto before = asked;
+    const auto before = reads;
     membership->refreshMembers().wait(io.waitScope);
     pause();
-    return asked - before;
+    return reads - before;
   };
-  auto retired = [&] { return rounds->ageMs(ControlRounds::RETIREMENTS); };
-  KJ_REQUIRE(round() == 1 && round() == 1 && members == 2 && retired() >= 0 && retired() < 5000 &&
-      !rounds->isRetired("gone"), "wrong cost of a round", asked, members);
-  store.put(prefix + "gone", "whatever it holds");
-  KJ_REQUIRE(round() == 1 && rounds->isRetired("gone") && !rounds->isRetired("node-1"));
-  store.beforeList = [&](const std::string& listed) -> kj::Promise<void> {
-    if (listed == prefix) co_await timer.afterDelay(200 * kj::MILLISECONDS);
-  };
-  KJ_REQUIRE(round() == 1 && retired() >= 299, "aged from the answer", retired());
-  store.beforeList = {};
-  pages = 2;
-  KJ_REQUIRE(round() == 3 && retired() < 5000, "a listing of several pages did not count");
-  store.objects.erase(prefix + "gone");
-  const auto last = retired();
+  KJ_REQUIRE(round() == 1 && round() == 1 && retirement() >= 299 && retirement() < 5000, "aged from the answer", retirement());
+  const auto last = retirement();
   refuse = true;
-  for (int i = 0; i < 3; ++i) round();
-  KJ_REQUIRE(retired() >= last + 899 && age() < 5000 && !membership->view().selfExpired && members == 8,
-      "a listing of the retired ids that failed counted, or it held up the members", retired(), last, members);
+  for (int i = 0; i < 3; ++i) KJ_REQUIRE(round() == 1);
+  KJ_REQUIRE(retirement() >= last + 899 && age() < 5000 && !membership->view().selfExpired,
+      "a read of the retirement that failed counted, or it held up the members", retirement(), last);
   refuse = false;
-  round();
-  KJ_REQUIRE(retired() < 899 && rounds->isRetired("gone"), "a retirement was forgotten");
+  KJ_REQUIRE(round() == 1 && retirement() < 899, "the reads stopped counting");
+  // One that gets no answer holds up no listing, and there is never a second one beside it.
+  unsigned active = 0, most = 0;
+  rounds->readOwnRetirement = [&]() -> kj::Promise<void> {
+    most = std::max(most, ++active);
+    KJ_DEFER(--active);
+    co_await kj::Promise<void>(kj::NEVER_DONE);
+  };
+  membership->refreshMembers().wait(io.waitScope);  // the read begins with the round after this one
+  for (int i = 0; i < 4; ++i) {
+    const auto from = monotonicTimeMs();
+    membership->refreshMembers().wait(io.waitScope);
+    KJ_REQUIRE(monotonicTimeMs() - from < 250, "a slow read of the retirement held up the listing");
+    timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
+  }
+  KJ_REQUIRE(most == 1, most);
   membership->stop().wait(io.waitScope);
 
   // The lease clock goes forward by a pause as soon as one answer of the store shows it. What was fresh before the

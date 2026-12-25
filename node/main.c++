@@ -290,13 +290,11 @@ int run(Launch launch) {
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
       io.provider->getNetwork(), timer, *headerTable, serverConfig.desiredState.objectStore);
-  // How old this node's control information is, for the grants of a partner (node/data/partner-grant.h). Switched off,
-  // or on a node that takes no durable records, the membership does not list the retired ids either.
+  // How old this node's control information is, for the grants of a partner (node/data/partner-grant.h).
   std::shared_ptr<coworkerd::ControlRounds> controlRounds;
   if (auto lease = membership->lease()) {
     controlRounds = std::make_shared<coworkerd::ControlRounds>([lease]() { return lease->nowMs(); });
-    if (serverConfig.durableLog.partnerGrants && serverConfig.processPool.durableProcesses > 0)
-      membership->noteRounds(controlRounds);
+    membership->noteRounds(controlRounds);
   }
   const auto stackDirectory = launch.stackDirectory;
   coworkerd::checkRootStorageFormat(stackDirectory, true);

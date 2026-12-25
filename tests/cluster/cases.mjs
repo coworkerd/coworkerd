@@ -4173,6 +4173,17 @@ async function durablePeerAck(cluster) {
   const warm = await workerCall(cluster, ingress, tenant, worker, { method: 'POST', body: 'warm' });
   assert.equal(json(warm, 200, 'warm write'), 'warm');
   const peers = await waitForWalPeers(cluster, owner);
+  // A few writes in a row. Each partner checks one of them in full and takes the next ones under that check. Without
+  // this a grant that never holds would only make every write slow.
+  const hits = async () => Promise.all(peers.map(async peer => (await cluster.state(peer)).durableLog.partnerGrants.hits));
+  const unasked = await hits();
+  let row = 0;
+  await eventually('both partners take writes without asking the store', async () => {
+    const value = `row-${++row}`;
+    assert.equal(json(await workerCall(cluster, ingress, tenant, worker, { method: 'POST', body: value }), 200, value), value);
+    for (const [i, count] of (await hits()).entries())
+      assert.ok(count > unasked[i], `${peers[i]} took no write under a grant`);
+  });
   const earlyResponses = [];
   for (const [suffix, value] of [['', 'http'], ['/rpc', 'rpc']]) {
     const early = await heldPeerWrite(cluster, peers, cluster.urls[ingress] + path + suffix, value, async () => {

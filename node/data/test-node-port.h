@@ -20,10 +20,18 @@ inline thread_local std::function<void(const Database&)> beforeFacetDrain;
 struct ListenerControls {
   std::set<std::string> peers;
   bool draining = false, catalogRunning = true;
+  double clock = 0;
   std::shared_ptr<ControlRounds> rounds = {};
+  void at(double ms) {
+    clock = ms;
+    for (auto kind: ControlRounds::KINDS) rounds->applied(rounds->begin(kind));
+  }
   std::function<void()> deleteNamespace = {}, noticeTenant = {}, editTenant = {}, unloadTenant = {};
-  // Whether a takeover of this node would count the node as retired.
-  std::function<kj::Promise<bool>(std::shared_ptr<NodeControl>, std::string)> retirementCounts = {};
+  // A read of the shard's terms by this node, as for a takeover.
+  std::function<kj::Promise<void>(std::shared_ptr<NodeControl>)> readTerms = {};
+  // Closes the node's admission of appends for good. Needs `identity`.
+  std::function<kj::Promise<void>()> leave = {};
+  std::string identity = {};  // a directory for the departure's own state
 };
 
 // Installed on the port's own LOG thread before startup.

@@ -304,7 +304,7 @@ secrets() {
     for prefix in cluster/features cluster/changes cluster/retired-nodes tenant-ids namespaces hostnames tenants members do nodes; do
       out+="\"Read:$b/$prefix/*\","
     done
-    for prefix in members cluster/features cluster/changes cluster/retired-nodes hostnames tenants do nodes; do out+="\"List:$b/$prefix/*\","; done
+    for prefix in members cluster/features cluster/changes hostnames tenants do nodes; do out+="\"List:$b/$prefix/*\","; done
     for prefix in "members/$id" "nodes/$id"; do
       for action in Read Write List; do out+="\"$action:$b/$prefix/*\","; done
     done
