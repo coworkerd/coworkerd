@@ -261,6 +261,7 @@ void NamespaceDispatch::settle(const std::string& id, Entry& entry) {
 }
 
 void NamespaceDispatch::forgetKept() {
+  ++gaps;
   for (auto it = entries.begin(); it != entries.end();) {
     auto next = std::next(it);
     forget(it->second);
@@ -276,6 +277,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::resolve(std::string id) {
 kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRegistration) {
   auto watch = revocations.watch(id);
   auto request = ++issued;
+  const auto before = gaps;
   auto& entry = entries[id];
   ++entry.pending;
   KJ_DEFER(--entry.pending; settle(id, entry));
@@ -316,7 +318,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
     entry.revision = m.revision;
     entry.computation = m.computation;
     entry.available = true;
-    keep(id, entry);
+    if (before == gaps) keep(id, entry);
   } else if (std::get<LookupError>(result) == LookupError::NOT_FOUND) {
     // A deleting revision or confirmed miss has no owner to compare.
     // Inconclusive reads deny only the current request (§§5, 7.2).

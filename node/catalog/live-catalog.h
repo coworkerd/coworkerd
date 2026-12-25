@@ -644,7 +644,8 @@ private:
     KJ_REQUIRE(running(), "catalog stopped during poll");
     // Everything below up to the first wait runs in this turn, before the
     // node can report these changes as applied.
-    if (part.recheckLoaded) binding.dispatch.forgetKept();
+    part.routine = part.recheckLoaded && !reader.reach().missed;
+    if (part.recheckLoaded && !part.routine) binding.dispatch.forgetKept();
     if (binding.dispatch.onTenantChange) {
       for (const auto& entry: part.entries) {
         for (const auto& [id, revision]: entry.revisions) binding.dispatch.onTenantChange(id);

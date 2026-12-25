@@ -959,6 +959,54 @@ void foreignNotices(kj::WaitScope& wait) {
   n.list.objects.clear();
 }
 
+// Once in a while every loaded tenant is checked again. Nothing was lost, so
+// what is in memory answers until that check has found something else. After a
+// lost notice nothing about names and namespaces is known.
+void routineRecheck(kj::WaitScope& wait) {
+  for (bool lost: {false, true}) {
+    Node n(wait, {4, 8, 1000, 100, 2500, 10});
+    const std::string space(64, 'c');
+    // The check of a tenant reads the registrations of its namespaces, but never their marks.
+    const auto registration = key(NamespaceKey{space, false}), mark = key(NamespaceKey{space, true});
+    const auto nobody = key(HostnameKey{"nobody.test", {}});
+    n.tenant.databases["db"] = {{space, 1, "active", 1024}, {}};
+    n.store.publish(n.tenant);
+    n.store.data[registration] = encodeRegistration(
+        NamespaceRegistration{space, "a", NamespaceRegistration::DATABASE, 1024, 1});
+    auto answered = [&](const char* what) {
+      auto claimed = n.live.prepare(n.host, "/asset"), unclaimed = n.live.prepare("nobody.test", "/a");
+      auto database = n.live.dispatch().resolve(space);
+      check(claimed.poll(wait) && unclaimed.poll(wait) && database.poll(wait), what);
+      check(std::holds_alternative<RuntimeRequest>(claimed.wait(wait)) &&
+          std::get<Refusal>(unclaimed.wait(wait)).status == 404 &&
+          std::holds_alternative<NamespaceOwner>(database.wait(wait)), what);
+    };
+    answered("cold lookups");
+    n.source.now += 10;  // the proof of the hostname is due as well
+    auto reads = n.store.reads;
+    auto paused = kj::newPromiseAndFulfiller<void>();
+    n.store.delay = key(TenantIdKey{"a", false});
+    n.store.gate = &paused.promise;
+    n.feed.gapA = lost;
+    n.live.poll(8, false, true).wait(wait);
+    if (!lost) {
+      answered("a request waited for the periodic check");
+      check(n.store.reads[mark] == reads[mark] && n.store.reads[nobody] == reads[nobody],
+          "the periodic check emptied the memory");
+      paused.fulfiller->fulfill();
+      wait.poll();
+      check(n.store.reads[n.hint] > reads[n.hint], "the periodic check did not read the claim");
+      answered("the periodic check lost something");
+    } else {
+      paused.fulfiller->fulfill();
+      wait.poll();
+      answered("nothing after a lost notice");
+      check(n.store.reads[mark] > reads[mark] && n.store.reads[nobody] > reads[nobody],
+          "a lost notice left something in memory");
+    }
+  }
+}
+
 void catalogTimer(kj::WaitScope& wait) {
   const auto marker = key(Marker::BUCKET);
   const auto system = key(TenantIdKey{"default", false});
@@ -4680,6 +4728,7 @@ int main(int argc, char** argv) {
   discoveryWatch(wait);
   controlRounds(wait);
   foreignNotices(wait);
+  routineRecheck(wait);
   catalogTimer(wait);
   delayedRefresh(wait);
   liveAdmission(wait);

@@ -144,6 +144,7 @@ private:
   std::map<std::string, Entry> entries;
   static constexpr size_t MAX_KEPT = 16384;
   std::list<std::string> kept;  // least recently used first
+  uint64_t gaps = 0;            // a lookup from before the last forgetKept() keeps nothing
   void keep(const std::string& id, Entry&);
   void forget(Entry&);
   void settle(const std::string& id, Entry&);  // drops an entry nobody needs

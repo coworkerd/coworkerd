@@ -326,7 +326,7 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
       forgetClaims(slot, forget);
       if (slot != before) fenced = true;
       if (complete->recheckLoaded) {
-        if (!entry.firstGap) entry.firstGap = batch + 1;
+        if (!entry.firstGap && !complete->routine) entry.firstGap = batch + 1;
         refresh.emplace(id, entry.required);
         if (!ready) {
           // No recovery tickets can be returned yet. Fence old replies at

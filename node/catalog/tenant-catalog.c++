@@ -935,9 +935,13 @@ struct TenantCatalog::State {
     if (changes.recheckLoaded) {
       // Lost or unknown entries can also have named a claimed host.
       // Invalidate both answers before the first recheck can suspend.
-      misses.clear();
-      owners.clear();
-      for (auto& [host, decision] : deciding) ++decision.generation;
+      // The periodic one reads the latest claim of every hostname of a
+      // resident, which takes a name from an owner that has lost it.
+      if (!changes.routine) {
+        misses.clear();
+        owners.clear();
+        for (auto& [host, decision] : deciding) ++decision.generation;
+      }
       for (auto& [id, item] : residents) targets[id] = 0;
     }
     for (auto& entry : changes.entries) {

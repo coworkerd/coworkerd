@@ -41,6 +41,9 @@ struct Changes {
   // Only a complete discovery authorizes retirement. An engaged empty
   // map means no writers remain. These heads are never acknowledgements.
   std::optional<Cursor> observedHeads{};
+  // With recheckLoaded: the periodic check is due and no entry was lost.
+  // What is in memory goes on until the check has found something else.
+  bool routine = false;
 };
 
 struct ChangeWindow {
