@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
@@ -12,7 +12,7 @@ import { assertReportedPosition } from './node-state-summary.mjs';
 import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
-import { main, runSuite } from './run.mjs';
+import { divideProjects, main, runSuite } from './run.mjs';
 import { bucketCensus, layouts, readPatterns } from './bucket-census.mjs';
 import { mergeCensus } from './merge-census.mjs';
 import { requestShape } from './storage/s3-request.mjs';
@@ -723,16 +723,7 @@ test('busy project recovery preserves all outcomes and requires successful teard
   assert.deepEqual(events, ['start', names[0], 'failed ' + names[0], 'down', 'remove']);
 });
 
-test('every shard count partitions whole projects by load in registration order', async () => {
-  const weights = new Map([
-    ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
-    ['outbound-worker', 4], ['live-request-lease', 9], ['durable-cache-preview', 2],
-    ['durable-drain-traffic', 2],
-    ['durable-threaded-rolling-first-calls', 3], ['durable-threaded-alarm-fence', 2],
-    ['partition-quorum', 2], ['outbound-worker-measure', 2], ['live-request-lease-capacity', 2],
-    ['lifetime-database', 2], ['lifetime-node', 2], ['lifetime-tenant', 2], ['publication-short-bursts', 5],
-    ['publication-steady-writes', 2],
-  ]);
+test('every shard count partitions whole projects in registration order', async () => {
   const all = (await projects()).map(p => p.names);
   const order = new Map(all.map((names, i) => [names[0], i]));
   const names = all.flat();
@@ -753,12 +744,16 @@ test('every shard count partitions whole projects by load in registration order'
       }
     }
     assert.equal(assigned.size, all.length);
-    const loads = Array(count).fill(0);
-    for (const [position, [first]] of all.entries()) {
-      const expected = loads.indexOf(Math.min(...loads));
-      assert.equal(assigned.get(position), expected + 1, first + ' across ' + count + ' shards');
-      loads[expected] += weights.get(first) ?? 1;
-    }
+  }
+});
+
+test('no shard is longer than another one by more than its shortest project', () => {
+  const measured = Object.values(JSON.parse(readFileSync(new URL('project-seconds.json', import.meta.url), 'utf8')));
+  for (let count = 1; count <= measured.length; ++count) {
+    const shards = Array.from({ length: count }, () => []);
+    for (const [i, shard] of divideProjects(measured, count).entries()) shards[shard - 1].push(measured[i]);
+    const loads = shards.map(shard => shard.reduce((sum, seconds) => sum + seconds, 0));
+    for (const [i, shard] of shards.entries()) assert.ok(loads[i] - Math.min(...shard) <= Math.min(...loads));
   }
 });
 
