@@ -73,6 +73,8 @@ resets them if the tenant is deleted, a required private network grant is revoke
 the tenant gets an outbound Worker or the destination becomes a cluster
 address. See the [connection log rules](guide/outbound-tcp.md#when-an-open-connection-ends)
 and the tenant deletion limitation on nodes serving more than 256 tenants.
+This does not hold for `fetch()`: a call that is already running
+[keeps the grant until it ends](guide/outbound-tcp.md#take-the-grant-back).
 
 **Unresolved cluster endpoints.** For `EGRESS_DENIED: cluster`, check the
 cluster exclusions. For `EGRESS_DENIED: cluster-name-unresolved` (403),

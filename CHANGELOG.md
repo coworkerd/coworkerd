@@ -26,6 +26,12 @@ time. See the [0.7.4 release notes](docs/releases/0.7.4.md).
 - Behind a NAT64 translator with a /64 prefix inside `64:ff9b:1::/48`, or a /96 prefix there whose fifth or sixth group is
   not zero, public addresses are refused that 0.7.3 let pass, with some prefixes all of them, also for `fetch()`.
   [#1111](https://github.com/coworkerd/coworkerd/pull/1111), [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
+- `fetch()` no longer reaches addresses that it should have refused: other nodes of the cluster by an address that the node
+  did not know, for a tenant with the private network grant; private addresses, the metadata address and the cluster's own
+  behind some NAT64 translators; the control plane's IPv6 address; and entries of `egress.clusterAddresses` in the form
+  `::ffff:203.0.113.7`. More forms of private addresses inside IPv6 addresses are recognised. The
+  [release notes](docs/releases/0.7.4.md) say whom it concerns and what helps on 0.7.3.
+  [#1111](https://github.com/coworkerd/coworkerd/pull/1111), [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
 - A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP together, and all tenants together 32. More
   lookups wait. [#1118](https://github.com/coworkerd/coworkerd/pull/1118)
 - A node does not start with a wrong entry in `egress.clusterAddresses` or in the new variable
