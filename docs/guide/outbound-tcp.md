@@ -205,7 +205,9 @@ COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant update TENANT --no-private-net
 ```
 
 New calls are refused within seconds. The node also resets the tenant's open
-raw TCP connections to private addresses.
+raw TCP connections to private addresses. A connection that is still looking up
+its name at that moment can be opened once more: TCP is cut about half a second
+later, `fetch()` completes that one call.
 
 **Then restart all nodes one after the other.** A call that is already running
 keeps the grant for `fetch()` until it ends. So do open WebSockets and Durable
@@ -371,7 +373,11 @@ quarter of its memory budget for requests. A node can therefore refuse
 a connection before the tenant reaches 256.
 
 A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP
-together, and all tenants together at most 32. More lookups wait.
+together, and all tenants together at most 32. More lookups wait. So a call that
+looks up many new names at once takes longer than in 0.7.3: 178 ms in place of
+91 ms for 64 names in our test. Four tenants with slow names can still take all
+32 places, and other tenants then wait with their new names. Addresses, names
+that the node has looked up shortly before, and the cluster's own names do not wait.
 
 ## Connections from Durable Objects
 
@@ -380,8 +386,9 @@ needs the same private network grant as the Worker in this example. If the
 tenant has an outbound Worker attached, the node refuses raw connections
 from both callers with `EGRESS_DENIED: outbound-worker`.
 
-A Worker's connection ends with the invocation. In a Durable Object, the
-connection belongs to the object. It can stay open after the event that
+A Worker's connection ends with the invocation, also when the client hangs up. In
+a Durable Object, the connection belongs to the object, and a client that hangs
+up does not end it. It can stay open after the event that
 opened it returns or throws. For a connection used by one event, close the
 client in `finally`, as in the PostgreSQL example. Otherwise it can remain
 open until the script closes it, the object ends or the idle timeout expires.
