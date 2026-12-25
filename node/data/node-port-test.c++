@@ -1067,7 +1067,7 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
 
 void sessionDemand(kj::WaitScope& wait, const state::Bucket& bucket) {
   ControlPeers control(self.nodeId, bucket, []() -> kj::Promise<void> { return kj::READY_NOW; },
-      [](uint64_t epoch) { return epoch == self.nodeEpoch; });
+      [](uint64_t epoch) { return epoch == self.nodeEpoch; }, [](uint64_t) { return true; });
   KJ_REQUIRE(control.rotate(self.nodeEpoch));
   control.written(control.prepare(self.nodeEpoch).wait(wait).value());
   MemberTable view;
@@ -3405,7 +3405,9 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(objects.createOnce(name, state::encodeRegistration(namespaces.record)).wait(wait).created);
     namespaces.bucket = &objects;
   }
-  auto lease = std::make_shared<NodeLease>(60000, 5000);
+  static double leaseAheadMs;
+  leaseAheadMs = 0;
+  auto lease = std::make_shared<NodeLease>(60000, 5000, [] { return leaseClockMs() + leaseAheadMs; });
   coworkerd::MembershipView membership;
   membership.conditionalPutAtomic = "true";
   auto registerNode = [&](uint64_t epoch) {
@@ -3839,6 +3841,19 @@ void nodePortTest(std::string_view mode) {
         KJ_REQUIRE(!joined.poll(wait) && shards.json().find("\"waits\":1,") != std::string::npos);
         fresh.gate.fulfiller->fulfill();
         KJ_REQUIRE(kj::mv(replacement).wait(wait).nodeEpoch == 2 && kj::mv(joined).wait(wait).nodeEpoch == 2);
+      } else if (scenario.starts_with("selection-doubt-")) {
+        // The lease ran out and a heartbeat still decides. The node may not open a term, nor end another node's.
+        leaseAheadMs = 60000;
+        KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::WAIT && lease->mine(1));
+        auto refused = local().wait(wait);
+        KJ_REQUIRE(refused.kind == ShardRoute::Kind::REFUSE && refused.status == 503 && !shards.heldCount(),
+            refused.code.c_str(), refused.reason.c_str());
+        KJ_REQUIRE(!objects.exists(key(TermKey{scope, number, TermKey::TERM})).wait(wait) &&
+            !objects.exists(key(TermKey{scope, 1, TermKey::END})).wait(wait));
+        KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::WAIT, "the case took too long");
+        KJ_REQUIRE(lease->settled(lease->sent(1, true, 0, 60000), true));
+        auto route = local().wait(wait);
+        KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == number, route.code.c_str(), route.reason.c_str());
       } else if (idleSelection || shared || scenario.starts_with("selection-initial-") || scenario.starts_with("selection-final-")) {
         if (scenario.starts_with("selection-initial-")) {
           routeProbe.pause = &hold;

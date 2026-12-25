@@ -225,6 +225,10 @@ struct WriterHost::Writer final: OwnerIO {
   bool leased() const {
     return opening->owns() && host.log.holdsDataEpoch(opening->start.local.nodeEpoch);
   }
+  // Enough to take and flush records and to keep the process's channel, also while the lease is in doubt.
+  bool keeps() const {
+    return opening->owns() && host.log.keepsDataEpoch(opening->start.local.nodeEpoch);
+  }
   // The previous request can still be preparing SQLite. Wait for its
   // exact ATTACH, without extending the original drain deadline.
   kj::Promise<void> closeDefinition(kj::TimePoint deadline) {
@@ -406,8 +410,9 @@ struct WriterHost::Writer final: OwnerIO {
       co_await sizes->prepare();
     });
   }
-  bool accepting() const {
-    if (closing || (parent && !parent->accepting())) return false;
+  // `held`: under a lease beyond doubt.
+  bool accepting(bool held = true) const {
+    if (closing || (parent && !parent->accepting(held))) return false;
     auto& owners = host.log.catalog.namespaces;
     if (owners) {
       auto it = owners->find(opening->space.namespaceId);
@@ -416,7 +421,7 @@ struct WriterHost::Writer final: OwnerIO {
           it->second.isDatabase() != (opening->space.kind == state::NamespaceRegistration::DATABASE))
         return false;
     }
-    return !opening->admission.expired() && leased() && !draining && !retired &&
+    return !opening->admission.expired() && (held ? leased() : keeps()) && !draining && !retired &&
         (installing || opening->served->load(std::memory_order_acquire));
   }
   void quota() {
@@ -447,6 +452,9 @@ struct WriterHost::Writer final: OwnerIO {
     opening->pending->store(value, std::memory_order_release);
   }
   bool openAndLeased(const TermRecord& record) const override {
+    return record == opening->winner && keeps();
+  }
+  bool leaseHeld(const TermRecord& record) const override {
     return record == opening->winner && leased();
   }
   void forgetLiveReport() {
@@ -459,7 +467,7 @@ struct WriterHost::Writer final: OwnerIO {
     return host.timer.atTime(kj::origin<kj::TimePoint>() + until * kj::MILLISECONDS);
   }
   kj::Promise<void> flush(const Commit& entry) override {
-    KJ_REQUIRE(leased() && entry.database == opening->db() && entry.term == opening->term());
+    KJ_REQUIRE(keeps() && entry.database == opening->db() && entry.term == opening->term());
     // A silent partner may already have crossed the threshold when
     // the first write arrives. Notify without waiting on CONTROL.
     if (opening->winner.confirmations && mayConfirm()) host.reconsider(opening);
@@ -467,6 +475,11 @@ struct WriterHost::Writer final: OwnerIO {
     host.log.framesTaken += entry.payload.frames.size() / (entry.payload.pageSize + 24);
     host.log.bytesTaken += recordBytes(entry.payload);
     return kj::READY_NOW;
+  }
+  void flushFailed(const Commit& entry, const kj::Exception& error) override {
+    host.log.log("owner-flush-failed", "\"database\":" + json::quote(databasePrefix(entry.database)) +
+        ",\"term\":" + std::to_string(entry.term) + ",\"number\":" + std::to_string(entry.number) +
+        ",\"reason\":" + json::quote(error.getDescription().cStr()));
   }
   std::string oldPage(uint64_t through, uint32_t number) override {
     // Only O5 construction reads this fd. Never use the replaceable
@@ -487,11 +500,11 @@ struct WriterHost::Writer final: OwnerIO {
 
   kj::Promise<void> persist(OwnerAction action) {
     auto& first = *opening;
-    KJ_REQUIRE(leased());
+    KJ_REQUIRE(keeps());
     auto job = std::make_shared<const OwnerFileJob>(OwnerFileJob{first.start.local, first.start.epoch,
         first.space, first.db(), first.term(), first.winner.shard.number, std::move(action)});
     auto answer = co_await host.log.ownerFiles(job);
-    KJ_REQUIRE(leased() && answer, "expired owner file response");
+    KJ_REQUIRE(keeps() && answer, "expired owner file response");
     job->verify(*answer);
     if (auto coverage = std::get_if<OwnerCoverage>(&job->action))
       receipts->published(*coverage, answer->evidence);
@@ -692,7 +705,7 @@ struct WriterHost::Writer final: OwnerIO {
         *cuts, objects(), first.start.expected, *this, *host.budget,
         defaultPendingLimits(host.log.settings.config.confirmTimeoutMs), policy,
         std::move(hooks), first.image->recovered, first.listing,
-        [this] { return leased(); }, [this](OwnerAction data) { return persist(std::move(data)); },
+        [this] { return keeps(); }, [this](OwnerAction data) { return persist(std::move(data)); },
         std::move(outbound));
     preimage = nullptr;
     checkpoint->stream = stream;
@@ -737,10 +750,10 @@ struct WriterHost::Writer final: OwnerIO {
     auto& first = *opening;
     NodeImage result{first.image, cuts, first.cut, first.winner, first.start.expected,
         [this] {
-          return accepting() && (installing || holds->count || holds->dispatched) &&
+          return accepting(false) && (installing || holds->count || holds->dispatched) &&
               (installing || !parent || root().tree->current(handle()));
         },
-        [this] { return leased(); }};
+        [this] { return keeps(); }};
     if (first.process.facet) result.facet = first.process.facet->binding;
     result.ownsWriter = [this](SizeHistory& history, OwnerLog& log) {
       return &history == &stream->sizes() && &log == &stream->owner();

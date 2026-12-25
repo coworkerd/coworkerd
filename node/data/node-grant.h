@@ -89,9 +89,11 @@ public:
     return tenantMoved ? std::nullopt : tenantSeen;
   }
   bool restoring() const { return bool(restore); }
-  bool live() const {
-    return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible() &&
-        (!restore || restore->current());
+  bool live() const { return node->peers.ready(local) && unfenced(); }
+  // Enough for a task of the shard to go on. Every read and write of its terms asks for live().
+  bool keeps() const { return node->peers.keeps(local) && unfenced(); }
+  bool unfenced() const {
+    return !node->retirements.seen(local.nodeId) && eligible() && (!restore || restore->current());
   }
 
   BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {

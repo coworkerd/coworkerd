@@ -140,6 +140,7 @@ public:
       checksum = commit.postChecksum;
     }
   }
+  void flushFailed(const Commit& commit, const kj::Exception& error) override { disk.flushFailed(commit, error); }
   kj::Promise<void> send(std::string peer, const Commit& commit, bool prefix) override {
     if (remote.send) return remote.send(std::move(peer), commit, prefix);
     return disk.send(std::move(peer), commit, prefix);
@@ -153,6 +154,7 @@ public:
   bool mayConfirm() const override { return disk.mayConfirm(); }
   void writesPending(bool value) override { disk.writesPending(value); }
   bool openAndLeased(const TermRecord& owner) const override { return owner == record && current(); }
+  bool leaseHeld(const TermRecord& owner) const override { return openAndLeased(owner) && disk.leaseHeld(record); }
   std::string oldPage(uint64_t through, uint32_t page) override { return disk.oldPage(through, page); }
 
 private:

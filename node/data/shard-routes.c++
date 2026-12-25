@@ -398,7 +398,7 @@ private:
           members(r.readMembers(*node, open.owner)),
           live([this, original = std::weak_ptr(r.session), ticket = node->peers.ticket(open.owner),
               instance = open.instance, departure = node->routes->departure] {
-            return !original.expired() && !ticket.expired() && grant->live() &&
+            return !original.expired() && !ticket.expired() && grant->keeps() &&
                 routes.service.membership.instance == instance && (!departure || departure->mayOpenOrOwnShard()) &&
                 !claim.revocations->isNamespaceDeleted(key.first);
           }),

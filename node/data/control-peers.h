@@ -32,8 +32,11 @@ public:
   using Stop = std::function<void(Member, std::optional<uint64_t>)>;
   using StopWatch = std::shared_ptr<const Stop>;
 
-  ControlPeers(std::string node, state::Bucket expected, Check marker, std::function<bool(uint64_t)> held)
-      : node(std::move(node)), expected(std::move(expected)), marker(std::move(marker)), held(std::move(held)) {
+  // `mine`: NodeLease::mine(). Without it only a lease that is held keeps anything.
+  ControlPeers(std::string node, state::Bucket expected, Check marker, std::function<bool(uint64_t)> held,
+      std::function<bool(uint64_t)> mine = {})
+      : node(std::move(node)), expected(std::move(expected)), marker(std::move(marker)), held(std::move(held)),
+        mine(mine ? std::move(mine) : this->held) {
     KJ_REQUIRE(!this->node.empty() && this->expected.format && !this->expected.clusterId.empty() &&
         this->marker && this->held);
   }
@@ -78,6 +81,11 @@ public:
 
   bool ready(const Member& member) const {
     return installed && local && *local == member && held(member.nodeEpoch);
+  }
+
+  // Enough to go on with what the registration has, also while its lease is in doubt.
+  bool keeps(const Member& member) const {
+    return installed && local && *local == member && mine(member.nodeEpoch);
   }
 
   // Each acquisition checks the marker again, including a retry of the
@@ -184,7 +192,7 @@ private:
   const std::string node;
   const state::Bucket expected;
   Check marker;
-  std::function<bool(uint64_t)> held;
+  std::function<bool(uint64_t)> held, mine;
   std::shared_ptr<const Member> local;
   uint64_t latest = 0;
   bool installed = false;

@@ -20,6 +20,9 @@
 #include "data/owner-delivery.h"
 #include "data/owner-files.h"
 #include "data/shard-state.h"
+#include "data/node-partners.h"
+#include "data/owner-registration.h"
+#include "data/replay-job.h"
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
@@ -74,6 +77,9 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext&, DurableLogPort&, const Objec
 void partnerGrantTest();
 state::NamespaceRegistration listenerNamespace();
 }
+template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
+template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStruct<data::OwnerFileReply>;
+
 struct DurableLogChannelTest {
   static bool discoveryRequested(AlarmSchedule& alarms) { return alarms.discoveryRequested; }
   static kj::Promise<void> discoverOnce(AlarmSchedule& alarms) {
@@ -1340,7 +1346,7 @@ struct DurableLogChannelTest {
         const ObjectStoreConfig& store, const state::Bucket& bucket, uint64_t epoch,
         data::test::ListenerControls* controls = nullptr, DurableLogConfig config = {}) {
       std::filesystem::create_directories(directory);
-      auto lease = std::make_shared<NodeLease>(60000, 5000);
+      lease = std::make_shared<NodeLease>(60000, 5000, leaseClock);
       lease->begin(epoch);
       KJ_REQUIRE(lease->settled(lease->sent(epoch, false, 0, 0), true));
       port = kj::heap<DurableLogPort>(DurableLog::Settings{id, "instance-" + id, directory, config}, store, timer, members,
@@ -1349,6 +1355,8 @@ struct DurableLogChannelTest {
     }
 
     const std::string id;
+    double (*leaseClock)() = leaseClockMs;
+    std::shared_ptr<NodeLease> lease;
     kj::Timer& timer;
     PeerAuth auth;
     const std::shared_ptr<InvocationSocketBudget> sockets = std::make_shared<InvocationSocketBudget>(1024);
@@ -2103,8 +2111,11 @@ struct DurableLogChannelTest {
           .startedAtUnixMs = 0, .instance = "instance-" + id, .interNodeGeneration = INTER_NODE_GENERATION};
     }
 
-    FenceCluster(kj::AsyncIoContext& io, std::filesystem::path root, bool grants = true)
+    FenceCluster(kj::AsyncIoContext& io, std::filesystem::path root, bool grants = true,
+        double (*ownerClock)() = leaseClockMs, double (*partnerClock)() = leaseClockMs)
         : io(io), root(std::move(root)), server(io), a(io, "a", keys("a")), b(io, "b", keys("b")), c(io, "c", keys("c")) {
+      a.leaseClock = ownerClock;
+      b.leaseClock = partnerClock;
       config.partnerGrants = grants;
       for (auto id : {"a", "b", "c"}) {
         controls[id].peers = {"a", "b", "c"};
@@ -2195,9 +2206,17 @@ struct DurableLogChannelTest {
     std::set<std::string> partners = {"b"};  // that answer
     std::map<uint64_t, std::pair<data::Commit, bool>> sent;
     data::OwnerDelivery delivery;
+    // With `objects` the records go through the owner's registration to the node's file worker, as they do on a node.
+    data::ShardOpenings opening{cluster.scope, data::listenerNamespace().shards, 1};
+    std::weak_ptr<const data::Member> registration;  // as of the opening
+    std::unique_ptr<data::RegisteredOwner<ObjectStore>> registered;
+    std::function<void()> reserved = [] {}, transmitted = [] {};
+    std::vector<std::string> failures;
+    uint64_t now = 1;
+    std::multimap<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> sleepers;
     data::OwnerLog log;
 
-    explicit FenceOwner(FenceCluster& cluster): cluster(cluster),
+    explicit FenceOwner(FenceCluster& cluster, ObjectStore* objects = nullptr): cluster(cluster),
         delivery(cluster.db, cluster.term, cluster.server.bucket, {
           [&cluster](const std::string& id) -> kj::Promise<std::optional<data::PeerIdentity>> {
             co_return cluster.a.port->dataPeer(id);
@@ -2209,9 +2228,40 @@ struct DurableLogChannelTest {
             else log.resume(std::move(partner), pos);
           },
           [] { return kj::Promise<void>(kj::NEVER_DONE); }}),
-        log(cluster.db, cluster.term, {0, 0, 4096, 0}, {4096, {}}, data::defaultPendingLimits(1000), *this,
-            data::ltx::checksums(), *budget) {}
+        registered(objects ? std::make_unique<data::RegisteredOwner<ObjectStore>>(*this, *objects,
+            cluster.server.bucket.format, opening, cluster.db, cluster.term, std::nullopt,
+            std::function<kj::Promise<bool>(data::Term)>{}) : nullptr),
+        log(cluster.db, cluster.term, {0, 0, 4096, 0}, {4096, {}}, data::defaultPendingLimits(5000),
+            registered ? static_cast<data::OwnerIO&>(*registered) : *this, data::ltx::checksums(), *budget) {
+      if (!registered) return;
+      registration = cluster.a.port->dataControl->peers.ticket(cluster.term.owner);
+      registered->requireAuthority([this] { return openAndLeased(this->cluster.term); });
+      registered->persistWith([this](data::OwnerAction action) { return persist(std::move(action)); });
+      data::FileKey cut{cluster.db, {data::File::CUT, 1, 1, 1}};
+      std::vector<ListedObject> listing{{data::key(cut)}};
+      auto history = std::get<data::VerifiedHistory>(data::VerifiedHistory::resolve(cluster.db, listing, {}));
+      persist(data::OwnerBase{cut.file, std::make_shared<data::ReplayResult>(history,
+          data::RecoveredImage{{0, 0, 4096, 0}, {4096, {}}}, data::ReplayFd{})}).wait(cluster.io.waitScope);
+    }
     ~FenceOwner() noexcept override = default;
+
+    kj::Promise<void> persist(data::OwnerAction action) {
+      auto& port = *cluster.a.port;
+      auto job = std::make_shared<const data::OwnerFileJob>(data::OwnerFileJob{cluster.term.owner, registration,
+          data::listenerNamespace(), cluster.db, 1, cluster.scope.number, std::move(action)});
+      auto answer = co_await port.end.ask<std::shared_ptr<const data::OwnerFileReply>>(port.shared.toLog,
+          [](LogSide& side, std::shared_ptr<const data::OwnerFileJob> job) {
+        return side.log.ownerFiles(std::move(job));
+      }, job);
+      job->verify(*answer);
+    }
+    // Records in the owner's own journal.
+    size_t records() const {
+      size_t count = 0;
+      for (auto& entry : std::filesystem::directory_iterator(cluster.root / "a" / "owner-records"))
+        count += entry.path().extension() == ".commit";
+      return count;
+    }
 
     kj::Promise<data::TransferReply> submit(std::shared_ptr<const data::OwnerTransfer> job) {
       try {
@@ -2226,17 +2276,48 @@ struct DurableLogChannelTest {
     }
 
     uint64_t recordBytes(const data::CommitFrames& c) const override { return data::ownerRecordBytes(c.frames.size()); }
-    bool openAndLeased(const data::TermRecord&) const override { return true; }
-    uint64_t monotonicMs() const override { return 1; }
-    kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }
+    bool openAndLeased(const data::TermRecord&) const override {
+      return cluster.a.lease->mine(7);
+    }
+    bool leaseHeld(const data::TermRecord&) const override {
+      return cluster.a.lease->judge(7).verdict == LeaseTracker::Verdict::HELD;
+    }
+    void flushFailed(const data::Commit& commit, const kj::Exception& error) override {
+      failures.push_back(std::to_string(commit.number) + ": " + error.getDescription().cStr());
+    }
+    uint64_t monotonicMs() const override { return now; }
+    kj::Promise<void> waitUntil(uint64_t until) override {
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      sleepers.emplace(until, kj::mv(pair.fulfiller));
+      return kj::mv(pair.promise);
+    }
+    // `ms` go by for the owner's log, second by second. A second lasts until `done`, however slow this machine is, but
+    // not for ever.
+    void pass(uint64_t ms, std::function<bool()> done = [] { return true; }) {
+      for (auto end = now + ms; now < end;) {
+        now = std::min(end, now + 1000);
+        while (!sleepers.empty() && sleepers.begin()->first <= now) {
+          sleepers.begin()->second->fulfill();
+          sleepers.erase(sleepers.begin());
+        }
+        int waits = 0;
+        do cluster.io.provider->getTimer().afterDelay(20 * kj::MILLISECONDS).wait(cluster.io.waitScope);
+        while (!done() && ++waits < 100);
+      }
+    }
     std::string oldPage(uint64_t, uint32_t) override { return page; }
-    kj::Promise<void> flush(const data::Commit&) override { return kj::READY_NOW; }
+    kj::Promise<void> flush(const data::Commit&) override {
+      KJ_REQUIRE(openAndLeased(cluster.term));
+      return kj::READY_NOW;
+    }
     kj::Promise<void> ensureFacet(data::Database, data::Term) override { KJ_UNREACHABLE; }
     void uploaded(std::string, const data::Database&, data::Term, uint64_t) override {}
     kj::Promise<void> send(std::string partner, const data::Commit& commit, bool prefix) override {
       if (!partners.contains(partner)) return kj::NEVER_DONE;
       sent.insert_or_assign(commit.number, std::pair(commit, prefix));
-      return delivery.send(std::move(partner), commit, prefix).catch_([](kj::Exception&&) {});
+      auto sending = delivery.send(std::move(partner), commit, prefix).catch_([](kj::Exception&&) {});
+      transmitted();
+      return sending;
     }
 
     kj::Promise<data::Confirmation> write(char fill) {
@@ -2245,7 +2326,8 @@ struct DurableLogChannelTest {
       frames += next;
       data::CommitFrames input{int64_t(1000 + fill), 4096, std::move(frames)};
       auto ticket = std::get<data::Ticket>(log.reserve(recordBytes(input)));
-      auto result = log.append(std::move(ticket), std::move(input), 1000);
+      reserved();
+      auto result = log.append(std::move(ticket), std::move(input), now + 5000);
       page = std::move(next);
       return result;
     }
@@ -2262,6 +2344,171 @@ struct DurableLogChannelTest {
     uint64_t confirmed() const { return log.confirmedThrough(cluster.db, 1); }
   };
 
+  // The store does not answer, so the lease runs out. A heartbeat of the same epoch is still on its way and decides.
+  // The node takes and flushes records and keeps its connections and tasks. Whatever has an effect outside waits.
+  enum { OWNER, PARTNER };
+  static inline std::atomic<double> leaseNow[2] = {0, 0};
+  static inline std::atomic<bool> doubtDuringSync = false;
+  static inline std::thread::id leaseUsers[2];
+  static constexpr double IN_DOUBT = 60000, LOST = 65001;
+  static double ownerLeaseClock() {
+    double now = leaseNow[OWNER];
+    auto self = std::this_thread::get_id();
+    // The file worker's reading still finds the lease held. It runs out while the job writes.
+    if (self != leaseUsers[0] && self != leaseUsers[1] && doubtDuringSync.exchange(false)) leaseNow[OWNER] = IN_DOUBT;
+    return now;
+  }
+  static double partnerLeaseClock() { return leaseNow[PARTNER]; }
+  static bool inDoubt(NodeLease& lease, uint64_t epoch) {
+    return lease.judge(epoch).verdict == LeaseTracker::Verdict::WAIT;
+  }
+  static void renewLease(NodeLease& lease, uint64_t epoch, int side) {
+    auto beat = lease.sent(epoch, true, 0, IN_DOUBT);
+    leaseNow[side] = IN_DOUBT + 1000;
+    KJ_REQUIRE(beat && lease.settled(beat, true) && lease.judge(epoch).verdict == LeaseTracker::Verdict::HELD);
+  }
+  struct DoubtCase {
+    FenceCluster cluster;
+    NodeLease &a, &b;
+    ObjectStore objects;
+    FenceOwner owner;
+    kj::Timer& timer;
+    DoubtCase(kj::AsyncIoContext& io, const std::filesystem::path& root)
+        : cluster(io, (leaseNow[OWNER] = leaseNow[PARTNER] = 0,
+              leaseUsers[0] = leaseUsers[1] = std::this_thread::get_id(), root), true, ownerLeaseClock, partnerLeaseClock),
+          a(*cluster.a.lease), b(*cluster.b.lease),
+          objects(cluster.server.config, io.provider->getNetwork(), io.provider->getTimer()), owner(cluster, &objects),
+          timer(io.provider->getTimer()) {
+      leaseUsers[1] = onSide(*cluster.a.port, [](LogSide&) { return std::this_thread::get_id(); });
+      KJ_REQUIRE(confirmed(owner.write('1')) && owner.records() == 1);
+      leaseNow[OWNER] = leaseNow[PARTNER] = 59990;
+    }
+    bool confirmed(kj::Promise<data::Confirmation> write) {
+      return timer.timeoutAfter(5 * kj::SECONDS, kj::mv(write)).wait(cluster.io.waitScope) ==
+          data::Confirmation::CONFIRMED;
+    }
+    bool refused() { return std::holds_alternative<data::Refusal>(owner.log.reserve(4200)); }
+  };
+  static void writeInDoubt(kj::AsyncIoContext& io, const std::filesystem::path& root, bool duringSync, bool renewed) {
+    DoubtCase c(io, root);
+    if (duringSync) doubtDuringSync = true;
+    else c.owner.reserved = [] { leaseNow[OWNER] = IN_DOUBT; };
+    auto second = c.owner.write('2');
+    c.owner.reserved = [] {};
+    c.owner.pass(1000, [&] { return c.owner.records() == 2; });
+    KJ_REQUIRE(!doubtDuringSync && inDoubt(c.a, 7) && c.owner.records() == 2, "not on the own disk in doubt");
+    // One more is taken. Nothing is confirmed or sent.
+    auto third = c.owner.write('3');
+    c.owner.pass(2000, [&] { return c.owner.records() == 3; });
+    KJ_REQUIRE(inDoubt(c.a, 7) && c.owner.records() == 3 && c.owner.failures.empty());
+    KJ_REQUIRE(!second.poll(io.waitScope) && !third.poll(io.waitScope) && c.owner.confirmed() == 1 &&
+        c.owner.answers.size() == 1, "confirmed while the lease is in doubt");
+    if (renewed) {
+      renewLease(c.a, 7, OWNER);
+      c.owner.pass(1000, [&] { return c.owner.confirmed() >= 2; });
+      // The partner can see the later one first. It asks for the gap and gets both a second later.
+      c.owner.pass(1000, [&] { return c.owner.confirmed() == 3; });
+      KJ_REQUIRE(c.owner.confirmed() == 3 && c.confirmed(kj::mv(second)) && c.confirmed(kj::mv(third)),
+          "did not confirm what was held back");
+      KJ_REQUIRE(c.confirmed(c.owner.write('4')) && c.owner.records() == 4);
+      return;
+    }
+    // Lost between the reservation and the write.
+    c.owner.reserved = [] { leaseNow[OWNER] = LOST; };
+    KJ_REQUIRE(!c.confirmed(c.owner.write('4')) && c.refused() && c.owner.failures.size() == 1);
+    c.owner.pass(6000);
+    KJ_REQUIRE(c.owner.confirmed() == 1 && c.owner.records() == 3 && c.owner.answers.size() == 1 &&
+        !c.confirmed(kj::mv(second)) && !c.confirmed(kj::mv(third)), "went on without the lease");
+  }
+  // A failure of the disk is final, also under a lease that is held.
+  static void brokenDisk(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    auto directory = root / "a" / "owner-records", away = root / "a" / "away";
+    std::filesystem::rename(directory, away);
+    KJ_REQUIRE(!c.confirmed(c.owner.write('2')));
+    std::filesystem::rename(away, directory);
+    KJ_REQUIRE(c.a.judge(7).verdict == LeaseTracker::Verdict::HELD && c.refused() && c.owner.confirmed() == 1 &&
+        c.owner.failures.size() == 1 && c.owner.failures.front().starts_with("2: "));
+  }
+  // One write is on its way when the doubt begins. Six seconds after the end of the doubt, with nothing written and
+  // nothing uploaded in between, the next one must be taken.
+  enum class OnItsWay { TO_DISK, ANSWERED_IN_DOUBT, PARTNER_FIRST };
+  static void quietAfterDoubt(kj::AsyncIoContext& io, const std::filesystem::path& root, OnItsWay kind) {
+    DoubtCase c(io, root);
+    if (kind == OnItsWay::TO_DISK) doubtDuringSync = true;
+    if (kind == OnItsWay::ANSWERED_IN_DOUBT) c.owner.transmitted = [] { leaseNow[OWNER] = IN_DOUBT; };
+    if (kind == OnItsWay::PARTNER_FIRST) leaseNow[PARTNER] = IN_DOUBT;
+    auto write = c.owner.write('2');
+    c.owner.pass(1000, [&] {
+      return c.owner.records() == 2 && (kind == OnItsWay::TO_DISK || c.owner.answers.size() == 2);
+    });
+    leaseNow[OWNER] = IN_DOUBT;
+    c.owner.pass(2000);
+    KJ_REQUIRE(!doubtDuringSync && inDoubt(c.a, 7) && inDoubt(c.b, 9) == (kind == OnItsWay::PARTNER_FIRST));
+    c.owner.transmitted = [] {};
+    renewLease(c.a, 7, OWNER);
+    if (kind == OnItsWay::PARTNER_FIRST) renewLease(c.b, 9, PARTNER);
+    c.owner.pass(6000, [&] { return c.owner.confirmed() == 2; });
+    KJ_REQUIRE(c.owner.confirmed() == 2 && c.confirmed(kj::mv(write)), "the write of the doubt is still open");
+    KJ_REQUIRE(c.confirmed(c.owner.write('3')) && c.owner.confirmed() == 3);
+  }
+  // The task that watches a shard's partners ends for good when the registration is over, and only then.
+  static void partnerTaskInDoubt(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    auto& peers = c.cluster.a.port->dataControl->peers;
+    const data::Member self{"a", 7};
+    unsigned looks = 0;
+    data::PartnerSchedule<> task(c.cluster.scope, self, {
+      .current = [&] { return peers.keeps(self); },
+      .fenced = [](uint64_t) { return false; },
+      .lookup = [&](data::Shard) -> kj::Promise<std::optional<data::IdleDispatch>> { ++looks; co_return std::nullopt; },
+      .take = [](data::IdleDispatch) -> kj::Promise<data::IdleAcquisition> { KJ_UNREACHABLE; },
+      .report = [](std::optional<data::TermRecord>, data::Takeover, uint64_t) {},
+      .wait = [](std::optional<uint64_t>) -> kj::Promise<void> { return kj::NEVER_DONE; },
+      .nonce = [] { return std::string(32, 'd'); },
+      .now = [] { return uint64_t(0); },
+      .failed = [](const kj::Exception&) {},
+    });
+    auto run = task.run();
+    auto watches = [&] {
+      auto before = looks;
+      task.wake();
+      return !run.poll(io.waitScope) && looks > before;
+    };
+    KJ_REQUIRE(!run.poll(io.waitScope) && watches());
+    leaseNow[OWNER] = IN_DOUBT;
+    KJ_REQUIRE(inDoubt(c.a, 7) && watches(), "ended while the lease is in doubt");
+    renewLease(c.a, 7, OWNER);
+    KJ_REQUIRE(watches(), "ended after a doubt");
+    leaseNow[OWNER] = 2 * LOST;
+    task.wake();
+    KJ_REQUIRE(run.poll(io.waitScope), "outlived the lease");
+  }
+  static void keepsWithoutGetting(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    auto& port = *c.cluster.a.port;
+    auto judged = [&](bool keeps, bool gets) {
+      auto& peers = port.dataControl->peers;
+      const data::Member self{"a", 7};
+      auto log = onSide(port, [](LogSide& side) {
+        return std::pair(side.log.keepsDataEpoch(7), side.log.holdsDataEpoch(7));
+      });
+      return peers.keeps(self) == keeps && peers.ready(self) == gets && log == std::pair(keeps, gets);
+    };
+    KJ_REQUIRE(judged(true, true));
+    leaseNow[OWNER] = IN_DOUBT;
+    KJ_REQUIRE(inDoubt(c.a, 7) && judged(true, false));
+    leaseNow[OWNER] = LOST;
+    KJ_REQUIRE(judged(false, false) && !c.a.mine(7));
+    // The first heartbeat of an epoch is waited for too, but nothing is held under it yet.
+    c.a.begin(8);
+    auto first = c.a.sent(8, false, 0, 0);
+    KJ_REQUIRE(first && inDoubt(c.a, 8) && !c.a.mine(8) && !c.a.mine(7));
+    KJ_REQUIRE(c.a.settled(first, true) && c.a.mine(8));
+    c.a.close(8, "closed by the test");
+    KJ_REQUIRE(!c.a.mine(8));
+  }
+
   static void partnerFence() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-partner-fence-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2275,6 +2522,15 @@ struct DurableLogChannelTest {
         std::cout << "[partner] FAILED " << name << ": " << error.getDescription().cStr() << std::endl;
       }
     };
+    part("doubt-before-write", [&](auto root) { writeInDoubt(io, root, false, true); });
+    part("doubt-during-sync", [&](auto root) { writeInDoubt(io, root, true, true); });
+    part("doubt-then-lost", [&](auto root) { writeInDoubt(io, root, false, false); });
+    part("broken-disk", [&](auto root) { brokenDisk(io, root); });
+    part("doubt-quiet-disk", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::TO_DISK); });
+    part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
+    part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
+    part("doubt-partner-task", [&](auto root) { partnerTaskInDoubt(io, root); });
+    part("doubt-keeps-without-getting", [&](auto root) { keepsWithoutGetting(io, root); });
     part("switched-off", [&](auto root) { grantsSwitchedOff(io, root); });
     part("guards", [&](auto root) { grantGuards(io, root); });
     part("renewal", [&](auto root) { grantsRenewed(io, root); });

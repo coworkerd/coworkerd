@@ -147,6 +147,12 @@ public:
     double atMs = 0;  // the reading it was judged by
   };
   Judgment judge(uint64_t epoch);
+  // Whether what this process has under `epoch` is still its own: held, or once held and only waiting for a heartbeat
+  // that decides. That wait ends one interval after the TTL at the latest. It is enough to go on: to write to the own
+  // disk and to keep a connection, a task or a timer. Whatever has an effect outside asks for HELD: a confirmation, an
+  // answer as a partner, a write to or delete from the bucket, a new term. So HELD stays the rule, and this one is for
+  // places where a refusal could not be made good when the same epoch goes on a moment later.
+  bool mine(uint64_t epoch);
   void close(uint64_t epoch, const char* reason);
   // The lease clock now, judging nothing. Negative: it cannot be read.
   double nowMs() const;

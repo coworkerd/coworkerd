@@ -1372,6 +1372,15 @@ NodeLease::Judgment NodeLease::judge(uint64_t epoch) {
   return {tracker.judge(epoch, now), now};
 }
 
+bool NodeLease::mine(uint64_t epoch) {
+  std::lock_guard lock(mutex);
+  double aheadMs = 0;
+  const auto now = read(aheadMs);
+  const auto verdict = tracker.judge(epoch, now).verdict;
+  // An epoch whose first heartbeat is on its way is waited for as well. Nothing was ever held under it.
+  return verdict == LeaseTracker::Verdict::HELD || (verdict == LeaseTracker::Verdict::WAIT && tracker.renewed());
+}
+
 double NodeLease::nowMs() const {
   std::lock_guard lock(mutex);
   double ahead = 0;

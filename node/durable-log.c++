@@ -898,8 +898,8 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner file job");
   auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory]() {
-    KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
-        "lost owner before disk dispatch");
+    // A refusal here stands for a broken disk (OwnerLog::append), so a lease that is only in doubt must not cause one.
+    KJ_REQUIRE(lease->mine(job->owner.nodeEpoch), "lost owner before disk dispatch");
     return std::make_shared<const data::OwnerFileReply>(job->run(root));
   });
   auto cut = std::get_if<data::SelectedOwnerCut>(&job->action);

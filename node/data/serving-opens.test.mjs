@@ -140,7 +140,7 @@ const store = createServer(async (req, res) => {
 store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 try {
-  const selections = ['initial', 'final', 'shared', 'single', 'existing', 'new']
+  const selections = ['initial', 'final', 'shared', 'single', 'existing', 'new', 'doubt']
     .flatMap(kind => [1, 2].map(n => 'selection-' + kind + '-' + n));
   selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
   const scenarios = sweep ? ['reload-fault-sweep'] : [...selections,
