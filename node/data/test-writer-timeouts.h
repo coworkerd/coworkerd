@@ -62,6 +62,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     WriteCheck skipped;
     uint64_t id;
     TermRecord winner;
+    std::function<void()> install;
   };
   auto& wait = io.waitScope;
   auto& timer = io.provider->getTimer();
@@ -77,8 +78,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   // Every exchange runs while the owner's lease is in doubt: it ran out and a heartbeat still decides.
   static double leaseNow;
   constexpr double IN_DOUBT = 60000, LOST = 65001;
-  enum Order { LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
@@ -89,7 +90,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     KJ_REQUIRE(lease.settled(lease.sent(1, false, 0, 0), true));
     leaseNow = IN_DOUBT;
     KJ_REQUIRE(lease.judge(1).verdict == LeaseTracker::Verdict::WAIT);
-    Root a, b;
+    Root a, b, leaf, fresh;
     std::unique_ptr<GuardedWrite> replacement;
     std::function<kj::Promise<bool>()> reinstall;
     ProcessWriters channel(123, 7);
@@ -126,18 +127,27 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       if (kind != 6 && kind != 7 && kind != 13) read(le(9, 1) + cmd + le(status, 1), kind == 1 ? 176 : 0);
     };
     auto selection = kj::newPromiseAndFulfiller<void>();
-    unsigned started = 0, cancelled = 0, cleared = 0;
+    unsigned started = 0, cancelled = 0, cleared = 0, selected = 0;
     std::optional<kj::Promise<void>> late;
     uint64_t confirmations = 0, failures = 0, refusals = 0;
     auto sealing = kj::newPromiseAndFulfiller<void>();
     auto sealed = kj::newPromiseAndFulfiller<void>();
     std::vector<std::string> deleted;
-    auto attach = [&](Root& root, uint64_t id, Database base, std::string tenant) {
+    // A numbered database is the facet "page" of the object, which the child knows as 7.
+    auto prepare = [&](Root& root, uint64_t id, Database base, std::string tenant) {
       root.id = id;
       auto& obj = base.object;
       auto ref = makeRootStorageRef(obj.namespaceId, obj.objectId, 1);
       auto& route = root.route;
       route = {durableHostName(obj.namespaceId, obj.objectId, 1), ref.uniqueKey, ref.storageId};
+      std::optional<FacetName> facet;
+      PublicationHooks publication;
+      if (base.number) {
+        facet = FacetName{0, "page"};
+        route.facet = 7;
+        route.name = facet->name;
+        publication.latest = [](Term) -> kj::Promise<bool> { co_return true; };
+      }
       FileKey cut{base, {File::CUT, 1, 1, term}};
       auto& winner = root.winner;
       winner = {{obj.namespaceId, 3}, 1, {"owner", 1}, "one", std::string(32, 'd'), {}, 0};
@@ -155,14 +165,15 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       auto replay = std::make_shared<ReplayResult>(history, empty, ReplayFd{});
       NodeImage image{replay, holder, cut.file, winner, bucket, [&root] { return root.disk.admitting && root.tree->attached(root.tree->root()); },
           [&lease] { return lease.mine(1); }};
+      image.facet = facet;
       auto policy = writerPolicy({obj.namespaceId, tenant, state::NamespaceRegistration::CLASS, 1024, 1});
-      root.stream = std::make_unique<OwnerStream>(history, winner, std::nullopt, *holder, objects,
-          bucket, root.disk, *budget, defaultPendingLimits(1000), policy, PublicationHooks{}, empty, listing);
-      auto bind = [peer = root.disk.peer](ObjectSizeHooks hooks) {
-        if (peer) {
-          hooks.local = [local = hooks.local](const Object& object) {
+      root.stream = std::make_unique<OwnerStream>(history, winner, facet, *holder, objects,
+          bucket, root.disk, *budget, defaultPendingLimits(1000), policy, std::move(publication), empty, listing);
+      auto bind = [other = root.disk.peer || facet, number = base.number ? 0u : 1u](ObjectSizeHooks hooks) {
+        if (other) {
+          hooks.local = [local = hooks.local, number](const Object& object) {
             auto result = local(object);
-            result.push_back({{object, 1}, result.at(0).term, 1, 0, 512, 0, 0});
+            result.push_back({{object, number}, result.at(0).term, 1, 0, 512, 0, 0});
             return result;
           };
         }
@@ -183,14 +194,15 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       image.ownsWriter = [&root](SizeHistory& h, OwnerLog& log) {
         return &root.stream->sizes() == &h && &root.stream->owner() == &log;
       };
-      channel.registerWriter(route, image, root.guard->writes, root.guard->history,
+      root.install = [&, image] { channel.registerWriter(root.route, image, root.guard->writes, root.guard->history,
           root.guard->sizes, root.stream->owner(), {}, {}, {
         .skippedGrant = [&root](WriteCheck check) {
           KJ_REQUIRE(!root.skipped);
           root.skipped = std::move(check);
         },
         .openFacet = [&](uint32_t slot, std::string name) {
-          KJ_REQUIRE(slot == 7 && name == "page");
+          KJ_REQUIRE((slot == 7 && name == "page") || (slot == 8 && name == "late"));
+          ++selected;
           return kj::mv(selection.promise);
         },
         .beginMaintenance = [&] { ++started; },
@@ -236,18 +248,28 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           return std::optional<NodeImage>(std::move(next));
         },
         .reinstall = [&] { return reinstall(); }
-      });
-      if (order == CANCEL_RETIRE && &root == &a) return;  // Installed, never selected.
+      }); };
+    };
+    auto open = [&](Root& root) {
+      auto& route = root.route;
+      const auto id = root.id;
       auto name = text(route.objectName);
-      auto storage = text(route.storageId) + le(0, 8) + text("");
+      auto storage = text(route.storageId) + le(route.facet, 4) + le(route.parent, 4) + text(route.name);
       auto before = started;
       action(root, 1, name + text(route.uniqueKey) + storage);
       action(root, 3, {});
-      send(le(3, 1) + le(id, 8) + text(route.objectName + "/0") + name + storage + std::string(44, 0));
+      send(le(3, 1) + le(id, 8) + text(route.objectName + "/" + std::to_string(route.facet)) + name + storage +
+          std::string(44, 0));
       read(le(7, 1) + le(id, 8) + le(0, 1));
       KJ_REQUIRE(started == before, "timer before verified attachment");
       action(root, 4, le(id, 8) + le(0, 4));
       KJ_REQUIRE(started == before + 1, "missing stream maintenance");
+    };
+    auto attach = [&](Root& root, uint64_t id, Database base, std::string tenant) {
+      prepare(root, id, std::move(base), std::move(tenant));
+      root.install();
+      if (order == CANCEL_RETIRE && &root == &a) return;  // Installed, never selected.
+      open(root);
     };
     attach(a, 21, db, "blue");
     if (order == NO_RESERVATION) {
@@ -490,6 +512,57 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
       KJ_REQUIRE(a.stream->owner().confirmedThrough(db, term) == 1 &&
           a.guard->history.current().through == 1 && !a.guard->history.writesPending());
+      continue;
+    }
+    auto close = [&](Root& r) {
+      send(le(7, 1) + le(r.id, 8) + text(r.route.objectName + "/" + std::to_string(r.route.facet)) + std::string(16, 0));
+    };
+    if (order == FACET_IDLE) {
+      // The root only passes calls on to its facet and has written nothing.
+      // The child closes both while the next request is on the way.
+      attach(leaf, 24, {db.object, 1}, "blue");
+      prepare(fresh, 25, db, "blue");
+      unsigned reinstalls = 0;
+      reinstall = [&]() -> kj::Promise<bool> {
+        ++reinstalls;
+        KJ_REQUIRE(channel.detachClosed(leaf.route) && channel.detachClosed(a.route));
+        fresh.install();
+        co_return true;
+      };
+      close(leaf);
+      close(a);
+      open(fresh);
+      KJ_REQUIRE(reinstalls == 1 && !channel.available(leaf.route), "reused a root over its closed facet");
+      // Now the facet opens as after any other idle close.
+      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
+      auto& r = leaf.route;
+      send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(7, 4) + le(0, 4) + text("page"));
+      action(b, 10, text("other"));
+      KJ_REQUIRE(selected == 1 && selection.fulfiller->isWaiting(), "refused a facet after an idle close");
+      KJ_REQUIRE(channel.attached(fresh.route, fresh.id) && channel.attached(b.route, b.id) && !running.poll(wait));
+      continue;
+    }
+    if (order == FACET_RELOAD) {
+      // A second facet takes too long to open. The child closes the whole
+      // tree. Reloading it still reuses the unchanged root and its first
+      // facet in place: `reinstall` is unset here.
+      attach(leaf, 24, {db.object, 1}, "blue");
+      delayed = true;
+      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
+      auto& r = a.route;
+      send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(8, 4) + le(0, 4) + text("late"));
+      action(b, 10, text("other"));
+      KJ_REQUIRE(selected == 1);
+      limit.fulfiller->fulfill();
+      read(le(6, 1) + le(a.id, 8));
+      read(le(9, 1) + cmd + le(1, 1));
+      delayed = false;
+      auto reload = channel.reloadTree(r);
+      KJ_REQUIRE(!reload.poll(wait));
+      close(leaf);
+      close(a);
+      KJ_REQUIRE(!timer.timeoutAfter(kj::SECONDS, kj::mv(reload)).wait(wait), "installed an unchanged tree anew");
+      KJ_REQUIRE(channel.available(r) && channel.available(leaf.route) && !running.poll(wait));
       continue;
     }
     if (order == SLOW_COPY || order == EOF_COPY) {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A facet no longer fails call after call when a request comes about 10 seconds after the last one, just as its object is
+  closed for being idle. It hit objects that write nothing themselves and keep their data in facets only.
+  [#1138](https://github.com/coworkerd/coworkerd/issues/1138)
+
 ## 0.7.5 (2026-12-26)
 
 A request no longer waits for the object store when its Worker is loaded and its object or database is open. The bucket
