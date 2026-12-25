@@ -1575,6 +1575,58 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   KJ_REQUIRE(forward.kind == Kind::FORWARD && forward.nodeId == id && forward.nodeEpoch == 8 &&
       !forward.epoch && !terms.latest(scope).wait(wait));
   KJ_REQUIRE(accept(0).wait(wait).status == 409, "forwarded a forwarded request");
+  {
+    // An owner that took a request is kept: the next one asks the store nothing, whatever the store would say.
+    KJ_DEFER(probe.unknown = false);
+    probe.unknown = true;
+    auto scans = probe.scans;
+    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner that was only selected");
+    shards.forwarded(ns, index, forward, "accepted");
+    auto again = [&](const char* what) {
+      auto next = request();
+      KJ_REQUIRE(next.poll(wait), what);
+      auto route = kj::mv(next).wait(wait);
+      KJ_REQUIRE(route.kind == Kind::FORWARD && route.kept && route.nodeId == id && route.nodeEpoch == 8 &&
+          route.address == forward.address && probe.scans == scans, what, route.code.c_str());
+      return route;
+    };
+    scans = probe.scans;
+    auto kept = again("asked the store for a kept owner");
+    shards.forwarded(ns, index, kept, "OVERLOADED");
+    kept = again("an owner that is full lost its place");
+    // It holds a term by now. An older answer replaces nothing, and only the refusal of the kept owner ends it.
+    auto numbered = kept;
+    numbered.epoch = 7;
+    shards.forwarded(ns, index, numbered, "accepted");
+    shards.forwarded(ns, index, kept, "accepted");
+    shards.forwarded(ns, index, kept, "DO_SHARD_EPOCH_MISMATCH");
+    KJ_REQUIRE(again("an older refusal ended a newer owner").epoch == 7);
+    shards.forwarded(ns, index, numbered, "DO_SHARD_EPOCH_MISMATCH");
+    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner that said no");
+    // The member table no longer lists it like this: another epoch, a drain, no member at all.
+    for (int gone = 0; gone < 3; ++gone) {
+      shards.forwarded(ns, index, numbered, "accepted");
+      scans = probe.scans;
+      again("lost the owner before the change");
+      auto member = membership.members.at(id);
+      if (gone == 0) membership.members[id].epoch = "9";
+      if (gone == 1) membership.members[id].state = "draining";
+      if (gone == 2) membership.members.erase(id);
+      KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner that left", gone);
+      membership.members[id] = member;
+      KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "an owner that left came back by itself", gone);
+    }
+    shards.forwarded(ns, index, numbered, "accepted");
+    scans = probe.scans;
+    again("lost the owner before the registration ended");
+    membership.selfExpired = true;
+    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "forwarded without a registration");
+    membership.selfExpired = false;
+    again("a refusal for another reason ended the owner");
+    shards.dropAll("registration ended");
+    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner across a registration");
+  }
+  KJ_REQUIRE(!terms.latest(scope).wait(wait));
   reset();
   KJ_REQUIRE(!objects.exists(heartbeat).wait(wait));
   probe.beforeDispatch = protect;
@@ -4422,8 +4474,8 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(frameReady(2) && !frameReady(1) && !port.socketFrameCurrent(writer.root, "empty", 13, 2));
     auto stopped = NodeFinishReceiver::stopping(port, notice);
     // Wait for the real pre-dispatch barrier while holding the old
-    // request. A forward that matches at entry can cross this exact
-    // continuation. The same epoch arriving afterwards is stale.
+    // request. A forward for a term of this home can cross the
+    // continuation, and one that arrives afterwards still names this owner.
     auto forward = [&] { return shards.accept(rolling.namespaceId, rolling.number, routed.epoch); };
     auto pending = forward();
     KJ_REQUIRE(!pending.poll(wait), "new dispatch crossed the required stop");
@@ -4469,7 +4521,12 @@ void nodePortTest(std::string_view mode) {
     auto accepted = pending.wait(wait);
     KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&
         accepted.dataEpoch == warm.dataEpoch, "matching call lost at partner barrier", accepted.status);
-    KJ_REQUIRE(forward().wait(wait).status == 409, "obsolete forward accepted");
+    auto kept = forward().wait(wait);
+    KJ_REQUIRE(kept.kind == ShardRoute::Kind::LOCAL && kept.epoch == warm.epoch && kept.dataEpoch == warm.dataEpoch,
+        "sender that kept this owner refused after a partner change", kept.status);
+    // Term 1 was another home, whoever owned it.
+    KJ_REQUIRE(shards.accept(rolling.namespaceId, rolling.number, 1).wait(wait).status == 409,
+        "obsolete forward accepted");
     auto home = [&](const ShardRoute& route) {
       return homeFields(rolling.namespaceId, writer.root.objectId, route.dataEpoch, route.epoch);
     };

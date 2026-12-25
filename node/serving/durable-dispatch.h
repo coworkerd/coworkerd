@@ -233,6 +233,8 @@ public:
       co_return kj::mv(ran.dispatched);
     }
     auto route = co_await shards.route(request.target.namespaceId, request.target.shard);
+    // An owner looked up in the store gets one more attempt. A kept one can be out of date: its refusal costs neither.
+    uint32_t attempts = 2;
     for (uint32_t attempt = 1;; ++attempt) {
       if (route.kind == coworkerd::ShardRoute::Kind::REFUSE) {
         shards.countRefusal(route.code);
@@ -249,7 +251,6 @@ public:
         co_return kj::mv(ran.dispatched);
       }
       // The owner, or the shard's default owner asked to take it (epoch 0).
-      const bool designated = route.epoch == 0;
       line.route = "forwarded";
       line.node = route.nodeId;
       request.target.shardEpoch = route.epoch;
@@ -266,20 +267,21 @@ public:
                 request.remoteOpen(route.nodeId, makeInvocation(), route.address, deadline, *version), controlOpen)
           : co_await controlOpen();
       if (!result.failure) {
-        shards.forwarded(designated, "accepted");
+        shards.forwarded(request.target.namespaceId, request.target.shard, route, "accepted");
         // The owner writes the request's own line, with its answer.
         log(line, request.target, nullptr, 0, "", started);
         co_return BindingDispatch::Dispatched{kj::mv(result.dispatcher)};
       }
       const auto failure = *result.failure;
-      shards.forwarded(designated, failure.code);
-      if (!result.retryable || failure.code == "LEASE_EXPIRED" || attempt >= 2) co_return refused(failure);
+      shards.forwarded(request.target.namespaceId, request.target.shard, route, failure.code);
+      if (!result.retryable || failure.code == "LEASE_EXPIRED" || attempt >= attempts) co_return refused(failure);
       // Refused before it ran, or never sent: its own line, then the owner looked for once more.
       server.observeLocalRefusal(failure, "durableObject");
       log(line, request.target, nullptr, failure.status, failure.code, started);
       line.attempt = attempt + 1;
       const auto previous = route;
       route = co_await shards.route(request.target.namespaceId, request.target.shard);
+      if (previous.kept && !route.kept) ++attempts;
       // Refresh ownership once, but do not spend a second peer timeout on the same unavailable owner instance.
       // A new owner or epoch can still take the request, since no event has been sent.
       if (failure.code == "PEER_UNAVAILABLE" && route.kind == coworkerd::ShardRoute::Kind::FORWARD &&
