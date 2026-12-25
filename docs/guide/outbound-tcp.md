@@ -375,7 +375,7 @@ a connection before the tenant reaches 256.
 A tenant looks up at most 8 names at a time on a node, `fetch()` and TCP
 together, and all tenants together at most 32. More lookups wait. So a call that
 looks up many new names at once takes longer than in 0.7.3: 178 ms in place of
-91 ms for 64 names in our test. Four tenants with slow names can still take all
+91 ms for 64 names in our test, where each lookup took 20 ms. Four tenants with slow names can still take all
 32 places, and other tenants then wait with their new names. Addresses, names
 that the node has looked up shortly before, and the cluster's own names do not wait.
 
