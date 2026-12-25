@@ -5,7 +5,7 @@ usage: measure-parts.py LOG_DIRECTORY...
 
 Each directory holds the unpacked logs of one green CI run:
   gh api repos/OWNER/REPOSITORY/actions/runs/RUN/logs > logs.zip
-Writes tests/unit-seconds.json, the CTest cases of at least half a second, and tests/cluster/project-seconds.json,
+Writes tests/unit-seconds.json, the CTest cases of at least half a second, and tests/cluster/project-seconds.mjs,
 each cluster project under the name of its first case, with its start and teardown. The median of the runs counts.
 """
 import collections
@@ -15,6 +15,11 @@ import pathlib
 import re
 import statistics
 import sys
+
+CLUSTER_HEAD = '''\
+// Seconds of each cluster project with its start and teardown, under the name of its first case. Written by
+// scripts/measure-parts.py. run.mjs divides the projects by them.
+export default '''
 
 
 def lines(path):
@@ -55,13 +60,14 @@ def main():
         raise SystemExit('No measured cases in these logs')
     root = pathlib.Path(__file__).parents[1]
     times = {name: statistics.median(values) for name, values in unit.items()}
-    write(root / 'tests/unit-seconds.json', {name: round(time, 1) for name, time in times.items() if time >= 0.5})
-    write(root / 'tests/cluster/project-seconds.json',
+    write(root / 'tests/unit-seconds.json', '', '\n',
+          {name: round(time, 1) for name, time in times.items() if time >= 0.5})
+    write(root / 'tests/cluster/project-seconds.mjs', CLUSTER_HEAD, ';\n',
           {name: round(statistics.median(values)) for name, values in cluster.items()})
 
 
-def write(path, times):
-    path.write_text(json.dumps(dict(sorted(times.items())), indent=2) + '\n')
+def write(path, head, tail, times):
+    path.write_text(head + json.dumps(dict(sorted(times.items())), indent=2) + tail)
     print(f'{path.name}: {len(times)} entries, {sum(times.values()) / 60:.0f} min')
 
 

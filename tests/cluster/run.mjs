@@ -3,7 +3,7 @@ import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -11,6 +11,7 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   threadedAlarmRetry, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { bucketCensus } from './bucket-census.mjs';
+import projectSeconds from './project-seconds.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
 import { partitionOptions, runPartition } from './faults/partition.mjs';
@@ -99,9 +100,6 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   }
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
-
-// Measured with setup and teardown by scripts/measure-parts.py, under the name of the first case of the project.
-const projectSeconds = JSON.parse(readFileSync(new URL('project-seconds.json', import.meta.url), 'utf8'));
 
 // Give whole projects to shards, the longest first, each to the shard with the least so far. Returns the shard of
 // each project, numbered from 1 by the first project in each.

@@ -1,4 +1,6 @@
-{
+// Seconds of each cluster project with its start and teardown, under the name of its first case. Written by
+// scripts/measure-parts.py. run.mjs divides the projects by them.
+export default {
   "accepting-assets": 31,
   "accepting-binding-durable": 89,
   "accepting-binding-http": 31,
@@ -207,4 +209,4 @@
   "worker-history": 51,
   "writer-facet-deletion-return": 43,
   "writer-facet-select": 106
-}
+};

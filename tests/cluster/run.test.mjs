@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
@@ -15,6 +15,7 @@ import { directTrial } from './direct-trial.mjs';
 import { divideProjects, main, runSuite } from './run.mjs';
 import { bucketCensus, layouts, readPatterns } from './bucket-census.mjs';
 import { mergeCensus } from './merge-census.mjs';
+import projectSeconds from './project-seconds.mjs';
 import { requestShape } from './storage/s3-request.mjs';
 import { listPages, recorder } from './storage/census.mjs';
 import { createServer } from 'node:http';
@@ -748,7 +749,7 @@ test('every shard count partitions whole projects in registration order', async 
 });
 
 test('no shard is longer than another one by more than its shortest project', () => {
-  const measured = Object.values(JSON.parse(readFileSync(new URL('project-seconds.json', import.meta.url), 'utf8')));
+  const measured = Object.values(projectSeconds);
   for (let count = 1; count <= measured.length; ++count) {
     const shards = Array.from({ length: count }, () => []);
     for (const [i, shard] of divideProjects(measured, count).entries()) shards[shard - 1].push(measured[i]);
