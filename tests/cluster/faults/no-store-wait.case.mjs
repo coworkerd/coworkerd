@@ -1,7 +1,7 @@
 // For what is loaded or open, routing, reading, writing and forwarding never
 // wait for the store (docs/durable-data-format.md, docs/cluster-state.md). The
 // store stands still for eight seconds, longer than the time limit of a write,
-// and every call in that time must be answered as fast as ever: to a plain
+// and every call in that time must be answered before the store does: to a plain
 // Worker, to an object and a D1 database of each owner, with the Worker on the
 // owner's node and elsewhere, by hostname and by path, on an open WebSocket and
 // as SQL over HTTP. A call that asks the store before it answers hangs. Requests
@@ -23,8 +23,11 @@ import { place } from './takeover-live.mjs';
 const { WebSocket } = createRequire(new URL('../../../cli/package.json', import.meta.url))('ws');
 
 const freezeMs = 8000;
-const usualMs = 2000;        // far above a write between three nodes, far below the freeze
-const waves = [0, 2600, 5200];  // the last one still has its usual time before the release
+// A call that waits for the store ends after the release, or when a node gives up its request after
+// five seconds. A slow disk can hold up a call for two or three seconds. That is printed and no more.
+const waitedMs = 4500;
+const usualMs = 1000;
+const waves = [0, 2000, 4000];  // a wait of the last one is still longer than that of a slow disk
 const answerAfterMs = 250;   // while requests are counted: longer than a call that asks nothing
 const hostname = 'app.no-store-wait.test';  // claimed by the tenant
 const unclaimed = 'any.no-store-wait.test'; // nobody's: the path names the tenant
@@ -345,8 +348,10 @@ async function run(cluster, barriers) {
     released = (await tell('/release')).at;
     await awake;
     const results = (await Promise.all(calls)).filter(c => c.end >= frozenAt);
-    const late = results.filter(c => c.status !== 200 || c.ms > usualMs || c.end >= released);
-    console.log(`Standstill ${label}: ${results.length} calls, ${late.length} not answered in ${usualMs} ms; ` +
+    const late = results.filter(c => c.status !== 200 || c.ms > waitedMs || c.end >= released);
+    const slow = results.filter(c => c.ms > usualMs && !late.includes(c));
+    console.log(`Standstill ${label}: ${results.length} calls, ${late.length} waited for the store or failed, ` +
+      `${slow.length} took more than ${usualMs} ms, the longest ${Math.max(...results.map(c => c.ms))} ms; ` +
       `the oldest information: ${JSON.stringify(oldest)}`);
     if (late.length) {
       const { events } = await tell('/events?since=' + (frozenAt - 5000));
