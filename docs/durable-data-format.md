@@ -1165,7 +1165,7 @@ hold up recovery of a missing predecessor page size (section 6.3).
 The partner can start that read while the reply is pending. Retirement
 still waits for settlement.
 
-For an unreachable node the operator first prevents the node from running or restarting under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
+For an unreachable node the operator first switches its machine off, so that the node cannot run or come back by itself under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
 
 No waiting time replaces this exclusion, in any version. A partner no longer verifies each write against the store (6.3). A node that was declared lost and still runs stops only when it reads its own record in a background round, and a paused machine does not notice how long it stood still. Until then it can confirm writes for a former owner that the new owner does not have.
 

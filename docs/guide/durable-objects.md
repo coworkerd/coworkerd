@@ -391,10 +391,11 @@ release, requests get `503 DO_SHARD_WAITING` before execution.
 **Two nodes.** Losing the partner can stall writes until the owner opens a term without
 partners. It can then confirm on its own disk. Losing that disk permanently before upload
 can lose confirmed data. Keep the original data directory with its node ID. A timeout cannot
-stand in for a release. Before declaring a node permanently lost, prevent it from running or
-restarting under that ID and wait for all its membership leases to expire. Keep it excluded
-through any uncertain result. Retirement can sacrifice the only remaining copy. A node that is
-declared lost while it can still run may confirm writes that the new owner does not have.
+stand in for a release. Before declaring a node permanently lost, switch its machine off, make
+sure that it cannot come back by itself under that ID, and wait for all its membership leases
+to expire. Keep it excluded through any uncertain result. Retirement can sacrifice the only
+remaining copy. A machine that only stands still can wake up and confirm writes that the new
+owner does not have. One such declaration can lose a confirmed write.
 
 **Three nodes with both partners unreachable.** Even if the object store
 still answers, the owner may start confirming writes on its own disk alone. In [three-machine tests on 0.7.3](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
@@ -425,8 +426,7 @@ Without a reply it goes on for what is left of its lease, which is 15 seconds by
 
 In the [0.7.3 tests](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
 9 of 16 runs saw old values over WebSockets opened before the pause, the latest 3.5 seconds
-after the machine resumed. No confirmed write was missing in any run. Up to 0.7.4 requests over
-HTTP asked the object store on their way, and the tests found no old values there.
+after the machine resumed. No confirmed write was missing in any run.
 
 ### How a partner checks a write
 
