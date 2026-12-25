@@ -1,7 +1,70 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "catalog/worker-loads.h"
+#include "invocation-contract.h"
+#include "invocation-leases.h"
+#include "websocket-handoff-progress.h"
+#include "ordinary-websocket-transport.h"
+#include "admission-credits.h"
+#include "trial-verdict.h"
+#include "placement-contract.h"
+#include "rpc-error.h"
+#include "coworkerd.capnp.h"
+#include "config.h"
+#include "native-resource-plan.h"
+#include "log-cleaning.h"
+#include "log-sink.h"
+#include "support.h"
+#include "durable-log.h"
+#include "durable-log-port.h"
+#include "managed-websocket-delivery.h"
+#include "object-response.h"
+#include "platform-definition.h"
+#include "deployment.h"
+#include "process-pool.h"
+#include "peer-auth.h"
+#include "peer-execution.h"
+#include "request-lease.h"
+#include "tenancy.h"
+#include "execution-event.h"
+#include "execution-http-events.h"
+#include "invocation-rejection.h"
+#include "managed-websocket-upload.h"
+#include "native-execution-state.h"
+#include "outbound-policy.h"
+
+#include <capnp/any.h>
+#include <capnp/compat/http-over-capnp.h>
+#include <capnp/message.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/memory.h>
+#include <kj/string.h>
+#include <openssl/sha.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace rpc = coworkerd::v1::rpc;
+namespace fs = std::filesystem;
 
 namespace {
 

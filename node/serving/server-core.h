@@ -1,7 +1,117 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+#include "serving/websocket-registry.h"
+
+#include "asset-layer.h"
+#include "catalog/gateway-ingress.h"
+#include "catalog/worker-loads.h"
+#include "data/active-root.h"
+#include "invocation-contract.h"
+#include "invocation-leases.h"
+#include "admission-credits.h"
+#include "admission-finish.h"
+#include "event-loop.h"
+#include "forwarding-loop.h"
+#include "request-counters.h"
+#include "trial-verdict.h"
+#include "placement-contract.h"
+#include "node-cpu.h"
+#include "reasons.h"
+#include "event-loop-trace.h"
+#include "rpc-error.h"
+#include "coworkerd.capnp.h"
+#include "config.h"
+#include "native-resource-plan.h"
+#include "code-package.h"
+#include "log-cleaning.h"
+#include "log-sink.h"
+#include "support.h"
+#include "membership.h"
+#include "durable-log.h"
+#include "durable-log-port.h"
+#include "durable-shards.h"
+#include "platform-definition.h"
+#include "object-state.h"
+#include "deployment.h"
+#include "desired-state.h"
+#include "process-pool.h"
+#include "memory-watermark.h"
+#include "memory-observation.h"
+#include "egress.h"
+#include "egress-lease.h"
+#include "json.h"
+#include "peer-execution.h"
+#include "request-lease.h"
+#include "tenancy.h"
+#include "tenants.h"
+#include "catalog/runtime-consumers.h"
+#include "catalog/usage-driver.h"
+#include "catalog/worker-source.h"
+#include "execution-budget-returns.h"
+#include "execution-grant.h"
+#include "execution-http-events.h"
+#include "ingress-routing.h"
+#include "managed-websocket-upload.h"
+#include "native-execution-state.h"
+#include "native-start-reports.h"
+#include "outbound-policy.h"
+#include "root-objects.h"
+#include "secret-dictionary.h"
+#include "selected-ingress.h"
+#include "websocket-policy-reports.h"
+
+#include <capnp/compat/http-over-capnp.h>
+#include <capnp/compat/json.h>
+#include <capnp/message.h>
+#include <capnp/schema.h>
+#include <kj/array.h>
+#include <kj/async-io.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <kj/exception.h>
+#include <kj/memory.h>
+#include <kj/one-of.h>
+#include <kj/string.h>
+#include <kj/time.h>
+#include <kj/timer.h>
+#include <openssl/rand.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <exception>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace coworkerd {
+std::function<void(bool)> deferPreparedCpuUsage(const std::shared_ptr<ProcessCall>& call);
+}  // namespace coworkerd
 
 namespace {
 

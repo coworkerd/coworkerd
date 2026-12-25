@@ -1,7 +1,29 @@
 #pragma once
 
-// A part of main.c++: included only there and in the order of its list, because its names are in an anonymous
-// namespace.
+// A part of main.c++. Its names are in an anonymous namespace: only main.c++ and the other parts include it.
+
+#include "serving/shared-types.h"
+
+#include "invocation-contract.h"
+#include "coworkerd.capnp.h"
+#include "sql-http-cancellation.h"
+#include "process-pool.h"
+#include "invocation-rejection.h"
+
+#include <capnp/compat/http-over-capnp.h>
+#include <kj/async-io.h>
+#include <kj/async.h>
+#include <kj/compat/http.h>
+#include <kj/exception.h>
+#include <kj/memory.h>
+#include <kj/string.h>
+
+#include <functional>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace {
 
