@@ -1786,10 +1786,11 @@ The same line can stand in the log for a moment in any upgrade. It matters when 
 5. **Look at the versions** with step 6 of [Nodes with Compose](#nodes-with-compose). Every line has to say 0.7.5 and end with
    `ok`.
 
-**To switch the new behavior off** on a node, set `durableObjects.partnerGrants` to `false` in its configuration file and
-restart it. With Compose this needs a configuration file of your own (`COWORKERD_CONFIG`).
-[How a partner checks a write](durable-objects.md#how-a-partner-checks-a-write) says what it does and what the state of a node
-shows.
+**There is no switch for the whole of the new behavior.** `durableObjects.partnerGrants: false` in the configuration file of a
+node only makes this node, as a partner, check every write in the store before it takes it, as in 0.7.4
+([how a partner checks a write](durable-objects.md#how-a-partner-checks-a-write)). With Compose this needs a configuration
+file of your own (`COWORKERD_CONFIG`). What a node keeps in memory about owners, namespaces and host names has no setting. To
+be without it, go back to 0.7.4.
 
 **Going back to 0.7.4.** First take `partnerGrants` out of the configuration files of the nodes and of the control plane, if
 you set it. 0.7.4 does not start with it, also when it is `false`. Nothing else has to change. Then one node at a time, with the
