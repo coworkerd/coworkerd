@@ -191,6 +191,30 @@ export class Cluster {
     return this.commandWithOutput('docker', this.composeArgs(args), options);
   }
 
+  // A busy service can log more than execFile's buffer in one case.
+  // Consume both pipes concurrently, keeping only the unfinished line.
+  async composeLines(args, onLine) {
+    const child = spawn('docker', this.composeArgs(args), {
+      cwd: this.directory, env: this.env, signal: this.signal, timeout: 60000,
+      stdio: ['ignore', 'pipe', 'pipe'], killSignal: 'SIGKILL',
+    });
+    async function read(stream) {
+      let tail = '';
+      for await (const chunk of stream.setEncoding('utf8')) {
+        const rows = (tail + chunk).split(/\r?\n/);
+        tail = rows.pop();
+        for (const row of rows) onLine(row);
+      }
+      if (tail) onLine(tail);
+    }
+    try {
+      const [[code, signal]] = await Promise.all([once(child, 'close'), read(child.stdout), read(child.stderr)]);
+      if (code !== 0) throw new Error('docker compose ' + args[0] + ' exited with ' + (signal ?? code));
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }
+
   compose(args, options) {
     return this.command('docker', this.composeArgs(args), options);
   }

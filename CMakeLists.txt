@@ -752,6 +752,8 @@ set_tests_properties(node-native-receipt-checks PROPERTIES TIMEOUT 10)
 include(tests/cluster/faults/tests.cmake)
 add_test(NAME cluster-ownership-chain COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/ownership-chain.test.mjs")
+add_test(NAME cluster-case-logs COMMAND "${COWORKERD_TEST_NODE}" --test
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/case-logs.test.mjs")
 add_test(NAME cluster-project-selection COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/run.test.mjs")
 add_test(NAME accepting-http-cpu-profile COMMAND "${COWORKERD_TEST_NODE}" --test

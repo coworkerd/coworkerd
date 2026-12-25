@@ -71,9 +71,10 @@ fail the trace before the runner's 4 MiB output limit.
 ### Running shards
 
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
-setup or teardown exits nonzero. Linux pull-request CI runs nine shards on separate Ubuntu runners,
-using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
-sequentially. Cases that share a Compose project stay in their original order on the same shard.
+setup or teardown exits nonzero. [Linux pull-request CI](../../.github/workflows/ci.yml) assigns each shard
+to a separate Ubuntu runner. All shards use the same daemons and verified kernel from the Linux build.
+Each shard runs its projects sequentially. Cases that share a Compose project stay in their original order
+on the same shard.
 The required Linux check passes when the Linux build, unit tests and every shard pass.
 
 ```sh
@@ -87,6 +88,41 @@ Set `COWORKERD_CLUSTER_BIN_DIR` to use daemons and a launcher from a different b
 For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally loaded release image and
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
+
+### Case logs
+
+The runner reads each node's and the API server's Compose output and new lines in each
+node's log directory. In each Compose project it takes a baseline before the first case
+and reads again after each case returns or throws. The next case starts at the previous
+end time and file offsets, so it includes late output between cases. The reader uses the
+existing Node image with read-only mounts, follows rotations even when a node is stopped
+and leaves a partial line for the next read. It skips Worker history and PID files.
+
+CI shards with `COWORKERD_CLUSTER_LOG_FILE` set fail a case on a missing source, a collection
+error or an unexpected KJ `error` or `fatal` diagnostic. Both `[log-dropped]` and the
+`[do-log]` event `lines-dropped` count as collection errors. A `[do-log]` line without a valid
+JSON object is a `malformed-do-log` finding. The reader keeps the source and original line
+and continues scanning the remaining lines and nodes.
+
+The shards also fail on unexpected `[do-log]` events `task-failed`, `delivery-failed`,
+`object-operation-failed`, `usage-failed`, `usage-publish-failed`, `disk-usage-failed`
+and `database-preview-failed`. The one foreground outcome,
+`object-operation-failed` with `step=request`, records a 5xx response that the case checks.
+The runner counts these separately per case. A throwing case keeps its original error.
+Other runs, including named cases, kernel and release runs, print findings and gaps for
+review without changing the case result.
+
+[Log exceptions](log-allow.json) name an open issue, one case, a whole message pattern and
+the maximum observed count for that case. Each extra occurrence fails the case.
+The source distinguishes node output, API output and runtime files. Only instance numbers,
+epochs, rotation suffixes, build paths, product line numbers and stack addresses are normalized.
+
+Set `COWORKERD_CLUSTER_LOG_FILE` to write a JSON Lines file with the selection followed by one
+record per case, including time and file boundaries, matches and gaps. A rerun replaces only
+that shard's report. The required Linux job checks the complete set of shard selections, unused entries and
+open issues with `node tests/cluster/merge-case-logs.mjs case-logs`. To repeat that step, place
+the downloaded files in `case-logs/` and set `GITHUB_REPOSITORY=coworkerd/coworkerd` with
+an authenticated GitHub CLI.
 
 ### Bucket census
 
@@ -139,7 +175,7 @@ database cases. It uses the default peer settings and checks the pinned executab
 dispatch for its own tenant and namespace. `durable-takeover` runs last because it kills the owner.
 Selecting the release case by name still starts a fresh project for that case alone.
 
-Custom runners can request at most one shard per project. CI runs nine shards.
+Custom runners can request at most one shard per project.
 
 ### Node.js module guide
 

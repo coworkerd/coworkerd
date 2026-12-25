@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-// Run the unmodified entry point in a child. Only the suite's Cluster and
-// the case directory are replaced. A missing step must not end Node early.
+// Run the unmodified entry point in a child with a fake cluster, its log
+// reader and isolated cases. A missing step must not end Node early.
 test('runner lists, shards, selects, times out and closes an isolated case', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fault-runner-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -15,7 +15,7 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
   await mkdir(cases);
   await copyFile(new URL('run.mjs', source), join(root, 'run.mjs'));
   for (const name of await readdir(source)) {
-    if (name.endsWith('.mjs') && name !== 'run.mjs' && name !== 'cluster.mjs') {
+    if (name.endsWith('.mjs') && !['run.mjs', 'cluster.mjs', 'case-logs.mjs'].includes(name)) {
       await symlink(new URL(name, source), join(root, name));
     }
   }
@@ -27,6 +27,11 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
   }
   // Unselected WebSocket suites import ws while building their case list.
   await writeFile(join(root, 'ws.js'), 'module.exports = {};');
+  await writeFile(join(root, 'case-logs.mjs'), `
+    export class CaseLogs {
+      run(cluster, name, test) { return test(cluster); }
+    }
+  `);
   await writeFile(join(root, 'cluster.mjs'), `
     import { rm } from 'node:fs/promises';
     export class Cluster {

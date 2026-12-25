@@ -13,6 +13,7 @@ import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster, deploymentPosition } from './cluster.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
+import { CaseLogs } from './case-logs.mjs';
 import { bucketCensus, layouts, readPatterns } from './bucket-census.mjs';
 import { mergeCensus } from './merge-census.mjs';
 import { requestShape } from './storage/s3-request.mjs';
@@ -562,6 +563,7 @@ test('busy callbacks pass the expected route, delay, park flag and ending', asyn
 });
 
 test('two-peers shares a clean project and runs once in a fresh one after a forwarded leak', async t => {
+  t.mock.method(CaseLogs.prototype, 'run', (cluster, name, test) => test(cluster));
   const first = 'websocket-parked-busy-forwarded';
   const { selected, options, freshAfterFailure } = (await projects()).find(p => p.names.includes(first));
   const starts = [], calls = [], failures = [], releases = [];
@@ -680,6 +682,7 @@ test('busy handoffs reject an unreleased hold and stale gates on either route at
 });
 
 test('busy project recovery preserves all outcomes and requires successful teardown', async t => {
+  t.mock.method(CaseLogs.prototype, 'run', (cluster, name, test) => test(cluster));
   const { selected, options } = (await projects()).find(p => p.names.includes('websocket-parked-busy-forwarded'));
   const names = selected.map(([name]) => name);
   const events = [];
@@ -1103,6 +1106,7 @@ test('the final listing follows every page and rejects an incomplete scan', asyn
 });
 
 test('a shared project switches writers before the case and checks before cleanup', async t => {
+  t.mock.method(CaseLogs.prototype, 'run', (cluster, name, test) => test(cluster));
   const events = [];
   t.mock.method(Cluster.prototype, 'start', async function () { events.push(this.firstCase); });
   t.mock.method(Cluster.prototype, 'reportMemory', async () => {});

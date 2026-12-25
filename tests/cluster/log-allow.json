@@ -1,0 +1,86 @@
+[
+  {
+    "issue": 979,
+    "case": "threaded-sql-cli-parity",
+    "max": 30,
+    "pattern": "node [do-log] {\"event\":\"task-failed\",\"nodeId\":\"<node>\",\"nodeEpoch\":\"<epoch>\",\"error\":\"expected current && !node->revocations->isNamespaceDeleted(shard.namespaceId) && !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(); no current tenant for this shard\"}"
+  },
+  {
+    "issue": 980,
+    "case": "durable-threaded-migration",
+    "max": 1,
+    "pattern": "node kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = (remote):0: disconnected: remote exception: remote.broken.codeUpdated; jsg.Error: Durable Object reset because its code was updated"
+  },
+  {
+    "issue": 980,
+    "case": "websocket-parked-lifecycle",
+    "max": 1,
+    "pattern": "node kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = node/forwarding-loop.c++:<line>: disconnected: test canceled the committed exchange"
+  },
+  {
+    "issue": 980,
+    "case": "native-session-loss-outcomes",
+    "max": 2,
+    "pattern": "node kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = capnp/rpc.c++:3656: disconnected: Peer disconnected."
+  },
+  {
+    "issue": 980,
+    "case": "accepting-placement-exit",
+    "max": 1,
+    "pattern": "node kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = capnp/rpc.c++:3656: disconnected: Peer disconnected."
+  },
+  {
+    "issue": 980,
+    "case": "accepting-started-limit-outcome",
+    "max": 1,
+    "pattern": "node kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = (remote):0: overloaded: remote exception: remote.jsg.Error: CPU_LIMIT_EXCEEDED"
+  },
+  {
+    "issue": 980,
+    "case": "accepting-started-limit-outcome",
+    "max": 1,
+    "pattern": "node kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = (remote):0: overloaded: remote exception: remote.jsg.Error: MEMORY_LIMIT_EXCEEDED"
+  },
+  {
+    "issue": 980,
+    "case": "durable-threaded-hibernation",
+    "max": 1,
+    "pattern": "node kj/compat/http.c++:8677: error: unhandled exception in HTTP server; exception = (remote):0: failed: remote exception: remote.jsg.Error: test abort"
+  },
+  {
+    "issue": 980,
+    "case": "outbound-worker-example",
+    "max": 1,
+    "pattern": "node capnp/compat/http-over-capnp.c++:921: error: e = node/main.c++:<line>: failed: outbound policy execution failed"
+  },
+  {
+    "issue": 980,
+    "case": "outbound-worker",
+    "max": 2,
+    "pattern": "node capnp/compat/http-over-capnp.c++:921: error: e = node/main.c++:<line>: failed: outbound policy execution failed"
+  },
+  {
+    "issue": 980,
+    "case": "durable-threaded-rotation-recovery",
+    "max": 1,
+    "pattern": "node/workerd.log workerd/server/factory/coworkerd-threaded-wal.c++:1216: error: threaded WAL channel closed; error = workerd/server/factory/coworkerd-wal-wire.h:126: disconnected: the node's replicator closed the Durable Object log channel"
+  },
+  {
+    "issue": 980,
+    "case": "durable-threaded-retirement",
+    "max": 1,
+    "pattern": "node/workerd.log workerd/jsg/util.c++:323: error: e = (remote):0: overloaded: remote exception: the node could not restore the durable object's WebSockets"
+  },
+  {
+    "issue": 980,
+    "case": "threaded-sql-transaction-limit",
+    "max": 3,
+    "pattern": "node/workerd.log workerd/jsg/util.c++:323: error: e = workerd/util/sqlite.c++:2716: failed: SQLite failed; dbErrorMessage(err, db) = database or disk is full: SQLITE_FULL"
+  },
+  {
+    "issue": 980,
+    "case": "threaded-sql-spill-limit",
+    "max": 3,
+    "pattern": "node/workerd.log workerd/jsg/util.c++:323: error: e = workerd/util/sqlite.c++:2716: failed: SQLite failed; dbErrorMessage(err, db) = database or disk is full: SQLITE_FULL"
+  }
+]
