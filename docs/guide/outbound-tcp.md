@@ -29,7 +29,7 @@ Review the [cluster addresses](#cluster-addresses) on each node.
   new image while the nodes keep running.
 
 Stay in your existing Compose directory and keep your own
-`docker-compose.yml`. Set `COWORKERD_VERSION=0.7.4` in `.env`. Add these
+`docker-compose.yml`. Set `COWORKERD_VERSION=0.7.5` in `.env`. Add these
 three lines to the existing `x-node-environment` mapping, matching the
 indentation of the neighboring entries. Check that each node inherits
 that mapping.
