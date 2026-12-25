@@ -69,7 +69,8 @@ alongside them. Use `-DCOWORKERD_TEST_WORKERD="$KERNEL_DIR/workerd"` to test the
 After the release gates are accepted, a maintainer dispatches
 [Prepare Coworkerd release](https://github.com/coworkerd/coworkerd/actions/workflows/product-release.yml)
 from `main` with the version in `cli/package.json`. Before dispatch, confirm the open issues named in
-`docs/releases/<version>.md`.
+`docs/releases/<version>.md`, and start [`Nightly`](#what-runs-at-night) by hand on the same commit: it has to be
+green.
 
 Each Linux runner builds once with `scripts/release.sh` and the dispatched commit's kernel pin. CTest uses
 the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
@@ -136,7 +137,7 @@ changes only documents.
 ### What runs at night
 
 The [`Nightly`](.github/workflows/nightly.yml) workflow runs on `main` every night. **A red night is the first work of
-the next day.** Start it by hand before a release (`gh workflow run nightly.yml`). These checks run there and not on a
+the next day.** Before a release it is started by hand (`gh workflow run nightly.yml`). These checks run there and not on a
 pull request:
 
 - `Ingress routing with ThreadSanitizer (linux-x86_64)`: `scripts/check-routing-tsan.sh`, all of it, with its controls
@@ -307,7 +308,7 @@ gh pr edit <number> --add-label run-ci
   after that needs a new run.
 - An author adds it when the work cannot go on without the Linux or cluster result, for example when a unit of a long
   draft is settled. Say in the pull request what the run is for. Do not ask for one after each push: all pull requests
-  share the hosted machines, and a full run takes all 20 of them for about a quarter of an hour.
+  share the hosted machines, and a full run takes 19 of the 20 for about a quarter of an hour.
 - For a pull request from a fork a maintainer adds the label. The run cannot take it off there, so the maintainer
   removes it before asking again.
 

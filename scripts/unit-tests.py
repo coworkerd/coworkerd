@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Choose the CTest cases of one of several parts of the unit and component tests.
+"""Build and run one of several parts of the unit and component tests.
 
-usage: unit-tests.py BUILD_DIRECTORY INDEX/COUNT
+usage: unit-tests.py programs BUILD_DIRECTORY INDEX/COUNT
+       unit-tests.py run BUILD_DIRECTORY INDEX/COUNT RESULT_DIRECTORY
 
-Run it on a configured build directory. It writes BUILD_DIRECTORY/CTestCustom.cmake, which makes `ctest` leave out
-the cases of the other parts, and BUILD_DIRECTORY/all-tests.txt, the names of every registered case. It prints the
-programs that the cases of this part start: these are the targets to build. scripts/check-parts.py compares what the
-parts ran with the full list afterwards.
+`programs` prints the programs that the cases of the part start: these are the targets to build in the configured
+build directory. `run` runs the cases and leaves the names of every registered case (all-INDEX.txt) and the JUnit report
+(unit-INDEX.xml) in the result directory. scripts/check-parts.py compares the two over all parts.
 
 The cases of one test program stay together, so that program is built once. The cost of a program is the measured time
 of its cases in tests/unit-seconds.json, written by scripts/measure-parts.py, and an allowance for building it. The
@@ -19,6 +19,8 @@ import re
 import subprocess
 import sys
 
+CUSTOM = 'CTestCustom.cmake'
+MARK = '# Written by scripts/unit-tests.py for one run of one part.'
 # tests/unit-seconds.json leaves out the cases below half a second.
 UNLISTED_SECONDS = 0.1
 BUILD_SECONDS = 4
@@ -57,13 +59,32 @@ def divide(cases, seconds, count):
     return parts
 
 
+def run(build, index, names, own, results):
+    """Run the cases of the part. CTest leaves out the others by a file that exists only for as long as it runs."""
+    results.mkdir(parents=True, exist_ok=True)
+    (results / f'all-{index}.txt').write_text(''.join(name + '\n' for name in names))
+    others = ''.join(f'  [=[{name}]=]\n' for name in names if name not in own)
+    custom = build / CUSTOM
+    try:
+        custom.write_text(f'{MARK}\nset(CTEST_CUSTOM_TESTS_IGNORE\n{others})\n')
+        return subprocess.run(['ctest', '--test-dir', build, '--output-on-failure', '--no-tests=error',
+                               '--output-junit', results / f'unit-{index}.xml']).returncode
+    finally:
+        custom.unlink()
+
+
 def main():
-    build = pathlib.Path(sys.argv[1]).resolve()
-    index, count = map(int, sys.argv[2].split('/'))
+    if len(sys.argv) != {'programs': 4, 'run': 5}.get(sys.argv[1] if len(sys.argv) > 1 else None):
+        raise SystemExit(__doc__)
+    build = pathlib.Path(sys.argv[2]).resolve()
+    index, count = map(int, sys.argv[3].split('/'))
     if not 1 <= index <= count:
         raise SystemExit('expected INDEX/COUNT')
-    custom = build / 'CTestCustom.cmake'
-    custom.unlink(missing_ok=True)
+    if (custom := build / CUSTOM).exists():
+        # A run that was killed leaves its own file. Any other one belongs to somebody else.
+        if not custom.read_text().startswith(MARK):
+            raise SystemExit(f'{custom} was not written by this script. It would change which cases run.')
+        custom.unlink()
     listing = json.loads(subprocess.run(['ctest', '--test-dir', build, '--show-only=json-v1'],
                                         check=True, capture_output=True, text=True).stdout)
     names = [test['name'] for test in listing['tests']]
@@ -73,11 +94,10 @@ def main():
                          + ', '.join(sorted(set(names) ^ set(cases))))
     seconds = json.loads((pathlib.Path(__file__).parents[1] / 'tests/unit-seconds.json').read_text())
     own = set(divide(cases, seconds, count)[index - 1])
-    (build / 'all-tests.txt').write_text(''.join(name + '\n' for name in names))
-    others = ''.join(f'  [=[{name}]=]\n' for name in names if name not in own)
-    custom.write_text(f'set(CTEST_CUSTOM_TESTS_IGNORE\n{others})\n')
     print(f'Part {index} of {count}: {len(own)} of {len(names)} cases, '
-          f'{sum(seconds.get(name, UNLISTED_SECONDS) for name in own):.0f} s measured', file=sys.stderr)
+          f'{sum(seconds.get(name, UNLISTED_SECONDS) for name in own):.0f} s measured', file=sys.stderr, flush=True)
+    if sys.argv[1] == 'run':
+        raise SystemExit(run(build, index, names, own, pathlib.Path(sys.argv[4]).resolve()))
     print('\n'.join(sorted({program for name in own for program in cases[name]})))
 
 

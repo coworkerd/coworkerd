@@ -1,5 +1,7 @@
 name: Prepare Coworkerd release
 
+# Before this workflow is started, start nightly.yml by hand on the same commit; it has to be green. ThreadSanitizer and
+# macOS run only there.
 on:
   workflow_dispatch:
     inputs:

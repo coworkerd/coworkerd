@@ -1,8 +1,8 @@
 name: Nightly
 
 # The checks that are too long for a pull request, on `main`: the routing check under ThreadSanitizer, and the build and
-# the unit tests on macOS. Start it by hand before a release. A red night is the first work of the next day
-# (CONTRIBUTING.md).
+# the unit tests on macOS. Before a release it is started by hand on the commit of the release. A red night is the
+# first work of the next day (CONTRIBUTING.md).
 on:
   schedule:
     - cron: '17 18 * * *'
@@ -75,8 +75,7 @@ jobs:
       - name: Run unit and component tests
         run: |
           mkdir -p build/part
-          python3 scripts/unit-tests.py build 1/1 > /dev/null
-          cp build/all-tests.txt build/part/all-1.txt
+          ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > build/part/all-1.txt
           cmake --build build --target check
       - name: Require every registered CTest case
         run: python3 scripts/check-parts.py unit build/part

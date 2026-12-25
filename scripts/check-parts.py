@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require that the parts of a check ran every registered case exactly once, with no failure and no skip.
+"""Require that the parts of a check ran every registered case exactly once, passed and not skipped or disabled.
 
 usage: check-parts.py unit|cluster DIRECTORY
 
@@ -58,9 +58,10 @@ def main():
             executed += [case.get('name') for case in cases]
             parts.append(len(cases))
             for case in cases:
-                for bad in ('failure', 'error', 'skipped'):
-                    if case.find(bad) is not None:
-                        errors.append(f'{bad}: {case.get("name")}')
+                # CTest writes `run` for a case that ran and passed, and `disabled` for one that never started.
+                bad = [tag for tag in ('failure', 'error', 'skipped') if case.find(tag) is not None]
+                if bad or case.get('status') != 'run':
+                    errors.append(f'{", ".join(bad) or "status " + str(case.get("status"))}: {case.get("name")}')
     elif kind == 'cluster':
         for path in sorted(directory.glob('ran-*.txt')):
             names = path.read_text().split()

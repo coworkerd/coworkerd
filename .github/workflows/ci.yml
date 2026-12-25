@@ -222,7 +222,7 @@ jobs:
           PART: ${{ matrix.part }}/${{ strategy.job-total }}
         run: |
           ccache --zero-stats
-          python3 scripts/unit-tests.py build "$PART" > build/programs.txt
+          python3 scripts/unit-tests.py programs build "$PART" > build/programs.txt
           mapfile -t programs < build/programs.txt
           # No case starts the node with test hooks. The cluster does, and it does not run for a part of a pull request.
           if [[ "$PART" == 1/* ]]; then programs+=(coworkerd-platform-test); fi
@@ -230,11 +230,8 @@ jobs:
           ccache --show-stats
       - name: Run the cases of this part
         env:
-          PART: ${{ matrix.part }}
-        run: |
-          mkdir -p build/part
-          cp build/all-tests.txt "build/part/all-$PART.txt"
-          ctest --test-dir build --output-on-failure --no-tests=error --output-junit "$PWD/build/part/unit-$PART.xml"
+          PART: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: python3 scripts/unit-tests.py run build "$PART" build/part
       - name: Save the list and the results for the last job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -305,7 +302,7 @@ jobs:
         id: compile
         run: |
           ccache --zero-stats
-          python3 scripts/unit-tests.py build 1/1 > build/programs.txt
+          python3 scripts/unit-tests.py programs build 1/1 > build/programs.txt
           mapfile -t programs < build/programs.txt
           cmake --build build --target coworkerd coworkerd-apiserver coworkerd-platform-test \
             coworkerd-data-ox-keys coworkerd-data-ox-open "${programs[@]}"
@@ -338,13 +335,14 @@ jobs:
     needs: [changes, linux-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # The runner divides the projects by measured time, 11 to 12 minutes for each shard. The account runs 20 jobs at a
-    # time: these and the two parts of the unit tests. When the shards grow, renew the times (scripts/measure-parts.py).
+    # The runner divides the projects by measured time, about 12 minutes for each shard. The account runs 20 jobs at a
+    # time: these, the two parts of the unit tests, and one to spare, which the compiler cache of main uses. When the
+    # shards grow, renew the times (scripts/measure-parts.py).
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     steps:
       - *checkout
       - *setup-node
