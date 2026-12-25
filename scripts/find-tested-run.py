@@ -5,7 +5,8 @@ usage: find-tested-run.py TREE
 
 A full run ends with an artifact named `tested-tree-<tree>` (the last job of ci.yml). Its file says which commit the
 run checked out. This prints the address of a run whose record holds against GitHub's own data: the CI workflow of this
-repository, not of a fork, completed and successful, and a commit of that run with exactly this tree. It exits with 1
+repository, not of a fork, completed and successful, and the commit that this run was started for, with exactly this
+tree. A run that tested only a part or only documents leaves no record. It exits with 1
 when there is none, and then the caller runs everything. Needs `gh` with a token that may read actions and contents.
 """
 import io
@@ -44,10 +45,14 @@ def objection(repository, tree, artifact):
     commit = json.loads(api(f'repos/{repository}/git/commits/{record["commit"]}'))
     if commit['tree']['sha'] != tree:
         return f'commit {record["commit"]} has another tree'
-    # A pull request is tested as the merge of its head into its base, a push as the commit itself.
+    # A pull request is tested as the merge of its head into its base, which GitHub makes and signs, a push as the
+    # commit itself.
     heads = {'push': [commit['sha']], 'pull_request': [parent['sha'] for parent in commit['parents'][1:]]}
     if run['head_sha'] not in heads.get(run['event'], []):
         return f'commit {record["commit"]} is not what the run was started for'
+    if run['event'] == 'pull_request' and not (
+            commit['verification']['verified'] and commit['committer']['email'] == 'noreply@github.com'):
+        return f'commit {record["commit"]} is not a merge that GitHub made'
     return None
 
 
