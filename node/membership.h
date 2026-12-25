@@ -1,5 +1,6 @@
 #pragma once
 
+#include "control-rounds.h"
 #include "peer-capabilities.h"
 #include "execution-incarnation.h"
 #include "member-directory.h"
@@ -147,6 +148,8 @@ public:
   };
   Judgment judge(uint64_t epoch);
   void close(uint64_t epoch, const char* reason);
+  // The lease clock now, judging nothing. Negative: it cannot be read.
+  double nowMs() const;
 
   void begin(uint64_t epoch);
   // A heartbeat goes out now, for the slot LeaseTracker::slotFor names. Its id, or 0: the epoch is closed.
@@ -357,6 +360,9 @@ public:
   virtual void setPeerCapabilities(PeerCapabilities capabilities) {}
   // The lease the durable log judges its confirmations by. The file membership has none: its epoch is always held.
   virtual std::shared_ptr<NodeLease> lease() { return nullptr; }
+  // objectStore: where each complete, dated and applied listing of the members notes its start, and each read of this
+  // node's own retirement record that succeeded. Call it before start().
+  virtual void noteRounds(std::shared_ptr<ControlRounds>) {}
   // The durable log found the lease of `epoch` ended, which closed it. Marks the epoch expired and calls onLease, as
   // the membership's own check does, and does nothing when the epoch is no longer the current one or is marked already.
   virtual void leaseEnded(uint64_t epoch) {}

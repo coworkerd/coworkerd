@@ -13,6 +13,7 @@
 #include "state/bucket-changes.h"
 #include "state/node-bucket.h"
 #include "usage-driver.h"
+#include "../control-rounds.h"
 #include "../invocation-rejection.h"
 
 #include <kj/debug.h>
@@ -285,10 +286,20 @@ public:
     }
   }
 
+  // False for good once any marker check, the driver's own included, found
+  // the bucket changed or incompatible.
+  bool running() const { return ready && !stopped(); }
+
+  // Where completed marker checks and change polls note their start. Call
+  // it before the first poll. A drain ends the polls of the driver.
+  void noteRounds(std::shared_ptr<ControlRounds> value) { rounds = std::move(value); }
+  std::shared_ptr<ControlRounds> controlRounds() const { return rounds; }
+
   // Also bind this to the data plane's per-attempt marker callback.
   // A late success cannot undo a stop observed by another check.
   kj::Promise<void> checkMarker() {
     KJ_REQUIRE(running(), "catalog stopped");
+    auto round = rounds ? std::optional(rounds->begin(ControlRounds::MARKER)) : std::nullopt;
     try {
       co_await bucket.checkMarker();
     } catch (...) {
@@ -296,6 +307,7 @@ public:
       throw;
     }
     KJ_REQUIRE(running(), "catalog stopped");
+    if (round) rounds->applied(*round);
   }
 
   // The caller defers a tick that overlaps a poll. A successful tick
@@ -308,11 +320,19 @@ public:
     // this attempt even if another tick verifies the marker before it ends.
     const auto failuresAtStart = pollFailures;
     batch = progress.batchVersion();
+    // The writers may be walked over several polls. The first one of a
+    // walk began before every later page of it.
+    if (rounds && !walk) walk = rounds->begin(ControlRounds::CHANGES);
+    KJ_DEFER({
+      if (rounds && reader.reach().missed) rounds->missedChange();
+      if (reader.reach().ended) walk.reset();
+    });
     try {
       co_await reader.poll(maxEntries, discover, recheck);
       if (running() && !markerFailed && failuresAtStart == pollFailures) {
         watchLastError.clear();
         availability.pollFinished(PollOutcome::OK);
+        if (walk && reader.reach().complete) rounds->applied(*walk);
       }
     } catch (...) {
       if (running()) {
@@ -575,6 +595,8 @@ private:
   std::string watchLastError;
   bool starting = false, ready = false, polling = false;
   bool driving = false, checkingResidents = false, markerFailed = false;
+  std::shared_ptr<ControlRounds> rounds;
+  std::optional<ControlRounds::Start> walk;
   kj::Own<kj::PromiseFulfiller<void>> driverStop;
   kj::TaskSet tasks{*this};
 
@@ -617,10 +639,14 @@ private:
     return bucket.stopped() || (driving && !ready) || availability.status() == AvailabilityStatus::STOPPED;
   }
   bool admitsLoad() const override { return !stopped() && ledger.admitsLoad(); }
-  bool running() const { return ready && !stopped(); }
 
   kj::Promise<void> deliver(state::Changes part) {
     KJ_REQUIRE(running(), "catalog stopped during poll");
+    if (binding.dispatch.onTenantChange) {
+      for (const auto& entry: part.entries) {
+        for (const auto& [id, revision]: entry.revisions) binding.dispatch.onTenantChange(id);
+      }
+    }
     auto tickets = deliverChanges(progress, binding.dispatch, cache, batch, part);
     if (tickets) {
       batch = progress.batchVersion();

@@ -154,6 +154,8 @@ void webSocketConfiguration(Fixture& fixture) {
   KJ_REQUIRE(defaults.webSocketsPerNode == 0 && defaults.durableSocketFrameBytesPerNode == (128ull << 20));
   KJ_REQUIRE(fixture.load(R"({"ingress":{"webSocketsPerNode":2}})").webSocketsPerNode == 2);
   KJ_REQUIRE(fixture.load(R"({"durableObjects":{"socketFrameBytesPerNode":8}})").durableSocketFrameBytesPerNode == 8);
+  KJ_REQUIRE(fixture.load("{}").durableLog.partnerGrants);
+  KJ_REQUIRE(!fixture.load(R"({"durableObjects":{"partnerGrants":false}})").durableLog.partnerGrants);
   for (const auto* oldLimit : {"0", "1000"}) {
     std::string refusal;
     try { fixture.load(std::string("{\"ingress\":{\"webSocketsPerTenant\":") + oldLimit + "}}"); }

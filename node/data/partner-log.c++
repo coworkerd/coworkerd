@@ -277,7 +277,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   UploadSlots recoveryUploads{limits.recoveryUploads}, finishUploads{limits.finishUploads};
   std::optional<kj::ForkedPromise<void>> scanning;
   Queue queue;
-  uint64_t queuedUploads = 0, slotHandoffs = 0;
+  uint64_t queuedUploads = 0, slotHandoffs = 0, termOver = 0;
   using Checks = std::list<kj::ForkedPromise<void>>;
   Checks checking;
   struct Window;
@@ -683,8 +683,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto key = identify(p);
     if (!validTerm(key.term) || !placed(key.database, key.shard)) return invalid;
     auto shard = key.scope();
-    if (closing.contains(fence(shard, key.term)) || io.fenced(shard, key.term))
+    if (closing.contains(fence(shard, key.term)) || io.fenced(shard, key.term)) {
+      ++termOver;
       return PartnerReply{PartnerReply::TERM_OVER, {}};
+    }
 
     if (io.diskFull()) {
       relievePressure();
@@ -1973,7 +1975,7 @@ PartnerLog::~PartnerLog() = default;
 PartnerActivity PartnerLog::activity() const {
   return {state->streams.size(), state->closing.size(), state->settlementVisits,
       state->retained.count, state->retained.bytes, state->unfinished.size(),
-      state->queuedUploads, state->slotHandoffs};
+      state->queuedUploads, state->slotHandoffs, state->termOver};
 }
 
 kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, PartnerAttempt* attempt) {

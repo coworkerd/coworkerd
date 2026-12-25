@@ -213,6 +213,17 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(ChangeReader);
   kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck);
   const Cursor& applied() const { return cursor; }
+  // What the last poll established, also after it threw.
+  // A walk over the writers can take several polls. Ended: this poll
+  // finished or discarded it, the next one starts anew. Complete: it
+  // finished, every entry up to the heads it found was read by name and
+  // applied, and nothing is outstanding. A gap is never complete. The
+  // recheck that recovers from it reads loaded tenants only, so what the
+  // lost entries said about anybody else stays unknown. Missed: an entry
+  // was gone, unreadable or of an unknown kind. A request that failed is
+  // repeated and misses nothing.
+  struct Reach { bool ended = false, complete = false, missed = false; };
+  const Reach& reach() const { return reached; }
   // After a partial failure the successful writers are already visible.
   // Retry failed writers on idle or full recheck ticks. New work for a
   // healthy writer does not wait behind those retries.
@@ -246,6 +257,7 @@ private:
   ChangeWindow known;
   std::string lastWriter, lastRetry;
   bool polling = false;
+  Reach reached;
 };
 
 }  // namespace coworkerd::state

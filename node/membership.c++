@@ -151,6 +151,7 @@ public:
   }
 
   std::shared_ptr<NodeLease> lease() override { return nodeLease; }
+  void noteRounds(std::shared_ptr<ControlRounds> value) override { rounds = std::move(value); }
 
   void leaseEnded(uint64_t number) override {
     if (number != epoch || state.stopping || state.selfExpired || state.identityTaken || !nodeLease->summary(number).closed)
@@ -390,6 +391,7 @@ private:
   // (node, epoch) -> its heartbeat's record, read once for its address.
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
   std::shared_ptr<NodeLease> nodeLease;
+  std::shared_ptr<ControlRounds> rounds;
   std::function<void(uint64_t epoch, bool lost)> leaseCallback;
   struct NeededLoop {
     std::string name;
@@ -903,6 +905,7 @@ private:
   // and (after publishing the new member table) control-plane address registrations.
   kj::Promise<void> listMembers(bool starting = false) {
     const auto began = leaseClockMs();
+    const auto round = rounds ? std::optional(rounds->begin(ControlRounds::MEMBERS)) : std::nullopt;
     const auto listedEpoch = epoch;
     auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
     // The recovery anchor: once this node could not list the store for longer than the TTL, the staleness that
@@ -1026,6 +1029,9 @@ private:
     for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
     publishMemberDirectory(state);
     if (membersCallback) membersCallback();
+    // Applied above in this turn. By the same rule as compactionListMs, a listing that is undated, skipped an
+    // unreadable live member or ran across an epoch of this node says nothing.
+    if (round && state.compactionListMs >= 0) rounds->applied(*round);
     // Control-plane address registrations ride the same members/ listing, read after the new member table is in place
     // so slow registration GETs never delay placement or takeover updates. During startup, a failed registration GET
     // (other than 404 or a malformed body) fails the start attempt so start() retries within its timeout.
@@ -1126,8 +1132,26 @@ private:
     }
   }
 
+  // One key in each background round, whatever the node holds. It runs beside the listing. One that takes longer than a
+  // round is the only one until it ends. Nothing else of the membership depends on the answer.
+  kj::Promise<void> readOwnRetirement(bool& reading) {
+    if (reading || !rounds || !rounds->readOwnRetirement) co_return;
+    reading = true;
+    KJ_DEFER(reading = false);
+    const auto round = rounds->begin(ControlRounds::RETIREMENT);
+    try {
+      co_await bounded(rounds->readOwnRetirement());
+      rounds->applied(round);
+    } catch (const kj::Exception& error) {
+      failed("read of the own retirement", error);
+    }
+  }
+
   kj::Promise<void> listings() {
+    bool reading = false;
+    kj::TaskSet reads(*this);  // ends with this loop, before what the read asks
     while (true) {
+      reads.add(readOwnRetirement(reading));
       if (!requested) {
         auto wake = kj::newPromiseAndFulfiller<void>();
         wakeListing = kj::mv(wake.fulfiller);
@@ -1337,6 +1361,12 @@ NodeLease::Judgment NodeLease::judge(uint64_t epoch) {
   double ahead = 0;
   const auto now = read(ahead);
   return {tracker.judge(epoch, now), now};
+}
+
+double NodeLease::nowMs() const {
+  std::lock_guard lock(mutex);
+  double ahead = 0;
+  return read(ahead);
 }
 
 void NodeLease::close(uint64_t epoch, const char* reason) {

@@ -118,6 +118,22 @@ void policy() {
     check(answersNeeded(q) == (n == 1 ? 0 : n - n / 2), "answer threshold");
   }
   check(answersNeeded(quorum(7, 5, 4)) == 2, "confirmation override");
+  // §6.3, the grants of a partner. With r retired partners counted at the
+  // takeover, at most max(0, q - 1 - r) partners are neither retired nor
+  // have answered. So q votes for the old owner need one that has fenced
+  // the term, or only retired ones. A retired partner stops by itself.
+  for (uint32_t p = 1; p <= 8; ++p) {
+    for (uint32_t q = 1; q <= p; ++q) {
+      for (uint32_t retired = 0; retired < 1u << p; ++retired) {
+        for (uint32_t answered = 0; answered < 1u << p; ++answered) {
+          const int r = std::popcount(retired);
+          if ((retired & answered) || std::popcount(answered) != int(answersNeeded({p, q}, r))) continue;
+          const uint32_t rest = ((1u << p) - 1) & ~(retired | answered);
+          check(std::popcount(rest) <= std::max(0, int(q) - 1 - r), "a takeover beside partners that can still confirm");
+        }
+      }
+    }
+  }
   invalid([] { answersNeeded({3, 2}, 4); });
   invalid([] { quorum(0); });
   invalid([] { quorum(4, 0); });

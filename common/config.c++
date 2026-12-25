@@ -279,6 +279,7 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.durableLog.recoverParallelism = durable.getRecoverParallelism();
   result.durableLog.rebuildConcurrency = durable.getRebuildConcurrency();
   result.durableLog.residentObjects = durable.getResidentObjects();
+  result.durableLog.partnerGrants = durable.getPartnerGrants();
   result.processPool.threadedDurableTestStorage = durable.getThreadedTestStorage();
   result.durableLog.usagePublishMs = durable.getUsagePublishMs();
   result.durableLog.alarmDiscoveryIntervalMs = durable.getAlarmDiscoveryIntervalMs();

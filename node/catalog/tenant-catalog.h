@@ -101,6 +101,15 @@ public:
   // resident across replacements and cannot prove this view is current.
   // Adapters without that proof must decline. Do not load or touch the LRU.
   virtual bool isCurrent(const Tenant&) const { return false; }
+  // The state of a tenant's manifest. Revision 0: a loaded tenant that a
+  // failed check has withdrawn.
+  struct Identity {
+    uint64_t revision = 0;
+    state::ComputationId computation{};
+    bool operator==(const Identity&) const = default;
+  };
+  // What is loaded, if anything. Neither loads nor touches the LRU.
+  virtual std::optional<Identity> identity(const std::string&) const { return std::nullopt; }
   virtual void pin(const Tenant&) = 0;
   virtual void unpin(std::string tenantId) = 0;
 
@@ -220,6 +229,7 @@ public:
   // Synchronous admission without a load or a change to the eviction order.
   Tenant resident(const std::string& id) const;
   bool isCurrent(const Tenant&) const override;
+  std::optional<Identity> identity(const std::string&) const override;
   // Pin per owned shard until the last release. If all slots are pinned,
   // report CACHE_FULL rather than evicting a pinned tenant.
   void pin(const Tenant&) override;

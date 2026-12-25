@@ -738,6 +738,10 @@ struct ServerConfig {
     socketFrameBytesPerNode @28 :UInt64 = 134217728;
     # Hard ceiling for lazy home creation. 0 derives it from the per-process memory budget.
     maxHomes @29 :UInt32 = 0;
+    # A partner checks the first record of an owner in a term against the object store in full. The next ones it takes
+    # under that proof until something about it changes or can no longer be known to be fresh
+    # (docs/durable-data-format.md, section 6.3). false: every record is checked in full.
+    partnerGrants @30 :Bool = true;
   }
 
   struct IngressConfig {

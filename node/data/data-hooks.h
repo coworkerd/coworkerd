@@ -12,6 +12,7 @@
 namespace kj { class LowLevelAsyncIoProvider; }
 
 namespace coworkerd {
+class ControlRounds;
 class DurableShards;
 class DurableLogPort;
 class AlarmSchedule;
@@ -24,6 +25,7 @@ class RestoreGrant;
 class RestoreWorkers;
 class NodeFinishReceiver;
 class NamespaceRevocations;
+class PartnerGrants;
 class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
@@ -66,9 +68,13 @@ struct DataHooks {
   // optional: a standalone log without registered routes cannot call peers.
   PeerLookup lookup = {};
   std::shared_ptr<const RouteInputs> routes = {};
+  // optional: without both, or with durableObjects.partnerGrants off, a
+  // partner verifies every append in full.
+  std::shared_ptr<ControlRounds> rounds = {};
+  std::function<bool()> catalogRunning = {};
 
   void requireComplete() const {
-    KJ_REQUIRE(bool(checkMarker) && lookup && routes, "incomplete writer channel hooks");
+    KJ_REQUIRE(bool(checkMarker) && lookup && routes && rounds && catalogRunning, "incomplete writer channel hooks");
   }
 };
 
@@ -97,6 +103,7 @@ struct NodeControl {
   std::shared_ptr<ShardWaitTracker> waits = {};
   std::shared_ptr<WriterQuotas> quotas = {};
   std::shared_ptr<ServingOpens> serving = {};
+  std::shared_ptr<PartnerGrants> grants = {};  // null: switched off
   // Survives rotation of the registration and all short-lived grants.
   std::map<std::pair<std::string, uint32_t>, EndDispatch> ending = {};
   // Keep the last partnered PUT per shard across cancellation, OPEN

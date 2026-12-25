@@ -8,9 +8,9 @@
 
 namespace coworkerd::data {
 
-LocalPartner::LocalPartner(DurableLog& log, kj::TaskSet& commands, Check check)
+LocalPartner::LocalPartner(DurableLog& log, kj::TaskSet& commands, Check check, Closed closed)
     : PartnerDisk(log.partnerQueue(), GrowthLimits{}.recordLimit), log(log), commands(commands),
-      check(std::move(check)),
+      check(std::move(check)), closed(std::move(closed)),
       marks(log.store.value()), partner(log.settings.nodeId, *this, log.settings.config.segmentIntervalMs,
           GrowthLimits{}.encodedSmallLogLimit, ltx::codec()) {}
 
@@ -183,6 +183,11 @@ kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::str
 void LocalPartner::reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof,
     bool conflict, const std::string& directory) {
   log.reportPartnerSettlement(end, first, proof, conflict, directory);
+}
+
+kj::Promise<void> LocalPartner::fenceAndFlush(Shard shard, Term term) {
+  if (closed) closed(shard, term);
+  return PartnerDisk::fenceAndFlush(std::move(shard), term);
 }
 
 bool LocalPartner::diskFull() const {

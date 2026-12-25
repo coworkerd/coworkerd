@@ -2,6 +2,7 @@
 #include "serving-opens.h"
 #include "writer-quota.h"
 #include "node-grant.h"
+#include "partner-grant.h"
 #include "node-sessions.h"
 #include "node-inbound.h"
 #include "local-partner.h"
@@ -103,7 +104,40 @@ bool NodeFinishReceiver::admitted(DurableLogPort& port, const IncomingWrite& inp
       !node->revocations->isNamespaceDeleted(input.position.database.object.namespaceId);
 }
 
+struct NodeFinishReceiver::VerifiedWrite {
+  PartnerAuthority authority;
+  TermRecord term;
+  std::optional<catalog::TenantAccess::Identity> tenant;
+};
+
 kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort& port, IncomingWrite input) {
+  auto node = port.dataControl;
+  // A coverage notice skips the check of the tip. It proves less than an
+  // append and can neither use nor make a grant.
+  if (!node || !node->grants || input.notice) co_return (co_await verifyWrite(port, std::move(input))).authority;
+  // A renewal of the grant outlives this call.
+  auto write = std::make_shared<const IncomingWrite>(std::move(input));
+  const auto& pos = write->position;
+  // Keep equal to the check in verifyWrite. It runs for every append, also
+  // for one under a grant, and again before a grant is made.
+  auto current = [&port, node, write] {
+    return admitted(port, *write) && node->shards.registeredForData() &&
+        node->shards.ownEpoch() == write->start.local.nodeEpoch;
+  };
+  KJ_REQUIRE(current() && validTerm(pos.term) && pos.through, "inactive partner delivery");
+  auto registration = co_await node->grants->admit(
+      {write->start, write->sender, write->instance, write->registrations, write->socket,
+        {pos.database.object.namespaceId, pos.shard}, pos.term},
+      pos.database.object.objectId, current, [&port, write]() -> kj::Promise<PartnerGrants::Proof> {
+    auto found = co_await verifyWrite(port, *write);
+    co_return PartnerGrants::Proof{std::move(found.authority.registration), std::move(found.term),
+        std::move(found.tenant)};
+  });
+  co_return PartnerAuthority{write->start, std::move(registration), node->revocations};
+}
+
+kj::Promise<NodeFinishReceiver::VerifiedWrite> NodeFinishReceiver::verifyWrite(DurableLogPort& port,
+    IncomingWrite input) {
   auto node = port.dataControl;
   const auto& pos = input.position;
   const auto& id = input.sender.registration.memberId;
@@ -129,10 +163,10 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   // A coverage notice is bound to its original immutable term. Only
   // appends need to prove that the term is still current.
   auto term = co_await store.record(shard, pos.term);
-  co_await authorizePartnerTerm(store, std::move(term), {id, input.sender.epoch},
+  co_await authorizePartnerTerm(store, term, {id, input.sender.epoch},
       input.instance, local.nodeId, input.notice);
   KJ_REQUIRE(current() && grant->live(), "expired partner delivery");
-  co_return PartnerAuthority{input.start, grant->registration(), node->revocations};
+  co_return VerifiedWrite{{input.start, grant->registration(), node->revocations}, std::move(term), grant->tenant()};
 }
 
 kj::Promise<Handover> NodeGrant::handover(TermRecord previous, HandoverMode mode,
@@ -205,11 +239,38 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
     hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
     shards, hooks.dispatch.alarmRegistry(), std::move(hooks.routes)
   });
+  if (hooks.rounds && hooks.catalogRunning && port.config.partnerGrants) {
+    // A takeover counts a retired partner instead of its answer. That one
+    // has written no refusal, so it has to learn of its retirement itself.
+    hooks.rounds->readOwnRetirement = [weak = std::weak_ptr(port.dataControl), id = port.nodeId]() -> kj::Promise<void> {
+      auto node = weak.lock();
+      if (!node) co_return;
+      if (!node->retirements.seen(id)) {
+        auto record = co_await readRetirement(*node->shards.store, id, node->peers.bucket().format);
+        if (!node->retirements.observe(id, record.has_value())) co_return;
+      }
+      // Retired and still running. LOG does not see that view. End the
+      // registration as a lost lease does: no answer as a partner, and
+      // nothing more sent or confirmed for the shards this node owns.
+      if (auto epoch = node->peers.epoch()) {
+        node->ended(epoch);
+        node->shards.dropAll("retired");
+      }
+    };
+    port.dataControl->grants = std::make_shared<PartnerGrants>(PartnerGrants::Environment{
+        port.dataControl->revocations, std::move(hooks.rounds), port.dataControl->retirements, hooks.tenants,
+        std::move(hooks.catalogRunning), [&shards] { return shards.draining(); },
+        [&port](kj::Promise<void> renewal) { port.renewals.add(kj::mv(renewal)); }});
+    hooks.dispatch.onTenantChange = [weak = std::weak_ptr(port.dataControl)](const std::string& id) {
+      if (auto node = weak.lock()) node->grants->endTenant(id);
+    };
+  }
   port.dataControl->quotas = std::make_shared<WriterQuotas>(hooks.tenants);
   port.dataControl->serving = std::make_shared<ServingOpens>(hooks.tenants, port.servingOpens, port.timer);
   shards.dataControl = port.dataControl;
   hooks.dispatch.onDeletion = [weak = shards.dataControl](const std::string& id) {
     if (auto node = weak.lock()) {
+      if (node->grants) node->grants->endNamespace(id);
       node->serving->deleted(id);
       node->port.shared.toLog->send([](DurableLogPort::LogSide& side, std::string id) {
         side.namespaceDeleted(std::move(id));
@@ -488,13 +549,23 @@ kj::Promise<void> DurableLogPort::LogSide::partnerClock() {
 data::LocalPartner& DurableLogPort::LogSide::partner() {
   if (!localPartner) {
     localPartner = std::make_unique<data::LocalPartner>(log, commands,
-        [this](data::PartnerAuthority auth) { return checkPartner(std::move(auth)); });
+        [this](data::PartnerAuthority auth) { return checkPartner(std::move(auth)); },
+        [this](const data::Shard& shard, data::Term term) {
+      // The journal can close a term without a finish. Its own refusal
+      // needs no help. This keeps later appends from passing a grant.
+      shared.toControl->send([](DurableLogPort& port, std::string id, uint32_t number, data::Term term) {
+        if (port.dataControl && port.dataControl->grants) port.dataControl->grants->endThrough({id, number}, term);
+      }, shard.namespaceId, shard.number, term);
+    });
   }
   return *localPartner;
 }
 
 kj::Promise<data::PartnerPage> DurableLogPort::finishLocal(data::LocalFinish job) {
   auto& start = job.authority.start;
+  // Every verified finish, of a remote successor or of this node, ends the
+  // grants of its term here, before it reaches LOG.
+  if (dataControl && dataControl->grants) dataControl->grants->endThrough(job.shard, job.previous);
   KJ_REQUIRE(bool(dataControl) && dataControl->peers.owns(start) && dataControl->peers.ready(start.local),
       "inactive local partner");
   auto attempt = std::make_shared<const uint8_t>(0);

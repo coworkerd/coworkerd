@@ -813,6 +813,55 @@ without partners survives an epoch change (6.4).
    locator (section 11) before sending any record or confirming any write.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
+**Grants of a partner.** The checks of step 3 against the store need not be
+repeated for every append. After one complete verification a partner may admit
+the next appends under its proof, a grant. A grant lives in the memory of one
+process. It covers one owner with its epoch and process instance, one
+inter-node session, one shard and one term, and the revision and computation
+of the tenant that the verification read. It keeps no tenant loaded. A
+verification that met two states of the tenant makes none. A coverage notice
+skips the check of the tip, so it neither uses nor makes one.
+
+A grant never refuses an append. When one of the following conditions fails
+or cannot be decided, the grant ends and the append takes the complete
+verification. Its outcome alone counts.
+
+- The checks that need no store still pass for each append: the session, both
+  registrations, the partner's own lease, its admission, the namespace and the
+  object's place in the shard.
+- The partner has seen neither an end mark, a `finish` or a local refusal for
+  the term nor a later term of the shard.
+- No change notice since the start of the verification named the tenant or
+  the namespace. No notice was missing, unreadable or of an unknown kind. If
+  the tenant is loaded, it still has the same revision and computation. If it
+  is not, a notice can be lost, so the grant ends 60 seconds after the tenant
+  was last verified or seen loaded. The first append after 45 seconds goes on
+  under the grant and starts one complete verification beside it. If that
+  reads the same again, under all these conditions, it extends the grant by 60
+  seconds from its own start. If it finds anything else or is refused, the
+  grant ends at once. If the store does not answer, the grant serves out its
+  time. Without an append nothing is read.
+- The partner has read neither the owner's retirement nor its own. After its
+  own it admits no append at all, and it neither sends nor confirms anything
+  for the shards it owns.
+- The marker check has not stopped the node, and the node is not draining.
+- The partner completed its listing of the members, a read of its own
+  retirement record, its marker check and its poll of the change notices.
+  Each of these last rounds began at most 15 seconds ago on the lease clock.
+  A round that failed or was cut short does not count.
+
+The safety of a takeover does not rest on the checks that a grant leaves out.
+It rests on the durable refusal of step 3 and the count of step 4. Partners
+that neither answered nor are retired number at most Q − 1, too few to
+confirm a write. A retired partner has written no refusal for the successor,
+so it reads its own record in every background round of the membership. An
+append that reached the partner's journal before the refusal is written
+first. It may be confirmed, and it is in the bucket before the partner
+answers. A grant is weaker than a complete verification at one point: between
+the end mark and the `finish` a partner may admit a late append of the old
+term. It is not confirmed wrongly. The partner's answer covers it, or the
+owner had stopped confirming and it is settled as a superseded record.
+
 **Superseded records.** Once the next term record exists, a partner
 may settle an old record locally if a non-owner read of that database under
 section 3 proves that the record can no longer affect replay. The same read
@@ -1116,6 +1165,8 @@ The partner can start that read while the reply is pending. Retirement
 still waits for settlement.
 
 For an unreachable node the operator first prevents the node from running or restarting under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
+
+No waiting time replaces this exclusion, in any version. A partner no longer verifies each write against the store (6.3). A node that was declared lost and still runs stops only when it reads its own record in a background round, and a paused machine does not notice how long it stood still. Until then it can confirm writes for a former owner that the new owner does not have.
 
 ### 6.5 An owner that stalls and wakes
 

@@ -910,6 +910,55 @@ void longScan(kj::WaitScope& wait) {
   check(bucket.removes == std::vector{key(ChangeKey{b, 1})}, "pruning stopped at the bulk limit");
 }
 
+// What a poll reports to the freshness bound of the partner grants.
+void reach(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1000);
+  Catalog catalog;
+  ChangeReader reader(store, {}, std::ref(catalog));
+  auto poll = [&](uint32_t limit = 8) {
+    try {
+      reader.poll(limit, true, false).wait(wait);
+    } catch (const kj::Exception&) {}
+    return std::pair{reader.reach().ended, reader.reach().complete};
+  };
+  const std::pair complete{true, true}, partial{true, false}, walking{false, false};
+  for (uint64_t n: {1, 2, 3}) bucket.put({a, n}, edit(n));
+  check(poll(2) == partial, "stopped short of a known head and counted");
+  check(poll(2) == complete && poll(2) == complete, "a complete poll did not count");
+  bucket.failList = true;
+  check(poll() == partial && !reader.reach().missed, "a failed listing counted");
+  bucket.failList = false;
+  bucket.put({a, 4}, {{}, {ns}, {}});
+  bucket.badRead = key(ChangeKey{a, 4});
+  check(poll() == partial && !reader.reach().missed, "a failed read of a deletion counted");
+  bucket.badRead.clear();
+  catalog.fail = true;
+  check(poll() == partial, "an unapplied deletion counted");
+  catalog.fail = false;
+  check(poll() == complete && catalog.stopped.contains(ns), "a retried deletion did not count");
+  // A hole counts for nothing and is reported. The NEXT poll counts again,
+  // although nobody has read what the lost entry said, here a deletion.
+  const std::string lost(64, 'e');
+  bucket.put({a, 5}, {{}, {lost}, {}});
+  bucket.put({a, 6}, edit(6));
+  bucket.objects.erase(key(ChangeKey{a, 5}));
+  check(poll() == partial && reader.reach().missed && catalog.rechecks == 1, "a poll with a hole counted");
+  while (reader.applied().at(a) < 6) poll();
+  check(poll() == complete && !reader.reach().missed && !catalog.stopped.contains(lost), "no recovery from a hole");
+
+  // One page a poll: the walk is complete only in its last poll.
+  Bucket paged;
+  PagedChangeStore slow(paged, 1, 1);
+  ChangeReader walker(slow, {{a, 3}}, std::ref(catalog));
+  for (uint64_t n: {1, 2, 3}) paged.put({a, n}, edit(n));
+  auto step = [&] {
+    walker.poll(8, true, false).wait(wait);
+    return std::pair{walker.reach().ended, walker.reach().complete};
+  };
+  check(step() == walking && step() == walking && step() == complete, "wrong end of a walk over several polls");
+}
+
 void repeatedContinuation(kj::WaitScope& wait) {
   for (bool expired : {false, true}) {
     Bucket bucket;
@@ -1653,6 +1702,7 @@ int main() {
     churn(wait);
     bounds(wait);
     pages(wait);
+    reach(wait);
     repeatedContinuation(wait);
     movingTail(wait);
     sparseScan(wait);

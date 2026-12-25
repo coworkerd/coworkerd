@@ -242,6 +242,8 @@ struct DurableLogConfig {
   uint32_t alarmDiscoveryIntervalMs = 60000;
   uint32_t alarmTakeoverConcurrency = 4;
   uint32_t versionDrainTimeoutMs = 30000;
+  // A partner verifies the first append of an owner in a term in full and takes the next ones under that proof.
+  bool partnerGrants = true;
   void validate() const;
 };
 

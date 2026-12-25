@@ -290,6 +290,12 @@ int run(Launch launch) {
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
       io.provider->getNetwork(), timer, *headerTable, serverConfig.desiredState.objectStore);
+  // How old this node's control information is, for the grants of a partner (node/data/partner-grant.h).
+  std::shared_ptr<coworkerd::ControlRounds> controlRounds;
+  if (auto lease = membership->lease()) {
+    controlRounds = std::make_shared<coworkerd::ControlRounds>([lease]() { return lease->nowMs(); });
+    membership->noteRounds(controlRounds);
+  }
   const auto stackDirectory = launch.stackDirectory;
   coworkerd::checkRootStorageFormat(stackDirectory, true);
   // The suspects ride the membership (its objects beside the heartbeat; adopted in its listing cycle).
@@ -458,6 +464,7 @@ int run(Launch launch) {
       if (marker) rootGuard.emplace(*rootStore, timer, std::move(*marker));
     }
     if (shuttingDown) return 0;
+    if (deployment) deployment->catalog().noteRounds(controlRounds);
     membership->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (shuttingDown) {
       membership->stop().wait(waitScope);

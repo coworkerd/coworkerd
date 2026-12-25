@@ -12,6 +12,14 @@
 #include "data/shard-state.h"
 #include "data/terms.h"
 #include "data/partner-disk.h"
+#include "data/test-node-port.h"
+#include "data/partner-grant.h"
+#include "data/local-partner.h"
+#include "data/ltx.h"
+#include "data/commit-guard.h"
+#include "data/owner-delivery.h"
+#include "data/owner-files.h"
+#include "data/shard-state.h"
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
@@ -33,7 +41,9 @@
 #include <kj/timer.h>
 #include <barrier>
 #include <poll.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #ifdef __linux__
 #include <csignal>
 #include <sys/wait.h>
@@ -60,7 +70,9 @@ namespace coworkerd {
 namespace data {
 state::Bucket setupListenerBucket(kj::AsyncIoContext&, const ObjectStoreConfig&);
 kj::Own<void> bindListenerPort(kj::AsyncIoContext&, DurableLogPort&, const ObjectStoreConfig&,
-    const state::Bucket&, const std::string&, uint64_t);
+    const state::Bucket&, const std::string&, uint64_t, test::ListenerControls* = nullptr);
+void partnerGrantTest();
+state::NamespaceRegistration listenerNamespace();
 }
 struct DurableLogChannelTest {
   static bool discoveryRequested(AlarmSchedule& alarms) { return alarms.discoveryRequested; }
@@ -1325,14 +1337,15 @@ struct DurableLogChannelTest {
           accepting(forwarding.run(timer).eagerlyEvaluate(nullptr)) {}
     std::string address() { return "127.0.0.1:" + std::to_string(forwarding.peerPort()); }
     void open(kj::AsyncIoContext& io, const std::filesystem::path& directory, const MemberTable& members,
-        const ObjectStoreConfig& store, const state::Bucket& bucket, uint64_t epoch) {
+        const ObjectStoreConfig& store, const state::Bucket& bucket, uint64_t epoch,
+        data::test::ListenerControls* controls = nullptr, DurableLogConfig config = {}) {
       std::filesystem::create_directories(directory);
       auto lease = std::make_shared<NodeLease>(60000, 5000);
       lease->begin(epoch);
       KJ_REQUIRE(lease->settled(lease->sent(epoch, false, 0, 0), true));
-      port = kj::heap<DurableLogPort>(DurableLog::Settings{id, "instance-" + id, directory, {}}, store, timer, members,
+      port = kj::heap<DurableLogPort>(DurableLog::Settings{id, "instance-" + id, directory, config}, store, timer, members,
           lease, DurableLogPort::PeerSessions{&auth, 0, sockets});
-      fixture = data::bindListenerPort(io, *port, store, bucket, id, epoch);
+      fixture = data::bindListenerPort(io, *port, store, bucket, id, epoch, controls);
     }
 
     const std::string id;
@@ -1972,6 +1985,7 @@ struct DurableLogChannelTest {
       const auto path = decode(target.substr(0, question));
       const auto query = question == std::string::npos ? std::string() : target.substr(question + 1);
       const auto key = path.size() > 3 ? path.substr(3) : std::string();  // "/b/<key>"
+      ++requests;
       if (method == kj::HttpMethod::GET && query.find("list-type=2") != std::string::npos) {
         const auto prefix = decode(parameter(query, "prefix"));
         const auto token = decode(parameter(query, "continuation-token"));
@@ -1982,6 +1996,7 @@ struct DurableLogChannelTest {
         size_t keys = 0;
         for (; at != objects.end() && at->first.starts_with(prefix) && keys < limit; ++at, ++keys) {
           const auto& [name, bytes] = *at;
+          if (hidden.contains(name)) continue;
           xml += "<Contents><Key>" + name + "</Key><LastModified>2026-11-20T00:00:00.000Z</LastModified><Size>" +
               std::to_string(bytes.size()) + "</Size></Contents>";
           last = name;
@@ -1989,11 +2004,15 @@ struct DurableLogChannelTest {
         if (at != objects.end() && at->first.starts_with(prefix))
           xml += "<IsTruncated>true</IsTruncated><NextContinuationToken>" + last + "</NextContinuationToken>";
         else xml += "<IsTruncated>false</IsTruncated>";
+        if (late) {
+          // The listing is taken already. Its answer reaches the caller later.
+          if (auto wait = late(prefix)) co_await kj::mv(*wait);
+        }
         co_await send(response, 200, xml + "</ListBucketResult>");
         co_return;
       }
       if (method == kj::HttpMethod::GET) {
-        auto found = objects.find(key);
+        auto found = hidden.contains(key) ? objects.end() : objects.find(key);
         co_await send(response, found == objects.end() ? 404 : 200,
             found == objects.end() ? std::string("<Error><Code>NoSuchKey</Code></Error>") : found->second);
         co_return;
@@ -2009,7 +2028,9 @@ struct DurableLogChannelTest {
       co_await send(response, 200, "");
     }
     std::map<std::string, std::string> objects;
-    uint32_t written = 0;
+    uint32_t written = 0, requests = 0;
+    std::set<std::string> hidden;  // Never seen by a reader, though written.
+    std::function<std::optional<kj::Promise<void>>(const std::string& prefix)> late;
   private:
     static std::string decode(const std::string& text) {
       std::string out;
@@ -2058,6 +2079,744 @@ struct DurableLogChannelTest {
       bucket = data::setupListenerBucket(io, config);
     }
   };
+
+  // ---- The grants and the fence of a partner, through the entry that a node uses ----
+  // Three nodes with their listeners, signed sessions, log loops and directories. "a" owns term 1, "b" and "c" are
+  // its partners, one confirmation suffices. "c" takes over. CONTROL of all three runs on the test thread.
+  struct FenceCluster {
+    static constexpr const char* OBJECT = "0000000000000003bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    kj::AsyncIoContext& io;
+    std::filesystem::path root;
+    PeerStore server;
+    PeerNode a, b, c;
+    std::map<std::string, data::test::ListenerControls> controls;
+    MemberTable members;
+    DurableLogConfig config;
+    const data::Shard scope{data::listenerNamespace().namespaceId, 3};
+    const data::Database db{{scope.namespaceId, OBJECT}, 0};
+    const data::TermRecord term{scope, 1, {"a", 7}, "instance-a", std::string(32, 'a'), {"b", "c"}, 1};
+    const data::TermRecord next{scope, 2, {"c", 11}, "instance-c", std::string(32, 'c'), {}, 0};
+    const std::string ended = data::key(data::TermKey{scope, 1, data::TermKey::END});
+
+    static coworkerd::Member row(const PeerNode& node, std::string id, uint64_t epoch, uint16_t port) {
+      return {.id = id, .address = "127.0.0.1:" + std::to_string(port), .epoch = std::to_string(epoch),
+          .startedAtUnixMs = 0, .instance = "instance-" + id, .interNodeGeneration = INTER_NODE_GENERATION};
+    }
+
+    FenceCluster(kj::AsyncIoContext& io, std::filesystem::path root, bool grants = true)
+        : io(io), root(std::move(root)), server(io), a(io, "a", keys("a")), b(io, "b", keys("b")), c(io, "c", keys("c")) {
+      config.partnerGrants = grants;
+      for (auto id : {"a", "b", "c"}) {
+        controls[id].peers = {"a", "b", "c"};
+        controls[id].identity = (this->root / (std::string(id) + "-identity")).string();
+        std::filesystem::create_directories(controls[id].identity);
+      }
+      auto& store = server.store.objects;
+      store.emplace(state::key(state::NamespaceKey{scope.namespaceId, false}),
+          state::encodeRegistration(data::listenerNamespace()));
+      store.emplace(data::key(data::TermKey{scope, 1, data::TermKey::TERM}),
+          data::encodeTerm(term, server.bucket.format));
+      members.members["a"] = row(a, "a", 7, a.forwarding.peerPort());
+      members.members["b"] = row(b, "b", 9, b.forwarding.peerPort());
+      members.members["c"] = row(c, "c", 11, c.forwarding.peerPort());
+      open(a, 7);
+      open(b, 9);
+      open(c, 11);
+    }
+
+    std::filesystem::path keys(const std::string& id) {
+      std::filesystem::create_directories(root);
+      writePeerKeys(root / (id + ".json"), {{"k1", '1'}});
+      return root / (id + ".json");
+    }
+    void open(PeerNode& node, uint64_t epoch) {
+      members.heldEpochs = {std::to_string(epoch)};
+      node.open(io, root / node.id, members, server.config, server.bucket, epoch, &controls.at(node.id), config);
+      node.port->start(epoch, node.router).wait(io.waitScope);
+      settle(*node.port, io.waitScope);
+    }
+    // The daemon of the partner goes and comes back on the same directory, as another registration.
+    void restartPartner() {
+      b.port = nullptr;
+      b.fixture = nullptr;
+      members.members["b"] = row(b, "b", 10, b.forwarding.peerPort());
+      open(b, 10);
+      a.port->setMembers(members);
+      c.port->setMembers(members);
+      settle(*a.port, io.waitScope);
+      settle(*c.port, io.waitScope);
+    }
+
+    const data::PartnerGrants::Counters& grants() { return grants(b); }
+    static const data::PartnerGrants::Counters& grants(PeerNode& node) {
+      return node.port->dataControl->grants->counters();
+    }
+    // The clock and the control information of every node, `seconds` after the start.
+    void at(double seconds) { for (auto& [id, node] : controls) node.at(seconds * 1000); }
+    size_t held() { return b.port->dataControl->grants->held(); }
+    data::PartnerActivity journal() {
+      return onSide(*b.port, [](LogSide& side) {
+        return side.localPartner ? side.localPartner->journal().activity() : data::PartnerActivity{};
+      });
+    }
+    bool fenced() {
+      return onSide(*b.port, [scope = scope](LogSide& side) { return side.log.partnerQueue().view->fenced(scope, 1); });
+    }
+    // Every file of the partner's journal with its bytes.
+    std::map<std::string, std::string> disk() {
+      std::map<std::string, std::string> files;
+      for (auto& entry : std::filesystem::directory_iterator(root / "b" / "partner-records")) {
+        std::ifstream in(entry.path(), std::ios::binary);
+        std::ostringstream bytes;
+        bytes << in.rdbuf();
+        files[entry.path().filename().string()] = bytes.str();
+      }
+      return files;
+    }
+    std::string sessions() { return onSide(*a.port, [](LogSide& side) { return side.peers->json(); }); }
+
+    void take() {
+      KJ_REQUIRE(server.store.objects.emplace(ended,
+          data::encodeEnd({scope, 1, {"c", 11}, data::EndMark::TAKEN}, server.bucket.format)).second);
+    }
+    data::PartnerPage finish() {
+      return c.port->finishPage(std::make_shared<const data::FinishTransfer>(
+          data::FinishTransfer{next, c.port->dataPeer("b").value(), 1, {}, {}})).wait(io.waitScope).page;
+    }
+  };
+
+  // The owner's own log and delivery. Its records go to the partner through the owner node's port. Unless a case says
+  // otherwise the other partner never answers. Nothing is uploaded, so only a partner can bring a confirmation.
+  struct FenceOwner final: data::OwnerIO {
+    FenceCluster& cluster;
+    std::vector<std::string> answers;
+    std::unique_ptr<data::NodeUploadBudget> budget = data::makeNodeUploadBudget();
+    std::string page;
+    std::set<std::string> partners = {"b"};  // that answer
+    std::map<uint64_t, std::pair<data::Commit, bool>> sent;
+    data::OwnerDelivery delivery;
+    data::OwnerLog log;
+
+    explicit FenceOwner(FenceCluster& cluster): cluster(cluster),
+        delivery(cluster.db, cluster.term, cluster.server.bucket, {
+          [&cluster](const std::string& id) -> kj::Promise<std::optional<data::PeerIdentity>> {
+            co_return cluster.a.port->dataPeer(id);
+          },
+          [](bool) { return true; },
+          [this](std::shared_ptr<const data::OwnerTransfer> job) { return submit(std::move(job)); },
+          [this](std::string partner, data::TransferReply::Kind kind, data::rpc::Position::Reader pos) {
+            if (kind == data::TransferReply::CONFIRMED) log.confirm(std::move(partner), pos);
+            else log.resume(std::move(partner), pos);
+          },
+          [] { return kj::Promise<void>(kj::NEVER_DONE); }}),
+        log(cluster.db, cluster.term, {0, 0, 4096, 0}, {4096, {}}, data::defaultPendingLimits(1000), *this,
+            data::ltx::checksums(), *budget) {}
+    ~FenceOwner() noexcept override = default;
+
+    kj::Promise<data::TransferReply> submit(std::shared_ptr<const data::OwnerTransfer> job) {
+      try {
+        auto reply = co_await cluster.a.port->transfer(std::move(job));
+        answers.push_back(reply.kind == data::TransferReply::CONFIRMED ? "confirmed " + std::to_string(reply.through) :
+            reply.kind == data::TransferReply::RESUME ? "resume " + std::to_string(reply.through) : "refused");
+        co_return reply;
+      } catch (const kj::Exception& error) {
+        answers.push_back(std::string("error: ") + error.getDescription().cStr());
+        throw;
+      }
+    }
+
+    uint64_t recordBytes(const data::CommitFrames& c) const override { return data::ownerRecordBytes(c.frames.size()); }
+    bool openAndLeased(const data::TermRecord&) const override { return true; }
+    uint64_t monotonicMs() const override { return 1; }
+    kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }
+    std::string oldPage(uint64_t, uint32_t) override { return page; }
+    kj::Promise<void> flush(const data::Commit&) override { return kj::READY_NOW; }
+    kj::Promise<void> ensureFacet(data::Database, data::Term) override { KJ_UNREACHABLE; }
+    void uploaded(std::string, const data::Database&, data::Term, uint64_t) override {}
+    kj::Promise<void> send(std::string partner, const data::Commit& commit, bool prefix) override {
+      if (!partners.contains(partner)) return kj::NEVER_DONE;
+      sent.insert_or_assign(commit.number, std::pair(commit, prefix));
+      return delivery.send(std::move(partner), commit, prefix).catch_([](kj::Exception&&) {});
+    }
+
+    kj::Promise<data::Confirmation> write(char fill) {
+      std::string next(4096, fill), frames(24, 0);
+      frames[3] = frames[7] = 1;
+      frames += next;
+      data::CommitFrames input{int64_t(1000 + fill), 4096, std::move(frames)};
+      auto ticket = std::get<data::Ticket>(log.reserve(recordBytes(input)));
+      auto result = log.append(std::move(ticket), std::move(input), 1000);
+      page = std::move(next);
+      return result;
+    }
+    // The retry timer sends the same record again.
+    void again(uint64_t number) {
+      auto& [commit, prefix] = sent.at(number);
+      delivery.send("b", commit, prefix).catch_([](kj::Exception&&) {}).wait(cluster.io.waitScope);
+    }
+    std::string answer(size_t count) {
+      DurableLogChannelTest::waitUntil(cluster.io, [&] { return answers.size() >= count; }, "no answer to the owner's append");
+      KJ_REQUIRE(answers.size() == count);
+      return answers.back();
+    }
+    uint64_t confirmed() const { return log.confirmedThrough(cluster.db, 1); }
+  };
+
+  static void partnerFence() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-partner-fence-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    // The cases are independent. Report every one that fails.
+    size_t failed = 0;
+    const auto part = [&](const char* name, auto run) {
+      KJ_IF_SOME(error, kj::runCatchingExceptions([&] { run(std::filesystem::path(temp) / name); })) {
+        ++failed;
+        std::cout << "[partner] FAILED " << name << ": " << error.getDescription().cStr() << std::endl;
+      }
+    };
+    part("switched-off", [&](auto root) { grantsSwitchedOff(io, root); });
+    part("guards", [&](auto root) { grantGuards(io, root); });
+    part("renewal", [&](auto root) { grantsRenewed(io, root); });
+    part("renewal-after-finish", [&](auto root) { renewalAfterFinish(io, root); });
+    part("renewal-without-connection", [&](auto root) { renewalWithoutConnection(io, root); });
+    part("not-admitted", [&](auto root) { grantWithoutAdmission(io, root); });
+    part("coverage-notice", [&](auto root) { noticeBesideGrant(io, root); });
+    part("terms-read", [&](auto root) { grantsAfterReadingTerms(io, root); });
+    part("retired-partner", [&](auto root) { grantOfRetiredPartner(io, root); });
+    part("deleted-namespace", [&](auto root) { grantOfDeletedNamespace(io, root); });
+    part("closed-by-journal", [&](auto root) { grantOfClosedTerm(io, root); });
+    // With the end mark visible, as on a node. And with it hidden from every reader, so that nothing but the
+    // partner's own journal can refuse.
+    part("end-seen", [&](auto root) { fenceAfterGrant(io, root, true); });
+    part("end-hidden", [&](auto root) { fenceAfterGrant(io, root, false); });
+    part("admitted-before", [&](auto root) { fenceAheadOfAdmission(io, root); });
+    part("disk-queue", [&](auto root) { fenceBehindDiskQueue(io, root); });
+    KJ_REQUIRE(failed == 0, "see the cases above", failed);
+  }
+
+  static void grantsSwitchedOff(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root, false);
+    FenceOwner owner(cluster);
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    auto asked = cluster.server.store.requests;
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED);
+    KJ_REQUIRE(cluster.server.store.requests > asked && !cluster.b.port->dataControl->grants,
+        "an append without a question to the store");
+    auto state = cluster.b.port->stateJson("null").wait(ws);
+    KJ_REQUIRE(state.find("\"partnerGrants\":{\"enabled\":false}") != std::string::npos, state.c_str());
+  }
+
+  // What ends a grant without ending the term. The next append asks the store and is confirmed all the same.
+  static void grantGuards(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    auto& node = cluster.controls.at("b");
+    using G = data::PartnerGrants;
+    char fill = '!';
+    // Whether the append asked the store, and the reason if it did.
+    const auto append = [&]() -> std::optional<G::Reason> {
+      auto before = cluster.grants();
+      auto asked = store.requests;
+      KJ_REQUIRE(owner.write(fill++).wait(ws) == data::Confirmation::CONFIRMED);
+      auto& now = cluster.grants();
+      for (size_t i = 0; i < now.full.size(); ++i) {
+        if (now.full[i] == before.full[i]) continue;
+        KJ_REQUIRE(now.hits == before.hits && store.requests > asked);
+        return G::Reason(i);
+      }
+      KJ_REQUIRE(now.hits == before.hits + 1 && store.requests == asked, "neither a hit nor a full verification");
+      return std::nullopt;
+    };
+    const auto hot = [&](const char* when) {
+      int tries = 0;
+      while (append()) KJ_REQUIRE(++tries < 4, "no grant", when);
+      KJ_REQUIRE(!append() && fill < '~', when);
+    };
+    KJ_REQUIRE(append() == G::NO_GRANT);
+    KJ_REQUIRE(!append() && !append());
+    const auto lasting = [&](const char* what, G::Reason reason, bool& flag) {
+      const bool before = flag;
+      flag = !flag;
+      KJ_REQUIRE(append() == reason && append() == reason && !cluster.held(), what);
+      flag = before;
+      hot(what);
+    };
+    lasting("a node that drains used a grant", G::DRAINING, node.draining);
+    lasting("a stopped catalog left a grant", G::CATALOG_TOO_OLD, node.catalogRunning);
+    node.editTenant();
+    KJ_REQUIRE(append() == G::TENANT_CHANGED, "a grant outlived the tenant's revision");
+    hot("after a new revision");
+    auto ended = cluster.grants().ended;
+    node.noticeTenant();
+    KJ_REQUIRE(!cluster.held() && cluster.grants().ended == ended + 1 && append() == G::NO_GRANT,
+        "a grant outlived a change notice of its tenant");
+    hot("after a tenant's notice");
+    node.rounds->missedChange();
+    KJ_REQUIRE(append() == G::UNKNOWN_CHANGE && append() == G::UNKNOWN_CHANGE, "a grant outlived a lost notice");
+    node.rounds->applied(node.rounds->begin(ControlRounds::CHANGES));
+    hot("after a complete poll");
+    auto state = cluster.b.port->stateJson("null").wait(ws);
+    KJ_REQUIRE(state.find("\"partnerGrants\":{\"enabled\":true,\"held\":1,") != std::string::npos &&
+        state.find("\"unknownChange\":2") != std::string::npos, state.c_str());
+
+    // A tenant for which the node only keeps copies. Its reads must show one state of the tenant.
+    node.unloadTenant();
+    KJ_REQUIRE(!append(), "a grant needs a loaded tenant");
+    cluster.b.port->dataControl->grants->endNode();
+    bool edited = false;
+    store.late = [&](const std::string& prefix) -> std::optional<kj::Promise<void>> {
+      if (prefix.ends_with("/terms/") && !std::exchange(edited, true)) node.editTenant();
+      return std::nullopt;
+    };
+    KJ_REQUIRE(append() == G::TENANT_CHANGED && edited && !cluster.held(), "a grant for two states of a tenant");
+    store.late = {};
+    hot("for a tenant that is not loaded");
+
+    // The owner's retirement, once this node has read it. The full verification refuses the append.
+    const auto confirmed = owner.confirmed();
+    store.objects.emplace(state::key(state::RetiredNodeKey{"a"}),
+        data::encodeRetirement({"a", "test", "test", 1}, cluster.server.bucket.format));
+    cluster.b.port->dataControl->retirements.observe("a", true);
+    auto pending = owner.write(fill++);
+    KJ_REQUIRE(owner.answer(owner.answers.size() + 1).starts_with("error") && owner.confirmed() == confirmed &&
+        !pending.poll(ws) && !cluster.held(), "an append of a retired owner was taken");
+  }
+
+  // Holds the answer to every listing of the terms, which a full verification needs, until the returned hold goes away.
+  static kj::Own<void> holdVerifications(FenceCluster& cluster, uint32_t& held) {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    auto open = kj::heap(gate.promise.fork());
+    cluster.server.store.late = [&held, open = open.get()](const std::string& prefix) -> std::optional<kj::Promise<void>> {
+      if (!prefix.ends_with("/terms/")) return std::nullopt;
+      ++held;
+      return open->addBranch();
+    };
+    return kj::heap(kj::defer([&store = cluster.server.store, done = kj::mv(gate.fulfiller)]() mutable {
+      store.late = {};
+      done->fulfill();
+    })).attach(kj::mv(open));
+  }
+
+  // Both partners made their grants at the same write, for a tenant that neither has loaded. No write waits for the
+  // verification that renews them, and without a write nobody asks.
+  static void grantsRenewed(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    owner.partners = {"b", "c"};
+    size_t answers = 0;
+    for (auto id : {"b", "c"}) cluster.controls.at(id).unloadTenant();
+    const auto write = [&](char fill, const char* what) {
+      auto written = owner.write(fill);
+      waitUntil(io, [&] { return owner.answers.size() == answers + 2; }, what);
+      answers += 2;
+      KJ_REQUIRE(written.poll(ws) && written.wait(ws) == data::Confirmation::CONFIRMED, what);
+    };
+    const auto each = [&](auto check) { return check(cluster.grants(cluster.b)) && check(cluster.grants(cluster.c)); };
+    write('1', "the first write");
+    write('2', "the second write");
+    KJ_REQUIRE(each([](auto& n) { return n.verifications() == 1 && n.hits == 1; }));
+    const auto asked = store.requests;
+    cluster.at(44);
+    write('3', "a write at second 44");
+    KJ_REQUIRE(store.requests == asked && each([](auto& n) { return n.hits == 2; }));
+
+    uint32_t held = 0;
+    auto stalled = holdVerifications(cluster, held);
+    cluster.at(50);
+    write('4', "a write waited for the renewal");
+    waitUntil(io, [&] { return held == 2; }, "nobody renews");
+    write('5', "a write waited for the renewal");
+    KJ_REQUIRE(held == 2 && each([](auto& n) { return n.hits == 4 && n.verifications() == 1; }),
+        "a second renewal beside the first", held);
+    stalled = nullptr;
+    waitUntil(io, [&] { return each([](auto& n) { return n.renewals == 1; }); }, "the renewals did not end");
+    KJ_REQUIRE(each([](auto& n) { return !n.renewalsFailed && !n.ended && n.granted == 1; }));
+    cluster.at(70);
+    write('6', "a write after the first minute");
+    KJ_REQUIRE(each([](auto& n) { return n.hits == 5 && n.verifications() == 1 && n.renewals == 1; }),
+        "a grant was not renewed");
+
+    // Five minutes without a write.
+    const auto idle = store.requests;
+    for (int second = 80; second <= 380; second += 10) {
+      cluster.at(second);
+      io.provider->getTimer().afterDelay(2 * kj::MILLISECONDS).wait(ws);
+    }
+    KJ_REQUIRE(store.requests == idle, "a shard without writes asked the store", store.requests - idle);
+  }
+
+  // The renewal read the term as open. The takeover came before its answer.
+  static void renewalAfterFinish(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    cluster.controls.at("b").unloadTenant();
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    uint32_t held = 0;
+    auto stalled = holdVerifications(cluster, held);
+    cluster.at(50);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED);
+    waitUntil(io, [&] { return held == 1; }, "nobody renews");
+    cluster.take();
+    cluster.finish();
+    const auto before = cluster.disk();
+    KJ_REQUIRE(cluster.fenced() && !cluster.held() && !cluster.grants().renewals);
+    stalled = nullptr;
+    waitUntil(io, [&] { return cluster.grants().renewals == 1; }, "the renewal did not end");
+    KJ_REQUIRE(!cluster.held() && cluster.grants().renewalsFailed == 1, "a renewal brought the grant back");
+    auto pending = owner.write('3');
+    KJ_REQUIRE(owner.answer(3).starts_with("error") && owner.confirmed() == 2 && !pending.poll(ws) &&
+        cluster.disk() == before && cluster.grants().hits == 1, owner.answers.back().c_str());
+  }
+
+  // The owner's connection ends while a renewal is under way.
+  static void renewalWithoutConnection(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    cluster.controls.at("b").unloadTenant();
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    uint32_t held = 0;
+    auto stalled = holdVerifications(cluster, held);
+    cluster.at(50);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED);
+    waitUntil(io, [&] { return held == 1; }, "nobody renews");
+    onSide(*cluster.a.port, [](LogSide& side) { side.peers->states.at("b").connection = kj::none; });
+    waitUntil(io, [&] { return cluster.b.port->fences.empty(); }, "the connection did not end");
+    stalled = nullptr;
+    waitUntil(io, [&] { return cluster.grants().renewals == 1; }, "the renewal did not end");
+    KJ_REQUIRE(!cluster.held() && cluster.grants().renewalsFailed == 1, "renewed for a connection that is gone");
+    KJ_REQUIRE(owner.write('3').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1 &&
+        cluster.grants().verifications() == 2, "no grant for the next connection");
+  }
+
+  // The checks that need no store come before the grant. The node knows that it is retired, or it has closed its
+  // admission because it leaves for good.
+  static void grantWithoutAdmission(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    for (bool retired : {true, false}) {
+      FenceCluster cluster(io, root / (retired ? "retired" : "leaving"));
+      FenceOwner owner(cluster);
+      KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+      KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1);
+      if (retired) cluster.b.port->dataControl->retirements.observe("b", true);
+      else cluster.controls.at("b").leave().wait(ws);
+      const auto before = cluster.disk();
+      const auto asked = cluster.server.store.requests;
+      auto pending = owner.write('3');
+      auto answer = owner.answer(3);
+      KJ_REQUIRE(answer.starts_with("error") && owner.confirmed() == 2 && !pending.poll(ws), answer.c_str());
+      KJ_REQUIRE(cluster.disk() == before && cluster.grants().hits == 1 && cluster.server.store.requests == asked,
+          "an append passed under a grant that its node must refuse", retired);
+    }
+  }
+
+  // The owner's word about what the bucket covers. It is verified without the tip of the chain.
+  static void noticeBesideGrant(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    const auto notice = [&] {
+      const auto asked = store.requests;
+      auto reply = cluster.a.port->transfer(std::make_shared<const data::OwnerTransfer>(data::OwnerTransfer{
+          cluster.term, cluster.a.port->dataPeer("b").value(),
+          data::PartnerPosition{cluster.db, cluster.scope.number, 1, 1}})).wait(ws);
+      KJ_REQUIRE(reply.kind == data::TransferReply::NONE && store.requests > asked, "a notice used a grant");
+    };
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1);
+    notice();
+    KJ_REQUIRE(!cluster.grants().hits && cluster.held() == 1);
+    cluster.b.port->dataControl->grants->endNode();
+    notice();
+    KJ_REQUIRE(!cluster.held() && cluster.grants().granted == 1, "a notice made a grant");
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && !cluster.grants().hits);
+  }
+
+  // The node reads the shard's terms for another reason and sees an end mark, or a later term.
+  static void grantsAfterReadingTerms(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    for (bool later : {false, true}) {
+      FenceCluster cluster(io, root / (later ? "later" : "end"));
+      FenceOwner owner(cluster);
+      auto& control = cluster.controls.at("b");
+      KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1);
+      control.readTerms(cluster.b.port->dataControl).wait(ws);
+      KJ_REQUIRE(cluster.held() == 1, "the open term ended its own grant");
+      cluster.take();
+      if (later) {
+        cluster.server.store.objects.emplace(data::key(data::TermKey{cluster.scope, 2, data::TermKey::TERM}),
+            data::encodeTerm(cluster.next, cluster.server.bucket.format));
+      }
+      control.readTerms(cluster.b.port->dataControl).wait(ws);
+      KJ_REQUIRE(!cluster.held(), "a grant outlived what this node read", later);
+    }
+  }
+
+  // Nobody has the refusal of a partner that is counted as retired, so it must learn of it itself. One key a round.
+  static void grantOfRetiredPartner(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    auto& retirements = cluster.b.port->dataControl->retirements;
+    const auto name = state::key(state::RetiredNodeKey{"b"});
+    const auto round = [&] {
+      const auto asked = store.requests;
+      bool answered = kj::runCatchingExceptions([&] {
+        cluster.controls.at("b").rounds->readOwnRetirement().wait(ws);
+      }) == kj::none;
+      KJ_REQUIRE(store.requests <= asked + 1, "more than one request in a round");
+      return answered;
+    };
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED && round() && !retirements.seen("b"));
+    // A record that does not name this node proves nothing, and the round does not count.
+    store.objects[name] = data::encodeRetirement({"c", "test", "test", 1}, cluster.server.bucket.format);
+    KJ_REQUIRE(!round() && !retirements.seen("b"), "an invalid record retired the node");
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.grants().hits == 1);
+    store.objects[name] = data::encodeRetirement({"b", "test", "test", 1}, cluster.server.bucket.format);
+    KJ_REQUIRE(round() && retirements.seen("b"));
+    const auto before = cluster.disk();
+    auto pending = owner.write('3');
+    KJ_REQUIRE(owner.answer(3).starts_with("error") && owner.confirmed() == 2 && !pending.poll(ws) &&
+        cluster.disk() == before, "a retired partner took an append", owner.answers.back().c_str());
+    // For good, whatever the bucket says later.
+    store.objects.erase(name);
+    const auto asked = store.requests;
+    KJ_REQUIRE(round() && store.requests == asked && retirements.seen("b"));
+
+    // The owner that reads its own retirement sends nothing more. The other partner would take it.
+    FenceCluster other(io, root / "owner");
+    FenceOwner retired(other);
+    KJ_REQUIRE(retired.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    other.server.store.objects[state::key(state::RetiredNodeKey{"a"})] =
+        data::encodeRetirement({"a", "test", "test", 1}, other.server.bucket.format);
+    other.controls.at("a").rounds->readOwnRetirement().wait(ws);
+    const auto kept = other.disk();
+    auto last = retired.write('2');
+    KJ_REQUIRE(retired.answer(2).starts_with("error") && retired.confirmed() == 1 && !last.poll(ws) &&
+        other.disk() == kept && !other.grants().hits, "a retired owner sent a write", retired.answers.back().c_str());
+  }
+
+  static void grantOfDeletedNamespace(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1);
+    cluster.server.store.objects.emplace(state::key(state::NamespaceKey{cluster.scope.namespaceId, true}),
+        state::encodeDeletion({cluster.scope.namespaceId, 1}));
+    cluster.controls.at("b").deleteNamespace();
+    KJ_REQUIRE(!cluster.held(), "a grant outlived its namespace");
+    auto pending = owner.write('3');
+    KJ_REQUIRE(owner.answer(3).starts_with("error") && owner.confirmed() == 2 && !pending.poll(ws),
+        "an append of a deleted namespace was taken", owner.answers.back().c_str());
+  }
+
+  // The journal closes a term by itself, without a finish on CONTROL.
+  static void grantOfClosedTerm(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1);
+    auto& control = *cluster.b.port->dataControl;
+    data::Member self{"b", 9};
+    data::PartnerAuthority authority{{cluster.server.bucket, self, control.peers.ticket(self)},
+        data::listenerNamespace(), control.revocations};
+    duringSide(*cluster.b.port, [&](LogSide& side) -> kj::Promise<void> {
+      auto hold = side.partner().hold(authority);
+      co_await side.partner().journal().finish(cluster.scope, 1, 2, {}, 1);
+    }).wait(ws);
+    settle(*cluster.b.port, ws);
+    KJ_REQUIRE(cluster.fenced() && !cluster.held(), "a grant outlived the fence of its term");
+    auto pending = owner.write('3');
+    KJ_REQUIRE(owner.answer(3) == "refused" && owner.confirmed() == 2 && !pending.poll(ws));
+  }
+
+  static void fenceAfterGrant(kj::AsyncIoContext& io, const std::filesystem::path& root, bool visible) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    const auto step = [&](const char* what) {
+      auto journal = cluster.journal();
+      std::cout << "[fence] " << (visible ? "end visible" : "end hidden ") << "  " << what << ": owner got \""
+          << (owner.answers.empty() ? "" : owner.answers.back()) << "\", owner counts through " << owner.confirmed()
+          << ", hits " << cluster.grants().hits << ", full " << cluster.grants().verifications() << ", held "
+          << cluster.held() << ", TERM_OVER " << journal.termOver << std::endl;
+    };
+
+    // A cold append, then a hot one without a question to the store.
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED && owner.answer(1) == "confirmed 1");
+    step("1 first append");
+    auto asked = store.requests;
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && owner.answer(2) == "confirmed 2");
+    KJ_REQUIRE(store.requests == asked && cluster.grants().hits == 1 && cluster.held() == 1, "the grant is not hot");
+    step("2 second append, hot");
+
+    // The takeover. The partner answers the successor and its refusal is on the disk.
+    cluster.take();
+    auto page = cluster.finish();
+    KJ_REQUIRE(page.databases == std::vector{cluster.db} && cluster.fenced());
+    step("3 taken, finish answered");
+    if (!visible) store.hidden.insert(cluster.ended);
+    const auto before = cluster.disk();
+    KJ_REQUIRE(std::ranges::any_of(before, [](auto& file) { return file.first.ends_with(".fence"); }));
+
+    // The old owner is still a member, and its session is the one from before.
+    const auto alive = [&] {
+      return cluster.b.port->dataPeer("a").has_value() &&
+          cluster.sessions().find("\"b\":{\"connected\":true") != std::string::npos;
+    };
+    KJ_REQUIRE(alive() && cluster.sessions().find("\"disconnects\":0") != std::string::npos, cluster.sessions().c_str());
+
+    const auto over = [&] { return cluster.journal().termOver; };
+    auto pending = owner.write('3');
+    size_t count = 3;
+    const auto refused = [&](const char* what, uint64_t termOver) {
+      auto answer = owner.answer(count++);
+      step(what);
+      KJ_REQUIRE(!answer.starts_with("confirmed") && !answer.starts_with("resume"), what, answer.c_str());
+      KJ_REQUIRE(owner.confirmed() == 2 && !pending.poll(ws), "the owner counted an append of a fenced term", what);
+      KJ_REQUIRE(cluster.disk() == before, "an append of a fenced term reached the disk", what);
+      KJ_REQUIRE(over() == termOver && answer == (termOver ? "refused" : answer), what, over(), answer.c_str());
+    };
+    refused("4 append after the fence", visible ? 0 : 1);
+    KJ_REQUIRE(alive() && cluster.sessions().find("\"disconnects\":0") != std::string::npos, "the session ended");
+    asked = store.requests;
+    owner.again(3);
+    refused("5 the same append again", visible ? 0 : 2);
+    if (!visible) {
+      KJ_REQUIRE(store.requests == asked && cluster.grants().hits == 2 && cluster.held() == 1,
+          "the second append did not meet a grant");
+    }
+
+    cluster.restartPartner();
+    KJ_REQUIRE(cluster.fenced(), "the refusal did not survive the restart");
+    KJ_REQUIRE(cluster.disk() == before, "the restart changed the journal");
+    KJ_REQUIRE(cluster.b.port->dataPeer("a").has_value(), "the restarted partner does not know the owner");
+    owner.again(3);
+    refused("6 after a restart of the partner", visible ? 0 : 1);
+    asked = store.requests;
+    owner.again(3);
+    refused("7 and again", visible ? 0 : 2);
+    if (!visible) {
+      KJ_REQUIRE(store.requests == asked && cluster.grants().hits == 1 && cluster.held() == 1);
+    }
+  }
+
+  // The verification of an append lists the terms just before the end mark is written. Its answer comes after the
+  // partner has fenced the term, so the append is admitted, and is late.
+  static void fenceAheadOfAdmission(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.grants().hits == 1);
+    cluster.b.port->dataControl->grants->endNode();
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    bool listed = false;
+    store.late = [&](const std::string& prefix) -> std::optional<kj::Promise<void>> {
+      if (listed || !prefix.ends_with("/terms/")) return std::nullopt;
+      listed = true;
+      return kj::mv(gate.promise);
+    };
+    auto pending = owner.write('3');
+    waitUntil(io, [&] { return listed; }, "the append did not ask for the terms");
+    cluster.take();
+    cluster.finish();
+    KJ_REQUIRE(cluster.fenced() && owner.answers.size() == 2);
+    const auto before = cluster.disk();
+    gate.fulfiller->fulfill();
+    auto answer = owner.answer(3);
+    std::cout << "[fence] admitted before, arrives after: owner got \"" << answer << "\", owner counts through "
+        << owner.confirmed() << ", TERM_OVER " << cluster.journal().termOver << ", held " << cluster.held() << std::endl;
+    KJ_REQUIRE(answer == "refused" && owner.confirmed() == 2 && !pending.poll(ws),
+        "the owner counted an append that was admitted before the fence", answer.c_str());
+    KJ_REQUIRE(cluster.disk() == before, "an append that was admitted before the fence reached the disk after it");
+    KJ_REQUIRE(cluster.journal().termOver == 1 && !cluster.held());
+  }
+
+  // The worker that writes the partner's records stands still from the call until the returned hold goes away. It
+  // opens a pipe in the owner directory that has no writer yet.
+  static kj::Own<void> stallDisk(FenceCluster& cluster, kj::Promise<void>& scan) {
+    const auto directory = cluster.root / "b" / "owner-records";
+    std::filesystem::create_directories(directory);
+    const auto pipe = directory / (data::ownerStem({{std::string(64, 'e'), FenceCluster::OBJECT}, 0}, 1) + ".recovery");
+    KJ_SYSCALL(::mkfifo(pipe.c_str(), 0600));
+    scan = duringLog(*cluster.b.port, [](DurableLog& log) { return log.rescanOwners().ignoreResult(); })
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    return kj::heap(kj::defer([pipe] {
+      // Both ends at once: this never waits, and the worker's own open returns.
+      const auto fd = ::open(pipe.c_str(), O_RDWR | O_NONBLOCK);
+      ::usleep(20000);
+      std::filesystem::remove(pipe);
+      if (fd >= 0) ::close(fd);
+    }));
+  }
+
+  // A hot append waits for the disk when the takeover begins. The partner writes it before it makes the refusal
+  // durable and answers the successor only when the bucket has it. Whatever comes after the refusal began is refused,
+  // also while the refusal itself still waits for the disk.
+  static void fenceBehindDiskQueue(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.grants().hits == 1);
+    const auto retained = cluster.journal().retainedAppends;
+    kj::Promise<void> scan = kj::READY_NOW;
+    auto stalled = stallDisk(cluster, scan);
+    auto third = owner.write('3');
+    waitUntil(io, [&] { return cluster.journal().retainedAppends == retained + 1; }, "the append is not in the journal");
+    io.provider->getTimer().afterDelay(50 * kj::MILLISECONDS).wait(ws);
+    KJ_REQUIRE(owner.answers.size() == 2 && cluster.grants().hits == 2, "the disk did not stand still");
+
+    cluster.take();
+    bool answered = false;
+    std::set<std::string> bucket;
+    auto finish = cluster.c.port->finishPage(std::make_shared<const data::FinishTransfer>(
+        data::FinishTransfer{cluster.next, cluster.c.port->dataPeer("b").value(), 1, {}, {}})).then([&](auto) {
+      answered = true;
+      for (auto& [name, bytes] : store.objects) bucket.insert(name);
+    }).eagerlyEvaluate(nullptr);
+    waitUntil(io, [&] { return cluster.journal().pendingFences == 1; }, "the refusal has not begun");
+    store.hidden.insert(cluster.ended);
+    KJ_REQUIRE(!cluster.fenced() && !answered && !cluster.held(), "a grant outlived the finish of its term");
+    auto fourth = owner.write('4');
+    KJ_REQUIRE(owner.answer(3) == "refused" && cluster.journal().termOver == 1, owner.answers.back().c_str());
+    std::cout << "[fence] disk queue, new append while the refusal waits: owner got \"" << owner.answers.back()
+        << "\", TERM_OVER 1" << std::endl;
+
+    stalled = nullptr;
+    finish.wait(ws);
+    scan.wait(ws);
+    auto queued = owner.answer(4);
+    // The bucket as it was when the successor had its answer.
+    const auto log = [&](uint64_t end) {
+      return std::ranges::any_of(bucket, [&](const std::string& name) {
+        for (uint64_t start = 1; start <= end; ++start) {
+          if (name == data::key(data::FileKey{cluster.db, {data::File::SMALL_LOG, start, end, 1}})) return true;
+        }
+        return false;
+      });
+    };
+    std::cout << "[fence] disk queue, append that was waiting: owner got \"" << queued << "\", owner counts through "
+        << owner.confirmed() << ", in the bucket when the successor was answered: "
+        << (log(3) ? "yes" : "no") << std::endl;
+    KJ_REQUIRE(cluster.fenced() && !fourth.poll(ws) && !log(4), "an append behind the refusal was taken");
+    KJ_REQUIRE(owner.confirmed() == 2 || (owner.confirmed() == 3 && log(3)),
+        "the owner counts an append that the successor does not have");
+  }
 
   // A caller-only node can designate a host, but never acquire the shard.
   // Use term ten to distinguish the new hex key even from decimal padded to 16.
@@ -2451,6 +3210,8 @@ int main(int argc, char* argv[]) {
   }
   else if (mode == "lease-tracker") coworkerd::DurableLogChannelTest::leaseTracker();
   else if (mode == "peer-sessions") coworkerd::DurableLogChannelTest::peerSessions();
+  else if (mode == "partner-fence") coworkerd::DurableLogChannelTest::partnerFence();
+  else if (mode == "partner-grant") coworkerd::data::partnerGrantTest();
   else if (mode == "peer-inbox") coworkerd::DurableLogChannelTest::peerInbox();
   else if (mode == "peer-sessions-end") coworkerd::DurableLogChannelTest::peerSessionsEnd();
   else if (mode == "log-ends-in-flight") coworkerd::DurableLogChannelTest::logEndsInFlight();

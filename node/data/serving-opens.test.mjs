@@ -146,7 +146,7 @@ try {
   const scenarios = sweep ? ['reload-fault-sweep'] : [...selections,
     'reload-fault-first', 'reload-fault-later', 'reload-fault-cancel-first', 'reload-fault-cancel-later',
     'reload-wide', 'reload-broken', 'reload-written', 'reload-one', 'reload-siblings',
-    'reload-nested', 'reload-client', 'reload-reset',
+    'reload-nested', 'reload-client', 'reload-reset', 'reload-retired',
     'retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
@@ -208,7 +208,7 @@ try {
         }
         continue;
       }
-      const expected = scenario === 'reload-broken' ? [[1, 4], [2, 5]] :
+      const expected = scenario === 'reload-retired' ? [[1, 1]] : scenario === 'reload-broken' ? [[1, 4], [2, 5]] :
         scenario === 'reload-written' ? [[1, 6], [2, 4], [3, 2]] :
         scenario === 'reload-siblings' || scenario === 'reload-nested' ? [[1, 2], [2, 2]] : [[1, 2]];
       assert.deepEqual([...passes].sort(), expected);

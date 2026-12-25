@@ -84,7 +84,7 @@ struct Reader final: state::NamespaceReader {
 };
 
 struct Catalog final: catalog::TenantAccess {
-  bool refusePin = false;
+  bool refusePin = false, unloaded = false;
   unsigned pins = 0;
   static catalog::Tenant load(const Shard& shard, std::string id) {
     auto loaded = std::make_shared<catalog::LoadedTenant>();
@@ -123,6 +123,11 @@ struct Catalog final: catalog::TenantAccess {
     KJ_REQUIRE(id == "blue");
     if (beforeLookup) return beforeLookup().then([this] { return catalog::Lookup{loaded}; });
     return catalog::Lookup{loaded};
+  }
+  std::optional<Identity> identity(const std::string& id) const override {
+    if (unloaded || (id != "blue" && !(other && id == other->manifest.tenantId))) return std::nullopt;
+    const auto& manifest = (id == "blue" ? loaded : other)->manifest;
+    return Identity{manifest.revision, manifest.computation};
   }
   bool isCurrent(const catalog::Tenant& tenant) const override {
     return tenant == loaded || (other && tenant == other);
@@ -1287,7 +1292,8 @@ struct EmptyWriter {
 // A retry must join the installation outside the process, even when
 // earlier siblings or ancestors have already attached.
 void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket& bucket,
-    std::string_view scenario, const std::string& log, const std::function<void()>& signal) {
+    std::string_view scenario, const std::string& log, const std::function<void()>& signal,
+    const std::function<void()>& retire = {}) {
   bool nested = scenario == "reload-nested";
   bool client = scenario == "reload-client";
   bool reset = scenario == "reload-reset";
@@ -1397,13 +1403,36 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
       action(n, 5, attempt + little(4096, 4) + little(n || (!broken && (pass || client)), 4) + little(1, 4) + little(1, 4) +
           little(1, 4) + little(0, 1));
       action(n, 6, attempt);
+      if (retire) retire();
       send(little(2, 1) + id(n) + little(1, 8) + key(n) + text(host) + storage(n) + little(1, 8) +
           little(0, 8) + little(4096, 4) + little(1, 4) + little(1, 4) + little(1, 4) +
           std::string(24, 0) + little(1, 1) + header + frame);
+      if (retire) return;
       read(little(1, 1) + little(1, 8) + little(0, 1));
     };
     std::optional<DurableLogPort::ObjectReservation> other;
     if (!client && !reset && !broken) commit(0);
+    if (retire) {
+      // The write was granted. It may be refused, or closed over, or left
+      // without an answer. It must not be confirmed.
+      auto& timer = writer.io.provider->getTimer();
+      const auto confirmed = little(1, 1) + little(1, 8) + little(0, 1);
+      for (auto by = timer.now() + 500 * kj::MILLISECONDS;;) {
+        auto frame = [&]() -> kj::Promise<std::string> {
+          char size[4];
+          if (co_await writer.peer->tryRead(size, 4, 4) != 4) co_return std::string{};
+          std::string body(uint8_t(size[0]) | uint8_t(size[1]) << 8, 0);
+          co_await writer.peer->read(kj::arrayPtr(body.data(), body.size()).asBytes());
+          co_return body;
+        };
+        std::optional<std::string> body;
+        if (kj::runCatchingExceptions([&] { body = timer.timeoutAt(by, frame()).wait(wait); }) != kj::none) break;
+        if (body->empty()) break;
+        KJ_REQUIRE(*body != confirmed, "a retired owner confirmed a write");
+      }
+      place.hold.finish();
+      return;
+    }
     if (broken && !pass) {
       // Change the second database before selecting the slow first one.
       // The second must replay from the bucket after the size pass.
@@ -3108,6 +3137,14 @@ static void activeRootTest() {
   KJ_REQUIRE(nested != nullptr && *nested == *selected);
 }
 
+// No loop of these fixtures brings the node its control information. It is
+// as fresh as it can be here, on a clock that stands still.
+std::shared_ptr<ControlRounds> freshRounds() {
+  auto rounds = std::make_shared<ControlRounds>([] { return 0.0; });
+  for (auto kind: ControlRounds::KINDS) rounds->applied(rounds->begin(kind));
+  return rounds;
+}
+
 // The forwarding listener tests use the same marker, registration lookup and
 // CONTROL dependencies as the node port tests. Keep them alive until LOG exits.
 state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfig& config) {
@@ -3121,8 +3158,12 @@ state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfi
   return bucket;
 }
 
+state::NamespaceRegistration listenerNamespace() { return Reader().record; }
+
+// With `controls`, the node admits the data RPCs of every node they name, reads
+// the namespace from the bucket as a node does and can hold grants.
 kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, const ObjectStoreConfig& config,
-    const state::Bucket& bucket, const std::string& id, uint64_t epoch) {
+    const state::Bucket& bucket, const std::string& id, uint64_t epoch, test::ListenerControls* controls) {
   struct Fixture {
     coworkerd::MembershipView membership;
     Reader reader;
@@ -3133,23 +3174,68 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
     ObjectStore objects;
     xs::SetupStore<ObjectStore> markers;
     state::MemberFeatures member;
+    std::unique_ptr<VoluntaryDepartureStore> departures;
     DurableShards shards;
     AlarmSchedule alarms;
 
     Fixture(kj::AsyncIoContext& io, const ObjectStoreConfig& config,
-        const state::Bucket& bucket, const std::string& id, uint64_t epoch)
+        const state::Bucket& bucket, const std::string& id, uint64_t epoch, test::ListenerControls* controls)
         : objects(config, io.provider->getNetwork(), io.provider->getTimer()), markers(objects),
           member{id, bucket.clusterId, {}},
-          shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, [] { return false; }),
+          shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership,
+              [controls] { return controls && controls->draining; }),
           alarms({id, {}}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, {}) {
       membership.conditionalPutAtomic = "true";
       membership.epoch = std::to_string(epoch);
     }
   };
-  auto fixture = kj::heap<Fixture>(io, config, bucket, id, epoch);
+  auto fixture = kj::heap<Fixture>(io, config, bucket, id, epoch, controls);
   auto marker = [self = fixture.get()]() -> kj::Promise<void> {
     KJ_REQUIRE(!(co_await xs::check(self->markers, state::Access::READ, self->member)));
   };
+  if (controls) {
+    auto* self = fixture.get();
+    self->reader.bucket = &self->objects;
+    auto lookup = [cluster = bucket.clusterId, controls](const state::NodeRegistration& key)
+        -> std::optional<state::MemberFeatures> {
+      if (!controls->peers.contains(key.nodeId) || key.instance != "instance-" + key.nodeId) return std::nullopt;
+      return state::MemberFeatures{key.nodeId, cluster, {"fixture"}};
+    };
+    controls->rounds = std::make_shared<ControlRounds>([controls] { return controls->clock; });
+    controls->at(controls->clock);
+    controls->deleteNamespace = [self] { self->dispatch.noticeDeletion(scope.namespaceId); };
+    controls->noticeTenant = [self] { self->dispatch.onTenantChange("blue"); };
+    controls->unloadTenant = [self] { self->tenants.unloaded = true; };
+    controls->editTenant = [self] {
+      auto next = std::make_shared<catalog::LoadedTenant>(*self->tenants.loaded);
+      ++next->manifest.revision;
+      self->tenants.replace(std::move(next));
+    };
+    controls->readTerms = [self, id, epoch](std::shared_ptr<NodeControl> control) -> kj::Promise<void> {
+      auto grant = co_await NodeGrant::resolve(std::move(control), scope, {id, epoch}, self->objects, [] { return true; });
+      auto terms = grant->terms({});
+      co_await terms.tip(scope);
+    };
+    std::shared_ptr<RouteInputs> routes;
+    if (!controls->identity.empty()) {
+      auto dir = kj::newDiskFilesystem()->getRoot().openSubdir(
+          kj::newDiskFilesystem()->getCurrentPath().evalNative(controls->identity.c_str()),
+          kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      dir->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY)
+          ->writeAll(kj::str(bucket.clusterId.c_str()));
+      self->departures = makeDepartureStore(
+          KJ_SYSCALL_FD(::open(controls->identity.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)), bucket, id,
+          [] { return true; });
+      routes = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
+      routes->departure = std::make_shared<VoluntaryDepartureController>(id, *self->departures);
+      routes->departure->recover().wait(io.waitScope);
+      controls->leave = [departure = routes->departure] { return departure->beginDeparture(); };
+    }
+    bindDataHooks(self->shards, port, self->alarms, {bucket, marker, self->dispatch, self->tenants,
+        {*io.lowLevelProvider, self->scratch}, lookup, routes, controls->rounds,
+        [controls] { return controls->catalogRunning; }});
+    return kj::mv(fixture);
+  }
   auto remote = id == "a" ? state::NodeRegistration{"b", "instance-b", 9} :
       state::NodeRegistration{"a", "instance-a", 7};
   bindDataHooks(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
@@ -3347,9 +3433,12 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
+  hooks.rounds = freshRounds();
   struct Live {
     DataHooks& hooks;
     kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
+    bool running() const { return true; }
+    std::shared_ptr<ControlRounds> controlRounds() const { return hooks.rounds; }
     catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
     catalog::TenantAccess& tenants() { return hooks.tenants; }
     std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {
@@ -3888,7 +3977,17 @@ void nodePortTest(std::string_view mode) {
       for (auto& request: requests) KJ_REQUIRE(!request.poll(wait));
       for (auto& id: batch) KJ_REQUIRE(!port.waitForAlarmRebuild(id).poll(wait));
     }
-    if (reload) {
+    if (scenario == "reload-retired") {
+      // The background round reads that this node is retired. It has a
+      // valid lease and an open term without partners.
+      reloadFacets(writer, objects, expected, scenario, log, waitForRead, [&] {
+        objects.put(state::key(state::RetiredNodeKey{self.nodeId}),
+            encodeRetirement({self.nodeId, "test", "test", 1}, expected.format)).wait(wait);
+        hooks.rounds->readOwnRetirement().wait(wait);
+      });
+      KJ_REQUIRE(!shards.heldCount(), "a retired node kept its shards");
+      KJ_REQUIRE(shards.route(object.namespaceId, object.shard).wait(wait).kind == ShardRoute::Kind::REFUSE);
+    } else if (reload) {
       reloadFacets(writer, objects, expected, scenario, log, waitForRead);
       auto count = scenario == "reload-written" ? 3u :
           scenario == "reload-siblings" || scenario == "reload-nested" || scenario == "reload-wide" ? 2u : 1u;

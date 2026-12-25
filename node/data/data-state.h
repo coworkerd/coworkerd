@@ -18,6 +18,7 @@ struct DataState {
   std::vector<OpenDataState> open;
   std::vector<WaitingShard> waiting;
   std::vector<Shard> damaged, exhausted;
+  std::string partnerGrants;  // JSON
 };
 
 // LOG builds one value per sample. Supply each current or retained history
