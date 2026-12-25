@@ -223,6 +223,8 @@ jobs:
         run: |
           ccache --zero-stats
           python3 scripts/unit-tests.py build "$PART" > build/programs.txt
+          # TRIAL: one case is left out of both parts. The last job has to fail for it.
+          echo 'list(APPEND CTEST_CUSTOM_TESTS_IGNORE node-worker-history)' >> build/CTestCustom.cmake
           mapfile -t programs < build/programs.txt
           # No case starts the node with test hooks. The cluster does, and it does not run for a part of a pull request.
           if [[ "$PART" == 1/* ]]; then programs+=(coworkerd-platform-test); fi
@@ -291,7 +293,9 @@ jobs:
     # GitHub lets a pull request read the caches of main, and what a pull request saves stays with it. So this job is
     # the only one that saves, on every push to main, also when the tests are not repeated there.
     name: Compiler cache of main
-    if: github.event_name == 'push'
+    # TRIAL: also here, after the unit tests, so that the next run of this pull request finds a cache.
+    needs: linux-unit
+    if: always() && (github.event_name == 'push' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env: *compile-env
@@ -376,6 +380,9 @@ jobs:
           mkdir -p build/part
           node tests/cluster/run.mjs --list > "build/part/all-$INDEX.txt"
           set -o pipefail
+          # TRIAL: one project is left out of its shard.
+          sed -i 's/suites = suites.filter((_, i) => shards\[i\] === index);/suites = suites.filter((s, i) => shards[i] === index \&\& s.selected[0][0] !== "durable-peer-ack");/' tests/cluster/run.mjs
+          grep -q 'selected\[0\]\[0\] !==' tests/cluster/run.mjs
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD" | tee "$RUNNER_TEMP/cluster.log"
           sed -nE 's/^PASS ([^ ]+) .*/\1/p' "$RUNNER_TEMP/cluster.log" > "build/part/ran-$INDEX.txt"
       - name: Save the cases that ran and the bucket coverage by writer and case
@@ -454,14 +461,14 @@ jobs:
         if: needs.changes.outputs.code == 'true' || needs.changes.outputs.code == 'modules'
         run: python3 scripts/check-parts.py unit unit-results
       - name: Collect the cluster results and bucket reports
-        if: needs.changes.outputs.code == 'true'
+        if: always()
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bucket-census-*
           merge-multiple: true
           path: census
       - name: Require every cluster case in exactly one shard
-        if: needs.changes.outputs.code == 'true'
+        if: always()
         run: python3 scripts/check-parts.py cluster census
       - name: Require daemon writes for documented bucket patterns
         if: needs.changes.outputs.code == 'true'
