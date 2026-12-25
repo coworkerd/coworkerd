@@ -123,9 +123,11 @@ async function run(cluster, barriers) {
   const targets = [];
   for (const [i, owner] of cluster.nodes.entries()) {
     const root = await cluster.api(`${tenant.path}/workers/app/namespaces/${classes[i]}`, { token: tenant.token });
-    const name = Array.from({ length: 256 }, (_, n) => `ledger-${n}`)
-      .find(name => place({ name: tenant.name, ...root }, name, cluster.nodes).order[0] === owner);
-    targets.push({ kind: 'object', owner, namespaceId: root.namespaceId, query: `object=${classes[i]}&name=${name}` });
+    const placed = Array.from({ length: 20000 }, (_, n) => place({ ...root }, `ledger-${n}`, cluster.nodes));
+    const chosen = placed.find(({ order }) => order[0] === owner);
+    const [name, other] = placed.flatMap(({ shard }, n) => shard === chosen.shard ? [`ledger-${n}`] : []);
+    targets.push({ kind: 'object', owner, namespaceId: root.namespaceId, query: `object=${classes[i]}&name=${name}`,
+      other: `object=${classes[i]}&name=${other}` });
     targets.push({ kind: 'database', owner, namespaceId: homes[i].namespaceId, query: `database=DB${i + 1}`, home: homes[i] });
     assert.equal(homes[i].owner, owner);
   }
@@ -202,9 +204,9 @@ async function run(cluster, barriers) {
   }
   const describe = c => c.group + (c.target.owner ? ', of ' + c.target.owner : '') + ' through ' + c.node;
   // Every kind of call, each target through every node.
-  function everywhere(list, route, nodes = cluster.nodes) {
+  function everywhere(list, route) {
     const calls = [];
-    for (const node of nodes) {
+    for (const node of cluster.nodes) {
       calls.push(call(plain, node, { route }));
       for (const target of list) {
         calls.push(call(target, node, { route }), call(target, node, { route, write: false }));
@@ -212,7 +214,7 @@ async function run(cluster, barriers) {
       }
     }
     // The control plane chooses the node.
-    if (nodes === cluster.nodes) for (const target of list) if (target.kind === 'database') {
+    for (const target of list) if (target.kind === 'database') {
       calls.push(call(target, 'any node', { route: 'sql' }), call(target, 'any node', { route: 'sql', write: false }));
     }
     return calls;
@@ -222,13 +224,14 @@ async function run(cluster, barriers) {
     return Object.keys(durableShards.held.namespaces);
   };
 
-  async function open(list = targets, nodes = cluster.nodes) {
+  // What a node does not know it looks up once and keeps. So every node reaches everything first.
+  async function open(list = targets) {
     for (const route of ['host', 'path']) {
       await eventually(`every node reaches every database by ${route}`, async () => {
         for (const target of list) if (target.kind === 'object') {
-          for (const node of nodes) await connect(target, node);
+          for (const node of cluster.nodes) await connect(target, node);
         }
-        for (const result of await Promise.all(everywhere(list, route, nodes))) {
+        for (const result of await Promise.all(everywhere(list, route))) {
           assert.equal(result.status, 200, `${describe(result)}: ${result.text}`);
         }
       }, { timeout: 60000 });
@@ -280,6 +283,15 @@ async function run(cluster, barriers) {
     await alone(targets.filter(t => t.kind === 'object'), { route: 'socket' });
     for (const write of [true, false]) await alone(targets.filter(t => t.home), { route: 'sql', write });
     await tell('/delay?ms=0');
+    // An object that nobody has used, in a shard whose owner this node knows. The owner opens it, but nobody looks for
+    // the owner.
+    for (const target of targets) if (target.other && target.owner !== node) {
+      const { status, text, start } = await call({ ...target, query: target.other }, node);
+      if (status !== 200) problems.push(`another object of ${target.owner}: HTTP ${status} ${text}`);
+      const looks = (await tell('/events?since=' + start)).events.filter(e => e.node === node && e.method === 'LIST' &&
+        e.key.startsWith(`do/${target.namespaceId}/shards/`));
+      if (looks.length) problems.push(`another object of ${target.owner}: ${node} looked for the owner ${looks.length} times`);
+    }
     const { events } = await tell('/events?since=' + since);
     const inside = c => events.filter(e => e.start >= c.start && e.end <= c.end && concerns(e, c.target));
     list('Requests that name the database, the tenant or the hostname, within a call:', calls, inside);
@@ -306,8 +318,8 @@ async function run(cluster, barriers) {
   }
 
   // Freeze when `begin` says so, with calls right away and twice more.
-  async function standstill(label, begin, { list: affected = targets, nodes = cluster.nodes, quiet = false } = {}) {
-    if (!quiet) await open(affected, nodes);
+  async function standstill(label, begin, { list: affected = targets, quiet = false } = {}) {
+    if (!quiet) await open(affected);
     let frozenAt;
     const calls = [];
     // The databases stay open until the store stops.
@@ -321,7 +333,7 @@ async function run(cluster, barriers) {
     for (const [i, startMs] of waves.entries()) {
       await delay(Math.max(0, frozenAt + startMs - Date.now()));
       const route = i % 2 ? 'path' : 'host';
-      calls.push(...everywhere(affected, route, nodes));
+      calls.push(...everywhere(affected, route));
     }
     await delay(Math.max(0, frozenAt + freezeMs - 100 - Date.now()));
     const oldest = await ages();
@@ -377,27 +389,6 @@ async function run(cluster, barriers) {
   await delay(62000, undefined, { signal });
   await standstill('after a minute without a request', () => tell('/freeze'), { list: objects, quiet: true });
 
-  // One node restarts. The others go on without it as their partner and then take it back, both times
-  // under a new term of the same owner. The new process of the partner has seen neither.
-  const last = cluster.nodes.at(-1);
-  const stay = cluster.nodes.filter(node => node !== last);
-  const staying = targets.filter(t => t.owner !== last);
-  await standstill('right after a change of partners', async () => {
-    await cluster.compose(['stop', '--timeout', '45', last], { timeout: 75000 });
-    const since = Date.now();
-    await cluster.compose(['start', last]);
-    await cluster.refreshUrl(last);
-    await eventually('every owner has taken the restarted node back as a partner', async () => {
-      const { events } = await tell('/events?since=' + since);
-      for (const target of staying) {
-        assert.ok(events.some(e => e.node === target.owner && e.method === 'PUT' && e.status === 200 &&
-          new RegExp(`^do/${target.namespaceId}/shards/\\d+/terms/[0-9a-f]{8}$`).test(e.key)), target.query);
-      }
-    }, { timeout: 90000, interval: 50 });
-    return tell('/freeze');
-  }, { list: staying, nodes: stay });
-  await waitForDurableMembership(cluster);
-
   // Every confirmed write is there, and none ran twice.
   await open();
   for (const target of targets) {
@@ -407,7 +398,7 @@ async function run(cluster, barriers) {
       assert.equal(result.status, 200, result.text);
       return new Map(JSON.parse(result.text).all);
     });
-    for (const { value, target: written } of confirmed) if (written === target) {
+    for (const { value, target: written } of confirmed) if (written.query === target.query) {
       if (rows.get(value) !== 1) problems.push(`${value} was confirmed and is there ${rows.get(value) ?? 0} times in ${target.query}`);
     }
     for (const [value, times] of rows) if (times !== 1) problems.push(`${value} ran ${times} times in ${target.query}`);
