@@ -543,6 +543,11 @@ To finish the deletion, repeat `deleteAll()` on the same object or facet, even i
 database is empty. Wait for success before writing new data or recreating facets.
 A retry also removes new data and facets added between attempts.
 
+**The files stay in the bucket.** After `deleteAll()` or `ctx.facets.delete()` nothing can
+read the old data through coworkerd, but up to 0.7.5 its files stay in the bucket until the
+whole class is deleted ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). If the data
+has to be gone from the bucket, delete the class.
+
 ### What recovery reads
 
 The owner uploads per-database LTX logs, normally every 30 seconds. A partner that misses

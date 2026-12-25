@@ -383,6 +383,7 @@ refusal with a correctly configured read budget.
    minimum sweep age and a fresh check that the exact namespace has no registration may it remove
    that key or abort that key and upload id. Uncertain evidence defers the operation. Subsequent
    sweeps catch late initiations and completions even after the final purge in section 9.
+   No release up to 0.7.5 starts this sweep ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
    Once the registration is gone this scan works without a tenant manifest or a namespace mark.
 
 ## 6. Writing
@@ -1004,7 +1005,8 @@ Deleting a class, a database or a tenant uses one flow:
    exact lookup before removing the mark. Even a successful registration
    delete needs this lookup. If it finds the registration or the answer
    is uncertain, keep the mark. After a restart between the deletes, the
-   same exact check applies.
+   same exact check applies. No release up to 0.7.5 starts this step, so both
+   records stay ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
 
 Restoring a database to a point in time writes into a new namespace. Never
 derive a namespace id from the requested destination name. The control plane
