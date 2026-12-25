@@ -1677,14 +1677,18 @@ version in them are here.
 
 **While a node stops, its objects and databases cannot be written until it has handed their shards over.** It does that one
 after another, for at most `drainTimeoutMs`, 30 seconds by default. In our test one shard took about half a second, with
-0.7.4 and with 0.7.5: a node with 52 shards stopped after 24.5 seconds, two nodes with 88 and 94 shards after the full 30
-seconds. At those two, 6 to 31 seconds passed for each object and database between the first write that failed and the next
+0.7.4 and with 0.7.5, where the store answered a request in 2 to 3 ms. The slower the store, the fewer shards are handed
+over: in an earlier test with a slower store a node handed over 11 of 26 in the 30 seconds.
+
+In our test a node with 52 shards stopped after 24.5 seconds, two nodes with 88 and 94 shards after the full 30 seconds. At
+those two, 6 to 31 seconds passed for each object and database between the first write that failed and the next
 one that was confirmed. A write to a Durable Object is refused with `DO_SHARD_WAITING` meanwhile and is not carried out. A
 write to D1 ended with `RESULT_UNCERTAIN`: 98 of 2,500 writes in that test. None of them had been carried out, but the
 answer does not say so. No confirmed write was missing.
 
-**With several hundred shards on a node, move the traffic away before you stop it.** Shards that are left at the limit wait
-until another node takes them over. In earlier tests that took minutes, and with many waiting clients it did not end before
+**With about a hundred shards or more on a node, or a store that is far away, pause all requests to the cluster before you
+stop it.** It does not help to let the load balancer leave out only this node, because requests for its objects still arrive
+at the others. Shards that are left at the limit wait until another node takes them over. In earlier tests that took minutes, and with many waiting clients it did not end before
 the traffic was paused ([#1020](https://github.com/coworkerd/coworkerd/issues/1020), [how to do
 it](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#every-stop-of-a-node-takes-its-objects-away-for-a-time)).
 A node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that you need to set it.
