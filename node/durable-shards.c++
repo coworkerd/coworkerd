@@ -142,16 +142,7 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     // A partner change owns this OPEN until it succeeds or loses its
     // lease. Do not race it with a foreground O4 recovery or dispatch an
-    // event to the closing ledger. A matching forward may already be
-    // here when the barrier goes up. Remember its original opening.
-    uint64_t waitingData = 0, waitingNode = 0;
-    if (incoming && *incoming && routes->switching(key)) {
-      auto prior = held.find(key);
-      if (prior != held.end() && prior->second.epoch == *incoming && prior->second.nodeEpoch == ownEpoch()) {
-        waitingData = prior->second.dataEpoch;
-        waitingNode = prior->second.nodeEpoch;
-      }
-    }
+    // event to the closing ledger.
     auto until = timer.now() + 5 * kj::SECONDS;
     while (routes->switching(key)) {
       if (!eligible() || timer.now() >= until)
@@ -172,10 +163,12 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       auto it = held.find(key);
       if (it != held.end() && it->second.epoch == current && it->second.nodeEpoch == local.nodeEpoch)
         local.dataEpoch = it->second.dataEpoch;
-      // Only a continuous local partner change retains both identities.
-      // A later arrival, a cold recovery or a lease change must refuse.
+      // Only a continuous local partner change retains both identities:
+      // every term since the home opened was this registration's. The
+      // sender can have kept an earlier one of them. A cold recovery or a
+      // lease change gives the home a new number and must refuse.
       if (incoming && *incoming && *incoming != current &&
-          !(current > *incoming && waitingData == local.dataEpoch && waitingNode == local.nodeEpoch))
+          !(current > *incoming && *incoming >= local.dataEpoch))
         co_return mismatch();
       co_return local;
     }
@@ -211,6 +204,27 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
 }
 
 kj::Promise<ShardRoute> DurableShards::route(std::string namespaceId, uint32_t shard) {
+  const Key key{namespaceId, shard};
+  if (routes && (routes->current(key) || routes->switching(key))) owners.drop(key);
+  // The owner decides. A node that lost its own registration or its store's guarantee asks nobody. A drain ends the
+  // node's own shards and not its requests to others.
+  else if (settings.objectStore && store && !closing && storeAtomic() && ownEpoch() > 0 && !membership.selfExpired &&
+      !membership.identityTaken) {
+    if (auto found = owners.find(key, membership)) {
+      ShardRoute route;
+      route.kind = ShardRoute::Kind::FORWARD;
+      route.nodeId = std::move(found->owner.nodeId);
+      route.address = std::move(found->address);
+      route.nodeEpoch = found->owner.nodeEpoch;
+      route.epoch = route.dataEpoch = found->owner.term;
+      route.kept = true;
+      co_return route;
+    }
+  }
+  co_return co_await lookUp(std::move(namespaceId), shard);
+}
+
+kj::Promise<ShardRoute> DurableShards::lookUp(std::string namespaceId, uint32_t shard) {
   if (routes) {
     const auto epoch = ownEpoch();
     auto result = co_await registeredRoute({namespaceId, shard}, {});
@@ -248,8 +262,13 @@ kj::Promise<ShardRoute> DurableShards::accept(std::string namespaceId, uint32_t 
   co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", readOnly ? unavailable() : "shard service unavailable");
 }
 
-void DurableShards::forwarded(bool designated, const std::string& outcome) {
-  ++forwards[std::string(designated ? "designated-" : "") + outcome];
+void DurableShards::forwarded(const std::string& namespaceId, uint32_t shard, const ShardRoute& route,
+    const std::string& outcome) {
+  ++forwards[std::string(route.epoch ? "" : "designated-") + outcome];
+  const Key key{namespaceId, shard};
+  const KeptOwners::Owner owner{route.nodeId, route.nodeEpoch, route.epoch};
+  if (outcome == "accepted") owners.accepted(key, owner);
+  else owners.refused(key, owner, outcome);
 }
 
 void DurableShards::countRefusal(const std::string& code) { ++refusals[code]; }
@@ -274,6 +293,7 @@ void DurableShards::onShardTaken(ShardTaken callback) {
 
 uint32_t DurableShards::dropAll(const std::string& reason) {
   const auto count = static_cast<uint32_t>(held.size());
+  owners.clear();
   if (routes) routes->drop();
   if (shardGone) {
     for (const auto& [key, entry] : held) shardGone(key.first, key.second, entry.epoch, reason);
@@ -365,13 +385,14 @@ std::string DurableShards::json() const {
     out << "]}";
   }
   // Keep the state endpoint's existing fields. Registered owners never
-  // used the request cache or the counters for conditional epoch creates.
+  // used the counters for conditional epoch creates.
   out << "}},\"takeovers\":" << counts(takeovers) << ",\"acquireAttempts\":0,\"acquireConflicts\":0"
       << ",\"acquireFailures\":" << acquireFailures << ",\"acquiredAfterReadBack\":0"
       << ",\"releases\":" << releases << ",\"releaseFailures\":" << releaseFailures << ",\"lastRelease\":" << lastRelease
       << ",\"dropped\":" << dropped << ",\"drops\":" << drops << ",\"lastDrop\":" << lastDrop
       << ",\"refusals\":" << counts(refusals) << ",\"forwards\":" << counts(forwards)
-      << ",\"cache\":{\"entries\":0,\"hits\":0,\"misses\":0,\"owners\":[]}"
+      << ",\"cache\":{\"entries\":" << owners.size() << ",\"hits\":" << owners.hits() << ",\"misses\":" << owners.misses()
+      << ",\"owners\":[]}"
       << ",\"listings\":0,\"recordReads\":0,\"ownerProbes\":0,\"waits\":" << waits
       << ",\"store\":" << (store ? store->stats().json() : std::string("null")) << "}";
   return out.str();

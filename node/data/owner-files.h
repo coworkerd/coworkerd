@@ -116,6 +116,10 @@ struct OwnerFileJob {
 
   OwnerFileReply run(const std::filesystem::path& stack) const;
   void verify(const OwnerFileReply&) const;
+  // A new record. Its refusal ends the stream, so a lease in doubt has to
+  // do for it. Every other action clears or settles something on evidence
+  // from the bucket and can be tried again: that takes a held lease.
+  bool appends() const { return std::holds_alternative<Commit>(action); }
 };
 
 // The caller must use the original interrupted() ticket throughout,

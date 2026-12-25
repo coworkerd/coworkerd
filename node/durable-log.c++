@@ -898,8 +898,9 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner file job");
   auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory]() {
-    KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
-        "lost owner before disk dispatch");
+    // The refusal of a record stands for a broken disk (OwnerLog::append). A lease in doubt must not cause that.
+    KJ_REQUIRE(job->appends() ? lease->mine(job->owner.nodeEpoch) :
+        lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD, "lost owner before disk dispatch");
     return std::make_shared<const data::OwnerFileReply>(job->run(root));
   });
   auto cut = std::get_if<data::SelectedOwnerCut>(&job->action);
@@ -997,8 +998,11 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
       root = settings.stackDirectory, config = workerStoreConfig, publisher = std::move(publisher)]() mutable {
     return data::replayDatabase(*job, std::move(config), root, [&] {
-      return pool->running() && (!publisher || publisher->owns()) &&
-          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+      // A process reports its WAL position in a message, and a refusal of that closes the channel of the whole process.
+      // The position goes to a local receipt only. Every other job takes a held lease.
+      return pool->running() && (!publisher || publisher->owns()) && (job->storeCursor ?
+          lease->mine(job->owner.nodeEpoch) :
+          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD);
     });
   });
 }

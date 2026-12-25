@@ -55,7 +55,7 @@ when enabled. The node verifies HTTPS destinations against the system's root cer
 
 ### Outbound TCP
 
-In the 0.7.4 image, `connect()` uses the same egress service as `fetch()`.
+Since 0.7.4 `connect()` uses the same egress service as `fetch()`.
 The node opens a TCP connection and relays bytes. For direct TLS and for
 upgrades with `startTls()`, the kernel verifies the server certificate using
 the trust roots the node supplies at startup.
@@ -95,7 +95,7 @@ For a name with a port, look for an entry like this.
 The example shows the relevant fields. The node logs `"resolved":true` when
 the name resolves again.
 
-**Closing a raw socket in 0.7.4.** Use `await writer.write(data)` for each
+**Closing a raw socket.** Use `await writer.write(data)` for each
 write, then `await writer.close()`, then `await socket.close()`. If you
 close the socket too early, the target may receive only part of the data
 or zero bytes. The target can still see a normal end of stream, and

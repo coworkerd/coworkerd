@@ -126,8 +126,7 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   };
   KJ_REQUIRE(current() && validTerm(pos.term) && pos.through, "inactive partner delivery");
   auto registration = co_await node->grants->admit(
-      {write->start, write->sender, write->instance, write->registrations, write->socket,
-        {pos.database.object.namespaceId, pos.shard}, pos.term},
+      {write->start, write->sender, write->instance, {pos.database.object.namespaceId, pos.shard}, pos.term},
       pos.database.object.objectId, current, [&port, write]() -> kj::Promise<PartnerGrants::Proof> {
     auto found = co_await verifyWrite(port, *write);
     co_return PartnerGrants::Proof{std::move(found.authority.registration), std::move(found.term),
@@ -234,8 +233,9 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   auto held = [lease = port.dataLease](uint64_t epoch) {
     return lease->judge(epoch).verdict == LeaseTracker::Verdict::HELD;
   };
+  auto mine = [lease = port.dataLease](uint64_t epoch) { return lease->mine(epoch); };
   port.dataControl.reset(new NodeControl{
-    {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held)},
+    {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held), std::move(mine)},
     hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
     shards, hooks.dispatch.alarmRegistry(), std::move(hooks.routes)
   });
@@ -259,10 +259,10 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
     };
     port.dataControl->grants = std::make_shared<PartnerGrants>(PartnerGrants::Environment{
         port.dataControl->revocations, std::move(hooks.rounds), port.dataControl->retirements, hooks.tenants,
-        std::move(hooks.catalogRunning), [&shards] { return shards.draining(); },
+        std::move(hooks.catalogRunning),
         [&port](kj::Promise<void> renewal) { port.renewals.add(kj::mv(renewal)); }});
     hooks.dispatch.onTenantChange = [weak = std::weak_ptr(port.dataControl)](const std::string& id) {
-      if (auto node = weak.lock()) node->grants->endTenant(id);
+      if (auto node = weak.lock()) node->grants->tenantChanged(id);
     };
   }
   port.dataControl->quotas = std::make_shared<WriterQuotas>(hooks.tenants);
@@ -305,6 +305,10 @@ template <> inline constexpr bool crossesLoops<data::TransferReply> = plainStruc
 bool DurableLog::holdsDataEpoch(uint64_t epoch) const {
   return enabled() && !stopped && epoch == nodeEpoch && registeredAt(epoch) && lease &&
       lease->judge(epoch).verdict == LeaseTracker::Verdict::HELD;
+}
+
+bool DurableLog::keepsDataEpoch(uint64_t epoch) const {
+  return enabled() && !stopped && epoch == nodeEpoch && registeredAt(epoch) && lease && lease->mine(epoch);
 }
 
 std::optional<data::PeerIdentity> DurableLogPort::dataPeer(const std::string& id) const {

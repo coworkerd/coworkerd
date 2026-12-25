@@ -58,6 +58,8 @@ struct Disk final: OwnerIO {
   uint64_t leaseEnd = UINT64_MAX;
   Term leasedTerm = term;
   bool openAndLeased(const TermRecord& r) const override { return live && nowMs < leaseEnd && r.number == leasedTerm; }
+  bool held = true;
+  bool leaseHeld(const TermRecord& r) const override { return held && openAndLeased(r); }
   std::string recoveredPage;
   uint32_t recoveredPages = 1;
   std::string filler = std::string(512, 'x');
@@ -950,6 +952,10 @@ void reopen() {
   expect(!visits, "unregistered snapshot provider ran");
   snapshot();
   expect(visits == 1, "registered snapshot provider skipped");
+  s.disk.held = false;
+  expect(!source.leaseValid(term) && !ready(), "published while the lease is in doubt");
+  s.disk.held = true;
+  expect(source.leaseValid(term) && ready(), "a doubt ended the publication");
   s.holder.release();
   expect(!source.leaseValid(term) && !ready(), "released owner still publishing");
 }

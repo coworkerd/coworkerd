@@ -140,6 +140,8 @@ public:
   // behind every file job the earlier registration admitted.
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> rescanOwners();
   bool holdsDataEpoch(uint64_t epoch) const;
+  // Enough to go on with what the node has under the epoch (NodeLease::mine()).
+  bool keepsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();
   void reportPartnerSettlement(const data::PartnerPosition&, uint64_t first, const char* proof,
       bool conflict, const std::string& directory = {});

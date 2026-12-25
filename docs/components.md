@@ -100,7 +100,7 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 
 | Directory | Contents |
 | --- | --- |
-| `node/` | The node daemon: the ingress, placement and peers (`main.c++`), the process pool, the asynchronous logs, membership on the object store, following the desired state, the code cache, tenants, usage, suspects, the memory watermark, egress, peer authentication and the storage check |
+| `node/` | The node daemon: the ingress, placement and peers (`serving/`, one translation unit with `main.c++`, which starts the node), the process pool, the asynchronous logs, membership on the object store, following the desired state, the code cache, tenants, usage, suspects, the memory watermark, egress, peer authentication and the storage check |
 | `apiserver/` | The control plane: `/v1`, tenants and credentials, the mirror of the desired state and its write protocol, the deployment tool, the rotation tool |
 | `common/` | Shared by both: the object storage client and the state on it (revision sequences, the membership's objects, the tenant manifests and indexes, sealed secrets), the deployment state, code packages, tenancy, configuration, log cleaning and the log writer, JSON helpers and the Cap'n Proto schema |
 | `launcher/` | `coworkerd-launcher` and the description of its protocol with the node |
@@ -111,6 +111,8 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 | `docker/`, `examples/` | The image, the compose files and the example projects of the release package |
 | `scripts/` | Build, release, patch, allowlist and compatibility-flag tools, and the Linux toolchain image |
 | `docs/` | The user guide and these design documents |
+
+Since 0.7.5, log lines with a source file name can name a file under `node/serving/` where they named `node/main.c++` before.
 
 - **Building.** CMake (3.24 or newer) builds the static library `common` and the executables `coworkerd` and `coworkerd-apiserver`, plus two libraries from Cap'n Proto's own sources: `capnp-http-over`, which `common` links, and `kj-tls-local`, KJ's TLS layer against the system OpenSSL, which only `coworkerd` links, for egress. On Linux it also builds `coworkerd-launcher`, which `coworkerd` depends on. `scripts/build.sh` builds the two daemons, and through that dependency the launcher.
 - **Cap'n Proto** is fetched by CMake from GitHub at a pinned commit, which needs network access and Git.

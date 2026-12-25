@@ -1,6 +1,7 @@
 #pragma once
 
 #include "append-transfer.h"
+#include "facet-registry-owner.h"
 #include "ox-write-probe.h"
 #include "partner-coverage.h"
 #include "process-writers.h"
@@ -57,6 +58,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     std::shared_ptr<ShardOpenings> holder;
     std::unique_ptr<OwnerStream> stream;
     std::unique_ptr<GuardedWrite> guard;
+    std::unique_ptr<FacetTree<ObjectStore>> tree;
     WriteCheck skipped;
     uint64_t id;
     TermRecord winner;
@@ -72,12 +74,21 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  // Every exchange runs while the owner's lease is in doubt: it ran out and a heartbeat still decides.
+  static double leaseNow;
+  constexpr double IN_DOUBT = 60000, LOST = 65001;
+  enum Order { LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     bool peered = order == LATE_PARTNER || order == LATE_CLEAR;
     auto budget = makeNodeUploadBudget((peered ? 3 : 2) * bytes);
+    leaseNow = 0;
+    NodeLease lease(60000, 5000, [] { return leaseNow; });
+    lease.begin(1);
+    KJ_REQUIRE(lease.settled(lease.sent(1, false, 0, 0), true));
+    leaseNow = IN_DOUBT;
+    KJ_REQUIRE(lease.judge(1).verdict == LeaseTracker::Verdict::WAIT);
     Root a, b;
     std::unique_ptr<GuardedWrite> replacement;
     std::function<kj::Promise<bool>()> reinstall;
@@ -142,8 +153,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(base, listing, {}));
       RecoveredImage empty{{0, 0, 512, 0}, {512, {}}};
       auto replay = std::make_shared<ReplayResult>(history, empty, ReplayFd{});
-      NodeImage image{replay, holder, cut.file, winner, bucket, [&root] { return root.disk.admitting; },
-          [] { return true; }};
+      NodeImage image{replay, holder, cut.file, winner, bucket, [&root] { return root.disk.admitting && root.tree->attached(root.tree->root()); },
+          [&lease] { return lease.mine(1); }};
       auto policy = writerPolicy({obj.namespaceId, tenant, state::NamespaceRegistration::CLASS, 1024, 1});
       root.stream = std::make_unique<OwnerStream>(history, winner, std::nullopt, *holder, objects,
           bucket, root.disk, *budget, defaultPendingLimits(1000), policy, PublicationHooks{}, empty, listing);
@@ -159,6 +170,16 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       };
       root.guard = std::make_unique<GuardedWrite>(
           history, cut, *holder, *root.stream, policy, wait, tenant, false, bind);
+      // The tree was opened under a held lease and does nothing in doubt. The writer's messages must not depend on that.
+      root.tree = std::make_unique<FacetTree<ObjectStore>>(objects, obj, term, bucket, *holder, root.guard->sizes,
+          FacetHooks{
+            [&root, &lease] { return !root.tree || lease.judge(1).verdict == LeaseTracker::Verdict::HELD; },
+            [](Term) -> kj::Promise<bool> { KJ_UNREACHABLE; },
+            [](FacetRef) -> kj::Promise<void> { KJ_UNREACHABLE; },
+            [](std::span<const Database>, FacetHooks::Detached) -> kj::Promise<void> { KJ_UNREACHABLE; },
+            [](Database) -> kj::Promise<void> { KJ_UNREACHABLE; }
+          });
+      KJ_REQUIRE(!root.tree->current(root.tree->root()));
       image.ownsWriter = [&root](SizeHistory& h, OwnerLog& log) {
         return &root.stream->sizes() == &h && &root.stream->owner() == &log;
       };
@@ -317,6 +338,14 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     if (!peered && order != PARTNER_CONTINUE) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
     auto attempt = [&](Root& r, uint64_t n) { return le(r.id, 8) + le(n, 8); };
     auto offer = le(512, 4) + le(0, 4) + le(1, 4) + le(1, 4) + le(1, 4);
+    if (order == LEASE_LOST) {
+      action(b, 5, attempt(b, 1) + offer + le(0, 1));
+      leaseNow = LOST;
+      send(le(12, 1) + le(++index, 8) + le(a.id + 10, 8) + le(5, 1) + attempt(a, 1) + offer + le(0, 1));
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait); }) !=
+          kj::none, "went on without the lease");
+      continue;
+    }
     if (exiting) {
       // B has received a grant but never settles it. A's command is
       // captured at exit or encounters an actual socket write failure.

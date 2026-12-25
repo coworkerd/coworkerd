@@ -111,6 +111,7 @@ export default {
   "namespace-storage": 97,
   "native-session-loss-outcomes": 52,
   "native-session-working-set": 256,
+  "no-store-wait": 314,
   "node-addresses": 28,
   "node-state-summary": 64,
   "outbound-worker": 207,

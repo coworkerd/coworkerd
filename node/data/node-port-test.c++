@@ -1067,7 +1067,7 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
 
 void sessionDemand(kj::WaitScope& wait, const state::Bucket& bucket) {
   ControlPeers control(self.nodeId, bucket, []() -> kj::Promise<void> { return kj::READY_NOW; },
-      [](uint64_t epoch) { return epoch == self.nodeEpoch; });
+      [](uint64_t epoch) { return epoch == self.nodeEpoch; }, [](uint64_t) { return true; });
   KJ_REQUIRE(control.rotate(self.nodeEpoch));
   control.written(control.prepare(self.nodeEpoch).wait(wait).value());
   MemberTable view;
@@ -3405,7 +3405,9 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(objects.createOnce(name, state::encodeRegistration(namespaces.record)).wait(wait).created);
     namespaces.bucket = &objects;
   }
-  auto lease = std::make_shared<NodeLease>(60000, 5000);
+  static double leaseAheadMs;
+  leaseAheadMs = 0;
+  auto lease = std::make_shared<NodeLease>(60000, 5000, [] { return leaseClockMs() + leaseAheadMs; });
   coworkerd::MembershipView membership;
   membership.conditionalPutAtomic = "true";
   auto registerNode = [&](uint64_t epoch) {
@@ -3839,6 +3841,19 @@ void nodePortTest(std::string_view mode) {
         KJ_REQUIRE(!joined.poll(wait) && shards.json().find("\"waits\":1,") != std::string::npos);
         fresh.gate.fulfiller->fulfill();
         KJ_REQUIRE(kj::mv(replacement).wait(wait).nodeEpoch == 2 && kj::mv(joined).wait(wait).nodeEpoch == 2);
+      } else if (scenario.starts_with("selection-doubt-")) {
+        // The lease ran out and a heartbeat still decides. The node may not open a term, nor end another node's.
+        leaseAheadMs = 60000;
+        KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::WAIT && lease->mine(1));
+        auto refused = local().wait(wait);
+        KJ_REQUIRE(refused.kind == ShardRoute::Kind::REFUSE && refused.status == 503 && !shards.heldCount(),
+            refused.code.c_str(), refused.reason.c_str());
+        KJ_REQUIRE(!objects.exists(key(TermKey{scope, number, TermKey::TERM})).wait(wait) &&
+            !objects.exists(key(TermKey{scope, 1, TermKey::END})).wait(wait));
+        KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::WAIT, "the case took too long");
+        KJ_REQUIRE(lease->settled(lease->sent(1, true, 0, 60000), true));
+        auto route = local().wait(wait);
+        KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == number, route.code.c_str(), route.reason.c_str());
       } else if (idleSelection || shared || scenario.starts_with("selection-initial-") || scenario.starts_with("selection-final-")) {
         if (scenario.starts_with("selection-initial-")) {
           routeProbe.pause = &hold;
@@ -3917,6 +3932,9 @@ void nodePortTest(std::string_view mode) {
         KJ_REQUIRE(prior.status == 200 && prior.bytes == encodeEnd({scope, 1, self, kind}, expected.format));
       }
       KJ_REQUIRE(accept(number).wait(wait).epoch == number && accept(number + 1).wait(wait).status == 409);
+      // Term 1 was another home, whether this node or another one owned it. Only the terms since this home was opened
+      // name it.
+      if (number == 2) KJ_REQUIRE(accept(1).wait(wait).status == 409, "took a request for the term of another home");
       // All selection work must be gone before its dependencies close.
       Shard unused{scope.namespaceId, scope.number + 20};
       routeProbe.pause = &closing;
@@ -4422,8 +4440,8 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(frameReady(2) && !frameReady(1) && !port.socketFrameCurrent(writer.root, "empty", 13, 2));
     auto stopped = NodeFinishReceiver::stopping(port, notice);
     // Wait for the real pre-dispatch barrier while holding the old
-    // request. A forward that matches at entry can cross this exact
-    // continuation. The same epoch arriving afterwards is stale.
+    // request. A forward for a term of this home can cross the
+    // continuation, and one that arrives afterwards still names this owner.
     auto forward = [&] { return shards.accept(rolling.namespaceId, rolling.number, routed.epoch); };
     auto pending = forward();
     KJ_REQUIRE(!pending.poll(wait), "new dispatch crossed the required stop");
@@ -4469,7 +4487,12 @@ void nodePortTest(std::string_view mode) {
     auto accepted = pending.wait(wait);
     KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&
         accepted.dataEpoch == warm.dataEpoch, "matching call lost at partner barrier", accepted.status);
-    KJ_REQUIRE(forward().wait(wait).status == 409, "obsolete forward accepted");
+    auto kept = forward().wait(wait);
+    KJ_REQUIRE(kept.kind == ShardRoute::Kind::LOCAL && kept.epoch == warm.epoch && kept.dataEpoch == warm.dataEpoch,
+        "sender that kept this owner refused after a partner change", kept.status);
+    // Term 1 was another home, whoever owned it.
+    KJ_REQUIRE(shards.accept(rolling.namespaceId, rolling.number, 1).wait(wait).status == 409,
+        "obsolete forward accepted");
     auto home = [&](const ShardRoute& route) {
       return homeFields(rolling.namespaceId, writer.root.objectId, route.dataEpoch, route.epoch);
     };

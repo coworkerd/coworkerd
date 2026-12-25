@@ -52,7 +52,7 @@ public:
       Member local, ObjectStore& objects, std::function<bool()> eligible) {
     KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible(), "inactive shard registration");
     auto watch = node->revocations->watch(shard.namespaceId);
-    auto result = co_await node->dispatch.resolve(shard.namespaceId);
+    auto result = answered(co_await node->dispatch.resolve(shard.namespaceId));
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     bool current = owner && owner->owns(shard) && co_await node->dispatch.current(*owner);
     KJ_REQUIRE(current && !node->revocations->isNamespaceDeleted(shard.namespaceId) &&
@@ -89,9 +89,11 @@ public:
     return tenantMoved ? std::nullopt : tenantSeen;
   }
   bool restoring() const { return bool(restore); }
-  bool live() const {
-    return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible() &&
-        (!restore || restore->current());
+  bool live() const { return node->peers.ready(local) && unfenced(); }
+  // Enough for a task of the shard to go on. Every read and write of its terms asks for live().
+  bool keeps() const { return node->peers.keeps(local) && unfenced(); }
+  bool unfenced() const {
+    return !node->retirements.seen(local.nodeId) && eligible() && (!restore || restore->current());
   }
 
   BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
@@ -139,7 +141,7 @@ public:
     checks.active = [this]() -> kj::Promise<bool> {
       if (restore) co_return co_await restore->confirm() && live();
       if (!co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId)) co_return false;
-      auto result = co_await node->dispatch.resolve(shard.namespaceId);
+      auto result = answered(co_await node->dispatch.resolve(shard.namespaceId));
       auto owner = std::get_if<catalog::NamespaceOwner>(&result);
       if (!owner || owner->registration != record || !owner->owns(shard) ||
           !co_await node->dispatch.current(*owner)) co_return false;
@@ -186,6 +188,13 @@ public:
 
   // Keep the paged partner round and the due-hint sink on CONTROL.
   kj::Promise<Takeover> acquire(BucketMembers&, NodeClaim, NodeFinish, TermRecord, PartnerPolicy = {});
+
+  // A lookup without an answer says nothing about the namespace.
+  static catalog::OwnerLookup answered(catalog::OwnerLookup result) {
+    auto error = std::get_if<catalog::LookupError>(&result);
+    if (error && *error != catalog::LookupError::NOT_FOUND) failStorage("the shard's tenant is not available");
+    return result;
+  }
 
   // The same proposal (including its original nonce) survives retries.
   // The term module decides whether it may be created or only read back.

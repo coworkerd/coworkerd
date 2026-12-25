@@ -283,6 +283,8 @@ public:
   // The complete recoverable record, including framing and metadata.
   virtual uint64_t recordBytes(const CommitFrames&) const = 0;
   virtual kj::Promise<void> flush(const Commit&) = 0;
+  // The log takes no record after this one.
+  virtual void flushFailed(const Commit&, const kj::Exception&) {}
   // Skip database zero. The adapter assigns the facet number and retains
   // its parent number and name. It creates the entry only if absent and
   // checks the exact entry and live status on retry, including .deleted
@@ -301,12 +303,18 @@ public:
   virtual void uploaded(std::string partner, const Database&, Term, uint64_t through) = 0;
   virtual uint64_t monotonicMs() const = 0;
   virtual kj::Promise<void> waitUntil(uint64_t monotonicDeadlineMs) = 0;
-  // Recheck on every asynchronous resumption and immediately before a
-  // confirmation, including one from bucket coverage. Judge the owner's
-  // own membership epoch on its lease clock (docs/cluster-state.md §3).
+  // Recheck on every asynchronous resumption. Judge the owner's own
+  // membership epoch on its lease clock (docs/cluster-state.md §3). A
+  // lease in doubt is still the owner's: it takes records, flushes them
+  // and keeps its timers.
   // Remain true while the same owner drains its open term under a live
   // lease. stopConfirming() separately fences client replies and sends.
   virtual bool openAndLeased(const TermRecord&) const = 0;
+  // The same with a lease beyond doubt. Ask immediately before a
+  // confirmation, before a send, before every write to and delete from the
+  // bucket and before acting on the store's answer to one. What it holds
+  // back is tried again once the lease is decided.
+  virtual bool leaseHeld(const TermRecord& owner) const { return openAndLeased(owner); }
   // The CONTROL fence can precede the drain command reaching LOG.
   // It stops replies without invalidating the lease used for uploads.
   virtual bool mayConfirm() const { return true; }

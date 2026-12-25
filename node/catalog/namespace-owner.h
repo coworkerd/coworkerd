@@ -7,6 +7,7 @@
 #include <kj/async.h>
 
 #include <functional>
+#include <list>
 #include <map>
 #include <optional>
 #include <string>
@@ -56,6 +57,10 @@ public:
   // Cold discovery, scheduling, takeover and usage attribution resolve
   // before calling synchronous consumers. Charge only registration.tenantId.
   // Held shards reuse their verified registration, never their old view.
+  // So does a node that only sends requests to the owner: a registration
+  // never changes, and the current manifest of the tenant decides about the
+  // binding at every use. It is kept until the namespace is deleted, the
+  // manifest no longer lists it, or a change notice was lost.
   // Feed namespace deletion notices to noticeDeletion() synchronously. Pass
   // only checkedReader() to other node-side term and grant checks. The
   // constructor's reader supplies storage and does not receive notices.
@@ -71,6 +76,9 @@ public:
   std::function<void(const std::string& tenantId)> onTenantChange;
   std::shared_ptr<data::NamespaceRevocations> alarmRegistry() const { return revocations.shared_from_this(); }
   state::NamespaceReader& checkedReader() { return reader; }
+  // A change notice was lost: what it deleted is unknown. The next use of a
+  // namespace without a shard here reads its registration again.
+  void forgetKept();
 
   // Supply only the conditional term create. After OPEN (including on
   // retry), adopt rechecks the namespace and synchronously checks the
@@ -129,8 +137,17 @@ private:
     uint64_t invalidatedThrough = 0;
     struct Held { data::Term term; Proof proof; };
     std::map<uint32_t, Held> terms;
+    // Its place in `kept`: the registration was verified and serves lookups
+    // without a shard as well.
+    std::optional<std::list<std::string>::iterator> kept;
   };
   std::map<std::string, Entry> entries;
+  static constexpr size_t MAX_KEPT = 16384;
+  std::list<std::string> kept;  // least recently used first
+  uint64_t gaps = 0;            // a lookup from before the last forgetKept() keeps nothing
+  void keep(const std::string& id, Entry&);
+  void forget(Entry&);
+  void settle(const std::string& id, Entry&);  // drops an entry nobody needs
   uint64_t issued = 0;
 };
 

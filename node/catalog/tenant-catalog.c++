@@ -52,14 +52,18 @@ bool failed(const Lookup& result, LookupError error) {
   return failure && *failure == error;
 }
 
-// One FIFO for both kinds of miss. Reads do not extend the lifetime, even
-// when the same unpublished address is retried throughout the window.
+// One FIFO for both kinds of miss. A miss ends with the change that names
+// it, with a gap in the changes or by its place in the FIFO. Its age ends
+// nothing: no request waits for a second look at a name nobody owns. A use
+// after negativeTtlMs starts that look beside the request (recheckMiss()),
+// for a writer can stop between its commit and its announcement.
 class Misses {
   struct Entry {
     Name name;
     uint64_t at;
     uint64_t slot;  // highest claim checked for an unowned host, zero if none
     std::shared_ptr<const void> lifetime;
+    uint64_t tried;  // the start of the last look, whatever came of it
   };
   std::list<Entry> fifo;
   std::map<Name, std::list<Entry>::iterator> entries;
@@ -74,11 +78,18 @@ public:
     return TenantCatalog::PathProof{entry.lifetime, entry.at, limits.negativeTtlMs};
   }
 
-  std::optional<uint64_t> find(const Name& name, uint64_t now, const CatalogLimits& limits) {
-    while (!fifo.empty() && now - fifo.front().at >= limits.negativeTtlMs) erase(fifo.front().name);
+  std::optional<uint64_t> find(const Name& name) const {
     auto it = entries.find(name);
     if (it == entries.end()) return {};
     return it->second->slot;
+  }
+
+  // Once for each negativeTtlMs in which the miss is used.
+  bool due(const Name& name, uint64_t now, const CatalogLimits& limits) {
+    auto it = entries.find(name);
+    if (it == entries.end() || now - it->second->tried < limits.negativeTtlMs) return false;
+    it->second->tried = now;
+    return true;
   }
 
   void erase(const Name& name, std::optional<uint64_t> beforeSlot = {}) {
@@ -98,7 +109,7 @@ public:
     if (!limits.maxNegativeEntries || !limits.negativeTtlMs) return;
     erase(name);
     if (entries.size() == limits.maxNegativeEntries) erase(fifo.front().name);
-    entries.emplace(name, fifo.insert(fifo.end(), {name, now, slot, {}}));
+    entries.emplace(name, fifo.insert(fifo.end(), {name, now, slot, {}, now}));
   }
 
   uint64_t remainingMs(uint64_t now, const CatalogLimits& limits) const {
@@ -329,8 +340,9 @@ struct TenantCatalog::State {
         co_return view(residents.at(it->second.tenantId));
       }
       if (!claim) {
-        if (auto slot = misses.find(name, now, limits)) {
+        if (auto slot = misses.find(name)) {
           if (demand && name.kind == Name::HOST) demand->checkedSlot = *slot;
+          recheckMiss(name, now);
           co_return LookupError::NOT_FOUND;
         }
       }
@@ -380,6 +392,16 @@ struct TenantCatalog::State {
     auto result = co_await load->result.addBranch();
     if (demand && name.kind == Name::HOST) demand->checkedSlot = load->minimumSlot;
     co_return result;
+  }
+
+  // Beside the request that used an old miss. It draws on the same allowance
+  // as a cold lookup. Without allowance or an answer the miss stays, and the
+  // next use after another negativeTtlMs tries again. What it finds takes the
+  // place of the miss as in any other load, with the same fences.
+  void recheckMiss(const Name& name, uint64_t now) {
+    if (pending.contains(name) || (name.kind == Name::ID && activeIds >= limits.maxTenants)) return;
+    if (!misses.due(name, now, limits) || !misses.admit(now, limits)) return;
+    rechecks.add(lookup(name, true).ignoreResult());
   }
 
   // Claims are immutable. A later slot disproves an older proof as soon
@@ -913,9 +935,13 @@ struct TenantCatalog::State {
     if (changes.recheckLoaded) {
       // Lost or unknown entries can also have named a claimed host.
       // Invalidate both answers before the first recheck can suspend.
-      misses.clear();
-      owners.clear();
-      for (auto& [host, decision] : deciding) ++decision.generation;
+      // The periodic one reads the latest claim of every hostname of a
+      // resident, which takes a name from an owner that has lost it.
+      if (!changes.routine) {
+        misses.clear();
+        owners.clear();
+        for (auto& [host, decision] : deciding) ++decision.generation;
+      }
       for (auto& [id, item] : residents) targets[id] = 0;
     }
     for (auto& entry : changes.entries) {
@@ -1018,6 +1044,12 @@ struct TenantCatalog::State {
     }
     applied = true;
   }
+
+  struct Failures final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& error) override { KJ_LOG(WARNING, "catalog miss recheck failed", error); }
+  } failures;
+  // Last: they use everything above.
+  kj::TaskSet rechecks{failures};
 };
 
 TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::string defaultHost,

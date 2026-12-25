@@ -1,7 +1,7 @@
 # Installing and running Coworkerd
 
-> For release 0.7.4. A cluster on 0.7.3 is upgraded in place, one node at a time (section 9). A cluster on 0.7.2 goes
-> to 0.7.3 first. 0.7.4 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
+> For release 0.7.5. A cluster on 0.7.4 is upgraded in place, one node at a time (section 9). A cluster on 0.7.3 goes
+> to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.5 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
 > those versions it starts on a fresh bucket with fresh node directories, and data kept in them does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
@@ -18,19 +18,19 @@ nodes keep recovered SQLite files and an append log. The bucket address, marker 
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.7.4](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.4).
+Download the files for your architecture from [release v0.7.5](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.5).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.7.4-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.4-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.4-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
+| `coworkerd-0.7.5-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.5-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.5-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.4` in GitHub Container Registry, one index
+The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.5` in GitHub Container Registry, one index
 for `linux/amd64` and `linux/arm64`, and the Compose file pulls it on the first start. Use the version's tag:
 `ghcr.io/coworkerd/coworkerd:latest` moves to each new release. The release page and `image.index` in the release
-record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.4@sha256:<digest>` in `.env`
+record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.5@sha256:<digest>` in `.env`
 (section 2); Docker then pulls the image by its digest.
 
 The package:
@@ -78,10 +78,10 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify and unpack the package (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the lines of files you did not download; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.4-linux-amd64.tar.gz
-cd coworkerd-0.7.4-linux-amd64/docker
+tar -xzf coworkerd-0.7.5-linux-amd64.tar.gz
+cd coworkerd-0.7.5-linux-amd64/docker
 
-# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.4; --wait waits until the ingress is ready (usually 10-30 seconds)
+# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.5; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
@@ -92,7 +92,7 @@ the image into that registry. `--all` copies the index with both architectures, 
 digest or fails:
 
 ```bash
-skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.4 docker://registry.example.com/coworkerd:0.7.4
+skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.5 docker://registry.example.com/coworkerd:0.7.5
 ```
 
 Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
@@ -145,7 +145,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.4 version` |
+| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.5 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -156,7 +156,7 @@ To change the image, ports, tokens or the project directory, copy `.env.example`
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `COWORKERD_IMAGE_REPOSITORY` | `ghcr.io/coworkerd/coworkerd` | The image repository the services start: a registry of your own that holds a copy (section 2, "A host that cannot reach `ghcr.io`") |
-| `COWORKERD_VERSION` | `0.7.4` | The tag the services start, the version; `0.7.4@sha256:<digest>` starts exactly the image of that digest (section 1) |
+| `COWORKERD_VERSION` | `0.7.5` | The tag the services start, the version; `0.7.5@sha256:<digest>` starts exactly the image of that digest (section 1) |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -180,7 +180,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.4}
+    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.5}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -719,7 +719,7 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-No command registers features in 0.7.4. For a future upgrade, first install readers
+No command registers features in 0.7.5. For a future upgrade, first install readers
 on every member, then register the feature. Each writer must observe the registration
 in a complete check, wait **longer than one full check interval** on its monotonic
 clock and recheck the marker and registration before its first incompatible write.
@@ -1192,7 +1192,7 @@ Preserve the logs across restarts. See [storage operations and policy](https://g
 ### When the node uploads, merges and snapshots a database
 
 The node that owns a database writes its history to the bucket. These thresholds are fixed in
-0.7.4. No setting changes them.
+0.7.5. No setting changes them.
 
 | File | Written when |
 | --- | --- |
@@ -1225,7 +1225,7 @@ The node that owns a database writes its history to the bucket. These thresholds
   when the node started, and half of that per tenant. A snapshot that does not fit is uploaded without a temporary copy.
   At startup the node warns `upload scratch per tenant may not fit the largest snapshot or restore` when that can happen.
   With the default `objectBytes` it warns when `/tmp` has less than about 88 GiB free. The warning needs no action.
-- **0.7.4 removes no replaced file from the bucket.** A merged log or a snapshot is written next to the files it replaces,
+- **0.7.5 removes no replaced file from the bucket.** A merged log or a snapshot is written next to the files it replaces,
   and those stay. Buckets keep growing until a later version removes them
   ([#987](https://github.com/coworkerd/coworkerd/issues/987)). If a node stops during an upload, its
   parts stay too. You can set a lifecycle rule on the bucket that ends incomplete multipart uploads after seven days.
@@ -1281,7 +1281,7 @@ starts and names them ([#989](https://github.com/coworkerd/coworkerd/issues/989)
 | `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200. After a restart of the cluster it goes on checking the shards of former owners at this interval, with requests to the object store. `600000` makes these fewer. The price: an alarm that is only found by this check, because its shard lost the owner, can come later. We did not measure how late ([#1120](https://github.com/coworkerd/coworkerd/issues/1120)) |
 | `alarmTakeoverConcurrency` | `4` | Such shards a node takes over at once; range 1–4 |
 | `versionDrainTimeoutMs` | `30000` | Time from the first refused request for the new definition to a targeted reset of the old threaded tree. The node can replace an unresponsive durable process after a further `confirmTimeoutMs` |
-| `partnerGrants` | `true` | As a partner, check the first write of an owner in a term against the store and take the next ones under that check: [how a partner checks a write](durable-objects.md#how-a-partner-checks-a-write). `false` checks every write in full. Earlier releases do not start with this key in the file |
+| `partnerGrants` | `true` | As a partner, check the first write of an owner in a term against the store and take the next ones under that check, without waiting for the store: [how a partner checks a write](durable-objects.md#how-a-partner-checks-a-write). `false` checks every write in full. Earlier releases do not start with this key in the file |
 | `residentObjects` | `4096` | Target idle object-tree eviction per durable process; `0` unlimited; active trees can exceed the target |
 | `usagePublishMs` | `3600000` | Publish this node's estimated tenant object bytes every hour |
 
@@ -1533,6 +1533,8 @@ again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && r
 bool(settled) == bool(basis)`. Start such a directory with 0.7.1. The inter-node generation is unchanged
 and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
+**From 0.7.4 to 0.7.5** upgrade in place, one node at a time: [the steps](#from-074-to-075).
+
 **From 0.7.3 to 0.7.4** upgrade in place, one node at a time: [the steps](#from-073-to-074).
 
 **From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Databases that are
@@ -1641,7 +1643,7 @@ stop before upgrading the last node and observe the others first.
 When a node detects a returning older owner, it stops starting automatic merges and
 snapshots. Work already in progress can finish, and published files remain.
 
-**Within 0.7.2 to 0.7.4** nodes restart and are replaced one at a time by the procedure below. A node that logs
+**Within 0.7.2 to 0.7.5** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
 show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
@@ -1663,6 +1665,143 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
 - **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, product source revision, full workerd fork commit and launcher SHA-256. The release JSON record includes the matching kernel archive tag and digest. The state endpoint reports the fork commit as `version.workerdCommit`.
 
+### From 0.7.4 to 0.7.5
+
+Keep the bucket and the node directories. Upgrade one node at a time, then the control plane. There is nothing to configure,
+and the object store needs no new permission. Nothing changes on the disk, in the bucket or in the calls between nodes, so
+nodes of both versions work together during the upgrade.
+
+The steps are those [from 0.7.3 to 0.7.4](#from-073-to-074). Read there what a stop of a node does to its objects, why neither
+the nodes nor the object store should be busy, and the four conditions before you stop the next node. The commands with a
+version in them are here.
+
+**While a node stops, its objects and databases cannot be written until it has handed their shards over.** It does that one
+after another, for at most `drainTimeoutMs`, 30 seconds by default. In our test one shard took about half a second, with
+0.7.4 and with 0.7.5, where the store answered a request in 2 to 3 ms. The slower the store, the fewer shards are handed
+over: in an earlier test with a slower store a node handed over 11 of 26 in the 30 seconds.
+
+In our test a node with 52 shards stopped after 24.5 seconds, two nodes with 88 and 94 shards after the full 30 seconds.
+At those two, 6 to 31 seconds passed for each object and database between the first write that failed and the next one
+that was confirmed. A write to a Durable Object is refused with `DO_SHARD_WAITING` meanwhile and is not carried out. If
+a Worker does not catch the error that D1 throws, its request ends with `RESULT_UNCERTAIN`, like [every request whose
+Worker lets an error out](durable-objects.md#6-limits-and-quotas). In our test these were 98 of 2,500 writes, and none
+of them had been carried out. No confirmed write was missing.
+
+**With about a hundred shards or more on a node, or a store that is far away, pause all requests to the cluster before
+you stop it.** It does not help to let the load balancer leave out only this node, because requests for its objects
+still arrive at the others. Shards that are left at the limit wait until another node takes them over. In earlier tests
+that took minutes, and with many waiting clients it did not end before the traffic was paused
+([#1020](https://github.com/coworkerd/coworkerd/issues/1020), [how to do
+it](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#every-stop-of-a-node-takes-its-objects-away-for-a-time)).
+A node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that you need to set it.
+
+**If objects or databases take no writes for more than a minute, do not stop half way.** Objects answer `DO_SHARD_WAITING`
+or `STORAGE_UNAVAILABLE` then, and requests that write to a D1 database end with `RESULT_UNCERTAIN`. A node of 0.7.4 can
+have got into this state before the upgrade, when the store was away or its machine stood still for some seconds. It does
+not end by itself ([#1136](https://github.com/coworkerd/coworkerd/issues/1136)). Only the node that owns the shards logs it.
+On each node:
+
+```bash
+sudo journalctl -u coworkerd --since "-2 min" | grep -c -e "changing shard partners" -e "cannot install the selected database"
+docker compose logs --since 2m node-1 | grep -c -e "changing shard partners" -e "cannot install the selected database"        # with Compose
+```
+
+Upgrade the node with a number that is not 0 next, also when the four conditions are not all true because of these shards.
+In our tests the writes came back 13 to 43 seconds after the restart began. These lines can stand in the log for a
+moment in any upgrade. They matter when they go on.
+
+**Under systemd:**
+
+1. **Lay the new files beside the old ones** on every node. On arm64 the package ends in `arm64`:
+
+   ```bash
+   tar -xzf coworkerd-0.7.5-linux-amd64.tar.gz
+   sudo rm -rf /opt/coworkerd/bin.new
+   sudo cp -a coworkerd-0.7.5-linux-amd64/bin /opt/coworkerd/bin.new
+   sudo chown -R root:root /opt/coworkerd/bin.new
+   ```
+
+2. **Move the `bin.before` of the last upgrade away.** Otherwise the exchange stops and changes nothing. If there is none, go
+   on:
+
+   ```bash
+   /opt/coworkerd/bin.before/coworkerd --version | head -n 1        # the version before 0.7.4
+   sudo mv -T /opt/coworkerd/bin.before /opt/coworkerd/bin.older
+   ```
+
+3. **Upgrade the nodes** with steps 2 to 4 of [Nodes under systemd](#nodes-under-systemd), unchanged. Where a message says
+   `Go back to 0.7.3`, it means 0.7.4 here.
+4. **Upgrade the control plane after the last node.** If it runs with Compose, see step 4 under
+   "With Compose". On the machine of a node, restart it as in step 5 there. On a machine of its own, do steps 1 and 2 here,
+   and then:
+
+   ```bash
+   sudo sh -c '
+     cd /opt/coworkerd || exit 1
+     [ -d bin ] || { echo "STOPPED, nothing changed: there is no bin. An exchange was interrupted. Go back to 0.7.4."; exit 1; }
+     [ -d bin.new ] || { echo "STOPPED, nothing changed: there is no bin.new. Exchanged already, or step 1 is missing. If $1 does not run: systemctl reset-failed $1; systemctl start $1"; exit 1; }
+     [ ! -e bin.before ] || { echo "STOPPED, nothing changed: there is a bin.before already."; exit 1; }
+     systemctl stop $1 && mv -T bin bin.before && mv -T bin.new bin &&
+       { systemctl reset-failed $1 2>/dev/null; systemctl start $1; } && echo "exchanged, $1 started"
+   ' sh coworkerd-apiserver
+   curl http://127.0.0.1:8940/__coworkerd/ready        # repeat it until it prints {"ready":true}
+   ```
+
+5. **Look at the versions** with step 6 there. Every line has to say 0.7.5.
+
+**With Compose,** in the directory of your installation:
+
+1. **Print the state of all nodes** with step 2 of [Nodes with Compose](#nodes-with-compose).
+2. **Upgrade one node.** Set `COWORKERD_VERSION=0.7.5` in `.env`. Save the log, load the image and look at what Compose would
+   do:
+
+   ```bash
+   n=node-1
+   docker compose logs --no-color ${n:?} > ${n:?}-$(date +%Y%m%d-%H%M%S).log
+   docker compose pull ${n:?}
+   docker compose --dry-run up -d ${n:?}
+   ```
+
+   Go on only if the line of the container `storage` says `Running`:
+
+   ```bash
+   docker compose up -d ${n:?}
+   ```
+
+3. **Repeat the command of step 1 until the four conditions are true.** Then do step 2 with `n=node-2` in its first line, wait
+   again, and do it with `n=node-3`.
+4. **Upgrade the control plane after the last node:**
+
+   ```bash
+   docker compose pull apiserver
+   docker compose --dry-run up -d apiserver
+   ```
+
+   Go on only if the line of the container `storage` says `Running`:
+
+   ```bash
+   docker compose up -d apiserver
+   docker compose ps apiserver        # repeat it until it says (healthy)
+   ```
+
+5. **Look at the versions** with step 6 of [Nodes with Compose](#nodes-with-compose). Every line has to say 0.7.5 and end with
+   `ok`.
+
+**There is no switch for the whole of the new behavior.** `durableObjects.partnerGrants: false` in the configuration file of a
+node only makes this node, as a partner, check every write in the store before it takes it, as in 0.7.4
+([how a partner checks a write](durable-objects.md#how-a-partner-checks-a-write)). With Compose this needs a configuration
+file of your own (`COWORKERD_CONFIG`). What a node keeps in memory about owners, namespaces and host names has no setting. To
+be without it, go back to 0.7.4.
+
+**Going back to 0.7.4.** First take `partnerGrants` out of the configuration files of the nodes and of the control plane, if
+you set it. 0.7.4 does not start with it, also when it is `false`. Nothing else has to change. Then one node at a time, with the
+four conditions between two nodes, and the control plane last:
+
+- **Under systemd,** `bin.before` holds 0.7.4 now. Use steps 2 and 3 under "Under systemd" in
+  [Going back to 0.7.3](#going-back-to-073), unchanged. What stands there before these steps is only for 0.7.3.
+- **With Compose,** set `COWORKERD_VERSION=0.7.4` in `.env` instead of 0.7.5 and do steps 1 to 5 above. Step 5 has to say
+  0.7.4 then.
+
 ### From 0.7.3 to 0.7.4
 
 **Do not upgrade yet if your nodes reach the internet through a NAT64 translator with a /64 prefix inside
@@ -1680,8 +1819,9 @@ took and what to do when a stop gets stuck](https://github.com/coworkerd/coworke
 
 **A write that ended with an uncertain result or without an answer may have been stored.** Requests to the objects of a node
 fail while it is replaced, writes too. In one upgrade under heavy load, 4,478 of 8,452 writes without a confirmation were in
-fact there. So before a client tries such a write again, it has to read first, or use an idempotency key. A refusal with
-`dispatched: false` was not started and may be tried again at once ([error codes](errors.md)).
+fact there. So make such writes safe to repeat, for example with an idempotency key. Reading first is not enough, because
+the write can still arrive after the read. A refusal with `dispatched: false` was not started and may be tried again at once
+([error codes](errors.md)).
 
 **Upgrade when neither the nodes nor the object store are busy.** Look at the CPU of both first. This holds for every rolling
 restart, not only for this version. When writes are confirmed too slowly, a node can replace the process of all its Durable
@@ -1941,10 +2081,12 @@ Compose file as it is. Put your ports into the commands if you changed them.
    ```
 
    And wait for the four conditions once more.
-5. **Upgrade the control plane after the last node.** Set `COWORKERD_VERSION=0.7.4` in `.env` if it is not there yet. Go on
-   after the first command only if the line of `storage` says `Running`:
+5. **Upgrade the control plane after the last node.** Set `COWORKERD_VERSION=0.7.4` in `.env` if it is not there yet. The
+   first command loads the image, which is not there yet if your nodes run under systemd. Go on after the second only if the
+   line of `storage` says `Running`:
 
    ```bash
+   docker compose pull apiserver
    docker compose --dry-run up -d apiserver
    docker compose up -d apiserver
    docker compose ps apiserver        # repeat it until it says (healthy)
@@ -1968,7 +2110,7 @@ Compose file as it is. Put your ports into the commands if you changed them.
 
 #### Opening TCP ports
 
-**Do this only when every node and the control plane run 0.7.4.** Until then a connection works on the upgraded nodes and
+**Do this only when every node and the control plane run 0.7.4 or later.** Until then a connection works on the upgraded nodes and
 fails on the others. 0.7.3 does not start, neither the node nor the control plane, when its configuration file has one of
 the new `egress.tcp...` settings. The error is `Unknown field; field.getName() = tcpPrivatePorts`, with the name of the
 setting. [Outbound TCP](#outbound-tcp) in section 11 says what to list first.
@@ -2008,7 +2150,7 @@ what is wrong with them. It does not show the list of cluster addresses.
 
   ```bash
   for n in node-1 node-2 node-3; do
-    COWORKERD_VERSION=0.7.4 docker compose run --rm --no-deps -T $n sh -c '
+    docker compose run --rm --no-deps -T $n sh -c '
       export COWORKERD_MANAGEMENT_TOKEN=${COWORKERD_MANAGEMENT_TOKEN:-$(cat /var/lib/coworkerd-secrets/management-token)}
       exec coworkerd check --config ${COWORKERD_CONFIG:-/var/lib/coworkerd/config.json} 2>/dev/null' </dev/null | grep '^\[check\]'
   done

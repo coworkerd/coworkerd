@@ -862,7 +862,8 @@ void misses(kj::WaitScope& wait) {
   check(s.total == initial + 1, "repeated miss inside TTL");
   s.now = 10;
   absent("a");
-  check(s.total == initial + 2, "negative did not expire at TTL");
+  wait.poll();
+  check(s.total == initial + 2, "an old miss was not looked up again");
   absent("b");
   absent("c");
   auto before = s.total;
@@ -1761,7 +1762,102 @@ void coldBounds(kj::WaitScope& wait) {
   check(fifo.store.calls["claim:old.test"] == 2, "host miss expired early");
   fifo.store.now = 20;
   error(fifo.route("old.test", "/"), LookupError::NOT_FOUND);
+  wait.poll();
   check(fifo.store.calls["claim:old.test"] == 3, "host hit extended its TTL");
+}
+
+// A request never waits for a second look at a name that nobody owned. The
+// look runs beside it and covers the writer that stopped before announcing
+// its change. An announced change ends the miss at once.
+void oldMisses(kj::WaitScope& wait) {
+  for (bool host: {true, false}) {
+    // Four lookups for each window of 100 ms. A miss is old after 10 ms.
+    Fixture f(wait, {6, 8, 10, 4, 100, 1000});
+    auto& s = f.store;
+    f.start();
+    const auto read = std::string(host ? "claim:site.test" : "read:late");
+    auto request = [&] { return f.catalog.route(host ? "site.test" : "other", host ? "/" : "/late"); };
+    auto answered = [&](const char* what) {
+      auto next = request();
+      check(next.poll(wait), what);
+      error(next.wait(wait), LookupError::NOT_FOUND);
+    };
+    error(request().wait(wait), LookupError::NOT_FOUND);
+    check(s.calls[read] == 1, "wrong first lookup");
+
+    // The store does not answer. Every request does, and one look is under way at most.
+    s.now = 10;
+    auto gate = s.delay(read);
+    answered("waited for the store at an old miss");
+    s.now = 25;
+    answered("waited for a look under way");
+    check(s.calls[read] == 2, "started a second look beside the first");
+    gate->fulfill();
+    wait.poll();
+    answered("lost the miss that was confirmed");
+    check(s.calls[read] == 2, "a confirmed miss was looked up at once");
+
+    // The look fails. The miss stays, and the next look waits its turn.
+    s.now = 40;
+    s.errors.insert(read);
+    answered("waited for a failing store");
+    wait.poll();
+    answered("a failed look ended the miss");
+    check(s.calls[read] == 3, "a failed look was repeated at once");
+    s.errors.clear();
+
+    // A writer committed and stopped. One request still gets the old answer.
+    s.route("late", host ? "site.test" : "*", host ? "/" : "/late");
+    if (host) {
+      s.put("late").hostnames["site.test"] = {"new", 1};
+      s.claim("late", "site.test");
+    }
+    s.now = 60;
+    gate = s.delay(read);
+    answered("waited for an unannounced change");
+    gate->fulfill();
+    wait.poll();
+    expect(request().wait(wait), "late");
+    check(f.catalog.missRetryAfterMs() == 40, "a look beside a request was free");
+  }
+
+  // Without allowance no look starts, and the answer stays.
+  Fixture spent(wait, {6, 8, 10, 1, 1000, 1000});
+  spent.start();
+  error(spent.get("a"), LookupError::NOT_FOUND);
+  spent.store.now = 500;
+  error(spent.get("a"), LookupError::NOT_FOUND);
+  wait.poll();
+  check(spent.store.calls["read:a"] == 1, "a look exceeded the allowance");
+  spent.store.now = 1000;
+  error(spent.get("a"), LookupError::NOT_FOUND);
+  wait.poll();
+  check(spent.store.calls["read:a"] == 2, "no look after the window");
+
+  // Announced: the next request reads the change. So it does after a gap, which may have hidden any name.
+  for (auto notice: {claimed("site.test"), Changes{{{writer, 9}}, {}, true}}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("late", "site.test", "/");
+    f.start();
+    error(f.route("site.test", "/"), LookupError::NOT_FOUND);
+    s.put("late").hostnames["site.test"] = {"new", 1};
+    s.claim("late", "site.test");
+    f.refresh(std::move(notice));
+    expect(f.route("site.test", "/"), "late");
+  }
+
+  // The catalog goes while a look is under way.
+  {
+    Fixture f(wait, {6, 8, 10, 4, 100, 1000});
+    f.start();
+    error(f.get("a"), LookupError::NOT_FOUND);
+    f.store.now = 10;
+    auto gate = f.store.delay("read:a");
+    error(f.get("a"), LookupError::NOT_FOUND);
+    wait.poll();
+    check(f.store.calls["read:a"] == 2, "no look to cancel");
+  }
 }
 
 void pendingBounds(kj::WaitScope& wait) {
@@ -2929,6 +3025,7 @@ int main() {
   hostChanges(wait);
   claimBeforeNotification(wait);
   misses(wait);
+  oldMisses(wait);
   capacity(wait);
   publication(wait);
   missingVersion(wait);

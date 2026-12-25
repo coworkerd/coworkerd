@@ -387,7 +387,17 @@ owner releases it or drops out of membership, the first surviving successor in t
 starts takeover even when no request is waiting. An unreachable peer can still have a live
 lease. Loss of a connection alone never authorizes another owner.
 
-A node checks the bucket identity, live namespace, local membership lease and latest term.
+A node that does not hold the shard sends the request to its owner and names the term it
+expects there. It keeps the owner that took its last request for a shard and sends the next
+one there without a look at the store. The owner decides. It runs a request only while it
+holds the shard and refuses it before anything ran, and then the sender looks in the store
+once more. A kept owner goes when it answers that it does not hold the shard, when it cannot
+be reached, when the sender's member table no longer lists it as active under the same
+epoch, when the sender takes the shard itself or loses its own registration, and when the
+table of 65,536 owners is full and it was used least recently. Only the first request of a
+node for a shard, or the one after such an event, reads the store.
+
+To look up an owner or take a shard, a node checks the bucket identity, live namespace, local membership lease and latest term.
 For a new proposal it checks the ordered membership and epochs again when sending the
 conditional create. The winning term fixes the owner, its membership epoch, the partners
 and the number of confirmations required. A lost reply requires reading back that proposal.
@@ -416,11 +426,10 @@ draining without an end mark, requests get `503 DO_SHARD_WAITING`.
 If membership changes before a successor sends its create after a release,
 it may select again up to twice. During a local change of partners, new
 requests wait up to five seconds for the new term before dispatch. An
-unfinished change returns `503 DO_SHARD_WAITING`. A forward matching the
-held term on arrival can cross that wait only if the same node epoch
-and the same open databases continue. A forward arriving with an obsolete
-epoch gets `409 DO_SHARD_EPOCH_MISMATCH`. Neither wait repeats a dispatched
-request.
+unfinished change returns `503 DO_SHARD_WAITING`. A change of partners under the
+same node epoch keeps the databases open. A forward may name any term since they were
+opened. One that names an earlier or a later term gets `409 DO_SHARD_EPOCH_MISMATCH`.
+Neither wait repeats a dispatched request.
 
 For `taken`, use the partners and confirmation count from that term. Joining or
 leaving the live member list does not change that term's confirmation count.
@@ -563,7 +572,7 @@ input. The node remembers up to 256 such file names across reopens. The
 skipped files still count for replay. Closing an owner stops the merge
 before the next input and discards the unfinished output.
 
-**0.7.3 and 0.7.4 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
+**0.7.3 to 0.7.5 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
 ([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). After an open and after a publication it still
 lists the directory and plans the replay again. Allow space for the inputs, the merged logs and the snapshots
 ([#987](https://github.com/coworkerd/coworkerd/issues/987)). Tests that need records of the candidates set

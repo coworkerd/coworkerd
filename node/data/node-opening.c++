@@ -1042,7 +1042,7 @@ bool NodePartners::switching() const {
 bool NodePartners::active() const {
   auto& owners = grant->node->openings;
   auto it = owners.find({original.shard.namespaceId, original.shard.number});
-  return grant->live() && it != owners.end() && it->second == held && held->winner == original;
+  return grant->keeps() && it != owners.end() && it->second == held && held->winner == original;
 }
 
 BucketTerms<ObjectStore, TermCodecs> NodePartners::store() {

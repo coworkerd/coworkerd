@@ -5,7 +5,7 @@ object holds, and the rules for reading and writing them. Object data (everythin
 [durable-data-format.md](durable-data-format.md). The two documents together are the format of 0.7: a name or a
 field that is not in them is not part of the format.
 
-Status: the format of 0.7.2 to 0.7.4. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
+Status: the format of 0.7.2 to 0.7.5. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
 `definitions/`, `packages/` and `modules/`); a 0.6 bucket is not read and not converted.
 
 ## 1. Scope
@@ -764,8 +764,13 @@ Only the internal tool changes the system tenant's manifest.
 - Finding the tenant of a request: the request's hostname is first put into the form of section 4 (lowercase,
   without a port or a trailing dot), and one that does not fit has no owner. On the default hostname the first
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
-  tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
-  bounded.
+  tenant's manifest, definitions and code. The result is cached; so is "not found". The cache is
+  bounded. A cached "not found" ends when a change-list entry names the hostname or the tenant,
+  or when an entry was lost. A use of one that is older than a second starts one lookup beside the
+  request, which does not wait for it. This covers a writer that stopped before its entry.
+- A verified namespace registration (section 5) is kept as well, also on a node without a shard of the
+  namespace. It ends with the entry that names the deletion, when the tenant's manifest no longer lists
+  the namespace, and when an entry was lost. At every use the current manifest decides about the binding.
 - Pin a tenant in the cache while the node owns any of its shards.
   For a live class namespace, treat the class as paused unless the
   Worker's active version has code and declares the class. An assets-only
@@ -1216,7 +1221,7 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. Coworkerd 0.7.2 to 0.7.4 use **format 2** for the shared marker
+Both objects are JSON. Coworkerd 0.7.2 to 0.7.5 use **format 2** for the shared marker
 and every record carrying a format. Versions 0.7.0 and 0.7.1 require format 1.
 Each refuses the other's bucket. Start with a fresh bucket and fresh node
 directories. A node refuses a directory whose `cluster-id` differs from the

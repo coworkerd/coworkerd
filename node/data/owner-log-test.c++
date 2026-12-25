@@ -179,6 +179,13 @@ struct Disk : OwnerIO {
     return open && lease && (!leaseClock || leaseClock()) && r.owner.nodeEpoch == membershipEpoch &&
         r.shard.namespaceId == root.object.namespaceId && r.shard.number == testShard;
   }
+  // The lease is in doubt while this is false and openAndLeased() still says yes. `doubtAt`: from this reading on.
+  mutable bool held = true;
+  mutable unsigned doubtAt = 0;
+  bool leaseHeld(const TermRecord& r) const override {
+    if (doubtAt && !--doubtAt) held = false;
+    return held && openAndLeased(r);
+  }
   std::string oldPage(uint64_t through, uint32_t page) override {
     readAt.push_back(through);
     reads.push_back(page);
@@ -1689,6 +1696,45 @@ void lastLeaseCheck(kj::WaitScope& wait) {
     if (source != 2) { KJ_REQUIRE(!reply.poll(wait)); }
     disk.advance(100);
     KJ_REQUIRE(reply.wait(wait) == no && log.pending().count == (source == 2 ? 0 : 1));
+  }
+}
+
+// Records are taken and flushed in doubt. What it holds back comes with the
+// stream's timer once the same epoch holds its lease again.
+void leaseInDoubt(kj::WaitScope& wait) {
+  enum { ALONE, LANDS, ANSWERED, GONE };
+  for (int kind: {ALONE, LANDS, ANSWERED, GONE}) {
+    Disk disk;
+    auto log = makeLog(disk, record(kind == ALONE ? 1 : 2));
+    if (kind != ANSWERED) disk.held = false;
+    auto reply = append(log, writePage(), 10000);
+    disk.land(0, wait);
+    if (kind == ANSWERED) {
+      // The partner's answer still counts. The confirmation comes too late.
+      KJ_REQUIRE(disk.sent["p"].size() == 1);
+      disk.doubtAt = 2;
+      ack(log, "p", 1);
+    }
+    auto second = append(log, writePage('b'), 10000);
+    disk.land(1, wait);
+    for (int i = 0; i < 3; ++i) {
+      disk.advance(disk.now + 1000);
+      KJ_REQUIRE(!disk.held && !reply.poll(wait) && !second.poll(wait), "confirmed in doubt");
+    }
+    KJ_REQUIRE(disk.sent["p"].size() == (kind == ANSWERED ? 1 : 0), "sent in doubt");
+    if (kind == GONE) disk.lease = false;
+    disk.held = true;
+    disk.advance(disk.now + 1000);
+    wait.poll();
+    if (kind == GONE) {
+      KJ_REQUIRE(disk.sent["p"].empty() && !reply.poll(wait) && !canAdmit(log, 1));
+      disk.advance(20000);
+      KJ_REQUIRE(reply.wait(wait) == no && second.wait(wait) == no && disk.sent["p"].empty());
+      continue;
+    }
+    if (kind == ANSWERED) KJ_REQUIRE(reply.poll(wait) && !second.poll(wait), "forgot the partner's answer");
+    if (kind != ALONE) ack(log, "p", 2);
+    KJ_REQUIRE(reply.wait(wait) == yes && second.wait(wait) == yes && log.pending().count == 0);
   }
 }
 
@@ -3992,6 +4038,7 @@ int main() {
   staleAbsence(wait);
   drain(wait);
   lastLeaseCheck(wait);
+  leaseInDoubt(wait);
   laggingPartner(wait);
   cumulativeAfterReplay(wait);
   remainingPartner(wait);

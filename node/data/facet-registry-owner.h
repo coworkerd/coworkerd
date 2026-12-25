@@ -71,8 +71,12 @@ public:
 
   FacetRef root() const { return handles.at(0); }
 
-  bool current(const FacetRef& handle) const {
-    if (!handle || !live()) return false;
+  bool current(const FacetRef& handle) const { return live() && attached(handle); }
+
+  // Whether the handle is still in this opening's tree, whatever the lease
+  // says. Enough for its writer's messages, not to change the registry.
+  bool attached(const FacetRef& handle) const {
+    if (!handle || !holder.owns({object, 0}, term)) return false;
     auto it = handles.find(handle->local);
     if (it == handles.end() || it->second != handle) return false;
     while (it->first) {

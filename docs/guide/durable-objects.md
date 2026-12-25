@@ -391,9 +391,11 @@ release, requests get `503 DO_SHARD_WAITING` before execution.
 **Two nodes.** Losing the partner can stall writes until the owner opens a term without
 partners. It can then confirm on its own disk. Losing that disk permanently before upload
 can lose confirmed data. Keep the original data directory with its node ID. A timeout cannot
-stand in for a release. Before declaring a node permanently lost, prevent it from running or
-restarting under that ID and wait for all its membership leases to expire. Keep it excluded
-through any uncertain result. Retirement can sacrifice the only remaining copy.
+stand in for a release. Before declaring a node permanently lost, switch its machine off, make
+sure that it cannot come back by itself under that ID, and wait for all its membership leases
+to expire. Keep it excluded through any uncertain result. Retirement can sacrifice the only
+remaining copy. A machine that only stands still can wake up and confirm writes that the new
+owner does not have. One such declaration can lose a confirmed write.
 
 **Three nodes with both partners unreachable.** Even if the object store
 still answers, the owner may start confirming writes on its own disk alone. In [three-machine tests on 0.7.3](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
@@ -413,24 +415,32 @@ that pause. A partial increase can leave the shard below the default.
 
 ### Reads after a machine resumes
 
-Until the first reply from the object store after a machine resumes, the old
-owner can return stale values over WebSockets opened before the pause.
-In the [0.7.3 tests](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
-this happened in 9 of 16 runs over existing WebSockets. The latest stale
-reply observed came 3.5 seconds after the machine resumed.
+When a whole machine stands still for longer than about 25 seconds, another node takes its
+shards over. After it resumes, the former owner can answer reads with old values until it
+learns how long it stood still. This applies to objects and D1, over HTTP and over WebSockets.
+It confirms no write in that time.
 
-D1 has the same gap. Over a WebSocket opened before the pause, a former owner that resumes
-can also answer D1 reads with old values. In later tests this happened for up to 0.2 seconds
-after the machine resumed. The tests found no stale reads over HTTP and no missing confirmed
-writes in any run.
+The node learns of the pause from the next reply of the object store. By default it sends a
+heartbeat every 5 seconds, so it normally stops answering with old values after the next one.
+Without a reply it goes on for what is left of its lease, which is 15 seconds by default.
+
+In the [0.7.3 tests](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
+9 of 16 runs saw old values over WebSockets opened before the pause, the latest 3.5 seconds
+after the machine resumed. No confirmed write was missing in any run.
 
 ### How a partner checks a write
 
 A partner checks the first write that it receives from an owner in a term against the object
-store. It takes the following ones under that check, without a request to the store, until
-something about it changes or its information is older than 15 seconds. Then it checks the next
-write in full. Such a permission never refuses a write itself. For a tenant that the node does
-not serve, it repeats the check about once a minute beside a write, which does not wait for it.
+store. It takes the following ones under that check, without a request to the store. When its
+information gets older than 15 seconds or the tenant changes, the writes go on and the partner
+repeats the check beside them. If the check is refused, the next write is checked in full. If
+the store does not answer for a minute, the next write waits for it.
+
+A partner refuses a write at once when it has not been able to read for 15 seconds whether it
+was itself declared lost. The other partner can confirm that write. When all partners of a
+shard have just started, the first write waits for their check. If the store does not answer
+in time, the request fails and the write may or may not have been kept, as with any write that
+is not confirmed.
 
 `durableObjects.partnerGrants: false` in the node's configuration makes this node check every
 write in full. Each node decides for itself. Look at `durableLog.partnerGrants` in the node's
@@ -439,10 +449,11 @@ write in full. Each node decides for itself. Look at `durableLog.partnerGrants` 
 | Field | How to read it |
 | --- | --- |
 | `enabled` | False with the setting off. The other fields are then absent. |
-| `held` | Shards for which this node now takes writes without asking the store. Those not written for a minute can go on counting for a while. |
+| `held` | Shards for which this node now takes writes without asking the store. Those not written any more can go on counting for a while. |
 | `hits` | Writes taken that way since the node started. |
 | `granted`, `ended` | How often such a permission was made and how often one ended. |
-| `renewals`, `renewalsFailed` | Checks beside a write, which did not wait for them. |
+| `renewals`, `renewalsFailed` | Checks beside a write, which did not wait for them, and those that were refused or got no answer. |
+| `retirementTooOld` | Writes refused because this node could not read for 15 seconds whether it was declared lost. |
 | `fullVerifications.total` | Writes that waited for a check in full. |
 | `fullVerifications.refused` | Those of them that were refused or could not be completed, for example a late write of a former owner or a store that did not answer. |
 | `fullVerifications.reasons` | Why they were checked in full. `noGrant` counts the first write of an owner in a term and the first after a permission ended. |
@@ -450,12 +461,10 @@ write in full. Each node decides for itself. Look at `durableLog.partnerGrants` 
 
 | Reason that keeps growing | What to look at |
 | --- | --- |
-| `membersTooOld`, `retirementTooOld`, `catalogTooOld` | The store answers slowly or refuses requests, or very many writers of change notices take several polls to read. With `membership.listIntervalMs` or `desiredState.pollIntervalMs` at 15 seconds or more, the information is nearly always too old. Set them below that. |
-| `unknownChange` | A change notice was lost, damaged or written by a later release. |
-| `ownerRetired` | The owner of the shard was retired. |
-| `tenantNotLoaded` | This node only keeps copies for the tenant, and the shard is written less than about once a minute. |
-| `tenantChanged` | The tenant was deployed or edited. |
-| `draining`, `termEnded` | The node is leaving, or the shard has moved on. |
+| `membersTooOld`, `catalogTooOld`, `unknownChange`, `tenantNotLoaded`, `tenantChanged` | The store has not answered the checks beside the writes for a minute. |
+| `ownerRetired` | The owner of the shard was declared lost. |
+| `termEnded` | The shard has moved on. |
+| `catalogStopped` | This node found another bucket or one of a later format and has stopped. |
 
 ### Inspect a shard without opening its databases
 

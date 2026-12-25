@@ -693,7 +693,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     bool covers(const PendingAdmission& issuer, uint64_t bytes) const override {
       auto log = dynamic_cast<const OwnerLog*>(&issuer);
       return log && owner.lock() == log->state->ledger && bytes <= charge->bytes &&
-          log->state->active() && !log->state->diskFailed && !log->state->registrationError;
+          log->state->accepts() && !log->state->diskFailed && !log->state->registrationError;
     }
     std::unique_ptr<NodeUploadHold> consume(uint64_t number, uint64_t actual) {
       upload->commit(number, actual);
@@ -813,7 +813,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   bool leased() const { return io.openAndLeased(record); }
-  bool active() const { return !draining && leased() && io.mayConfirm(); }
+  // Takes records, also while the lease is in doubt.
+  bool accepts() const { return !draining && leased() && io.mayConfirm(); }
+  // Sends and confirms.
+  bool active() const { return !draining && io.leaseHeld(record) && io.mayConfirm(); }
 
   void notify(const std::string& name, Partner& peer, bool repeat = false) {
     if (!bucket || (!repeat && bucket <= peer.notified) || !leased()) return;
@@ -850,6 +853,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         expose();
         return;
       }
+      advance(supported());
       for (auto& [name, peer] : partners) {
         notify(name, peer);
         peer.refused.reset();
@@ -876,7 +880,11 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       auto onTime = io.monotonicMs() < entry.deadline;
       // Sample the owner's membership epoch on its lease clock for each
       // individual reply, after any waits and deadline work (§6.5).
-      if (!active()) break;
+      if (!active()) {
+        // In doubt. The timer comes back to it.
+        if (!draining) scheduleRetry();
+        break;
+      }
       entry.reply->fulfill(onTime ? Confirmation::CONFIRMED : Confirmation::NOT_CONFIRMED);
       ++confirmed;
       ledger->release(entry.charge);
@@ -930,7 +938,13 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     if (through <= peer.durable || through > peer.highestSent) return;
     peer.durable = through;
     peer.sent = std::max(peer.sent, through);
-    // This partner contributes once at every position in its prefix.
+    advance(supported());
+    if (!draining && peer.sent < local) send(name, peer, peer.sends);
+  }
+
+  uint64_t supported() const {
+    if (partners.empty() && bindingVerified) return flushed;
+    // Each partner contributes once at every position in its prefix.
     // Once a position lacks support, no later position can have it.
     auto prefix = confirmed;
     while (prefix < local) {
@@ -940,8 +954,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       if (votes < record.confirmations) break;
       ++prefix;
     }
-    advance(prefix);
-    if (!draining && peer.sent < local) send(name, peer, peer.sends);
+    return prefix;
   }
 
   void send(const std::string& name, Partner& peer, Sends& operations, bool timer = false) {
@@ -977,7 +990,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       });
       flight->operation = attempt.then([flight]() { flight->running = false; }).eagerlyEvaluate(nullptr);
     }
-    if (peer.sent > std::max(peer.durable, bucket)) scheduleRetry();
+    if (local > std::max(peer.durable, bucket)) scheduleRetry();
   }
 
   void landed(uint64_t number) {
@@ -1115,7 +1128,7 @@ bool OwnerLog::drained() const {
 
 Admission OwnerLog::reserve(uint64_t bytes) {
   auto& s = *state;
-  if (!s.active() || s.diskFailed || s.registrationError) return Refusal::TERM_INACTIVE;
+  if (!s.accepts() || s.diskFailed || s.registrationError) return Refusal::TERM_INACTIVE;
   auto now = s.io.monotonicMs();
   auto p = s.ledger->pending(now);
   if (p.bytes >= s.limits.bytes || bytes > s.limits.bytes - p.bytes) return Refusal::PENDING_BYTES;
@@ -1164,9 +1177,10 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   // be idempotent. Neither the local operation nor replication belongs to
   // the request's promise, and the number is never reissued.
   auto flush = kj::evalNow([&]() { return s.io.flush(*commit); });
-  s.tasks.add(flush.then([&s, n]() { s.landed(n); }, [&s, n](kj::Exception&&) {
+  s.tasks.add(flush.then([&s, n]() { s.landed(n); }, [&s, n](kj::Exception&& error) {
     // Keep the hole until recovery. No later record can pass it.
     s.diskFailed = true;
+    s.io.flushFailed(*s.at(n).commit, error);
     if (auto& reply = s.at(n).reply) reply->fulfill(Confirmation::NOT_CONFIRMED);
   }));
   if (s.draining || deadlineMs <= s.io.monotonicMs()) return Confirmation::NOT_CONFIRMED;

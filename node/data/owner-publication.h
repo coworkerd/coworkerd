@@ -372,7 +372,7 @@ public:
     };
   }
   bool leaseValid(Term epoch) const override {
-    return epoch == term && holder.owns(db, epoch) && io.openAndLeased(record);
+    return epoch == term && holder.owns(db, epoch) && io.leaseHeld(record);
   }
   kj::Promise<bool> latest(Term epoch) override {
     if (!leaseValid(epoch)) co_return false;

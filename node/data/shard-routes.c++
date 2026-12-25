@@ -398,7 +398,7 @@ private:
           members(r.readMembers(*node, open.owner)),
           live([this, original = std::weak_ptr(r.session), ticket = node->peers.ticket(open.owner),
               instance = open.instance, departure = node->routes->departure] {
-            return !original.expired() && !ticket.expired() && grant->live() &&
+            return !original.expired() && !ticket.expired() && grant->keeps() &&
                 routes.service.membership.instance == instance && (!departure || departure->mayOpenOrOwnShard()) &&
                 !claim.revocations->isNamespaceDeleted(key.first);
           }),
@@ -558,7 +558,7 @@ private:
       [&](data::TermRecord latest) -> kj::Promise<void> {
         // The clue confers no rights. Use the normal route, including
         // directory receipts, predecessor finish and OPEN verification.
-        if (grant->live()) co_await service.route(latest.shard.namespaceId, latest.shard.number);
+        if (grant->live()) co_await service.lookUp(latest.shard.namespaceId, latest.shard.number);
       },
       [&](data::AlarmLocator name) { return locators.locatorPresent(std::move(name)); }
     });
@@ -597,7 +597,7 @@ private:
       co_return;
     }
     // The full sweep still waits for the ordinary foreground route.
-    auto route = co_await service.route(shard.namespaceId, shard.number);
+    auto route = co_await service.lookUp(shard.namespaceId, shard.number);
     if (route.kind == ShardRoute::Kind::REFUSE && !revisits.contains(key)) scanShards = true;
   }
 
