@@ -441,7 +441,7 @@ can write the desired state. The store enforces each node's grants below. What e
 | Identity | Actions | For |
 | --- | --- | --- |
 | `deploy` | Create the bucket (the self-check's first request), and read, write and list it -- compose gives it SeaweedFS's `Admin`, `Read`, `Write` and `List` | The control plane and the operations tool |
-| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (database logs, snapshots written by restore, cuts and facet registrations). List and write `alarm-wake/` across owners (empty alarm locators); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
+| `node-<nodeId>` | Read `cluster/bucket`, `cluster/format/1`, `cluster/format/do-root-1`, `cluster/features/`, `cluster/changes/`, `cluster/retired-nodes/`, `tenant-ids/`, `namespaces/`, `hostnames/`, `tenants/`, `members/`, `do/` and `nodes/`; list `members/`, `cluster/features/`, `cluster/changes/`, `hostnames/`, `tenants/`, `do/` and `nodes/`; read, write and list `members/<nodeId>/` and `nodes/<nodeId>/`; write `do/*/shards/*` (term records, end marks and alarm hints for the Durable Object shards that any node can take over) and `do/*/objects/*` (database logs, snapshots written by restore, cuts and facet registrations). List and write `alarm-wake/` across owners (empty alarm locators); no Read action is needed there. Across `nodes/`, a node reads the other members' `nodes/<id>/durable-usage` (each node's Durable Object bytes by tenant, for the `durableObjectBytes` limit) and lists the prefix to find the usage rows and retention markers it reads for usage history ([bucket format](https://github.com/coworkerd/coworkerd/blob/main/docs/bucket-format.md)) | That node |
 
 Every prefix ends with `/`, so that `node-1`'s policy does not cover `node-10`; a node's identity cannot read the credentials under `credentials/`, and cannot write another node's `members/` or `nodes/` entries, `cluster/` or `tenants/`.
 In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in its identities (`s3.json`, or the filer's, which `s3.configure` writes); for the bucket `coworkerd` and the node `node-1`:
@@ -452,8 +452,7 @@ In the pinned SeaweedFS 4.48 these are the actions of the identity's entry in it
    "Read:coworkerd/cluster/features/*", "Read:coworkerd/cluster/changes/*", "Read:coworkerd/cluster/retired-nodes/*",
    "Read:coworkerd/tenant-ids/*", "Read:coworkerd/namespaces/*", "Read:coworkerd/hostnames/*", "Read:coworkerd/tenants/*",
    "Read:coworkerd/members/*", "Read:coworkerd/do/*", "Read:coworkerd/nodes/*", "List:coworkerd/members/*",
-   "List:coworkerd/cluster/features/*", "List:coworkerd/cluster/changes/*",
-   "List:coworkerd/cluster/retired-nodes/*", "List:coworkerd/hostnames/*",
+   "List:coworkerd/cluster/features/*", "List:coworkerd/cluster/changes/*", "List:coworkerd/hostnames/*",
    "List:coworkerd/tenants/*", "List:coworkerd/do/*", "List:coworkerd/nodes/*", "Read:coworkerd/members/node-1/*",
    "Write:coworkerd/members/node-1/*", "List:coworkerd/members/node-1/*", "Read:coworkerd/nodes/node-1/*",
    "Write:coworkerd/nodes/node-1/*", "List:coworkerd/nodes/node-1/*", "Write:coworkerd/do/*/shards/*",
@@ -482,7 +481,7 @@ List applies to the indicated directory and the required subdirectories.
 | `cluster/format/1`, `cluster/format/do-root-1` | Read | Detect either incompatible marker, including on later checks. |
 | `cluster/features/` | Read and list | Check every feature. |
 | `cluster/changes/` | Read and list | Discover writers and follow their sequences. |
-| `cluster/retired-nodes/` | Read and list | Check retired ids. Without List every write is checked in full by each partner, as in earlier releases. |
+| `cluster/retired-nodes/` | Read | Check retired ids. |
 | `tenant-ids/`, `namespaces/` | Read | Resolve registrations and permanent deletion marks. |
 | `hostnames/` | Read and list | Verify claims under a hostname. |
 | `tenants/` | Read and list | Read a tenant's content and list its manifest revisions. |

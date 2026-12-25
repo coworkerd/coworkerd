@@ -429,11 +429,12 @@ writes in any run.
 A partner checks the first write that it receives from an owner in a term against the object
 store. It takes the following ones under that check, without a request to the store, until
 something about it changes or its information is older than 15 seconds. Then it checks the next
-write in full. This changes how long a write takes, never whether it is accepted.
+write in full. Such a permission never refuses a write itself. For a tenant that the node does
+not serve, it repeats the check about once a minute beside a write, which does not wait for it.
 
 `durableObjects.partnerGrants: false` in the node's configuration makes this node check every
-write in full. Each node decides for itself. A node reads its own part of
-`durableLog.partnerGrants` in `GET /__coworkerd/state`:
+write in full. Each node decides for itself. Look at `durableLog.partnerGrants` in the node's
+`GET /__coworkerd/state`:
 
 | Field | How to read it |
 | --- | --- |
@@ -441,18 +442,18 @@ write in full. Each node decides for itself. A node reads its own part of
 | `held` | Shards for which this node now takes writes without asking the store. Those not written for a minute can go on counting for a while. |
 | `hits` | Writes taken that way since the node started. |
 | `granted`, `ended` | How often such a permission was made and how often one ended. |
-| `fullVerifications.total` | Writes checked in full. |
+| `renewals`, `renewalsFailed` | Checks beside a write, which did not wait for them. |
+| `fullVerifications.total` | Writes that waited for a check in full. |
 | `fullVerifications.refused` | Those of them that were refused or could not be completed, for example a late write of a former owner or a store that did not answer. |
 | `fullVerifications.reasons` | Why they were checked in full. `noGrant` counts the first write of an owner in a term and the first after a permission ended. |
-| `ageMs` | Milliseconds since the last complete listing of the members, listing of the retired ids, marker check and change poll began. −1 means none yet. |
+| `ageMs` | Milliseconds since the last complete listing of the members, read of this node's own retirement record, marker check and change poll began. −1 means none yet. |
 
 | Reason that keeps growing | What to look at |
 | --- | --- |
-| `retirementsTooOld` | The node may not list `cluster/retired-nodes/`. Add the List permission from the [installation guide](install.md#tenant-storage-permissions-in-07). |
-| `membersTooOld`, `catalogTooOld` | The store answers slowly or refuses requests, or very many writers of change notices take several polls to read. |
+| `membersTooOld`, `retirementTooOld`, `catalogTooOld` | The store answers slowly or refuses requests, or very many writers of change notices take several polls to read. With `membership.listIntervalMs` or `desiredState.pollIntervalMs` at 15 seconds or more, the information is nearly always too old. Set them below that. |
 | `unknownChange` | A change notice was lost, damaged or written by a later release. |
-| `nodeRetired` | A partner of the shard was retired. The owner's next term will not name it. |
-| `tenantNotLoaded` | This node only keeps copies for the tenant. One full check each minute for each shard is normal. |
+| `ownerRetired` | The owner of the shard was retired. |
+| `tenantNotLoaded` | This node only keeps copies for the tenant, and the shard is written less than about once a minute. |
 | `tenantChanged` | The tenant was deployed or edited. |
 | `draining`, `termEnded` | The node is leaving, or the shard has moved on. |
 
