@@ -635,6 +635,18 @@ struct AdmissionSlot {
     }
     if (outcome) { auto callback = std::move(outcome); outcome = {}; callback(status, code); }
   }
+  // Only the executing process knows which invocation hit its limit. A caller
+  // relaying a child's failed response must not get a limit of its own.
+  void reportStartedFailure(uint status, const std::string& code, const coworkerd::ExecutionHttpCallbacks& events = {}) {
+    if (!durable && process && (code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED")) {
+      std::cout << "[worker-limit] {\"workerId\":\"" << jsonEscape(process->workerId)
+                << "\",\"versionId\":\"" << jsonEscape(process->versionId)
+                << "\",\"invocationId\":\"" << jsonEscape(process->invocationId)
+                << "\",\"status\":" << status << ",\"code\":\"" << code << "\"}" << std::endl;
+    }
+    if (events.outcome) events.outcome(status, code.c_str());
+    else report(status, code);
+  }
   explicit AdmissionSlot(coworkerd::AdmissionCredits::Reservation credit,
       kj::Own<coworkerd::NativeExecutionByteCredit> memory)
       : credit(std::move(credit)), memory(kj::mv(memory)) {}
@@ -7038,7 +7050,10 @@ public:
     } catch (const kj::Exception& error) {
       answered = true;
       if (slot->process) slot->process->snapshotAfterFailure();
-      if (tracked->hasStarted()) { report(tracked->status(), limitCode()); throw; }
+      if (tracked->hasStarted()) {
+        slot->reportStartedFailure(tracked->status(), limitCode(), httpEvents);
+        throw;
+      }
       failure = error.getDescription().cStr();
       if (slot->process) platformCode = rpcFailureCode(error);
     }
@@ -7109,7 +7124,7 @@ private:
     }
     KJ_IF_SOME(error, failed) {
       if (tracked->hasStarted()) {
-        report(tracked->status(), limitCode());
+        slot->reportStartedFailure(tracked->status(), limitCode(), httpEvents);
         kj::throwFatalException(kj::mv(error));
       }
       co_await refuse(*tracked, failure, slot->process ? rpcFailureCode(error) : "");
@@ -10895,7 +10910,7 @@ public:
     }
     auto code = limitCode();
     if (value.responseStatus != 0) {
-      slot->report(value.responseStatus, code);
+      slot->reportStartedFailure(value.responseStatus, code);
       co_return coworkerd::IngressFailureResolution{};
     }
     const auto detail = rpcFailureCode(error) == "LEASE_EXPIRED"
@@ -13339,7 +13354,7 @@ public:
     }
     auto code = limitCode();
     if (value.responseStatus != 0) {
-      slot->report(value.responseStatus, code);
+      slot->reportStartedFailure(value.responseStatus, code);
       co_return coworkerd::IngressFailureResolution{};
     }
     auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), value.detail,
@@ -15099,7 +15114,7 @@ public:
     server.drainExecutionReports();
     auto code = limitCode(*currentSlot);
     if (status != 0) {
-      currentSlot->report(status, code);
+      currentSlot->reportStartedFailure(status, code);
       co_return;
     }
     auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), detail,
