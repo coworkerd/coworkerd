@@ -123,9 +123,13 @@ async function run(cluster, barriers) {
   const targets = [];
   for (const [i, owner] of cluster.nodes.entries()) {
     const root = await cluster.api(`${tenant.path}/workers/app/namespaces/${classes[i]}`, { token: tenant.token });
-    const placed = Array.from({ length: 20000 }, (_, n) => place({ ...root }, `ledger-${n}`, cluster.nodes));
-    const chosen = placed.find(({ order }) => order[0] === owner);
-    const [name, other] = placed.flatMap(({ shard }, n) => shard === chosen.shard ? [`ledger-${n}`] : []);
+    // The first name on this owner, and the next one in the same shard.
+    let name, shard, other;
+    for (let n = 0; !other; ++n) {
+      const at = place(root, `ledger-${n}`, cluster.nodes);
+      if (!name && at.order[0] === owner) [name, shard] = [`ledger-${n}`, at.shard];
+      else if (name && at.shard === shard) other = `ledger-${n}`;
+    }
     targets.push({ kind: 'object', owner, namespaceId: root.namespaceId, query: `object=${classes[i]}&name=${name}`,
       other: `object=${classes[i]}&name=${other}` });
     targets.push({ kind: 'database', owner, namespaceId: homes[i].namespaceId, query: `database=DB${i + 1}`, home: homes[i] });
