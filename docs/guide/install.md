@@ -1675,12 +1675,15 @@ The steps are those [from 0.7.3 to 0.7.4](#from-073-to-074). Read there what a s
 the nodes nor the object store should be busy, and the four conditions before you stop the next node. The commands with a
 version in them are here.
 
-**A node with many shards does not hand all of them over in time.** It hands them over one after another, for at most
-`drainTimeoutMs`, 30 seconds by default. In our test one took about half a second, with 0.7.4 and with 0.7.5. A node with 52
-shards was done after 24.5 seconds. Two nodes with 88 and 94 shards ran into the limit. The other nodes take the rest over
-by the normal recovery, and until then writes to them can end without a known result: 98 of 2,500 writes in that test. No
-confirmed write was missing. A node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that
-you need to set it. We have not measured a higher value.
+**While a node stops, its objects and databases cannot be written until it has handed their shards over.** It does that one
+after another, for at most `drainTimeoutMs`, 30 seconds by default. In our test one shard took about half a second, with
+0.7.4 and with 0.7.5: a node with 52 shards stopped after 24.5 seconds, two nodes with 88 and 94 shards after the full 30
+seconds. At those two, 6 to 31 seconds passed for each object and database between the first write that failed and the next
+one that was confirmed. A write to a Durable Object is refused with `DO_SHARD_WAITING` meanwhile and is not carried out. A
+write to D1 ended with `RESULT_UNCERTAIN`: 98 of 2,500 writes in that test. None of them had been carried out, but the
+answer does not say so. No confirmed write was missing. We did not see what happens to shards that are left at the limit. A
+node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that you need to set it. We have not
+measured a higher value.
 
 **Under systemd:**
 
