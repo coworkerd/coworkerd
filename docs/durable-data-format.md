@@ -1,6 +1,6 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.2 and 0.7.3.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+**Status: 0.7.2 to 0.7.4.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
 covers both desired state and Durable Object data. Start with a fresh bucket
 and fresh node directories. These versions refuse format 1. Later changes follow section 9.
 
@@ -329,7 +329,7 @@ A scheduled merge takes at most 512 files, 64 MiB of encoded input and 32 MiB of
 4 MiB or more without a snapshot it takes only the small logs after the last merged log.
 A pass uploads at most one batch of small logs. A commit that arrives meanwhile does not displace a due merge or
 snapshot ([#1015](https://github.com/coworkerd/coworkerd/pull/1015)).
-[Owner cleanup](#5-deleting) is off by default: where the rules below say prune, 0.7.3 keeps the file.
+[Owner cleanup](#5-deleting) is off by default: where the rules below say prune, 0.7.3 and 0.7.4 keep the file.
 
 The following rules describe the default policy.
 
@@ -434,7 +434,7 @@ The following rules describe the default policy.
   sections 5 and 10 permit deletion.
 - Merging previously merged logs also produces a `log1-` file. Listings are paged.
 
-**Planning a large directory.** In 0.7.3 the planner applies a working limit of 262,144 records
+**Planning a large directory.** Since 0.7.3 the planner applies a working limit of 262,144 records
 separately to compact input, expanded logs plus exclusions, replacement candidates per query
 and contributors per result batch. A directory can contain more names. These limits are local
 to the reader. The bucket keys and file contents are unchanged.
@@ -518,7 +518,7 @@ Section 7 covers local database files.
 
 ## 5. Deleting
 
-These rules establish eligibility. In 0.7.3 the owner keeps covered files
+These rules establish eligibility. Since 0.7.3 the owner keeps covered files
 and skips the per-file checks by default. It still refreshes the directory and
 replay plan to include late partner writes. With `COWORKERD_RECORD_CLEANUP_FOR_TEST=1`
 at startup, pruning records candidates without deleting them.
@@ -1589,7 +1589,7 @@ transition whenever they encounter it.
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
   requests a discard of the parts for that key and upload id alone. Success or `NoSuchUpload` settles only
   that id. Confirmation does not depend on the discard reply. This immediate discard is separate from
-  background expiry. In 0.7.3 the owner runs the expiry scan only with
+  background expiry. Since 0.7.3 the owner runs the expiry scan only with
   `COWORKERD_RECORD_CLEANUP_FOR_TEST=1`. A `publication-would-abort` entry requires at least 24 hours
   by the store clock and either a fenced earlier term or evidence that this uploader
   stopped before completion in the current term. The scan leaves the parts in place.

@@ -30,7 +30,7 @@
 name: ${COWORKERD_PROJECT:-coworkerd}
 
 # COWORKERD_IMAGE_REPOSITORY: a registry of your own that holds a copy of the image (docs/guide/install.md, section 2).
-x-image: &image ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.3}
+x-image: &image ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.4}
 
 x-node: &node
   image: *image
@@ -55,6 +55,11 @@ x-node-environment: &node-environment
   COWORKERD_STORAGE_ENDPOINT: http://storage:8333
   COWORKERD_MANAGEMENT_TOKEN: ${COWORKERD_MANAGEMENT_TOKEN:-}
   COWORKERD_PROCESS_COUNT: ${COWORKERD_PROCESS_COUNT:-1}
+  # Raw TCP of tenant code, closed unless a list names a port: ports and ranges separated by commas (5432,9000-9100).
+  # List the cluster's own public addresses in the third one (ADDRESS, CIDR or HOST[:PORT]). An empty value sets nothing.
+  COWORKERD_EGRESS_TCP_PUBLIC_PORTS: ${COWORKERD_EGRESS_TCP_PUBLIC_PORTS:-}
+  COWORKERD_EGRESS_TCP_PRIVATE_PORTS: ${COWORKERD_EGRESS_TCP_PRIVATE_PORTS:-}
+  COWORKERD_EGRESS_CLUSTER_ADDRESSES: ${COWORKERD_EGRESS_CLUSTER_ADDRESSES:-}
 
 services:
   storage:

@@ -1,6 +1,6 @@
 # Coworkerd error codes
 
-> For release 0.7.3. The control plane's API is `/v1`, and resources have two levels: tenant -> Worker.
+> For release 0.7.4. The control plane's API is `/v1`, and resources have two levels: tenant -> Worker.
 > Error answers are JSON as a rule: a call's answer `{"error","reason","code",...}` (an admission refusal adds `inFlight`, `limit`, `avoidMs` and `status`),
 > the control plane's and the management endpoints' answers `{"code","reason"}`, some with more fields (a `LOAD_FAILED` of the control plane adds `category`, `message`, `nodeId` and the trial's `record`).
 > A few answers are shaped otherwise, for example the plain-text 500 `Coworkerd execution failed` a node answers for an unexpected failure, `/__coworkerd/ready`'s plain-text 503, a static asset's empty 404 or 405, and the trial-load endpoint's 400 and 413 `{"error","reason"}`.
@@ -67,7 +67,7 @@ and parent deadline.
 | 503 | `CPU_LIMIT_EXCEEDED`, `MEMORY_LIMIT_EXCEEDED` | The object's request went over a limit, which ends the version isolate in that durable process: the object -- and every other object of the version there -- is constructed again at its next request, with its stored data (`EXECUTION_FAILED` with 503 when workerd reset the object otherwise) | Partly executed | Do less per request; retry what is safe to retry |
 | 503 | `SQL_LIMIT_EXCEEDED` | An HTTP SQL or D1 query or batch reached its 30-second wall deadline | The current transaction rolls back. Earlier confirmed segments remain. Concurrent `STORAGE_UNAVAILABLE` or `RESULT_UNCERTAIN` keeps its confirmation meaning | Split the work into smaller transactions |
 | 508 | `DO_HOP_LIMIT` | More than 8 Durable Object calls in a row (an object calling an object calling an object, ...) | Not executed | Shorten the chain |
-| 409 | `DO_NAMESPACE_UNAVAILABLE` | The Worker's active version does not declare the object's class, or the class's namespace is being deleted (`deleted_classes`); a namespace Binding that cannot be used throws an error starting with this code from `idFromName`, `newUniqueId`, `idFromString` and `get` | Not executed | Deploy a version that declares the class and binds it |
+| 409 | `DO_NAMESPACE_UNAVAILABLE` | The Worker's active version does not declare the object's class, or the class's namespace is being deleted (`deleted_classes`); a namespace Binding that cannot be used throws an error starting with this code from `idFromName`, `newUniqueId`, `idFromString` and `get` | Not executed | Deploy a version that declares the class and binds it. After any change to the tenant, also a deployment of another Worker, a request or WebSocket that was already running gets this error too ([#1126](https://github.com/coworkerd/coworkerd/issues/1126)): send a new request |
 | 503 | `DO_UNAVAILABLE` | The durable process or WAL channel is unavailable, the Worker copy did not finish its reset within 5 seconds, no node could take the shard, or the runtime refused a routing descriptor that did not match the object | Not executed | Retry a temporary refusal. A routing descriptor mismatch carries `retryable: false` |
 | 409 | `DO_SHARD_EPOCH_MISMATCH` | The call reached a node that does not hold the object's shard at the epoch the caller's node expected (that node's view of the owner was stale); answered to the stub only when the caller's node met it again after looking for the owner once more | Not executed | Retry |
 | 503 | `DO_OWNER_EXPIRED` | The node that owns the object's shard -- or the node of the caller -- could not write its membership heartbeat for the TTL and gave up its shards; another node takes them over a TTL plus the grace after its last heartbeat, once the partners of the old term have finished it | Not executed | Retry (after about 30 seconds); a following `DO_SHARD_WAITING` means the successor still waits for partners |
@@ -303,7 +303,7 @@ An attempted fetch that reaches the node's egress service and gets `EGRESS_DENIE
 
 | `message` | Meaning | What to do |
 | --- | --- | --- |
-| `EGRESS_DENIED: cluster` | The destination is one of the cluster's own addresses: a node, a peer, object storage, the control plane (it registers its addresses in object storage; others in `egress.clusterAddresses`), on any port | Cannot be allowed |
+| `EGRESS_DENIED: cluster` | The destination is one of the cluster's own addresses: a node, a peer, object storage, the control plane (it registers its addresses in object storage; others in `egress.clusterAddresses`), on any port. Also every private address on port 8930 or 8934, the default ports of the nodes | Cannot be allowed. A service of your own on one of these two ports has to move to another port |
 | `EGRESS_DENIED: loopback`, `link-local`, `metadata`, `unspecified`, `reserved` | Loopback, link-local, the clouds' metadata addresses (169.254.169.254 and others), `0.0.0.0`, reserved and multicast addresses | Cannot be allowed |
 | `EGRESS_DENIED: private-network` | An internal address (RFC 1918, 100.64/10, 198.18/15, IPv6 ULA `fc00::/7` and site-local `fec0::/10`; the clouds' metadata addresses among them, such as 100.100.100.200 and fd00:ec2::254, are `metadata`, which nothing opens) | The administrator sets `egress.privateNetwork` on the tenant record; for a forwarding policy, grant it to the controlled policy tenant |
 | `EGRESS_DENIED: port` | The default policy `public` allows only ports 80 and 443 of public addresses | Use the configured public ports, or an administrator-approved policy tenant with a private-network grant |
@@ -318,6 +318,32 @@ An attempted fetch that reaches the node's egress service and gets `EGRESS_DENIE
 | `EGRESS_FAILED: outbound-error` | The policy handler failed | Check the policy Worker's logs; an ordinary HTTP 403 returned by the policy remains a response |
 | `SUBREQUEST_BUDGET_EXHAUSTED: ...` | The caller has no subrequests left | Make fewer subrequests in this invocation |
 | `LEASE_EXPIRED: ...` | The outgoing fetch has no live calling invocation | Make the call while the invocation is live |
+
+**TCP connections.** `connect()` from `cloudflare:sockets`, `node:net` and `node:tls` go through the same service. A
+connection that is refused or fails gives an error with the code in brackets, such as `(EGRESS_DENIED: port)`. In `node:net`
+an unknown name gives `ENOTFOUND` and a target that does not listen gives `ECONNREFUSED`. A refused `connect()` costs one
+subrequest too. These codes differ from `fetch()`:
+
+| In the error | Meaning | What to do |
+| --- | --- | --- |
+| `EGRESS_DENIED: port` | The port is not open for this kind of address. By default no port is. Port 25 never is | The administrator adds it to `egress.tcpPublicPorts` or `egress.tcpPrivatePorts` on every node ([installing and running](install.md#outbound-tcp)) |
+| `EGRESS_DENIED: private-network` | A private address, and the tenant has no private network grant | The administrator grants it. The port has to be in `egress.tcpPrivatePorts` as well |
+| `EGRESS_DENIED: outbound-worker` | The tenant has an outbound Worker attached | Not possible in this version |
+| `EGRESS_DENIED: cluster` | As for `fetch()`, on the ports that the nodes really use. The port between the nodes is closed at every address | Cannot be allowed |
+| `EGRESS_DENIED: cluster-name-unresolved` | The node cannot resolve a name of the cluster, so the target could be the cluster itself | The administrator checks the names ([installing and running](install.md#outbound-tcp)). It works again when they resolve |
+| `EGRESS_DENIED: tenant-deleted` | The tenant is deleted, and one of its calls is still running | -- |
+| `EGRESS_DENIED: concurrency-limit`, `rate-limit` | The tenant has 256 connections open on this node, or opened more than 100 in a second (the defaults) | Close connections, or ask the administrator to raise the limit |
+| `TLS: <reason>` | The connection was made and the TLS handshake failed | See the reasons in [outbound TCP](outbound-tcp.md#if-tls-fails) |
+
+An open connection breaks when the node learns that the tenant is deleted, that its private network grant is withdrawn, that
+an outbound Worker is attached, or that the target has become an address of the cluster. This holds for raw TCP connections
+only: a call that is already running [keeps the grant for `fetch()`](outbound-tcp.md#take-the-grant-back).
+
+**A node that does not start** with `the entry "..." of egress.clusterAddresses or COWORKERD_EGRESS_CLUSTER_ADDRESSES is not
+valid` has a wrong entry in that list. Two kinds of them worked in 0.7.3, in `egress.clusterAddresses` of the configuration
+file: a host with a wrong port, such as `node2.example:89340`, `node2.example:` or `10.0.0.5:`, and a name whose last part is
+a number, such as `storage.01` or `rack.7:9000`. For such a name, list its address ([installing and
+running](install.md#the-clusters-own-addresses)). With the image, the entry can also come from `COWORKERD_CONTROL_ADDRESS`.
 
 Redirects are followed by `fetch` itself, and each hop is checked again: a public address redirecting to an internal one is refused just the same. Every request the node's egress service handles (allowed, refused, failed) has a line in the node log -- with `egress.mode` `off` the runtime refuses without the node and no line is written --
 `[egress] {"tenant","workerId","host","port","address","result","rule","status","requestBytes","responseBytes","durationMs",...}`,

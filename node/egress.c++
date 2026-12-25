@@ -1,6 +1,8 @@
 // Tenant Workers' outbound requests: see egress.h.
 #include "egress.h"
+#include "egress-connection.h"
 #include "egress-destination.h"
+#include "egress-tcp.h"
 #include "rpc-error.h"
 #include "native-resource-plan.h"
 #include "support.h"
@@ -135,7 +137,7 @@ std::string countsJson(const std::map<std::string, uint64_t>& values) {
 }  // namespace
 
 // ---- The service ----------------------------------------------------------------------------------------------
-struct EgressService::Impl {
+struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
   Impl(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
@@ -145,7 +147,17 @@ struct EgressService::Impl {
       : config(config), serverId(std::move(serverId)), timer(timer), headerTable(headerTable),
         source(std::move(source)), route(std::move(route)),
         metered(std::move(metered)), memory(std::move(memory)), sockets(sockets),
-        destinations(this->config, network, timer, std::move(clusterEndpoints), sockets, std::move(lookup)) {
+        destinations(this->config, network, timer, std::move(clusterEndpoints), sockets, std::move(lookup)),
+        tcp(this->config, this->serverId, timer, headerTable, destinations, this->route, this->metered, this->memory, sockets) {
+    destinations.reportNames([this](const std::string& name, const std::string& problem, const std::string& ports,
+        const std::string& source) {
+      std::cout << "[egress] {\"serverId\":\"" << jsonEscape(this->serverId) << "\",\"event\":\"cluster-name\",\"name\":\""
+                << jsonEscape(name) << "\",\"resolved\":" << (problem.empty() ? "true" : "false");
+      if (!problem.empty()) std::cout << ",\"reason\":\"" << jsonEscape(problem.substr(0, 300)) << "\",\"tcpPortsRefused\":\"" << ports << "\"";
+      if (!source.empty()) std::cout << ",\"source\":\"" << jsonEscape(source) << "\",\"warning\":\"this name of the cluster has not "
+          "resolved since the node started: every raw TCP connection is refused until it does, since any address could be its own\"";
+      std::cout << "}" << std::endl;
+    });
     kj::TlsContext::Options options;
     options.useSystemTrustStore = config.systemTrustStore;
     if (!config.caFile.empty()) {
@@ -260,14 +272,34 @@ struct EgressService::Impl {
     co_return;
   }
 
+  // A dropped HTTP body writer ends a chunked body as if it were complete. Declared in a copy, this aborts the
+  // destination however the copy ends early: a failed read or write, the read's limit, or its cancellation, which
+  // runs no catch block. The copy calls cancel() on it once the body is whole.
+  static auto abortUnlessWhole(kj::AsyncOutputStream& to) {
+    return kj::defer([to = &to] { to->abortWrite(KJ_EXCEPTION(DISCONNECTED, "the relayed body ended early")); });
+  }
+
   // Copies `size` bytes or until the end, counting what was written; each read waits at most timeoutMs.
+  // `upload`: the target's connection under `to`. HTTP/1.1 has no mark for a cut body, so when the source fails the
+  // target learns of it from the end of that direction, and may still answer. Otherwise it could wait for the rest
+  // of the body, and the exchange for the end of its answer, without a limit.
   kj::Promise<void> pump(kj::AsyncInputStream& from, kj::AsyncOutputStream& to, uint64_t& counted, Counts& counts, bool request,
-      const std::string& tenant) {
+      const std::string& tenant, kj::AsyncIoStream* upload = nullptr) {
     auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
+    auto cut = abortUnlessWhole(to);
     while (true) {
-      const size_t read = co_await timer.timeoutAfter(config.timeoutMs * kj::MILLISECONDS,
-          from.tryRead(buffer.begin(), 1, buffer.size()));
-      if (read == 0) co_return;
+      size_t read = 0;
+      try {
+        read = co_await timer.timeoutAfter(config.timeoutMs * kj::MILLISECONDS,
+            from.tryRead(buffer.begin(), 1, buffer.size()));
+      } catch (const kj::Exception&) {
+        if (upload) kj::runCatchingExceptions([&] { upload->shutdownWrite(); });
+        throw;
+      }
+      if (read == 0) {
+        cut.cancel();
+        co_return;
+      }
       co_await to.write(buffer.first(read));
       counted += read;
       (request ? counts.requestBytes : counts.responseBytes) += read;
@@ -340,6 +372,8 @@ struct EgressService::Impl {
       return socket;
     }
     kj::Promise<void> whenDone() { return kj::mv(completion.promise); }
+    // The policy's call returned without an error, so the end of its body is a real one.
+    void callReturned() { returned.fulfiller->fulfill(); }
     bool started = false;
   private:
     void mark(uint status) {
@@ -359,10 +393,18 @@ struct EgressService::Impl {
     }
     kj::Promise<void> copy(kj::Own<kj::AsyncInputStream> input, kj::Own<kj::AsyncOutputStream> output) {
       auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
+      auto cut = abortUnlessWhole(*output);
+      const auto limit = owner.config.timeoutMs * kj::MILLISECONDS;
       while (true) {
-        auto size = co_await owner.timer.timeoutAfter(owner.config.timeoutMs * kj::MILLISECONDS,
-            input->tryRead(buffer.begin(), 1, buffer.size()));
-        if (size == 0) co_return;
+        auto size = co_await owner.timer.timeoutAfter(limit, input->tryRead(buffer.begin(), 1, buffer.size()));
+        if (size == 0) {
+          // A failing call drops its stream first, which also reads as an end here; its error then cancels this
+          // copy. A call reports its failure at once: one that still runs after the limit has only background work
+          // left and does not hold back the end of a whole body.
+          co_await returned.promise.exclusiveJoin(owner.timer.afterDelay(limit));
+          cut.cancel();
+          co_return;
+        }
         co_await output->write(buffer.first(size));
       }
     }
@@ -372,16 +414,12 @@ struct EgressService::Impl {
     Counts& counts;
     kj::HttpMethod method;
     kj::PromiseFulfillerPair<void> completion = kj::newPromiseAndFulfiller<void>();
-    kj::Promise<void> transfer = kj::READY_NOW;
+    kj::PromiseFulfillerPair<void> returned = kj::newPromiseAndFulfiller<void>();
+    kj::Promise<void> transfer = kj::READY_NOW;  // destroyed first: it uses the members above
   };
 
-  kj::Promise<void> handle(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& requestBody, kj::HttpService::Response& response) {
-    Exchange ex;
-    ex.method = kj::str(method).cStr();
-    ex.host = hostOf(url.cStr());
-    ex.websocket = headers.isWebSocket();
-    // Who sent it: the runtime's header, with the token of a live process.
+  // Who sent it: the runtime's header, with the token of a live process. The tenant stays "-" when there is none.
+  EgressInvocation identify(const kj::HttpHeaders& headers, Exchange& ex) {
     std::optional<std::string> sourceHeader;
     EgressInvocation invocation;
     bool repeated = false;
@@ -424,6 +462,36 @@ struct EgressService::Impl {
         }
       }
     }
+    return invocation;
+  }
+
+  // One for each connection of the kernel.
+  struct Connected final: public kj::HttpService {
+    Connected(Impl& owner, KernelConnection& socket): owner(owner), socket(socket) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& requestBody, Response& response) override {
+      return owner.handle(method, url, headers, requestBody, response);
+    }
+    kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& connection,
+        ConnectResponse& response, kj::HttpConnectSettings) override {
+      Exchange ex;
+      auto invocation = owner.identify(headers, ex);
+      const bool known = ex.tenant != "-";
+      return owner.tcp.connect(host, {std::move(invocation), ex.tenant, ex.workerId, ex.versionId, ex.processId, known},
+          connection, socket, response);
+    }
+    Impl& owner;
+    KernelConnection& socket;
+  };
+  void taskFailed(kj::Exception&& error) override { KJ_LOG(ERROR, "unhandled exception in the egress server", error); }
+
+  kj::Promise<void> handle(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, kj::HttpService::Response& response) {
+    Exchange ex;
+    ex.method = kj::str(method).cStr();
+    ex.host = hostOf(url.cStr());
+    ex.websocket = headers.isWebSocket();
+    EgressInvocation invocation = identify(headers, ex);
     if (ex.tenant == "-") {
       ++unknownSources;
       ++totalRequests;
@@ -510,7 +578,8 @@ struct EgressService::Impl {
         headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
           if (!startsWithText(name, "x-coworkerd-egress")) policyHeaders.add(kj::str(name), kj::str(value));
         });
-        auto call = selected.service->request(method, url, policyHeaders, requestBody, tracked);
+        auto call = selected.service->request(method, url, policyHeaders, requestBody, tracked)
+            .then([&tracked] { tracked.callReturned(); });
         co_await kj::joinPromisesFailFast(kj::arr(kj::mv(call), tracked.whenDone()));
         log(ex, &counts);
         co_return;
@@ -544,7 +613,8 @@ struct EgressService::Impl {
     ex.host = d.host.host;
     ex.port = d.port;
     ex.websocket = headers.isWebSocket();
-    auto opened = co_await destinations.open(d.host, d.port, rule(d.port, plan.privateNetwork), deadline);
+    auto opened = co_await destinations.open(d.host, d.port, rule(d.port, plan.privateNetwork), deadline,
+        EgressDestinations::View::BACKGROUND, ex.tenant);
     ex.address = opened.address;
     if (!opened.stream) {
       if (opened.denied) co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", opened.reason, 403);
@@ -623,7 +693,7 @@ struct EgressService::Impl {
     auto expected = requestBody.tryGetLength();
     auto call = client->request(method, d.target.c_str(), upstreamHeaders, expected);
     // The request body goes out while the response is awaited (a destination may answer before it read it all).
-    auto sent = pump(requestBody, *call.body, ex.requestBytes, counts, true, ex.tenant)
+    auto sent = pump(requestBody, *call.body, ex.requestBytes, counts, true, ex.tenant, stream.get())
         .then([body = kj::mv(call.body)]() mutable { body = nullptr; }).fork();
     kj::HttpClient::Response upstream;
     std::string failed;
@@ -669,6 +739,7 @@ struct EgressService::Impl {
         << ",\"caFile\":\"" << jsonEscape(config.caFile) << "\",\"trustedCertificates\":" << certificates.size()
         << ",\"systemTrustStore\":" << (config.systemTrustStore ? "true" : "false");
     out << ",\"cluster\":" << destinations.clusterJson() << ",\"dns\":" << destinations.dnsJson();
+    out << ",\"tcp\":" << tcp.json();
     out << ",\"totals\":{\"requests\":" << totalRequests << ",\"allowed\":" << totalAllowed << ",\"denied\":" << totalDenied
         << ",\"failed\":" << totalFailed << ",\"unknownSources\":" << unknownSources << ",\"requestBytes\":" << totalRequestBytes
         << ",\"responseBytes\":" << totalResponseBytes << ",\"egressBytes\":" << totalRequestBytes + totalResponseBytes
@@ -696,6 +767,7 @@ struct EgressService::Impl {
   std::shared_ptr<NativeExecutionByteBudget> memory;
   std::shared_ptr<InvocationSocketBudget> sockets;
   EgressDestinations destinations;
+  EgressTcp tcp;
   std::vector<kj::TlsCertificate> certificates;
   kj::Own<kj::TlsContext> tls;
   RandomBytes entropy;
@@ -703,6 +775,10 @@ struct EgressService::Impl {
   PolicyCounts policyCounts;
   uint64_t totalRequests = 0, totalAllowed = 0, totalDenied = 0, totalFailed = 0, unknownSources = 0;
   uint64_t totalRequestBytes = 0, totalResponseBytes = 0;
+  kj::HttpServer server{timer, headerTable, [this](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
+    return kj::heap<Connected>(*this, kj::downcast<KernelConnection>(connection));
+  }};
+  kj::TaskSet serving{*this};
 };
 
 EgressService::EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
@@ -721,6 +797,16 @@ kj::Promise<void> EgressService::request(kj::HttpMethod method, kj::StringPtr ur
   return impl->handle(method, url, headers, requestBody, response);
 }
 
+kj::Promise<void> EgressService::serve(kj::Own<kj::AsyncIoStream> connection) {
+  return impl->server.listenHttp(kj::heap<KernelConnection>(kj::mv(connection)));
+}
+
+kj::Promise<void> EgressService::listen(kj::ConnectionReceiver& socket) {
+  while (true) impl->serving.add(serve(co_await socket.accept()));
+}
+
+kj::Promise<void> EgressService::endConnections(std::string reason) { return impl->tcp.endAll(std::move(reason)); }
+
 kj::Promise<void> EgressService::run() {
   while (true) {
     co_await impl->destinations.refreshCluster();
@@ -728,7 +814,17 @@ kj::Promise<void> EgressService::run() {
       const auto& cluster = impl->destinations.clusterAddresses();
       std::cout << "[egress] {\"serverId\":\"" << jsonEscape(impl->serverId) << "\",\"event\":\"ready\",\"clusterAddresses\":"
                 << cluster.addresses.size() << ",\"clusterRanges\":" << cluster.ranges.size()
-                << ",\"defaultPolicy\":\"" << impl->config.defaultPolicy << "\"}" << std::endl;
+                << ",\"defaultPolicy\":\"" << impl->config.defaultPolicy << "\",\"tcpPublicPorts\":\""
+                << portListText(impl->config.tcpPublicPorts) << "\",\"tcpPrivatePorts\":\"" << portListText(impl->config.tcpPrivatePorts)
+                << "\"}" << std::endl;
+      if (const auto ports = impl->destinations.otherNodePorts(); !ports.empty())
+        std::cout << "[egress] {\"serverId\":\"" << jsonEscape(impl->serverId) << "\",\"event\":\"warning\",\"ports\":\"" << ports
+                  << "\",\"warning\":\"the nodes listen on ports other than 8930 and 8934: list every address of every node in "
+                     "egress.clusterAddresses, since a node knows only its own addresses and the advertised ones of the others\"}" << std::endl;
+      if (!impl->config.tcpPublicPorts.empty() && !impl->destinations.publicAddressConfigured())
+        std::cout << "[egress] {\"serverId\":\"" << jsonEscape(impl->serverId) << "\",\"event\":\"warning\",\"warning\":\"egress."
+                     "tcpPublicPorts opens ports, and egress.clusterAddresses holds no public address: a node cannot see its own "
+                     "public address behind a NAT, so these ports are open to tenants there too until it is listed\"}" << std::endl;
     }
     co_await impl->timer.afterDelay(CLUSTER_REFRESH_MS * kj::MILLISECONDS);
   }
@@ -742,9 +838,7 @@ uint64_t EgressService::egressBytes(const std::string& tenant) const {
 }
 
 void EgressService::check(const EgressConfig& config) {
-  for (const auto& text : config.clusterAddresses) {
-    KJ_REQUIRE(parseClusterEntry(text).valid(), "invalid egress.clusterAddresses entry (HOST[:PORT], ADDRESS or CIDR)", text.c_str());
-  }
+  for (const auto& text : config.clusterAddresses) requireClusterEntry(text);
 }
 
 }  // namespace coworkerd

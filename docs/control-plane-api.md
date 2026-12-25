@@ -123,7 +123,9 @@ Tenant credentials cannot create tenants or patch these fields.
 `--outbound-entrypoint NAME` and `--outbound-params-file FILE` (a JSON object file). Supply the Worker
 again when replacing parameters. `cowctl tenant update --outbound-worker X` without
 `--outbound-params-file` clears the stored parameters. Use `--no-outbound` to clear the attachment. `--private-network` and
-`--no-private-network` set or clear the grant. `cowctl tenant get T --json` shows the response allowed
+`--no-private-network` set or clear the grant. Clearing it refuses new calls within seconds, but what is already running
+[keeps the grant for `fetch()`](guide/outbound-tcp.md#take-the-grant-back) until the nodes are restarted.
+`cowctl tenant get T --json` shows the response allowed
 by its credential. Store credentials used by the policy in that Worker's secret bindings.
 
 ### Deployment confirmation in 0.7
@@ -326,7 +328,7 @@ Activating the original version again can change which version serves traffic.
 - **Delete a version.** Only an inactive version can be removed. The write removes the version entry from the tenant manifest. The 0.7 sweep reports unreferenced content and leaves it in storage. The response sets `objects.deletedObjects` to zero and both `objects.keptObjects` and `objects.deferredObjects` to `null`.
 - **Remove a Worker** (`DELETE .../workers/{w}`). Removing an active Worker clears its active pointer and routes. Its versions and secrets stay. An empty entry has no active version, stored version, secret or namespace entry. Deleting it succeeds and releases the name and its quota slot. Any other Worker without an active version returns `404`.
   The control plane refuses removal while another active Worker binds the target, even if that Worker is invalid. An inactive reference alone does not block removal. The tenant's outbound setting is separate.
-- **Delete a tenant (0.7).** Deletion starts purging data immediately. The tenant stops serving, its namespaces and credentials are removed and the permanent deletion mark prevents reuse of the id. Retry an interrupted deletion to finish it. Worker names can be reused after deletion within a live tenant. Class and database names become available after namespace deletion completes, with fresh namespace ids.
+- **Delete a tenant (0.7).** Deletion starts purging data immediately. The tenant stops serving new requests (what is already running [can go on calling out](guide/outbound-tcp.md#take-the-grant-back)), its namespaces and credentials are removed and the permanent deletion mark prevents reuse of the id. Retry an interrupted deletion to finish it. Worker names can be reused after deletion within a live tenant. Class and database names become available after namespace deletion completes, with fresh namespace ids.
 - **Retention** is the platform's: there is no automatic cleanup of old versions.
 
 ### 6.1. Upload archive
