@@ -58,6 +58,8 @@ function workerResponses() {
   const [, defaultStatus] = evidence(node, /InvocationRejection refusal\(std::string code, std::string reason, uint status = (\d{3})/);
   const generic = [
     section(node, 'class ServerCore final', node.includes('std::optional<std::string> confirmPreparation') ? 'std::optional<std::string> confirmPreparation' : 'std::optional<std::string> confirmCapacityRejection'),
+    // The same producers whose bodies stand after the class: admission, and execution up to the capacity rejection.
+    section(node, 'ServerCore::catalogClass(', 'ServerCore::confirmCapacityRejection('),
     section(node, 'class PeerForwarder final', 'class PeerBootstrap final'),
     section(node, 'class PeerBootstrap final', 'class PeerRpcService final'),
     section(node, 'class GatewayService final', '\n};'),

@@ -7,6 +7,7 @@
 #include "serving/shared-types.h"
 #include "serving/websocket-registry.h"
 #include "serving/server-core.h"
+#include "serving/server-core-admission.h"
 
 #include "catalog/gateway-ingress.h"
 #include "data/active-root.h"

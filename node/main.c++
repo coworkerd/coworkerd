@@ -152,6 +152,7 @@ std::function<void(bool)> deferPreparedCpuUsage(const std::shared_ptr<ProcessCal
 #include "serving/shared-types.h"
 #include "serving/websocket-registry.h"
 #include "serving/server-core.h"
+#include "serving/server-core-admission.h"
 #include "serving/server-core-execution.h"
 #include "serving/server-core-reports.h"
 #include "serving/rejection.h"
