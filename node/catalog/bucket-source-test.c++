@@ -966,7 +966,6 @@ void routineRecheck(kj::WaitScope& wait) {
   for (bool lost: {false, true}) {
     Node n(wait, {4, 8, 1000, 100, 2500, 10});
     const std::string space(64, 'c');
-    // The check of a tenant reads the registrations of its namespaces, but never their marks.
     const auto registration = key(NamespaceKey{space, false}), mark = key(NamespaceKey{space, true});
     const auto nobody = key(HostnameKey{"nobody.test", {}});
     n.tenant.databases["db"] = {{space, 1, "active", 1024}, {}};
@@ -1000,6 +999,7 @@ void routineRecheck(kj::WaitScope& wait) {
     } else {
       paused.fulfiller->fulfill();
       wait.poll();
+      reads = n.store.reads;
       answered("nothing after a lost notice");
       check(n.store.reads[mark] > reads[mark] && n.store.reads[nobody] > reads[nobody],
           "a lost notice left something in memory");
