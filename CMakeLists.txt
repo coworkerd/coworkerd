@@ -161,6 +161,11 @@ add_library(coworkerd-node OBJECT
   node/storage-probe.c++
   node/storage-format-probe.c++
   node/egress.c++
+  node/egress-destination.c++
+  node/egress-records.c++
+  node/egress-tunnel.c++
+  node/egress-tcp.c++
+  node/egress-roots.c++
   node/peer-auth.c++
   node/blob-store.c++
   node/v8-sandbox.c++
@@ -437,13 +442,60 @@ foreach(case order turns closed signal value question question-closed second-ask
   set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
 endforeach()
 add_executable(coworkerd-egress-outbound-test EXCLUDE_FROM_ALL
-  node/egress-outbound-test.c++ node/egress.c++)
+  node/egress-outbound-test.c++ node/egress.c++ node/egress-destination.c++
+  node/egress-records.c++ node/egress-tunnel.c++ node/egress-tcp.c++)
 target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local)
 foreach(case response unavailable thrown off stalled reservation background-reservation private-grant without-private-grant
     timeout untagged-timeout tagged-overloaded depth head no-content not-modified
-    head-wire no-content-wire not-modified-wire source-ownership expired-event actor-budget held-socket deadlines)
+    head-wire no-content-wire not-modified-wire source-ownership expired-event actor-budget held-socket deadlines
+    addresses addresses-without-grant node-ports cluster-entries unresolved-name one-refresh local-nat64 lookup-places changed-name short-forms)
   add_test(NAME node-outbound-egress-${case} COMMAND coworkerd-egress-outbound-test ${case})
   set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
+endforeach()
+# The bodies fetch() carries: the target's answer, the script's upload and an outbound Worker's answer.
+set(relayed_body_cases whole whole-length empty empty-length pause pause-length)
+foreach(path response response-tls refused-upgrade upload upload-tls outbound outbound-rpc)
+  set(cases ${relayed_body_cases})
+  if(path MATCHES "^outbound")
+    list(APPEND cases call-fails call-fails-after-stream call-fails-length call-ends-after-stream)
+  else()
+    list(APPEND cases cut-inside-chunk cut-between-chunks cut-length)
+  endif()
+  if(NOT path MATCHES "upgrade|rpc|tls")
+    list(APPEND cases cancelled)
+  endif()
+  if(path STREQUAL "upload")
+    list(APPEND cases cut-connection)
+  elseif(path STREQUAL "response-tls")
+    list(APPEND cases cut-without-notice)
+  elseif(path STREQUAL "outbound")
+    list(APPEND cases call-never-ends)
+  endif()
+  foreach(case ${cases})
+    add_test(NAME node-relayed-body-${path}-${case} COMMAND coworkerd-egress-outbound-test ${path}:${case})
+    set_tests_properties(node-relayed-body-${path}-${case} PROPERTIES TIMEOUT 10)
+  endforeach()
+endforeach()
+add_executable(coworkerd-egress-tcp-test EXCLUDE_FROM_ALL
+  node/egress-tcp-test.c++ node/egress.c++ node/egress-destination.c++
+  node/egress-records.c++ node/egress-tunnel.c++ node/egress-tcp.c++)
+target_link_libraries(coworkerd-egress-tcp-test PRIVATE common kj-tls-local)
+foreach(case addresses addresses-without-grant authorities ports node-ports refusals bytes ends target-sees answers reset-pause limits withdrawn leaving killed failures tenants members
+    joined-while-dialling unresolved-name lookup-places)
+  add_test(NAME node-egress-tcp-${case} COMMAND coworkerd-egress-tcp-test ${case})
+  set_tests_properties(node-egress-tcp-${case} PROPERTIES TIMEOUT 60)
+endforeach()
+add_executable(coworkerd-egress-roots-test EXCLUDE_FROM_ALL node/egress-roots-test.c++ node/egress-roots.c++)
+target_link_libraries(coworkerd-egress-roots-test PRIVATE common)
+foreach(case set sealed)
+  add_test(NAME node-egress-roots-${case} COMMAND coworkerd-egress-roots-test ${case})
+  set_tests_properties(node-egress-roots-${case} PROPERTIES TIMEOUT 10)
+endforeach()
+add_executable(coworkerd-egress-records-test EXCLUDE_FROM_ALL node/egress-records-test.c++ node/egress-records.c++)
+target_link_libraries(coworkerd-egress-records-test PRIVATE common)
+foreach(case written torn end-waits read)
+  add_test(NAME node-egress-records-${case} COMMAND coworkerd-egress-records-test ${case})
+  set_tests_properties(node-egress-records-${case} PROPERTIES TIMEOUT 10)
 endforeach()
 add_test(NAME node-outbound-attachment-lifetime COMMAND coworkerd-node-contract-test outbound-attachment-lifetime)
 add_test(NAME node-published-catalog COMMAND coworkerd-node-contract-test published-catalog)
@@ -505,7 +557,7 @@ if(COWORKERD_TEST_JUNIT)
 endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
-  DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-worker-history-test coworkerd-config-test
+  DEPENDS coworkerd-egress-outbound-test coworkerd-egress-records-test coworkerd-egress-tcp-test coworkerd-egress-roots-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-worker-history-test coworkerd-config-test
     coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test coworkerd-durable-parent-control-test
   USES_TERMINAL)
@@ -519,6 +571,10 @@ endif()
 add_test(NAME example-outbound-allowlist COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/examples/outbound-allowlist/policy.test.mjs")
 set_tests_properties(example-outbound-allowlist PROPERTIES TIMEOUT 10)
+
+add_test(NAME docker-healthcheck COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/docker/healthcheck.test.mjs")
+set_tests_properties(docker-healthcheck PROPERTIES TIMEOUT 20)
 
 foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
     committed-503 committed-503-read-back 503-read-back init init-retried literal-cleanup bucket)

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { eventually } from '../cluster.mjs';
 import { firstSmokeOptions } from './first-smoke.mjs';
 import { oxKeys } from './ox.mjs';
+import { checkCold } from './restart-evidence.mjs';
 
 export function root(namespaceId) {
   return createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('namedatabase').digest('hex');
@@ -118,6 +119,14 @@ async function run(cluster, barriers) {
   const files = sources.map(({ id }) => publication(records, id, node, before.membership.epoch));
   const results = [];
   for (const [i, { name, id, query, api }] of sources.entries()) {
+    const prefix = 'do/' + id + '/objects/' + root(id) + '/';
+    const { events } = await trace();
+    for (const event of events) {
+      if (event.client !== 'node' || event.start <= stopped || !event.key.startsWith(prefix)) continue;
+      const step = barriers.step(node, 'bucket-' + event.method, prefix, 1);
+      barriers.observe(step, { key: event.key, status: event.status, start: event.start, end: event.end });
+    }
+    checkCold(barriers.events, prefix);
     const { point, ...evidence } = files[i];
     console.log('Source publication', { name, ...evidence, revision: point.revision });
     barriers.observe(barriers.step(node, 'source-file', id, 1), evidence);

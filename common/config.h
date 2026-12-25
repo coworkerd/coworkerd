@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -172,6 +173,11 @@ struct DesiredStateConfig {
 
 // Node defaults for tenant Workers' outbound requests. Tenant attachments and
 // private-network grants are administrator-controlled tenant records.
+// Ports of egress.tcpPublicPorts and egress.tcpPrivatePorts: "5432" or "9000-9100".
+struct PortRange {
+  uint16_t first = 0, last = 0;
+  bool operator==(const PortRange&) const = default;
+};
 struct EgressConfig {
   std::string mode = "on";
   std::string defaultPolicy = "public";
@@ -183,8 +189,21 @@ struct EgressConfig {
   std::string caFile;
   bool systemTrustStore = true;
   std::vector<std::string> clusterAddresses;
+  // Raw connections (connect() of tenant code). No port is open unless a list names it.
+  std::vector<PortRange> tcpPublicPorts, tcpPrivatePorts;
+  uint32_t tcpIdleMs = 900000;
+  uint32_t tcpConcurrency = 256;
+  uint32_t tcpConnectsPerSecond = 100;
   bool on() const { return mode == "on"; }
 };
+// Throws, naming the setting, for anything but a port or a range of ports from 1 to 65535.
+PortRange parsePortRange(const std::string& text, const char* setting);
+std::string portListText(const std::vector<PortRange>& ports);  // "5432,9000-9100"
+// What the node's environment says over its configuration file (`get` as std::getenv): the two port lists of
+// COWORKERD_EGRESS_TCP_PUBLIC_PORTS and COWORKERD_EGRESS_TCP_PRIVATE_PORTS replace the file's, and
+// COWORKERD_EGRESS_CLUSTER_ADDRESSES adds to egress.clusterAddresses. Items are separated by commas. An unset or empty
+// variable changes nothing. One that cannot be read throws: it never counts as an empty list.
+void applyEgressEnvironment(EgressConfig& config, const std::function<const char*(const char*)>& get);
 
 // The peer listener's authentication (ServerConfig.peerAuth).
 struct PeerAuthConfig {

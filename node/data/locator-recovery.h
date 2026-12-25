@@ -69,9 +69,15 @@ public:
     std::function<kj::Promise<void>(TermRecord)> consider;
     // Read-only proof of this exact name through the alarm module.
     std::function<kj::Promise<bool>(AlarmLocator)> present;
+
+    void requireComplete() const {
+      KJ_REQUIRE(bool(lost) && consider && present, "incomplete locator recovery");
+    }
   };
 
-  LocatorRecovery(Store& terms, Hooks hooks): terms(terms), hooks(std::move(hooks)) {}
+  LocatorRecovery(Store& terms, Hooks hooks): terms(terms), hooks(std::move(hooks)) {
+    this->hooks.requireComplete();
+  }
 
   // Process this clue as it arrives. Neither an empty hint directory
   // nor a pending start says whether a partner holds the first alarm.

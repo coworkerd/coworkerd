@@ -116,6 +116,11 @@ public:
   uint64_t heldShardEpoch(const std::string& ns, uint32_t shard) const {
     return routes ? routes->current({ns, shard}) : 0;
   }
+  // Whether an object of the shard may go on here, from what this node knows without asking the store. A change of
+  // partner under the same owner is no loss.
+  bool stillHolds(const std::string& ns, uint32_t shard) const {
+    return !routes || routes->current({ns, shard}) != 0 || routes->switching({ns, shard});
+  }
   // A kernel home can outlive a partner change. Resolve its physical
   // epochs to the current local term before checking the exact WAL open.
   uint64_t heldHomeTerm(const std::string& ns, uint32_t shard, uint64_t dataEpoch, uint64_t homeEpoch) const;

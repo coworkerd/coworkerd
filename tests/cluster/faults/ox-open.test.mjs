@@ -33,7 +33,7 @@ if (mode === 'unanswered') ops.splice(3, 1);
 if (mode === 'paired') assert.equal(input[10], 'paired');
 if (['guarded', 'paired', 'orphan'].includes(input[10])) ops.push('admission-before', 'admission-granted', 'admission-live', 'local-commit');
 if (input[10] !== 'open') ops.push('commit', 'confirmed', 'small-log-before', 'small-log-after');
-if (input[10] === 'orphan') ops.splice(-2);
+if (input[10] === 'orphan') ops.splice(-3, 3, 'flush', 'partner-send', 'partner-flush', 'partner-ack', 'confirmed');
 if (input[10] === 'partner-drain') {
   ops.splice(0, ops.length, 'partner-recovered', 'partner-hint-before', 'partner-hint-after',
     'partner-log-before', 'partner-log-after', 'partner-settled');
@@ -62,7 +62,10 @@ for (const operation of ops) {
   if (index === 3 && mode === 'late') detail.instance = 'old';
   if (index === 3 && mode === 'term') detail.term = '1';
   if (index === 3 && mode === 'other') detail.key = 'other';
-  if (operation === 'commit') Object.assign(detail, {preChecksum:'1', postChecksum:'2', pageSize:4096});
+  if (operation === 'commit' || (input[10] === 'orphan' &&
+      ['flush', 'partner-send', 'partner-flush', 'partner-ack', 'confirmed'].includes(operation))) {
+    Object.assign(detail, {preChecksum:'1', postChecksum:'2', pageSize:4096});
+  }
   console.log(JSON.stringify({operation,receiptId:mode === 'repeat' && index === 3 ? '2':receiptId,detail}));
   const reply = await lines.next();
   if (reply.done) process.exit(1);
@@ -268,7 +271,8 @@ test('a confirmed orphan ends without an owner upload', async t => {
   await withBarriers('orphan', async b => {
     await oxOpen(worker, b, { ...options, write: 'orphan' });
     const steps = b.events.filter(e => e.action === 'reach').map(e => e.step.operation);
-    assert.deepEqual(steps.slice(-3), ['local-commit', 'commit', 'confirmed']);
+    assert.deepEqual(steps.slice(-7), ['local-commit', 'commit', 'flush', 'partner-send',
+      'partner-flush', 'partner-ack', 'confirmed']);
   });
 });
 

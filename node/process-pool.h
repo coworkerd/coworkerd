@@ -294,7 +294,9 @@ public:
   // Tenant Workers' outbound requests (egress.h): before run(), the node's egress service at `address`
   // (unix:<stack>/run/egress.sock). Every workerd process then gets the external service "egress" (the proxy form)
   // and its own egress token (EGRESS_TOKEN), which the runtime sends with each request and only the runtime holds.
-  void enableEgress(std::string address);
+  // `roots`: the certificates each process gets as descriptor 12 (egress-roots.h). Without them TLS over raw connections
+  // fails there.
+  void enableEgress(std::string address, kj::Maybe<kj::OwnFd> roots);
   // The live generation (slot id, generation) a token belongs to, if any.
   std::optional<EgressSource> egressSource(const std::string& token) const;
 

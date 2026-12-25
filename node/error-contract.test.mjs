@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-const node = read('./main.c++');
+// main.c++ is one text in several files: each of its parts (serving/*.h) stands at the place of its first include.
+const parts = new Set();
+const join = (path) => read(path).replace(/^#include "(serving\/[^"]+)"$/gm,
+  (_, part) => parts.has(part) ? '' : (parts.add(part), join(`./${part}`)));
+const node = join('./main.c++');
+assert.deepEqual([...parts].sort(), readdirSync(new URL('./serving/', import.meta.url))
+  .filter((file) => file.endsWith('.h')).map((file) => `serving/${file}`).sort(), 'main.c++ does not include all its parts');
+assert.ok(parts.size > 0, 'main.c++ includes none of its parts');
 const assets = read('./asset-layer.h');
 const placement = read('./placement-contract.h');
 const guide = read('../docs/guide/errors.md');
@@ -51,6 +58,8 @@ function workerResponses() {
   const [, defaultStatus] = evidence(node, /InvocationRejection refusal\(std::string code, std::string reason, uint status = (\d{3})/);
   const generic = [
     section(node, 'class ServerCore final', node.includes('std::optional<std::string> confirmPreparation') ? 'std::optional<std::string> confirmPreparation' : 'std::optional<std::string> confirmCapacityRejection'),
+    // The same producers whose bodies stand after the class: admission, and execution up to the capacity rejection.
+    section(node, 'ServerCore::catalogClass(', 'ServerCore::confirmCapacityRejection('),
     section(node, 'class PeerForwarder final', 'class PeerBootstrap final'),
     section(node, 'class PeerBootstrap final', 'class PeerRpcService final'),
     section(node, 'class GatewayService final', '\n};'),
@@ -117,7 +126,7 @@ function workerResponses() {
   // The ordering refusal is only reachable in the intentionally incorrect
   // lease counterexample. Check that guard before excluding it from the table.
   assert.equal(outOfOrder, 'BINDING_ARRIVAL_OUT_OF_ORDER');
-  const orderCheck = section(node, '    if (leaseConfig.naive()) {\n      auto orderKey', '    debitBinding(budget');
+  const orderCheck = section(node, '  if (leaseConfig.naive()) {\n    auto orderKey', '  debitBinding(budget');
   evidence(orderCheck, /if \(orderSequence != expected\)[\s\S]*lastRejection = "Binding arrival out of order:/);
   for (const [, status, code] of node.matchAll(/sendText\(response, (\d{3}), "[^"]+",\s*rejectionJson\("([A-Z_]+)"/g)) {
     add(status, code, code === uncertain ? 'Result uncertain' : 'Not executed');

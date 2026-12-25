@@ -1,6 +1,6 @@
 # Coworkerd compatibility scope: which features of a wrangler project work
 
-> For release 0.7.3. See the release notes for changes from 0.7.2. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
+> For release 0.7.4. See the release notes for changes from 0.7.3. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
 > `cowctl deploy` uses wrangler to read the configuration and build the project, then converts it into a Coworkerd code bundle; unsupported configuration keys are listed together at conversion and refused -- rule files in the asset directory after the build, compatibility dates and flags at upload --, never silently ignored.
 
 ## 1. What works
@@ -70,7 +70,7 @@ These references do not establish what a Cloudflare rollback does to the CPU set
 | `ctx.props` | The platform uses it to pass Bindings; tenants cannot pass their own props through a Binding | Available |
 | Static assets | Where `html_handling` would redirect, the content is returned directly (no 307/308); no compression; no Range; the route prefix is not removed from asset paths | Redirects, compression, Range |
 | Bundle size | Code modules at most 10 MiB in total (**uncompressed**); assets at most 20,000 files, 25 MiB each, 100 MiB in total; the tenant's quotas (`packageBytes`, `assetFiles`, `assetBytes`) can be smaller | Counted compressed |
-| Subrequests per invocation | 10,000 by default. Set Wrangler `limits.subrequests` from 1 to 10,000,000. A tenant can have a smaller default. Service Bindings, Durable Object calls, D1 binding requests and outgoing fetch hops count. Each callee starts with its own allowance. Coworkerd bounds the depth at eight nested Worker calls. The number of invocations in the tree has no separate ceiling | Cloudflare counts Binding requests and limits a request to 32 Worker invocations |
+| Subrequests per invocation | 10,000 by default. Set Wrangler `limits.subrequests` from 1 to 10,000,000. A tenant can have a smaller default. Service Bindings, Durable Object calls, D1 binding requests, outgoing fetch hops and `connect()` calls count. Each callee starts with its own allowance. Coworkerd bounds the depth at eight nested Worker calls. The number of invocations in the tree has no separate ceiling | Cloudflare counts Binding requests and limits a request to 32 Worker invocations |
 | D1 requests per invocation | 1,000 across all D1 bindings by default. A tenant can have a smaller default. A batch counts once. | 1,000 paid, 50 free |
 | CPU per request | 30,000 ms for stateless requests, configurable per Worker up to 300,000 ms; 200 ms for durable events (the node's configuration; beyond it: 503 `CPU_LIMIT_EXCEEDED`). Worker-level limits are set through `/v1` and applied by the nodes per Worker, within the tenant's quota ([installing and running](install.md), end of section 5); Wrangler `limits.cpu_ms` sets this Worker property on an activating deploy | Set per Worker in the wrangler configuration (`limits.cpu_ms`) |
 | Memory per isolate | 128 MiB (the node's configuration; beyond it: 503 `MEMORY_LIMIT_EXCEEDED`); Worker-level limits as above, also set by `cowctl deploy --memory-mib N` | 128 MB |
@@ -104,11 +104,12 @@ with code `ERR_METHOD_NOT_IMPLEMENTED` and message `The child_process.spawn meth
 The runtime's
 `module.builtinModules` inventory alone does not establish that each entry imports.
 
-**Outbound TCP is refused.** `node:net`, `node:tls` and `cloudflare:sockets` load, but every outgoing
-connection fails: `net.connect()`, `tls.connect()` and `connect()` from `cloudflare:sockets`, to any address
-and with any egress setting. Database, cache and SSH clients that open their own TCP connection do not work.
-A Worker reaches the network through `fetch()` and WebSocket clients
-([#950](https://github.com/coworkerd/coworkerd/issues/950)).
+**Outbound TCP is closed until the operator opens a port.** `connect()` from `cloudflare:sockets`,
+`net.connect()` and `tls.connect()` open connections from Workers and Durable Objects, plain or with TLS.
+Without an open port every connection fails with `EGRESS_DENIED: port`. A private address also needs the
+tenant's private network grant. Port 25 is always refused, and so is every connection of a tenant with an
+outbound Worker attached. One `connect()` counts as one subrequest. See [outbound TCP](outbound-tcp.md) for
+an example, and the [0.7.4 release notes](../releases/0.7.4.md) for the clients that were tried.
 
 On the legacy registry, `import.meta.url` is absent. On the new registry it is `file:///bundle/`
 followed by the module's name. `createRequire()` returns a builtin's CommonJS default export,

@@ -76,6 +76,9 @@ kernel for these roles. Durable children retain protocol 3.
   read-only before the launcher changes its mount namespace. The ordinary sampler reads its resident pages
   through that descriptor. The launched child needs no procfs mount. Spawn sources and the pinned
   launcher executable are held above these descriptor targets while spawn actions run.
+- **12 carries the certificates for TLS over raw connections** (`COWORKERD_THREADED_EGRESS_ROOTS_FD`): PEM, in a memory
+  file sealed against writing. Every process gets the same open file, so a process reads it with `pread` from offset 0
+  at its start and closes it. The launcher leaves it alone, like 9, 10 and 11.
 
 ## Status records and failures
 

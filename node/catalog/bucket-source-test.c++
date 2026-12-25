@@ -1211,10 +1211,12 @@ void contraryEvidence(kj::WaitScope& wait) {
         "retained a disproved owner or altered the admitted request");
     if (cause == 2) {
       check(!live.consumers().current("a") && !live.deployment().current("a"), "withdrew only one serving index");
+      check(!live.consumers().standing("a"), "a tenant whose content cannot be read looks deleted");
       n.expectStatus({"default"}, {"a"});
     }
     if (cause == 3) {
       check(!live.deployment().resident("a") && live.health().failedRefreshes().empty(), "deletion kept stale failure");
+      check(live.consumers().standing("a")->deleted, "a deletion is not known");
       n.expectStatus({"default"});
     }
   }
@@ -1259,6 +1261,7 @@ void deletingTenant(kj::WaitScope& wait) {
   n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"b", 2}};
   live.poll(8, false, false).wait(wait);
   live.drain().wait(wait);
+  check(live.consumers().standing("b")->deleted, "a tenant that is being deleted is not known as such");
   check(!live.tenants().isCurrent(owner.tenant) && !live.consumers().current("b") &&
       n.report().through.at(n.feed.a) == 2, "tenant mark did not retire the installed view");
   n.expectStatus({"default"});

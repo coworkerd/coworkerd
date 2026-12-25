@@ -143,9 +143,11 @@ constexpr int DURABLE_LOG_FD = 9;
 // The node alone holds the write end; EOF on this read end ends workerd after node death.
 constexpr int PARENT_FD = 10;
 constexpr int ORDINARY_RSS_FD = 11;
+// The certificates for TLS over raw connections (egress-roots.h).
+constexpr int EGRESS_ROOTS_FD = 12;
 constexpr int LAST_WORKERD_SPAWN_TARGET = std::max({STDOUT_FILENO, STDERR_FILENO, EVENT_FD,
     LISTEN_FD, LIFECYCLE_FD, LAUNCHER_STATUS_FD, LAUNCHER_PROGRAM_FD,
-    DURABLE_LOG_FD, PARENT_FD, ORDINARY_RSS_FD});
+    DURABLE_LOG_FD, PARENT_FD, ORDINARY_RSS_FD, EGRESS_ROOTS_FD});
 template <int target>
 constexpr int spawnTarget() {
   static_assert(target >= 0 && target <= LAST_WORKERD_SPAWN_TARGET,
@@ -1478,6 +1480,7 @@ public:
   std::shared_ptr<ControlNativeStarts> nativeStarts;
   std::string directory, runDirectory, bindingAddress, sourceAddress, bindingAddressesJson;
   std::string egressAddress;  // empty while tenant Workers have no network
+  kj::Maybe<kj::OwnFd> egressRoots;  // above every target of a spawn
   kj::AsyncIoProvider& provider;
   kj::UnixEventPort& eventPort;
   const kj::HttpHeaderTable& headers;
@@ -2362,6 +2365,7 @@ public:
     inherit<LISTEN_FD>(actions, listener);
     inherit<LIFECYCLE_FD>(actions, lifecycle);
     inherit<PARENT_FD>(actions, parentRead);
+    KJ_IF_SOME(roots, egressRoots) inherit<EGRESS_ROOTS_FD>(actions, roots.get());
     // The Durable Object log channel: the node keeps its own end and reads the frames the process ships.
     int durableLogFd = -1;
     auto closeDurableLog = kj::defer([&durableLogFd] { if (durableLogFd >= 0) ::close(durableLogFd); });
@@ -2498,6 +2502,8 @@ public:
       childEnvironment.push_back("COWORKERD_THREADED_BINDING_ADDRESSES=" + bindingAddressesJson);
     childEnvironment.push_back("COWORKERD_THREADED_EGRESS_ADDRESS=" + egressAddress);
     childEnvironment.push_back("COWORKERD_THREADED_EGRESS_TOKEN=" + p->egressToken);
+    if (egressRoots != kj::none)
+      childEnvironment.push_back("COWORKERD_THREADED_EGRESS_ROOTS_FD=" + std::to_string(EGRESS_ROOTS_FD));
     std::vector<char*> childEnv;
     for (auto& entry: childEnvironment) childEnv.push_back(entry.data());
     childEnv.push_back(nullptr);
@@ -3963,8 +3969,9 @@ void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const Dur
 void ProcessPool::setRetiring(std::function<uint32_t(const std::string&, uint64_t)> callback) {
   impl->retiring = std::move(callback);
 }
-void ProcessPool::enableEgress(std::string address) {
+void ProcessPool::enableEgress(std::string address, kj::Maybe<kj::OwnFd> roots) {
   impl->egressAddress = std::move(address);
+  KJ_IF_SOME(file, roots) impl->egressRoots = kj::OwnFd(raised(file.release()));
 }
 
 std::optional<EgressSource> ProcessPool::egressSource(const std::string& token) const {

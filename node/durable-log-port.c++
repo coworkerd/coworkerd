@@ -131,13 +131,11 @@ kj::Promise<void> LogSide::countTurns() {
 DurableLog::Hooks LogSide::asking() {
   DurableLog::Hooks hooks;
   hooks.idleImages = [this] { return writers ? writers->idleImages() : data::CacheInventory{}; };
-  hooks.cutWriterForTest = [this](const std::string& channel) {
-    return writers ? writers->cutForTest(channel) : std::nullopt;
-  };
   hooks.line = [&shared = shared](std::string line) {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();
   };
+  hooks.requireComplete();
   return hooks;
 }
 
@@ -205,12 +203,23 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   dataBound = data.has_value();
   requestedEpoch = nodeEpoch;
   KJ_REQUIRE(!data || data->current(), "registration changed before log startup");
+  if (data) {
+    // Check the real assembly before recovery, then leave the host lazy.
+    // The state endpoint reports no pending sample until its first use.
+    KJ_REQUIRE(!writers, "writer host used before log startup");
+    writerHost().requireComplete();
+    writers.reset();
+  }
   co_await log.setNodeEpoch(nodeEpoch);
   co_await log.start();
   if (data) {
     KJ_REQUIRE(co_await restoreOwners(*data, false), "expired startup inventory");
     bindSessions(std::move(*data));
-    if (log.enabled()) commands.add(partnerClock());
+    if (log.enabled()) {
+      commands.add(partnerClock());
+      if (auto* path = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); path && *path)
+        commands.add(writerHost().watchWriterCutForTest(path));
+    }
   }
   started.fulfiller->fulfill();
   if (peers) peers->serve(*shared.peerInbox);

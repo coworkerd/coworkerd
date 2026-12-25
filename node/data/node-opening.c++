@@ -14,6 +14,9 @@
 #include "data-state.h"
 #include "departure-store.h"
 #include "shard-routes.h"
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+#include "test-node-port.h"
+#endif
 #include "../durable-log-port.h"
 #include "../alarm-schedule.h"
 
@@ -150,11 +153,12 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
       -> kj::Promise<PartnerPage> {
     KJ_REQUIRE(scope == shard && current(), "obsolete local finish");
     PartnerAuthority auth{{bucket, local, node->peers.ticket(local)}, record, registry};
+    const auto requested = transport.afterLocal ? cursor : std::string{};
     LocalFinish page{std::move(auth), proposal.instance, scope, from, to, std::move(cursor),
         transport.localPageSize, {}};
     auto reply = co_await node->port.finishLocal(std::move(page));
     KJ_REQUIRE(current(), "withdrawn takeover");
-    if (transport.afterLocal) co_await transport.afterLocal(reply);
+    if (transport.afterLocal) co_await transport.afterLocal(requested, reply);
     co_return reply;
   }, [this](std::shared_ptr<const FinishTransfer> request) {
     return node->port.finishPage(std::move(request));
@@ -289,7 +293,7 @@ struct OpenedShard {
     }
   }
 
-  kj::Promise<void> drainOwners(bool continuing = false, const RouteInputs* inputs = nullptr) {
+  kj::Promise<void> drainOwners(bool continuing = false) {
     KJ_REQUIRE(draining, "owner drain before fence");
     // No new owner or eviction can complete once the fence is set.
     // Keep each pin alive even if its installation is cancelled.
@@ -298,7 +302,9 @@ struct OpenedShard {
       auto key = it->first;
       auto pin = it->second;
       if (continuing) mayHavePreserved = true;
-      if (key.second && inputs && inputs->beforeFacetDrain) inputs->beforeFacetDrain(pin->opening->db());
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+      if (key.second && continuing && test::beforeFacetDrain) test::beforeFacetDrain(pin->opening->db());
+#endif
       co_await pin->finish(continuing);
       writers.erase(key);
     }
@@ -1014,7 +1020,7 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         // confirmations. Keep the lease and answered cuts for publication.
         held->stopOwners();
       }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); },
-          [this] { return held->drainOwners(true, grant->node->routes.get()); }),
+          [this] { return held->drainOwners(true); }),
       coverage(original.shard, grant->record.shards, original.owner,
           [this](const TermRecord& old) { return !active() || store().fenced(old); },
           [this](const TermRecord&) {
