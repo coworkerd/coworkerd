@@ -642,6 +642,9 @@ private:
 
   kj::Promise<void> deliver(state::Changes part) {
     KJ_REQUIRE(running(), "catalog stopped during poll");
+    // Everything below up to the first wait runs in this turn, before the
+    // node can report these changes as applied.
+    if (part.recheckLoaded) binding.dispatch.forgetKept();
     if (binding.dispatch.onTenantChange) {
       for (const auto& entry: part.entries) {
         for (const auto& [id, revision]: entry.revisions) binding.dispatch.onTenantChange(id);

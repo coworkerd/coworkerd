@@ -32,6 +32,8 @@ using Tenant = std::shared_ptr<const LoadedTenant>;
 enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
 using Lookup = std::variant<Tenant, LookupError>;
 struct CatalogLimits {
+  // The age from which the use of a miss has it looked up again, beside the
+  // request. Zero for this or the number of entries: no misses are kept.
   uint64_t maxTenants, maxNegativeEntries, negativeTtlMs;
   uint64_t missesPerWindow, windowMs, recheckMs;
 };

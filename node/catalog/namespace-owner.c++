@@ -234,7 +234,39 @@ void NamespaceDispatch::CheckedReader::withdraw(const std::string& id) {
     entry.terms.clear();
     dispatch.tenants.unpin(entry.registration.tenantId);
   }
-  if (!entry.pending) dispatch.entries.erase(it);
+  dispatch.forget(entry);
+  dispatch.settle(id, entry);
+}
+
+void NamespaceDispatch::keep(const std::string& id, Entry& entry) {
+  if (entry.kept) return kept.splice(kept.end(), kept, *entry.kept);
+  if (kept.size() >= MAX_KEPT) {
+    auto oldest = kept.front();
+    auto& other = entries.at(oldest);
+    forget(other);
+    settle(oldest, other);
+  }
+  entry.kept = kept.insert(kept.end(), id);
+}
+
+void NamespaceDispatch::forget(Entry& entry) {
+  if (!entry.kept) return;
+  kept.erase(*entry.kept);
+  entry.kept.reset();
+}
+
+void NamespaceDispatch::settle(const std::string& id, Entry& entry) {
+  // The name can be the key of the entry itself.
+  if (!entry.pending && entry.terms.empty() && !entry.kept) entries.erase(entries.find(id));
+}
+
+void NamespaceDispatch::forgetKept() {
+  for (auto it = entries.begin(); it != entries.end();) {
+    auto next = std::next(it);
+    forget(it->second);
+    settle(it->first, it->second);
+    it = next;
+  }
 }
 
 kj::Promise<OwnerLookup> NamespaceDispatch::resolve(std::string id) {
@@ -246,14 +278,14 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
   auto request = ++issued;
   auto& entry = entries[id];
   ++entry.pending;
-  KJ_DEFER(if (--entry.pending == 0 && entry.terms.empty()) entries.erase(id));
+  KJ_DEFER(--entry.pending; settle(id, entry));
   bool initialMiss = false;
   OwnerLookup result = NamespaceDeleted{};
   if (!revocations.isNamespaceDeleted(id)) {
-    if (verifyRegistration || entry.terms.empty()) {
+    if (verifyRegistration || (entry.terms.empty() && !entry.kept)) {
       result = co_await readOwner(reader, tenants, id, initialMiss);
     } else {
-      // §7.2: continue serving loaded, pinned tenants during an outage.
+      // §7.2: continue serving loaded tenants during an outage.
       // Copy the immutable registration, not a slot reference across I/O.
       auto record = entry.registration;
       try {
@@ -276,17 +308,21 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
   if (auto owner = std::get_if<NamespaceOwner>(&result)) {
     auto& m = owner->tenant->manifest;
     if ((entry.revision && entry.registration != owner->registration) || m.revision < entry.revision ||
-        (m.revision == entry.revision && m.computation != entry.computation))
+        (m.revision == entry.revision && m.computation != entry.computation)) {
+      forget(entry);  // the next lookup starts from the store
       co_return LookupError::STORAGE_UNAVAILABLE;
+    }
     entry.registration = owner->registration;
     entry.revision = m.revision;
     entry.computation = m.computation;
     entry.available = true;
+    keep(id, entry);
   } else if (std::get<LookupError>(result) == LookupError::NOT_FOUND) {
     // A deleting revision or confirmed miss has no owner to compare.
     // Inconclusive reads deny only the current request (§§5, 7.2).
     entry.invalidatedThrough = issued;
     entry.available = false;
+    forget(entry);
   }
   co_return result;
 }
@@ -315,7 +351,7 @@ kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string t
   // The post-create check may be the first reader to see retirement.
   auto& entry = entries[shard.namespaceId];
   ++entry.pending;
-  KJ_DEFER(if (--entry.pending == 0 && entry.terms.empty()) entries.erase(shard.namespaceId));
+  KJ_DEFER(--entry.pending; settle(shard.namespaceId, entry));
   auto result = co_await select(shard.namespaceId, true);
   auto owner = std::get_if<NamespaceOwner>(&result);
   if (!owner || !owner->owns(shard) || owner->registration.tenantId != tenantId) co_return false;
@@ -339,7 +375,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
   if (!proof) co_return LookupError::NOT_FOUND;
   auto& entry = entries[shard.namespaceId];
   ++entry.pending;
-  KJ_DEFER(if (--entry.pending == 0 && entry.terms.empty()) entries.erase(shard.namespaceId));
+  KJ_DEFER(--entry.pending; settle(shard.namespaceId, entry));
   auto result = co_await select(shard.namespaceId, true);
   auto owner = std::get_if<NamespaceOwner>(&result);
   if (!owner) co_return result;
@@ -397,7 +433,7 @@ void NamespaceDispatch::release(const data::Shard& shard, data::Term term) {
   slots.erase(slot);
   if (slots.empty()) {
     tenants.unpin(it->second.registration.tenantId);
-    if (!it->second.pending) entries.erase(it);
+    settle(it->first, it->second);
   }
 }
 
