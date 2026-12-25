@@ -2308,7 +2308,23 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(state.find("\"partnerGrants\":{\"enabled\":false}") != std::string::npos, state.c_str());
   }
 
-  // What ends a grant without ending the term. The next append asks the store and is confirmed all the same.
+  // Holds the answer to every listing of the terms, which a full verification needs, until the returned hold goes away.
+  static kj::Own<void> holdVerifications(FenceCluster& cluster, uint32_t& held) {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    auto open = kj::heap(gate.promise.fork());
+    cluster.server.store.late = [&held, open = open.get()](const std::string& prefix) -> std::optional<kj::Promise<void>> {
+      if (!prefix.ends_with("/terms/")) return std::nullopt;
+      ++held;
+      return open->addBranch();
+    };
+    return kj::heap(kj::defer([&store = cluster.server.store, done = kj::mv(gate.fulfiller)]() mutable {
+      store.late = {};
+      done->fulfill();
+    })).attach(kj::mv(open));
+  }
+
+  // What makes this node doubt a grant. The appends go on and are confirmed without a question to the store. One
+  // verification beside them settles it. A stopped catalog ends the grant.
   static void grantGuards(kj::AsyncIoContext& io, const std::filesystem::path& root) {
     auto& ws = io.waitScope;
     FenceCluster cluster(io, root);
@@ -2345,25 +2361,31 @@ struct DurableLogChannelTest {
       flag = before;
       hot(what);
     };
-    lasting("a node that drains used a grant", G::DRAINING, node.draining);
-    lasting("a stopped catalog left a grant", G::CATALOG_TOO_OLD, node.catalogRunning);
+    lasting("a stopped catalog left a grant", G::CATALOG_STOPPED, node.catalogRunning);
+    const auto doubted = [&](const char* what) {
+      uint32_t held = 0;
+      auto stalled = holdVerifications(cluster, held);
+      const auto before = cluster.grants();
+      for (int i = 0; i < 2; ++i) KJ_REQUIRE(owner.write(fill++).wait(ws) == data::Confirmation::CONFIRMED, what);
+      waitUntil(io, [&] { return held == 1; }, what);
+      auto& now = cluster.grants();
+      KJ_REQUIRE(now.hits == before.hits + 2 && now.verifications() == before.verifications(), "an append waited", what);
+      stalled = nullptr;
+      waitUntil(io, [&] { return now.renewals == before.renewals + 1; }, what);
+      KJ_REQUIRE(cluster.held() && now.renewalsFailed == before.renewalsFailed && !append(), what);
+    };
     node.editTenant();
-    KJ_REQUIRE(append() == G::TENANT_CHANGED, "a grant outlived the tenant's revision");
-    hot("after a new revision");
-    auto ended = cluster.grants().ended;
+    doubted("after a new revision of the tenant");
     node.noticeTenant();
-    KJ_REQUIRE(!cluster.held() && cluster.grants().ended == ended + 1 && append() == G::NO_GRANT,
-        "a grant outlived a change notice of its tenant");
-    hot("after a tenant's notice");
+    doubted("after a notice of the tenant");
     node.rounds->missedChange();
-    KJ_REQUIRE(append() == G::UNKNOWN_CHANGE && append() == G::UNKNOWN_CHANGE, "a grant outlived a lost notice");
+    doubted("after a lost notice");
     node.rounds->applied(node.rounds->begin(ControlRounds::CHANGES));
-    hot("after a complete poll");
     auto state = cluster.b.port->stateJson("null").wait(ws);
     KJ_REQUIRE(state.find("\"partnerGrants\":{\"enabled\":true,\"held\":1,") != std::string::npos &&
-        state.find("\"unknownChange\":2") != std::string::npos, state.c_str());
+        state.find("\"renewals\":3,\"renewalsFailed\":0,\"retirementTooOld\":0,") != std::string::npos, state.c_str());
 
-    // A tenant for which the node only keeps copies. Its reads must show one state of the tenant.
+    // A tenant for which the node only keeps copies. The first verification meets two states of it.
     node.unloadTenant();
     KJ_REQUIRE(!append(), "a grant needs a loaded tenant");
     cluster.b.port->dataControl->grants->endNode();
@@ -2372,9 +2394,9 @@ struct DurableLogChannelTest {
       if (prefix.ends_with("/terms/") && !std::exchange(edited, true)) node.editTenant();
       return std::nullopt;
     };
-    KJ_REQUIRE(append() == G::TENANT_CHANGED && edited && !cluster.held(), "a grant for two states of a tenant");
+    KJ_REQUIRE(append() == G::NO_GRANT && edited && cluster.held(), "no grant for two states of a tenant");
     store.late = {};
-    hot("for a tenant that is not loaded");
+    doubted("after two states of a tenant");
 
     // The owner's retirement, once this node has read it. The full verification refuses the append.
     const auto confirmed = owner.confirmed();
@@ -2384,21 +2406,6 @@ struct DurableLogChannelTest {
     auto pending = owner.write(fill++);
     KJ_REQUIRE(owner.answer(owner.answers.size() + 1).starts_with("error") && owner.confirmed() == confirmed &&
         !pending.poll(ws) && !cluster.held(), "an append of a retired owner was taken");
-  }
-
-  // Holds the answer to every listing of the terms, which a full verification needs, until the returned hold goes away.
-  static kj::Own<void> holdVerifications(FenceCluster& cluster, uint32_t& held) {
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    auto open = kj::heap(gate.promise.fork());
-    cluster.server.store.late = [&held, open = open.get()](const std::string& prefix) -> std::optional<kj::Promise<void>> {
-      if (!prefix.ends_with("/terms/")) return std::nullopt;
-      ++held;
-      return open->addBranch();
-    };
-    return kj::heap(kj::defer([&store = cluster.server.store, done = kj::mv(gate.fulfiller)]() mutable {
-      store.late = {};
-      done->fulfill();
-    })).attach(kj::mv(open));
   }
 
   // Both partners made their grants at the same write, for a tenant that neither has loaded. No write waits for the
@@ -2491,9 +2498,9 @@ struct DurableLogChannelTest {
     waitUntil(io, [&] { return cluster.b.port->fences.empty(); }, "the connection did not end");
     stalled = nullptr;
     waitUntil(io, [&] { return cluster.grants().renewals == 1; }, "the renewal did not end");
-    KJ_REQUIRE(!cluster.held() && cluster.grants().renewalsFailed == 1, "renewed for a connection that is gone");
+    KJ_REQUIRE(cluster.held() == 1 && cluster.grants().renewalsFailed == 1, "a lost connection ended the grant");
     KJ_REQUIRE(owner.write('3').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1 &&
-        cluster.grants().verifications() == 2, "no grant for the next connection");
+        cluster.grants().verifications() == 1, "a write on the next connection waited for the store");
   }
 
   // The checks that need no store come before the grant. The node knows that it is retired, or it has closed its

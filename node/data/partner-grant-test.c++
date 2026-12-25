@@ -28,19 +28,16 @@ struct Partner {
   const std::string object = "0000000000000003" + std::string(48, 'b');
   const Member owner{"owner", 3}, local{"peer", 5};
   std::shared_ptr<const Member> epoch = std::make_shared<const Member>(local);
-  std::shared_ptr<const uint8_t> socket = std::make_shared<const uint8_t>(1);
   double clock = 1000;
-  bool draining = false, running = true, admitted = true;
+  bool running = true, admitted = true;
   std::shared_ptr<R> rounds = std::make_shared<R>([this] { return clock; });
   std::shared_ptr<NamespaceRevocations> revoked = std::make_shared<NamespaceRevocations>();
   RetirementView retirements;
   Tenants tenants;
-  PeerRegistrations members;
-  PeerRegistrations::Pair pair;
   struct Failures final: kj::TaskSet::ErrorHandler {
     void taskFailed(kj::Exception&& error) override { KJ_FAIL_REQUIRE("a renewal threw", error); }
   } failures;
-  G grants{{revoked, rounds, retirements, tenants, [this] { return running; }, [this] { return draining; },
+  G grants{{revoked, rounds, retirements, tenants, [this] { return running; },
       [this](kj::Promise<void> task) { tasks.add(kj::mv(task)); }}};
   // What a verification finds.
   G::Proof proof{{shard.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1},
@@ -50,30 +47,17 @@ struct Partner {
   unsigned verified = 0;
   kj::TaskSet tasks{failures};
 
-  Partner() {
-    refresh();
-    pair = registered();
-  }
+  Partner() { refresh(); }
   void refresh() { for (auto kind: R::KINDS) rounds->applied(rounds->begin(kind)); }
-  PeerRegistrations::Pair registered() {
-    MemberTable table;
-    for (const auto& node: {owner, local}) {
-      coworkerd::Member row{};
-      row.id = node.nodeId;
-      row.address = "127.0.0.1:1";
-      row.epoch = std::to_string(node.nodeEpoch);
-      row.instance = "instance";
-      row.interNodeGeneration = 3;
-      table.members[row.id] = row;
-    }
-    members.update({});
-    members.update(table);
-    return members.pair(local.nodeId, owner.nodeId);
+  // This round by itself began more than 15 s ago, and so did the last verification.
+  void old(R::Kind kind) {
+    clock += 15001;
+    for (auto other: R::KINDS) if (other != kind) rounds->applied(rounds->begin(other));
   }
 
   G::Subject subject() const {
     return {{bucket, local, epoch}, {{owner.nodeId, bucket.clusterId, {}, state::MemberFeatures::NODE}, owner.nodeEpoch},
-        "instance", pair, socket, shard, 7};
+        "instance", shard, 7};
   }
   kj::Promise<state::NamespaceRegistration> append(G::Subject who, std::string id) {
     return grants.admit(std::move(who), std::move(id), [this] { return admitted; }, [this]() -> kj::Promise<G::Proof> {
@@ -107,50 +91,46 @@ struct Partner {
 struct Case {
   const char* name;
   std::function<void(Partner&)> happen;
-  G::Reason held;       // the reason of the append after it, where a grant was held
-  G::Reason underWay;   // and of the verification that it met
 };
 
-const Case CASES[] = {
-  {"drain", [](auto& p) { p.draining = true; }, G::DRAINING, G::DRAINING},
-  {"catalog stopped", [](auto& p) { p.running = false; }, G::CATALOG_TOO_OLD, G::CATALOG_TOO_OLD},
-  {"owner's retirement read", [](auto& p) { p.retirements.observe("owner", true); }, G::OWNER_RETIRED, G::OWNER_RETIRED},
-  {"change notice lost", [](auto& p) { p.rounds->missedChange(); }, G::UNKNOWN_CHANGE, G::UNKNOWN_CHANGE},
-  {"lost, then a complete poll", [](auto& p) { p.rounds->missedChange(); p.refresh(); },
-      G::UNKNOWN_CHANGE, G::UNKNOWN_CHANGE},
-  {"term revoked", [](auto& p) { p.revoked->revokeTerm(p.shard, 7); }, G::TERM_ENDED, G::TERM_ENDED},
-  {"namespace deleted", [](auto& p) { p.revoked->revokeNamespaceDeleted(p.shard.namespaceId); },
-      G::TERM_ENDED, G::TERM_ENDED},
-  {"finish", [](auto& p) { p.grants.endThrough(p.shard, 7); }, G::NO_GRANT, G::NO_GRANT},
-  {"finish of a later term", [](auto& p) { p.grants.endThrough(p.shard, 9); }, G::NO_GRANT, G::NO_GRANT},
-  {"another registration of this node", [](auto& p) { p.grants.endNode(); }, G::NO_GRANT, G::NO_GRANT},
-  {"notice of the tenant", [](auto& p) { p.grants.endTenant("blue"); }, G::NO_GRANT, G::TENANT_CHANGED},
-  {"notice of a tenant that is not loaded", [](auto& p) { p.tenants.loaded.reset(); p.grants.endTenant("blue"); },
-      G::NO_GRANT, G::TENANT_CHANGED},
-  {"new revision of the tenant", [](auto& p) { ++p.tenants.loaded->revision; }, G::TENANT_CHANGED, G::TENANT_CHANGED},
-  {"new computation of the tenant", [](auto& p) { p.tenants.loaded->computation = {2}; },
-      G::TENANT_CHANGED, G::TENANT_CHANGED},
-  {"tenant withdrawn", [](auto& p) { p.tenants.loaded = Tenants::Identity{}; }, G::TENANT_CHANGED, G::TENANT_CHANGED},
+// The term is over for this node, or it takes no append any more. Nothing goes
+// on after these.
+const Case OVER[] = {
+  {"catalog stopped", [](auto& p) { p.running = false; }},
+  {"owner's retirement read", [](auto& p) { p.retirements.observe("owner", true); }},
+  {"term revoked", [](auto& p) { p.revoked->revokeTerm(p.shard, 7); }},
+  {"namespace deleted", [](auto& p) { p.revoked->revokeNamespaceDeleted(p.shard.namespaceId); }},
+  {"finish", [](auto& p) { p.grants.endThrough(p.shard, 7); }},
+  {"finish of a later term", [](auto& p) { p.grants.endThrough(p.shard, 9); }},
+  {"another registration of this node", [](auto& p) { p.grants.endNode(); }},
 };
 
 void ends(kj::WaitScope& wait) {
-  for (const auto& test: CASES) {
+  for (const auto& test: OVER) {
     {
       Partner p;
       p.hot(wait);
       test.happen(p);
-      KJ_REQUIRE(p.next(wait) == test.held, "a grant went on", test.name);
+      KJ_REQUIRE(p.next(wait).has_value(), "a grant went on", test.name);
+      KJ_REQUIRE(p.tasks.isEmpty(), "checked beside the append", test.name);
     }
-    Partner p;
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    p.pause = [&] { return kj::mv(gate.promise); };
-    auto before = p.grants.counters();
-    auto late = p.append();
-    KJ_REQUIRE(!late.poll(wait));
-    test.happen(p);
-    gate.fulfiller->fulfill();
-    late.wait(wait);
-    KJ_REQUIRE(p.reason(before) == test.underWay && !p.grants.held(), "a late verification made a grant", test.name);
+    // Once to a first verification under way, once to one beside an append.
+    for (bool beside: {false, true}) {
+      Partner p;
+      if (beside) {
+        p.hot(wait);
+        p.grants.tenantChanged("blue");
+      }
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      p.pause = [&] { return kj::mv(gate.promise); };
+      auto late = p.append();
+      KJ_REQUIRE(late.poll(wait) == beside, test.name);
+      test.happen(p);
+      gate.fulfiller->fulfill();
+      late.wait(wait);
+      wait.poll();
+      KJ_REQUIRE(!p.grants.held(), "a late verification made or kept a grant", test.name, beside);
+    }
   }
   // What only the caller sees.
   Partner p;
@@ -164,168 +144,173 @@ void ends(kj::WaitScope& wait) {
   KJ_REQUIRE(!p.grants.held(), "a grant for a caller that is not admitted any more");
 }
 
-// Each kind of round by itself: good for exactly 15 s from its start.
-void ages(kj::WaitScope& wait) {
-  const std::pair<R::Kind, G::Reason> kinds[] = {{R::MEMBERS, G::MEMBERS_TOO_OLD},
-      {R::RETIREMENT, G::RETIREMENT_TOO_OLD}, {R::MARKER, G::CATALOG_TOO_OLD}, {R::CHANGES, G::CATALOG_TOO_OLD}};
-  for (auto [old, reason]: kinds) {
+// What is old, changed or missing. The append goes on, and one verification
+// beside it settles the doubt.
+const Case DOUBTS[] = {
+  {"old members", [](auto& p) { p.old(R::MEMBERS); }},
+  {"old marker check", [](auto& p) { p.old(R::MARKER); }},
+  {"old change poll", [](auto& p) { p.old(R::CHANGES); }},
+  {"change notice lost", [](auto& p) { p.rounds->missedChange(); }},
+  {"lost, then a complete poll", [](auto& p) { p.rounds->missedChange(); p.refresh(); }},
+  {"notice of the tenant", [](auto& p) { p.grants.tenantChanged("blue"); }},
+  {"new revision of the tenant", [](auto& p) { p.proof.tenant->revision = ++p.tenants.loaded->revision; }},
+  {"new computation of the tenant", [](auto& p) { p.proof.tenant->computation = p.tenants.loaded->computation = {2}; }},
+  {"tenant withdrawn", [](auto& p) { p.tenants.loaded = Tenants::Identity{}; }},
+  {"tenant not loaded for 45 s", [](auto& p) { p.tenants.loaded.reset(); p.clock += 45001; p.refresh(); }},
+};
+
+void doubts(kj::WaitScope& wait) {
+  for (const auto& test: DOUBTS) {
+    // The store does not answer. No append waits, and only one asks.
     Partner p;
     p.hot(wait);
-    p.clock += 10000;
-    for (auto kind: R::KINDS) if (kind != old) p.rounds->applied(p.rounds->begin(kind));
-    p.clock += 5000;
-    KJ_REQUIRE(!p.next(wait), "too old at 15 s", int(old));
-    ++p.clock;
-    KJ_REQUIRE(p.next(wait) == reason && p.next(wait) == reason && !p.grants.held(), "old information", int(old));
-    p.rounds->applied(p.rounds->begin(old));
+    kj::Own<kj::PromiseFulfiller<void>> answer;
+    p.pause = [&] {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      answer = kj::mv(gate.fulfiller);
+      return kj::mv(gate.promise);
+    };
+    test.happen(p);
+    const auto asked = p.verified;
+    for (int i = 0; i < 3; ++i) {
+      auto next = p.append();
+      KJ_REQUIRE(next.poll(wait), "an append waited", test.name);
+      next.wait(wait);
+    }
+    KJ_REQUIRE(p.verified == asked + 1, "no verification beside the append, or more than one", test.name, p.verified);
+    answer->fulfill();
+    p.tasks.onEmpty().wait(wait);
+    KJ_REQUIRE(p.grants.held() == 1 && p.grants.counters().renewals == 1 && !p.grants.counters().renewalsFailed, test.name);
+    if (test.name != std::string("tenant withdrawn")) {
+      KJ_REQUIRE(!p.next(wait) && p.verified == asked + 1, "the verification settled nothing", test.name);
+    }
+    // It is refused. The next append asks the store itself.
+    Partner q;
+    q.hot(wait);
+    test.happen(q);
+    q.refuse = true;
+    q.append().wait(wait);
+    q.tasks.onEmpty().wait(wait);
+    KJ_REQUIRE(!q.grants.held() && q.grants.counters().renewalsFailed == 1, "a refusal left the grant", test.name);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { q.append().wait(wait); }) != kj::none, test.name);
+  }
+  // Another term record or registration than before is a refusal as well.
+  for (bool term: {true, false}) {
+    Partner p;
     p.hot(wait);
-    p.clock = -1;
-    KJ_REQUIRE(p.next(wait) == G::MEMBERS_TOO_OLD, "a grant without a clock");
+    p.grants.tenantChanged("blue");
+    if (term) p.proof.term.nonce = std::string(32, 'e');
+    else p.proof.registration.createdUnixMs = 9;
+    p.append().wait(wait);
+    p.tasks.onEmpty().wait(wait);
+    KJ_REQUIRE(!p.grants.held(), "went on with another record", term);
   }
-}
-
-// A partner that only keeps copies for the tenant does not load it for a grant.
-void unloadedTenant(kj::WaitScope& wait) {
+  // A notice while the verification runs. It has read the state before or
+  // after the change, so one more follows.
   Partner p;
-  p.tenants.loaded.reset();
   p.hot(wait);
-  auto at = [&](double seconds) {
-    p.clock = 1000 + seconds * 1000;
-    p.refresh();
-  };
-  // Without an append nothing is asked, however long it takes.
-  auto asked = p.verified;
-  for (int i = 0; i < 60; ++i) {
-    at(i * 10);
-    wait.poll();
-  }
-  KJ_REQUIRE(p.verified == asked, "a shard without writes asked the store");
-  KJ_REQUIRE(p.next(wait) == G::TENANT_NOT_LOADED && !p.next(wait), "a grant of ten minutes");
-  // The tenant was loaded for a while. It counts from the end of that.
-  p.tenants.loaded = p.proof.tenant;
-  at(700);
-  KJ_REQUIRE(!p.next(wait), "a loaded tenant's grant ended by its age");
-  p.tenants.loaded.reset();
-  at(745);
-  KJ_REQUIRE(!p.next(wait) && !p.grants.counters().renewals);
-  // Its reads met two states of the tenant.
+  p.grants.tenantChanged("blue");
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  p.pause = [&] { return kj::mv(gate.promise); };
+  p.append().wait(wait);
+  wait.poll();
+  p.grants.tenantChanged("blue");
+  p.pause = [] { return kj::Promise<void>(kj::READY_NOW); };
+  gate.fulfiller->fulfill();
+  p.tasks.onEmpty().wait(wait);
+  const auto asked = p.verified;
+  p.append().wait(wait);
+  p.tasks.onEmpty().wait(wait);
+  KJ_REQUIRE(p.verified == asked + 1, "a notice was lost under a verification");
+  // The first verification of a term serves as well, whatever it met.
   Partner mixed;
   mixed.proof.tenant.reset();
-  mixed.tenants.loaded.reset();
-  KJ_REQUIRE(mixed.next(wait) == G::TENANT_CHANGED && !mixed.grants.held(), "a grant for two states of a tenant");
+  mixed.grants.tenantChanged("blue");
+  KJ_REQUIRE(mixed.next(wait) == G::NO_GRANT && mixed.grants.held() == 1 && !mixed.next(wait), "no grant for two states");
 }
 
-// From second 45 an append goes on and one verification runs beside it.
-void renewal(kj::WaitScope& wait) {
-  struct Aged: Partner {
-    kj::Own<kj::PromiseFulfiller<void>> answer;
-    explicit Aged(kj::WaitScope& wait) {
-      tenants.loaded.reset();
-      hot(wait);
-      at(45);
-      KJ_REQUIRE(!next(wait) && verified == 1, "renewed too early");
-      pause = [this] {
-        auto gate = kj::newPromiseAndFulfiller<void>();
-        answer = kj::mv(gate.fulfiller);
-        return kj::mv(gate.promise);
-      };
-      at(50);
-      KJ_REQUIRE(!next(wait) && verified == 2, "no renewal, or the append waited for it");
-      KJ_REQUIRE(!next(wait) && verified == 2, "a second renewal beside the first");
-    }
-    void at(double seconds) { clock = 1000 + seconds * 1000; refresh(); }
-    void done(kj::WaitScope& wait) { answer->fulfill(); tasks.onEmpty().wait(wait); }
+// A store without an answer settles nothing. A minute after the first append
+// that went on in doubt the next one asks and waits.
+void unanswered(kj::WaitScope& wait) {
+  Partner p;
+  p.hot(wait);
+  p.silent = true;
+  p.clock += 3600000;  // an hour without an append does not count
+  p.refresh();
+  p.grants.tenantChanged("blue");
+  const auto start = p.clock;
+  for (int second = 0; second <= 60; second += 10) {
+    p.clock = start + second * 1000;
+    p.refresh();
+    KJ_REQUIRE(!p.next(wait), "a silent store stopped the appends", second);
+    p.tasks.onEmpty().wait(wait);
+  }
+  ++p.clock;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { p.append().wait(wait); }) != kj::none && !p.grants.held(),
+      "wrote for ever in doubt");
+  p.silent = false;
+  KJ_REQUIRE(p.next(wait) == G::NO_GRANT && !p.next(wait));
+  // The connection goes away under it: no answer either.
+  Partner q;
+  q.hot(wait);
+  q.grants.tenantChanged("blue");
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  q.pause = [&] { return kj::mv(gate.promise); };
+  q.append().wait(wait);
+  wait.poll();
+  q.admitted = false;
+  q.refuse = true;
+  q.pause = [] { return kj::Promise<void>(kj::READY_NOW); };
+  gate.fulfiller->fulfill();
+  q.tasks.onEmpty().wait(wait);
+  q.admitted = true;
+  KJ_REQUIRE(q.grants.held() == 1 && !q.next(wait), "a lost connection ended the grant");
+}
+
+// This node cannot tell whether it was retired. It refuses at once, without a
+// look at the store, however fresh everything else is.
+void ownRetirement(kj::WaitScope& wait) {
+  Partner p;
+  p.hot(wait);
+  p.clock += 15000;
+  KJ_REQUIRE(!p.next(wait), "too old at 15 s");
+  auto refused = [&](const char* what) {
+    auto next = p.append();
+    KJ_REQUIRE(next.poll(wait), "a refusal waited for the store", what);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { next.wait(wait); }) != kj::none, "took an append", what);
   };
-  {
-    Aged p(wait);
-    p.at(52);
-    p.done(wait);
-    const auto& n = p.grants.counters();
-    KJ_REQUIRE(n.renewals == 1 && !n.renewalsFailed && n.granted == 1 && !n.ended && p.grants.held() == 1);
-    // It counts from the start of the renewal, second 50.
-    p.at(95);
-    KJ_REQUIRE(!p.next(wait) && p.verified == 2);
-    p.at(96);
-    KJ_REQUIRE(!p.next(wait) && p.verified == 3);
-    // Nothing comes back by second 110, a minute after second 50. The next append is verified in full.
-    p.at(110);
-    KJ_REQUIRE(!p.next(wait));
-    p.at(110.001);
-    auto late = kj::mv(p.answer);
-    p.pause = [] { return kj::Promise<void>(kj::READY_NOW); };
-    KJ_REQUIRE(p.next(wait) == G::TENANT_NOT_LOADED, "a grant outlived its minute");
-    // The old renewal returns now. It neither ends the new grant nor takes its place.
-    late->fulfill();
-    p.tasks.onEmpty().wait(wait);
-    KJ_REQUIRE(!p.next(wait) && p.grants.held() == 1 && n.renewalsFailed == 1);
-    p.at(155);
-    KJ_REQUIRE(!p.next(wait) && n.renewals == 2, "the new grant took the age of the old renewal");
-  }
-  // It fails, or it passes and has read something else. The grant is over at once.
-  for (int what = 0; what < 4; ++what) {
-    Aged p(wait);
-    p.refuse = what == 0;
-    p.pause = [] { return kj::Promise<void>(kj::READY_NOW); };
-    p.done(wait);
-    KJ_REQUIRE(p.grants.held() == (what ? 1 : 0), "a renewal that failed left the grant");
-    if (!what) continue;
-    p.at(96);
-    if (what == 1) ++p.proof.tenant->revision;
-    else if (what == 2) p.proof.term.nonce = std::string(32, 'e');
-    else p.proof.registration.createdUnixMs = 9;
-    auto before = p.grants.counters();
-    p.append().wait(wait);
-    KJ_REQUIRE(!p.reason(before), "the append waited for the renewal");
-    p.tasks.onEmpty().wait(wait);
-    KJ_REQUIRE(!p.grants.held() && p.next(wait) == G::NO_GRANT, "renewed on another state", what);
-  }
-  // The store gave no answer. The grant serves out its minute, and each
-  // append may start another try, one at a time.
-  {
-    Aged p(wait);
-    p.silent = true;
-    p.pause = [] { return kj::Promise<void>(kj::READY_NOW); };
-    p.done(wait);
-    KJ_REQUIRE(p.grants.held() == 1 && !p.next(wait) && p.verified == 3, "a silent store ended the grant");
-    p.tasks.onEmpty().wait(wait);
-    p.at(60);
-    KJ_REQUIRE(!p.next(wait) && p.verified == 4);
-    p.tasks.onEmpty().wait(wait);
-    p.at(60.001);
-    p.silent = false;
-    KJ_REQUIRE(p.next(wait) == G::TENANT_NOT_LOADED, "a grant outlived its minute without a renewal");
-    const auto& n = p.grants.counters();
-    KJ_REQUIRE(n.renewals == 3 && n.renewalsFailed == 3 && n.verifications() == 2 && !n.refused,
-        "renewals among the full verifications");
-  }
-  // The caller of the append that started it goes away.
-  {
-    Aged p(wait);
-    p.done(wait);
-    p.at(96);
-    { auto dropped = p.append(); }
-    KJ_REQUIRE(p.verified == 3);
-    p.done(wait);
-    p.at(140);
-    KJ_REQUIRE(!p.next(wait) && p.grants.counters().renewals == 2 && !p.grants.counters().renewalsFailed);
-  }
-  // The caller is not admitted any more: its connection or registration is gone.
-  {
-    Aged p(wait);
-    p.admitted = false;
-    p.done(wait);
-    KJ_REQUIRE(!p.grants.held(), "renewed for a connection that is gone");
-  }
-  // Whatever stops a first verification stops a renewal.
-  for (const auto& test: CASES) {
-    Aged p(wait);
-    p.tenants.loaded = p.proof.tenant;  // loaded again meanwhile, for the cases that change it
-    test.happen(p);
-    p.done(wait);
-    KJ_REQUIRE(!p.grants.held() && p.grants.counters().renewalsFailed == 1, "renewed in spite of it", test.name);
-    p.pause = [] { return kj::Promise<void>(kj::READY_NOW); };
-    KJ_REQUIRE(p.next(wait).has_value(), test.name);
-  }
+  p.pause = [] { return kj::Promise<void>(kj::NEVER_DONE); };
+  p.old(R::RETIREMENT);
+  refused("old");
+  refused("still old");
+  KJ_REQUIRE(p.grants.counters().retirementTooOld == 2 && p.grants.held() == 1);
+  p.rounds->applied(p.rounds->begin(R::RETIREMENT));
+  KJ_REQUIRE(!p.next(wait), "a read of the record did not help");
+  // Without a clock nothing can be judged. Then the store decides.
+  Partner q;
+  q.hot(wait);
+  q.clock = -1;
+  KJ_REQUIRE(q.next(wait).has_value(), "a grant without a clock");
+}
+
+// Right after its start a node has completed no round. Its first verification
+// has read all of it.
+void firstSeconds(kj::WaitScope& wait) {
+  Partner p;
+  p.rounds->newGeneration();
+  p.rounds = std::make_shared<R>([&p] { return p.clock; });
+  G grants{{p.revoked, p.rounds, p.retirements, p.tenants, [] { return true; },
+      [&p](kj::Promise<void> task) { p.tasks.add(kj::mv(task)); }}};
+  unsigned verified = 0;
+  auto append = [&] {
+    grants.admit(p.subject(), p.object, [] { return true; }, [&]() -> kj::Promise<G::Proof> {
+      ++verified;
+      co_return p.proof;
+    }).wait(wait);
+  };
+  for (int i = 0; i < 5; ++i) append();
+  wait.poll();
+  KJ_REQUIRE(verified == 1 && grants.held() == 1, "asked the store before the first rounds were complete", verified);
 }
 
 // A grant serves the very request it was made for and no other.
@@ -353,15 +338,13 @@ void foreign(kj::WaitScope& wait) {
     p.append(p.subject(), "0000000000000004" + std::string(48, 'b')).wait(wait);
     KJ_REQUIRE(p.reason(before) == G::NO_GRANT, "an object of another shard met the grant");
   }
-  // The same words over another connection or registration.
-  for (int kind = 0; kind < 4; ++kind) {
+  // The same words under another registration of this node, or for another bucket.
+  for (bool bucket: {true, false}) {
     Partner p;
     p.hot(wait);
-    if (kind == 0) p.socket = std::make_shared<const uint8_t>(1);
-    else if (kind == 1) p.pair = p.registered();
-    else if (kind == 2) p.bucket.clusterId = std::string(32, 'e');
+    if (bucket) p.bucket.clusterId = std::string(32, 'e');
     else p.epoch = std::make_shared<const Member>(p.local);
-    KJ_REQUIRE(p.next(wait) == G::NO_GRANT, "another lifetime met the grant", kind);
+    KJ_REQUIRE(p.next(wait) == G::NO_GRANT, "another lifetime met the grant", bucket);
   }
   // Whoever asks for a later term ends the earlier ones, even if refused.
   Partner p;
@@ -395,7 +378,7 @@ void unused(kj::WaitScope& wait) {
   };
   fill(0, 1000);
   KJ_REQUIRE(p.grants.held() == 1001);
-  p.clock += 60001;
+  p.clock += 3600001;
   p.refresh();
   KJ_REQUIRE(!p.next(wait), "a grant in use ended");
   fill(1000, 23);
@@ -406,9 +389,10 @@ void unused(kj::WaitScope& wait) {
 void partnerGrantTest() {
   auto io = kj::setupAsyncIo();
   ends(io.waitScope);
-  ages(io.waitScope);
-  unloadedTenant(io.waitScope);
-  renewal(io.waitScope);
+  doubts(io.waitScope);
+  unanswered(io.waitScope);
+  ownRetirement(io.waitScope);
+  firstSeconds(io.waitScope);
   foreign(io.waitScope);
   unused(io.waitScope);
 }
