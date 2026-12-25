@@ -1675,6 +1675,13 @@ The steps are those [from 0.7.3 to 0.7.4](#from-073-to-074). Read there what a s
 the nodes nor the object store should be busy, and the four conditions before you stop the next node. The commands with a
 version in them are here.
 
+**A node with many shards does not hand all of them over in time.** It hands them over one after another, for at most
+`drainTimeoutMs`, 30 seconds by default. In our test one took about half a second, with 0.7.4 and with 0.7.5. A node with 52
+shards was done after 24.5 seconds. Two nodes with 88 and 94 shards ran into the limit. The other nodes take the rest over
+by the normal recovery, and until then writes to them can end without a known result: 98 of 2,500 writes in that test. No
+confirmed write was missing. A node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that
+you need to set it. We have not measured a higher value.
+
 **Under systemd:**
 
 1. **Lay the new files beside the old ones** on every node. On arm64 the package ends in `arm64`:
@@ -1783,7 +1790,8 @@ took and what to do when a stop gets stuck](https://github.com/coworkerd/coworke
 
 **A write that ended with an uncertain result or without an answer may have been stored.** Requests to the objects of a node
 fail while it is replaced, writes too. In one upgrade under heavy load, 4,478 of 8,452 writes without a confirmation were in
-fact there. So before a client tries such a write again, it has to read first, or use an idempotency key. A refusal with
+fact there. So make such writes safe to repeat, for example with an idempotency key. Reading first is not enough, because the write can
+still arrive after the read. A refusal with
 `dispatched: false` was not started and may be tried again at once ([error codes](errors.md)).
 
 **Upgrade when neither the nodes nor the object store are busy.** Look at the CPU of both first. This holds for every rolling
