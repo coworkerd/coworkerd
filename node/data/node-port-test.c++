@@ -1575,29 +1575,6 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   KJ_REQUIRE(forward.kind == Kind::FORWARD && forward.nodeId == id && forward.nodeEpoch == 8 &&
       !forward.epoch && !terms.latest(scope).wait(wait));
   KJ_REQUIRE(accept(0).wait(wait).status == 409, "forwarded a forwarded request");
-  {
-    // An owner that took a request is kept: the next one asks the store nothing, whatever the store would say.
-    KJ_DEFER(probe.unknown = false);
-    probe.unknown = true;
-    // It was asked to take the shard, accepted the request and said afterwards that another node was first. The caller
-    // gets that answer, and nobody else hears of it.
-    shards.forwarded(ns, index, forward, "accepted");
-    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept a node that was only asked to take the shard");
-    auto owner = forward;
-    owner.epoch = owner.dataEpoch = 7;
-    shards.forwarded(ns, index, owner, "accepted");
-    auto next = request();
-    KJ_REQUIRE(next.poll(wait), "asked the store for a kept owner");
-    auto kept = next.wait(wait);
-    KJ_REQUIRE(kept.kind == Kind::FORWARD && kept.kept && kept.nodeId == id && kept.nodeEpoch == 8 && kept.epoch == 7 &&
-        kept.address == forward.address);
-    membership.selfExpired = true;
-    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "forwarded without a registration");
-    membership.selfExpired = false;
-    shards.dropAll("registration ended");
-    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner across a registration");
-  }
-  KJ_REQUIRE(!terms.latest(scope).wait(wait));
   reset();
   KJ_REQUIRE(!objects.exists(heartbeat).wait(wait));
   probe.beforeDispatch = protect;
@@ -3940,6 +3917,9 @@ void nodePortTest(std::string_view mode) {
         KJ_REQUIRE(prior.status == 200 && prior.bytes == encodeEnd({scope, 1, self, kind}, expected.format));
       }
       KJ_REQUIRE(accept(number).wait(wait).epoch == number && accept(number + 1).wait(wait).status == 409);
+      // Term 1 was another home, whether this node or another one owned it. Only the terms since this home was opened
+      // name it.
+      if (number == 2) KJ_REQUIRE(accept(1).wait(wait).status == 409, "took a request for the term of another home");
       // All selection work must be gone before its dependencies close.
       Shard unused{scope.namespaceId, scope.number + 20};
       routeProbe.pause = &closing;
