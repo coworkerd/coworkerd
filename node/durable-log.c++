@@ -998,8 +998,11 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
       root = settings.stackDirectory, config = workerStoreConfig, publisher = std::move(publisher)]() mutable {
     return data::replayDatabase(*job, std::move(config), root, [&] {
-      return pool->running() && (!publisher || publisher->owns()) &&
-          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+      // A process reports its WAL position in a message, and a refusal of that closes the channel of the whole process.
+      // The position goes to a local receipt only. Every other job takes a held lease.
+      return pool->running() && (!publisher || publisher->owns()) && (job->storeCursor ?
+          lease->mine(job->owner.nodeEpoch) :
+          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD);
     });
   });
 }

@@ -79,6 +79,8 @@ state::NamespaceRegistration listenerNamespace();
 }
 template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
 template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStruct<data::OwnerFileReply>;
+template <> inline constexpr bool crossesLoops<data::ReplayJob> = plainStruct<data::ReplayJob>;
+template <> inline constexpr bool crossesLoops<data::ReplayReply> = plainStruct<data::ReplayReply>;
 
 struct DurableLogChannelTest {
   static bool discoveryRequested(AlarmSchedule& alarms) { return alarms.discoveryRequested; }
@@ -2441,6 +2443,38 @@ struct DurableLogChannelTest {
     for (int i = 0; i < 2; ++i) c.owner.persist(uploaded).wait(io.waitScope);
     KJ_REQUIRE(c.owner.records() == 0);
   }
+  // Before a checkpoint a process reports the position of its WAL. That is written in doubt, and nothing is read back or
+  // staged for another purpose.
+  static void positionInDoubt(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    auto& port = *c.cluster.a.port;
+    auto attempt = std::make_shared<const data::Database>(c.cluster.db);
+    auto stage = [&](std::optional<data::WalCursor> store) {
+      // Without a position to store: look for the one of an earlier registration, as a returning owner does.
+      const auto& self = c.cluster.term.owner;
+      data::ReplayJob job{c.cluster.db, store ? 1u : 2u, self, c.owner.registration, attempt};
+      job.position = data::CachedPosition{c.cluster.server.bucket, {self.nodeId, self.nodeEpoch - !store}, 1};
+      job.storeCursor = std::move(store);
+      return timerLimit(c.timer, port.end.ask<std::shared_ptr<const data::ReplayReply>>(port.shared.toLog,
+          [](LogSide& side, std::shared_ptr<const data::ReplayJob> job) {
+        return side.log.stageDatabase(std::move(job));
+      }, std::make_shared<const data::ReplayJob>(std::move(job)))).wait(io.waitScope);
+    };
+    const data::WalCursor position{{std::string(64, 'e'), 1, 1, 4096, 1, {}}, 0};
+    auto refused = [&](std::optional<data::WalCursor> store) {
+      return kj::runCatchingExceptions([&] { stage(std::move(store)); }) != kj::none;
+    };
+    KJ_REQUIRE(stage(position)->cursor == position && !refused({}));
+    leaseNow[OWNER] = IN_DOUBT;
+    KJ_REQUIRE(stage(position)->cursor == position && inDoubt(c.a, 7), "refused a WAL position in doubt");
+    KJ_REQUIRE(refused({}) && inDoubt(c.a, 7), "another job went on in doubt");
+    leaseNow[OWNER] = LOST;
+    KJ_REQUIRE(refused(position), "wrote a WAL position without the lease");
+  }
+  template <typename T>
+  static kj::Promise<T> timerLimit(kj::Timer& timer, kj::Promise<T> promise) {
+    return timer.timeoutAfter(10 * kj::SECONDS, kj::mv(promise));
+  }
   // One write is on its way when the doubt begins. Six seconds after the end of the doubt, with nothing written and
   // nothing uploaded in between, the next one must be taken.
   enum class OnItsWay { TO_DISK, ANSWERED_IN_DOUBT, PARTNER_FIRST };
@@ -2541,6 +2575,7 @@ struct DurableLogChannelTest {
     part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
     part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
+    part("doubt-wal-position", [&](auto root) { positionInDoubt(io, root); });
     part("doubt-partner-task", [&](auto root) { partnerTaskInDoubt(io, root); });
     part("doubt-keeps-without-getting", [&](auto root) { keepsWithoutGetting(io, root); });
     part("switched-off", [&](auto root) { grantsSwitchedOff(io, root); });
