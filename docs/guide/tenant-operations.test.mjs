@@ -76,7 +76,7 @@ test('node grants cover tenant reads and exclude credentials and desired state w
   assert.deepEqual(grants, {
     'cluster/bucket': 'Read', 'cluster/format/1': 'Read', 'cluster/format/do-root-1': 'Read',
     'cluster/features/': 'Read and list', 'cluster/changes/': 'Read and list',
-    'cluster/retired-nodes/': 'Read', 'tenant-ids/': 'Read', 'namespaces/': 'Read',
+    'cluster/retired-nodes/': 'Read and list', 'tenant-ids/': 'Read', 'namespaces/': 'Read',
     'hostnames/': 'Read and list', 'tenants/': 'Read and list', 'credentials/': 'None',
   });
 });

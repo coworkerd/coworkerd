@@ -417,8 +417,44 @@ Until the first reply from the object store after a machine resumes, the old
 owner can return stale values over WebSockets opened before the pause.
 In the [0.7.3 tests](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
 this happened in 9 of 16 runs over existing WebSockets. The latest stale
-reply observed came 3.5 seconds after the machine resumed. The tests found
-no stale reads over HTTP or in D1 and no missing confirmed writes in any run.
+reply observed came 3.5 seconds after the machine resumed.
+
+D1 has the same gap. Over a WebSocket opened before the pause, a former owner that resumes
+can also answer D1 reads with old values. In later tests this happened for up to 0.2 seconds
+after the machine resumed. The tests found no stale reads over HTTP and no missing confirmed
+writes in any run.
+
+### How a partner checks a write
+
+A partner checks the first write that it receives from an owner in a term against the object
+store. It takes the following ones under that check, without a request to the store, until
+something about it changes or its information is older than 15 seconds. Then it checks the next
+write in full. This changes how long a write takes, never whether it is accepted.
+
+`durableObjects.partnerGrants: false` in the node's configuration makes this node check every
+write in full. Each node decides for itself. A node reads its own part of
+`durableLog.partnerGrants` in `GET /__coworkerd/state`:
+
+| Field | How to read it |
+| --- | --- |
+| `enabled` | False with the setting off. The other fields are then absent. |
+| `held` | Shards for which this node now takes writes without asking the store. Those not written for a minute can go on counting for a while. |
+| `hits` | Writes taken that way since the node started. |
+| `granted`, `ended` | How often such a permission was made and how often one ended. |
+| `fullVerifications.total` | Writes checked in full. |
+| `fullVerifications.refused` | Those of them that were refused or could not be completed, for example a late write of a former owner or a store that did not answer. |
+| `fullVerifications.reasons` | Why they were checked in full. `noGrant` counts the first write of an owner in a term and the first after a permission ended. |
+| `ageMs` | Milliseconds since the last complete listing of the members, listing of the retired ids, marker check and change poll began. −1 means none yet. |
+
+| Reason that keeps growing | What to look at |
+| --- | --- |
+| `retirementsTooOld` | The node may not list `cluster/retired-nodes/`. Add the List permission from the [installation guide](install.md#tenant-storage-permissions-in-07). |
+| `membersTooOld`, `catalogTooOld` | The store answers slowly or refuses requests, or very many writers of change notices take several polls to read. |
+| `unknownChange` | A change notice was lost, damaged or written by a later release. |
+| `nodeRetired` | A partner of the shard was retired. The owner's next term will not name it. |
+| `tenantNotLoaded` | This node only keeps copies for the tenant. One full check each minute for each shard is normal. |
+| `tenantChanged` | The tenant was deployed or edited. |
+| `draining`, `termEnded` | The node is leaving, or the shard has moved on. |
 
 ### Inspect a shard without opening its databases
 
