@@ -1579,50 +1579,21 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
     // An owner that took a request is kept: the next one asks the store nothing, whatever the store would say.
     KJ_DEFER(probe.unknown = false);
     probe.unknown = true;
-    auto scans = probe.scans;
-    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner that was only selected");
+    // It was asked to take the shard, accepted the request and said afterwards that another node was first. The caller
+    // gets that answer, and nobody else hears of it.
     shards.forwarded(ns, index, forward, "accepted");
-    auto again = [&](const char* what) {
-      auto next = request();
-      KJ_REQUIRE(next.poll(wait), what);
-      auto route = kj::mv(next).wait(wait);
-      KJ_REQUIRE(route.kind == Kind::FORWARD && route.kept && route.nodeId == id && route.nodeEpoch == 8 &&
-          route.address == forward.address && probe.scans == scans, what, route.code.c_str());
-      return route;
-    };
-    scans = probe.scans;
-    auto kept = again("asked the store for a kept owner");
-    shards.forwarded(ns, index, kept, "OVERLOADED");
-    kept = again("an owner that is full lost its place");
-    // It holds a term by now. An older answer replaces nothing, and only the refusal of the kept owner ends it.
-    auto numbered = kept;
-    numbered.epoch = 7;
-    shards.forwarded(ns, index, numbered, "accepted");
-    shards.forwarded(ns, index, kept, "accepted");
-    shards.forwarded(ns, index, kept, "DO_SHARD_EPOCH_MISMATCH");
-    KJ_REQUIRE(again("an older refusal ended a newer owner").epoch == 7);
-    shards.forwarded(ns, index, numbered, "DO_SHARD_EPOCH_MISMATCH");
-    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner that said no");
-    // The member table no longer lists it like this: another epoch, a drain, no member at all.
-    for (int gone = 0; gone < 3; ++gone) {
-      shards.forwarded(ns, index, numbered, "accepted");
-      scans = probe.scans;
-      again("lost the owner before the change");
-      auto member = membership.members.at(id);
-      if (gone == 0) membership.members[id].epoch = "9";
-      if (gone == 1) membership.members[id].state = "draining";
-      if (gone == 2) membership.members.erase(id);
-      KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner that left", gone);
-      membership.members[id] = member;
-      KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "an owner that left came back by itself", gone);
-    }
-    shards.forwarded(ns, index, numbered, "accepted");
-    scans = probe.scans;
-    again("lost the owner before the registration ended");
+    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept a node that was only asked to take the shard");
+    auto owner = forward;
+    owner.epoch = owner.dataEpoch = 7;
+    shards.forwarded(ns, index, owner, "accepted");
+    auto next = request();
+    KJ_REQUIRE(next.poll(wait), "asked the store for a kept owner");
+    auto kept = next.wait(wait);
+    KJ_REQUIRE(kept.kind == Kind::FORWARD && kept.kept && kept.nodeId == id && kept.nodeEpoch == 8 && kept.epoch == 7 &&
+        kept.address == forward.address);
     membership.selfExpired = true;
     KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "forwarded without a registration");
     membership.selfExpired = false;
-    again("a refusal for another reason ended the owner");
     shards.dropAll("registration ended");
     KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE, "kept an owner across a registration");
   }

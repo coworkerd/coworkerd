@@ -25,14 +25,17 @@ public:
   struct Owner {
     std::string nodeId;
     uint64_t nodeEpoch = 0;
-    uint64_t term = 0;  // 0: it was asked to take the shard and did
+    uint64_t term = 0;
     bool operator==(const Owner&) const = default;
   };
 
   explicit KeptOwners(size_t limit = 65536): limit(limit) {}
 
-  // The owner took a request. An answer that comes late replaces nothing newer: terms of a shard only grow.
+  // The owner took a request. An answer that comes late replaces nothing newer: terms of a shard only grow. A node that
+  // was asked to take the shard (term 0) is no owner yet. It can accept the request while it still looks in the store,
+  // and refuse in its answer when another node was first.
   void accepted(const Key& key, Owner owner) {
+    if (!owner.term) return;
     if (auto it = owners.find(key); it != owners.end()) {
       if (it->second.owner.term > owner.term) return;
       it->second.owner = std::move(owner);
@@ -45,12 +48,12 @@ public:
   }
 
   // It refused before the request ran, or could not be reached. These say nothing about the shard: the owner is full,
-  // rebuilds the object or changes its code, the code does not load, or the caller's own time is over. Any other
-  // refusal can come from a node that has lost the shard.
+  // rebuilds the object or changes its code, the code does not load, the store does not answer it, or the caller's own
+  // time is over. Any other refusal can come from a node that has lost the shard.
   static bool stillHolds(std::string_view code) {
     return code == "OVERLOADED" || code == "PROCESS_UNAVAILABLE" || code == "PROCESS_MEMORY_PRESSURE" ||
         code == "DO_RECOVERING" || code == "DO_CODE_UPDATED" || code == "DO_VERSION_DRAINING" ||
-        code == "LOAD_FAILED" || code == "LEASE_EXPIRED" || code == "RESULT_UNCERTAIN";
+        code == "LOAD_FAILED" || code == "STORAGE_UNAVAILABLE" || code == "LEASE_EXPIRED" || code == "RESULT_UNCERTAIN";
   }
   void refused(const Key& key, const Owner& owner, std::string_view code) {
     auto it = owners.find(key);

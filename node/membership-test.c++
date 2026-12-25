@@ -1,4 +1,5 @@
 // Unit tests for ObjectStoreMembership's control-plane registration ordering and startup retry rules.
+#include "kept-owners.h"
 #include "membership.h"
 #include "catalog/node-admission.h"
 #include "catalog/registration-fence.h"
@@ -1388,6 +1389,64 @@ void testRouteRefresh() {
 }
 
 // A listing counts from its start, on the lease clock, and only if it was complete and applied.
+// The owners that a node sends requests to without a look at the store.
+void testKeptOwners() {
+  using Owner = KeptOwners::Owner;
+  MemberTable table;
+  auto list = [&](std::string id, uint64_t epoch) {
+    Member row{};
+    row.id = id;
+    row.address = id + ":1";
+    row.epoch = std::to_string(epoch);
+    row.state = "active";
+    row.durableProcesses = 1;
+    table.members[id] = row;
+  };
+  list("a", 7);
+  list("b", 3);
+  const KeptOwners::Key key{"ns", 5};
+  const Owner older{"a", 7, 4}, owner{"a", 7, 5};
+  KeptOwners owners(3);
+  auto has = [&](const KeptOwners::Key& name) { return owners.find(name, table).has_value(); };
+  auto kept = [&] { return has(key); };
+  // Asked to take the shard, it accepted the request while it still looked in the store, and refused in its answer.
+  owners.accepted(key, {"a", 7, 0});
+  KJ_REQUIRE(!kept(), "kept a node that was only asked to take the shard");
+  owners.accepted(key, owner);
+  auto found = owners.find(key, table);
+  KJ_REQUIRE(found.has_value() && found->owner == owner && found->address == "a:1");
+  owners.accepted(key, older);
+  owners.refused(key, older, "DO_SHARD_EPOCH_MISMATCH");
+  KJ_REQUIRE(kept() && owners.find(key, table)->owner == owner, "an older answer changed a newer owner");
+  for (auto code : {"OVERLOADED", "PROCESS_UNAVAILABLE", "DO_RECOVERING", "DO_CODE_UPDATED", "STORAGE_UNAVAILABLE"}) {
+    owners.refused(key, owner, code);
+    KJ_REQUIRE(kept(), "an owner that still holds the shard was dropped", code);
+  }
+  for (auto code : {"DO_SHARD_EPOCH_MISMATCH", "DO_SHARD_WAITING", "DO_UNAVAILABLE", "PEER_UNAVAILABLE"}) {
+    owners.accepted(key, owner);
+    owners.refused(key, owner, code);
+    KJ_REQUIRE(!kept(), "an owner that said no stayed", code);
+  }
+  // The member table does not list it like this any more. It does not come back by itself.
+  for (int gone = 0; gone < 3; ++gone) {
+    owners.accepted(key, owner);
+    KJ_REQUIRE(kept());
+    if (gone == 0) list("a", 8);
+    if (gone == 1) table.members["a"].state = "draining";
+    if (gone == 2) table.members.erase("a");
+    KJ_REQUIRE(!kept(), "an owner that left stayed", gone);
+    list("a", 7);
+    KJ_REQUIRE(!kept(), "an owner that left came back", gone);
+  }
+  // Three have room. The one that was used least recently goes.
+  for (uint32_t shard : {1, 2, 3}) owners.accepted({"ns", shard}, {"b", 3, 1});
+  KJ_REQUIRE(has({"ns", 1}));
+  owners.accepted({"ns", 4}, {"b", 3, 1});
+  KJ_REQUIRE(owners.size() == 3 && !has({"ns", 2}) && has({"ns", 1}) && has({"ns", 3}) && has({"ns", 4}));
+  owners.clear();
+  KJ_REQUIRE(!owners.size() && !has({"ns", 1}));
+}
+
 void testControlRounds() {
   auto io = kj::setupAsyncIo();
   auto headers = kj::HttpHeaderTable::Builder().build();
@@ -1999,6 +2058,7 @@ int main(int argc, char** argv) {
     else if (label == "lease-clock-store-time") testLeaseClockStoreTime();
     else if (label == "heartbeat-withheld") testHeartbeatWithheld();
     else if (label == "control-rounds") testControlRounds();
+    else if (label == "kept-owners") testKeptOwners();
     else if (label == "generation-record") testGenerationRecord();
     else if (label == "generation-wait") testGenerationWait();
     else if (label == "generation-late") testGenerationLate();

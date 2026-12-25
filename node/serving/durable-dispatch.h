@@ -283,9 +283,11 @@ public:
       route = co_await shards.route(request.target.namespaceId, request.target.shard);
       if (previous.kept && !route.kept) ++attempts;
       // Refresh ownership once, but do not spend a second peer timeout on the same unavailable owner instance.
-      // A new owner or epoch can still take the request, since no event has been sent.
+      // A new owner or epoch can still take the request, since no event has been sent. The term of a kept owner can be
+      // older than the one in the store.
       if (failure.code == "PEER_UNAVAILABLE" && route.kind == coworkerd::ShardRoute::Kind::FORWARD &&
-          route.nodeId == previous.nodeId && route.nodeEpoch == previous.nodeEpoch && route.epoch == previous.epoch)
+          route.nodeId == previous.nodeId && route.nodeEpoch == previous.nodeEpoch &&
+          (previous.kept || route.epoch == previous.epoch))
         co_return refused(failure);
     }
   }

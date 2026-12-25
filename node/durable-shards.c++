@@ -264,8 +264,7 @@ kj::Promise<ShardRoute> DurableShards::accept(std::string namespaceId, uint32_t 
 
 void DurableShards::forwarded(const std::string& namespaceId, uint32_t shard, const ShardRoute& route,
     const std::string& outcome) {
-  // Term 0 of a kept owner: it took the shard at an earlier request.
-  ++forwards[std::string(route.epoch || route.kept ? "" : "designated-") + outcome];
+  ++forwards[std::string(route.epoch ? "" : "designated-") + outcome];
   const Key key{namespaceId, shard};
   const KeptOwners::Owner owner{route.nodeId, route.nodeEpoch, route.epoch};
   if (outcome == "accepted") owners.accepted(key, owner);
