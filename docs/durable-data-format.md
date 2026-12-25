@@ -1,6 +1,6 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.2 to 0.7.4.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+**Status: 0.7.2 to 0.7.5.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
 covers both desired state and Durable Object data. Start with a fresh bucket
 and fresh node directories. These versions refuse format 1. Later changes follow section 9.
 
@@ -329,7 +329,7 @@ A scheduled merge takes at most 512 files, 64 MiB of encoded input and 32 MiB of
 4 MiB or more without a snapshot it takes only the small logs after the last merged log.
 A pass uploads at most one batch of small logs. A commit that arrives meanwhile does not displace a due merge or
 snapshot ([#1015](https://github.com/coworkerd/coworkerd/pull/1015)).
-[Owner cleanup](#5-deleting) is off by default: where the rules below say prune, 0.7.3 and 0.7.4 keep the file.
+[Owner cleanup](#5-deleting) is off by default: where the rules below say prune, 0.7.3 to 0.7.5 keep the file.
 
 The following rules describe the default policy.
 
@@ -1016,7 +1016,8 @@ of their own. An operator can declare a node lost for good under section 6.4.
 This can lose confirmed commits held only on retired nodes, or past the
 selected cut on a returning owner. The record is
 `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A retired
-node that still runs stops for good when it reads its own record.
+node that still runs stops taking, sending and confirming records for good once
+a background round has read its own retirement record.
 
 For example, B and C confirm W in a term with partners A, B and C and two
 confirmations required. The owner disappears without releasing the term.

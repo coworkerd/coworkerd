@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.5 ({{date}})
+
+A replication partner no longer asks the object store about every write. The bucket does not change. Upgrade from 0.7.4, one
+node at a time. See the [0.7.5 release notes](docs/releases/0.7.5.md).
+
+- A partner checks the first write of an owner in a term against the object store and takes the next ones under that check. In
+  doubt it checks in full again. `durableObjects.partnerGrants: false` switches this off; 0.7.4 does not start with this
+  setting in its configuration file. [#1067](https://github.com/coworkerd/coworkerd/issues/1067), [#1134](https://github.com/coworkerd/coworkerd/pull/1134)
+- A node that reads its own retirement record stops taking, sending and confirming writes. [#1134](https://github.com/coworkerd/coworkerd/pull/1134)
+- `node/main.c++` is split into files under `node/serving/`. Log lines can name these files now.
+  [#485](https://github.com/coworkerd/coworkerd/issues/485), [#1132](https://github.com/coworkerd/coworkerd/pull/1132)
+- CI: the hosted run of a pull request takes about 20 minutes. [#1133](https://github.com/coworkerd/coworkerd/pull/1133)
+
 ## 0.7.4 (2026-12-25)
 
 0.7.4 lets Workers and Durable Objects open TCP connections to the outside. No port is open until you list it. It also

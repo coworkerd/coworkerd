@@ -5,7 +5,7 @@ object holds, and the rules for reading and writing them. Object data (everythin
 [durable-data-format.md](durable-data-format.md). The two documents together are the format of 0.7: a name or a
 field that is not in them is not part of the format.
 
-Status: the format of 0.7.2 to 0.7.4. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
+Status: the format of 0.7.2 to 0.7.5. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
 `definitions/`, `packages/` and `modules/`); a 0.6 bucket is not read and not converted.
 
 ## 1. Scope
@@ -1221,7 +1221,7 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. Coworkerd 0.7.2 to 0.7.4 use **format 2** for the shared marker
+Both objects are JSON. Coworkerd 0.7.2 to 0.7.5 use **format 2** for the shared marker
 and every record carrying a format. Versions 0.7.0 and 0.7.1 require format 1.
 Each refuses the other's bucket. Start with a fresh bucket and fresh node
 directories. A node refuses a directory whose `cluster-id` differs from the

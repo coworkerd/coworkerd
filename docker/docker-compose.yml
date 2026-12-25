@@ -30,7 +30,7 @@
 name: ${COWORKERD_PROJECT:-coworkerd}
 
 # COWORKERD_IMAGE_REPOSITORY: a registry of your own that holds a copy of the image (docs/guide/install.md, section 2).
-x-image: &image ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.4}
+x-image: &image ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.5}
 
 x-node: &node
   image: *image
