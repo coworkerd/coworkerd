@@ -2430,6 +2430,17 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(c.a.judge(7).verdict == LeaseTracker::Verdict::HELD && c.refused() && c.owner.confirmed() == 1 &&
         c.owner.failures.size() == 1 && c.owner.failures.front().starts_with("2: "));
   }
+  // Clearing what the bucket has waits for a held lease, and nothing is lost by trying again.
+  static void coverageInDoubt(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    const data::OwnerCoverage uploaded{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0};
+    leaseNow[OWNER] = IN_DOUBT;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { c.owner.persist(uploaded).wait(io.waitScope); }) != kj::none);
+    KJ_REQUIRE(inDoubt(c.a, 7) && c.owner.records() == 1, "cleared a record while the lease is in doubt");
+    renewLease(c.a, 7, OWNER);
+    for (int i = 0; i < 2; ++i) c.owner.persist(uploaded).wait(io.waitScope);
+    KJ_REQUIRE(c.owner.records() == 0);
+  }
   // One write is on its way when the doubt begins. Six seconds after the end of the doubt, with nothing written and
   // nothing uploaded in between, the next one must be taken.
   enum class OnItsWay { TO_DISK, ANSWERED_IN_DOUBT, PARTNER_FIRST };
@@ -2529,6 +2540,7 @@ struct DurableLogChannelTest {
     part("doubt-quiet-disk", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::TO_DISK); });
     part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
+    part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
     part("doubt-partner-task", [&](auto root) { partnerTaskInDoubt(io, root); });
     part("doubt-keeps-without-getting", [&](auto root) { keepsWithoutGetting(io, root); });
     part("switched-off", [&](auto root) { grantsSwitchedOff(io, root); });

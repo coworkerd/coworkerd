@@ -500,11 +500,12 @@ struct WriterHost::Writer final: OwnerIO {
 
   kj::Promise<void> persist(OwnerAction action) {
     auto& first = *opening;
-    KJ_REQUIRE(keeps());
     auto job = std::make_shared<const OwnerFileJob>(OwnerFileJob{first.start.local, first.start.epoch,
         first.space, first.db(), first.term(), first.winner.shard.number, std::move(action)});
+    auto current = [&] { return job->appends() ? keeps() : leased(); };
+    KJ_REQUIRE(current());
     auto answer = co_await host.log.ownerFiles(job);
-    KJ_REQUIRE(keeps() && answer, "expired owner file response");
+    KJ_REQUIRE(current() && answer, "expired owner file response");
     job->verify(*answer);
     if (auto coverage = std::get_if<OwnerCoverage>(&job->action))
       receipts->published(*coverage, answer->evidence);
