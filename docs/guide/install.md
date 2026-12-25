@@ -1681,9 +1681,13 @@ after another, for at most `drainTimeoutMs`, 30 seconds by default. In our test 
 seconds. At those two, 6 to 31 seconds passed for each object and database between the first write that failed and the next
 one that was confirmed. A write to a Durable Object is refused with `DO_SHARD_WAITING` meanwhile and is not carried out. A
 write to D1 ended with `RESULT_UNCERTAIN`: 98 of 2,500 writes in that test. None of them had been carried out, but the
-answer does not say so. No confirmed write was missing. We did not see what happens to shards that are left at the limit. A
-node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that you need to set it. We have not
-measured a higher value.
+answer does not say so. No confirmed write was missing.
+
+**With several hundred shards on a node, move the traffic away before you stop it.** Shards that are left at the limit wait
+until another node takes them over. In earlier tests that took minutes, and with many waiting clients it did not end before
+the traffic was paused ([#1020](https://github.com/coworkerd/coworkerd/issues/1020), [how to do
+it](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/releases/0.7.3-full.md#every-stop-of-a-node-takes-its-objects-away-for-a-time)).
+A node reads `drainTimeoutMs` only at its start, so a higher value does not help the stop that you need to set it.
 
 **Under systemd:**
 
