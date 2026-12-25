@@ -2,14 +2,21 @@
 
 ## Unreleased
 
-## 0.7.5 ({{date}})
+## 0.7.5 (2026-12-26)
 
-A replication partner no longer asks the object store about every write. The bucket does not change. Upgrade from 0.7.4, one
-node at a time. See the [0.7.5 release notes](docs/releases/0.7.5.md).
+A request no longer waits for the object store when its Worker is loaded and its object or database is open. The bucket
+does not change. Upgrade from 0.7.4, one node at a time. See the [0.7.5 release notes](docs/releases/0.7.5.md).
 
-- A partner checks the first write of an owner in a term against the object store and takes the next ones under that check. In
-  doubt it checks in full again. `durableObjects.partnerGrants: false` switches this off; 0.7.4 does not start with this
-  setting in its configuration file. [#1067](https://github.com/coworkerd/coworkerd/issues/1067), [#1134](https://github.com/coworkerd/coworkerd/pull/1134)
+- A node keeps the owner of a shard that took its request and looks it up again only when that owner does not hold the shard
+  any more, cannot be reached or is no longer a member.
+  [#1067](https://github.com/coworkerd/coworkerd/issues/1067), [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
+- What a node knows about namespaces, claimed host names and names that nobody claimed stays in memory until a change notice
+  names it. The routine check once a minute no longer empties it.
+  [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
+- A partner checks the first write of an owner in a term against the object store and takes the next ones under that check.
+  In doubt it checks again beside the write. `durableObjects.partnerGrants: false` makes it check every write before it
+  takes it; 0.7.4 does not start with this setting in its configuration file.
+  [#1134](https://github.com/coworkerd/coworkerd/pull/1134), [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
 - A node that reads its own retirement record stops taking, sending and confirming writes. [#1134](https://github.com/coworkerd/coworkerd/pull/1134)
 - `node/main.c++` is split into files under `node/serving/`. Log lines can name these files now.
   [#485](https://github.com/coworkerd/coworkerd/issues/485), [#1132](https://github.com/coworkerd/coworkerd/pull/1132)
