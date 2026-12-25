@@ -17,6 +17,10 @@ does not change. Upgrade from 0.7.4, one node at a time. See the [0.7.5 release 
   In doubt it checks again beside the write. `durableObjects.partnerGrants: false` makes it check every write before it
   takes it; 0.7.4 does not start with this setting in its configuration file.
   [#1134](https://github.com/coworkerd/coworkerd/pull/1134), [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
+- A store that is away for about 11 to 19 seconds, or a machine that stands still that long, no longer stops the writes of
+  some objects and databases until their node restarts. A flush to the own disk, the channel of a durable process and the
+  task that keeps the partners of a shard go on while a heartbeat has no answer yet; confirmations wait for it.
+  [#1136](https://github.com/coworkerd/coworkerd/issues/1136), [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
 - A node that reads its own retirement record stops taking, sending and confirming writes. [#1134](https://github.com/coworkerd/coworkerd/pull/1134)
 - `node/main.c++` is split into files under `node/serving/`. Log lines can name these files now.
   [#485](https://github.com/coworkerd/coworkerd/issues/485), [#1132](https://github.com/coworkerd/coworkerd/pull/1132)
