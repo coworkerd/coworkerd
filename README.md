@@ -56,8 +56,8 @@ See the [0.7.3 release notes](docs/releases/0.7.3.md).
 0.7.4 lets Workers and Durable Objects open TCP connections to the outside, for example to PostgreSQL, MySQL and Redis.
 No port is open until the operator lists it. It also repairs `fetch()` bodies that broke off and looked complete. The
 bucket does not change. See the [0.7.4 release notes](docs/releases/0.7.4.md).
-In 0.7.5 a replication partner no longer asks the object store about every write, so writes that enter at the owner of the
-object or database are confirmed sooner. The bucket does not change. See the [0.7.5 release notes](docs/releases/0.7.5.md).
+In 0.7.5 a replication partner no longer asks the object store about every write, so writes are
+confirmed sooner, above all when the store is far away and the Worker runs on the node that owns the object or database. The bucket does not change. See the [0.7.5 release notes](docs/releases/0.7.5.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 

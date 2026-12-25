@@ -1,6 +1,6 @@
 # Installing and running Coworkerd
 
-> For release 0.7.5. A cluster on 0.7.5 is upgraded in place, one node at a time (section 9). A cluster on 0.7.3 goes
+> For release 0.7.5. A cluster on 0.7.4 is upgraded in place, one node at a time (section 9). A cluster on 0.7.3 goes
 > to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.5 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
 > those versions it starts on a fresh bucket with fresh node directories, and data kept in them does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
