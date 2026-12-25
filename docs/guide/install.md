@@ -1790,9 +1790,9 @@ took and what to do when a stop gets stuck](https://github.com/coworkerd/coworke
 
 **A write that ended with an uncertain result or without an answer may have been stored.** Requests to the objects of a node
 fail while it is replaced, writes too. In one upgrade under heavy load, 4,478 of 8,452 writes without a confirmation were in
-fact there. So make such writes safe to repeat, for example with an idempotency key. Reading first is not enough, because the write can
-still arrive after the read. A refusal with
-`dispatched: false` was not started and may be tried again at once ([error codes](errors.md)).
+fact there. So make such writes safe to repeat, for example with an idempotency key. Reading first is not enough, because
+the write can still arrive after the read. A refusal with `dispatched: false` was not started and may be tried again at once
+([error codes](errors.md)).
 
 **Upgrade when neither the nodes nor the object store are busy.** Look at the CPU of both first. This holds for every rolling
 restart, not only for this version. When writes are confirmed too slowly, a node can replace the process of all its Durable
