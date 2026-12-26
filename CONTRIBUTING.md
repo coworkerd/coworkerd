@@ -231,6 +231,39 @@ contains the two executables and their allowlist, so the hosted job does not run
 
 `main` requires **`Build and unit tests (linux-x86_64)`** from GitHub Actions before a pull request can be merged.
 
+### Checking production callers
+
+The **Production callers** job reports every missing production caller. Until the list is empty this job
+runs alongside the required checks and does not decide their result. The count and entries must match
+[`limit.txt`](scripts/production-calls/limit.txt) exactly. It records the Linux result in sorted order,
+one path and name per line. A new entry fails even when another disappears. When resolving an entry,
+remove its line in the same pull request. Other platforms can compile different code.
+
+The job builds both daemons and the executables of `check` at `-O0` with one section per function.
+Ninja identifies the translation units of the daemons. Clang records the header declarations they see
+under `node/`, `apiserver/` and `common/`, including functions with no emitted code. A helper belongs
+in a separate fixture header or behind a test-only compile flag if only tests need it.
+After the linker drops unused sections, `llvm-nm` looks for each declaration in the daemons and the
+tests. Instantiations of one template share a declaration. Overloads are checked separately.
+A runtime switch can leave a linked path inactive. Constructing an object can keep its virtual methods
+linked, and storing a function's address can keep it linked even if nothing calls it.
+
+The same job follows references to exports in `cli/adapter.mjs` and `runtime/*.js` from the commands and
+the embedded platform classes. Vendored R2 modules are outside this check. For work awaiting a connection,
+put `// not yet used: #123` on the line with the name or immediately above it, replacing 123 with its open
+issue. Reviewers check that completing that issue will connect this function. A standing roadmap issue
+does not qualify. Remove the comment once the caller exists. CI rejects stale comments and closed issues.
+
+On Ubuntu 24.04 with the build prerequisites above, use Clang 19, `libclang-19-dev`, `llvm-19-dev`,
+Ninja 1.11 or newer and an authenticated `gh` for reading issues. Run from the repository root.
+
+```sh
+npm ci --prefix scripts/production-calls --ignore-scripts
+CMAKE_BUILD_PARALLEL_LEVEL=4 bash scripts/production-calls/build.sh
+NM=llvm-nm-19 python3 scripts/production-calls/test.py build/production-calls/collect.so
+NM=llvm-nm-19 python3 scripts/production-calls/check.py build/production-calls
+```
+
 ## Trying a change on a local cluster
 
 On Linux with the build dependencies above and Docker installed, fetch the pinned kernel and build the daemons.

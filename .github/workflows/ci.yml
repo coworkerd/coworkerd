@@ -246,6 +246,36 @@ jobs:
           cmake --build build --target coworkerd-durable-channel-test coworkerd-data-ox-keys coworkerd-data-ox-open
           node tests/cluster/faults/native-bucket.mjs "$PWD/build"
 
+  production-calls:
+    name: Production callers
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      NM: llvm-nm-19
+    steps:
+      - *checkout
+      - *setup-node
+      - name: Install Clang and the JavaScript parser
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 llvm-19-dev libclang-19-dev libstdc++-14-dev cmake ninja-build libssl-dev
+          npm ci --prefix scripts/production-calls --ignore-scripts
+      - name: Build both daemons and test binaries with section collection
+        run: bash scripts/production-calls/build.sh
+      - name: Exercise the checks on good and broken callers
+        run: python3 scripts/production-calls/test.py build/production-calls/collect.so
+      - name: List missing callers and check the count and exceptions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/production-calls/check.py build/production-calls
+
   linux-build:
     # The cluster shards need only the daemons, so they start from this job and do not wait for the unit tests.
     name: Linux build for cluster tests
