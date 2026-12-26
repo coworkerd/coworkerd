@@ -3241,7 +3241,7 @@ void trialBeforePoll(kj::WaitScope& wait) {
 
 // A creation notice can arrive after the cold base lookup but before
 // the first definition read finishes. Keep its same-revision recheck pending.
-void firstTrialDuringRefresh(kj::WaitScope& wait) {
+void firstTrialDuringRefresh(kj::WaitScope& wait, bool expire) {
   Node n(wait, defaultCatalogLimits(60000));
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
   auto background = n.live.run(timer, 5000, 1000);
@@ -3260,7 +3260,7 @@ void firstTrialDuringRefresh(kj::WaitScope& wait) {
   n.store.gate = &definition.promise;
   n.source.now = 4990;
   timer.advanceTo(timer.now() + 4990 * kj::MILLISECONDS);
-  auto first = attempt();
+  auto first = timer.timeoutAfter(50 * kj::MILLISECONDS, attempt());
   check(!first.poll(wait) && !n.store.gate, "first trial did not reach the definition read");
 
   auto refresh = kj::newPromiseAndFulfiller<void>();
@@ -3274,14 +3274,24 @@ void firstTrialDuringRefresh(kj::WaitScope& wait) {
   check(!drain.poll(wait) && !n.store.gate && !n.live.deployment().trialReady("fresh", 1),
       "creation notice did not start a refresh");
   definition.fulfiller->fulfill();
-  auto refused = std::get<Refusal>(first.wait(wait));
-  check(failure.fields(refused.code) == R"(,"proposalFailure":"base-not-ready","refusalCode":"WORKER_INVALID")",
-      "lost the pending refresh behind the trial refusal");
-
+  check(!first.poll(wait), "trial refused before the same-revision refresh settled");
+  if (expire) {
+    timer.advanceTo(timer.now() + 39 * kj::MILLISECONDS);
+    check(!first.poll(wait), "trial ended before its deadline");
+    timer.advanceTo(timer.now() + kj::MILLISECONDS);
+    check(first.poll(wait), "refresh extended the original trial deadline");
+    auto expired = kj::runCatchingExceptions([&] { first.wait(wait); });
+    check(TrialDiagnostic::timedTrialException(KJ_ASSERT_NONNULL(expired)).fields() ==
+        R"(,"proposalFailure":"deadline")", "stalled refresh lost the trial deadline");
+    refresh.fulfiller->fulfill();
+    drain.wait(wait);
+    check(n.live.deployment().trialReady("fresh", 1), "trial timeout cancelled the shared refresh");
+    return;
+  }
   refresh.fulfiller->fulfill();
   drain.wait(wait);
-  check(std::holds_alternative<ReceivedWorker>(attempt().wait(wait)) && !failure.kind,
-      "unchanged trial still refused after verification");
+  check(std::holds_alternative<ReceivedWorker>(first.wait(wait)) && !failure.kind,
+      "original trial did not resume after the same-revision refresh");
   n.store.errors[key(code.key)] = {403, "private definition response"};
   auto blocked = std::get<Refusal>(attempt().wait(wait));
   check(blocked.status == 503 && failure.fields(blocked.code) ==
@@ -4635,7 +4645,8 @@ int main(int argc, char** argv) {
   restoreBeforePoll(wait);
   coldTrialFailures(wait);
   trialBeforePoll(wait);
-  firstTrialDuringRefresh(wait);
+  firstTrialDuringRefresh(wait, false);
+  firstTrialDuringRefresh(wait, true);
   trialPlacement(wait);
   poolLimits(wait);
   residentSecrets(wait);

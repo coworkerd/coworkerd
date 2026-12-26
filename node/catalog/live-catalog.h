@@ -441,11 +441,19 @@ public:
       const auto& manifest = selected->manifest;
       if (revision != manifest.revision) co_return mismatch("revision-mismatch");
       if (edit.computation != manifest.computation) co_return mismatch("computation-mismatch");
+      // Private validation can finish while a change notice rechecks the
+      // installed revision. Remember that exact check, never a later retry.
+      // No placement or binding is allowed until it succeeds.
+      std::optional<kj::Promise<bool>> refresh;
       auto current = [&] {
         if (!running()) failure.kind = "stopped";
         else if (!catalog.isCurrent(selected)) failure.kind = "base-replaced";
-        else if (!progress.trialReady(id, revision)) failure.kind = "base-not-ready";
-        else return true;
+        else if (progress.trialReady(id, revision)) return true;
+        else {
+          if (!refresh) refresh = progress.trialRefresh(id, revision);
+          if (refresh) return true;
+          failure.kind = "base-not-ready";
+        }
         return false;
       };
       if (!current()) co_return stale();
@@ -462,6 +470,23 @@ public:
           [&](const Tenant&) { return current(); }, &failure);
       if (!prepared || !current()) co_return stale();
       if (auto error = std::get_if<Refusal>(&*prepared)) co_return std::move(*error);
+      if (refresh) {
+        // The caller's original trial timer covers this wait and the fresh
+        // read. A changed view, failed check or another refresh ends the trial.
+        auto verified = [&] {
+          return running() && catalog.isCurrent(selected) && progress.trialReady(id, revision) &&
+              runtime.current(id) == base;
+        };
+        if (!(co_await *refresh) || !verified()) {
+          failure.kind = "base-not-ready";
+          co_return stale();
+        }
+        auto fresh = co_await source.read(id);
+        if (!fresh || *fresh != manifest || !verified()) {
+          failure.kind = "base-replaced";
+          co_return stale();
+        }
+      }
       auto& request = std::get<RuntimeRequest>(*prepared);
       auto& provider = request.views().outbound;
       if (provider && *provider != view && !catalog.isCurrent(*provider)) co_return stale();
