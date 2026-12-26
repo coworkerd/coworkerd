@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.8 (2026-12-27)
+
+Upgrade from 0.7.4 to 0.7.7, one node at a time. The bucket does not change. See the
+[0.7.8 release notes](docs/releases/0.7.8.md).
+
+- An object or a D1 database that was closed for being idle opens its own local file again, without the object store.
+  [#1150](https://github.com/coworkerd/coworkerd/pull/1150)
+- The same for an object with facets: each facet opens its own file when it is used. The names of the facets are read from the
+  bucket once in an owner's term. [#1151](https://github.com/coworkerd/coworkerd/pull/1151)
+- A local file that is not as the object left it is read from the store again.
+  [#1150](https://github.com/coworkerd/coworkerd/pull/1150), [#1151](https://github.com/coworkerd/coworkerd/pull/1151)
+
 ## 0.7.7 (2026-12-26)
 
 Upgrade from 0.7.4, 0.7.5 or 0.7.6, one node at a time. A node now uses up to 5 GiB of its disk for code and static files.
