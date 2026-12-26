@@ -24,10 +24,6 @@ struct IdleClose {
   bool tree = false;
 };
 
-// After process exit, the one skipped reply can settle its original
-// ticket without opening the files. Other uncertain writes stay charged.
-kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
-
 struct WriterHome;
 
 class ProcessWriters: public std::enable_shared_from_this<ProcessWriters> {
@@ -44,9 +40,6 @@ public:
     std::function<void(uint64_t)> alarm;
     std::shared_ptr<ConfirmedAlarm> observedAlarm;
     std::function<void(std::string_view)> reset;
-    // Only after actual exit and the last captured command. A started
-    // socket write has an unknown outcome even on a transport error.
-    std::function<void(WriteCheck)> skippedGrant;
     // The selected parent, never the child, supplies the durable identity.
     std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
     std::function<void()> retireSockets;
@@ -134,7 +127,8 @@ public:
   // Called after reaping and an evalLast turn. Consume only the bytes
   // already in the socket and finish their outstanding file work.
   void reaped();
-  void reportExit();
+  // Then, with the reader gone, drop what never reached an owner's log.
+  void settleExit();
   uint64_t pendingBytes() const;
   size_t active() const { return bindings.size(); }
 
@@ -148,7 +142,7 @@ private:
   Channel* running = nullptr;
   uint32_t pid;
   uint64_t generation;
-  bool negotiated = false, stopped = false, exited = false, readComplete = false;
+  bool negotiated = false, stopped = false, exited = false;
   std::map<std::string, std::unique_ptr<Slot>, std::less<>> routes;
   std::map<uint64_t, Slot*> bindings, opens;
 };

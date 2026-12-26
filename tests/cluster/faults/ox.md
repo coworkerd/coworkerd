@@ -766,9 +766,9 @@ records and the return of the exact upload allowance.
 Before the initial dispatch the fixture seeds stale main, WAL, journal
 and shared memory files. Before the second it spoils them again. Run
 once without a marker, then again with `reopen.blocked` set to true.
-In the latter case a synthetic pending WAL marker must first block
-replacement. After removing it, retry the same request. In both cases
-require a fresh replay, no surviving WAL tail, a
+The latter case adds the pending WAL marker that a process leaves when
+it ends inside a commit. It must not block the replacement. In both cases
+require a fresh replay, no surviving WAL tail or marker, a
 separate facet file left intact and a read with no new commit. The node
 and term stay live throughout this process restart.
 

@@ -105,7 +105,9 @@ const store = createServer(async (req, res) => {
         }
       } else if (scenario === 'burst') assert.ok(!seen.has(key), key);
       seen.add(key);
-      if (++reads === 1 && !scenario.startsWith('reload-') && !scenario.startsWith('late') && scenario !== 'retained-facet') {
+      if (scenario.startsWith('death-')) {
+        // The second process opens from the bucket at once.
+      } else if (++reads === 1 && !scenario.startsWith('reload-') && !scenario.startsWith('late') && scenario !== 'retained-facet') {
         child.stdin.write('!');
         left = (async () => {
           for (;;) {
@@ -150,7 +152,9 @@ try {
     'retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
-    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain'];
+    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain',
+    'death-first', 'death-before', 'death-granted', 'death-reported',
+    'death-clear', 'death-clear-granted', 'death-clear-reported'];
   for (const [index, name] of scenarios.entries()) {
     scenario = name;
     ordinal = index;
@@ -224,6 +228,11 @@ try {
       }
     }
     assert.deepEqual(await closed, [0, null], errors);
+    if (scenario.startsWith('death-')) {
+      // What the owner's log had was uploaded before the second process opened the object.
+      if (scenario !== 'death-first') assert.ok([...objects.keys()].some(k => k.includes('/log0-0000000000000001-')));
+      continue;
+    }
     if (scenario === 'pruned-facet') {
       const events = [];
       for await (const line of lines) {
