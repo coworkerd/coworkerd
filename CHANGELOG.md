@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.7.6 (2026-12-26)
+
+One repair. Upgrade from 0.7.5 or 0.7.4, one node at a time. See the [0.7.6 release notes](docs/releases/0.7.6.md).
+
 - A facet no longer fails call after call when a request comes about 10 seconds after the last one, just as its object is
   closed for being idle. It hit objects that write nothing themselves and keep their data in facets only.
   [#1138](https://github.com/coworkerd/coworkerd/issues/1138)
