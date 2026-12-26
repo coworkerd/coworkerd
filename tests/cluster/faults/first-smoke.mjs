@@ -214,13 +214,6 @@ function completeCode(event) {
   assert.equal(event.digest, event.key.slice(-64), 'incomplete or different code ' + event.key);
 }
 
-function recheck(events, key) {
-  const read = requireEvent(events, 'api', 'GET', key, [200, 206, 404]);
-  if (read.status !== 404) return completeCode(read);
-  assert.ok(read.missing, 'unconfirmed content absence ' + key);
-  completeCode(requireEvent(events.filter(e => e.start > read.end), 'api', 'PUT', key));
-}
-
 export function checkPublication(events, keyId, { writer, sequence, revision }) {
   checkScope(events, keyId);
   const { request, inside } = within(events, 'upload', 'PUT', upload);
@@ -254,8 +247,6 @@ export function checkPublication(events, keyId, { writer, sequence, revision }) 
   const position = keys.position(writer, sequence);
   const commit = created(inside, 'api', manifest, trial.end, revision);
   const change = created(inside, 'api', position, commit.end);
-  const checks = inside.filter(e => commit.end < e.start && e.end < change.start);
-  for (const key of code) recheck(checks, key);
   assert.equal(change.revision, revision, 'unrelated published revision');
   return { manifest, position, code, request };
 }

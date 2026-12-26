@@ -2634,8 +2634,9 @@ void restartBurst(int argc, char** argv) {
     node.bind(clock, 250, 15000).wait(wait);
     check(node.checked() == stack.proposal && node.member() == stack.local &&
         stack.savedId() == stack.proposal.clusterId, "wrong cluster before admission");
+    Files files(store);
     NodeDeployment<Store> deployment(node, config, clock, limits, "entry.test",
-        revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}});
+        revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}}, &files);
     deployment.start().wait(wait);
     auto& live = deployment.catalog();
     check(store.directories == std::vector<std::string>{featuresPrefix(), featuresPrefix(), changesPrefix(),
