@@ -153,7 +153,8 @@ try {
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain',
-    'death-first', 'death-granted', 'death-reported', 'death-clear', 'death-clear-granted', 'death-clear-reported'];
+    'death-first', 'death-before', 'death-granted', 'death-reported',
+    'death-clear', 'death-clear-granted', 'death-clear-reported'];
   for (const [index, name] of scenarios.entries()) {
     scenario = name;
     ordinal = index;

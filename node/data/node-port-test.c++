@@ -1512,7 +1512,8 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
 
 // A process ends in the middle of a commit. The next one opens the object
 // with exactly the commits confirmed before, and can write again.
-void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, std::string_view scenario) {
+void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, std::string_view scenario,
+    const std::string& stack) {
   auto& wait = writer.io.waitScope;
   auto& timer = writer.io.provider->getTimer();
   auto& root = writer.root;
@@ -1521,6 +1522,23 @@ void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, st
   auto host = text(durableHostName(root.namespaceId, root.objectId, root.dataEpoch));
   auto storage = text(ref.storageId) + little(0, 8) + text("");
   auto route = text(durableHostName(root.namespaceId, root.objectId, root.dataEpoch) + "/0");
+  // The files as a real process treats them. It lays the marker before it
+  // proposes, with the length of the WAL that stays valid, then writes the
+  // WAL under its grant and removes the marker before it reports.
+  auto fs = kj::newDiskFilesystem();
+  auto file = [&](const char* suffix) {
+    return fs->getCurrentPath().evalNative(ref.databasePath(stack, 0, suffix).string().c_str());
+  };
+  auto exists = [&](const char* suffix) { return fs->getRoot().exists(file(suffix)); };
+  auto lay = [&](uint64_t bytes) {
+    auto prefix = little(bytes, 8) + little(~bytes, 8);
+    fs->getRoot().openFile(file("-wal-pending"), kj::WriteMode::CREATE)
+        ->writeAll(kj::arrayPtr(prefix.data(), prefix.size()).asBytes());
+  };
+  auto writeWal = [&] {
+    fs->getRoot().openFile(file("-wal"), kj::WriteMode::CREATE | kj::WriteMode::MODIFY)->writeAll("frames");
+    fs->getRoot().remove(file("-wal-pending"));
+  };
   uint64_t serial = 0;
   std::string id;
   auto send = [&](EmptyWriter& child, std::string body) {
@@ -1544,6 +1562,8 @@ void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, st
   auto open = [&](EmptyWriter& child, uint64_t number, uint64_t through) {
     id = little(number, 8);
     auto selected = action(child, 1, host + text(ref.uniqueKey) + storage);
+    KJ_REQUIRE(exists("") == bool(through) && !exists("-wal") && !exists("-wal-pending"),
+        "the process would refuse to open over what the last one left");
     KJ_REQUIRE(selected.substr(140, 16) == little(through, 8) + little(4096, 4) + little(through ? 1 : 0, 4),
         "opened another position than the confirmed one");
     if (through) action(child, 2, little(1, 4) + std::string(4096, 0));
@@ -1556,6 +1576,7 @@ void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, st
   // The page count before and after, then the first frame of a single one.
   auto grant = [&](EmptyWriter& child, uint64_t n, uint32_t before, uint32_t after, uint32_t first,
       std::string ticket = {}) {
+    lay(first == 1 ? 0 : 32 + (first - 1) * (4096 + 24));
     action(child, ticket.empty() ? 5 : 12, attempt(n) + little(4096, 4) + little(before, 4) + little(after, 4) +
         little(first, 4) + little(1, 4) + little(0, 1) + ticket);
   };
@@ -1568,6 +1589,7 @@ void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, st
     auto header = be(0x377f0683) + be(3007000) + be(4096) + std::string(12, 0) + be(0x1604e6d7) + be(0xbcddce90);
     auto frame = be(1) + be(1) + std::string(8, 0) + be(0x335e0a33) + be(0x50db0b2d) + std::string(4096, 0);
     grant(child, 1, before, 1, 1);
+    writeWal();
     action(child, 6, attempt(1));
     send(child, little(2, 1) + id + little(1, 8) + route + host + storage + little(1, 8) +
         little(0, 8) + little(4096, 4) + little(1, 4) + little(1, 4) + little(1, 4) +
@@ -1585,10 +1607,15 @@ void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, st
     ticket = little(++serial, 8);
     action(writer, 11, ticket);
   }
-  if (scenario != "death-clear") {
+  if (scenario == "death-before") {
+    lay(32 + 4096 + 24);  // Its proposal never leaves the process.
+  } else if (scenario != "death-clear") {
     // The database grows, so a commit that stays counted is seen in its size.
     grant(writer, 2, 1, 1 + confirmed, 1 + confirmed, ticket);
-    if (!scenario.ends_with("-granted")) action(writer, 6, attempt(2));
+    if (!scenario.ends_with("-granted")) {
+      writeWal();
+      action(writer, 6, attempt(2));
+    }
   }
   writer.peer = nullptr;
   request.hold.finish();
@@ -2079,22 +2106,15 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     KJ_REQUIRE(!reserve(wrong, 8).ready && !disk.evidence().published);
     KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
     for (auto suffix: {"", "-wal", "-journal", "-shm"}) seedStale(suffix);
-    if (marker) {
-      seedStale("-wal-pending");
-      // The marker requires separate reconciliation. An otherwise valid
-      // replay cannot clear it or replace the suspect WAL in passing.
-      auto denied = reserve(object, 8);
-      KJ_REQUIRE(!denied.ready && std::filesystem::file_size(storage.databasePath(stack, 0, "-wal")) == debris.size() &&
-          std::filesystem::file_size(storage.databasePath(stack, 0)) == debris.size());
-      KJ_REQUIRE(std::filesystem::remove(storage.databasePath(stack, 0, "-wal-pending")));
-    }
+    // A process that ended inside a commit leaves its marker behind too.
+    if (marker) seedStale("-wal-pending");
     // Reinstall on the same node. The evicted charge from the first
     // writer must agree with the recovered size, also after a clear.
     auto read = reserve(object, 8);
     KJ_REQUIRE(read.ready, read.code.c_str(), read.reason.c_str());
     KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) == bytes &&
         std::filesystem::file_size(storage.databasePath(stack, 1)) == debris.size());
-    for (auto suffix: {"-wal", "-journal", "-shm"})
+    for (auto suffix: {"-wal", "-journal", "-shm", "-wal-pending"})
       KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
     read.hold.sent();
     auto resumed = grant.writerAttached(db, term);
@@ -4058,7 +4078,7 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.reason.c_str());
     writer.launch(7);
     if (scenario.starts_with("death-")) {
-      deathInCommit(writer, *channel, scenario);
+      deathInCommit(writer, *channel, scenario, root);
       shards.dropAll("finished the death in a commit");
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;

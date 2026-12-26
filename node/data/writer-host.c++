@@ -80,12 +80,12 @@ void WriterOpening::installImage(const std::filesystem::path& stack,
     auto name = ref.databasePath({}, target.facet, suffix).filename().string();
     return kj::Path({name.c_str()});
   };
-  // An interrupted K2 write requires exclusive reconciliation with its
-  // original ticket. A successful bucket replay does not release it.
-  KJ_REQUIRE(!folder->exists(file("-wal-pending")), "unsettled database WAL");
+  // The process lays the pending marker before it proposes a commit and
+  // removes it once the WAL is written. After its end the marker says no
+  // more than the WAL does: what is not in the owner's log did not happen.
   auto discardTail = [&] {
     live();
-    for (auto suffix: {"-wal", "-shm", "-journal"}) folder->tryRemove(file(suffix));
+    for (auto suffix: {"-wal", "-shm", "-journal", "-wal-pending"}) folder->tryRemove(file(suffix));
   };
   auto& base = image->recovered.database;
   if (base.pageCount) {
