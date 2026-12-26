@@ -325,7 +325,9 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
       auto before = slot;
       forgetClaims(slot, forget);
       if (slot != before) fenced = true;
-      if (complete->recheckLoaded) {
+      // The periodic check has nothing against a read that is running. The
+      // catalog lets that read end (TenantCatalog), so it keeps its ticket.
+      if (complete->recheckLoaded && !(complete->routine && entry.ticket)) {
         if (!entry.firstGap && !complete->routine) entry.firstGap = batch + 1;
         refresh.emplace(id, entry.required);
         if (!ready) {

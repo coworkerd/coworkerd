@@ -2840,6 +2840,42 @@ void filesOnDemand(kj::WaitScope& wait) {
   get(11);
 }
 
+// One poll in twelve carries the periodic check behind the entries of a new
+// deployment. The refresh that the entries started has to be installed.
+void checkDuringRefresh(kj::WaitScope& wait) {
+  for (bool cold: {false, true}) {
+    Node n(wait);
+    if (!cold) check(std::holds_alternative<RuntimeRequest>(n.route(wait)), "missing resident");
+    auto later = module("a", "export default {later: 1}");
+    n.store.put(later);
+    ++n.tenant.revision;
+    n.tenant.computation[0] = 2;
+    n.contents.modules.push_back({"later.js", "esm", later.key.hash, later.bytes.size()});
+    n.add("site", "two", package("a", n.contents), true);
+    n.store.publish(n.tenant);
+    auto paused = kj::newPromiseAndFulfiller<void>();
+    n.store.delay = key(later.key);
+    n.store.gate = &paused.promise;
+    std::optional<kj::Promise<LiveCatalog<Store>::Prepared>> request;
+    if (cold) request.emplace(n.live.prepare(n.host, "/asset"));
+    n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"a", n.tenant.revision}};
+    if (cold) check(!request->poll(wait) && !n.store.gate, "the first load did not reach its content");
+    else n.live.poll(8, false, false).wait(wait);
+    wait.poll();
+    check(!n.store.gate, "the refresh did not reach its content");
+    auto reads = n.store.reads[key(later.key)];
+    for (int round = 0; round < 3; ++round) n.live.poll(8, false, true).wait(wait);
+    paused.fulfiller->fulfill();
+    n.live.drain().wait(wait);
+    if (cold) check(std::holds_alternative<RuntimeRequest>(request->wait(wait)), "the check ended a first load");
+    auto ticket = n.live.consumers().current("a");
+    check(ticket && ticket->revision->view()->manifest.revision == n.tenant.revision && n.report().pending.empty() &&
+        n.live.health().failedRefreshes().empty(), "the check left a deployment without its confirmation");
+    // The entry reaches a first load only with a later poll, which starts it again.
+    check(cold || n.store.reads[key(later.key)] == reads, "the check started the refresh again");
+  }
+}
+
 void residentAssetAdmission(kj::WaitScope& wait) {
   Node n(wait);
   n.contents.assets = {{"/a/file", n.asset.key.hash, "text/plain", n.asset.bytes.size()}};
@@ -4853,6 +4889,7 @@ int main(int argc, char** argv) {
   interruptedFallback(wait);
   gatewayHandoff(wait);
   filesOnDemand(wait);
+  checkDuringRefresh(wait);
   residentAssetAdmission(wait);
   httpAdmission(wait);
   workerSources(wait);
