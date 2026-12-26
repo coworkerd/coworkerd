@@ -19,12 +19,20 @@ public:
   virtual kj::Promise<AssetRead> readAssetBytes(std::string hash, double deadline) = 0;
 };
 
-// The bytes of static files, for any tenant and from any node loop. They come
-// from the local disk, or from the bucket at the first request.
-class AssetFiles {
+struct StoredFile { std::string tenantId, hash; uint64_t bytes; };
+
+// The bytes of code modules and static files, for any tenant and from any
+// node loop. They come from the local disk, or from the bucket when they are
+// not there. The node keeps none of them in memory.
+class StoredFiles {
 public:
-  virtual ~AssetFiles() noexcept(false) = default;
-  virtual kj::Promise<AssetRead> read(std::string tenantId, std::string hash, double deadline) = 0;
+  virtual ~StoredFiles() noexcept(false) = default;
+  // Code is checked against its hash at every read, a static file when it
+  // comes from the bucket.
+  enum class Use { STATIC, CODE };
+  virtual kj::Promise<AssetRead> read(StoredFile, Use, double deadline) = 0;
+  // Have the file on the disk. The reason if that fails.
+  virtual kj::Promise<std::string> ensure(StoredFile, double deadline) = 0;
   // Ends only with a failure that must stop the node.
   virtual kj::Promise<void> watch() = 0;
   virtual std::string json() const = 0;

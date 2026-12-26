@@ -6,6 +6,7 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -134,21 +135,23 @@ struct Trace {
   BucketFacts& bucket;
   std::vector<Step> steps;
   bool paused = false;
-  kj::Own<kj::PromiseFulfiller<void>> pending;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> pending;  // uploads run side by side
   std::function<void(const Step&)> before;
   std::function<void()> deliverLate;
 
   kj::Promise<void> visit(std::string name, bool write = false) {
-    steps.push_back({std::move(name), write});
+    const Step step{std::move(name), write};
+    steps.push_back(step);
     if (paused) {
       auto pair = kj::newPromiseAndFulfiller<void>();
-      pending = kj::mv(pair.fulfiller);
+      pending.push_back(kj::mv(pair.fulfiller));
       co_await pair.promise;
     }
-    if (before) before(steps.back());
+    if (before) before(step);
   }
   void resume() {
-    auto turn = kj::mv(pending);
+    auto turn = kj::mv(pending.front());
+    pending.pop_front();
     turn->fulfill();
   }
   auto count(const std::string& name) const {
@@ -268,6 +271,13 @@ struct Storage final: TenantStorage {
     co_await io.visit(name, true);
     io.bucket.content[name] = object.bytes;
     io.bucket.ages[name] = 0;
+  }
+  kj::Promise<std::map<std::string, uint64_t>> contentLengths(std::string id) override {
+    co_await io.visit("lengths-" + id);
+    std::map<std::string, uint64_t> result;
+    for (auto& [name, bytes]: io.bucket.content)
+      if (name.starts_with(tenantPrefix(id))) result.emplace(name, bytes.size());
+    co_return result;
   }
   kj::Promise<std::optional<StoredCode>> fetch(CodeKey k) override {
     auto name = key(k);
@@ -725,8 +735,8 @@ void prepares(kj::WaitScope& wait) {
   auto change = key(ChangeKey{writerId, 1});
   c.io.before = [&](const Step& op) {
     if (op.name == commit && op.write) {
-      check(b.content.contains(content) && b.namespaces.contains(nsId) && c.io.count(content) == 2,
-          "committed before upload, verification and registration");
+      check(b.content.contains(content) && b.namespaces.contains(nsId) && c.io.count(content) == 1,
+          "committed before upload and registration");
       check(b.claims[host].empty(), "claimed before manifest");
     }
     if (op.name == hostnamePrefix(host) && op.write) {
@@ -896,30 +906,17 @@ void contentClosure(kj::WaitScope& wait) {
   auto dir = package("a", contents);
   auto def = makeDefinition(dir, "v", true);
   auto other = CodeKey{"b", CodeKey::MODULE, asset.key.hash};
-  for (unsigned fault = 0; fault < 5; ++fault) {
+  {
+    // What the current manifest refers to is not read for another edit, and
+    // a file that the bucket has lost does not stand in the way of one.
     BucketFacts b;
     auto base = initial("a");
     base.workers["worker"].versions["v"] = {def.key.hash, 1};
     b.seed(base);
-    for (auto& object: {def, dir, script, asset}) b.put(object);
+    for (auto& object: {def, script}) b.put(object);
     Client c(b);
-    switch (fault) {
-      case 1: b.content.erase(key(dir.key)); break;
-      case 2: b.content[key(script.key)] = "corrupt"; break;
-      case 3: b.content.erase(key(asset.key)); break;
-      case 4:
-        c.graph.overrides[key(dir.key)] = {script.key, other};
-        b.content[key(other)] = asset.bytes;
-        break;
-    }
-    if (fault) {
-      fails(c.commit("a", append("change")), wait);
-      check(b.history["a"].size() == 1 && c.io.count(key(other)) == 0,
-          "accepted incomplete graph or fetched a foreign key");
-    } else {
-      c.commit("a", append("change")).wait(wait);
-      check(c.io.count(key(script.key)) == 1 && c.io.count(key(asset.key)) == 1, "omitted or repeated a leaf");
-    }
+    c.commit("a", append("change")).wait(wait);
+    for (auto& object: {def, dir, script, asset}) check(c.io.count(key(object.key)) == 0, "read inherited content");
   }
   BucketFacts b;
   b.seed(initial("a"));
@@ -959,97 +956,33 @@ void inconsistentGraph(kj::WaitScope& wait) {
   }
 }
 
-void renewOldContent(kj::WaitScope& wait) {
-  auto shared = module("a", "shared");
-  auto oldDir = package("a", {{{"entry", "esm", shared.key.hash, shared.bytes.size()}}});
-  auto old = makeDefinition(oldDir, "old");
-  auto dir = package("a", {{{"entry", "esm", script.key.hash, 4},
-                             {"shared", "text", shared.key.hash, shared.bytes.size()}}});
-  auto def = makeDefinition(dir);
-  for (bool missingAge: {false, true}) {
-    BucketFacts b;
-    b.seed(initial("a"));
-    Client c(b);
-    b.history["a"][1].workers["worker"].versions["old"] = {old.key.hash, 1};
-    c.storage.missingAge = missingAge;
-    c.storage.minimumAge = 201;
-    for (auto& object: {old, oldDir, shared, def, dir, script}) b.put(object);
-    b.ages = {{key(def.key), 100}, {key(dir.key), 30}, {key(script.key), 101}, {key(shared.key), 201}};
-    auto useStored = [&](auto& base) {
-      Revision r{base};
-      r.manifest.workers["worker"].versions["v"] = {def.key.hash, base.revision + 1};
-      return r;
-    };
-    if (missingAge) {
-      fails(c.commit("a", useStored), wait);
-      check(b.history.at("a").size() == 1, "missing age treated as young");
-      continue;
-    }
-    unsigned renewals = 0;
-    c.io.before = [&](auto& op) {
-      if (op.write && op.name == key(script.key)) ++renewals;
-      if (op.write && op.name == key(ManifestKey{"a", 2})) {
-        check(renewals == 1 && b.ages.at(key(script.key)) == 0 && b.content.at(key(script.key)) == script.bytes,
-            "did not refresh stored bytes before create");
-        auto concurrent = b.history.at("a").at(1);
-        concurrent.revision = 2;
-        b.seed(concurrent);
-        b.ages[key(script.key)] = 150;
-      }
-    };
-    c.commit("a", useStored).wait(wait);
-    check(renewals == 2 && b.ages.at(key(shared.key)) == 201 && b.ages.at(key(def.key)) == 100,
-        "refresh missed conflict or renewed referenced or young content");
-  }
-
+// A deployment sends what the bucket lacks. The same package again brings
+// back what was lost or cut.
+void onlyMissing(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
   Client c(b);
-  for (auto& object: {root, directory, script}) b.put(object);
-  b.ages[key(root.key)] = 50;
-  c.commit("a", [](auto& base) {
-    auto r = addVersion(base);
-    r.content.clear();
-    return r;
-  }).wait(wait);
-  check(b.ages.at(key(root.key)) == 50, "refreshed at exactly half the sweep age");
-}
-
-void concurrentRefresh(kj::WaitScope& wait) {
-  BucketFacts b;
-  b.seed(initial("a"));
-  b.put(directory);
-  b.put(script);
-  b.ages[key(directory.key)] = 130;
-  Client first(b), second(b, secondId);
-  auto prepare = [&](Client& c, std::string label) {
-    auto def = makeDefinition(directory, label);
-    b.put(def);
-    c.io.paused = true;
-    auto writing = c.commit("a", [label, hash = def.key.hash](auto& base) {
-      Revision r{base};
-      r.manifest.workers["worker"].versions[label] = {hash, base.revision + 1};
+  auto sent = [&](const char* note) {
+    std::map<std::string, long> before;
+    for (auto& object: {root, directory, script}) before[key(object.key)] = c.io.count(key(object.key));
+    c.commit("a", [&](auto& base) {
+      auto r = addVersion(base);
+      r.manifest.note = note;
       return r;
-    });
-    for (;;) {
-      check(!writing.poll(wait), "missed a refresh");
-      const auto& op = c.io.steps.back();
-      if (op.write && op.name == key(directory.key)) break;
-      c.io.resume();
+    }).wait(wait);
+    std::set<std::string> result;
+    for (auto& object: {root, directory, script}) {
+      check(b.content.at(key(object.key)) == object.bytes, "content missing after a deployment");
+      if (c.io.count(key(object.key)) != before[key(object.key)]) result.insert(key(object.key));
     }
-    return writing;
+    return result;
   };
-  auto a = prepare(first, "first");
-  auto d = prepare(second, "second");
-  first.io.paused = second.io.paused = false;
-  first.io.resume();
-  a.wait(wait);
-  second.io.resume();
-  d.wait(wait);
-  auto latest = first.store.read("a").wait(wait);
-  check(latest && latest->workers.at("worker").versions.size() == 2 &&
-      b.content.at(key(directory.key)) == directory.bytes && b.ages.at(key(directory.key)) == 0,
-      "concurrent refresh deleted or lost a version");
+  check(sent("first").size() == 3, "first deployment");
+  check(sent("again").empty(), "sent or read again what the bucket has");
+  b.content.erase(key(script.key));
+  b.content[key(directory.key)].pop_back();
+  check(sent("repair") == std::set{key(script.key), key(directory.key)}, "did not repair a lost and a cut object");
+  check(c.io.count("writer check") <= 3 * 3, "checked the writer for each object");
 }
 
 void guardedMappings(kj::WaitScope& wait) {
@@ -1622,10 +1555,10 @@ void resumeSecondLook(kj::WaitScope& wait) {
     BucketFacts b;
     b.seed(initial("a"));
     Client c(b);
-    auto reused = script.key;
     b.put(script);
     c.io.before = [&](auto& op) {
-      if (!op.write && op.name == key(reused) && b.history.at("a").contains(2)) KJ_FAIL_REQUIRE("second look lost");
+      if (!op.write && op.name == key(NamespaceKey{nsId, false}) && b.history.at("a").contains(2))
+        KJ_FAIL_REQUIRE("second look lost");
     };
     std::optional<Publication> attempt;
     fails(c.store.commit("a", [](auto& base) {
@@ -1633,7 +1566,7 @@ void resumeSecondLook(kj::WaitScope& wait) {
       r.content.pop_back();  // Reuse the existing leaf.
       return r;
     }, attempt), wait);
-    check(attempt->confirmed && attempt->addedContent.size() == 3 && attempt->addedRegistrations.size() == 1,
+    check(attempt->confirmed && attempt->addedRegistrations.size() == 1,
         "did not retain new references across confirmation");
     auto later = b.history.at("a").at(2);
     later.note = "other edit";
@@ -1642,11 +1575,10 @@ void resumeSecondLook(kj::WaitScope& wait) {
     b.seed(later);
     b.history.at("a").erase(1);
     b.deletedNamespaces.insert(nsId);
-    b.content.erase(key(reused));
     c.io.before = nullptr;
     fails(c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt), wait);
     auto& result = b.history.at("a").rbegin()->second;
-    check(result.note == "other edit" && b.content.at(key(reused)) == script.bytes && b.claims[host].empty() &&
+    check(result.note == "other edit" && b.claims[host].empty() &&
         (replace ? result.databases.at("db").id == std::string(64, 'f') : result.databases.empty()),
         "retry needed the pruned base or removed a replacement");
   }
@@ -1788,27 +1720,6 @@ void interruptedNamespaceRepair(kj::WaitScope& wait) {
         b.changes.size() == 1 && b.changes.at(position).revisions.at("a") == 3,
         "changed correction bytes, lost publication, or reported the edit as successful");
   }
-}
-
-void restoreAfterCommit(kj::WaitScope& wait) {
-  BucketFacts b;
-  b.seed(initial("a"));
-  Client c(b);
-  b.put(directory);
-  b.put(script);
-  c.storage.afterCreate = [&] { b.content.clear(); };
-  c.io.before = [&](auto& op) {
-    if (op.write && op.name == hostnamePrefix(host)) {
-      check(b.content.at(key(root.key)) == root.bytes && b.content.at(key(directory.key)) == directory.bytes &&
-          b.content.at(key(script.key)) == script.bytes, "announced before restoring missing content");
-    }
-  };
-  c.commit("a", [](auto& base) {
-    auto r = deploy(base);
-    r.content.resize(1);
-    return r;
-  }).wait(wait);
-  check(b.content.size() == 3, "post-commit check missed a staged module");
 }
 
 // Use the wire sizes of a GCM nonce and tag. This fake never decrypts.
@@ -3563,8 +3474,7 @@ int main() {
   readOnlyManifest(wait);
   inconsistentGraph(wait);
   contentClosure(wait);
-  renewOldContent(wait);
-  restoreAfterCommit(wait);
+  onlyMissing(wait);
   namespaceLostAfterCommit(wait);
   interruptedNamespaceRepair(wait);
   deletionDuringRepair(wait);
@@ -3574,7 +3484,6 @@ int main() {
   releaseAfterPurge(wait);
   tenantDeletion(wait);
   refreshRegistrations(wait);
-  concurrentRefresh(wait);
   resumeSecondLook(wait);
   namespaceRebase(wait);
   interruptedRegistration(wait);

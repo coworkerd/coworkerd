@@ -19,7 +19,7 @@
 #include "ingress-routing.h"
 #include "selected-ingress.h"
 #include "desired-state.h"
-#include "catalog/asset-files.h"
+#include "catalog/file-cache.h"
 #include "package-io.h"
 #include "durable-root-guard.h"
 #include "state/keys.h"
@@ -3725,46 +3725,40 @@ void cache() {
   const auto first = objectSha256("first"), second = objectSha256("second");
   storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, first}), "first").wait(io.waitScope);
   storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, second}), "second").wait(io.waitScope);
-  auto a = cache.read("app", first, 1000);
-  auto again = cache.read("app", first, 1000);
-  auto b = cache.read("app", second, 1000);
+  auto a = cache.read({"app", first, 5}, false, 1000);
+  auto again = cache.read({"app", first, 5}, false, 1000);
+  auto b = cache.read({"app", second, 6}, false, 1000);
   KJ_REQUIRE(a.wait(io.waitScope).bytes == "first");
   KJ_REQUIRE(again.wait(io.waitScope).bytes == "first");
   KJ_REQUIRE(b.wait(io.waitScope).bytes == "second");
   KJ_REQUIRE(stats.fetchStarted == 2 && stats.singleFlightMerged == 1);
-  KJ_REQUIRE(cache.read("other", first, 1000).wait(io.waitScope).reason == "object not found",
+  KJ_REQUIRE(cache.read({"other", first, 5}, false, 1000).wait(io.waitScope).reason == "object not found",
       "a matching digest in another tenant cannot satisfy a cache miss");
-  KJ_REQUIRE(cache.read("app", first, 1000).wait(io.waitScope).bytes == "first" && stats.fetchStarted == 3,
+  KJ_REQUIRE(cache.read({"app", first, 5}, false, 1000).wait(io.waitScope).bytes == "first" && stats.fetchStarted == 3,
       "a file on the disk was fetched again");
   // A file that was cut or lost on the disk costs a fetch, not the answer.
   const auto onDisk = [&](const std::string& hash) { return config.directory / ("app." + hash); };
   for (auto cut : {"fir", "first and more"}) {
     const auto before = stats.fetchStarted.load();
     write(onDisk(first), cut);
-    KJ_REQUIRE(cache.read("app", first, 1000).wait(io.waitScope).bytes == "first" && stats.fetchStarted == before + 1);
+    KJ_REQUIRE(cache.read({"app", first, 5}, false, 1000).wait(io.waitScope).bytes == "first" && stats.fetchStarted == before + 1);
   }
   std::filesystem::remove(onDisk(first));
-  KJ_REQUIRE(cache.read("app", first, 1000).wait(io.waitScope).bytes == "first" && stats.fetchStarted == 6);
-  KJ_REQUIRE(stats.entries == 2 && stats.bytes == 2 * (4096 + 256));
+  KJ_REQUIRE(cache.read({"app", first, 5}, false, 1000).wait(io.waitScope).bytes == "first" && stats.fetchStarted == 6);
+  // Code is checked at every read, a static file only when it arrives.
+  write(onDisk(first), "firsT");
+  KJ_REQUIRE(cache.read({"app", first, 5}, false, 1000).wait(io.waitScope).bytes == "firsT" && stats.fetchStarted == 6);
+  KJ_REQUIRE(cache.read({"app", first, 5}, true, 1000).wait(io.waitScope).bytes == "first" && stats.fetchStarted == 7);
 
-  // The next process serves the same files without the bucket. It checks
-  // each one at its first read, removes an unfinished download and leaves
-  // alone what is not its own.
-  const auto third = objectSha256("third");
-  storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, third}), "third").wait(io.waitScope);
-  write(onDisk(third), "thirD");
-  write(onDisk(first + ".tmp"), "fir");
+  // The next process finds the same files, and what is not its own stays.
   write(config.directory / "note.txt", "mine");
+  std::filesystem::remove_all(settings.directory);
   BundleCacheStats restarted;
   BundleCache next(storage, config, timer, restarted);
-  KJ_REQUIRE(restarted.entries == 3);
-  KJ_REQUIRE(next.read("app", third, 1000).wait(io.waitScope).bytes == "third" && restarted.fetchStarted == 1,
-      "bytes from an earlier process were not checked");
-  std::filesystem::remove_all(settings.directory);
-  KJ_REQUIRE(next.read("app", first, 1000).wait(io.waitScope).bytes == "first" &&
-      next.read("app", second, 1000).wait(io.waitScope).bytes == "second");
-  KJ_REQUIRE(restarted.entries == 3 && restarted.hits == 2 && restarted.fetchStarted == 1);
-  KJ_REQUIRE(!std::filesystem::exists(onDisk(first + ".tmp")) && std::filesystem::exists(config.directory / "note.txt"));
+  KJ_REQUIRE(next.read({"app", first, 5}, true, 1000).wait(io.waitScope).bytes == "first" &&
+      next.ensure({"app", second, 6}, 1000).wait(io.waitScope).empty() && restarted.fetchStarted == 0);
+  KJ_REQUIRE(!next.ensure({"app", objectSha256("third"), 5}, 1000).wait(io.waitScope).empty());
+  KJ_REQUIRE(std::filesystem::exists(config.directory / "note.txt"));
 }
 class BundleStoreFault final: public kj::HttpService {
 public:
@@ -3831,12 +3825,11 @@ void cacheFaults(bool slow) {
   const auto key = objectSha256("good");
   const auto expectEmpty = [&] {
     KJ_REQUIRE(!std::filesystem::exists(settings.directory), "unverified bytes reached disk cache");
-    KJ_REQUIRE(stats.entries == 0);
   };
   using Mode = BundleStoreFault::Mode;
   if (slow) {
     service.mode = Mode::SLOW;
-    auto request = cache.read("app", key, 20).eagerlyEvaluate(nullptr);
+    auto request = cache.read({"app", key, 4}, false, 20).eagerlyEvaluate(nullptr);
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(service.waiting.promise)).wait(io.waitScope);
     clock.advanceTo(clock.now() + 19 * kj::MILLISECONDS);
     KJ_REQUIRE(!request.poll(io.waitScope), "the caller is still waiting before its deadline");
@@ -3845,14 +3838,14 @@ void cacheFaults(bool slow) {
     auto timedOut = request.wait(io.waitScope);
     KJ_REQUIRE(timedOut.bytes.empty() && timedOut.reason == "fetch timed out (call deadline)");
     expectEmpty();
-    auto joined = cache.read("app", key, 100).eagerlyEvaluate(nullptr);
+    auto joined = cache.read({"app", key, 4}, false, 100).eagerlyEvaluate(nullptr);
     service.release.fulfiller->fulfill();
     KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(joined)).wait(io.waitScope).bytes == "good");
     KJ_REQUIRE(service.requests == 1 && stats.singleFlightMerged == 1);
   } else {
     auto unavailable = [&](Mode mode, const char* reason) {
       service.mode = mode;
-      auto result = cache.read("app", key, 2000).wait(io.waitScope);
+      auto result = cache.read({"app", key, 4}, false, 2000).wait(io.waitScope);
       KJ_REQUIRE(result.bytes.empty() && result.reason == reason, result.reason.c_str());
       expectEmpty();
     };
@@ -3861,9 +3854,9 @@ void cacheFaults(bool slow) {
     unavailable(Mode::CUT, "fetch failed");
     KJ_REQUIRE(service.cuts > 0, "the fake store must cut a response after writing part of its body");
     service.mode = Mode::GOOD;
-    KJ_REQUIRE(cache.read("app", key, 2000).wait(io.waitScope).bytes == "good");
+    KJ_REQUIRE(cache.read({"app", key, 4}, false, 2000).wait(io.waitScope).bytes == "good");
   }
-  KJ_REQUIRE(stats.entries == 1 && stats.fetchSucceeded == 1);
+  KJ_REQUIRE(stats.fetchSucceeded == 1);
 }
 
 AssetIndex fixtureAssets(std::initializer_list<const char*> paths) {
@@ -3982,7 +3975,7 @@ void assetPackageOwner(bool invalidStartup = false) {
   config.cache.directory = path / "cache";
   ObjectStore(config.objectStore, io.provider->getNetwork(), io.provider->getTimer())
       .put(state::key(file.key), file.bytes).wait(io.waitScope);
-  catalog::AssetFileCache files(config);
+  catalog::FileCache files(config);
   AssetStats stats;
   BindingAssetHandoff handoff;
   VersionDefinition version;
@@ -4252,7 +4245,7 @@ void cacheSingleFlight() {
     BundleCache cache(storage, settings, timer, stats);
     const auto key = objectSha256("good");
     std::vector<kj::Promise<BundleCache::Read>> reads;
-    for (unsigned i = 0; i < 32; ++i) reads.push_back(cache.read("app", key, 2000).eagerlyEvaluate(nullptr));
+    for (unsigned i = 0; i < 32; ++i) reads.push_back(cache.read({"app", key, 4}, false, 2000).eagerlyEvaluate(nullptr));
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(service.waiting.promise)).wait(io.waitScope);
     for (auto& read : reads) KJ_REQUIRE(!read.poll(io.waitScope), "all 32 callers must wait for the same GET");
     KJ_REQUIRE(service.requests == 1 && stats.singleFlightMerged == 31);
@@ -4267,10 +4260,10 @@ void cacheSingleFlight() {
     KJ_REQUIRE(service.requests == tries, "all callers share the same GET retries");
     if (failure) KJ_REQUIRE(!std::filesystem::exists(settings.directory));
     service.mode = Mode::GOOD;
-    KJ_REQUIRE(cache.read("app", key, 2000).wait(io.waitScope).bytes == "good");
-    KJ_REQUIRE(cache.read("app", key, 2000).wait(io.waitScope).bytes == "good");
+    KJ_REQUIRE(cache.read({"app", key, 4}, false, 2000).wait(io.waitScope).bytes == "good");
+    KJ_REQUIRE(cache.read({"app", key, 4}, false, 2000).wait(io.waitScope).bytes == "good");
     KJ_REQUIRE(service.requests == tries + (failure ? 1 : 0));
-    KJ_REQUIRE(stats.entries == 1 && stats.fetchSucceeded == 1);
+    KJ_REQUIRE(stats.fetchSucceeded == 1);
   }
 }
 
@@ -4284,45 +4277,50 @@ void cacheCapacity() {
   ObjectStore storage(config, io.provider->getNetwork(), timer);
   BundleCacheConfig settings;
   settings.directory = path / "cache";
-  // One bound for all tenants, in blocks of the disk and places in the
-  // directory: three files of three bytes each fill it.
+  // One bound for all tenants. Ten files fill it. The next one takes the
+  // place of the least recently used, down to nine tenths. A later process
+  // counts what it finds.
   constexpr uint64_t one = 4096 + 256;
-  settings.maxBytes = 3 * one;
-  BundleCacheStats stats;
-  std::map<std::string, std::string> tenants{{"aaa", "app"}, {"bbb", "other"}, {"ccc", "app"}, {"ddd", "third"}};
-  const std::string large(3 * 4096 + 1, 'x');
-  tenants[large] = "app";
-  for (const auto& [data, tenant] : tenants)
-    storage.put(state::key(state::CodeKey{tenant, state::CodeKey::MODULE, objectSha256(data)}), data).wait(io.waitScope);
-  auto kept = [&](const std::string& data) {
-    return std::filesystem::exists(settings.directory / (tenants.at(data) + "." + objectSha256(data)));
+  settings.maxBytes = 10 * one;
+  auto name = [](int i) { return "file " + std::to_string(i); };
+  auto path0 = [&](int i) { return settings.directory / ("app." + objectSha256(name(i))); };
+  for (int i = 0; i < 13; ++i)
+    storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256(name(i))}), name(i)).wait(io.waitScope);
+  auto read = [&](BundleCache& cache, int i) {
+    KJ_REQUIRE(cache.read({"app", objectSha256(name(i)), name(i).size()}, false, 1000).wait(io.waitScope).bytes == name(i));
+  };
+  auto age = [&](int i, int hours) {
+    std::filesystem::last_write_time(path0(i), std::filesystem::file_time_type::clock::now() - std::chrono::hours(hours));
   };
   {
+    BundleCacheStats stats;
     BundleCache cache(storage, settings, timer, stats);
-    auto read = [&](const std::string& data) {
-      KJ_REQUIRE(cache.read(tenants.at(data), objectSha256(data), 1000).wait(io.waitScope).bytes == data);
-    };
-    for (auto data : {"aaa", "bbb", "ccc", "aaa"}) read(data);
-    KJ_REQUIRE(stats.bytes == settings.maxBytes && stats.evictions == 0 && stats.fetchStarted == 3);
-    read("ddd");
-    KJ_REQUIRE(kept("aaa") && !kept("bbb") && kept("ccc") && kept("ddd"), "not the least recently used file went");
-    KJ_REQUIRE(stats.bytes == settings.maxBytes && stats.evictions == 1);
-    read(large);
-    KJ_REQUIRE(!kept(large) && stats.notKept == 1 && stats.evictions == 1, "a file above the bound is served, not kept");
+    for (int i = 0; i < 10; ++i) read(cache, i);
+    KJ_REQUIRE(stats.bytes == settings.maxBytes && stats.evictions == 0);
+    for (int i = 0; i < 10; ++i) age(i, 20 + i);
+    read(cache, 9);  // the oldest, in use again
+    read(cache, 10);
+    KJ_REQUIRE(stats.evictions == 2 && stats.bytes == 9 * one);
+    KJ_REQUIRE(std::filesystem::exists(path0(9)) && !std::filesystem::exists(path0(8)) &&
+        !std::filesystem::exists(path0(7)) && std::filesystem::exists(path0(6)));
   }
-  settings.maxBytes = one;
-  {
-    BundleCacheStats smaller;
-    BundleCache cache(storage, settings, timer, smaller);
-    KJ_REQUIRE(smaller.entries == 1 && smaller.bytes == one && smaller.evictions == 2, "a lower bound was not applied");
-  }
+  BundleCacheStats stats;
+  BundleCache cache(storage, settings, timer, stats);
+  read(cache, 11);
+  KJ_REQUIRE(stats.bytes == 10 * one && stats.evictions == 0, "the files of an earlier process were not counted");
+  read(cache, 12);
+  KJ_REQUIRE(stats.bytes <= settings.maxBytes && stats.evictions > 0);
+  const std::string large(11 * 4096, 'x');
+  storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256(large)}), large).wait(io.waitScope);
+  KJ_REQUIRE(cache.read({"app", objectSha256(large), large.size()}, true, 1000).wait(io.waitScope).bytes == large &&
+      stats.notKept == 1, "a file above the bound is served, not kept");
   // Without a usable directory every file still comes from the bucket.
   write(path / "file", "");
   settings.directory = path / "file" / "cache";
   BundleCacheStats unusable;
-  BundleCache cache(storage, settings, timer, unusable);
-  for (int i = 0; i < 2; ++i) KJ_REQUIRE(cache.read("app", objectSha256("aaa"), 1000).wait(io.waitScope).bytes == "aaa");
-  KJ_REQUIRE(unusable.fetchSucceeded == 2 && unusable.notKept == 2 && unusable.entries == 0);
+  BundleCache none(storage, settings, timer, unusable);
+  for (int i = 0; i < 2; ++i) read(none, 0);
+  KJ_REQUIRE(unusable.fetchSucceeded == 2 && unusable.notKept == 2);
 }
 
 void compactInvocationJson() {

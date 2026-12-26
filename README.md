@@ -23,7 +23,7 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.7.6
+## Status: 0.7.7
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
 `coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. The container image, for both
@@ -60,6 +60,9 @@ In 0.7.5 a request no longer waits for the object store when its Worker is loade
 bucket does not change. See the [0.7.5 release notes](docs/releases/0.7.5.md).
 0.7.6 repairs facets that failed call after call when they were called about every 10 seconds. See the
 [0.7.6 release notes](docs/releases/0.7.6.md).
+In 0.7.7 a node keeps code and static files on its disk and fetches a file when it is needed, so that sites with many
+files can be deployed. A deployment sends only the files that are missing. See the
+[0.7.7 release notes](docs/releases/0.7.7.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 
@@ -89,11 +92,11 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.7.6 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.7 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.7.6-linux-arm64.tar.gz
-cd coworkerd-0.7.6-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.7-linux-arm64.tar.gz
+cd coworkerd-0.7.7-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 

@@ -212,6 +212,7 @@ struct Bucket final: TenantStorage {
   uint64_t monotonicMs() const override { return 1; }
   kj::Promise<std::optional<uint64_t>> ageMs(Key) override { co_return 1; }
   kj::Promise<void> upload(CodeObject) override { KJ_UNREACHABLE; }
+  kj::Promise<std::map<std::string, uint64_t>> contentLengths(std::string) override { KJ_UNREACHABLE; }
   kj::Promise<std::optional<StoredCode>> fetch(CodeKey) override { KJ_UNREACHABLE; }
   std::string encode(const Manifest& m, ManifestLimits limits) const override { return encodeManifest(m, limits); }
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {

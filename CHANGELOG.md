@@ -1,11 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.7.7 (2026-12-26)
 
+Upgrade from 0.7.4, 0.7.5 or 0.7.6, one node at a time. A node now uses up to 5 GiB of its disk for code and static files.
+See the [0.7.7 release notes](docs/releases/0.7.7.md).
+
+- Static files are fetched at their first request and kept on the disk, no longer all of them in memory. A site with many
+  files can be deployed. [#1147](https://github.com/coworkerd/coworkerd/pull/1147)
+- The code of Workers is on the disk and is read when an isolate starts. A deployment uploads only what the bucket lacks.
+  [#1149](https://github.com/coworkerd/coworkerd/pull/1149)
+- The file list of a package is decoded once for each version. [#1148](https://github.com/coworkerd/coworkerd/pull/1148)
 - An object whose durable process ended in the middle of a commit or of `deleteAll()` opens again, with every confirmed
-  write. Since 0.7.0 it answered 503 until its node restarted. A commit that the process had not yet handed to the node
-  did not happen; its caller got no success.
-  [#1143](https://github.com/coworkerd/coworkerd/issues/1143)
+  write. [#1143](https://github.com/coworkerd/coworkerd/issues/1143)
 
 ## 0.7.6 (2026-12-26)
 

@@ -252,22 +252,24 @@ Resolving versions lazily, the first time each Worker is called, would not work:
 
 **Object storage** keeps each tenant’s code under `tenants/<tenant id>/`. The full keys are `tenants/<tenant id>/definitions/<definitionHash>` for definitions, `tenants/<tenant id>/packages/<hash>` for package directories and `tenants/<tenant id>/modules/<hash>` for modules and static assets. A reader uses the tenant and hash to fetch an object directly. In 0.7.0 the sweep reports old content that the latest revision no longer references and leaves it in the bucket.
 
-**What a node holds of a tenant it serves:** in memory the manifest, the definitions, the package directories and the code modules, each checked against its hash. The bytes of static files are not among them.
+**What a node holds of a tenant it serves:** in memory the manifest, and of the active versions the definitions and the package directories, each checked against its hash. No code module and no static file is among them.
 
 1. The first request for a tenant loads this set. Until it is complete the request waits.
-2. A name is the hash of its bytes, so nothing that was checked is ever read again: the periodic check of a loaded tenant reads its manifest and its hostname claims, and no content while the manifest is the same. After an edit the node reads what the edit brought and takes the rest from memory.
-3. A tenant in service keeps what it has, whatever becomes of the bucket's copy. An edit whose new content is missing or damaged is not installed, and the earlier revision goes on.
+2. A name is the hash of its bytes, so nothing that was checked is ever read again: the periodic check of a loaded tenant reads its manifest and its hostname claims, and nothing else while the manifest is the same. After an edit the node reads what the edit brought and takes the rest from memory.
+3. The versions that an edit replaces stay until the next edit: for some seconds other nodes send calls that are locked to them. For an older version the node fetches the definition and the directory with the call.
+4. A tenant in service keeps what it has, whatever becomes of the bucket's copy. An edit whose new content is missing or damaged is not installed, and the earlier revision goes on.
 
-**Static files** are fetched at their first request, one by one, and kept in `storage.cacheDirectory` (by default `cache/` in the stack directory), as `assets/<tenant id>.<hash>`:
+**Code modules and static files** are on the local disk, in `storage.cacheDirectory` (by default `cache/` in the stack directory), as `files/<tenant id>.<hash>`. The node looks a file up by this name and fetches it when it is not there.
 
-1. The cache has one bound for the whole node, `storage.cacheMaxBytes` (512 MiB), counted in blocks of 4 KiB and with the space of the directory. When a new file needs the space, the least recently used files go. Nothing expires, and the files of a deleted tenant stay until their space is needed.
-2. A file is fetched once however many requests wait for it. Each request waits until its own deadline, and the download goes on for later requests. At most 32 downloads run at once.
-3. A file is checked against its hash when it comes from the bucket, and once more at the first read of a later process. An answer from the disk does not hash the file again. A copy on the disk that is missing, has another length or fails its check is fetched again. Bytes that something else changes in this directory while the node runs, without a change of the length, are served until the file goes or the process ends. Code does not take this way: its modules are held in memory and checked when they are loaded.
-4. A file that cannot be kept -- the disk is full or read-only, or the file is larger than the bound -- is fetched for each request and still served.
-5. A file that cannot be fetched fails its own request with `ASSET_UNAVAILABLE`, and nothing else.
-6. The cache outlives the process. A bucket path always names the tenant, and one tenant's request never reads another tenant's copy.
+1. Code is read when an isolate loads the version, and only then: at the load check before a version's first call in a process. If it cannot be had, the call is refused before it executes, and the next candidate is tried. When an edit activates a package, its code is fetched before the edit is installed.
+2. A static file is read when it is requested. If it cannot be fetched, that request ends with `ASSET_UNAVAILABLE`, and nothing else.
+3. The cache has one bound for the whole node, `storage.cacheMaxBytes` (5 GiB), counted in blocks of 4 KiB and with the space of the directory. When a new file would pass it, the least recently used files go, down to nine tenths. Nothing expires, and the files of a deleted tenant stay until their space is needed. The node keeps no list of the files.
+4. A file is fetched once however many requests wait for it. Each request waits until its own deadline, and the download goes on for later requests. At most 32 downloads run at once.
+5. Every file is checked against its hash when it comes from the bucket, and code again at every read. A static file from the disk is not hashed again, only its length is checked: bytes that something else changes in this directory without a change of the length are served. A copy that is missing or fails its check is fetched again.
+6. A file that cannot be kept -- the disk is full or read-only, or the file is larger than the bound -- is fetched each time and still used.
+7. The cache outlives the process. A bucket path always names the tenant, and one tenant's request never reads another tenant's copy.
 
-One thread does all of this, so that no event loop waits for a disk. `bundles.assets` of the node's state counts the entries, their bytes, hits, misses, downloads and evictions.
+One thread does all of this, so that no event loop waits for a disk. `bundles.files` of the node's state counts the bytes, hits, misses, downloads and evictions.
 
 When object storage is down, the deployment state a node has and its cached versions run as usual, uncached ones are refused explicitly, and a desired-state change whose storage request cannot be sent fails with `503 STORAGE_UNAVAILABLE`. Failure after a write was sent does not prove that nothing changed: uploads, activations and route changes answer `503 DEPLOYMENT_OUTCOME_UNKNOWN` when their manifest or publication outcome cannot be confirmed.
 
@@ -580,7 +582,7 @@ input. The node remembers up to 256 such file names across reopens. The
 skipped files still count for replay. Closing an owner stops the merge
 before the next input and discards the unfinished output.
 
-**0.7.3 to 0.7.6 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
+**0.7.3 to 0.7.7 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
 ([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). After an open and after a publication it still
 lists the directory and plans the replay again. Allow space for the inputs, the merged logs and the snapshots
 ([#987](https://github.com/coworkerd/coworkerd/issues/987)). Tests that need records of the candidates set

@@ -157,12 +157,7 @@ const VersionDefinition& fetchLocked(RuntimeClosure& result, const VersionPin& p
   auto package = result.directory(name);
   if (!package) package = result.directories.emplace(v.contentHash, decodeDirectory(get(name))).first->second;
   bool main = v.mainModule.empty();
-  auto verify = [&](const auto& entry) {
-    const auto& leaf = get({tenant, state::CodeKey::MODULE, entry.sha256});
-    KJ_REQUIRE(leaf.bytes.size() == entry.bytes, "wrong locked file size");
-  };
   for (const auto& module : package->modules) {
-    verify(module);
     if (module.name == v.mainModule && (module.type == "esm" || module.type == "cjs")) main = true;
   }
   KJ_REQUIRE(main && v.assets == !package->assets.byPath.empty(), "incomplete locked package");

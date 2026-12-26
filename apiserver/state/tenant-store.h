@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <string>
 #include <variant>
@@ -61,7 +62,6 @@ struct Publication {
   std::string bytes;  // exact create body, including revision.manifest.computation
   // Relative to the base revision, including reused objects not uploaded
   // by this request. Own the bytes and ids needed for step 3 across awaits.
-  std::vector<state::CodeObject> addedContent;
   std::vector<state::NamespaceRegistration> addedRegistrations;
   bool confirmed = false;
   // In process only. Keep the correction's own proposal and publication
@@ -117,16 +117,18 @@ public:
   virtual kj::Promise<ObjectListingPage> listRevisions(std::string tenantId, uint64_t after,
       std::string continuation) = 0;
   virtual kj::Promise<TenantPage> list(std::string continuation, uint32_t limit) = 0;
-  // One configured minimum age for both commit preparation and sweeping.
-  // Missing age metadata fails fetch. On refresh, upload must put the same
-  // verified bytes even if the hash already exists.
+  // One configured minimum age for both commit preparation and sweeping of
+  // registrations. Missing age metadata fails fetch.
   virtual uint64_t sweepAgeMs() const = 0;
   // Read the store age of this exact key, including new registrations.
   // Only absence gives nullopt. Missing clock evidence fails the operation.
   virtual kj::Promise<std::optional<uint64_t>> ageMs(state::Key) = 0;
   // Bound elapsed local time during preparation, never the age of an object.
   virtual uint64_t monotonicMs() const = 0;
+  // The caller has checked the writer. Commit checks it again.
   virtual kj::Promise<void> upload(state::CodeObject) = 0;
+  // The length of every definition, directory, module and file of a tenant, by key.
+  virtual kj::Promise<std::map<std::string, uint64_t>> contentLengths(std::string tenantId) = 0;
   virtual kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey) = 0;
   // Validate quotas and return the complete deterministic encoding, writer
   // identity included. Check the actual stored bytes after an ambiguous PUT.
@@ -137,6 +139,10 @@ public:
   // Such a failure on a retry cannot settle an earlier dispatch.
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
 };
+
+// Checks the writer once, lists the tenant's content once and uploads what is
+// missing or has another length.
+kj::Promise<void> uploadMissing(TenantStorage&, const std::string& tenantId, const std::vector<state::CodeObject>&);
 
 // T8M adds these operations to the store reads used by T8. The request
 // path needs no maintenance implementation or reporting callbacks.
@@ -175,9 +181,9 @@ public:
   kj::Promise<std::optional<state::Manifest>> read(std::string tenantId);
 
   // Check every namespace's tenant and verify the full content graph.
-  // Compare with the base revision. Before dispatch, refresh newly referenced
-  // objects older than half the sweep age and replace equally old new
-  // registrations with fresh random ids throughout the proposal (§6.1).
+  // Compare with the base revision. Upload what the bucket lacks. Before
+  // dispatch, replace new registrations older than half the sweep age with
+  // fresh random ids throughout the proposal (§6.1).
   // Revalidate preparation if half the age elapses before dispatch.
   // Each new namespace id belongs to one proposed revision. Read the base
   // before registering it. If a different base still requires introduction,
@@ -205,8 +211,8 @@ public:
   // allows recomputation against a fresh read.
   //
   // Record confirmation before step 3. Resume only unfinished work in this
-  // process. Recheck every added object and registration. Re-upload missing
-  // bytes. For a missing, mismatched or marked registration, remove only the
+  // process. Recheck every added registration. For a missing, mismatched or
+  // marked registration, remove only the
   // mapping still naming that id in a fresh revision and fail the request.
   // Recheck the id and deletion state on each attempt. Preserve concurrent
   // changes. If deletion is underway, leave the mapping to §9 step 5,

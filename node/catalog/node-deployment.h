@@ -18,7 +18,7 @@ public:
   NodeDeployment(NodeBinding<Objects>& node, DesiredStateConfig config, kj::Timer& timer,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger,
-      typename Live::Updates updates, ConsoleQuotas quotas, AssetFiles* files = nullptr)
+      typename Live::Updates updates, ConsoleQuotas quotas, StoredFiles* files = nullptr)
       : node(node), settings(checkedConfig(node, std::move(config))), timer(timer),
         limits(limits), defaultHost(std::move(defaultHost)), revoked(revoked), cache(cache), ledger(ledger),
         updates(std::move(updates)), quotas(std::move(quotas)), files(files),
@@ -83,7 +83,7 @@ public:
   kj::Promise<void> watchPackageOwner() override { return files ? files->watch() : kj::NEVER_DONE; }
   const DesiredStateConfig& config() const override { return settings; }
   const DeploymentState& state() const override { return empty; }
-  std::string bundlesJson() const override { return files ? "{\"assets\":" + files->json() + "}" : "{}"; }
+  std::string bundlesJson() const override { return files ? "{\"files\":" + files->json() + "}" : "{}"; }
   std::string json(bool full = true) const override {
     KJ_REQUIRE(live.get(), "catalog not started");
     return "{\"backend\":\"objectStore\",\"coverage\":\"loaded\"," + live->statusFields(full) + "}";
@@ -157,7 +157,7 @@ private:
   LoadAdmission ledger;
   typename Live::Updates updates;
   ConsoleQuotas quotas;
-  AssetFiles* const files;
+  StoredFiles* const files;
   const SecretsKey key;
   const DeploymentState empty{};
   bool starting = false, following = false;

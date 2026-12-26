@@ -114,6 +114,12 @@ void failures(kj::WaitScope& wait) {
       }
       co_return;
     });
+    if (fault == "withdrawn") {
+      // A file that is lost during the trial is sent again before the commit.
+      result.wait(wait);
+      check(o.data.contains(key(s.script.key)) && o.data.contains(key(ManifestKey{"a", 2})), "committed a lost file");
+      continue;
+    }
     auto error = failed(wait, kj::mv(result));
     if (fault == "contended") {
       check(isWriteConflict(error) && s.trials == 9 && o.revision(10).workers.empty(), "ignored repeated winners");

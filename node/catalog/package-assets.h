@@ -14,7 +14,7 @@ public:
   PackageAssets(const RuntimeClosure& closure, const VersionDefinition& version)
       : PackageAssets(closure.directory({tenantOf(version.workerId), state::CodeKey::PACKAGE, version.contentHash}),
             closure.revision->view()->files, version) {}
-  PackageAssets(SharedDirectory selected, AssetFiles* files, const VersionDefinition& version)
+  PackageAssets(SharedDirectory selected, StoredFiles* files, const VersionDefinition& version)
       : tenant(tenantOf(version.workerId)), package(version.contentHash), files(files), directory(std::move(selected)) {}
 
   bool answers(const VersionDefinition& version, const std::string& path, bool navigate) const {
@@ -32,14 +32,12 @@ public:
     if (!listed || !listed->contains(hash)) co_return AssetRead{{}, "unlisted asset"};
     if (!files) co_return AssetRead{{}, "unavailable asset"};
     const auto size = listed->at(hash);
-    auto result = co_await files->read(tenant, std::move(hash), deadline);
-    if (result.reason.empty() && result.bytes.size() != size) co_return AssetRead{{}, "wrong asset length"};
-    co_return result;
+    co_return co_await files->read({tenant, std::move(hash), size}, StoredFiles::Use::STATIC, deadline);
   }
 
 private:
   const std::string tenant, package;
-  AssetFiles* const files;
+  StoredFiles* const files;
   const SharedDirectory directory;
 };
 

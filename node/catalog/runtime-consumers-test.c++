@@ -755,8 +755,8 @@ void forwardedLabels(kj::WaitScope& wait) {
   VersionPins pins{{"a/app", after}};
   auto forward = bindRuntime(seven, "app", {}, open, pins, fetch);
   verify(forward, true);
-  check(reads == 3 && forward.content(module.key) && forward.content(module.key)->bytes == module.bytes &&
-      !forward.content({"b", state::CodeKey::MODULE, module.key.hash}) &&
+  check(reads == 2 && forward.content(package.key) && forward.content(package.key)->bytes == package.bytes &&
+      !forward.content({"b", state::CodeKey::PACKAGE, package.key.hash}) &&
       !seven->version("app", "next"), "lost or published fetched content");
   auto removed = std::make_shared<LoadedTenant>(*next);
   removed->manifest.revision = 9;
@@ -766,9 +766,9 @@ void forwardedLabels(kj::WaitScope& wait) {
   removed->content = remaining;
   auto nine = runtime.publish(removed, {}).front()->revision;
   verify(bindRuntime(nine, "app", {}, open, prior, fetch), false);
-  check(reads == 4 && !nine->version("app", "v"), "retired label reinstalled or cached bytes reread");
+  check(reads == 3 && !nine->version("app", "v"), "retired label reinstalled or cached bytes reread");
 
-  for (auto kind : {state::CodeKey::DEFINITION, state::CodeKey::PACKAGE, state::CodeKey::MODULE}) {
+  for (auto kind : {state::CodeKey::DEFINITION, state::CodeKey::PACKAGE}) {
     for (bool corrupt : {false, true}) {
       auto bad = [&](const state::CodeKey& key) {
         auto result = fetch(key);
