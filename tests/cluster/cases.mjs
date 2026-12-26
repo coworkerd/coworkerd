@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { assertStatus, durableAnswer, eventually, json, notReady, request, waitForDurableMembership } from './cluster.mjs';
 import { drainFinish, drainTraffic } from './drain-continuity.mjs';
 import { changePartners, continuation, oldDirectory, retainedFacets, rollingRelease, soleReturn } from './ownership-cases.mjs';
 import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
@@ -884,15 +884,18 @@ async function threadedDatabasePlacement(cluster) {
     assert.match(address, /^127\.0\.0\.1:\d+$/);
     return [node, `http://${address}`];
   })));
-  const sqlAt = async (ingress, db, body) => json(await request(peerUrls.get(ingress),
+  const sqlAt = async (ingress, db, body, waitingFor = []) => durableAnswer(await request(peerUrls.get(ingress),
     `/__coworkerd/databases/${tenant.name}/${db.name}/${db.namespaceId}/query`,
-    { method: 'POST', token: cluster.management, body, timeout: 15000 }), 200, `${ingress} SQL to ${db.name}`);
+    { method: 'POST', token: cluster.management, body, timeout: 15000 }), `${ingress} SQL to ${db.name}`, waitingFor);
   const publicSql = (db, body) => cluster.api(`${db.path}/query`, {
     method: 'POST', token: tenant.token, body, timeout: 35000,
   });
-  const read = async db => {
-    const reply = await publicSql(db, { sql: 'SELECT value FROM records' });
-    assert.deepEqual(reply.results, [{ value: db.name }]);
+  const read = async (db, waitingFor = []) => {
+    const reply = await request(cluster.urls.apiserver, `${db.path}/query`, {
+      method: 'POST', token: tenant.token, body: { sql: 'SELECT value FROM records' }, timeout: 35000,
+    });
+    const row = durableAnswer(reply, db.name, waitingFor);
+    assert.deepEqual(row.results, [{ value: db.name }], `${db.name}: HTTP 200 ${reply.text}`);
   };
   const assertMapping = (call, generation) => {
     assert.equal(call.workerId, `${tenant.name}/__databases`);
@@ -908,7 +911,7 @@ async function threadedDatabasePlacement(cluster) {
   for (const db of selected) {
     const ingress = db.owner === threaded ? secondOwner : threaded;
     await eventually(`${ingress} can query ${db.name} on ${db.owner}`, async () => {
-      const result = await sqlAt(ingress, db, { sql: 'SELECT 1 AS ready' });
+      const result = await sqlAt(ingress, db, { sql: 'SELECT 1 AS ready' }, ['DO_SHARD_WAITING', 'DO_RECOVERING']);
       assert.deepEqual(result.results, [{ ready: 1 }]);
     });
     assert.equal((await sqlAt(ingress, db, { sql: 'CREATE TABLE records (value TEXT PRIMARY KEY)' })).success, true);
@@ -927,7 +930,7 @@ async function threadedDatabasePlacement(cluster) {
     const ingress = db.owner === threaded ? secondOwner : threaded;
     await eventually(`${ingress} can bind ${db.name} on ${db.owner}`, async () => {
       const response = await workerCall(cluster, ingress, tenant, `read?db=DB${index}`);
-      assert.deepEqual(json(response, 200, `${ingress} D1 to ${db.name}`), [{ value: db.name }]);
+      assert.deepEqual(durableAnswer(response, `${ingress} D1 to ${db.name}`, ['DO_RECOVERING']), [{ value: db.name }]);
     });
     const rejected = await sqlAt(ingress, db, [
       { sql: "INSERT INTO records VALUES ('partial')" }, { sql: 'INSERT INTO records VALUES (?)', params: [db.name] },
@@ -958,7 +961,7 @@ async function threadedDatabasePlacement(cluster) {
       const calls = (await databaseDispatches(cluster, db, db.owner)).filter(row => row.route === 'received' && row.node === from);
       for (const caller of ['node', 'worker']) {
         const call = calls.find(row => row.caller === caller);
-        assert.ok(call, `${from} forwarded ${caller} to ${db.owner}`);
+        if (!call) notReady(`no ${caller} dispatch from ${from} on ${db.owner} yet`);
         assertMapping(call, ownerProcess);
         assert.ok(BigInt(call.shardEpoch) > 0n);
         epochs.set(db.name, BigInt(call.shardEpoch));
@@ -972,6 +975,9 @@ async function threadedDatabasePlacement(cluster) {
     const idle = await durableGeneration(cluster, threaded);
     assert.equal(idle.pid, process.pid);
     assert.equal(idle.generation, process.generation);
+    if (idle.lifecycle.durableAdmission.residentRoots > 0 || idle.lifecycle.durableAdmission.homes > 0) {
+      notReady('idle roots or copies still resident');
+    }
     assert.equal(idle.lifecycle.durableAdmission.residentRoots, 0);
     assert.equal(idle.lifecycle.durableAdmission.homes, 0);
   });
@@ -983,11 +989,11 @@ async function threadedDatabasePlacement(cluster) {
     await cluster.compose(['kill', '-s', 'SIGKILL', original]);
     for (const db of databases.get(original)) {
       await eventually(`${successor} takes over ${db.name} and reads its acknowledged row`, async () => {
-        await read(db);
+        await read(db, ['DO_SHARD_WAITING', 'DO_OWNER_EXPIRED', 'DO_RECOVERING', 'PEER_UNAVAILABLE']);
         const calls = await databaseDispatches(cluster, db, successor);
         const call = calls.find(row => row.caller === 'node' && (row.route === 'local' || row.route === 'received') &&
           BigInt(row.shardEpoch) > epochs.get(db.name));
-        assert.ok(call, `${successor} served ${db.name} at a later epoch than ${original}`);
+        if (!call) notReady(`waiting for ${successor} to report ${db.name} after epoch ${epochs.get(db.name)}`);
         assertMapping(call, await durableGeneration(cluster, successor));
         console.log(`Database ${db.name} takeover: ${original} -> ${successor}, epoch ${epochs.get(db.name)} -> ${call.shardEpoch}`);
       }, { timeout: 100000, interval: 500 });
@@ -1000,7 +1006,9 @@ async function threadedDatabasePlacement(cluster) {
     await durableGeneration(cluster, secondOwner);
     await Promise.all(cluster.nodes.filter(node => node !== secondOwner).map(async node => {
       const { membership } = await cluster.state(node);
-      assert.ok(membership.members.some(member => member.nodeId === secondOwner && member.durableProcesses > 0));
+      if (!membership.members.some(member => member.nodeId === secondOwner && member.durableProcesses > 0)) {
+        notReady(`${node} has not listed ${secondOwner} yet`);
+      }
     }));
   }, { timeout: 45000 });
   await cluster.waitForChange(tenant.path, change);
@@ -2208,36 +2216,68 @@ async function threadedDatabaseAdmissionMixed(cluster) {
   for (const db of names.slice(0, homes)) await expectQuery(db);
   const before = await eventually('four homes hold settled databases before the scan', async () => {
     const state = await durableGeneration(cluster, owner);
-    assert.equal(state.lifecycle.durableAdmission.residentRoots, homes);
-    assert.equal(state.lifecycle.durableAdmission.running, 0);
+    const { residentRoots, running } = state.lifecycle.durableAdmission;
+    if (residentRoots !== homes || running !== 0) notReady(`${residentRoots} roots, ${running} running`);
     return state;
   }, { interval: 25 });
-  let scanning = true;
-  let attempts = 0;
-  const traffic = Promise.allSettled(workers.map(async name => {
-    while (scanning) {
-      await request(cluster.urls[owner], '/' + objectTenant.name + '/' + name, { timeout: requestTimeout });
-      ++attempts;
-    }
-  }));
-  try {
-    await eventually('the tenant Workers contend for new homes before the scan', () => {
-      assert.ok(attempts >= competitorCount);
-    }, { interval: 10 });
-    // Whole-home reuse lets the Workers occupy every slot. They can briefly
-    // leave no idle home for SQL, and only trusted pre-execution refusals can retry.
-    for (const db of names.slice(homes)) await expectQuery(db, true);
-  } finally {
-    scanning = false;
-    for (const result of await traffic) {
-      if (result.status === 'rejected') throw result.reason;
+
+  const competitors = workers.map(name => ({ name, admitted: 0, refused: 0 }));
+  const errors = [];
+  let scanning = false;
+  async function compete(worker) {
+    const path = '/' + objectTenant.name + '/' + worker.name;
+    let reply;
+    try {
+      reply = await request(cluster.urls[owner], path, { timeout: requestTimeout });
+      if (reply.status === 503) {
+        assertDurableCapacityRefusal(json(reply, 503, path));
+        if (scanning) ++worker.refused;
+      } else {
+        assertStatus(reply, 200, path);
+        assert.equal(reply.text, 'admitted');
+        if (scanning) ++worker.admitted;
+      }
+    } catch (cause) {
+      const answer = reply ? `HTTP ${reply.status} ${reply.text}` : cause.message;
+      errors.push(new Error(`${owner} ${path}: ${answer}`, { cause }));
     }
   }
+  function checkErrors() {
+    if (errors.length) {
+      throw new AggregateError(errors, `${errors.length} unexpected mixed-load results, first: ${errors[0].message}`);
+    }
+  }
+
+  // One warm-up per Worker. Count only complete requests inside the SQL
+  // scan. A pre-execution refusal can be retried but is never progress.
+  await Promise.all(competitors.map(compete));
+  checkErrors();
+  scanning = true;
+  const scan = async () => {
+    try {
+      for (const db of names.slice(homes)) {
+        if (errors.length) break;
+        await expectQuery(db, true);
+      }
+    } catch (error) {
+      errors.push(error);
+    } finally {
+      scanning = false;
+    }
+  };
+  await Promise.all([scan(), ...competitors.map(async worker => {
+    while (scanning && !errors.length) await compete(worker);
+  })]);
+  checkErrors();
+  const missing = competitors.filter(worker => worker.admitted === 0);
+  assert.equal(missing.length, 0, `no progress during SQL scan: ${JSON.stringify(missing)}`);
   await eventually('the same process retires databases for the scan while tenant Workers compete', async () => {
     const after = await durableGeneration(cluster, owner);
     assert.equal(after.pid, before.pid);
     assert.equal(after.generation, before.generation);
-    assert.ok(after.lifecycle.durableAdmission.admissionRetirements >= count - homes);
+    const retired = after.lifecycle.durableAdmission.admissionRetirements;
+    if (retired < count - homes) notReady(`only ${retired} retirements`);
+    assert.ok(retired >= count - homes);
   }, { interval: 25 });
   console.log(`Database scan completed with ${capacityRefusals} retryable capacity refusals`);
 }
@@ -4091,6 +4131,7 @@ async function logQuota(cluster) {
 async function heldPeerWrite(cluster, peers, url, value, readNeighbor) {
   await eventually('both peers finished releasing earlier acknowledgements', async () => {
     const observations = await Promise.all(peers.map(node => cluster.state(node)));
+    if (observations.some(state => state.durableLog.peers.heldAcksForTest > 0)) notReady('previous peer holds remain');
     assert.ok(observations.every(state => state.durableLog.peers.heldAcksForTest === 0));
   });
   const gate = join(cluster.peerAckGate, 'hold');
@@ -4108,6 +4149,7 @@ async function heldPeerWrite(cluster, peers, url, value, readNeighbor) {
   try {
     await eventually(`both peers hold positive append acknowledgements for the ${value} write`, async () => {
       const observations = await Promise.all(peers.map(node => cluster.state(node)));
+      if (observations.some(state => state.durableLog.peers.heldAcksForTest === 0)) notReady('waiting for peer holds');
       assert.ok(observations.every(state => state.durableLog.peers.heldAcksForTest > 0));
     }, { timeout: 3000, interval: 25 });
     await readNeighbor();
@@ -5359,6 +5401,7 @@ async function waitForDurableRotation(cluster, node, before, requestId, drainOut
   await eventually(`durable generation ${before.generation} rotates after ${drainOutcome}`, async () => {
     const { requests: [status], records: [record] } =
       await rotationStatus(cluster, node, requestId);
+    if (['queued', 'active'].includes(status.status)) notReady(status.status);
     assert.equal(status.status, 'completed');
     assert.equal(record.oldGeneration, before.generation);
     assert.equal(record.drainOutcome, drainOutcome);
@@ -5402,7 +5445,8 @@ async function durableUnconfirmedClose(cluster) {
     const shard = Number(BigInt(`0x${id.slice(0, 16)}`) % BigInt(shards));
     const candidate = `${path}?object=${name}`;
     await eventually('the candidate Durable Object opens', async () => {
-      assert.equal(json(await request(cluster.urls[owner], candidate), 200, 'initial read'), null);
+      const reply = await request(cluster.urls[owner], candidate);
+      assert.equal(durableAnswer(reply, 'initial read', ['DO_SHARD_WAITING', 'DO_RECOVERING']), null);
     });
     if ((await namespace()).owners.some(row => row.shard === shard && row.nodeId === owner && !row.released)) {
       target = candidate;
@@ -5424,7 +5468,8 @@ async function durableUnconfirmedClose(cluster) {
     await report(old);
     await eventually('the close report drains the old generation while peer acknowledgements are held', async () => {
       const { inProgress } = await rotation();
-      assert.equal(inProgress?.reason, 'unconfirmed-close');
+      if (!inProgress) notReady('close report has not reached the rotation queue');
+      assert.equal(inProgress.reason, 'unconfirmed-close');
       assert.equal(inProgress.oldGeneration, old.generation);
       assert.equal(inProgress.phase, 'draining');
       assert.ok(inProgress.inFlightAtSwitch > 0);
@@ -5440,7 +5485,8 @@ async function durableUnconfirmedClose(cluster) {
   const recovered = await eventually('the reported generation exits and its successor reads the confirmed write', async () => {
     const { recent } = await rotation();
     const record = recent.find(row => row.reason === 'unconfirmed-close');
-    assert.equal(record?.outcome, 'completed');
+    if (!record) notReady('waiting for the close rotation record');
+    assert.equal(record.outcome, 'completed');
     assert.equal(record.oldGeneration, old.generation);
     assert.ok(record.queuedMs >= 0);
     assert.equal(record.drainOutcome, 'drained');
@@ -5451,7 +5497,8 @@ async function durableUnconfirmedClose(cluster) {
     assert.equal(successor.generation, record.newGeneration);
     assert.equal(successor.pid, record.newPid);
     assert.ok(successor.spawnedAtUnixMs >= record.oldExitedAtUnixMs);
-    assert.equal(json(await request(cluster.urls[owner], target), 200, 'confirmed value after exit'), confirmed);
+    const reply = await request(cluster.urls[owner], target);
+    assert.equal(durableAnswer(reply, `confirmed value on ${owner} after exit`, ['DO_RECOVERING', 'DO_UNAVAILABLE']), confirmed);
     return { record, successor, reportToReadMs: Math.round(performance.now() - reportedAt) };
   }, { interval: 25 });
   const { record, successor, reportToReadMs } = recovered;
@@ -5480,6 +5527,7 @@ async function durableUnconfirmedClose(cluster) {
   try {
     await eventually('the ordinary generation holds the upload', async () => {
       const entry = (await cluster.state(owner)).processes.entries.find(row => row.processId === ordinary.processId);
+      if (entry.inFlight === 0) notReady('upload has not started');
       assert.ok(entry.inFlight > 0);
     });
     const blocker = await rotationRequest(cluster, owner, ordinary.processId);
@@ -5491,6 +5539,7 @@ async function durableUnconfirmedClose(cluster) {
     queued = await eventually('the second report queues against the still-live generation', async () => {
       const { queue } = await rotation();
       const rows = queue.filter(row => row.reason === 'unconfirmed-close');
+      if (rows.length === 0) notReady('second close report has not arrived');
       assert.equal(rows.length, 1);
       assert.equal(rows[0].requestIds.length, 1);
       return rows[0].requestIds[0];
@@ -5498,6 +5547,7 @@ async function durableUnconfirmedClose(cluster) {
     await cluster.compose(['exec', '-T', owner, 'sh', '-c', 'kill -TERM "$1"', 'sh', String(successor.pid)]);
     replacement = await eventually('the regular reaper replaces the generation while its report is queued', async () => {
       const generation = await durableGeneration(cluster, owner);
+      if (generation.generation === successor.generation) notReady('reaper has not replaced the child');
       assert.equal(generation.generation, successor.generation + 1);
       const row = (await rotation()).queue.find(row => row.requestIds.includes(queued));
       assert.deepEqual(row?.requestIds, [queued]);
@@ -5512,6 +5562,7 @@ async function durableUnconfirmedClose(cluster) {
   assert.equal(await heldResponse.text(), 'held');
   await eventually('the stale report is skipped without retiring the ready successor', async () => {
     const { requests: [status] } = await rotationStatus(cluster, owner, queued);
+    if (['queued', 'active'].includes(status.status)) notReady(status.status);
     assert.equal(status.status, 'skipped');
   }, { interval: 25 });
   assert.equal((await durableGeneration(cluster, owner)).pid, replacement.pid);
@@ -5585,10 +5636,12 @@ async function durableRotationRecovery(cluster) {
       const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(object).digest('hex');
       const shard = Number(BigInt(`0x${id.slice(0, 16)}`) % BigInt(shards));
       const path = action => `/${tenant.name}/${name}${action}?object=${object}`;
-      const read = async (node = ingress) =>
-        json(await request(cluster.urls[node], path(''), { timeout: 35000 }), 200, name + ' read');
+      const read = async (node = ingress, waitingFor = []) =>
+        durableAnswer(await request(cluster.urls[node], path(''), { timeout: 35000 }), `${name} read via ${node}`, waitingFor);
       const owner = async () => (await namespace()).owners.find(entry => entry.shard === shard && !entry.released);
-      await eventually(`${name} candidate serves on its owner`, async () => assert.equal((await read()).id, id));
+      const opened = await eventually(`${name} candidate serves on its owner`, () =>
+        read(ingress, ['DO_SHARD_WAITING', 'DO_RECOVERING']));
+      assert.equal(opened.id, id);
       if ((await owner())?.nodeId === threaded) return { id, namespaceId, path, read, owner };
     }
     assert.fail(`no ${name} candidate acquired on the threaded node`);
@@ -5645,15 +5698,17 @@ async function durableRotationRecovery(cluster) {
   try {
     await eventually('the daemon cuts the WAL socket of the live child', async () => {
       const logs = await cluster.compose(['logs', '--no-color', '--tail', '120', threaded]);
-      assert.ok(logs.split('\n').some(line => line.includes('"event":"channel-cut-for-test"') &&
-        line.endsWith(`"processId":"${channelId}","pid":${beforeLoss.pid}}`)));
+      if (!logs.split('\n').some(line => line.includes('"event":"channel-cut-for-test"') &&
+          line.endsWith(`"processId":"${channelId}","pid":${beforeLoss.pid}}`))) notReady('no channel cut recorded');
     });
   } finally {
     await unlink(loss);
   }
   await eventually('channel loss recovery reopens the confirmed value after replacing the child', async () => {
-    assert.equal((await target.read()).value, confirmed);
+    const saved = await target.read(ingress, ['DO_RECOVERING', 'DO_UNAVAILABLE']);
+    assert.equal(saved.value, confirmed);
     const afterLoss = await durableGeneration(cluster, threaded);
+    if (afterLoss.generation === beforeLoss.generation) notReady('waiting for child replacement');
     assert.ok(afterLoss.generation > beforeLoss.generation && afterLoss.pid !== beforeLoss.pid);
   }, { timeout: 45000 });
 
@@ -5666,7 +5721,10 @@ async function durableRotationRecovery(cluster) {
   const localAlarm = Date.now() + 500;
   assert.equal(await write('/alarm', localAlarm), localAlarm);
   await eventually('the threaded owner delivers a due alarm', async () => {
-    assert.equal((await target.read()).fired, true);
+    const saved = await target.read();
+    assert.equal(saved.value, confirmed);
+    if (saved.fired === false) notReady('local alarm pending');
+    assert.equal(saved.fired, true);
     assert.equal((await target.owner()).nodeId, threaded);
   });
 
@@ -5679,8 +5737,9 @@ async function durableRotationRecovery(cluster) {
   assert.equal(await cluster.command('docker', ['inspect', '--format', '{{.State.ExitCode}}', drained]), '0',
     'the threaded node completed its drain before Compose stopped it');
   const successor = await eventually('a new owner recovers the threaded write and fires the due alarm', async () => {
-    const saved = await target.read();
+    const saved = await target.read(ingress, ['DO_SHARD_WAITING', 'DO_OWNER_EXPIRED', 'DO_RECOVERING', 'PEER_UNAVAILABLE']);
     assert.equal(saved.value, confirmed);
+    if (saved.fired === false) notReady('successor alarm pending');
     assert.equal(saved.fired, true);
     const owner = await target.owner();
     assert.ok(peers.includes(owner.nodeId) && BigInt(owner.epoch) > BigInt(startingOwner.epoch));
@@ -5699,9 +5758,12 @@ async function durableRotationRecovery(cluster) {
   const readmitted = await eventually('the successor opens a term with the returning partner', async () => {
     await durableGeneration(cluster, threaded);
     const { membership } = await cluster.state(successor.nodeId);
-    assert.ok(membership.members.some(member => member.nodeId === threaded && member.durableProcesses > 0));
+    if (!membership.members.some(member => member.nodeId === threaded && member.durableProcesses > 0)) {
+      notReady('returning partner not yet visible');
+    }
     const owner = await target.owner();
     assert.equal(owner.nodeId, successor.nodeId);
+    if (owner.epoch === successor.epoch) notReady('waiting for successor to add a partner');
     assert.ok(BigInt(owner.epoch) > BigInt(successor.epoch));
     assert.equal((await target.read()).value, confirmed);
     return owner;
@@ -5730,7 +5792,7 @@ async function durableRotationRecovery(cluster) {
   await cluster.compose(['start', secondPeer]);
   await cluster.refreshUrl(secondPeer);
   await eventually('the restarted threaded owner replays confirmed successor history', async () => {
-    const saved = await target.read(threaded);
+    const saved = await target.read(threaded, ['DO_SHARD_WAITING', 'DO_RECOVERING']);
     assert.equal(saved.value, 'successor-write');
     assert.equal(saved.fired, true);
     const owner = await target.owner();

@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { seccompAuditSince } from './seccomp-audit.mjs';
 import { removeFixtureImage } from './image-cleanup.mjs';
 import { startStoppedStorage } from './storage-restart.mjs';
@@ -56,19 +56,47 @@ export function json(response, status, description) {
   }
 }
 
-// Poll only observations which can legitimately lag. Assertions outside this helper fail immediately.
+// Only this signal asks for another observation. In particular an assertion,
+// a failed request and a malformed answer are never evidence of readiness lag.
+class NotReady extends Error {}
+
+export function notReady(reason) {
+  throw new NotReady(reason);
+}
+
 export async function eventually(description, probe, { timeout = 30000, interval = 200 } = {}) {
   const deadline = performance.now() + timeout;
-  let lastError;
-  do {
+  let first;
+  let waits = 0;
+  for (;;) {
     try {
       return await probe();
     } catch (error) {
-      lastError = error;
+      if (!(error instanceof NotReady)) {
+        throw new Error(`${description}: 1 unexpected result after ${waits} waits: ${error?.message ?? error}`,
+          { cause: error });
+      }
+      first ??= error;
+      ++waits;
+      if (performance.now() >= deadline) {
+        throw new Error(`${description} within ${timeout} ms: ${waits} pending observations, first: ${first.message}, last: ${error.message}`,
+          { cause: first });
+      }
     }
     await delay(interval);
-  } while (performance.now() < deadline);
-  throw new Error(`${description} within ${timeout} ms: ${lastError.message}`, { cause: lastError });
+  }
+}
+
+// A caller names the pre-execution refusals possible in this phase.
+// An unrelated 503, including RESULT_UNCERTAIN, is an unexpected answer.
+export function durableAnswer(reply, label, waitingFor) {
+  if (reply.status === 503 && waitingFor.length) {
+    const error = json(reply, 503, label);
+    if (waitingFor.includes(error?.code) && error.dispatched === false && error.retryable === true) {
+      notReady(`${label}: HTTP 503 ${reply.text}`);
+    }
+  }
+  return json(reply, 200, label);
 }
 
 // A published position identifies the write even with --no-wait.
@@ -83,11 +111,12 @@ export async function waitForDurableMembership(cluster, candidates = cluster.nod
   // membership view.
   const expected = candidates.toSorted();
   await eventually('all nodes see every durable candidate', async () => {
-    await Promise.all(cluster.nodes.map(async node => {
-      const { membership } = await cluster.state(node);
+    const states = await Promise.all(cluster.nodes.map(node => cluster.state(node)));
+    for (const [i, { membership }] of states.entries()) {
       const active = membership.members.filter(member => member.durableProcesses > 0 && member.state === 'active');
-      assert.deepEqual(active.map(member => member.nodeId).sort(), expected, node);
-    }));
+      const seen = active.map(member => member.nodeId).sort();
+      if (!isDeepStrictEqual(seen, expected)) notReady(`${cluster.nodes[i]} sees ${seen}, waiting for ${expected}`);
+    }
   });
 }
 
@@ -465,7 +494,8 @@ export class Cluster {
     this.management = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'token']);
     await eventually('registered nodes', async () => {
       const status = await this.api('/v1/status');
-      assert.deepEqual(status.nodes.map(node => node.nodeId).sort(), this.nodes);
+      const seen = status.nodes.map(node => node.nodeId).sort();
+      if (!isDeepStrictEqual(seen, this.nodes)) notReady(`registered ${seen}, waiting for ${this.nodes}`);
     });
     // Registration can reach the API server before a partner has listed the
     // owner. Wait before the first open can select partners for a write.
@@ -527,10 +557,13 @@ export class Cluster {
     const path = `${tenantPath}/deployment?writer=${writer}&sequence=${sequence}`;
     await eventually(`every fixture node confirmed ${path}`, async () => {
       const result = await this.api(path);
+      if (result.complete === false || result.unconfirmed > 0 || result.confirmed < this.nodes.length ||
+          !isDeepStrictEqual(result.confirmedNodes.toSorted(), this.nodes.toSorted())) {
+        notReady(`deployment confirmations: ${JSON.stringify(result)}`);
+      }
       assert.equal(result.complete, true);
       assert.equal(result.unconfirmed, 0);
       assert.equal(result.confirmed, this.nodes.length);
-      assert.deepEqual(result.confirmedNodes.toSorted(), this.nodes.toSorted());
     }, options);
   }
 

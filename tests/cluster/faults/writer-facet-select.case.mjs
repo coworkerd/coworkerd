@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { eventually, json, request } from '../cluster.mjs';
+import { durableAnswer, eventually, json, notReady, request } from '../cluster.mjs';
 import lookup from './owner-lookup.case.mjs';
 import { coldFacetWorker } from './ox-facets.mjs';
 import { active, place, stop } from './takeover-live.mjs';
@@ -74,7 +74,9 @@ async function run(cluster, barriers) {
         closed = once(affected, 'close').then(([code]) => code, () => -1);
         if (socket === 'park') {
           await eventually('socket parked', async () => {
-            assert.ok((await cluster.state(node)).webSockets.parked >= 1);
+            const { parked } = (await cluster.state(node)).webSockets;
+            if (parked === 0) notReady('socket still active');
+            assert.ok(parked >= 1);
           }, { timeout: 60000, interval: 1000 });
           // Parking evicts the home. Wake it before delaying the facet,
           // otherwise the hold can catch the root's own cold size scan.
@@ -91,7 +93,7 @@ async function run(cluster, barriers) {
         const trace = JSON.parse(await store('trace'));
         assert.ok(!trace.overflow);
         const event = trace.events.find(e => e.node === node && e.key === prefix && e.held);
-        assert.ok(event);
+        if (!event) notReady('facet listing has not reached the barrier');
         return event;
       }, { timeout: 4500 });
       const probe = performance.now();
@@ -157,7 +159,9 @@ async function run(cluster, barriers) {
       }
     }
     await active(cluster, node, [node]);
-    await eventually('restart after ' + name, async () => assert.deepEqual(await read(name, 'read'), values));
+    const reply = await eventually(`restart after ${name} on ${node}`, async () =>
+      durableAnswer(await call(name, 'read'), name, ['DO_RECOVERING', 'DO_SHARD_WAITING']));
+    assert.deepEqual(reply.values, values);
   }
 
   await cold('background');
