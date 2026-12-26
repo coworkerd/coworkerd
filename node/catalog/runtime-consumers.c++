@@ -116,6 +116,20 @@ const state::CodeObject* RuntimeClosure::content(const state::CodeKey& key) cons
   return it == fetched.end() ? revision->content(key) : &it->second;
 }
 
+SharedDirectory RuntimeRevision::directory(const state::CodeKey& key) const {
+  auto object = key.kind == state::CodeKey::PACKAGE ? content(key) : nullptr;
+  if (!object) return nullptr;
+  auto& known = directories[key.hash];
+  if (!known) known = decodeDirectory(*object);
+  return known;
+}
+
+SharedDirectory RuntimeClosure::directory(const state::CodeKey& key) const {
+  if (key.tenantId != revision->view()->manifest.tenantId || key.kind != state::CodeKey::PACKAGE) return nullptr;
+  auto it = directories.find(key.hash);
+  return it == directories.end() ? revision->directory(key) : it->second;
+}
+
 const VersionDefinition& RuntimeClosure::definition(const std::string& workerId) const {
   auto it = locked.find(workerId);
   if (it != locked.end()) return it->second;
@@ -139,17 +153,19 @@ const VersionDefinition& fetchLocked(RuntimeClosure& result, const VersionPin& p
   auto v = state::readDefinition(get({tenant, state::CodeKey::DEFINITION, pin.definitionHash}));
   KJ_REQUIRE(v.workerId == pin.workerId && v.versionId == pin.versionId && v.contentHash == pin.contentHash,
       "inconsistent locked definition");
-  auto package = state::readDirectory(get({tenant, state::CodeKey::PACKAGE, v.contentHash}));
+  const state::CodeKey name{tenant, state::CodeKey::PACKAGE, v.contentHash};
+  auto package = result.directory(name);
+  if (!package) package = result.directories.emplace(v.contentHash, decodeDirectory(get(name))).first->second;
   bool main = v.mainModule.empty();
   auto verify = [&](const auto& entry) {
     const auto& leaf = get({tenant, state::CodeKey::MODULE, entry.sha256});
     KJ_REQUIRE(leaf.bytes.size() == entry.bytes, "wrong locked file size");
   };
-  for (const auto& module : package.modules) {
+  for (const auto& module : package->modules) {
     verify(module);
     if (module.name == v.mainModule && (module.type == "esm" || module.type == "cjs")) main = true;
   }
-  KJ_REQUIRE(main && v.assets == !package.assets.empty(), "incomplete locked package");
+  KJ_REQUIRE(main && v.assets == !package->assets.byPath.empty(), "incomplete locked package");
   return result.locked.emplace(pin.workerId, std::move(v)).first->second;
 }
 }  // namespace

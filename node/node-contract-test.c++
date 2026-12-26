@@ -3989,7 +3989,7 @@ void assetPackageOwner(bool invalidStartup = false) {
   version.versionId = "v1";
   version.workerId = "default/assets";
   version.contentHash = package;
-  auto desired = std::make_unique<catalog::PackageAssets>(&directory, &files, version);
+  auto desired = std::make_unique<catalog::PackageAssets>(catalog::decodeDirectory(directory), &files, version);
   const auto deadline = monotonicTimeMs() + 5000;
   using Read = std::pair<AssetIndexRead, AssetRead>;
   std::barrier start(3);

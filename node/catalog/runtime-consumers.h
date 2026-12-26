@@ -2,6 +2,7 @@
 
 #include "dependencies.h"
 #include "namespace-owner.h"
+#include "package-directory.h"
 #include "deployment.h"
 
 #include <functional>
@@ -77,12 +78,17 @@ public:
   const Tenant& view() const { return tenant; }
   const VersionDefinition* version(const std::string& worker, const std::string& label) const;
   const state::CodeObject* content(const state::CodeKey&) const;
+  // Decoded at the first request that needs it and kept as long as this
+  // revision. On CONTROL, where requests are bound. Null for a package that
+  // this revision does not hold.
+  SharedDirectory directory(const state::CodeKey&) const;
   uint32_t maxMemoryMiB() const { return maximum; }
 
 private:
   Tenant tenant;
   std::map<std::pair<state::CodeKey::Kind, std::string>, size_t> objects;
   std::map<std::pair<std::string, std::string>, VersionDefinition> versions;
+  mutable std::map<std::string, SharedDirectory> directories;
   uint32_t maximum = 0;
 };
 
@@ -110,7 +116,9 @@ struct RuntimeClosure {
   // retired label in the receiving node's manifest.
   std::map<std::pair<state::CodeKey::Kind, std::string>, state::CodeObject> fetched;
   std::map<std::string, VersionDefinition> locked;
+  std::map<std::string, SharedDirectory> directories;  // of the fetched packages
   const state::CodeObject* content(const state::CodeKey&) const;
+  SharedDirectory directory(const state::CodeKey&) const;
   const VersionDefinition& definition(const std::string& workerId) const;
 };
 
