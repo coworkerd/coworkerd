@@ -977,32 +977,22 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
       "expired or unrelated database recovery");
-  // A term can be revoked within a still live registration. Both receipt
-  // writes and read-only merge replays must retain the exact opening.
-  KJ_REQUIRE(!job->liveMerge || (job->prior && !job->position && !job->publishedCursor &&
-      !job->seed && !job->input && !job->staging), "unrelated live merge replay");
-  KJ_REQUIRE((job->publishedCursor.has_value() || job->liveMerge) == bool(publisher) &&
+  // A term can be revoked within a still live registration. A read-only
+  // merge replay must retain the exact opening.
+  KJ_REQUIRE(!job->liveMerge || (job->prior && !job->input && !job->staging), "unrelated live merge replay");
+  KJ_REQUIRE(job->liveMerge == bool(publisher) &&
       (!publisher || (publisher->db() == job->db && publisher->term() == job->term &&
           publisher->start.local == job->owner && publisher->owns())), "unrelated publication producer");
   auto name = data::databasePrefix(job->db);
-  // This replay only reads the bucket. Keep the database gate available
-  // to RECORD while the worker verifies the inherited files.
+  // This replay only reads the bucket. An opening does not wait for it.
   if (job->liveMerge) name = "merge-history:" + name;
-  // Background verification reads the bucket and replaces "position".
-  // It must not occupy the gate needed by the next WAL RECORD, which
-  // replaces "wal-cursor". CachedPosition serializes the final cursor
-  // comparison and rename with RECORD under the same database lock.
-  if (job->publishedCursor) name = "publication-receipt:" + name;
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
       root = settings.stackDirectory, config = workerStoreConfig, publisher = std::move(publisher)]() mutable {
     return data::replayDatabase(*job, std::move(config), root, [&] {
-      // A process reports its WAL position in a message, and a refusal of that closes the channel of the whole process.
-      // The position goes to a local receipt only. Every other job takes a held lease.
-      return pool->running() && (!publisher || publisher->owns()) && (job->storeCursor ?
-          lease->mine(job->owner.nodeEpoch) :
-          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD);
+      return pool->running() && (!publisher || publisher->owns()) &&
+          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
     });
   });
 }

@@ -253,12 +253,9 @@ test('owner return needs its own higher registration and live writer', async () 
     { admission: undefined, frames: undefined, process: { fd: 3, pid: 0 } },
     { admission: undefined, frames: undefined, process: { fd: 3, pid: 1 }, coldSibling: true },
     { ownerReturn: 'reopen', coldSibling: true }, { retainedOwner: true },
-    { ownerReturn: 'release', resume: { admission: 5, frames: 6, cursor: 7 } },
-    { ownerReturn: 'reopen', resume: { admission: 4, frames: 6, cursor: 7 } },
-    { ownerReturn: 'reopen', resume: { admission: 5, frames: 5, cursor: 7 } },
-    { ownerReturn: 'reopen', resume: { admission: 5, frames: 6 } },
-    { ownerReturn: 'reopen', resume: { admission: 5, frames: 6, cursor: 3 } },
-    { ownerReturn: 'reopen', retainedOwner: true, resume: { admission: 5, frames: 6, cursor: 7 } }]) {
+    { ownerReturn: 'release', resume: true },
+    { ownerReturn: 'reopen', resume: {} },
+    { ownerReturn: 'reopen', retainedOwner: true, resume: true }]) {
     await assert.rejects(oxFirstTerm('unused', 'unused', {
       ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
       writerSockets: { admission: 3, frames: 4, confirmed() {}, ...settings },

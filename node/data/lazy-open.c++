@@ -438,70 +438,6 @@ struct Image {
   std::vector<uint64_t> slots;
   uint64_t through = 0, checksum = 0;
 
-  // A retained checksum or a matching number alone is not evidence of
-  // membership. Require the exact verified endpoint and its immutable
-  // listing identity. A different merge/snapshot can force a full replay.
-  kj::Promise<bool> recover(const ReadPlan& plan, const std::vector<ListedObject>& listing) {
-    if (a.handoff != Handoff::PROCESS_RESTART) co_return false;
-    auto record = a.local.recorded();
-    if (!record) co_return false;
-    const auto& [position, endpoint] = *record;
-    // At zero there is no file to prove a local position (decision 119).
-    if (!position.through || !endpoint || position.through > plan.through ||
-        endpoint->key.database != a.db || endpoint->etag.empty()) co_return false;
-    const auto& file = endpoint->key.file;
-    if (file.term != position.term || file.end != position.through ||
-        endpoint->checksum != position.checksum) co_return false;
-    // scan() retained only selected inputs. This exact key lookup also
-    // proves membership, even if a different merge covers the same end.
-    auto name = key(FileKey{a.db, file});
-    auto item = std::ranges::lower_bound(listing, name, {}, &ListedObject::key);
-    if (item == listing.end() || item->key != name || item->etag != endpoint->etag ||
-        !item->size || item->size != endpoint->bytes) co_return false;
-    auto pin = co_await a.local.truncateAndVerify(position);
-    a.live();
-    if (!pin || !pin->pages || pin->pageSize != endpoint->pageSize ||
-        pin->pageCount != endpoint->pageCount || pin->pageSize < 512 ||
-        pin->pageSize > 65536 || !std::has_single_bit(pin->pageSize)) co_return false;
-
-    // Rebuild every slot from the pin. A sidecar written before a swap
-    // can have the right total and the wrong checksum for both pages.
-    std::vector<uint64_t> rebuilt;
-    auto lock = 0x40000000u / pin->pageSize + 1;
-    auto total = a.sums.databaseChecksum(pin->pageSize, {});
-    // At most 256 KiB of checksumming per turn, even if every fetch
-    // completes synchronously. Include the lock slot in the page range.
-    while (rebuilt.size() < pin->pageCount) {
-      auto first = uint32_t(rebuilt.size()) + 1;
-      auto count = std::min((256u * 1024) / pin->pageSize, pin->pageCount - first + 1);
-      size_t end = rebuilt.size() + count;
-      bool complete = true;
-      co_await pin->pages(first, count, [&](uint32_t n, std::string_view bytes) {
-        if (rebuilt.size() + 1 == lock) rebuilt.push_back(0);
-        if (!complete || n != rebuilt.size() + 1 || n > end || bytes.size() != pin->pageSize) {
-          complete = false;
-          return;
-        }
-        auto sum = a.sums.pageChecksum(n, bytes);
-        rebuilt.push_back(sum);
-        total = a.sums.replacePage(total, 0, sum);
-      });
-      a.live();
-      if (end == lock && rebuilt.size() + 1 == lock) rebuilt.push_back(0);
-      if (!complete || rebuilt.size() != end) co_return false;
-      if (end < pin->pageCount) {
-        co_await kj::yield();
-        a.live();
-      }
-    }
-    if (total != position.checksum) co_return false;
-    slots = std::move(rebuilt);
-    size = pin->pageSize;
-    through = position.through;
-    checksum = position.checksum;
-    co_return true;
-  }
-
   kj::Promise<bool> apply(const File& file, const ListedObject& item) {
     const auto previous = checksum;
     uint32_t width = 0, last = 0;
@@ -589,7 +525,7 @@ kj::Promise<std::optional<OpenedDatabase>> Attempt::replay(std::set<std::string>
   auto& plan = directory.plan;
   store.planned(directory.objects.size());
   Image image{*this, changed, 0, {}};
-  if (install && changed.empty() && !co_await image.recover(plan, directory.objects)) local.reset();
+  if (install && changed.empty()) local.reset();
   live();
   auto entry = [&](const File& file) -> const ListedObject& {
     auto name = key(FileKey{db, file});

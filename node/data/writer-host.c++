@@ -152,9 +152,7 @@ struct WriterHost::Writer final: OwnerIO {
   Opening opening;
   std::filesystem::path cacheFile;
   std::shared_ptr<ShardOpenings> cuts;
-  std::shared_ptr<CheckpointBinding> checkpoint = std::make_shared<CheckpointBinding>();
   kj::Own<kj::ReadableFile> preimage;
-  std::unique_ptr<PublicationReceipts> receipts;
   std::shared_ptr<OwnerStream> stream;
   // Child streams borrow their root's inventory and callbacks. A parent
   // can leave the dispatch map before the last child finishes draining.
@@ -193,7 +191,7 @@ struct WriterHost::Writer final: OwnerIO {
     auto& first = *opening;
     auto& db = first.db();
     auto term = first.term();
-    KJ_REQUIRE(bool(db.number) == bool(first.process.facet) && !first.image->physical &&
+    KJ_REQUIRE(bool(db.number) == bool(first.process.facet) &&
         first.cut.start && first.cut.start - 1 <= first.image->history.plan().through &&
         first.winner.owner == first.start.local && first.space.namespaceId == db.object.namespaceId &&
         first.process.dataEpoch && first.tenantQuota &&
@@ -506,8 +504,6 @@ struct WriterHost::Writer final: OwnerIO {
     auto answer = co_await host.log.ownerFiles(job);
     KJ_REQUIRE(current() && answer, "expired owner file response");
     job->verify(*answer);
-    if (auto coverage = std::get_if<OwnerCoverage>(&job->action))
-      receipts->published(*coverage, answer->evidence);
   }
 
   kj::Promise<void> ensureHint(AlarmHint hint) {
@@ -675,10 +671,6 @@ struct WriterHost::Writer final: OwnerIO {
   kj::Promise<void> prepare() {
     auto& first = *opening;
     auto& policy = first.process.policy;
-    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
-        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
-        [this](std::string name) { return objects().listPage(std::move(name), 1); },
-        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     const auto& plan = first.image->history.plan();
     if (plan.snapshot || testUploadPolicy()) {
       host.log.log(plan.snapshot ? "publication-open-snapshot" : "publication-open",
@@ -708,7 +700,6 @@ struct WriterHost::Writer final: OwnerIO {
         [this] { return keeps(); }, [this](OwnerAction data) { return persist(std::move(data)); },
         std::move(outbound));
     preimage = nullptr;
-    checkpoint->stream = stream;
     if (parent) sizes->bindingChanged();
     else sizes = std::make_shared<ObjectSize>(first.db().object, first.term(), first.space.tenantId, accounting());
     co_await sizes->prepare();
@@ -758,18 +749,6 @@ struct WriterHost::Writer final: OwnerIO {
     result.ownsWriter = [this](SizeHistory& history, OwnerLog& log) {
       return &history == &stream->sizes() && &log == &stream->owner();
     };
-    result.checksumAt = [this](uint64_t through) { return stream->checksumAt(through); };
-    result.recordCursor = [this, delivered = result.delivered, current = result.writerCurrent](WalCursor cursor)
-        -> kj::Promise<void> {
-      auto& start = opening->start;
-      ReplayJob job{opening->db(), opening->term(), start.local, start.epoch, {}};
-      job.position = CachedPosition{start.expected, start.local, opening->term()};
-      co_await recordWal(checkpoint, delivered, current, std::move(job),
-          [this](auto work) { return host.log.stageDatabase(std::move(work)); }, std::move(cursor));
-      auto& end = stream->sizes().current();
-      receipts->recorded(*checkpoint->recorded, {{end.database, end.term, end.through,
-          end.pageSize, end.pageCount}, stream->checksumAt(end.through)});
-    };
     return result;
   }
 };
@@ -790,7 +769,7 @@ CacheInventory WriterHost::idleImages() const {
     auto child = writer.child.lock();
     if (!child || !child->connection || child->draining || child->ending ||
         writer.installing || !writer.accepting() || writer.preserving ||
-        writer.holds->count || writer.checkpoint->saving || writer.receipts->busy() ||
+        writer.holds->count ||
         writer.opening->detached->load() || !writer.stream->cacheReady() ||
         root.selecting || root.holds->count || root.definitionDeadline ||
         root.home->relays.use_count() != 1 || root.home->sockets || !root.home->pendingFacets.empty() ||
@@ -1182,13 +1161,18 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
     refusal.reason = "the continued facet tree is not ready";
     return refusal;
   }
-  if (writer.accepting() && !writer.definitionDeadline && writer.home->relays.use_count() == 1 &&
-      child.connection->canReopen(opening.route())) {
-    // Out of memory after ten idle seconds, and still this node's object.
-    // The dispatch opens its file again. Nothing has to be fetched, sent
-    // or copied for that. No socket is left from before the close.
+  if (writer.accepting() && !(writer.definitionDeadline && writer.holds->count) &&
+      writer.home->relays.use_count() == 1 && child.connection->canReopen(opening.route())) {
+    // Out of memory after ten idle seconds or for a new version, and still
+    // this node's object. The dispatch opens its file again. Nothing has
+    // to be fetched, sent or copied for that. No socket is left from
+    // before the close, and no request of the earlier version.
     writer.home->sockets.reset();
-    if (!writer.holds->count) writer.definition.reset();
+    if (!writer.holds->count) {
+      writer.definition.reset();
+      writer.definitionDeadline.reset();
+      writer.definitionDrain = nullptr;
+    }
   } else if (!child.connection->available(opening.route())) {
     refusal.reason = "the selected writer binding is closed";
     if (!writer.accepting()) return refusal;
@@ -1378,7 +1362,7 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
   auto child = writer.child.lock();
   auto eligible = [&](Writer& member) {
     return child && !child->ending && member.child.lock() == child && !member.installing && !member.closing &&
-        !member.holds->count && !member.definitionDeadline && !member.selecting && !member.checkpoint->saving &&
+        !member.holds->count && !member.definitionDeadline && !member.selecting &&
         (!member.home->sockets || !member.home->sockets->parkedOpen.load(std::memory_order_acquire)) &&
         child->connection->canContinue(member.opening->route());
   };
@@ -1438,11 +1422,9 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
       "facet deletion is still pending");
   KJ_REQUIRE(keep || (writer.opening == expected && writer.child.expired() && !writer.holds->count &&
       writer.writes->empty()), "writer still has unsettled records");
-  KJ_REQUIRE(writer.leased() && !writer.checkpoint->saving, "expired writer settlement");
+  KJ_REQUIRE(writer.leased(), "expired writer settlement");
   co_await writer.stream->drain();
   KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
-  co_await writer.receipts->drain();
-  KJ_REQUIRE(writer.leased(), "owner lost during drain");
   writer.checkCharge();
   auto through = writer.stream->sizes().current().through;
   if (keep) {
@@ -1482,7 +1464,7 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
     return current() && input.winner == *previous && input.start.local == previous->owner &&
         registration && input.owner.expired() &&
         input.admission.expired() && !writer.installing && writer.child.expired() && !writer.holds->count &&
-        writer.home->relays.use_count() == 1 && !writer.checkpoint->saving;
+        writer.home->relays.use_count() == 1;
   };
   for (auto& [_, child]: children) {
     if (child->connection) {
@@ -1505,7 +1487,6 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
     for (auto* writer: previousWriters) {
       writer->stream->stop();
       co_await writer->stream->joinMaintenance();
-      co_await writer->receipts->drain();
     }
     KJ_REQUIRE(current(), "previous writer settlement expired");
     for (auto* writer: previousWriters) {
@@ -1524,19 +1505,18 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
 
 // The fields of the writers that keep a later registration waiting.
 std::string WriterHost::inUse() const {
-  size_t processes = 0, requests = 0, relays = 0, installing = 0, draining = 0, checkpoints = 0;
+  size_t processes = 0, requests = 0, relays = 0, installing = 0, draining = 0;
   for (auto& [_, slot]: streams) {
     processes += !slot->child.expired();
     requests += slot->holds->count;
     relays += slot->home->relays.use_count() - 1;
     installing += slot->installing;
     draining += slot->draining;
-    checkpoints += slot->checkpoint->saving;
   }
   return "\"writers\":" + std::to_string(streams.size()) + ",\"processes\":" + std::to_string(processes) +
       ",\"requests\":" + std::to_string(requests) + ",\"relays\":" + std::to_string(relays) +
       ",\"installing\":" + std::to_string(installing) + ",\"draining\":" + std::to_string(draining) +
-      ",\"checkpoints\":" + std::to_string(checkpoints) + ",\"reopening\":" + std::to_string(reopening.size());
+      ",\"reopening\":" + std::to_string(reopening.size());
 }
 
 std::string WriterHost::endingJson() const {
@@ -1557,7 +1537,7 @@ std::string WriterHost::endingJson() const {
 kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
   auto idle = [](const Writer& writer) {
     return writer.child.expired() && !writer.installing && !writer.draining && !writer.holds->count &&
-        writer.home->relays.use_count() == 1 && !writer.checkpoint->saving;
+        writer.home->relays.use_count() == 1;
   };
   auto settled = [&] {
     for (auto& [_, child]: children) {
@@ -1598,7 +1578,6 @@ kj::Promise<bool> WriterHost::endRegistration(std::function<bool()> current) {
       joined.insert(slot.get());
       kept.push_back(slot);
       if (slot->stream) co_await slot->stream->joinMaintenance();
-      if (slot->receipts) co_await slot->receipts->drain();
     }
     if (!current()) co_return false;
   }
@@ -1633,7 +1612,7 @@ kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id,
     for (auto& [_, slot]: streams) {
       if (slot->opening->space.namespaceId != id) continue;
       KJ_REQUIRE(!slot->installing && !slot->draining && !slot->holds->count &&
-          slot->home->relays.use_count() == 1 && !slot->checkpoint->saving &&
+          slot->home->relays.use_count() == 1 &&
           slot->opening->owner.expired() && slot->opening->admission.expired(),
           "deleted namespace still in use");
       members.push_back(slot);
@@ -1651,7 +1630,6 @@ kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id,
       }
       writer->stream->stop();
       co_await timer.timeoutAfter(timeout, writer->stream->joinMaintenance());
-      co_await timer.timeoutAfter(timeout, writer->receipts->drain());
       KJ_REQUIRE(current() && writer->writes->empty() && !writer->stream->sizes().writesPending() &&
           !writer->stream->owner().pending().count, "unsettled deleted writer");
     }

@@ -6,7 +6,6 @@
 #include "owner-stream.h"
 #include "owner-writes.h"
 #include "bucket-terms.h"
-#include "cached-position.h"
 #include "upload-pruning.h"
 #include "support.h"
 #include "state/fresh-bucket.h"
@@ -107,9 +106,8 @@ void run(uint32_t shardCount) {
   bool paired = action == "paired" || orphan;
   bool drain = action == "partner-drain";
   bool broken = action == "broken";
-  bool persist = action == "persist";
   bool prune = action == "prune";
-  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain || broken || persist || prune);
+  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain || broken || prune);
   std::optional<probe::PartnerProcess> partner;
   if (paired) partner.emplace(expected, db, instance, epoch, orphan);
   auto io = kj::setupAsyncIo();
@@ -188,26 +186,6 @@ void run(uint32_t shardCount) {
   auto nextImage = fs->getCurrent().replaceFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
   auto image = stageOpening(directory, db, boundary, objects, nextImage->get(), wait);
   auto point = verifiedPosition(image);
-  if (persist) {
-    const auto& plan = image.plan();
-    KJ_REQUIRE(!plan.logs.empty() && image.boundary().has_value(), "missing verified persisted endpoint");
-    FileKey file{db, plan.logs.back()};
-    auto name = key(file);
-    auto listed = std::ranges::find(directory.objects, name, &ListedObject::key);
-    KJ_REQUIRE(listed != directory.objects.end());
-    auto boot = CachedPosition::boot();
-    KJ_REQUIRE(!boot.empty(), "missing native boot identity");
-    CachedPosition cache{expected, {"owner", 1}, epoch, LocalCheckpoint{point,
-        VerifiedEndpoint{file, listed->etag, listed->size, point.checksum,
-          image.boundary()->pageSize, image.boundary()->pageCount}}};
-    auto live = [&] { boundary.live(); };
-    cache.run(fs->getCurrent(), db, boot, live);
-    cache.save.reset();
-    auto readBack = cache.run(fs->getCurrent(), db, boot, live);
-    KJ_REQUIRE(readBack.has_value() && readBack->position == point && readBack->endpoint.has_value() &&
-        readBack->endpoint->key == file && readBack->endpoint->etag == listed->etag);
-    boundary.emit({"position-saved", name, listed->etag, 0, listed->size, point.through}).wait(wait);
-  }
   local.save(point);
   if (prune) {
     // The selected snapshot covers one real small log. Feed only that log
@@ -232,7 +210,7 @@ void run(uint32_t shardCount) {
     KJ_REQUIRE(reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey");
     boundary.emit({"covered-delete", key(FileKey{db, victim})}).wait(wait);
   }
-  if (action != "open" && !persist && !prune) {
+  if (action != "open" && !prune) {
     auto record = terms.latest(shard).wait(wait);
     KJ_REQUIRE(record.has_value() && latest(epoch).wait(wait) && image.boundary());
     if (paired) {

@@ -2,6 +2,7 @@
 
 #include "owner-stream.h"
 #include "replay-job.h"
+#include "wal-tip.h"
 
 #include <algorithm>
 #include <map>
@@ -76,17 +77,7 @@ struct NodeImage {
     std::optional<WalTip> wal;
   };
   std::optional<LocalEnd> local = {};
-  std::function<kj::Promise<void>(WalCursor)> recordCursor = {};
-  std::function<uint64_t(uint64_t)> checksumAt = {};
 };
-
-struct CheckpointBinding {
-  std::weak_ptr<OwnerStream> stream;
-  bool saving = false;
-  std::optional<WalCursor> recorded;
-};
-kj::Promise<void> recordWal(std::shared_ptr<CheckpointBinding>,
-    std::shared_ptr<const WalDelivery>, std::function<bool()>, ReplayJob, RunReplay, WalCursor);
 
 struct WriterDispatch;
 
@@ -105,7 +96,6 @@ struct NodeOpen {
   // Must outlive this slot and resolve the current authenticated
   // registration on each attempt for a term with partners.
   OwnerDelivery::Resolve peer = {};
-  ReopenKernel reopen = {};
   std::shared_ptr<const WriterDispatch> process = {};
 };
 

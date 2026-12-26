@@ -11,10 +11,9 @@ namespace coworkerd::data {
 class OpeningImage final: public LocalDatabase {
 public:
   OpeningImage(LocalDatabase& local, ShardOpenings& holder, ReplayJob job, uint32_t emptyPageSize,
-      bool measuring, std::function<bool()> admitted, RunReplay run, ReopenKernel reopen = {})
+      bool measuring, std::function<bool()> admitted, RunReplay run)
       : local(local), holder(holder), job(std::move(job)), emptyPageSize(emptyPageSize),
-        measuring(measuring), admitted(std::move(admitted)), run(std::move(run)),
-        reopen(std::move(reopen)) {
+        measuring(measuring), admitted(std::move(admitted)), run(std::move(run)) {
     KJ_REQUIRE(this->job.current() && holder.owns(this->job.db, this->job.term));
   }
 
@@ -42,83 +41,9 @@ public:
     holder.answered({job.db, cut}, job.term);
   }
 
-  // Only a protected return may ask for the old owner's receipt.
-  // O8 still requires an exact match in the selected listing before
-  // asking the slot to clip its WAL under an exclusive kernel open.
-  kj::Promise<void> restore(CachedPosition previous) {
-    KJ_REQUIRE(!measuring && !previous.save && !pending && !job.staging && !candidate);
-    auto request = job;
-    auto serving = previous.serving;
-    request.position = std::move(previous);
-    auto reply = co_await run(std::make_shared<const ReplayJob>(std::move(request)));
-    live();
-    candidate = reply->candidate;
-    if (candidate && candidate->position.term == serving)
-      cursor = reply->cursor;
-  }
-  kj::Promise<void> persist(const state::Bucket& bucket) {
-    live();
-    KJ_REQUIRE(prepared && saved);
-    if (!saved->endpoint) co_return;
-    auto request = job;
-    request.staging.reset();
-    request.position = CachedPosition{bucket, job.owner, job.term, *saved};
-    co_await run(std::make_shared<const ReplayJob>(std::move(request)));
-    live();
-  }
-  std::optional<LocalCheckpoint> recorded() override {
-    live();
-    return candidate;
-  }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition position) override {
-    live();
-    KJ_REQUIRE(candidate.has_value() && candidate->position == position && candidate->endpoint &&
-        !measuring && !job.staging && !pending && !synced);
-    std::optional<PinnedImage> pin;
-    if (reopen) {
-      if (!cursor || cursor->tip.through != position.through || cursor->checksum != position.checksum ||
-          cursor->tip.pageSize != candidate->endpoint->pageSize) co_return std::nullopt;
-      pin = co_await reopen(position, *cursor);
-    } else {
-      pin = co_await local.truncateAndVerify(position);
-    }
-    live();
-    if (!pin || !pin->pages || pin->pageSize != candidate->endpoint->pageSize ||
-        pin->pageCount != candidate->endpoint->pageCount) co_return std::nullopt;
-    endpoint = candidate->endpoint;
-    ends.emplace(position.through, ChainEnd{pin->pageSize, position.checksum});
-    job.point = position;
-    job.pageSize = pin->pageSize;
-    job.pageCount = pin->pageCount;
-    // Stage exactly the bytes that O8 hashes. The prefix also needs a
-    // complete private image when there are no newer logs to replay.
-    auto pages = [this, read = std::move(pin->pages)](
-        uint32_t first, uint32_t count, ltx::Page visit) -> kj::Promise<void> {
-      live();
-      KJ_REQUIRE(first && first <= job.pageCount && count && count <= job.pageCount - first + 1);
-      const auto width = job.pageSize;
-      const auto lock = 0x40000000u / width + 1;
-      ReplayJob::Seed batch{first, std::string(size_t(count) * width, 0)};
-      co_await read(first, count, [&](uint32_t n, std::string_view bytes) {
-        visit(n, bytes);
-        if (n >= first && n - first < count && n != lock && bytes.size() == width)
-          bytes.copy(batch.bytes.data() + size_t(n - first) * width, width);
-      });
-      live();
-      auto request = job;
-      request.seed = std::move(batch);
-      auto reply = co_await run(std::make_shared<const ReplayJob>(std::move(request)));
-      live();
-      KJ_REQUIRE(bool(reply->staging) && (!job.staging || job.staging == reply->staging));
-      job.staging = reply->staging;
-    };
-    co_return PinnedImage{job.pageSize, job.pageCount, std::move(pages)};
-  }
   void reset() override {
     live();
     KJ_REQUIRE(!measuring && !synced && !prepared);
-    candidate.reset();
-    cursor.reset();
     job.staging.reset();
     job.point = {};
     job.pageSize = emptyPageSize;
@@ -204,9 +129,7 @@ public:
     VerifiedHistory history(job.db, plan, job.point.checksum, std::move(boundary), std::move(ends));
     auto recovered = recoverPosition(job.point, job.pageSize, job.pageCount, ltx::checksums());
     image = std::make_shared<const ReplayResult>(std::move(history),
-        RecoveredImage{recovered, std::move(sidecar)}, synced->staging,
-        candidate ? std::optional(candidate->position) : std::nullopt,
-        reopen && candidate && candidate->position == job.point ? cursor : std::nullopt);
+        RecoveredImage{recovered, std::move(sidecar)}, synced->staging);
     logsForOwner = std::make_shared<const std::vector<ListedObject>>(logs.begin(), logs.end());
   }
   // An ordered tree reset can retire a ledger without advancing it.
@@ -215,7 +138,7 @@ public:
   void reuse(std::shared_ptr<const ReplayResult> prior, LocalCheckpoint check,
       const std::vector<ListedObject>& logs) {
     live();
-    KJ_REQUIRE(!measuring && !image && !saved && !job.staging && !candidate && !prior->physical &&
+    KJ_REQUIRE(!measuring && !image && !saved && !job.staging &&
         prior->history.database() == job.db && verifiedPosition(prior->history) == check.position &&
         logs.size() == prior->history.plan().logs.size(), "different verified facet");
     job.point = check.position;
@@ -258,15 +181,13 @@ private:
   bool measuring;
   std::function<bool()> admitted;
   RunReplay run;
-  ReopenKernel reopen;
-  std::optional<WalCursor> cursor;
   bool pending = false, prepared = false;
   size_t pages = 0;
   std::optional<VerifiedEndpoint> endpoint;
   FileEnds ends;
   int64_t fileTime = 0;
   std::shared_ptr<const ReplayReply> synced;
-  std::optional<LocalCheckpoint> saved, candidate;
+  std::optional<LocalCheckpoint> saved;
   ltx::Sidecar sidecar{};
   std::shared_ptr<const ReplayResult> image;
   std::shared_ptr<const std::vector<ListedObject>> logsForOwner;

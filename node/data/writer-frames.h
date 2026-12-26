@@ -1,7 +1,7 @@
 #pragma once
 
 #include "owner-log.h"
-#include "cached-position.h"
+#include "wal-tip.h"
 #include "owner-writes.h"
 #include "facet-registry.h"
 #include "../durable-transaction.h"

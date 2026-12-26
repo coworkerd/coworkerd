@@ -2310,7 +2310,7 @@ void overlappingTurns(kj::WaitScope& wait) {
   unsigned failures = 0;
   auto start = [&] { task.start(timer, [&](kj::Exception&&) { ++failures; }); };
   start();
-  reject(start);
+  start();  // The database opens again on the same stream.
   auto answer = s.append(1);
   s.disk.flushes[0]->fulfill();
   expect(answer.wait(wait) == Confirmation::CONFIRMED, "no periodic record");
@@ -3416,154 +3416,6 @@ void drainAuthority(kj::WaitScope& wait) {
   expect(!s.writer.uploads && !s.owner.drained(), "sent a stopped owner's log under a newer term");
 }
 
-// The replayed prefix belongs to the selected file's term. The first
-// subsequent publication must be for this open and its own physical WAL.
-struct Receipts {
-  std::shared_ptr<const Member> epoch = std::make_shared<const Member>(record.owner);
-  state::Bucket bucket{1, std::string(32, 'b')};
-  bool live = true, wrongName = false;
-  unsigned lists = 0;
-  std::vector<std::shared_ptr<const ReplayJob>> jobs;
-  std::vector<kj::Own<kj::PromiseFulfiller<void>>> replies;
-  kj::PromiseFulfillerPair<void> listing = kj::newPromiseAndFulfiller<void>();
-
-  VerifiedHistory history() {
-    Term prior{term - 1};
-    std::vector<ListedObject> names{
-      {key(FileKey{db, {File::CUT, 1, 1, prior}})},
-      {key(FileKey{db, {File::CUT, 2, 2, term, prior}})},
-      {key(FileKey{db, {File::SMALL_LOG, 1, 1, prior}}), 0, "\"one\"", 800}};
-    std::ranges::sort(names, {}, &ListedObject::key);
-    return std::get<VerifiedHistory>(VerifiedHistory::resolve(db, names, [](const FileKey& file, auto&) {
-      expect(file.file.term < term && file.file.end == 1, "wrong replay input");
-      return AppliedFile{{true, 0, 42, 42}, 512, 1, 1};
-    }));
-  }
-  PublicationReceipts bind() {
-    return {history(), term, bucket, *epoch, epoch, [&] { return live; },
-      [&](std::string name) -> kj::Promise<ObjectListingPage> {
-        if (!lists++) co_await listing.promise;
-        ObjectListingPage page;
-        page.objects.push_back({wrongName ? name + "x" : name, 0, "tag", 900});
-        co_return page;
-      },
-      [&](auto job) -> kj::Promise<std::shared_ptr<const ReplayReply>> {
-        jobs.push_back(job);
-        auto gate = kj::newPromiseAndFulfiller<void>();
-        replies.push_back(kj::mv(gate.fulfiller));
-        co_await gate.promise;
-        co_return std::make_shared<const ReplayReply>();
-      }};
-  }
-  static WalCursor wal(uint64_t n) {
-    return {{std::string(64, 'a'), 7, n, 512, 9, {1, 2}}, 40 + n};
-  }
-  static PublicationPoint point(uint64_t n) { return {{db, term, n, 512, uint32_t(n)}, 40 + n}; }
-  static OwnerEvidence evidence(uint64_t n) { return {db, term, true, n, n}; }
-};
-
-void afterReplay(kj::WaitScope& wait) {
-  for (bool uploadFirst: {false, true}) {
-    Receipts f;
-    auto pair = f.bind();
-    auto physical = [&] { pair.recorded(f.wal(2), f.point(2)); };
-    auto proof = [&] { pair.published({two, 1}, f.evidence(2)); };
-    if (uploadFirst) proof(); else physical();
-    expect(!f.lists, "read without both receipts");
-    auto wrong = f.point(2);
-    wrong.checksum++;
-    pair.recorded(f.wal(2), wrong);
-    pair.published({two, 1}, f.evidence(1));
-    expect(!f.lists, "unverified position started a lookup");
-    if (uploadFirst) physical(); else proof();
-    auto drain = pair.drain();
-    expect(!drain.poll(wait) && f.lists == 1 && f.jobs.empty(), "drained before exact lookup");
-    f.listing.fulfiller->fulfill();
-    expect(!drain.poll(wait) && f.jobs.size() == 1, "drained before conditional verification");
-    auto& job = *f.jobs.front();
-    expect(job.current() && job.owner == *f.epoch && job.db == db && job.term == term &&
-        job.publishedCursor == f.wal(2) && !job.storeCursor && !job.prior &&
-        job.position && job.position->bucket == f.bucket && job.position->save,
-        "lost the post-replay binding");
-    auto& saved = *job.position->save;
-    auto& end = saved.endpoint.value();
-    expect(saved.position == LocalPosition{term, 2, 42} && end.key == two && end.etag == "tag" &&
-        end.bytes == 900 && end.pageSize == 512 && end.pageCount == 2 && end.checksum == 42,
-        "reused the inherited endpoint");
-    f.replies.front()->fulfill();
-    drain.wait(wait);
-    expect(!job.current(), "completed attempt remained usable");
-  }
-}
-
-void supersededReceipt(kj::WaitScope& wait) {
-  Receipts f;
-  auto pair = f.bind();
-  pair.recorded(f.wal(2), f.point(2));
-  pair.published({two, 1}, f.evidence(2));
-  f.listing.fulfiller->fulfill();
-  wait.poll();
-  expect(f.jobs.size() == 1 && f.jobs.front()->current(), "missing active receipt");
-  auto full = f.wal(2);
-  full.tip.frames = 0;
-  full.tip.end = {};
-  pair.recorded(full, f.point(2));
-  expect(!f.jobs.front()->current() && f.jobs.size() == 1, "backfill left old verification live");
-  {
-    auto cancelled = pair.drain();
-    expect(!cancelled.poll(wait), "drain skipped outstanding attempt");
-  }
-  f.replies.front()->fulfill();
-  auto retry = pair.drain();
-  expect(!retry.poll(wait) && f.jobs.size() == 2 && f.jobs.back()->publishedCursor == full,
-      "lost replacement during cancelled drain");
-  f.replies.back()->fulfill();
-  retry.wait(wait);
-}
-
-// Two registrations of the daemon that end their writers one after the
-// other can both wait for the same receipt.
-void overlappingDrains(kj::WaitScope& wait) {
-  Receipts f;
-  auto pair = f.bind();
-  pair.recorded(f.wal(2), f.point(2));
-  pair.published({two, 1}, f.evidence(2));
-  f.listing.fulfiller->fulfill();
-  wait.poll();
-  expect(f.jobs.size() == 1 && f.jobs.front()->current(), "missing active receipt");
-  auto first = pair.drain();
-  auto second = pair.drain();
-  expect(!first.poll(wait) && !second.poll(wait), "drained before the pending receipt");
-  f.replies.front()->fulfill();
-  first.wait(wait);
-  second.wait(wait);
-  pair.drain().wait(wait);
-}
-
-void obsoleteLookup(kj::WaitScope& wait) {
-  for (auto change: {0, 1, 2, 3}) {
-    Receipts f;
-    {
-      auto pair = f.bind();
-      pair.recorded(f.wal(2), f.point(2));
-      pair.published({two, 1}, f.evidence(2));
-      if (change == 0) f.live = false;
-      if (change == 1) f.wrongName = true;
-      if (change == 2) pair.recorded(f.wal(3), f.point(3));
-      f.listing.fulfiller->fulfill();
-      if (change != 3) {
-        auto drain = pair.drain();
-        expect(drain.poll(wait) && f.jobs.empty(), "stale lookup reached the worker");
-        drain.wait(wait);
-      } else {
-        wait.poll();
-        expect(f.jobs.size() == 1 && f.jobs.front()->current(), "missing cancellable attempt");
-      }
-    }
-    expect(f.jobs.empty() || !f.jobs.front()->current(), "forgotten open kept a live attempt");
-  }
-}
-
 const state::NamespaceRegistration space{db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 4, 1};
 const FileKey three{db, {File::SMALL_LOG, 3, 3, term}};
 
@@ -4059,10 +3911,6 @@ int main(int argc, char** argv) {
   individualCredit(wait);
   interruptedCleanup();
   rangeCapacity();
-  afterReplay(wait);
-  supersededReceipt(wait);
-  overlappingDrains(wait);
-  obsoleteLookup(wait);
   reopen();
   survivingCut();
   prunedOpening(wait);

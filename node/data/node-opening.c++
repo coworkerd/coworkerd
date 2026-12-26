@@ -22,42 +22,13 @@
 
 namespace coworkerd::data {
 
-kj::Promise<void> recordWal(std::shared_ptr<CheckpointBinding> binding,
-    std::shared_ptr<const WalDelivery> delivered, std::function<bool()> current,
-    ReplayJob job, RunReplay run, WalCursor cursor) {
-  auto stream = binding->stream.lock();
-  auto& tip = cursor.tip;
-  KJ_REQUIRE(current() && stream && !binding->saving && delivered->last().has_value() &&
-      stream->checkpointable(tip.through, cursor.checksum), "inactive or unconfirmed checkpoint");
-  auto expected = *delivered->last();
-  if (tip.frames == 0) {
-    // FULL backfill may only replace the previously synced WAL receipt.
-    KJ_REQUIRE(binding->recorded.has_value() && binding->recorded->tip == expected &&
-        binding->recorded->checksum == cursor.checksum, "checkpoint without a synced WAL position");
-    expected.frames = 0;
-    expected.end = {};
-  } else {
-    KJ_REQUIRE(!binding->recorded || binding->recorded->tip.through < tip.through,
-        "stale WAL receipt");
-  }
-  KJ_REQUIRE(expected == tip, "different confirmed WAL");
-  binding->saving = true;
-  KJ_DEFER(binding->saving = false);
-  auto attempt = std::make_shared<const Database>(job.db);
-  job.attempt = attempt;
-  job.storeCursor = cursor;
-  auto answer = co_await run(std::make_shared<const ReplayJob>(std::move(job)));
-  KJ_REQUIRE(current() && answer->cursor == cursor && stream->checkpointable(tip.through, cursor.checksum),
-      "checkpoint lost authority or position");
-  binding->recorded = std::move(cursor);
-}
-
 namespace {
 using OpeningKey = std::pair<std::string, uint32_t>;
 
 // A single registration for the original slot. A missing stream after
 // serve means recovery is required, never that its tail was uploaded.
-struct Attachment: CheckpointBinding {
+struct Attachment {
+  std::weak_ptr<OwnerStream> stream;
   bool preparing = true, attempted = false;
   std::shared_ptr<NodeUploadBudget> budget;
 
@@ -261,7 +232,6 @@ struct OpenedShard {
   std::shared_ptr<RestoreDestination> destination;
   std::set<std::string> locatorReports;  // in progress or reported in this term
   bool draining = false;
-  std::optional<uint64_t> returningFrom;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
@@ -367,9 +337,6 @@ struct FirstRoot final: LocalDatabase {
   }
   std::optional<File> answeredCut() const override { return confirmed; }
   std::optional<LocalCheckpoint> recorded() override { return saved; }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
-    return std::optional<PinnedImage>{};
-  }
   void reset() override { KJ_UNREACHABLE; }
   void stagePage(uint32_t, std::string_view) override { KJ_UNREACHABLE; }
   void finishFile(uint32_t, uint32_t) override { KJ_UNREACHABLE; }
@@ -403,7 +370,7 @@ kj::Promise<void> installProcess(NodeGrant& grant, std::shared_ptr<OpenedShard> 
   auto slot = std::make_shared<FirstRoot>(held, db);
   auto binding = target->facet ? target->facet->binding : std::nullopt;
   NodeOpen open{db, term, 4096, slot, std::move(binding), [slot](NodeImage image, auto) -> kj::Promise<void> {
-    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor &&
+    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() &&
         image.image->history.database() == slot->db, "expected an unbound database image");
     slot->selected = verifiedPosition(image.image->history);
     return kj::READY_NOW;
@@ -497,7 +464,7 @@ kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr
           held->cuts.answeredCut(input.db()) == input.cut, "changed facet during reload");
       auto number = input.db().number;
       auto& base = input.image->recovered.database;
-      if (through == base.through && !input.image->physical) {
+      if (through == base.through) {
         DatabaseSize size{input.db(), term, input.cut.start, through, base.pageSize, base.pageCount,
             uint64_t(base.pageSize) * base.pageCount};
         route.cold.emplace(number, std::make_pair(input.cut, size));
@@ -1144,7 +1111,6 @@ kj::Promise<Takeover> NodePartners::change() {
     held->routing.clear();
     held->failures = {};
     held->owners.clear();
-    held->returningFrom.reset();
     held->winner = std::move(next);
     held->term = term;
     held->locatorReports.clear();
@@ -1161,7 +1127,7 @@ kj::Promise<Takeover> NodePartners::change() {
   co_return result;
 }
 
-void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom) {
+void NodeGrant::rememberOpen(const TermRecord& proposal) {
   auto& held = node->openings[{shard.namespaceId, shard.number}];
   if (held) {
     KJ_REQUIRE(!held->draining && held->winner == proposal, "stale or competing OPEN");
@@ -1170,7 +1136,6 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
   held = std::make_shared<OpenedShard>(proposal, record);
   held->proof = node->revocations->hold(shard, held->term);
   held->restore = restore;
-  held->returningFrom = returningFrom;
   node->port.refreshDataPeers();
 }
 
@@ -1489,8 +1454,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   auto attempt = std::make_shared<const Database>(db);
   OpeningImage privateImage(*request.slot, held->cuts, {db, term, local, node->peers.ticket(local), attempt},
       request.emptyPageSize, !request.prepare && !recoverEarlier, admitted,
-      [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); },
-      std::move(request.reopen));
+      [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); });
   std::vector<ReplayedFile> replay;
   RetainedListing listing;
   std::weak_ptr<RootRoute> route;
@@ -1552,14 +1516,6 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
     co_return measured;
   }
-  auto handoff = Handoff::SAME_PROCESS;
-  if (held->returningFrom && !held->cuts.answeredCut(db) && !needsLocalSize(db)) {
-    auto prior = co_await termsStore.record(shard, *held->returningFrom);
-    KJ_REQUIRE(prior.owner.nodeId == local.nodeId && prior.owner.nodeEpoch < local.nodeEpoch &&
-        prior.number + 1 == held->winner.number);
-    co_await privateImage.restore({node->peers.bucket(), prior.owner, prior.number});
-    handoff = Handoff::PROCESS_RESTART;
-  }
   std::optional<LocalPosition> reused;
   if (auto active = route.lock(); active && request.facet && !recoverEarlier) {
     auto entry = active->reusable.extract(db.number);
@@ -1579,7 +1535,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   if (reused) {
     position = *reused;
   } else {
-    position = co_await data::openDatabase(store, privateImage, db, term, handoff,
+    position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
         bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
       privateImage.install(logs, plan);
     });
@@ -1591,7 +1547,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     // finish can publish an old owner's log through a partner. Reconcile
     // the original publications before using the new size.
     auto inventory = retainedOwners();
-    KJ_REQUIRE(bool(inventory) && !staged->physical && co_await latest(term), "expired owner inventory");
+    KJ_REQUIRE(bool(inventory) && co_await latest(term), "expired owner inventory");
     auto prefix = databasePrefix(db);
     auto pending = node->pendingSizes.at(prefix);
     for (auto index: pending) {
@@ -1628,18 +1584,6 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
       node->peers.bucket(), [current] { return current(true); }, [current] { return current(false); }};
   image.facet = request.facet;
-  image.checksumAt = [attachment](uint64_t through) {
-    auto owner = attachment->stream.lock();
-    KJ_REQUIRE(bool(owner));
-    return owner->checksumAt(through);
-  };
-  image.recordCursor = [node = node, attachment, delivered = image.delivered, current = image.writerCurrent,
-      db, term, local = local, ticket = node->peers.ticket(local)](WalCursor cursor) {
-    ReplayJob job{db, term, local, ticket, {}};
-    job.position = CachedPosition{node->peers.bucket(), local, term};
-    return recordWal(attachment, delivered, current, std::move(job),
-        [node](auto work) { return node->port.stageDatabase(std::move(work)); }, std::move(cursor));
-  };
   OpeningKey key{db.object.objectId, db.number};
   image.ownsWriter = [attachment](SizeHistory& history, OwnerLog& log) {
     auto stream = attachment->stream.lock();
@@ -1737,13 +1681,12 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     auto& handle = request.process->facet;
     KJ_REQUIRE((handle ? handle->database == db && handle->term == term && handle->binding == request.facet
                        : !request.facet) &&
-        !request.peer && (held->winner.partners.empty() || node->lookup) && !staged->physical &&
+        !request.peer && (held->winner.partners.empty() || node->lookup) &&
         node->revocations && !needsLocalSize(db), "process requires a settled database selection");
     // CONTROL installs the selected image. No callback in this view
     // may attach a second stream or bind a writer on the wrong loop.
     image.attachOwner = {};
     image.writerCurrent = [] { return false; };
-    image.recordCursor = {};
   }
   {
     KJ_DEFER(attachment->preparing = false);
@@ -1756,7 +1699,6 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     OwnerBase base{*cut, staged};
     co_await files(std::move(base));
     KJ_REQUIRE(admitted(), "owner expired while preparing the journal");
-    co_await privateImage.persist(node->peers.bucket());
   }
   std::shared_ptr<ProcessPin> pin;
   KJ_DEFER(if (pin && !pin->served->load()) {

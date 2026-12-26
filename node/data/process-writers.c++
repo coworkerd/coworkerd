@@ -82,7 +82,7 @@ struct ProcessWriters::Slot {
   uint32_t next = 1, frames = 0;
   std::optional<uint64_t> closedAt;
   bool verified = false, closed = false, unconfirmed = false;
-  bool openingFacet = false, reopening = false;
+  bool openingFacet = false, reopening = false, abandoned = false;
   struct Retirement {
     kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
     kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
@@ -157,7 +157,8 @@ struct ProcessWriters::Slot {
     return NodeImage::LocalEnd{size.through, size.pageSize, size.pageCount, wal};
   }
 
-  void verifyPages(Input& in) {
+  // False if the file that the object left here is not as it left it.
+  bool verifyPages(Input& in) {
     auto meta = start();
     auto& sums = owner.pageChecksums();
     auto width = meta.pageSize;
@@ -165,11 +166,14 @@ struct ProcessWriters::Slot {
         !in.rest.empty() && in.rest.size() <= (256u << 10) && in.rest.size() % width == 0);
     auto lock = 0x40000000u / width + 1;
     while (!in.rest.empty()) {
-      KJ_REQUIRE(next <= meta.pageCount && next != lock &&
-          ltx::pageChecksum(next, in.take(width)) == sums.at(next - 1),
-          "kernel reopened a different page");
+      KJ_REQUIRE(next <= meta.pageCount && next != lock);
+      if (ltx::pageChecksum(next, in.take(width)) != sums.at(next - 1)) {
+        KJ_REQUIRE(image.local.has_value(), "kernel reopened a different page");
+        return false;
+      }
       if (++next == lock) ++next;
     }
+    return true;
   }
 
   void attach(Input& in) {
@@ -747,6 +751,12 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end()) return false;
   auto& slot = *it->second;
+  // The process refused the file before SQLite opened it. Nothing hangs on
+  // this selection, and the database can be read from the store again.
+  if (slot.route == route && slot.abandoned && !slot.open && slot.writes.empty()) {
+    routes.erase(it);
+    return true;
+  }
   if (slot.route != route || !slot.closed || (slot.unconfirmed && slot.image.writerCurrent()) ||
       slot.openingFacet || slot.clear || !slot.receiver.get() ||
       !slot.writes.empty() || running->asked.contains(slot.open)) return false;
@@ -1113,7 +1123,6 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
   next->local = std::move(end);
   next->delivered = old.image.delivered;
   running->deliveries.erase(old.open);
-  old.reports.beginMaintenance = {};  // The stream's clock is already running.
   found->second = std::make_unique<Slot>(old.route, std::move(*next), old.writes, old.history,
       old.sizes, old.owner, std::move(old.beforeProposal), kj::Own<kj::PromiseFulfiller<void>>{},
       std::move(old.reports));
@@ -1261,7 +1270,13 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       auto previous = slot.last;
       slot.last = id;
       switch (action) {
-        case Action::PAGES: slot.verifyPages(in); break;
+        case Action::PAGES:
+          if (!slot.verifyPages(in)) {
+            KJ_LOG(WARNING, "a local database file has changed, reading it from the store", slot.route.objectName.c_str());
+            in.rest = {};
+            out.bytes.back() = 1;
+          }
+          break;
         case Action::VERIFIED:
           KJ_REQUIRE(!slot.verified && slot.image.writerCurrent() &&
               slot.next > slot.start().pageCount, "incomplete kernel verification");
@@ -1453,7 +1468,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
   } else if (type == 13) {
     auto& slot = *bindings.at(id);
     KJ_REQUIRE(slot.receiver.get() == nullptr);
-    slot.closed = true;
+    slot.closed = slot.abandoned = true;
     bindings.erase(id);
     if (slot.open) opens.erase(slot.open);
   } else if (type == 7) {

@@ -29,47 +29,6 @@ struct PublicationPoint {
 struct OwnerCoverage;
 struct OwnerEvidence;
 
-// One per open on LOG. Feed only verified file-worker replies and
-// successful RECORD completions. Neither producer waits for a cache hit.
-class PublicationReceipts final: private kj::TaskSet::ErrorHandler {
-public:
-  using Lookup = std::function<kj::Promise<ObjectListingPage>(std::string)>;
-  PublicationReceipts(const VerifiedHistory&, Term serving, state::Bucket, Member,
-      std::weak_ptr<const Member> epoch, std::function<bool()> current, Lookup, RunReplay);
-  KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
-
-  void published(const OwnerCoverage&, const OwnerEvidence&);
-  bool busy() const { return running || closing; }
-  void recorded(WalCursor, PublicationPoint);
-  // Stop both producers first. Losing the drain waiter does not abandon
-  // the worker. A retry joins it, and destruction revokes its attempt.
-  // Calls that overlap share one wait.
-  kj::Promise<void> drain();
-
-private:
-  Database db;
-  CachedPosition scope;
-  std::weak_ptr<const Member> epoch;
-  std::function<bool()> current;
-  Lookup lookup;
-  RunReplay run;
-  uint64_t base;
-  std::optional<FileKey> accepted;
-  std::optional<WalCursor> cursor;
-  uint32_t pages = 0;
-  bool closing = false, running = false;
-  kj::TaskSet tasks{*this};
-  // TaskSet::onEmpty() takes one waiter at a time. Declared after the
-  // tasks: destroyed before them.
-  std::shared_ptr<bool> emptiedDone;
-  std::optional<kj::ForkedPromise<void>> emptied;
-  std::shared_ptr<const Database> attempt;
-
-  void changed();
-  kj::Promise<void> verify();
-  void taskFailed(kj::Exception&&) override;
-};
-
 // On the serialized owner file worker, in the same directory as the
 // journal. Individual answers release charges only. Neither a lookup nor
 // a union of saved ranges can prove the contiguous published position.

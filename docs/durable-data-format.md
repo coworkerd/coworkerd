@@ -1506,69 +1506,31 @@ publishing under section 6.3.
 
 **Local database cache**
 
-A node may save the following private receipt beside its cache after verifying
-and syncing a selected image. For its local filename, replace each slash in
-the database prefix with a hyphen and append `position`. Write a temporary file,
-sync it, replace the old receipt atomically and sync the directory.
+The SQLite file of a database stays on the owner's disk when the kernel closes it after some idle seconds. The next
+request opens the same file. The owner knows from its log, in memory, the last commit, the page count, the checksum of
+every page and the last frame of the write-ahead file that the kernel shipped. It names this end to the kernel, which cuts
+off anything behind it and shows the node every page before the file takes a write. Nothing is read from the bucket or
+written to it for this, and no upload has to finish first. When the kernel folds the write-ahead file into the main file,
+it asks the node before, and the node takes note.
 
-| Fields in order | Representation |
-| --- | --- |
-| Magic and boot session | `COWPOS01`, then the current boot UUID |
-| Bucket and owner | Format, cluster id, node id and registration epoch |
-| Serving database | Full database prefix, serving term number |
-| Verified endpoint | Relative file name from section 2, exact LIST validator, file length, database checksum, page size and page count |
-| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
-
-Each field before the digest is a separate LF-terminated line. Integers are
-unsigned decimal. The digest has no trailing LF. A receipt is usually a few
-hundred bytes. Above 64 KiB, or without a stable boot id, skip the optimization.
-A mismatch discards the hint. The returning owner must still match the endpoint
-to the new selected chain and verify the exclusive kernel reopen against the
-separately recorded WAL position. Only a recovered image already at the final
-endpoint can continue with that WAL cursor.
-
-For the physical cursor the node uses the same local prefix with the suffix
-`wal-cursor`. This second private receipt uses the same sync and replacement
-sequence. The kernel waits for the node's receipt before allowing a checkpoint.
-
-| Fields in order | Representation |
-| --- | --- |
-| Scope | The first eight LF-terminated lines above, with magic `COWWAL01` |
-| Storage id | 64 lowercase hexadecimal digits from the registered open |
-| Writer open id, last confirmed commit, database checksum | Three unsigned 64-bit big-endian words |
-| Page size and last frame number | Two unsigned 32-bit big-endian words |
-| End of WAL prefix | 16 bytes from the last frame header, both salts followed by both rolling checksums, or 16 zero bytes after full backfill |
-| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
-
-After the scope come exactly 112 bytes, then the digest, without delimiters.
-The same 64 KiB ceiling applies. A normal cursor takes less than 1 KiB.
-The node checks the writer's position against the confirmed frames and
-database checksum. Only the same recorded commit may replace its frame
-number with zero after full backfill, before truncation. On restart the
-two receipts must agree on the original scope, commit, checksum and page
-size. A missing or mismatched pair forces replay. After exclusive reopen,
-verify the trimmed WAL again before accepting the writer's next frame.
+The owner reads the database from the bucket again when it has no such knowledge or may not trust it: after it has taken the
+shard over, after a change of partners, after a restart of the node, when the durable process ended, and when a write is
+unconfirmed. An object with facets also goes this way at present. Nothing on the disk says how far a file goes, and a node
+never looks there for an answer.
 
 Local database files can persist across a process restart and after a change of owner.
 Nodes do not evict them by idle time or size ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
-A retained file does not guarantee reuse on restart ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
-After an unclean machine restart, the node drops its local database files and
-rebuilds them from the bucket.
-Reuse requires a verified term, commit number and database checksum. Discard changes
-beyond that position before applying later logs. Rebuild an untrusted image from
-the verified history. Local files are outside the bucket format.
+A node does not use a retained file after a restart ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+After an unclean machine restart, the node drops its local database files.
+Local files are outside the bucket format.
 
-Before reusing a position or a cached image, apply any durable exclusion from section 4.1.
 A sole holder may discard a flushed suffix only under the proof and fencing rules
 of section 4.1. Neither the image nor the next commit number may bring it back in its old term.
 At position zero the recovered checksum is zero. An empty database after a commit
 has the LTX checksum for an empty page set (`1 << 63`).
 
-The per-page checksum cache (sidecar) can lag the position record. Page count and the database
-checksum alone cannot prove it is current. Swapping two page images can preserve their aggregate
-checksum. Before using cached checksums after recovery, verify each slot against the pages held at
-the same verified database position, or rebuild from those pages. If that image is unavailable,
-discard the cache and recover the image first.
+Page count and the database checksum alone do not prove the checksums of the pages. Swapping two page images can preserve
+their aggregate checksum. After recovery the owner builds the checksum of every page from the verified pages.
 
 In the owner's local coverage index, a log name from section 2 takes
 52 bytes including LF. For 262,144 log entries the names and line endings

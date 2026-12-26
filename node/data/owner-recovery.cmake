@@ -12,7 +12,7 @@ add_test(NAME data-owner-recovery COMMAND coworkerd-data-owner-recovery-test)
 add_dependencies(check coworkerd-data-owner-recovery-test)
 
 add_executable(coworkerd-data-owner-handover-test EXCLUDE_FROM_ALL
-  node/data/owner-handover-test.c++ node/data/facet-registry.c++ node/data/replay-job.c++ node/data/cached-position.c++
+  node/data/owner-handover-test.c++ node/data/facet-registry.c++ node/data/replay-job.c++
   node/data/owner-handover.c++ node/data/uploader.c++ node/data/owner-log.c++ node/data/commit-guard.c++
   node/data/owner-recovery.c++ node/data/owner-files.c++ node/data/journal-entry.c++
   node/data/terms.c++ node/data/owner-inventory.c++
