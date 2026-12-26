@@ -1072,7 +1072,12 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
     }
   });
   auto through = old.history.current().through;
-  if (through != old.image.image->history.plan().through) {
+  // A facet cannot be reused in place. Its closed registration would stay
+  // under the reused root and refuse the facet's next SELECT. The root
+  // sorts before its facets.
+  auto child = std::next(routes.find(key));
+  const bool facets = binding && child != routes.end() && child->second->route.objectName == old.route.objectName;
+  if (facets || through != old.image.image->history.plan().through) {
     // The callback detaches and destroys this slot. Only a fresh writer
     // installed for this dispatch can answer the outstanding SELECT.
     if (!binding) co_return nullptr;
