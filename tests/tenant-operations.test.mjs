@@ -1,11 +1,10 @@
-// Run from the repository root with node --test docs/guide/tenant-operations.test.mjs.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 
 const read = name => readFileSync(new URL(name, import.meta.url), 'utf8');
-const guide = read('install.md');
-const release = read('../releases/0.7.0.md');
+const guide = read('../docs/guide/install.md');
+const release = read('../docs/releases/0.7.0.md');
 const prose = text => text.replace(/\s+/g, ' ');
 
 function section(title) {

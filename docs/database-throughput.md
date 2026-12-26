@@ -87,8 +87,8 @@ without request failures at those settings. [Calibration run 1](https://github.c
 [Calibration run 2](https://github.com/coworkerd/coworkerd/actions/runs/45634696226)
 
 The raw records include per-window throughput, latency, process and thread CPU, guest CPU and pressure
-counters, and write confirmation deltas. [Instance 1](database-throughput/runner-1.jsonl) ·
-[Instance 2](database-throughput/runner-2.jsonl) · [Instance 3](database-throughput/runner-3.jsonl) ·
+counters, and write confirmation deltas. [Instance 1](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-throughput/runner-1.jsonl) ·
+[Instance 2](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-throughput/runner-2.jsonl) · [Instance 3](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-throughput/runner-3.jsonl) ·
 [Measurement workflow](https://github.com/coworkerd/coworkerd/blob/f9e97002245a904f3e0b8b7e7d0ebba927033ba3/.github/workflows/database-throughput-measure.yml)
 
 ## Node main-thread time per request

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
+// Both the document-only job and CTest run this entry point.
+import '../tests/tenant-operations.test.mjs';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 // main.c++ is one text in several files: each of its parts (serving/*.h) stands at the place of its first include.
