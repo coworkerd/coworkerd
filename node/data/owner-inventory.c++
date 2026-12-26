@@ -1,4 +1,5 @@
 #include "owner-files.h"
+#include "temporary-file.h"
 #include "owner-handover.h"
 
 #include <kj/io.h>
@@ -81,10 +82,10 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
   if (job.action == OwnerIndexJob::DISCARD) directory->sync();
   if (job.action != OwnerIndexJob::PROPOSE) return job.frozenHere;
   auto body = "0" + encodeTerm(term, job.format);
-  auto file = directory->replaceFile(name, kj::WriteMode::CREATE);
-  file->get().writeAll(kj::arrayPtr(reinterpret_cast<const kj::byte*>(body.data()), body.size()));
-  file->get().sync();
-  file->commit();
+  FileReplacement file(*directory, name, kj::WriteMode::CREATE);
+  file.get().writeAll(kj::arrayPtr(reinterpret_cast<const kj::byte*>(body.data()), body.size()));
+  file.get().sync();
+  file.commit();
   directory->sync();
   root->sync();
   return true;

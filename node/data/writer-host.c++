@@ -1,4 +1,5 @@
 #include "writer-host.h"
+#include "temporary-file.h"
 #ifdef COWORKERD_DURABLE_CHANNEL_TEST
 #include "test-node-port.h"
 #endif
@@ -92,18 +93,18 @@ void WriterOpening::installImage(const std::filesystem::path& stack,
     auto source = image->reader();
     uint64_t size = uint64_t(base.pageSize) * base.pageCount;
     KJ_REQUIRE(source->stat().size == size);
-    auto replacement = folder->replaceFile(file(""), mode);
+    FileReplacement replacement(*folder, file(""), mode);
     auto buffer = kj::heapArray<kj::byte>(256u << 10);
     for (uint64_t offset = 0; offset < size;) {
       live();
       auto part = buffer.first(std::min<uint64_t>(buffer.size(), size - offset));
       KJ_REQUIRE(source->read(offset, part) == part.size(), "short verified database");
-      replacement->get().write(offset, part);
+      replacement.get().write(offset, part);
       offset += part.size();
     }
-    replacement->get().sync();
+    replacement.get().sync();
     discardTail();
-    replacement->commit();
+    replacement.commit();
   } else {
     discardTail();
     folder->tryRemove(file(""));

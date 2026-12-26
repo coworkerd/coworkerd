@@ -1,4 +1,5 @@
 #include "owner-recovery.h"
+#include "temporary-file.h"
 
 #include "bucket-history.h"
 #include "bucket-open.h"
@@ -50,10 +51,10 @@ OwnerEvidence RecoveryJournal::read() const {
 void RecoveryJournal::save(const OwnerEvidence& state) const {
   auto bytes = kj::str(name.c_str(), "\n", unsigned(state.registered), "\n", state.exposed,
       "\n", state.published, "\n", state.settled, "\n", unsigned(state.deletion), "\n");
-  auto next = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-  next->get().writeAll(bytes);
-  next->get().sync();
-  next->commit();
+  FileReplacement next(directory, kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  next.get().writeAll(bytes);
+  next.get().sync();
+  next.commit();
   directory.sync();
 }
 

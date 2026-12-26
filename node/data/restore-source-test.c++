@@ -1,4 +1,5 @@
 #include "restore-source.h"
+#include "temporary-file.h"
 #include "restore-point.h"
 #include "restore-destination.h"
 #include "ltx.h"
@@ -575,7 +576,7 @@ void retainedCopies(kj::WaitScope& wait, const kj::Directory& dir) {
     }
     uint64_t size = 100 * MiB;
     reserve(size);
-    auto file = dir.createTemporary();
+    auto file = temporaryFile(dir);
     file->truncate(size);
     auto fd = std::make_shared<const kj::OwnFd>(
         KJ_SYSCALL_FD(fcntl(KJ_ASSERT_NONNULL(file->getFd()), F_DUPFD_CLOEXEC, 0)));

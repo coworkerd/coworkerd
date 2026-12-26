@@ -1,4 +1,5 @@
 #include "ox-file-peer.h"
+#include "temporary-file.h"
 #include "facet-marker.h"
 
 #include <filesystem>
@@ -44,10 +45,10 @@ std::string get(const kj::ReadableDirectory& dir, const kj::Path& path) {
 }
 
 void put(const kj::Directory& dir, const kj::Path& path, std::string_view text) {
-  auto change = dir.replaceFile(path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-  change->get().writeAll(kj::arrayPtr(text.data(), text.size()).asBytes());
-  change->get().sync();
-  change->commit();
+  FileReplacement change(dir, path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  change.get().writeAll(kj::arrayPtr(text.data(), text.size()).asBytes());
+  change.get().sync();
+  change.commit();
   dir.sync();
 }
 

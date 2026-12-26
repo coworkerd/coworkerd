@@ -1,6 +1,7 @@
 // Isolated worker for the cluster fixture. The parent owns the disposable
 // bucket and the image directory. The node executable has no test channel.
 #include "open-image.h"
+#include "temporary-file.h"
 #include "ox-write-probe.h"
 #include "ox-partner-probe.h"
 #include "owner-stream.h"
@@ -185,8 +186,8 @@ void run(uint32_t shardCount) {
   }
   auto directory = boundary.select(store).wait(wait);
   auto fs = kj::newDiskFilesystem();
-  auto nextImage = fs->getCurrent().replaceFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
-  auto image = stageOpening(directory, db, boundary, objects, nextImage->get(), wait);
+  FileReplacement nextImage(fs->getCurrent(), kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
+  auto image = stageOpening(directory, db, boundary, objects, nextImage.get(), wait);
   auto point = verifiedPosition(image);
   if (persist) {
     const auto& plan = image.plan();
@@ -242,7 +243,7 @@ void run(uint32_t shardCount) {
     }
     auto prefix = *image.boundary();
     prefix.term = epoch;
-    Delivery delivery(local, fs->getCurrent(), nextImage->get(),
+    Delivery delivery(local, fs->getCurrent(), nextImage.get(),
         [&](OpenEvent event) { return boundary.emit(std::move(event)); }, {prefix, image.checksum()}, orphan);
     auto pinned = [&](const ltx::Page& visit) {
       auto lock = 0x40000000u / prefix.pageSize + 1;
@@ -388,7 +389,7 @@ void run(uint32_t shardCount) {
   }
   if (partner) partner->finish();
   KJ_REQUIRE(local.served);
-  nextImage->commit();
+  nextImage.commit();
 }
 }  // namespace
 

@@ -1,4 +1,5 @@
 #include "partner-disk.h"
+#include "temporary-file.h"
 #include "settlement-links.h"
 
 #include <algorithm>
@@ -86,11 +87,11 @@ std::string encode(const std::string& name, const PartnerRecovery* row, bool del
 
 void save(const kj::Directory& directory, const std::string& name,
     const PartnerRecovery* row = nullptr, bool deleted = false) {
-  auto file = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  FileReplacement file(directory, kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
   auto body = encode(name, row, deleted);
-  file->get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
-  file->get().sync();
-  file->commit();
+  file.get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
+  file.get().sync();
+  file.commit();
   directory.sync();
 }
 

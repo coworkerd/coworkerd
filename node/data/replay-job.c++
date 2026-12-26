@@ -1,4 +1,5 @@
 #include "replay-job.h"
+#include "temporary-file.h"
 #include "selected-read.h"
 #include "open-image.h"
 
@@ -85,7 +86,7 @@ kj::Promise<void> receivePages(kj::AsyncInputStream& input, const ltx::Page& pag
 kj::Own<const kj::File> stage(const ReplayFd& previous, const std::filesystem::path& directory) {
   if (previous) return kj::newDiskFile(KJ_SYSCALL_FD(fcntl(*previous, F_DUPFD_CLOEXEC, 0)));
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
-  return root->createTemporary();
+  return temporaryFile(*root);
 }
 
 }  // namespace

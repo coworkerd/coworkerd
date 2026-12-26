@@ -1,4 +1,5 @@
 #include "partner-log.h"
+#include "temporary-file.h"
 #include "open-image.h"
 #include "opening-image.h"
 #include "ox-local.h"
@@ -564,7 +565,7 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
         if (item.name == fileName({File::CUT, 3, 3, term, old}))
           item.name = fileName({File::CUT, boundary, boundary, term, old});
     }
-    return stagePartnerPrefix(db, old, before, files, store, *scratch->createTemporary(), io.waitScope, [] {}, held);
+    return stagePartnerPrefix(db, old, before, files, store, *temporaryFile(*scratch), io.waitScope, [] {}, held);
   };
   // The old uploader can include commit 3 even when this partner
   // stopped at 2. Check both a selected endpoint at 3 and a hidden one.
