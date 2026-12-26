@@ -252,7 +252,7 @@ void RetainedListing::add(const Database& db, const ObjectListingPage& page, boo
       if (!line || file->end < line->end) line = file;
     }
     if (it == streams.end() || it->first != file->term ||
-        file->end <= it->second.published || file->end > it->second.exposed) continue;
+        file->end <= it->second.published || file->start > it->second.exposed) continue;
     KJ_REQUIRE(count < MAX_PLANNING_RECORDS, "too many retained owner inputs");
     it->second.files.emplace_back(*file, item);
     ++count;
@@ -290,7 +290,7 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
     auto& file = replay[i].first;
     const auto& selected = i < snapshots ? *plan.snapshot : plan.logs.at(i - snapshots);
     KJ_REQUIRE(file == selected, "different replay selection");
-    if (file.term != saved.term || file.end <= through) continue;
+    if (file.term != saved.term || file.end <= through || file.start > last) continue;
     originals.push_back(replay[i]);
   }
   if (listing) {
@@ -318,12 +318,15 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   std::ranges::sort(originals, {}, [](const ReplayedFile& item) {
     return std::pair(item.first.end, item.first.start);
   });
+  // After a loss of power the bucket can have more of this term than what is
+  // left here, from the partners. There is no image to compare with then.
+  auto covers = [&](const File& file) { return std::min(file.end, last); };
   auto verified = through;
   for (auto& [file, image]: originals) {
-    KJ_REQUIRE(file.start && file.end <= saved.exposed &&
-        image == startup.images.at(file.end - saved.published - 1), "different earlier owner image");
+    KJ_REQUIRE(file.start && (file.end > last ||
+        image == startup.images.at(file.end - saved.published - 1)), "different earlier owner image");
     // Originals beyond a hole can veto settlement, never advance publication.
-    if (file.start - 1 <= verified) verified = file.end;
+    if (file.start - 1 <= verified) verified = covers(file);
   }
   std::optional<SelectedOwnerCut> excluded;
   if (verified < last) {
@@ -337,7 +340,7 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   KJ_REQUIRE(live(), "expired earlier owner replay");
   if (startup.pendingTrim) {
     const auto& pending = startup.pendingTrim->accepted.file;
-    KJ_REQUIRE(pending.end > through && pending.end <= verified &&
+    KJ_REQUIRE(pending.end > through && covers(pending) <= verified &&
         std::ranges::any_of(originals, [&](auto& item) { return item.first == pending; }),
         "different interrupted owner trim");
   }
@@ -345,7 +348,7 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
     auto& file = proof.accepted.file;
     KJ_REQUIRE(live() && proof.accepted.database == db && file.term == saved.term &&
         proof.previous == through && file.start && file.start - 1 <= through &&
-        through < file.end && file.end <= saved.exposed, "unproven earlier range");
+        through < file.end, "unproven earlier range");
     startup.pendingTrim = proof;
     auto reply = co_await local(proof);
     KJ_REQUIRE(bool(reply) && live(), "missing earlier owner receipt");
@@ -354,14 +357,14 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
     KJ_REQUIRE(receipt.registered && !receipt.settled && receipt.exposed == saved.exposed &&
         receipt.published == file.end, "different earlier owner receipt");
     budget.covered(proof.accepted);
-    startup.trimmed = through = file.end;
+    startup.trimmed = through = covers(file);
     startup.pendingTrim.reset();
   };
   // The first attempt may have persisted the journal but lost the
   // directory sync. Repeat exactly its trim before advancing.
   if (startup.pendingTrim) co_await trim(*startup.pendingTrim);
   for (auto& [file, image]: originals) {
-    if (file.term == saved.term && file.end > through && file.end <= verified) {
+    if (through < last && file.end > through && covers(file) <= verified) {
       OwnerCoverage proof{{db, file}, through};
       co_await trim(proof);
     }

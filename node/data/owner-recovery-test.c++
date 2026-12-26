@@ -330,7 +330,6 @@ void records(const kj::Directory& dir) {
   expect(two && two->payload.unixMs == 123 && !two->payload.alarmDueUnixMs &&
       two->preChecksum == 23 && two->postChecksum == 31, "wrong second commit");
   FileKey log{root, {File::SMALL_LOG, 1, 1, epoch}};
-  reject([&] { restarted.published({root, {File::SMALL_LOG, 1, 3, epoch}}, 0); });
   reject([&] { restarted.published({root, {File::MERGED_LOG, 1, 2, epoch}}, 1); });
   reject([&] { restarted.published({facet, log.file}, 0); });
   reject([&] { restarted.published({root, {File::SMALL_LOG, 2, 2, epoch}}, 0); });

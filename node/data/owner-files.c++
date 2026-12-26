@@ -71,7 +71,7 @@ void OwnerFiles::published(const FileKey& accepted, uint64_t previous, bool only
   auto& f = accepted.file;
   auto saved = journal.read();
   KJ_REQUIRE(saved.registered && !saved.settled && f.start && f.start - 1 <= previous &&
-      previous < f.end && f.end <= saved.exposed &&
+      previous < f.end &&
       (previous == saved.published || f.end <= saved.published), "outside local owner records");
   journal.published(accepted, onlyCopy);
   for (auto n = previous + 1;; ++n) {

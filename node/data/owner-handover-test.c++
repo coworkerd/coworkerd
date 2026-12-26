@@ -1340,6 +1340,54 @@ void selectedReplay(kj::WaitScope& wait) {
   KJ_REQUIRE(journal.read().published == 2 && stream.trimmed == 2 && budget->reserve(db, serving, 200));
 }
 
+// This machine has lost record 3 with its power, and the partners have
+// brought it to the bucket.
+void bucketAhead(kj::WaitScope& wait) {
+  File one{File::SMALL_LOG, 1, 1, term}, two{File::SMALL_LOG, 2, 2, term}, three{File::SMALL_LOG, 3, 3, term};
+  File both{File::SMALL_LOG, 2, 3, term}, merge{File::MERGED_LOG, 1, 3, serving};
+  File head{File::CUT, 4, 4, Term{9}, term};
+  std::vector<ReplayedFile> images;
+  selected({cut.file, one, two, three, head}, images);
+  for (auto& files: std::vector<std::vector<File>>{{one, two, three}, {one, both}, {one, both, merge}}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    RecoveryJournal journal(*dir, db, term);
+    journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
+    journal.endsAt(2);
+    OwnerInventory inventory;
+    auto& stream = inventory.streams.emplace_back(OwnerInventory::Retained{
+        journal.read(), 0, {100, 100}, {images.at(0).second, images.at(1).second}});
+    auto budget = makeNodeUploadBudget(200);
+    inventory.restore(*budget);
+    auto all = files;
+    all.push_back(cut.file);
+    all.push_back(head);
+    std::vector<ReplayedFile> replay;
+    auto history = selected(all, replay);
+    ObjectListingPage page;
+    for (auto& file: all) page.objects.push_back({key(FileKey{db, file}), 0, "\"v1\"", 1});
+    std::ranges::sort(page.objects, {}, &ListedObject::key);
+    RetainedListing originals;
+    originals.streams.emplace(term, RetainedListing::Stream{0, 2});
+    originals.add(db, page, true);
+    originals.read = [&](FileKey id, ListedObject) -> kj::Promise<std::optional<ltx::Metadata>> {
+      auto format = ltx::codec().outputFormat();
+      auto& file = id.file;
+      return std::optional(ltx::Metadata{{format.version, format.flags, 512, 1, file.start, file.end,
+          file.start > 1 ? images.at(file.start - 2).second.checksum : 0, 1000}, {},
+          {images.at(file.end - 1).second.checksum, 1}});
+    };
+    ShardOpenings holder{{db.object.namespaceId, 0}, 1, head.term};
+    holder.answered({db, head}, head.term);
+    settleReplayedOwner(stream, head.term, holder, history, replay, *budget,
+        [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+      auto& proof = std::get<OwnerCoverage>(action);
+      OwnerFiles(*dir, db, term, 0).published(proof.accepted, proof.previous);
+      return std::make_shared<const OwnerFileReply>(OwnerFileReply{journal.read()});
+    }, [] { return true; }, &originals).wait(wait);
+    KJ_REQUIRE(stream.trimmed == 2 && journal.read().published >= 2 && budget->reserve(db, head.term, 200));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1351,6 +1399,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "selected-replay") {
     selectedReplay(io.waitScope);
     partialMerge(io.waitScope);
+    bucketAhead(io.waitScope);
     partnerPrefix(io.waitScope);
     partnerPrefix(io.waitScope, File{File::MERGED_LOG, 1, 55, Term{9}});
     partnerPrefix(io.waitScope, File{File::SNAPSHOT, 1, 55, Term{9}});
