@@ -103,8 +103,6 @@ public:
   virtual void rememberCut(File) = 0;
   virtual void acknowledgeCut(File) = 0;
   virtual std::optional<File> answeredCut() const = 0;
-  // What save() kept of the last verified opening.
-  virtual std::optional<LocalCheckpoint> recorded() { return {}; }
   // Only stage unpublished bytes. Discard them on cancellation or failure.
   // A full replacement supplies all non-lock pages. Clear the lock page
   // and truncate the image to the exact length in finishFile().

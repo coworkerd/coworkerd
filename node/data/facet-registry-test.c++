@@ -140,6 +140,14 @@ void allocation(kj::WaitScope& wait) {
   store.bucket[path(1) + ".delete-00000008"] = "pending";
   expect(registry.resolve(room, create).wait(wait) == first && store.writes.size() == 3,
       "reused name on a deletion request");
+  // One walk for all of them. A second lookup asks for nothing.
+  auto pages = store.pages, reads = unsigned(store.reads.size()), probes = unsigned(store.probes.size());
+  expect(registry.resolve({1, "room"}, lookup).wait(wait) == Database{object, 2} && store.pages == pages &&
+      store.reads.size() == reads && store.probes.size() == probes, "looked a known name up again");
+  registry.deleted({object, 3});
+  expect(!registry.resolve({0, "Room"}, lookup).wait(wait) && store.pages == pages, "kept a deleted name");
+  // The next owner reads what an earlier one has left.
+  auto next = store.registry();
   store.mark(1);
   store.entry(10, {0, "old"});
   store.mark(10);
@@ -147,15 +155,20 @@ void allocation(kj::WaitScope& wait) {
   store.bucket[facetsPrefix(object) + "ffffffff.future"] = "unknown";
   store.bucket[key(FileKey{{object, 1}, {File::SMALL_LOG, 1, 1, 2}})] = "late";
   store.reads.clear();
-  reject(registry.resolve({1, "room"}, create), wait);
-  reject(registry.resolve({1, "new"}, create), wait);
-  expect(!registry.resolve(room, lookup).wait(wait), "marked facet returned");
-  expect(registry.resolve(room, create).wait(wait) == Database{object, 11}, "recycled a marked number");
-  expect(registry.resolve({11, "room"}, create).wait(wait) == Database{object, 12}, "child followed parent name");
+  reject(next.resolve({1, "room"}, create), wait);
+  reject(next.resolve({1, "new"}, create), wait);
+  expect(!next.resolve(room, lookup).wait(wait), "marked facet returned");
+  expect(next.resolve(room, create).wait(wait) == Database{object, 11}, "recycled a marked number");
+  expect(next.resolve({11, "room"}, create).wait(wait) == Database{object, 12}, "child followed parent name");
   expect(store.bucket.contains(path(1, true)) && store.bucket.contains(path(10, true)), "removed marks");
   for (auto& read: store.reads) expect(read != path(1) && read != path(10), "read a marked entry");
+  store.entry(13, {0, "late"});
+  expect(!next.resolve({0, "late"}, lookup).wait(wait), "listed for a known name");
+  next.refresh();
+  expect(next.resolve({0, "late"}, lookup).wait(wait) == Database{object, 13}, "missed a late name");
   store.mark(UINT32_MAX);
-  reject(registry.resolve({0, "full"}, create), wait);
+  auto last = store.registry();
+  reject(last.resolve({0, "full"}, create), wait);
   expect(store.writes.size() == 5, "allocated on a missing parent or exhausted registry");
 }
 

@@ -276,6 +276,8 @@ private:
     auto selected = parent->database;
     if (name) {
       FacetName wanted{selected.number, *name};
+      // A name that an earlier owner sent can land after the first read.
+      registry.refresh();
       auto found = co_await registry.resolve(wanted, FacetAccess::LOOKUP);
       check();
       if (!found) {
@@ -366,6 +368,7 @@ private:
       co_await hooks.settle(db);
       check();
       sizes.deleted(db, true, true);
+      registry.deleted(db);
       batch->remaining.pop_back();
     }
   }

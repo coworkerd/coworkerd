@@ -727,6 +727,13 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
   auto lane = running->deliveries.find(slot.open);
   if (lane != running->deliveries.end() && lane->second.closing) {
     if (!lane->second.closed) return lane->second.tail.addBranch();
+    // The object is closed when its last facet is.
+    for (++it; !route.facet && it != routes.end() && it->second->route.objectName == route.objectName; ++it) {
+      auto& facet = *it->second;
+      if (!facet.open || facet.closed || facet.unconfirmed) continue;
+      if (!facet.reload) facet.reload.emplace(Slot::Retirement{});
+      return facet.reload->closed.addBranch().exclusiveJoin(running->disconnected.addBranch());
+    }
   } else if (!slot.closed && (slot.retirement || slot.open == parkedOpen)) {
     if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
     return slot.retirement->closed.addBranch();
@@ -803,6 +810,7 @@ kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {
   KJ_REQUIRE(route.facet && running && ready());
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
   KJ_REQUIRE(slot.route == route && !slot.clear);
+  if (slot.closed && detachClosed(route)) co_return;
   // A deferred selection can finish before any request uses its binding.
   // DELETE or CLEAR may be the first operation after the join.
   if (!slot.binding) {
@@ -998,68 +1006,49 @@ uint64_t ProcessWriters::pendingBytes() const {
   return total;
 }
 
-// Wait for the ordered CLOSE before replacing any files. An unbound
-// facet is already installed. Verify unchanged images of previously
-// attached ancestors again, root last so a failure takes the cold path.
-kj::Promise<bool> ProcessWriters::reloadTree(WriterRoute route) {
-  using Binding = std::pair<std::string, std::shared_ptr<bool>>;
-  // The channel outlives this operation, but a drain can remove or
-  // replace an individual slot while any CLOSE is outstanding.
-  auto current = [&](const Binding& binding) -> Slot& {
-    auto it = routes.find(binding.first);
-    KJ_REQUIRE(ready() && running && !running->ended && !running->broken && !running->draining &&
-        it != routes.end() && it->second->image.writerBound == binding.second &&
-        it->second->image.writerCurrent(), "expired home reload");
-    return *it->second;
-  };
-  auto key = route.objectName + "/0";
-  auto& root = *routes.at(key);
-  if (!root.reload) co_return false;
-  Binding first{key, root.image.writerBound};
-  co_await root.reload->closed.addBranch();
-  KJ_REQUIRE(current(first).closed);
-  std::vector<Binding> closed;
-  for (auto i = routes.lower_bound(key); i != routes.end() && i->second->route.objectName == route.objectName; ++i) {
-    if (i->second->binding) closed.emplace_back(i->first, i->second->image.writerBound);
-  }
-  for (auto i = closed.rbegin(); i != closed.rend(); ++i) {
-    auto& before = current(*i);
-    if (!before.closed) {
-      if (!before.reload) before.reload.emplace(Slot::Retirement{});
-      co_await before.reload->closed.addBranch();
-    }
-    KJ_REQUIRE(current(*i).closed);
-  }
-  // Do not start copying until every delivery lane has settled. Even
-  // a different sibling or a late confirmation can require a new ledger.
-  for (auto& binding: closed) {
-    auto& member = current(binding);
-    // An actor reset can retire a binding after a refused write. It
-    // must drain with its old ledger even if no commit advanced it.
-    if (member.retirement || member.history.current().through != member.image.image->history.plan().through)
+// Each wait ends with the ordered CLOSE of one database, the object's
+// own first. A facet that was installed meanwhile stays as it is.
+kj::Promise<bool> ProcessWriters::closed(WriterRoute route) {
+  auto it = routes.find(route.objectName + "/0");
+  if (it == routes.end() || !it->second->reload) co_return false;
+  for (;;) {
+    KJ_IF_SOME(next, pendingClose(route, 0)) {
+      co_await next;
+    } else {
       co_return true;
+    }
   }
-  for (auto i = closed.rbegin(); i != closed.rend(); ++i) {
-    current(*i);
-    if (!co_await reopenIdle(i->first, 0)) co_return true;
-  }
-  co_return false;
 }
 
-// SQLite has closed this root, and its file stays the object's file. The
-// next SELECT opens it again where the log ends, whatever was written in
-// between. A tree with facets still takes the way through a new ledger.
-bool ProcessWriters::canReopen(const WriterRoute& route) const {
-  if (!ready() || failed() || !running || running->ended || running->draining) return false;
-  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
-  if (it == routes.end() || route.facet) return false;
-  auto& slot = *it->second;
+// SQLite has closed this database, and its file stays its file. The next
+// SELECT opens it again where the log ends, whatever was written in between.
+bool ProcessWriters::reusable(const Slot& slot) const {
   auto lane = running->deliveries.find(slot.open);
-  auto child = std::next(it);
-  return slot.route == route && slot.closed && slot.receiver.get() && !slot.retirement && !slot.openingFacet &&
-      !slot.clear && !slot.unconfirmed && slot.writes.empty() && !slot.writes.fenced() && slot.end() &&
-      lane != running->deliveries.end() && lane->second.closed &&
-      (child == routes.end() || child->second->route.objectName != route.objectName);
+  return slot.closed && slot.receiver.get() && !slot.retirement && !slot.openingFacet && !slot.clear &&
+      !slot.unconfirmed && slot.writes.empty() && !slot.writes.fenced() && slot.end() &&
+      lane != running->deliveries.end() && lane->second.closed;
+}
+
+// Its facets have closed with the object, and each opens its own file when
+// it is used. One that cannot takes the whole object back to the store.
+bool ProcessWriters::canReopen(const WriterRoute& route) const {
+  if (!ready() || failed() || !running || running->ended || running->draining || route.facet) return false;
+  auto it = routes.find(route.objectName + "/0");
+  if (it == routes.end() || it->second->route != route || !reusable(*it->second)) return false;
+  for (++it; it != routes.end() && it->second->route.objectName == route.objectName; ++it) {
+    if (it->second->binding && !reusable(*it->second)) return false;
+  }
+  return true;
+}
+
+// Ask the process to close the object. Its next request finds every
+// database closed and reads from the store what cannot be opened here.
+void ProcessWriters::closeTree(const std::string& objectName) {
+  auto& root = *routes.at(objectName + "/0");
+  if (root.closed || root.reload || !root.receiver.get()) return;
+  root.reload.emplace(Slot::Retirement{});
+  if (root.reports.retireSockets) root.reports.retireSockets();
+  running->askClose(root);
 }
 
 // The process can evict an idle home after reserve() but before the
@@ -1070,11 +1059,11 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
     return running && ready() && !running->draining && !running->ended && !running->broken &&
         !bindings.contains(binding);
   };
-  if (!live() || !old.closed || !old.receiver.get() || old.binding == binding || old.retirement ||
-      (binding && old.route.facet) || old.openingFacet || old.clear || old.unconfirmed || old.reopening)
-    co_return nullptr;
-  auto lane = running->deliveries.find(old.open);
-  if (lane == running->deliveries.end() || !lane->second.closed) co_return nullptr;
+  if (!live() || !reusable(old) || old.binding == binding || old.reopening) co_return nullptr;
+  if (old.route.facet) {
+    auto parent = routes.find(old.route.objectName + "/" + std::to_string(old.route.parent));
+    if (parent == routes.end() || parent->second->closed || !parent->second->receiver.get()) co_return nullptr;
+  }
   auto token = old.image.writerBound;
   old.reopening = true;
   KJ_DEFER({
@@ -1087,34 +1076,13 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
       if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
     }
   });
-  auto through = old.history.current().through;
   auto end = old.end();
-  // A facet cannot be reused in place. Its closed registration would stay
-  // under the reused root and refuse the facet's next SELECT. The root
-  // sorts before its facets.
-  auto child = std::next(routes.find(key));
-  const bool facets = binding && child != routes.end() && child->second->route.objectName == old.route.objectName;
-  if (facets || !end || (!binding && through != old.image.image->history.plan().through)) {
-    // The callback detaches and destroys this slot. Only a fresh writer
-    // installed for this dispatch can answer the outstanding SELECT.
-    if (!binding) co_return nullptr;
-    auto reinstall = old.reports.reinstall;
-    auto route = old.route;
-    if (!reinstall || !co_await reinstall() || !live()) co_return nullptr;
-    auto found = routes.find(key);
-    if (found == routes.end()) co_return nullptr;
-    auto& next = *found->second;
-    if (next.route != route || next.image.writerBound == token || next.history.current().through != through ||
-        next.image.image->history.plan().through != through) co_return nullptr;
-    co_return next.image.writerBound;
-  }
   if (!old.reports.reopen || !old.writes.nextOpen()) co_return nullptr;
-  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image, !binding, !end->pageCount});
+  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image, !end->pageCount});
   auto copy = old.reports.reopen(receipt).fork();
   // Keep only a completion barrier, never the receipt that permits the
   // copy to commit. A later reservation must drain even on copy failure.
-  // A tree reload is already joined through ServingOpens.
-  if (binding) old.copying = copy.addBranch().ignoreResult().catch_([](kj::Exception&&) {}).fork();
+  old.copying = copy.addBranch().ignoreResult().catch_([](kj::Exception&&) {}).fork();
   auto next = co_await copy.addBranch();
   auto found = routes.find(key);
   if (!next || !live() || found == routes.end() || found->second->image.writerBound != token ||
@@ -1198,14 +1166,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           if (!co_await wait(parent.reports.openFacet(route.facet, route.name))) {
             // LocalFacet retains a failed initialization on the actor tree.
             // Discard only that tree, leaving every other home running.
-            if (live()) {
-              auto& root = *routes.at(route.objectName + "/0");
-              if (!root.closed && !root.reload) {
-                root.reload.emplace(Slot::Retirement{});
-                if (root.reports.retireSockets) root.reports.retireSockets();
-                running->askClose(root);
-              }
-            }
+            if (live()) closeTree(route.objectName);
             out.bytes.back() = 1;
             co_return std::move(out.bytes);
           }
@@ -1254,6 +1215,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
             found->second->closed || found->second->binding || !found->second->image.writerCurrent() ||
             bindings.contains(binding) || !running || !ready() || running->draining ||
             running->ended || running->broken) {
+          // The object goes on without this facet otherwise, for as long as
+          // it is in use.
+          if (route.facet && running && ready() && !running->ended && !running->draining && !running->broken &&
+              routes.contains(route.objectName + "/0")) closeTree(route.objectName);
           out.bytes.back() = 1;
           co_return std::move(out.bytes);
         }
@@ -1471,6 +1436,9 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     slot.closed = slot.abandoned = true;
     bindings.erase(id);
     if (slot.open) opens.erase(slot.open);
+    // The process keeps a facet that did not open and never asks again. It
+    // gets a new one when the object has closed.
+    if (slot.route.facet && routes.contains(slot.route.objectName + "/0")) closeTree(slot.route.objectName);
   } else if (type == 7) {
     auto& slot = *opens.at(id);
     KJ_REQUIRE(!slot.closed && in.text() == slot.route.objectName + "/" + std::to_string(slot.route.facet));
