@@ -120,9 +120,6 @@ public:
     KJ_REQUIRE(through && through == flushed);
     return checksum;
   }
-  bool matches(uint64_t through, uint64_t sum) const {
-    return through && through == flushed && sum == checksum;
-  }
 
   uint64_t recordBytes(const CommitFrames& data) const override {
     return files ? ownerRecordBytes(data.frames.size()) : disk.recordBytes(data);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { afterRefusal, checkDisconnected, checkMembership, checkUnopened } from './restart-root.case.mjs';
-import { applyWal, cursorState, digest, history, position, servingTerm } from './restart-root-files.mjs';
+import { applyWal, history, servingTerm } from './restart-root-files.mjs';
 
 test('a returning owner cannot stand in for either partner’s membership view', () => {
   const epochs = { a: '1', b: '2', c: '1' };
@@ -119,24 +119,6 @@ test('replay uses only confirmed files and checks actual conditional bytes', () 
   assert.throws(() => history([put, { ...get, bytes: 'AAAAAA==' }], scope, 1), /changed log bytes/);
 });
 
-test('a recomputed digest cannot hide the wrong identity or endpoint', () => {
-  const { endpoint } = history([put], scope, 1);
-  const expected = { node: 'a', epoch: '2', term: '7', scope, boot: 'boot', endpoint };
-  const fields = ['COWPOS01', 'boot', '1', 'a'.repeat(32), 'a', '2', scope, '7',
-    key.slice(scope.length), 'tag', String(bytes.length), String(endpoint.after), '512', '2', ''];
-  function receipt(lines) {
-    const body = lines.join('\n');
-    return Buffer.from(body + digest(body));
-  }
-  position(receipt(fields), expected);
-  for (const index of [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
-    assert.throws(() => position(receipt(fields.with(index, fields[index] + '0')), expected), /verified endpoint/);
-  }
-  const bad = receipt(fields);
-  bad[bad.length - 1] ^= 1;
-  assert.throws(() => position(bad, expected), /digest/);
-});
-
 test('a node returning at member epoch 9 can open shard term 2', () => {
   const root = { node: 'a', namespaceId: 'space', shard: 3 };
   const old = { epoch: '8', instance: 'old' };
@@ -158,29 +140,4 @@ test('a node returning at member epoch 9 can open shard term 2', () => {
   assert.throws(() => servingTerm(events, root, { ...current, epoch: '10' }, old));
   events[1].bytes = encode({ ...scope, term: 1, nodeEpoch: current.epoch, kind: 'continued' });
   assert.throws(() => servingTerm(events, root, current, old));
-});
-
-test('a cursor for the old matching main must agree with its verified receipt', () => {
-  const { endpoint } = history([put], scope, 1);
-  const id = 'e'.repeat(64);
-  const fields = ['boot', '1', 'a'.repeat(32), 'node-2', '9', scope, '2'];
-  const receipt = Buffer.from(['COWPOS01', ...fields, ''].join('\n'));
-  const payload = Buffer.alloc(112);
-  payload.write(id);
-  payload.writeBigUInt64BE(7n, 64);
-  payload.writeBigUInt64BE(endpoint.last, 72);
-  payload.writeBigUInt64BE(endpoint.after, 80);
-  payload.writeUInt32BE(endpoint.size, 88);
-  function cursor() {
-    const body = Buffer.concat([Buffer.from(['COWWAL01', ...fields, ''].join('\n')), payload]);
-    return Buffer.concat([body, Buffer.from(digest(body))]);
-  }
-  const check = bytes => cursorState(bytes, receipt, endpoint, id);
-  assert.equal(check(undefined), 'missing');
-  assert.equal(check(cursor()), 'backfilled');
-  assert.equal(check(cursor().subarray(1)), 'invalid');
-  payload.writeUInt32BE(2, 92);
-  assert.equal(check(cursor()), 'frames');
-  payload.writeBigUInt64BE(endpoint.last + 1n, 72);
-  assert.equal(check(cursor()), 'different');
 });

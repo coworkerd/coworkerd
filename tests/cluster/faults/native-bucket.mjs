@@ -283,7 +283,7 @@ try {
           const owner = { ...open, caseName: open.case, sequence: barriers.events.at(-1).sequence };
           const pages = new Map();
           await oxOpen(binary('coworkerd-data-ox-open'), barriers, {
-            ...open, ...work, directory, bucket, shards, persist: true, onListing: page => pages.set(page.pageId, page),
+            ...open, ...work, directory, bucket, shards, onListing: page => pages.set(page.pageId, page),
           });
           assert.ok(wire.lists.length && wire.ranges.length, 'cold open did not reach the observed store');
           const events = barriers.events.map(event => {
@@ -311,16 +311,6 @@ try {
             return event;
           });
           checkBucketRecovery(events, open, { prefix, files, cut: { key: cut.key, start: 3n }, through: 2n });
-          const saved = events.find(event => event.action === 'reach' && event.step.operation === 'position-saved');
-          assert.equal(saved?.detail.through, 2n, 'the persisted position must include the old term');
-          const endpoint = files.get(saved.detail.key);
-          assert.ok(endpoint, 'persisted endpoint was not an independently listed file');
-          // The retained LIST validator may be unquoted; HTTP HEAD quotes it.
-          const tag = saved.detail.etag;
-          assert.ok(tag === endpoint.etag || `"${tag}"` === endpoint.etag, 'changed persisted validator');
-          assert.equal(saved.detail.bytes, endpoint.bytes);
-          checkPersistedReads(events.filter(event => event.sequence <= saved.sequence), owner,
-            open.position, [...files.values()], 0n);
         }, { signal: options.signal }));
         const databaseImage = new DatabaseSync(join(directory, 'opened.sqlite'), { readOnly: true });
         try {

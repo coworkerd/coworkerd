@@ -532,8 +532,8 @@ log to hide a checksum failure could return the wrong state.
 
 On first access the owner establishes the history it can recover. It confirms a cut
 marking the first commit of its term before serving that database. Late files from a
-previous term cannot extend the selected prefix past that boundary. A local image can
-be reused only at a verified position. Plan for a cold open after a node restart even when the database files
+previous term cannot extend the selected prefix past that boundary. An object that
+was closed while idle opens its local file again. Plan for a cold open after a node restart even when the database files
 remain on disk ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 Keep all owner and partner logs until the node settles their obligations.
 

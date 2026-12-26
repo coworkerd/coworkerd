@@ -260,6 +260,9 @@ public:
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
   // The opening turn leaves the directory sweep to the regular timer.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
+  // The database is open in its process again. A snapshot that was put off
+  // while it was closed can be taken now.
+  void reopened();
   // Selected small logs after the most recent snapshot or merge.
   uint64_t smallLogs() const;
   void checkSmallLogs();

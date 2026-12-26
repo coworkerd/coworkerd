@@ -17,11 +17,12 @@ struct WriterRoute {
   bool operator==(const WriterRoute&) const = default;
 };
 
-// Only an ordered CLOSE of an open with no proposals permits a new
-// installation on a served stream. The selecting task owns this proof.
+// Only an ordered CLOSE permits another open on a served stream. The
+// selecting task owns this proof. The kernel starts an empty database from
+// no file at all. Any other one it opens as SQLite left it.
 struct IdleClose {
   std::shared_ptr<const ReplayResult> image;
-  bool tree = false;
+  bool tree = false, empty = false;
 };
 
 struct WriterHome;
@@ -60,8 +61,7 @@ public:
     std::function<void()> recordLimitRefused;
     // The local gate decides this before any grant leaves LOG.
     std::function<void()> quotaRefused;
-    // An idle CLOSE can race an already reserved root dispatch. Only
-    // its owner can authorize another verification of the same image.
+    // Only its owner can authorize another open of the same file.
     std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
     // A changed prefix requires a full drain and a new registration.
     std::function<kj::Promise<bool>()> reinstall;
@@ -100,6 +100,8 @@ public:
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
+  // Closed while idle, and the next SELECT can open the same file.
+  bool canReopen(const WriterRoute&) const;
   // True if a refused selection requires a new ledger for this tree.
   kj::Promise<bool> reloadTree(WriterRoute route);
   // An actor reset or an accepted socket park starts retirement. Only the

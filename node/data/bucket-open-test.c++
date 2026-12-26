@@ -1,5 +1,4 @@
 #include "facet-registry-owner.h"
-#include "cached-position.h"
 #include "object-size-account.h"
 #include "open-boundary.h"
 #include "test-listing-progress.h"
@@ -52,10 +51,6 @@ struct Local final: LocalDatabase {
     ack = true;
   }
   std::optional<File> answeredCut() const override { return ack ? sent : std::nullopt; }
-  std::optional<LocalCheckpoint> recorded() override { return {}; }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
-    return std::optional<PinnedImage>{};
-  }
   void reset() override { KJ_FAIL_REQUIRE("unexpected reset"); }
   void stagePage(uint32_t, std::string_view) override { KJ_FAIL_REQUIRE("unexpected stage"); }
   void finishFile(uint32_t, uint32_t) override { KJ_FAIL_REQUIRE("unexpected finish"); }
@@ -746,34 +741,6 @@ void facetGate(kj::WaitScope& wait) {
   }
 }
 
-void receiptEviction() {
-  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
-  CachedPosition read{expected, {"owner", 1}, term};
-  auto live = [] {};
-  for (auto db: {root, facet}) {
-    auto save = read;
-    FileKey file{db, {File::SMALL_LOG, 1, 1, term}};
-    save.save = LocalCheckpoint{{term, 1, 42}, VerifiedEndpoint{file, "etag", 1500, 42, 4096, 5}};
-    WalCursor wal{{std::string(64, 'c'), 5, 1, 4096, 7, {2, 3}}, 42};
-    read.cursor(*dir, db, "boot", live, wal);
-    expect(save.run(*dir, db, "boot", live, wal).has_value(), "failed to install receipt");
-  }
-  auto stale = kj::runCatchingExceptions([&] {
-    evictDatabaseReceipts(*dir, facet, [] { return false; });
-  });
-  expect(stale != kj::none && dir->listNames().size() == 4, "stale eviction removed receipts");
-  unsigned checks = 0;
-  auto lost = kj::runCatchingExceptions([&] {
-    evictDatabaseReceipts(*dir, facet, [&] { return ++checks == 1; });
-  });
-  expect(lost != kj::none && dir->listNames().size() == 3 && read.cursor(*dir, facet, "boot", live),
-      "continued receipt removal after losing eviction authority");
-  for (int i = 0; i < 2; ++i) evictDatabaseReceipts(*dir, facet, [] { return true; });
-  expect(dir->listNames().size() == 2 && !read.cursor(*dir, facet, "boot", live) &&
-      !read.run(*dir, facet, "boot", live) && read.cursor(*dir, root, "boot", live) &&
-      read.run(*dir, root, "boot", live), "eviction left a receipt or removed its sibling");
-}
-
 struct TreeObjects: FacetObjects {
   std::string uncertain, lostProbe;
   bool landed = false;
@@ -1399,7 +1366,6 @@ void lateDelete(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
-  receiptEviction();
   liveHandles(wait);
   clearPrefixes(wait);
   clearSubtree(wait);

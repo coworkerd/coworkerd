@@ -77,8 +77,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   // Every exchange runs while the owner's lease is in doubt: it ran out and a heartbeat still decides.
   static double leaseNow;
   constexpr double IN_DOUBT = 60000, LOST = 65001;
-  enum Order { LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED };
-  for (auto order: {LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED}) {
+  enum Order { LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, CHANGED_FILE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED };
+  for (auto order: {LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, CHANGED_FILE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY ||
         order == EXIT_LOGGED || order == EXIT_CLEAR || order == EXIT_CLEAR_LOGGED;
@@ -355,7 +355,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(3, 1) + le(b.id, 8) + text(r.objectName + "/0") + body + std::string(44, 0));
       read(le(7, 1) + le(b.id, 8) + le(0, 1));
       action(b, 4, le(b.id, 8) + le(0, 4));
-      KJ_REQUIRE(channel.attached(r, b.id) && started == 2 && !running.poll(wait));
+      KJ_REQUIRE(channel.attached(r, b.id) && started == 3 && !running.poll(wait));
       continue;
     }
     if (!peered && order != PARTNER_CONTINUE) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
@@ -571,15 +571,61 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(channel.detachClosed(r));
       continue;
     }
-    if (order == WRITTEN_CLOSE || order == SLOW_REINSTALL || order == PARTNER_CONTINUE) {
+    if (order == WRITTEN_CLOSE || order == CHANGED_FILE || order == SLOW_REINSTALL || order == PARTNER_CONTINUE) {
       // Finish a real commit, then put SELECT directly behind CLOSE.
       // The empty image used at the first ATTACH is now obsolete.
+      if (order == SLOW_REINSTALL) attach(leaf, 24, {db.object, 1}, "blue");
       commit(a, 31);
       a.disk.landed.fulfiller->fulfill();
       ack(31, 0);
       auto& r = a.route;
       auto& guard = *a.guard;
       KJ_REQUIRE(guard.history.current().through == 1);
+      if (order == WRITTEN_CLOSE || order == CHANGED_FILE) {
+        // The same file goes on: one commit of one page in frame one of its
+        // WAL. The new open counts its attempts from one again.
+        close(a);
+        action(b, 10, text("other"));
+        KJ_REQUIRE(!channel.available(r) && channel.canReopen(r));
+        auto prior = a.id;
+        a.id = 23;
+        auto cmd = le(++index, 8) + le(a.id + 10, 8) + le(1, 1);
+        auto storage = text(r.storageId) + le(0, 8) + text("");
+        send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + storage);
+        read(le(9, 1) + cmd + le(0, 1) + db.object.namespaceId + db.object.objectId + le(0, 4) + le(prior, 8) +
+            le(1, 8) + le(512, 4) + le(1, 4) + le(1, 4) + std::string(8, 0) + be(0xee24d765) + be(0xf2c5e6da));
+        if (order == CHANGED_FILE) {
+          // Only this object goes back to the store. The channel stays.
+          action(a, 2, le(1, 4) + std::string(512, 1), 1);
+          KJ_REQUIRE(!channel.detachClosed(r));
+          send(le(13, 1) + le(a.id + 10, 8));
+          action(b, 10, text("other"));
+          KJ_REQUIRE(!channel.available(r) && !channel.canReopen(r) && channel.detachClosed(r) && !running.poll(wait));
+          continue;
+        }
+        action(a, 2, le(1, 4) + std::string(512, 0));
+        action(a, 3, {});
+        send(le(3, 1) + le(a.id, 8) + text(r.objectName + "/0") + text(r.objectName) + storage +
+            std::string(8, 0) + le(1, 4) + std::string(32, 0));
+        read(le(7, 1) + le(a.id, 8) + le(0, 1));
+        action(a, 4, le(a.id, 8) + le(1, 4) + be(0x377f0683) + be(3007000) + be(512) + std::string(12, 0) +
+            be(0x1604cad7) + be(0xbcdda490));
+        KJ_REQUIRE(channel.attached(r, a.id) && !channel.canReopen(r) && !running.poll(wait));
+        action(a, 5, attempt(a, 1) + le(512, 4) + le(1, 4) + le(1, 4) + le(2, 4) + le(1, 4) + le(0, 1));
+        action(a, 6, attempt(a, 1));
+        a.disk.landed = kj::newPromiseAndFulfiller<void>();
+        a.disk.started = kj::newPromiseAndFulfiller<void>();
+        a.disk.continuing = true;
+        send(le(2, 1) + le(a.id, 8) + le(32, 8) + text(r.objectName + "/0") +
+            text(r.objectName) + text(r.storageId) + le(0, 8) + text("") +
+            le(1, 8) + le(0, 8) + le(512, 4) + le(2, 4) + le(1, 4) + le(1, 4) +
+            std::string(24, 0) + le(0, 1) + frame(1, 1, 0x9b0a0907, 0x2cdcf716));
+        timer.timeoutAfter(kj::SECONDS, kj::mv(a.disk.started.promise)).wait(wait);
+        a.disk.landed.fulfiller->fulfill();
+        ack(32, 0);
+        KJ_REQUIRE(guard.history.current().through == 2 && confirmations == 2 && !guard.history.writesPending());
+        continue;
+      }
       auto paused = kj::newPromiseAndFulfiller<void>();
       FileKey cut{db, {File::CUT, 1, 1, term}};
       std::vector<ListedObject> listing{{key(cut)},
@@ -656,40 +702,28 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         continue;
       }
       reinstall = [&]() -> kj::Promise<bool> {
-        KJ_REQUIRE(channel.detachClosed(r));
+        KJ_REQUIRE(channel.detachClosed(leaf.route) && channel.detachClosed(r));
         a.guard.reset();
         co_await kj::mv(paused.promise);
         channel.registerWriter(r, std::move(image), replacement->writes, replacement->history,
             replacement->sizes, a.stream->owner());
         co_return true;
       };
-      send(le(7, 1) + le(a.id, 8) + text(r.objectName + "/0") + std::string(16, 0));
+      // An object with a facet still goes the way through a new ledger.
+      close(leaf);
+      close(a);
       a.id = 23;
       auto cmd = le(++index, 8) + le(a.id + 10, 8) + le(1, 1);
       auto storage = text(r.storageId) + le(0, 8) + text("");
-      delayed = order == SLOW_REINSTALL;
+      delayed = true;
       send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + storage);
       action(b, 10, text("other"));
       KJ_REQUIRE(paused.fulfiller->isWaiting() && channel.attached(b.route, b.id));
       KJ_REQUIRE(!a.guard);
-      if (delayed) {
-        limit.fulfiller->fulfill();
-        read(le(9, 1) + cmd + le(1, 1));
-        KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));
-        KJ_REQUIRE(!channel.available(r));
-        continue;
-      }
-      auto policy = writerPolicy({db.object.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1});
-      replacement = std::make_unique<GuardedWrite>(history, cut, *a.holder, *a.stream, policy, wait, "blue", false);
-      paused.fulfiller->fulfill();
-      read(le(9, 1) + cmd + le(0, 1) + db.object.namespaceId + db.object.objectId +
-          std::string(12, 0) + le(1, 8) + le(512, 4) + le(1, 4) + std::string(20, 0));
-      action(a, 2, le(1, 4) + std::string(512, 0));
-      action(a, 3, {});
-      send(le(3, 1) + le(a.id, 8) + text(r.objectName + "/0") + text(r.objectName) + storage + std::string(44, 0));
-      read(le(7, 1) + le(a.id, 8) + le(0, 1));
-      action(a, 4, le(a.id, 8) + le(0, 4));
-      KJ_REQUIRE(channel.attached(r, a.id) && channel.attached(b.route, b.id) && !running.poll(wait));
+      limit.fulfiller->fulfill();
+      read(le(9, 1) + cmd + le(1, 1));
+      KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));
+      KJ_REQUIRE(!channel.available(r));
       continue;
     }
     if (order == FACET_CLEAR) {

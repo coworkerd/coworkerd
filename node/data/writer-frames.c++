@@ -11,24 +11,9 @@ kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, Own
   Term term{image.winner.number};
   KJ_REQUIRE(image.writerCurrent() && !*image.writerBound && image.holder->cutAnswered(db, term) &&
       open.db == db && image.facet == open.facet && base.database == db && base.term == term &&
-      base.through == image.image->history.plan().through && writes.boundTo(history, sizes, owner) &&
+      base.through == (image.local ? image.local->through : image.image->history.plan().through) && writes.boundTo(history, sizes, owner) &&
       image.ownsWriter && image.ownsWriter(history, owner) && writes.empty() && !writes.fenced(),
       "foreign or reused writer binding");
-  // The resampled, post-reopen WAL must describe the exact saved
-  // boundary. A valid header and matching salts do not prove its length
-  // or the two rolling checksums at the end of that frame.
-  KJ_REQUIRE(open.prepared.has_value() == image.image->physical.has_value(),
-      "missing or unexpected prepared WAL");
-  if (open.prepared) {
-    auto& tip = image.image->physical->tip;
-    auto& prepared = *open.prepared;
-    auto& p = prepared.position;
-    KJ_REQUIRE(open.storageId == tip.storageId && prepared.frames == tip.frames &&
-        (!tip.frames || prepared.end == std::string_view(
-            reinterpret_cast<const char*>(tip.end.data()), tip.end.size())), "different prepared WAL");
-    KJ_REQUIRE(image.image->reused == p && p.through == base.through &&
-        p.checksum == image.image->history.checksum(), "WAL does not cover the opening image");
-  }
   auto receiver = kj::heap<WriterFrames>(std::move(open), writes, history, owner,
       image.writerCurrent, image.ownerCurrent, *image.delivered);
   // A timeout can destroy this receiver before a cumulative partner
@@ -45,7 +30,7 @@ kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, Own
 kj::Own<WriterFrames> WriterFrames::continueOpen(WriterFrames& old, NodeImage& next,
     OwnerWrites& writes, SizeHistory& history, ObjectSize& sizes, OwnerLog& owner) {
   KJ_REQUIRE(old.ready && !old.current() && old.writes.empty() &&
-      old.position() == history.current().through && !next.image->physical,
+      old.position() == history.current().through && !next.local,
       "unsettled or unrelated SQLite continuation");
   auto open = old.open;
   open.prepared.reset();

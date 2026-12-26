@@ -607,8 +607,8 @@ binding. None may consume the real slot. The real child negotiates
 revision 5, receives the empty selection and attaches one shipper.
 Creating a table and inserting a row use one admission reply each.
 The settlement precedes FRAMES without waiting for another reply.
-Require two frame confirmations, then a durable WAL receipt and its
-zero-frame replacement before truncation. No pending reservation can
+Require two frame confirmations, then the position of the WAL and its
+zero-frame successor before truncation. No pending reservation can
 remain. Require the independent listing to contain the locator, term,
 start, cut and small log. Verify the kernel checksum at commit 2, SQLite
 integrity, value 42 and payload length 150000 after replay.
@@ -721,11 +721,9 @@ Here `waitForExit()` only needs to collect the exit status.
 
 For a separate maintenance case set `writerSockets.process.namespaceClose`
 to true with the same checkpoint and exit callbacks. This time rotate
-only after the checkpoint. Use the WAL open id in the synced receipt
-to ask for socket authority. Only the matching generation, object and
-open may share the record of park and adoption attempts. Ask to close
-the namespace with a relay hold still live. Refuse further dispatches
-and socket authority. Even after CLOSED, the namespace must stay busy
+only after the checkpoint. Ask to close
+the namespace with a relay hold still live. Refuse further dispatches.
+Even after CLOSED, the namespace must stay busy
 until the matching hold returns. A hold for another process cannot
 delay maintenance. This checks the node side of the relay contract.
 It does not run a WebSocket client.
@@ -792,21 +790,10 @@ it also sends a root reset. Check both notifications on the control loop
 against the registered tenant, object, shard and epochs.
 Neither observation establishes a successful SQL read or client result.
 
-Before draining, read the two owner records, the exposure watermark
-and the final synced checkpoint from disk. Try to reserve one byte
+Before draining, read the two owner records and the exposure watermark
+from disk. Try to reserve one byte
 more than the remaining node upload allowance, then try the exact
-remainder. Only the latter should fit. After draining and checking
-the publication receipt, the full allowance should fit again.
-
-Check the private receipts *before* any read-only reopen. Before
-publication expect only the physical WAL cursor. After drain the same
-cursor must remain and the logical position must identify the exact
-published file. The node lists that key and checks its conditional
-ranges on the recovery worker, once for the last small log. Compare the
-key, validator, size, pages and checksum with a separate replay. A
-changed validator or missing or mismatched WAL receipt leaves the old
-position alone. The returning node must still select the same endpoint
-and verify the reopened prefix.
+remainder. Only the latter should fit. After draining, the full allowance should fit again.
 
 Replay from the fresh bucket and verify the checksum and SQL as above. This
 case covers a new root with no partners or existing siblings. The fixture
@@ -841,11 +828,8 @@ Hold settlement after fencing the old term. No hint, upload, release or
 new OPEN may pass it. Withhold the old registration receipt and require
 refusal even with the live registration. Restore it and verify both cases.
 
-- In `reopen` without a second kernel, read the actual synced endpoint
-  after port shutdown. The fixture changes only its boot UUID and recomputes
-  the digest. Read it successfully with the old UUID. Require zero calls to
-  the kernel reopen hook on this boot and a complete bucket replay. This
-  simulates a boot change without rebooting the host.
+- In `reopen` the returning node rebuilds the database from the bucket. It
+  does not look at the local files of the earlier registration.
   Lose the reply to the term 2 create. Retry the same nonce.
   Expect nine data keys with no release. The second locator names epoch 2.
   The new cut starts at 3 and links back to term 1. Verify the new owner
@@ -862,66 +846,19 @@ nothing to send. The separate handover index still owes proof of the
 published database. This exercises the native port and a private slot.
 The directory receipts and lease clock are fixture inputs.
 
-### Reopen the kernel at a recorded position
+### Return through a route
 
 Use the direct kernel sockets on a fresh bucket with
-`writerSockets.ownerReturn = 'reopen'`. Also pass `writerSockets.resume`
-with a new pair of `admission` and `frames` descriptors for the second writer
-and a `cursor` descriptor for the first writer. All five must be distinct.
-Keep the two kernel processes in the same private writer directory. Give
-the port its own image directory. These descriptors isolate the fixture.
-They do not describe the daemon transport.
-
-1. Give the first kernel writer the peer end of `cursor` as the argument
-   after `record` or `record-base`. After the two confirmations it sends
-   commit 2's physical position to the node. The node rejects a different
-   open id, end checksum, database checksum and premature base position.
-   It syncs the matching receipt, rejects a duplicate, then acknowledges
-   the save. Only then may the shipper mark it recorded. The fixture
-   writes a local SQLite row containing 99 without a node grant and exits
-   without a checkpoint.
-2. Wait for exit before running the second kernel writer with `resume`
-   on the new pair. Route the first call under the replacement node epoch.
-   Before departure recovery and again without the old registration receipt,
-   require refusal with no new term or release. Lose the namespace check
-   after the term PUT. Temporarily withdraw the old receipt again. Require
-   no OPEN, then restore it and issue two calls together. Both must select
-   the original winning term, including its nonce in the actual locator.
-   Re-register once more after the write with the same log loop. While a
-   writer of the earlier registration is still in use, the new one must
-   not be installed and term 3 must not be written. Once they have ended
-   it is installed with an owner account rebuilt from the journals. The port has to recover the original bucket endpoint
-   through the same-boot receipt and the selected chain. The new control
-   socket first carries the node's saved open id, commit, page size, frame
-   number, database checksum and 16-byte WAL boundary. The writer
-   reopens exclusively, verifies the checksum, samples the prepared WAL
-   after truncation and sends the cursor and pinned pages to the port.
-   Require the prefix to match `opened.sqlite` byte for byte. The stale
-   term, wrong database or storage id, absent cursor, bad header, changed
-   salts, changed rolling checksum and wrong frame count must all fail
-   before consuming the writer binding.
-3. Wait for the port's service signal before reading SQL or submitting the
-   next write on open 24. Require 42 before the write. Insert 7 and wait
-   for the real admission, settlement and shipper ACK. Compare the delivered
-   bytes in `delivered.frames` with the writer's `next.frame`. The prepared
-   frame count must go from 41 to 40 and the new write must deliver 41.
-4. Require ten data keys including the term 2 cut and the single-commit
-   log for 3. Compare `resumed.sum` after independent bucket replay with
-   the kernel's final checksum. Open `resumed.sqlite` read-only. Require
-   integrity, a 150000-byte payload on the first row and exactly the values
-   42 and 7. The local 99 must be absent.
-
-Repeat with a new bucket and `record-base` as the first mode. Ask for a
-checkpoint before recording. The WAL must stay intact until the physical
-cursor is synced. Between FULL backfill and TRUNCATE the shipper replaces
-that cursor with a zero-frame position for the same database, commit and
-checksum. This time the extra row is frame 1 of a new WAL. Require 1 → 0
-on exclusive reopen and a new frame 1 with a fresh header after service.
-A zero-frame binding must carry no header or last-frame bytes. Check the
-same ten keys, byte comparisons, checksums and SQL results.
-
-The kernel writer is a new process. Registration receipts, the lease,
-socket pairing and the private database slot come from the fixture.
+`writerSockets.ownerReturn = 'reopen'` and `writerSockets.resume = true`.
+Before departure recovery and again without the old registration receipt,
+require refusal with no new term or release. Lose the namespace check
+after the term PUT. Temporarily withdraw the old receipt again. Require
+no OPEN, then restore it and issue two calls together. Both must select
+the original winning term, including its nonce in the actual locator.
+Re-register once more with the same log loop. While a
+writer of the earlier registration is still in use, the new one must
+not be installed and term 3 must not be written. Once they have ended
+it is installed with an owner account rebuilt from the journals.
 Daemon restart and client routing require separate coverage.
 
 ### Return with a retained root record

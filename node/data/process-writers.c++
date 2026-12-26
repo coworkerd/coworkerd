@@ -82,7 +82,7 @@ struct ProcessWriters::Slot {
   uint32_t next = 1, frames = 0;
   std::optional<uint64_t> closedAt;
   bool verified = false, closed = false, unconfirmed = false;
-  bool openingFacet = false, reopening = false;
+  bool openingFacet = false, reopening = false, abandoned = false;
   struct Retirement {
     kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
     kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
@@ -123,56 +123,67 @@ struct ProcessWriters::Slot {
   const Database& database() const { return image.image->history.database(); }
 
   void select(Output& out) {
-    auto& position = image.image->recovered.database;
-    auto& cursor = image.image->physical;
     auto& db = database();
+    auto at = start();
     KJ_REQUIRE(image.writerCurrent() && !*image.writerBound && !closed &&
-        (!cursor || cursor->tip.storageId == route.storageId));
+        (!at.wal || at.wal->storageId == route.storageId));
     out.bytes += db.object.namespaceId;
     out.bytes += db.object.objectId;
     out.word(db.number);
-    out.id(cursor ? cursor->tip.openId : 0);
-    out.id(position.through);
-    out.word(position.pageSize);
-    out.word(position.pageCount);
-    frames = cursor ? cursor->tip.frames : 0;
+    out.id(at.wal ? at.wal->openId : 0);
+    out.id(at.through);
+    out.word(at.pageSize);
+    out.word(at.pageCount);
+    frames = at.wal ? at.wal->frames : 0;
     out.word(frames);
-    if (cursor) {
-      auto& end = cursor->tip.end;
-      out.bytes.append(reinterpret_cast<const char*>(end.data()), end.size());
-    } else {
-      out.bytes.append(16, 0);
-    }
+    auto end = at.wal ? at.wal->end : decltype(at.wal->end){};
+    out.bytes.append(reinterpret_cast<const char*>(end.data()), end.size());
   }
 
-  void verifyPages(Input& in) {
-    auto& recovered = image.image->recovered;
-    auto& meta = recovered.database;
+  // Where this open starts: at the image that was installed for it, or
+  // where the open before it left the same file.
+  NodeImage::LocalEnd start() const {
+    if (image.local) return *image.local;
+    auto& base = image.image->recovered.database;
+    return {base.through, base.pageSize, base.pageCount, {}};
+  }
+
+  // The file ends where the log does, if the last frame that the kernel
+  // shipped is the last commit. Without a commit it is as it was opened.
+  std::optional<NodeImage::LocalEnd> end() const {
+    auto& size = history.current();
+    auto& wal = image.delivered->last();
+    if (size.through != (wal ? wal->through : start().through)) return {};
+    return NodeImage::LocalEnd{size.through, size.pageSize, size.pageCount, wal};
+  }
+
+  // False if the file that the object left here is not as it left it.
+  bool verifyPages(Input& in) {
+    auto meta = start();
+    auto& sums = owner.pageChecksums();
     auto width = meta.pageSize;
     KJ_REQUIRE(!verified && image.writerCurrent() && in.word() == next && width &&
         !in.rest.empty() && in.rest.size() <= (256u << 10) && in.rest.size() % width == 0);
     auto lock = 0x40000000u / width + 1;
     while (!in.rest.empty()) {
-      KJ_REQUIRE(next <= meta.pageCount && next != lock &&
-          ltx::pageChecksum(next, in.take(width)) == recovered.sidecar.checksums.at(next - 1),
-          "kernel reopened a different page");
+      KJ_REQUIRE(next <= meta.pageCount && next != lock);
+      if (ltx::pageChecksum(next, in.take(width)) != sums.at(next - 1)) {
+        KJ_REQUIRE(image.local.has_value(), "kernel reopened a different page");
+        return false;
+      }
       if (++next == lock) ++next;
     }
+    return true;
   }
 
   void attach(Input& in) {
     KJ_REQUIRE(verified && open && receiver.get() == nullptr && in.id() == open && in.word() == frames);
     ShipperOpen input{open, database(), route.objectName, route.storageId, image.facet};
     input.local = ShipperOpen::Local{route.facet, route.parent};
-    if (auto& cursor = image.image->physical) {
-      auto& tip = cursor->tip;
-      auto& position = image.image->reused;
-      KJ_REQUIRE(position.has_value());
-      input.prepared.emplace(ShipperOpen::Prepared{database(), *position, tip.pageSize, tip.frames, {}, {}});
-      if (tip.frames) {
-        input.prepared->header = in.take(32);
-        input.prepared->end.assign(reinterpret_cast<const char*>(tip.end.data()), tip.end.size());
-      }
+    if (frames) {
+      auto& tip = *image.local->wal;
+      input.prepared.emplace(ShipperOpen::Prepared{tip.pageSize, frames, std::string(in.take(32)),
+          std::string(reinterpret_cast<const char*>(tip.end.data()), tip.end.size())});
     }
     in.end();
     receiver = WriterFrames::bind(image, std::move(input), writes, history, sizes, owner);
@@ -740,6 +751,12 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end()) return false;
   auto& slot = *it->second;
+  // The process refused the file before SQLite opened it. Nothing hangs on
+  // this selection, and the database can be read from the store again.
+  if (slot.route == route && slot.abandoned && !slot.open && slot.writes.empty()) {
+    routes.erase(it);
+    return true;
+  }
   if (slot.route != route || !slot.closed || (slot.unconfirmed && slot.image.writerCurrent()) ||
       slot.openingFacet || slot.clear || !slot.receiver.get() ||
       !slot.writes.empty() || running->asked.contains(slot.open)) return false;
@@ -1029,10 +1046,24 @@ kj::Promise<bool> ProcessWriters::reloadTree(WriterRoute route) {
   co_return false;
 }
 
+// SQLite has closed this root, and its file stays the object's file. The
+// next SELECT opens it again where the log ends, whatever was written in
+// between. A tree with facets still takes the way through a new ledger.
+bool ProcessWriters::canReopen(const WriterRoute& route) const {
+  if (!ready() || failed() || !running || running->ended || running->draining) return false;
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end() || route.facet) return false;
+  auto& slot = *it->second;
+  auto lane = running->deliveries.find(slot.open);
+  auto child = std::next(it);
+  return slot.route == route && slot.closed && slot.receiver.get() && !slot.retirement && !slot.openingFacet &&
+      !slot.clear && !slot.unconfirmed && slot.writes.empty() && !slot.writes.fenced() && slot.end() &&
+      lane != running->deliveries.end() && lane->second.closed &&
+      (child == routes.end() || child->second->route.objectName != route.objectName);
+}
+
 // The process can evict an idle home after reserve() but before the
-// event reaches it. Never give a new open the old receiver or its proof.
-// A read-only binding has not changed the selected prefix. With a live
-// reservation it can verify those pages again on the same owner stream.
+// event reaches it. Never give a new open the old receiver.
 kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string& key, uint64_t binding) {
   auto& old = *routes.at(key);
   auto live = [&] {
@@ -1040,8 +1071,8 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
         !bindings.contains(binding);
   };
   if (!live() || !old.closed || !old.receiver.get() || old.binding == binding || old.retirement ||
-      (binding && old.route.facet) || old.openingFacet || old.clear || old.unconfirmed || old.reopening ||
-      old.image.image->physical) co_return nullptr;
+      (binding && old.route.facet) || old.openingFacet || old.clear || old.unconfirmed || old.reopening)
+    co_return nullptr;
   auto lane = running->deliveries.find(old.open);
   if (lane == running->deliveries.end() || !lane->second.closed) co_return nullptr;
   auto token = old.image.writerBound;
@@ -1057,12 +1088,13 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
     }
   });
   auto through = old.history.current().through;
+  auto end = old.end();
   // A facet cannot be reused in place. Its closed registration would stay
   // under the reused root and refuse the facet's next SELECT. The root
   // sorts before its facets.
   auto child = std::next(routes.find(key));
   const bool facets = binding && child != routes.end() && child->second->route.objectName == old.route.objectName;
-  if (facets || through != old.image.image->history.plan().through) {
+  if (facets || !end || (!binding && through != old.image.image->history.plan().through)) {
     // The callback detaches and destroys this slot. Only a fresh writer
     // installed for this dispatch can answer the outstanding SELECT.
     if (!binding) co_return nullptr;
@@ -1076,8 +1108,8 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
         next.image.image->history.plan().through != through) co_return nullptr;
     co_return next.image.writerBound;
   }
-  if (!old.reports.reopen || !old.receiver->retireReadOnly()) co_return nullptr;
-  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image, !binding});
+  if (!old.reports.reopen || !old.writes.nextOpen()) co_return nullptr;
+  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image, !binding, !end->pageCount});
   auto copy = old.reports.reopen(receipt).fork();
   // Keep only a completion barrier, never the receipt that permits the
   // copy to commit. A later reservation must drain even on copy failure.
@@ -1088,8 +1120,9 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
   if (!next || !live() || found == routes.end() || found->second->image.writerBound != token ||
       next->image != old.image.image || next->holder != old.image.holder ||
       next->writerBound == token || !next->writerCurrent()) co_return nullptr;
+  next->local = std::move(end);
+  next->delivered = old.image.delivered;
   running->deliveries.erase(old.open);
-  old.reports.beginMaintenance = {};  // The stream's clock is already running.
   found->second = std::make_unique<Slot>(old.route, std::move(*next), old.writes, old.history,
       old.sizes, old.owner, std::move(old.beforeProposal), kj::Own<kj::PromiseFulfiller<void>>{},
       std::move(old.reports));
@@ -1237,10 +1270,16 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       auto previous = slot.last;
       slot.last = id;
       switch (action) {
-        case Action::PAGES: slot.verifyPages(in); break;
+        case Action::PAGES:
+          if (!slot.verifyPages(in)) {
+            KJ_LOG(WARNING, "a local database file has changed, reading it from the store", slot.route.objectName.c_str());
+            in.rest = {};
+            out.bytes.back() = 1;
+          }
+          break;
         case Action::VERIFIED:
           KJ_REQUIRE(!slot.verified && slot.image.writerCurrent() &&
-              slot.next > slot.image.image->recovered.database.pageCount, "incomplete kernel verification");
+              slot.next > slot.start().pageCount, "incomplete kernel verification");
           slot.verified = true;
           break;
         case Action::ATTACH: slot.attach(in); break;
@@ -1255,9 +1294,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
             break;
           }
           KJ_REQUIRE(slot.image.writerCurrent());
-          auto sum = slot.image.checksumAt(tip.through);
-          co_await slot.image.recordCursor(WalCursor{std::move(tip), sum});
-          KJ_REQUIRE(ready() && slot.image.writerCurrent());
+          KJ_REQUIRE(slot.image.delivered->recorded(tip), "different confirmed WAL");
           break;
         }
         case Action::DELETE_FACET:
@@ -1328,7 +1365,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto salts = in.take(8);
     KJ_REQUIRE(in.word() == slot.frames);
     if (slot.frames) {
-      auto& end = slot.image.image->physical->tip.end;
+      auto& end = slot.image.local->wal->end;
       for (size_t i = 0; i < salts.size(); ++i)
         KJ_REQUIRE(uint8_t(salts[i]) == end[i ^ 3], "different WAL generation");
     }
@@ -1431,7 +1468,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
   } else if (type == 13) {
     auto& slot = *bindings.at(id);
     KJ_REQUIRE(slot.receiver.get() == nullptr);
-    slot.closed = true;
+    slot.closed = slot.abandoned = true;
     bindings.erase(id);
     if (slot.open) opens.erase(slot.open);
   } else if (type == 7) {

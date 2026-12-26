@@ -1,7 +1,6 @@
 #pragma once
 
 #include "open-boundary.h"
-#include "cached-position.h"
 #include "recovered-position.h"
 #include "terms.h"
 
@@ -43,20 +42,6 @@ struct ReplayJob {
   // A current owner already has an answered cut. Do not wait for
   // concurrent small publications to stop changing the directory.
   bool liveMerge = false;
-  std::optional<CachedPosition> position = {};
-  std::optional<WalCursor> storeCursor = {};
-  // One bounded batch of verified, recovered pages. The kernel's
-  // SQLite file is never the destination of a replay.
-  struct Seed {
-    uint32_t first;
-    std::string bytes;
-  };
-  std::optional<Seed> seed = {};
-
-  // For a newly published owner file only. Require the already synced
-  // physical receipt and verify the exact listed file on the worker
-  // before replacing the logical receipt. Never write a cursor here.
-  std::optional<WalCursor> publishedCursor = {};
   bool current() const { return !epoch.expired() && !attempt.expired(); }
 };
 
@@ -70,24 +55,16 @@ struct ReplayReply {
   std::optional<ltx::Metadata> metadata;
   std::optional<ltx::Sidecar> verified;
   std::shared_ptr<const PriorHistory> prior;
-  std::optional<LocalCheckpoint> candidate = {};
-  std::optional<WalCursor> cursor = {};
 };
 
 // Only the completed image can reach the owner. No SQLite connection,
 // pathname or event loop object crosses through the job or its result.
 class ReplayResult {
 public:
-  ReplayResult(VerifiedHistory history, RecoveredImage recovered, ReplayFd fd,
-      std::optional<LocalPosition> reused = {}, std::optional<WalCursor> physical = {})
-      : history(std::move(history)), recovered(std::move(recovered)), reused(reused),
-        physical(std::move(physical)), file(std::move(fd)) {}
+  ReplayResult(VerifiedHistory history, RecoveredImage recovered, ReplayFd fd)
+      : history(std::move(history)), recovered(std::move(recovered)), file(std::move(fd)) {}
   VerifiedHistory history;
   RecoveredImage recovered;
-  // A reused prefix may have needed newer bucket logs. Only equality
-  // with the final position allows continuation of this physical WAL.
-  std::optional<LocalPosition> reused;
-  std::optional<WalCursor> physical;
   kj::Own<kj::ReadableFile> reader() const;
 
 private:

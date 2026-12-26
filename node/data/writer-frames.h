@@ -1,7 +1,7 @@
 #pragma once
 
 #include "owner-log.h"
-#include "cached-position.h"
+#include "wal-tip.h"
 #include "owner-writes.h"
 #include "facet-registry.h"
 #include "../durable-transaction.h"
@@ -19,8 +19,6 @@ struct ShipperOpen {
   // Filled from the verified kernel reopen on this exact channel.
   // No part of this cursor is accepted from a frames message.
   struct Prepared {
-    Database db;
-    LocalPosition position;
     uint32_t pageSize, frames;
     std::string header, end;
   };
@@ -57,10 +55,8 @@ public:
         !this->open.objectName.empty() && !this->open.storageId.empty() && this->current && this->leased);
     if (this->open.prepared) {
       auto& p = *this->open.prepared;
-      KJ_REQUIRE(p.db == this->open.db && p.position.through == through && through &&
-          p.pageSize == history.current().pageSize &&
-          (p.frames ? wal.resumeValidation(p.header, p.pageSize, p.frames, p.end)
-                    : p.header.empty() && p.end.empty()), "invalid prepared WAL");
+      KJ_REQUIRE(through && p.frames && p.pageSize == history.current().pageSize &&
+          wal.resumeValidation(p.header, p.pageSize, p.frames, p.end), "invalid prepared WAL");
     }
   }
   KJ_DISALLOW_COPY_AND_MOVE(WriterFrames);
@@ -85,14 +81,6 @@ public:
   // registered ledger. Never reset frame, request or proposal numbers.
   static kj::Own<WriterFrames> continueOpen(WriterFrames& old, NodeImage& next,
       OwnerWrites&, SizeHistory&, ObjectSize&, OwnerLog&);
-
-  // Only after ordered CLOSE. A ledger that has seen even a refused
-  // proposal belongs to that open and must follow the full drain path.
-  bool retireReadOnly() {
-    if (writes.last || !writes.empty() || writes.fenced() || delivered.last()) return false;
-    writes.confirmations.reset();
-    return true;
-  }
 
 private:
   ShipperOpen open;

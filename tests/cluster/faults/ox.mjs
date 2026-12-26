@@ -450,11 +450,7 @@ export async function oxFirstTerm(binary, keys, {
   const returning = writerSockets?.ownerReturn;
   const retained = writerSockets?.retainedOwner === true;
   const resumed = writerSockets?.resume;
-  if (resumed !== undefined) {
-    assert.ok(resumed && returning === 'reopen' && !retained);
-    const sockets = [writerSockets.admission, writerSockets.frames, resumed.admission, resumed.frames, resumed.cursor];
-    assert.ok(sockets.every(fd => Number.isInteger(fd) && fd >= 3) && new Set(sockets).size === sockets.length);
-  }
+  if (resumed !== undefined) assert.ok(resumed === true && returning === 'reopen' && !retained);
   if (retained) assert.ok(returning, 'retained records require owner return');
   if (returning !== undefined) {
     assert.ok(['reopen', 'release'].includes(returning) && !fenced && !rotate && !cold,
@@ -497,7 +493,6 @@ export async function oxFirstTerm(binary, keys, {
   const stdio = ['pipe', 'pipe', 'inherit'];
   if (processWriter) stdio.push(processWriter.fd);
   else if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
-  if (resumed) stdio.push(resumed.admission, resumed.frames, resumed.cursor);
   if (reopen) stdio.push(reopen.fd);
   const child = spawn(imageDirectory ? resolve(binary) : binary, [mode], {
     cwd: imageDirectory,
@@ -725,7 +720,6 @@ export async function oxFirstTerm(binary, keys, {
         { kind: 'hint', ...term, objectId: database.objectId, commit: '3', dueUnixMs: '0' });
     }
     if (resumed) {
-      expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
       for (const number of [1, 2]) {
         const prior = { ...term, shard: 5, term: String(number) };
         expected.push({ kind: 'term', ...prior });

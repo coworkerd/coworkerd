@@ -19,20 +19,6 @@
 
 namespace coworkerd::data {
 
-// File worker only. The caller holds the exclusive eviction slot after
-// draining the image, RECORD and publication jobs. Use the exact names
-// written by CachedPosition::run and ::cursor. No directory sweep.
-inline void evictDatabaseReceipts(const kj::Directory& stack, const Database& db,
-    const std::function<bool()>& exclusive) {
-  auto name = databasePrefix(db);
-  std::replace(name.begin(), name.end(), '/', '-');
-  for (auto suffix: {"position", "wal-cursor"}) {
-    KJ_REQUIRE(exclusive(), "stale database eviction");
-    stack.tryRemove(kj::Path({kj::str(name.c_str(), suffix)}));
-  }
-  stack.sync();
-}
-
 // An in-memory obligation for one uninterrupted acquisition. It outlives
 // individual writers, their local images and the term of a partner set.
 // The registry alone cannot reconstruct it after an uncertain marker

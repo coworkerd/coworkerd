@@ -30,21 +30,6 @@ export function applyWal(main, wal) {
   return Buffer.concat(Array.from({ length: count }, (_, i) => pages.get(i + 1)));
 }
 
-export function position(bytes, { boot, node, epoch, scope, term, endpoint }) {
-  const body = bytes.subarray(0, -64);
-  assert.equal(digest(body), bytes.subarray(-64).toString(), 'position digest');
-  const fields = body.toString().split('\n');
-  const [, , format, cluster] = fields;
-  assert.match(format, /^[1-9]\d*$/);
-  assert.match(cluster, /^[a-f0-9]{32}$/);
-  assert.deepEqual(fields, [
-    'COWPOS01', boot, format, cluster, node, epoch, scope, term,
-    endpoint.key.slice(scope.length), endpoint.etag.slice(1, -1), String(endpoint.bytes.length),
-    String(endpoint.after), String(endpoint.size), String(endpoint.count), '',
-  ], 'position differs from verified endpoint');
-  return { format, cluster };
-}
-
 // Exactly one small log per confirmation in this fixture. A partner may
 // encounter a 412 on the same key. Only a successful create supplies bytes.
 export function history(events, scope, through) {
@@ -103,20 +88,4 @@ export function servingTerm(events, root, current, original) {
       'E2: expected takeover by the returning node');
   }
   return String(chain.at(-1).record.term);
-}
-
-// This fixture drains to a complete main with an empty WAL. Compare the
-// physical cursor with the earlier independently verified COWPOS01 receipt.
-// Matching receipts alone do not prove that the kernel reopened the file.
-export function cursorState(cursor, receipt, endpoint, storageId) {
-  if (!cursor) return 'missing';
-  const scope = receipt.toString().split('\n').slice(1, 8);
-  const prefix = Buffer.from(['COWWAL01', ...scope, ''].join('\n'));
-  const payload = cursor.subarray(prefix.length, -64);
-  if (payload.length !== 112 || !cursor.subarray(0, prefix.length).equals(prefix) ||
-      digest(cursor.subarray(0, -64)) !== cursor.subarray(-64).toString()) return 'invalid';
-  if (payload.subarray(0, 64).toString() !== storageId || !payload.readBigUInt64BE(64) ||
-      payload.readBigUInt64BE(72) !== endpoint.last || payload.readBigUInt64BE(80) !== endpoint.after ||
-      payload.readUInt32BE(88) !== endpoint.size) return 'different';
-  return payload.subarray(92).equals(Buffer.alloc(20)) ? 'backfilled' : 'frames';
 }
