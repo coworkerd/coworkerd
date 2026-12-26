@@ -444,16 +444,12 @@ public:
       // Private validation can finish while a change notice rechecks the
       // installed revision. Remember that exact check, never a later retry.
       // No placement or binding is allowed until it succeeds.
-      std::optional<kj::Promise<bool>> refresh;
+      std::optional<DeploymentProgress::TrialRefresh> refresh;
       auto current = [&] {
         if (!running()) failure.kind = "stopped";
         else if (!catalog.isCurrent(selected)) failure.kind = "base-replaced";
-        else if (progress.trialReady(id, revision)) return true;
-        else {
-          if (!refresh) refresh = progress.trialRefresh(id, revision);
-          if (refresh) return true;
-          failure.kind = "base-not-ready";
-        }
+        else if (!progress.mayPrepareTrial(id, revision, refresh)) failure.kind = "base-not-ready";
+        else return true;
         return false;
       };
       if (!current()) co_return stale();
@@ -474,10 +470,9 @@ public:
         // The caller's original trial timer covers this wait and the fresh
         // read. A changed view, failed check or another refresh ends the trial.
         auto verified = [&] {
-          return running() && catalog.isCurrent(selected) && progress.trialReady(id, revision) &&
-              runtime.current(id) == base;
+          return current() && progress.trialReady(id, revision) && runtime.current(id) == base;
         };
-        if (!(co_await *refresh) || !verified()) {
+        if (!(co_await refresh->verified) || !verified()) {
           failure.kind = "base-not-ready";
           co_return stale();
         }

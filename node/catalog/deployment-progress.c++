@@ -221,6 +221,7 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
   releaseRecovered();
   entry.installed = revision;
   entry.pending = false;
+  // The catalog reuses the previous view only for an unchanged publication.
   entry.settleTrials(serving == candidate);
   return true;
 }
@@ -409,17 +410,23 @@ void DeploymentProgress::Entry::settleTrials(bool verified) {
   }
 }
 
-std::optional<kj::Promise<bool>> DeploymentProgress::trialRefresh(const std::string& id, uint64_t revision) {
+bool DeploymentProgress::mayPrepareTrial(const std::string& id, uint64_t revision,
+    std::optional<TrialRefresh>& refresh) {
   auto it = loaded.find(id);
-  if (it == loaded.end()) return {};
+  if (it == loaded.end() || it->second.installed != revision) return false;
   auto& entry = it->second;
-  if (!entry.sameRevision || !entry.ticket || entry.installed != revision) return {};
+  if (refresh && refresh->serial != entry.latest) return false;
+  if (!entry.pending) return true;
+  // A failed refresh can still be pending but has nothing to wait for.
+  if (!entry.sameRevision || !entry.ticket) return false;
+  if (refresh) return true;
   if (!entry.notifyTrials) {
     auto pair = kj::newPromiseAndFulfiller<bool>();
     entry.notifyTrials = kj::mv(pair.fulfiller);
     entry.trials = pair.promise.fork();
   }
-  return entry.trials.addBranch();
+  refresh.emplace(TrialRefresh{entry.ticket, entry.trials.addBranch()});
+  return true;
 }
 
 bool DeploymentProgress::trialReady(const std::string& tenant, uint64_t revision) const {

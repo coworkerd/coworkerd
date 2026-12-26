@@ -110,9 +110,14 @@ public:
       const std::function<void(const std::string&)>& release = {});
 
   bool trialReady(const std::string& tenant, uint64_t revision) const;
-  // Observe only an active change notice for the installed revision. A
-  // failed refresh can still be pending but has nothing to wait for.
-  std::optional<kj::Promise<bool>> trialRefresh(const std::string& tenant, uint64_t revision);
+  // Private preparation may overlap one check of the installed revision.
+  // Keep the same observation across reads. Before admission the caller
+  // must also await verification and recheck the current base.
+  struct TrialRefresh {
+    uint64_t serial;
+    kj::Promise<bool> verified;
+  };
+  bool mayPrepareTrial(const std::string& tenant, uint64_t revision, std::optional<TrialRefresh>& refresh);
   uint64_t planVersion() const { return plan; }
   // finish calls localChange for changed verified hostname claims even
   // at the same revision. Call it for policy or binding changes outside
