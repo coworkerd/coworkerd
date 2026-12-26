@@ -1,6 +1,6 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.2 to 0.7.5.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+**Status: 0.7.2 to 0.7.6.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
 covers both desired state and Durable Object data. Start with a fresh bucket
 and fresh node directories. These versions refuse format 1. Later changes follow section 9.
 
@@ -112,7 +112,7 @@ the selected database (section 10).
    request remains unexcluded, the successor completes deletion by step 1 under
    **its own** term instead of opening the facet.
 3. Once the owner sends its cut it keeps that choice through retries (6.5). The cut excludes even an older request that arrives after the listing. A request whose writer passed step 1's term check was already visible before a successor took over. That successor therefore sees the request or the permanent mark. Neither eviction nor a change of partners reopens a number with an unresolved deletion.
-4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.5 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
+4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.6 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
    Only after confirming `.deleted` for that exact number may the current owner
    remove a deletion request. Check the term and lease under section 5 and
    remove only exact names for that number from the current or earlier terms.
@@ -329,7 +329,7 @@ A scheduled merge takes at most 512 files, 64 MiB of encoded input and 32 MiB of
 4 MiB or more without a snapshot it takes only the small logs after the last merged log.
 A pass uploads at most one batch of small logs. A commit that arrives meanwhile does not displace a due merge or
 snapshot ([#1015](https://github.com/coworkerd/coworkerd/pull/1015)).
-[Owner cleanup](#5-deleting) is off by default: where the rules below say prune, 0.7.3 to 0.7.5 keep the file.
+[Owner cleanup](#5-deleting) is off by default: where the rules below say prune, 0.7.3 to 0.7.6 keep the file.
 
 The following rules describe the default policy.
 
@@ -525,7 +525,7 @@ at startup, pruning records candidates without deleting them.
 [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
 checks for `publication-would-remove` and the continued presence of the input files.
 This guard applies to covered history. Namespace deletion (section 10) removes its
-directory. Explicit facet deletion (section 2.1) should, but does not up to 0.7.5: the
+directory. Explicit facet deletion (section 2.1) should, but does not up to 0.7.6: the
 facet's files stay until its namespace is deleted
 ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
 

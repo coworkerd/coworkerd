@@ -1,7 +1,8 @@
 name: Prepare Coworkerd release
 
-# Before this workflow is started, start nightly.yml by hand on the same commit; it has to be green. ThreadSanitizer and
-# macOS run only there.
+# A release packs the commit for both architectures, tries the packed image with a few cluster cases and creates a draft.
+# It does not test the source again: the full run of the hosted checks on exactly this tree has to exist. With
+# `verify_only` it creates no draft and runs the unit tests and the whole cluster suite against the packages instead.
 on:
   workflow_dispatch:
     inputs:
@@ -10,7 +11,7 @@ on:
         required: true
         type: string
       verify_only:
-        description: 'Build and test the release packages on both architectures without creating a draft.'
+        description: 'Run all unit tests and the whole cluster suite against the packages of both architectures. No draft.'
         type: boolean
         default: false
 
@@ -35,13 +36,32 @@ env:
   CLUSTER_GROUPS: '11'
 
 jobs:
+  tested-tree:
+    if: ${{ !inputs.verify_only }}
+    name: Find the full test run of this tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Look for a full green run of the hosted checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(python3 scripts/find-tested-run.py "$(git rev-parse 'HEAD^{tree}')")
+          echo "This tree was tested in full by $run." | tee -a "$GITHUB_STEP_SUMMARY"
+
   package:
     # Only a run that creates no draft may start from another branch than main.
     if: github.repository == 'coworkerd/coworkerd' && (github.ref == 'refs/heads/main' || inputs.verify_only)
-    name: Build and test ${{ matrix.kernel-arch }}
+    name: Package and try ${{ matrix.kernel-arch }}
     runs-on: ${{ matrix.runner }}
-    # Build, package and unit tests: on 2026-12-24 the cluster step began in minute 42 (x86_64) and 45 (arm64) of
-    # this job. The two system-call rounds follow here; the rest of the suite runs in the groups of the job below.
+    # Without the unit tests this takes about 20 minutes, with them up to 65.
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -90,11 +110,18 @@ jobs:
             -DCOWORKERD_TEST_WORKERD=
       - name: Build the package and image
         run: scripts/release.sh "$VERSION" --arch "$ARCH" --out "$OUT"
-      - name: Verify and test the packaged binaries
+      - name: Unpack the package and compare its daemons with the build
         run: |
           npm ci --prefix cli --registry=https://registry.npmjs.org
           name="coworkerd-$VERSION-linux-$ARCH"
           tar -xzf "$OUT/$name.tar.gz" -C "$UNPACK"
+          for file in coworkerd coworkerd-apiserver coworkerd-launcher; do
+            docker exec "$COWORKERD_BUILD_CONTAINER" cmp "/work/coworkerd-build/$file" "/release/$name/bin/$file"
+          done
+      - name: Run the unit tests against the package
+        if: inputs.verify_only
+        run: |
+          name="coworkerd-$VERSION-linux-$ARCH"
           kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --installed)
           # The pinned workerd is a test input. The sibling threaded executable comes from the package.
           test -x "$kernel/workerd"
@@ -103,18 +130,15 @@ jobs:
           set -euo pipefail
           tree=/work/coworkerd-build
           package="/release/$1"
-          compare_daemons() {
-            for file in coworkerd coworkerd-apiserver coworkerd-launcher; do
-              cmp "$tree/$file" "$package/bin/$file"
-            done
-          }
-          compare_daemons
           cmake -S /repo -B "$tree" -DCOWORKERD_TEST_WORKERD="$package/bin/workerd" \
             -DCOWORKERD_TEST_JUNIT="$tree/test-results.xml"
           cmake --build "$tree" --target check coworkerd-data-ox-keys --parallel "$2"
-          compare_daemons
+          for file in coworkerd coworkerd-apiserver coworkerd-launcher; do
+            cmp "$tree/$file" "$package/bin/$file"
+          done
           SH
       - name: Check the unit test report and collect the cluster fixtures
+        if: inputs.verify_only
         run: |
           docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/test-results.xml" "$RUNNER_TEMP/test-results.xml"
           python3 - "$RUNNER_TEMP/test-results.xml" <<'PY'
@@ -159,21 +183,53 @@ jobs:
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce \
             2>&1 | tee -a "$RUNNER_TEMP/cluster-results.log"
           awk '/^PASS syscalls-/ { print }' "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Try the saved release image
+        # Reads and writes, an owner that is killed, a restart of one node after the other, a partner that leaves, and
+        # a store that stops answering. None of them replaces a program of the image.
+        id: try
+        if: ${{ !inputs.verify_only }}
+        run: |
+          export COWORKERD_CLUSTER_RELEASE_IMAGE="ghcr.io/coworkerd/coworkerd:$VERSION"
+          export COWORKERD_CLUSTER_COWCTL="$UNPACK/coworkerd-$VERSION-linux-$ARCH/bin/cowctl"
+          kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --installed)
+          for case in first-smoke durable-threaded-takeover durable-rolling-release durable-change-partners \
+              durable-store-pause-lease-return-short; do
+            bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" "$case" \
+              2>&1 | tee -a "$RUNNER_TEMP/try-results.log"
+          done
+          awk '/^PASS / { print }' "$RUNNER_TEMP/try-results.log" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$(grep -c '^PASS ' "$RUNNER_TEMP/try-results.log")" == 5 ]]
       - name: Upload cluster failure diagnostics
-        if: failure() && steps.cluster.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
+        if: >-
+          failure() && (steps.cluster.outcome == 'failure' || steps.try.outcome == 'failure') &&
+          hashFiles('build/cluster-diagnostics/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: product-cluster-failure-${{ matrix.arch }}-${{ github.run_attempt }}
           path: build/cluster-diagnostics/
           if-no-files-found: error
-      - name: Verify the built assets and pack the cluster fixtures
+      - name: Verify the built assets
         working-directory: ${{ runner.temp }}/product-release
-        run: |
-          sha256sum --check --strict SHA256SUMS
-          # A tar keeps the fixtures executable. An artifact alone does not.
-          tar -cf cluster-fixtures.tar -C "$RUNNER_TEMP/cluster-fixtures" coworkerd-platform-test coworkerd-data-ox-keys
+        run: sha256sum --check --strict SHA256SUMS
+      - name: Upload the assets for the draft
+        if: ${{ !inputs.verify_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-release-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}-image.tar.gz
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.json
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Pack the cluster fixtures
+        if: inputs.verify_only
+        working-directory: ${{ runner.temp }}/product-release
+        # A tar keeps the fixtures executable. An artifact alone does not.
+        run: tar -cf cluster-fixtures.tar -C "$RUNNER_TEMP/cluster-fixtures" coworkerd-platform-test coworkerd-data-ox-keys
       - name: Hand the assets and the fixtures to the cluster groups
-        # Not yet the tested assets: `product-release-<arch>` is uploaded by the job `tested`, after every group.
+        if: inputs.verify_only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidate-${{ matrix.arch }}
@@ -189,6 +245,7 @@ jobs:
           retention-days: 3
 
   cluster:
+    if: inputs.verify_only
     needs: package
     name: Cluster suite ${{ matrix.target.kernel-arch }} (group ${{ matrix.group }})
     runs-on: ${{ matrix.target.runner }}
@@ -275,42 +332,9 @@ jobs:
           path: build/cluster-diagnostics/
           if-no-files-found: error
 
-  tested:
-    # Runs only when both builds and every group of both architectures passed: one red group means no tested assets
-    # for either architecture, and so no draft.
-    needs: [package, cluster]
-    name: Tested assets ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
-    # It copies three files from one artifact of the run to another.
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-    steps:
-      - name: Take the assets that the groups tested
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-candidate-${{ matrix.arch }}
-          path: ${{ runner.temp }}/product-release
-      - name: Verify the tested assets before uploading
-        working-directory: ${{ runner.temp }}/product-release
-        run: sha256sum --check --strict SHA256SUMS
-      - name: Upload the tested assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: product-release-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz
-            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}-image.tar.gz
-            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.json
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-
   draft:
     if: ${{ !inputs.verify_only }}
-    needs: [package, cluster, tested]
+    needs: [tested-tree, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

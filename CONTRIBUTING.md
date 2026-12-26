@@ -69,18 +69,23 @@ alongside them. Use `-DCOWORKERD_TEST_WORKERD="$KERNEL_DIR/workerd"` to test the
 After the release gates are accepted, a maintainer dispatches
 [Prepare Coworkerd release](https://github.com/coworkerd/coworkerd/actions/workflows/product-release.yml)
 from `main` with the version in `cli/package.json`. Before dispatch, confirm the open issues named in
-`docs/releases/<version>.md`, and start [`Nightly`](#what-runs-at-night) by hand on the same commit: it has to be
-green.
+`docs/releases/<version>.md`, and look at the last [`Nightly`](#what-runs-at-night): a red check that concerns the
+product stops the release.
 
-Each Linux runner builds once with `scripts/release.sh` and the dispatched commit's kernel pin. CTest uses
-the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
-The cluster suite uses the saved image and the packaged `cowctl`. Cases that require test hooks replace
-only the node daemon with `coworkerd-platform-test` in an image derived from the saved image.
-For each architecture the suite runs in eleven groups side by side, shared out as in the hosted checks. Each group
-has a runner of its own, loads the saved image there and checks it against its record and the package. The two
-system call cases run on the runner that built the image. One failed group means no tested assets and no draft.
-With `verify_only` the workflow builds and tests without creating a draft, and only then can it be dispatched from
-a branch other than `main`.
+A release does not test the source again. The workflow first looks for a full green run of the hosted checks on exactly
+this tree, and stops without one. Each Linux runner then builds once with `scripts/release.sh` and the dispatched
+commit's kernel pin, checks that the daemons in the package match the build byte for byte, and tries the saved image with
+the packaged `cowctl`: the two system call cases and five cluster cases (reads and writes, an owner that is killed, a
+restart of one node after the other, a partner that leaves, a store that stops answering). One failure means no draft.
+Before you publish the draft, install its package on machines and upgrade a cluster of the last release to it under
+writing.
+
+With `verify_only` the workflow creates no draft and may be dispatched from another branch than `main`. It then runs all
+unit tests against the packaged threaded executable and the whole cluster suite against the saved images, on both
+architectures, in eleven groups each. Cases that require test hooks replace only the node daemon with
+`coworkerd-platform-test` in an image derived from the saved image. Use it for a new kernel, for example: the arm64
+suite runs nowhere else.
+
 After both architectures pass, the workflow verifies the assets and assembles the multi-arch image index from the two
 saved images. It keeps the index's OCI layout as the artifact `image-layout` of the run (90 days), attaches the two
 packages, the two records and one `SHA256SUMS` to a draft for the tested commit, and ends the draft's notes with the
@@ -137,8 +142,8 @@ changes only documents.
 ### What runs at night
 
 The [`Nightly`](.github/workflows/nightly.yml) workflow runs on `main` every night. **A red night is the first work of
-the next day.** Before a release it is started by hand (`gh workflow run nightly.yml`). These checks run there and not on a
-pull request:
+the next day.** It can be started by hand (`gh workflow run nightly.yml`). These checks run there and not on a pull
+request:
 
 - `Ingress routing with ThreadSanitizer (linux-x86_64)`: `scripts/check-routing-tsan.sh`, all of it, with its controls
   and repetitions.

@@ -572,7 +572,7 @@ input. The node remembers up to 256 such file names across reopens. The
 skipped files still count for replay. Closing an owner stops the merge
 before the next input and discards the unfinished output.
 
-**0.7.3 to 0.7.5 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
+**0.7.3 to 0.7.6 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
 ([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). After an open and after a publication it still
 lists the directory and plans the replay again. Allow space for the inputs, the merged logs and the snapshots
 ([#987](https://github.com/coworkerd/coworkerd/issues/987)). Tests that need records of the candidates set
