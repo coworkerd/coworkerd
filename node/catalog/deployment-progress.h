@@ -110,6 +110,14 @@ public:
       const std::function<void(const std::string&)>& release = {});
 
   bool trialReady(const std::string& tenant, uint64_t revision) const;
+  // Private preparation may overlap one check of the installed revision.
+  // Keep the same observation across reads. Before admission the caller
+  // must also await verification and recheck the current base.
+  struct TrialRefresh {
+    uint64_t serial;
+    kj::Promise<bool> verified;
+  };
+  bool mayPrepareTrial(const std::string& tenant, uint64_t revision, std::optional<TrialRefresh>& refresh);
   uint64_t planVersion() const { return plan; }
   // finish calls localChange for changed verified hostname claims even
   // at the same revision. Call it for policy or binding changes outside
@@ -142,7 +150,10 @@ private:
     uint64_t firstGap = 0;
     bool expired(const std::string& host, uint64_t nowMs) const;
     uint64_t installed = 0, required = 0, ticket = 0, latest = 0;
-    bool pending = true;
+    bool pending = true, sameRevision = false;
+    kj::Own<kj::PromiseFulfiller<bool>> notifyTrials;
+    kj::ForkedPromise<bool> trials = nullptr;
+    void settleTrials(bool verified = false);
   };
   // A later gap may also cover tenants loaded after an earlier one.
   // One barrier per writer, one oldest outstanding gap per live slot.

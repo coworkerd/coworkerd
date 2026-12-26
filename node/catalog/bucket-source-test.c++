@@ -3241,7 +3241,9 @@ void trialBeforePoll(kj::WaitScope& wait) {
 
 // A creation notice can arrive after the cold base lookup but before
 // the first definition read finishes. Keep its same-revision recheck pending.
-void firstTrialDuringRefresh(kj::WaitScope& wait) {
+enum class TrialRace { UNCHANGED, DEADLINE, NEWER_NOTICE, SUPERSEDED, FAILED_CHECK, UNANNOUNCED_COMMIT };
+
+void firstTrialDuringRefresh(kj::WaitScope& wait, TrialRace race) {
   Node n(wait, defaultCatalogLimits(60000));
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
   auto background = n.live.run(timer, 5000, 1000);
@@ -3260,13 +3262,13 @@ void firstTrialDuringRefresh(kj::WaitScope& wait) {
   n.store.gate = &definition.promise;
   n.source.now = 4990;
   timer.advanceTo(timer.now() + 4990 * kj::MILLISECONDS);
-  auto first = attempt();
+  auto first = timer.timeoutAfter(50 * kj::MILLISECONDS, attempt());
   check(!first.poll(wait) && !n.store.gate, "first trial did not reach the definition read");
 
   auto refresh = kj::newPromiseAndFulfiller<void>();
   n.store.delay = key(TenantIdKey{"fresh", false});
   n.store.gate = &refresh.promise;
-  n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"fresh", 1}};
+  n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"fresh", race == TrialRace::NEWER_NOTICE ? 2u : 1u}};
   n.source.now = 5000;
   timer.advanceTo(timer.now() + 10 * kj::MILLISECONDS);
   check(!background.poll(wait), "catalog timer stopped at first poll");
@@ -3274,19 +3276,88 @@ void firstTrialDuringRefresh(kj::WaitScope& wait) {
   check(!drain.poll(wait) && !n.store.gate && !n.live.deployment().trialReady("fresh", 1),
       "creation notice did not start a refresh");
   definition.fulfiller->fulfill();
-  auto refused = std::get<Refusal>(first.wait(wait));
-  check(failure.fields(refused.code) == R"(,"proposalFailure":"base-not-ready","refusalCode":"WORKER_INVALID")",
-      "lost the pending refresh behind the trial refusal");
-
+  if (race == TrialRace::NEWER_NOTICE) {
+    check(first.poll(wait), "trial waited for a different revision");
+    auto refused = std::get<Refusal>(first.wait(wait));
+    check(failure.fields(refused.code) == R"(,"proposalFailure":"base-not-ready","refusalCode":"WORKER_INVALID")",
+        "lost the changed revision behind the trial refusal");
+    auto newer = active("fresh");
+    newer.revision = 2;
+    n.store.publish(newer);
+    refresh.fulfiller->fulfill();
+    drain.wait(wait);
+    return;
+  }
+  check(!first.poll(wait), "trial refused before the same-revision refresh settled");
+  if (race == TrialRace::DEADLINE) {
+    timer.advanceTo(timer.now() + 39 * kj::MILLISECONDS);
+    check(!first.poll(wait), "trial ended before its deadline");
+    timer.advanceTo(timer.now() + kj::MILLISECONDS);
+    check(first.poll(wait), "refresh extended the original trial deadline");
+    auto expired = kj::runCatchingExceptions([&] { first.wait(wait); });
+    check(TrialDiagnostic::timedTrialException(KJ_ASSERT_NONNULL(expired)).fields() ==
+        R"(,"proposalFailure":"deadline")", "stalled refresh lost the trial deadline");
+    refresh.fulfiller->fulfill();
+    drain.wait(wait);
+    check(n.live.deployment().trialReady("fresh", 1), "trial timeout cancelled the shared refresh");
+    return;
+  }
+  if (race == TrialRace::SUPERSEDED) {
+    n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"fresh", 1}};
+    n.live.poll(8, false, false).wait(wait);
+    drain.wait(wait);
+    check(n.live.deployment().trialReady("fresh", 1) && first.poll(wait) &&
+        std::holds_alternative<Refusal>(first.wait(wait)), "a replacement check authorized an old trial");
+    return;
+  }
+  auto registration = key(TenantIdKey{"fresh", false});
+  if (race == TrialRace::FAILED_CHECK) n.store.errors[registration] = {503, {}};
+  if (race == TrialRace::UNANNOUNCED_COMMIT) {
+    // Publish only after the shared check installed the unchanged base.
+    n.store.beforeGet = [&](const auto& name) {
+      if (name == registration && n.live.deployment().trialReady("fresh", 1)) {
+        auto newer = active("fresh");
+        newer.revision = 2;
+        n.store.publish(newer);
+      }
+    };
+  }
+  if (race == TrialRace::UNCHANGED) {
+    // Invalid input and storage errors must finish even while the first
+    // valid request is waiting on the very same resident.
+    TrialDiagnostic other;
+    auto wrong = pin;
+    wrong.contentHash = n.script.key.hash;
+    auto invalid = gateway.ingress.trial(wrong, fresh.tenant, &other);
+    check(invalid.poll(wait) && std::get<Refusal>(invalid.wait(wait)).status == 400 &&
+        other.fields() == R"(,"proposalFailure":"version-mismatch")", "invalid trial waited for refresh");
+    auto reads = n.store.reads.at(key(code.key));
+    n.store.errors[key(code.key)] = {403, "private definition response"};
+    auto blocked = gateway.ingress.trial(pin, fresh.tenant, &other);
+    check(blocked.poll(wait), "definition failure waited for refresh");
+    auto error = std::get<Refusal>(blocked.wait(wait));
+    check(error.status == 503 && n.store.reads.at(key(code.key)) == reads + 1 && other.fields(error.code) ==
+        R"(,"proposalFailure":"storage","storageStatus":403,"refusalCode":"STORAGE_UNAVAILABLE")",
+        "retried the definition or lost its sanitized status");
+  }
+  auto reads = n.store.reads.at(registration);
   refresh.fulfiller->fulfill();
   drain.wait(wait);
-  check(std::holds_alternative<ReceivedWorker>(attempt().wait(wait)) && !failure.kind,
-      "unchanged trial still refused after verification");
-  n.store.errors[key(code.key)] = {403, "private definition response"};
-  auto blocked = std::get<Refusal>(attempt().wait(wait));
-  check(blocked.status == 503 && failure.fields(blocked.code) ==
-      R"(,"proposalFailure":"storage","storageStatus":403,"refusalCode":"STORAGE_UNAVAILABLE")",
-      "lost the definition read status or exposed the response");
+  check(first.poll(wait), "trial did not finish with its refresh");
+  auto result = first.wait(wait);
+  if (race == TrialRace::FAILED_CHECK) {
+    check(std::holds_alternative<Refusal>(result) && n.store.reads.at(registration) == reads &&
+        !n.live.deployment().trialReady("fresh", 1), "trial retried a failed refresh");
+    auto again = attempt();
+    check(again.poll(wait) && std::holds_alternative<Refusal>(again.wait(wait)) &&
+        n.store.reads.at(registration) == reads, "trial waited on a failed ticket");
+  } else if (race == TrialRace::UNANNOUNCED_COMMIT) {
+    check(std::holds_alternative<Refusal>(result) && failure.fields() == R"(,"proposalFailure":"base-replaced")" &&
+        n.store.reads.at(registration) == reads + 1, "trial missed a commit or retried after a change");
+  } else {
+    check(std::holds_alternative<ReceivedWorker>(result) && !failure.kind,
+        "original trial did not resume after the same-revision refresh");
+  }
 }
 
 void trialPlacement(kj::WaitScope& wait) {
@@ -4635,7 +4706,10 @@ int main(int argc, char** argv) {
   restoreBeforePoll(wait);
   coldTrialFailures(wait);
   trialBeforePoll(wait);
-  firstTrialDuringRefresh(wait);
+  for (auto race: {TrialRace::UNCHANGED, TrialRace::DEADLINE, TrialRace::NEWER_NOTICE,
+           TrialRace::SUPERSEDED, TrialRace::FAILED_CHECK, TrialRace::UNANNOUNCED_COMMIT}) {
+    firstTrialDuringRefresh(wait, race);
+  }
   trialPlacement(wait);
   poolLimits(wait);
   residentSecrets(wait);
