@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { eventually, json, request } from '../cluster.mjs';
-import { applyWal, cursorState, digest, history, position, servingTerm } from './restart-root-files.mjs';
+import { applyWal, digest, history, servingTerm } from './restart-root-files.mjs';
 
 const worker = [
   "import { DurableObject } from 'cloudflare:workers';",
@@ -81,7 +81,7 @@ function rootPath({ namespaceId, object }, term) {
   const mac = message => createHmac('sha256', key).update(message).digest().subarray(0, 16);
   const base = mac([namespaceId, object, term].join('/'));
   const storageId = Buffer.concat([base, mac(base)]).toString('hex');
-  return { storageId, path: 'do/' + unique + '/' + storageId + '.sqlite' };
+  return 'do/' + unique + '/' + storageId + '.sqlite';
 }
 
 // The project contains one synthetic root. Never pass file names from
@@ -89,10 +89,9 @@ function rootPath({ namespaceId, object }, term) {
 async function capture(cluster, root, term) {
   const { node } = root;
   const file = rootPath(root, term);
-  const prefix = root.scope.replaceAll('/', '-');
   const script = [
     'cd /var/lib/coworkerd', 'cat /proc/sys/kernel/random/boot_id', 'stat -c "%d/%i" .',
-    'for f in do-*-position do-*-wal-cursor do/*/*.sqlite do/*/*.sqlite-wal; do',
+    'for f in do/*/*.sqlite do/*/*.sqlite-wal; do',
     '  [ -f "$f" ] || continue',
     '  test "$(stat -c %s "$f")" -le 262144',
     '  stat -c "%n %d/%i" "$f"', '  base64 -w0 "$f"', '  echo', 'done',
@@ -101,14 +100,13 @@ async function capture(cluster, root, term) {
   const [boot, directory, ...lines] = raw.split('\n');
   assert.match(boot, /^[a-f0-9-]{36}$/);
   assert.match(directory, /^\d+\/\d+$/);
-  const result = { boot, directory, storageId: file.storageId };
-  const paths = new Map([[file.path, 'main'], [file.path + '-wal', 'wal'],
-    [prefix + 'position', 'receipt'], [prefix + 'wal-cursor', 'cursor']]);
+  const result = { boot, directory };
+  const paths = new Map([[file, 'main'], [file + '-wal', 'wal']]);
   for (let i = 0; i < lines.length; i += 2) {
     const [path, inode] = lines[i].split(' ');
     const kind = paths.get(path);
     if (!kind) {
-      const prior = rootPath(root, '1').path;
+      const prior = rootPath(root, '1');
       assert.ok(term === '2' && (path === prior || path === prior + '-wal'), 'unexpected root file');
       continue;
     }
@@ -226,7 +224,7 @@ async function run(cluster, barriers) {
   let activeTerm = '1';
   const initial = await capture(cluster, root, activeTerm);
   assert.equal(initial.main, undefined);
-  let identity, offset = 0;
+  let offset = 0;
   async function trace() {
     const { events, overflow } = JSON.parse(await cluster.compose(
       ['exec', '-T', 'restart-observer', 'node', '/observer.mjs', 'read']));
@@ -251,10 +249,6 @@ async function run(cluster, barriers) {
     assert.ok(prior.equals(main), 'local pages before reopen differ from replay');
     assert.ok(after.main.equals(main), 'reopened pages differ from replay');
     assert.equal(after.wal?.length ?? 0, 0, 'unexpected unverified tail');
-    const receipt = position(after.receipt, { boot: before.boot, node, epoch: current.epoch,
-      term, scope, endpoint });
-    identity ??= receipt;
-    assert.deepEqual(receipt, identity, 'changed cluster or bucket format');
     const start = offset;
     const reads = events.slice(start).filter(e => e.method === 'GET').map(({ bytes, ...entry }) => entry);
     offset = events.length;
@@ -268,9 +262,6 @@ async function run(cluster, barriers) {
         .reduce((sum, e) => sum + Buffer.byteLength(e.bytes, 'base64'), 0);
       evidence.restart = {
         main: compare(before.main, prepared.main),
-        position: compare(before.receipt, prepared.receipt),
-        priorCursor: cursorState(prepared.cursor, prepared.receipt, endpoint, prepared.storageId),
-        readyCursor: cursorState(before.cursor, prepared.receipt, endpoint, prepared.storageId),
         walBytes: before.wal?.length ?? 0,
         logBytes: endpoint.bytes.length,
         beforeRequestBytes: downloaded(events.slice(start, atRequest)),

@@ -21,6 +21,7 @@ public:
   // needs it open in its process, and that can end before the next tick.
   OwnerMaintenance& start(kj::Timer& timer, Report report) {
     if (clock) {
+      if (!stopped) writer.reopened();
       if (!stopped && !opening) opened.emplace(open(timer).eagerlyEvaluate([this](kj::Exception&& e) {
         this->report(kj::mv(e));
       }));
