@@ -1515,8 +1515,11 @@ it asks the node before, and the node takes note.
 
 The owner reads the database from the bucket again when it has no such knowledge or may not trust it: after it has taken the
 shard over, after a change of partners, after a restart of the node, when the durable process ended, and when a write is
-unconfirmed. An object with facets also goes this way at present. Nothing on the disk says how far a file goes, and a node
-never looks there for an answer.
+unconfirmed. Nothing on the disk says how far a file goes, and a node never looks there for an answer.
+
+An object closes with its facets. The next request opens the object's own file, and each facet opens its file when it is
+used. If one of these databases must be read from the bucket again, the whole object is. The owner reads the names of the
+facets from the bucket once in its term and keeps them.
 
 Local database files can persist across a process restart and after a change of owner.
 Nodes do not evict them by idle time or size ([#952](https://github.com/coworkerd/coworkerd/issues/952)).

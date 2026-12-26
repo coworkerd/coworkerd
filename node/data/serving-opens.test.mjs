@@ -10,10 +10,6 @@ let reads, heads, child, lines, scenario, left;
 const seen = new Set();
 let stall, release;
 const passes = new Map();
-// Optional exhaustive mode records one successful restore, then starts
-// afresh for each request, returning a single error at that position.
-const sweep = process.argv[3] === '--restore-sweep';
-let armed, injected, requests, baseline, ordinal;
 let selected, candidate, sweeps, previous;
 
 const store = createServer(async (req, res) => {
@@ -24,23 +20,6 @@ const store = createServer(async (req, res) => {
     res.end(body);
   };
   const tag = bytes => '"' + createHash('sha256').update(bytes).digest('hex') + '"';
-  if (armed && !injected) {
-    const description = searchParams.has('list-type')
-      ? 'LIST ' + searchParams.get('prefix') : req.method + ' ' + key;
-    requests.push(description);
-    const number = scenario.endsWith('-first') ? 1 : 2;
-    const match = req.headers.range && key.includes('/0000000' + number + '/log0-0000000000000001-')
-      && passes.get(number) === 3;
-    if (sweep ? requests.length === ordinal : match) {
-      injected = true;
-      if (scenario.startsWith('reload-fault-cancel')) {
-        child.stdin.write('!');
-        await new Promise(resolve => { release = resolve; });
-      }
-      // Bypass the store client's transparent retries of 5xx responses.
-      return reply(400, '<Error><Code>InvalidRequest</Code></Error>');
-    }
-  }
   if (searchParams.has('list-type')) {
     const prefix = searchParams.get('prefix') ?? '';
     if (prefix === 'do/' && searchParams.get('delimiter') === '/') ++sweeps;
@@ -128,13 +107,6 @@ const store = createServer(async (req, res) => {
     const range = bytes.subarray(Number(start), Number(end) + 1);
     // Deliver a complete but corrupt log to fail the installation itself.
     if (scenario === 'failure' && reads === 1) return reply(206, Buffer.alloc(range.length));
-    if (scenario === 'reload-broken' && key.includes('/00000002/log0-') && passes.get(2) >= 4) {
-      // After size, open, and the new size following a confirmed write,
-      // fail every serving replay of the second facet.
-      const corrupt = Buffer.from(range);
-      corrupt[corrupt.length - 1] ^= 1;
-      return reply(206, corrupt);
-    }
     return reply(206, range);
   }
   return reply(200, bytes);
@@ -145,9 +117,8 @@ try {
   const selections = ['initial', 'final', 'shared', 'single', 'existing', 'new', 'doubt']
     .flatMap(kind => [1, 2].map(n => 'selection-' + kind + '-' + n));
   selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
-  const scenarios = sweep ? ['reload-fault-sweep'] : [...selections,
-    'reload-fault-first', 'reload-fault-later', 'reload-fault-cancel-first', 'reload-fault-cancel-later',
-    'reload-wide', 'reload-broken', 'reload-written', 'reload-one', 'reload-siblings',
+  const scenarios = [...selections,
+    'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset', 'reload-retired',
     'retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
@@ -155,12 +126,9 @@ try {
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain',
     'death-first', 'death-before', 'death-granted', 'death-reported',
     'death-clear', 'death-clear-granted', 'death-clear-reported'];
-  for (const [index, name] of scenarios.entries()) {
+  for (const name of scenarios) {
     scenario = name;
-    ordinal = index;
-    armed = injected = false;
-    requests = [];
-    console.log(sweep ? 'restore request ' + index + '/' + (scenarios.length - 1) : scenario);
+    console.log(scenario);
     objects.clear();
     selected = candidate = previous = undefined;
     seen.clear();
@@ -185,36 +153,14 @@ try {
           stall = Number(line.slice(6));
           child.stdin.write('!');
         } else if (line === 'release') {
-          armed = scenario.startsWith('reload-fault');
           release();
-        } else if (line.startsWith('reserved ')) {
-          armed = false;
-          if (scenario.startsWith('reload-fault-cancel')) release();
-          child.stdin.write('!');
         }
       }
       assert.deepEqual(await closed, [0, null]);
-      if (scenario.startsWith('reload-fault')) {
-        if (sweep && !index) {
-          baseline = requests;
-          assert.ok(baseline.length);
-          for (const _ of baseline) scenarios.push(scenario);
-        } else {
-          assert.ok(injected);
-          if (sweep) assert.deepEqual(requests, baseline.slice(0, index));
-        }
-        continue;
-      }
-      if (scenario === 'reload-wide') {
-        for (let n = 1; n <= 21; n++) {
-          const extra = n === 17 || n === 18 ? 2 : n === 15 || n === 16 ? 1 : 0;
-          assert.equal(passes.get(n), 2 + extra);
-        }
-        continue;
-      }
-      const expected = scenario === 'reload-retired' ? [[1, 1]] : scenario === 'reload-broken' ? [[1, 4], [2, 5]] :
-        scenario === 'reload-written' ? [[1, 6], [2, 4], [3, 2]] :
-        scenario === 'reload-siblings' || scenario === 'reload-nested' ? [[1, 2], [2, 2]] : [[1, 2]];
+      // Each file is read to learn its size and once more to install it. Closing the object adds nothing to that.
+      const files = { 'reload-written': 3, 'reload-siblings': 2, 'reload-nested': 2 }[scenario] ?? 1;
+      const expected = scenario === 'reload-retired' ? [[1, 1]] : scenario === 'reload-reset' ? [[1, 4]] :
+        Array.from({ length: files }, (_, i) => [i + 1, 2]);
       assert.deepEqual([...passes].sort(), expected);
       continue;
     }

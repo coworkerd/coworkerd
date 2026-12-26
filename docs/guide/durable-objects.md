@@ -561,8 +561,8 @@ first commit. That includes a database with less than 4 MiB of logs and at most 
 it can include a very large database that is used only in short bursts
 ([#997](https://github.com/coworkerd/coworkerd/issues/997)).
 Allow for the cost of a cold open after a restart of the node or of its durable process, and after a change of the shard's
-owner or partners. After an idle time an object opens its local file again, without the object store. An object with facets
-still has a cold open then. After a restart local files remain on disk without being used
+owner or partners. After an idle time an object opens its local file again, without the object store, and so does each of
+its facets. After a restart local files remain on disk without being used
 ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 
 A new owner verifies the selected snapshot, if any, and the continuous log history that

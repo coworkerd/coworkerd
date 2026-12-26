@@ -29,8 +29,6 @@ struct WriterDispatch {
   // Only the registry owner supplies the association between the durable
   // database number and this process's local SQLite slot.
   std::shared_ptr<const FacetHandle> facet = {};
-  // A replacement root restores these selections before dispatch.
-  std::vector<std::shared_ptr<const FacetHandle>> restore = {};
   WriterRoute route(const Database&, Term) const;
   std::optional<uint32_t> socketFacet(const std::string& process, uint64_t gen, uint32_t slot) const;
 };
@@ -75,11 +73,10 @@ public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening, bool publishing)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
-  using Reinstall = std::function<kj::Promise<bool>(Opening)>;
   using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet, Reinstall,
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet,
       OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)> reconsider,
       std::function<void(Opening)> resetHome);
   ~WriterHost() noexcept;
@@ -87,7 +84,7 @@ public:
 
   void requireComplete();
   kj::Promise<void> install(Opening);
-  kj::Promise<uint32_t> bindFacet(Opening, uint32_t slot, std::string name);
+  kj::Promise<void> bindFacet(Opening, uint32_t slot, std::string name);
   kj::Promise<void> restoreFacets(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd,
       std::function<void()> channelLost);
@@ -131,11 +128,9 @@ private:
     size_t count = 0;
     bool dispatched = false;
   };
-  kj::Promise<bool> reopen(std::shared_ptr<Writer> writer);
   struct Reopening {
     std::string namespaceId;
-    kj::ForkedPromise<void> done;
-    bool closing = false, facets = false;
+    bool closing = false;
   };
   std::map<std::string, Reopening> reopening;
   std::optional<kj::TimePoint> ending;
@@ -153,7 +148,6 @@ private:
   SelectFacet selectFacet;
   OpenFacet openFacet;
   StopFacet stopFacet;
-  Reinstall reinstall;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   std::function<void(Opening)> reconsider, resetHome;
