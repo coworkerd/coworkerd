@@ -256,7 +256,11 @@ export function checkCold(events, code, revision, keyId) {
   const { request, inside } = within(events, 'ingress', 'GET', route);
   const reads = inside.filter(e => e.client === 'node');
   active(reads, 'node', revision);
-  for (const key of code) completeCode(requireEvent(reads, 'node', 'GET', key, [200, 206]));
+  // The trial has put the module on the disk, which the restart keeps.
+  const loaded = events.filter(e => e.end < request.end);
+  for (const key of code) {
+    completeCode(requireEvent(key.startsWith(keys.modules) ? loaded : reads, 'node', 'GET', key, [200, 206]));
+  }
   return { request, reads };
 }
 
