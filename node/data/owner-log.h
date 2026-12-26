@@ -327,6 +327,8 @@ struct ConfirmationWatch;
 
 class OwnerLog final: public PendingAdmission {
 public:
+  // One per page of the database as this log leaves it.
+  const std::vector<uint64_t>& pageChecksums() const;
   // An aggregate cannot verify individual slots. On recovery initialize
   // every checksum slot from the verified oldPage preimage, excluding the
   // lock page. Remove truncated pages from the old checksum before dropping

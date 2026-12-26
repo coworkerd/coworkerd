@@ -1244,6 +1244,8 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos, ResumeReason 
   s.send(name, peer, peer.retries);
 }
 
+const std::vector<uint64_t>& OwnerLog::pageChecksums() const { return state->cache.checksums; }
+
 OwnerLog::Publication OwnerLog::publication() const {
   auto& s = *state;
   return {s.local, s.confirmed, s.lastWriteMs, uint64_t{s.cache.pageSize} * s.cache.checksums.size()};

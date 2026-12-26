@@ -221,6 +221,14 @@ public:
   bool boundTo(SizeHistory& position, ObjectSize& account, PendingAdmission& sink) const {
     return &history == &position && &sizes == &account && &owner == &sink;
   }
+  // A new SQLite open counts its attempts from the start again. Everything
+  // of the one before it has been settled and handed to the owner's log.
+  bool nextOpen() {
+    if (!entries.empty() || retired) return false;
+    last.reset();
+    confirmations.reset();
+    return true;
+  }
   // This says nothing about outstanding flushes in the owner log.
   bool empty() const { return entries.empty(); }
   bool fenced() const { return retired; }

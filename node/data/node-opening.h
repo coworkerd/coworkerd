@@ -68,6 +68,14 @@ struct NodeImage {
   // The frame validator supplies the physical tip after confirmation.
   // A checkpoint request must match it before recycling the WAL.
   std::shared_ptr<WalDelivery> delivered = std::make_shared<WalDelivery>();
+  // An idle object opens its own file again. SQLite closed it here and
+  // nothing has touched it since, so it ends where this owner's log does.
+  struct LocalEnd {
+    uint64_t through;
+    uint32_t pageSize, pageCount;
+    std::optional<WalTip> wal;
+  };
+  std::optional<LocalEnd> local = {};
   std::function<kj::Promise<void>(WalCursor)> recordCursor = {};
   std::function<uint64_t(uint64_t)> checksumAt = {};
 };

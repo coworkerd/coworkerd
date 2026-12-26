@@ -24,6 +24,20 @@ struct WalTip {
 class WalDelivery {
 public:
   const std::optional<WalTip>& last() const { return tip; }
+  // The kernel asks before it folds the WAL into the main file: first with
+  // the confirmed tip, then with no frames. Any other position is refused.
+  bool recorded(const WalTip& at) {
+    if (!tip) return false;
+    auto expected = *tip;
+    expected.openId = at.openId;
+    if (!at.frames) {
+      expected.frames = 0;
+      expected.end = {};
+    }
+    if (expected != at) return false;
+    tip = at;
+    return true;
+  }
 
 private:
   friend class WriterFrames;

@@ -62,13 +62,13 @@ void WriterOpening::installImage(const std::filesystem::path& stack,
     KJ_REQUIRE(held() && owns() && !admission.expired() && !detached->load(), "expired database installation");
     if (served->load()) {
       auto receipt = idle.lock();
-      KJ_REQUIRE(bool(receipt) && receipt->image == image && (receipt->tree || !db().number),
+      KJ_REQUIRE(bool(receipt) && receipt->image == image && receipt->empty && (receipt->tree || !db().number),
           "no matching idle close");
     }
   };
   live();
   auto target = route();
-  KJ_REQUIRE(isObjectStorageDirectory(target.uniqueKey) && !image->physical);
+  KJ_REQUIRE(isObjectStorageDirectory(target.uniqueKey));
   auto fs = kj::newDiskFilesystem();
   auto path = fs->getCurrentPath().evalNative(stack.string().c_str());
   auto root = fs->getRoot().openSubdir(path, kj::WriteMode::MODIFY);
@@ -88,7 +88,7 @@ void WriterOpening::installImage(const std::filesystem::path& stack,
     for (auto suffix: {"-wal", "-shm", "-journal", "-wal-pending"}) folder->tryRemove(file(suffix));
   };
   auto& base = image->recovered.database;
-  if (base.pageCount) {
+  if (base.pageCount && !served->load()) {
     auto source = image->reader();
     uint64_t size = uint64_t(base.pageSize) * base.pageCount;
     KJ_REQUIRE(source->stat().size == size);
@@ -931,12 +931,14 @@ kj::Promise<void> WriterHost::install(Opening input) {
           auto current = weak.lock();
           auto receipt = idle.lock();
           if (!current || !receipt) co_return std::nullopt;
-          bool tree = receipt->tree;
+          bool tree = receipt->tree, empty = receipt->empty;
           receipt.reset();
           if (tree) co_await current->root().finishRelays();
           if (!current->canReopen(tree)) co_return std::nullopt;
-          co_await current->host.log.prepareWriterImage(current->opening, idle);
-          if (!current->canReopen(tree)) co_return std::nullopt;
+          if (empty) {
+            co_await current->host.log.prepareWriterImage(current->opening, idle);
+            if (!current->canReopen(tree)) co_return std::nullopt;
+          }
           co_return current->binding();
         },
         .reinstall = [this, weak = std::weak_ptr<Writer>(streams.at(key))] {
@@ -1180,7 +1182,14 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
     refusal.reason = "the continued facet tree is not ready";
     return refusal;
   }
-  if (!child.connection->available(opening.route())) {
+  if (writer.accepting() && !writer.definitionDeadline && writer.home->relays.use_count() == 1 &&
+      child.connection->canReopen(opening.route())) {
+    // Out of memory after ten idle seconds, and still this node's object.
+    // The dispatch opens its file again. Nothing has to be fetched, sent
+    // or copied for that. No socket is left from before the close.
+    writer.home->sockets.reset();
+    if (!writer.holds->count) writer.definition.reset();
+  } else if (!child.connection->available(opening.route())) {
     refusal.reason = "the selected writer binding is closed";
     if (!writer.accepting()) return refusal;
     if (writer.holds->count || writer.home->relays.use_count() != 1) {
