@@ -510,17 +510,17 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       leaf.id = 26;
       open(leaf);
       KJ_REQUIRE(!selected && channel.attached(a.route, a.id) && channel.attached(leaf.route, leaf.id));
-      // A facet that cannot open its file closes the object. The next
-      // request then reads all of it from the store.
+      // A facet that cannot open its file closes the object at once. The
+      // next request then reads all of it from the store.
       close(leaf);
       leaf.id = 27;
       auto& r = leaf.route;
       auto body = text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(7, 4) + le(0, 4) + text("page");
       action(leaf, 1, body);
       send(le(13, 1) + le(leaf.id + 10, 8));
+      read(le(6, 1) + le(a.id, 8));
       auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
       send(le(12, 1) + cmd + body);
-      read(le(6, 1) + le(a.id, 8));
       read(le(9, 1) + cmd + le(1, 1));
       close(a);
       action(b, 10, text("other"));

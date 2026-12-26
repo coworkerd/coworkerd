@@ -1436,6 +1436,9 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     slot.closed = slot.abandoned = true;
     bindings.erase(id);
     if (slot.open) opens.erase(slot.open);
+    // The process keeps a facet that did not open and never asks again. It
+    // gets a new one when the object has closed.
+    if (slot.route.facet && routes.contains(slot.route.objectName + "/0")) closeTree(slot.route.objectName);
   } else if (type == 7) {
     auto& slot = *opens.at(id);
     KJ_REQUIRE(!slot.closed && in.text() == slot.route.objectName + "/" + std::to_string(slot.route.facet));
