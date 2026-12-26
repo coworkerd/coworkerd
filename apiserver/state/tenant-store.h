@@ -140,6 +140,10 @@ public:
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
 };
 
+// Checks the writer once, lists the tenant's content once and uploads what is
+// missing or has another length.
+kj::Promise<void> uploadMissing(TenantStorage&, const std::string& tenantId, const std::vector<state::CodeObject>&);
+
 // T8M adds these operations to the store reads used by T8. The request
 // path needs no maintenance implementation or reporting callbacks.
 class TenantMaintenanceStorage {

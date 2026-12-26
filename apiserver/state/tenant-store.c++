@@ -345,17 +345,6 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
   }
 }
 
-// Many small requests at once, each as soon as an earlier one is done.
-kj::Promise<void> uploadAll(TenantStorage& storage, const std::vector<const CodeObject*>& objects) {
-  size_t next = 0;
-  auto lane = [&]() -> kj::Promise<void> {
-    while (next < objects.size()) co_await storage.upload(*objects[next++]);
-  };
-  kj::Vector<kj::Promise<void>> lanes;
-  for (size_t i = 0; i < std::min<size_t>(objects.size(), 32); ++i) lanes.add(lane());
-  co_await kj::joinPromisesFailFast(lanes.releaseAsArray());
-}
-
 // Have the content of this edit in the bucket. Nothing deletes content
 // objects (§6.1), so what the base refers to is there, and so is what an
 // earlier attempt uploaded. Only the versions that this edit adds are
@@ -418,16 +407,7 @@ kj::Promise<void> stage(TenantStorage& storage, const ContentGraph& graph,
     KJ_FAIL_REQUIRE("invalid tenant content graph or manifest");
   }
   checkDeletionSize(edit.manifest, limits);
-  if (sent.empty()) co_return;
-
-  co_await storage.checkWriter();
-  auto present = co_await storage.contentLengths(id);
-  std::vector<const CodeObject*> missing;
-  for (auto& [name, object]: sent) {
-    auto it = present.find(name);
-    if (it == present.end() || it->second != object->bytes.size()) missing.push_back(object);
-  }
-  co_await uploadAll(storage, missing);
+  co_await uploadMissing(storage, id, edit.content);
 }
 
 kj::Promise<std::set<std::string>> invalidRegistrations(NamespaceStore& store, const Publication& proposal) {
@@ -568,6 +548,28 @@ kj::Promise<bool> finishClaim(ClaimStore& store, const Claim& claim) {
   co_return true;
 }
 }  // namespace
+
+kj::Promise<void> uploadMissing(TenantStorage& storage, const std::string& id, const std::vector<CodeObject>& content) {
+  if (content.empty()) co_return;
+  // Before the first one is sent.
+  for (auto& object: content)
+    KJ_REQUIRE(object.key.tenantId == id && verifyContent(object), "invalid deployment content");
+  co_await storage.checkWriter();
+  auto present = co_await storage.contentLengths(id);
+  std::vector<const CodeObject*> missing;
+  for (auto& object: content) {
+    auto it = present.find(key(object.key));
+    if (it == present.end() || it->second != object.bytes.size()) missing.push_back(&object);
+  }
+  // Many small requests at once, each as soon as an earlier one is done.
+  size_t next = 0;
+  auto lane = [&]() -> kj::Promise<void> {
+    while (next < missing.size()) co_await storage.upload(*missing[next++]);
+  };
+  kj::Vector<kj::Promise<void>> lanes;
+  for (size_t i = 0; i < std::min<size_t>(missing.size(), 32); ++i) lanes.add(lane());
+  co_await kj::joinPromisesFailFast(lanes.releaseAsArray());
+}
 
 // An interrupted correction is itself a conditional publication. Its
 // identity and change position live exactly as long as the failed edit.

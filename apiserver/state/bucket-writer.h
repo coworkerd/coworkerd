@@ -182,7 +182,7 @@ public:
       return {};
     });
     if (!result.change) {
-      co_await stageContent(id, content);
+      co_await uploadMissing(storage, id, content);
       co_await announceCurrent(result);
     }
     co_return std::move(result);
@@ -233,14 +233,19 @@ public:
         auto target = edit.workers.find(worker);
         KJ_REQUIRE(target != edit.workers.end() && target->second.active.has_value(), "missing activation pointer");
       }
-      co_await stageContent(id, proposed.content);
+      co_await uploadMissing(storage, id, proposed.content);
       co_await storage.checkWriter();
       co_await trial(*base, edit);
-      // TenantStore will verify the entire graph and recheck new references
-      // at commit. The synchronous edit can be called again after a conflict.
+      // TenantStore will verify the new versions at commit. The synchronous
+      // edit can be called again after a conflict.
       auto result = co_await publish(id, [&](const state::Manifest& current) -> std::optional<Revision> {
         if (current != *base || edit == current) return {};
-        return proposed;
+        // Hand over the bytes, so that none of them is read back. A second
+        // call finds them in the bucket.
+        auto content = std::exchange(proposed.content, {});
+        auto next = proposed;
+        next.content = std::move(content);
+        return next;
       });
       if (result.change) co_return result;
       if (result.manifest == *base) {
@@ -329,12 +334,6 @@ private:
   };
   std::map<RemovalTarget, Removal> removals;
 
-  kj::Promise<void> stageContent(const std::string& id, std::vector<state::CodeObject>& content) {
-    for (const auto& object: content)
-      KJ_REQUIRE(object.key.tenantId == id && state::verifyContent(object), "invalid deployment content");
-    for (auto& object: content) co_await storage.upload(std::move(object));
-    content.clear();
-  }
 
   // A new request that found the exact revision may be finishing another
   // writer's work. Recheck after staging. Use our own position and discard
