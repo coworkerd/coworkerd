@@ -15,16 +15,25 @@ bool validHash(const std::string& hash) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
   });
 }
-std::optional<std::string> readFile(const std::filesystem::path& path) {
-  std::ifstream input(path, std::ios::binary);
-  std::ostringstream output;
-  if (input.peek() != std::ifstream::traits_type::eof()) output << input.rdbuf();
-  if (input.bad() || !output.good()) return {};
-  return output.str();
+std::string fileName(const std::string& tenantId, const std::string& hash) { return tenantId + "." + hash; }
+bool validName(const std::string& name) {
+  const auto dot = name.find('.');
+  return dot != name.npos && state::validTenantId(name.substr(0, dot)) && validHash(name.substr(dot + 1));
 }
-uint64_t onDisk(uint64_t size) {
-  constexpr uint64_t block = 4096;
-  return std::max<uint64_t>(1, size / block + (size % block != 0)) * block;
+// Nothing unless the file has exactly this length.
+std::optional<std::string> readFile(const std::filesystem::path& path, uint64_t length) {
+  std::ifstream input;
+  input.rdbuf()->pubsetbuf(nullptr, 0);
+  input.open(path, std::ios::binary);
+  std::string content(length, '\0');
+  if (!input.read(content.data(), length) || input.peek() != std::ifstream::traits_type::eof()) return {};
+  return content;
+}
+// The space a file takes: its blocks and its place in the directory. Many
+// small files would otherwise use several times the bound.
+uint64_t onDisk(uint64_t length) {
+  constexpr uint64_t block = 4096, listed = 256;
+  return std::max<uint64_t>(1, length / block + (length % block != 0)) * block + listed;
 }
 }  // namespace
 
@@ -40,32 +49,27 @@ std::string BundleCacheStats::json(uint64_t maxBytes) const {
 BundleCache::BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer, BundleCacheStats& stats)
     : storage(storage), settings(std::move(config)), timer(timer), stats(stats), tasks(*this) {
   KJ_REQUIRE(!settings.directory.empty() && settings.maxBytes > 0, "invalid file cache configuration");
-  // Take over what an earlier process left, by name and size alone: every
-  // read checks the bytes. Touch nothing here that this cache did not write.
+  // Take over what an earlier process left, by name and length alone. The
+  // first read checks the bytes. Touch nothing that this cache did not write.
   namespace fs = std::filesystem;
   std::error_code error;
-  for (fs::directory_iterator tenants(settings.directory, error), end; !error && tenants != end; tenants.increment(error)) {
-    const auto tenant = tenants->path().filename().string();
-    std::error_code inner;
-    if (!state::validTenantId(tenant) || !tenants->is_directory(inner)) continue;
-    for (fs::directory_iterator files(tenants->path(), inner); !inner && files != end; files.increment(inner)) {
-      auto name = files->path().filename().string();
-      std::error_code ignored;
-      if (name.ends_with(".tmp") && validHash(name.substr(0, name.size() - 4))) fs::remove(files->path(), ignored);
-      if (!validHash(name) || !files->is_regular_file(ignored)) continue;
-      const auto size = files->file_size(ignored);
-      if (!ignored) add(tenant + "/" + name, onDisk(size));
-    }
+  for (fs::directory_iterator files(settings.directory, error), end; !error && files != end; files.increment(error)) {
+    auto name = files->path().filename().string();
+    std::error_code ignored;
+    if (name.ends_with(".tmp") && validName(name.substr(0, name.size() - 4))) fs::remove(files->path(), ignored);
+    if (!validName(name) || !files->is_regular_file(ignored)) continue;
+    const auto length = files->file_size(ignored);
+    if (!ignored) add(std::move(name), length, false);
   }
   makeRoom(0);
 }
 
 void BundleCache::taskFailed(kj::Exception&& error) { KJ_LOG(ERROR, "file cache task failed", error); }
 
-void BundleCache::add(std::string name, uint64_t size) {
+void BundleCache::add(std::string name, uint64_t length, bool verified) {
   auto used = lru.insert(lru.end(), name);
-  index.emplace(std::move(name), Entry{size, used});
-  bytes += size;
+  index.emplace(std::move(name), Entry{length, verified, used});
+  bytes += onDisk(length);
   stats.entries = index.size();
   stats.bytes = bytes;
 }
@@ -74,7 +78,7 @@ void BundleCache::drop(const std::string& name) {
   std::error_code ignored;
   std::filesystem::remove(settings.directory / name, ignored);
   auto found = index.find(name);
-  bytes -= found->second.bytes;
+  bytes -= onDisk(found->second.length);
   lru.erase(found->second.used);
   index.erase(found);
   stats.entries = index.size();
@@ -99,7 +103,7 @@ void BundleCache::keep(const std::string& name, const std::string& content) {
   const auto path = settings.directory / name;
   const auto temporary = path.string() + ".tmp";
   std::error_code error;
-  std::filesystem::create_directories(path.parent_path(), error);
+  std::filesystem::create_directories(settings.directory, error);
   std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
   output.write(content.data(), content.size());
   output.close();
@@ -112,7 +116,7 @@ void BundleCache::keep(const std::string& name, const std::string& content) {
     return;
   }
   writeFailed = false;
-  add(name, size);
+  add(name, content.size(), true);
 }
 
 kj::Promise<BundleCache::Fetched> BundleCache::fetch(std::string tenantId, std::string hash) {
@@ -137,7 +141,7 @@ kj::Promise<BundleCache::Fetched> BundleCache::fetch(std::string tenantId, std::
     if (objectSha256(result.bytes) != hash) co_return Fetched{nullptr, "content hash mismatch"};
     ++stats.fetchSucceeded;
     stats.fetchedBytes += result.bytes.size();
-    keep(tenantId + "/" + hash, result.bytes);
+    keep(fileName(tenantId, hash), result.bytes);
     co_return Fetched{std::make_shared<const std::string>(std::move(result.bytes)), {}};
   } catch (const kj::Exception& error) {
     co_return Fetched{nullptr, error.getType() == kj::Exception::Type::OVERLOADED ? "fetch timed out" : "fetch failed"};
@@ -146,11 +150,13 @@ kj::Promise<BundleCache::Fetched> BundleCache::fetch(std::string tenantId, std::
 
 kj::Promise<BundleCache::Read> BundleCache::read(std::string tenantId, std::string hash, double remainingMs) {
   KJ_REQUIRE(state::validTenantId(tenantId) && validHash(hash), "invalid file name");
-  const auto name = tenantId + "/" + hash;
+  const auto name = fileName(tenantId, hash);
   if (auto cached = index.find(name); cached != index.end()) {
-    auto content = readFile(settings.directory / name);
-    if (content && objectSha256(*content) == hash) {
-      lru.splice(lru.end(), lru, cached->second.used);
+    auto& entry = cached->second;
+    auto content = readFile(settings.directory / name, entry.length);
+    if (content && (entry.verified || objectSha256(*content) == hash)) {
+      entry.verified = true;
+      lru.splice(lru.end(), lru, entry.used);
       ++stats.hits;
       co_return Read{std::move(*content), {}};
     }

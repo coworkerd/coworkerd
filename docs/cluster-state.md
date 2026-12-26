@@ -258,11 +258,11 @@ Resolving versions lazily, the first time each Worker is called, would not work:
 2. A name is the hash of its bytes, so nothing that was checked is ever read again: the periodic check of a loaded tenant reads its manifest and its hostname claims, and no content while the manifest is the same. After an edit the node reads what the edit brought and takes the rest from memory.
 3. A tenant in service keeps what it has, whatever becomes of the bucket's copy. An edit whose new content is missing or damaged is not installed, and the earlier revision goes on.
 
-**Static files** are fetched at their first request, one by one, and kept in `storage.cacheDirectory` (by default `cache/` in the stack directory), as `assets/<tenant id>/<hash>`:
+**Static files** are fetched at their first request, one by one, and kept in `storage.cacheDirectory` (by default `cache/` in the stack directory), as `assets/<tenant id>.<hash>`:
 
-1. The cache has one bound for the whole node, `storage.cacheMaxBytes` (512 MiB), counted in blocks of 4 KiB. When a new file needs the space, the least recently used files go. Nothing expires, and the files of a deleted tenant stay until their space is needed.
+1. The cache has one bound for the whole node, `storage.cacheMaxBytes` (512 MiB), counted in blocks of 4 KiB and with the space of the directory. When a new file needs the space, the least recently used files go. Nothing expires, and the files of a deleted tenant stay until their space is needed.
 2. A file is fetched once however many requests wait for it. Each request waits until its own deadline, and the download goes on for later requests. At most 32 downloads run at once.
-3. Every answer is checked against the hash, from the disk as well as from the bucket. A damaged or missing copy on the disk is fetched again.
+3. A file is checked against its hash when it comes from the bucket, and once more at the first read of a later process. An answer from the disk does not hash the file again. A copy on the disk that is missing, has another length or fails its check is fetched again.
 4. A file that cannot be kept -- the disk is full or read-only, or the file is larger than the bound -- is fetched for each request and still served.
 5. A file that cannot be fetched fails its own request with `ASSET_UNAVAILABLE`, and nothing else.
 6. The cache outlives the process. A bucket path always names the tenant, and one tenant's request never reads another tenant's copy.

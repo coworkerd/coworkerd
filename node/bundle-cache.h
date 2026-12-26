@@ -23,8 +23,10 @@ struct BundleCacheStats {
 // node. A file is fetched at its first request and stays until its space is
 // needed, the least recently used one goes first. Its name is the hash of its
 // bytes, so a file never gets old and nothing is ever fetched again to check
-// it. One tenant's request never reads another tenant's file, even one with
-// the same hash. One thread owns this object, its client and its timer.
+// it. The hash is checked when a file comes from the bucket, and once more
+// when a later process first reads it, not at every answer. One tenant's
+// request never reads another tenant's file, even one with the same hash.
+// One thread owns this object, its client and its timer.
 class BundleCache final: private kj::TaskSet::ErrorHandler {
 public:
   BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer, BundleCacheStats& stats);
@@ -34,9 +36,11 @@ public:
   kj::Promise<Read> read(std::string tenantId, std::string hash, double remainingMs);
 
 private:
-  // The space a file takes on the disk, not its length: many small files
-  // would otherwise use several times the bound.
-  struct Entry { uint64_t bytes; std::list<std::string>::iterator used; };
+  struct Entry {
+    uint64_t length;
+    bool verified;  // by this process
+    std::list<std::string>::iterator used;
+  };
   struct Fetched { std::shared_ptr<const std::string> bytes; std::string reason; };
   // Downloads at once. The others wait for their turn, and each request only
   // until its own deadline. A download goes on without its request.
@@ -46,7 +50,7 @@ private:
   const BundleCacheConfig settings;
   kj::Timer& timer;
   BundleCacheStats& stats;
-  std::map<std::string, Entry> index;  // <tenant>/<hash>, as on the disk
+  std::map<std::string, Entry> index;  // by the name on the disk, <tenant>.<hash>
   std::list<std::string> lru;
   uint64_t bytes = 0;
   bool writeFailed = false;
@@ -56,7 +60,7 @@ private:
   kj::TaskSet tasks;
 
   void taskFailed(kj::Exception&& error) override;
-  void add(std::string name, uint64_t size);
+  void add(std::string name, uint64_t length, bool verified);
   void drop(const std::string& name);
   void makeRoom(uint64_t size);
   void keep(const std::string& name, const std::string& content);
