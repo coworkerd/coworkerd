@@ -218,6 +218,7 @@ struct Storage final: TenantStorage {
     co_await io.visit("w upload " + name);
     b.put(object, 0);
   }
+  kj::Promise<std::map<std::string, uint64_t>> contentLengths(std::string) override { KJ_UNREACHABLE; }
   kj::Promise<std::optional<StoredCode>> fetch(CodeKey k) override {
     auto name = key(k);
     co_await io.visit("fetch " + name);
