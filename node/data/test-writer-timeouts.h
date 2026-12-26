@@ -77,8 +77,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   // Every exchange runs while the owner's lease is in doubt: it ran out and a heartbeat still decides.
   static double leaseNow;
   constexpr double IN_DOUBT = 60000, LOST = 65001;
-  enum Order { LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, CHANGED_FILE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED };
-  for (auto order: {LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, CHANGED_FILE, SLOW_REINSTALL, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED}) {
+  enum Order { LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, CHANGED_FILE, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED };
+  for (auto order: {LEASE_LOST, NO_RESERVATION, IDLE_CLOSE, FACET_IDLE, FACET_RELOAD, SLOW_COPY, EOF_COPY, WRITTEN_CLOSE, CHANGED_FILE, REFUSE_CONFIRM, EOF_CONFIRM, PARTNER_CLOSE, CANCEL_RETIRE, PARTNER_CONTINUE, FACET_CLEAR, LATE_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY, EXIT_LOGGED, EXIT_CLEAR, EXIT_CLEAR_LOGGED}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY ||
         order == EXIT_LOGGED || order == EXIT_CLEAR || order == EXIT_CLEAR_LOGGED;
@@ -91,8 +91,6 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     leaseNow = IN_DOUBT;
     KJ_REQUIRE(lease.judge(1).verdict == LeaseTracker::Verdict::WAIT);
     Root a, b, leaf, fresh;
-    std::unique_ptr<GuardedWrite> replacement;
-    std::function<kj::Promise<bool>()> reinstall;
     ProcessWriters channel(123, 7);
     auto pipe = kj::newTwoWayPipe();
     int fd[2];
@@ -247,8 +245,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           next.writerBound = std::make_shared<bool>(false);
           next.delivered = std::make_shared<WalDelivery>();
           return std::optional<NodeImage>(std::move(next));
-        },
-        .reinstall = [&] { return reinstall(); }
+        }
       }); };
     };
     auto open = [&](Root& root) {
@@ -469,13 +466,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(a.stream->owner().confirmedThrough(db, term) == 1 && confirmations == 1 &&
           a.guard->history.current().through == 1 && !a.guard->history.writesPending());
       KJ_REQUIRE(!closing.poll(wait));
-      auto reload = channel.reloadTree(a.route);
+      auto reload = channel.closed(a.route);
       KJ_REQUIRE(!reload.poll(wait));
       a.disk.admitting = false;
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       timer.timeoutAfter(kj::SECONDS, kj::mv(closing)).wait(wait);
-      auto error = kj::runCatchingExceptions([&] { kj::mv(reload).wait(wait); });
-      KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("expired home reload"));
+      KJ_REQUIRE(kj::mv(reload).wait(wait) && !channel.available(a.route));
       action(b, 10, text("other"));
       KJ_REQUIRE(channel.attached(b.route, b.id) && !channel.failed());
       continue;
@@ -499,34 +495,42 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(7, 1) + le(r.id, 8) + text(r.route.objectName + "/" + std::to_string(r.route.facet)) + std::string(16, 0));
     };
     if (order == FACET_IDLE) {
-      // The root only passes calls on to its facet and has written nothing.
-      // The child closes both while the next request is on the way.
+      // The child closes the object and its facet, the object first. Each
+      // opens again when it is used, without a look at the names.
       attach(leaf, 24, {db.object, 1}, "blue");
-      prepare(fresh, 25, db, "blue");
-      unsigned reinstalls = 0;
-      reinstall = [&]() -> kj::Promise<bool> {
-        ++reinstalls;
-        KJ_REQUIRE(channel.detachClosed(leaf.route) && channel.detachClosed(a.route));
-        fresh.install();
-        co_return true;
-      };
-      close(leaf);
       close(a);
-      open(fresh);
-      KJ_REQUIRE(reinstalls == 1 && !channel.available(leaf.route), "reused a root over its closed facet");
-      // Now the facet opens as after any other idle close.
-      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
-      auto& r = leaf.route;
-      send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(7, 4) + le(0, 4) + text("page"));
       action(b, 10, text("other"));
-      KJ_REQUIRE(selected == 1 && selection.fulfiller->isWaiting(), "refused a facet after an idle close");
-      KJ_REQUIRE(channel.attached(fresh.route, fresh.id) && channel.attached(b.route, b.id) && !running.poll(wait));
+      auto closing = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, 0));
+      KJ_REQUIRE(!closing.poll(wait) && !channel.canReopen(a.route), "went on before the facet had closed");
+      close(leaf);
+      kj::mv(closing).wait(wait);
+      KJ_REQUIRE(channel.canReopen(a.route) && channel.pendingClose(a.route, 0) == kj::none);
+      a.id = 25;
+      open(a);
+      leaf.id = 26;
+      open(leaf);
+      KJ_REQUIRE(!selected && channel.attached(a.route, a.id) && channel.attached(leaf.route, leaf.id));
+      // A facet that cannot open its file closes the object. The next
+      // request then reads all of it from the store.
+      close(leaf);
+      leaf.id = 27;
+      auto& r = leaf.route;
+      auto body = text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(7, 4) + le(0, 4) + text("page");
+      action(leaf, 1, body);
+      send(le(13, 1) + le(leaf.id + 10, 8));
+      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
+      send(le(12, 1) + cmd + body);
+      read(le(6, 1) + le(a.id, 8));
+      read(le(9, 1) + cmd + le(1, 1));
+      close(a);
+      action(b, 10, text("other"));
+      KJ_REQUIRE(!channel.canReopen(a.route) && channel.detachClosed(a.route) && channel.detachClosed(r));
+      KJ_REQUIRE(channel.attached(b.route, b.id) && !running.poll(wait));
       continue;
     }
     if (order == FACET_RELOAD) {
       // A second facet takes too long to open. The child closes the whole
-      // tree. Reloading it still reuses the unchanged root and its first
-      // facet in place: `reinstall` is unset here.
+      // tree. The next request opens the object and its first facet again.
       attach(leaf, 24, {db.object, 1}, "blue");
       delayed = true;
       auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
@@ -538,12 +542,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       read(le(6, 1) + le(a.id, 8));
       read(le(9, 1) + cmd + le(1, 1));
       delayed = false;
-      auto reload = channel.reloadTree(r);
+      auto reload = channel.closed(r);
       KJ_REQUIRE(!reload.poll(wait));
       close(leaf);
       close(a);
-      KJ_REQUIRE(!timer.timeoutAfter(kj::SECONDS, kj::mv(reload)).wait(wait), "installed an unchanged tree anew");
-      KJ_REQUIRE(channel.available(r) && channel.available(leaf.route) && !running.poll(wait));
+      KJ_REQUIRE(timer.timeoutAfter(kj::SECONDS, kj::mv(reload)).wait(wait), "the object was not asked to close");
+      KJ_REQUIRE(channel.canReopen(r) && !channel.available(leaf.route) && !running.poll(wait));
       continue;
     }
     if (order == SLOW_COPY || order == EOF_COPY) {
@@ -571,10 +575,9 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(channel.detachClosed(r));
       continue;
     }
-    if (order == WRITTEN_CLOSE || order == CHANGED_FILE || order == SLOW_REINSTALL || order == PARTNER_CONTINUE) {
+    if (order == WRITTEN_CLOSE || order == CHANGED_FILE || order == PARTNER_CONTINUE) {
       // Finish a real commit, then put SELECT directly behind CLOSE.
       // The empty image used at the first ATTACH is now obsolete.
-      if (order == SLOW_REINSTALL) attach(leaf, 24, {db.object, 1}, "blue");
       commit(a, 31);
       a.disk.landed.fulfiller->fulfill();
       ack(31, 0);
@@ -626,7 +629,6 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         KJ_REQUIRE(guard.history.current().through == 2 && confirmations == 2 && !guard.history.writesPending());
         continue;
       }
-      auto paused = kj::newPromiseAndFulfiller<void>();
       FileKey cut{db, {File::CUT, 1, 1, term}};
       std::vector<ListedObject> listing{{key(cut)},
           {key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), 1, "\"v\"", 512}};
@@ -701,30 +703,6 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         KJ_REQUIRE(b.guard->history.current().through == 2 && guard.history.current().through == 1);
         continue;
       }
-      reinstall = [&]() -> kj::Promise<bool> {
-        KJ_REQUIRE(channel.detachClosed(leaf.route) && channel.detachClosed(r));
-        a.guard.reset();
-        co_await kj::mv(paused.promise);
-        channel.registerWriter(r, std::move(image), replacement->writes, replacement->history,
-            replacement->sizes, a.stream->owner());
-        co_return true;
-      };
-      // An object with a facet still goes the way through a new ledger.
-      close(leaf);
-      close(a);
-      a.id = 23;
-      auto cmd = le(++index, 8) + le(a.id + 10, 8) + le(1, 1);
-      auto storage = text(r.storageId) + le(0, 8) + text("");
-      delayed = true;
-      send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + storage);
-      action(b, 10, text("other"));
-      KJ_REQUIRE(paused.fulfiller->isWaiting() && channel.attached(b.route, b.id));
-      KJ_REQUIRE(!a.guard);
-      limit.fulfiller->fulfill();
-      read(le(9, 1) + cmd + le(1, 1));
-      KJ_REQUIRE(!running.poll(wait) && channel.active() == 1 && channel.attached(b.route, b.id));
-      KJ_REQUIRE(!channel.available(r));
-      continue;
     }
     if (order == FACET_CLEAR) {
       action(a, 10, text("busy"), 1);

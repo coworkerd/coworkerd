@@ -26,7 +26,7 @@ struct ProbeSlot final: LocalDatabase {
   }
   std::optional<File> answeredCut() const override { return answered; }
   std::optional<LocalCheckpoint> checkpointed;
-  std::optional<LocalCheckpoint> recorded() override { return checkpointed; }
+  std::optional<LocalCheckpoint> recorded() const { return checkpointed; }
   void reset() override { KJ_FAIL_REQUIRE("worker stages the private image"); }
   void stagePage(uint32_t, std::string_view) override { KJ_FAIL_REQUIRE("worker stages pages"); }
   void finishFile(uint32_t, uint32_t) override { KJ_FAIL_REQUIRE("worker finishes files"); }

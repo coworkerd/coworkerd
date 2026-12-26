@@ -22,7 +22,7 @@ struct WriterRoute {
 // no file at all. Any other one it opens as SQLite left it.
 struct IdleClose {
   std::shared_ptr<const ReplayResult> image;
-  bool tree = false, empty = false;
+  bool empty = false;
 };
 
 struct WriterHome;
@@ -63,8 +63,6 @@ public:
     std::function<void()> quotaRefused;
     // Only its owner can authorize another open of the same file.
     std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
-    // A changed prefix requires a full drain and a new registration.
-    std::function<kj::Promise<bool>()> reinstall;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
@@ -100,10 +98,12 @@ public:
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
-  // Closed while idle, and the next SELECT can open the same file.
+  // An object that was closed while idle, and the next SELECT of each of
+  // its databases can open the same file.
   bool canReopen(const WriterRoute&) const;
-  // True if a refused selection requires a new ledger for this tree.
-  kj::Promise<bool> reloadTree(WriterRoute route);
+  // Wait until an object that was asked to close has closed, with all its
+  // facets. False if it was not asked.
+  kj::Promise<bool> closed(WriterRoute route);
   // An actor reset or an accepted socket park starts retirement. Only the
   // ordered CLOSE can end it.
   kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
@@ -140,6 +140,8 @@ private:
   struct Reader;
   uint64_t nextPin = 0;
   bool canPin = false;
+  bool reusable(const Slot&) const;
+  void closeTree(const std::string& objectName);
   kj::Promise<std::shared_ptr<bool>> reopenIdle(const std::string& key, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;

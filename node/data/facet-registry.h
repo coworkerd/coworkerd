@@ -102,32 +102,42 @@ public:
     co_return result;
   }
 
+  // Only the owner of the object adds a name or takes one away. It reads
+  // them once in its term and keeps them. Each number is checked once for
+  // the permanent mark of an earlier owner that landed late.
   kj::Promise<std::optional<Database>> resolve(FacetName wanted, FacetAccess access) {
-    auto scan = co_await list();
-    std::optional<Database> match;
-    for (auto& [number, parent]: scan.parents) {
-      auto entry = decodeFacet(co_await read(number), format);
-      requireStorage(entry.has_value() && entry->parent < number, "invalid facet registration");
-      parent = entry->parent;
-      if (*entry == wanted) {
-        requireStorage(!match.has_value(), "duplicate active facet");
-        match = Database{object, number};
+    if (!known) {
+      auto scan = co_await list();
+      std::map<uint32_t, FacetName> names;
+      for (auto& [number, parent]: scan.parents) {
+        auto entry = decodeFacet(co_await read(number), format);
+        requireStorage(entry.has_value() && entry->parent < number, "invalid facet registration");
+        parent = entry->parent;
+        for (auto& [_, other]: names) requireStorage(other != *entry, "duplicate active facet");
+        names.emplace(number, std::move(*entry));
       }
+      known.emplace(Known{std::move(scan), std::move(names)});
     }
-    if (match) {
-      co_await checkPath(scan, match->number);
-      checkLive();
-      co_return match;
-    }
-    co_await checkPath(scan, wanted.parent);
     checkLive();
-    if (access == FacetAccess::LOOKUP) co_return std::nullopt;
+    std::optional<Database> match;
+    for (auto& [number, name]: known->names) if (name == wanted) match = Database{object, number};
+    auto& scan = known->scan;
+    auto named = match ? match->number : wanted.parent;
+    if (named && !known->checked.contains(named)) {
+      co_await checkPath(scan, named);
+      checkLive();
+      known->checked.insert(named);
+    }
+    if (match || access == FacetAccess::LOOKUP) co_return match;
 
     KJ_REQUIRE(scan.highest != UINT32_MAX, "no unused facet number");
     Database next{object, scan.highest + 1};
     auto bytes = encodeFacet(wanted, format);
     auto path = key(FacetKey{next, false});
     checkLive();
+    // Whatever becomes of this request, look again unless it is certain.
+    auto before = std::move(*known);
+    known.reset();
     bool created = false;
     try {
       created = (co_await objects.createOnce(std::move(path), bytes)).created;
@@ -138,10 +148,22 @@ public:
     // A conflicting or still pending create needs a fresh scan. Never
     // choose another number on the strength of an ambiguous reply.
     if (!created) requireStorage(co_await read(next.number) == bytes, "different facet won creation");
-    scan.parents.emplace(next.number, wanted.parent);
-    co_await checkPath(scan, next.number);
+    before.scan.highest = next.number;
+    before.scan.parents.emplace(next.number, wanted.parent);
+    before.names.emplace(next.number, std::move(wanted));
+    co_await checkPath(before.scan, next.number);
     checkLive();
+    before.checked.insert(next.number);
+    known = std::move(before);
     co_return next;
+  }
+
+  // The permanent mark of this number is confirmed. Never use it again.
+  void deleted(const Database& db) {
+    if (!known) return;
+    known->scan.parents.erase(db.number);
+    known->names.erase(db.number);
+    known->checked.erase(db.number);
   }
 
 private:
@@ -149,6 +171,12 @@ private:
     uint32_t highest = 0;
     std::map<uint32_t, uint32_t> parents;
   };
+  struct Known {
+    Scan scan;
+    std::map<uint32_t, FacetName> names;
+    std::set<uint32_t> checked = {};
+  };
+  std::optional<Known> known;
   Objects& objects;
   Object object;
   uint64_t format;

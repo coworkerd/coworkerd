@@ -366,6 +366,7 @@ private:
       co_await hooks.settle(db);
       check();
       sizes.deleted(db, true, true);
+      registry.deleted(db);
       batch->remaining.pop_back();
     }
   }

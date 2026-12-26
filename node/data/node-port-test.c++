@@ -1181,9 +1181,10 @@ struct EmptyWriter {
   // Finish the empty open. Stop reading before the ATTACH reply, leaving
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
+  uint64_t firstOpen = 1;  // A process never uses a number twice.
   void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {},
       bool rejected = false, bool closeChannel = false, bool reload = false, bool lostClose = false) {
-    auto id = little(1 + facet, 8);
+    auto id = little(firstOpen + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
     auto write = [&](std::string bytes) {
@@ -1204,8 +1205,8 @@ struct EmptyWriter {
     if (reload) {
       char close[4 + 9];
       peer->read(kj::arrayPtr(close, sizeof(close)).asBytes()).wait(io.waitScope);
-      KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(6, 1) + little(1, 8)));
-      if (!lostClose) write(frame(little(7, 1) + little(1, 8) + text(name + "/0") + std::string(16, 0)));
+      KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(6, 1) + little(firstOpen, 8)));
+      if (!lostClose) write(frame(little(7, 1) + little(firstOpen, 8) + text(name + "/0") + std::string(16, 0)));
     }
     if (rejected) {
       char failure[4 + 19];
@@ -1254,26 +1255,19 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
   bool nested = scenario == "reload-nested";
   bool client = scenario == "reload-client";
   bool reset = scenario == "reload-reset";
-  bool broken = scenario == "reload-broken";
   bool written = scenario == "reload-written";
-  bool fault = scenario.starts_with("reload-fault");
-  bool wide = scenario == "reload-wide";
-  // Change two siblings before refusing the third. Each has to replay
-  // after the new size pass, giving a barrier inside either restore.
-  uint32_t warm = fault ? 2 : wide ? 19 : 0;
-  uint32_t count = warm + (written ? 3 : nested || wide || scenario == "reload-siblings" ? 2 : 1);
+  uint32_t count = written ? 3 : nested || scenario == "reload-siblings" ? 2 : 1;
   auto& wait = writer.io.waitScope;
   auto& root = writer.root;
   Object object{root.namespaceId, root.objectId};
   FacetRegistry<ObjectStore> registry(objects, object, bucket, [] { return true; });
   auto parent = [&](uint32_t n) -> uint32_t {
-    if (wide && n == 20) return 19;
     return n == 2 && nested ? 1 : 0;
   };
   auto name = [](uint32_t n) { return n ? std::to_string(n) : std::string{}; };
   // The registry scan fences growth. The concurrent client replaces
   // an existing page while the sibling's size is being revalidated.
-  for (uint32_t n = client ? 0 : 1; n <= (broken ? 2 : count); ++n) {
+  for (uint32_t n = client ? 0 : 1; n <= count; ++n) {
     Database db{object, n};
     if (n) {
       KJ_REQUIRE(registry.resolve({parent(n), name(n)}, FacetAccess::CREATE).wait(wait) == db);
@@ -1303,7 +1297,8 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
   };
   uint64_t serial = 0;
   auto place = writer.reserve(1, 7);
-  for (uint32_t pass = 0; pass + warm <= count; ++pass) {
+  std::map<uint32_t, uint64_t> ends;  // Of the databases with frames in their WAL.
+  for (uint32_t pass = 0; pass <= count; ++pass) {
     place.hold.sent();
     auto id = [&](uint32_t n) { return little(1 + pass * 256 + n, 8); };
     std::function<void()> whileStalled;
@@ -1327,7 +1322,12 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
           read(little(9, 1) + write + little(3, 1));
           send(little(11, 1) + id(0) + text(host) + text("DO_OBJECT_TOO_LARGE"));
         }
-        if (broken) send(little(7, 1) + id(2) + key(2) + std::string(16, 0));
+        // The process folds each WAL into the main file before it closes.
+        for (auto& [i, through]: std::exchange(ends, {})) {
+          auto fold = little(++serial, 8) + id(i) + little(9, 1);
+          send(little(12, 1) + fold + id(i) + little(through, 8) + little(4096, 4) + std::string(20, 0));
+          read(little(9, 1) + fold + little(0, 1));
+        }
         for (uint32_t i = n; i--;) send(little(7, 1) + id(i) + key(i) + std::string(16, 0));
       }
       return reply;
@@ -1337,9 +1337,8 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
     };
     auto attach = [&](uint32_t n) {
       auto selected = select(n);
-      auto through = n ? 1u : (reset || broken ? 0u : pass + client);
+      auto through = n ? 1u : (reset ? 0u : pass + client);
       if (n && written) through += pass - n;
-      if (fault && n && n <= warm) through += pass;
       KJ_REQUIRE(selected.substr(140, 8) == little(through, 8), "lost confirmed prefix");
       if (through) action(n, 2, little(1, 4) + std::string(4096, (n && through == 1) || !pass ? 'p' : 0));
       action(n, 3, {});
@@ -1357,7 +1356,7 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
       auto header = be(0x377f0683) + be(3007000) + be(4096) + std::string(12, 0) + be(0x1604e6d7) + be(0xbcddce90);
       auto frame = be(1) + be(1) + std::string(8, 0) + be(0x335e0a33) + be(0x50db0b2d) + std::string(4096, 0);
       auto attempt = id(n) + little(1, 8);
-      action(n, 5, attempt + little(4096, 4) + little(n || (!broken && (pass || client)), 4) + little(1, 4) + little(1, 4) +
+      action(n, 5, attempt + little(4096, 4) + little(n || pass || client, 4) + little(1, 4) + little(1, 4) +
           little(1, 4) + little(0, 1));
       action(n, 6, attempt);
       if (retire) retire();
@@ -1366,9 +1365,10 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
           std::string(24, 0) + little(1, 1) + header + frame);
       if (retire) return;
       read(little(1, 1) + little(1, 8) + little(0, 1));
+      ends[n] = 1 + (n ? 1 + (written ? pass - n : 0) : pass + client);
     };
     std::optional<DurableLogPort::ObjectReservation> other;
-    if (!client && !reset && !broken) commit(0);
+    if (!client && !reset) commit(0);
     if (retire) {
       // The write was granted. It may be refused, or closed over, or left
       // without an answer. It must not be confirmed.
@@ -1390,12 +1390,6 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
       place.hold.finish();
       return;
     }
-    if (broken && !pass) {
-      // Change the second database before selecting the slow first one.
-      // The second must replay from the bucket after the size pass.
-      attach(2);
-      commit(2);
-    }
     if (client && !pass) {
       // Only the other request writes, during the blocked serving GET.
       other.emplace(writer.reserve(1, 7));
@@ -1405,23 +1399,12 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
         other->hold.finish();
       };
     }
-    for (uint32_t n = 1; n <= warm + pass; ++n) {
+    for (uint32_t n = 1; n <= pass; ++n) {
       attach(n);
-      if (written || (fault && n <= warm)) commit(n);
+      if (written) commit(n);
     }
-    if (broken && pass) {
-      // The restored root and first facet can both write. Only a
-      // selection of the database with a bad checksum must fail.
-      commit(0);
-      commit(1);
-      auto request = little(++serial, 8) + id(2) + little(1, 1);
-      send(little(12, 1) + request + text(host) + text(ref.uniqueKey) + storage(2));
-      read(little(9, 1) + request + little(1, 1));
-      auto next = writer.reserve(1, 7);
-      next.hold.neverSent();
-    }
-    if (pass + warm == count) break;
-    auto next = warm + pass + 1;
+    if (pass == count) break;
+    auto next = pass + 1;
     std::cout << "stall " << next << std::endl;
     signal();
     select(next, true);
@@ -1429,40 +1412,11 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
     auto joined = writer.port.reserveObject(root, 1, writer.process, 7, "v1");
     KJ_REQUIRE(!joined.poll(wait));
     std::cout << "release" << std::endl;
-    if (scenario.starts_with("reload-fault-cancel")) {
-      signal();
-      // Revoke the installation itself, not just one branch of its fork.
-      cancelServingOpen(writer.port, root.namespaceId);
-    }
     place = joined.wait(wait);
-    if (fault || broken) {
-      if (fault) {
-        std::cout << "reserved " << place.ready << std::endl;
-        signal();
-      }
-      if (scenario != "reload-fault-sweep") {
-        KJ_REQUIRE(!place.ready);
-      }
-      if (!place.ready) {
-        // One install failure invokes the normal one-second backoff.
-        // The very next attempt must admit the root on this generation.
-        KJ_REQUIRE(!place.generationMustClose, place.reason.c_str());
-        writer.io.provider->getTimer().afterDelay(1100 * kj::MILLISECONDS).wait(wait);
-        place = writer.reserve(1, 7);
-      }
-      continue;  // SELECT, check the prefix and write again on the next pass.
-    }
     KJ_REQUIRE(place.ready, place.reason.c_str());
-    for (uint32_t n = 1; n <= next; ++n) {
-      auto lookup = [&] { return writer.port.socketFacetDatabase(root, 1, writer.process, 7, slot(n)); };
-      // Keep 19 → 20 when 21 is refused next, even though neither
-      // member of that first slow path is in the first 16 numbers.
-      if (wide && n > (pass ? 14u : 16u) && n < 19) {
-        KJ_REQUIRE(kj::runCatchingExceptions([&] { lookup(); }) != kj::none);
-      } else {
-        KJ_REQUIRE(lookup() == n);
-      }
-    }
+    if (reset) continue;  // Read from the store again, each facet at its use.
+    for (uint32_t n = 1; n <= next; ++n)
+      KJ_REQUIRE(writer.port.socketFacetDatabase(root, 1, writer.process, 7, slot(n)) == n);
   }
   place.hold.finish();
 }
@@ -4038,7 +3992,7 @@ void nodePortTest(std::string_view mode) {
     } else if (reload) {
       reloadFacets(writer, objects, expected, scenario, log, waitForRead);
       auto count = scenario == "reload-written" ? 3u :
-          scenario == "reload-siblings" || scenario == "reload-nested" || scenario == "reload-wide" ? 2u : 1u;
+          scenario == "reload-siblings" || scenario == "reload-nested" ? 2u : 1u;
       KJ_REQUIRE(resets.size() == count && channel->current("empty", 7));
     } else if (scenario.starts_with("late")) {
       // In a root reservation the first lookup is checkRootSelection,
@@ -4136,6 +4090,7 @@ void nodePortTest(std::string_view mode) {
         auto result = joined.wait(wait);
         KJ_REQUIRE(result.ready, result.reason.c_str());
         result.hold.sent();
+        writer.firstOpen = 101;
         writer.attach(false);
         writer.attach(false, 7, [] {});
         KJ_REQUIRE(port.socketFacetDatabase(object, 1, "empty", 7, 7) == 1);

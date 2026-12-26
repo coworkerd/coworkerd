@@ -66,8 +66,8 @@ async function run(cluster) {
       assert.ok(images[0][name] > 0, 'no snapshot after 15 s wakes for ' + name);
       assert.ok(images[1][name] > 6, 'no new snapshot after 45 s wakes for ' + name);
       const opens = events.filter(e => e.database === dir && e.nodeId === owner).map(e => e.through);
-      // An object with a facet is read from the store after each idle close. A database without one is not.
-      assert.deepEqual(opens, name === 'd1' ? [0] : Array.from({ length: 9 }, (_, i) => i), 'wrong opens of ' + name);
+      // Each wake after the first opens the local file again.
+      assert.deepEqual(opens, [0], 'read from the store again: ' + name);
       const entry = opened.find(e => e.database === dir && e.event === 'publication-open-snapshot');
       assert.ok(entry, 'no cold snapshot for ' + name);
       assert.equal(entry.snapshotThrough, images[1][name]);
