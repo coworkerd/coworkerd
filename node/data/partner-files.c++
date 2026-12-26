@@ -288,8 +288,9 @@ void PartnerFiles::reload() {
             row.durable.through == bound, "different partner settlement bound");
       }
       for (auto n: group.entries) KJ_REQUIRE(n <= bound, "record beyond partner settlement");
-      KJ_REQUIRE(group.head || group.entries.empty(), "settlement lost its head");
-      if (group.head) {
+      // The receipt alone says that the stream is done. A record that the
+      // bucket has can be left without the head, if its removal failed.
+      if (group.head || !group.entries.empty()) {
         for (auto n: group.entries) directory.tryRemove(path(id, n));
         directory.sync();
         directory.tryRemove(kj::Path::parse((id + ".head").c_str()));
