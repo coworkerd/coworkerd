@@ -260,7 +260,7 @@ Resolving versions lazily, the first time each Worker is called, would not work:
 
 **Static files** are fetched at their first request, one by one, and kept in `storage.cacheDirectory` (by default `cache/` in the stack directory), as `assets/<tenant id>/<hash>`:
 
-1. The cache has one bound for the whole node, `storage.cacheMaxBytes` (512 MiB), counted in blocks of 4 KiB. When a new file needs the space, the least recently used files go. Nothing expires.
+1. The cache has one bound for the whole node, `storage.cacheMaxBytes` (512 MiB), counted in blocks of 4 KiB. When a new file needs the space, the least recently used files go. Nothing expires, and the files of a deleted tenant stay until their space is needed.
 2. A file is fetched once however many requests wait for it. Each request waits until its own deadline, and the download goes on for later requests. At most 32 downloads run at once.
 3. Every answer is checked against the hash, from the disk as well as from the bucket. A damaged or missing copy on the disk is fetched again.
 4. A file that cannot be kept -- the disk is full or read-only, or the file is larger than the bound -- is fetched for each request and still served.
