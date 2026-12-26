@@ -3511,6 +3511,24 @@ void restoreBeforePoll(kj::WaitScope& wait) {
       "restore accepted a revision below its minimum");
 }
 
+void coldTrialFailures(kj::WaitScope& wait) {
+  Fixture fresh("fresh");
+  auto pin = versionPin(readDefinition(fresh.add("app", "one", package("fresh", fresh.contents))));
+  auto expect = [&](CatalogLimits limits, const char* kind) {
+    Node n(wait, limits);
+    Gateway gateway(n);
+    TrialDiagnostic failure;
+    auto result = gateway.ingress.trial(pin, fresh.tenant, &failure).wait(wait);
+    auto& refusal = std::get<Refusal>(result);
+    check(refusal.status == 503 && refusal.retryable && refusal.code == "STORAGE_UNAVAILABLE" &&
+        failure.fields(refusal.code) == std::string(R"(,"proposalFailure":")") + kind +
+            R"(","refusalCode":"STORAGE_UNAVAILABLE")", "wrong cold trial diagnostic");
+  };
+  expect(defaultCatalogLimits(60000), "base-not-found");
+  expect({3, 4, 100, 0, 2500, 10}, "miss-limit");
+  expect({1, 4, 100, 2, 2500, 10}, "cache-full");
+}
+
 void trialBeforePoll(kj::WaitScope& wait) {
   Node n(wait);
   auto pin = versionPin(readDefinition(n.add("site", "one", package("a", n.contents), true)));
@@ -3528,20 +3546,91 @@ void trialBeforePoll(kj::WaitScope& wait) {
   auto resident = n.live.consumers().current("a");
   check(std::holds_alternative<ReceivedWorker>(trial) && resident &&
       resident->revision->view()->manifest == n.tenant, "trial missed the uploaded base or installed its edit");
-  auto old = ingress.trial(pin, initial).wait(wait);
-  check(std::get<Refusal>(old).status == 400, "older trial replaced the resident revision");
+  TrialDiagnostic failure;
+  auto old = ingress.trial(pin, initial, &failure).wait(wait);
+  auto& invalid = std::get<Refusal>(old);
+  check(invalid.status == 400 && invalid.code == "INVALID_TRIAL", "older trial replaced the resident revision");
+  check(trialLogPrefix("node-1", pin.workerId, pin.versionId) ==
+      R"([trial-load] {"nodeId":"node-1","target":"a/site@one")", "missing trial identity");
+  check(failure.fields(invalid.code) ==
+      R"(,"proposalFailure":"revision-mismatch","refusalCode":"INVALID_TRIAL")", "missing revision diagnostic");
   ++edit.computation[0];
-  auto wrong = ingress.trial(pin, edit).wait(wait);
+  auto wrong = ingress.trial(pin, edit, &failure).wait(wait);
+  check(failure.fields() == R"(,"proposalFailure":"computation-mismatch")", "missing computation diagnostic");
   check(std::get<Refusal>(wrong).code == "INVALID_TRIAL", "accepted a different computation");
   ++edit.revision;
-  auto future = ingress.trial(pin, edit).wait(wait);
+  auto future = ingress.trial(pin, edit, &failure).wait(wait);
   auto missing = std::get_if<Refusal>(&future);
   check(missing && missing->status == 503 && missing->retryable && resident == n.live.consumers().current("a"),
       "an unconfirmed newer base changed the installed Worker");
-  n.store.errors[key(TenantIdKey{"a", false})] = {503, {}};
-  auto failed = ingress.trial(pin, edit).wait(wait);
+  check(failure.fields(missing->code) ==
+      R"(,"proposalFailure":"base-behind","refusalCode":"STORAGE_UNAVAILABLE")", "missing older stored base diagnostic");
+  n.store.errors[key(TenantIdKey{"a", false})] = {502, "private store response"};
+  auto failed = ingress.trial(pin, edit, &failure).wait(wait);
   auto error = std::get_if<Refusal>(&failed);
   check(error && error->status == 503 && error->retryable, "unreadable trial base was a permanent mismatch");
+  check(failure.fields(error->code) ==
+      R"(,"proposalFailure":"storage","storageStatus":502,"refusalCode":"STORAGE_UNAVAILABLE")",
+      "lost the storage status or exposed the response");
+  auto exception = KJ_EXCEPTION(FAILED, "private exception text");
+  check(TrialDiagnostic::exception(exception).fields("private code") == R"(,"proposalFailure":"exception")",
+      "unexpected text in trial diagnostics");
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto timeout = timer.timeoutAfter<void>(1 * kj::MILLISECONDS, kj::NEVER_DONE);
+  timer.advanceTo(timer.now() + 1 * kj::MILLISECONDS);
+  auto expired = kj::runCatchingExceptions([&] { timeout.wait(wait); });
+  check(TrialDiagnostic::timedTrialException(KJ_ASSERT_NONNULL(expired)).fields() ==
+      R"(,"proposalFailure":"deadline")", "lost trial deadline");
+}
+
+// A creation notice can arrive after the cold base lookup but before
+// the first definition read finishes. Keep its same-revision recheck pending.
+void firstTrialDuringRefresh(kj::WaitScope& wait) {
+  Node n(wait, defaultCatalogLimits(60000));
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto background = n.live.run(timer, 5000, 1000);
+  check(!background.poll(wait), "catalog timer returned at startup");
+  Fixture fresh("fresh");
+  n.store.publish(fresh.tenant);
+  auto code = fresh.add("app", "first", package("fresh", fresh.contents));
+  fresh.tenant.workers.at("app").versions.at("first").uploadedRevision = 2;
+  n.store.data.merge(fresh.store.data);
+  auto pin = versionPin(readDefinition(code));
+  Gateway gateway(n);
+  TrialDiagnostic failure;
+  auto attempt = [&] { return gateway.ingress.trial(pin, fresh.tenant, &failure); };
+  auto definition = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = key(code.key);
+  n.store.gate = &definition.promise;
+  n.source.now = 4990;
+  timer.advanceTo(timer.now() + 4990 * kj::MILLISECONDS);
+  auto first = attempt();
+  check(!first.poll(wait) && !n.store.gate, "first trial did not reach the definition read");
+
+  auto refresh = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = key(TenantIdKey{"fresh", false});
+  n.store.gate = &refresh.promise;
+  n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"fresh", 1}};
+  n.source.now = 5000;
+  timer.advanceTo(timer.now() + 10 * kj::MILLISECONDS);
+  check(!background.poll(wait), "catalog timer stopped at first poll");
+  auto drain = n.live.drain();
+  check(!drain.poll(wait) && !n.store.gate && !n.live.deployment().trialReady("fresh", 1),
+      "creation notice did not start a refresh");
+  definition.fulfiller->fulfill();
+  auto refused = std::get<Refusal>(first.wait(wait));
+  check(failure.fields(refused.code) == R"(,"proposalFailure":"base-not-ready","refusalCode":"WORKER_INVALID")",
+      "lost the pending refresh behind the trial refusal");
+
+  refresh.fulfiller->fulfill();
+  drain.wait(wait);
+  check(std::holds_alternative<ReceivedWorker>(attempt().wait(wait)) && !failure.kind,
+      "unchanged trial still refused after verification");
+  n.store.errors[key(code.key)] = {403, "private definition response"};
+  auto blocked = std::get<Refusal>(attempt().wait(wait));
+  check(blocked.status == 503 && failure.fields(blocked.code) ==
+      R"(,"proposalFailure":"storage","storageStatus":403,"refusalCode":"STORAGE_UNAVAILABLE")",
+      "lost the definition read status or exposed the response");
 }
 
 void trialPlacement(kj::WaitScope& wait) {
@@ -3941,7 +4030,10 @@ void trialSources(kj::WaitScope& wait) {
   wrong = pin;
   wrong.contentHash = n.script.key.hash;
   auto packageReads = n.store.reads.at(key(dir.key));
-  check(refused(proposed, wrong).status == 400 && n.store.reads.at(key(dir.key)) == packageReads,
+  TrialDiagnostic failure;
+  auto mismatch = control.trial(wrong, proposed, &failure).wait(wait);
+  check(std::get<Refusal>(mismatch).status == 400 &&
+      failure.fields() == R"(,"proposalFailure":"version-mismatch")" && n.store.reads.at(key(dir.key)) == packageReads,
       "trial followed a mismatched package");
   for (auto& object: {site, dir, trial.script}) {
     auto name = key(object.key);
@@ -4234,7 +4326,7 @@ void policySources(kj::WaitScope& wait) {
     DeploymentStatus deploymentStatus(bool) const override { KJ_UNREACHABLE; }
     std::optional<std::string> memberDeployment(size_t) const override { KJ_UNREACHABLE; }
     uint64_t manifestReadBudget() const override { KJ_UNREACHABLE; }
-    kj::Promise<Received> trial(VersionPin, Manifest) override { KJ_UNREACHABLE; }
+    kj::Promise<Received> trial(VersionPin, Manifest, TrialDiagnostic*) override { KJ_UNREACHABLE; }
     bool trialCurrent(const PendingPlacement&) const override { KJ_UNREACHABLE; }
     kj::Promise<bool> verifyTrial(const PendingPlacement&) override { KJ_UNREACHABLE; }
     kj::Promise<Received> receive(std::string, SharedVersionPins) override { KJ_UNREACHABLE; }
@@ -4902,7 +4994,9 @@ int main(int argc, char** argv) {
   deploymentStatus(wait);
   generationDemand();
   restoreBeforePoll(wait);
+  coldTrialFailures(wait);
   trialBeforePoll(wait);
+  firstTrialDuringRefresh(wait);
   trialPlacement(wait);
   poolLimits(wait);
   residentSecrets(wait);

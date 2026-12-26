@@ -529,9 +529,13 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
     check(store.reads == std::vector<std::string>{"a"}, "trial missing fresh base read");
     store.registrations["a"] = old;
   }
+  TrialDiagnostic failure;
+  store.registrations["a"] = view("a", 6);
+  check(!prepareRuntimeTrial<std::string>(runtime, store, trial, resolve, ready, &failure).wait(wait) &&
+      failure.fields() == R"(,"proposalFailure":"base-behind")", "trial missed a stale reread");
   store.registrations["a"] = next;
-  check(!prepareRuntimeTrial<std::string>(runtime, store, trial, resolve, ready).wait(wait),
-      "trial accepted a different live revision");
+  check(!prepareRuntimeTrial<std::string>(runtime, store, trial, resolve, ready, &failure).wait(wait) &&
+      failure.fields() == R"(,"proposalFailure":"revision-mismatch")", "trial missed a newer live revision");
   auto other = std::make_shared<LoadedTenant>(*old);
   other->manifest.computation[0] ^= 1;
   store.registrations["a"] = other;

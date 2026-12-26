@@ -2,6 +2,7 @@
 
 #include "dependencies.h"
 #include "namespace-owner.h"
+#include "trial-diagnostic.h"
 
 #include "state/route-rule.h"
 #include "support.h"
@@ -851,6 +852,18 @@ void hostChanges(kj::WaitScope& wait) {
   f.refresh(claimed("site.test"));
   expect(f.route("site.test", "/"), "second");
   expect(f.get("app"), "app", 2);
+}
+
+void invalidTrialManifest(kj::WaitScope& wait) {
+  Fixture f(wait);
+  f.start();
+  f.store.put("a").tenantId = "b";
+  f.store.put("b").revision = 0;
+  for (auto id : {"a", "b"}) {
+    TrialDiagnostic failure;
+    error(f.catalog.trialBase(id, 2, &failure).wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    check(failure.fields() == R"(,"proposalFailure":"invalid-manifest")", "damaged record reported as lag");
+  }
 }
 
 void misses(kj::WaitScope& wait) {
@@ -3056,6 +3069,7 @@ int main() {
   claimSlots(wait);
   hostChanges(wait);
   claimBeforeNotification(wait);
+  invalidTrialManifest(wait);
   misses(wait);
   oldMisses(wait);
   capacity(wait);

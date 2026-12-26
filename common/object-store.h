@@ -150,6 +150,7 @@ struct ObjectResponse {
 constexpr kj::Exception::DetailTypeId STORAGE_FAILURE_DETAIL = 0x636f776b2d73746full;
 kj::Exception storageFailure(kj::Exception::Type type, kj::String description);
 [[noreturn]] void failStorage(const std::string& description);
+[[noreturn]] void failStorage(const std::string& description, unsigned httpStatus);
 inline void requireStorage(bool condition, const std::string& description) { if (!condition) failStorage(description); }
 bool isStorageFailure(const kj::Exception& error);
 // A write may have applied, but its acknowledgement or read-back did not establish the outcome.

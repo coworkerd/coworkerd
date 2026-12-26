@@ -417,33 +417,61 @@ public:
   // for binding resolution, including the prospective limits. It never
   // enters the resident index, progress records or dependency graph.
   kj::Promise<std::variant<ReceivedWorker, Refusal>> trial(VersionPin target,
-      state::Manifest edit, WorkerLimits limits, OpenSecret open) {
+      state::Manifest edit, WorkerLimits limits, OpenSecret open, TrialDiagnostic* diagnostic = nullptr) {
+    TrialDiagnostic local;
+    auto& failure = diagnostic ? *diagnostic : local;
+    failure = {};
     auto stale = [] { return Refusal{503, "STORAGE_UNAVAILABLE", "Cannot verify trial base", true, {}}; };
     auto invalid = [] { return Refusal{503, "WORKER_INVALID", "Cannot prepare trial Worker", false, {}}; };
-    auto mismatch = [] { return Refusal{400, "INVALID_TRIAL", "Trial view mismatch", false, {}}; };
+    auto mismatch = [&](const char* kind) {
+      failure.kind = kind;
+      return Refusal{400, "INVALID_TRIAL", "Trial view mismatch", false, {}};
+    };
     if (!running()) co_return stale();
     auto id = tenantOf(target.workerId);
     auto name = workerNameOf(target.workerId);
     if (!workerFullName(target.workerId) || edit.tenantId != id) co_return invalid();
     auto it = edit.workers.find(name);
     if (it == edit.workers.end() || !it->second.active || it->second.active->versionId != target.versionId ||
-        it->second.active->definitionHash != target.definitionHash) co_return invalid();
+        it->second.active->definitionHash != target.definitionHash) {
+      failure.kind = "version-mismatch";
+      co_return invalid();
+    }
     try {
-      auto lookup = co_await catalog.trialBase(id, edit.revision);
-      auto selected = std::get_if<Tenant>(&lookup);
+      auto lookup = co_await catalog.trialBase(id, edit.revision, &failure);
+      if (auto error = std::get_if<LookupError>(&lookup)) {
+        if (!failure.kind) {
+          switch (*error) {
+            case LookupError::MISS_LIMIT: failure.kind = "miss-limit"; break;
+            case LookupError::CACHE_FULL: failure.kind = "cache-full"; break;
+            case LookupError::NOT_FOUND: failure.kind = "base-not-found"; break;
+            case LookupError::STORAGE_UNAVAILABLE: failure.kind = "base-unavailable"; break;
+          }
+        }
+        co_return stale();
+      }
+      const auto& selected = std::get<Tenant>(lookup);
       auto base = runtime.current(id);
       // A change of hostname proofs can replace the catalog view while
       // the runtime keeps the index for the same revision and computation.
-      if (!selected || !base || runtime.retain(*selected) != base->revision) co_return stale();
+      if (!base || runtime.retain(selected) != base->revision) {
+        failure.kind = "base-replaced";
+        co_return stale();
+      }
       const auto revision = edit.revision;
-      const auto& manifest = (*selected)->manifest;
-      if (revision != manifest.revision || edit.computation != manifest.computation) co_return mismatch();
+      const auto& manifest = selected->manifest;
+      if (revision != manifest.revision) co_return mismatch("revision-mismatch");
+      if (edit.computation != manifest.computation) co_return mismatch("computation-mismatch");
       auto current = [&] {
-        return running() && catalog.isCurrent(*selected) && progress.trialReady(id, revision);
+        if (!running()) failure.kind = "stopped";
+        else if (!catalog.isCurrent(selected)) failure.kind = "base-replaced";
+        else if (!progress.trialReady(id, revision)) failure.kind = "base-not-ready";
+        else return true;
+        return false;
       };
       if (!current()) co_return stale();
       auto view = co_await source.trialView(base->revision, std::move(edit), target, current);
-      if (!view) co_return mismatch();
+      if (!view) co_return mismatch("version-mismatch");
       if (!current()) co_return stale();
 
       Dependencies trialDependencies(catalog);
@@ -452,7 +480,7 @@ public:
       RuntimeTrial candidate{base->revision, {view, name}};
       auto prepared = co_await prepareRuntimeTrial<Refusal>(runtime, source, std::move(candidate),
           [&](Lookup caller) { return trialPolicy.prepare(std::move(caller)); },
-          [&](const Tenant&) { return current(); });
+          [&](const Tenant&) { return current(); }, &failure);
       if (!prepared || !current()) co_return stale();
       if (auto error = std::get_if<Refusal>(&*prepared)) co_return std::move(*error);
       auto& request = std::get<RuntimeRequest>(*prepared);
@@ -461,11 +489,17 @@ public:
       auto placement = PendingPlacement::admit(catalog, request);
       if (!placement) co_return stale();
       auto execution = runtime.bind(request, limits, trackSecrets(std::move(open), id));
-      if (execution.source.workers.at(target.workerId).pin != target) co_return invalid();
+      if (execution.source.workers.at(target.workerId).pin != target) {
+        failure.kind = "version-mismatch";
+        co_return invalid();
+      }
       co_return ReceivedWorker{WorkerSource::take(std::move(execution), target), std::move(placement)};
     } catch (const kj::Exception& error) {
+      if (!failure.kind) failure = TrialDiagnostic::exception(error);
       if (isStorageFailure(error)) co_return stale();
-    } catch (const std::exception&) {}
+    } catch (const std::exception&) {
+      if (!failure.kind) failure.kind = "exception";
+    }
     co_return invalid();
   }
 
