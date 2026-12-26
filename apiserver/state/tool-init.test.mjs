@@ -830,8 +830,11 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
         assert.equal(result.status, 200);
         assert.equal(await result.text(), 'file of ' + tenant);
         assert.ok(requests.some(r => r.startsWith('GET tenants/' + tenant + '/manifest/')));
-        assert.ok(requests.every(r => !r.includes(' tenants/') || r.includes(' tenants/' + tenant + '/')));
         loaded.push(tenant);
+        // The node checks the tenants it has loaded again in the background, `default` from the start. On a slow
+        // machine such a check falls into this window. A tenant that is not loaded must not be read.
+        const cold = requests.filter(r => r.includes(' tenants/') && !loaded.some(id => r.includes(' tenants/' + id + '/')));
+        assert.deepEqual(cold, [], 'a cold tenant was read while ' + tenant + ' was loaded');
         await state();
       }
     } finally {
