@@ -1,6 +1,6 @@
 # Connect a Worker to private PostgreSQL
 
-For a fresh test cluster, use the **0.7.6 image and its matching Compose
+For a fresh test cluster, use the **0.7.7 image and its matching Compose
 package** with the default local ports. For an existing cluster, follow
 [the upgrade steps below](#upgrading-an-existing-cluster).
 The nodes take their settings from the environment. The only project
@@ -29,7 +29,7 @@ Review the [cluster addresses](#cluster-addresses) on each node.
   new image while the nodes keep running.
 
 Stay in your existing Compose directory and keep your own
-`docker-compose.yml`. Set `COWORKERD_VERSION=0.7.6` in `.env`. Add these
+`docker-compose.yml`. Set `COWORKERD_VERSION=0.7.7` in `.env`. Add these
 three lines to the existing `x-node-environment` mapping, matching the
 indentation of the neighboring entries. Check that each node inherits
 that mapping.
@@ -153,7 +153,7 @@ connection ended.
 | `drain` | The node closed connections during shutdown. |
 | `timeout` | The connection could not open in time or the relay could not finish delivering data before the deadline. |
 
-**Known limitation in 0.7.4 to 0.7.6.** On a node serving more than 256 tenants,
+**Known limitation in 0.7.4 to 0.7.7.** On a node serving more than 256 tenants,
 deleting a tenant may leave an existing connection open until it closes
 or is idle for 15 minutes by default. If access must end immediately,
 revoke access at the destination and terminate the tenant's active sessions
@@ -177,7 +177,7 @@ replaces the corresponding configured list. An unset or empty variable leaves
 that list unchanged. The image defaults to both lists empty.
 
 For a fresh cluster, follow [quickstart, sections 0 and 1](quickstart.md)
-in this shell with the 0.7.6 package and the three-node profile. Save the
+in this shell with the 0.7.7 package and the three-node profile. Save the
 administrator credential as in section 2 and stop before creating a tenant.
 Use the same environment whenever recreating nodes.
 
@@ -309,7 +309,7 @@ succeed, compare the port lists and DNS answers on the nodes.
 
 ## Closing a raw socket
 
-**Await each write and close in order.** In 0.7.4 to 0.7.6, closing a raw socket
+**Await each write and close in order.** In 0.7.4 to 0.7.7, closing a raw socket
 while a write or the writer's close is pending can leave the server with
 [only part of the data or even zero bytes](https://github.com/coworkerd/coworkerd/issues/1110#issuecomment-8041592743).
 The server can still see a normal end of stream and `socket.close()` can
