@@ -591,17 +591,11 @@ struct TenantCatalog::State {
   }
 
   // The graph decodes the direct references of each verified object. Walk
-  // only tenant-local keys, including every leaf and shared static asset.
+  // only tenant-local keys, including every leaf. An earlier view keeps
+  // serving what it holds, whatever has become of the bucket's copies.
   bool complete(const LoadedTenant& next) {
     auto& id = next.manifest.tenantId;
     using ObjectId = std::pair<CodeKey::Kind, std::string_view>;
-    // If an already selected definition or one of its descendants is
-    // missing, an earlier view referencing the same key is unsafe too.
-    auto unavailable = [&](const CodeKey& key) {
-      auto it = residents.find(id);
-      if (it != residents.end() && std::ranges::any_of(*it->second.tenant->content,
-              [&](auto& object) { return object.key == key; })) withdraw(it->second);
-    };
     for (auto& [name, worker] : next.manifest.workers) {
       if (!worker.active) continue;
       auto it = worker.versions.find(worker.active->versionId);
@@ -620,17 +614,11 @@ struct TenantCatalog::State {
     auto verify = [&](auto& self, const CodeKey& key) -> Check {
       if (key.tenantId != id) return Check::INVALID;
       auto it = objects.find({key.kind, key.hash});
-      if (it == objects.end()) {
-        unavailable(key);
-        return Check::MISSING;
-      }
+      if (it == objects.end()) return Check::MISSING;
       auto [entry, first] = checked.try_emplace(it->first, Check::INVALID);
       if (!first) return entry->second;
       auto& object = *it->second;
-      if (object.key.tenantId != id || sha256Hex(object.bytes) != key.hash) {
-        unavailable(key);
-        return Check::INVALID;
-      }
+      if (object.key.tenantId != id || sha256Hex(object.bytes) != key.hash) return Check::INVALID;
       // A bad local object invalidates this branch. Keep checking other
       // roots for known missing keys. Source I/O failures never reach here.
       std::vector<CodeKey> children;
@@ -739,7 +727,19 @@ struct TenantCatalog::State {
         co_return LookupError::STORAGE_UNAVAILABLE;
       }
     }
-    auto objects = co_await source.content(next->manifest);
+    next->files = source.files();
+    std::vector<CodeObject> objects;
+    if (auto it = residents.find(id); it != residents.end()) {
+      // Another load can replace the resident during the read.
+      const auto old = it->second.tenant;
+      if (old->manifest == next->manifest) {
+        next->content = old->content;
+        co_return Tenant(std::move(next));
+      }
+      objects = co_await source.contentAfter(next->manifest, *old->content);
+    } else {
+      objects = co_await source.content(next->manifest);
+    }
     next->content = std::make_shared<const std::vector<CodeObject>>(std::move(objects));
     if (!complete(*next)) co_return LookupError::STORAGE_UNAVAILABLE;
     co_return Tenant(std::move(next));
@@ -932,17 +932,22 @@ struct TenantCatalog::State {
   kj::Promise<void> apply(Changes changes, uint64_t batch) {
     std::map<std::string, uint64_t> targets;
     std::set<std::string> claims, deleted;
+    // A lost entry can concern a load that is still running, so a gap starts
+    // it again. The periodic check has no such evidence. A load that takes
+    // longer than its interval must be able to end: the next one checks it.
+    const bool gap = changes.recheckLoaded && !changes.routine;
     if (changes.recheckLoaded) {
       // Lost or unknown entries can also have named a claimed host.
       // Invalidate both answers before the first recheck can suspend.
       // The periodic one reads the latest claim of every hostname of a
       // resident, which takes a name from an owner that has lost it.
-      if (!changes.routine) {
+      if (gap) {
         misses.clear();
         owners.clear();
         for (auto& [host, decision] : deciding) ++decision.generation;
       }
-      for (auto& [id, item] : residents) targets[id] = 0;
+      for (auto& [id, item] : residents)
+        if (gap || !pending.contains({Name::ID, id})) targets[id] = 0;
     }
     for (auto& entry : changes.entries) {
       deleted.insert(entry.deletedNamespaces.begin(), entry.deletedNamespaces.end());
@@ -963,11 +968,11 @@ struct TenantCatalog::State {
     }
     for (auto& [name, load] : pending) {
       if (name.kind == Name::HOST) {
-        if (changes.recheckLoaded || claims.contains(name.value) ||
+        if (gap || claims.contains(name.value) ||
             (load->claim && std::ranges::any_of(changes.entries, [&](auto& entry) {
               return entry.revisions.contains(load->claim->tenantId);
             }))) load->invalidate(0);
-      } else if (changes.recheckLoaded || (load->claim && claims.contains(load->claim->hostname)) ||
+      } else if (gap || (load->claim && claims.contains(load->claim->hostname)) ||
           std::ranges::any_of(claims, [&](auto& host) { return load->checking.contains(host); }) ||
           std::ranges::any_of(deleted, [&](auto& id) { return load->namespaces.contains(id); })) {
         targets.try_emplace(name.value, 0);

@@ -16,6 +16,8 @@
 #include <variant>
 #include <vector>
 
+namespace coworkerd { class AssetFiles; }
+
 // docs/bucket-format.md §§5, 6.1–6.2, 7.1–7.2, 13. Load by claim or the first path
 // segment. For an unclaimed hostname consult only the path tenant and
 // default. Keep default resident and pin tenants while owning their objects.
@@ -25,8 +27,10 @@ struct LoadedTenant {
   state::Manifest manifest;
   std::vector<state::Claim> verified;
   // Non-null in every published view, including an empty closure. A
-  // withdrawn hostname proof does not require copying code or assets.
+  // withdrawn hostname proof does not require copying code.
   std::shared_ptr<const std::vector<state::CodeObject>> content;
+  // Where the bytes of the static files are read. Outlives every view.
+  AssetFiles* files = nullptr;
 };
 using Tenant = std::shared_ptr<const LoadedTenant>;
 enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
@@ -69,7 +73,8 @@ public:
   // publication. Return nullopt for an absent or deleted registration.
   // Never open a term there or serve a restoring or deleting entry.
   virtual kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string namespaceId) = 0;
-  // Only this tenant's definition, package, module and asset closure.
+  // Only this tenant's definitions, directories and modules. The bytes of
+  // a static file are read at its first request (cluster-state.md §6).
   // Omit only confirmed absent objects. Continue across independent roots
   // and branches. Trace each missing key (including a missing ancestor) to
   // every affected tenant/Worker/version and report each by name (§6.1).
@@ -78,6 +83,11 @@ public:
   // publication and execution. Return STORAGE_UNAVAILABLE without caching
   // a miss. Dependencies::resolve pairs outbound versions per request.
   virtual kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) = 0;
+  // The same after an edit. Take what is known already, it was verified and
+  // a name never gets other bytes. Read only the rest.
+  virtual kj::Promise<std::vector<state::CodeObject>> contentAfter(const state::Manifest& next,
+      const std::vector<state::CodeObject>& known) { return content(next); }
+  virtual AssetFiles* files() const { return nullptr; }
   // Bind the decoded definition to its tenant, Worker and version label.
   // The storage adapter uses state::matchesDefinition for this check.
   virtual bool matchesDefinition(const state::Manifest&, const state::CodeObject&) const = 0;

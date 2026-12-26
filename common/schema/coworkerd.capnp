@@ -929,9 +929,9 @@ struct ServerConfig {
     credentialsFile @3 :Text;
     # The longest a prefetch waits for one object.
     timeoutMs @4 :UInt32 = 30000;
-    # The local package cache; default <stackDirectory>/cache.
+    # The local cache of static files, one for the whole node; default <stackDirectory>/cache.
     cacheDirectory @5 :Text;
-    cacheMaxBytes @6 :UInt64 = 67108864;
+    cacheMaxBytes @6 :UInt64 = 536870912;
     # Every request: its connection (the name resolved and connected) within connectTimeoutMs; its answer, and every
     # read or write after the one before, within readTimeoutMs; a create-if-absent's answer within createTimeoutMs
     # (SeaweedFS 4.48 queues the later writers of one key, about 1 s each). GET, HEAD and listing pages can
@@ -1143,8 +1143,8 @@ struct ObjectStoreConfig {
 
 struct BundleCacheConfig {
   directory @0 :Text;
-  maxBytes @1 :UInt64 = 67108864;
-  prefetchConcurrency @2 :UInt32 = 2;
+  maxBytes @1 :UInt64 = 536870912;
+  prefetchConcurrency @2 :UInt32 = 2;  # No effect.
 }
 
 struct VersionPin {

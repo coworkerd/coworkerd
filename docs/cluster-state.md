@@ -252,14 +252,22 @@ Resolving versions lazily, the first time each Worker is called, would not work:
 
 **Object storage** keeps each tenant’s code under `tenants/<tenant id>/`. The full keys are `tenants/<tenant id>/definitions/<definitionHash>` for definitions, `tenants/<tenant id>/packages/<hash>` for package directories and `tenants/<tenant id>/modules/<hash>` for modules and static assets. A reader uses the tenant and hash to fetch an object directly. In 0.7.0 the sweep reports old content that the latest revision no longer references and leaves it in the bucket.
 
-**The node's cache** lives in `storage.cacheDirectory` (by default `cache/` in the stack directory):
+**What a node holds of a tenant it serves:** in memory the manifest, the definitions, the package directories and the code modules, each checked against its hash. The bytes of static files are not among them.
 
-1. Only verified content enters it: a fetched object is written to a temporary file, checked against its hash and renamed. **Unverified bytes are never executed**; the bytes handed to workerd are checked again.
-2. The cache bounds its contents and evicts least recently used entries. Bucket reads always use the selected tenant’s keys.
-3. A miss is fetched once however many requests wait for it; each waiter is bounded by its call's deadline, and the fetch goes on for later requests.
-4. After a deployment takes effect, the node prefetches the code of the versions it serves that it does not have, retrying with a backoff, so it is usually ready before the first call. Asset bytes are fetched on their first request.
-5. A failed fetch, a missing object or a wrong hash refuses the call before it executes (`VERSION_UNAVAILABLE`, or `ASSET_UNAVAILABLE` for an asset); content already cached keeps serving.
-6. At startup the cache checks every file it holds and drops bad ones.
+1. The first request for a tenant loads this set. Until it is complete the request waits.
+2. A name is the hash of its bytes, so nothing that was checked is ever read again: the periodic check of a loaded tenant reads its manifest and its hostname claims, and no content while the manifest is the same. After an edit the node reads what the edit brought and takes the rest from memory.
+3. A tenant in service keeps what it has, whatever becomes of the bucket's copy. An edit whose new content is missing or damaged is not installed, and the earlier revision goes on.
+
+**Static files** are fetched at their first request, one by one, and kept in `storage.cacheDirectory` (by default `cache/` in the stack directory), as `assets/<tenant id>.<hash>`:
+
+1. The cache has one bound for the whole node, `storage.cacheMaxBytes` (512 MiB), counted in blocks of 4 KiB and with the space of the directory. When a new file needs the space, the least recently used files go. Nothing expires, and the files of a deleted tenant stay until their space is needed.
+2. A file is fetched once however many requests wait for it. Each request waits until its own deadline, and the download goes on for later requests. At most 32 downloads run at once.
+3. A file is checked against its hash when it comes from the bucket, and once more at the first read of a later process. An answer from the disk does not hash the file again. A copy on the disk that is missing, has another length or fails its check is fetched again. Bytes that something else changes in this directory while the node runs, without a change of the length, are served until the file goes or the process ends. Code does not take this way: its modules are held in memory and checked when they are loaded.
+4. A file that cannot be kept -- the disk is full or read-only, or the file is larger than the bound -- is fetched for each request and still served.
+5. A file that cannot be fetched fails its own request with `ASSET_UNAVAILABLE`, and nothing else.
+6. The cache outlives the process. A bucket path always names the tenant, and one tenant's request never reads another tenant's copy.
+
+One thread does all of this, so that no event loop waits for a disk. `bundles.assets` of the node's state counts the entries, their bytes, hits, misses, downloads and evictions.
 
 When object storage is down, the deployment state a node has and its cached versions run as usual, uncached ones are refused explicitly, and a desired-state change whose storage request cannot be sent fails with `503 STORAGE_UNAVAILABLE`. Failure after a write was sent does not prove that nothing changed: uploads, activations and route changes answer `503 DEPLOYMENT_OUTCOME_UNKNOWN` when their manifest or publication outcome cannot be confirmed.
 

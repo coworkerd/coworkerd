@@ -493,9 +493,10 @@ An accepting loop compares the path tenant and the system tenant under the
 normal route rule. A cached hostname miss keeps its original expiry and
 loses authority as soon as the catalog drops it. Replacing or withdrawing
 either tenant invalidates the selection. A stopped bucket admits no new
-asset reads. A hit uses the selected package and verifies the file bytes on
-the accepting loop. Worker fallbacks and requests without a current proof
-go through CONTROL.
+asset reads. A hit uses the selected package. The thread that owns the
+[static file cache](cluster-state.md#6-code-distribution) reads and verifies
+the bytes, so neither a disk nor a download holds up a loop. Worker fallbacks
+and requests without a current proof go through CONTROL.
 
 For a file deployment, one package I/O owner
 maintains the verified manifest cache and shares its immutable indexes across

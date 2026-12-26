@@ -151,8 +151,8 @@ struct UsageSettings {
 
 struct BundleCacheConfig {
   std::filesystem::path directory;
-  uint64_t maxBytes = 64 * 1024 * 1024;
-  uint32_t prefetchConcurrency = 2;
+  uint64_t maxBytes = 512 * 1024 * 1024;
+  uint32_t prefetchConcurrency = 2;  // no effect
 };
 
 struct DesiredStateConfig {

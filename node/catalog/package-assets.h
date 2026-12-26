@@ -7,18 +7,17 @@
 
 namespace coworkerd::catalog {
 
-// The accepting loop needs only the selected directory and access to
-// its listed files. No event-loop state or storage client crosses over.
-// The immutable owner may include a peer's private, uninstalled objects.
+// One version's directory and its authority to read the files listed there,
+// on any loop. The bytes stay outside the tenant's view. The closure may
+// include a peer's private, uninstalled directory.
 class PackageAssets final: public AssetReader {
 public:
-  template <typename Content>
-  PackageAssets(std::shared_ptr<const Content> content, const VersionDefinition& version)
-      : tenant(tenantOf(version.workerId)), package(version.contentHash),
-        lookup([content = std::move(content)](const auto& key) { return content ? content->content(key) : nullptr; }) {
-    state::CodeKey key{tenant, state::CodeKey::PACKAGE, package};
-    auto object = lookup(key);
-    if (!object || object->key != key) return;
+  PackageAssets(const RuntimeClosure& closure, const VersionDefinition& version)
+      : PackageAssets(closure.content({tenantOf(version.workerId), state::CodeKey::PACKAGE, version.contentHash}),
+            closure.revision->view()->files, version) {}
+  PackageAssets(const state::CodeObject* object, AssetFiles* files, const VersionDefinition& version)
+      : tenant(tenantOf(version.workerId)), package(version.contentHash), files(files) {
+    if (!object || object->key != state::CodeKey{tenant, state::CodeKey::PACKAGE, package}) return;
     auto directory = state::readDirectory(*object);
     auto result = std::make_shared<AssetIndex>();
     result->bytes = directory.assetBytes;
@@ -39,19 +38,19 @@ public:
     co_return AssetIndexRead{index, {}};
   }
 
-  kj::Promise<AssetRead> readAssetBytes(std::string hash, double) override {
-    auto size = sizes.find(hash);
-    if (size == sizes.end()) co_return AssetRead{{}, "unlisted asset"};
-    state::CodeKey key{tenant, state::CodeKey::MODULE, std::move(hash)};
-    auto object = lookup(key);
-    if (!object || object->key != key || object->bytes.size() != size->second || !state::verifyContent(*object))
-      co_return AssetRead{{}, "unavailable asset"};
-    co_return AssetRead{object->bytes, {}};
+  kj::Promise<AssetRead> readAssetBytes(std::string hash, double deadline) override {
+    auto listed = sizes.find(hash);
+    if (listed == sizes.end()) co_return AssetRead{{}, "unlisted asset"};
+    if (!files) co_return AssetRead{{}, "unavailable asset"};
+    const auto size = listed->second;
+    auto result = co_await files->read(tenant, std::move(hash), deadline);
+    if (result.reason.empty() && result.bytes.size() != size) co_return AssetRead{{}, "wrong asset length"};
+    co_return result;
   }
 
 private:
-  std::string tenant, package;
-  std::function<const state::CodeObject*(const state::CodeKey&)> lookup;
+  const std::string tenant, package;
+  AssetFiles* const files;
   SharedAssetIndex index;
   std::map<std::string, uint64_t> sizes;
 };
