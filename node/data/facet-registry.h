@@ -158,6 +158,9 @@ public:
     co_return next;
   }
 
+  // Read the names again at the next use.
+  void refresh() { known.reset(); }
+
   // The permanent mark of this number is confirmed. Never use it again.
   void deleted(const Database& db) {
     if (!known) return;

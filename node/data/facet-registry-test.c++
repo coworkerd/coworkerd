@@ -162,6 +162,10 @@ void allocation(kj::WaitScope& wait) {
   expect(next.resolve({11, "room"}, create).wait(wait) == Database{object, 12}, "child followed parent name");
   expect(store.bucket.contains(path(1, true)) && store.bucket.contains(path(10, true)), "removed marks");
   for (auto& read: store.reads) expect(read != path(1) && read != path(10), "read a marked entry");
+  store.entry(13, {0, "late"});
+  expect(!next.resolve({0, "late"}, lookup).wait(wait), "listed for a known name");
+  next.refresh();
+  expect(next.resolve({0, "late"}, lookup).wait(wait) == Database{object, 13}, "missed a late name");
   store.mark(UINT32_MAX);
   auto last = store.registry();
   reject(last.resolve({0, "full"}, create), wait);
