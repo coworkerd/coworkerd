@@ -2876,6 +2876,43 @@ void checkDuringRefresh(kj::WaitScope& wait) {
   }
 }
 
+// A long file list is decoded once for an installed revision, whatever the
+// number of requests, and goes with that revision.
+void directoryOnce(kj::WaitScope& wait) {
+  Node n(wait);
+  Gateway gateway(n);
+  auto selected = [&] {
+    check(gateway.send(wait, "/asset/to-worker").status == 204, "missing Worker request");
+    const auto& source = gateway.worker.value().execution.source;
+    return source.directory({"a", CodeKey::PACKAGE, source.workers.at("a/site").pin.contentHash});
+  };
+  std::weak_ptr<const PackageDirectory> first = selected();
+  check(!first.expired() && selected() == first.lock(), "a second request decoded the list again");
+  {
+    auto& held = gateway.worker.value();
+    PackageAssets reader(held.execution.source, *held.selection.version);
+    check(reader.readAssetIndex(held.selection.version->contentHash, 0).wait(wait).index.get() == &first.lock()->assets,
+        "the static files decoded the list again");
+    check(!held.execution.source.directory({"b", CodeKey::PACKAGE, held.selection.version->contentHash}) &&
+        !held.execution.source.directory(n.script.key), "a directory without its tenant or kind");
+  }
+  n.live.poll(8, false, true).wait(wait);
+  n.live.drain().wait(wait);
+  check(selected() == first.lock(), "the periodic check dropped the list");
+
+  ++n.tenant.revision;
+  n.tenant.computation[0] = 2;
+  n.contents.assets.push_back({"/more", n.asset.key.hash, "text/plain", n.asset.bytes.size()});
+  n.add("site", "two", package("a", n.contents), true);
+  n.store.publish(n.tenant);
+  n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"a", n.tenant.revision}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(!first.expired(), "a new revision took the list from a running request");
+  auto second = selected();
+  check(second && second->assets.find("/more") && first.expired(), "the old list outlived its revision and requests");
+}
+
 void residentAssetAdmission(kj::WaitScope& wait) {
   Node n(wait);
   n.contents.assets = {{"/a/file", n.asset.key.hash, "text/plain", n.asset.bytes.size()}};
@@ -3187,21 +3224,20 @@ void bindingSources(kj::WaitScope& wait) {
   altered.contentHash = source.loaderPin().contentHash;
   check(!source.binding(altered, false) && !service->assets->readAssetIndex(altered.contentHash, 0).wait(wait).index &&
       !service->assets->readAssetBytes(f.script.key.hash, 0).wait(wait).reason.empty(), "wrong asset authority");
-  auto damaged = [&](CodeObject directory) {
-    auto copy = *closure;
-    copy.fetched.emplace(std::pair{CodeKey::PACKAGE, dir.key.hash}, std::move(directory));
-    PackageAssets reader(copy, source.version());
-    check(!reader.readAssetBytes(f.asset.key.hash, 0).wait(wait).reason.empty(), "served unverified asset");
-  };
-  damaged(package("b", f.contents));
+  auto damaged = dir;
+  damaged.bytes += ' ';
+  bool refused = false;
+  try { decodeDirectory(damaged); } catch (...) { refused = true; }
+  check(refused && !closure->directory({"b", CodeKey::PACKAGE, dir.key.hash}), "decoded a damaged or foreign directory");
   auto lengths = f.contents;
   for (auto& asset: lengths.assets) ++asset.bytes;
   auto wrong = package("a", lengths);
   auto fake = source.version();
   fake.contentHash = wrong.key.hash;
   auto different = *closure;
-  different.fetched.emplace(std::pair{CodeKey::PACKAGE, wrong.key.hash}, wrong);
+  different.directories.emplace(wrong.key.hash, decodeDirectory(wrong));
   PackageAssets reader(different, fake);
+  check(reader.readAssetIndex(wrong.key.hash, 0).wait(wait).index != nullptr, "missing private directory");
   check(!reader.readAssetBytes(f.asset.key.hash, 0).wait(wait).reason.empty(), "ignored asset size");
   for (auto* selected: {&*service, &*assets, &*only}) {
     BindingAssetHandoff handoff;
@@ -4890,6 +4926,7 @@ int main(int argc, char** argv) {
   gatewayHandoff(wait);
   filesOnDemand(wait);
   checkDuringRefresh(wait);
+  directoryOnce(wait);
   residentAssetAdmission(wait);
   httpAdmission(wait);
   workerSources(wait);

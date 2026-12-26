@@ -41,10 +41,9 @@ public:
         "unbound Worker source");
     const auto& version = this->closure->definition(selected.workerId);
     KJ_REQUIRE(versionPin(version) == selected && !version.mainModule.empty(), "invalid Worker entry");
-    auto contents = state::readDirectory(object(state::CodeKey::PACKAGE, selected.contentHash));
-    manifest = packageJson(contents);
-    loader.contentHash = deploymentSha256(manifest);
-    modules = std::move(contents.modules);
+    directory = this->closure->directory({tenant()->manifest.tenantId, state::CodeKey::PACKAGE, selected.contentHash});
+    KJ_REQUIRE(directory != nullptr, "missing tenant code object");
+    loader.contentHash = directory->loaderHash;
     const auto& caller = tenant()->manifest;
     if (caller.outbound && this->policy) {
       const auto& config = *caller.outbound;
@@ -181,15 +180,17 @@ public:
   }
 
   // Invoke only after matching the requesting process and generation to
-  // the execution. Keep module encoding off the warm dispatch path.
+  // the execution. Keep module encoding and the package's manifest off the
+  // warm dispatch path.
   std::string sourceJson(const VersionPin& requested) const {
     KJ_REQUIRE(requested == loader, "Worker loader pin mismatch");
     std::map<std::string, std::string> bytes;
-    for (const auto& module: modules) {
+    for (const auto& module: directory->modules) {
       const auto& leaf = object(state::CodeKey::MODULE, module.sha256);
       KJ_REQUIRE(leaf.bytes.size() == module.bytes && state::verifyContent(leaf), "invalid Worker module");
       bytes.try_emplace(module.sha256, leaf.bytes);
     }
+    const auto manifest = packageJson(state::readDirectory(object(state::CodeKey::PACKAGE, bound().pin.contentHash)));
     using json::quote;
     return "{\"workerId\":" + quote(loader.workerId) + ",\"versionId\":" + quote(loader.versionId) +
         ",\"contentHash\":" + quote(loader.contentHash) + ",\"source\":" +
@@ -200,8 +201,7 @@ private:
   std::shared_ptr<const RuntimeClosure> closure, policy;
   std::shared_ptr<const OutboundPolicyAttachment> attachment;
   VersionPin loader;
-  std::string manifest;
-  CodePackage modules;
+  SharedDirectory directory;
 
   const state::CodeObject& object(state::CodeKey::Kind kind, const std::string& hash) const {
     state::CodeKey key{closure->revision->view()->manifest.tenantId, kind, hash};
