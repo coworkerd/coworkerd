@@ -199,7 +199,7 @@ A disconnect after dispatch leaves the winning term's list and count intact.
   would make an otherwise identical repeat conflict.
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
 - A partner writes the record to a file and answers. It does not wait for the disk. One thread of each node writes everything back behind the answers, one round after another for as long as there is something. The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A repeat at or below the position never advances it (4.3). Any other record the partner does not keep: it says where it stands, and the owner sends from there, also if the partner once held more. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
-- **What a loss of power can take.** A confirmed write is in files on the owner and on the partners that answered, and no process has to stay alive for them. It is lost only if the machines that hold it lose their power at nearly the same time, before the disk of one of them has it. That is the last moment of writing. It is also lost if a partner loses its power right after its answer and the owner is lost for good before it has sent the record again or uploaded it. A machine that comes back ends each stream before the first record that is missing or unusable, and says so when it is asked. A term without partners keeps the only copy: there the owner flushes the record and its directory before it confirms.
+- **What a loss of power can take.** A confirmed write is in files on the owner and on the partners that answered, and no process has to stay alive for them. It is lost only if the machines that hold it lose their power at nearly the same time, before the disk of one of them has it. That is the last moment of writing. It is also lost if every partner that answered loses its power right after its answer and the owner is gone before it has sent the record again or uploaded it. A successor asks all partners for this reason, and not only as many as have to answer. A machine that comes back ends each stream before the first record that is missing or unusable, and says so when it is asked. A term without partners keeps the only copy: there the owner flushes the record and its directory before it confirms.
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner waits for its own flush, a contiguous recoverable prefix through that commit and the facet checks below. A later flush that finishes first cannot confirm across a missing predecessor, even on the original write path.
 - These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. Changing either requires a new term (6.1).
 - If the answer to a term create is lost, read back the exact proposal including its nonce.
@@ -1390,9 +1390,10 @@ partners sync it and its directory before returning a receipt. A retry at
 the same position must match every byte. Reject a mismatch in the identity,
 length or digest. A record in the directory counts as possibly exposed. Its
 position is not written for each record. For each accepted publication,
-save its contiguous coverage. The newly covered records go only after a
-round that has written that position back to the disk. Retrying a
-partial removal uses the same previous endpoint and accepted file.
+save its contiguous coverage, with a sync in a term without partners.
+The newly covered records go only after a round that has written that
+position back to the disk. Retrying a partial removal uses the same
+previous endpoint and accepted file.
 
 On startup, reconstruct the shared upload account before serving data.
 A node that registers a new membership epoch in the same process does the
@@ -1402,11 +1403,13 @@ It then discards the earlier account and builds a new one from the files,
 so no file is charged twice. Read the local owner records on the file worker. Check each outstanding
 stream for a contiguous tail after its published position, a consistent
 shard and matching adjacent checksums. End the stream before the first
-record that is missing or unusable, remove the records after it, write the
-end down and log a warning. In a term with partners a loss of power can take
+record that is missing or unusable, write the end down and log a warning. Put the
+records after it aside for seven days, in `owner-superseded/`. In a term with partners a loss of power can take
 the last records, and the partners have them. A term without partners has
 flushed them. There such an end means that the disk has lost a file, and the
-node cannot tell. Files left behind by an interrupted trim incur no second
+node cannot tell. A loss of power can also empty the `.recovery` file of a
+term with partners. The node then puts the records of that stream aside in the
+same way. Files left behind by an interrupted trim incur no second
 charge. Restore the durable closure of a deleted stream even if its files
 have already been removed.
 
@@ -1490,9 +1493,10 @@ The node's `partnerSettlements` counts successful ranges by proof and conflicts
 separately since process start.
 
 A partner creates each record under its own name and answers without a sync.
-The records tell how far a stream goes. Write the head when the bucket has
-more of the stream, without a sync, and remove the covered records only after
-a round that has written the head back to the disk. Sync a refusal, a closure,
+The records tell how far a stream goes. When the bucket has more of the
+stream, the thread that writes back first brings a new head to the disk under
+another name, then gives it its name and brings that to the disk, and only
+then removes the covered records. Sync a refusal, a closure,
 a settlement and the head they rely on, and the directory, before returning
 success.
 

@@ -19,7 +19,7 @@ public:
   // Returns once the record is in its file, or on the disk if flushed.
   OwnerEvidence append(const Commit&, bool flush = true);
   std::optional<Commit> read(uint64_t number) const;
-  void published(const FileKey&, uint64_t previous);
+  void published(const FileKey&, uint64_t previous, bool onlyCopy = true);
   static constexpr const char* SUPERSEDED = "owner-superseded";
   std::string reclaim(const SelectedOwnerCut&, const kj::Directory& stack);
   // Only after the stream stopped, fully published and the exact
@@ -116,7 +116,7 @@ struct OwnerFileJob {
   uint32_t shard;
   OwnerAction action;
 
-  // A record of a term without partners. This disk alone has it.
+  // A term without partners: this disk alone has its records.
   bool onlyCopy = true;
 
   OwnerFileReply run(const std::filesystem::path& stack, LateDisk late = {}) const;

@@ -65,7 +65,7 @@ std::optional<Commit> OwnerFiles::read(uint64_t number) const {
   return journal::read(directory, path(number), db, shard, epoch, number);
 }
 
-void OwnerFiles::published(const FileKey& accepted, uint64_t previous) {
+void OwnerFiles::published(const FileKey& accepted, uint64_t previous, bool onlyCopy) {
   // A snapshot or a merge may start long before this stream. Retain
   // the previous endpoint through a partial trim or a lost reply.
   auto& f = accepted.file;
@@ -73,7 +73,7 @@ void OwnerFiles::published(const FileKey& accepted, uint64_t previous) {
   KJ_REQUIRE(saved.registered && !saved.settled && f.start && f.start - 1 <= previous &&
       previous < f.end && f.end <= saved.exposed &&
       (previous == saved.published || f.end <= saved.published), "outside local owner records");
-  journal.published(accepted, false);
+  journal.published(accepted, onlyCopy);
   for (auto n = previous + 1;; ++n) {
     late.remove(directory, path(n));
     if (n == f.end) break;
@@ -148,7 +148,7 @@ OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack, LateDisk la
   } else if (auto record = std::get_if<Commit>(&action)) {
     return {records.append(*record, onlyCopy)};
   } else if (auto proof = std::get_if<OwnerCoverage>(&action)) {
-    records.published(proof->accepted, proof->previous);
+    records.published(proof->accepted, proof->previous, onlyCopy);
   } else if (auto cut = std::get_if<SelectedOwnerCut>(&action)) {
     auto archived = records.reclaim(*cut, *root);
     return {records.evidence(), {}, {}, {}, std::move(archived)};

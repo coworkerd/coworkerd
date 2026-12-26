@@ -238,6 +238,7 @@ public:
       auto directory = root->openSubdir(kj::Path({"partner-records"}),
           kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
       root->sync();
+      finishRound();
       auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
       partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView,
           late("partner-records"));
@@ -256,12 +257,23 @@ public:
     }, [this, folder](const kj::Directory&, kj::Path name) {
       std::lock_guard lock(mutex);
       covered.push_back(kj::str(folder, "/", name.toString()));
-    }};
+    }, [this, folder](const kj::Directory&, kj::Path name, std::string body) {
+      std::lock_guard lock(mutex);
+      auto path = std::string(folder) + "/" + name.toString().cStr();
+      newest[path] = ++ticket;
+      replacements.insert_or_assign(std::move(path), Replacement{std::move(body), ticket});
+    }, [this, folder](const kj::Path& name) {
+      std::lock_guard lock(mutex);
+      auto path = std::string(folder) + "/" + name.toString().cStr();
+      replacements.erase(path);
+      newest[path] = ++ticket;
+    }, [this] { finishRound(); }};
   }
 
   auto rescanOwners(std::filesystem::path stack) {
     KJ_REQUIRE(bool(partnerView), "owner rescan before startup");
-    return submit([stack = std::move(stack)]() {
+    return submit([this, stack = std::move(stack)]() {
+      finishRound();
       return std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
     });
   }
@@ -284,32 +296,76 @@ private:
   std::shared_ptr<data::PartnerFileIndex> partnerView;
   std::unique_ptr<data::PartnerWorker> partners;
 
+  // A round that begins after this call takes all that is there now.
+  void finishRound() {
+    std::unique_lock lock(mutex);
+    auto wanted = rounds + 1;
+    written = true;
+    dirty.notify_one();
+    ended.wait(lock, [&] { return finishedRounds >= wanted; });
+    KJ_REQUIRE(!roundFailed, "the Durable Object records do not reach the disk");
+  }
+
   // One round after another writes back what the jobs have left behind,
-  // for as long as there is anything. No answer waits for it. A file whose
-  // position has moved on goes after the round that took that position.
+  // for as long as there is anything. No answer waits for it. A position
+  // gets its name after its contents are on the disk, and the files that it
+  // covers go after that name is there too.
   void writeBack(const std::filesystem::path& stack) {
     auto root = KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY));
+    auto flush = [&] {
+#if __linux__
+      KJ_SYSCALL(::syncfs(root));
+#else
+      ::sync();
+#endif
+    };
     std::vector<kj::String> done;
     for (;;) {
+      std::map<std::string, Replacement> next;
       {
         std::unique_lock lock(mutex);
         dirty.wait(lock, [this] { return written || finished; });
         if (!written) return;
         written = false;
+        ++rounds;
+        next.swap(replacements);
         for (auto& name: covered) done.push_back(kj::mv(name));
         covered.clear();
       }
-#if __linux__
-      int result = ::syncfs(root);
-#else
-      int result = (::sync(), 0);
-#endif
-      if (result != 0) {
-        KJ_LOG(ERROR, "cannot write the Durable Object records back to the disk", strerror(errno));
-        continue;
+      auto temporary = [](const std::string& name) { return name + "~"; };
+      auto error = kj::runCatchingExceptions([&] {
+        for (auto& [name, file]: next) {
+          auto fd = KJ_SYSCALL_FD(openat(root, temporary(name).c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600));
+          kj::FdOutputStream(fd.get()).write(kj::arrayPtr(file.body.data(), file.body.size()).asBytes());
+        }
+        flush();
+        if (!next.empty()) {
+          std::lock_guard lock(mutex);
+          for (auto& [name, file]: next) {
+            if (newest.at(name) == file.ticket) {
+              KJ_SYSCALL(::renameat(root, temporary(name).c_str(), root, name.c_str()));
+            } else {
+              ::unlinkat(root, temporary(name).c_str(), 0);
+            }
+          }
+        }
+        if (!next.empty()) flush();
+        for (auto& name: done) ::unlinkat(root, name.cStr(), 0);
+        done.clear();
+      });
+      std::lock_guard lock(mutex);
+      roundFailed = error != kj::none;
+      KJ_IF_SOME(e, error) {
+        // A later round that succeeds says nothing about this one. Write the
+        // positions again and leave the files that they cover to the next start.
+        KJ_LOG(ERROR, "cannot write the Durable Object records back to the disk", e);
+        done.clear();
+        for (auto& [name, file]: next)
+          if (newest.at(name) == file.ticket) replacements.emplace(name, std::move(file));
       }
-      for (auto& name: done) ::unlinkat(root, name.cStr(), 0);
-      done.clear();
+      std::erase_if(newest, [&](auto& item) { return !replacements.contains(item.first); });
+      finishedRounds = rounds;
+      ended.notify_all();
     }
   }
 
@@ -335,7 +391,13 @@ private:
   bool stopping = false;
   std::condition_variable dirty;
   std::vector<kj::String> covered;
-  bool written = false, finished = false;
+  struct Replacement { std::string body; uint64_t ticket; };
+  std::map<std::string, Replacement> replacements;  // By path, the last one of each.
+  std::map<std::string, uint64_t> newest;
+  uint64_t ticket = 0;
+  std::condition_variable ended;
+  uint64_t rounds = 0, finishedRounds = 0;
+  bool written = false, finished = false, roundFailed = false;
   std::thread behind, thread;
 };
 

@@ -1378,11 +1378,17 @@ struct FinishGates: PagedTermPartners {
       std::string id, Shard shard, Term previous, Term, std::string) override {
     auto& gate = gates.emplace(id, kj::newPromiseAndFulfiller<void>()).first->second;
     co_await gate.promise;
+    if (unreachable.contains(id)) co_return std::nullopt;
     PartnerPage page{id, shard, previous, {}, {}};
     if (id == "c") page.databases.push_back({{shard.namespaceId, objectId('c')}, 0});
     co_return page;
   }
+  std::set<std::string> unreachable;
   void reply(const std::string& id) { gates.at(id).fulfiller->fulfill(); }
+  void fail(const std::string& id) {
+    unreachable.insert(id);
+    reply(id);
+  }
 };
 
 // Two different store handles represent attempts by one successor. Lose A
@@ -1405,6 +1411,7 @@ void concurrentRetirement(kj::WaitScope& wait) {
     check(!task.poll(wait), "opened on A");
     if (pause != "finish") {
       partners.reply("b");
+      partners.fail("c");
       check(!task.poll(wait) && first.paused, "missed pre-dispatch pause");
     }
     bucket.retired.insert("a");
@@ -1460,6 +1467,9 @@ void retirementOrders(kj::WaitScope& wait) {
         [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; });
     check(!task.poll(wait), "retirement alone opened a unanimous term");
     partners.reply("a");
+    // One answer is enough here. C may still have what A has lost.
+    check(!task.poll(wait) && !bucket.terms.contains(2), "did not ask the slower partner to the end");
+    partners.fail("c");
     check(task.poll(wait), "did not use the recorded three confirmations");
     auto result = task.wait(wait);
     check(result.status == Takeover::OPEN && result.required == 1 && result.received == 1 &&
@@ -1625,8 +1635,9 @@ void sufficient(kj::WaitScope& wait) {
     Bucket bucket;
     bucket.seed(old);
     Client client(bucket); client.writer = B;
+    // The transport ends the request to a partner that does not answer.
     Slow partners;
-    partners.stalled = {"e"};
+    partners.missing = {"e"};
     Strings marked;
     auto sink = [&](Shard, Term, std::vector<Database> page) -> kj::Promise<void> {
       marked.push_back(page[0].object.objectId);

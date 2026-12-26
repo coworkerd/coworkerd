@@ -450,7 +450,10 @@ leaving the live member list does not change that term's confirmation count.
 - With P partners, Q confirmations and R permanently retired partners, the successor needs
   `min(P − Q + 1, P − R)` distinct answers from partners without a retirement record. With two partners
   and one confirmation it needs both answers. Either partner could hold the only copy of
-  the acknowledged write besides the owner.
+  the acknowledged write besides the owner. It asks every partner to the end, also when it has
+  enough answers: one that lost its power right after an answer can lack a write that another
+  one has. A partner that does not answer delays this by at most `durableObjects.confirmTimeoutMs`
+  for each page.
 - A term with no partners has only its owner. Preserve the original directory and bring
   that holder back to settle and release the term. A timeout or a stopped process cannot
   replace a permanent retirement record. Retirement can discard the only surviving copy.

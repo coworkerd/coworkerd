@@ -1,4 +1,5 @@
 #include "owner-files.h"
+#include "settlement-links.h"
 #include "owner-handover.h"
 
 #include <kj/io.h>
@@ -106,6 +107,18 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     return;
   }
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
+  // Startup keeps what it cannot use for some days. In a term without
+  // partners it would be the only copy.
+  auto setAside = [&](const std::string& stem, std::span<const uint64_t> numbers) {
+    SettlementLinks links(*root, OwnerFiles::SUPERSEDED);
+    std::vector<kj::Path> names;
+    for (auto n: numbers) names.push_back(kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit")));
+    for (auto& name: names) links.add(*directory, name);
+    auto day = links.sync();
+    for (auto& name: names) directory->remove(name);
+    directory->sync();
+    return day;
+  };
   struct Group {
     bool journal = false;
     bool removeRanges = false;
@@ -134,6 +147,18 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
   if (mode == Scan::STARTUP || mode == Scan::RECLAIM) directory->sync();
   for (auto& [stem, group]: groups) {
     KJ_REQUIRE(group.journal, "owner record without its recovery journal");
+    auto position = kj::Path::parse(kj::str(stem.c_str(), ".recovery"));
+    auto info = directory->lstat(position);
+    if (mode == Scan::STARTUP && info.type == kj::FsNode::Type::FILE && !info.size) {
+      // Only in a term with partners is this file replaced without a flush.
+      // They have the records.
+      auto day = setAside(stem, group.numbers);
+      KJ_LOG(WARNING, "a loss of power has emptied the position of local owner records", stem.c_str(), day.c_str());
+      directory->remove(position);
+      directory->sync();
+      group.numbers.clear();
+      continue;
+    }
     auto saved = identify(*directory, stem);
     if (!select(saved)) continue;
     group.trimThrough = saved.published;
@@ -179,13 +204,13 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     // This machine can have lost its power before the last records of a
     // term with partners reached the disk. Those have them. Nothing after
     // the first that is missing or unusable is worth anything.
-    bool ends = false;
+    std::vector<uint64_t> lost;
     for (auto n: group.numbers) {
       if (n <= saved.published) continue;
       KJ_REQUIRE(saved.registered, "owner record of an unregistered stream");
       auto name = kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit"));
       std::optional<Commit> entry;
-      if (!ends && n == through + 1) {
+      if (lost.empty() && n == through + 1) {
         bool unusable = false;
         auto shard = retained.shard ? retained.shard : readShard(*directory, stem, n);
         if (shard) entry = journal::read(*directory, name, saved.database, *shard, saved.term, n, nullptr, &unusable);
@@ -193,8 +218,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       }
       if (!entry) {
         KJ_REQUIRE(mode == Scan::STARTUP, "gap in local owner history", stem.c_str(), n);
-        ends = true;
-        directory->remove(name);
+        lost.push_back(n);
         continue;
       }
       KJ_REQUIRE(!prior || *prior == entry->preChecksum, "broken local owner chain");
@@ -204,9 +228,9 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       prior = entry->postChecksum;
       through = n;
     }
-    if (mode == Scan::STARTUP && (ends || through < saved.exposed)) {
-      KJ_LOG(WARNING, "local owner records end before the last write", stem.c_str(), through, saved.exposed);
-      directory->sync();
+    if (mode == Scan::STARTUP && (!lost.empty() || through < saved.exposed)) {
+      auto day = lost.empty() ? std::string() : setAside(stem, lost);
+      KJ_LOG(WARNING, "local owner records end before the last write", stem.c_str(), through, saved.exposed, day.c_str());
       RecoveryJournal journal(*directory, saved.database, saved.term);
       journal.endsAt(through);
       retained.evidence = saved = journal.read();
@@ -223,7 +247,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     for (auto& [stem, group]: groups) {
       for (auto n: group.numbers) {
         if (n <= group.trimThrough) {
-          directory->remove(kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit")));
+          directory->tryRemove(kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit")));
           removed = true;
         }
       }

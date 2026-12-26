@@ -522,9 +522,12 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
       if (store.retirementSeen(id) && !result.retiredPartners.contains(id)) resolve(id, true);
     }
   };
+  // Ask every partner to the end, not only as many as have to answer. One
+  // that lost its power right after an answer can lack a write that a slower
+  // one still has. A partner that cannot be reached ends its request itself.
   auto finished = [&] {
-    return result.status == Takeover::SUPERSEDED || result.received >= result.required ||
-        (peers.empty() && lookups.empty());
+    return result.status == Takeover::SUPERSEDED ||
+        (peers.empty() && (result.received >= result.required || lookups.empty()));
   };
   auto report = [&](const std::string& id, bool complete, bool retirement) {
     if (complete) resolve(id, retirement);

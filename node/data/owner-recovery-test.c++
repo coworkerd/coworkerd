@@ -984,6 +984,7 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
     auto found = load();
     expect((found.streams.empty() ? 0 : found.streams.front().bytes.size()) == count &&
         journal.read().exposed == 1 + count && !dir->exists(three), "went on behind a lost record");
+    std::filesystem::remove_all(path / OwnerFiles::SUPERSEDED);
     restore(two, middle);
     restore(three, last);
   };
@@ -1009,7 +1010,18 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto interruptedIndex = capture();
   expect(interruptedIndex.page(previous, 0).streams.at(0).through == 3 &&
       covered.page(previous, 0).streams.at(0).through == 1, "lost install before watermark");
+  // In a term with partners a loss of power can empty the position. They
+  // have the records, and the node starts without its own.
+  dir->openFile(marker, kj::WriteMode::MODIFY)->truncate(0);
+  expect(load().streams.empty() && !dir->exists(marker) && !dir->exists(two) && !dir->exists(three),
+      "kept records without a position");
+  // Neither is gone for good.
+  expect(std::ranges::distance(std::filesystem::directory_iterator(
+      std::filesystem::directory_iterator(path / OwnerFiles::SUPERSEDED)->path())) == 2, "did not set them aside");
+  std::filesystem::remove_all(path / OwnerFiles::SUPERSEDED);
   restore(marker, after);
+  restore(two, middle);
+  restore(three, last);
 
   RecoveryJournal closed(*dir, facet, term);
   closed.registered(space);

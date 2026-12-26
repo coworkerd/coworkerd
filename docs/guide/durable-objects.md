@@ -377,8 +377,8 @@ node.
 
 **A process or a machine that fails takes no confirmed write with it.** If all machines that hold
 a write lose their power at nearly the same time, the last moment of writing can be lost. The
-same holds if a partner loses its power right after its answer and the owner is lost for good
-before it has uploaded the write, by default within 30 seconds, or sent it again.
+same holds if every partner that answered loses its power right after its answer and the owner is
+gone before it has uploaded the write, by default within 30 seconds, or sent it again.
 
 | Members | Default partners | Partner answers for a write | Answers for takeover after owner loss |
 | --- | ---: | ---: | ---: |
