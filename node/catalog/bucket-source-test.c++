@@ -92,9 +92,25 @@ struct Store {
   }
 };
 
+// Straight from the bucket, to count what a request fetches.
+struct Files final: AssetFiles {
+  Store& store;
+  explicit Files(Store& store): store(store) {}
+  kj::Promise<AssetRead> read(std::string tenant, std::string hash, double) override {
+    auto response = co_await store.get(key(CodeKey{tenant, CodeKey::MODULE, hash}));
+    if (response.status != 200 || sha256Hex(response.bytes) != hash) co_return AssetRead{{}, "unavailable"};
+    co_return AssetRead{std::move(response.bytes), {}};
+  }
+  kj::Promise<void> watch() override { return kj::NEVER_DONE; }
+  std::string json() const override { return "{}"; }
+};
+
 struct Source final: BucketSource<Store> {
   uint64_t now = 0;
-  explicit Source(Store& store): BucketSource("entry.test", store, ManifestLimits{}.encodedBytes) {}
+  explicit Source(Store& store): Source(store, std::make_unique<Files>(store)) {}
+  Source(Store& store, std::unique_ptr<Files> files): BucketSource("entry.test", store, ManifestLimits{}.encodedBytes,
+      kj::systemPreciseMonotonicClock(), files.get()), assetFiles(std::move(files)) {}
+  const std::unique_ptr<Files> assetFiles;
   uint64_t monotonicMs() const override { return now; }
 };
 
@@ -249,8 +265,9 @@ void inventory(kj::WaitScope& wait) {
   loaded->readOnly = true;
   f.store.reads.clear();
   auto objects = f.source.content(*loaded).wait(wait);
-  check(objects.size() == 7 && f.store.reads.size() == 7, "incomplete or repeated inventory");
-  for (const auto& expected: {first, second, third, single, assets, f.script, f.asset}) {
+  check(objects.size() == 6 && f.store.reads.size() == 6 && !f.store.reads.contains(key(f.asset.key)),
+      "incomplete or repeated inventory, or a static file read before its first request");
+  for (const auto& expected: {first, second, third, single, assets, f.script}) {
     auto name = key(expected.key);
     check(f.store.reads.at(name) == 1, "reread a shared key");
     check(std::ranges::count_if(objects, [&](const auto& object) {
@@ -262,7 +279,7 @@ void inventory(kj::WaitScope& wait) {
   f.store.data.erase(key(f.script.key));
   f.store.reads.clear();
   auto partial = f.source.content(*loaded).wait(wait);
-  check(partial.size() == 6 && f.store.reads.at(key(f.script.key)) == 1 &&
+  check(partial.size() == 5 && f.store.reads.at(key(f.script.key)) == 1 &&
       !f.store.reads.contains(key(foreign.key)), "substituted a neighboring tenant's module");
   f.store.data.erase(key(assets.key));
   f.store.reads.clear();
@@ -1220,7 +1237,7 @@ void delayedRefresh(kj::WaitScope& wait) {
   Node n(wait);
   auto& live = n.live;
   auto held = std::get<RuntimeRequest>(n.route(wait));
-  check(held.worker() == "site" && held.views().source->content->size() == 4, "asset closure");
+  check(held.worker() == "site" && held.views().source->content->size() == 3, "code closure");
   auto firstTicket = live.deployment().lastResidentRead("a").value();
   check(firstTicket.serial && !live.deployment().pending(firstTicket), "missing installed ticket");
   n.store.publish(active("b"));
@@ -1267,7 +1284,7 @@ void delayedRefresh(kj::WaitScope& wait) {
   check(live.health().status() == AvailabilityStatus::HEALTHY && n.report().pending.empty() &&
       n.report().through == live.deployment().through() && std::holds_alternative<RuntimeRequest>(n.route(wait)),
       "periodic recovery did not release gap");
-  check(held.views().source->content->size() == 4 && !n.store.reads.contains(key(TenantIdKey{"cold", false})),
+  check(held.views().source->content->size() == 3 && !n.store.reads.contains(key(TenantIdKey{"cold", false})),
       "mutated admitted slot or loaded cold tenant");
 }
 
@@ -1398,6 +1415,14 @@ void replies(kj::WaitScope& wait) {
 void contraryEvidence(kj::WaitScope& wait) {
   for (int cause: {0, 1, 2, 3}) {
     Node n(wait);
+    const std::string space(64, 'd');
+    const auto registration = key(NamespaceKey{space, false});
+    if (cause == 2) {
+      n.tenant.databases["db"] = {{space, 1, "active", 1024}, {}};
+      n.store.publish(n.tenant);
+      n.store.data[registration] = encodeRegistration(
+          NamespaceRegistration{space, "a", NamespaceRegistration::DATABASE, 1024, 1});
+    }
     auto held = std::get<RuntimeRequest>(n.route(wait));
     auto& live = n.live;
     n.feed.gapA = true;
@@ -1413,21 +1438,24 @@ void contraryEvidence(kj::WaitScope& wait) {
       n.tenant.computation[0] = 2;
       n.tenant.hostnames.clear();
       n.tenant.workers.at("site").routes.clear();
+      auto later = module("a", "export default {later: 1}");
+      n.store.put(later);
+      // An inconclusive content read must not restore the disproved host.
+      n.store.errors[key(later.key)] = {503, {}};
+      n.add("site", "later", package("a", {{{"main.js", "esm", later.key.hash, later.bytes.size()}}, {}}));
       n.store.publish(n.tenant);
     } else if (cause == 2) {
-      n.store.data[key(n.asset.key)] = "corrupt";
+      n.store.data.erase(registration);
     } else {
       n.store.data[key(TenantIdKey{"a", true})] = encodeDeletion(TenantDeletion{"a", 1});
     }
-    // An inconclusive content read must not restore the disproved host.
-    if (cause < 2) n.store.errors[key(n.asset.key)] = {503, {}};
     live.poll(8, false, true).wait(wait);
     live.drain().wait(wait);
     check(!live.deployment().hostname(n.host, 1) && held.views().source->verified.size() == 1,
         "retained a disproved owner or altered the admitted request");
     if (cause == 2) {
       check(!live.consumers().current("a") && !live.deployment().current("a"), "withdrew only one serving index");
-      check(!live.consumers().standing("a"), "a tenant whose content cannot be read looks deleted");
+      check(!live.consumers().standing("a"), "a withdrawn tenant looks deleted");
       n.expectStatus({"default"}, {"a"});
     }
     if (cause == 3) {
@@ -2743,6 +2771,75 @@ void gatewayHandoff(kj::WaitScope& wait) {
   released();
 }
 
+// What a site costs the bucket: its code at the first visit, each file at
+// its first request, nothing while nothing changes, and after an edit only
+// what the edit brought.
+void filesOnDemand(kj::WaitScope& wait) {
+  Node n(wait);
+  constexpr unsigned count = 3000;
+  std::vector<CodeObject> files;
+  auto site = [&](std::string label) {
+    n.contents.assets.clear();
+    for (unsigned i = 0; i < count; ++i) {
+      const auto& file = files.at(i);
+      n.contents.assets.push_back({"/file-" + std::to_string(i), file.key.hash, "text/plain", file.bytes.size()});
+      n.store.put(file);
+    }
+    n.add("site", label, package("a", n.contents), true);
+    n.tenant.workers.at("site").routes = {{n.host, "/"}};
+    n.store.publish(n.tenant);
+  };
+  for (unsigned i = 0; i < count; ++i) files.push_back(module("a", "file " + std::to_string(i)));
+  site("many");
+  // The definitions, directories, modules and files read since the last call.
+  std::map<std::string, unsigned> seen;
+  auto fetched = [&] {
+    std::set<std::string> result;
+    for (const auto& [name, reads]: n.store.reads) {
+      for (auto kind: {CodeKey::DEFINITION, CodeKey::PACKAGE, CodeKey::MODULE})
+        if (name.starts_with(codePrefix("a", kind)) && reads != seen[name]) result.insert(name);
+    }
+    seen = n.store.reads;
+    return result;
+  };
+  Gateway gateway(n);
+  auto get = [&](unsigned i) {
+    auto reply = gateway.send(wait, ("/file-" + std::to_string(i)).c_str());
+    check(reply.status == 200 && reply.bytes == files.at(i).bytes, "wrong file");
+  };
+  get(7);
+  auto first = fetched();
+  check(first.size() == 6 && first.contains(key(files[7].key)), "the first visit fetched more than its code and one file");
+  get(8);
+  check(fetched() == std::set{key(files[8].key)}, "a request fetched another file");
+
+  for (int round = 0; round < 3; ++round) {
+    auto checked = n.store.reads[n.hint];
+    n.live.poll(8, false, true).wait(wait);
+    n.live.drain().wait(wait);
+    check(n.store.reads[n.hint] > checked, "the periodic check did not run");
+    check(fetched().empty(), "the periodic check fetched content that did not change");
+  }
+
+  files[9] = module("a", "edited");
+  ++n.tenant.revision;
+  n.tenant.computation[0] = 2;
+  site("edited");
+  n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"a", n.tenant.revision}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  const auto& edited = n.tenant.workers.at("site").versions.at("edited").definitionHash;
+  check(fetched() == std::set{key(CodeKey{"a", CodeKey::DEFINITION, edited}),
+      key(CodeKey{"a", CodeKey::PACKAGE, package("a", n.contents).key.hash})}, "an edit read again what was known");
+  get(9);
+  check(fetched() == std::set{key(files[9].key)}, "the edited file was not fetched alone");
+
+  // A file the bucket has lost fails alone. The site and its code go on.
+  n.store.data.erase(key(files[10].key));
+  check(gateway.send(wait, "/file-10").status == 503, "a missing file was answered");
+  get(11);
+}
+
 void residentAssetAdmission(kj::WaitScope& wait) {
   Node n(wait);
   n.contents.assets = {{"/a/file", n.asset.key.hash, "text/plain", n.asset.bytes.size()}};
@@ -2802,7 +2899,7 @@ void httpAdmission(kj::WaitScope& wait) {
   held.placement.reset();
   check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
       !n.live.consumers().current("a"), "completed placement pinned a resident slot");
-  PackageAssets reader(held.execution.source.revision, *held.selection.version);
+  PackageAssets reader(held.execution.source, *held.selection.version);
   auto directory = selection.version->contentHash;
   check(!reader.readAssetIndex(n.script.key.hash, 0).wait(wait).index &&
       reader.readAssetIndex(directory, 0).wait(wait).index->bytes == 2 * n.asset.bytes.size() &&
@@ -3023,7 +3120,7 @@ void bindingSources(kj::WaitScope& wait) {
   worker.active = ManifestPointer{"one", code.key.hash, {}};
   auto content = std::make_shared<const std::vector<CodeObject>>(
       std::vector{code, dir, f.script, f.asset, child, leaf, site, staticDir});
-  auto view = std::make_shared<const LoadedTenant>(LoadedTenant{f.tenant, {}, content});
+  auto view = std::make_shared<const LoadedTenant>(LoadedTenant{f.tenant, {}, content, f.source.files()});
   auto revision = std::make_shared<const RuntimeRevision>(view);
   auto closure = std::make_shared<const RuntimeClosure>(bindRuntime(revision, "app", {7, 128}, {}));
   auto policy = std::make_shared<const RuntimeClosure>(bindRuntime(revision, "files", {9, 256}, {}));
@@ -3054,26 +3151,21 @@ void bindingSources(kj::WaitScope& wait) {
   altered.contentHash = source.loaderPin().contentHash;
   check(!source.binding(altered, false) && !service->assets->readAssetIndex(altered.contentHash, 0).wait(wait).index &&
       !service->assets->readAssetBytes(f.script.key.hash, 0).wait(wait).reason.empty(), "wrong asset authority");
-  auto damaged = [&](CodeObject value) {
-    auto copy = std::make_shared<RuntimeClosure>(*closure);
-    auto kind = value.key.kind;
-    copy->fetched.emplace(std::pair{kind, kind == CodeKey::PACKAGE ? dir.key.hash : f.asset.key.hash}, std::move(value));
-    PackageAssets reader(std::shared_ptr<const RuntimeClosure>(copy), source.version());
+  auto damaged = [&](CodeObject directory) {
+    auto copy = *closure;
+    copy.fetched.emplace(std::pair{CodeKey::PACKAGE, dir.key.hash}, std::move(directory));
+    PackageAssets reader(copy, source.version());
     check(!reader.readAssetBytes(f.asset.key.hash, 0).wait(wait).reason.empty(), "served unverified asset");
   };
-  auto corrupt = f.asset;
-  corrupt.bytes.front() ^= 1;
-  damaged(corrupt);
-  damaged(module("b", f.asset.bytes));
   damaged(package("b", f.contents));
   auto lengths = f.contents;
   for (auto& asset: lengths.assets) ++asset.bytes;
   auto wrong = package("a", lengths);
   auto fake = source.version();
   fake.contentHash = wrong.key.hash;
-  auto different = std::make_shared<RuntimeClosure>(*closure);
-  different->fetched.emplace(std::pair{CodeKey::PACKAGE, wrong.key.hash}, wrong);
-  PackageAssets reader(std::shared_ptr<const RuntimeClosure>(different), fake);
+  auto different = *closure;
+  different.fetched.emplace(std::pair{CodeKey::PACKAGE, wrong.key.hash}, wrong);
+  PackageAssets reader(different, fake);
   check(!reader.readAssetBytes(f.asset.key.hash, 0).wait(wait).reason.empty(), "ignored asset size");
   for (auto* selected: {&*service, &*assets, &*only}) {
     BindingAssetHandoff handoff;
@@ -3623,7 +3715,7 @@ void residentSecrets(kj::WaitScope& wait) {
       current.current().empty(), "late opening restored an evicted tenant");
   check(gateway.send(wait, "/asset/to-worker").status == 204 &&
       current.current().at("a").contains("replacement"), "reloaded tenant has no redactions");
-  n.store.data[key(n.asset.key)] = "corrupt";
+  n.store.data[key(TenantIdKey{"a", true})] = encodeDeletion(TenantDeletion{"a", 1});
   refresh();
   check(!n.live.consumers().current("a") && current.current().empty(),
       "confirmed withdrawal retained current values");
@@ -4248,7 +4340,7 @@ void peerSources(kj::WaitScope& wait) {
   auto accepted = std::get<ReceivedWorker>(pending.wait(wait));
   auto source = accepted.source;
   check(accepted.placement && full() && count(first) == 1 && count(second) == 1 && count(dir) == 1 &&
-      count(sent.asset) == 1 && count(sent.script) == 1 && !count(unused), "wrong peer read set");
+      !count(sent.asset) && count(sent.script) == 1 && !count(unused), "wrong peer read set");
   auto local = n.live.consumers().current("a")->revision;
   check(!local->view()->manifest.workers.contains("first") && !local->version("second", "future") &&
       !local->content(first.key) && source->bound().limits == n.tenant.defaultLimits &&
@@ -4289,7 +4381,7 @@ void peerSources(kj::WaitScope& wait) {
   };
   corrupt(first, dir);
   corrupt(dir, sent.script);
-  corrupt(sent.asset, unused);
+  corrupt(sent.script, unused);
   n.store.errors[key(first.key)] = {503, first.bytes};
   refused(receive(), "VERSION_UNAVAILABLE");
   n.store.errors.clear();
@@ -4680,19 +4772,31 @@ void residentContent(kj::WaitScope& wait) {
   catalog.start({}).wait(wait);
   check(f.store.directories == std::vector<std::string>(2, manifestsPrefix("default")), "eager tenant load");
   auto held = std::get<Tenant>(catalog.route("entry.test", "/a?q").wait(wait));
-  check(held->content->size() == 4 && f.source.selectWorker("entry.test", "/a", held) == "site", "cold route");
+  check(held->content->size() == 3 && f.source.selectWorker("entry.test", "/a", held) == "site", "cold route");
+  // The node serves what it has verified, whatever becomes of the bucket's
+  // copy. Only an edit reads the bucket, and only for what is new.
   f.source.now = 200;
-  f.store.data[key(f.asset.key)] = "broken";
+  f.store.data[key(f.script.key)] = "broken";
+  catalog.recheckDue().wait(wait);
+  check(catalog.isCurrent(held), "an unchanged tenant was replaced");
+  auto later = module("a", "export default {later: 1}");
+  auto broken = later;
+  broken.bytes = "broken";
+  f.store.put(broken);
+  f.contents.modules.push_back({"later.js", "esm", later.key.hash, later.bytes.size()});
+  f.add("site", "two", package("a", f.contents), true);
+  ++f.tenant.revision;
+  f.store.publish(f.tenant);
+  f.source.now = 400;
   bool failed = false;
   try { catalog.recheckDue().wait(wait); } catch (const kj::Exception&) { failed = true; }
-  check(failed && std::get<LookupError>(catalog.byId("a").wait(wait)) == LookupError::STORAGE_UNAVAILABLE,
-      "corrupt asset left a resident published");
-  check(held->content->size() == 4, "changed an in-flight request");
-  f.store.put(f.asset);
-  f.source.now = 400;
+  check(failed && catalog.isCurrent(held), "a corrupt module was published or withdrew the serving view");
+  f.store.put(later);
+  f.source.now = 600;
   catalog.recheckDue().wait(wait);
-  check(std::holds_alternative<Tenant>(catalog.byId("a").wait(wait)) && !catalog.isCurrent(held),
-      "recovery failed or revived a withdrawn view");
+  auto current = std::get<Tenant>(catalog.byId("a").wait(wait));
+  check(current->manifest.revision == f.tenant.revision && !catalog.isCurrent(held) && held->content->size() == 3,
+      "the edit did not recover or changed an in-flight request");
 }
 }  // namespace
 
@@ -4748,6 +4852,7 @@ int main(int argc, char** argv) {
   openCatalog(wait);
   interruptedFallback(wait);
   gatewayHandoff(wait);
+  filesOnDemand(wait);
   residentAssetAdmission(wait);
   httpAdmission(wait);
   workerSources(wait);

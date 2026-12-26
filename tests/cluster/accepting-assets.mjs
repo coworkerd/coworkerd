@@ -97,6 +97,9 @@ export async function acceptingAssets(cluster) {
     assert.equal(stats.notModified, 1);
     assert.equal(stats.toWorker, 3);
     assert.equal(stats.bytes, Buffer.byteLength(publicBytes) + 2 * Buffer.byteLength(bindingBytes));
+    // HEAD and 304 need no bytes, and a second request finds the file on the disk.
+    const { entries, fetchSucceeded, hits } = state.bundles.assets;
+    assert.deepEqual({ entries, fetchSucceeded, hits }, { entries: 2, fetchSucceeded: 2, hits: 1 });
     for (const [source, wanted] of [['ingress', [5, 3, 2]], ['binding', [2, 1, 1]], ['assetsBinding', [1, 1, 0]]]) {
       const counters = stats.sources[source];
       assert.deepEqual([counters.requests, counters.hits, counters.toWorker], wanted);

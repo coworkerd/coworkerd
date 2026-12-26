@@ -20,19 +20,40 @@ struct CatalogStartup {
   uint64_t metadataReads = 0;
 };
 
+// What a view holds in memory. The control plane's graph names the static
+// files too, for they must stay in the bucket.
+class LoadedContentGraph final: public state::ContentGraph {
+public:
+  std::vector<state::CodeKey> references(const state::Manifest& manifest) const override {
+    return stored.references(manifest);
+  }
+  std::vector<state::CodeKey> references(const state::CodeObject& object) const override {
+    if (object.key.kind != state::CodeKey::PACKAGE) return stored.references(object);
+    std::set<std::string> modules;
+    for (auto& module: state::readDirectory(object).modules) modules.insert(std::move(module.sha256));
+    std::vector<state::CodeKey> result;
+    for (const auto& hash: modules) result.push_back({object.key.tenantId, state::CodeKey::MODULE, hash});
+    return result;
+  }
+
+private:
+  state::ManifestContentGraph stored;
+};
+
 // Construct the source, then the catalog, then the namespace binding.
 // Drain calls before destroying them in reverse order on this event loop.
 template <typename Objects>
 class BucketSource: public RoutedSource {
 public:
   BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget,
-      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock())
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock(), AssetFiles* assetFiles = nullptr)
       : RoutedSource(std::move(defaultHost)), objects(objects), clock(clock), readBudget(readBudget),
-        metadata{objects, clock}, reader(metadata, readBudget), claims(metadata), records(metadata) {}
+        assetFiles(assetFiles), metadata{objects, clock}, reader(metadata, readBudget), claims(metadata), records(metadata) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
   uint64_t manifestReadBudget() const { return readBudget; }
   const state::ContentGraph& contentGraph() const { return graph; }
+  AssetFiles* files() const final { return assetFiles; }
   void trackStartup(CatalogStartup* progress) { metadata.startup = progress; }
   class NamespaceBinding {
   public:
@@ -152,6 +173,16 @@ public:
     return inventory(manifest, {}, {});
   }
 
+  kj::Promise<std::vector<state::CodeObject>> contentAfter(const state::Manifest& next,
+      const std::vector<state::CodeObject>& known) final {
+    std::map<std::pair<state::CodeKey::Kind, std::string_view>, const state::CodeObject*> index;
+    for (const auto& object: known) index.emplace(std::pair{object.key.kind, std::string_view(object.key.hash)}, &object);
+    co_return co_await inventory(next, {}, {}, nullptr, [&](const state::CodeKey& key) {
+      auto it = index.find({key.kind, key.hash});
+      return it == index.end() || it->second->key != key ? nullptr : it->second;
+    });
+  }
+
   // A writer's edit still bears the base revision and computation. New
   // versions and namespaces already name the revision that would commit.
   // Check that prospective shape before following any uploaded references.
@@ -170,12 +201,13 @@ public:
     if (objects.empty()) co_return nullptr;
     --edit.revision;
     co_return std::make_shared<const LoadedTenant>(LoadedTenant{std::move(edit), {},
-        std::make_shared<const std::vector<state::CodeObject>>(std::move(objects))});
+        std::make_shared<const std::vector<state::CodeObject>>(std::move(objects)), assetFiles});
   }
 
 private:
   kj::Promise<std::vector<state::CodeObject>> inventory(const state::Manifest& manifest,
-      Revision base, std::function<bool()> current, const VersionPin* target = nullptr) {
+      Revision base, std::function<bool()> current, const VersionPin* target = nullptr,
+      std::function<const state::CodeObject*(const state::CodeKey&)> known = {}) {
     // Group uses within this one snapshot only. Two tenants can use the
     // same bytes, and two versions can share a directory or a missing leaf.
     struct Use {
@@ -184,13 +216,19 @@ private:
     };
     std::map<std::string, Use> directories;
     std::map<std::string, uint64_t> sizes;
+    std::set<std::string> modules;
     std::vector<state::CodeObject> result;
     const auto& id = manifest.tenantId;
 
     // A trial can reuse verified bytes from this exact tenant. It has
     // no publication step, so reject omissions and corruption here.
     auto read = [&](const state::CodeKey& key) -> kj::Promise<bool> {
-      if (!base) return append(result, key);
+      if (!base) {
+        auto object = known ? known(key) : nullptr;
+        if (!object) return append(result, key);
+        result.push_back(*object);
+        return true;
+      }
       KJ_REQUIRE(current(), "trial superseded");
       if (auto object = base->content(key)) {
         result.push_back(*object);
@@ -231,13 +269,15 @@ private:
       requireStorage(use.assets == !directory.assets.empty(), "tenant asset directory mismatch");
       for (const auto& entry: directory.modules) {
         leaf(entry);
+        modules.insert(entry.sha256);
         if (entry.type == "esm" || entry.type == "cjs") use.mains.erase(entry.name);
       }
       requireStorage(use.mains.empty(), "missing tenant entry module");
       for (const auto& entry: directory.assets) leaf(entry);
     }
 
-    for (const auto& [hash, size]: sizes) {
+    for (const auto& hash: modules) {
+      const auto size = sizes.at(hash);
       state::CodeKey name{id, state::CodeKey::MODULE, hash};
       if (!(co_await read(name))) continue;
       // A digest mismatch must reach the catalog even when the length
@@ -316,12 +356,13 @@ private:
   Objects& objects;
   const kj::MonotonicClock& clock;
   const uint64_t readBudget;
+  AssetFiles* const assetFiles;
   MetadataReads metadata;
   BucketReader<MetadataReads> reader;
   state::BucketClaimDirectory<MetadataReads> claims;
   NamespaceRecords<MetadataReads> records;
   state::NamespaceReader* checked = nullptr;
-  state::ManifestContentGraph graph;
+  LoadedContentGraph graph;
 
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
     auto response = co_await objects.get(state::key(name));

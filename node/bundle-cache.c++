@@ -1,12 +1,11 @@
-#include "reasons.h"
 #include "bundle-cache.h"
 #include "state/keys.h"
-#include "json.h"
 
 #include <kj/debug.h>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <sstream>
 
 namespace coworkerd {
@@ -16,196 +15,161 @@ bool validHash(const std::string& hash) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
   });
 }
-std::string readFile(const std::filesystem::path& path) {
+std::optional<std::string> readFile(const std::filesystem::path& path) {
   std::ifstream input(path, std::ios::binary);
-  KJ_REQUIRE(input.good(), "cache read failed");
   std::ostringstream output;
-  output << input.rdbuf();
-  KJ_REQUIRE(input.good() || input.eof(), "cache read failed");
+  if (input.peek() != std::ifstream::traits_type::eof()) output << input.rdbuf();
+  if (input.bad() || !output.good()) return {};
   return output.str();
+}
+uint64_t onDisk(uint64_t size) {
+  constexpr uint64_t block = 4096;
+  return std::max<uint64_t>(1, size / block + (size % block != 0)) * block;
 }
 }  // namespace
 
-BundleCache::BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer, const std::string& tenantId)
-    : storage(storage), prefix(state::codePrefix(tenantId, state::CodeKey::MODULE)),
-      settings(std::move(config)), timer(timer), tasks(*this) {
-  KJ_REQUIRE(!settings.directory.empty() && settings.maxBytes > 0 &&
-      settings.prefetchConcurrency > 0 && settings.prefetchConcurrency <= 32, "invalid bundle cache configuration");
-  settings.directory /= tenantId;
-  std::filesystem::create_directories(settings.directory);
-  for (const auto& file : std::filesystem::directory_iterator(settings.directory)) {
-    auto hash = file.path().filename().string();
-    if (hash.ends_with(".tmp")) { std::filesystem::remove(file.path()); continue; }
-    if (!validHash(hash) || !file.is_regular_file()) continue;
-    // Recovered entries are verified before indexing; no object store request.
-    auto content = readFile(file.path());
-    if (content.size() > settings.maxBytes || objectSha256(content) != hash) {
-      std::filesystem::remove(file.path()); continue;
+std::string BundleCacheStats::json(uint64_t maxBytes) const {
+  std::ostringstream out;
+  out << "{\"entries\":" << entries << ",\"bytes\":" << bytes << ",\"maxBytes\":" << maxBytes << ",\"hits\":" << hits
+      << ",\"misses\":" << misses << ",\"fetchStarted\":" << fetchStarted << ",\"fetchSucceeded\":" << fetchSucceeded
+      << ",\"fetchedBytes\":" << fetchedBytes << ",\"singleFlightMerged\":" << singleFlightMerged
+      << ",\"evictions\":" << evictions << ",\"notKept\":" << notKept << "}";
+  return out.str();
+}
+
+BundleCache::BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer, BundleCacheStats& stats)
+    : storage(storage), settings(std::move(config)), timer(timer), stats(stats), tasks(*this) {
+  KJ_REQUIRE(!settings.directory.empty() && settings.maxBytes > 0, "invalid file cache configuration");
+  // Take over what an earlier process left, by name and size alone: every
+  // read checks the bytes. Touch nothing here that this cache did not write.
+  namespace fs = std::filesystem;
+  std::error_code error;
+  for (fs::directory_iterator tenants(settings.directory, error), end; !error && tenants != end; tenants.increment(error)) {
+    const auto tenant = tenants->path().filename().string();
+    std::error_code inner;
+    if (!state::validTenantId(tenant) || !tenants->is_directory(inner)) continue;
+    for (fs::directory_iterator files(tenants->path(), inner); !inner && files != end; files.increment(inner)) {
+      auto name = files->path().filename().string();
+      std::error_code ignored;
+      if (name.ends_with(".tmp") && validHash(name.substr(0, name.size() - 4))) fs::remove(files->path(), ignored);
+      if (!validHash(name) || !files->is_regular_file(ignored)) continue;
+      const auto size = files->file_size(ignored);
+      if (!ignored) add(tenant + "/" + name, onDisk(size));
     }
-    index.emplace(hash, Entry{content.size(), ++sequence});
-    bytes += content.size();
   }
   makeRoom(0);
 }
 
-void BundleCache::taskFailed(kj::Exception&&) { lastError = "background cache task failed"; }
-std::filesystem::path BundleCache::path(const std::string& hash) const { return settings.directory / hash; }
-void BundleCache::invalidate(const std::string& hash) {
-  auto found = index.find(hash);
-  if (found != index.end()) { bytes -= found->second.bytes; index.erase(found); }
-  std::filesystem::remove(path(hash));
+void BundleCache::taskFailed(kj::Exception&& error) { KJ_LOG(ERROR, "file cache task failed", error); }
+
+void BundleCache::add(std::string name, uint64_t size) {
+  auto used = lru.insert(lru.end(), name);
+  index.emplace(std::move(name), Entry{size, used});
+  bytes += size;
+  stats.entries = index.size();
+  stats.bytes = bytes;
 }
+
+void BundleCache::drop(const std::string& name) {
+  std::error_code ignored;
+  std::filesystem::remove(settings.directory / name, ignored);
+  auto found = index.find(name);
+  bytes -= found->second.bytes;
+  lru.erase(found->second.used);
+  index.erase(found);
+  stats.entries = index.size();
+  stats.bytes = bytes;
+}
+
 void BundleCache::makeRoom(uint64_t size) {
-  while (bytes > settings.maxBytes - size && !index.empty()) {
-    auto oldest = std::min_element(index.begin(), index.end(), [](const auto& a, const auto& b) {
-      return a.second.used < b.second.used;
-    });
-    auto hash = oldest->first;
-    invalidate(hash);
-    ++evictions;
+  while (!lru.empty() && bytes + size > settings.maxBytes) {
+    drop(std::string(lru.front()));
+    ++stats.evictions;
   }
 }
-std::string BundleCache::fail(const std::string& category, const std::string& reason) {
-  ++failures[category];
-  lastError = reason;
-  return (coworkerd::reasons::CODE_UNAVAILABLE + ": ") + reason;
+
+// A full or read-only disk costs the copy, never the answer.
+void BundleCache::keep(const std::string& name, const std::string& content) {
+  const auto size = onDisk(content.size());
+  if (size > settings.maxBytes) {
+    ++stats.notKept;
+    return;
+  }
+  makeRoom(size);
+  const auto path = settings.directory / name;
+  const auto temporary = path.string() + ".tmp";
+  std::error_code error;
+  std::filesystem::create_directories(path.parent_path(), error);
+  std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+  output.write(content.data(), content.size());
+  output.close();
+  error.clear();
+  if (output.good()) std::filesystem::rename(temporary, path, error);
+  if (!output.good() || error) {
+    std::filesystem::remove(temporary, error);
+    ++stats.notKept;
+    if (!std::exchange(writeFailed, true)) KJ_LOG(ERROR, "cannot keep static files on the local disk", path.c_str());
+    return;
+  }
+  writeFailed = false;
+  add(name, size);
 }
-kj::Promise<std::string> BundleCache::fetch(std::string hash) {
-  const auto temporary = path(hash).string() + ".tmp";
-  try {
-    auto result = co_await storage.get(prefix + hash);
-    if (result.status == 404) co_return fail("notFound", "object not found");
-    if (result.status != 200) co_return fail("fetchFailed", "fetch failed HTTP " + std::to_string(result.status));
-    if (result.bytes.size() > settings.maxBytes) co_return fail("overLimit", "cache size limit exceeded");
-    // Staging and commit are synchronous on the event loop: at most one disk
-    // staging object exists, even when network downloads overlap.
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    output.write(result.bytes.data(), result.bytes.size());
-    output.close();
-    KJ_REQUIRE(output.good(), "cache staging write failed");
-    auto staged = readFile(temporary);
-    if (objectSha256(staged) != hash) {
-      std::filesystem::remove(temporary);
-      co_return fail("hashMismatch", "content hash mismatch");
+
+kj::Promise<BundleCache::Fetched> BundleCache::fetch(std::string tenantId, std::string hash) {
+  if (downloads == DOWNLOADS) {
+    auto turn = kj::newPromiseAndFulfiller<void>();
+    turns.push_back(kj::mv(turn.fulfiller));
+    co_await turn.promise;
+  } else ++downloads;
+  KJ_DEFER({
+    if (turns.empty()) {
+      --downloads;
+    } else {
+      turns.front()->fulfill();
+      turns.pop_front();
     }
-    makeRoom(staged.size());
-    std::filesystem::rename(temporary, path(hash));
-    index.emplace(hash, Entry{staged.size(), ++sequence});
-    bytes += staged.size();
-    ++succeeded;
-    co_return std::string();
+  });
+  ++stats.fetchStarted;
+  try {
+    auto result = co_await storage.get(state::key(state::CodeKey{tenantId, state::CodeKey::MODULE, hash}));
+    if (result.status == 404) co_return Fetched{nullptr, "object not found"};
+    if (result.status != 200) co_return Fetched{nullptr, "fetch failed HTTP " + std::to_string(result.status)};
+    if (objectSha256(result.bytes) != hash) co_return Fetched{nullptr, "content hash mismatch"};
+    ++stats.fetchSucceeded;
+    stats.fetchedBytes += result.bytes.size();
+    keep(tenantId + "/" + hash, result.bytes);
+    co_return Fetched{std::make_shared<const std::string>(std::move(result.bytes)), {}};
   } catch (const kj::Exception& error) {
-    std::filesystem::remove(temporary);
-    const bool timedOut = error.getType() == kj::Exception::Type::OVERLOADED;
-    co_return fail(timedOut ? "fetchTimeout" : "fetchFailed", timedOut ? "fetch timed out" : "fetch failed");
-  } catch (const std::exception&) {
-    std::filesystem::remove(temporary);
-    co_return fail("fetchFailed", "fetch failed (cache I/O)");
+    co_return Fetched{nullptr, error.getType() == kj::Exception::Type::OVERLOADED ? "fetch timed out" : "fetch failed"};
   }
 }
 
-kj::Promise<std::string> BundleCache::ensure(std::string hash, double remainingMs) {
-  KJ_REQUIRE(validHash(hash), "invalid bundle hash");
-  auto cached = index.find(hash);
-  if (cached != index.end()) {
-    cached->second.used = ++sequence;
-    ++hits;
-    return std::string();
-  }
-  ++misses;
-  auto found = flights.find(hash);
-  if (found == flights.end()) {
-    ++started;
-    auto flight = fetch(hash).then([this, hash](std::string reason) {
-      flights.erase(hash);
-      return reason;
-    }).fork();
-    auto inserted = flights.emplace(hash, std::make_unique<kj::ForkedPromise<std::string>>(kj::mv(flight))).first;
-    tasks.add(inserted->second->addBranch().ignoreResult());
-    found = inserted;
-  } else ++merged;
-  auto branch = found->second->addBranch();
-  auto delay = static_cast<int64_t>(std::max(0.0, std::min(remainingMs, 86400000.0)) * 1000);
-  return branch.exclusiveJoin(timer.afterDelay(delay * kj::MICROSECONDS).then([this] {
-    return fail("waitTimeout", "fetch timed out (call deadline)");
-  }));
-}
-
-kj::Promise<BundleCache::Read> BundleCache::read(std::string hash, double remainingMs) {
-  auto reason = co_await ensure(hash, remainingMs);
-  if (!reason.empty()) co_return Read{{}, std::move(reason)};
-  std::string content;
-  bool valid = false;
-  try {
-    content = readFile(path(hash));
-    valid = objectSha256(content) == hash;
-  } catch (const kj::Exception&) {}
-  if (valid) co_return Read{std::move(content), {}};
-  // Never serve bytes that failed verification; the next read fetches again.
-  invalidate(hash);
-  co_return Read{{}, fail("diskInvalidated", "cached content hash mismatch")};
-}
-
-kj::Promise<std::string> BundleCache::source(std::string hash) {
-  while (true) {
-    auto reason = co_await ensure(hash, storage.config().timeoutMs + 1);
-    KJ_REQUIRE(reason.empty(), "bundle source unavailable", reason.c_str());
-    std::string content;
-    bool valid = false;
-    try {
-      content = readFile(path(hash));
-      valid = objectSha256(content) == hash;
-    } catch (const kj::Exception&) {}
-    if (valid) co_return content;
-    // Never return bytes read from disk until the exact buffer being returned
-    // has passed SHA-256. Eviction or corruption triggers the same single flight.
-    invalidate(hash);
-    ++failures["diskInvalidated"];
-  }
-}
-void BundleCache::prefetch(std::vector<std::string> hashes) {
-  // A deployment may reuse every bundle, or leave only one cache miss.
-  // KJ coroutines start synchronously, so an empty worker cannot consume a
-  // concurrency slot: launching must also require queued work.
-  std::erase_if(hashes, [this](const auto& hash) { return index.contains(hash); });
-  std::sort(hashes.begin(), hashes.end());
-  hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
-  prefetchHashes = std::move(hashes);
-  ++prefetchEpoch;
-  prefetchPending = prefetchHashes.size();
-  while (prefetchActive < settings.prefetchConcurrency && !prefetchHashes.empty()) {
-    ++prefetchActive;
-    tasks.add(prefetchLoop());
-  }
-}
-kj::Promise<void> BundleCache::prefetchLoop() {
-  while (!prefetchHashes.empty()) {
-    const auto epoch = prefetchEpoch;
-    auto hash = std::move(prefetchHashes.back());
-    prefetchHashes.pop_back();
-    uint32_t backoff = 100;
-    while (epoch == prefetchEpoch) {
-      auto reason = co_await ensure(hash, storage.config().timeoutMs + 1);
-      if (epoch != prefetchEpoch) break;
-      if (reason.empty()) { --prefetchPending; break; }
-      ++prefetchFailures;
-      co_await timer.afterDelay(backoff * kj::MILLISECONDS);
-      backoff = std::min<uint32_t>(backoff * 2, 5000);
+kj::Promise<BundleCache::Read> BundleCache::read(std::string tenantId, std::string hash, double remainingMs) {
+  KJ_REQUIRE(state::validTenantId(tenantId) && validHash(hash), "invalid file name");
+  const auto name = tenantId + "/" + hash;
+  if (auto cached = index.find(name); cached != index.end()) {
+    auto content = readFile(settings.directory / name);
+    if (content && objectSha256(*content) == hash) {
+      lru.splice(lru.end(), lru, cached->second.used);
+      ++stats.hits;
+      co_return Read{std::move(*content), {}};
     }
+    drop(name);
   }
-  --prefetchActive;
-}
-std::string BundleCache::json() const {
-  std::ostringstream out;
-  out << "{\"backend\":" << json::quote(storage.config().backend) << ",\"entries\":" << index.size()
-      << ",\"bytes\":" << bytes << ",\"maxBytes\":" << settings.maxBytes << ",\"hits\":" << hits
-      << ",\"misses\":" << misses << ",\"fetchStarted\":" << started << ",\"fetchSucceeded\":" << succeeded
-      << ",\"singleFlightMerged\":" << merged << ",\"evictions\":" << evictions
-      << ",\"prefetchQueueLength\":" << prefetchPending << ",\"prefetchFailures\":" << prefetchFailures
-      << ",\"lastError\":" << json::quote(lastError) << ",\"failures\":{";
-  size_t i = 0;
-  for (const auto& [reason, count] : failures) { if (i++) out << ','; out << json::quote(reason) << ':' << count; }
-  out << "}}";
-  return out.str();
+  ++stats.misses;
+  auto flight = flights.find(name);
+  if (flight == flights.end()) {
+    auto started = fetch(std::move(tenantId), std::move(hash)).then([this, name](Fetched result) {
+      flights.erase(name);
+      return result;
+    }).fork();
+    tasks.add(started.addBranch().ignoreResult());
+    flight = flights.emplace(name, std::make_unique<kj::ForkedPromise<Fetched>>(kj::mv(started))).first;
+  } else ++stats.singleFlightMerged;
+  auto delay = static_cast<int64_t>(std::max(0.0, std::min(remainingMs, 86400000.0)) * 1000);
+  auto result = co_await flight->second->addBranch().exclusiveJoin(
+      timer.afterDelay(delay * kj::MICROSECONDS).then([] { return Fetched{nullptr, "fetch timed out (call deadline)"}; }));
+  if (!result.bytes) co_return Read{{}, std::move(result.reason)};
+  co_return Read{*result.bytes, {}};
 }
 }  // namespace coworkerd

@@ -94,7 +94,7 @@ public:
         {}, id, {}, version, std::move(pins)};
     AdmittedIngress admission{std::move(selected), std::move(request), std::move(*execution), {}};
     if (version->assets) {
-      auto reader = std::make_shared<PackageAssets>(admission.execution.source.revision, *version);
+      auto reader = std::make_shared<PackageAssets>(admission.execution.source, *version);
       live.publishAsset(runtimeHostname(std::move(host)), admission.request.views().source, {version, reader});
       AssetLayer layer(*reader, stats, timer, 0, table);
       auto reply = co_await layer.prepare(*version, AssetLayer::Source::INGRESS, method, path, headers, deadline);

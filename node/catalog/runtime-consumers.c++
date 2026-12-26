@@ -150,7 +150,6 @@ const VersionDefinition& fetchLocked(RuntimeClosure& result, const VersionPin& p
     if (module.name == v.mainModule && (module.type == "esm" || module.type == "cjs")) main = true;
   }
   KJ_REQUIRE(main && v.assets == !package.assets.empty(), "incomplete locked package");
-  for (const auto& asset : package.assets) verify(asset);
   return result.locked.emplace(pin.workerId, std::move(v)).first->second;
 }
 }  // namespace

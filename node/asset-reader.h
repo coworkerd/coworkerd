@@ -19,4 +19,15 @@ public:
   virtual kj::Promise<AssetRead> readAssetBytes(std::string hash, double deadline) = 0;
 };
 
+// The bytes of static files, for any tenant and from any node loop. They come
+// from the local disk, or from the bucket at the first request.
+class AssetFiles {
+public:
+  virtual ~AssetFiles() noexcept(false) = default;
+  virtual kj::Promise<AssetRead> read(std::string tenantId, std::string hash, double deadline) = 0;
+  // Ends only with a failure that must stop the node.
+  virtual kj::Promise<void> watch() = 0;
+  virtual std::string json() const = 0;
+};
+
 } // namespace coworkerd

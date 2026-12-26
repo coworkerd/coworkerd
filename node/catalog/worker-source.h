@@ -128,7 +128,7 @@ public:
     if (versionPin(target) != pin || (!target.assets && (assetsOnly || !target.hasCode()))) return {};
     BoundTarget result;
     result.version = std::shared_ptr<const VersionDefinition>(closure, &target);
-    if (target.assets) result.assets = std::make_shared<PackageAssets>(closure, target);
+    if (target.assets) result.assets = std::make_shared<PackageAssets>(*closure, target);
     if (!assetsOnly && target.hasCode()) result.source = std::make_shared<const WorkerSource>(closure, pin, policy);
     return result;
   }
