@@ -300,8 +300,8 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   auto row = disk.lookup(at(0));
   KJ_REQUIRE(row.has_value() && !row->firstReceiptMs && !row->lastNoticeMs &&
       disk.fenced(shard, term) && !disk.admissionClosed() && !disk.lookup(at(1, 1)));
-  // Lose the last file under a valid head. No mutation or re-open can
-  // silently shorten the prefix. Restore the same file, then retry.
+  // A file that cannot be read now is not a lost one. No mutation or
+  // re-open can shorten the prefix for it. Restore the file, then retry.
   std::filesystem::path path;
   for (auto& item: std::filesystem::directory_iterator(directory)) {
     if (item.path().extension() == ".record") path = item.path();
@@ -309,6 +309,7 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   KJ_REQUIRE(!path.empty());
   auto held = directory.parent_path() / "held";
   std::filesystem::rename(path, held);
+  std::filesystem::create_directory(path);
   reject([&] { disk.readCommit(at(4)); });
   reject([&] { disk.trim(at(4), false, 15).wait(wait); });
   reject([&] { disk.lookup(at(0)); });
@@ -316,12 +317,16 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   reject([&] { disk.admissionClosed(); });
   reject([&] { disk.recover({}, "", 4); });
   reject([&] { disk.settleFailedAppend(at(4)).wait(wait); });
+  std::filesystem::remove(path);
   std::filesystem::rename(held, path);
   disk.settleFailedAppend(at(4)).wait(wait);
   KJ_REQUIRE(disk.readCommit(at(4)).number == 4);
   { auto lost = disk.trim(at(4), false, 16); }
   auto page = disk.uploadedFor(shard, term, "", 1).wait(wait);
-  KJ_REQUIRE(page.databases == std::vector{db} && page.next.empty() && !std::filesystem::exists(path));
+  KJ_REQUIRE(page.databases == std::vector{db} && page.next.empty());
+  // The file goes after the round that took its position to the disk.
+  for (int i = 0; i < 1000 && std::filesystem::exists(path); ++i) ::usleep(5000);
+  KJ_REQUIRE(!std::filesystem::exists(path));
   auto saved = disk.lookup(at(0));
   KJ_REQUIRE(saved->uploadedThrough == 4 && saved->notifiedThrough == 3 &&
       saved->uploadedChecksum == bit + 4 && !saved->firstRetained);

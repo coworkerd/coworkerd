@@ -497,7 +497,8 @@ struct WriterHost::Writer final: OwnerIO {
   kj::Promise<void> persist(OwnerAction action) {
     auto& first = *opening;
     auto job = std::make_shared<const OwnerFileJob>(OwnerFileJob{first.start.local, first.start.epoch,
-        first.space, first.db(), first.term(), first.winner.shard.number, std::move(action)});
+        first.space, first.db(), first.term(), first.winner.shard.number, std::move(action),
+        first.winner.partners.empty()});
     auto current = [&] { return job->appends() ? keeps() : leased(); };
     KJ_REQUIRE(current());
     auto answer = co_await host.log.ownerFiles(job);

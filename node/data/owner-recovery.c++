@@ -26,6 +26,17 @@ RecoveryJournal::RecoveryJournal(const kj::Directory& directory, Database databa
       name(ownerStem(this->database, term) + ".recovery") {}
 
 OwnerEvidence RecoveryJournal::read() const {
+  auto evidence = saved();
+  if (!evidence.registered || evidence.settled) return evidence;
+  auto end = std::max(evidence.exposed, evidence.published);
+  auto exists = [&](uint64_t n) {
+    return directory.exists(kj::Path::parse(kj::str(ownerStem(database, term).c_str(), "-", n, ".commit")));
+  };
+  while (end != UINT64_MAX && exists(end + 1)) evidence.exposed = ++end;
+  return evidence;
+}
+
+OwnerEvidence RecoveryJournal::saved() const {
   KJ_IF_SOME(file, directory.tryOpenFile(kj::Path::parse(name.c_str()))) {
     auto bytes = file->readAllText();
     std::string_view rest(bytes.begin(), bytes.size());
@@ -47,14 +58,14 @@ OwnerEvidence RecoveryJournal::read() const {
   return {database, term};
 }
 
-void RecoveryJournal::save(const OwnerEvidence& state) const {
+void RecoveryJournal::save(const OwnerEvidence& state, bool flush) const {
   auto bytes = kj::str(name.c_str(), "\n", unsigned(state.registered), "\n", state.exposed,
       "\n", state.published, "\n", state.settled, "\n", unsigned(state.deletion), "\n");
   auto next = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
   next->get().writeAll(bytes);
-  next->get().sync();
+  if (flush) next->get().sync();
   next->commit();
-  directory.sync();
+  if (flush) directory.sync();
 }
 
 void RecoveryJournal::registered(const state::NamespaceRegistration& registration) {
@@ -65,14 +76,14 @@ void RecoveryJournal::registered(const state::NamespaceRegistration& registratio
   save(evidence);
 }
 
-void RecoveryJournal::expose(uint64_t position) {
-  auto evidence = read();
-  KJ_REQUIRE(position && !evidence.settled, "closed recovery stream");
-  evidence.exposed = std::max(position, evidence.exposed);
+void RecoveryJournal::endsAt(uint64_t position) {
+  auto evidence = saved();
+  KJ_REQUIRE(!evidence.settled && position >= evidence.published, "closed recovery stream");
+  evidence.exposed = position;
   save(evidence);
 }
 
-void RecoveryJournal::published(const FileKey& accepted) {
+void RecoveryJournal::published(const FileKey& accepted, bool flush) {
   (void)key(accepted);
   auto& file = accepted.file;
   KJ_REQUIRE(accepted.database == database && file.term == term && file.kind != File::CUT);
@@ -85,7 +96,7 @@ void RecoveryJournal::published(const FileKey& accepted) {
       "publication of a superseded record");
   KJ_REQUIRE(file.start - 1 <= evidence.published, "unproved publication prefix");
   evidence.published = std::max(evidence.published, file.end);
-  save(evidence);
+  save(evidence, flush);
 }
 
 void RecoveryJournal::inherit(const FileKey& cut, const VerifiedHistory& history) {

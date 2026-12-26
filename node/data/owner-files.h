@@ -12,11 +12,12 @@ namespace coworkerd::data {
 // serialized file worker. A failed operation must not authorize deletion.
 class OwnerFiles {
 public:
-  OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uint32_t shard);
+  OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uint32_t shard, LateDisk late = {});
 
   static kj::Path roster(const Shard&, uint64_t number);
   void prepare(const state::NamespaceRegistration&, const File& answered, const VerifiedHistory&);
-  void append(const Commit&);
+  // Returns once the record is in its file, or on the disk if flushed.
+  OwnerEvidence append(const Commit&, bool flush = true);
   std::optional<Commit> read(uint64_t number) const;
   void published(const FileKey&, uint64_t previous);
   static constexpr const char* SUPERSEDED = "owner-superseded";
@@ -32,6 +33,7 @@ private:
   Database db;
   Term epoch;
   uint32_t shard;
+  LateDisk late;
   RecoveryJournal journal;
   kj::Path path(uint64_t number) const;
 };
@@ -114,7 +116,10 @@ struct OwnerFileJob {
   uint32_t shard;
   OwnerAction action;
 
-  OwnerFileReply run(const std::filesystem::path& stack) const;
+  // A record of a term without partners. This disk alone has it.
+  bool onlyCopy = true;
+
+  OwnerFileReply run(const std::filesystem::path& stack, LateDisk late = {}) const;
   void verify(const OwnerFileReply&) const;
   // A new record. Its refusal ends the stream, so a lease in doubt has to
   // do for it. Every other action clears or settles something on evidence

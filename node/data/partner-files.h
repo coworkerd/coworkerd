@@ -32,7 +32,8 @@ inline void selectPartnerWork(const PartnerIO& io, const std::optional<PartnerSc
 class PartnerFiles {
 public:
   static constexpr auto SUPERSEDED = "partner-superseded";
-  explicit PartnerFiles(const kj::Directory& directory): directory(directory) { reload(); }
+  explicit PartnerFiles(const kj::Directory& directory, LateDisk late = {})
+      : directory(directory), late(std::move(late)) { reload(); }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerFiles);
 
   void reload();
@@ -54,6 +55,9 @@ public:
   // Exact suffix after a durable term fence. Never advances coverage.
   std::string supersede(const PartnerPosition&, const kj::Directory& stack);
   void discard(const PartnerPosition&, PartnerNamespace::Status);
+  // At an ordinary stop. Up to 0.7.8 a node needs the position of a stream
+  // to its last record, and somebody may go back to it.
+  void leave();
 
 private:
   friend class PartnerFileIndex;
@@ -64,12 +68,13 @@ private:
     std::optional<uint32_t> pageSize;
   };
   const kj::Directory& directory;
+  LateDisk late;
   std::map<std::string, Stream> streams;
   std::set<std::string> roster, pending, deleted, fences, superseded;
   bool closed = false, ready = false;
 
   Stream previous(const PartnerPosition&) const;
-  void replace(std::string id, Stream next, const PartnerRecovery& prior);
+  void advanceBucket(const std::string& id, const PartnerRecovery& row, const PartnerRecovery& prior);
   void index(const std::string& id, Stream next);
   static void advance(Stream&, const Commit&, bool prefix, std::optional<uint64_t> nowMs);
 };

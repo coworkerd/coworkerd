@@ -3599,7 +3599,7 @@ void nodePortTest(std::string_view mode) {
     live.published({published, {File::SMALL_LOG, 1, 1, term}});
     RecoveryJournal deleted(*owners, removedFacet, term);
     deleted.registered(namespaces.record);
-    deleted.expose(2);
+    deleted.endsAt(2);
     deleted.settle(2, DeletionBasis::FACET);
     auto ticket = std::make_shared<const Member>(self);
     OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
@@ -3686,6 +3686,8 @@ void nodePortTest(std::string_view mode) {
     auto request = writer.reserve(1, 7);
     request.hold.neverSent();
     auto saved = records.evidence();
+    // A covered record goes after the round that took its position to the disk.
+    for (int i = 0; i < 1000 && records.read(1); ++i) ::usleep(5000);
     KJ_REQUIRE(!records.read(1));
     if (pruned) {
       KJ_REQUIRE(!saved.published && saved.settled == 1 && saved.deletion == DeletionBasis::SUPERSEDED);

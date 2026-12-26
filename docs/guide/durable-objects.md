@@ -369,10 +369,16 @@ partners without moving ownership.
 ### What a successful write means
 
 Each open term fixes the owner, its partners and the required number of confirmations. A
-partner flushes the record to disk before answering. The owner needs a live lease and a
-contiguous local flush through the commit. With partners it also needs enough partner
-answers or verified bucket coverage through the commit. A new facet first needs its exact
-parent and name registered in the bucket, even on one node.
+partner writes the record to a file and answers. The disk follows within moments. The owner needs
+a live lease, the record in a file of its own and enough partner answers or verified bucket
+coverage through the commit. Without partners it flushes the record to its disk before it
+confirms. A new facet first needs its exact parent and name registered in the bucket, even on one
+node.
+
+**A process or a machine that fails takes no confirmed write with it.** If all machines that hold
+a write lose their power at nearly the same time, the last moment of writing can be lost. The
+same holds if a partner loses its power right after its answer and the owner is lost for good
+before it has uploaded the write, by default within 30 seconds, or sent it again.
 
 | Members | Default partners | Partner answers for a write | Answers for takeover after owner loss |
 | --- | ---: | ---: | ---: |

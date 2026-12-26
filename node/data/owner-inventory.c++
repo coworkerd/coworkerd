@@ -45,10 +45,11 @@ OwnerEvidence identify(const kj::Directory& directory, std::string_view stem) {
 // Recover the shard from the first surviving record. The reader checks
 // the full canonical header and digest, including the shard, on every
 // record. This value is not a substitute for a namespace registration.
-uint32_t readShard(const kj::Directory& dir, const std::string& stem, uint64_t number) {
+// Nothing if the file is too short to have one.
+std::optional<uint32_t> readShard(const kj::Directory& dir, const std::string& stem, uint64_t number) {
   auto file = dir.openFile(kj::Path::parse(kj::str(stem.c_str(), "-", number, ".commit")));
   kj::byte bytes[4];
-  KJ_REQUIRE(file->read(140, kj::arrayPtr(bytes, 4)) == 4, "short owner header");
+  if (file->read(140, kj::arrayPtr(bytes, 4)) != 4) return {};
   return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8) | (uint32_t(bytes[2]) << 16) |
       (uint32_t(bytes[3]) << 24);
 }
@@ -157,6 +158,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
         if (n <= through) continue;
         KJ_REQUIRE(n == saved.settled && n - 1 == through, "incomplete terminal admission");
         shard = readShard(*directory, stem, n);
+        KJ_REQUIRE(shard.has_value(), "short owner header");
         auto entry = OwnerFiles(*directory, saved.database, saved.term, *shard).read(n);
         KJ_REQUIRE(entry.has_value(), "missing terminal admission");
         through = entry->number;
@@ -174,21 +176,40 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     auto through = saved.published;
     OwnerInventory::Retained retained{saved, {}, {}};
     std::optional<uint64_t> prior;
+    // This machine can have lost its power before the last records of a
+    // term with partners reached the disk. Those have them. Nothing after
+    // the first that is missing or unusable is worth anything.
+    bool ends = false;
     for (auto n: group.numbers) {
       if (n <= saved.published) continue;
-      // The serialized writer may have installed one record before
-      // syncing its watermark. A second unaccounted write is impossible.
-      KJ_REQUIRE(saved.registered && n == through + 1 && through <= std::max(saved.published, saved.exposed),
-          "gap in local owner history");
-      if (!retained.shard) retained.shard = readShard(*directory, stem, n);
-      auto entry = OwnerFiles(*directory, saved.database, saved.term, *retained.shard).read(n);
-      KJ_REQUIRE(entry.has_value() && (!prior || *prior == entry->preChecksum),
-          "broken local owner chain");
+      KJ_REQUIRE(saved.registered, "owner record of an unregistered stream");
+      auto name = kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit"));
+      std::optional<Commit> entry;
+      if (!ends && n == through + 1) {
+        bool unusable = false;
+        auto shard = retained.shard ? retained.shard : readShard(*directory, stem, n);
+        if (shard) entry = journal::read(*directory, name, saved.database, *shard, saved.term, n, nullptr, &unusable);
+        if (entry) retained.shard = shard;
+      }
+      if (!entry) {
+        KJ_REQUIRE(mode == Scan::STARTUP, "gap in local owner history", stem.c_str(), n);
+        ends = true;
+        directory->remove(name);
+        continue;
+      }
+      KJ_REQUIRE(!prior || *prior == entry->preChecksum, "broken local owner chain");
       if (!prior) retained.firstPreChecksum = entry->preChecksum;
       retained.bytes.push_back(ownerRecordBytes(entry->payload.frames.size()));
       if (mode != Scan::HANDOVER) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
       prior = entry->postChecksum;
       through = n;
+    }
+    if (mode == Scan::STARTUP && (ends || through < saved.exposed)) {
+      KJ_LOG(WARNING, "local owner records end before the last write", stem.c_str(), through, saved.exposed);
+      directory->sync();
+      RecoveryJournal journal(*directory, saved.database, saved.term);
+      journal.endsAt(through);
+      retained.evidence = saved = journal.read();
     }
     KJ_REQUIRE(through >= saved.exposed, "missing exposed owner tail");
     visit(*directory, std::move(retained), through);

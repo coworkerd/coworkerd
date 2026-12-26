@@ -1146,7 +1146,7 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   // The new term reuses position 2. Even identical image bytes there
   // cannot prove publication of the previous term's second record.
   auto history = selected({cut.file, first.file, opening, {File::SMALL_LOG, 2, 2, serving}}, replay);
-  OwnerEvidence expected{db, term, true, partial ? 2u : 3u, 1, 3, DeletionBasis::SUPERSEDED};
+  OwnerEvidence expected{db, term, true, 3, 1, 3, DeletionBasis::SUPERSEDED};
   if (partial) {
     // Construct the durable state between two removals. The terminal
     // position outlives the only file that established admission 3.
@@ -1158,8 +1158,9 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
     auto shorter = expected;
     shorter.settled = 0;
     shorter.deletion = DeletionBasis::NONE;
-    auto wrong = SelectedOwnerCut::verify(history, serving, holder, shorter, 2);
-    KJ_REQUIRE(kj::runCatchingExceptions([&] { journal.settle(wrong); }) != kj::none);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      journal.settle(SelectedOwnerCut::verify(history, serving, holder, shorter, 2));
+    }) != kj::none);
     dir->remove(last);
     if (cleanup == Cleanup::INDEX_ONLY) dir->remove(kj::Path::parse(kj::str(stem.c_str(), "-2.commit")));
     dir->sync();
@@ -1229,7 +1230,7 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   Database sibling{{space.namespaceId, std::string(64, 'a')}, 0};
   RecoveryJournal cold(*dir, sibling, term);
   cold.registered(space);
-  cold.expose(1);
+  cold.endsAt(1);
   TermRecord old{{space.namespaceId, 0}, term, {epoch->nodeId, 1}, "original",
       std::string(32, 'a'), {"peer"}, 1};
   TermRecord next = old;
@@ -1274,7 +1275,7 @@ void partialMerge(kj::WaitScope& wait) {
   auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
   RecoveryJournal journal(*dir, db, term);
   journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
-  journal.expose(12);
+  journal.endsAt(12);
   journal.published({db, base});
   OwnerInventory inventory;
   auto& stream = inventory.streams.emplace_back(OwnerInventory::Retained{
@@ -1316,7 +1317,7 @@ void selectedReplay(kj::WaitScope& wait) {
   auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
   RecoveryJournal journal(*dir, db, term);
   journal.registered({db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
-  journal.expose(2);
+  journal.endsAt(2);
   OwnerInventory inventory;
   auto& stream = inventory.streams.emplace_back(OwnerInventory::Retained{
       journal.read(), 0, {100, 100}, {replay.at(0).second, replay.at(1).second}});

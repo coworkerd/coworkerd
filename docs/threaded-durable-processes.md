@@ -215,8 +215,8 @@ multiple threads. Keep precisely which peers were selected, their positive recor
 flush and empty-selected-peer fallback, and the current confirmation deadline. With selected peers, the
 same positive acknowledgements of the individual record are required, including existing reachability
 rules. An empty selection requires a successful local flush. An unreachable nonempty selection cannot
-use that fallback. Simultaneous loss of the owner and the acknowledging peers can still lose an
-unpublished tail.
+use that fallback. With peers nobody waits for a disk. Simultaneous loss of the owner and the
+acknowledging peers can still lose an unpublished tail.
 A failed response can have an uncertain outcome. Confirm, trim, drop, replay, repair and exclusion still
 operate on the same records. Keep sequence and epoch checks at the node and preserve the peer fence floor,
 recoverability of old manifests and tails, and current quarantine of failed or uncertain writes.

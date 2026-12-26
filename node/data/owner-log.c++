@@ -1229,6 +1229,12 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos, ResumeReason 
   if (it == s.partners.end() || !matches(pos, s.db, s.shard, s.term) ||
       !s.facetReady || through > s.local || !s.active()) return;
   auto& peer = it->second;
+  // Its machine lost its power before the last records reached the disk.
+  // Send them again. What was confirmed stays confirmed.
+  if (through < peer.durable) {
+    peer.durable = through;
+    reason = ResumeReason::RECONNECTED;
+  }
   // A refusal only locates a gap. Coalesce identical or older reports
   // until progress, new bucket evidence or the next retry interval.
   auto cursor = std::max({through, s.bucket, peer.durable});

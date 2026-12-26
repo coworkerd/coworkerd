@@ -85,13 +85,13 @@ std::string encode(const std::string& name, const PartnerRecovery* row, bool del
 }
 
 void save(const kj::Directory& directory, const std::string& name,
-    const PartnerRecovery* row = nullptr, bool deleted = false) {
+    const PartnerRecovery* row = nullptr, bool deleted = false, bool flush = true) {
   auto file = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
   auto body = encode(name, row, deleted);
   file->get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
-  file->get().sync();
+  if (flush) file->get().sync();
   file->commit();
-  directory.sync();
+  if (flush) directory.sync();
 }
 
 // The index stores no timestamps from a previous process's monotonic
@@ -180,10 +180,13 @@ void PartnerFiles::index(const std::string& id, Stream next) {
   streams.insert_or_assign(id, std::move(next));
 }
 
-void PartnerFiles::replace(std::string id, Stream next, const PartnerRecovery& prior) {
-  save(directory, id + ".head", &next.row);
-  remove(directory, id, prior, next.row.uploadedThrough);
-  index(id, std::move(next));
+// The records themselves tell how far a stream goes. Its position is only
+// written when the bucket has more of it.
+void PartnerFiles::advanceBucket(const std::string& id, const PartnerRecovery& row, const PartnerRecovery& prior) {
+  save(directory, id + ".head", &row, false, false);
+  for (auto n = prior.uploadedThrough; n < std::min(row.uploadedThrough, prior.durable.through);)
+    late.remove(directory, path(id, ++n));
+  late.written();
 }
 
 void PartnerFiles::advance(Stream& next, const Commit& entry, bool prefix, std::optional<uint64_t> nowMs) {
@@ -286,45 +289,42 @@ void PartnerFiles::reload() {
       deleted.insert(id);
       continue;
     }
-    KJ_REQUIRE(group.head, "partner records without an index");
     Stream next{{position(id), 0, 0}, {}, {}};
     auto& row = next.row;
-    bool discarded = load(directory, id + ".head", &row);
-    auto through = row.durable.through;
-    const auto prior = row;
-    auto checked = row.settledThrough ? through : row.uploadedThrough;
-    auto previous = row.uploadedChecksum;
+    const bool discarded = group.head && load(directory, id + ".head", &row);
+    // Count on from what the bucket has. This machine can have lost its
+    // power, and then the last records before it are missing or unusable.
+    // Nothing after the first of those is worth anything.
+    const auto covered = row.uploadedThrough, admitted = row.closedThrough ? row.durable.through : UINT64_MAX;
+    if (!row.settledThrough) row.durable.through = covered;
+    bool ends = false;
     std::sort(group.entries.begin(), group.entries.end());
     for (auto n: group.entries) {
-      if (discarded || n <= row.uploadedThrough || (row.settledThrough && n <= through)) {
-        directory.tryRemove(path(id, n));
-        continue;
+      if (!discarded && !ends && n > row.durable.through) {
+        KJ_REQUIRE(n <= admitted, "partner write after its facet closed");
+        bool prefix = false, unusable = false;
+        auto entry = journal::read(directory, path(id, n), row.durable.database, row.durable.shard,
+            row.durable.term, n, &prefix, &unusable);
+        if (entry && (n - 1 == row.durable.through || prefix)) {
+          advance(next, *entry, prefix, {});
+          continue;
+        }
+        KJ_LOG(WARNING, "partner records end before the last file", id.c_str(), row.durable.through, n);
+        ends = true;
       }
-      bool prefix;
-      auto entry = record(directory, id, row.durable, n, prefix);
-      if (n > through) {
-        // A single file may have reached the directory before its
-        // replacement index. Import only that exact writer's proof.
-        auto shard = Shard{row.durable.database.object.namespaceId, row.durable.shard};
-        KJ_REQUIRE(!row.closedThrough && !closed && !fences.contains(scope(shard, row.durable.term)) &&
-            checked == through && n == group.entries.back(), "unsettled partner writes");
-        advance(next, entry, prefix, {});
-        break;
-      }
-      KJ_REQUIRE(n - 1 == checked && (!previous || *previous == entry.preChecksum),
-          "incomplete partner journal");
-      checked = n;
-      previous = next.post = entry.postChecksum;
-      next.pageSize = entry.payload.pageSize;
+      directory.tryRemove(path(id, n));
     }
-    KJ_REQUIRE(checked == through, "missing partner tail");
     if (discarded) {
       deleted.insert(id);
-    } else if (row.durable.through > through) {
-      replace(id, std::move(next), prior);
-    } else {
-      index(id, std::move(next));
+      continue;
     }
+    auto kept = std::ranges::find_if(group.entries, [&](uint64_t n) { return n > covered; });
+    if (kept != group.entries.end() && *kept <= row.uploadedThrough) {
+      // A later record proves that the bucket has the ones before it.
+      save(directory, id + ".head", &row);
+      for (; kept != group.entries.end() && *kept <= row.uploadedThrough; ++kept) directory.tryRemove(path(id, *kept));
+    }
+    index(id, std::move(next));
   }
   directory.sync();
   ready = true;
@@ -371,11 +371,13 @@ void PartnerFiles::append(const Commit& entry, bool prefix, uint64_t nowMs) {
   } else {
     advance(next, entry, prefix, nowMs);
     ready = false;
-    if (!streams.contains(id)) save(directory, id + ".head", &prior);
-    journal::install(directory, path(id, n), entry, prefix, true);
+    journal::install(directory, path(id, n), entry, prefix, true, false);
+    late.written();
   }
   ready = false;
-  replace(id, std::move(next), prior);
+  if (row.uploadedThrough != prior.uploadedThrough || row.uploadedChecksum != prior.uploadedChecksum ||
+      row.uploadedPageSize != prior.uploadedPageSize) advanceBucket(id, row, prior);
+  index(id, std::move(next));
   ready = true;
 }
 
@@ -408,7 +410,8 @@ PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t no
     row.lastNoticeMs = std::max(nowMs, row.lastNoticeMs.value_or(0));
   }
   ready = false;
-  replace(id, std::move(next), prior);
+  advanceBucket(id, row, prior);
+  index(id, std::move(next));
   ready = true;
   return streams.at(id).row;
 }
@@ -566,6 +569,7 @@ std::string PartnerFiles::supersede(const PartnerPosition& pos, const kj::Direct
   // The receipt names the whole remaining suffix. Persist it before
   // reclaiming any frames and retire the head only after their sync.
   ready = false;
+  save(directory, id + ".head", &row);
   save(directory, id + "." + std::to_string(pos.through) + ".superseded");
   remove(directory, id, row, pos.through);
   directory.tryRemove(kj::Path::parse((id + ".head").c_str()));
@@ -594,6 +598,13 @@ void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status 
   pending.erase(id);
   streams.erase(id);
   ready = true;
+}
+
+void PartnerFiles::leave() {
+  if (!ready) return;
+  for (auto& [id, item]: streams)
+    if (item.row.lastRetained) save(directory, id + ".head", &item.row, false, false);
+  late.written();
 }
 
 void PartnerFileIndex::install(const PartnerFiles& files) {

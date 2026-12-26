@@ -50,9 +50,9 @@ void readJournalFixtures() {
 }
 
 template <class Action>
-void reject(Action action) {
+void reject(Action action, unsigned line = __builtin_LINE()) {
   try { action(); } catch (const kj::Exception&) { return; }
-  throw std::runtime_error("accepted uncertain recovery");
+  throw std::runtime_error("accepted uncertain recovery at line " + std::to_string(line));
 }
 
 using Stream = DeletedStream;
@@ -121,7 +121,7 @@ void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
   Stream target{db, term, 2};
   {
     Fixture f(dir, db);
-    f.journal.expose(1);
+    f.journal.endsAt(1);
     RecordBorrows borrows;
     auto held = borrows.borrow();
     auto recovery = f.bind(borrows);
@@ -136,8 +136,7 @@ void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
       expect(!cancelled.poll(wait) && f.stopped && !f.reader.probes && !f.saves,
           "did not wait for borrowed bytes");
       reject([&] { borrows.borrow(); });
-      f.journal.expose(2);  // An admitted write finishes during the fence.
-      f.journal.expose(1);  // A late repeat must not lower the boundary.
+      f.journal.endsAt(2);  // An admitted write finishes during the fence.
     }
     reject([&] { recovery.prove(target).wait(wait); });
     auto pending = recovery.fence(db, term);
@@ -181,7 +180,7 @@ void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
   expect(!reopened.reader.probes && !reopened.facets && state.settled == 2 && state.exposed == 2 &&
       !state.published && state.deletion == (db.number ? DeletionBasis::FACET : DeletionBasis::NAMESPACE),
       "lost settlement, invented coverage or forgot possible exposure");
-  reject([&] { reopened.journal.expose(3); });
+  reject([&] { reopened.journal.endsAt(3); });
   reject([&] { reopened.journal.settle(3, state.deletion); });
   reject([&] { reopened.journal.published({db, {File::SMALL_LOG, 1, 3, term}}); });
 }
@@ -302,15 +301,15 @@ void records(const kj::Directory& dir) {
   auto original = file->readAllBytes();
   expect(original.size() == ownerRecordBytes(536) && original.size() == 773, "wrong journal reservation");
   reject([&] { (void)ownerRecordBytes(UINT64_MAX); });
-  // The file sync can win a race with a crash before exposure is saved.
+  // A record counts as exposed as soon as it is there.
   auto lost = dir.openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE);
   OwnerFiles uncertain(*lost, root, epoch, shard);
   uncertain.prepare(space, cut, base);
   lost->openFile(path, kj::WriteMode::CREATE)->writeAll(original);
   reject([&] { uncertain.prepare(space, cut, base); });
-  expect(!uncertain.evidence().exposed, "invented exposure after restart");
+  expect(uncertain.evidence().exposed == 1, "missed a record");
   uncertain.append(first);
-  expect(uncertain.evidence().exposed == 1, "exact append retry did not resync exposure");
+  expect(uncertain.evidence().exposed == 1, "an exact retry moved the end");
   for (auto position: {0u, 136u, 161u, 204u, 205u, 772u}) {
     original[position] ^= 1;
     file->writeAll(original);
@@ -318,10 +317,8 @@ void records(const kj::Directory& dir) {
     original[position] ^= 1;
     file->writeAll(original);
   }
-  // A file can be lost even though the exposure counter survived.
   file = nullptr;
   dir.remove(path);
-  reject([&] { restarted.append(first); });
   file = dir.openFile(path, kj::WriteMode::CREATE);
   file->writeAll(original);
   file->truncate(original.size() - 1);
@@ -523,9 +520,6 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   for (auto& name: dir.listNames()) {
     if (name.endsWith(".commit")) dir.remove(kj::Path::parse(name));
   }
-  reject([&] { run(read).wait(wait); });
-  expect(retirement.probes == 1, "accepted an exposed hole as a clean miss");
-  charged();
   journal.published({root, {File::SMALL_LOG, 1, 1, term}});
   reject([&] { inspect(check); });
 }
@@ -729,7 +723,7 @@ void publishedFacet(const kj::Directory& stack, const std::filesystem::path& pat
       FacetKey{facet, true}};
   job.verify(job.run(path));  // No writer in this term.
   journal.registered(space);
-  journal.expose(1);
+  journal.endsAt(1);
   reject([&] { job.run(path); });
   auto before = OwnerFileReply{journal.read()};
   reject([&] { job.verify(before); });
@@ -748,7 +742,7 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
   RecoveryJournal journal(*dir, facet, term);
   journal.registered(space);
   journal.published({facet, {File::SMALL_LOG, 1, 4, term}});
-  journal.expose(4);
+  journal.endsAt(4);
   auto stem = databasePrefix(facet);
   std::replace(stem.begin(), stem.end(), '/', '-');
   auto name = stem + termDigits(term) + "-5.commit";
@@ -760,7 +754,7 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
       frame[3] = frame[7] = 1;
       journal::install(*dir, kj::Path::parse(name.c_str()),
           {facet, shard, term, 5, 4, 5, {0, 512, frame}}, {}, true);
-      _exit(0);  // Installed, no exposure watermark.
+      _exit(0);  // Installed. Its position is written nowhere else.
     } catch (...) {
       _exit(1);
     }
@@ -769,8 +763,8 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
   KJ_SYSCALL(waitpid(pid, &status, 0));
   expect(WIFEXITED(status) && !WEXITSTATUS(status), "owner install failed");
   auto recovered = OwnerInventory::load(path);
-  expect(recovered.streams.at(0).bytes.size() == 1 && journal.read().exposed == 4,
-      "lost unexposed installed record");
+  expect(recovered.streams.at(0).bytes.size() == 1 && journal.saved().exposed == 4 && journal.read().exposed == 5,
+      "lost an installed record");
   journal.settle(5, DeletionBasis::FACET);
   OwnerFiles files(*dir, facet, term, shard);
   TermRecord old{{space.namespaceId, shard}, term, {"owner", 1}, "original",
@@ -985,23 +979,29 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto two = recordName("-2.commit"), three = recordName("-3.commit");
   auto middle = dir->openFile(two)->readAllBytes();
   auto last = dir->openFile(three)->readAllBytes();
+  // A loss of power can take any of the records that were not flushed yet.
+  auto left = [&](size_t count) {
+    auto found = load();
+    expect((found.streams.empty() ? 0 : found.streams.front().bytes.size()) == count &&
+        journal.read().exposed == 1 + count && !dir->exists(three), "went on behind a lost record");
+    restore(two, middle);
+    restore(three, last);
+  };
   dir->remove(two);
-  reject([&] { load(); });
-  restore(two, middle);
+  left(0);
   dir->remove(three);
-  reject([&] { load(); });
+  left(1);
   last[210] ^= 1;
   restore(three, last);
-  reject([&] { load(); });
   last[210] ^= 1;
-  restore(three, last);
+  left(1);
+  dir->openFile(three, kj::WriteMode::MODIFY)->truncate(100);
+  left(1);
   auto misnamed = kj::Path::parse("orphan-01.commit");
   restore(misnamed, last);
   reject([&] { load(); });
   dir->remove(misnamed);
   auto after = dir->openFile(marker)->readAllBytes();
-  restore(marker, before);
-  reject([&] { load(); });
   restore(marker, atTwo);
   auto interrupted = load();
   expect(interrupted.streams.size() == 1 && interrupted.streams.front().bytes.size() == 2,
@@ -1074,7 +1074,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
     RecoveryJournal journal(*dir, db, term);
     journal.registered(space);
     if (db == facet) {
-      journal.expose(5);
+      journal.endsAt(5);
       journal.settle(5, DeletionBasis::FACET);
     } else {
       journal.published({db, {File::SMALL_LOG, 1, 1, term}});
@@ -1254,7 +1254,7 @@ void publishedPrefix(const kj::Directory& dir) {
   };
   Prefix deleted{FacetKey{db, true}};
   RecoveryJournal journal(dir, db, term);
-  journal.expose(1);
+  journal.endsAt(1);
   expect(!journal.retained(suffix, deleted).alreadyCovered, "exposure proved publication");
   reject([&] { journal.published({root, {File::SMALL_LOG, 1, 1, term}}); });
   reject([&] { journal.published({db, {File::SMALL_LOG, 1, 1, 6}}); });
@@ -1269,7 +1269,7 @@ void publishedPrefix(const kj::Directory& dir) {
   expect(!beforeFirst.retained(Suffix{root, 10, 1, 1}, Prefix{FacetKey{root, true}}).alreadyCovered,
       "root has no facet mark");
   expect(reopened.retained(suffix, deleted).alreadyCovered, "lost partner publication after sweep");
-  reopened.expose(2);
+  reopened.endsAt(2);
   reject([&] { reopened.retained(suffix, Prefix{}); });
 }
 
@@ -1281,7 +1281,7 @@ void lateCoverage(const kj::Directory& dir, kj::WaitScope& wait) {
   Database other{{std::string(64, 'c'), db.object.objectId}, 0};
   Fixture f(dir, db);
   f.deleted = f.lose = true;
-  f.journal.expose(4);
+  f.journal.endsAt(4);
   RecordBorrows borrows;
   auto recovery = f.bind(borrows);
   auto budget = makeNodeUploadBudget(40);

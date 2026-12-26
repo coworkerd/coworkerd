@@ -74,14 +74,8 @@ void retries(const kj::Directory& dir) {
   files.reload();
   files.append(record(4), false, 40);
   KJ_REQUIRE(!files.lookup(at(4))->firstReceiptMs);
-  auto head = find(dir, ".head");
-  auto four = get(dir, head);
   files.append(record(5), false, 41);
-  auto five = get(dir, head);
   files.closeAdmission();
-  put(dir, head, four);
-  reject([&] { files.reload(); });
-  put(dir, head, five);
   files.reload();
   KJ_REQUIRE(files.admissionClosed() && files.read(at(5)).number == 5);
   auto advanced = files.trim(at(UINT64_MAX), true, 42);
@@ -399,11 +393,21 @@ void history(const kj::Directory& dir) {
       !jump->uploadedPageSize && jump->notifiedThrough == 6 && !jump->firstReceiptMs);
 }
 
+// The records reach the disk behind the answers. After a loss of power the
+// last ones can be missing or unusable, and the stream ends before them.
 void interrupted(const kj::Directory& dir) {
-  PartnerFiles files(dir);
+  std::vector<std::pair<kj::Own<const kj::Directory>, kj::Path>> later;
+  unsigned rounds = 0;
+  auto round = [&] {
+    ++rounds;
+    for (auto& [from, name]: later) from->tryRemove(name);
+    later.clear();
+  };
+  unsigned written = 0;
+  PartnerFiles files(dir, {[&] { ++written; }, [&](const kj::Directory& from, kj::Path name) {
+    later.emplace_back(from.clone(), kj::mv(name));
+  }});
   files.append(record(1), true, 1);
-  auto head = find(dir, ".head");
-  auto one = get(dir, head);
   auto a = find(dir, ".1.record");
   auto first = get(dir, a);
   KJ_REQUIRE(first.size() == ownerRecordBytes(4120) && first.starts_with("COWPRT01") && first[188] == 1);
@@ -417,64 +421,60 @@ void interrupted(const kj::Directory& dir) {
   reject([&] { journal::install(dir, a, conflict, true, true); });
   reject([&] { journal::install(dir, a, record(1), false, true); });
   files.append(record(2), false, 4);
-  auto two = get(dir, head);
   auto b = find(dir, ".2.record");
   auto second = get(dir, b);
-  KJ_REQUIRE(second[188] == 0);
+  KJ_REQUIRE(second[188] == 0 && written == 2);
   reject([&] { journal::read(dir, b, db, shard.number, term, 2); });
 
-  // A lost file or an incomplete flush must not shorten the recovered
-  // stream or let an older in-memory view answer.
   for (auto offset: {0u, 156u, 192u, 193u, 201u, 236u, unsigned(second.size() - 1)}) {
     auto bad = second;
     bad.at(offset) ^= 1;
     put(dir, b, bad);
-    reject([&] { files.reload(); });
-    reject([&] { files.lookup(at(2)); });
-    reject([&] { files.recover({}, "", 1); });
-    reject([&] { files.fenced(shard, term); });
-    reject([&] { files.admissionClosed(); });
-    put(dir, b, second);
     files.reload();
+    KJ_REQUIRE(files.lookup(at(0))->durable.through == 1 && !dir.exists(b), "kept an unusable record");
+    // The owner sends it again.
+    files.append(record(2), false, 5);
     KJ_REQUIRE(files.read(at(2)).postChecksum == bit + 2);
   }
+  files.append(record(3), false, 6);
+  auto c = find(dir, ".3.record");
+  auto third = get(dir, c);
+  dir.remove(b);
+  files.reload();
+  KJ_REQUIRE(files.lookup(at(0))->durable.through == 1 && !dir.exists(c), "went on behind a gap");
+  put(dir, b, second);
+  put(dir, c, third);
+  files.reload();
+  KJ_REQUIRE(files.lookup(at(0))->durable.through == 3 && !files.lookup(at(0))->firstReceiptMs);
+
+  // A covered record goes after the round that wrote back its position.
+  files.trim(at(2), false, 6);
+  KJ_REQUIRE(dir.exists(a) && dir.exists(b) && files.lookup(at(3))->firstRetained == 3);
+  round();
+  KJ_REQUIRE(!dir.exists(a) && !dir.exists(b) && dir.exists(c));
+  auto head = find(dir, ".head");
+  auto two = get(dir, head);
   auto corrupt = two;
   corrupt.back() ^= 1;
   put(dir, head, corrupt);
   reject([&] { files.reload(); });
+  reject([&] { files.lookup(at(2)); });
+  reject([&] { files.recover({}, "", 1); });
+  reject([&] { files.fenced(shard, term); });
+  reject([&] { files.admissionClosed(); });
   put(dir, head, two);
-  dir.remove(a);
-  reject([&] { files.reload(); });
-  put(dir, a, first);
-  dir.remove(b);
-  reject([&] { files.reload(); });
-  put(dir, b, second);
-  dir.remove(head);
-  reject([&] { files.reload(); });
-
-  // Replace the old head while the exact next file is already durable.
-  put(dir, head, one);
-  files.reload();
-  auto imported = files.lookup(at(0));
-  KJ_REQUIRE(imported->durable.through == 2 && !imported->firstReceiptMs && get(dir, head) == two);
-  files.append(record(3), false, 5);
-  auto three = get(dir, head);
-  put(dir, head, one);
-  reject([&] { files.reload(); });
-  put(dir, head, three);
-  files.reload();
-  files.trim(at(2), false, 6);
-  KJ_REQUIRE(!dir.exists(a) && !dir.exists(b));
-  // Crash after the head sync and before unlink. A retained file that
-  // already has coverage cannot regenerate a vote or a new receipt.
+  // A retained file that already has coverage cannot regenerate a vote or
+  // a new receipt.
   put(dir, b, second);
   files.reload();
   KJ_REQUIRE(!dir.exists(b) && files.lookup(at(3))->firstRetained == 3);
-  auto beforeJump = get(dir, head);
-  auto c = find(dir, ".3.record");
-  auto third = get(dir, c);
+
+  // The proof in a record moves the position of the bucket, also if the
+  // file with that position did not reach the disk.
   files.append(record(8), true, 7);
-  put(dir, head, beforeJump);
+  round();
+  KJ_REQUIRE(!dir.exists(c));
+  put(dir, head, two);
   put(dir, c, third);
   files.reload();
   auto proof = files.lookup(at(8));
@@ -482,26 +482,26 @@ void interrupted(const kj::Directory& dir) {
       proof->uploadedChecksum == bit + 7 && proof->firstRetained == 8);
   reject([&] { files.read(at(3)); });
 
-  // Without that bit an unindexed record cannot explain the jump.
+  // Without that bit a record cannot explain the jump.
   auto last = find(dir, ".8.record");
   dir.remove(last);
   put(dir, c, third);
-  put(dir, head, beforeJump);
+  put(dir, head, two);
   journal::install(dir, last, record(8), false, true);
-  reject([&] { files.reload(); });
-  dir.remove(last);
+  files.reload();
+  KJ_REQUIRE(files.lookup(at(0))->durable.through == 3 && !dir.exists(last));
   journal::install(dir, last, record(8), true, true);
   files.reload();
   KJ_REQUIRE(files.read(at(8)).preChecksum == bit + 7);
-  auto headAtEight = get(dir, head);
+  // A refusal does not take back what was answered before it.
   files.append(record(9), false, 8);
-  auto nine = get(dir, head);
   files.fence(shard, term);
-  put(dir, head, headAtEight);
-  reject([&] { files.reload(); });
-  put(dir, head, nine);
+  auto eight = get(dir, head);
   files.reload();
-  KJ_REQUIRE(files.read(at(9)).number == 9);
+  KJ_REQUIRE(files.read(at(9)).number == 9 && files.fenced(shard, term) && get(dir, head) == eight);
+  // An ordinary stop writes the last position too.
+  files.leave();
+  KJ_REQUIRE(get(dir, head) != eight && get(dir, head).find("\n9\n7\n") != std::string::npos);
 }
 
 void finish(const kj::Directory& dir) {

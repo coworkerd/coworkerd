@@ -53,10 +53,11 @@ struct PartnerQueue {
 class PartnerWorker {
 public:
   PartnerWorker(kj::Own<const kj::Directory> stack, kj::Own<const kj::Directory> directory,
-      std::shared_ptr<PartnerFileIndex>);
+      std::shared_ptr<PartnerFileIndex>, LateDisk late = {});
   ~PartnerWorker() { view->invalidate(); }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerWorker);
   PartnerResult run(PartnerMutation);
+  void leave() { files.leave(); }
 
 private:
   kj::Own<const kj::Directory> stack, directory;

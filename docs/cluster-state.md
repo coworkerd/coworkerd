@@ -510,10 +510,11 @@ The durable child negotiates its WAL protocol revision on startup. Requests and
 replies identify the exact open and commit. Before commit, the node checks authority,
 size and the ability to encode the whole commit in a single conditional small-log
 request. A transaction refused at admission leaves no commit. After admission,
-the owner tracks the contiguous prefix flushed to its local log. Partners flush to
-disk before acknowledging. The owner confirms only with a live lease, the local
-flush and either the required partner answers or verified bucket coverage. With
-zero partners the local flush suffices under the same registration and lease checks.
+the owner tracks the contiguous prefix in its local log. Partners acknowledge a record
+that is in a file, and the disk follows behind
+([what a loss of power can take](durable-data-format.md#41-the-path-of-a-commit)). The owner confirms only with a live lease, its own
+record and either the required partner answers or verified bucket coverage. With
+zero partners it flushes the record to its disk first.
 
 **A timeout can leave the outcome unknown.** An acknowledgement can arrive after the
 caller stopped waiting. A retry can otherwise charge a customer twice. Store an operation

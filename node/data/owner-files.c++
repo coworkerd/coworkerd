@@ -8,8 +8,9 @@
 
 namespace coworkerd::data {
 
-OwnerFiles::OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uint32_t shard)
-    : directory(parent), db(std::move(db)), epoch(epoch), shard(shard), journal(directory, this->db, epoch) {}
+OwnerFiles::OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uint32_t shard, LateDisk late)
+    : directory(parent), db(std::move(db)), epoch(epoch), shard(shard), late(std::move(late)),
+      journal(directory, this->db, epoch) {}
 
 kj::Path OwnerFiles::path(uint64_t number) const {
   KJ_REQUIRE(number, "missing owner position");
@@ -46,16 +47,18 @@ void OwnerFiles::prepare(const state::NamespaceRegistration& space, const File& 
   }
 }
 
-void OwnerFiles::append(const Commit& entry) {
+OwnerEvidence OwnerFiles::append(const Commit& entry, bool flush) {
   KJ_REQUIRE(entry.database == db && entry.term == epoch && entry.shard == shard && entry.number,
       "wrong owner append");
-  auto saved = journal.read();
-  KJ_REQUIRE(saved.registered && !saved.settled && entry.number > saved.published &&
-      entry.number - 1 <= std::max(saved.exposed, saved.published), "unprepared or discontinuous owner log");
-  journal::install(directory, path(entry.number), entry, {}, entry.number > saved.exposed);
-  // No caller may acknowledge or lend the new record until the
-  // conservative exposure watermark is durable, even after a retry.
-  journal.expose(entry.number);
+  auto saved = journal.saved();
+  auto n = entry.number;
+  KJ_REQUIRE(saved.registered && !saved.settled && n > saved.published &&
+      (n - 1 <= std::max(saved.exposed, saved.published) || directory.exists(path(n - 1))),
+      "unprepared or discontinuous owner log");
+  journal::install(directory, path(n), entry, {}, n > saved.exposed, flush);
+  if (!flush) late.written();
+  saved.exposed = std::max(saved.exposed, n);
+  return saved;
 }
 
 std::optional<Commit> OwnerFiles::read(uint64_t number) const {
@@ -70,12 +73,12 @@ void OwnerFiles::published(const FileKey& accepted, uint64_t previous) {
   KJ_REQUIRE(saved.registered && !saved.settled && f.start && f.start - 1 <= previous &&
       previous < f.end && f.end <= saved.exposed &&
       (previous == saved.published || f.end <= saved.published), "outside local owner records");
-  journal.published(accepted);
+  journal.published(accepted, false);
   for (auto n = previous + 1;; ++n) {
-    directory.tryRemove(path(n));
+    late.remove(directory, path(n));
     if (n == f.end) break;
   }
-  directory.sync();
+  late.written();
 }
 
 std::string OwnerFiles::reclaim(const SelectedOwnerCut& proof, const kj::Directory& stack) {
@@ -130,7 +133,7 @@ std::optional<uint64_t> OwnerFiles::inspect(const FlushCheck& check) const {
   return std::nullopt;
 }
 
-OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack) const {
+OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack, LateDisk late) const {
   KJ_REQUIRE(!registration.expired() && space.namespaceId == db.object.namespaceId &&
       shardOf(db.object.objectId, space.shards) == shard, "obsolete owner file job");
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
@@ -138,12 +141,12 @@ OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack) const {
   auto directory = root->openSubdir(kj::Path({"owner-records"}), prepare
       ? kj::WriteMode::CREATE | kj::WriteMode::MODIFY : kj::WriteMode::MODIFY);
   if (prepare) root->sync();
-  OwnerFiles records(*directory, db, term, shard);
+  OwnerFiles records(*directory, db, term, shard, std::move(late));
   if (auto base = std::get_if<OwnerBase>(&action)) {
     KJ_REQUIRE(bool(base->result));
     records.prepare(space, base->cut, base->result->history);
   } else if (auto record = std::get_if<Commit>(&action)) {
-    records.append(*record);
+    return {records.append(*record, onlyCopy)};
   } else if (auto proof = std::get_if<OwnerCoverage>(&action)) {
     records.published(proof->accepted, proof->previous);
   } else if (auto cut = std::get_if<SelectedOwnerCut>(&action)) {

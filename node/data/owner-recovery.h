@@ -49,12 +49,17 @@ private:
 class RecoveryJournal {
 public:
   RecoveryJournal(const kj::Directory&, Database, Term);
+  // Every record in the directory can have left the owner. Its position is
+  // not written for each of them: the files tell how far they go.
   OwnerEvidence read() const;
+  // As last written, without a look at the records after it.
+  OwnerEvidence saved() const;
   void registered(const state::NamespaceRegistration&);
-  void expose(uint64_t position);
+  // The last record that is there and usable, found at startup.
+  void endsAt(uint64_t position);
   // Only an accepted, independently verified publication, including a
   // partner upload. A flush acknowledgement has no FileKey.
-  void published(const FileKey&);
+  void published(const FileKey&, bool flush = true);
   // Seed a later term from the selected and verified snapshot/log chain
   // at its cut. Neither the cut alone nor a local position proves coverage.
   void inherit(const FileKey& cut, const VerifiedHistory&);
@@ -90,7 +95,7 @@ private:
   Database database;
   Term term;
   std::string name;
-  void save(const OwnerEvidence&) const;
+  void save(const OwnerEvidence&, bool flush = true) const;
 };
 
 // On the owner event loop keep one token until the last callback using

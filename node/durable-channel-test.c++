@@ -2175,8 +2175,15 @@ struct DurableLogChannelTest {
     bool fenced() {
       return onSide(*b.port, [scope = scope](LogSide& side) { return side.log.partnerQueue().view->fenced(scope, 1); });
     }
-    // Every file of the partner's journal with its bytes.
+    // Every file of the partner's journal with its bytes, once the records
+    // that the bucket has are gone.
     std::map<std::string, std::string> disk() {
+      auto directory = root / "b" / "partner-records";
+      auto owed = [&] {
+        return std::ranges::any_of(std::filesystem::directory_iterator(directory),
+            [](auto& entry) { return entry.path().extension() == ".record"; });
+      };
+      for (int i = 0; i < 1000 && owed(); ++i) ::usleep(5000);
       std::map<std::string, std::string> files;
       for (auto& entry : std::filesystem::directory_iterator(root / "b" / "partner-records")) {
         std::ifstream in(entry.path(), std::ios::binary);
@@ -2441,6 +2448,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(inDoubt(c.a, 7) && c.owner.records() == 1, "cleared a record while the lease is in doubt");
     renewLease(c.a, 7, OWNER);
     for (int i = 0; i < 2; ++i) c.owner.persist(uploaded).wait(io.waitScope);
+    for (int i = 0; i < 1000 && c.owner.records(); ++i) ::usleep(5000);
     KJ_REQUIRE(c.owner.records() == 0);
   }
   template <typename T>
