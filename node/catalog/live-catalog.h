@@ -92,7 +92,7 @@ public:
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
       const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock(), CatalogStartup* startup = nullptr,
-      AssetFiles* files = nullptr) {
+      StoredFiles* files = nullptr) {
     node.checked();
     return openOn(node.objects, *node.bucket, readBudget, limits, std::move(defaultHost),
         revoked, cache, ledger, std::move(updates), std::move(quotas), clock, startup, files);
@@ -102,7 +102,7 @@ private:
   static kj::Promise<kj::Own<LiveCatalog>> openOn(Objects& objects, state::integration::NodeBucket& bucket,
       uint64_t readBudget, CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
-      const kj::MonotonicClock& clock, CatalogStartup* startup = nullptr, AssetFiles* files = nullptr) {
+      const kj::MonotonicClock& clock, CatalogStartup* startup = nullptr, StoredFiles* files = nullptr) {
     auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
     auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
     auto heads = co_await checkedHeads(bucket, *changes);

@@ -179,20 +179,27 @@ public:
         namespaceId, objectId, dataEpoch, alarmAtUnixMs, alarmFacetId);
   }
 
-  // Invoke only after matching the requesting process and generation to
-  // the execution. Keep module encoding and the package's manifest off the
-  // warm dispatch path.
-  std::string sourceJson(const VersionPin& requested) const {
+  // What an isolate compiles, read from the disk for it alone. Invoke only
+  // after matching the requesting process and generation to the execution.
+  // The caller keeps this source until the answer.
+  kj::Promise<std::string> sourceJson(VersionPin requested, double deadline) const {
     KJ_REQUIRE(requested == loader, "Worker loader pin mismatch");
+    auto* files = closure->revision->view()->files;
+    KJ_REQUIRE(files != nullptr, "missing file cache");
+    std::map<std::string, uint64_t> wanted;
+    for (const auto& module: directory->modules) wanted.emplace(module.sha256, module.bytes);
+    std::map<std::string, kj::Promise<AssetRead>> reads;
+    for (const auto& [hash, size]: wanted)
+      reads.emplace(hash, files->read({tenant()->manifest.tenantId, hash, size}, StoredFiles::Use::CODE, deadline));
     std::map<std::string, std::string> bytes;
-    for (const auto& module: directory->modules) {
-      const auto& leaf = object(state::CodeKey::MODULE, module.sha256);
-      KJ_REQUIRE(leaf.bytes.size() == module.bytes && state::verifyContent(leaf), "invalid Worker module");
-      bytes.try_emplace(module.sha256, leaf.bytes);
+    for (auto& [hash, read]: reads) {
+      auto module = co_await read;
+      KJ_REQUIRE(module.reason.empty(), "unavailable Worker module", module.reason.c_str());
+      bytes.emplace(hash, std::move(module.bytes));
     }
     const auto manifest = packageJson(state::readDirectory(object(state::CodeKey::PACKAGE, bound().pin.contentHash)));
     using json::quote;
-    return "{\"workerId\":" + quote(loader.workerId) + ",\"versionId\":" + quote(loader.versionId) +
+    co_return "{\"workerId\":" + quote(loader.workerId) + ",\"versionId\":" + quote(loader.versionId) +
         ",\"contentHash\":" + quote(loader.contentHash) + ",\"source\":" +
         quote(packageSource(manifest, bytes)) + '}';
   }

@@ -32,7 +32,7 @@ The node's working state is its stack directory (`stackDirectory`, default `/var
 
 - `logs/` holds `workerd.log` and its rotations, the private `workerd.log.history/` directory for attributed Worker lines, and the workerd processes' pid files (`<slot>.pid`, and `workerd.pid` for the first); the node's own log is not there, it goes to standard output and error.
 - `run/` (mode 0700) holds the Unix sockets the workerd processes call back on and each process's own socket; ordinary and quarantine processes can write it; durable processes also have a writable `do/` mount.
-- `cache/` holds the static files that were requested on this node, up to `storage.cacheMaxBytes` in all. It can be removed while the node is stopped.
+- `cache/` holds the code and the static files that were used on this node, up to `storage.cacheMaxBytes` in all. It can be removed while the node is stopped.
 - `sandbox/` (mode 0700) is the launcher's root, created on Linux when the sandbox is not `off` and the launcher is an executable file.
 
 The stack also holds `do/` for SQLite databases and facets, and `do/log/` for the append log and recovery metadata. The latest confirmed tail may exist only on the owner and its confirming peers before upload; an empty stack recovers uploaded history and any surviving peer tail, not necessarily every acknowledged write. See [cluster state](cluster-state.md), section 12, for trusted-file reuse and the remaining recovery boundaries. A second node started on the same stack directory finds the first one's sockets live and refuses to start, changing nothing.

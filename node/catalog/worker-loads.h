@@ -82,7 +82,8 @@ public:
     std::shared_ptr<const WorkerSource> source;
   };
 
-  struct Reply { std::string invocationId, body; };
+  // The source to read once this returns. No check needs repeating then.
+  struct Reply { std::string invocationId; std::shared_ptr<const WorkerSource> source; };
 
   Reply fetch(const std::string& id, const VersionPin& requested, const std::string& process,
       const std::string& generation, double now) const {
@@ -90,16 +91,17 @@ public:
     if (auto it = probes.find(id); it != probes.end()) {
       const auto& probe = *it->second;
       KJ_REQUIRE(!lease && now < probe.deadline && process == probe.process &&
-          generation == std::to_string(probe.generation), "stale Worker probe");
-      return {probe.forInvocation, probe.source->sourceJson(requested)};
+          generation == std::to_string(probe.generation) && requested == probe.source->loaderPin(), "stale Worker probe");
+      return {probe.forInvocation, probe.source};
     }
     KJ_REQUIRE(lease && lease->workerSource && lease->executionSource && lease->live(now),
         "Worker source requires a live execution");
     const auto& owner = *lease->executionSource;
     KJ_REQUIRE(owner.worker == requested.workerId && owner.version == requested.versionId &&
-        owner.processId == process && std::to_string(owner.processGeneration) == generation,
+        owner.processId == process && std::to_string(owner.processGeneration) == generation &&
+        requested == lease->workerSource->loaderPin(),
         "Worker execution changed");
-    return {id, lease->workerSource->sourceJson(requested)};
+    return {id, lease->workerSource};
   }
 
 private:

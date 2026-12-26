@@ -818,7 +818,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `storage.retryInitialBackoffMs` / `storage.retryMaxBackoffMs` | `100` / `400` | The upper end of the initial randomized delay and its cap, both positive and at most 60000 ms. The upper end doubles at each retry up to the cap, and the lower end is half that value |
 | `storage.timeoutMs` | `30000` | How long a prefetch waits for one object |
 | `secrets.keyFile` | required | The cluster's secrets key `{"key":"<64 lowercase hexadecimal characters>"}` (that field only), readable by its owner only; the same file on the control plane and every node. The environment variable `COWORKERD_SECRETS_KEY_FILE` overrides it |
-| `storage.cacheDirectory` / `storage.cacheMaxBytes` | `<stack directory>/cache` / 512 MiB | The static files kept on the node's disk, fetched at their first request. One bound for the whole node, the least recently used files go first |
+| `storage.cacheDirectory` / `storage.cacheMaxBytes` | `<stack directory>/cache` / 5 GiB | The code and the static files kept on the node's disk, fetched when they are first needed. One bound for the whole node, the least recently used files go first |
 | `stackDirectory` | `/var/lib/coworkerd` | The stack directory: `logs/`, `run/` (the Unix sockets shared with workerd, mode 0700; a stack directory whose path is too long for those sockets stops the start), `cache/`, and on Linux with the sandbox not `off` `sandbox/` (0700) |
 | `listenAddress` | `0.0.0.0:8930` | The ingress (also the management endpoints) |
 | `peerListenAddress` | `0.0.0.0:8934` | The peer listener (calls from other nodes, trial loads during deployment) |
@@ -1309,7 +1309,7 @@ For threaded platform database tests, allow `durableObjects.processes ×` the ef
 committed WAL, database images, logs, and recovery. Each threaded platform database opens its
 SQLite temporary files under the durable storage directory in either launch mode.
 
-The stack directory holds `cache/` for static files, `do/` for database files,
+The stack directory holds `cache/` for code and static files, `do/` for database files,
 `owner-records/` and `partner-records/` for the two journals, `run/` for sockets and
 `logs/` for logs. Keep the volume writable
 and leave room for the WAL, recovery and uploads. Never remove files that could hold the

@@ -1,6 +1,6 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
-#include "catalog/asset-files.h"
+#include "catalog/file-cache.h"
 #include "catalog/gateway-ingress.h"
 #include "catalog/node-admission.h"
 #include "catalog/node-deployment.h"
@@ -385,7 +385,7 @@ int run(Launch launch) {
   std::optional<WriterFence> usageFence;
   std::unique_ptr<WriterFence::Ledger> writer;
   std::optional<catalog::UsageDriver> usage;
-  std::optional<catalog::AssetFileCache> assetFiles;
+  std::optional<catalog::FileCache> fileCache;
   kj::Own<coworkerd::DesiredState> desiredState;
   Deployment* deployment = nullptr;
   bool shuttingDown = false;
@@ -439,13 +439,13 @@ int run(Launch launch) {
     }
     auto& tenantUsage = *usage;
     if (settings.backend == "objectStore") {
-      assetFiles.emplace(settings);
+      fileCache.emplace(settings);
       auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
           "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
         // The consumers installed the new immutable inputs synchronously.
         // Queue a summary write without calling back into the catalog.
         if (summaryPublisher) summaryPublisher->notify();
-      }, catalog::ConsoleQuotas{serverConfig.logs.totalBufferBytes, enqueueQuota}, &*assetFiles);
+      }, catalog::ConsoleQuotas{serverConfig.logs.totalBufferBytes, enqueueQuota}, &*fileCache);
       deployment = state.get();
       desiredState = kj::mv(state);
     } else {

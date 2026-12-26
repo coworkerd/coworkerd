@@ -590,8 +590,8 @@ struct TenantCatalog::State {
     }
   }
 
-  // The graph decodes the direct references of each verified object. Walk
-  // only tenant-local keys, including every leaf. An earlier view keeps
+  // The graph names the active versions and decodes the direct references of
+  // each verified object. Walk only tenant-local keys. An earlier view keeps
   // serving what it holds, whatever has become of the bucket's copies.
   bool complete(const LoadedTenant& next) {
     auto& id = next.manifest.tenantId;
@@ -642,7 +642,11 @@ struct TenantCatalog::State {
 
     bool valid = true;
     std::set<std::string> missing;
-    for (auto& root : graph.references(next.manifest)) {
+    auto roots = graph.references(next.manifest);
+    // The versions that the last edit replaced are here without a reference.
+    for (auto& object : *next.content)
+      if (object.key.kind == CodeKey::DEFINITION) roots.push_back(object.key);
+    for (auto& root : roots) {
       auto result = verify(verify, root);
       if (result != Check::VALID) valid = false;
       if (result == Check::MISSING) missing.insert(root.hash);
@@ -728,20 +732,17 @@ struct TenantCatalog::State {
       }
     }
     next->files = source.files();
-    std::vector<CodeObject> objects;
-    if (auto it = residents.find(id); it != residents.end()) {
-      // Another load can replace the resident during the read.
-      const auto old = it->second.tenant;
-      if (old->manifest == next->manifest) {
-        next->content = old->content;
-        co_return Tenant(std::move(next));
-      }
-      objects = co_await source.contentAfter(next->manifest, *old->content);
-    } else {
-      objects = co_await source.content(next->manifest);
+    // Another load can replace the resident during the read.
+    auto it = residents.find(id);
+    const auto old = it == residents.end() ? nullptr : it->second.tenant;
+    if (old && old->manifest == next->manifest) {
+      next->content = old->content;
+      co_return Tenant(std::move(next));
     }
+    auto objects = co_await (old ? source.contentAfter(next->manifest, *old) : source.content(next->manifest));
     next->content = std::make_shared<const std::vector<CodeObject>>(std::move(objects));
     if (!complete(*next)) co_return LookupError::STORAGE_UNAVAILABLE;
+    if (old) co_await source.fetchCode(*next, *old);
     co_return Tenant(std::move(next));
   }
 
