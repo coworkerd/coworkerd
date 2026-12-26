@@ -1665,7 +1665,7 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
 - **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, product source revision, full workerd fork commit and launcher SHA-256. The release JSON record includes the matching kernel archive tag and digest. The state endpoint reports the fork commit as `version.workerdCommit`.
 
-### From 0.7.4 or 0.7.6 to 0.7.6
+### From 0.7.4 or 0.7.5 to 0.7.6
 
 Keep the bucket and the node directories. Upgrade one node at a time, then the control plane. There is nothing to configure,
 and the object store needs no new permission. Nothing changes on the disk, in the bucket or in the calls between nodes, so
