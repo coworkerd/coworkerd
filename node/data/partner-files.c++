@@ -84,10 +84,9 @@ std::string encode(const std::string& name, const PartnerRecovery* row, bool del
   return text;
 }
 
-void save(const kj::Directory& directory, const std::string& name,
-    const PartnerRecovery* row = nullptr, bool deleted = false) {
+void save(const kj::Directory& directory, const std::string& name) {
   auto file = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-  auto body = encode(name, row, deleted);
+  auto body = encode(name, nullptr, false);
   file->get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
   file->get().sync();
   file->commit();
@@ -183,9 +182,18 @@ void PartnerFiles::index(const std::string& id, Stream next) {
 // The records themselves tell how far a stream goes. Its position is only
 // written when the bucket has more of it.
 void PartnerFiles::advanceBucket(const std::string& id, const PartnerRecovery& row, const PartnerRecovery& prior) {
+  replaceHead(id, row);
+  removeLater(id, prior, row.uploadedThrough);
+}
+
+void PartnerFiles::replaceHead(const std::string& id, const PartnerRecovery& row, bool discarded) {
   auto head = id + ".head";
-  late.replace(directory, kj::Path::parse(head.c_str()), encode(head, &row, false));
-  for (auto n = prior.uploadedThrough; n < std::min(row.uploadedThrough, prior.durable.through);)
+  late.replace(directory, kj::Path::parse(head.c_str()), encode(head, &row, discarded));
+}
+
+// After the head that was replaced last.
+void PartnerFiles::removeLater(const std::string& id, const PartnerRecovery& prior, uint64_t covered) {
+  for (auto n = prior.uploadedThrough; n < std::min(covered, prior.durable.through);)
     late.remove(directory, path(id, ++n));
   late.written();
 }
@@ -593,8 +601,8 @@ void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status 
   auto prior = previous(pos).row;
   PartnerRecovery tombstone{{pos.database, pos.shard, pos.term, 0}, 0, 0};
   ready = false;
-  saveHead(id, tombstone, true);
-  remove(directory, id, prior, prior.durable.through);
+  replaceHead(id, tombstone, true);
+  removeLater(id, prior, prior.durable.through);
   deleted.insert(id);
   roster.erase(id);
   pending.erase(id);
@@ -608,10 +616,9 @@ void PartnerFiles::leave() {
     if (item.row.lastRetained) advanceBucket(id, item.row, item.row);
 }
 
-void PartnerFiles::saveHead(const std::string& id, const PartnerRecovery& row, bool discarded) {
-  auto head = id + ".head";
-  late.settled(kj::Path::parse(head.c_str()));
-  save(directory, head, &row, discarded);
+void PartnerFiles::saveHead(const std::string& id, const PartnerRecovery& row) {
+  replaceHead(id, row);
+  late.finish();
 }
 
 void PartnerFileIndex::install(const PartnerFiles& files) {

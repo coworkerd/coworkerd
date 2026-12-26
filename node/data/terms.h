@@ -264,6 +264,8 @@ public:
   using Answer = std::function<void(const std::string&, bool complete)>;
   virtual kj::Promise<void> finish(TermRecord old, TermRecord successor,
       DatabaseSink markDue, Answer answer) = 0;
+  // How long to wait for the rest once enough have answered.
+  virtual kj::Promise<void> rest() { return kj::READY_NOW; }
 };
 // An adapter for a paged partner log or peer. A transport that cannot
 // obtain a page this round returns nullopt so other partners can answer.

@@ -75,7 +75,10 @@ private:
 
   Stream previous(const PartnerPosition&) const;
   void advanceBucket(const std::string& id, const PartnerRecovery& row, const PartnerRecovery& prior);
-  void saveHead(const std::string& id, const PartnerRecovery& row, bool discarded = false);
+  void replaceHead(const std::string& id, const PartnerRecovery& row, bool discarded = false);
+  void removeLater(const std::string& id, const PartnerRecovery& prior, uint64_t covered);
+  // Returns once it is on the disk.
+  void saveHead(const std::string& id, const PartnerRecovery& row);
   void index(const std::string& id, Stream next);
   static void advance(Stream&, const Commit&, bool prefix, std::optional<uint64_t> nowMs);
 };

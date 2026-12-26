@@ -43,16 +43,13 @@ struct LateDisk {
       [](const kj::Directory& directory, kj::Path name) { directory.tryRemove(name); };
   // A small file that is replaced as a whole. Its contents reach the disk
   // before its name points to them. After a loss of power it could be empty
-  // otherwise. The files to remove wait for it.
+  // otherwise. The files to remove wait for it. Nobody else writes it.
   std::function<void(const kj::Directory&, kj::Path, std::string)> replace =
       [](const kj::Directory& directory, kj::Path name, std::string body) {
     auto file = directory.replaceFile(name, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
     file->get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
     file->commit();
   };
-  // The caller replaces or removes this file itself. An earlier replacement
-  // that still waits must not undo it.
-  std::function<void(const kj::Path&)> settled = [](const kj::Path&) {};
   // Waits until all of the above is on the disk. Who reads the directory
   // again would see a position from before it otherwise.
   std::function<void()> finish = [] {};

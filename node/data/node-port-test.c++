@@ -2540,21 +2540,24 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   catalog::NamespaceDispatch dispatch(names, catalog, *registry);
   auto& timer = io.provider->getTimer();
   DurableShards shards({"owner"}, config, io.provider->getNetwork(), timer, membership, [] { return true; });
-  DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
   auto routes = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
   routes->departure = intent;
   unsigned markers = 0;
-  bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
-      dispatch, catalog, recovery, {}, routes});
-  port.start(1).wait(wait);
-  coldChain(port, scope);
-  refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
-  intent->beginDeparture().wait(wait);
-  refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);
-  port.departPartner(self, PartnerDeparture::CLOSE).wait(wait);
-  port.departPartner(self, PartnerDeparture::SETTLE).wait(wait);
-  port.departPartner(self, PartnerDeparture::UPLOAD).wait(wait);
-  KJ_REQUIRE(port.stop(0).wait(wait));
+  {
+    DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
+    bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
+        dispatch, catalog, recovery, {}, routes});
+    port.start(1).wait(wait);
+    coldChain(port, scope);
+    refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
+    intent->beginDeparture().wait(wait);
+    refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);
+    port.departPartner(self, PartnerDeparture::CLOSE).wait(wait);
+    port.departPartner(self, PartnerDeparture::SETTLE).wait(wait);
+    port.departPartner(self, PartnerDeparture::UPLOAD).wait(wait);
+    KJ_REQUIRE(port.stop(0).wait(wait));
+  }
+  // The files are on the disk once the port has ended.
   PartnerFiles reopened(*files);
   KJ_REQUIRE(markers > 1 && registry->isNamespaceDeleted(scope.namespaceId) &&
       reopened.admissionClosed() && !reopened.lookup(position), "unsettled departing partner");

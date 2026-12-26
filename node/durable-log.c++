@@ -259,14 +259,7 @@ public:
       covered.push_back(kj::str(folder, "/", name.toString()));
     }, [this, folder](const kj::Directory&, kj::Path name, std::string body) {
       std::lock_guard lock(mutex);
-      auto path = std::string(folder) + "/" + name.toString().cStr();
-      newest[path] = ++ticket;
-      replacements.insert_or_assign(std::move(path), Replacement{std::move(body), ticket});
-    }, [this, folder](const kj::Path& name) {
-      std::lock_guard lock(mutex);
-      auto path = std::string(folder) + "/" + name.toString().cStr();
-      replacements.erase(path);
-      newest[path] = ++ticket;
+      replacements.insert_or_assign(std::string(folder) + "/" + name.toString().cStr(), std::move(body));
     }, [this] { finishRound(); }};
   }
 
@@ -321,7 +314,7 @@ private:
     };
     std::vector<kj::String> done;
     for (;;) {
-      std::map<std::string, Replacement> next;
+      std::map<std::string, std::string> next;
       {
         std::unique_lock lock(mutex);
         dirty.wait(lock, [this] { return written || finished; });
@@ -334,21 +327,13 @@ private:
       }
       auto temporary = [](const std::string& name) { return name + "~"; };
       auto error = kj::runCatchingExceptions([&] {
-        for (auto& [name, file]: next) {
+        for (auto& [name, body]: next) {
           auto fd = KJ_SYSCALL_FD(openat(root, temporary(name).c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600));
-          kj::FdOutputStream(fd.get()).write(kj::arrayPtr(file.body.data(), file.body.size()).asBytes());
+          kj::FdOutputStream(fd.get()).write(kj::arrayPtr(body.data(), body.size()).asBytes());
         }
         flush();
-        if (!next.empty()) {
-          std::lock_guard lock(mutex);
-          for (auto& [name, file]: next) {
-            if (newest.at(name) == file.ticket) {
-              KJ_SYSCALL(::renameat(root, temporary(name).c_str(), root, name.c_str()));
-            } else {
-              ::unlinkat(root, temporary(name).c_str(), 0);
-            }
-          }
-        }
+        for (auto& [name, _]: next)
+          KJ_SYSCALL(::renameat(root, temporary(name).c_str(), root, name.c_str()));
         if (!next.empty()) flush();
         for (auto& name: done) ::unlinkat(root, name.cStr(), 0);
         done.clear();
@@ -360,10 +345,8 @@ private:
         // positions again and leave the files that they cover to the next start.
         KJ_LOG(ERROR, "cannot write the Durable Object records back to the disk", e);
         done.clear();
-        for (auto& [name, file]: next)
-          if (newest.at(name) == file.ticket) replacements.emplace(name, std::move(file));
+        replacements.merge(next);  // A newer one of the same file stays.
       }
-      std::erase_if(newest, [&](auto& item) { return !replacements.contains(item.first); });
       finishedRounds = rounds;
       ended.notify_all();
     }
@@ -391,10 +374,7 @@ private:
   bool stopping = false;
   std::condition_variable dirty;
   std::vector<kj::String> covered;
-  struct Replacement { std::string body; uint64_t ticket; };
-  std::map<std::string, Replacement> replacements;  // By path, the last one of each.
-  std::map<std::string, uint64_t> newest;
-  uint64_t ticket = 0;
+  std::map<std::string, std::string> replacements;  // By path, the last one of each.
   std::condition_variable ended;
   uint64_t rounds = 0, finishedRounds = 0;
   bool written = false, finished = false, roundFailed = false;
