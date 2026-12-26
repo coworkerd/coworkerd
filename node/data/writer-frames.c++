@@ -44,7 +44,7 @@ kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, Own
 
 kj::Own<WriterFrames> WriterFrames::continueOpen(WriterFrames& old, NodeImage& next,
     OwnerWrites& writes, SizeHistory& history, ObjectSize& sizes, OwnerLog& owner) {
-  KJ_REQUIRE(old.ready && !old.current() && old.writes.drainable() &&
+  KJ_REQUIRE(old.ready && !old.current() && old.writes.empty() &&
       old.position() == history.current().through && !next.image->physical,
       "unsettled or unrelated SQLite continuation");
   auto open = old.open;
@@ -67,7 +67,7 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
   auto control = [&]() -> kj::Promise<void> {
     co_await serveWriterAdmission(*admission, writes, db,
         [&] { return accepting && image.writerCurrent(); });
-    KJ_REQUIRE(!writes.interrupted(), "writer disconnected during publication");
+    KJ_REQUIRE(!writes.fenced(), "writer disconnected during publication");
   };
   auto deliver = [&]() -> kj::Promise<void> {
     while (co_await receiver->receive(*frames, deadline)) {}

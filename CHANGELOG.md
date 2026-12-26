@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An object whose durable process ended in the middle of a commit or of `deleteAll()` opens again, with every confirmed
+  write. Since 0.7.0 it answered 503 until its node restarted. A commit that the process had not yet handed to the node
+  did not happen; its caller got no success.
+  [#1143](https://github.com/coworkerd/coworkerd/issues/1143)
+
 ## 0.7.6 (2026-12-26)
 
 One repair. Upgrade from 0.7.5 or 0.7.4, one node at a time. See the [0.7.6 release notes](docs/releases/0.7.6.md).

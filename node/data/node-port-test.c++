@@ -1510,6 +1510,107 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
   place.hold.finish();
 }
 
+// A process ends in the middle of a commit. The next one opens the object
+// with exactly the commits confirmed before, and can write again.
+void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, std::string_view scenario) {
+  auto& wait = writer.io.waitScope;
+  auto& timer = writer.io.provider->getTimer();
+  auto& root = writer.root;
+  auto text = [](std::string_view s) { return little(s.size(), 2) + std::string(s); };
+  auto ref = makeRootStorageRef(root.namespaceId, root.objectId, root.dataEpoch);
+  auto host = text(durableHostName(root.namespaceId, root.objectId, root.dataEpoch));
+  auto storage = text(ref.storageId) + little(0, 8) + text("");
+  auto route = text(durableHostName(root.namespaceId, root.objectId, root.dataEpoch) + "/0");
+  uint64_t serial = 0;
+  std::string id;
+  auto send = [&](EmptyWriter& child, std::string body) {
+    auto data = little(body.size(), 4) + body;
+    child.peer->write(kj::arrayPtr(data.data(), data.size()).asBytes()).wait(wait);
+  };
+  auto read = [&](EmptyWriter& child, std::string expected, size_t extra = 0) {
+    auto prefix = little(expected.size() + extra, 4) + expected;
+    std::string bytes(prefix.size() + extra, 0);
+    timer.timeoutAfter(5 * kj::SECONDS,
+        child.peer->read(kj::arrayPtr(bytes.data(), bytes.size()).asBytes())).wait(wait);
+    KJ_REQUIRE(bytes.starts_with(prefix), "unexpected writer reply", unsigned(uint8_t(bytes[prefix.size() - 1])));
+    return bytes.substr(prefix.size());
+  };
+  auto action = [&](EmptyWriter& child, uint8_t op, std::string data) {
+    auto request = little(++serial, 8) + id + little(op, 1);
+    send(child, little(12, 1) + request + data);
+    if (op == 6) return std::string{};
+    return read(child, little(9, 1) + request + little(0, 1), op == 1 ? 176 : 0);
+  };
+  auto open = [&](EmptyWriter& child, uint64_t number, uint64_t through) {
+    id = little(number, 8);
+    auto selected = action(child, 1, host + text(ref.uniqueKey) + storage);
+    KJ_REQUIRE(selected.substr(140, 16) == little(through, 8) + little(4096, 4) + little(through ? 1 : 0, 4),
+        "opened another position than the confirmed one");
+    if (through) action(child, 2, little(1, 4) + std::string(4096, 0));
+    action(child, 3, {});
+    send(child, little(3, 1) + id + route + host + storage + std::string(44, 0));
+    read(child, little(7, 1) + id + little(0, 1));
+    action(child, 4, id + little(0, 4));
+  };
+  auto attempt = [&](uint64_t n) { return id + little(n, 8); };
+  // The page count before and after, then the first frame of a single one.
+  auto grant = [&](EmptyWriter& child, uint64_t n, uint32_t before, uint32_t after, uint32_t first,
+      std::string ticket = {}) {
+    action(child, ticket.empty() ? 5 : 12, attempt(n) + little(4096, 4) + little(before, 4) + little(after, 4) +
+        little(first, 4) + little(1, 4) + little(0, 1) + ticket);
+  };
+  auto commit = [&](EmptyWriter& child, uint32_t before) {
+    // A fresh WAL with a single zero-filled page and SQLite's big-endian checksums.
+    auto be = [](uint32_t n) {
+      auto bytes = little(n, 4);
+      return std::string(bytes.rbegin(), bytes.rend());
+    };
+    auto header = be(0x377f0683) + be(3007000) + be(4096) + std::string(12, 0) + be(0x1604e6d7) + be(0xbcddce90);
+    auto frame = be(1) + be(1) + std::string(8, 0) + be(0x335e0a33) + be(0x50db0b2d) + std::string(4096, 0);
+    grant(child, 1, before, 1, 1);
+    action(child, 6, attempt(1));
+    send(child, little(2, 1) + id + little(1, 8) + route + host + storage + little(1, 8) +
+        little(0, 8) + little(4096, 4) + little(1, 4) + little(1, 4) + little(1, 4) +
+        std::string(24, 0) + little(1, 1) + header + frame);
+    read(child, little(1, 1) + little(1, 8) + little(0, 1));
+  };
+  auto request = writer.reserve(1, 7);
+  request.hold.sent();
+  open(writer, 1, 0);
+  // SQLite writes a header page into a new file before its first commit.
+  const uint32_t confirmed = scenario != "death-first";
+  if (confirmed) commit(writer, 0);
+  std::string ticket;
+  if (scenario.starts_with("death-clear")) {
+    ticket = little(++serial, 8);
+    action(writer, 11, ticket);
+  }
+  if (scenario != "death-clear") {
+    // The database grows, so a commit that stays counted is seen in its size.
+    grant(writer, 2, 1, 1 + confirmed, 1 + confirmed, ticket);
+    if (!scenario.ends_with("-granted")) action(writer, 6, attempt(2));
+  }
+  writer.peer = nullptr;
+  request.hold.finish();
+  // Its channel is closed, but nobody has reaped the process yet.
+  EmptyWriter next{writer.io, writer.port, writer.channel};
+  next.root = root;
+  next.launch(8);
+  for (unsigned i = 0; i < 20; ++i) {
+    auto early = writer.port.reserveObject(root, 1, "empty", 8, "v1").wait(wait);
+    KJ_REQUIRE(!early.ready, "opened the object while its process could still write");
+    timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+  }
+  channel.ended("empty-7").wait(wait);
+  auto place = next.reserve(1, 8);
+  place.hold.sent();
+  open(next, 2, confirmed);
+  commit(next, confirmed);
+  place.hold.finish();
+  next.peer = nullptr;
+  channel.ended("empty-8").wait(wait);
+}
+
 struct RouteProbe {
   unsigned scans = 0;
   bool unknown = false;
@@ -3956,6 +4057,12 @@ void nodePortTest(std::string_view mode) {
     auto route = shards.route(object.namespaceId, object.shard).wait(wait);
     KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.reason.c_str());
     writer.launch(7);
+    if (scenario.starts_with("death-")) {
+      deathInCommit(writer, *channel, scenario);
+      shards.dropAll("finished the death in a commit");
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     Database db{{object.namespaceId, object.objectId}, 0};
     Term term{1};
     DurableLogPort::ObjectReservation first;

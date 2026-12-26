@@ -77,7 +77,6 @@ struct ProcessWriters::Slot {
   std::function<void()> beforeProposal;
   kj::Own<kj::PromiseFulfiller<void>> attached;
   Reports reports;
-  std::optional<WriteAttempt> queuedGrant;
   std::optional<uint64_t> proposedAlarm;
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
@@ -97,6 +96,21 @@ struct ProcessWriters::Slot {
     uint64_t through = 0;
   };
   std::optional<Clear> clear;
+  // Nobody waits for the clear any more. Once its commit is in the log it
+  // is never withdrawn (4.3), and the subtree stays closed until the
+  // confirmed position reaches it. A commit that is not there did not happen.
+  void leaveClear(bool logged) {
+    auto late = std::move(*clear);
+    clear.reset();
+    auto& db = history.current();
+    reports.lateClear(finishLate(logged ? owner.reached(db.database, db.term, late.through) :
+        kj::Promise<void>(kj::READY_NOW), std::move(late.finish), logged));
+  }
+  // The coroutine keeps the callback until its promise has settled.
+  static kj::Promise<void> finishLate(kj::Promise<void> settled, FinishClear finish, bool confirmed) {
+    co_await settled;
+    co_await finish(confirmed);
+  }
   kj::Own<WriterFrames> receiver;
 
   Slot(WriterRoute route, NodeImage image, OwnerWrites& writes, SizeHistory& history,
@@ -202,7 +216,6 @@ struct ProcessWriters::Slot {
       return status(result);
     }
     in.end();
-    queuedGrant.reset();  // An explicit settlement never proves a skipped reply.
     switch (action) {
       case Action::COMMITTED: {
         auto result = gate.answer(Result::COMMITTED, attempt, false);
@@ -388,10 +401,6 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(!authority || (!authority->closed && authority->image.writerCurrent()),
           "writer fenced before answer");
     }
-    // The grant is no longer provably unsent from this line on. Even
-    // synchronous failure of write() cannot put it back in the queue.
-    if (authority && reply[0] == 9 && proposalAction(static_cast<Action>(reply[17])))
-      authority->queuedGrant.reset();
     try {
       co_await io.wrap(socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes()));
     } catch (kj::Exception& error) {
@@ -509,12 +518,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         tasks.add(lane.tail.addBranch());
       } else {
         uint64_t binding = 0;
-        std::optional<WriteAttempt> proposal;
         if (type == 12) {
           Input action{std::string_view(body).substr(9)};
           binding = action.id();
           auto op = static_cast<Action>(action.byte());
-          if (proposalAction(op)) proposal = WriteAttempt{action.id(), action.id()};
           if (op == Action::SELECT) {
             if (ended || broken) continue;
             KJ_REQUIRE(!draining, "writer channel is closing");
@@ -538,10 +545,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         }
         auto active = type == 12 ? process.bindings.at(binding)->activity : nullptr;
         auto reply = co_await process.receive(std::move(body), deadline());
-        if (type == 12 && !reply.empty() && reply[18] == 0) {
-          authority = process.bindings.at(binding);
-          if (proposal) authority->queuedGrant = proposal;
-        }
+        if (type == 12 && !reply.empty() && reply[18] == 0) authority = process.bindings.at(binding);
         if (type == 3) authority = process.opens.at(id);
         bool attached = type == 12 && authority && reply[17] == char(Action::ATTACH);
         co_await send(authority, std::move(reply));
@@ -568,7 +572,6 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
   running = &channel;
   KJ_DEFER(running = nullptr);
   co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
-  readComplete = true;
 }
 
 struct ProcessWriters::Reader {
@@ -726,7 +729,7 @@ std::optional<uint64_t> ProcessWriters::idleSinceMs(const WriterRoute& route) co
   if (it == routes.end()) return {};
   auto& slot = *it->second;
   if (slot.route != route || !slot.closedAt || slot.unconfirmed || slot.reopening || slot.preserved ||
-      slot.openingFacet || slot.clear || !slot.writes.drainable() || running->asked.contains(slot.open)) return {};
+      slot.openingFacet || slot.clear || !slot.writes.empty() || running->asked.contains(slot.open)) return {};
   auto lane = running->deliveries.find(slot.open);
   if (lane == running->deliveries.end() || !lane->second.closed) return {};
   return slot.closedAt;
@@ -739,7 +742,7 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
   auto& slot = *it->second;
   if (slot.route != route || !slot.closed || (slot.unconfirmed && slot.image.writerCurrent()) ||
       slot.openingFacet || slot.clear || !slot.receiver.get() ||
-      !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
+      !slot.writes.empty() || running->asked.contains(slot.open)) return false;
   auto lane = running->deliveries.find(slot.open);
   if (lane == running->deliveries.end() || !lane->second.closed) return false;
   // A root can retire before all preserved facets have rebound. Those
@@ -838,34 +841,16 @@ void ProcessWriters::reaped() {
   exited = true;
 }
 
-void ProcessWriters::reportExit() {
+void ProcessWriters::settleExit() {
   KJ_REQUIRE(exited && stopped && !running, "writer exit tail not settled");
-  if (!readComplete) return;  // No exit proof after an interrupted reader.
-  for (auto& [_, slot]: bindings) {
-    auto attempt = std::exchange(slot->queuedGrant, {});
-    if (!attempt || !slot->reports.skippedGrant) continue;
-    auto check = slot->writes.interrupted();
-    if (check && check->offer.attempt == *attempt)
-      slot->reports.skippedGrant(std::move(check));
+  // The reader is gone, whether it reached the end or failed. A batch
+  // enters the log in one turn, so each commit is there or still here.
+  // Include an open that its process closed without settling a grant.
+  for (auto& [_, slot]: routes) {
+    slot->writes.dropUnlogged();
+    if (slot->clear && slot->reports.lateClear)
+      slot->leaveClear(slot->clear->through && slot->clear->through <= slot->history.current().through);
   }
-}
-
-kj::Promise<void> settleWriterExit(OwnerWrites& writes, WriteCheck skipped, std::function<bool()> exclusive) {
-  KJ_REQUIRE(exclusive(), "writer still in use");
-  if (auto check = writes.interrupted()) {
-    // No inference from an empty socket, a failed write or a missing
-    // settlement. These need an independent, exclusive image inspection.
-    KJ_REQUIRE(skipped == check && check->disconnectedAfterGrant, "writer needs exclusive image recovery");
-    WriterRestart restart;
-    restart.exit = [skipped](WriteCheck original) -> kj::Promise<WriterExit> {
-      KJ_REQUIRE(original == skipped);
-      return WriterExit{original, skipped->offer.attempt};
-    };
-    restart.current = [&](const WriteCheck& original) { return original == skipped && exclusive(); };
-    auto result = co_await reconcileWriterAdmission(writes, check, std::move(restart));
-    KJ_REQUIRE(result == WriterRecovery::Outcome::EXCLUDED);
-  }
-  KJ_REQUIRE(exclusive() && writes.drainable(), "writer still has unsettled records");
 }
 
 void ProcessWriters::drain(std::function<void()> closed) {
@@ -888,8 +873,8 @@ bool ProcessWriters::canContinue(const WriterRoute& route) const {
   auto& slot = *it->second;
   if (slot.route != route || slot.closed || !slot.open || !slot.receiver.get() ||
       slot.image.writerCurrent() || slot.unconfirmed || slot.activity.use_count() != 1 || slot.attached.get() ||
-      slot.clear || slot.openingFacet || slot.reopening || slot.retirement || slot.queuedGrant ||
-      slot.gate.pending() || !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
+      slot.clear || slot.openingFacet || slot.reopening || slot.retirement ||
+      slot.gate.pending() || !slot.writes.empty() || running->asked.contains(slot.open)) return false;
   auto lane = running->deliveries.find(slot.open);
   return lane != running->deliveries.end() && !lane->second.closing && !lane->second.recording &&
       !lane->second.queued;
@@ -1375,15 +1360,8 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         slot.unconfirmed = true;
       }
     } else if (clearing && slot.reports.lateClear) {
-      // The commit left the owner and is never withdrawn (4.3). The
-      // reply stays a timeout. The subtree stays closed until the
-      // confirmed position reaches this commit, then finishes as above.
-      auto& base = slot.history.current();
-      auto finish = std::move(slot.clear->finish);
-      auto through = slot.clear->through;
-      slot.clear.reset();
-      slot.reports.lateClear(slot.owner.reached(base.database, base.term, through)
-          .then([finish = std::move(finish)] { return finish(true); }));
+      // The commit left the owner. The reply stays a timeout.
+      slot.leaveClear(true);
     }
     out.byte(1);
     out.id(request);

@@ -37,37 +37,6 @@ struct KernelWrite {
   uint64_t bytes() const { return uint64_t{frameCount} * (uint64_t{pageSize} + 24); }
 };
 
-// A connection-local attempt number can repeat after a process restart.
-// Keep the original object alive through both waits. Reconstructing its
-// fields, even exactly, does not authorize another ledger's settlement.
-struct InterruptedWrite {
-  KernelWrite offer;
-  Term term;
-  uint64_t before;
-  // An explicit RECOVERY_REQUIRED from SQLite cannot be an unsent grant.
-  bool disconnectedAfterGrant = false;
-};
-using WriteCheck = std::shared_ptr<const InterruptedWrite>;
-
-class WriterRecovery {
-public:
-  enum class Outcome { UNKNOWN, EXCLUDED, ADOPTED };
-  struct Result {
-    WriteCheck check;
-    Outcome outcome = Outcome::UNKNOWN;
-  };
-  virtual ~WriterRecovery() = default;
-  // Resolve only when the old writer and its I/O can no longer publish.
-  // Socket closure and a cancelled request alone cannot prove this.
-  virtual kj::Promise<void> excludeWriter(WriteCheck) = 0;
-  // Under exclusive reopen verify the database, original term, selected
-  // history and WAL boundary, including the frames and checksums. A local
-  // miss cannot establish exclusion. Keep the writer closed on all paths.
-  virtual kj::Promise<Result> inspect(WriteCheck) = 0;
-  // Recheck the recovery binding in the turn that consumes the hold.
-  virtual bool current(const WriteCheck&) const = 0;
-};
-
 struct ConfirmationWatch;
 
 // One ledger per SQLite open on the owner loop. The stream owns this
@@ -167,12 +136,27 @@ public:
     return true;
   }
 
-  // Keep this ledger and its dependencies alive until reconciliation.
-  // Retry the original check after cancellation or unknown evidence.
-  // ADOPTED transfers the existing hold into the pending delivery queue.
-  // Only the normal owner log path can subsequently confirm the write.
-  WriteCheck interrupted();
-  kj::Promise<WriterRecovery::Outcome> reconcile(WriteCheck, WriterRecovery&);
+  // Only once the writer's process is gone and its last message was read.
+  // What the owner's log does not hold did not happen: it has no number,
+  // went to no partner and nobody got an answer to it. Never ask the file
+  // whether SQLite had committed. The size and its charge return to the end
+  // of the log.
+  void dropUnlogged() {
+    if (entries.empty()) return;
+    auto& end = history.current();
+    auto through = end.through;
+    for (auto& entry: entries) through -= entry.state == State::COMMITTED;
+    // The first WAL of a new file can count its header page as present.
+    auto pages = through ? entries.front().offer.previousPageCount : 0;
+    entries.clear();
+    if (through != end.through) {
+      history.dropAfter(through, pages);
+      account.setDatabaseBytes(end.database, uint64_t{end.pageSize} * pages);
+      sizes.sizeChanged(history);
+    } else {
+      sizes.accountingChanged();
+    }
+  }
 
   // A shipper batch can contain several settlements. Validate the whole
   // prefix, including each commit boundary, before consuming any ticket.
@@ -237,12 +221,9 @@ public:
   bool boundTo(SizeHistory& position, ObjectSize& account, PendingAdmission& sink) const {
     return &history == &position && &sizes == &account && &owner == &sink;
   }
+  // This says nothing about outstanding flushes in the owner log.
   bool empty() const { return entries.empty(); }
   bool fenced() const { return retired; }
-  // After channel teardown a retired ledger can drain once the uncertain
-  // tail is settled and every committed predecessor has left the queue.
-  // This says nothing about outstanding flushes in the owner log.
-  bool drainable() const { return empty() && !recovering; }
 
 private:
   enum class State { RESERVED, COMMITTED, UNCERTAIN };
@@ -272,15 +253,13 @@ private:
   // The ledger outlives the receiver and borrows the same history and
   // object account. Drop the subscription before either borrow ends.
   std::shared_ptr<const ConfirmationWatch> confirmations;
-  bool retired = false, recovering = false, disconnectedAfterGrant = false;
-  WriteCheck check;
+  bool retired = false;
 
   bool waiting() const { return !entries.empty() && entries.back().state == State::RESERVED; }
   void finish(bool committed) noexcept {
     if (committed) {
       auto& item = entries.back();
-      // Sample once on local settlement or, after a lost notice, when
-      // recovery first verifies the commit. Batched and repeated
+      // Sample once on local settlement. Batched and repeated
       // deliveries carry that same reading.
       item.unixMs = (clock.now() - kj::UNIX_EPOCH) / kj::MILLISECONDS;
       item.hold.growth->commit();

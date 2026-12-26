@@ -163,7 +163,6 @@ struct WriterHost::Writer final: OwnerIO {
   std::unique_ptr<FacetTree<ObjectStore>> tree;  // Root only, on LOG.
   bool selecting = false;
   std::unique_ptr<OwnerWrites> writes;
-  WriteCheck skippedGrant;
   kj::PromiseFulfillerPair<void> handshake = kj::newPromiseAndFulfiller<void>();
   kj::ForkedPromise<void> attached = kj::mv(handshake.promise).fork();
   std::weak_ptr<Process> child;
@@ -897,7 +896,6 @@ kj::Promise<void> WriterHost::install(Opening input) {
         .reset = [this, source](std::string_view code) {
           if (log.actorResetHook) log.actorResetHook(source, code);
         },
-        .skippedGrant = [&writer](WriteCheck check) { writer.skippedGrant = std::move(check); },
         .openFacet = [this, &writer](uint32_t local, std::string name) {
           return selectFacet(writer.opening, local, std::move(name));
         },
@@ -1036,9 +1034,8 @@ kj::Promise<void> WriterHost::reaped(std::string channel) {
   co_await kj::evalLast([] {});
   child->connection->reaped();
   // The log command watching the other branch reports reader errors.
-  // A broken channel retains every unsettled charge for recovery.
   co_await child->reader.addBranch().catch_([](kj::Exception&&) {});
-  child->connection->reportExit();
+  child->connection->settleExit();
   child->connection.reset();
   child->socket = nullptr;
   child->signal();
@@ -1430,12 +1427,8 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
   // process reuse a name while permanent marks remain outstanding.
   KJ_REQUIRE(writer.parent != nullptr || !writer.cuts->pendingFacets(expected->db().object, expected->term()),
       "facet deletion is still pending");
-  if (!keep) {
-    co_await settleWriterExit(*writer.writes, writer.skippedGrant, [&] {
-      return writer.opening == expected && writer.leased() && writer.child.expired() &&
-          !writer.holds->count && !writer.checkpoint->saving;
-    });
-  }
+  KJ_REQUIRE(keep || (writer.opening == expected && writer.child.expired() && !writer.holds->count &&
+      writer.writes->empty()), "writer still has unsettled records");
   KJ_REQUIRE(writer.leased() && !writer.checkpoint->saving, "expired writer settlement");
   co_await writer.stream->drain();
   KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
@@ -1502,13 +1495,12 @@ kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<c
     KJ_DEFER(for (auto* writer: previousWriters) writer->draining = false);
     for (auto* writer: previousWriters) {
       writer->stream->stop();
-      co_await settleWriterExit(*writer->writes, writer->skippedGrant, [&, writer] { return unused(*writer); });
       co_await writer->stream->joinMaintenance();
       co_await writer->receipts->drain();
     }
     KJ_REQUIRE(current(), "previous writer settlement expired");
     for (auto* writer: previousWriters) {
-      KJ_REQUIRE(unused(*writer) && writer->writes->drainable() && !writer->stream->sizes().writesPending() &&
+      KJ_REQUIRE(unused(*writer) && writer->writes->empty() && !writer->stream->sizes().writesPending() &&
           !writer->stream->owner().pending().count, "previous writer needs exclusive reconciliation");
       if (!writer->retired) writer->checkCharge();
     }
@@ -1649,10 +1641,9 @@ kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id,
         input->detached->store(true, std::memory_order_release);
       }
       writer->stream->stop();
-      co_await timer.timeoutAfter(timeout, settleWriterExit(*writer->writes, writer->skippedGrant, current));
       co_await timer.timeoutAfter(timeout, writer->stream->joinMaintenance());
       co_await timer.timeoutAfter(timeout, writer->receipts->drain());
-      KJ_REQUIRE(current() && writer->writes->drainable() && !writer->stream->sizes().writesPending() &&
+      KJ_REQUIRE(current() && writer->writes->empty() && !writer->stream->sizes().writesPending() &&
           !writer->stream->owner().pending().count, "unsettled deleted writer");
     }
     // This file job runs behind any admitted work, including cancelled
