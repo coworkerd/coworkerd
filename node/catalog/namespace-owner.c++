@@ -348,13 +348,13 @@ kj::Promise<std::optional<data::ResolvedNamespace>> NamespaceDispatch::resolveRe
 }
 
 kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string tenantId,
-    std::function<kj::Promise<bool>()> create) {
+    std::function<kj::Promise<bool>()> create, bool known) {
   auto watch = revocations.watch(shard.namespaceId);
   // The post-create check may be the first reader to see retirement.
   auto& entry = entries[shard.namespaceId];
   ++entry.pending;
   KJ_DEFER(--entry.pending; settle(shard.namespaceId, entry));
-  auto result = co_await select(shard.namespaceId, true);
+  auto result = co_await select(shard.namespaceId, !known);
   auto owner = std::get_if<NamespaceOwner>(&result);
   if (!owner || !owner->owns(shard) || owner->registration.tenantId != tenantId) co_return false;
   auto attempt = [&]() -> kj::Promise<bool> {
@@ -365,20 +365,22 @@ kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string t
     if (!co_await current(*owner) || revocations.isNamespaceDeleted(shard.namespaceId)) co_return false;
     co_return co_await create();
   };
-  if (!(co_await state::createNamespaceTerm(reader, shard.namespaceId, tenantId, attempt))) co_return false;
-  auto after = co_await select(shard.namespaceId, true);
+  if (!(known ? co_await attempt() :
+      co_await state::createNamespaceTerm(reader, shard.namespaceId, tenantId, attempt))) co_return false;
+  if (known && !co_await state::namespaceActive(reader, shard.namespaceId, tenantId)) co_return false;
+  auto after = co_await select(shard.namespaceId, !known);
   auto confirmed = std::get_if<NamespaceOwner>(&after);
   co_return confirmed && confirmed->registration == owner->registration && confirmed->owns(shard) &&
       co_await current(*confirmed) && !revocations.isNamespaceDeleted(shard.namespaceId);
 }
 
 kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term term,
-    Proof proof, std::function<bool()> eligible) {
+    Proof proof, std::function<bool()> eligible, bool known) {
   if (!proof) co_return LookupError::NOT_FOUND;
   auto& entry = entries[shard.namespaceId];
   ++entry.pending;
   KJ_DEFER(--entry.pending; settle(shard.namespaceId, entry));
-  auto result = co_await select(shard.namespaceId, true);
+  auto result = co_await select(shard.namespaceId, !known);
   auto owner = std::get_if<NamespaceOwner>(&result);
   if (!owner) co_return result;
   // A periodic refresh can replace or withdraw the selected view during

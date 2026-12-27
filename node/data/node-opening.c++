@@ -175,7 +175,8 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     };
     KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, winner),
         "failed to confirm winning locator");
-    KJ_REQUIRE(co_await currentOwner(proposal) && current(), "lost candidate during locator publication");
+    KJ_REQUIRE(co_await currentOwner(proposal, Purpose::SERVE) && current(),
+        "lost candidate during locator publication");
     co_return clue;
   };
 }
@@ -671,6 +672,10 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     co_return failed;
   }
   co_return co_await checkRoot(node, target, epoch, true);
+}
+
+bool NodeControl::informed(const Member& local) const {
+  return rounds && !rounds->stale(PartnerGrants::FRESH_MS) && peers.ready(local) && !retirements.seen(local.nodeId);
 }
 
 uint64_t NodeControl::heldTerm(const Shard& shard) const {

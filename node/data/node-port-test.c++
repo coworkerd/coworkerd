@@ -3842,6 +3842,7 @@ void nodePortTest(std::string_view mode) {
         if (scenario.starts_with("selection-initial-")) {
           routeProbe.pause = &hold;
         } else {
+          roundsClock = 15001;  // the marker is read after the create only with old rounds
           namespaces.probe.beforeMarker = [&]() -> kj::Promise<void> {
             if (hold.entered.fulfiller->isWaiting() && (co_await objects.exists(name))) {
               hold.entered.fulfiller->fulfill();
@@ -4003,6 +4004,15 @@ void nodePortTest(std::string_view mode) {
       phase("attached");
       writer.attach(false, 7);
       phase("facet");
+      // A shard whose owner is gone.
+      Shard lost{object.namespaceId, object.shard + 1};
+      TermRecord prior{lost, 1, {"gone", 5}, "other", std::string(32, 'a'), {self.nodeId}, 1};
+      KJ_REQUIRE(objects.createOnce(key(TermKey{lost, 1, TermKey::TERM}),
+          encodeTerm(prior, expected.format)).wait(wait).created);
+      phase("prepared");
+      auto taken = shards.route(lost.namespaceId, lost.number).wait(wait);
+      KJ_REQUIRE(taken.kind == ShardRoute::Kind::LOCAL && taken.epoch == 2, taken.reason.c_str());
+      phase("taken");
       finish(7);
     } else if (scenario == "reload-retired") {
       // The background round reads that this node is retired. It has a
@@ -4209,7 +4219,17 @@ void nodePortTest(std::string_view mode) {
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
   auto grant = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(grant->registration().tenantId == "blue" && grant->registration().shards == 1024);
-  auto terms = grant->terms({});
+  // Fresh rounds answer for the marker, also while it cannot be read.
+  fail = true;
+  grant->terms({}).checkMarker().wait(wait);
+  roundsClock = 15001;
+  refused(grant->terms({}).checkMarker(), wait);
+  roundsClock = 0;
+  fail = false;
+  reads = 2;
+  TermChecks full;
+  full.ask = true;
+  auto terms = grant->terms(std::move(full));
   terms.checkMarker().wait(wait);
   fail = true;
   refused(terms.checkMarker(), wait);
@@ -4274,6 +4294,7 @@ void nodePortTest(std::string_view mode) {
   if (dropped) {
     registerOwner(wait, objects, expected.format);
     // A peer can see the first term before its owner has finished OPEN.
+    roundsClock = 15001;  // the marker is read after the create only with old rounds
     for (bool drop: {false, true}) {
       Shard cold{scope.namespaceId, scope.number + 5 + unsigned(drop)};
       auto accept = [&](uint64_t epoch) { return shards.accept(cold.namespaceId, cold.number, epoch); };
@@ -4317,6 +4338,7 @@ void nodePortTest(std::string_view mode) {
             "drain started a new term");
       }
     }
+    roundsClock = 0;
     // O4. Neither term came from this process's pending dispatch map.
     // The two owner records require no local database or receipt.
     for (bool partnered: {false, true}) {
@@ -4641,8 +4663,11 @@ void nodePortTest(std::string_view mode) {
       }
       connectHolder(port);
     }
+    // It breaks the marker and the namespace between two steps. That shows only while each step asks for them.
+    if (!remote) roundsClock = 15001;
     takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe,
         remote ? &port : nullptr, expected.clusterId, false, autonomous);
+    roundsClock = 0;
     KJ_REQUIRE(port.stop(0).wait(wait));
     grant.reset();
     instance = nullptr;
@@ -4676,6 +4701,8 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
+    // With old rounds, so that each step asks the bucket and can be counted.
+    roundsClock = 15001;
     firstTerm(wait, timer, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
     if (race) {
       if (!registry->isNamespaceDeleted(scope.namespaceId)) {
@@ -4692,6 +4719,7 @@ void nodePortTest(std::string_view mode) {
     // Two checks bracket proposal planning and dispatch. The locator
     // and the second acquire each check owner authority again.
     KJ_REQUIRE(reads == 8 && catalog.pins == 1, reads);
+    roundsClock = 0;
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);
@@ -4881,7 +4909,19 @@ void nodePortTest(std::string_view mode) {
     fresh->handover(previous).wait(wait).verify(previous).wait(wait);
   }
   namespaces.marked = true;
-  KJ_REQUIRE(!fresh->terms({}).active(scope).wait(wait));
+  // Marked, and no notice came yet. A create under what the rounds know still
+  // reads the registration afterwards, so its term never opens.
+  bool created = false;
+  KJ_REQUIRE(fresh->terms({}).active(scope).wait(wait));
+  KJ_REQUIRE(!dispatch.createTerm(scope, fresh->registration().tenantId, [&]() -> kj::Promise<bool> {
+    created = true;
+    return true;
+  }, true).wait(wait) && created && registry->isNamespaceDeleted(scope.namespaceId), "opened in a deleted namespace");
+  TermChecks doubt;
+  doubt.ask = true;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    KJ_REQUIRE(!fresh->terms(std::move(doubt)).active(scope).wait(wait));
+  }) == kj::none);
   refused(shards.dataGrant(scope), wait);
   if (!bucket) {
     // The blue namespace remains revoked. Check local retirement on
@@ -4895,6 +4935,8 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(red->live());
     auto key = state::key(state::RetiredNodeKey{self.nodeId});
     objects.put(key, encodeRetirement({self.nodeId, "lost", "operator", 2}, expected.format)).wait(wait);
+    KJ_REQUIRE(!red->terms({}).declaredLost(self.nodeId).wait(wait), "asked although the last round is fresh");
+    roundsClock = 15001;
     auto observing = red->terms({});
     refused(observing.declaredLost(self.nodeId), wait);
     KJ_REQUIRE(!red->live() && !fresh->live(), "retired node retained a grant");

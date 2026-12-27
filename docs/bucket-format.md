@@ -1205,7 +1205,8 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   capabilities holds the same exclusion from a fresh marker and feature check through publication
   of its membership. An earlier startup check cannot authorize admission. Refuse either operation
   without this guarantee.
-- For the first write of a new field, one checking round means one configured marker check interval.
+- For the first write of a new field, one checking round means 15 s plus one configured marker check interval.
+  A node that creates a term may go by a check of its own that is up to 15 s old.
   The writer starts its own timer only after it verifies the marker and finishes reading
   every feature page, including the exact registration in this bucket. It waits strictly
   longer than that interval on the same monotonic clock. A different writer cannot use

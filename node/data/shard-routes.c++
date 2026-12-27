@@ -165,10 +165,11 @@ struct DurableShards::Registered final: Routes {
       return !ticket.expired() && node->peers.ready(self) && !view.selfExpired && !view.identityTaken &&
           service.ownEpoch() == self.nodeEpoch && view.instance == instance && monotonicTimeMs() < deadline;
     };
+    auto informed = [node, self] { return node->informed(self); };
     auto retirement = data::makeRetirementStore(objects, format);
     data::DepartureAuthority authority(*node->routes->directory, *retirement,
         {self.nodeId, instance, self.nodeEpoch}, node->retirements, leased,
-        [node, self] { node->ended(self.nodeEpoch); });
+        [node, self] { node->ended(self.nodeEpoch); }, informed);
     auto departure = std::make_shared<data::DepartureSession>(
         *node->routes->departure, *retirement);
     data::StopPlan plan{self, data::StopReason::MAINTENANCE, {}, {}};
@@ -184,8 +185,14 @@ struct DurableShards::Registered final: Routes {
     node->stopOwners();
     node->departure = departure;
     KJ_DEFER(node->departure.reset());
-    auto active = [&](std::string id) -> kj::Promise<bool> {
+    auto active = [&](std::string id, bool ask) -> kj::Promise<bool> {
       auto watch = node->revocations->watch(id);
+      if (!ask && informed()) {
+        // A registration that the node keeps hears of the deletion by itself.
+        auto found = co_await node->dispatch.resolve(id);
+        if (std::holds_alternative<catalog::NamespaceOwner>(found) && authority.live() &&
+            !node->revocations->isNamespaceDeleted(id)) co_return true;
+      }
       auto& reader = node->dispatch.checkedReader();
       auto record = co_await reader.registration(id);
       KJ_REQUIRE(authority.live() && (!record || record->namespaceId == id),
@@ -197,6 +204,42 @@ struct DurableShards::Registered final: Routes {
     auto grant = [&](data::Shard shard) {
       return data::NodeGrant::resolve(node, std::move(shard), self, objects, leased);
     };
+    auto terms = [&](const data::Shard& shard, bool ask) -> std::unique_ptr<data::TermStore> {
+      auto known = [&informed, ask] { return !ask && informed(); };
+      data::TermChecks checks;
+      checks.live = leased;
+      checks.marker = [&, known]() -> kj::Promise<void> {
+        return known() ? kj::READY_NOW : node->peers.check(self);
+      };
+      checks.active = [&, shard, ask]() -> kj::Promise<bool> {
+        if (!co_await active(shard.namespaceId, ask)) co_return false;
+        auto held = co_await grant(shard);
+        co_return held->live();
+      };
+      checks.retirements = node->retirements;
+      checks.ending = &node->ending[{shard.namespaceId, shard.number}];
+      checks.fenced = [](const auto&) { return false; }; // replay only, never a serving grant
+      checks.dispatched = [&](const data::TermRecord& term) {
+        auto it = node->partnered.find({term.shard.namespaceId, term.shard.number});
+        return it != node->partnered.end() && *it->second == term;
+      };
+      checks.retired = [&, known](std::string id) -> kj::Promise<bool> {
+        if (id == self.nodeId && known()) co_return false;
+        co_return (co_await data::readRetirement(objects, std::move(id), format)).has_value();
+      };
+      checks.grant = [&, shard, known](data::TermChecks::Attempt attempt) -> kj::Promise<bool> {
+        auto held = co_await grant(shard);
+        co_return co_await node->dispatch.createTerm(shard, held->registration().tenantId, std::move(attempt),
+            known());
+      };
+      checks.receipt = [&, shard](const data::TermRecord& term, bool install) -> kj::Promise<void> {
+        KJ_REQUIRE(!install, "new proposal while leaving");
+        auto held = co_await grant(shard);
+        co_await held->receipt(term, false);
+      };
+      return std::make_unique<data::BucketTerms<ObjectStore, data::TermCodecs>>(
+          objects, data::TermCodecs{format}, shard, self, std::move(checks));
+    };
     std::set<Key> confirmed;
     data::DepartureWork work{
       .stopOwners = [&] { node->stopOwners(); },
@@ -205,7 +248,7 @@ struct DurableShards::Registered final: Routes {
       .closePartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::CLOSE); },
       .settlePartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::SETTLE); },
       .drainPartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::UPLOAD); },
-      .active = active,
+      .active = [&](std::string id) { return active(std::move(id), false); },
       .reclaim = [&](std::string id) -> kj::Promise<void> {
         auto watch = node->revocations->watch(id);
         node->dispatch.noticeDeletion(id);
@@ -225,37 +268,8 @@ struct DurableShards::Registered final: Routes {
       .notify = [&](data::Member owner, std::optional<uint64_t> by) {
         return node->port.notifyOwner(self, std::move(owner), by);
       },
-      .terms = [&](const data::Shard& shard) {
-        data::TermChecks checks;
-        checks.live = leased;
-        checks.marker = [&] { return node->peers.check(self); };
-        checks.active = [&, shard]() -> kj::Promise<bool> {
-          if (!co_await active(shard.namespaceId)) co_return false;
-          auto held = co_await grant(shard);
-          co_return held->live();
-        };
-        checks.retirements = node->retirements;
-        checks.ending = &node->ending[{shard.namespaceId, shard.number}];
-        checks.fenced = [](const auto&) { return false; }; // replay only, never a serving grant
-        checks.dispatched = [&](const data::TermRecord& term) {
-          auto it = node->partnered.find({term.shard.namespaceId, term.shard.number});
-          return it != node->partnered.end() && *it->second == term;
-        };
-        checks.retired = [&](std::string id) -> kj::Promise<bool> {
-          co_return (co_await data::readRetirement(objects, std::move(id), format)).has_value();
-        };
-        checks.grant = [&, shard](data::TermChecks::Attempt attempt) -> kj::Promise<bool> {
-          auto held = co_await grant(shard);
-          co_return co_await node->dispatch.createTerm(shard, held->registration().tenantId, std::move(attempt));
-        };
-        checks.receipt = [&, shard](const data::TermRecord& term, bool install) -> kj::Promise<void> {
-          KJ_REQUIRE(!install, "new proposal while leaving");
-          auto held = co_await grant(shard);
-          co_await held->receipt(term, false);
-        };
-        return std::make_unique<data::BucketTerms<ObjectStore, data::TermCodecs>>(
-            objects, data::TermCodecs{format}, shard, self, std::move(checks));
-      },
+      .terms = [&](const data::Shard& shard) { return terms(shard, false); },
+      .asking = [&](const data::Shard& shard) { return terms(shard, true); },
       .clock = [] { return realClockUnixMs(); },
       .released = [&](const data::TermRecord& term) {
         Key key{term.shard.namespaceId, term.shard.number};

@@ -54,6 +54,7 @@ struct Bucket final: kj::HttpService {
   };
   std::vector<std::string> puts;
   bool loseRelease = false, hideReleaseRead = false;
+  bool loseRetirement = false;
   std::string conflict, unavailable;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& in,
@@ -97,6 +98,8 @@ struct Bucket final: kj::HttpService {
       } else if (name == releaseKey && std::exchange(loseRelease, false)) {
         hideReleaseRead = true;
         kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "lost release reply"));
+      } else if (name == retirementKey && std::exchange(loseRetirement, false)) {
+        kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "lost retirement reply"));
       } else {
         co_await send(200, "OK", {});
       }
@@ -153,7 +156,9 @@ struct Fixture {
   Directory directory;
   RetirementView view;
   unsigned stops = 0;
-  DepartureAuthority authority{directory, *retirement, registration, view, [] { return true; }, [this] { ++stops; }};
+  bool informed = false;  // the node's own rounds are fresh
+  DepartureAuthority authority{directory, *retirement, registration, view, [] { return true; }, [this] { ++stops; },
+      [this] { return informed; }};
   bool ownersStopped = false, partnerClosed = false, partnerSettled = false, inventoryTaken = false;
   bool partnerDrained = false, confirmedStopped = false;
   unsigned discarded = 0;
@@ -283,7 +288,11 @@ void publication() {
   f.rejection(resumed.run(plan()), "unresolved end dispatch");
   KJ_REQUIRE(local.state().pendingLiveUploads.size() == 1 && !local.state().retirementDispatched &&
       f.bucket.files.contains(releaseKey), "uncertain release lost its durable obligation");
+  // The retirement lands and its answer is lost. What the rounds read before
+  // says nothing about it.
+  f.informed = f.bucket.loseRetirement = true;
   f.wait(resumed.run(plan()));
+  KJ_REQUIRE(!f.bucket.loseRetirement, "the retirement's answer was not lost");
   auto& puts = f.bucket.puts;
   auto log = std::ranges::find(puts, logKey);
   auto release = std::ranges::find(puts, releaseKey);
