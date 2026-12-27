@@ -8,7 +8,6 @@
 #include <charconv>
 #include <fcntl.h>
 #include <map>
-#include <set>
 
 namespace coworkerd::data {
 namespace {
@@ -301,23 +300,6 @@ OwnerInventory OwnerInventory::load(const std::filesystem::path& stack, const Lo
   };
   scan(stack, Scan::STARTUP, [](const OwnerEvidence&) { return true; }, import);
   return result;
-}
-
-void OwnerInventory::leave(const std::filesystem::path& stack) {
-  auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
-  auto path = kj::Path({"owner-records"});
-  if (!root->exists(path)) return;
-  auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
-  std::set<std::string> stems;
-  for (auto& item: directory->listNames()) {
-    std::string_view name(item.begin(), item.size());
-    if (name.ends_with(".commit")) stems.emplace(name.substr(0, name.rfind('-')));
-  }
-  for (auto& stem: stems) {
-    auto found = identify(*directory, stem);
-    RecoveryJournal journal(*directory, found.database, found.term);
-    if (found.exposed > journal.saved().exposed) journal.endsAt(found.exposed, false);
-  }
 }
 
 OwnerInventory OwnerInventory::departing(const std::filesystem::path& stack) {

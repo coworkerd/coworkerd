@@ -611,12 +611,6 @@ void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status 
   ready = true;
 }
 
-void PartnerFiles::leave() {
-  if (!ready) return;
-  for (auto& [id, item]: streams)
-    if (item.row.lastRetained) advanceBucket(id, item.row, item.row);
-}
-
 void PartnerFiles::saveHead(const std::string& id, const PartnerRecovery& row) {
   replaceHead(id, row);
   late.finish();

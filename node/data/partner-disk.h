@@ -57,7 +57,6 @@ public:
   ~PartnerWorker() { view->invalidate(); }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerWorker);
   PartnerResult run(PartnerMutation);
-  void leave() { files.leave(); }
 
 private:
   kj::Own<const kj::Directory> stack, directory;

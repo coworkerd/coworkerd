@@ -55,9 +55,6 @@ public:
   // Exact suffix after a durable term fence. Never advances coverage.
   std::string supersede(const PartnerPosition&, const kj::Directory& stack);
   void discard(const PartnerPosition&, PartnerNamespace::Status);
-  // At an ordinary stop. Up to 0.7.8 a node needs the position of a stream
-  // to its last record, and somebody may go back to it.
-  void leave();
 
 private:
   friend class PartnerFileIndex;

@@ -232,7 +232,6 @@ public:
   auto restoreJournals(std::filesystem::path stack) {
     KJ_REQUIRE(!partnerView, "partner journal already requested");
     partnerView = std::make_shared<data::PartnerFileIndex>();
-    this->stack = stack;
     behind = std::thread([this, stack] { writeBack(stack); });
     return submit([this, stack = std::move(stack)]() {
       auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
@@ -289,7 +288,6 @@ private:
   std::shared_ptr<const uint8_t> lifetime = std::make_shared<const uint8_t>(0);
   std::shared_ptr<data::PartnerFileIndex> partnerView;
   std::unique_ptr<data::PartnerWorker> partners;
-  std::filesystem::path stack;
 
   // A round that begins after this call takes all that is there now.
   void finishRound() {
@@ -365,13 +363,6 @@ private:
         jobs.pop_front();
       }
       job();
-    }
-    if (partners) {
-      partners->leave();
-      KJ_IF_SOME(e, kj::runCatchingExceptions([&] { data::OwnerInventory::leave(stack); })) {
-        KJ_LOG(ERROR, "an older version cannot start on these Durable Object records", e);
-      }
-      late("owner-records").written();
     }
     partners.reset();
   }

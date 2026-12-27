@@ -499,9 +499,6 @@ void interrupted(const kj::Directory& dir) {
   auto eight = get(dir, head);
   files.reload();
   KJ_REQUIRE(files.read(at(9)).number == 9 && files.fenced(shard, term) && get(dir, head) == eight);
-  // An ordinary stop writes the last position too.
-  files.leave();
-  KJ_REQUIRE(get(dir, head) != eight && get(dir, head).find("\n9\n7\n") != std::string::npos);
 }
 
 void finish(const kj::Directory& dir) {

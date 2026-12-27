@@ -76,11 +76,11 @@ void RecoveryJournal::registered(const state::NamespaceRegistration& registratio
   save(evidence);
 }
 
-void RecoveryJournal::endsAt(uint64_t position, bool flush) {
+void RecoveryJournal::endsAt(uint64_t position) {
   auto evidence = saved();
   KJ_REQUIRE(!evidence.settled && position >= evidence.published, "closed recovery stream");
   evidence.exposed = position;
-  save(evidence, flush);
+  save(evidence);
 }
 
 void RecoveryJournal::published(const FileKey& accepted, bool flush) {
