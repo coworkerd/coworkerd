@@ -294,6 +294,24 @@ public:
     return endTerm(std::move(old), kind, checks.ending ? *checks.ending : localEnd, published);
   }
 
+  kj::Promise<bool> release(TermRecord open) override {
+    requireScope(open.shard);
+    KJ_REQUIRE(open.owner == member, "released by another registration");
+    auto& dispatch = checks.ending ? *checks.ending : localEnd;
+    if (dispatch.pending) co_return false;
+    auto bytes = codecs.encodeEnd({shard, open.number, member, EndMark::RELEASED});
+    dispatch.pending = bytes;
+    bool created = false;
+    try {
+      created = (co_await objects.createOnce(key(TermKey{shard, open.number, TermKey::END}), bytes)).created;
+    } catch (const kj::Exception& error) {
+      if (!isWriteOutcomeUnknown(error)) throw;
+    }
+    checkLive();
+    if (created) dispatch.pending.reset();
+    co_return created;
+  }
+
   kj::Promise<std::optional<TermRecord>> latest(Shard scope) override {
     auto current = co_await tip(scope);
     KJ_REQUIRE(!current.damaged, "damaged shard history");

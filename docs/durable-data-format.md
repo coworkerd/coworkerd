@@ -770,7 +770,7 @@ and excluding retired ids (4.1). A changed list requires a fresh decision.
 Every dispatch requires a live lease, matching marker, active namespace,
 no local retirement and the preceding end mark at the tip (empty chain
 for term 1). List the terms right before each dispatch of a term or an end
-mark. The marker, the namespace and the own retirement may come from the node's
+mark, except the `released` mark of an owner's own open term (6.4). The marker, the namespace and the own retirement may come from the node's
 rounds as for a serving owner (6.1). Judge the lease and the age of the rounds
 after the listing has answered: its time then counts a pause of this machine
 that nothing else has shown yet. After the create read the namespace from the
@@ -1098,6 +1098,15 @@ read lowers the default enough.
 ### 6.4 Restart and leaving
 
 An ordinary stop drains the node and writes `released` after settlement.
+One read of the local journals after the last writer serves the whole stop. An
+open term with no record left without the store's answer and no deletion of a
+facet left to compare needs only its mark, while the lease holds beyond doubt
+and the node's rounds are fresh (6.1). Nobody can have written a later term
+without that mark, so nothing is listed first and the conditional create
+decides alone. Every other term, and every term in doubt, takes the way
+through its own proof and the listing. Terms of an earlier registration that
+nobody ended stay as they are. Once this node is gone its successor takes them
+over as after a loss, and on its own return the node ends them.
 An unexpected stop leaves the term to the rules in 6.1. On restart or
 re-registration rebuild the inventory and verify the directory before
 acting. Never serve under a dead epoch.

@@ -306,7 +306,7 @@ OwnerInventory OwnerInventory::departing(const std::filesystem::path& stack) {
   OwnerInventory result;
   scan(stack, Scan::DEPARTURE, [](const OwnerEvidence&) { return true; },
       [&](const kj::Directory&, Retained stream, uint64_t) {
-    if (!stream.bytes.empty()) result.streams.push_back(std::move(stream));
+    if (!stream.bytes.empty() || stream.evidence.settled) result.streams.push_back(std::move(stream));
   });
   return result;
 }

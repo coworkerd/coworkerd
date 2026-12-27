@@ -30,6 +30,7 @@ public:
 
   Member member() const { return {registration.nodeId, registration.epoch}; }
   bool live() const;
+  bool known() const { return informed() && live(); }  // without asking the store
   // Call when membership independently observes a verified retirement.
   // A stale absent result cannot reopen service.
   bool observe(bool verified) const;
@@ -54,6 +55,9 @@ struct DepartureInventory {
   OwnerInventory retained;
   std::vector<OwnerReceipt> rosters;
   std::vector<TermRecord> partnered = {};  // Sent before the ownership fence, possibly never installed.
+  // Of `owned`: after its last writer no record is left without the store's
+  // answer, and no deletion of a facet is left to compare with the bucket.
+  std::set<OwnedPosition> settled = {};
 };
 
 // The node supplies the loop-bound operations. Inventory comes from the
@@ -104,7 +108,7 @@ private:
   struct Publication {
     TermRecord term;
     Handover handover;
-    bool verified = false;
+    bool verified = false, released = false;
   };
   VoluntaryDepartureController& local;
   RetirementStore& retirement;
@@ -124,6 +128,7 @@ private:
   void ownerFailed(const Shard&, std::exception_ptr) override;
   bool skipped(const Shard& shard) const { return failed.contains({shard.namespaceId, shard.number}); }
   void closeOwners();
+  bool settled(const TermRecord&, const DepartureInventory&) const;
   kj::Promise<void> freeze(bool durable);
   kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest, bool ask = false);
   kj::Promise<void> clear(const OwnedPosition&);

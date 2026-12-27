@@ -216,6 +216,10 @@ public:
   virtual kj::Promise<TermTip> tip(Shard) = 0;
   virtual kj::Promise<bool> ended(Shard, uint64_t number) = 0;
   virtual kj::Promise<TermTip> end(TermRecord, EndMark::Kind, bool published) = 0;
+  // For the owner of the shard's open term, with all of it in the bucket: one
+  // create of its released mark. Without that mark there can be no later term,
+  // so there is nothing to list first. False: not created, end() finds out why.
+  virtual kj::Promise<bool> release(TermRecord) { return false; }
   virtual kj::Promise<bool> confirm(TermRecord) = 0;
   virtual bool dispatched(const TermRecord&) const = 0;
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;

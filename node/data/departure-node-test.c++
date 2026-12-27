@@ -55,10 +55,12 @@ struct Bucket final: kj::HttpService {
   std::vector<std::string> puts;
   bool loseRelease = false, hideReleaseRead = false;
   bool loseRetirement = false;
+  unsigned requests = 0;
   std::string conflict, unavailable;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& in,
       kj::AsyncInputStream& input, Response& response) override {
+    ++requests;
     std::string_view path(url.begin(), url.size());
     kj::HttpHeaders out(headers);
     out.addPtr("Date", kj::str("Tue, 01 Dec 2026 12:00:00 GMT"));
@@ -399,8 +401,10 @@ void dispatchedDeparture() {
     };
     if (result == RESTART) {
       // After a process restart no dispatch, OPEN or unuploaded bytes
-      // remain. Only the bucket can identify the prior partnered term.
-      work.discover = [](DepartureWork::Visit visit) -> kj::Promise<void> { co_await visit(shard); };
+      // remain. Only the bucket can identify the prior partnered term. An
+      // ordinary stop does not look for it: without this node its successor
+      // needs no mark, and with it the return ends the term.
+      work.discover = [](DepartureWork::Visit) -> kj::Promise<void> { KJ_FAIL_REQUIRE("scanned at an ordinary stop"); };
     }
     work.stopConfirming = [&](const TermRecord& term) { KJ_REQUIRE(term == open || term == sent); };
     work.handover = [&](TermRecord term) -> kj::Promise<Handover> {
@@ -417,6 +421,14 @@ void dispatchedDeparture() {
     auto run = io.run({self, StopReason::MAINTENANCE, {}, {}});
     if (result == UNBOUND) f.rejection(kj::mv(run), "unbound term replay");
     else f.wait(kj::mv(run));
+    if (result == RESTART) {
+      KJ_REQUIRE(!f.bucket.files.contains(end));
+      f.includeOwned = false;
+      auto leaving = f.work();
+      leaving.discover = [](DepartureWork::Visit visit) -> kj::Promise<void> { co_await visit(shard); };
+      NodeDeparture forGood(local, *f.retirement, f.authority, std::move(leaving));
+      f.wait(forGood.run(plan()));
+    }
     KJ_REQUIRE(std::ranges::count(f.bucket.puts, name) == (result == FIRST || result == LATE ? 1 : 0));
     if (result == RIVAL || result == EXPIRED || result == UNBOUND) {
       KJ_REQUIRE(!f.bucket.files.contains(end));
@@ -673,6 +685,54 @@ void maintenance() {
       !f.bucket.files.contains(retirementKey), "ordinary drain retired the member");
 }
 
+// One read of the journals has shown that the open term owes nothing.
+void settledTerm() {
+  enum Case { KNOWN, UNKNOWN, DOUBT, MARKED };
+  for (auto test: {KNOWN, UNKNOWN, DOUBT, MARKED}) {
+    Fixture f;
+    f.informed = test != UNKNOWN;
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    if (test != UNKNOWN) f.bucket.files.emplace(logKey, "log");
+    if (test == MARKED) f.bucket.files.emplace(releaseKey, encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT));
+    auto work = f.work(false);
+    unsigned proofs = 0, checks = 0, released = 0;
+    auto freeze = work.settleAndFreeze;
+    work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+      auto inventory = co_await freeze();
+      inventory.settled.insert({shard, open.number});
+      f.bucket.requests = 0;
+      co_return inventory;
+    };
+    auto handover = work.handover;
+    work.handover = [&](TermRecord term) {
+      ++proofs;
+      return handover(std::move(term));
+    };
+    // The lease or the rounds fall into doubt after the upload step.
+    work.active = [&](std::string) -> kj::Promise<bool> {
+      if (++checks == 2 && test == DOUBT) f.informed = false;
+      co_return true;
+    };
+    work.released = [&](const TermRecord& term) {
+      KJ_REQUIRE(term == open && f.confirmedStopped);
+      ++released;
+    };
+    NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
+    f.wait(io.run({self, StopReason::MAINTENANCE, {}, {}}));
+    KJ_REQUIRE(released == (test == MARKED ? 0 : 1) && f.bucket.files.at(releaseKey) ==
+        encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT) && f.bucket.files.contains(logKey), int(test));
+    const auto requests = f.bucket.requests;
+    if (test == KNOWN) {
+      KJ_REQUIRE(requests == 1 && !proofs, "more than its mark", requests, proofs);
+    } else {
+      KJ_REQUIRE(requests > 1 && proofs == 1, "released without the usual proof", int(test), requests, proofs);
+    }
+    KJ_REQUIRE(f.publicationStarted == (test == UNKNOWN));
+  }
+}
+
 void maintenanceReplacement() {
   Fixture f;
   auto disk = f.scratch.load();
@@ -790,6 +850,7 @@ int main(int argc, char** argv) try {
   else if (selected == "member-exit") memberExit();
   else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
+  else if (selected == "settled") settledTerm();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
   else if (selected == "selected-suffix") selectedDeparture();
