@@ -751,6 +751,10 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
       base = pre;
     }
   }
+  // A node of 0.7.8 finds the end of the records in the position.
+  KJ_REQUIRE(!journal.saved().exposed);
+  OwnerInventory::leave(temp);
+  KJ_REQUIRE(journal.saved().exposed == 55 && journal.saved() == journal.read());
   File next{File::SMALL_LOG, 55, 55, serving};
   if (cover) {
     // Two terms reuse 55. The late term-7 log is fenced out even if its

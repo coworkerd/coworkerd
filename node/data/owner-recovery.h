@@ -56,7 +56,7 @@ public:
   OwnerEvidence saved() const;
   void registered(const state::NamespaceRegistration&);
   // The last record that is there and usable, found at startup.
-  void endsAt(uint64_t position);
+  void endsAt(uint64_t position, bool flush = true);
   // Only an accepted, independently verified publication, including a
   // partner upload. A flush acknowledgement has no FileKey.
   void published(const FileKey&, bool flush = true);

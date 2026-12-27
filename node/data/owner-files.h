@@ -74,6 +74,9 @@ struct OwnerInventory {
   // suffix is still required and only contiguous coverage permits trim.
   using LoadRanges = std::function<std::vector<FileKey>(const kj::Directory&, const OwnerEvidence&)>;
   static OwnerInventory load(const std::filesystem::path& stack, const LoadRanges& ranges = {});
+  // At an ordinary stop. Up to 0.7.8 a node needs the position beside the
+  // records, also of an earlier term that a loss of power has left.
+  static void leave(const std::filesystem::path& stack);
   // Read the current suffix without restoring charges or trimming files.
   static OwnerInventory departing(const std::filesystem::path& stack);
   // A live account needs receipts even on retry. Departure takes no credit.
