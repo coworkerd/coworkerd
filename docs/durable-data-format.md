@@ -740,9 +740,9 @@ For a `released` tip use that same walk immediately, even before the drain
 is visible. For `continued` or `taken`, prefer the mark's writer if able,
 otherwise use the walk. An invalid tip selects nobody.
 
-The selected node acts even without a waiting request. Others forward
-once. A forwarded request reaching a node that does not select itself
-gets `409 DO_SHARD_EPOCH_MISMATCH`. Concurrent handovers can repeat the
+The selected node acts even without a waiting request, except on a released
+shard that nobody uses (section 11). Others forward once. A forwarded request
+reaching a node that does not select itself gets `409 DO_SHARD_EPOCH_MISMATCH`. Concurrent handovers can repeat the
 partner round. The conditional create decides who wins.
 
 Skip a member already draining when choosing a fresh partner for a slot.
@@ -1902,13 +1902,23 @@ This costs a locator for every opened term, even on idle shards.
 On loss or release, the eligible successor (6.2–6.4) follows the locator without waiting
 for a request. Revisit lost and released owners in pages, including after restart. Process
 each page without waiting for later pages. Check the namespace and latest term even if
-the locator names an earlier one. A locator grants no
-authority. Its spelling stays outside the fixed format.
+the locator names an earlier one. Locators are the only way there: no owner serves
+before its locator is confirmed, so a shard that needs an owner has one.
+
+**A shard that nobody uses.** If the latest term ends in `released` and a listing made
+after that mark was read shows no hint under the shard, no node takes it. All of the
+term's files and hints were in the bucket before the mark, so nothing waits for an owner.
+The next request selects one (6.2) and finds the shard by its key. Whoever looked removes
+the shard's locators up to that term, each by its exact name. A later term has its own.
+Every other end mark, a missing one and any hint call for an owner as above.
+
+A locator grants no authority. Its spelling stays outside the fixed format.
 
 For a live namespace retire an old locator only after confirming a later term record and
-the locator for that term. Delete only the old name. A larger term number, an empty
-hint listing or a pending replacement is insufficient. A locator stays readable
-for as long as it can be the last clue, even across upgrades and long idle periods.
+the locator for that term, or for a shard that nobody uses. Delete only the old name. A
+larger term number, an empty hint listing alone or a pending replacement is insufficient.
+A locator stays readable for as long as it can be the last clue, even across upgrades
+and long idle periods.
 After verifying namespace deletion under section 10, a scanner can remove even
 the last locator for that namespace. Recheck its exact namespace before removal.
 Repeat the scan under `alarm-wake/` to catch late creates outside `do/`.
