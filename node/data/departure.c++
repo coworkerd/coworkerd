@@ -646,7 +646,7 @@ kj::Promise<void> NodeDeparture::completeRetirement() {
     failed = std::current_exception();
   }
   // An immutable marker can be visible even if cleanup or its reply failed.
-  if (failed && !(co_await authority.retired())) std::rethrow_exception(failed);
+  if (failed && !(co_await authority.retired(true))) std::rethrow_exception(failed);
   authority.observe(true);
 }
 
