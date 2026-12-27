@@ -2,6 +2,7 @@
 
 #include "../data/keys.h"
 #include "../durable-shards.h"
+#include "../root-objects.h"
 #include "deployment.h"
 #include "state/route-rule.h"
 
@@ -88,7 +89,7 @@ RuntimeRevision::RuntimeRevision(Tenant snapshot): tenant(std::move(snapshot)) {
     auto label = std::pair{name, v.versionId};
     KJ_REQUIRE(m.workers.at(name).versions.at(v.versionId).definitionHash == v.definitionHash,
         "definition does not match label");
-    versions.emplace(std::move(label), std::move(v));
+    versions.emplace(std::move(label), IndexedVersion{std::move(v), {}});
   }
   for (const auto& [name, worker] : m.workers) {
     if (!worker.active) continue;
@@ -101,7 +102,15 @@ RuntimeRevision::RuntimeRevision(Tenant snapshot): tenant(std::move(snapshot)) {
 
 const VersionDefinition* RuntimeRevision::version(const std::string& worker, const std::string& label) const {
   auto it = versions.find({worker, label});
-  return it == versions.end() ? nullptr : &it->second;
+  return it == versions.end() ? nullptr : &it->second.definition;
+}
+
+std::shared_ptr<DispatchPlans> RuntimeRevision::dispatchPlans(const VersionDefinition& version) const {
+  auto it = versions.find({workerNameOf(version.workerId), version.versionId});
+  if (it == versions.end() || &it->second.definition != &version) return std::make_shared<DispatchPlans>();
+  auto& plans = it->second.plans;
+  if (!plans) plans = std::make_shared<DispatchPlans>();
+  return plans;
 }
 
 const state::CodeObject* RuntimeRevision::content(const state::CodeKey& key) const {

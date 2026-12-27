@@ -4694,6 +4694,7 @@ void dispatchPlans() {
   Fixture f;
   f.withAssets();
   auto directory = package("a", f.contents);
+  auto prior = f.add("child", "prior", directory, true);
   auto child = f.add("child", "target", directory, true);
   VersionDefinition v;
   v.versionId = "root";
@@ -4755,12 +4756,68 @@ void dispatchPlans() {
       json::text(json::field(spaces, "DB"), "objectId") == databaseRootId(db) &&
       !wire.contains("original") && !wire.contains("first-sealed-value"), "mixed dispatch plans");
 
+  // A second admission shares the definition, but its pinned child and
+  // object selection differ. Mark both plans to detect a silent rebuild.
+  auto plans = bound->revision->dispatchPlans(source.version());
+  check(plans->plain.encoded == plain.plan && plans->durable.encoded == root->plan, "missing revision plans");
+  plans->plain.encoded = "cached plain";
+  plans->durable.encoded = "cached durable";
+  VersionPins pins{{selected.workerId, selected}, {"a/child", versionPin(readDefinition(prior))}};
+  unsigned reads = 0;
+  auto receive = [&] {
+    return std::make_shared<RuntimeClosure>(bindRuntime(bound->revision, "site", {7, 128},
+        [](const auto&, const auto&) { return "original"; }, pins, [&](const CodeKey& key) {
+      check(key == prior.key, "unexpected forwarded definition");
+      ++reads;
+      return prior;
+    }));
+  };
+  auto forwarded = receive();
+  WorkerSource next(forwarded, selected);
+  auto second = next.plainDispatch(7, 128);
+  std::string other(64, 'f');
+  auto another = next.rootDispatch(7, 128, sibling, other, 99, 0, 1);
+  check(next.loadRevision() == plainPlanFingerprint(plain.plan) && second.plan == "cached plain" &&
+      second.selection.contains(prior.key.hash) && !second.selection.contains(child.key.hash) &&
+      another && another->plan == "cached durable" && another->fingerprint == root->fingerprint &&
+      another->selection.contains(sibling) && another->selection.contains(other) &&
+      another->selection.contains("\"dataEpoch\":\"99\"") && !another->selection.contains("alarmFacetId") &&
+      !next.rootDispatch(7, 128, db, other, 99, 0, 0), "plan reuse lost the call's pins or object selection");
+
+  // The old child has the active child's package but no resident
+  // definition. Even a second fetch of the same pin stays request-local.
+  WorkerSource activeChild(bound, versionPin(readDefinition(child)));
+  WorkerSource oldChild(forwarded, pins.at("a/child"));
+  WorkerSource fetchedAgain(receive(), pins.at("a/child"));
+  auto activePlans = bound->revision->dispatchPlans(activeChild.version());
+  auto oldPlans = bound->revision->dispatchPlans(oldChild.version());
+  auto otherPlans = bound->revision->dispatchPlans(fetchedAgain.version());
+  check(reads == 2 && !bound->revision->version("child", "prior") &&
+      oldPlans != activePlans && oldPlans != otherPlans && oldPlans.use_count() == 1 && otherPlans.use_count() == 1 &&
+      oldChild.loadRevision() != activeChild.loadRevision() && oldChild.loadRevision() == fetchedAgain.loadRevision() &&
+      !oldChild.plainDispatch(7, 128).selection.contains("\"activePlan\":true"),
+      "forwarded plan entered the active revision or another request");
+
+  for (auto [cpu, memory]: {std::pair{8u, 128u}, std::pair{7u, 256u}}) {
+    auto changed = next.plainDispatch(cpu, memory);
+    auto changedRoot = next.rootDispatch(cpu, memory, ns, object, 12, 44, 3);
+    check(changed.plan == preparePlainDispatch(f.tenant, next.version(), pins, cpu, memory).plan &&
+        plainPlanFingerprint(changed.plan) != plainPlanFingerprint(plain.plan) &&
+        changedRoot && changedRoot->fingerprint != root->fingerprint &&
+        source.loadRevision() == plainPlanFingerprint(plain.plan) &&
+        source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
+        "dispatch plan reused across CPU or memory limits");
+  }
+
   w.secrets.at("CONFIG").value.ciphertext = "second-sealed-value";
-  WorkerSource updated(bind(), selected);
-  check(source.loadRevision() != updated.loadRevision() &&
+  auto replacement = bind();
+  WorkerSource updated(replacement, selected);
+  check(plans != replacement->revision->dispatchPlans(updated.version()) &&
+      source.loadRevision() != updated.loadRevision() &&
       plainPlanFingerprint(plain.plan) != plainPlanFingerprint(updated.plainDispatch(7, 128).plan) &&
       root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
       "same-time secret change reused a running isolate");
+  ++f.tenant.revision;
   w.namespaces.at("Owner").status = "deleting";
   WorkerSource removed(bind(), selected);
   auto remaining = removed.plainDispatch(7, 128);
@@ -4817,6 +4874,7 @@ void dispatchPlans() {
   describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);
   auto bad = std::make_shared<RuntimeClosure>(*bound);
   bad->workers.erase("a/child");
+  refuse([&] { WorkerSource(bad, selected).loadRevision(); });
   refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });
   bad->workers = bound->workers;
   bad->workers.at("a/child").pin = selected;

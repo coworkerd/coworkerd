@@ -43,6 +43,7 @@ public:
     KJ_REQUIRE(versionPin(version) == selected && !version.mainModule.empty(), "invalid Worker entry");
     directory = this->closure->directory({tenant()->manifest.tenantId, state::CodeKey::PACKAGE, selected.contentHash});
     KJ_REQUIRE(directory != nullptr, "missing tenant code object");
+    plans = this->closure->revision->dispatchPlans(version);
     loader.contentHash = directory->loaderHash;
     const auto& caller = tenant()->manifest;
     if (caller.outbound && this->policy) {
@@ -154,28 +155,22 @@ public:
   // same environment and limits. A definition alone omits secret changes.
   std::string loadRevision() const {
     const auto& limits = bound().limits;
-    auto dispatch = plainDispatch(std::min(limits.cpuMs, 300000u), limits.memoryMiB);
-    auto revision = plainPlanFingerprint(dispatch.plan);
-    KJ_REQUIRE(!revision.empty(), "missing Worker plan fingerprint");
-    return std::string(revision);
+    auto cpuMs = std::min(limits.cpuMs, 300000u);
+    if (plans->plain.matches(cpuMs, limits.memoryMiB)) checkServicePins(nullptr);
+    else plainDispatch(cpuMs, limits.memoryMiB);
+    return plans->plain.fingerprint;
   }
 
   RootDispatch plainDispatch(uint32_t cpuMs, uint32_t memoryMiB) const {
     VersionPins pins;
-    for (const auto& binding: version().bindings) {
-      if (binding.assets) continue;
-      const auto it = closure->workers.find(binding.workerId);
-      KJ_REQUIRE(it != closure->workers.end() && it->second.pin.workerId == binding.workerId,
-          "missing service pin");
-      pins.emplace(binding.workerId, it->second.pin);
-    }
-    return preparePlainDispatch(closure->revision->view()->manifest, version(), pins, cpuMs, memoryMiB);
+    checkServicePins(&pins);
+    return plans->preparePlain(tenant()->manifest, version(), pins, cpuMs, memoryMiB);
   }
 
   std::optional<RootDispatch> rootDispatch(uint32_t cpuMs, uint32_t memoryMiB,
       const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
       uint64_t alarmAtUnixMs, uint32_t alarmFacetId) const {
-    return prepareRootDispatch(closure->revision->view()->manifest, version(), cpuMs, memoryMiB,
+    return plans->prepareRoot(tenant()->manifest, version(), cpuMs, memoryMiB,
         namespaceId, objectId, dataEpoch, alarmAtUnixMs, alarmFacetId);
   }
 
@@ -209,6 +204,18 @@ private:
   std::shared_ptr<const OutboundPolicyAttachment> attachment;
   VersionPin loader;
   SharedDirectory directory;
+  std::shared_ptr<DispatchPlans> plans;
+
+  // Service pins belong to this closure even when the plan is shared.
+  void checkServicePins(VersionPins* pins) const {
+    for (const auto& binding: version().bindings) {
+      if (binding.assets) continue;
+      const auto it = closure->workers.find(binding.workerId);
+      KJ_REQUIRE(it != closure->workers.end() && it->second.pin.workerId == binding.workerId,
+          "missing service pin");
+      if (pins) pins->emplace(binding.workerId, it->second.pin);
+    }
+  }
 
   const state::CodeObject& object(state::CodeKey::Kind kind, const std::string& hash) const {
     state::CodeKey key{closure->revision->view()->manifest.tenantId, kind, hash};

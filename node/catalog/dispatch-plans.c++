@@ -97,14 +97,8 @@ const auto* activeBinding(const Catalog& catalog, const std::string& workerId,
 
 template <typename Catalog>
 RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& version,
-    const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib, PlainPlanCache* cache) {
+    const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib, const std::string* cached) {
   using json::quote;
-  const PlainPlanCache::Key key{version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib};
-  const std::string* cached = nullptr;
-  if (cache) {
-    const auto found = cache->plans.find(key);
-    if (found != cache->plans.end()) cached = &found->second;
-  }
   auto target = [&](const std::string& entrypoint, const std::string& props) {
     return "{\"service\":\"runtime\",\"entrypoint\":"+quote(entrypoint)+",\"props\":"+props+'}';
   };
@@ -168,10 +162,6 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
     plan << ",\"versionFingerprint\":" << quote(version.definitionHash+":"+
         sha256Hex(plan.str()+plainEnvironmentRevision(catalog, version))) << '}';
     encodedPlan = plan.str();
-    if (cache) {
-      if (cache->plans.size() == 16384) cache->plans.clear();
-      cache->plans.emplace(key, encodedPlan);
-    }
   }
   const bool current = isActive(catalog, version);
   return RootDispatch{std::move(encodedPlan), "{\"kind\":\"plain\",\"dispatchChecked\":true,\"activePlan\":"+
@@ -183,17 +173,25 @@ template <typename Catalog>
 std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
     const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
     const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
-    uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
+    uint64_t alarmAtUnixMs, uint32_t alarmFacetId, DispatchPlans* plans = nullptr) {
   using json::quote;
+  const bool cached = plans && plans->durable.matches(cpuLimitMs, memoryLimitMib);
   std::ostringstream namespaceRevision;
   bool selected = false;
   for (const auto& name : version.declaredClasses) {
     const auto* space = catalog.durableNamespace(version.workerId, name);
     const auto id = space && space->status == "active" ? space->id : "";
     selected |= !id.empty() && id == namespaceId;
-    namespaceRevision << quote(name) << ':' << quote(id) << ',';
+    if (!cached) namespaceRevision << quote(name) << ':' << quote(id) << ',';
   }
   if (!selected) return std::nullopt;
+
+  std::ostringstream selection;
+  selection << "{\"namespaceId\":" << quote(namespaceId) << ",\"objectId\":" << quote(objectId)
+      << ",\"dataEpoch\":" << quote(std::to_string(dataEpoch)) << ",\"dispatchChecked\":true";
+  if (alarmAtUnixMs) selection << ",\"alarmFacetId\":" << alarmFacetId;
+  selection << '}';
+  if (cached) return RootDispatch{plans->durable.encoded, selection.str(), plans->durable.fingerprint};
 
   std::ostringstream plan;
   plan << "{\"kind\":\"tenant\",\"durableObjects\":[";
@@ -214,24 +212,30 @@ std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
       std::to_string(cpuLimitMs) + '\n' + std::to_string(memoryLimitMib) + '\n' +
       plainEnvironmentRevision(catalog, version));
   plan << ",\"versionFingerprint\":" << quote(fingerprint) << '}';
-  std::ostringstream selection;
-  selection << "{\"namespaceId\":" << quote(namespaceId) << ",\"objectId\":" << quote(objectId)
-      << ",\"dataEpoch\":" << quote(std::to_string(dataEpoch)) << ",\"dispatchChecked\":true";
-  if (alarmAtUnixMs) selection << ",\"alarmFacetId\":" << alarmFacetId;
-  selection << '}';
-  return {RootDispatch{plan.str(), selection.str(), std::move(fingerprint)}};
+  RootDispatch result{plan.str(), selection.str(), std::move(fingerprint)};
+  if (plans) plans->durable = {cpuLimitMs, memoryLimitMib, result.plan, result.fingerprint};
+  return result;
 }
 
 }  // namespace
 
 RootDispatch preparePlainDispatch(const DeploymentState& catalog, const VersionDefinition& version,
     const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib, PlainPlanCache* cache) {
-  if (cache && (cache->generation != catalog.generation() || cache->revision != catalog.revision())) {
+  if (!cache) return plainDispatch(catalog, version, pins, cpuLimitMs, memoryLimitMib, nullptr);
+  if (cache->generation != catalog.generation() || cache->revision != catalog.revision()) {
     cache->plans.clear();
     cache->generation = catalog.generation();
     cache->revision = catalog.revision();
   }
-  return plainDispatch(catalog, version, pins, cpuLimitMs, memoryLimitMib, cache);
+  PlainPlanCache::Key key{version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib};
+  auto found = cache->plans.find(key);
+  const auto* cached = found == cache->plans.end() ? nullptr : &found->second;
+  auto result = plainDispatch(catalog, version, pins, cpuLimitMs, memoryLimitMib, cached);
+  if (!cached) {
+    if (cache->plans.size() == 16384) cache->plans.clear();
+    cache->plans.emplace(std::move(key), result.plan);
+  }
+  return result;
 }
 
 std::optional<RootDispatch> prepareRootDispatch(const DeploymentState& catalog,
@@ -244,7 +248,6 @@ std::optional<RootDispatch> prepareRootDispatch(const DeploymentState& catalog,
 
 RootDispatch preparePlainDispatch(const state::Manifest& tenant, const VersionDefinition& version,
     const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib) {
-  // Never share the global generation cache across independent tenant revisions.
   return plainDispatch(TenantPlan(tenant, version), version, pins, cpuLimitMs, memoryLimitMib, nullptr);
 }
 
@@ -254,6 +257,26 @@ std::optional<RootDispatch> prepareRootDispatch(const state::Manifest& tenant,
     uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
   return rootDispatch(TenantPlan(tenant, version), version, cpuLimitMs, memoryLimitMib, namespaceId, objectId,
       dataEpoch, alarmAtUnixMs, alarmFacetId);
+}
+
+RootDispatch DispatchPlans::preparePlain(const state::Manifest& tenant, const VersionDefinition& version,
+    const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib) {
+  const auto* cached = plain.matches(cpuLimitMs, memoryLimitMib) ? &plain.encoded : nullptr;
+  auto result = plainDispatch(TenantPlan(tenant, version), version, pins, cpuLimitMs, memoryLimitMib, cached);
+  if (!cached) {
+    auto fingerprint = plainPlanFingerprint(result.plan);
+    KJ_REQUIRE(!fingerprint.empty(), "missing Worker plan fingerprint");
+    plain = {cpuLimitMs, memoryLimitMib, result.plan, std::string(fingerprint)};
+  }
+  return result;
+}
+
+std::optional<RootDispatch> DispatchPlans::prepareRoot(const state::Manifest& tenant,
+    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
+    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
+    uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
+  return rootDispatch(TenantPlan(tenant, version), version, cpuLimitMs, memoryLimitMib, namespaceId, objectId,
+      dataEpoch, alarmAtUnixMs, alarmFacetId, this);
 }
 
 std::string RootDispatch::descriptor(std::string encoded) const {

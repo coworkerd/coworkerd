@@ -15,6 +15,7 @@ namespace coworkerd {
 
 class DeploymentState;
 namespace state { struct Manifest; }
+namespace catalog { class WorkerSource; }
 
 constexpr const char* DURABLE_ROOT_UNIQUE_KEY_PREFIX = "coworkerd-do-root-v1-";
 
@@ -53,6 +54,27 @@ struct PlainPlanCache {
   std::optional<uint64_t> generation;
   std::optional<uint64_t> revision;
   std::map<Key, std::string> plans;
+};
+
+// One verified definition in one admitted tenant revision. Only the last
+// limits of each kind are kept. No request's selection belongs here.
+struct DispatchPlans {
+  struct Plan {
+    uint32_t cpuMs = 0, memoryMiB = 0;
+    std::string encoded, fingerprint;
+    bool matches(uint32_t cpu, uint32_t memory) const {
+      return !encoded.empty() && cpuMs == cpu && memoryMiB == memory;
+    }
+  };
+  Plan plain, durable;
+
+private:
+  friend class catalog::WorkerSource;
+  RootDispatch preparePlain(const state::Manifest& tenant, const VersionDefinition& version,
+      const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib);
+  std::optional<RootDispatch> prepareRoot(const state::Manifest& tenant, const VersionDefinition& version,
+      uint32_t cpuLimitMs, uint32_t memoryLimitMib, const std::string& namespaceId, const std::string& objectId,
+      uint64_t dataEpoch, uint64_t alarmAtUnixMs, uint32_t alarmFacetId);
 };
 
 std::string_view plainPlanFingerprint(std::string_view plan);

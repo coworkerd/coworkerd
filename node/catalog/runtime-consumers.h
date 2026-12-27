@@ -16,6 +16,8 @@
 #include <variant>
 #include <vector>
 
+namespace coworkerd { struct DispatchPlans; }
+
 namespace coworkerd::catalog {
 
 // The accepting loop, direct ingress and assets share the prepared request.
@@ -82,12 +84,19 @@ public:
   // revision. On CONTROL, where requests are bound. Null for a package that
   // this revision does not hold.
   SharedDirectory directory(const state::CodeKey&) const;
+  // Like package directories, populated only on CONTROL. A forwarded
+  // definition outside this index gets a private cache for its request.
+  std::shared_ptr<DispatchPlans> dispatchPlans(const VersionDefinition&) const;
   uint32_t maxMemoryMiB() const { return maximum; }
 
 private:
   Tenant tenant;
   std::map<std::pair<state::CodeKey::Kind, std::string>, size_t> objects;
-  std::map<std::pair<std::string, std::string>, VersionDefinition> versions;
+  struct IndexedVersion {
+    VersionDefinition definition;
+    mutable std::shared_ptr<DispatchPlans> plans;
+  };
+  std::map<std::pair<std::string, std::string>, IndexedVersion> versions;
   mutable std::map<std::string, SharedDirectory> directories;
   uint32_t maximum = 0;
 };
