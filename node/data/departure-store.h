@@ -25,17 +25,20 @@ class DepartureAuthority {
 public:
   DepartureAuthority(state::NodeDirectory&, RetirementStore&, state::NodeRegistration,
       RetirementView, std::function<bool()> leased, std::function<void()> stopForGood,
-      std::function<bool()> informed = [] { return false; });  // NodeControl::informed()
+      std::function<bool()> informed = [] { return false; },  // NodeControl::informed()
+      // NodeControl::inform(). Without it every check asks the store.
+      std::function<kj::Promise<bool>()> inform = {});
   KJ_DISALLOW_COPY_AND_MOVE(DepartureAuthority);
 
   Member member() const { return {registration.nodeId, registration.epoch}; }
   bool live() const;
-  bool known() const { return informed() && live(); }  // without asking the store
   // Call when membership independently observes a verified retirement.
   // A stale absent result cannot reopen service.
   bool observe(bool verified) const;
   // `ask`: read it from the bucket also while the node's rounds know it.
   kj::Promise<bool> retired(bool ask = false) const;
+  // What the node's rounds say holds now, renewed for the node if it was old.
+  kj::Promise<bool> known() const;
   kj::Promise<void> check(bool ask = false) const;
   bool recorded(const TermRecord&) const;
 
@@ -47,6 +50,7 @@ private:
   std::function<bool()> leased;
   std::function<void()> stopForGood;
   std::function<bool()> informed;
+  std::function<kj::Promise<bool>()> inform;
   mutable bool stopped = false;
 };
 

@@ -1,11 +1,14 @@
 #pragma once
 
 #include <kj/async.h>
+#include <kj/debug.h>
+#include <kj/vector.h>
 
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <utility>
 
 namespace coworkerd {
 
@@ -69,6 +72,26 @@ public:
   // of its background rounds. Empty: nobody needs it, and nothing is read.
   std::function<kj::Promise<void>()> readOwnRetirement;
 
+  // Bring rounds up to now ahead of their timers: the membership its listing
+  // and the read of the own retirement, the catalog its marker check and the
+  // poll of the notices to their end. Set once, before the first use.
+  std::function<kj::Promise<void>()> renewMembers, renewCatalog;
+
+  // All four, for a node that finds them old. One renewal answers everybody
+  // who asked before it began, and a question waits for the first one that
+  // begins after it. Its rounds are then as good as if the asker had read the
+  // bucket itself, however long they took: a slow store or a long list of
+  // notices delays the node and does not stop it. since() tells which of them
+  // succeeded.
+  kj::Promise<void> renew() {
+    if (waiting == kj::none) waiting = renewAll().fork();
+    return KJ_ASSERT_NONNULL(waiting).addBranch();
+  }
+  // A round that began at or after `start` has been applied.
+  bool since(const Start& start) const {
+    return start.generation == generation && start.atMs >= 0 && newest[start.kind] >= start.atMs;
+  }
+
   double nowMs() const { return clock(); }
 
   // Of the newest applied round. Negative: none yet, or no usable clock.
@@ -92,6 +115,21 @@ private:
   uint64_t generation = 0, misses = 0;
   bool missed = false;
   std::array<double, KINDS.size()> newest{-1, -1, -1, -1};
+  // The renewal that has not begun, and the last one that has.
+  kj::Maybe<kj::ForkedPromise<void>> waiting, begun;
+
+  kj::Promise<void> renewAll() {
+    co_await kj::evalLater([] {});
+    KJ_IF_SOME(before, begun) { co_await before.addBranch().catch_([](kj::Exception&&) {}); }
+    begun = kj::mv(waiting);
+    waiting = kj::none;
+    kj::Vector<kj::Promise<void>> parts;
+    for (auto* part: {&renewMembers, &renewCatalog}) {
+      // Its owner reports a failure.
+      if (*part) parts.add(kj::evalNow([&] { return (*part)(); }).catch_([](kj::Exception&&) {}));
+    }
+    co_await kj::joinPromises(parts.releaseAsArray());
+  }
 };
 
 }  // namespace coworkerd

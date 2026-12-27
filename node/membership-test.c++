@@ -1539,6 +1539,28 @@ void testControlRounds() {
     timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
   }
   KJ_REQUIRE(most == 1, most);
+  // A renewal has the listing and the read of the own retirement, both begun after the question. One that is under
+  // way answers nobody who comes later. All who wait for the next one share it.
+  rounds->readOwnRetirement = nullptr;
+  pumpUntil(io, [&] { return active == 0; }, 10000, "the read without an answer");
+  unsigned began = 0;
+  rounds->readOwnRetirement = [&]() -> kj::Promise<void> {
+    ++began;
+    co_await timer.afterDelay(20 * kj::MILLISECONDS);
+  };
+  rounds->renewCatalog = [&]() -> kj::Promise<void> { return timer.afterDelay(100 * kj::MILLISECONDS); };
+  const auto asked = rounds->begin(ControlRounds::RETIREMENT), listed = rounds->begin(ControlRounds::MEMBERS);
+  auto first = rounds->renew();
+  timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(began >= 1 && !first.poll(io.waitScope), began);
+  const auto later = rounds->begin(ControlRounds::RETIREMENT);
+  auto second = rounds->renew(), third = rounds->renew();
+  first.wait(io.waitScope);
+  KJ_REQUIRE(rounds->since(asked) && rounds->since(listed) && !rounds->since(later), "a late question was answered early");
+  const auto until = began;
+  second.wait(io.waitScope);
+  third.wait(io.waitScope);
+  KJ_REQUIRE(rounds->since(later) && began > until, "a late question got no renewal");
   membership->stop().wait(io.waitScope);
 
   // The lease clock goes forward by a pause as soon as one answer of the store shows it. What was fresh before the

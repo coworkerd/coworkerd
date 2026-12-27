@@ -671,8 +671,15 @@ While its lease holds beyond doubt, nobody else can hold a later term (6.3,
 6.5). The node's own rounds read the members, its own retirement, the bucket
 marker and the change notices all the time. While the last round of each began
 at most 15 s ago, the owner goes by what they found and by its own record of
-the term. In doubt, or with one of the four older or a notice lost, it reads
-everything above again. A cut marker, the name of a new facet, an upload, a
+the term. With one of the four older or a notice lost, the node reads all four
+once more, for all its shards together. No shard reads them for itself.
+Whoever asked goes by a renewal that began after its question and read
+everything to its end, however long that took: it is as good as a read of its
+own. Without the marker or the own retirement the step fails as unavailable.
+While a notice is missing or unreadable, the step reads the registration and
+the mark of its namespace itself. The list of members is read anew by every step
+that chooses partners. In doubt about the lease, the owner reads everything
+above again. A cut marker, the name of a new facet, an upload, a
 permanent mark of a facet and the removal of a file each still follow a read of
 everything above. The request to delete a facet does not need one before it: the
 read stands between the request and the permanent mark (2.1).
@@ -774,9 +781,9 @@ Every dispatch requires a live lease, matching marker, active namespace,
 no local retirement and the preceding end mark at the tip (empty chain
 for term 1). List the terms right before each dispatch of a term or an end
 mark. The marker, the namespace and the own retirement may come from the node's
-rounds as for a serving owner (6.1). Judge the lease and the age of the rounds
-after the listing has answered: its time then counts a pause of this machine
-that nothing else has shown yet. After the create read the namespace from the
+rounds as for a serving owner (6.1), renewed if they are old. Judge the lease
+and the age of the rounds after the listing has answered: its time then counts
+a pause of this machine that nothing else has shown yet. After the create read the namespace from the
 bucket. Only the `released` mark of an owner's own open term can do without the
 listing before and the read after it (6.4).
 
@@ -1107,8 +1114,8 @@ An ordinary stop drains the node and writes `released` after settlement.
 One read of the local journals after the last writer serves the whole stop. An
 open term with no record left without the store's answer and no deletion of a
 facet left to compare needs only its mark, while the lease holds beyond doubt
-and the node's rounds are fresh (6.1). A leaving node keeps them going until its
-shards are handed over. Judge both right before the create, and the lease once
+and by the node's rounds, renewed if they are old (6.1). A leaving node keeps
+them going until its shards are handed over. Judge both right before the create, and the lease once
 more after its answer. Nobody can have written a later term
 without that mark, so nothing is listed first and the conditional create
 decides alone. Nothing is read after it: an end mark opens nothing, and a

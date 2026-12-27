@@ -128,9 +128,14 @@ public:
     };
     // Judged at each use, so after a listing that shows the node had stopped
     // for a while it is asked again: the answer put the lease clock forward.
-    auto informed = [this, ask = checks.ask] { return !ask && !restore && node->informed(local); };
-    checks.retired = [this, informed, read = std::move(checks.retired)](std::string id) -> kj::Promise<bool> {
-      if (id == local.nodeId && informed()) co_return false;
+    // What the node's rounds know is not asked for one shard. Old rounds are
+    // renewed first, for everybody at once.
+    const bool ask = checks.ask || restore;
+    checks.retired = [this, ask, read = std::move(checks.retired)](std::string id) -> kj::Promise<bool> {
+      if (id == local.nodeId && !ask) {
+        co_await node->inform(local);
+        co_return false;
+      }
       if (read) co_return co_await read(std::move(id));
       co_return (co_await readRetirement(objects, std::move(id), node->peers.bucket().format)).has_value();
     };
@@ -140,14 +145,14 @@ public:
     checks.fenced = [this, external = std::move(checks.fenced)](const TermRecord& claim) {
       return stopped(claim) || !external || external(claim);
     };
-    checks.marker = [this, informed]() -> kj::Promise<void> {
-      return informed() ? kj::READY_NOW : node->peers.check(local);
+    checks.marker = [this, ask]() -> kj::Promise<void> {
+      return ask ? node->peers.check(local) : node->inform(local).ignoreResult();
     };
-    checks.active = [this, informed]() -> kj::Promise<bool> {
+    checks.active = [this, ask]() -> kj::Promise<bool> {
       if (restore) co_return co_await restore->confirm() && live();
       // resolve() below hears of a deletion by itself.
-      if (!informed() && !co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId))
-        co_return false;
+      if ((ask || !co_await node->inform(local)) &&
+          !co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId)) co_return false;
       auto result = answered(co_await node->dispatch.resolve(shard.namespaceId));
       auto owner = std::get_if<catalog::NamespaceOwner>(&result);
       if (!owner || owner->registration != record || !owner->owns(shard) ||
@@ -155,9 +160,10 @@ public:
       observeTenant(*owner);
       co_return live();
     };
-    checks.grant = [this, informed](TermChecks::Attempt attempt) {
-      if (restore) return restore->create(std::move(attempt));
-      return node->dispatch.createTerm(shard, record.tenantId, std::move(attempt), informed());
+    checks.grant = [this, ask](TermChecks::Attempt attempt) -> kj::Promise<bool> {
+      if (restore) co_return co_await restore->create(std::move(attempt));
+      const bool known = !ask && co_await node->inform(local);
+      co_return co_await node->dispatch.createTerm(shard, record.tenantId, std::move(attempt), known);
     };
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
@@ -168,8 +174,10 @@ public:
   // doubt. Whether the node was retired, the namespace deleted or the bucket
   // replaced, its rounds read all the time, and its partners go by the same
   // answers for as long (§6.3). In doubt, or with one of them too old: false.
-  bool known(const TermRecord& winner) const {
-    return !restore && live() && node->informed(local) && node->heldTerm(shard) == winner.number &&
+  bool known(const TermRecord& winner) const { return node->informed(local) && undisputed(winner); }
+  // The same right after inform().
+  bool undisputed(const TermRecord& winner) const {
+    return !restore && live() && node->heldTerm(shard) == winner.number &&
         !node->revocations->isNamespaceDeleted(shard.namespaceId) &&
         !node->revocations->isRevoked(shard, Term{winner.number});
   }
@@ -179,11 +187,12 @@ public:
   // cannot renew authority. A conclusive loss revokes paused work too.
   kj::Promise<bool> currentOwner(const TermRecord& winner, Purpose purpose = Purpose::WRITE) const {
     if (winner.shard != shard || winner.owner != local || !live()) co_return false;
-    if (purpose == Purpose::SERVE && known(winner)) co_return !stopped(winner, purpose);
+    const bool ask = purpose != Purpose::SERVE || restore || !co_await node->inform(local);
+    if (!ask && undisputed(winner)) co_return !stopped(winner, purpose);
     Term term{winner.number};
     auto proof = node->revocations->begin(shard, term);
     TermChecks checks;
-    checks.ask = purpose != Purpose::SERVE;
+    checks.ask = ask;
     auto store = terms(std::move(checks));
     co_await store.checkMarker();
     if (!co_await store.active(shard) || co_await store.declaredLost(local.nodeId)) co_return false;
@@ -280,7 +289,8 @@ public:
       install();
       co_return true;
     }
-    auto result = co_await node->dispatch.adopt(shard, term, proof, allowed, node->informed(local));
+    const bool known = co_await node->inform(local);
+    auto result = co_await node->dispatch.adopt(shard, term, proof, allowed, known);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     if (!owner) co_return false;
     if (owner->registration != record || !node->tenants.isCurrent(owner->tenant) || !allowed()) {

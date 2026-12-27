@@ -55,6 +55,7 @@ struct ProbeSlot final: LocalDatabase {
 };
 
 struct FinishProbe {
+  std::function<kj::Promise<void>()> beforeRegistration;  // of a namespace, at every read
   enum Fault { NONE, CHANGED, UNKNOWN };
   Fault fault = NONE;
   std::function<kj::Promise<void>()> beforeMarker;

@@ -164,11 +164,11 @@ try {
         child.stdin.write('!');
       }
       assert.deepEqual(await closed, [0, null]);
-      // What the node's own rounds know is not asked again. What is left stands before a request that writes.
-      const known = scenario === 'cold-known' || scenario === 'cold-aged';
-      assert.deepEqual([phases.object, phases.attached, phases.facet], known ? [1, 0, 2] : [5, 0, 9]);
-      // Taking over a shard reads its terms at every step. The rest of the round is asked again only in doubt.
-      assert.ok(known ? all.taken < 45 : all.taken > 150, all.taken);
+      // What the node's own rounds know is not asked again, also when they had to be renewed first. What is left
+      // stands before a request that writes.
+      assert.deepEqual([phases.object, phases.attached, phases.facet], [1, 0, 2]);
+      // Taking over a shard reads its terms at every step.
+      assert.ok(all.taken < 45, all.taken);
       continue;
     }
     if (scenario.startsWith('reload-')) {
