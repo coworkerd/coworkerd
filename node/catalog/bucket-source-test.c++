@@ -1029,10 +1029,12 @@ void routineRecheck(kj::WaitScope& wait) {
       paused.fulfiller->fulfill();
       wait.poll();
       check(n.store.reads[n.hint] > reads[n.hint], "the periodic check did not read the claim");
+      check(n.store.reads[registration] == reads[registration], "it asked for a namespace of an unchanged tenant");
       answered("the periodic check lost something");
     } else {
       paused.fulfiller->fulfill();
       wait.poll();
+      check(n.store.reads[registration] > reads[registration], "a lost notice left a namespace unread");
       reads = n.store.reads;
       answered("nothing after a lost notice");
       check(n.store.reads[mark] > reads[mark] && n.store.reads[nobody] > reads[nobody],

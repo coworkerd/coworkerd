@@ -166,6 +166,7 @@ struct TenantCatalog::State {
     uint64_t checked, pins;
     std::list<std::string>::iterator position;
     bool unavailable = false;
+    bool gap = false;  // a notice was lost, and no full read has succeeded since
   };
   std::list<std::string> lru;
   std::map<std::string, Resident> residents;
@@ -276,7 +277,7 @@ struct TenantCatalog::State {
       if (old != owners.end() && old->second.sequence > claim.sequence) continue;
       owners[claim.hostname] = claim;
     }
-    it->second.unavailable = false;
+    it->second.unavailable = it->second.gap = false;
     it->second.tenant = std::move(tenant);
     it->second.checked = checkedAt;
     if (replacing) catalog.notifyReplacement(it->second.tenant->manifest);
@@ -293,6 +294,7 @@ struct TenantCatalog::State {
     uint64_t minimum = 0, revision = 0, minimumSlot = 0;
     unsigned waiters = 0;
     bool retry = false, refreshOnly = false;
+    bool routine = false;  // nothing says that this tenant has changed
     std::optional<Claim> claim;
     std::optional<Manifest> prefetched;
     std::map<std::string, uint64_t> checking;
@@ -303,6 +305,7 @@ struct TenantCatalog::State {
     void invalidate(uint64_t revision) {
       minimum = std::max(minimum, revision);
       retry = true;
+      routine = false;
       claim.reset();
       prefetched.reset();
       if (changed && changed->isWaiting()) changed->fulfill();
@@ -326,7 +329,7 @@ struct TenantCatalog::State {
 
   kj::Promise<Lookup> lookup(Name name, bool refresh = false, uint64_t minimum = 0,
       std::optional<Claim> claim = {}, Demand* demand = nullptr,
-      std::optional<Manifest> prefetched = {}) {
+      std::optional<Manifest> prefetched = {}, bool routine = false) {
     auto now = source.monotonicMs();
     if (!refresh) {
       if (name.kind == Name::ID) {
@@ -369,6 +372,7 @@ struct TenantCatalog::State {
       load = std::make_shared<Load>();
       load->minimum = minimum;
       load->refreshOnly = refresh && residents.contains(name.value);
+      load->routine = routine;
       load->claim = std::move(claim);
       load->prefetched = std::move(prefetched);
       pending.emplace(name, load);
@@ -722,8 +726,15 @@ struct TenantCatalog::State {
       if (events) load.serial = events->loading(id);
     }
     next->manifest = std::move(*manifest);
+    // The namespaces of a loaded tenant were verified with this manifest, and
+    // a deletion changes the manifest first. So the periodic check of a node
+    // that has missed no notice does not ask about each of them again.
+    auto loaded = residents.find(id);
+    const bool unchanged = load.routine && loaded != residents.end() && !loaded->second.unavailable &&
+        !loaded->second.gap && loaded->second.tenant->manifest == next->manifest;
     for (auto [entry, kind] : activeNamespaces(next->manifest)) {
       load.namespaces.insert(entry.id);
+      if (unchanged) continue;
       auto live = co_await source.registration(entry.id);
       if (!live || live->namespaceId != entry.id || live->tenantId != id || live->kind != kind ||
           live->shards != entry.shards) {
@@ -870,12 +881,12 @@ struct TenantCatalog::State {
 
   // Start all affected reads before yielding. Each read is already fenced
   // when a different writer's batch arrives, including during a gap recheck.
-  kj::Promise<void> reload(const Revisions& targets) {
+  kj::Promise<void> reload(const Revisions& targets, bool routine = false) {
     std::vector<kj::Promise<Lookup>> reads;
     for (auto [id, revision] : targets) {
       if (auto it = residents.find(id); it != residents.end())
         revision = std::max(revision, it->second.tenant->manifest.revision);
-      reads.push_back(lookup({Name::ID, id}, true, revision));
+      reads.push_back(lookup({Name::ID, id}, true, revision, {}, nullptr, {}, routine));
     }
     bool ok = true;
     for (auto& read : reads) {
@@ -946,6 +957,7 @@ struct TenantCatalog::State {
         misses.clear();
         owners.clear();
         for (auto& [host, decision] : deciding) ++decision.generation;
+        for (auto& [id, item] : residents) item.gap = true;
       }
       for (auto& [id, item] : residents)
         if (gap || !pending.contains({Name::ID, id})) targets[id] = 0;
@@ -1041,7 +1053,7 @@ struct TenantCatalog::State {
         }
       }
     });
-    co_await reload(targets);
+    co_await reload(targets, changes.routine && changes.entries.empty());
     // §7.1. The listing supplies membership only. A new position in
     // this delivery or a later one wins over absence. A copied cursor
     // was filtered out above and supplies no such evidence.
