@@ -436,6 +436,18 @@ In the [0.7.3 tests](https://github.com/coworkerd/coworkerd/issues/1005#issuecom
 9 of 16 runs saw old values over WebSockets opened before the pause, the latest 3.5 seconds
 after the machine resumed. No confirmed write was missing in any run.
 
+### When the object store is away
+
+An owner works under a lease of 15 seconds, which its node renews in the store every 5 seconds. So
+objects and databases go on for 10 to 15 seconds without the store. After that the node refuses
+every request to them, reads too, with `503 DO_UNAVAILABLE`, and nothing is executed. A D1 call in a
+Worker throws `execution rejected before start`. The node cannot know any more whether another one
+has taken its place.
+
+When the store is back before the leases have ended, everything goes on within seconds. After a
+longer time each object and database has to be taken over again. In a test with 25 seconds without
+the store, they answered 22 to 23 seconds after its return.
+
 ### How a partner checks a write
 
 A partner checks the first write that it receives from an owner in a term against the object
@@ -563,7 +575,7 @@ database is empty. Wait for success before writing new data or recreating facets
 A retry also removes new data and facets added between attempts.
 
 **The files stay in the bucket.** After `deleteAll()` or `ctx.facets.delete()` nothing can
-read the old data through coworkerd, but up to 0.7.9 its files stay in the bucket until the
+read the old data through coworkerd, but up to 0.7.10 its files stay in the bucket until the
 whole class is deleted ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). If the data
 has to be gone from the bucket, delete the class.
 
