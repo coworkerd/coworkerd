@@ -9,6 +9,7 @@ namespace {
 OwnedPosition position(const TermRecord& term) { return {term.shard, term.number}; }
 
 constexpr std::string_view OBLIGATION = "departure-term/";
+constexpr size_t RELEASE_LANES = 16;
 
 std::string obligation(const OwnedPosition& position) {
   return std::string(OBLIGATION) + key(TermKey{position.shard, position.number, TermKey::TERM});
@@ -466,6 +467,43 @@ kj::Promise<OwnedTermPage> NodeDeparture::ownedTermsPage(std::string cursor, siz
   co_return page(owned, cursor, limit);
 }
 
+// Nothing of one of these terms rests on another one, so their marks go side
+// by side, those of the shards used last in front. A term that is not released
+// here for whatever reason goes the way of every other term afterwards.
+kj::Promise<void> NodeDeparture::releaseSettledTerms() {
+  KJ_REQUIRE(inventory.has_value() && authority.live(), "unavailable owned term inventory");
+  std::vector<std::pair<uint64_t, TermRecord>> terms;
+  for (auto& [_, term]: owned)
+    if (settled(term, *inventory)) terms.emplace_back(work.lastUsed ? work.lastUsed(term.shard) : 0, term);
+  std::ranges::stable_sort(terms, std::greater{}, [](auto& entry) { return entry.first; });
+  std::vector<OwnedPosition> done;
+  auto next = terms.begin();
+  auto lane = [&]() -> kj::Promise<void> {
+    while (next != terms.end()) {
+      auto& term = (next++)->second;
+      try {
+        if (!(co_await namespaceActive(term.shard.namespaceId)) || !settled(term, *inventory)) continue;
+        work.stopConfirming(term);
+        auto store = work.terms(term.shard);
+        KJ_REQUIRE(store != nullptr, "missing departure release authority");
+        if (!(co_await store->release(term))) continue;
+        KJ_REQUIRE(authority.live(), "expired departure release reply");
+        if (work.released) work.released(term);
+        owned.erase(position(term));
+        done.push_back(position(term));
+      } catch (const kj::Exception&) {
+        ownerFailed(term.shard, std::current_exception());
+      }
+    }
+  };
+  kj::Vector<kj::Promise<void>> lanes;
+  for (size_t i = 0; i < std::min<size_t>(RELEASE_LANES, terms.size()); ++i) lanes.add(lane());
+  co_await kj::joinPromises(lanes.releaseAsArray());
+  if (reason != StopReason::PERMANENT) co_return;
+  for (auto& where: done)
+    if (local.state().pendingLiveUploads.contains(obligation(where))) co_await clear(where);
+}
+
 kj::Promise<OwnedTermPage> NodeDeparture::retainedOwnerLogsPage(std::string cursor, size_t limit) {
   KJ_REQUIRE(inventory.has_value() && authority.live(), "unavailable retained term inventory");
   co_return page(retained, cursor, limit);
@@ -526,10 +564,6 @@ kj::Promise<void> NodeDeparture::sendOwned(TermRecord term, std::weak_ptr<const 
 
 kj::Promise<void> NodeDeparture::publishHintsBeforeUpload(TermRecord term) {
   KJ_REQUIRE(inventory.has_value() && authority.recorded(term), "missing departure publication inventory");
-  if (settled(term, *inventory)) {
-    publication.emplace(Publication{term, {}, true});
-    co_return;
-  }
   auto store = work.terms(term.shard);
   KJ_REQUIRE(store != nullptr, "missing departure term reader");
   auto tip = co_await store->tip(term.shard);
@@ -557,10 +591,6 @@ kj::Promise<void> NodeDeparture::uploadAll(TermRecord term) {
     co_return;
   }
   KJ_REQUIRE(publication->term == term, "unrelated departure publication");
-  if (publication->verified) {
-    published.insert(position(term));
-    co_return;
-  }
   {
     auto stage = std::make_shared<const bool>();
     co_await work.publish(term, publication->handover, inventory->retained, sender(term, stage));
@@ -586,17 +616,6 @@ kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
   co_await authority.check();
   auto store = work.terms(release.shard);
   KJ_REQUIRE(store != nullptr, "missing departure release authority");
-  if (publication && publication->verified && sameRelease(release, publication->term)) {
-    auto& term = publication->term;
-    if (settled(term, *inventory) && co_await store->release(term)) {
-      KJ_REQUIRE(authority.live(), "expired departure release reply");
-      publication->released = true;
-      if (work.released) work.released(term);
-      co_return true;
-    }
-    // The usual way needs the proof of this one term.
-    if (!publication->handover.page) publication->handover = co_await work.handover(term);
-  }
   co_await store->checkMarker();
   KJ_REQUIRE(co_await store->active(release.shard), "inactive release shard");
   auto tip = co_await store->tip(release.shard);
@@ -632,9 +651,7 @@ kj::Promise<void> NodeDeparture::clear(const OwnedPosition& where) {
 kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
   KJ_REQUIRE(authority.live() && authority.recorded(term), "expired departure completion");
   auto where = position(term);
-  // The store has answered the create of the mark itself.
-  const bool released = publication && publication->term == term && publication->released;
-  if (!released && !reclaimed.contains(where.shard.namespaceId)) {
+  if (!reclaimed.contains(where.shard.namespaceId)) {
     auto store = work.terms(where.shard);
     KJ_REQUIRE(store != nullptr, "missing departure completion reader");
     co_await store->checkMarker();

@@ -1109,8 +1109,9 @@ without that mark, so nothing is listed first and the conditional create
 decides alone. Nothing is read after it: an end mark opens nothing, and a
 deleted namespace gets no next term. A pause of this machine that nothing has
 shown yet cannot make the mark wrong. This owner stopped confirming before the
-journals were read, and all they showed is in the bucket. Every other term, and
-every term in doubt, takes the way through its own proof and the listing.
+journals were read, and all they showed is in the bucket. No such mark depends on
+another one, so they can go side by side. Every other term, and every term in
+doubt, takes the way through its own proof and the listing.
 Terms of an earlier registration that nobody ended stay as they are. Once this
 node is gone its successor takes them over as after a loss, and on its own
 return the node ends them. A departure for good uses the same short way, but

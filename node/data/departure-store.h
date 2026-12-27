@@ -87,6 +87,9 @@ struct DepartureWork {
   std::function<std::unique_ptr<TermStore>(const Shard&)> asking = {};
   std::function<uint64_t()> clock;
   std::function<void(const TermRecord&)> released = {};
+  // optional: a time, later for a shard that had a call later. It only orders
+  // the marks.
+  std::function<uint64_t(const Shard&)> lastUsed = {};
   using Visit = std::function<kj::Promise<void>(Shard)>;
   std::function<kj::Promise<void>(Visit)> discover = {};
 };
@@ -108,7 +111,7 @@ private:
   struct Publication {
     TermRecord term;
     Handover handover;
-    bool verified = false, released = false;
+    bool verified = false;
   };
   VoluntaryDepartureController& local;
   RetirementStore& retirement;
@@ -157,6 +160,7 @@ private:
   kj::Promise<void> excludeNewOwnershipDurablyAndSettleChanges() override;
   bool ownershipExcludedDurably() const override;
   kj::Promise<OwnedTermPage> ownedTermsPage(std::string, size_t) override;
+  kj::Promise<void> releaseSettledTerms() override;
   kj::Promise<OwnedTermPage> retainedOwnerLogsPage(std::string, size_t) override;
   kj::Promise<void> ownerTermDrained(TermRecord) override;
   kj::Promise<void> retire(Member) override;

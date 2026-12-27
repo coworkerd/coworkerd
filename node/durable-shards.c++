@@ -166,6 +166,8 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       if (incoming && *incoming && *incoming != current &&
           !(current > *incoming && *incoming >= local.dataEpoch))
         co_return mismatch();
+      if (auto it = held.find(key); it != held.end())
+        it->second.lastUsedMs = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
       co_return local;
     }
     if (!eligible()) {

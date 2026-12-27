@@ -116,7 +116,8 @@ struct DurableShards::Registered final: Routes {
     if (active == observed) return;
     // A registration that ended can have left shards that need an owner. Its
     // locators lead there. A term that ended before it had one confirmed
-    // nothing, and the clue of the term before it is still there.
+    // nothing. The clue of the term before it is still there, unless that one
+    // was released without an alarm. Then nothing needs an owner either.
     // A peer disconnect or a new address alone cannot trigger takeover.
     if (std::any_of(observed.begin(), observed.end(), [&](auto& prior) {
       auto member = active.find(prior.first);
@@ -278,6 +279,10 @@ struct DurableShards::Registered final: Routes {
         // the held route to its new number. Count that shard only once.
         if (entry != service.held.end() && term.owner == self && entry->second.epoch <= term.number &&
             confirmed.insert(key).second) ++result.written;
+      },
+      .lastUsed = [&](const data::Shard& shard) -> uint64_t {
+        auto entry = service.held.find({shard.namespaceId, shard.number});
+        return entry == service.held.end() ? 0 : entry->second.lastUsedMs;
       },
       .discover = [&](data::DepartureWork::Visit visit) -> kj::Promise<void> {
         co_await data::visitShardGroups(objects, leased,
