@@ -877,6 +877,8 @@ private:
   bool dispatched = false;
 };
 
+class LoopPeerObjectDispatcher;
+
 class LoopPeerBootstrap final: public v1::rpc::PeerServer::Server {
 public:
   LoopPeerBootstrap(v1::rpc::PeerControl::Client peerControl,
@@ -915,7 +917,7 @@ public:
   kj::Promise<void> shortObject(ShortObjectContext context) override;
   kj::Promise<void> updateShortCaller(UpdateShortCallerContext context) override {
     auto params = context.getParams();
-    KJ_REQUIRE(authenticated && (peerCapabilities & PEER_SHORT_OBJECT_HTTP));
+    KJ_REQUIRE(authenticated && (peerCapabilities & PEER_SHORT_OBJECT));
     shortCallers.update(timer, params.getAttempt(), readCallerLeaseState(timer, params.getState()), params.getClosed());
     return kj::READY_NOW;
   }
@@ -1146,10 +1148,10 @@ public:
   }
 
 private:
-  using ObjectAdmission = std::variant<InvocationRejection, v1::rpc::EventDispatcher::Client>;
+  using ObjectAdmission = std::variant<InvocationRejection, kj::Own<LoopPeerObjectDispatcher>>;
   kj::Promise<ObjectAdmission> admitObject(v1::rpc::ObjectInvocation::Reader remote,
       CallerLeaseSnapshot callerState, std::shared_ptr<RequestLease> caller,
-      OpenObjectInvocationContext* original);
+      OpenObjectInvocationContext* original, bool shortHttp);
 
   v1::rpc::PeerServer::Client& legacy() {
     KJ_IF_SOME(client, legacyClient) { return client; }
@@ -1890,21 +1892,25 @@ public:
             if (object->sqlDeadline)
               remote.setSqlRemainingMs(std::max(0.0, *object->sqlDeadline - monotonicTimeMs()));
           };
-          if (pendingHttp && frameRoute && callerLease && !object->socketOffer && object->database.empty() &&
-              object->platformDefinition.empty() && attempt->peerTimeoutMs >= 50 &&
-              (connected->negotiatedPeerCapabilities() & PEER_SHORT_OBJECT_HTTP)) {
-            const auto waitMs = std::max(0.0, attempt->expiresAtMonotonicMs - monotonicTimeMs());
-            co_await pendingHttp->available.addBranch().exclusiveJoin(timer.afterDelay(
-                static_cast<int64_t>(std::min(waitMs, 30000.0) * 1000000) * kj::NANOSECONDS));
-            if (!memberIsCurrent()) {
-              markStaleMember();
-              co_return v1::rpc::EventDispatcher::Client(nullptr);
+          const bool method = selected->bindingRpc;
+          if ((method || pendingHttp) && frameRoute && callerLease && !object->socketOffer &&
+              object->database.empty() && object->platformDefinition.empty() && attempt->peerTimeoutMs >= 50 &&
+              (connected->negotiatedPeerCapabilities() & PEER_SHORT_OBJECT)) {
+            if (!method && !pendingHttp->get) {
+              const auto waitMs = std::max(0.0, attempt->expiresAtMonotonicMs - monotonicTimeMs());
+              co_await pendingHttp->available.addBranch().exclusiveJoin(timer.afterDelay(
+                  static_cast<int64_t>(std::min(waitMs, 30000.0) * 1000000) * kj::NANOSECONDS));
+              if (!memberIsCurrent()) {
+                markStaleMember();
+                co_return v1::rpc::EventDispatcher::Client(nullptr);
+              }
             }
-            if (pendingHttp->get) {
+            if (method || pendingHttp->get) {
               const auto id = connected->nextShortAttempt();
               auto request = connected->client().shortObjectRequest();
               request.setAttempt(id);
-              request.setHttp(pendingHttp->get->getRoot<v1::rpc::ShortHttpRequest>());
+              if (method) request.setMethod(true);
+              else request.setHttp(pendingHttp->get->getRoot<v1::rpc::ShortHttpRequest>());
               auto remote = request.initInvocation();
               describe(remote, true);
               if (!beginSend(remote)) co_return v1::rpc::EventDispatcher::Client(nullptr);
@@ -1926,14 +1932,19 @@ public:
                 outcome.rejection = std::move(refusal);
                 co_return v1::rpc::EventDispatcher::Client(nullptr);
               }
-              KJ_REQUIRE(result.isHttp() && result.hasHttp(), "missing short response");
+              KJ_REQUIRE((method ? result.isMethodTarget() && result.hasMethodTarget()
+                                : result.isHttp() && result.hasHttp()), "missing short response");
               if (result.hasTail()) {
                 auto hold = changes->retain(result.getTail());
                 background.add(kj::mv(hold).attach(kj::mv(changes), connected.addRef())
                     .catch_([](kj::Exception&&) {}));
               }
-              shortResponse = short_http::replay(result.getHttp(), factory, frameRoute->headers)
-                  .attach(kj::mv(response), std::move(pendingHttp->credit), std::move(pendingHttp->metadata));
+              if (method) {
+                boundMethod.emplace(result.getMethodTarget());
+              } else {
+                shortResponse = short_http::replay(result.getHttp(), factory, frameRoute->headers)
+                    .attach(kj::mv(response), std::move(pendingHttp->credit), std::move(pendingHttp->metadata));
+              }
               co_return v1::rpc::EventDispatcher::Client(nullptr);
             }
           }
@@ -2032,6 +2043,8 @@ public:
     release = {};
     lease->abandonAt(timer.now());
     remoteDispatcher = nullptr;
+    boundMethod = kj::none;
+    shortResponse = nullptr;
     remoteSession = kj::none;
     policy.reset();
     lease.reset();
@@ -2150,25 +2163,52 @@ public:
         method, selected->isInternalCall() ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
         headers.clone(), body, response, std::move(hooks));
   }
-  kj::Promise<capnp::Capability::Client> rpcTarget(kj::Own<kj::PromiseFulfiller<void>> done, bool fromPeer = false) {
-    KJ_REQUIRE(accepted && !consumed && !withdrawn, "no accepted Binding RPC execution"); consumed = true;
+  bool hasBoundMethod() const { return boundMethod != kj::none; }
+
+  kj::Promise<capnp::Capability::Client> rpcTarget(kj::Own<kj::PromiseFulfiller<void>> done,
+      bool fromPeer = false, bool bindHere = false) {
+    KJ_REQUIRE(accepted && !consumed && !withdrawn, "no accepted Binding RPC execution");
+    consumed = true;
     if (acceptedPeer || fromPeer) background.add(policy->startRpc().attach(kj::cp(policy)));
     else co_await policy->startRpc();
     using namespace binding_rpc;
     using Event = v1::rpc::IngressExecutionControl::RpcEvent;
     auto self = shared_from_this();
+    auto wrap = [&](capnp::Capability::Client target, v1::rpc::JsRpcSession::Client session,
+                    kj::Promise<void> opening = kj::READY_NOW) {
+      return capnp::membrane(kj::mv(target), kj::refcounted<LeaseMembrane>(
+          policy->whenExited(), [control = policy] { control->rpcEvent(Event::CALL); },
+          kj::mv(session), kj::mv(opening), kj::mv(done), [self] {
+        self->releaseRequest();
+        self->policy->rpcEvent(Event::RELEASED);
+      }, [control = policy](const std::string& code) { control->rpcEvent(Event::FAILED, code); }));
+    };
+    // A coalesced descriptor still counts as the initial session call on
+    // both nodes. The membrane counts all real calls and retained stubs.
+    KJ_IF_SOME(target, boundMethod) {
+      policy->rpcEvent(Event::CALL);
+      co_return wrap(kj::mv(target), nullptr);
+    }
+    auto notify = [events = opened.httpEvents] {
+      if (events.responseStarted) events.responseStarted();
+      if (events.requestFinished) events.requestFinished();
+    };
+    if (bindHere) {
+      KJ_REQUIRE(fromPeer && !acceptedPeer);
+      auto started = opened.dispatcher.jsRpcSessionRequest().send();
+      auto target = kj::heap<BoundMethodTarget>(started.getTopLevel());
+      auto session = started.getSession();
+      // Keep the native reservation until the session opens or is canceled.
+      // Its promised target can already accept the first real method.
+      policy->rpcEvent(Event::CALL);
+      co_return wrap(kj::mv(target), kj::mv(session),
+          kj::mv(started).ignoreResult().attach(kj::defer(std::move(notify))));
+    }
     auto dispatcher = acceptedPeer ? kj::mv(remoteDispatcher)
         : v1::rpc::EventDispatcher::Client(kj::heap<RpcDescriptorDispatcher>(
-            kj::cp(opened.dispatcher), [events = opened.httpEvents] {
-          if (events.responseStarted) events.responseStarted();
-          if (events.requestFinished) events.requestFinished();
-        }));
+            kj::cp(opened.dispatcher), std::move(notify)));
     auto started = dispatcher.jsRpcSessionRequest().send();
-    co_return capnp::membrane(capnp::Capability::Client(started.getTopLevel()),
-        kj::refcounted<LeaseMembrane>(policy->whenExited(), [control = policy] { control->rpcEvent(Event::CALL); },
-            started.getSession(), kj::READY_NOW, kj::mv(done), [self] {
-          self->releaseRequest(); self->policy->rpcEvent(Event::RELEASED);
-        }, [control = policy](const std::string& code) { control->rpcEvent(Event::FAILED, code); }));
+    co_return wrap(started.getTopLevel(), started.getSession());
   }
   std::optional<BindingFrameRoute> frameRoute;
   bool peerObject = false;
@@ -2203,6 +2243,7 @@ private:
   OpenEvent opened{nullptr, kj::READY_NOW};
   v1::rpc::EventDispatcher::Client remoteDispatcher = nullptr;
   kj::Own<kj::HttpService> shortResponse;
+  kj::Maybe<v1::rpc::JsRpcTarget::Client> boundMethod;
   std::shared_ptr<RemoteSocketOffer> remoteSocket;
   kj::Maybe<kj::Rc<PeerSession>> remoteSession;
   kj::Canceler dialCanceler;
@@ -2398,17 +2439,81 @@ private:
     caller.reset();
   }
 
-  v1::rpc::EventDispatcher::Client start() {
+  bool openGate() {
     if (gate && (deadline <= monotonicTimeMs() || (caller && caller->remainingMs() == 0))) {
       expiry = kj::READY_NOW;
       expire();
     }
-    if (expired) return v1::rpc::EventDispatcher::Client(expiryError());
+    if (expired) return false;
     KJ_REQUIRE(gate != nullptr && gate->dispatch.fulfiller->isWaiting(), "peer object dispatcher already used");
     expiry = kj::READY_NOW;
     caller.reset();
     auto once = std::exchange(gate, {});
     once->dispatch.fulfiller->fulfill();
+    return true;
+  }
+
+public:
+  // For a combined request the receiver is already on this loop. Keep
+  // preparation inside request() so the receipt timer covers slow starts.
+  kj::Own<kj::HttpService> startShortHttp() {
+    if (!openGate()) kj::throwFatalException(expiryError());
+    class Service final: public kj::HttpService {
+    public:
+      Service(kj::Promise<std::shared_ptr<PeerObjectPreparation>> preparation,
+          std::shared_ptr<AcceptingIngressAttempt> attempt, capnp::HttpOverCapnpFactory& factory)
+          : preparation(kj::mv(preparation)), attempt(std::move(attempt)), factory(factory) {}
+
+      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream& body, Response& response) override {
+        KJ_REQUIRE(attempt != nullptr, "peer object service already used");
+        auto current = std::exchange(attempt, {});
+        auto prepared = co_await kj::mv(preparation);
+        KJ_REQUIRE(!prepared->refusal, "peer object preparation refused after accepting its route");
+        if (current->hasAccepted()) {
+          co_return co_await current->forward(method, url, headers, body, response);
+        }
+        auto http = prepared->fallback.getHttpServiceRequest().send();
+        auto service = factory.capnpToKj(http.getHttp());
+        co_await service->request(method, url, headers, body, response);
+      }
+
+    private:
+      kj::Promise<std::shared_ptr<PeerObjectPreparation>> preparation;
+      std::shared_ptr<AcceptingIngressAttempt> attempt;
+      capnp::HttpOverCapnpFactory& factory;
+    };
+    return kj::heap<Service>(kj::mv(preparation), std::move(attempt), factory);
+  }
+
+  // The receipt acknowledges the route. The target is a promise so a
+  // cold process or a slow method cannot consume the receipt timeout.
+  v1::rpc::JsRpcTarget::Client startShortMethod() {
+    if (!openGate()) return v1::rpc::JsRpcTarget::Client(expiryError());
+    return v1::rpc::JsRpcTarget::Client(kj::mv(preparation).then(
+        [attempt = std::exchange(attempt, {})](std::shared_ptr<PeerObjectPreparation> prepared)
+            -> kj::Promise<v1::rpc::JsRpcTarget::Client> {
+      KJ_REQUIRE(!prepared->refusal, "peer object preparation refused after accepting its route");
+      auto end = kj::newPromiseAndFulfiller<void>();
+      if (attempt->hasAccepted()) {
+        auto target = co_await attempt->rpcTarget(kj::mv(end.fulfiller), true, true);
+        co_return target.castAs<v1::rpc::JsRpcTarget>();
+      }
+      // A compatibility dispatcher still expects the original descriptor.
+      // Retain its session for as long as any returned capability is live.
+      auto started = prepared->fallback.jsRpcSessionRequest().send();
+      auto request = started.getTopLevel().callRequest();
+      request.setMethodName(binding_rpc::JS_RPC_BIND_METHOD);
+      request.getOperation().setGetProperty();
+      auto bound = request.send();
+      co_return capnp::membrane(bound.getCallPipeline(),
+          kj::refcounted<binding_rpc::LeaseMembrane>(kj::NEVER_DONE, [] {}, started.getSession(),
+              kj::READY_NOW, kj::mv(end.fulfiller), [] {}, [](const std::string&) {}));
+    }));
+  }
+
+  v1::rpc::EventDispatcher::Client start() {
+    if (!openGate()) return v1::rpc::EventDispatcher::Client(expiryError());
     return v1::rpc::EventDispatcher::Client(kj::mv(preparation).then(
         [attempt = std::exchange(attempt, {}), &factory = factory](auto result) -> v1::rpc::EventDispatcher::Client {
       KJ_REQUIRE(!result->refusal, "peer object preparation refused after accepting its route");
@@ -2417,6 +2522,7 @@ private:
     }));
   }
 
+private:
   std::shared_ptr<PeerObjectDispatchGate> gate;
   kj::Promise<std::shared_ptr<PeerObjectPreparation>> preparation;
   std::shared_ptr<AcceptingIngressAttempt> attempt;
@@ -2441,12 +2547,12 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
     co_return;
   }
 
-  auto admission = co_await admitObject(remote, callerState, {}, &context);
+  auto admission = co_await admitObject(remote, callerState, {}, &context, false);
   auto result = context.initResults().initResult();
   if (auto* refusal = std::get_if<InvocationRejection>(&admission)) {
     writePeerRejection(result.initRejected(), *refusal);
   } else {
-    result.setAccepted(kj::mv(std::get<v1::rpc::EventDispatcher::Client>(admission)));
+    result.setAccepted(kj::mv(std::get<kj::Own<LoopPeerObjectDispatcher>>(admission)));
   }
 }
 
@@ -2455,7 +2561,7 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
 // session and watching that capability would create a second lease.
 kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
     v1::rpc::ObjectInvocation::Reader remote, CallerLeaseSnapshot callerState,
-    std::shared_ptr<RequestLease> caller, OpenObjectInvocationContext* original) {
+    std::shared_ptr<RequestLease> caller, OpenObjectInvocationContext* original, bool shortHttp) {
   const auto receivedAt = monotonicTimeMs();
   const auto remainingMs = remote.getRemainingMs();
   const auto deadline = receivedAt + remainingMs;
@@ -2478,7 +2584,6 @@ kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
   selected->memory = std::move(credit);
   selected->binding.emplace();
   selected->grantReturn = receiver->sender();
-  const bool shortHttp = original == nullptr;
   if (remote.hasCallerLease()) caller = watchCallerLease(timer, remote.getCallerLease(), callerState);
   if (caller && peerCallerLeases) {
     selected->callerLease = peerCallerLeases->mirror(caller, shortHttp);
@@ -2531,46 +2636,60 @@ kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
     KJ_REQUIRE(route->refusal.has_value(), "peer object admission settled before route acknowledgement");
     co_return ObjectAdmission(std::move(*route->refusal));
   }
-  co_return ObjectAdmission(v1::rpc::EventDispatcher::Client(kj::heap<LoopPeerObjectDispatcher>(
-      std::move(gate), preparation.addBranch(), std::move(attempt), factory, timer, deadline, std::move(caller))));
+  co_return ObjectAdmission(kj::heap<LoopPeerObjectDispatcher>(
+      std::move(gate), preparation.addBranch(), std::move(attempt), factory, timer, deadline, std::move(caller)));
 }
 
 kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
   syncCounters();
   auto params = context.getParams();
   auto remote = params.getInvocation();
-  KJ_REQUIRE(authenticated && (peerCapabilities & PEER_SHORT_OBJECT_HTTP) &&
-      peerObjectMailbox && frameRoute && params.hasHttp() && !remote.hasCallerLease() &&
+  KJ_REQUIRE(authenticated && (peerCapabilities & PEER_SHORT_OBJECT) &&
+      peerObjectMailbox && frameRoute && (params.hasHttp() != params.getMethod()) && !remote.hasCallerLease() &&
       !remote.hasSocketHandoff() && remote.getSocketHandoffNonce().size() == 0 &&
       remote.getAlarmAtUnixMs() == 0 && remote.getDatabase().size() == 0 &&
-      remote.getPlatformDefinition().size() == 0 && params.totalSize().capCount == 0 &&
-      remote.totalSize().wordCount <= 8192 && params.totalSize().wordCount <= 8192 + 2048 + 8 &&
-      short_http::validRequest(params.getHttp(), frameRoute->headers), "invalid short object invocation");
+      remote.getPlatformDefinition().size() == 0, "invalid short object invocation");
+  const auto size = params.totalSize();
+  KJ_REQUIRE(size.capCount == 0 && size.wordCount <= 8192 + 2048 + 8, "invalid short object message");
+  const bool method = params.getMethod();
+  kj::Maybe<kj::HttpHeaders> headers;
+  if (!method) {
+    headers = short_http::decodeRequest(params.getHttp(), frameRoute->headers);
+    KJ_REQUIRE(headers != kj::none, "invalid short object request");
+  }
   const auto receipt = timer.now() + 5 * kj::MILLISECONDS;
   const auto callerState = readCallerLeaseState(timer, remote.getCallerLeaseState());
   auto entry = shortCallers.begin(timer, params.getAttempt(), callerState);
   auto result = context.initResults().initResult();
-  auto credit = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS,
-      2 * short_http::METADATA_LIMIT + short_http::BODY_LIMIT);
-  if (!credit->isAcquired()) {
-    InvocationRejection rejected{503, "OVERLOADED", "short object buffer memory"};
-    rejected.notExecuted = rejected.retryable = true;
-    writePeerRejection(result.initRejected(), rejected);
-    co_return;
+  kj::Own<NativeExecutionByteCredit> credit;
+  if (!method) {
+    credit = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS,
+        2 * short_http::METADATA_LIMIT + short_http::BODY_LIMIT);
+    if (!credit->isAcquired()) {
+      InvocationRejection rejected{503, "OVERLOADED", "short object buffer memory"};
+      rejected.notExecuted = rejected.retryable = true;
+      writePeerRejection(result.initRejected(), rejected);
+      co_return;
+    }
   }
   {
-    auto admission = co_await admitObject(remote, callerState, entry->lease, nullptr);
+    auto admission = co_await admitObject(remote, callerState, entry->lease, nullptr, !method);
     if (auto* refusal = std::get_if<InvocationRejection>(&admission)) {
       // This owner alone can prove the dispatch gate was never opened.
       refusal->notExecuted = true;
       writePeerRejection(result.initRejected(), *refusal);
       co_return;
     }
-    auto http = std::get<v1::rpc::EventDispatcher::Client>(admission).getHttpServiceRequest().send();
-    auto service = factory.capnpToKj(http.getHttp()).attach(kj::mv(http), kj::mv(credit));
+    auto& dispatcher = *std::get<kj::Own<LoopPeerObjectDispatcher>>(admission);
+    if (method) {
+      result.setMethodTarget(dispatcher.startShortMethod());
+      KJ_IF_SOME(tail, entry->answered()) { result.setTail(kj::mv(tail)); }
+      co_return;
+    }
+    auto service = dispatcher.startShortHttp().attach(kj::mv(credit));
     // A prompt value doubles as the admission receipt. Return the same
     // running service if the handler or its body needs longer.
-    co_await short_http::serve(params.getHttp(), result.initHttp(), kj::mv(service),
+    co_await short_http::serve(params.getHttp().getUrl(), KJ_ASSERT_NONNULL(headers), result.initHttp(), kj::mv(service),
         frameRoute->headers, factory, timer.atTime(receipt));
   }
   auto follow = result.getHttp().isValue()
@@ -2684,7 +2803,7 @@ private:
         }
         if (pending->metadata) {
           pending->credit = std::move(credit);
-          pending->get = std::make_unique<capnp::MallocMessageBuilder>();
+          pending->get = std::make_unique<capnp::MallocMessageBuilder>(64);
           short_http::encode(pending->get->initRoot<v1::rpc::ShortHttpRequest>(), url, headers);
         }
       }
@@ -2760,12 +2879,15 @@ public:
     auto request = gateway.bindingFailureRequest(); request.setCode(code.c_str());
     background.add(request.send().ignoreResult());
   }
-  kj::Promise<capnp::Capability::Client> openRpcTarget(kj::StringPtr envelope,
+  kj::Promise<capnp::Capability::Client> openRpcTarget(kj::StringPtr envelope, bool& bound,
       BindingPreparationOwner::Props props, kj::Own<kj::PromiseFulfiller<void>> done) {
     KJ_REQUIRE(envelope.size() <= 65536, "Binding descriptor exceeds metadata limit");
     std::shared_ptr<AcceptingIngressAttempt> attempt;
     auto dispatcher = co_await prepare(std::string(envelope.cStr(), envelope.size()), std::move(props), &attempt);
-    if (attempt) co_return co_await attempt->rpcTarget(kj::mv(done));
+    if (attempt) {
+      bound = attempt->hasBoundMethod();
+      co_return co_await attempt->rpcTarget(kj::mv(done));
+    }
     // Remote/object compatibility already owns its original CONTROL membrane.
     // This local lifetime only connects the caller's session to that session.
     auto started = dispatcher.jsRpcSessionRequest().send();
@@ -2776,7 +2898,7 @@ public:
 private:
   kj::Promise<v1::rpc::EventDispatcher::Client> prepareHttp(std::string metadata, BindingPreparationOwner::Props props) {
     // A hint only. CONTROL still decodes and validates the descriptor.
-    if (!headers || !peerSessions || !peerSessions->allowsShortHttp() || !metadata.contains("\"durableObject\"")) {
+    if (!headers || !peerSessions || !peerSessions->allowsShortObjects() || !metadata.contains("\"durableObject\"")) {
       return prepare(std::move(metadata), std::move(props));
     }
     auto pending = std::make_shared<PendingBindingHttp>();
@@ -2867,7 +2989,14 @@ kj::Promise<void> LoopRpcTarget::bind(uint64_t interfaceId, uint16_t methodId,
   auto params = context.getParams().getAs<v1::rpc::JsRpcTarget::CallParams>();
   KJ_REQUIRE(params.which() == v1::rpc::JsRpcTarget::CallParams::METHOD_NAME);
   try {
-    auto target = co_await bootstrap.openRpcTarget(params.getMethodName(), std::move(props), kj::mv(done));
+    bool bound = false;
+    auto target = co_await bootstrap.openRpcTarget(params.getMethodName(), bound, std::move(props), kj::mv(done));
+    if (bound) {
+      // NodeBindingDispatcher consumes only the descriptor's pipeline.
+      context.initResults().initAs<rpc::JsRpcTarget::CallResults>()
+          .setCallPipeline(target.castAs<rpc::JsRpcTarget>());
+      co_return;
+    }
     auto request = target.typelessRequest(interfaceId, methodId, params.totalSize(), {});
     auto builder = request.initAs<v1::rpc::JsRpcTarget::CallParams>();
     builder.setMethodName(JS_RPC_BIND_METHOD); copyCallParams(params, builder);

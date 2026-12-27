@@ -367,6 +367,9 @@ struct ShortObjectResult {
   union {
     rejected @0 :InvocationRejection;
     http @1 :ShortHttpReply;
+    # Already bound to the selected actor. The kernel's real call, including
+    # its pusher and result pipeline, still goes through the lease membrane.
+    methodTarget @3 :JsRpcTarget;
   }
 }
 
@@ -386,7 +389,7 @@ interface PeerServer @0xab4d6df924ec776f {
   # One keepalive per authenticated session, regardless of the number of open calls.
   keepAlive @4 () -> ();
   # Both sides must negotiate this on the authenticated session before sending.
-  shortObject @5 (attempt :UInt64, invocation :ObjectInvocation, http :ShortHttpRequest)
+  shortObject @5 (attempt :UInt64, invocation :ObjectInvocation, http :ShortHttpRequest, method :Bool)
       -> (result :ShortObjectResult) $Cxx.allowCancellation;
   updateShortCaller @6 (attempt :UInt64, state :CallerLeaseState, closed :Bool) -> ();
 }

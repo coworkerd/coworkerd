@@ -1005,6 +1005,20 @@ exactly. The 0.7 contract requires the whole request to fail with no total if an
 exceeds 18,446,744,073,709,551,615. This applies to a sum across nodes or hours, including the
 tenant detail request. A successful response with a null field cannot signal integer overflow.
 
+### Short calls to remote Durable Objects
+
+Nodes negotiate the short path on each authenticated peer connection. Both ends must support it.
+A node running an earlier release continues to use the previous protocol. To disable the short path
+on a node, set `COWORKERD_SHORT_OBJECTS=0` and restart it. The default is `1`. This setting changes
+neither placement nor the data format.
+
+For a GET without a body, the object node can return a small, fixed-length response with the
+admission reply. A larger, streaming or slow response continues the same execution. Uploads and
+WebSocket upgrades keep the existing path. For a method call, admission can return an already bound
+actor reference. The kernel still handles arguments, callbacks, result references and their disposal.
+If the connection fails after dispatch, the caller can receive `RESULT_UNCERTAIN`. Check the outcome
+of a write before retrying it.
+
 ### Forwarding loops
 
 A node runs one forwarding loop per available logical CPU by default, up to 16 loops.

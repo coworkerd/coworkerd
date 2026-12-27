@@ -359,7 +359,7 @@ public:
     directoryWatch = watchDirectory().eagerlyEvaluate(nullptr);
   }
 
-  bool allowsShortHttp() const { return (advertisedCapabilities & PEER_SHORT_OBJECT_HTTP) != 0; }
+  bool allowsShortObjects() const { return (advertisedCapabilities & PEER_SHORT_OBJECT) != 0; }
 
   ~PeerSessionPool() noexcept(false) {
     directory.removeObserver(observerId);

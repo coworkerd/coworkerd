@@ -14,7 +14,7 @@ constexpr PeerCapabilities PEER_SOCKET_HANDOFF = 1ull << 2;
 // Advertised in membership only. This is a property of the node, not a stream option.
 constexpr PeerCapabilities PEER_KEEPS_COVERED_FILES = 1ull << 3;
 // Negotiated only on a peer RPC session.
-constexpr PeerCapabilities PEER_SHORT_OBJECT_HTTP = 1ull << 4;
+constexpr PeerCapabilities PEER_SHORT_OBJECT = 1ull << 5;
 constexpr PeerCapabilities KNOWN_PEER_CAPABILITIES =
     PEER_PROTECTED_APPEND | PEER_MULTIPART_WAL | PEER_SOCKET_HANDOFF | PEER_KEEPS_COVERED_FILES;
 

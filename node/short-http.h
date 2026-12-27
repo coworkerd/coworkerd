@@ -253,11 +253,12 @@ private:
 
 }  // namespace detail
 
-inline kj::Promise<void> serve(v1::rpc::ShortHttpRequest::Reader request,
+// The owner validates the headers before opening the dispatch gate. Exchange
+// takes its own copy so a stream may outlive the original request message.
+inline kj::Promise<void> serve(kj::StringPtr url, const kj::HttpHeaders& headers,
     v1::rpc::ShortHttpReply::Builder reply, kj::Own<kj::HttpService> service,
     const kj::HttpHeaderTable& table, capnp::HttpOverCapnpFactory& factory, kj::Promise<void> cutoff) {
-  auto headers = KJ_REQUIRE_NONNULL(decodeRequest(request, table), "invalid short object request");
-  auto exchange = kj::heap<detail::Exchange>(kj::mv(service), request.getUrl(), headers, reply);
+  auto exchange = kj::heap<detail::Exchange>(kj::mv(service), url, headers, reply);
   auto backend = exchange->start().fork();
   auto fallback = kj::mv(cutoff).exclusiveJoin(kj::mv(exchange->streaming.promise));
   auto done = co_await backend.addBranch().then([] { return true; })
@@ -268,6 +269,13 @@ inline kj::Promise<void> serve(v1::rpc::ShortHttpRequest::Reader request,
   } else {
     exchange->checkComplete();
   }
+}
+
+inline kj::Promise<void> serve(v1::rpc::ShortHttpRequest::Reader request,
+    v1::rpc::ShortHttpReply::Builder reply, kj::Own<kj::HttpService> service,
+    const kj::HttpHeaderTable& table, capnp::HttpOverCapnpFactory& factory, kj::Promise<void> cutoff) {
+  auto headers = KJ_REQUIRE_NONNULL(decodeRequest(request, table), "invalid short object request");
+  co_await serve(request.getUrl(), headers, reply, kj::mv(service), table, factory, kj::mv(cutoff));
 }
 
 // The value borrows its RPC reply through the downstream write.

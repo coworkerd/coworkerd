@@ -96,6 +96,45 @@ void retainedCapability(bool revoke) {
   KJ_REQUIRE(released == 1 && sessionDestroyed == 1 && counted >= 2,
       "last capability release must settle its membrane and native session exactly once");
 }
+// Model the threaded kernel's private bind name. A tenant method with
+// that name must still run as an ordinary call on the actor.
+void directMethod() {
+  auto io = kj::setupAsyncIo();
+  class Native final: public rpc::JsRpcTarget::Server {
+  public:
+    explicit Native(unsigned& calls): calls(calls) {}
+    kj::Promise<void> call(CallContext context) override {
+      auto params = context.getParams();
+      auto op = params.getOperation();
+      KJ_REQUIRE(op.isCallWithArgs());
+      if (++calls == 1) {
+        KJ_REQUIRE(params.isMethodName() && params.getMethodName() == "ping");
+        KJ_REQUIRE(!op.hasCallWithArgs(), "an absent argument list must stay absent");
+      } else {
+        KJ_REQUIRE(params.isMethodPath() && params.getMethodPath().size() == 1);
+        KJ_REQUIRE(params.getMethodPath()[0] == JS_RPC_BIND_METHOD);
+        KJ_REQUIRE(params.getResultsStreamHandler().hasExternalPusher());
+        auto bytes = op.getCallWithArgs().getAs<capnp::Data>();
+        context.getResults().getResult().setAs<capnp::Data>(bytes);
+      }
+      return kj::READY_NOW;
+    }
+    unsigned& calls;
+  };
+  unsigned calls = 0;
+  rpc::JsRpcTarget::Client native(kj::heap<Native>(calls));
+  rpc::JsRpcTarget::Client target(kj::heap<BoundMethodTarget>(kj::cp(native)));
+  auto ping = target.callRequest();
+  ping.setMethodName("ping");
+  ping.send().wait(io.waitScope);
+  auto request = target.callRequest();
+  request.setMethodName(JS_RPC_BIND_METHOD);
+  request.getResultsStreamHandler().setExternalPusher(kj::mv(native));
+  request.getOperation().getCallWithArgs().setAs<capnp::Data>(kj::StringPtr("opaque").asBytes());
+  auto reply = request.send().wait(io.waitScope);
+  KJ_REQUIRE(calls == 2 && reply.getResult().getAs<capnp::Data>().asChars() == kj::StringPtr("opaque").asArray());
+}
+
 void propsReservation() {
   auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(65536);
   std::shared_ptr<capnp::MallocMessageBuilder> copied;
@@ -144,4 +183,4 @@ void httpMetadataReservation() {
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 }  // namespace
-int main() { httpMetadataReservation(); propsReservation(); retainedCapability(false); retainedCapability(true); }
+int main() { directMethod(); httpMetadataReservation(); propsReservation(); retainedCapability(false); retainedCapability(true); }
