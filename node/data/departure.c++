@@ -297,11 +297,24 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     KJ_REQUIRE(authority.recorded(term), "foreign owned term at departure");
     insert(owned, term);
   }
+  // The file worker verifies the exact shard on every surviving suffix.
+  // Fully settled rows with no bytes are evidence, not pending uploads.
+  std::set<OwnedPosition> debt;
+  for (const auto& stream: captured.retained.streams) {
+    if (stream.bytes.empty()) continue;
+    KJ_REQUIRE(stream.shard.has_value() && validTerm(stream.evidence.term), "unidentified retained owner suffix");
+    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term});
+  }
   std::map<OwnedPosition, TermRecord> rosters;
   for (const auto& receipt: captured.rosters) try {
     if (skipped(receipt.term.shard)) continue;
     const auto& term = receipt.term;
     KJ_REQUIRE(authority.recorded(term), "foreign departure roster");
+    // The receipt of a term without partners stays after a later term took
+    // its place. With no record left to upload an ordinary stop owes it
+    // nothing, and asking about each would keep every mark waiting. Should the
+    // term still be open, this node ends it on its return.
+    if (!receipt.proposed && reason == StopReason::MAINTENANCE && !debt.contains(position(term))) continue;
     if (receipt.proposed) {
       // R2. A disappearing request can leave a receipt even before the
       // first PUT. Settle it before deciding which terms need publication.
@@ -320,14 +333,6 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     insert(rosters, term);
   } catch (const kj::Exception&) {
     ownerFailed(receipt.term.shard, std::current_exception());
-  }
-  // The file worker verifies the exact shard on every surviving suffix.
-  // Fully settled rows with no bytes are evidence, not pending uploads.
-  std::set<OwnedPosition> debt;
-  for (const auto& stream: captured.retained.streams) {
-    if (stream.bytes.empty()) continue;
-    KJ_REQUIRE(stream.shard.has_value() && validTerm(stream.evidence.term), "unidentified retained owner suffix");
-    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term});
   }
   // A partnered PUT has no receipt. Its issuer may have been cancelled
   // before installing an OPEN. Resolve it before reading the highest

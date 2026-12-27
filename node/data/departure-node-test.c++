@@ -749,6 +749,7 @@ void settledTerms() {
   for (uint32_t n = 0; n < 40; ++n) {
     auto term = open;
     term.shard.number = n;
+    term.number = 2;
     f.bucket.files[key(TermKey{term.shard, term.number, TermKey::TERM})] = encodeTerm(term, FORMAT);
     terms.push_back(std::move(term));
   }
@@ -762,6 +763,13 @@ void settledTerms() {
     for (auto& term: terms) {
       inventory.owned.push_back(term);
       inventory.settled.insert({term.shard, term.number});
+      // Receipts of terms without partners stay behind, of shards held now and of others.
+      for (uint32_t shard: {term.shard.number, term.shard.number + 100}) {
+        auto earlier = term;
+        earlier.shard.number = shard;
+        earlier.number = 1;
+        inventory.rosters.push_back({earlier, false});
+      }
     }
     f.bucket.requests = 0;
     co_return inventory;
@@ -779,7 +787,7 @@ void settledTerms() {
   NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
   f.wait(io.run({self, StopReason::MAINTENANCE, {}, {}}));
   const auto requests = f.bucket.requests;
-  KJ_REQUIRE(released == 40 && requests == 40, released, requests);
+  KJ_REQUIRE(released == 40 && requests == 40, "more than one request a shard", released, requests);
   // Of the first group, in whatever order the store saw it.
   for (uint32_t n: {7, 3}) {
     auto at = std::ranges::find(f.bucket.puts, mark(n)) - f.bucket.puts.begin();
