@@ -687,8 +687,8 @@ void maintenance() {
 
 // One read of the journals has shown that the open term owes nothing.
 void settledTerm() {
-  enum Case { KNOWN, UNKNOWN, DOUBT, MARKED };
-  for (auto test: {KNOWN, UNKNOWN, DOUBT, MARKED}) {
+  enum Case { KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD };
+  for (auto test: {KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD}) {
     Fixture f;
     f.informed = test != UNKNOWN;
     auto disk = f.scratch.load();
@@ -696,7 +696,7 @@ void settledTerm() {
     f.wait(local.recover());
     if (test != UNKNOWN) f.bucket.files.emplace(logKey, "log");
     if (test == MARKED) f.bucket.files.emplace(releaseKey, encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT));
-    auto work = f.work(false);
+    auto work = f.work(test == FOR_GOOD);
     unsigned proofs = 0, checks = 0, released = 0;
     auto freeze = work.settleAndFreeze;
     work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
@@ -720,12 +720,14 @@ void settledTerm() {
       ++released;
     };
     NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
-    f.wait(io.run({self, StopReason::MAINTENANCE, {}, {}}));
+    f.wait(io.run({self, test == FOR_GOOD ? StopReason::PERMANENT : StopReason::MAINTENANCE, {}, {}}));
     KJ_REQUIRE(released == (test == MARKED ? 0 : 1) && f.bucket.files.at(releaseKey) ==
         encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT) && f.bucket.files.contains(logKey), int(test));
     const auto requests = f.bucket.requests;
     if (test == KNOWN) {
       KJ_REQUIRE(requests == 1 && !proofs, "more than its mark", requests, proofs);
+    } else if (test == FOR_GOOD) {
+      KJ_REQUIRE(!proofs && f.bucket.files.contains(retirementKey), "a departure for good read the journals again", proofs);
     } else {
       KJ_REQUIRE(requests > 1 && proofs == 1, "released without the usual proof", int(test), requests, proofs);
     }
