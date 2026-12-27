@@ -774,7 +774,8 @@ mark. The marker, the namespace and the own retirement may come from the node's
 rounds as for a serving owner (6.1). Judge the lease and the age of the rounds
 after the listing has answered: its time then counts a pause of this machine
 that nothing else has shown yet. After the create read the namespace from the
-bucket in any case.
+bucket. Only the `released` mark of an owner's own open term can do without the
+listing before and the read after it (6.4).
 
 After refusal or an uncertain outcome read the proposed key. Exact bytes
 win. Other bytes lose, so remove any local receipt and start from the new
@@ -1098,6 +1099,21 @@ read lowers the default enough.
 ### 6.4 Restart and leaving
 
 An ordinary stop drains the node and writes `released` after settlement.
+One read of the local journals after the last writer serves the whole stop. An
+open term with no record left without the store's answer and no deletion of a
+facet left to compare needs only its mark, while the lease holds beyond doubt
+and the node's rounds are fresh (6.1). Judge both right before the create, and
+the lease once more after its answer. Nobody can have written a later term
+without that mark, so nothing is listed first and the conditional create
+decides alone. Nothing is read after it: an end mark opens nothing, and a
+deleted namespace gets no next term. A pause of this machine that nothing has
+shown yet cannot make the mark wrong. This owner stopped confirming before the
+journals were read, and all they showed is in the bucket. Every other term, and
+every term in doubt, takes the way through its own proof and the listing.
+Terms of an earlier registration that nobody ended stay as they are. Once this
+node is gone its successor takes them over as after a loss, and on its own
+return the node ends them. A departure for good uses the same short way, but
+ends such earlier terms itself.
 An unexpected stop leaves the term to the rules in 6.1. On restart or
 re-registration rebuild the inventory and verify the directory before
 acting. Never serve under a dead epoch.

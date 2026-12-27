@@ -777,7 +777,23 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   }
   auto result = co_await port.departureInventory(local);
   KJ_REQUIRE(openings == captured, "ownership changed during departure");
-  for (auto& [_, held]: captured) result.owned.push_back(held->winner);
+  // One read of the journals, after the last writer, for the whole stop.
+  std::map<std::string, uint32_t> shardCounts;
+  for (auto& [key, held]: captured) shardCounts.emplace(key.first, held->registration.shards);
+  std::set<OwnedPosition> unsettled;
+  for (auto& stream: result.retained.streams) {
+    auto& object = stream.evidence.database.object;
+    if (auto it = shardCounts.find(object.namespaceId); it != shardCounts.end())
+      unsettled.insert({{object.namespaceId, shardOf(object.objectId, it->second)}, stream.evidence.term});
+  }
+  for (auto& [key, held]: captured) {
+    auto& term = held->winner;
+    result.owned.push_back(term);
+    // A later term that was sent and never answered may have won.
+    auto sent = partnered.find(key);
+    if (sent != partnered.end() && sent->second->number > term.number) continue;
+    if (OwnedPosition where{term.shard, term.number}; !unsettled.contains(where)) result.settled.insert(where);
+  }
   for (const auto& [_, sent]: partnered) result.partnered.push_back(*sent);
   co_return std::move(result);
 }

@@ -144,7 +144,6 @@ kj::Promise<void> NodeDeparture::run(StopPlan plan) {
   publication.reset();
   partnersSettled = false;
   co_await leave(*this, std::move(plan));
-  if (reason == StopReason::MAINTENANCE) co_await finishEarlierTerms();
   if (firstFailure) std::rethrow_exception(firstFailure);
 }
 
@@ -197,6 +196,16 @@ void NodeDeparture::ownerFailed(const Shard& shard, std::exception_ptr error) {
   if (!authority.live()) std::rethrow_exception(error);
   failed.emplace(shard.namespaceId, shard.number);
   if (!firstFailure) firstFailure = std::move(error);
+}
+
+// An open term of this registration that owes the bucket nothing. While the
+// lease holds beyond doubt nobody can have written a later one, so only its
+// mark is left to write. In doubt it goes the way of every other term.
+bool NodeDeparture::settled(const TermRecord& term, const DepartureInventory& captured) const {
+  auto where = position(term);
+  auto it = owned.find(where);
+  return authority.known() && it != owned.end() && it->second == term && term.owner == authority.member() &&
+      captured.settled.contains(where) && !superseded.contains(where) && !proposals.contains(where);
 }
 
 void NodeDeparture::closeOwners() {
@@ -378,6 +387,7 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   }
   for (const auto& where: worklist) try {
     if (skipped(where.shard)) continue;
+    if (auto it = owned.find(where); it != owned.end() && settled(it->second, captured)) continue;
     if (!(co_await namespaceActive(where.shard.namespaceId))) {
       co_await reclaimDeletedNamespace(where.shard.namespaceId);
       owned.erase(where);
@@ -516,6 +526,10 @@ kj::Promise<void> NodeDeparture::sendOwned(TermRecord term, std::weak_ptr<const 
 
 kj::Promise<void> NodeDeparture::publishHintsBeforeUpload(TermRecord term) {
   KJ_REQUIRE(inventory.has_value() && authority.recorded(term), "missing departure publication inventory");
+  if (settled(term, *inventory)) {
+    publication.emplace(Publication{term, {}, true});
+    co_return;
+  }
   auto store = work.terms(term.shard);
   KJ_REQUIRE(store != nullptr, "missing departure term reader");
   auto tip = co_await store->tip(term.shard);
@@ -543,6 +557,10 @@ kj::Promise<void> NodeDeparture::uploadAll(TermRecord term) {
     co_return;
   }
   KJ_REQUIRE(publication->term == term, "unrelated departure publication");
+  if (publication->verified) {
+    published.insert(position(term));
+    co_return;
+  }
   {
     auto stage = std::make_shared<const bool>();
     co_await work.publish(term, publication->handover, inventory->retained, sender(term, stage));
@@ -568,6 +586,17 @@ kj::Promise<bool> NodeDeparture::releaseIfHighest(Release release) {
   co_await authority.check();
   auto store = work.terms(release.shard);
   KJ_REQUIRE(store != nullptr, "missing departure release authority");
+  if (publication && publication->verified && sameRelease(release, publication->term)) {
+    auto& term = publication->term;
+    if (settled(term, *inventory) && co_await store->release(term)) {
+      KJ_REQUIRE(authority.live(), "expired departure release reply");
+      publication->released = true;
+      if (work.released) work.released(term);
+      co_return true;
+    }
+    // The usual way needs the proof of this one term.
+    if (!publication->handover.page) publication->handover = co_await work.handover(term);
+  }
   co_await store->checkMarker();
   KJ_REQUIRE(co_await store->active(release.shard), "inactive release shard");
   auto tip = co_await store->tip(release.shard);
@@ -603,7 +632,9 @@ kj::Promise<void> NodeDeparture::clear(const OwnedPosition& where) {
 kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
   KJ_REQUIRE(authority.live() && authority.recorded(term), "expired departure completion");
   auto where = position(term);
-  if (!reclaimed.contains(where.shard.namespaceId)) {
+  // The store has answered the create of the mark itself.
+  const bool released = publication && publication->term == term && publication->released;
+  if (!released && !reclaimed.contains(where.shard.namespaceId)) {
     auto store = work.terms(where.shard);
     KJ_REQUIRE(store != nullptr, "missing departure completion reader");
     co_await store->checkMarker();
