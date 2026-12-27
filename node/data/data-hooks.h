@@ -104,6 +104,7 @@ struct NodeControl {
   std::shared_ptr<WriterQuotas> quotas = {};
   std::shared_ptr<ServingOpens> serving = {};
   std::shared_ptr<PartnerGrants> grants = {};  // null: switched off
+  std::shared_ptr<ControlRounds> rounds = {};
   // Survives rotation of the registration and all short-lived grants.
   std::map<std::pair<std::string, uint32_t>, EndDispatch> ending = {};
   // Keep the last partnered PUT per shard across cancellation, OPEN

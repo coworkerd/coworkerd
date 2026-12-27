@@ -239,6 +239,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
     hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
     shards, hooks.dispatch.alarmRegistry(), std::move(hooks.routes)
   });
+  port.dataControl->rounds = hooks.rounds;
   if (hooks.rounds && hooks.catalogRunning && port.config.partnerGrants) {
     // A takeover counts a retired partner instead of its answer. That one
     // has written no refusal, so it has to learn of its retirement itself.

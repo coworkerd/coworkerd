@@ -254,14 +254,14 @@ struct Attempt {
     KJ_REQUIRE(local.openAndLeased(term), "database open lost its grant");
   }
 
-  kj::Promise<void> authority() const {
+  kj::Promise<void> authority(bool writing = false) const {
     live();
     if (db.number) {
       bool deleted = co_await store.facetDeleted({db, true});
       live();
       KJ_REQUIRE(!deleted, "facet permanently deleted");
     }
-    bool current = co_await store.latest(term);
+    bool current = co_await (writing ? store.latest(term) : store.serves(term));
     live();
     KJ_REQUIRE(current, "database owner replaced");
   }
@@ -409,7 +409,7 @@ struct Attempt {
         }
       }
       KJ_REQUIRE(cut.kind == File::CUT && cut.term <= term, "foreign cut intent");
-      co_await authority();
+      co_await authority(true);
       if (!sent) local.rememberCut(cut);
       live();
       auto result = co_await store.createCutOnce({db, cut});

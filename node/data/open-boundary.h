@@ -98,7 +98,7 @@ public:
       KJ_REQUIRE(pending.has_value());
       auto name = key(FileKey{db, *pending});
       co_await emit({"cut-before", name, {}, 0, 0, pending->start});
-      co_await checkAuthority(store);
+      co_await checkAuthority(store, true);
       auto result = co_await store.createCutOnce({db, *pending});
       co_await emit({"cut-after", name, {}, 0, 0, pending->start});
       // A conflict is not an answer. Resolve it by the exact key below.
@@ -149,13 +149,13 @@ private:
   OpenObserve observe;
 
   template <class Store>
-  kj::Promise<void> checkAuthority(Store& store) const {
+  kj::Promise<void> checkAuthority(Store& store, bool writing = false) const {
     live();
     if (db.number) {
       auto deleted = co_await store.facetDeleted({db, true});
       KJ_REQUIRE(!deleted, "permanently deleted facet");
     }
-    auto current = co_await store.latest(term);
+    auto current = co_await (writing ? store.latest(term) : store.serves(term));
     KJ_REQUIRE(current, "open term superseded");
     live();
   }

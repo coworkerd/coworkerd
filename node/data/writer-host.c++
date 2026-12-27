@@ -269,11 +269,12 @@ struct WriterHost::Writer final: OwnerIO {
   FacetRef handle() const {
     return parent ? opening->process.facet : tree->root();
   }
-  kj::Promise<bool> latest(Term term, bool publishing = false) {
+  kj::Promise<bool> latest(Term term, OwnerCheck why = OwnerCheck::WRITE) {
     KJ_REQUIRE(term == opening->term() && leased());
-    if (co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))
+    if (why != OwnerCheck::SERVE &&
+        co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))
       co_return false;
-    co_return leased() && co_await host.latest(opening, publishing);
+    co_return leased() && co_await host.latest(opening, why);
   }
   FacetHooks facetHooks() {
     FacetHooks h;
@@ -357,7 +358,7 @@ struct WriterHost::Writer final: OwnerIO {
         if (published || it == host.streams.end() || !it->second->opening->served->load()) pending.clear();
       }
     });
-    KJ_REQUIRE(co_await latest(opening->term()) && accepting(), "expired facet parent");
+    KJ_REQUIRE(co_await latest(opening->term(), OwnerCheck::SERVE) && accepting(), "expired facet parent");
     FacetRef installed;
     if (prior) {
       auto it = host.streams.find(databasePrefix(prior->database));
@@ -650,7 +651,7 @@ struct WriterHost::Writer final: OwnerIO {
             std::to_string(item.pageDateUnixMs - item.initiatedUnixMs));
       };
     }
-    hooks.latest = [this](Term term) { return latest(term, true); };
+    hooks.latest = [this](Term term) { return latest(term, OwnerCheck::PUBLISH); };
     hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
 #ifdef COWORKERD_DURABLE_CHANNEL_TEST
@@ -1719,9 +1720,9 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
   if (!writers) {
     // Uploads and cold sibling opens use fresh authority. Synchronous
     // admission, settlement and the client ACK never ask CONTROL.
-    writers = std::make_shared<data::WriterHost>(log, timer, [this](data::WriterHost::Opening input, bool publishing) {
+    writers = std::make_shared<data::WriterHost>(log, timer, [this](data::WriterHost::Opening input, data::OwnerCheck why) {
       return end.ask<bool>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening opening,
-          bool publishing) -> kj::Promise<bool> {
+          data::OwnerCheck why) -> kj::Promise<bool> {
         auto& control = *port.dataControl;
         auto current = [&] { return opening->owns() && control.peers.owns(opening->start); };
         if (!current()) co_return false;
@@ -1732,9 +1733,8 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         }
         auto grant = co_await control.shards.dataGrant(term.shard, term.number);
         if (!current() || grant->registration() != opening->space) co_return false;
-        using Purpose = data::NodeGrant::Purpose;
-        co_return co_await grant->currentOwner(term, publishing ? Purpose::PUBLISH : Purpose::SERVE) && current();
-      }, std::move(input), publishing);
+        co_return co_await grant->currentOwner(term, why) && current();
+      }, std::move(input), why);
     }, [this](data::WriterHost::Opening input, data::Database db) {
       return end.ask<data::DatabaseSize>(shared.toControl,
           [](DurableLogPort& port, data::WriterHost::Opening root, uint32_t number)

@@ -849,7 +849,7 @@ bool NodeGrant::stopped(const TermRecord& proposal, Purpose purpose) const {
   if (it == node->openings.end()) return false;
   const auto& held = *it->second;
   return proposal.number < held.term ||
-      (proposal.number == held.term && ((held.draining && purpose == Purpose::SERVE) || proposal != held.winner));
+      (proposal.number == held.term && ((held.draining && purpose != Purpose::PUBLISH) || proposal != held.winner));
 }
 
 std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
@@ -1184,7 +1184,7 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
       record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
   if (auto route = held->routing.at({db.object.objectId, 0}).lock())
     route->opening.selecting(handle->database.number);
-  KJ_REQUIRE(co_await currentOwner(held->winner) && current(), "expired facet owner");
+  KJ_REQUIRE(co_await currentOwner(held->winner, Purpose::SERVE) && current(), "expired facet owner");
   auto number = handle->database;
   auto target = std::make_shared<WriterDispatch>(parent->process);
   target->facet = std::move(handle);
@@ -1345,8 +1345,8 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     return alive() && owner && owner->registration == record &&
         node->dispatch.alarm(*owner, shard, term, db.object, record.tenantId);
   };
-  auto latest = [&](Term expected) -> kj::Promise<bool> {
-    if (expected != term || !alive() || !co_await currentOwner(held->winner)) co_return false;
+  auto checked = [&](Term expected, Purpose purpose) -> kj::Promise<bool> {
+    if (expected != term || !alive() || !co_await currentOwner(held->winner, purpose)) co_return false;
     if (restore) co_return co_await restore->confirm() && admitted();
     auto resolved = co_await node->dispatch.resolve(shard.namespaceId);
     auto current = std::get_if<catalog::NamespaceOwner>(&resolved);
@@ -1354,9 +1354,11 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     owner = std::move(*current);
     co_return admitted();
   };
+  auto latest = [&](Term expected) { return checked(expected, Purpose::WRITE); };
+  auto serves = [&](Term expected) { return checked(expected, Purpose::SERVE); };
   auto marker = [&]() -> kj::Promise<void> {
-    co_await termsStore.checkMarker();
-    KJ_REQUIRE(co_await latest(term), "inactive first open");
+    if (!known(held->winner)) co_await termsStore.checkMarker();
+    KJ_REQUIRE(co_await serves(term), "inactive first open");
     // The tree of a served object has just looked the name up.
     if (request.facet && !request.process) {
       FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), admitted);
@@ -1421,6 +1423,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   inputs.planned = [route](size_t files) {
     if (auto active = route.lock()) active->opening.planned(files);
   };
+  inputs.serves = serves;
   if (observed) {
     inputs.cut = [&](FileKey file, bool after) {
       return boundary.emit({after ? "cut-after" : "cut-before", key(file), {}, 0, 0, file.file.start});

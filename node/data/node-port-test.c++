@@ -3119,9 +3119,9 @@ static void activeRootTest() {
 }
 
 // No loop of these fixtures brings the node its control information. It is
-// as fresh as it can be here, on a clock that stands still.
-std::shared_ptr<ControlRounds> freshRounds() {
-  auto rounds = std::make_shared<ControlRounds>([] { return 0.0; });
+// as fresh as it can be here, on a clock that stands still unless a test moves it.
+std::shared_ptr<ControlRounds> freshRounds(ControlRounds::Clock clock = [] { return 0.0; }) {
+  auto rounds = std::make_shared<ControlRounds>(std::move(clock));
   for (auto kind: ControlRounds::KINDS) rounds->applied(rounds->begin(kind));
   return rounds;
 }
@@ -3416,7 +3416,8 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
-  hooks.rounds = freshRounds();
+  double roundsClock = 0;
+  hooks.rounds = freshRounds([&] { return roundsClock; });
   struct Live {
     DataHooks& hooks;
     kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
@@ -3962,7 +3963,8 @@ void nodePortTest(std::string_view mode) {
         ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
         [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
     std::vector<DurableLog::ObjectIdentity> batch;
-    for (int i = 0; i < (reload ? 0 : scenario == "burst" ? 6 : 1); ++i) {
+    const bool cold = scenario.starts_with("cold-");
+    for (int i = 0; i < (reload || cold ? 0 : scenario == "burst" ? 6 : 1); ++i) {
       auto& id = batch.emplace_back(object);
       if (scenario == "burst") id.objectId.back() = 'a' + i;
       db.object.objectId = id.objectId;
@@ -3978,13 +3980,31 @@ void nodePortTest(std::string_view mode) {
       for (auto& id: batch) requests.push_back(port.reserveObject(id, 1, "empty", 7, "v1"));
       return requests;
     };
-    if (!reload && !slowFacet && scenario != "facet" && !scenario.starts_with("late")) {
+    if (!reload && !cold && !slowFacet && scenario != "facet" && !scenario.starts_with("late")) {
       auto requests = reserveAll();
       waitForRead();
       for (auto& request: requests) KJ_REQUIRE(!request.poll(wait));
       for (auto& id: batch) KJ_REQUIRE(!port.waitForAlarmRebuild(id).poll(wait));
     }
-    if (scenario == "reload-retired") {
+    if (cold) {
+      // The first opening of an object and of a new facet. The parent counts how often each asks for the owner's place.
+      if (scenario == "cold-aged") roundsClock = 15000;
+      if (scenario == "cold-old") roundsClock = 15001;
+      if (scenario == "cold-missed") hooks.rounds->missedChange();
+      auto phase = [&](std::string_view name) {
+        std::cout << "phase " << name << std::endl;
+        waitForRead();
+      };
+      phase("before");
+      first = writer.reserve(1, 7);
+      phase("object");
+      first.hold.sent();
+      writer.attach(false);
+      phase("attached");
+      writer.attach(false, 7);
+      phase("facet");
+      finish(7);
+    } else if (scenario == "reload-retired") {
       // The background round reads that this node is retired. It has a
       // valid lease and an open term without partners.
       reloadFacets(writer, objects, expected, scenario, log, waitForRead, [&] {

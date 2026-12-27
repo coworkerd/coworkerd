@@ -71,7 +71,7 @@ struct WriterOpening {
 class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
-  using Latest = std::function<kj::Promise<bool>(Opening, bool publishing)>;
+  using Latest = std::function<kj::Promise<bool>(Opening, OwnerCheck)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
   using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
