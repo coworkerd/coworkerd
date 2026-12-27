@@ -75,24 +75,25 @@ struct IdleAcquisition {
 
 // When partners are lost or come back, every shard that this node holds may
 // want a change in the same moment. All at once they keep the control loop
-// so busy that the store's answers time out and the changes start over. So
-// a few go at a time, the shards used last first. The others go on under
-// their open terms.
+// busy for minutes, and the node answers nobody. So a few go at a time, the
+// shards used last first. The others go on under their open terms.
 class PartnerTurns {
 public:
   static constexpr size_t PLACES = 8;
+  using Key = std::pair<std::string, uint32_t>;  // namespace and number of a shard
 
-  kj::Promise<kj::Own<void>> next(const Shard& shard, uint64_t lastUsed) {
+  kj::Promise<kj::Own<void>> next(const Key& shard, uint64_t lastUsed) {
     auto pair = kj::newPromiseAndFulfiller<kj::Own<void>>();
     forget(shard);
-    byShard.emplace(id(shard), waiting.emplace(lastUsed, Waiting{shard, kj::mv(pair.fulfiller)}));
+    byShard.emplace(shard, waiting.emplace(lastUsed, Waiting{shard, kj::mv(pair.fulfiller)}));
     settle();
     return kj::mv(pair.promise);
   }
-  // A call came for this shard. It does not wait behind unused ones.
-  void used(const Shard& shard, uint64_t now) {
+  // A call came for this shard. It does not wait behind unused ones. Every
+  // call passes here, nearly always with nobody waiting.
+  void used(const Key& shard, uint64_t now) {
     if (byShard.empty()) return;
-    auto it = byShard.find(id(shard));
+    auto it = byShard.find(shard);
     if (it == byShard.end()) return;
     auto row = waiting.extract(it->second);
     row.key() = now;
@@ -100,10 +101,8 @@ public:
   }
 
 private:
-  using Key = std::pair<std::string, uint32_t>;
-  static Key id(const Shard& shard) { return {shard.namespaceId, shard.number}; }
   struct Waiting {
-    Shard shard;
+    Key shard;
     kj::Own<kj::PromiseFulfiller<kj::Own<void>>> go;
   };
   struct Place {
@@ -120,8 +119,8 @@ private:
   kj::Maybe<kj::Promise<void>> settling;
   bool scheduled = false;
 
-  void forget(const Shard& shard) {
-    auto it = byShard.find(id(shard));
+  void forget(const Key& shard) {
+    auto it = byShard.find(shard);
     if (it == byShard.end()) return;
     waiting.erase(it->second);
     byShard.erase(it);
@@ -132,7 +131,7 @@ private:
     settling = kj::evalLast([this] {
       while (taken < PLACES && !waiting.empty()) {
         auto row = waiting.extract(waiting.begin());
-        byShard.erase(id(row.mapped().shard));
+        byShard.erase(row.mapped().shard);
         if (!row.mapped().go->isWaiting()) continue;
         ++taken;
         row.mapped().go->fulfill(kj::heap<Place>(*this));

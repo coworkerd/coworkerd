@@ -135,7 +135,7 @@ struct DurableShards::Registered final: Routes {
       it->second->schedule.peerChanged();
   }
 
-  void used(const Key& key, uint64_t nowMs) override { turns.used({key.first, key.second}, nowMs); }
+  void used(const Key& key, uint64_t nowMs) override { turns.used(key, nowMs); }
 
   void fence(const Key& key, uint64_t through) override {
     auto it = serving.find(key);
@@ -483,7 +483,7 @@ private:
       [this, active] {
         auto& key = KJ_REQUIRE_NONNULL(active).key;
         auto it = service.held.find(key);
-        return turns.next({key.first, key.second}, it == service.held.end() ? 0 : it->second.lastUsedMs);
+        return turns.next(key, it == service.held.end() ? 0 : it->second.lastUsedMs);
       }
     };
   }

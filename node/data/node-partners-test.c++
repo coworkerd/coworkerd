@@ -1041,7 +1041,7 @@ void validators(kj::WaitScope& wait) {
 // A few changes at a time, the shards used last in front.
 void turns(kj::WaitScope& wait) {
   PartnerTurns queue;
-  auto at = [](uint32_t n) { return Shard{shard.namespaceId, n}; };
+  auto at = [](uint32_t n) { return PartnerTurns::Key{shard.namespaceId, n}; };
   std::vector<uint32_t> began;
   std::map<uint32_t, kj::Own<void>> places;
   std::map<uint32_t, kj::Promise<void>> asking;
