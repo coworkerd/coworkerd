@@ -953,7 +953,7 @@ int run(Launch launch) {
       // New calls have already stopped when the final shard checks run.
       .exclusiveJoin(desiredState->watchPackageOwner())
       .exclusiveJoin(deployment && shards.registeredOwners()
-          ? deployment->run(drain.started())
+          ? deployment->run(drain.shardsReleased())
           : desiredState->run().exclusiveJoin(drain.started())
               .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))

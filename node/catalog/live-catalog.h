@@ -292,7 +292,8 @@ public:
   bool running() const { return ready && !stopped(); }
 
   // Where completed marker checks and change polls note their start. Call
-  // it before the first poll. A drain ends the polls of the driver.
+  // it before the first poll. The driver's polls end once a leaving node has
+  // handed over its shards.
   void noteRounds(std::shared_ptr<ControlRounds> value) { rounds = std::move(value); }
   std::shared_ptr<ControlRounds> controlRounds() const { return rounds; }
 
@@ -354,16 +355,17 @@ public:
   // long change read. Discovery keeps its cursor across ticks. A blocked
   // poll cannot defer resident verification or consume a full recheck.
   kj::Promise<void> run(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries,
-      kj::Promise<void> draining = kj::NEVER_DONE) {
+      kj::Promise<void> released = kj::NEVER_DONE) {
     KJ_REQUIRE(running() && !driving && intervalMs && maxEntries, "invalid catalog driver");
     driving = true;
     auto stop = kj::newPromiseAndFulfiller<void>();
     driverStop = kj::mv(stop.fulfiller);
     KJ_DEFER(assets.forget(DEFAULT_TENANT); ready = false; driverStop = nullptr);
-    // Drain cancels polling and any outstanding refresh. Keep the
-    // registration and marker checks for admitted work and partner RPCs
-    // until shutdown cancels run(). An incompatible bucket still stops us.
-    auto updates = drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(draining));
+    // A leaving node polls until its shards are handed over: their release
+    // relies on fresh rounds. Keep the registration and marker checks for
+    // admitted work and partner RPCs until shutdown cancels run(). An
+    // incompatible bucket still stops us.
+    auto updates = drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(released));
     co_await updates.then([]() -> kj::Promise<void> { return kj::NEVER_DONE; })
         .exclusiveJoin(kj::mv(stop.promise));
   }
