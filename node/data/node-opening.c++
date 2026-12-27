@@ -698,12 +698,15 @@ kj::Promise<bool> NodeControl::inform(Member local) const {
   auto kept = rounds;
   auto usable = [&] { return bool(kept) && peers.ready(local) && !retirements.seen(local.nodeId); };
   KJ_REQUIRE(usable(), "inactive data registration");
+  if (kept->onlyChangesMissing(PartnerGrants::FRESH_MS)) co_return false;
   auto marker = kept->begin(ControlRounds::MARKER), retirement = kept->begin(ControlRounds::RETIREMENT),
        changes = kept->begin(ControlRounds::CHANGES);
   co_await kept->renew();
   KJ_REQUIRE(usable(), "expired data registration");
   if (!kept->since(marker) || !kept->since(retirement)) failStorage("the node could not read the bucket marker");
-  co_return kept->since(changes);
+  const bool complete = kept->since(changes);
+  if (!complete) kept->changesFailed();
+  co_return complete;
 }
 
 uint64_t NodeControl::heldTerm(const Shard& shard) const {
