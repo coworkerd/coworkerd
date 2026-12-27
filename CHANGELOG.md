@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.9 (2026-12-27)
+
+Upgrade from 0.7.4 to 0.7.8, one node at a time. The bucket does not change. There is no way back to an older version. See the
+[0.7.9 release notes](docs/releases/0.7.9.md).
+
+- A write waits for no disk when its shard has partners: the owner and the partners answer when the record is in a file, and
+  one thread writes the files back behind the answers. [#1153](https://github.com/coworkerd/coworkerd/pull/1153)
+- A node starts after a loss of power that has cut its last records.
+  [#1153](https://github.com/coworkerd/coworkerd/pull/1153)
+- A partner that comes back with fewer records than it had confirmed gets the rest from the owner at once.
+  [#1153](https://github.com/coworkerd/coworkerd/pull/1153)
+
 ## 0.7.8 (2026-12-27)
 
 Upgrade from 0.7.4 to 0.7.7, one node at a time. The bucket does not change. See the
