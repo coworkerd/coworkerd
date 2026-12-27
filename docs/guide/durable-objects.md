@@ -525,6 +525,17 @@ record the corresponding stock change. Check each outcome before retrying. Put c
 that must succeed together in one transaction in one database. Deleting and recreating
 a facet under the same name gives it a new database number.
 
+**A write that is not confirmed in time resets its whole object,** also if it was the write of one
+facet. The root and all facets close at once, and their running requests and background work end.
+Until the outcome of the write is known, requests to this object get `503 DO_UNAVAILABLE`, reads
+too. The outcome is known when a partner answers, when another partner has taken its place, or when
+the write has reached the store. The next request then opens the object again. Other objects are not
+touched.
+
+**A facet that breaks for another reason stops alone,** for example when a write was refused before
+its commit or when the facet called `ctx.abort()`. The next `ctx.facets.get()` with its name starts
+it again. A stub from before keeps failing. The root and the other facets go on.
+
 Opening a cold facet can take time while the node reads its database. The first call
 waits for up to three seconds or three fifths of `durableObjects.confirmTimeoutMs`,
 whichever is shorter. If that time runs out, the facet call throws `STORAGE_UNAVAILABLE`.

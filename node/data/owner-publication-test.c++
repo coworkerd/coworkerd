@@ -541,7 +541,7 @@ void kernelWrites(kj::WaitScope& wait) {
   auto setter = offer;
   setter.alarmDueUnixMs = 0;
   expect(writes.propose(setter) == Refusal::TERM_INACTIVE && writes.empty(), "facet reserved an alarm");
-  expect(writes.propose(offer) == Refusal::OBJECT_SIZE, "grew before complete verification");
+  expect(writes.propose(offer) == Refusal::TERM_INACTIVE, "grew before complete verification");
   {
     OwnerWrites fresh(history, sizes, growth, s.owner, PublicationPolicy(encoder),
         [](uint64_t frames) { return frames + 64; }, OwnerWrites::Image::NEW_SQLITE_FILE);
@@ -556,9 +556,10 @@ void kernelWrites(kj::WaitScope& wait) {
     first.finalPageCount = 2;
     expect(tryFirst() == Refusal::RECORD_SIZE, "first WAL cannot cover the image");
     first.finalPageCount = 1;
-    expect(tryFirst() == Refusal::OBJECT_SIZE, "bootstrap header skipped the growth check");
+    expect(tryFirst() == Refusal::TERM_INACTIVE, "bootstrap header skipped the growth check");
   }
-  sizes.prepare().wait(wait);
+  wait.poll();
+  expect(sizes.prepared(db), "a refused write did not have the sizes counted again");
   expect(next() == Refusal::OBJECT_SIZE, "ignored root");
   auto shrink = growth.holdFinalBytes(root, 0);
   std::get<std::unique_ptr<GrowthHold>>(shrink)->commit();

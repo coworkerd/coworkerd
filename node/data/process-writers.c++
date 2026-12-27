@@ -6,7 +6,7 @@
 
 namespace coworkerd::data {
 namespace {
-constexpr uint32_t REVISION = 6;
+constexpr uint32_t REVISION = 7;
 constexpr uint8_t SNAPSHOT = 10, SNAPSHOT_REPLY = 14;
 constexpr uint32_t SNAPSHOT_BATCH_BYTES = 128u << 10;
 // ThreadedWalLog distinguishes this from a precommit refusal. A timed
@@ -384,11 +384,14 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     for (auto& [id, slot]: process.opens) askClose(*slot);
   }
 
-  void askClose(Slot& slot, bool codeUpdated = false) {
+  // MSG_CLOSE_ASKED lets the object's requests and background work end
+  // first. The other two do not wait.
+  enum Close: uint8_t { ASKED = 6, FOR_CODE_UPDATE = 8, BROKEN = 11 };
+  void askClose(Slot& slot, Close why = ASKED) {
     if (slot.route.facet || !slot.receiver.get()) return;
-    if (!asked.insert(slot.open).second && !codeUpdated) return;
+    if (!asked.insert(slot.open).second && why == ASKED) return;
     Output request;
-    request.byte(codeUpdated ? 8 : 6);  // MSG_CLOSE_FOR_CODE_UPDATE or MSG_CLOSE_ASKED
+    request.byte(why);
     request.id(slot.open);
     tasks.add(send(nullptr, std::move(request.bytes)));
   }
@@ -406,7 +409,8 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     if (authority && reply[0] == 1) {
       // Permission can expire behind a different open's socket write.
       // Never upgrade a timeout to success or fail the shared channel.
-      if (authority->closed || !authority->image.writerCurrent()) authority->unconfirmed = true;
+      if (authority->closed) authority->unconfirmed = true;
+      else if (!authority->image.writerCurrent()) process.lose(*authority);
       if (authority->unconfirmed) frame.bytes.back() = char(ACK_TIMEOUT);
     } else {
       KJ_REQUIRE(!authority || (!authority->closed && authority->image.writerCurrent()),
@@ -764,11 +768,14 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
     routes.erase(it);
     return true;
   }
-  if (slot.route != route || !slot.closed || (slot.unconfirmed && slot.image.writerCurrent()) ||
-      slot.openingFacet || slot.clear || !slot.receiver.get() ||
-      !slot.writes.empty() || running->asked.contains(slot.open)) return false;
+  if (slot.route != route || !slot.closed || slot.openingFacet || !slot.receiver.get() ||
+      running->asked.contains(slot.open)) return false;
   auto lane = running->deliveries.find(slot.open);
   if (lane == running->deliveries.end() || !lane->second.closed) return false;
+  // Its last message was read, as at the end of a process. A write that is
+  // in the log is the log's to settle, confirmed or not.
+  settle(slot);
+  if (slot.clear) return false;
   // A root can retire before all preserved facets have rebound. Those
   // slots have no current pin to detach them. Leave live pins to their
   // own ordered drain, and release the rest before reusing the root.
@@ -826,7 +833,15 @@ kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {
 
 bool ProcessWriters::unconfirmed(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
-  return it != routes.end() && it->second->route == route && it->second->unconfirmed;
+  return it != routes.end() && it->second->route == route && it->second->unconfirmed && !it->second->closed;
+}
+
+bool ProcessWriters::settling(const WriterRoute& route) const {
+  for (auto it = routes.find(route.objectName + "/0");
+      it != routes.end() && it->second->route.objectName == route.objectName; ++it) {
+    if (it->second->unconfirmed && it->second->owner.unconfirmed().count) return true;
+  }
+  return false;
 }
 
 bool ProcessWriters::attached(const WriterRoute& route, uint64_t openId) const {
@@ -844,7 +859,7 @@ bool ProcessWriters::close(const WriterRoute& route, bool codeUpdated) {
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
   KJ_REQUIRE(slot.route == route);
   if (slot.closed || !slot.binding) return true;
-  running->askClose(slot, codeUpdated);
+  running->askClose(slot, codeUpdated ? Channel::FOR_CODE_UPDATE : Channel::ASKED);
   return false;
 }
 
@@ -871,11 +886,13 @@ void ProcessWriters::settleExit() {
   // The reader is gone, whether it reached the end or failed. A batch
   // enters the log in one turn, so each commit is there or still here.
   // Include an open that its process closed without settling a grant.
-  for (auto& [_, slot]: routes) {
-    slot->writes.dropUnlogged();
-    if (slot->clear && slot->reports.lateClear)
-      slot->leaveClear(slot->clear->through && slot->clear->through <= slot->history.current().through);
-  }
+  for (auto& [_, slot]: routes) settle(*slot);
+}
+
+void ProcessWriters::settle(Slot& slot) {
+  slot.writes.dropUnlogged();
+  if (slot.clear && slot.reports.lateClear)
+    slot.leaveClear(slot.clear->through && slot.clear->through <= slot.history.current().through);
 }
 
 void ProcessWriters::drain(std::function<void()> closed) {
@@ -1025,7 +1042,8 @@ kj::Promise<bool> ProcessWriters::closed(WriterRoute route) {
 bool ProcessWriters::reusable(const Slot& slot) const {
   auto lane = running->deliveries.find(slot.open);
   return slot.closed && slot.receiver.get() && !slot.retirement && !slot.openingFacet && !slot.clear &&
-      !slot.unconfirmed && slot.writes.empty() && !slot.writes.fenced() && slot.end() &&
+      (!slot.unconfirmed || !slot.owner.unconfirmed().count) &&
+      slot.writes.empty() && !slot.writes.fenced() && slot.end() &&
       lane != running->deliveries.end() && lane->second.closed;
 }
 
@@ -1044,11 +1062,21 @@ bool ProcessWriters::canReopen(const WriterRoute& route) const {
 // Ask the process to close the object. Its next request finds every
 // database closed and reads from the store what cannot be opened here.
 void ProcessWriters::closeTree(const std::string& objectName) {
-  auto& root = *routes.at(objectName + "/0");
+  if (!ready() || failed() || !running || running->ended || running->draining) return;
+  auto it = routes.find(objectName + "/0");
+  if (it == routes.end()) return;
+  auto& root = *it->second;
   if (root.closed || root.reload || !root.receiver.get()) return;
   root.reload.emplace(Slot::Retirement{});
   if (root.reports.retireSockets) root.reports.retireSockets();
-  running->askClose(root);
+  running->askClose(root, Channel::BROKEN);
+}
+
+// The object would go on otherwise, with one database that refuses every
+// write for as long as requests keep coming.
+void ProcessWriters::lose(Slot& slot) {
+  slot.unconfirmed = true;
+  closeTree(slot.route.objectName);
 }
 
 // The process can evict an idle home after reserve() but before the
@@ -1164,8 +1192,8 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         KJ_DEFER(parent.openingFacet = false);
         try {
           if (!co_await wait(parent.reports.openFacet(route.facet, route.name))) {
-            // LocalFacet retains a failed initialization on the actor tree.
-            // Discard only that tree, leaving every other home running.
+            // The opening can end half way. Discard only this object with
+            // it, leaving every other home running.
             if (live()) closeTree(route.objectName);
             out.bytes.back() = 1;
             co_return std::move(out.bytes);
@@ -1349,7 +1377,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto before = slot.receiver->position();
     auto started = kj::systemPreciseMonotonicClock().now();
     auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
-    if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) slot.unconfirmed = true;
+    if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) lose(slot);
     bool clearing = slot.clear && slot.clear->through > before &&
         slot.clear->through <= slot.receiver->position();
     if (clearing && !slot.unconfirmed) {
@@ -1359,7 +1387,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         co_await slot.clear->finish(true);
         slot.clear.reset();
       } catch (const kj::Exception&) {
-        slot.unconfirmed = true;
+        lose(slot);
       }
     } else if (clearing && slot.reports.lateClear) {
       // The commit left the owner. The reply stays a timeout.
@@ -1387,7 +1415,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto& slot = *found->second;
     if (!slot.closed && slot.receiver.get() && slot.receiver->canGiveUp(request) &&
         key == slot.route.objectName + "/" + std::to_string(slot.route.facet)) {
-      slot.unconfirmed = true;
+      lose(slot);
     }
   } else if (type == 4) {
     auto& slot = *opens.at(id);
@@ -1436,9 +1464,8 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     slot.closed = slot.abandoned = true;
     bindings.erase(id);
     if (slot.open) opens.erase(slot.open);
-    // The process keeps a facet that did not open and never asks again. It
-    // gets a new one when the object has closed.
-    if (slot.route.facet && routes.contains(slot.route.objectName + "/0")) closeTree(slot.route.objectName);
+    // This slot takes no other binding. It goes when the object has closed.
+    if (slot.route.facet) closeTree(slot.route.objectName);
   } else if (type == 7) {
     auto& slot = *opens.at(id);
     KJ_REQUIRE(!slot.closed && in.text() == slot.route.objectName + "/" + std::to_string(slot.route.facet));

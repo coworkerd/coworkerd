@@ -115,7 +115,11 @@ public:
   // still has to settle its ledger and publish the unconfirmed tail.
   kj::Promise<void> retire(WriterRoute);
   kj::Promise<void> detachFacet(WriterRoute);
+  // A write of an open object ran out of time. Once closed, its log decides.
   bool unconfirmed(const WriterRoute&) const;
+  // A write of a closed object that the log can still confirm. The object
+  // opens its own files again when it has.
+  bool settling(const WriterRoute&) const;
   bool attached(const WriterRoute&, uint64_t openId) const;
   // Ask just this root to close. A broken channel needs process exit.
   // The code update notice can follow an ordinary close request on
@@ -142,6 +146,8 @@ private:
   bool canPin = false;
   bool reusable(const Slot&) const;
   void closeTree(const std::string& objectName);
+  void lose(Slot&);
+  static void settle(Slot&);
   kj::Promise<std::shared_ptr<bool>> reopenIdle(const std::string& key, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;

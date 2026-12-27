@@ -317,11 +317,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           text(a.route.storageId) + le(7, 4) + le(0, 4) + text("page"));
       attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
       KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id) && selection.fulfiller->isWaiting());
+      KJ_REQUIRE(channel.pendingClose(a.route, b.id) == kj::none);
+      auto parked = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, a.id));
+      // The object goes on. The process asks again for the facet.
       selection.fulfiller->reject(KJ_EXCEPTION(FAILED, "no verified image"));
       read(le(9, 1) + cmd + le(1, 1));
       KJ_REQUIRE(channel.active() == 2 && started == 2 && !channel.detachClosed(a.route));
-      KJ_REQUIRE(channel.pendingClose(a.route, b.id) == kj::none);
-      auto parked = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, a.id));
       KJ_REQUIRE(!parked.poll(wait) && channel.attached(b.route, b.id));
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       kj::mv(parked).wait(wait);
@@ -442,6 +443,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(8, 1) + le(id, 8) + le(request, 8) + text(route.objectName + "/0") + le(42, 8));
     };
     auto ack = [&](uint64_t request, uint8_t status) { read(le(1, 1) + le(request, 8) + le(status, 1)); };
+    // One write without its confirmation closes the whole object.
+    auto closing = [&](Root& r) { read(le(11, 1) + le(r.id, 8)); };
     if (order == REFUSE_CONFIRM) {
       // The runtime can gate the second HTTP call behind a pending
       // confirmation. Put SELECT directly on the same writer channel
@@ -454,23 +457,23 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       action(b, 10, text("other"));
       KJ_REQUIRE(selection.fulfiller->isWaiting() && a.guard->history.writesPending());
       limit.fulfiller->fulfill();
-      read(le(6, 1) + le(a.id, 8));
+      read(le(11, 1) + le(a.id, 8));
       read(le(9, 1) + cmd + le(1, 1));
       KJ_REQUIRE(!selection.fulfiller->isWaiting() && a.guard->history.writesPending());
       // The selection itself has gone away. A stale parking marker
       // must not admit a new request before this open's CLOSE.
-      auto closing = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, a.id + 1));
-      KJ_REQUIRE(!closing.poll(wait));
+      auto pendingClose = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, a.id + 1));
+      KJ_REQUIRE(!pendingClose.poll(wait));
       a.disk.landed.fulfiller->fulfill();
       ack(31, 0);
       KJ_REQUIRE(a.stream->owner().confirmedThrough(db, term) == 1 && confirmations == 1 &&
           a.guard->history.current().through == 1 && !a.guard->history.writesPending());
-      KJ_REQUIRE(!closing.poll(wait));
+      KJ_REQUIRE(!pendingClose.poll(wait));
       auto reload = channel.closed(a.route);
       KJ_REQUIRE(!reload.poll(wait));
       a.disk.admitting = false;
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
-      timer.timeoutAfter(kj::SECONDS, kj::mv(closing)).wait(wait);
+      timer.timeoutAfter(kj::SECONDS, kj::mv(pendingClose)).wait(wait);
       KJ_REQUIRE(kj::mv(reload).wait(wait) && !channel.available(a.route));
       action(b, 10, text("other"));
       KJ_REQUIRE(channel.attached(b.route, b.id) && !channel.failed());
@@ -518,7 +521,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       auto body = text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(7, 4) + le(0, 4) + text("page");
       action(leaf, 1, body);
       send(le(13, 1) + le(leaf.id + 10, 8));
-      read(le(6, 1) + le(a.id, 8));
+      read(le(11, 1) + le(a.id, 8));
       auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
       send(le(12, 1) + cmd + body);
       read(le(9, 1) + cmd + le(1, 1));
@@ -539,7 +542,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       action(b, 10, text("other"));
       KJ_REQUIRE(selected == 1);
       limit.fulfiller->fulfill();
-      read(le(6, 1) + le(a.id, 8));
+      read(le(11, 1) + le(a.id, 8));
       read(le(9, 1) + cmd + le(1, 1));
       delayed = false;
       auto reload = channel.closed(r);
@@ -748,6 +751,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           frame(1, 1, 0x2b966bf9, 0x1b17ab1d));
       a.disk.now = 1000;
       a.disk.expired.fulfiller->fulfill();
+      closing(a);
       ack(31, 255);
       KJ_REQUIRE(late.has_value() && !cleared && !cancelled && failures == 1 && channel.unconfirmed(a.route),
           "an unconfirmed clear was dropped, cancelled or finished early");
@@ -845,6 +849,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           frame(1, 1, 0x2b966bf9, 0x1b17ab1d));
       a.disk.now = 1000;
       a.disk.expired.fulfiller->fulfill();
+      closing(a);
       ack(31, 255);
       auto& log = a.stream->owner();
       auto answer = [&](uint64_t through) {
@@ -853,6 +858,11 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         writeDataPosition(p, db, 3, term, through);
         log.confirm("p", p.asReader());
       };
+      // Closed, it waits for its log alone and then opens the same file.
+      // Neither needs the store or another process.
+      close(a);
+      KJ_REQUIRE(!running.poll(wait) && !channel.available(a.route));
+      KJ_REQUIRE(channel.settling(a.route) && !channel.canReopen(a.route) && !channel.unconfirmed(a.route));
       Database sibling{db.object, 1};
       auto& history = a.guard->history;
       auto reserve = [&] { return a.guard->sizes.siblingReserve(sibling); };
@@ -864,8 +874,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(!confirmations && failures == 1 && !refusals, "the process received one timeout");
       KJ_REQUIRE(!a.disk.pending && log.confirmedThrough(db, term) == 2 && !history.writesPending() && reserve() == 0,
           "late partner confirmation left a pending shrink");
-      KJ_REQUIRE(channel.unconfirmed(a.route) && !budget->reserve(db, term, 1) &&
-          log.unuploaded(0, 2).size() == 2, "late confirmation changed the reply or retired the upload");
+      KJ_REQUIRE(!budget->reserve(db, term, 1) && log.unuploaded(0, 2).size() == 2,
+          "late confirmation retired the upload");
+      KJ_REQUIRE(!channel.settling(a.route) && !channel.unconfirmed(a.route),
+          "the next request is still refused after the write has its confirmation");
+      KJ_REQUIRE(channel.canReopen(a.route) && channel.detachClosed(a.route) &&
+          channel.ready() && !channel.failed(), "a closed object still holds the shared process");
       PartnerView lostPeer{{a.winner.owner, {"p", 2}}, {{"p", false, false, 101}}, true, 100};
       PartnerRefresh<PartnerView> partners{a.winner, 1024, [&]() -> PartnerView& { return lostPeer; },
           [&](auto& visit) { visit(history); }};
@@ -885,9 +899,11 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     KJ_REQUIRE(!running.poll(wait) && channel.attached(a.route, a.id) && channel.attached(b.route, b.id));
     if (childFirst) {
       lost(a.id, 31, a.route);
+      closing(a);
     } else {
       a.disk.now = 1000;
       a.disk.expired.fulfiller->fulfill();
+      closing(a);
       ack(31, 255);
     }
     commit(b, 32);
@@ -919,6 +935,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     lost(b.id, 31, b.route);
     KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
     lost(b.id, 32, b.route);
+    closing(b);
     KJ_REQUIRE(!running.poll(wait) && channel.unconfirmed(b.route));
     pipe.ends[0]->shutdownWrite();
     kj::mv(running).wait(wait);

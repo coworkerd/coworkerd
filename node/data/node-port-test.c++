@@ -1205,7 +1205,7 @@ struct EmptyWriter {
     if (reload) {
       char close[4 + 9];
       peer->read(kj::arrayPtr(close, sizeof(close)).asBytes()).wait(io.waitScope);
-      KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(6, 1) + little(firstOpen, 8)));
+      KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(11, 1) + little(firstOpen, 8)));
       if (!lostClose) write(frame(little(7, 1) + little(firstOpen, 8) + text(name + "/0") + std::string(16, 0)));
     }
     if (rejected) {
@@ -1309,7 +1309,7 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
       if (refuse) {
         signal();
         if (whileStalled) whileStalled();
-        read(little(6, 1) + id(0));
+        read(little(11, 1) + id(0));
       }
       auto reply = read(little(9, 1) + request + little(refuse, 1), op == 1 && !refuse ? 176 : 0);
       if (refuse) {
@@ -1319,8 +1319,8 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
           auto write = little(++serial, 8) + id(0) + little(5, 1);
           send(little(12, 1) + write + id(0) + little(1, 8) + little(4096, 4) + little(0, 4) +
               little(1, 4) + little(1, 4) + little(1, 4) + little(0, 1));
-          read(little(9, 1) + write + little(3, 1));
-          send(little(11, 1) + id(0) + text(host) + text("DO_OBJECT_TOO_LARGE"));
+          read(little(9, 1) + write + little(1, 1));
+          send(little(11, 1) + id(0) + text(host) + text("DO_UNAVAILABLE"));
         }
         // The process folds each WAL into the main file before it closes.
         for (auto& [i, through]: std::exchange(ends, {})) {

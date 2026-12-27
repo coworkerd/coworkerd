@@ -225,6 +225,11 @@ public:
     });
   }
 
+  // For a write that found no total. Nobody else counts it again while the
+  // database stays open. `flight` keeps the scan going without a waiter,
+  // and a failed one starts afresh at the next write.
+  void prepareAgain() { auto started = prepare(); }
+
   // A deleting facet blocks growth on a stale inventory. It need not
   // prevent a different database from committing without growing.
   bool current(const Database& db, Term term) const {
@@ -271,7 +276,9 @@ public:
     accountingChanged();
     if (state->installed.empty()) return;
     auto charge = size.charge();
-    if (!charge || !state->current() || !state->installed.contains(size.database.number) ||
+    // This is the node's own ledger. A lease in doubt stops new writes
+    // by itself and says nothing about sizes that are already settled.
+    if (!charge || !state->installed.contains(size.database.number) ||
         !state->hooks.update || !state->hooks.update(size.database, *charge)) {
       invalidate();
       return;
