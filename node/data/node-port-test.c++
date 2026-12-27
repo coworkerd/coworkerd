@@ -4643,8 +4643,11 @@ void nodePortTest(std::string_view mode) {
       }
       connectHolder(port);
     }
+    // It breaks the marker and the namespace between two steps. That shows only while each step asks for them.
+    if (!remote) roundsClock = 15001;
     takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe,
         remote ? &port : nullptr, expected.clusterId, false, autonomous);
+    roundsClock = 0;
     KJ_REQUIRE(port.stop(0).wait(wait));
     grant.reset();
     instance = nullptr;
@@ -4678,6 +4681,8 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
+    // With old rounds, so that each step asks the bucket and can be counted.
+    roundsClock = 15001;
     firstTerm(wait, timer, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
     if (race) {
       if (!registry->isNamespaceDeleted(scope.namespaceId)) {
@@ -4694,6 +4699,7 @@ void nodePortTest(std::string_view mode) {
     // Two checks bracket proposal planning and dispatch. The locator
     // and the second acquire each check owner authority again.
     KJ_REQUIRE(reads == 8 && catalog.pins == 1, reads);
+    roundsClock = 0;
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);
