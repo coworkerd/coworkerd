@@ -1122,7 +1122,9 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
         return writer.drainingDefinition(true);
       return refusal;
     }
-    if (child.connection->detachClosed(opening.route())) {
+    if (child.connection->settling(opening.route())) {
+      refusal.reason = "a previous write is still unconfirmed";
+    } else if (child.connection->detachClosed(opening.route())) {
       // SQLite closed this root while the child was idle. Release
       // only its association, then take the normal drain and verified
       // reinstall path, even if the process generation hasn't changed.

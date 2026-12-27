@@ -130,10 +130,10 @@ kj::Promise<WriterFrames::Reply> WriterFrames::deliver(std::string body, uint64_
     if (status == Confirmation::NOT_CONFIRMED || !current()) result = Confirmation::NOT_CONFIRMED;
   }
   ready = true;
-  if (result == Confirmation::NOT_CONFIRMED) co_return Reply{request, result};
-  // Bind the checkpoint to the exact last confirmed frame, including
+  // Bind the checkpoint to the exact last frame in the log, including
   // both salts and both rolling checksums. The first eight bytes of the
-  // frame are the page number and commit marker.
+  // frame are the page number and commit marker. A write that ran out of
+  // time is in the log too: the file goes on from there once it confirms.
   WalTip tip{open.storageId, open.id, through, record.pageSize,
       uint32_t(uint64_t(record.firstFrame) + record.frames - 1), {}};
   auto end = record.frameBytes.size() - record.pageSize - tip.end.size();

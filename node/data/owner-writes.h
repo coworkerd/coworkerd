@@ -89,7 +89,11 @@ public:
     if (account.databaseBytes(db) != previous) return Refusal::OBJECT_SIZE;
     std::unique_ptr<VerificationPin> pin;
     if (request.finalPageCount > base.pageCount) {
-      if (!sizes.prepared(db)) return Refusal::OBJECT_SIZE;
+      if (!sizes.prepared(db)) {
+        // The object is not too large, its total is not known right now.
+        sizes.prepareAgain();
+        return Refusal::TERM_INACTIVE;
+      }
       pin = sizes.pinGrowth(account, db);
     }
     auto frames = request.bytes();
