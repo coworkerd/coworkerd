@@ -67,6 +67,11 @@ const store = createServer(async (req, res) => {
     objects.set(key, bytes);
     return reply(200);
   }
+  if (req.method === 'DELETE') {
+    assert.equal(scenario, 'unused-shards');
+    objects.delete(key);
+    return reply(204);
+  }
   const bytes = objects.get(key);
   if (!bytes) return reply(404, '<Error><Code>NoSuchKey</Code></Error>');
   res.setHeader('etag', tag(bytes));
@@ -119,7 +124,7 @@ try {
   const selections = ['initial', 'final', 'shared', 'single', 'existing', 'new', 'doubt']
     .flatMap(kind => [1, 2].map(n => 'selection-' + kind + '-' + n));
   selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
-  const scenarios = [...selections,
+  const scenarios = [...selections, 'unused-shards',
     'cold-known', 'cold-aged', 'cold-old', 'cold-missed',
     'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset', 'reload-retired',
@@ -215,9 +220,13 @@ try {
       assert.equal(heads, 0);
       continue;
     }
+    if (scenario === 'unused-shards') {
+      assert.equal(sweeps, 0);
+      continue;
+    }
     if (scenario.startsWith('selection-')) {
       if (checkDiscovery) {
-        assert.equal(sweeps, 1);
+        assert.equal(sweeps, 0, 'looked at every shard instead of following the clues');
         const events = Buffer.concat(messages).toString().split('\n')
           .filter(line => line.includes('"event":"selection-')).map(line => JSON.parse(line.slice(line.indexOf('{'))));
         assert.deepEqual(events.map(e => e.event), scenario === 'selection-idle-1'

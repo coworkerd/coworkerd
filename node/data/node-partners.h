@@ -71,8 +71,7 @@ struct IdleAcquisition {
 };
 
 // One CONTROL task per shard and local registration. The service owns
-// the task, links and grant inputs until cancellation. A streaming scan
-// of registered shards calls wake() even without a locator or traffic.
+// the task, links and grant inputs until cancellation.
 // Peer notices already update coverage synchronously in PartnerLinks.
 template <class Binding = NodePartners>
 class PartnerSchedule {

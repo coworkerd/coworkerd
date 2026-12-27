@@ -3718,6 +3718,50 @@ void nodePortTest(std::string_view mode) {
       char signal;
       timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
     };
+    if (scenario == "unused-shards") {
+      auto discover = [&] { timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
+      auto put = [&](const std::string& name, std::string bytes) {
+        KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
+      };
+      auto term = [&](uint32_t shard, uint64_t number, std::vector<std::string> partners = {}) {
+        const uint32_t confirmations = partners.empty() ? 0 : 1;
+        TermRecord record{{scope.namespaceId, shard}, number, routeProbe.peer, "other", std::string(32, char(0x61 + number)),
+            std::move(partners), confirmations};
+        put(key(TermKey{record.shard, number, TermKey::TERM}), encodeTerm(record, expected.format));
+        put(key(termLocator(record)), "");
+        return record;
+      };
+      auto end = [&](const TermRecord& record, EndMark::Kind kind) {
+        put(key(TermKey{record.shard, record.number, TermKey::END}),
+            encodeEnd({record.shard, record.number, record.owner, kind}, expected.format));
+      };
+      auto clue = [&](const TermRecord& record) { return objects.exists(key(termLocator(record))).wait(wait); };
+      auto held = [&](uint32_t shard) { return shards.heldShardEpoch(scope.namespaceId, shard); };
+      // Released, without an alarm: nobody takes it, and its clues go, also those of its earlier terms.
+      std::vector<TermRecord> unused;
+      for (uint32_t shard: {5, 6}) {
+        for (uint64_t number: {1, 2, 3}) {
+          unused.push_back(term(shard, number));
+          end(unused.back(), number == 3 ? EndMark::RELEASED : EndMark::CONTINUED);
+        }
+      }
+      // Released with an alarm, and lost without a mark: both still get an owner by themselves.
+      auto alarm = term(7, 1), lost = term(8, 1, {self.nodeId});
+      put(alarmsPrefix(alarm.shard) + std::string(64, '7') + "/00000001-0000000000000001-0000000000000009", "");
+      end(alarm, EndMark::RELEASED);
+      discover();
+      KJ_REQUIRE(!held(5) && !held(6) && held(7) == 2 && held(8) == 2 && shards.heldCount() == 2,
+          shards.heldCount(), held(5), held(6), held(7), held(8));
+      for (auto& record: unused) KJ_REQUIRE(!clue(record), "a clue of an unused shard stayed", record.number);
+      KJ_REQUIRE(clue(alarm) && clue(lost));
+      // Its terms stay, and the next request finds it.
+      auto route = shards.route(scope.namespaceId, 5).wait(wait);
+      KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 4, route.code.c_str(), route.reason.c_str());
+      KJ_REQUIRE(!held(6));
+      shards.closeLocalRoutes();
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     if (scenario.starts_with("selection-")) {
       unsigned number = scenario.ends_with("-2") ? 2 : 1;
       bool progress = scenario == "selection-progress-2";
