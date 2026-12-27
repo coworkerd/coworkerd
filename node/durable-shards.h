@@ -171,6 +171,7 @@ private:
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
     std::string reason;
+    uint64_t lastUsedMs = 0;  // when the last call was routed here, on this node's timer
   };
   void taskFailed(kj::Exception&& error) override;
   bool storeAtomic() const;

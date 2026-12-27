@@ -710,9 +710,9 @@ void settledTerm() {
       ++proofs;
       return handover(std::move(term));
     };
-    // The lease or the rounds fall into doubt after the upload step.
+    // The lease or the rounds fall into doubt right before the mark.
     work.active = [&](std::string) -> kj::Promise<bool> {
-      if (++checks == 2 && test == DOUBT) f.informed = false;
+      if (++checks == 1 && test == DOUBT) f.informed = false;
       co_return true;
     };
     work.released = [&](const TermRecord& term) {
@@ -729,10 +729,71 @@ void settledTerm() {
     } else if (test == FOR_GOOD) {
       KJ_REQUIRE(!proofs && f.bucket.files.contains(retirementKey), "a departure for good read the journals again", proofs);
     } else {
-      KJ_REQUIRE(requests > 1 && proofs == 1, "released without the usual proof", int(test), requests, proofs);
+      // A mark that is there already needs no proof, only a look at the terms.
+      KJ_REQUIRE(requests > 1 && proofs == (test == MARKED ? 0 : 1), "released without the usual proof",
+          int(test), requests, proofs);
     }
-    KJ_REQUIRE(f.publicationStarted == (test == UNKNOWN));
+    KJ_REQUIRE(f.publicationStarted == (test == UNKNOWN || test == DOUBT), int(test));
   }
+}
+
+// Marks that do not depend on each other go side by side, the shards used
+// last in front. One that fails is that shard's own trouble.
+void settledTerms() {
+  Fixture f;
+  f.informed = true;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  std::vector<TermRecord> terms;
+  for (uint32_t n = 0; n < 40; ++n) {
+    auto term = open;
+    term.shard.number = n;
+    term.number = 2;
+    f.bucket.files[key(TermKey{term.shard, term.number, TermKey::TERM})] = encodeTerm(term, FORMAT);
+    terms.push_back(std::move(term));
+  }
+  auto mark = [&](uint32_t n) { return key(TermKey{terms[n].shard, terms[n].number, TermKey::END}); };
+  auto work = f.work(false);
+  unsigned released = 0, waiting = 0;
+  auto all = kj::newPromiseAndFulfiller<void>();
+  auto together = all.promise.fork();
+  work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+    DepartureInventory inventory;
+    for (auto& term: terms) {
+      inventory.owned.push_back(term);
+      inventory.settled.insert({term.shard, term.number});
+      // Receipts of terms without partners stay behind, of shards held now and of others.
+      for (uint32_t shard: {term.shard.number, term.shard.number + 100}) {
+        auto earlier = term;
+        earlier.shard.number = shard;
+        earlier.number = 1;
+        inventory.rosters.push_back({earlier, false});
+      }
+    }
+    f.bucket.requests = 0;
+    co_return inventory;
+  };
+  work.stopConfirming = [&](const TermRecord&) { KJ_REQUIRE(f.ownersStopped); };
+  work.active = [&](std::string) -> kj::Promise<bool> {
+    // Nobody goes on before several are under way.
+    if (++waiting == 16) all.fulfiller->fulfill();
+    co_await together.addBranch();
+    co_return true;
+  };
+  work.handover = [](TermRecord) -> kj::Promise<Handover> { KJ_FAIL_REQUIRE("read the journals again"); };
+  work.lastUsed = [](const Shard& shard) -> uint64_t { return shard.number == 7 ? 100 : shard.number == 3 ? 90 : 1; };
+  work.released = [&](const TermRecord&) { ++released; };
+  NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
+  f.wait(io.run({self, StopReason::MAINTENANCE, {}, {}}));
+  const auto requests = f.bucket.requests;
+  KJ_REQUIRE(released == 40 && requests == 40, "more than one request a shard", released, requests);
+  // Of the first group, in whatever order the store saw it.
+  for (uint32_t n: {7, 3}) {
+    auto at = std::ranges::find(f.bucket.puts, mark(n)) - f.bucket.puts.begin();
+    KJ_REQUIRE(at < 16, "a shard used last was not in front", n, at);
+  }
+  for (uint32_t n = 0; n < 40; ++n) KJ_REQUIRE(f.bucket.files.contains(mark(n)), n);
 }
 
 void maintenanceReplacement() {
@@ -853,6 +914,7 @@ int main(int argc, char** argv) try {
   else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
   else if (selected == "settled") settledTerm();
+  else if (selected == "side-by-side") settledTerms();
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
   else if (selected == "selected-suffix") selectedDeparture();
