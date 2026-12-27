@@ -295,7 +295,7 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   KJ_REQUIRE(authority.live(), "expired departure inventory");
   for (const auto& term: captured.owned) {
     KJ_REQUIRE(authority.recorded(term), "foreign owned term at departure");
-    insert(owned, term);
+    if (!finished.contains(position(term))) insert(owned, term);
   }
   // The file worker verifies the exact shard on every surviving suffix.
   // Fully settled rows with no bytes are evidence, not pending uploads.
@@ -303,11 +303,12 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   for (const auto& stream: captured.retained.streams) {
     if (stream.bytes.empty()) continue;
     KJ_REQUIRE(stream.shard.has_value() && validTerm(stream.evidence.term), "unidentified retained owner suffix");
-    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term});
+    OwnedPosition where{{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term};
+    if (!finished.contains(where)) debt.insert(std::move(where));
   }
   std::map<OwnedPosition, TermRecord> rosters;
   for (const auto& receipt: captured.rosters) try {
-    if (skipped(receipt.term.shard)) continue;
+    if (skipped(receipt.term.shard) || finished.contains(position(receipt.term))) continue;
     const auto& term = receipt.term;
     KJ_REQUIRE(authority.recorded(term), "foreign departure roster");
     // The receipt of a term without partners stays after a later term took
@@ -338,7 +339,7 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   // before installing an OPEN. Resolve it before reading the highest
   // term for any predecessor, even when that predecessor is still held.
   for (const auto& sent: captured.partnered) try {
-    if (skipped(sent.shard)) continue;
+    if (skipped(sent.shard) || finished.contains(position(sent))) continue;
     KJ_REQUIRE(!sent.partners.empty() && authority.recorded(sent), "foreign partnered dispatch");
     if (owned.contains(position(sent))) {
       KJ_REQUIRE(owned.at(position(sent)) == sent, "conflicting partnered OPEN");
@@ -496,6 +497,7 @@ kj::Promise<void> NodeDeparture::releaseSettledTerms() {
         if (work.released) work.released(term);
         owned.erase(position(term));
         done.push_back(position(term));
+        if (reason != StopReason::PERMANENT) finished.insert(position(term));
       } catch (const kj::Exception&) {
         ownerFailed(term.shard, std::current_exception());
       }
@@ -675,6 +677,7 @@ kj::Promise<void> NodeDeparture::ownerTermDrained(TermRecord term) {
   published.erase(where);
   if (reason == StopReason::PERMANENT && local.state().pendingLiveUploads.contains(obligation(where)))
     co_await clear(where);
+  if (reason != StopReason::PERMANENT) finished.insert(where);
 }
 
 kj::Promise<void> NodeDeparture::retire(Member self) {
