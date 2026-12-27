@@ -1046,6 +1046,14 @@ struct Pause: Client {
   }
 };
 
+// Another attempt has begun this increase and stopped the old term.
+PartnerGrowth beginGrowth(Client& owner, const TermRecord& old, const PartnerView& view) {
+  auto growth = checkPartnerGrowth(owner, owner, old, view);
+  check(growth.state == PartnerGrowth::READY && growth.increase && !owner.fenced(old), "an increase stopped the old term");
+  owner.beginPartnerDrain(old, {});
+  return growth;
+}
+
 void competingPartnerFences(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c"});
   auto one = proposal(A, {"d"}, &old);
@@ -1070,8 +1078,8 @@ void competingPartnerFences(kj::WaitScope& wait) {
     bucket.currentView = covered;
     auto secondGate = kj::newPromiseAndFulfiller<void>();
     Pause second(bucket, secondGate, "upload");
-    auto growth = checkPartnerGrowth(second, second, old, covered);
-    check(growth.increase && growth.increase->partners == full.partners &&
+    auto growth = beginGrowth(second, old, covered);
+    check(growth.increase->partners == full.partners &&
         first.partnerFence(old) == PartnerFence{} && first.fenced(old), "growth lost held slots");
     auto valid = changePartners(second, second, old, full, covered);
     check(!valid.poll(wait) && second.paused, "growth skipped upload");
@@ -1102,7 +1110,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
     const Takeover openedOld{Takeover::OPEN, old.number, 0, 0, 0, {}, A.nodeEpoch};
     tracker.observeFirstTerm(old.shard, openedOld);
     check(tracker.checkRequest(old.shard).writesAllowed, "tracker did not serve the old term");
-    check(checkPartnerGrowth(owner, owner, old, covered).increase.has_value(), "growth did not fence");
+    beginGrowth(owner, old, covered);
     bucket.currentView = covered;
     bucket.currentView->links.back().reachable = false;
     auto stale = changePartners(owner, owner, old, full, covered).wait(wait);
@@ -1222,7 +1230,7 @@ void stopsDuringGrowth(kj::WaitScope& wait) {
     PartnerView view{{A, B, C, D}, {{"b", true, true, 0}, {"c", true, false, 100},
         {"d", true, false, 1, true}}, false, 100};
     view.rememberStops(old);
-    check(checkPartnerGrowth(owner, owner, old, view).increase.has_value(), "growth failed to fence");
+    beginGrowth(owner, old, view);
     auto change = changePartners(owner, owner, old, full, view);
     check(!change.poll(wait) && owner.paused && owner.partnerFence(old) == PartnerFence{},
         "missing growth wait");
@@ -1745,9 +1753,9 @@ void growthEvents(kj::WaitScope& wait) {
   check(fenced.state == PartnerGrowth::FENCED && !fenced.localOnly && !owner.stopped, "grew a fenced term");
   bucket.fenced = false;
   auto partial = checkPartnerGrowth(owner, owner, solo, view);
-  check(partial.state == PartnerGrowth::DRAINING && partial.increase &&
+  check(partial.state == PartnerGrowth::READY && partial.increase &&
       partial.increase->partners == Strings{"c"} && partial.increase->confirmations == 1 &&
-      owner.fenced(solo) && !partial.localOnly, "idle growth missed a newcomer or included an early return");
+      !owner.fenced(solo) && partial.localOnly, "idle growth missed a newcomer, included an early return or stopped");
   auto second = proposal(A, {"c"}, &solo);
   second.nonce[0] = 'e';
   owner.failUpload = true;
@@ -1770,9 +1778,9 @@ void growthEvents(kj::WaitScope& wait) {
   view.links[0].unchangedMs = 100;
   view.links[2].reachable = true;
   auto eligible = checkPartnerGrowth(owner, owner, second, view);
-  check(eligible.state == PartnerGrowth::DRAINING && eligible.increase &&
-      eligible.increase->partners == Strings{"b", "c", "d"} && owner.fenced(second),
-      "eligibility change did not fence immediately");
+  check(eligible.state == PartnerGrowth::READY && eligible.increase &&
+      eligible.increase->partners == Strings{"b", "c", "d"} && !owner.fenced(second),
+      "eligibility change went unnoticed or stopped the term");
   auto third = proposal(A, eligible.increase->partners, &second);
   third.nonce[0] = 'f';
   check(changePartners(owner, owner, second, third, view).wait(wait).status == Takeover::OPEN &&
@@ -1857,7 +1865,7 @@ void returningIncumbent(kj::WaitScope& wait) {
       check(checkPartnerGrowth(resumed, resumed, solo, view).state == PartnerGrowth::NO_INCREASE,
           "growth bypassed old partner timer");
       view.links.front().unchangedMs = 100;
-      check(checkPartnerGrowth(resumed, resumed, solo, view).state == PartnerGrowth::DRAINING,
+      check(checkPartnerGrowth(resumed, resumed, solo, view).state == PartnerGrowth::READY,
           "stable incumbent could not fill the vacancy");
     }
   }
@@ -1931,7 +1939,7 @@ void disconnectedReturn(kj::WaitScope& wait) {
   for (uint64_t age : {1, 99, 100}) {
     view.links.front() = {"b", true, false, age, false, true};
     auto result = checkPartnerGrowth(retry, retry, solo, view);
-    check(result.state == (age == 100 ? PartnerGrowth::DRAINING : PartnerGrowth::NO_INCREASE),
+    check(result.state == (age == 100 ? PartnerGrowth::READY : PartnerGrowth::NO_INCREASE),
         "return did not restart its full interval");
   }
 }
@@ -2063,8 +2071,8 @@ void eligibilityAtDispatch(kj::WaitScope& wait) {
     auto gate = kj::newPromiseAndFulfiller<void>();
     Pause first(bucket, gate, at);
     first.requeue = std::string_view(at) == "queue";
-    auto growth = checkPartnerGrowth(first, first, old, view);
-    check(growth.increase && growth.increase->partners == stale.partners, "initial growth");
+    auto growth = beginGrowth(first, old, view);
+    check(growth.increase->partners == stale.partners, "initial growth");
     auto task = changePartners(first, first, old, stale, view);
     check(!task.poll(wait) && first.paused, "missing eligibility window");
     // B disconnected and reconnected. Membership and epochs are unchanged.

@@ -416,7 +416,7 @@ PartnerPlan planPartners(const TermRecord& term, const PartnerView& view, const 
   return plan(term, view.members, view.links, view.writesPending, view.membershipLossMs, view.policy, fence);
 }
 
-PartnerGrowth checkPartnerGrowth(TermStore& store, OwnerDrain& owner, const TermRecord& open,
+PartnerGrowth checkPartnerGrowth(const TermStore& store, const OwnerDrain& owner, const TermRecord& open,
     const PartnerView& view) {
   validate(open);
   auto recorded = static_cast<uint32_t>(open.partners.size());
@@ -445,11 +445,9 @@ PartnerGrowth checkPartnerGrowth(TermStore& store, OwnerDrain& owner, const Term
     return result;
   }
 
-  // Do not yield to a confirmation between detecting a valid increase
-  // and fencing the old term. Even an idle shard starts the drain now.
-  fencePartners(store, owner, open, *result.increase);
-  result.state = PartnerGrowth::DRAINING;
-  result.localOnly = false;
+  // The open term goes on until it is the shard's turn. The change itself
+  // stops confirmations, right before it uploads what is left.
+  result.state = PartnerGrowth::READY;
   return result;
 }
 

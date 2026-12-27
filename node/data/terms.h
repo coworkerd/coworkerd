@@ -327,18 +327,18 @@ public:
 };
 
 struct PartnerGrowth {
-  enum State { FULL, NO_INCREASE, INVALID_POLICY, FENCED, DRAINING };
+  enum State { FULL, NO_INCREASE, INVALID_POLICY, FENCED, READY, DRAINING };
   State state;
   uint32_t recorded, defaultPartners;
   bool localOnly;  // a local flush alone can still confirm
   std::optional<PartnerPlan> increase;
 };
 // On adopting a verified OPEN and on every complete refresh or eligibility
-// change, call synchronously with the latest view before allowing a write
-// confirmation. A valid increase fences the old term here. Immediately
-// use changePartners to finish it. If short, report these fields alongside
-// the open shard and term until a sufficient OPEN or lower default (§6.3).
-PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open, const PartnerView&);
+// change, call with the latest view. A valid increase is only reported.
+// changePartners makes it and fences the old term. If short, report these
+// fields alongside the open shard and term until a sufficient OPEN or lower
+// default (§6.3).
+PartnerGrowth checkPartnerGrowth(const TermStore&, const OwnerDrain&, const TermRecord& open, const PartnerView&);
 
 // The caller selects an able candidate and supplies the same complete
 // membership view used to choose its partners. Only an authenticated

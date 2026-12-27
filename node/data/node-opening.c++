@@ -949,12 +949,13 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
             auto terms = store();
             auto growth = transition.growth(terms);
             if (growth.state == PartnerGrowth::DRAINING) return PartnerBlocker::UPLOADING;
+            if (growth.state == PartnerGrowth::READY) return PartnerBlocker::CHECKING;
             if (growth.state == PartnerGrowth::INVALID_POLICY) return PartnerBlocker::POLICY;
             return PartnerBlocker::ELIGIBILITY;
           }) {}
 
 bool NodePartners::switching() const {
-  return (changing || held->draining || links.requiredStop() || links.growthImminent()) && active();
+  return (changing || held->draining || links.requiredStop()) && active();
 }
 
 bool NodePartners::active() const {

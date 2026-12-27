@@ -1081,10 +1081,12 @@ the latest complete view even if it changed during creation. Check again on each
 membership refresh and when partner eligibility changes. Ordinary traffic reaches this condition when
 the first node opens databases before the others join.
 
-When short, seek partners even on an idle shard. As soon as a valid plan adds partners,
-stop confirmations in that same decision, before another local-only confirmation. Follow
-section 6.1 immediately, uploading the old term and opening the next without releasing
-ownership. A reachable newcomer can fill a slot. A returning partner still needs
+When short, seek partners even on an idle shard. A node changes a few shards at a time,
+those used last first. Until it is a shard's turn its open term goes on. So a term without
+partners still confirms on the owner's disk alone for that while, although a partner can
+already be added. When it is the shard's turn, hold back new requests, let those in flight
+finish and stop confirmations. Then follow section 6.1, uploading the old term and opening
+the next without releasing ownership. A reachable newcomer can fill a slot. A returning partner still needs
 its full stable interval. When no eligible increase is possible, the shortfall alone does
 not block writes. There is no extra timer. Discovery, eligibility and completing
 the upload and new term can still take time. A full term does not change merely because
