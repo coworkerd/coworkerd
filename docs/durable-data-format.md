@@ -182,13 +182,13 @@ must check again after the read and refuse that proposal before dispatch.
 A disconnect after dispatch leaves the winning term's list and count intact.
 
 - A write that will be refused is refused before it commits: over quota, object too large, commit too large. A refused request has certainly not written.
-- A commit is first written on the owner's own disk.
+- A commit is first written to a file on the owner. In a term with partners nobody waits until that file is on the disk.
 - The owner samples its wall clock once at local settlement or, if the notice
   was lost, when recovery first verifies the commit. The first durable owner
   record fixes the commit's time. If a crash loses the sample before that
   flush, recovery may take a new sample only if it verifies the commit and
   proves that nothing left the owner. Never resample if exposure is possible.
-  Flush the sample with the record before confirmation or any send to a
+  Write the sample with the record before confirmation or any send to a
   partner or the bucket. Keep the time unchanged on every retry and upload.
   A restarted owner reads it from the surviving record. A successor takes
   it with the record it recovers.
@@ -198,7 +198,8 @@ A disconnect after dispatch leaves the winning term's list and count intact.
   repeated record and can acknowledge it under section 4.3. Sampling again
   would make an otherwise identical repeat conflict.
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
-- A partner writes the record to its own disk and answers only after it is flushed (several records may share one flush). The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A repeat at or below the position never advances it (4.3). Any other record the partner does not keep: it says where it stands, and the owner sends from there. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
+- A partner writes the record to a file and answers. It does not wait for the disk. One thread of each node writes everything back behind the answers, one round after another for as long as there is something. The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A repeat at or below the position never advances it (4.3). Any other record the partner does not keep: it says where it stands, and the owner sends from there, also if the partner once held more. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
+- **What a loss of power can take.** A confirmed write is in files on the owner and on the partners that answered, and no process has to stay alive for them. It is lost only if the machines that hold it lose their power at nearly the same time, before the disk of one of them has it. That is the last moment of writing. It is also lost if the partners that answered lose their power right after their answers and the owner is gone before it has sent the record again or uploaded it. If only some of them lost it, a successor can still find it with another one: once it has enough answers it waits up to five seconds for the rest (6.3). A partner that cannot be reached or takes longer is left out. A machine that comes back ends each stream before the first record that is missing or unusable, and says so when it is asked. A term without partners keeps the only copy: there the owner flushes the record and its directory before it confirms.
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner waits for its own flush, a contiguous recoverable prefix through that commit and the facet checks below. A later flush that finishes first cannot confirm across a missing predecessor, even on the original write path.
 - These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. Changing either requires a new term (6.1).
 - If the answer to a term create is lost, read back the exact proposal including its nonce.
@@ -798,8 +799,10 @@ without partners survives an epoch change (6.4).
 
    With P − Q + 1 answers, every set of Q confirming partners includes at least
    one that answered. If fewer than P − Q + 1 partners remain, every remaining
-   partner must answer. Either way a confirmed commit still owed to the bucket
-   is covered if any confirming partner still holds it and has not retired.
+   partner must answer. Either way at least one partner that confirmed a commit
+   has answered. After a loss of power it may not hold the commit any more
+   (section 4.1). So the successor waits up to `confirmTimeoutMs` for the others
+   too, but it does not wait for one that cannot be reached.
 
    Recount at dispatch, dropping any answer whose partner has since
    been seen retired and increasing R. A local answer requires the same
@@ -1384,13 +1387,15 @@ request bound in section 8 applies separately to the encoded LTX file.
 Prepare the journal from the verified bucket position under the answered
 cut. A continuous owner can carry the cut into a later term. A remaining
 local tail beyond the verified position blocks a fresh start. Recover that
-tail first. Sync the new file, install it without replacement and sync its
-directory. Persist the possible exposure position before returning a
-flush receipt. A retry at the same position must match every byte.
-Reject a missing exposed record or a mismatch in the identity, length or
-digest. For each accepted publication, save its contiguous coverage before
-removing the newly covered records and syncing the directory. Retrying a
-partial removal uses the same previous endpoint and accepted file.
+tail first. Create the new file under its own name. In a term without
+partners sync it and its directory before returning a receipt. A retry at
+the same position must match every byte. Reject a mismatch in the identity,
+length or digest. A record in the directory counts as possibly exposed. Its
+position is not written for each record. For each accepted publication,
+save its contiguous coverage, with a sync in a term without partners.
+The newly covered records go only after a round that has written that
+position back to the disk. Retrying a partial removal uses the same
+previous endpoint and accepted file.
 
 On startup, reconstruct the shared upload account before serving data.
 A node that registers a new membership epoch in the same process does the
@@ -1399,9 +1404,14 @@ the earlier epoch and waits for that writer's queued file and upload work.
 It then discards the earlier account and builds a new one from the files,
 so no file is charged twice. Read the local owner records on the file worker. Check each outstanding
 stream for a contiguous tail after its published position, a consistent
-shard and matching adjacent checksums. The serialized writer can install
-one more file than its last durable watermark records. Include that file
-in the account. Files left behind by an interrupted trim incur no second
+shard and matching adjacent checksums. End the stream before the first
+record that is missing or unusable, write the end down and log a warning. Put the
+records after it aside for seven days, in `owner-superseded/`. In a term with partners a loss of power can take
+the last records, and the partners have them. A term without partners has
+flushed them. There such an end means that the disk has lost a file, and the
+node cannot tell. A loss of power can also empty the `.recovery` file of a
+term with partners. The node then puts the records of that stream aside in the
+same way. Files left behind by an interrupted trim incur no second
 charge. Restore the durable closure of a deleted stream even if its files
 have already been removed.
 
@@ -1409,8 +1419,7 @@ A surviving file establishes its size. Its presence alone proves neither
 confirmation nor non-exposure. If a live process loses a flush reply,
 destroy the old stream and queue inspection on the same worker using the
 original interrupted flush ticket. A late answer for an earlier ticket
-cannot settle a replacement charge. An unexplained hole below the exposure
-watermark blocks recovery. A local miss above it still requires the
+cannot settle a replacement charge. A local miss still requires the
 separate suffix proof in section 4.1 before any refund.
 
 **Local partner records**
@@ -1444,7 +1453,7 @@ bytes of SHA-256 over all the preceding bytes, including the last LF.
 
 | Line | Field | Meaning |
 | --- | --- | --- |
-| 3 | Durable through | Greatest contiguous position proved by retained commits and coverage |
+| 3 | Durable through | Greatest contiguous position when the head was written. The retained commits can go further |
 | 4 | Uploaded through | Prefix proved by a send, a verified upload or an owner notice |
 | 5 | Notified through | Prefix covered by actual owner notices |
 | 6 | Uploaded checksum | Post-checksum at line 4, zero if unknown |
@@ -1485,18 +1494,19 @@ continues. The `partner-settled` event names the directory for a cut or snapshot
 The node's `partnerSettlements` counts successful ranges by proof and conflicts
 separately since process start.
 
-A partner installs the initial head before the first record. Sync the
-record, install it without replacement and sync the directory before
-advancing the head. Sync each new head or refusal, atomically install it
-and sync its directory before returning success or removing any covered
-files. Sync the directory again after removal.
+A partner creates each record under its own name and answers without a sync.
+The records tell how far a stream goes. When the bucket has more of the
+stream, the thread that writes back first brings a new head to the disk under
+another name, then gives it its name and brings that to the disk, and only
+then removes the covered records. No other thread writes a head. Sync a refusal, a closure,
+a settlement and the head they rely on, and the directory, before returning
+success.
 
 At restart, check the full identity, length and digest of each retained
-commit, the complete unsettled suffix above line 4 and the checksum links. The
-serialized worker can leave one additional record awaiting a head update.
-Require that record's own prefix proof for a jump. A closed gate, facet closure
-or term fence rules out such unfinished writes. Finish interrupted removals under
-the durable head. Process clock readings expire at restart, so outstanding
+commit above line 4 and the checksum links. Require a record's own prefix
+proof for a jump. End the stream before the first record that is missing or
+unusable and remove the records after it. No record can follow a facet closure.
+Finish interrupted removals under the durable head. Process clock readings expire at restart, so outstanding
 records are immediately eligible for upload.
 
 Keep a self-uploaded database in the finish roster until an owner notice

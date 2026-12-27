@@ -2540,21 +2540,24 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   catalog::NamespaceDispatch dispatch(names, catalog, *registry);
   auto& timer = io.provider->getTimer();
   DurableShards shards({"owner"}, config, io.provider->getNetwork(), timer, membership, [] { return true; });
-  DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
   auto routes = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
   routes->departure = intent;
   unsigned markers = 0;
-  bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
-      dispatch, catalog, recovery, {}, routes});
-  port.start(1).wait(wait);
-  coldChain(port, scope);
-  refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
-  intent->beginDeparture().wait(wait);
-  refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);
-  port.departPartner(self, PartnerDeparture::CLOSE).wait(wait);
-  port.departPartner(self, PartnerDeparture::SETTLE).wait(wait);
-  port.departPartner(self, PartnerDeparture::UPLOAD).wait(wait);
-  KJ_REQUIRE(port.stop(0).wait(wait));
+  {
+    DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
+    bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
+        dispatch, catalog, recovery, {}, routes});
+    port.start(1).wait(wait);
+    coldChain(port, scope);
+    refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
+    intent->beginDeparture().wait(wait);
+    refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);
+    port.departPartner(self, PartnerDeparture::CLOSE).wait(wait);
+    port.departPartner(self, PartnerDeparture::SETTLE).wait(wait);
+    port.departPartner(self, PartnerDeparture::UPLOAD).wait(wait);
+    KJ_REQUIRE(port.stop(0).wait(wait));
+  }
+  // The files are on the disk once the port has ended.
   PartnerFiles reopened(*files);
   KJ_REQUIRE(markers > 1 && registry->isNamespaceDeleted(scope.namespaceId) &&
       reopened.admissionClosed() && !reopened.lookup(position), "unsettled departing partner");
@@ -3599,7 +3602,7 @@ void nodePortTest(std::string_view mode) {
     live.published({published, {File::SMALL_LOG, 1, 1, term}});
     RecoveryJournal deleted(*owners, removedFacet, term);
     deleted.registered(namespaces.record);
-    deleted.expose(2);
+    deleted.endsAt(2);
     deleted.settle(2, DeletionBasis::FACET);
     auto ticket = std::make_shared<const Member>(self);
     OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
@@ -3686,6 +3689,8 @@ void nodePortTest(std::string_view mode) {
     auto request = writer.reserve(1, 7);
     request.hold.neverSent();
     auto saved = records.evidence();
+    // A covered record goes after the round that took its position to the disk.
+    for (int i = 0; i < 1000 && records.read(1); ++i) ::usleep(5000);
     KJ_REQUIRE(!records.read(1));
     if (pruned) {
       KJ_REQUIRE(!saved.published && saved.settled == 1 && saved.deletion == DeletionBasis::SUPERSEDED);

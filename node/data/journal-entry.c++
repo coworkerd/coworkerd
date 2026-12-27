@@ -51,7 +51,7 @@ std::string header(const Commit& entry, std::optional<bool> prefix) {
 }  // namespace
 
 void install(const kj::Directory& directory, const kj::Path& name, const Commit& entry,
-    std::optional<bool> prefix, bool create) {
+    std::optional<bool> prefix, bool create, bool flush) {
   auto bytes = header(entry, prefix);
   auto& frames = entry.payload.frames;
   auto hash = digest(bytes, frames);
@@ -62,23 +62,27 @@ void install(const kj::Directory& directory, const kj::Path& name, const Commit&
         "different record at the same position");
   } else {
     KJ_REQUIRE(create, "missing exposed record");
-    auto temp = directory.replaceFile(name, kj::WriteMode::CREATE);
-    auto& file = temp->get();
-    file.write(0, kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
-    file.write(OWNER_HEADER, kj::arrayPtr(frames.data(), frames.size()).asBytes());
-    file.write(OWNER_HEADER + frames.size(), kj::arrayPtr(hash.data(), hash.size()));
-    file.sync();
-    temp->commit();
+    // Its digest tells a whole record from a part of one.
+    auto file = directory.openFile(name, kj::WriteMode::CREATE);
+    KJ_ON_SCOPE_FAILURE(directory.tryRemove(name));
+    file->write(0, kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+    file->write(OWNER_HEADER, kj::arrayPtr(frames.data(), frames.size()).asBytes());
+    file->write(OWNER_HEADER + frames.size(), kj::arrayPtr(hash.data(), hash.size()));
+    if (flush) file->sync();
   }
-  directory.sync();
+  if (flush) directory.sync();
 }
 
 std::optional<Commit> read(const kj::Directory& directory, const kj::Path& name, const Database& db,
-    uint32_t shard, Term epoch, uint64_t number, bool* prefix) {
+    uint32_t shard, Term epoch, uint64_t number, bool* prefix, bool* unusable) {
+  auto damaged = [&](const char* what) {
+    KJ_REQUIRE(unusable, "invalid journal entry", what);
+    *unusable = true;
+    return std::nullopt;
+  };
   KJ_IF_SOME(file, directory.tryOpenFile(name)) {
     std::string bytes(OWNER_HEADER, 0);
-    KJ_REQUIRE(file->read(0, kj::arrayPtr(bytes.data(), bytes.size()).asBytes()) == bytes.size(),
-        "short journal header");
+    if (file->read(0, kj::arrayPtr(bytes.data(), bytes.size()).asBytes()) != bytes.size()) return damaged("short header");
     size_t at = 8 + 2 * 64 + 2 * 4 + 2 * 8;
     auto get = [&](size_t n) {
       KJ_REQUIRE(n <= 8 && at + n <= bytes.size());
@@ -92,14 +96,16 @@ std::optional<Commit> read(const kj::Directory& directory, const kj::Path& name,
     std::optional<bool> proof;
     if (prefix) proof = bool(alarm);
     else if (alarm) entry.payload.alarmDueUnixMs = due;
-    KJ_REQUIRE(at == bytes.size() && file->stat().size == ownerRecordBytes(size),
-        "wrong journal record length");
+    KJ_REQUIRE(at == bytes.size());
+    if (size > UINT32_MAX || file->stat().size != ownerRecordBytes(size)) return damaged("length");
     auto& frames = entry.payload.frames;
     frames.resize(size);
     Digest hash;
-    KJ_REQUIRE(file->read(OWNER_HEADER, kj::arrayPtr(frames.data(), frames.size()).asBytes()) == size &&
-        file->read(OWNER_HEADER + size, kj::arrayPtr(hash.data(), hash.size())) == hash.size() &&
-        header(entry, proof) == bytes && digest(bytes, frames) == hash, "invalid journal entry");
+    if (file->read(OWNER_HEADER, kj::arrayPtr(frames.data(), frames.size()).asBytes()) != size ||
+        file->read(OWNER_HEADER + size, kj::arrayPtr(hash.data(), hash.size())) != hash.size() ||
+        digest(bytes, frames) != hash) return damaged("contents");
+    // A whole record of something else is no loss of power.
+    KJ_REQUIRE(header(entry, proof) == bytes, "different journal entry");
     if (prefix) *prefix = *proof;
     return entry;
   }

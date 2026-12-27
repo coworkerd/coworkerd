@@ -1374,6 +1374,10 @@ struct Slow: PagedTermPartners {
 struct FinishGates: PagedTermPartners {
   FinishGates(): PagedTermPartners(placed) {}
   std::map<std::string, kj::PromiseFulfillerPair<void>> gates;
+  std::unique_ptr<kj::PromiseFulfillerPair<void>> patience;
+  kj::Promise<void> rest() override {
+    return patience ? kj::mv(patience->promise) : kj::Promise<void>(kj::READY_NOW);
+  }
   kj::Promise<std::optional<PartnerPage>> finishPage(
       std::string id, Shard shard, Term previous, Term, std::string) override {
     auto& gate = gates.emplace(id, kj::newPromiseAndFulfiller<void>()).first->second;
@@ -1464,6 +1468,31 @@ void retirementOrders(kj::WaitScope& wait) {
     auto result = task.wait(wait);
     check(result.status == Takeover::OPEN && result.required == 1 && result.received == 1 &&
         result.retiredPartners.contains("b"), "wrong unanimous recovery count");
+  }
+  // A and B are enough. C can still have a write that A has lost with its
+  // power, so it gets a moment, and not more than that.
+  for (bool answers : {true, false}) {
+    Bucket bucket;
+    bucket.seed(old);
+    Client client(bucket);
+    FinishGates partners;
+    partners.patience = std::make_unique<kj::PromiseFulfillerPair<void>>(kj::newPromiseAndFulfiller<void>());
+    Strings marked;
+    auto task = takeOver(client, partners, next, {E},
+        [&](Shard, Term, std::vector<Database> page) -> kj::Promise<void> {
+      for (auto& db : page) marked.push_back(db.object.objectId);
+      return kj::READY_NOW;
+    });
+    check(!task.poll(wait), "opened without an answer");
+    partners.reply("a");
+    partners.reply("b");
+    check(!task.poll(wait) && !bucket.terms.contains(2), "did not wait for C");
+    if (answers) partners.reply("c");
+    else partners.patience->fulfiller->fulfill();
+    check(task.poll(wait), "waited on");
+    auto result = task.wait(wait);
+    check(result.status == Takeover::OPEN && result.received == (answers ? 3 : 2) && marked.size() == answers,
+        "lost the answer of the third partner");
   }
   for (bool retireA : {false, true}) {
     for (bool answerFirst : {false, true}) {

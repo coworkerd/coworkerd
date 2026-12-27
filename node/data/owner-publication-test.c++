@@ -3495,7 +3495,7 @@ void failedPrune() {
     D dir;
     RecoveryJournal journal(dir, db, term);
     journal.registered(space);
-    journal.expose(5);
+    journal.endsAt(5);
     PublicationRanges ranges(dir, db, term);
     ranges.record(two);
     ranges.record(four);
@@ -3527,7 +3527,7 @@ void visibleIndex() {
   D dir;
   RecoveryJournal journal(dir, db, term);
   journal.registered(space);
-  journal.expose(2);
+  journal.endsAt(2);
   dir.fail = D::DIR_SYNC;
   reject([&] { PublicationRanges(dir, db, term).record(two); });
   auto restart = [&] { return PublicationRanges(dir, db, term).restore(); };
@@ -3557,7 +3557,7 @@ void visibleJournal(kj::WaitScope& wait) {
   FaultDirectory dir;
   RecoveryJournal journal(dir, db, term);
   journal.registered(space);
-  journal.expose(1);
+  journal.endsAt(1);
   auto path = kj::Path::parse(dir.listNames()[0]);
   auto durable = dir.openFile(path)->readAllText();
   dir.fail = FaultDirectory::DIR_SYNC;
@@ -3588,7 +3588,7 @@ void individualCredit(kj::WaitScope& wait) {
   auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
   RecoveryJournal journal(*dir, db, term);
   journal.registered(space);
-  journal.expose(2);
+  journal.endsAt(2);
   PublicationRanges ranges(*dir, db, term);
   auto budget = makeNodeUploadBudget(30);
   budget->recover(db, term, 1, 10, false);
@@ -3635,7 +3635,7 @@ void interruptedCleanup() {
     try {
       RecoveryJournal journal(*dir, db, term);
       journal.registered(space);
-      journal.expose(3);
+      journal.endsAt(3);
       PublicationRanges ranges(*dir, db, term);
       ranges.record(three);
       ranges.record(two);
@@ -3659,7 +3659,7 @@ void rangeCapacity() {
   auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
   RecoveryJournal journal(*dir, db, term);
   journal.registered(space);
-  journal.expose(MAX_PLANNING_RECORDS + 2);
+  journal.endsAt(MAX_PLANNING_RECORDS + 2);
   PublicationRanges ranges(*dir, db, term);
   ranges.record(two);
   for (auto& name: dir->listNames()) {

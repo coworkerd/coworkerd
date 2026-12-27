@@ -506,6 +506,7 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   Ids pending(old.partners.begin(), old.partners.end());
   Ids peers = pending, lookups = pending;
   auto done = kj::newPromiseAndFulfiller<void>();
+  auto everybody = kj::newPromiseAndFulfiller<void>();
   auto resolve = [&](const std::string& id, bool retired) {
     if (retired) {
       if (id == next.owner.nodeId) result.status = Takeover::SUPERSEDED;
@@ -536,6 +537,7 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
       refresh();
       if (finished()) done.fulfiller->fulfill();
     }
+    if (peers.empty() && everybody.fulfiller->isWaiting()) everybody.fulfiller->fulfill();
   };
   refresh();
   if (finished()) co_return;
@@ -549,7 +551,12 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   requests.add(partners.finish(old, next, std::move(markDue), answer).then([&] {
     for (auto& id : old.partners) answer(id, false);
   }));
-  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(kj::mv(done.promise));
+  // One that lost its power right after an answer can lack a write that a
+  // slower one still has. So the others get a moment too.
+  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(done.promise.then([&] {
+    if (result.status == Takeover::SUPERSEDED) return kj::Promise<void>(kj::READY_NOW);
+    return everybody.promise.exclusiveJoin(partners.rest());
+  }));
   if (result.status == Takeover::SUPERSEDED) co_return;
   for (auto& id : old.partners) if (pending.contains(id)) result.waitingFor.push_back(id);
 }

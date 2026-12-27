@@ -3589,6 +3589,8 @@ struct Prefixes {
   // prefix, which it settles only as far as that prefix.
   int bucket = 0;
   int expired = 0;
+  // Stays, even if a partner comes back with less.
+  int confirmed = 0;
   // A fence lands every flush after the lease ends. Coverage settles
   // those positions without confirming them.
   bool fenced = false;
@@ -3603,7 +3605,7 @@ struct Prefixes {
   int durable() const {
     auto sorted = held;
     std::sort(sorted.begin(), sorted.end());
-    return std::max(std::min(bucket, local()), sorted[1]);
+    return std::max({confirmed, std::min(bucket, local()), sorted[1]});
   }
 };
 
@@ -3660,7 +3662,9 @@ struct Stream {
         auto offset = sent.size();
         position(log, peer, e.n, db, first, testShard, true, OwnerLog::ResumeReason::RECONNECTED);
         wait.poll();
-        for (int n = std::max({m.held[e.peer], e.n, m.settled()}); n < m.local(); ++n) {
+        // It can have less than it confirmed if its machine lost its power.
+        m.held[e.peer] = std::min(m.held[e.peer], e.n);
+        for (int n = std::max(e.n, m.settled()); n < m.local(); ++n) {
           KJ_REQUIRE(offset < sent.size() && same(sent[offset], disk.local[n]));
           ++offset;
         }
@@ -3692,6 +3696,7 @@ struct Stream {
       }
     }
     wait.poll();
+    if (!m.fenced) m.confirmed = m.durable();
     auto covered = m.fenced ? confirmed : m.durable();
     auto released = std::max(covered, m.settled());
     auto done = std::max(released, m.expired);
@@ -3754,8 +3759,9 @@ void explore(kj::WaitScope& wait, Database db) {
   }
   // For each written count and flush mask, each of the three partners
   // can hold any prefix up to the contiguous local one, and the bucket
-  // any written prefix.
-  KJ_REQUIRE(seen.size() == 1 + 36 + 333 + 1776, seen.size());
+  // any written prefix. A partner that comes back with less adds the
+  // states in which more is confirmed than the partners hold now.
+  KJ_REQUIRE(seen.size() == 3471, seen.size());
 }
 
 void admissionDuringDrain(kj::WaitScope& wait) {
