@@ -9,6 +9,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -56,11 +57,9 @@ public:
 
   // Cold discovery, scheduling, takeover and usage attribution resolve
   // before calling synchronous consumers. Charge only registration.tenantId.
-  // Held shards reuse their verified registration, never their old view.
-  // So does a node that only sends requests to the owner: a registration
-  // never changes, and the current manifest of the tenant decides about the
-  // binding at every use. It is kept until the namespace is deleted, the
-  // manifest no longer lists it, or a change notice was lost.
+  // Held shards and forwarding nodes reuse the immutable registration.
+  // Every use selects the current tenant view. A validated name and
+  // version can be reused only while that exact view is still current.
   // Feed namespace deletion notices to noticeDeletion() synchronously. Pass
   // only checkedReader() to other node-side term and grant checks. The
   // constructor's reader supplies storage and does not receive notices.
@@ -105,6 +104,7 @@ public:
 
 private:
   friend kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantAccess&, std::string);
+  friend struct NamespaceDispatchTest;
   kj::Promise<OwnerLookup> select(std::string id, bool verifyRegistration);
 
   // Keep one pending-check list for lookups and conditional term creates.
@@ -123,17 +123,23 @@ private:
   } reader;
   TenantAccess& tenants;
   data::NamespaceRevocations& revocations;
-  // Exists while a lookup is pending or a shard is owned. The first
-  // adoption can race a deleting revision before there is a pin.
+  // Exists while a lookup is pending, a shard is owned or the registration
+  // is kept. The first adoption can race a deletion before there is a pin.
   struct Entry {
     size_t pending = 0;
     bool registered = false;  // evidence can precede the first tenant load
     state::NamespaceRegistration registration{};
-    // A lower bound for overlapping completions, never a cached class
-    // name or a reference keeping an old content closure alive.
+    // A lower bound for overlapping completions, even after a miss.
     uint64_t revision = 0;
     state::ComputationId computation{};
-    bool available = false;
+    // Reuse the name and pin only within one immutable publication.
+    // Neither the tenant nor its content should stay resident for this.
+    struct Binding {
+      std::weak_ptr<const LoadedTenant> view;
+      std::string worker, classOrDatabase;
+      std::optional<VersionPin> version;
+    };
+    std::optional<Binding> bound;
     uint64_t invalidatedThrough = 0;
     struct Held { data::Term term; Proof proof; };
     std::map<uint32_t, Held> terms;
@@ -149,6 +155,7 @@ private:
   void forget(Entry&);
   void settle(const std::string& id, Entry&);  // drops an entry nobody needs
   uint64_t issued = 0;
+  uint64_t bindingBuilds = 0;
 };
 
 }  // namespace coworkerd::catalog
