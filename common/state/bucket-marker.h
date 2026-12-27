@@ -129,8 +129,9 @@ public:
 // Fakes switch buckets, introduce either legacy marker and race setup.
 // Refuse setup on any cluster entry. Pin the id to the data directory at
 // first join. Read features alongside the marker at startup, periodically
-// and before every term create. A new field may be written only after its
-// feature has been registered for longer than one complete check round.
+// and for every term create, there up to 15 s old. A new field may be written
+// only after its feature has been registered for longer than those 15 s plus
+// one configured check interval.
 kj::Promise<std::optional<BucketError>> initialize(MarkerStore&, Bucket);
 // HASHED_OBJECT here checks only bucket compatibility. For an actual
 // object use checkHashedObject below. First join may leave local.clusterId
@@ -193,6 +194,8 @@ struct FeatureRule {
 };
 // Repeat the whole-object check and require the exact field registration
 // both in this round and in the evidence from the same monotonic clock.
+// `roundMs`: 15 s, for which a node may go by its last check of the marker,
+// plus one configured check interval.
 kj::Promise<std::optional<BucketError>> checkFeatureWrite(MarkerStore&, Bucket expected,
     MemberFeatures local, Access destination, Feature field, std::optional<FeatureObservation> evidence,
     uint64_t roundMs, FeatureClock monotonicMs, FeatureRule rule);

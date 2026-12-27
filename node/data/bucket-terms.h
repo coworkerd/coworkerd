@@ -89,6 +89,8 @@ struct TermChecks {
   std::function<kj::Promise<void>(const TermRecord&, bool)> receipt = {};
   // R1. Shared by the short-lived stores of one returning shard grant.
   std::optional<TermRecord>* replayedReceipt = nullptr;
+  // Read everything from the bucket, also what the node's own rounds know.
+  bool ask = false;
 };
 
 // Owned by a single partner transition, across short-lived store adapters.
@@ -229,9 +231,11 @@ public:
     requireScope(old.shard);
     KJ_REQUIRE(bool(checks.grant), "missing namespace grant");
     auto attempt = [&]() -> kj::Promise<bool> {
+      // The listing comes first: what is judged after it counts a time in
+      // which this node stood still.
+      auto current = co_await tip(shard);
       co_await checkMarker();
       KJ_REQUIRE(!(co_await declaredLost(member.nodeId)), "retired end writer");
-      auto current = co_await tip(shard);
       KJ_REQUIRE(!current.damaged && current.term.has_value(), "no valid term to end");
       if (current.term->number > old.number || (current.term == old && current.end)) {
         if (dispatch.pending) {
@@ -264,15 +268,16 @@ public:
       KJ_REQUIRE(!dispatch.pending || *dispatch.pending == bytes, "concurrent end dispatch");
       dispatch.pending = bytes;
       auto name = key(TermKey{shard, old.number, TermKey::END});
+      bool created = false;
       try {
-        co_await objects.createOnce(name, bytes);
+        created = (co_await objects.createOnce(name, bytes)).created;
       } catch (const kj::Exception& error) {
         if (!isWriteOutcomeUnknown(error)) throw;
       }
       checkLive();
       // A 409 or timeout with an absent key leaves the exact bytes
       // bound for the next attempt. The winner may be somebody else's.
-      KJ_REQUIRE(co_await ended(shard, old.number), "unresolved end dispatch");
+      KJ_REQUIRE(created || co_await ended(shard, old.number), "unresolved end dispatch");
       if (dispatch.pending == bytes) dispatch.pending.reset();
       co_return true;
     };
@@ -370,9 +375,9 @@ public:
     bool sent = !first;
     auto send = [&]() -> kj::Promise<bool> {
       if (checks.waitToDispatch) co_await checks.waitToDispatch();
+      auto current = co_await tip(shard);  // first, as in endTerm()
       co_await checkMarker();
       KJ_REQUIRE(!(co_await declaredLost(member.nodeId)), "retired proposer");
-      auto current = co_await tip(shard);
       KJ_REQUIRE(!current.damaged, "damaged ownership chain");
       if (current.term && current.term->number >= proposal.number) {
         result = co_await readWinner();

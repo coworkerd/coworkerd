@@ -83,10 +83,14 @@ public:
   // Supply only the conditional term create. After OPEN (including on
   // retry), adopt rechecks the namespace and synchronously checks the
   // local lease, exact term and release state at the point of pinning.
-  kj::Promise<bool> createTerm(data::Shard, std::string tenantId, std::function<kj::Promise<bool>()> create);
+  // `known`: the change notices are fresh, so a kept registration answers
+  // before the create. It is read from the store after the create in any case.
+  kj::Promise<bool> createTerm(data::Shard, std::string tenantId, std::function<kj::Promise<bool>()> create,
+      bool known = false);
   using Proof = data::NamespaceRevocations::Proof;
   Proof beginGrant(const data::Shard& shard, data::Term term) { return revocations.begin(shard, term); }
-  kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, Proof, std::function<bool()> eligible);
+  kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, Proof, std::function<bool()> eligible,
+      bool known = false);
   void release(const data::Shard&, data::Term);
 
   // A periodic catalog recheck installs a new view of an unchanged

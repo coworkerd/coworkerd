@@ -68,9 +68,10 @@ private:
 
 DepartureAuthority::DepartureAuthority(state::NodeDirectory& directory, RetirementStore& retirement,
     state::NodeRegistration registration, RetirementView view, std::function<bool()> leased,
-    std::function<void()> stopForGood)
+    std::function<void()> stopForGood, std::function<bool()> informed)
     : directory(directory), retirement(retirement), registration(std::move(registration)),
-      view(std::move(view)), leased(std::move(leased)), stopForGood(std::move(stopForGood)) {
+      view(std::move(view)), leased(std::move(leased)), stopForGood(std::move(stopForGood)),
+      informed(std::move(informed)) {
   KJ_REQUIRE(!this->registration.nodeId.empty() && this->registration.epoch &&
       !this->registration.instance.empty() && this->leased && this->stopForGood,
       "incomplete departure authority");
@@ -91,15 +92,17 @@ bool DepartureAuthority::recorded(const TermRecord& term) const {
       directory.recorded({term.owner.nodeId, term.instance, term.owner.nodeEpoch});
 }
 
-kj::Promise<bool> DepartureAuthority::retired() const {
+kj::Promise<bool> DepartureAuthority::retired(bool ask) const {
+  if (!ask && informed()) co_return observe(false);
   if (observe(false) || observe(co_await directory.retired(registration.nodeId))) co_return true;
   co_return observe(co_await retirement.retired(registration.nodeId));
 }
 
-kj::Promise<void> DepartureAuthority::check() const {
+kj::Promise<void> DepartureAuthority::check(bool ask) const {
   KJ_REQUIRE(live(), "departure lease lost");
+  if (!ask && informed()) co_return;
   KJ_REQUIRE(co_await directory.newest(registration.nodeId) == registration, "departure registration replaced");
-  KJ_REQUIRE(!(co_await retired()) && live(), "departure no longer authorized");
+  KJ_REQUIRE(!(co_await retired(ask)) && live(), "departure no longer authorized");
 }
 
 NodeDeparture::NodeDeparture(VoluntaryDepartureController& local,
@@ -464,10 +467,10 @@ void NodeDeparture::stopConfirming(const TermRecord& term) {
   work.stopConfirming(term);
 }
 
-kj::Promise<void> NodeDeparture::authorizeUpload(const TermRecord& term, bool requireHighest) {
-  co_await authority.check();
+kj::Promise<void> NodeDeparture::authorizeUpload(const TermRecord& term, bool requireHighest, bool ask) {
+  co_await authority.check(ask);
   KJ_REQUIRE(authority.recorded(term), "unrecorded departure owner");
-  auto store = work.terms(term.shard);
+  auto store = ask && work.asking ? work.asking(term.shard) : work.terms(term.shard);
   KJ_REQUIRE(store != nullptr, "missing departure publication authority");
   co_await store->checkMarker();
   KJ_REQUIRE(co_await store->active(term.shard), "inactive departure shard");
@@ -490,7 +493,7 @@ kj::Promise<void> NodeDeparture::authorizePublication(TermRecord term) {
   KJ_REQUIRE(running && ownersStopped && !local.state().retirementDispatched &&
       (reason == StopReason::MAINTENANCE || ownershipExcludedDurably()),
       "departure publication outside drain");
-  co_await authorizeUpload(term, true);
+  co_await authorizeUpload(term, true, true);
 }
 
 DepartureWork::Send NodeDeparture::sender(const TermRecord& term, std::weak_ptr<const bool> stage) {

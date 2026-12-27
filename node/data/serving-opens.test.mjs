@@ -10,11 +10,12 @@ let reads, heads, child, lines, scenario, left;
 const seen = new Set();
 let stall, release;
 const passes = new Map();
-let selected, candidate, sweeps, previous, asked;
+let selected, candidate, sweeps, previous, asked, requests;
 
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
+  ++requests;
   const reply = (status, body = '') => {
     res.writeHead(status, { 'content-length': Buffer.byteLength(body) });
     res.end(body);
@@ -134,7 +135,7 @@ try {
     objects.clear();
     selected = candidate = previous = undefined;
     seen.clear();
-    reads = heads = sweeps = asked = 0;
+    reads = heads = sweeps = asked = requests = 0;
     const late = scenario.startsWith('late');
     child = spawn(process.argv[2], ['data-port-lifetime'], {
       stdio: ['pipe', 'pipe', scenario === 'failure' || late ? 'pipe' : 'inherit'], timeout: 20000,
@@ -149,17 +150,20 @@ try {
     const messages = [];
     if (checkDiscovery) child.stdout.on('data', chunk => messages.push(chunk));
     if (scenario.startsWith('cold-')) {
-      const phases = {};
+      const phases = {}, all = {};
       for await (const line of lines) {
         if (!line.startsWith('phase ')) continue;
         phases[line.slice(6)] = asked;
-        asked = 0;
+        all[line.slice(6)] = requests;
+        asked = requests = 0;
         child.stdin.write('!');
       }
       assert.deepEqual(await closed, [0, null]);
       // What the node's own rounds know is not asked again. What is left stands before a request that writes.
       const known = scenario === 'cold-known' || scenario === 'cold-aged';
       assert.deepEqual([phases.object, phases.attached, phases.facet], known ? [1, 0, 2] : [5, 0, 9]);
+      // Taking over a shard reads its terms at every step. The rest of the round is asked again only in doubt.
+      assert.ok(known ? all.taken < 45 : all.taken > 150, all.taken);
       continue;
     }
     if (scenario.startsWith('reload-')) {

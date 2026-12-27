@@ -157,6 +157,7 @@ kj::Promise<NodeFinishReceiver::VerifiedWrite> NodeFinishReceiver::verifyWrite(D
       grant->registration().shards) == shard.number, "misplaced partner delivery");
   TermChecks checks;
   checks.live = current;
+  checks.ask = true;  // what a grant rests on is read in full
   auto store = grant->terms(std::move(checks));
   co_await store.checkMarker();
   // A coverage notice is bound to its original immutable term. Only
@@ -464,13 +465,23 @@ kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority a
           !auth.revocations->isNamespaceDeleted(id);
     };
     KJ_REQUIRE(current(), "expired partner registration");
-    co_await control.peers.check(auth.start.local);
-    KJ_REQUIRE(current(), "obsolete partner marker");
-    auto& reader = control.dispatch.checkedReader();
-    auto found = co_await reader.registration(id);
-    KJ_REQUIRE(current() && found == registration, "unverified partner namespace");
-    auto deleted = co_await reader.deleted(id);
-    KJ_REQUIRE(!deleted && current(), "withdrawn partner namespace");
+    bool known = false;
+    if (control.informed(auth.start.local)) {
+      // A registration that the node keeps hears of the deletion by itself.
+      auto kept = co_await control.dispatch.resolve(id);
+      auto owner = std::get_if<catalog::NamespaceOwner>(&kept);
+      known = owner && owner->registration == registration;
+      KJ_REQUIRE(current(), "withdrawn partner namespace");
+    }
+    if (!known) {
+      co_await control.peers.check(auth.start.local);
+      KJ_REQUIRE(current(), "obsolete partner marker");
+      auto& reader = control.dispatch.checkedReader();
+      auto found = co_await reader.registration(id);
+      KJ_REQUIRE(current() && found == registration, "unverified partner namespace");
+      auto deleted = co_await reader.deleted(id);
+      KJ_REQUIRE(!deleted && current(), "withdrawn partner namespace");
+    }
     if (auth.requester) {
       KJ_REQUIRE(port.dataPeer(auth.requester->registration.memberId) == auth.requester,
           "withdrawn partner admission");

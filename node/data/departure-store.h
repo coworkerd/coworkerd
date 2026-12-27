@@ -24,7 +24,8 @@ std::vector<OwnerReceipt> readDepartureRosters(const kj::Directory& ownerRecords
 class DepartureAuthority {
 public:
   DepartureAuthority(state::NodeDirectory&, RetirementStore&, state::NodeRegistration,
-      RetirementView, std::function<bool()> leased, std::function<void()> stopForGood);
+      RetirementView, std::function<bool()> leased, std::function<void()> stopForGood,
+      std::function<bool()> informed = [] { return false; });  // NodeControl::informed()
   KJ_DISALLOW_COPY_AND_MOVE(DepartureAuthority);
 
   Member member() const { return {registration.nodeId, registration.epoch}; }
@@ -32,8 +33,9 @@ public:
   // Call when membership independently observes a verified retirement.
   // A stale absent result cannot reopen service.
   bool observe(bool verified) const;
-  kj::Promise<bool> retired() const;
-  kj::Promise<void> check() const;
+  // `ask`: read it from the bucket also while the node's rounds know it.
+  kj::Promise<bool> retired(bool ask = false) const;
+  kj::Promise<void> check(bool ask = false) const;
   bool recorded(const TermRecord&) const;
 
 private:
@@ -43,6 +45,7 @@ private:
   RetirementView view;
   std::function<bool()> leased;
   std::function<void()> stopForGood;
+  std::function<bool()> informed;
   mutable bool stopped = false;
 };
 
@@ -74,6 +77,10 @@ struct DepartureWork {
   std::function<kj::Promise<void>(TermRecord, const Handover&, const OwnerInventory&, Send)> publish;
   std::function<kj::Promise<void>(Member, std::optional<uint64_t>)> notify;
   std::function<std::unique_ptr<TermStore>(const Shard&)> terms;
+  // The same, but reads everything from the bucket. For the uploads of a
+  // writer that is still open: such an answer can still confirm a write.
+  // Empty: `terms` reads everything as well.
+  std::function<std::unique_ptr<TermStore>(const Shard&)> asking = {};
   std::function<uint64_t()> clock;
   std::function<void(const TermRecord&)> released = {};
   using Visit = std::function<kj::Promise<void>(Shard)>;
@@ -118,7 +125,7 @@ private:
   bool skipped(const Shard& shard) const { return failed.contains({shard.namespaceId, shard.number}); }
   void closeOwners();
   kj::Promise<void> freeze(bool durable);
-  kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest);
+  kj::Promise<void> authorizeUpload(const TermRecord&, bool requireHighest, bool ask = false);
   kj::Promise<void> clear(const OwnedPosition&);
   kj::Promise<void> completeRetirement();
   kj::Promise<void> finishEarlierTerms();

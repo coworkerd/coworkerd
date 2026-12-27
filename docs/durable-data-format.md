@@ -769,7 +769,12 @@ and partner choice with a fresh complete membership read including the creator
 and excluding retired ids (4.1). A changed list requires a fresh decision.
 Every dispatch requires a live lease, matching marker, active namespace,
 no local retirement and the preceding end mark at the tip (empty chain
-for term 1). Check the namespace again afterwards.
+for term 1). List the terms right before each dispatch of a term or an end
+mark. The marker, the namespace and the own retirement may come from the node's
+rounds as for a serving owner (6.1). Judge the lease and the age of the rounds
+after the listing has answered: its time then counts a pause of this machine
+that nothing else has shown yet. After the create read the namespace from the
+bucket in any case.
 
 After refusal or an uncertain outcome read the proposed key. Exact bytes
 win. Other bytes lose, so remove any local receipt and start from the new
@@ -1724,11 +1729,11 @@ Local files; the protocol and the tail log between owner and partners, which onl
   superseded record under section 6.3 supplies no vote. Confirmed namespace
   deletion requires local settlement under section 10 and gives no such proof.
 - Every LTX file has a format version and flags in its header. The features a bucket uses are registered beside its marker, one object each (bucket-format.md, section 11).
-- A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node reads the registered features again whenever it creates a term.
+- A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node that creates a term goes by the registered features it read itself at most 15 s ago, together with the marker.
 - Install readers throughout the cluster before registering a feature. The writer follows
   [the first-write rule](bucket-format.md#11-the-marker-the-cluster-id-features). It rechecks the
-  marker and registration and waits strictly more than one configured check interval on its
-  monotonic clock from completing its own check of the marker and the complete feature
+  marker and registration and waits strictly more than 15 s plus one configured check interval
+  on its monotonic clock from completing its own check of the marker and the complete feature
   listing that includes that registration. Waiting for every member to observe it is an additional
   requirement only when the feature specifies it.
   A rollback may change support until the final registration check begins. While the create is
