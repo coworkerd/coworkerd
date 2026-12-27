@@ -1461,6 +1461,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto& pos = entry.durable;
     auto& ns = pos.database.object.namespaceId;
     KJ_REQUIRE(validId(ns), "invalid namespace");
+    // Nothing is left to upload here, so nobody asked about the namespace this time.
+    if (!entry.firstRetained && !scoped && !stopping && !force &&
+        io.namespaceState(ns).status == PartnerNamespace::UNVERIFIED) co_return;
     auto state = checkedNamespace(ns);
     if (state.status != PartnerNamespace::REGISTERED) {
       // A page of deleted rows must not consume the upload window.

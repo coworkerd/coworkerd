@@ -2588,6 +2588,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     kj::Promise<void>& last;
     unsigned inFlight = 0, peak = 0;
     std::map<char, unsigned> reads, marks;
+    bool gone = false;
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
       auto name = id.front();
       peak = std::max(peak, ++inFlight);
@@ -2606,7 +2607,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     kj::Promise<bool> deleted(std::string id) override {
       ++marks[id.front()];
       KJ_REQUIRE(id.front() != 'b', "unknown namespace deletion");
-      co_return true;
+      co_return id.front() != 'f' || gone;
     }
   } names(slow, last.promise);
   auto files = root / "partner-records";
@@ -2627,6 +2628,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
       disk.trim(pos, true, 1);
     }
     for (unsigned i = 2; i <= 34; ++i) disk.trim(position('a', i), true, 1);
+    disk.trim(position('f', 1), true, 1);
     for (char id: {'a', 'b', 'c', 'd', 'e'}) {
       auto pos = position(id, 1);
       disk.append({pos.database, pos.shard, pos.term, 1, 0, uint64_t{1} << 63,
@@ -2686,6 +2688,13 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
           names.reads.at('a') == 1 && paused.fulfiller->isWaiting() &&
           !registry->isNamespaceDeleted(std::string(64, 'a')), "stalled lookup blocked independent recovery");
       paused.fulfiller->fulfill();
+      // Nothing is left of 'f' but the row, and it is live: one question for the registration of the node.
+      while (!names.reads['f']) co_await step();
+      const auto passes = names.reads.at('b');
+      while (names.reads.at('b') < passes + 3) co_await step();
+      KJ_REQUIRE(names.reads.at('f') == 1, "asked again about a trimmed row", names.reads.at('f'));
+      names.gone = true;
+      dispatch.onDeletion(std::string(64, 'f'));
       // The journal can limit each timer to a page of cleanups.
       while (!idleJournal(port, 0)) co_await step();
     };
@@ -2693,7 +2702,9 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     KJ_REQUIRE(port.stop(0).wait(io.waitScope));
   }
   PartnerFiles disk(*dir);
-  KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.size() == 2 && !catalog.pins);
+  KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.at('f') == 2 &&
+      names.reads.at('f') == 2 &&
+      names.marks.size() == 3 && !catalog.pins);
   for (char id: {'a', 'b', 'c', 'd', 'e'}) {
     bool keep = id == 'b' || id == 'e';
     KJ_REQUIRE(!registry->isNamespaceDeleted(std::string(64, id)), "partner observation outlived LOG");
