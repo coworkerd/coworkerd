@@ -78,6 +78,8 @@ public:
   // #582 resolveFacetBeforeCut with this holder's facetOwnership slot.
   virtual kj::Promise<FacetOpening> beforeFirstCut() = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
+  // Enough to go on reading and serving. latest() stands before a write.
+  virtual kj::Promise<bool> serves(Term term) { return latest(term); }
   // A retry can carry an earlier term. Require the holder's exact pending
   // name under the current live grant, including across partner changes.
   virtual kj::Promise<CreateResult> createCutOnce(FileKey) = 0;

@@ -58,7 +58,10 @@ public:
   FacetTree(Objects& objects, Object object, Term term, const state::Bucket& bucket,
       ShardOpenings& holder, ObjectSize& sizes, FacetHooks hooks)
       : objects(objects), object(std::move(object)), term(term), holder(holder), sizes(sizes),
-        hooks(std::move(hooks)), registry(objects, this->object, bucket, [this] { return live(); }),
+        hooks(std::move(hooks)), registry(objects, this->object, bucket, [this] { return live(); },
+            [this]() -> kj::Promise<void> {
+              KJ_REQUIRE(co_await this->hooks.latest(this->term), "facet owner superseded before a new name");
+            }),
         body(state::formatOnlyBody(bucket.format)) {
     this->hooks.requireComplete();
     KJ_REQUIRE(live());

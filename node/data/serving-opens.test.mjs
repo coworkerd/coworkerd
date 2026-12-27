@@ -10,7 +10,7 @@ let reads, heads, child, lines, scenario, left;
 const seen = new Set();
 let stall, release;
 const passes = new Map();
-let selected, candidate, sweeps, previous;
+let selected, candidate, sweeps, previous, asked;
 
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
@@ -23,6 +23,7 @@ const store = createServer(async (req, res) => {
   if (searchParams.has('list-type')) {
     const prefix = searchParams.get('prefix') ?? '';
     if (prefix === 'do/' && searchParams.get('delimiter') === '/') ++sweeps;
+    if (/\/shards\/\d+\/terms\/$/.test(prefix)) ++asked;
     const after = searchParams.get('start-after') ?? '';
     const items = [...objects.keys()].filter(k => k.startsWith(prefix) && k > after).sort().map(k =>
       `<Contents><Key>${k}</Key><LastModified>${new Date().toISOString()}</LastModified>` +
@@ -118,6 +119,7 @@ try {
     .flatMap(kind => [1, 2].map(n => 'selection-' + kind + '-' + n));
   selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
   const scenarios = [...selections,
+    'cold-known', 'cold-aged', 'cold-old', 'cold-missed',
     'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset', 'reload-retired',
     'retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
@@ -132,7 +134,7 @@ try {
     objects.clear();
     selected = candidate = previous = undefined;
     seen.clear();
-    reads = heads = sweeps = 0;
+    reads = heads = sweeps = asked = 0;
     const late = scenario.startsWith('late');
     child = spawn(process.argv[2], ['data-port-lifetime'], {
       stdio: ['pipe', 'pipe', scenario === 'failure' || late ? 'pipe' : 'inherit'], timeout: 20000,
@@ -146,6 +148,20 @@ try {
       scenario === 'selection-progress-2';
     const messages = [];
     if (checkDiscovery) child.stdout.on('data', chunk => messages.push(chunk));
+    if (scenario.startsWith('cold-')) {
+      const phases = {};
+      for await (const line of lines) {
+        if (!line.startsWith('phase ')) continue;
+        phases[line.slice(6)] = asked;
+        asked = 0;
+        child.stdin.write('!');
+      }
+      assert.deepEqual(await closed, [0, null]);
+      // What the node's own rounds know is not asked again. What is left stands before a request that writes.
+      const known = scenario === 'cold-known' || scenario === 'cold-aged';
+      assert.deepEqual([phases.object, phases.attached, phases.facet], known ? [1, 0, 2] : [5, 0, 9]);
+      continue;
+    }
     if (scenario.startsWith('reload-')) {
       passes.clear();
       for await (const line of lines) {

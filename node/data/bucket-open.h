@@ -173,6 +173,7 @@ struct OpenInputs {
   std::function<kj::Promise<void>(FileKey, bool after)> cut = {};
   std::function<void(size_t)> planned = {};
   std::function<void(const ObjectListingPage&, bool first)> listed = {};
+  std::function<kj::Promise<bool>(Term)> serves = {};  // empty: ask the bucket each time
 };
 
 template <typename Objects, typename Progress = ListingProgress>
@@ -237,6 +238,13 @@ public:
   kj::Promise<bool> latest(Term expected) override {
     KJ_REQUIRE(leaseValid(expected) && bool(checkLatest), "missing facet authority");
     auto result = co_await checkLatest(expected);
+    checkLive();
+    co_return result;
+  }
+  kj::Promise<bool> serves(Term expected) override {
+    if (!inputs || !inputs->serves) co_return co_await latest(expected);
+    KJ_REQUIRE(leaseValid(expected), "missing facet authority");
+    auto result = co_await inputs->serves(expected);
     checkLive();
     co_return result;
   }

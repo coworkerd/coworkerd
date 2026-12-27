@@ -155,13 +155,24 @@ public:
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
 
-  enum class Purpose { SERVE, PUBLISH };
+  using Purpose = OwnerCheck;
+
+  // Nobody can take the shard over while this node's lease holds beyond
+  // doubt. Whether the node was retired, the namespace deleted or the bucket
+  // replaced, its rounds read all the time, and its partners go by the same
+  // answers for as long (§6.3). In doubt, or with one of them too old: false.
+  bool known(const TermRecord& winner) const {
+    return !restore && live() && node->rounds && !node->rounds->stale(PartnerGrants::FRESH_MS) &&
+        node->heldTerm(shard) == winner.number && !node->revocations->isNamespaceDeleted(shard.namespaceId) &&
+        !node->revocations->isRevoked(shard, Term{winner.number});
+  }
 
   // O1. Keep the candidate's original validator in the same shared
   // registry used by the writer and alarm loops. A truncated listing
   // cannot renew authority. A conclusive loss revokes paused work too.
-  kj::Promise<bool> currentOwner(const TermRecord& winner, Purpose purpose = Purpose::SERVE) const {
+  kj::Promise<bool> currentOwner(const TermRecord& winner, Purpose purpose = Purpose::WRITE) const {
     if (winner.shard != shard || winner.owner != local || !live()) co_return false;
+    if (purpose == Purpose::SERVE && known(winner)) co_return !stopped(winner, purpose);
     Term term{winner.number};
     auto proof = node->revocations->begin(shard, term);
     auto store = terms({});
@@ -304,7 +315,7 @@ private:
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
       std::function<void()> displaced = {}) const;
   bool canAcquire(const TermRecord&) const;
-  bool stopped(const TermRecord&, Purpose = Purpose::SERVE) const;
+  bool stopped(const TermRecord&, Purpose = Purpose::WRITE) const;
   void rememberOpen(const TermRecord& proposal);
   kj::Promise<OpenedDatabase> joinOpening(NodeOpen request);
   kj::Promise<OpenedDatabase> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);

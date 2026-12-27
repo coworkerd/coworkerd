@@ -666,6 +666,17 @@ directory boundary. The first recognized key must be N
 with the remembered validator and there must be no other recognized key
 through the last page. The end key for N itself fails this check.
 
+An owner that only goes on serving does not repeat these reads at every step.
+While its lease holds beyond doubt, nobody else can hold a later term (6.3,
+6.5). The node's own rounds read the members, its own retirement, the bucket
+marker and the change notices all the time. While the last round of each began
+at most 15 s ago, the owner goes by what they found and by its own record of
+the term. In doubt, or with one of the four older or a notice lost, it reads
+everything above again. A cut marker, the name of a new facet, an upload, a
+permanent mark of a facet and the removal of a file each still follow a read of
+everything above. The request to delete a facet does not need one before it: the
+read stands between the request and the permanent mark (2.1).
+
 Keep open databases without another cut only when the same process held
 N continuously in the same unbroken membership epoch and read back its
 own bytes both at N's `continued` mark and at N+1. Otherwise close every

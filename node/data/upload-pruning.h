@@ -119,6 +119,8 @@ public:
   virtual kj::Promise<CreateResult> markFacetDeleted(FacetKey) = 0;
   virtual bool leaseValid(Term) const = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
+  // As OpenStore::serves(). The cut that follows asks latest() itself.
+  virtual kj::Promise<bool> serves(Term term) { return latest(term); }
 };
 
 // Call before choosing the first cut, including a cold size lookup (§2.1).
