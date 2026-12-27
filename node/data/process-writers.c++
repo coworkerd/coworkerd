@@ -410,7 +410,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       // Permission can expire behind a different open's socket write.
       // Never upgrade a timeout to success or fail the shared channel.
       if (authority->closed) authority->unconfirmed = true;
-      else if (!authority->image.writerCurrent()) process.lose(*authority);
+      else if (!authority->image.answers()) process.lose(*authority);
       if (authority->unconfirmed) frame.bytes.back() = char(ACK_TIMEOUT);
     } else {
       KJ_REQUIRE(!authority || (!authority->closed && authority->image.writerCurrent()),
@@ -1377,7 +1377,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto before = slot.receiver->position();
     auto started = kj::systemPreciseMonotonicClock().now();
     auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
-    if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) lose(slot);
+    if (result != Confirmation::CONFIRMED || !slot.image.answers()) lose(slot);
     bool clearing = slot.clear && slot.clear->through > before &&
         slot.clear->through <= slot.receiver->position();
     if (clearing && !slot.unconfirmed) {

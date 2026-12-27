@@ -366,6 +366,8 @@ public:
   // A drained log has no registration in flight and starts none.
   void stopConfirming();
   bool drained() const;
+  bool answering() const;  // a write waits for its answer
+  bool granted() const;    // one that was admitted can still arrive
   // Reserve both limits or neither. Rollback releases both exactly once.
   Admission reserve(uint64_t recordBytes) override;
   // Allocate the next number once, update checksums, persist, then send.

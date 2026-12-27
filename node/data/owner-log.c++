@@ -918,7 +918,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     while (confirmed < through) {
       auto& entry = at(++confirmed);
       entry.protect();
-      if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
+      // The shard no longer takes votes for this term. A record in the
+      // bucket stays with it all the same, so it still answers (§6.1).
+      if (entry.reply) entry.reply->fulfill(io.monotonicMs() < entry.deadline && io.leaseHeld(record) ?
+          Confirmation::CONFIRMED : Confirmation::NOT_CONFIRMED);
       ledger->release(entry.charge);
     }
     if (confirmed > prior) updateHistory();
@@ -1120,6 +1123,14 @@ void OwnerLog::stopConfirming() {
     }
   }
 }
+
+bool OwnerLog::answering() const {
+  return std::ranges::any_of(state->tail, [](auto& entry) {
+    return entry.reply.get() != nullptr && entry.reply->isWaiting();
+  });
+}
+
+bool OwnerLog::granted() const { return state->ledger->reserved; }
 
 bool OwnerLog::drained() const {
   auto& s = *state;

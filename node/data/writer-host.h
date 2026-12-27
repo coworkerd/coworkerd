@@ -104,6 +104,7 @@ public:
   std::vector<std::string> closeNamespaces(const std::vector<std::string>&);
   kj::Promise<void> attached(Opening);
   kj::Promise<void> quiesce(std::shared_ptr<const TermRecord>, std::string partner);
+  kj::Promise<void> answerWaiting(std::shared_ptr<const TermRecord>);
   kj::Promise<uint64_t> drain(Opening, bool continuing, std::function<void(Opening)> retireSockets);
   void closePreserved(const TermRecord&);
   bool charged(const std::string& id) const { return registrations.contains(id); }

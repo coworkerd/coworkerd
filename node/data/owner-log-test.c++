@@ -153,6 +153,8 @@ struct Disk : OwnerIO {
   bool disconnected = false;
   bool open = true;
   bool lease = true;
+  bool admitting = true;
+  bool mayConfirm() const override { return admitting; }
   // The node's lease judged by a lease clock (owner-log-test's uploadAnswerAfterPause); none: `lease` alone.
   std::function<bool()> leaseClock;
   mutable uint64_t membershipEpoch = 3;
@@ -575,6 +577,33 @@ void drain(kj::WaitScope& wait) {
     KJ_REQUIRE((expire ? covered.empty() : covered == std::vector<uint64_t>{2}));
     KJ_REQUIRE(bool(disk.budget->reserve(root, nextTerm, 2 * recordSize)) == !expire);
     KJ_REQUIRE(log.unuploaded(0, 2).empty() == !expire);
+  }
+}
+
+// The shard stops taking writes while two of them wait. Their partner's vote
+// comes too late. The bucket still answers them, in time and under the lease.
+void answeredByBucket(kj::WaitScope& wait) {
+  for (int fault: {0, 1, 2}) {
+    Disk disk;
+    auto log = makeLog(disk, record(2));
+    auto a = append(log, writePage());
+    auto b = append(log, writePage('b'));
+    disk.land(0, wait);
+    disk.land(1, wait);
+    KJ_REQUIRE(log.answering());
+    disk.admitting = false;
+    ack(log, "p", 2);
+    ack(log, "q", 2);
+    KJ_REQUIRE(!a.poll(wait) && !b.poll(wait) && !canAdmit(log, 1), "a vote was counted after the stop");
+    if (fault == 1) disk.now = 101;
+    if (fault == 2) disk.lease = false;
+    log.uploaded(file(root, first, 1));
+    log.uploaded(file(root, first, 2, 2));
+    // An answer from the store without the lease proves nothing.
+    KJ_REQUIRE(log.answering() == (fault == 2));
+    if (fault == 2) disk.advance(101);
+    auto expected = fault ? no : yes;
+    KJ_REQUIRE(a.wait(wait) == expected && b.wait(wait) == expected, fault);
   }
 }
 
@@ -4043,6 +4072,7 @@ int main() {
   interruptedFlush(wait);
   staleAbsence(wait);
   drain(wait);
+  answeredByBucket(wait);
   lastLeaseCheck(wait);
   leaseInDoubt(wait);
   laggingPartner(wait);
