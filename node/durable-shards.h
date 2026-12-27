@@ -158,6 +158,7 @@ private:
     virtual void membersChanged() = 0;
     virtual void monitor(const Key&, std::unique_ptr<data::NodeGrant>, const data::TermRecord&) = 0;
     virtual void pendingWrite(const data::Shard&, uint64_t term) = 0;
+    virtual void used(const Key&, uint64_t nowMs) {}  // a call came for a shard held here
   };
   struct Registered;
   std::function<kj::Promise<ShardRoute>(data::Shard)> readOnly;

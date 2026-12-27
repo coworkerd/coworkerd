@@ -138,6 +138,10 @@ kj::Promise<ShardRoute> DurableShards::acceptHome(const std::string& ns, uint32_
 kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<uint64_t> incoming, uint64_t home) {
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
+    if (auto it = held.find(key); it != held.end()) {
+      it->second.lastUsedMs = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+      routes->used(key, it->second.lastUsedMs);
+    }
     // A partner change owns this OPEN until it succeeds or loses its
     // lease. Do not race it with a foreground O4 recovery or dispatch an
     // event to the closing ledger.
@@ -166,8 +170,6 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       if (incoming && *incoming && *incoming != current &&
           !(current > *incoming && *incoming >= local.dataEpoch))
         co_return mismatch();
-      if (auto it = held.find(key); it != held.end())
-        it->second.lastUsedMs = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
       co_return local;
     }
     if (!eligible()) {

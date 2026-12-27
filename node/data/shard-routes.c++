@@ -135,6 +135,8 @@ struct DurableShards::Registered final: Routes {
       it->second->schedule.peerChanged();
   }
 
+  void used(const Key& key, uint64_t nowMs) override { turns.used(key, nowMs); }
+
   void fence(const Key& key, uint64_t through) override {
     auto it = serving.find(key);
     if (it != serving.end() && it->second->binding->winner().number <= through) serving.erase(it);
@@ -361,7 +363,10 @@ struct DurableShards::Registered final: Routes {
     return waiter;
   }
 
-  void stopSelections() override { selections.clear(); }
+  void stopSelections() override {
+    selections.clear();
+    if (reader) reader->stopReads();
+  }
 
 private:
   // Only the first insertion wakes discovery. A failed pass leaves the
@@ -398,6 +403,10 @@ private:
     if (!original.expired() && unresolved.contains(key) && !current(key)) revisit(key);
   }
 
+  uint64_t nowMs() const { return (service.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS; }
+
+  data::PartnerTurns turns;
+
   DurableShards& service;
   std::map<Key, kj::ForkedPromise<ShardRoute>> pending;
   std::shared_ptr<const uint8_t> session = std::make_shared<const uint8_t>();
@@ -407,7 +416,7 @@ private:
     Registered& routes;
     Key key;
     std::unique_ptr<data::NodeGrant> grant;
-    std::unique_ptr<data::BucketMembers> members;
+    std::shared_ptr<data::BucketMembers> members;
     std::function<bool()> live;
     data::NodeClaim claim;
     data::NamespaceRevocations::Proof servingProof;
@@ -470,7 +479,12 @@ private:
         return service.timer.afterDelay(ms.value_or(1000) * kj::MILLISECONDS);
       },
       [] { return termNonce(); }, [] { return realClockUnixMs(); },
-      [this](const kj::Exception& failure) { service.taskFailed(failure.clone()); }
+      [this](const kj::Exception& failure) { service.taskFailed(failure.clone()); },
+      [this, active] {
+        auto& key = KJ_REQUIRE_NONNULL(active).key;
+        auto it = service.held.find(key);
+        return turns.next(key, it == service.held.end() ? 0 : it->second.lastUsedMs);
+      }
     };
   }
   std::map<Key, std::unique_ptr<Serving>> serving;
@@ -501,10 +515,10 @@ private:
   struct Return {
     data::TermRecord proposal;
     std::unique_ptr<data::NodeGrant> grant;
-    std::unique_ptr<data::BucketMembers> members;
+    std::shared_ptr<data::BucketMembers> members;
     std::optional<data::OwnerRestart> restart;
     Return(data::TermRecord proposal, std::unique_ptr<data::NodeGrant> grant,
-        std::unique_ptr<data::BucketMembers> members)
+        std::shared_ptr<data::BucketMembers> members)
         : proposal(std::move(proposal)), grant(std::move(grant)), members(std::move(members)) {}
   };
   std::map<Key, std::shared_ptr<Return>> returning;
@@ -522,7 +536,17 @@ private:
     return state;
   }
 
-  std::unique_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
+  // One reader for a registration and its settings, so that all shards share its reads.
+  struct Readers {
+    data::Member self;
+    std::string instance;
+    uint32_t ttl = 0, grace = 0;
+    bool operator==(const Readers&) const = default;
+  };
+  Readers readers;
+  std::shared_ptr<data::BucketMembers> reader;
+
+  std::shared_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
     const auto& view = service.membership;
     data::BucketMembers::Observe observe;
 #ifdef COWORKERD_DURABLE_CHANNEL_TEST
@@ -530,10 +554,14 @@ private:
 #endif
     auto ttl = view.grantedTtlSeconds ? view.grantedTtlSeconds : service.settings.ttlSeconds;
     auto grace = view.grantedTtlSeconds ? view.livenessGraceMs : service.settings.livenessGraceMs;
-    return std::make_unique<data::BucketMembers>(
-        *service.store, control.peers.bucket().format, self, ttl, grace,
-        [this] { return anchor(); },
-        std::move(observe), view.instance, control.retirements);
+    if (Readers wanted{self, view.instance, ttl, grace}; !reader || readers != wanted) {
+      reader = std::make_shared<data::BucketMembers>(
+          *service.store, control.peers.bucket().format, self, ttl, grace,
+          [this] { return anchor(); },
+          std::move(observe), view.instance, control.retirements);
+      readers = std::move(wanted);
+    }
+    return reader;
   }
 
   data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {
@@ -775,11 +803,13 @@ private:
     // The kernel name and SQLite path follow the original opening.
     // Only O2 can carry them forward. Authority always uses the new term.
     auto dataEpoch = home(key);
+    auto lastUsed = nowMs();
     if (continuedFrom) {
       auto& prior = service.held.at(key);
+      lastUsed = prior.lastUsedMs;
       KJ_REQUIRE(prior.epoch == continuedFrom && prior.nodeEpoch == self.nodeEpoch && prior.dataEpoch == dataEpoch);
     }
-    service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason};
+    service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason, lastUsed};
     ++service.takeovers[reason];
     if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, continuedFrom, dataEpoch);
     ShardRoute route;

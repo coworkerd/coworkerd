@@ -1269,7 +1269,7 @@ kj::Promise<void> WriterHost::quiesce(std::shared_ptr<const TermRecord> term, st
       if (writer->stream) writer->stream->owner().partnerStopping(partner);
     }
   }
-  auto until = timer.now() + PartnerLinks::QUIESCE_MS * kj::MILLISECONDS;
+  auto until = timer.now() + 250 * kj::MILLISECONDS;
   while (timer.now() < until) {
     bool busy = false;
     for (auto& [_, writer]: streams) {

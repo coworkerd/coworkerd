@@ -511,6 +511,7 @@ private:
     // How long the object's rebuild from its replicated history took, when this request waited for one.
     double recovered = 0;
     bool retriedOpen = false;
+    bool moved = false;  // to the term of a partner change that began after the route
   };
   // The checks before the shard: the hop limit, the version and its class's namespace, the tenant; the object's shard.
   kj::Promise<std::optional<InvocationRejection>> resolveDatabase(Request& request) {
@@ -620,6 +621,20 @@ private:
       log(line, target, nullptr, refusal.status, refusal.code, started);
       return LocalEventResult{refusal};
     };
+    // The owner can change the shard's partners between the route and the start of the call. Nothing was sent, and the
+    // shard is still here. So the call waits for the change and goes on under the new term.
+    auto resume = [&](InvocationRejection refusal) -> kj::Promise<LocalEventResult> {
+      if (refusal.code != "DO_SHARD_EPOCH_MISMATCH" || alarm != nullptr || target.socket || disposable || line.moved ||
+          remainingLeaseMs(deadline) <= 0 ||
+          (request.allocation && requestLeaseEnded(request.allocation->requestLease))) co_return refused(refusal);
+      auto route = co_await shards.accept(target.namespaceId, target.shard, target.shardEpoch);
+      if (route.kind != coworkerd::ShardRoute::Kind::LOCAL) co_return refused(refusal);
+      line.moved = true;
+      ++line.attempt;
+      request.target.shardEpoch = route.epoch;
+      request.target.dataEpoch = route.dataEpoch;
+      co_return co_await runHere(std::move(request), requestedVersion, std::move(line), started, deadline);
+    };
     if (target.platformClass) {
       const auto* definition = server.platformDefinition(target.platformClass->definition);
       if (definition == nullptr)
@@ -650,7 +665,7 @@ private:
       auto ready = co_await logPort.openObject(object, nodeEpoch);
       if (!ready.ready) {
         line.recovered = ready.elapsedMs;
-        co_return refused(server.refusal(ready.code, ready.reason, ready.status));
+        co_return co_await resume(server.refusal(ready.code, ready.reason, ready.status));
       }
       if (ready.rebuilt) line.recovered = ready.elapsedMs;
     }
@@ -712,13 +727,17 @@ private:
         return server.refusal("SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON);
       return std::nullopt;
     };
-    if (auto refusal = lost()) co_return refused(*refusal);
+    if (auto refusal = lost()) {
+      slot->finish();
+      co_return co_await resume(std::move(*refusal));
+    }
     if (target.alarmAtUnixMs) alarmSchedule.alarmCapacityAvailable(server.durableProcessFor(target.key()));
     // A request that was not sent may be prepared once more, while its caller still waits.
     auto mayRetry = [&]() {
       return !line.retriedOpen && (!request.allocation || !requestLeaseEnded(request.allocation->requestLease)) &&
           remainingLeaseMs(deadline) > 0;
     };
+    std::optional<InvocationRejection> changed;
     try {
       if (target.isDatabase()) {
         if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
@@ -737,7 +756,8 @@ private:
       if (!prepared.process->threadedDurableTestRole()) {
         place = co_await logPort.reserveObject(object, nodeEpoch, prepared.process->processId,
             prepared.process->generation, slot->durableDefinition);
-        if (auto refusal = lost()) co_return refused(*refusal);
+        // Outside of this block, without the reservation: the change waits for that.
+        if (auto refusal = lost()) throw DurableDispatchRefused{{false, refusal->status, refusal->code, refusal->reason}};
       }
       auto preparation = server.prepareDurableExecution(version, target, request.allocation, slot, std::move(prepared), kj::mv(place),
           retired.get(), bool(request.localOpen), request.eventPins);
@@ -789,7 +809,7 @@ private:
           coworkerd::PreExecutionRefusal::CAPACITY, "node attempt memory"));
     } catch (const DurableDispatchRefused& failure) {
       if (!failure.result.notReady || !mayRetry())
-        co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
+        changed = server.refusal(failure.result.code, failure.result.reason, failure.result.status);
     } catch (const ProcessUnavailable& error) {
       // Nothing was sent: the durable process is not ready, or the secret dictionary could not take the values.
       const auto contract = coworkerd::durablePreparationRefusal(error.completionMemory, error.secretDictionary,
@@ -798,8 +818,9 @@ private:
       result.notExecuted = contract.notExecuted; result.retryable = contract.retryable;
       co_return refused(result);
     }
-    // Between the two questions to the log the object or its process stopped being ready.
     slot->finish();
+    if (changed) co_return co_await resume(std::move(*changed));
+    // Between the two questions to the log the object or its process stopped being ready.
     line.retriedOpen = true;
     ++line.attempt;
     co_return co_await runHere(std::move(request), requestedVersion, std::move(line), started, deadline, alarm);
