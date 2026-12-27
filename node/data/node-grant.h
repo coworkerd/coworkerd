@@ -17,6 +17,7 @@ struct NodeOpen;
 struct OpenedDatabase;
 struct NodeImage;
 struct FacetHandle;
+struct CarriedDatabase;
 struct ObjectSizeHooks;
 class LocalDatabase;
 
@@ -224,6 +225,11 @@ public:
     if (error && *error != catalog::LookupError::NOT_FOUND) failStorage("the shard's tenant is not available");
     return result;
   }
+
+  // What an earlier term of this owner left of a database that is still open
+  // in its process, or null.
+  kj::Promise<std::shared_ptr<const CarriedDatabase>> carried(std::shared_ptr<OpenedShard> held, Database,
+      std::optional<std::string> channel = {}) const;
 
   // The same proposal (including its original nonce) survives retries.
   // The term module decides whether it may be created or only read back.

@@ -692,7 +692,7 @@ struct WriterHost::Writer final: OwnerIO {
     auto hooks = publicationHooks();
     hooks.tenantId = first.space.tenantId;
     auto& base = first.image->recovered.database;
-    if (base.pageCount) preimage = first.image->reader();
+    if (base.pageCount && !base.sidecarKept) preimage = first.image->reader();
     std::shared_ptr<OwnerDelivery> outbound;
     if (!first.winner.partners.empty()) {
       // LOG owns this stream. Only the registration and immutable transfer
@@ -860,6 +860,8 @@ kj::Promise<void> WriterHost::install(Opening input) {
     writer.home = kept->home;
     writer.holds->dispatched = true;
   } else {
+    // It was open when this opening was prepared. The next one reads the bucket.
+    KJ_REQUIRE(!input->image->recovered.database.sidecarKept, "the kept database has closed");
     co_await log.prepareWriterImage(input);
   }
   KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
@@ -1323,6 +1325,30 @@ kj::Promise<void> WriterHost::answerWaiting(std::shared_ptr<const TermRecord> te
   co_await kj::joinPromises(tails.releaseAsArray());
 }
 
+std::shared_ptr<const CarriedDatabase> WriterHost::carried(const Database& db, Term home,
+    const std::optional<std::string>& channel) const {
+  const auto name = durableHostName(db.object.namespaceId, db.object.objectId, home);
+  for (auto& [id, child]: children) {
+    if ((channel && id != *channel) || !child->connection || child->ending || child->draining) continue;
+    auto ledger = child->connection->keptLedger(name, db);
+    if (!ledger) continue;
+    auto& writer = *std::static_pointer_cast<Writer>(ledger);
+    if (!writer.stream) continue;
+    auto result = writer.stream->carry(writer.opening->cut);
+    auto reason = std::get_if<const char*>(&result);
+    // Without a channel it is only a question for the size.
+    if (channel) {
+      auto fields = "\"database\":" + json::quote(databasePrefix(db)) +
+          ",\"term\":" + std::to_string(writer.opening->term());
+      if (reason) fields += ",\"reason\":" + json::quote(*reason);
+      log.log(reason ? "database-not-carried" : "database-carried", fields);
+    }
+    if (reason) return nullptr;
+    return std::make_shared<const CarriedDatabase>(std::move(std::get<CarriedDatabase>(result)));
+  }
+  return nullptr;
+}
+
 kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
     std::function<void(Opening)> retireSockets) {
   auto key = databasePrefix(expected->db());
@@ -1342,11 +1368,18 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
     co_await timer.afterDelay(5 * kj::MILLISECONDS);
   KJ_REQUIRE(writer.leased() && !writer.holds->count, "owner is still in use");
   auto child = writer.child.lock();
+  const char* obstacle = nullptr;
   auto eligible = [&](Writer& member) {
-    return child && !child->ending && member.child.lock() == child && !member.installing && !member.closing &&
-        !member.holds->count && !member.definitionDeadline && !member.selecting &&
-        (!member.home->sockets || !member.home->sockets->parkedOpen.load(std::memory_order_acquire)) &&
-        child->connection->canContinue(member.opening->route());
+    auto parked = [&] {
+      return member.home->sockets && member.home->sockets->parkedOpen.load(std::memory_order_acquire);
+    };
+    obstacle = !child || child->ending || member.child.lock() != child ? "its process has gone" :
+        member.installing || member.closing || member.selecting ? "it is being opened or closed" :
+        member.holds->count ? "a request came in" :
+        member.definitionDeadline ? "new code replaces it" :
+        parked() ? "its sockets are parked" :
+        !child->connection->canContinue(member.opening->route()) ? "the process has closed it" : nullptr;
+    return !obstacle;
   };
   // CONTROL fences the whole tree and drains in database order. Decide
   // at the root, before preserving any open, then recheck each child.
@@ -1365,6 +1398,10 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
       writer.home->pendingFacets[handle->database.number] = handle;
     }
   }
+  // The next opening reads it from the bucket again.
+  if (continuing && !keep) log.log("database-not-kept", "\"database\":" + json::quote(key) +
+      ",\"term\":" + std::to_string(expected->term()) +
+      ",\"reason\":" + json::quote(obstacle ? obstacle : "its root was not kept"));
   auto retire = [&](Writer& member) -> kj::Promise<void> {
     auto process = member.child.lock();
     auto input = member.opening;
@@ -1667,6 +1704,8 @@ namespace coworkerd {
 
 template <> inline constexpr bool crossesLoops<data::DatabaseSize> = plainStruct<data::DatabaseSize>;
 template <> inline constexpr bool crossesLoops<data::WriterOpening> = plainStruct<data::WriterOpening>;
+template <> inline constexpr bool crossesLoops<data::Database> = plainStruct<data::Database>;
+template <> inline constexpr bool crossesLoops<data::CarriedDatabase> = plainStruct<data::CarriedDatabase>;
 // The same synchronized account that WriterOpening carries. No writer
 // may have opened yet after CONTROL restored a new registration.
 template <> inline constexpr bool crossesLoops<std::shared_ptr<data::NodeUploadBudget>> = true;
@@ -1922,6 +1961,15 @@ kj::Promise<void> DurableLogPort::answerWaiting(std::shared_ptr<const data::Term
   return end.ask<void>(shared.toLog, [](LogSide& side, std::shared_ptr<const data::TermRecord> term) {
     return side.writers ? side.writers->answerWaiting(std::move(term)) : kj::Promise<void>(kj::READY_NOW);
   }, std::move(term));
+}
+
+kj::Promise<std::shared_ptr<const data::CarriedDatabase>> DurableLogPort::carriedDatabase(
+    data::Database db, data::Term home, std::optional<std::string> channel) {
+  using Carried = std::shared_ptr<const data::CarriedDatabase>;
+  return end.ask<Carried>(shared.toLog, [](LogSide& side, data::Database db, data::Term home,
+      std::optional<std::string> channel) -> kj::Promise<Carried> {
+    co_return side.writers ? side.writers->carried(db, home, channel) : nullptr;
+  }, std::move(db), home, std::move(channel));
 }
 
 kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::WriterOpening> opening,

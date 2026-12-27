@@ -13,6 +13,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 // docs/durable-data-format.md §§2, 4, 5, 6.5, 8, 10–12. Defaults are a
@@ -260,6 +261,17 @@ public:
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
   // The opening turn leaves the directory sweep to the regular timer.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
+  // What the next stream of this owner goes on with instead of a listing: the
+  // selected files and the window of logs. Or why not. While an answer of the
+  // store is open the directory may differ from what is known here.
+  struct Selected {
+    ReadPlan plan;
+    std::vector<ListedObject> logs;
+    bool sweep;
+  };
+  std::variant<Selected, const char*> selected() const;
+  // This owner has already listed the directory, under a former term.
+  void swept();
   // The database is open in its process again. A snapshot that was put off
   // while it was closed can be taken now.
   void reopened();

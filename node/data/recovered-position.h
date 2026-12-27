@@ -4,8 +4,10 @@
 #include "lazy-open.h"
 #include "owner-log.h"
 
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace coworkerd::data {
 
@@ -41,6 +43,18 @@ inline RecoveredDatabase recoverPosition(const LocalPosition& position, uint32_t
 struct RecoveredImage {
   RecoveredDatabase database;
   ltx::Sidecar sidecar;
+  // False if this owner has listed the whole directory since it opened the
+  // database, under whichever of its terms.
+  bool sweep = true;
+};
+
+// What the stream of a former term leaves to the next one of the same owner,
+// for a database that its process has kept open. Nothing is read back.
+class ReplayResult;
+struct CarriedDatabase {
+  File cut;
+  std::shared_ptr<const ReplayResult> image;  // without a file
+  std::vector<ListedObject> logs;
 };
 
 // After durable exclusions and tail repair, pin the verified image at

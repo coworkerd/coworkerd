@@ -1817,6 +1817,25 @@ void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& pla
   checkSmallLogs();
 }
 
+std::variant<Uploader::Selected, const char*> Uploader::selected() const {
+  auto& s = *state;
+  if (s.pendingSmall) return "a small log without an answer";
+  if (s.transfer.transferring) return "an unfinished multipart upload";
+  if (s.postDeleteRecords || s.replan) return "a deletion without a new plan";
+  if (s.compacting || s.uploading) return "a running compaction";
+  if (s.paused || s.deleted) return "a deleted facet";
+  Selected result{s.plan, {}, s.openingSweep};
+  const auto prefix = databasePrefix(s.db);
+  for (auto& [name, entry]: s.files) {
+    auto file = *parseFileName(name);
+    if (entry.removed || (file.kind != File::SMALL_LOG && file.kind != File::MERGED_LOG)) continue;
+    result.logs.push_back({prefix + name, entry.modified, {}, entry.size, entry.date});
+  }
+  return result;
+}
+
+void Uploader::swept() { state->openingSweep = false; }
+
 void Uploader::reopened() {
   auto& s = *state;
   s.retryImageAt = 0;

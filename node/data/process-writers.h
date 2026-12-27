@@ -79,6 +79,8 @@ public:
   };
   void preserve(const WriterRoute&, Continuation);
   const Continuation* preserved(const WriterRoute&);
+  // The former ledger of a database that is still open here, or null.
+  std::shared_ptr<void> keptLedger(const std::string& objectName, const Database&) const;
   void cancelInstall(const WriterRoute&, Continuation);
   // Retained SQLite opens remain visible to maintenance even when
   // there is no dispatchable stream between two terms.
