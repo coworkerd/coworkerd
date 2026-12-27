@@ -4490,6 +4490,24 @@ void nodePortTest(std::string_view mode) {
         retiringHome.objectId == retiring.root.objectId && retiringHome.tenant == retiring.root.tenant &&
         retiringHome.dataEpoch == routed.dataEpoch && retiringHome.shardEpoch == routed.epoch);
     lastRelay = nullptr;
+    // Calls that wait for the change look again every 10 ms. Busy like the
+    // daemon's loop, some of them look in the turns in which the new term
+    // arrives. Each must get the home that the shard was opened under.
+    std::vector<kj::Promise<ShardRoute>> callers;
+    wait.setBusyPollInterval(0);
+    KJ_DEFER(wait.setBusyPollInterval(kj::maxValue));
+    for (int n = 0; n < 400; ++n) {
+      callers.push_back(shards.route(rolling.namespaceId, rolling.number).eagerlyEvaluate(nullptr));
+      timer.afterDelay(25 * kj::MICROSECONDS).wait(wait);
+    }
+    std::map<std::string, unsigned> got;
+    for (auto& caller: callers) {
+      auto route = caller.wait(wait);
+      ++got[std::to_string(route.epoch) + "/" + std::to_string(route.dataEpoch)];
+    }
+    std::string all;
+    for (auto& [home, n]: got) all += home + " x" + std::to_string(n) + "; ";
+    KJ_REQUIRE(got.size() == 1 && got.contains("3/2"), "a call got another home of the same object", all.c_str());
     auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
     shards.onShardTaken({});
     KJ_REQUIRE(sawContinuation && warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,

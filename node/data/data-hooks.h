@@ -119,6 +119,7 @@ struct NodeControl {
       kj::Promise<void> bind);
   kj::Promise<void> restoreFacets(std::shared_ptr<const WriterOpening> root);
   uint64_t heldTerm(const Shard&) const;
+  uint64_t homeTerm(const Shard&) const;  // the term under which the held shard was opened
   bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);

@@ -221,6 +221,10 @@ struct OpenedShard {
   kj::Canceler installs;
   RootInstallFailures failures;
   Term term;
+  // The term it was opened under: its objects' names and files on this node
+  // follow it. A change of partners moves `term` and never this, so whoever
+  // reads both in one turn has the pair that belongs together.
+  const Term home;
   NamespaceRevocations::Proof proof;
   ShardOpenings cuts;
   std::weak_ptr<NodePartners> partners;
@@ -296,7 +300,7 @@ struct OpenedShard {
   }
 
   OpenedShard(const TermRecord& winner, const state::NamespaceRegistration& space)
-      : winner(winner), registration(space), term{winner.number},
+      : winner(winner), registration(space), term{winner.number}, home(term),
         cuts(winner.shard, space.shards, term) {}
 };
 
@@ -676,6 +680,10 @@ uint64_t NodeControl::heldTerm(const Shard& shard) const {
   if (held.draining || !revocations || revocations->isRevoked(shard, held.term) ||
       !peers.ready(held.winner.owner)) return 0;
   return held.term;
+}
+
+uint64_t NodeControl::homeTerm(const Shard& shard) const {
+  return heldTerm(shard) ? openings.at({shard.namespaceId, shard.number})->home : 0;
 }
 
 bool NodeControl::reportingLocator(const Shard& shard, uint64_t term, const std::string& name) const {
