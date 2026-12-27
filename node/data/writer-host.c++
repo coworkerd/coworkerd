@@ -5,12 +5,14 @@
 #include "serving-opens.h"
 #include "data-state.h"
 #include "facet-registry-owner.h"
+#include "object-hints.h"
 #include "object-size-account.h"
 #include "node-grant.h"
 #include "locator-recovery.h"
 #include "local-partner.h"
 #include "upload-test-policy.h"
 #include "shard-state.h"
+#include "../alarm-schedule.h"
 #include "../catalog/bucket-source.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
@@ -146,6 +148,7 @@ struct WriterHome {
   // Database numbers are allocated parent before child.
   std::map<uint32_t, FacetRef> pendingFacets;
   std::shared_ptr<ConfirmedAlarm> alarm;
+  ObjectHints hints;
 };
 
 struct WriterHost::Writer final: OwnerIO {
@@ -517,14 +520,23 @@ struct WriterHost::Writer final: OwnerIO {
   kj::Promise<void> ensureHint(AlarmHint hint) {
     auto store = opening->revocations->makeHintStore(objects(), opening->space.namespaceId,
         state::formatOnlyBody(opening->start.expected.format), [this] { return leased(); }, opening->space.shards);
+    home->hints.created(hint);
     co_await store->createOnce(std::move(hint));
   }
+  // Compares the object's alarm with its hints (§11). Without a change of the
+  // alarm there is nothing to do, and without a hint no request is made.
   kj::Promise<void> reconcile(uint64_t uploaded) {
-    auto alarm = home->alarm;
-    if (!alarm) co_return;
+    auto own = home;
+    auto alarm = own->alarm;
+    if (!alarm || host.oldHints.size() > 1000) co_return;
     auto observed = alarm->candidate(uploaded);
     if (!observed) co_return;
     auto& first = *opening;
+    if (!own->hints.known()) {
+      auto seen = co_await host.hinted(opening);
+      if (!seen) co_return;
+      if (!*seen) own->hints.none();
+    }
     auto current = [&] {
       auto state = alarm->candidate(uploaded);
       return state && state->dueUnixMs == observed->dueUnixMs && accepting() && stream->accepting() &&
@@ -537,21 +549,18 @@ struct WriterHost::Writer final: OwnerIO {
     };
     auto hints = first.revocations->makeHintStore(objects(), first.space.namespaceId,
         state::formatOnlyBody(first.start.expected.format), current, first.space.shards);
-    HintCleanup cleanup;
-    cleanup.latest = [&]() -> kj::Promise<bool> {
-      KJ_REQUIRE(co_await latest(first.term()), "lost owner during hint reconciliation");
-      co_return true;
-    };
-    if (!testDeleteAlarmCandidates()) {
-      cleanup.record = [&](HintCleanup::Action action, const std::string& name) {
-        auto event = action == HintCleanup::Action::ENSURE ? "alarm-would-ensure" : "alarm-would-remove";
-        host.log.log(event, "\"key\":" + json::quote(name) +
-            ",\"through\":" + std::to_string(uploaded) + ",\"term\":" + std::to_string(first.term()));
+    if (!own->hints.known()) co_await own->hints.learn(*hints, first.winner.shard, first.db().object.objectId);
+    if (!own->hints.enough(*observed)) {
+      HintCleanup cleanup;
+      cleanup.latest = [&]() -> kj::Promise<bool> {
+        KJ_REQUIRE(co_await latest(first.term(), OwnerCheck::SERVE), "lost owner during hint reconciliation");
+        co_return true;
       };
+      ObjectHints::View view(own->hints, *hints, [&](AlarmHint hint) { host.removeHint(opening, std::move(hint)); });
+      co_await reconcileHints(view, authority, first.winner.shard, first.db().object,
+          first.term(), *observed, first.space.shards, std::move(cleanup));
     }
-    co_await reconcileHints(*hints, authority, first.winner.shard, first.db().object,
-        first.term(), *observed, first.space.shards, std::move(cleanup));
-    if (current()) alarm->reconciled();
+    if (current() && own->hints.known()) alarm->reconciled();
   }
   // Eviction carries the current byte charge into the next opening.
   // The recoverable maximum can still include a larger pre-clear image.
@@ -792,24 +801,50 @@ CacheInventory WriterHost::idleImages() const {
 }
 
 WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
-    SelectFacet selectFacet, OpenFacet openFacet, StopFacet stopFacet, OwnerDelivery::Lookup lookup,
+    SelectFacet selectFacet, OpenFacet openFacet, StopFacet stopFacet, Hinted hinted, OwnerDelivery::Lookup lookup,
     OwnerDelivery::Submit submit, std::function<void(Opening)> reconsider,
     std::function<void(Opening)> resetHome)
     : log(log), timer(timer), latest(std::move(latest)), measure(std::move(measure)),
       selectFacet(std::move(selectFacet)), openFacet(std::move(openFacet)),
-      stopFacet(std::move(stopFacet)),
+      stopFacet(std::move(stopFacet)), hinted(std::move(hinted)),
       lookup(std::move(lookup)), submit(std::move(submit)),
-      reconsider(std::move(reconsider)), resetHome(std::move(resetHome)), growth(*log.growth) {}
+      reconsider(std::move(reconsider)), resetHome(std::move(resetHome)), growth(*log.growth),
+      removals(log) {}
 WriterHost::~WriterHost() noexcept = default;
 
 void WriterHost::requireComplete() {
-  KJ_REQUIRE(bool(latest) && measure && selectFacet && openFacet && stopFacet &&
+  KJ_REQUIRE(bool(latest) && measure && selectFacet && openFacet && stopFacet && hinted &&
       reconsider && resetHome, "incomplete writer host");
   Writer writer(*this);
   writer.publicationHooks().requireComplete(testRecordCleanup());
   writer.accounting().requireComplete();
   writer.facetHooks().requireComplete();
   writer.deliveryHooks().requireComplete();
+}
+
+void WriterHost::removeHint(Opening opening, AlarmHint hint) {
+  oldHints.emplace_back(std::move(opening), std::move(hint));
+  if (hintRemovers < 8) removals.add(removeHints());
+}
+
+// A removal that fails or is cut off leaves a hint behind. It costs one
+// needless opening in the next term, which finds it.
+kj::Promise<void> WriterHost::removeHints() {
+  ++hintRemovers;
+  KJ_DEFER(--hintRemovers);
+  while (!oldHints.empty()) {
+    auto [opening, hint] = std::move(oldHints.front());
+    oldHints.pop_front();
+    try {
+      auto store = opening->revocations->makeHintStore(log.store.value(), opening->space.namespaceId,
+          state::formatOnlyBody(opening->start.expected.format),
+          [this, epoch = opening->start.local.nodeEpoch] { return log.holdsDataEpoch(epoch); }, opening->space.shards);
+      co_await store->remove(std::move(hint));
+    } catch (const kj::Exception& error) {
+      log.log("alarm-hint-kept", "\"object\":" + json::quote(opening->db().object.objectId) +
+          ",\"reason\":" + json::quote(error.getDescription().cStr()));
+    }
+  }
 }
 
 kj::Promise<void> WriterHost::install(Opening input) {
@@ -871,8 +906,9 @@ kj::Promise<void> WriterHost::install(Opening input) {
   auto& object = input->db().object;
   DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
       target.dataEpoch, input->winner.number, input->winner.shard.number};
-  if (!input->db().number && !writer.home->alarm)
-    writer.home->alarm = ConfirmedAlarm::forCleanup();
+  // A D1 database has no alarm.
+  if (!input->db().number && !writer.home->alarm && input->space.kind == state::NamespaceRegistration::CLASS)
+    writer.home->alarm = std::make_shared<ConfirmedAlarm>();
   child.connection->registerWriter(input->route(), writer.binding(), *writer.writes,
       writer.stream->sizes(), *writer.sizes, writer.stream->owner(), [&writer] { writer.quota(); },
       kj::mv(writer.handshake.fulfiller), {
@@ -1862,6 +1898,13 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         auto grant = co_await control.shards.dataGrant(input->winner.shard, input->winner.number);
         co_await grant->drainWriter(input->db(), input->term(), input);
       }, std::move(child));
+    }, [this](data::WriterHost::Opening root) {
+      return end.ask<std::optional<bool>>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening input)
+          -> kj::Promise<std::optional<bool>> {
+        auto& shard = input->winner.shard;
+        return port.dataControl->alarms.hinted(shard.namespaceId, shard.number, input->term(),
+            input->db().object.objectId);
+      }, std::move(root));
     }, [this](const std::string& name) {
       return end.ask<std::optional<data::PeerIdentity>>(shared.toControl,
           [](DurableLogPort& port, std::string id) { return port.dataPeer(id); }, name);

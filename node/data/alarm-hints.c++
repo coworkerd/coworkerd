@@ -387,8 +387,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
         if (!source.cutAnswered(object, term)) co_return true;
         // An exact name on a later page still needs the same idempotent
         // create attempt before removing anything on this page.
-        if (cleanup.record) cleanup.record(HintCleanup::Action::ENSURE, key(*exactHint));
-        else co_await store.createOnce(*exactHint);
+        co_await store.createOnce(*exactHint);
         exactEnsured = true;
         if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
           co_return false;
@@ -423,8 +422,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
           co_return false;
         }
         if (!source.cutAnswered(object, term)) co_return true;
-        if (cleanup.record) cleanup.record(HintCleanup::Action::REMOVE, key(candidate));
-        else co_await store.remove(candidate);
+        co_await store.remove(candidate);
       }
     }
 
@@ -438,8 +436,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
       co_return false;
     }
     if (!source.cutAnswered(object, term)) co_return true;
-    if (cleanup.record) cleanup.record(HintCleanup::Action::ENSURE, key(*exactHint));
-    else co_await store.createOnce(*exactHint);
+    co_await store.createOnce(*exactHint);
   }
 
   co_return true;

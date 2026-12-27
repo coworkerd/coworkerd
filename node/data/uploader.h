@@ -294,7 +294,7 @@ public:
   bool active(const MultipartCandidate&) const;
   // Publish small logs in commit order, awaiting each create or proof of
   // earlier coverage. Before publishing a small log, merged log or snapshot,
-  // await ensureHint for each newly covered alarm-setting commit (database
+  // await ensureHint for the last newly covered alarm-setting commit (database
   // zero only), with its term, number and due time. Use the snapshot read
   // transaction's actual endpoint, including any unlogged tail. A failed
   // hint blocks publication. Replacing published history preserves active

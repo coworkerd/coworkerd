@@ -1037,10 +1037,13 @@ struct Uploader::State {
     KJ_REQUIRE(trailer.postChecksum == log.post, "encoded log checksum mismatch");
   }
 
+  // Of the setters that one file brings into the bucket, only the last one can
+  // still name the time of the alarm (§11).
   static void addHint(std::vector<AlarmHint>& hints, const Commit& commit) {
     const auto& db = commit.database;
     if (auto due = commit.payload.alarmDueUnixMs) {
       KJ_REQUIRE(db.number == 0, "facet cannot set an alarm");
+      hints.clear();
       hints.push_back({{db.object.namespaceId, commit.shard}, db.object.objectId, commit.term, commit.number, *due});
     }
   }

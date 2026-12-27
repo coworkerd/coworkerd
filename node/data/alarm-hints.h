@@ -269,12 +269,10 @@ kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore&, AlarmSource&,
 kj::Promise<void> wakeDue(HintStore&, AlarmSource&, Shard, Term, uint64_t nowUnixMs,
     uint32_t shardCount);
 
-// A record-only pass stops at each exact removal. LOG delegates the
-// bucket check to CONTROL, which owns namespace deletion observations.
+// LOG delegates the check of the term to CONTROL, which owns namespace
+// deletion observations.
 struct HintCleanup {
   std::function<kj::Promise<bool>()> latest;
-  enum class Action { ENSURE, REMOVE };
-  std::function<void(Action, const std::string&)> record;
 };
 
 // Only after the cut for database zero is answered, and only when no local

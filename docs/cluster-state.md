@@ -607,7 +607,7 @@ live database. It cannot yet be selected from the bucket for restore.
 The root database holds the alarm time. On takeover the successor records due-now hints
 for the affected roots before opening. The owner checks SQLite and ownership before
 dispatching. A hint can outlive an alarm and a confirmed alarm can precede its hint.
-Old hints and locators accumulate ([#954](https://github.com/coworkerd/coworkerd/issues/954)).
+The owner removes hints that its alarm no longer needs, and the locator of the term before its own.
 The locator lets a successor discover the shard without waiting for a request.
 Recovery and a missing holder can delay delivery. Make the handler safe to retry.
 See [alarms](guide/durable-objects.md#5-alarms).

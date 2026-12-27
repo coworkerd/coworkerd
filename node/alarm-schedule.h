@@ -84,6 +84,9 @@ public:
   void requestDiscovery() { discoveryRequested = true; }
   void adoptHint(const std::string& ns, const std::string& object, uint32_t shard, uint64_t epoch,
       const std::string& tenant, uint64_t at);
+  // Whether the scan at the start of this term saw a hint of the object.
+  // Empty as long as it has not read all of them.
+  std::optional<bool> hinted(const std::string& ns, uint32_t shard, uint64_t epoch, const std::string& object) const;
   // An object's durable process has reported the alarm its database holds (0: none). The word may come when the shard
   // has left this node already; its alarms are then the next owner's.
   void alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs);
@@ -172,6 +175,9 @@ private:
   uint64_t nodeEpoch = 0;
   bool running = false, stopped = false;
 
+  // Of each shard held: the objects of which the scan at the start of the term saw a hint.
+  struct SeenHints { uint64_t epoch = 0;bool complete = false;std::set<std::string> objects; };
+  std::map<std::pair<std::string, uint32_t>, SeenHints> scans;
   std::map<std::string, AlarmState> alarms;      // "<objectName>/<facetId>" -> the alarm to fire
   // objectName -> the alarm the object's database holds, as its durable process last reported it; none: no entry.
   std::map<std::string, uint64_t> reportedAlarms;

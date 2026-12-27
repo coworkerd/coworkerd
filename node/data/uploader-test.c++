@@ -2317,7 +2317,7 @@ void retiredDuringHint(kj::WaitScope& wait) {
   KJ_REQUIRE(!logs.poll(wait) && !f.store.creates && f.source.hints.size() == 1);
   const File snap{File::SNAPSHOT, 1, 3, term};
   f.uploader.upload({db, snap}, {}).wait(wait);
-  KJ_REQUIRE(f.source.uploadedThrough == 3 && f.source.hints.size() == 3);
+  KJ_REQUIRE(f.source.uploadedThrough == 3 && f.source.hints.size() == 2 && f.source.hints.back().commit == 2);
   f.source.hints.clear();
   gate.fulfiller->fulfill();
   logs.wait(wait);
@@ -3490,6 +3490,7 @@ void alarmHints(kj::WaitScope& wait) {
   h.commits[0].payload.alarmDueUnixMs = 0;
   h.commits[2].payload.alarmDueUnixMs = 87654;
   const FileKey target{db, {File::SMALL_LOG, 1, 3, term}};
+  // Of the setters in one file only the last one.
   const std::vector<AlarmHint> expected{
       {{db.object.namespaceId, 7}, db.object.objectId, term, 1, 0},
       {{db.object.namespaceId, 7}, db.object.objectId, term, 3, 87654}};
@@ -3499,8 +3500,8 @@ void alarmHints(kj::WaitScope& wait) {
   KJ_REQUIRE(!pending.poll(wait) && !f.store.creates && f.source.publishedFiles.empty());
   gate.fulfiller->fulfill();
   pending.wait(wait);
-  const std::vector<std::string> order{"hint 1", "hint 3", "create"};
-  KJ_REQUIRE(f.source.hints == expected && f.source.events == order && f.read().through == 3);
+  const std::vector<std::string> order{"hint 3", "create"};
+  KJ_REQUIRE(f.source.hints == std::vector<AlarmHint>{expected.back()} && f.source.events == order && f.read().through == 3);
 
   auto p = policy;
   p.singleRequestBytes = 64 + pageSize;

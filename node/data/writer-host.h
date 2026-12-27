@@ -76,7 +76,10 @@ public:
   using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet,
+  // Whether the scan at the start of the term saw a hint of this object.
+  // Empty while it still runs.
+  using Hinted = std::function<kj::Promise<std::optional<bool>>(Opening)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet, Hinted,
       OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)> reconsider,
       std::function<void(Opening)> resetHome);
   ~WriterHost() noexcept;
@@ -154,6 +157,7 @@ private:
   SelectFacet selectFacet;
   OpenFacet openFacet;
   StopFacet stopFacet;
+  Hinted hinted;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   std::function<void(Opening)> reconsider, resetHome;
@@ -167,6 +171,13 @@ private:
   std::map<std::string, uint64_t> generations;
   std::map<std::string, std::shared_ptr<Process>> children;
   std::map<uint64_t, Request> requests;
+  // Hints that are of no use any more, of all objects on this node. They go
+  // beside the work of the objects.
+  std::deque<std::pair<Opening, AlarmHint>> oldHints;
+  unsigned hintRemovers = 0;
+  void removeHint(Opening, AlarmHint);
+  kj::Promise<void> removeHints();
+  kj::TaskSet removals;
 };
 
 }  // namespace coworkerd::data
