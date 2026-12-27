@@ -4670,9 +4670,22 @@ void nodePortTest(std::string_view mode) {
     TermRecord sent{unserved, 1, self, "one", std::string(32, 'e'), {peer.nodeId, "third"}, 1};
     {
       auto writer = shards.dataGrant(unserved).wait(wait);
-      auto members = BucketMembers(objects, expected.format, self, 60, 1000,
-          [] { return BucketMembers::Recovery{}; }, {});
+      // One read answers all who asked before it began. Who asks later gets a later one.
+      unsigned listings = 0;
+      std::vector<kj::Promise<std::vector<Member>>> late;
+      BucketMembers members(objects, expected.format, self, 60, 1000,
+          [] { return BucketMembers::Recovery{}; }, [&](const auto&) -> kj::Promise<void> {
+        if (++listings == 1) for (int i = 0; i < 30; ++i) late.push_back(members.read(unserved));
+        return kj::READY_NOW;
+      });
+      std::vector<kj::Promise<std::vector<Member>>> asked;
+      for (uint32_t n = 0; n < 30; ++n) asked.push_back(members.read({scope.namespaceId, n}));
+      for (auto& answer: asked) KJ_REQUIRE(kj::mv(answer).wait(wait).size() == 3);
+      KJ_REQUIRE(late.size() == 30);
+      for (auto& answer: late) KJ_REQUIRE(kj::mv(answer).wait(wait).size() == 3);
+      KJ_REQUIRE(listings == 2, "a question took an older answer or a read of its own", listings);
       auto snapshot = members.read(unserved).wait(wait);
+      KJ_REQUIRE(listings == 3, listings);
       NodeClaim claim{registry, [](const TermRecord&) { return false; }};
       claim.begin(sent);
       Hold hold;

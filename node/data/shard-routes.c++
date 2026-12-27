@@ -363,7 +363,10 @@ struct DurableShards::Registered final: Routes {
     return waiter;
   }
 
-  void stopSelections() override { selections.clear(); }
+  void stopSelections() override {
+    selections.clear();
+    if (reader) reader->stopReads();
+  }
 
 private:
   // Only the first insertion wakes discovery. A failed pass leaves the
@@ -413,7 +416,7 @@ private:
     Registered& routes;
     Key key;
     std::unique_ptr<data::NodeGrant> grant;
-    std::unique_ptr<data::BucketMembers> members;
+    std::shared_ptr<data::BucketMembers> members;
     std::function<bool()> live;
     data::NodeClaim claim;
     data::NamespaceRevocations::Proof servingProof;
@@ -512,10 +515,10 @@ private:
   struct Return {
     data::TermRecord proposal;
     std::unique_ptr<data::NodeGrant> grant;
-    std::unique_ptr<data::BucketMembers> members;
+    std::shared_ptr<data::BucketMembers> members;
     std::optional<data::OwnerRestart> restart;
     Return(data::TermRecord proposal, std::unique_ptr<data::NodeGrant> grant,
-        std::unique_ptr<data::BucketMembers> members)
+        std::shared_ptr<data::BucketMembers> members)
         : proposal(std::move(proposal)), grant(std::move(grant)), members(std::move(members)) {}
   };
   std::map<Key, std::shared_ptr<Return>> returning;
@@ -533,7 +536,17 @@ private:
     return state;
   }
 
-  std::unique_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
+  // One reader for a registration and its settings, so that all shards share its reads.
+  struct Readers {
+    data::Member self;
+    std::string instance;
+    uint32_t ttl = 0, grace = 0;
+    bool operator==(const Readers&) const = default;
+  };
+  Readers readers;
+  std::shared_ptr<data::BucketMembers> reader;
+
+  std::shared_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
     const auto& view = service.membership;
     data::BucketMembers::Observe observe;
 #ifdef COWORKERD_DURABLE_CHANNEL_TEST
@@ -541,10 +554,14 @@ private:
 #endif
     auto ttl = view.grantedTtlSeconds ? view.grantedTtlSeconds : service.settings.ttlSeconds;
     auto grace = view.grantedTtlSeconds ? view.livenessGraceMs : service.settings.livenessGraceMs;
-    return std::make_unique<data::BucketMembers>(
-        *service.store, control.peers.bucket().format, self, ttl, grace,
-        [this] { return anchor(); },
-        std::move(observe), view.instance, control.retirements);
+    if (Readers wanted{self, view.instance, ttl, grace}; !reader || readers != wanted) {
+      reader = std::make_shared<data::BucketMembers>(
+          *service.store, control.peers.bucket().format, self, ttl, grace,
+          [this] { return anchor(); },
+          std::move(observe), view.instance, control.retirements);
+      readers = std::move(wanted);
+    }
+    return reader;
   }
 
   data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {

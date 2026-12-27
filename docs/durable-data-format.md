@@ -727,10 +727,13 @@ replaced stays so.
 
 ### 6.2 Who takes over
 
-Use the complete membership read in shard order. A node can receive requests
-when its current epoch has a live heartbeat, its state is active, it has
-an address and durable processes, and it has neither a drain marker nor
-a retirement record. With no keys choose the first such node.
+Use the complete membership read in shard order. One read of the bucket can
+answer every question that was asked before it began, whatever the shard. No
+question takes the answer of a read that was under way already.
+
+A node can receive requests when its current epoch has a live heartbeat, its
+state is active, it has an address and durable processes, and it has neither a
+drain marker nor a retirement record. With no keys choose the first such node.
 
 For a current term select the recorded owner if able. A present owner at
 that epoch unable to serve leaves requests waiting with 503. A higher

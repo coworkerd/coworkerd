@@ -593,8 +593,9 @@ void memberExit() {
       continue;
     }
     if (scenario == DISPATCH) {
-      f.rejection(members.read(shard).ignoreResult(), "heartbeat HTTP 404");
-      KJ_REQUIRE(lists == 1, "retried a dispatch check");
+      // The check before a dispatch gets a complete new observation as well, never a part of the first.
+      auto found = members.read(shard).wait(f.io.waitScope);
+      KJ_REQUIRE(found.size() == 2 && includesOwner(found, {"peer", 2}) && lists == 2, "used an incomplete membership");
       continue;
     }
     if (scenario == REPEATED) {
