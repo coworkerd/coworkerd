@@ -100,6 +100,14 @@ try {
     }, { signal: options.signal });
   }
 
+  // Shards through the node's own routes: dropped terms, a release, and a change of partners with calls waiting.
+  async function changePartners(options) {
+    const child = spawn(channel, ['data-port-dropped'], { signal: options.signal, stdio: ['pipe', 'ignore', 'pipe'] });
+    child.stdin.end([options.port, options.bucket, options.accessKey, options.secretKey, ''].join('\n'));
+    const [errors, [code]] = await Promise.all([text(child.stderr), once(child, 'close')]);
+    assert.equal(code, 0, errors);
+  }
+
   async function remoteAndRetire(options) {
     // oxTakeover joins the prior and partner processes before returning.
     await oxTakeover(channel, keys, { ...options, remote: true });
@@ -425,6 +433,7 @@ try {
     ['takeover-remote', remoteAndRetire],
     ['takeover-autonomous', options => oxTakeover(channel, keys, { ...options, autonomous: true })],
     ['covered-prune', pruneCoveredRoot],
+    ['partner-change', changePartners],
   ];
   const failures = [];
   for (const [scenario, run] of scenarios) {

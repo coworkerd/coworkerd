@@ -119,6 +119,7 @@ struct NodeControl {
       kj::Promise<void> bind);
   kj::Promise<void> restoreFacets(std::shared_ptr<const WriterOpening> root);
   uint64_t heldTerm(const Shard&) const;
+  uint64_t homeTerm(const Shard&) const;  // the term under which the held shard was opened
   // The lease holds beyond doubt, and what the node's own rounds read of the
   // members, its own retirement, the bucket marker and the change notices is
   // fresh. Then none of it is asked again for each shard (§6.2).

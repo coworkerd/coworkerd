@@ -92,10 +92,8 @@ uint64_t DurableShards::ownEpoch() const { return decimal(membership.epoch); }
 
 uint64_t DurableShards::heldHomeTerm(const std::string& ns, uint32_t shard,
     uint64_t dataEpoch, uint64_t homeEpoch) const {
-  if (!dataEpoch || homeEpoch != dataEpoch) return 0;
-  auto it = held.find({ns, shard});
-  if (it == held.end() || it->second.dataEpoch != dataEpoch || it->second.nodeEpoch != ownEpoch()) return 0;
-  return it->second.epoch == heldShardEpoch(ns, shard) ? it->second.epoch : 0;
+  if (!dataEpoch || homeEpoch != dataEpoch || !routes) return 0;
+  return routes->home({ns, shard}) == dataEpoch ? routes->current({ns, shard}) : 0;
 }
 
 bool DurableShards::eligible() const {
@@ -159,10 +157,8 @@ kj::Promise<ShardRoute> DurableShards::registeredRoute(Key key, std::optional<ui
       local.kind = ShardRoute::Kind::LOCAL;
       local.nodeId = settings.nodeId;
       local.nodeEpoch = ownEpoch();
-      local.epoch = local.dataEpoch = current;
-      auto it = held.find(key);
-      if (it != held.end() && it->second.epoch == current && it->second.nodeEpoch == local.nodeEpoch)
-        local.dataEpoch = it->second.dataEpoch;
+      local.epoch = current;
+      local.dataEpoch = routes->home(key);
       // Only a continuous local partner change retains both identities:
       // every term since the home opened was this registration's. The
       // sender can have kept an earlier one of them. A cold recovery or a
