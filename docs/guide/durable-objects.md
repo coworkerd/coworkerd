@@ -530,6 +530,10 @@ too. The outcome is known when a partner answers, when another partner has taken
 the write has reached the store. The next request then opens the object again. Other objects are not
 touched.
 
+**A facet that breaks for another reason stops alone,** for example when a write was refused before
+its commit or when the facet called `ctx.abort()`. The next `ctx.facets.get()` with its name starts
+it again. A stub from before keeps failing. The root and the other facets go on.
+
 Opening a cold facet can take time while the node reads its database. The first call
 waits for up to three seconds or three fifths of `durableObjects.confirmTimeoutMs`,
 whichever is shorter. If that time runs out, the facet call throws `STORAGE_UNAVAILABLE`.

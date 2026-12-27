@@ -6092,6 +6092,7 @@ async function threadedSocketHibernation(cluster) {
         if (route.endsWith('/terminal')) {
           return Response.json(await this.ctx.storage.get('terminal') ?? null);
         }
+        if (route.endsWith('/break')) this.ctx.abort('test break');
         if (route.endsWith('/hold')) {
           return new Response(new ReadableStream({
             async start(controller) {
@@ -6316,6 +6317,12 @@ async function threadedSocketHibernation(cluster) {
     }
 
     assertStatus(await lookup(facetPath('too-large', 'status')), 200, 'large facet status');
+    // A facet that broke starts again at its next call. The object stays.
+    assert.equal(json(await lookup(facetPath('breaks', 'status')), 200, 'new facet').instance, 1);
+    const root = json(await lookup(''), 200, 'root before the break').instance;
+    assertStatus(await lookup(facetPath('breaks', 'break')), 422, 'broken facet');
+    assert.equal(json(await lookup(facetPath('breaks', 'status')), 200, 'facet after its break').instance, 2);
+    assert.equal(json(await lookup(''), 200, 'root after the break').instance, root);
     const rejected = await upgradeResponse('too-large');
     assert.equal(rejected.status, 422, JSON.stringify(rejected.body));
     assert.equal(rejected.body.name, 'NotSupportedError');
