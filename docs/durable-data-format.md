@@ -1909,7 +1909,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ## 11. Alarms
 
-The removal rules below specify when cleanup is safe. Stale hints and locators
+The removal rules below specify when cleanup is safe. Stale hints
 still accumulate ([#954](https://github.com/coworkerd/coworkerd/issues/954)).
 
 The alarm's time is in the object's own database (number 0; a facet database holds no alarm). Hints under the shard, `alarms/<object>/<term>-<commit>-<due>`, tell an owner which cold databases to wake. The name is the whole hint. It gives the position its writer speaks for (the term the hint was written under and a commit of the object's own database, where commit 0 is the position before the first commit) and the time the alarm is due, in milliseconds, where 0 means at once. The body carries the format number and nothing a reader depends on. Positions compare like those of section 3, the higher term first and then the commit, and an object's hints sort by name in that order. An object can have several hints. The owner opens the database when the earliest of them is due, and the database decides: it fires the alarm or not. Other names below `alarms/` are skipped.
@@ -1952,6 +1952,10 @@ A locator grants no authority. Its spelling stays outside the fixed format.
 For a live namespace retire an old locator only after confirming a later term record and
 the locator for that term, or for a shard that nobody uses. Delete only the old name. A
 larger term number, an empty hint listing alone or a pending replacement is insufficient.
+An owner has both proofs when its new term begins to serve, and removes the locator of the
+term before, beside the work and without another read. Whoever follows the locators of lost
+and released owners removes the older ones of a shard as soon as the latest term has its
+own. A removal that fails is not repeated before the next such pass.
 A locator stays readable for as long as it can be the last clue, even across upgrades
 and long idle periods.
 After verifying namespace deletion under section 10, a scanner can remove even

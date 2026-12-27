@@ -68,7 +68,7 @@ const store = createServer(async (req, res) => {
     return reply(200);
   }
   if (req.method === 'DELETE') {
-    assert.equal(scenario, 'unused-shards');
+    assert.match(key, /^alarm-wake\//, 'removed something else than an old locator');
     objects.delete(key);
     return reply(204);
   }

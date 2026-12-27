@@ -14,15 +14,14 @@ async function run(cluster) {
   });
   assert.deepEqual(await list(hints), before);
   await restart();
-  const term = await eventually('new OPEN records only its predecessor', async () => {
-    const rows = (await events(owner)).filter(row => row.key?.startsWith('alarm-wake/'));
-    assert.deepEqual(rows.map(row => row.key), initial);
-    assert.ok(rows[0].term > parseInt(initial[0].split('/').at(-1), 16));
-    return rows[0].term;
+  const [current] = await eventually('the new term leaves only its own locator', async () => {
+    const names = await locators();
+    assert.equal(names.length, 1);
+    assert.notEqual(names[0], initial[0]);
+    return names;
   }, { timeout: 90000 });
-  const after = await locators();
-  assert.ok(after.includes(initial[0]) && after.length === 2);
-  const replacement = replacementHint(keep, after.find(key => key !== initial[0]));
+  const term = parseInt(current.split('/').at(-1), 16);
+  const replacement = replacementHint(keep, current);
   assert.ok(!before.includes(replacement));
   assert.deepEqual(await list(hints), before);
   assert.equal(await call(future), due);
@@ -33,16 +32,15 @@ async function run(cluster) {
       ['alarm-would-remove', keep],
     ]);
   });
-  await eventually('two more passes see the retained locator without repeating the proof', async () => {
-    const rows = await events(owner);
-    const passes = rows.slice(rows.findIndex(row => row.key === initial[0]) + 1)
-      .filter(row => row.event === 'alarm-discovery' && row.locators > 0);
-    assert.ok(passes.length >= 2);
-    assert.deepEqual(rows.filter(row => row.key?.startsWith('alarm-wake/')).map(row => row.key), initial);
+  const passes = async () => (await events(owner)).filter(row => row.event === 'alarm-discovery');
+  const seen = (await passes()).length;
+  await eventually('later passes have no old locator to look at', async () => {
+    const rows = (await passes()).slice(seen);
+    assert.ok(rows.length >= 2 && rows.at(-1).locators === 0);
   });
   assert.deepEqual(await list(hints), before);
-  assert.deepEqual(await locators(), after);
-  console.log('alarm-cleanup record-only', { owner, drop, keep, replacement, initial, after });
+  assert.deepEqual(await locators(), [current]);
+  console.log('alarm-cleanup record-only', { owner, drop, keep, replacement, initial, current });
 }
 
 export default { name: 'alarm-cleanup-record', options: {

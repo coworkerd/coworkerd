@@ -2457,7 +2457,7 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
   }
 
   // 2. Confirmed first alarm on partners with EMPTY hint directory + all stop points +
-  //    Item 19 winning-owner identity binding on BOTH publishLocator and retireObsoleteLocators!
+  //    Item 19 winning-owner identity binding on publishLocator!
   {
     FakeHintStore hintStore;
     FakeLocatorStore locStore;
@@ -2471,9 +2471,6 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
       const auto it = termOwners.find({s.namespaceId, s.number, t});
       if (it == termOwners.end()) co_return std::nullopt;
       co_return it->second;
-    };
-    auto confirmOpen = [&](Shard s, Term t) -> kj::Promise<bool> {
-      co_return hintStore.isOpenInBucket(s, t);
     };
     auto discoverFor = [&](const std::set<std::pair<std::string, uint64_t>>& scanOwners) {
       std::vector<AlarmLocator> found;
@@ -2524,59 +2521,17 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
     KJ_REQUIRE(!locStore.objects.contains(key(spoofedAForTerm6)));
     KJ_REQUIRE(!locStore.objects.contains(key(wrongEpochBForTerm6)));
 
-    // Item 19: Even if spoofedAForTerm6 WERE manually planted in locStore AND term 6 were OPEN,
-    // retireObsoleteLocators MUST refuse to retire loc5 because spoofedAForTerm6 does not match
-    // term 6's winning owner (node-b, 2)!
-    {
-      locStore.createLocator(spoofedAForTerm6).wait(wait);
-      auto pretendOpen = [&](Shard, Term) -> kj::Promise<bool> { co_return true; };
-      retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, spoofedAForTerm6,
-          pretendOpen, readTermOwner, {loc5}).wait(wait);
-      KJ_REQUIRE(locStore.objects.contains(key(loc5)),
-          "must not retire term-5 locator using a replacement whose owner identity does not match term 6");
-      locStore.removeLocator(spoofedAForTerm6).wait(wait);
-    }
-
-    // Stop point A: attempt retirement BEFORE publishing loc6 -> loc5 MUST STAY!
-    retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, loc6, confirmOpen,
-        readTermOwner, {loc5}).wait(wait);
-    KJ_REQUIRE(locStore.objects.contains(key(loc5)));
-    retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, std::nullopt, confirmOpen,
-        readTermOwner, {loc5}).wait(wait);
-    KJ_REQUIRE(locStore.objects.contains(key(loc5)));
-
     // Authentic B publishes and confirms loc6 BEFORE OPEN.
     KJ_REQUIRE(publishLocator(locStore, hintStore, owner6, loc6, readTermOwner).wait(wait));
-    // Stop point B: loc6 exists, but term 6 is NOT OPEN yet -> loc5 MUST STAY!
-    retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, loc6, confirmOpen,
-        readTermOwner, {loc5}).wait(wait);
-    KJ_REQUIRE(locStore.objects.contains(key(loc5)));
-
-    // Stop point B2: unconfirmed replacement locator -> loc5 MUST STAY!
-    {
-      const AlarmLocator unconfirmedLoc6{"node-b", 2, SHARD_A, 6, std::string(32, 'f')};
-      auto pretendOpen = [&](Shard, Term) -> kj::Promise<bool> { co_return true; };
-      retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, unconfirmedLoc6,
-          pretendOpen, readTermOwner, {loc5}).wait(wait);
-      KJ_REQUIRE(locStore.objects.contains(key(loc5)));
-    }
 
     // Term 6 writes pre-OPEN markDue hint, then opens term 6.
     markDue(hintStore, SHARD_A, t6, {Database{Object{NS_A, OBJ_1}, 0}}, SHARD_COUNT,
         alwaysValidLease(), 4).wait(wait);
     hintStore.markOpenInBucket(SHARD_A, 6);
 
-    std::vector<std::string> candidates;
-    retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, loc6, confirmOpen,
-        readTermOwner, {loc5, loc6, locHigher, locOtherShard},
-        [&](const std::string& name) { candidates.push_back(name); }).wait(wait);
-    KJ_REQUIRE(candidates.size() == 1 && candidates.front() == key(loc5));
-    KJ_REQUIRE(locStore.objects.contains(key(loc5)));
-
     // Hold old delete of loc5 across term 7 publication and OPEN!
     locStore.holdRemoves = true;
-    auto retireP = retireObsoleteLocators(locStore, hintStore, owner6, SHARD_A, t6, loc6,
-        confirmOpen, readTermOwner, {loc5, loc6, locHigher, locOtherShard});
+    auto retireP = locStore.removeLocator(loc5);
     KJ_REQUIRE(!retireP.poll(wait));
     KJ_REQUIRE(locStore.heldRemoves.size() == 1);
 

@@ -3901,12 +3901,13 @@ void nodePortTest(std::string_view mode) {
       auto put = [&](const std::string& name, std::string bytes) {
         KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
       };
-      auto term = [&](uint32_t shard, uint64_t number, std::vector<std::string> partners = {}) {
+      auto term = [&](uint32_t shard, uint64_t number, std::vector<std::string> partners = {},
+          Member owner = {}, bool locator = true) {
         const uint32_t confirmations = partners.empty() ? 0 : 1;
-        TermRecord record{{scope.namespaceId, shard}, number, routeProbe.peer, "other", std::string(32, char(0x61 + number)),
-            std::move(partners), confirmations};
+        TermRecord record{{scope.namespaceId, shard}, number, owner.nodeId.empty() ? routeProbe.peer : owner, "other",
+            std::string(32, char(0x61 + number)), std::move(partners), confirmations};
         put(key(TermKey{record.shard, number, TermKey::TERM}), encodeTerm(record, expected.format));
-        put(key(termLocator(record)), "");
+        if (locator) put(key(termLocator(record)), "");
         return record;
       };
       auto end = [&](const TermRecord& record, EndMark::Kind kind) {
@@ -3914,6 +3915,11 @@ void nodePortTest(std::string_view mode) {
             encodeEnd({record.shard, record.number, record.owner, kind}, expected.format));
       };
       auto clue = [&](const TermRecord& record) { return objects.exists(key(termLocator(record))).wait(wait); };
+      // Old locators go beside the work.
+      auto gone = [&](const TermRecord& record) {
+        for (int i = 0; i < 200 && clue(record); ++i) timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+        return !clue(record);
+      };
       auto held = [&](uint32_t shard) { return shards.heldShardEpoch(scope.namespaceId, shard); };
       // Released, without an alarm: nobody takes it, and its clues go, also those of its earlier terms.
       std::vector<TermRecord> unused;
@@ -3923,15 +3929,40 @@ void nodePortTest(std::string_view mode) {
           end(unused.back(), number == 3 ? EndMark::RELEASED : EndMark::CONTINUED);
         }
       }
+      // The latest term belongs to a node that is alive. With its own locator there the older ones go.
+      // Without it they may be the only way to the shard.
+      const Member alive{"alive", 3};
+      membership.members[alive.nodeId] = {alive.nodeId, "127.0.0.1:4570", "3", 1, "active", 0, 0, 1,
+          "other", 0, INTER_NODE_GENERATION};
+      port.setMembers(membership);
+      std::vector<TermRecord> older;
+      for (uint32_t shard: {9, 10}) {
+        for (uint64_t number: {1, 2}) {
+          older.push_back(term(shard, number));
+          end(older.back(), EndMark::CONTINUED);
+        }
+      }
+      auto confirmed = term(9, 3, {}, alive), starting = term(10, 3, {}, alive, false);
       // Released with an alarm, and lost without a mark: both still get an owner by themselves.
-      auto alarm = term(7, 1), lost = term(8, 1, {self.nodeId});
+      auto alarm = term(7, 1), before = term(8, 1);
+      end(before, EndMark::CONTINUED);
+      auto lost = term(8, 2, {self.nodeId});
       put(alarmsPrefix(alarm.shard) + std::string(64, '7') + "/00000001-0000000000000001-0000000000000009", "");
       end(alarm, EndMark::RELEASED);
       discover();
-      KJ_REQUIRE(!held(5) && !held(6) && held(7) == 2 && held(8) == 2 && shards.heldCount() == 2,
+      KJ_REQUIRE(!held(5) && !held(6) && held(7) == 2 && held(8) == 3 && shards.heldCount() == 2,
           shards.heldCount(), held(5), held(6), held(7), held(8));
-      for (auto& record: unused) KJ_REQUIRE(!clue(record), "a clue of an unused shard stayed", record.number);
-      KJ_REQUIRE(clue(alarm) && clue(lost));
+      for (auto& record: unused) KJ_REQUIRE(gone(record), "a clue of an unused shard stayed", record.number);
+      KJ_REQUIRE(gone(older[0]) && gone(older[1]) && clue(confirmed) && clue(older[2]) && clue(older[3]) &&
+          !clue(starting), "wrong clues for a shard of another node");
+      // This node owns two of them now. Only the locators of its own terms are left.
+      discover();
+      KJ_REQUIRE(gone(alarm) && gone(before) && gone(lost));
+      for (uint32_t shard: {7, 8}) {
+        auto reader = shards.dataGrant({scope.namespaceId, shard}).wait(wait);
+        auto tip = reader->terms({}).tip({scope.namespaceId, shard}).wait(wait);
+        KJ_REQUIRE(tip.term.has_value() && tip.term->owner == self && clue(*tip.term), shard);
+      }
       // Its terms stay, and the next request finds it.
       auto route = shards.route(scope.namespaceId, 5).wait(wait);
       KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 4, route.code.c_str(), route.reason.c_str());
@@ -4833,6 +4864,15 @@ void nodePortTest(std::string_view mode) {
     shards.onShardTaken({});
     KJ_REQUIRE(sawContinuation && warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
         "partner switch broke the live route", warm.status, warm.reason.c_str(), warm.epoch, warm.dataEpoch);
+    // The new term has a locator of its own, and the one before goes.
+    auto locator = [&](uint64_t number) {
+      auto record = objects.get(key(TermKey{rolling, number, TermKey::TERM})).wait(wait);
+      return key(termLocator(decodeTerm(record.bytes, expected.format).value()));
+    };
+    KJ_REQUIRE(objects.exists(locator(3)).wait(wait));
+    for (int i = 0; i < 200 && objects.exists(locator(2)).wait(wait); ++i)
+      timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(!objects.exists(locator(2)).wait(wait), "a change of partners left its old locator");
     auto accepted = pending.wait(wait);
     KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&
         accepted.dataEpoch == warm.dataEpoch, "matching call lost at partner barrier", accepted.status);
