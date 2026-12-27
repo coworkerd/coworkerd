@@ -376,7 +376,9 @@ confirms. A new facet first needs its exact parent and name registered in the bu
 node.
 
 **A process or a machine that fails takes no confirmed write with it.** If all machines that hold
-a write lose their power at nearly the same time, the last moment of writing can be lost. The
+a write lose their power at nearly the same time, the last moment of writing can be lost: a
+fraction of a second, longer when the disks are busy. A request that wrote to an object and its
+facets can then be there only in part, because each of them has a database of its own. The
 same holds if the partners that answered lose their power right after their answers and the owner
 is gone before it has uploaded the write, by default within 30 seconds, or sent it again.
 
