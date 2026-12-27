@@ -247,6 +247,8 @@ public:
   // CONTROL-only: consume already-published native facts before interpreting a
   // transport failure. Does not poll the transport or create retry authority.
   void drainExecutionReports();
+  // Runs on CONTROL after a batch of durable budget tickets is returned.
+  void setDurableBudgetWake(std::function<void()> wake);
   size_t pendingExecutionReports() const;
   // Final CONTROL-side claim before the grant leaves. Binds the lease once;
   // it neither creates a capability nor submits a native attempt.

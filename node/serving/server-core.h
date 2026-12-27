@@ -1143,6 +1143,10 @@ public:
   }
 
   void reapExpiredLeases();
+  void consumeDurableReturns() {
+    runtime.drainExecutionReports();
+    expireLeases(monotonicTimeMs());
+  }
 
   // The catalog outlives both HTTP and peer admission on CONTROL.
   coworkerd::catalog::GatewayIngress* catalogIngress() const { return tenantCatalog; }

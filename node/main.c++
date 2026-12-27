@@ -366,6 +366,9 @@ int run(Launch launch) {
           std::getenv("COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF") != nullptr
       ? coworkerd::PeerCapabilities(0) : coworkerd::PEER_SOCKET_HANDOFF;
   membership->setPeerCapabilities(peerCapabilities | coworkerd::PEER_KEEPS_COVERED_FILES);
+  // Opt-in only while the peer protocol is under review.
+  const auto sessionCapabilities = environmentUnsigned("COWORKERD_TEST_SHORT_OBJECT_HTTP", 0, 1) == 1
+      ? peerCapabilities | coworkerd::PEER_SHORT_OBJECT_HTTP : peerCapabilities;
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
   std::vector<std::string> ownEndpoints = {std::string(coworkerd::egress::INGRESS_SCHEME) + "://" + launch.listenAddress,
@@ -492,8 +495,14 @@ int run(Launch launch) {
                            [&server]() { return server.maxNamedMemoryMiB(); }});
   server.setConfiguration(configuration, "{\"form\":\"" + launch.form + "\",\"configFile\":\"" + jsonEscape(launch.configFile.string()) +
       "\",\"experimentalNaiveLease\":" + (launch.experimentalNaiveLease ? "true" : "false") + "}");
+  if (sessionCapabilities & coworkerd::PEER_SHORT_OBJECT_HTTP) {
+    // Reap the already returned budgets before the idle 100 ms maintenance
+    // tick. Otherwise CONTROL keeps completed calls alive past the reply.
+    runtime.setDurableBudgetWake([&server] { server.consumeDurableReturns(); });
+  }
+  KJ_DEFER(runtime.setDurableBudgetWake({}));
   PeerForwarder peerForwarder(
-      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, peerCapabilities,
+      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, sessionCapabilities,
       runtime.invocationSocketBudget());
   // Durable Object shards: which this node owns, and where each request to an object runs (durable-shards.h).
   std::optional<coworkerd::data::OpenScratch> scratch;
@@ -887,9 +896,11 @@ int run(Launch launch) {
   auto peerObjectMailbox = std::make_shared<coworkerd::SelectedIngressMailbox>();
   peerConfig.peerObjectMailbox = peerObjectMailbox;
   peerCallerLeases = std::make_shared<coworkerd::PeerCallerLeaseControl>(timer);
+  if (sessionCapabilities & coworkerd::PEER_SHORT_OBJECT_HTTP)
+    peerCallerLeases->consumeReturns = [&server] { server.consumeDurableReturns(); };
   peerConfig.peerCallerLeases = peerCallerLeases->mailbox();
   peerConfig.newObjectCallerLease = coworkerd::newObjectCallerLease;
-  peerConfig.advertisedCapabilities = peerCapabilities;
+  peerConfig.advertisedCapabilities = sessionCapabilities;
   auto memoryBudget = runtime.invocationMemoryBudget();
   peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
       &headerTable, &peerAuth, &peerRpc, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget]() {

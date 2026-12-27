@@ -20,6 +20,7 @@
 #include "request-lease.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -95,6 +96,10 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PeerCallerLeaseControl);
 
   std::shared_ptr<Mailbox> mailbox() const { return toControl; }
+
+  // A transport completion and its budget can arrive on separate queues
+  // in either order. Consume only facts already published by their owners.
+  std::function<void()> consumeReturns;
 
   void close() {
     closed = true;
@@ -291,6 +296,14 @@ public:
       sources.erase(found);
       if (entry.lease) entry.lease->clearObserver();
     }
+  }
+
+  std::function<void()> notifyHttpFinished() const {
+    return [mailbox = toControl] {
+      if (mailbox) mailbox->send([](PeerCallerLeaseControl& control) {
+        if (control.consumeReturns) control.consumeReturns();
+      });
+    };
   }
 
   size_t activeSourceCountForTest() const { return sources.size(); }
