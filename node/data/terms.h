@@ -202,8 +202,10 @@ struct Takeover {
 // Only the validated tip authorizes the next transition. A separate
 // existence check suffices to fence service and authorize finish.
 // Why an owner's place is checked. SERVE goes by what the node's own rounds
-// have read, while they are fresh and its lease holds beyond doubt. A request
-// that changes the bucket follows the other two, and they always ask it.
+// have read, while they are fresh and its lease holds beyond doubt. The other
+// two always ask the bucket. They stand before what changes it: a cut, a new
+// facet's name, an upload, a permanent mark, a removal. Only the request to
+// delete a facet may go first (docs/durable-data-format.md §2.1).
 enum class OwnerCheck { SERVE, WRITE, PUBLISH };
 
 class TermStore {

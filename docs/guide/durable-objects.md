@@ -463,7 +463,8 @@ in time, the request fails and the write may or may not have been kept, as with 
 is not confirmed.
 
 `durableObjects.partnerGrants: false` in the node's configuration makes this node check every
-write in full. Each node decides for itself. Look at `durableLog.partnerGrants` in the node's
+write in full, and ask the store at every step of a first opening whether it still owns the
+object. Each node decides for itself. Look at `durableLog.partnerGrants` in the node's
 `GET /__coworkerd/state`:
 
 | Field | How to read it |
