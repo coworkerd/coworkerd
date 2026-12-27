@@ -115,6 +115,10 @@ public:
         peer(kj::mv(peer)) {}
 
   v1::rpc::PeerServer::Client& client() { return peer; }
+  uint64_t nextShortAttempt() {
+    KJ_REQUIRE(shortSequence != UINT64_MAX, "peer short-call sequence exhausted");
+    return ++shortSequence;
+  }
   uint64_t getGeneration() const { return generation; }
   uint64_t getSigningGeneration() const { return signingGeneration; }
   double openedAtMs() const { return openedAt; }
@@ -156,6 +160,7 @@ public:
   bool canFetchTails() const { return !disconnected && !tailFailed; }
 
 private:
+  uint64_t shortSequence = 0;
   // Destroy disconnectWatch -> peer -> rpcSystem -> stream -> connector -> address -> socketCredit.
   const uint64_t generation;
   const uint64_t signingGeneration;
@@ -353,6 +358,8 @@ public:
     });
     directoryWatch = watchDirectory().eagerlyEvaluate(nullptr);
   }
+
+  bool allowsShortHttp() const { return (advertisedCapabilities & PEER_SHORT_OBJECT_HTTP) != 0; }
 
   ~PeerSessionPool() noexcept(false) {
     directory.removeObserver(observerId);

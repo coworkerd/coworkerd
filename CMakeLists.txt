@@ -789,3 +789,5 @@ list(SORT module_fragments)
 foreach(fragment IN LISTS module_fragments)
   include("${fragment}")
 endforeach()
+
+include(node/short-http.cmake)
