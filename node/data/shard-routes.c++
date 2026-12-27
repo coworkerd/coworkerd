@@ -96,6 +96,11 @@ struct DurableShards::Registered final: Routes {
     return fence == service.ownerFenceThrough.end() || number > fence->second ? number : 0;
   }
 
+  uint64_t home(const Key& key) const override {
+    auto control = service.dataControl.lock();
+    return current(key) ? control->homeTerm({key.first, key.second}) : 0;
+  }
+
   bool switching(const Key& key) const override {
     auto it = serving.find(key);
     return it != serving.end() && it->second->binding->switching();
@@ -699,11 +704,10 @@ private:
     const std::string reason = proposal.number == 1 ? "first" : "takeover";
     // The kernel name and SQLite path follow the original opening.
     // Only O2 can carry them forward. Authority always uses the new term.
-    auto dataEpoch = proposal.number;
+    auto dataEpoch = home(key);
     if (continuedFrom) {
       auto& prior = service.held.at(key);
-      KJ_REQUIRE(prior.epoch == continuedFrom && prior.nodeEpoch == self.nodeEpoch);
-      dataEpoch = prior.dataEpoch;
+      KJ_REQUIRE(prior.epoch == continuedFrom && prior.nodeEpoch == self.nodeEpoch && prior.dataEpoch == dataEpoch);
     }
     service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason};
     ++service.takeovers[reason];
