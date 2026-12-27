@@ -1102,8 +1102,9 @@ An ordinary stop drains the node and writes `released` after settlement.
 One read of the local journals after the last writer serves the whole stop. An
 open term with no record left without the store's answer and no deletion of a
 facet left to compare needs only its mark, while the lease holds beyond doubt
-and the node's rounds are fresh (6.1). Judge both right before the create, and
-the lease once more after its answer. Nobody can have written a later term
+and the node's rounds are fresh (6.1). A leaving node keeps them going until its
+shards are handed over. Judge both right before the create, and the lease once
+more after its answer. Nobody can have written a later term
 without that mark, so nothing is listed first and the conditional create
 decides alone. Nothing is read after it: an end mark opens nothing, and a
 deleted namespace gets no next term. A pause of this machine that nothing has
