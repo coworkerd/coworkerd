@@ -833,7 +833,7 @@ kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {
 
 bool ProcessWriters::unconfirmed(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
-  return it != routes.end() && it->second->route == route && it->second->unconfirmed;
+  return it != routes.end() && it->second->route == route && it->second->unconfirmed && !it->second->closed;
 }
 
 bool ProcessWriters::settling(const WriterRoute& route) const {

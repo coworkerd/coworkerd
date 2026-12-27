@@ -862,7 +862,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       // Neither needs the store or another process.
       close(a);
       KJ_REQUIRE(!running.poll(wait) && !channel.available(a.route));
-      KJ_REQUIRE(channel.settling(a.route) && !channel.canReopen(a.route));
+      KJ_REQUIRE(channel.settling(a.route) && !channel.canReopen(a.route) && !channel.unconfirmed(a.route));
       Database sibling{db.object, 1};
       auto& history = a.guard->history;
       auto reserve = [&] { return a.guard->sizes.siblingReserve(sibling); };
@@ -874,9 +874,11 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(!confirmations && failures == 1 && !refusals, "the process received one timeout");
       KJ_REQUIRE(!a.disk.pending && log.confirmedThrough(db, term) == 2 && !history.writesPending() && reserve() == 0,
           "late partner confirmation left a pending shrink");
-      KJ_REQUIRE(channel.unconfirmed(a.route) && !budget->reserve(db, term, 1) &&
-          log.unuploaded(0, 2).size() == 2, "late confirmation changed the reply or retired the upload");
-      KJ_REQUIRE(!channel.settling(a.route) && channel.canReopen(a.route) && channel.detachClosed(a.route) &&
+      KJ_REQUIRE(!budget->reserve(db, term, 1) && log.unuploaded(0, 2).size() == 2,
+          "late confirmation retired the upload");
+      KJ_REQUIRE(!channel.settling(a.route) && !channel.unconfirmed(a.route),
+          "the next request is still refused after the write has its confirmation");
+      KJ_REQUIRE(channel.canReopen(a.route) && channel.detachClosed(a.route) &&
           channel.ready() && !channel.failed(), "a closed object still holds the shared process");
       PartnerView lostPeer{{a.winner.owner, {"p", 2}}, {{"p", false, false, 101}}, true, 100};
       PartnerRefresh<PartnerView> partners{a.winner, 1024, [&]() -> PartnerView& { return lostPeer; },

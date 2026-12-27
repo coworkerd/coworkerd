@@ -115,6 +115,7 @@ public:
   // still has to settle its ledger and publish the unconfirmed tail.
   kj::Promise<void> retire(WriterRoute);
   kj::Promise<void> detachFacet(WriterRoute);
+  // A write of an open object ran out of time. Once closed, its log decides.
   bool unconfirmed(const WriterRoute&) const;
   // A write of a closed object that the log can still confirm. The object
   // opens its own files again when it has.
