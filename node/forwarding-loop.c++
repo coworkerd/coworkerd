@@ -1146,6 +1146,11 @@ public:
   }
 
 private:
+  using ObjectAdmission = std::variant<InvocationRejection, v1::rpc::EventDispatcher::Client>;
+  kj::Promise<ObjectAdmission> admitObject(v1::rpc::ObjectInvocation::Reader remote,
+      CallerLeaseSnapshot callerState, std::shared_ptr<RequestLease> caller,
+      OpenObjectInvocationContext* original);
+
   v1::rpc::PeerServer::Client& legacy() {
     KJ_IF_SOME(client, legacyClient) { return client; }
     auto req = peerControl.legacyPeerRequest();
@@ -2436,6 +2441,21 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
     co_return;
   }
 
+  auto admission = co_await admitObject(remote, callerState, {}, &context);
+  auto result = context.initResults().initResult();
+  if (auto* refusal = std::get_if<InvocationRejection>(&admission)) {
+    writePeerRejection(result.initRejected(), *refusal);
+  } else {
+    result.setAccepted(kj::mv(std::get<v1::rpc::EventDispatcher::Client>(admission)));
+  }
+}
+
+// Both entries must pass the same CONTROL admission and owner dispatch gate.
+// A combined call already owns its caller locally. Re-exporting it to this
+// session and watching that capability would create a second lease.
+kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
+    v1::rpc::ObjectInvocation::Reader remote, CallerLeaseSnapshot callerState,
+    std::shared_ptr<RequestLease> caller, OpenObjectInvocationContext* original) {
   const auto receivedAt = monotonicTimeMs();
   const auto remainingMs = remote.getRemainingMs();
   const auto deadline = receivedAt + remainingMs;
@@ -2451,25 +2471,22 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
     peerBindingRefusals.fetch_add(1, std::memory_order_relaxed);
     InvocationRejection refusal{503, "OVERLOADED", "node peer object preparation memory"};
     refusal.notExecuted = refusal.retryable = true;
-    writePeerRejection(context.initResults().initResult().initRejected(), refusal);
-    co_return;
+    co_return ObjectAdmission(std::move(refusal));
   }
 
   auto selected = std::make_shared<SelectedIngressRequest>();
   selected->memory = std::move(credit);
   selected->binding.emplace();
   selected->grantReturn = receiver->sender();
-  std::shared_ptr<RequestLease> caller;
-  if (remote.hasCallerLease()) {
-    caller = watchCallerLease(timer, remote.getCallerLease(), callerState);
-    if (peerCallerLeases != nullptr) {
-      selected->callerLease = peerCallerLeases->mirror(caller);
-    }
+  const bool shortHttp = original == nullptr;
+  if (remote.hasCallerLease()) caller = watchCallerLease(timer, remote.getCallerLease(), callerState);
+  if (caller && peerCallerLeases) {
+    selected->callerLease = peerCallerLeases->mirror(caller, shortHttp);
   }
   auto attempt = std::make_shared<AcceptingIngressAttempt>(selected, native, factory, timer, background,
       memory, std::move(reservation));
   if (caller) attempt->followPeerCaller(caller);
-  if (peerCallerLeases && (peerCapabilities & PEER_SHORT_OBJECT_HTTP))
+  if (peerCallerLeases && shortHttp)
     attempt->notifyPeerFinish = peerCallerLeases->notifyHttpFinished();
   if (frameRoute) {
     attempt->frameRoute.emplace(BindingFrameRoute{kj::cp(frameRoute->gateway), frameRoute->mailbox, frameRoute->headers});
@@ -2490,13 +2507,13 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   request.setInvocation(remote);
   if (caller) {
     if (peerCallerLeases != nullptr) {
-      request.getInvocation().disownCallerLease();
+      if (remote.hasCallerLease()) request.getInvocation().disownCallerLease();
     } else {
       request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(caller));
     }
   }
   request.setTransport(kj::heap<AcceptingIngressTransport>(attempt, gate));
-  context.releaseParams();
+  if (original) original->releaseParams();
   auto preparation = request.send().then([](auto response) {
     auto result = response.getResult();
     auto prepared = std::make_shared<PeerObjectPreparation>();
@@ -2510,14 +2527,12 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   auto route = co_await kj::mv(gate->admitted.promise).then([] {
     return std::shared_ptr<PeerObjectPreparation>{};
   }).exclusiveJoin(preparation.addBranch());
-  auto result = context.initResults().initResult();
   if (route) {
     KJ_REQUIRE(route->refusal.has_value(), "peer object admission settled before route acknowledgement");
-    writePeerRejection(result.initRejected(), *route->refusal);
-    co_return;
+    co_return ObjectAdmission(std::move(*route->refusal));
   }
-  result.setAccepted(kj::heap<LoopPeerObjectDispatcher>(
-      std::move(gate), preparation.addBranch(), std::move(attempt), factory, timer, deadline, std::move(caller)));
+  co_return ObjectAdmission(v1::rpc::EventDispatcher::Client(kj::heap<LoopPeerObjectDispatcher>(
+      std::move(gate), preparation.addBranch(), std::move(attempt), factory, timer, deadline, std::move(caller))));
 }
 
 kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
@@ -2532,7 +2547,8 @@ kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
       remote.totalSize().wordCount <= 8192 && params.totalSize().wordCount <= 8192 + 2048 + 8 &&
       short_http::validRequest(params.getHttp(), frameRoute->headers), "invalid short object invocation");
   const auto receipt = timer.now() + 5 * kj::MILLISECONDS;
-  auto entry = shortCallers.begin(timer, params.getAttempt(), readCallerLeaseState(timer, remote.getCallerLeaseState()));
+  const auto callerState = readCallerLeaseState(timer, remote.getCallerLeaseState());
+  auto entry = shortCallers.begin(timer, params.getAttempt(), callerState);
   auto result = context.initResults().initResult();
   auto credit = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS,
       2 * short_http::METADATA_LIMIT + short_http::BODY_LIMIT);
@@ -2543,19 +2559,14 @@ kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
     co_return;
   }
   {
-    // Route through this session's admission, owner gate and native dispatcher.
-    auto request = thisCap().openObjectInvocationRequest();
-    request.setInvocation(remote);
-    request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(entry->lease));
-    auto opened = co_await request.send();
-    auto admission = opened.getResult();
-    if (admission.isRejected()) {
-      result.setRejected(admission.getRejected());
+    auto admission = co_await admitObject(remote, callerState, entry->lease, nullptr);
+    if (auto* refusal = std::get_if<InvocationRejection>(&admission)) {
       // This owner alone can prove the dispatch gate was never opened.
-      result.getRejected().setNotExecuted(true);
+      refusal->notExecuted = true;
+      writePeerRejection(result.initRejected(), *refusal);
       co_return;
     }
-    auto http = admission.getAccepted().getHttpServiceRequest().send();
+    auto http = std::get<v1::rpc::EventDispatcher::Client>(admission).getHttpServiceRequest().send();
     auto service = factory.capnpToKj(http.getHttp()).attach(kj::mv(http), kj::mv(credit));
     // A prompt value doubles as the admission receipt. Return the same
     // running service if the handler or its body needs longer.
