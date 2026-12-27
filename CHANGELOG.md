@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.10 (2026-12-27)
+
+Upgrade from 0.7.4 to 0.7.9, one node at a time. The bucket does not change. You can go back to 0.7.9, not further. See the
+[0.7.10 release notes](docs/releases/0.7.10.md).
+
+- A write that is not confirmed in time closes its whole object at once, root and facets, and the next request opens it again
+  from its own files. The process with the other objects is no longer replaced for it.
+  [#1001](https://github.com/coworkerd/coworkerd/issues/1001), [#1138](https://github.com/coworkerd/coworkerd/issues/1138),
+  [#1162](https://github.com/coworkerd/coworkerd/pull/1162), [coworkerd/workerd#101](https://github.com/coworkerd/workerd/pull/101)
+- A facet that did not start or that broke is stopped, and the next call starts it again. The kernel is
+  `kernel-cb406f35dd31-run-52076253573-1`. [#1138](https://github.com/coworkerd/coworkerd/issues/1138),
+  [coworkerd/workerd#102](https://github.com/coworkerd/workerd/pull/102)
+- A growing write is no longer refused with `DO_OBJECT_TOO_LARGE` after a moment in which the node was in doubt about its
+  lease. [#1162](https://github.com/coworkerd/coworkerd/pull/1162)
+
 ## 0.7.9 (2026-12-27)
 
 Upgrade from 0.7.4 to 0.7.8, one node at a time. The bucket does not change. There is no way back to an older version. See the
