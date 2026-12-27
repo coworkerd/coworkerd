@@ -135,6 +135,8 @@ struct DurableShards::Registered final: Routes {
       it->second->schedule.peerChanged();
   }
 
+  void used(const Key& key, uint64_t nowMs) override { turns.used({key.first, key.second}, nowMs); }
+
   void fence(const Key& key, uint64_t through) override {
     auto it = serving.find(key);
     if (it != serving.end() && it->second->binding->winner().number <= through) serving.erase(it);
@@ -398,6 +400,10 @@ private:
     if (!original.expired() && unresolved.contains(key) && !current(key)) revisit(key);
   }
 
+  uint64_t nowMs() const { return (service.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS; }
+
+  data::PartnerTurns turns;
+
   DurableShards& service;
   std::map<Key, kj::ForkedPromise<ShardRoute>> pending;
   std::shared_ptr<const uint8_t> session = std::make_shared<const uint8_t>();
@@ -470,7 +476,12 @@ private:
         return service.timer.afterDelay(ms.value_or(1000) * kj::MILLISECONDS);
       },
       [] { return termNonce(); }, [] { return realClockUnixMs(); },
-      [this](const kj::Exception& failure) { service.taskFailed(failure.clone()); }
+      [this](const kj::Exception& failure) { service.taskFailed(failure.clone()); },
+      [this, active] {
+        auto& key = KJ_REQUIRE_NONNULL(active).key;
+        auto it = service.held.find(key);
+        return turns.next({key.first, key.second}, it == service.held.end() ? 0 : it->second.lastUsedMs);
+      }
     };
   }
   std::map<Key, std::unique_ptr<Serving>> serving;
@@ -775,11 +786,13 @@ private:
     // The kernel name and SQLite path follow the original opening.
     // Only O2 can carry them forward. Authority always uses the new term.
     auto dataEpoch = home(key);
+    auto lastUsed = nowMs();
     if (continuedFrom) {
       auto& prior = service.held.at(key);
+      lastUsed = prior.lastUsedMs;
       KJ_REQUIRE(prior.epoch == continuedFrom && prior.nodeEpoch == self.nodeEpoch && prior.dataEpoch == dataEpoch);
     }
-    service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason};
+    service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason, lastUsed};
     ++service.takeovers[reason];
     if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, continuedFrom, dataEpoch);
     ShardRoute route;

@@ -1038,6 +1038,51 @@ void validators(kj::WaitScope& wait) {
 }
 }  // namespace
 
+// A few changes at a time, the shards used last in front.
+void turns(kj::WaitScope& wait) {
+  PartnerTurns queue;
+  auto at = [](uint32_t n) { return Shard{shard.namespaceId, n}; };
+  std::vector<uint32_t> began;
+  std::map<uint32_t, kj::Own<void>> places;
+  std::map<uint32_t, kj::Promise<void>> asking;
+  auto ask = [&](uint32_t n, uint64_t lastUsed) {
+    asking.emplace(n, queue.next(at(n), lastUsed).then([&, n](kj::Own<void> place) {
+      began.push_back(n);
+      places.emplace(n, kj::mv(place));
+    }).eagerlyEvaluate(nullptr));
+  };
+  auto settled = [&] {
+    kj::Promise<void> never = kj::NEVER_DONE;
+    never.poll(wait);  // runs the loop until nothing is left to do
+  };
+  // All ask in one moment. The order of asking does not matter.
+  for (uint32_t n = 0; n < 40; ++n) ask(n, n == 33 ? 900 : n == 21 ? 800 : 1);
+  settled();
+  // Who gets a place in the same moment may start in any order.
+  check(began.size() == PartnerTurns::PLACES && places.contains(33) && places.contains(21),
+      "wrong first changes");
+  // A write on a waiting shard moves it to the front. One that gave up takes no place.
+  uint32_t next = 39;
+  while (places.contains(next)) --next;
+  queue.used(at(next), 950);
+  uint32_t gone = next - 1;
+  while (places.contains(gone)) --gone;
+  asking.erase(gone);
+  places.erase(33);
+  settled();
+  check(began.size() == PartnerTurns::PLACES + 1 && began.back() == next, "a shard with a write had to wait");
+  while (!places.empty()) {
+    places.erase(places.begin());
+    settled();
+    check(places.size() <= PartnerTurns::PLACES, "too many changes at once");
+  }
+  check(began.size() == 39 && std::ranges::count(began, gone) == 0, "lost a change");
+  // The queue is as good as new.
+  ask(100, 1);
+  settled();
+  check(began.back() == 100, "a place was lost");
+}
+
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
@@ -1062,4 +1107,5 @@ int main() {
   cancelled(wait);
   adoption(wait);
   ownerGuards(wait);
+  turns(wait);
 }
