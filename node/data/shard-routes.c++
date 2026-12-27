@@ -114,7 +114,9 @@ struct DurableShards::Registered final: Routes {
     for (auto& [id, member]: service.membership.members)
       if (member.state == "active" && member.durableProcesses) active.emplace(id, member.epoch);
     if (active == observed) return;
-    // A registration can disappear before its term gets a locator.
+    // A registration that ended can have left shards that need an owner. Its
+    // locators lead there. A term that ended before it had one confirmed
+    // nothing, and the clue of the term before it is still there.
     // A peer disconnect or a new address alone cannot trigger takeover.
     if (std::any_of(observed.begin(), observed.end(), [&](auto& prior) {
       auto member = active.find(prior.first);
