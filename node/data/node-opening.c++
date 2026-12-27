@@ -213,7 +213,7 @@ struct ProcessPin {
 struct RootRoute {
   std::shared_ptr<const WriterDispatch> target;
   ServingOpens::Open opening;
-  // Whether any of it came from the open database of a former term, not from
+  // Whether any of it came from what a former term knew of a database, not from
   // the bucket. The installation can outlive this route.
   std::shared_ptr<bool> usedKept = std::make_shared<bool>(false);
 };
@@ -1513,8 +1513,8 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
     co_return measured;
   }
-  // The process of this request may still have the database open from an
-  // earlier term of this owner. Otherwise the bucket supplies everything.
+  // The process of this request may still have the database from an earlier
+  // term of this owner. Otherwise the bucket supplies everything.
   std::shared_ptr<const CarriedDatabase> kept;
   if (request.process && !recoverEarlier && !restore) {
     auto& process = *request.process;

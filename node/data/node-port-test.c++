@@ -1253,7 +1253,7 @@ struct EmptyWriter {
 
   // Commits one page of a one-page database, the first one in a fresh WAL.
   // Leaves the answer on the socket.
-  struct Wal { uint32_t frames = 0, a = 0, b = 0; };
+  struct Wal { uint32_t frames = 0, a = 0, b = 0; uint64_t attempts = 0; std::string header; };
   std::map<uint32_t, Wal> wals;
   static std::string pageAfter(uint32_t commits) { return std::string(4096, char(commits)); }
   void commit(uint32_t facet, uint64_t request) {
@@ -1284,7 +1284,7 @@ struct EmptyWriter {
     auto action = [&](uint8_t n, std::string payload) {
       return little(12, 1) + little(n + facet * 100 + frame * 1000, 8) + id + little(n, 1) + payload;
     };
-    auto attempt = id + little(frame, 8);
+    auto attempt = id + little(++wal.attempts, 8);
     send(action(5, attempt + little(4096, 4) + little(frame > 1, 4) + little(1, 4) + little(frame, 4) +
         little(1, 4) + little(0, 1)));
     char granted[4 + 19];
@@ -1297,6 +1297,7 @@ struct EmptyWriter {
     if (frame == 1) {
       bytes = be(0x377f0683) + be(3007000) + be(4096) + std::string(12, 0);
       bytes += sum(bytes);
+      wal.header = bytes;
     }
     auto header = be(1) + be(1);
     auto page = pageAfter(frame);
@@ -1306,6 +1307,46 @@ struct EmptyWriter {
         text(ref.storageId) + little(facet, 4) + little(0, 4) + text(facet ? "room" : "") + little(1, 8) +
         little(0, 8) + little(4096, 4) + little(frame, 4) + little(1, 4) + little(1, 4) + std::string(24, 0) +
         little(frame == 1, 1) + bytes);
+  }
+  // SQLite closes the database. Its file stays, with everything in the WAL.
+  kj::Promise<void> close(uint32_t facet) {
+    auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch) + "/" + std::to_string(facet);
+    auto body = little(7, 1) + little(firstOpen + facet, 8) + little(name.size(), 2) + name + std::string(16, 0);
+    body = little(body.size(), 4) + body;
+    co_await peer->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+  }
+  // Opens a database that is not new to the node. Returns the last commit in
+  // the file that the node names.
+  uint64_t reopen(uint32_t facet) {
+    auto& wal = wals[facet];
+    wal.attempts = 0;
+    auto id = little(firstOpen + facet, 8);
+    auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
+    auto exchange = [&](std::string body, size_t size) {
+      body = little(body.size(), 4) + body;
+      peer->write(kj::arrayPtr(body.data(), body.size()).asBytes()).wait(io.waitScope);
+      std::string reply(4 + size, 0);
+      peer->read(kj::arrayPtr(reply.data(), reply.size()).asBytes()).wait(io.waitScope);
+      KJ_REQUIRE(!reply[size == 10 ? 4 + 9 : 4 + 18], "refused to open the database again");
+      return reply;
+    };
+    auto action = [&](uint8_t n, std::string payload, size_t more = 0) {
+      return exchange(little(12, 1) + little(n + facet * 10, 8) + id + little(n, 1) + payload, 19 + more);
+    };
+    auto ref = makeRootStorageRef(root.namespaceId, root.objectId, root.dataEpoch);
+    auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
+    auto storage = text(ref.storageId) + little(facet, 4) + little(0, 4) + text(facet ? "room" : "");
+    auto selected = action(1, text(name) + text(ref.uniqueKey) + storage, 176).substr(4 + 19 + 128 + 4 + 8);
+    auto number = [&](size_t at) { return uint64_t(uint8_t(selected[at])); };
+    auto through = number(0);
+    KJ_REQUIRE(number(12) == 1, "another image", process.c_str(), facet, through, number(16));
+    if (number(16) != wal.frames) return through;  // Not the file that the process has.
+    action(2, little(1, 4) + pageAfter(wal.frames));
+    action(3, {});
+    exchange(little(3, 1) + id + text(name + "/" + std::to_string(facet)) + text(name) + storage +
+        std::string(8, 0) + little(wal.frames, 4) + std::string(32, 0), 10);
+    action(4, id + little(wal.frames, 4) + wal.header);
+    return through;
   }
   // Answers by request, 0 for a confirmed one.
   std::map<uint8_t, uint8_t> outcomes(size_t count, kj::Duration within) {
@@ -1323,7 +1364,7 @@ struct EmptyWriter {
   auto reserve(uint64_t epoch, uint64_t generation) {
     KJ_REQUIRE(port.openObject(root, epoch).wait(io.waitScope).ready);
     auto place = port.reserveObject(root, epoch, process, generation, "v1").wait(io.waitScope);
-    KJ_REQUIRE(place.ready, place.code.c_str(), place.reason.c_str());
+    KJ_REQUIRE(place.ready, process.c_str(), place.code.c_str(), place.reason.c_str());
     return place;
   }
 };
@@ -4684,6 +4725,25 @@ void nodePortTest(std::string_view mode) {
     leaverPlace.hold.sent();
     leaver.attach(false);
     leaver.commit(0, 45);
+    // Two objects are closed at the time of the change, as most are. One is
+    // used under the next term, the other only after another owner had it.
+    EmptyWriter sleeper{io, port, *channel}, absent{io, port, *channel};
+    sleeper.process = "sleeper";
+    absent.process = "absent";
+    sleeper.root = absent.root = writer.root;
+    sleeper.root.objectId.back() = '9';
+    absent.root.objectId.back() = '8';
+    sleeper.launch(17);
+    absent.launch(18);
+    auto sleeperPlace = sleeper.reserve(1, 17), absentPlace = absent.reserve(1, 18);
+    sleeperPlace.hold.sent();
+    absentPlace.hold.sent();
+    sleeper.attach(false);
+    sleeper.attach(false, 7);
+    absent.attach(false);
+    sleeper.commit(0, 46);
+    sleeper.commit(7, 47);
+    absent.commit(0, 48);
     refused(append(), wait);  // The immutable end for term 1 still fences the old sender.
     bool sawContinuation = false;
     shards.onShardTaken([&](const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t data) {
@@ -4717,6 +4777,14 @@ void nodePortTest(std::string_view mode) {
     busyPlace.hold.finish();
     KJ_REQUIRE(leaver.outcomes(1, kj::SECONDS)[45] == 0);
     leaverPlace.hold.finish();
+    KJ_REQUIRE(sleeper.outcomes(2, kj::SECONDS) == (std::map<uint8_t, uint8_t>{{46, 0}, {47, 0}}) &&
+        absent.outcomes(1, kj::SECONDS)[48] == 0);
+    sleeper.close(7).wait(wait);
+    sleeper.close(0).wait(wait);
+    absent.close(0).wait(wait);
+    timer.afterDelay(20 * kj::MILLISECONDS).wait(wait);
+    sleeperPlace.hold.finish();
+    absentPlace.hold.finish();
     timer.timeoutAfter(kj::SECONDS, kj::mv(stopped)).wait(wait);
     auto switched = [&]() -> kj::Promise<ShardRoute> {
       for (;;) {
@@ -4818,24 +4886,18 @@ void nodePortTest(std::string_view mode) {
         return n;
       };
       const std::string_view carried = "\"database-carried\"", refusal = "\"database-not-carried\"";
-      // A process closes its database while it is being carried over. That
-      // call starts again and reads the bucket. No caller sees a failure.
+      // A process closes its database while it is being carried over. The
+      // call goes on with the file.
       leaver.root.shardEpoch = warm.epoch;
       test::keptAdopted = [&](const Database&) -> kj::Promise<void> {
-        auto name = durableHostName(leaver.root.namespaceId, leaver.root.objectId, leaver.root.dataEpoch) + "/0";
-        auto body = little(7, 1) + little(1, 8) + little(name.size(), 2) + name + std::string(16, 0);
-        body = little(body.size(), 4) + body;
-        co_await leaver.peer->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+        co_await leaver.close(0);
         co_await timer.afterDelay(50 * kj::MILLISECONDS);
       };
       KJ_DEFER(test::keptAdopted = {});
-      KJ_REQUIRE(port.openObject(leaver.root, 1).wait(wait).ready);
-      auto closed = port.reserveObject(leaver.root, 1, "leaver", 16, "v1").wait(wait);
-      KJ_REQUIRE(!closed.ready && closed.notReady && events(carried) == 1, closed.code.c_str(), text.c_str());
+      auto closing = leaver.reserve(1, 16);
+      closing.hold.neverSent();
       test::keptAdopted = {};
-      auto retried = leaver.reserve(1, 16);
-      KJ_REQUIRE(events(carried) == 1 && !events(refusal), "a closed database was carried again", text.c_str());
-      retried.hold.neverSent();
+      KJ_REQUIRE(events(carried) == 1 && !events(refusal), text.c_str());
       leaver.peer = nullptr;
       channel->ended("leaver-16").wait(wait);
       busy.root.shardEpoch = warm.epoch;
@@ -4847,13 +4909,27 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(later == (std::map<uint8_t, uint8_t>{{43, 0}, {44, 0}}), later[43], later[44]);
       again.hold.finish();
       KJ_REQUIRE(events(carried) == 3 && !events(refusal), text.c_str());
+      // The one that was closed opens its files again, each when it is used.
+      sleeper.root.shardEpoch = warm.epoch;
+      auto woken = sleeper.reserve(1, 17);
+      woken.hold.sent();
+      sleeper.firstOpen = 101;
+      KJ_REQUIRE(sleeper.reopen(0) == 1 && events(carried) == 4);
+      sleeper.commit(0, 49);
+      KJ_REQUIRE(sleeper.outcomes(1, 2 * kj::SECONDS)[49] == 0);
+      KJ_REQUIRE(sleeper.reopen(7) == 1 && events(carried) == 5 && !events(refusal), text.c_str());
+      sleeper.commit(7, 50);
+      KJ_REQUIRE(sleeper.outcomes(1, 2 * kj::SECONDS)[50] == 0);
+      woken.hold.finish();
       // What is in the bucket after that is the whole database, for whoever
       // knows nothing else.
       busy.peer = nullptr;
       channel->ended("busy-15").wait(wait);
+      sleeper.peer = nullptr;
+      channel->ended("sleeper-17").wait(wait);
       auto page = ltx::pageChecksum(1, EmptyWriter::pageAfter(2));
-      for (uint32_t number: {7u, 0u}) {
-        Database written{{rolling.namespaceId, busy.root.objectId}, number ? 1u : 0u};
+      for (auto& [object, number]: {std::pair{&busy, 7u}, {&busy, 0u}, {&sleeper, 7u}, {&sleeper, 0u}}) {
+        Database written{{rolling.namespaceId, object->root.objectId}, number ? 1u : 0u};
         KJ_REQUIRE(current->drainWriter(written, 3).wait(wait) == 2);
         auto slot = std::make_shared<ProbeSlot>();
         slot->term = 3;
@@ -4881,6 +4957,37 @@ void nodePortTest(std::string_view mode) {
     channel->ended("idle-13").wait(wait);
     writer.peer = nullptr;
     channel->ended("empty-12").wait(wait);
+    // Another owner has written since. The process still has the closed file
+    // of its own time, and never gets to see it again.
+    {
+      auto create = [&](std::string name, std::string bytes) {
+        KJ_REQUIRE(objects.createOnce(std::move(name), std::move(bytes)).wait(wait).created);
+      };
+      create(key(TermKey{rolling, 3, TermKey::END}), encodeEnd({rolling, 3, self, EndMark::RELEASED}, expected.format));
+      create(key(TermKey{rolling, 4, TermKey::TERM}),
+          encodeTerm({rolling, 4, peer, "other", std::string(32, 'f'), {}, 0}, expected.format));
+      Database moved{{rolling.namespaceId, absent.root.objectId}, 0};
+      create(key(FileKey{moved, {File::CUT, 2, 2, 4}}), state::formatOnlyBody(expected.format));
+      std::string log, bytes(4096, 'q');
+      auto format = ltx::codec().outputFormat();
+      auto before = ltx::pageChecksum(1, EmptyWriter::pageAfter(1));
+      auto sum = ltx::databaseChecksum(4096, std::vector<uint64_t>{before});
+      ltx::codec().write({format.version, format.flags, 4096, 1, 2, 2, sum, 1000},
+          ltx::replacePage(sum, before, ltx::pageChecksum(1, bytes)),
+          [&](const ltx::Page& emit) { emit(1, bytes); }, [&](std::string_view chunk) { log += chunk; });
+      create(key(FileKey{moved, {File::SMALL_LOG, 2, 2, 4}}), log);
+      create(key(TermKey{rolling, 4, TermKey::END}), encodeEnd({rolling, 4, peer, EndMark::RELEASED}, expected.format));
+      auto back = shards.route(rolling.namespaceId, rolling.number).wait(wait);
+      KJ_REQUIRE(back.kind == ShardRoute::Kind::LOCAL && back.epoch == 5 && back.dataEpoch == 5, back.epoch, back.status);
+      absent.root.shardEpoch = absent.root.dataEpoch = back.epoch;
+      absent.firstOpen = 101;
+      auto returned = absent.reserve(1, 18);
+      returned.hold.sent();
+      KJ_REQUIRE(absent.reopen(0) == 2, "opened the file from before another owner's write");
+      absent.peer = nullptr;
+      returned.hold.finish();
+      channel->ended("absent-18").wait(wait);
+    }
 
     // Membership can also change between S2 selection and dispatch.
     // The first proposal must not be sent with the stale partner set.

@@ -849,19 +849,22 @@ kj::Promise<void> WriterHost::install(Opening input) {
   if (!route.facet) {
     for (auto& [_, other]: children) {
       if (other == registered || !other->connection) continue;
-      if (other->connection->preserved(route)) {
+      if (other->connection->preserved(route, false)) {
         KJ_REQUIRE(other->connection->close(route), "previous process still has this SQLite open");
       }
     }
   }
-  if (auto kept = child.connection->preserved(route)) {
-    writer.definition = kept->definition;
-    KJ_REQUIRE(bool(kept->home), "missing continued writer state");
-    writer.home = kept->home;
+  const bool kept = input->image->recovered.database.sidecarKept;
+  if (auto open = child.connection->preserved(route, kept)) {
+    writer.definition = open->definition;
+    KJ_REQUIRE(bool(open->home), "missing continued writer state");
+    writer.home = open->home;
     writer.holds->dispatched = true;
+  } else if (kept) {
+    // Closed, with its file in place. If that has changed since this opening
+    // was prepared, the next one reads the bucket.
+    KJ_REQUIRE(child.connection->canContinue(route), "the kept database cannot go on");
   } else {
-    // It was open when this opening was prepared. The next one reads the bucket.
-    KJ_REQUIRE(!input->image->recovered.database.sidecarKept, "the kept database has closed");
     co_await log.prepareWriterImage(input);
   }
   KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
@@ -1339,7 +1342,8 @@ std::shared_ptr<const CarriedDatabase> WriterHost::carried(const Database& db, T
     // Without a channel it is only a question for the size.
     if (channel) {
       auto fields = "\"database\":" + json::quote(databasePrefix(db)) +
-          ",\"term\":" + std::to_string(writer.opening->term());
+          ",\"term\":" + std::to_string(writer.opening->term()) + ",\"open\":" +
+          (child->connection->available(writer.opening->route()) ? "true" : "false");
       if (reason) fields += ",\"reason\":" + json::quote(*reason);
       log.log(reason ? "database-not-carried" : "database-carried", fields);
     }
@@ -1369,6 +1373,7 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
   KJ_REQUIRE(writer.leased() && !writer.holds->count, "owner is still in use");
   auto child = writer.child.lock();
   const char* obstacle = nullptr;
+  auto open = [&](Writer& member) { return child->connection->available(member.opening->route()); };
   auto eligible = [&](Writer& member) {
     auto parked = [&] {
       return member.home->sockets && member.home->sockets->parkedOpen.load(std::memory_order_acquire);
@@ -1377,8 +1382,9 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
         member.installing || member.closing || member.selecting ? "it is being opened or closed" :
         member.holds->count ? "a request came in" :
         member.definitionDeadline ? "new code replaces it" :
-        parked() ? "its sockets are parked" :
-        !child->connection->canContinue(member.opening->route()) ? "the process has closed it" : nullptr;
+        parked() || (!open(member) && member.home->relays.use_count() != 1) ? "its sockets are parked" :
+        child->connection->canContinue(member.opening->route()) ? nullptr :
+        open(member) ? "a write or a close is under way" : "its file cannot be opened again";
     return !obstacle;
   };
   // CONTROL fences the whole tree and drains in database order. Decide
@@ -1394,6 +1400,8 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
         keep = false;
         break;
       }
+      // A closed one is opened when it is used.
+      if (!open(member)) continue;
       auto handle = member.handle();
       writer.home->pendingFacets[handle->database.number] = handle;
     }

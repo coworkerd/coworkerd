@@ -226,7 +226,7 @@ public:
     return result;
   }
 
-  // What an earlier term of this owner left of a database that is still open
+  // What an earlier term of this owner left of a database that can go on
   // in its process, or null.
   kj::Promise<std::shared_ptr<const CarriedDatabase>> carried(std::shared_ptr<OpenedShard> held, Database,
       std::optional<std::string> channel = {}) const;
