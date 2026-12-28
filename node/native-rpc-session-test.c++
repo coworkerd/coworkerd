@@ -231,7 +231,9 @@ kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::
   if (stale) ++endpoint.processGeneration;
   co_await stream.write(kj::arrayPtr(&accepted, 1));
   capnp::MallocMessageBuilder reply;
-  endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
+  auto receipt = reply.initRoot<rpc::NativeExecutionEndpoint>();
+  endpoint.write(receipt);
+  if (!durable && accepted == 'A') receipt.setRegistrationResident(26);
   co_await capnp::writeMessage(stream, reply);
 }
 
@@ -285,6 +287,7 @@ void exerciseExecutionReceipts() {
       session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
   const auto& result = KJ_REQUIRE_NONNULL(registration);
   KJ_REQUIRE(result.endpoint == endpoint && !result.reuseRegisteredSession);
+  KJ_REQUIRE(session->residentInstance("route") == 26 && session->residentInstance("other") == 0);
 
   auto idleBudget = std::make_shared<coworkerd::NativeSessionIdleBudget>(32);
   {
@@ -328,7 +331,7 @@ void exerciseExecutionReceipts() {
         secondReady.is<coworkerd::NativeExecutionPrepared>());
     auto instance = secondReady.get<coworkerd::NativeExecutionPrepared>().residentInstance;
     KJ_REQUIRE(instance == 37 && firstReady.get<coworkerd::NativeExecutionPrepared>().residentInstance == 0);
-    KJ_REQUIRE(session->residentInstance("route") == 0);
+    KJ_REQUIRE(session->residentInstance("route") == 26);
     session->noteResident("route", 2, instance);
     session->noteResident("route", 1, 0);
     KJ_REQUIRE(session->residentInstance("route") == instance &&

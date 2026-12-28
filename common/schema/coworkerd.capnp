@@ -184,6 +184,9 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
   executionOwner @3 :UInt64;
   executionIncarnation @4 :UInt64;
   sessionIncarnation @5 :UInt64;
+  # Only meaningful in the binary A registration receipt. Excluded from
+  # endpoint identity. An older peer or a cold copy leaves this at zero.
+  registrationResident @6 :UInt64;
 }
 
 # One bounded JSON line follows the private generation socket's 'S' preface.

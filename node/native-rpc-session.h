@@ -258,7 +258,8 @@ public:
     receiptOptions.traversalLimitInWords = 64;
     receiptOptions.nestingLimit = 4;
     auto envelope = co_await capnp::readMessage(stream(), receiptOptions);
-    auto confirmed = NativeExecutionEndpoint::read(envelope->getRoot<v1::rpc::NativeExecutionEndpoint>());
+    auto receipt = envelope->getRoot<v1::rpc::NativeExecutionEndpoint>();
+    auto confirmed = NativeExecutionEndpoint::read(receipt);
     KJ_REQUIRE(confirmed.executionOwner != 0 && confirmed.executionIncarnation != 0 &&
         confirmed.sessionIncarnation != 0,
         "native execution registration did not identify its owner");
@@ -268,6 +269,14 @@ public:
     KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
     if (decision == 'A') {
       auto state = kj::heap<ExecutionState>(confirmed, durable);
+      // Concurrent waiters on a newly registered session should also benefit
+      // from an already installed version. An H reply never mutates a live
+      // session. The next Open still checks the current incarnation and route.
+      if (!durable && receipt.getRegistrationResident() != 0) {
+        auto registered = offer.getOrdinaryRoute();
+        state->residentRoute.assign(registered.begin(), registered.size());
+        state->residentInstance = receipt.getRegistrationResident();
+      }
       startRpc(options, true);
       execution = kj::mv(state);
     }
