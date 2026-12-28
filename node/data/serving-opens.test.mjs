@@ -131,7 +131,7 @@ try {
     'stop-known', 'stop-old', 'stop-ended', 'stop-waiting',
     'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset', 'reload-retired',
-    'retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
+    'retained-facet', 'pruned-facet', 'merged-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain',
@@ -242,7 +242,7 @@ try {
       if (scenario !== 'death-first') assert.ok([...objects.keys()].some(k => k.includes('/log0-0000000000000001-')));
       continue;
     }
-    if (scenario === 'pruned-facet') {
+    if (scenario === 'pruned-facet' || scenario === 'merged-facet') {
       const events = [];
       for await (const line of lines) {
         if (line.startsWith('[do-log] ')) events.push(JSON.parse(line.slice(9)));
@@ -252,7 +252,8 @@ try {
       assert.equal(settled.length, 1);
       const [event] = settled;
       assert.deepEqual([event.term, event.first, event.last, event.proof], [1, 1, 1, 'line-without-original']);
-      assert.ok(objects.has(event.database + 'snapshot-0000000000000001-00000002.ltx'));
+      assert.ok(objects.has(event.database + (scenario === 'merged-facet'
+        ? 'log1-0000000000000001-0000000000000002-00000002.ltx' : 'snapshot-0000000000000001-00000002.ltx')));
       assert.match(event.directory, /^owner-superseded\/\d{4}-\d\d-\d\d$/);
       assert.equal(reads, 0);
       assert.equal(heads, 0);

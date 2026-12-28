@@ -3825,8 +3825,8 @@ void nodePortTest(std::string_view mode) {
       },
       .resetHome = [&](const auto& root) { resets.push_back(root); }});
   refused(shards.dataGrant(scope), wait);
-  if (scenario == "retained-facet" || scenario == "pruned-facet") {
-    bool pruned = scenario == "pruned-facet";
+  if (scenario == "retained-facet" || scenario == "pruned-facet" || scenario == "merged-facet") {
+    const bool merged = scenario == "merged-facet", pruned = merged || scenario == "pruned-facet";
     // The root must charge this sibling before its first SELECT. The
     // partner published commit 1, but the old owner's receipt is missing.
     EmptyWriter writer{io, port, *channel};
@@ -3848,9 +3848,21 @@ void nodePortTest(std::string_view mode) {
         [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
     auto archive = std::filesystem::path(root) / OwnerFiles::SUPERSEDED;
     if (pruned) {
-      // An older owner removed both the original and the old cut.
+      // Another owner removed the original. Its snapshot took the old cut as well.
+      // Without a snapshot only its merge holds the record now, and more.
       // A bad archive at startup must warn once and allow registration.
-      objects.put(key(FileKey{facet, {File::SNAPSHOT, 1, 1, 2}}), log).wait(wait);
+      if (merged) {
+        auto marker = state::formatOnlyBody(expected.format);
+        objects.put(key(FileKey{facet, {File::CUT, 1, 1, 1}}), marker).wait(wait);
+        objects.put(key(FileKey{facet, {File::CUT, 2, 2, 2, 1}}), marker).wait(wait);
+        log.clear();
+        std::string after(4096, 'q');
+        ltx::codec().write({format.version, format.flags, 4096, 1, 1, 2, 0, 1000},
+            ltx::replacePage(0, 0, ltx::pageChecksum(1, after)),
+            [&](const ltx::Page& emit) { emit(1, after); }, [&](std::string_view chunk) { log += chunk; });
+      }
+      objects.put(key(FileKey{facet, {merged ? File::MERGED_LOG : File::SNAPSHOT, 1, merged ? 2u : 1u, 2}}), log)
+          .wait(wait);
       fs->getRoot().openFile(fs->getCurrentPath().evalNative(archive.c_str()), kj::WriteMode::CREATE);
     } else {
       objects.put(key(FileKey{facet, {File::CUT, 1, 1, 1}}), state::formatOnlyBody(expected.format)).wait(wait);
