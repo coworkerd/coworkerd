@@ -797,10 +797,17 @@ shard that nobody uses (section 11). Others forward once. A forwarded request
 reaching a node that does not select itself gets `409 DO_SHARD_EPOCH_MISMATCH`. Concurrent handovers can repeat the
 partner round. The conditional create decides who wins.
 
-Skip a member already draining when choosing a fresh partner for a slot.
-Take the next eligible member in shard order, limiting the count to the
-eligible set (4.1). With one slot and B before C, a drain of B known at
-dispatch gives the slot to eligible C. A drain first seen after dispatch
+When the same owner fills a slot, skip a member already draining and take the
+next eligible one in shard order, limiting the count to the eligible set (4.1).
+With one slot and B before C, a drain of B known at dispatch gives the slot to
+eligible C. A new owner proposes its first term from all present members (4.1).
+Members already draining come last there. While the others alone can give the
+confirmations, a draining one still fills a slot that would stay empty: it usually
+returns, and the term need not change then. If they cannot, count and choose as if
+the draining members had left. So with two nodes the term has no partner, and with
+three or four nodes the list is the one that it would be without the drain. Up to
+0.7.14 the first term could name a draining member as the only partner. Its
+writes then waited for a node that was gone. A drain first seen after dispatch
 leaves B on the winning list. Draining preserves existing roles, including
 retained partners, recorded votes and handover obligations.
 
