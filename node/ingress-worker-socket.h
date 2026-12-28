@@ -1,5 +1,6 @@
 #pragma once
 
+#include "native-web-socket.h"
 #include "websocket-handoff-progress.h"
 #include "websocket-transport.h"
 #include <capnp/compat/http-over-capnp.h>
@@ -26,11 +27,18 @@ public:
       if (strcasecmp(name.cStr(), MANAGED_WEBSOCKET_HEADER) == 0) managed = true;
     });
     if (managed) return kj::none;  // These owners transfer the actual pending reads.
+    auto direct = native::SocketSender::claim(up);
+    if (direct.get()) {
+      auto socket = kj::heap<IngressWorkerSocket>(kj::mv(direct));
+      auto receiver = socket->direct->bind(kj::refcounted<Receiver>(socket->state));
+      return Call::Endpoint{kj::mv(socket), kj::mv(receiver)};
+    }
     auto socket = kj::heap<IngressWorkerSocket>(kj::mv(up));
-    capnp::WebSocket::Client receiver = kj::heap<Receiver>(socket->state);
+    capnp::WebSocket::Client receiver = kj::refcounted<Receiver>(socket->state);
     return Call::Endpoint{kj::mv(socket), kj::mv(receiver)};
   }
   explicit IngressWorkerSocket(capnp::WebSocket::Client up): up(kj::mv(up)) {}
+  explicit IngressWorkerSocket(kj::Own<native::SocketSender> direct): direct(kj::mv(direct)) {}
   ~IngressWorkerSocket() noexcept(false) { detach(); }
 
   bool setReceiveAllocator(ReceiveAllocator allocator) override {
@@ -59,25 +67,37 @@ public:
   }
 
   kj::Promise<void> send(kj::ArrayPtr<const kj::byte> bytes) override {
+    if (direct.get()) {
+      sent += bytes.size();
+      return direct->send(bytes, false).attach(kj::addRef(*direct));
+    }
     auto req = KJ_REQUIRE_NONNULL(up).sendDataRequest(capnp::MessageSize{8 + bytes.size() / sizeof(capnp::word), 0});
     req.setData(bytes);
     sent += bytes.size();
     return req.send();
   }
   kj::Promise<void> send(kj::ArrayPtr<const char> text) override {
+    if (direct.get()) {
+      sent += text.size();
+      return direct->send(text.asBytes(), true).attach(kj::addRef(*direct));
+    }
     auto req = KJ_REQUIRE_NONNULL(up).sendTextRequest(capnp::MessageSize{8 + text.size() / sizeof(capnp::word), 0});
     req.initText(text.size()).asArray().copyFrom(text);
     sent += text.size();
     return req.send();
   }
   kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
+    if (direct.get()) {
+      sent += reason.size() + 2;
+      return direct->makeClose(code, reason).sendIgnoringResult();
+    }
     auto req = KJ_REQUIRE_NONNULL(up).closeRequest();
     req.setCode(code);
     req.setReason(reason);
     sent += reason.size() + 2;
     return req.sendIgnoringResult();
   }
-  void disconnect() override { up = kj::none; }
+  void disconnect() override { direct = nullptr; up = kj::none; }
   void abort() override { detach(); disconnect(); }
   kj::Promise<void> whenAborted() override {
     if (state->detached || state->ended) return kj::READY_NOW;
@@ -106,7 +126,7 @@ private:
       if (sink) sink->ended(end, code, std::move(reason));
     }
   };
-  class Receiver final: public capnp::WebSocket::Server {
+  class Receiver final: public capnp::WebSocket::Server, public native::LocalDelivery {
   public:
     explicit Receiver(std::shared_ptr<State> state): state(std::move(state)) {}
     ~Receiver() noexcept(false) { state->finish(End::LOST); }
@@ -127,7 +147,7 @@ private:
   private:
     std::shared_ptr<State> state;
     kj::Promise<void> put(kj::ArrayPtr<const kj::byte> data, bool text,
-        kj::Maybe<uint16_t> closeCode = kj::none) {
+        kj::Maybe<uint16_t> closeCode = kj::none) override {
       KJ_REQUIRE(!state->ended && !state->detached && !state->busy, "inactive or busy ingress writer");
       state->busy = true;
       bool done = false;
@@ -165,6 +185,7 @@ private:
       done = true;
     }
   };
+  kj::Own<native::SocketSender> direct;
   kj::Maybe<capnp::WebSocket::Client> up;
   std::shared_ptr<State> state = std::make_shared<State>();
   uint64_t sent = 0;

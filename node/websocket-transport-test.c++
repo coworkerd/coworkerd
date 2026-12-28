@@ -973,7 +973,24 @@ void relayNativePipeBudget(kj::WaitScope& wait) {
   }
 }
 
-void nativeIngressEvents(kj::WaitScope& wait) {
+// Use the real native framing on both sides. A locally resolved offer
+// must bypass the extra pair of complete-message RPCs, exactly once.
+IngressWorkerSocket::Call::Endpoint localPair(kj::HttpHeaderTable& table, capnp::WebSocket::Client worker,
+    bool paired) {
+  if (!paired) return KJ_ASSERT_NONNULL(IngressWorkerSocket::bind(kj::HttpHeaders(table), kj::mv(worker)));
+  auto transport = std::make_shared<native::BulkTransport>(kj::none,
+      [](size_t size, bool) -> kj::Own<void> { return kj::heap<size_t>(size); });
+  native::WireSocket::Client up = kj::heap<native::SocketReceiver>(kj::mv(worker), transport);
+  auto sender = kj::refcounted<native::SocketSender>(kj::mv(up), transport);
+  auto offer = sender->offer();
+  auto endpoint = KJ_ASSERT_NONNULL(IngressWorkerSocket::bind(kj::HttpHeaders(table), kj::cp(offer)));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { native::SocketSender::claim(offer); }) != kj::none);
+  auto down = sender->finish(kj::mv(endpoint.receiver)).castAs<native::WireSocket>();
+  endpoint.receiver = kj::refcounted<native::SocketSender>(kj::mv(down), transport);
+  return endpoint;
+}
+
+void nativeIngressEvents(kj::WaitScope& wait, bool paired) {
   using namespace coworkerd;
   struct Up final: capnp::WebSocket::Server {
     kj::Promise<void> close(CloseContext) override { return kj::READY_NOW; }
@@ -987,7 +1004,7 @@ void nativeIngressEvents(kj::WaitScope& wait) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe();
     auto budget = std::make_shared<NativeExecutionByteBudget>(scenario == REFUSED ? 1 : 4096);
-    auto endpoint = KJ_ASSERT_NONNULL(IngressWorkerSocket::bind(kj::HttpHeaders(table), kj::heap<Up>()));
+    auto endpoint = localPair(table, kj::heap<Up>(), paired);
     auto& down = endpoint.receiver;
     auto frame = [&]() -> kj::Promise<void> {
       if (scenario == EARLY_CLOSE) {
@@ -1092,7 +1109,7 @@ void ownedRegistrations(kj::WaitScope& wait) {
   KJ_REQUIRE(registrations.empty() && registrations.whenDrained().poll(wait));
 }
 
-void nativeIngressReads(kj::WaitScope& wait, bool owned) {
+void nativeIngressReads(kj::WaitScope& wait, bool owned, bool paired) {
   struct LocalEnd final: OrdinaryWebSocketTransport::Completion {
     kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
     unsigned calls = 0;
@@ -1131,8 +1148,7 @@ void nativeIngressReads(kj::WaitScope& wait, bool owned) {
     auto budget = std::make_shared<NativeExecutionByteBudget>(scenario == CAPACITY ? 1 : 4096);
     auto gate = kj::newPromiseAndFulfiller<void>();
     std::vector<std::string> frames;
-    auto endpoint = KJ_ASSERT_NONNULL(IngressWorkerSocket::bind(kj::HttpHeaders(table),
-        kj::heap<Up>(frames, kj::mv(gate.promise))));
+    auto endpoint = localPair(table, kj::heap<Up>(frames, kj::mv(gate.promise)), paired);
     uint64_t observed = 0;
     auto observe = [&](WebSocketFrameObservation frame) {
       ++observed;
@@ -1351,10 +1367,12 @@ int main(int argc, char** argv) {
   }
   else if (mode == "relay-native-pipe-budget") {
     relayNativePipeBudget(io.waitScope);
-    nativeIngressEvents(io.waitScope);
     ownedRegistrations(io.waitScope);
-    nativeIngressReads(io.waitScope, false);
-    nativeIngressReads(io.waitScope, true);
+    for (bool paired: {false, true}) {
+      nativeIngressEvents(io.waitScope, paired);
+      nativeIngressReads(io.waitScope, false, paired);
+      nativeIngressReads(io.waitScope, true, paired);
+    }
   }
   else if (mode == "relay-failure") relayFailure(io.waitScope);
   else if (mode == "relay-remote-limit") relayRemoteLimit(io.waitScope);

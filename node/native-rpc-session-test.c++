@@ -740,7 +740,7 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
   tasks.add(server.accept(*right));
   coworkerd::CoarseTwoPartyClient client(*left);
   auto receiver = client.bootstrap().castAs<native::WireSocket>();
-  capnp::WebSocket::Client source = kj::heap<native::SocketSender>(kj::cp(receiver), sending);
+  capnp::WebSocket::Client source = kj::refcounted<native::SocketSender>(kj::cp(receiver), sending);
   for (const size_t messageBytes: {size_t(137), textBytes}) {
     auto message = source.sendTextRequest();
     auto chars = message.initText(messageBytes).asArray();
