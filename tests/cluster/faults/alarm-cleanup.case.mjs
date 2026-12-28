@@ -143,14 +143,16 @@ async function run(cluster) {
 
   const reads = {};
   for (const node of cluster.nodes) {
+    // Once the passes after the last restart find nothing, no node looks again.
     const passes = async () => (await events(node)).filter(row => row.event === 'alarm-discovery');
-    const before = (await passes()).length;
-    reads[node] = await eventually('fresh discovery pass on ' + node, async () => {
+    reads[node] = await eventually('the last discovery pass on ' + node, async () => {
       const rows = await passes();
-      assert.ok(rows.length >= before + 2);
+      assert.ok(rows.length > 0);
+      assert.equal(rows.at(-1).locators, 0, 'healthy owner epoch is skipped');
+      await delay(5000);
+      assert.equal((await passes()).length, rows.length, 'still looking');
       return rows.at(-1).locators;
     });
-    assert.equal(reads[node], 0, 'healthy owner epoch is skipped');
     const { alarms, objects } = (await cluster.state(node)).durableLog;
     assert.equal(alarms.dispatchAttempts, 0);
     assert.equal(objects.rootInstalls, 0);

@@ -603,8 +603,10 @@ private:
   // nobody uses. That one is released, and no alarm waits under it.
   // Everything of it was in the bucket before the mark, the hints too, and
   // the next request finds the shard by its key.
+  // Sets `wanted` if the shard needed an owner. The next pass shows whether
+  // it has one.
   kj::Promise<std::optional<uint64_t>> follow(data::AlarmLocator clue, data::Member self,
-      data::LocatorStore& locators) {
+      data::LocatorStore& locators, bool& wanted) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
     // What serves here has confirmed its locator before.
@@ -642,6 +644,7 @@ private:
     }
     auto members = readMembers(*control, self);
     ordered = co_await members->read(clue.shard);
+    wanted = true;
     co_await recovery.follow(std::move(clue), self);
     co_return through;
   }
@@ -687,13 +690,14 @@ private:
     (void)resolve(key, 0);
   }
 
-  kj::Promise<void> discover(uint32_t concurrency) {
+  kj::Promise<bool> discover(uint32_t concurrency) {
     KJ_REQUIRE(service.eligible(), "alarm discovery requires live membership");
     const data::Member self{service.settings.nodeId, service.ownEpoch()};
     std::weak_ptr<const uint8_t> original = session;
     auto live = [&] { return !original.expired() && service.eligible() && service.ownEpoch() == self.nodeEpoch; };
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations);
+    bool left = false;  // for the next pass
     auto visit = [&](std::vector<data::Shard> page) -> kj::Promise<void> {
       auto work = [&]() -> kj::Promise<void> {
         while (!page.empty() && live()) {
@@ -711,7 +715,10 @@ private:
             co_await considerIdle(std::move(shard), self);
           } catch (kj::Exception& error) {
             if (!live()) co_return;
-            if (!control->revocations->isNamespaceDeleted(key.first)) service.taskFailed(kj::mv(error));
+            if (!control->revocations->isNamespaceDeleted(key.first)) {
+              left = true;
+              service.taskFailed(kj::mv(error));
+            }
           }
           if (live() && control->revocations->isNamespaceDeleted(key.first)) revisits.erase(key);
         }
@@ -747,10 +754,11 @@ private:
           Key key{clue.shard.namespaceId, clue.shard.number};
           auto& clues = seen.at(key);
           clues.names.push_back(clue);
-          clues.through = (co_await follow(std::move(clue), self, *locators)).value_or(0);
+          clues.through = (co_await follow(std::move(clue), self, *locators, left)).value_or(0);
           clues.decided = true;
           for (auto& name: std::exchange(clues.names, {})) forget(std::move(name), clues.through);
         } catch (kj::Exception& error) {
+          left = true;
           service.taskFailed(kj::mv(error));
         }
       }
@@ -776,7 +784,7 @@ private:
       if (active < concurrency) jobs.add(drain());
     });
     if (!jobs.isEmpty()) co_await jobs.onEmpty();
-    if (!live()) co_return;
+    if (!live()) co_return true;
     service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read) +
         ",\"old\":" + std::to_string(old));
     // Snapshot before yielding. OPEN and new requests can modify the set.
@@ -785,6 +793,7 @@ private:
       for (auto& [ns, number]: revisits) batch.push_back({ns, number});
       co_await visit(std::move(batch));
     }
+    co_return left || !revisits.empty();
   }
 
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,

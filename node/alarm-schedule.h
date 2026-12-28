@@ -78,7 +78,8 @@ public:
   // This node has taken the shard: the alarm hints of its objects are read, so the alarms the node before it had
   // scheduled go on being fired here. Each one is checked against the object's own database when it fires.
   void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch);
-  using Discover = std::function<kj::Promise<void>(uint32_t concurrency)>;
+  // Whether something was left that a later search has to finish.
+  using Discover = std::function<kj::Promise<bool>(uint32_t concurrency)>;
   using Scan = std::function<kj::Promise<void>(std::string, uint32_t, uint64_t)>;
   void useRegisteredAlarms(Discover discover, Scan scan);
   void requestDiscovery() { discoveryRequested = true; }

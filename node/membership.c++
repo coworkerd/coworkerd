@@ -153,14 +153,7 @@ public:
   std::shared_ptr<NodeLease> lease() override { return nodeLease; }
   void noteRounds(std::shared_ptr<ControlRounds> value) override {
     rounds = std::move(value);
-    rounds->renewMembers = [this] { return renewals.wrap(renewRounds()); };
-  }
-  kj::Promise<void> renewRounds() {
-    auto listed = refreshMembers();
-    // One read of the own retirement at a time. The next one has to begin after this question.
-    while (readingRetirement) co_await timer.afterDelay(5 * kj::MILLISECONDS);
-    co_await readOwnRetirement();
-    co_await listed;
+    rounds->renewMembers = [this] { return renewals.wrap(refreshMembers()); };
   }
 
   void leaseEnded(uint64_t number) override {
@@ -352,7 +345,7 @@ public:
 
 private:
   static constexpr uint32_t MAX_REGISTRATION_ATTEMPTS = 8;
-  static constexpr uint32_t IDENTITY_POLL_MS = 500, EXPIRY_CHECK_MS = 100, CLOCK_RECHECK_MS = 60000, OWN_RETIREMENT_MS = 5000;
+  static constexpr uint32_t IDENTITY_POLL_MS = 500, EXPIRY_CHECK_MS = 100, CLOCK_RECHECK_MS = 60000, RETIREMENT_RETRY_MS = 500;
   MembershipConfig config;
   std::string serverId;
   ObjectStore store;
@@ -376,6 +369,7 @@ private:
   uint32_t writing = 0;
   // The heartbeats sent and the newest of them that finished: heartbeatConnected follows that one alone.
   uint64_t heartbeatsSent = 0, heartbeatsSettled = 0;
+  std::deque<std::string> ownEtags;  // of the last heartbeats that the store took
   // The heartbeats' loop from start()'s first heartbeat on, which run() joins; and whether run() began (only then can
   // the epoch expire).
   kj::Maybe<kj::Promise<void>> cadence;
@@ -744,7 +738,12 @@ private:
     KJ_DEFER(if (!settled) nodeLease->forget(beatId));
     const auto putStarted = kj::systemPreciseMonotonicClock().now();
     try {
-      co_await bounded(store.put(memberHeartbeatKey(serverId, epoch), memberRecordJson(record), ObjectStoreLane::HEARTBEAT));
+      auto answer = co_await bounded(
+          store.put(memberHeartbeatKey(serverId, epoch), memberRecordJson(record), ObjectStoreLane::HEARTBEAT));
+      if (!answer.etag.empty()) {
+        ownEtags.emplace_back(unquoted(answer.etag));
+        if (ownEtags.size() > 4) ownEtags.pop_front();
+      }
       requireAdmission(record);
     } catch (const kj::Exception&) {
       heartbeatPutTook(putStarted);
@@ -912,6 +911,20 @@ private:
     }
   }
 
+  // Stores differ in whether a listing quotes an ETag.
+  static std::string_view unquoted(std::string_view tag) {
+    if (tag.size() >= 2 && tag.front() == '"' && tag.back() == '"') return tag.substr(1, tag.size() - 2);
+    return tag;
+  }
+  bool wroteHeartbeat(const std::map<std::string, ListedNode>& nodes) const {
+    auto node = nodes.find(serverId);
+    if (node == nodes.end()) return false;
+    auto listed = node->second.epochs.find(epoch);
+    if (listed == node->second.epochs.end()) return false;
+    auto tag = unquoted(listed->second.heartbeatEtag);
+    return !tag.empty() && std::ranges::find(ownEtags, tag) != ownEtags.end();
+  }
+
   // One listing of members/: the member table, this id's newer epochs, this epoch's own heartbeat, the clock,
   // and (after publishing the new member table) control-plane address registrations.
   kj::Promise<void> listMembers(bool starting = false) {
@@ -949,7 +962,10 @@ private:
     }
     if (epoch && !state.identityTaken && !state.selfExpired) {
       ++state.ownHeartbeatChecks;
-      auto own = co_await bounded(store.get(memberHeartbeatKey(serverId, epoch)));
+      // The bytes of the last heartbeats are this process's own. Only another version is read, which is mostly one of
+      // them whose answer is not here yet.
+      ObjectResponse own{0, {}};
+      if (!wroteHeartbeat(nodes)) own = co_await bounded(store.get(memberHeartbeatKey(serverId, epoch)));
       if (own.status == 404) {
         ++state.ownHeartbeatMissing;
       } else if (own.status == 200) {
@@ -1061,6 +1077,8 @@ private:
           }
           co_return result;
         });
+    if (round && rounds->announced && cpReadFailures == 0)
+      rounds->announced({ControlRounds::CHANGES, round->atMs, round->generation}, state.controlPlanes.changes());
     if (starting && cpReadFailures > 0) {
       state.controlPlanes.noteListingFailure();
       KJ_FAIL_REQUIRE("failed to read control plane registration during startup", cpReadFailures);
@@ -1143,8 +1161,8 @@ private:
     }
   }
 
-  // One key in each background round, whatever the node holds. It runs beside the listing. One that takes longer than a
-  // round is the only one until it ends. Nothing else of the membership depends on the answer.
+  // Once for each registration. A node can be declared lost only after its lease has run out, so the answer holds as
+  // long as the registration does. Nothing else of the membership depends on it.
   bool readingRetirement = false;
   kj::Promise<void> readOwnRetirement() {
     if (readingRetirement || !rounds || !rounds->readOwnRetirement) co_return;
@@ -1159,19 +1177,17 @@ private:
     }
   }
 
-  // Also between two listings. A partner takes no append once the last read is older than the lease
-  // (data/partner-grant.h), so a store that stands still for a while must not find it old already.
+  // Tries again until a registration has its answer. Until then it takes no append as a partner
+  // (data/partner-grant.h).
   kj::Promise<void> ownRetirement() {
     while (true) {
-      co_await timer.afterDelay(OWN_RETIREMENT_MS * kj::MILLISECONDS);
-      if (!state.stopping) co_await readOwnRetirement();
+      if (!state.stopping && rounds && rounds->ageMs(ControlRounds::RETIREMENT) < 0) co_await readOwnRetirement();
+      co_await timer.afterDelay(RETIREMENT_RETRY_MS * kj::MILLISECONDS);
     }
   }
 
   kj::Promise<void> listings() {
-    kj::TaskSet reads(*this);  // ends with this loop, before what the read asks
     while (true) {
-      reads.add(readOwnRetirement());
       if (!requested) {
         auto wake = kj::newPromiseAndFulfiller<void>();
         wakeListing = kj::mv(wake.fulfiller);

@@ -1400,25 +1400,17 @@ std::vector<std::string> controlAddresses(const std::string& listenAddress) {
   return addresses;
 }
 
-kj::Promise<void> checkBucketForever(TenantWriter& writer, kj::Timer& timer, uint32_t intervalMs) {
-  for (;;) {
-    co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
-    try {
-      co_await writer.check();
-    } catch (const kj::Exception& error) {
-      if (writer.isStopped() || !coworkerd::isStorageFailure(error)) throw;
-    }
-  }
-}
-
 // This control plane renews its own address registration in the object store (members/control-plane-<id>) every
-// CONTROL_PLANE_RENEW_MS so nodes keep its addresses in their cluster egress deny set.
+// CONTROL_PLANE_RENEW_MS so nodes keep its addresses in their cluster egress deny set. It also counts the change notices
+// there: a node that lists the members sees that there is something to read.
 constexpr uint32_t CONTROL_PLANE_RENEW_MS = 10000;
 kj::Promise<void> renewControlPlaneForever(ControlAdmission& admission, kj::Timer& timer) {
   const auto& key = admission.registrationKey();
   uint64_t failures = 0;
   for (;;) {
-    co_await timer.afterDelay(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS);
+    // At once after a change notice, unless the last write failed.
+    auto due = timer.afterDelay(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS);
+    co_await (failures ? kj::mv(due) : due.exclusiveJoin(admission.behind()));
     std::string failure;
     try {
       co_await timer.timeoutAfter(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS, admission.refresh());
@@ -1589,7 +1581,8 @@ int runControlPlane(const std::vector<std::string>& args) {
         // notice independently. The control plane waits only for local stop.
         coworkerd::requireStorage(admission.active(), "control admission expired during namespace removal");
         co_return;
-      }, &timer});
+      }, &timer, [&]() -> kj::Promise<void> { admission.published(); return kj::READY_NOW; },
+      [&] { admission.abandoned(); }});
   writer.check().wait(io.waitScope);
   ControlService service(settings, storage, timer, io.provider->getNetwork(), *headerTable, admission, writer, secretsKey);
   kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
@@ -1621,8 +1614,7 @@ int runControlPlane(const std::vector<std::string>& args) {
       .exclusiveJoin(renewControlPlaneForever(admission, timer))
       .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
       .exclusiveJoin(service.maintainTenants())
-      .exclusiveJoin(service.pruneChanges())
-      .exclusiveJoin(checkBucketForever(writer, timer, settings.pollIntervalMs)).wait(io.waitScope);
+      .exclusiveJoin(service.pruneChanges()).wait(io.waitScope);
   writer.stop();
   try {
     timer.timeoutAfter(2 * kj::SECONDS, admission.withdraw()).wait(io.waitScope);

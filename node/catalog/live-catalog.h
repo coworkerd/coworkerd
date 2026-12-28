@@ -296,15 +296,19 @@ public:
   // handed over its shards.
   void noteRounds(std::shared_ptr<ControlRounds> value) {
     rounds = std::move(value);
-    if (rounds) rounds->renewCatalog = [this] { return renewals.wrap(renewRounds()); };
+    if (!rounds) return;
+    rounds->renewCatalog = [this] { return renewals.wrap(renewRounds()); };
+    rounds->announced = [this](ControlRounds::Start listed, const ControlRounds::Counts& counts) {
+      announced(listed, counts);
+    };
   }
   std::shared_ptr<ControlRounds> controlRounds() const { return rounds; }
 
-  // Also bind this to the data plane's per-attempt marker callback.
+  // At the start, and for each new registration of the data plane. Never by
+  // the clock: nobody changes the marker of a bucket that is in use.
   // A late success cannot undo a stop observed by another check.
   kj::Promise<void> checkMarker() {
     KJ_REQUIRE(running(), "catalog stopped");
-    auto round = rounds ? std::optional(rounds->begin(ControlRounds::MARKER)) : std::nullopt;
     try {
       co_await bucket.checkMarker();
     } catch (...) {
@@ -312,7 +316,6 @@ public:
       throw;
     }
     KJ_REQUIRE(running(), "catalog stopped");
-    if (round) rounds->applied(*round);
   }
 
   // The caller defers a tick that overlaps a poll. A successful tick
@@ -323,29 +326,33 @@ public:
     auto done = kj::newPromiseAndFulfiller<void>();
     polled = done.promise.fork();
     KJ_DEFER({ polling = false; done.fulfiller->fulfill(); });
-    // Only one reader runs. A marker failure during discovery invalidates
-    // this attempt even if another tick verifies the marker before it ends.
-    const auto failuresAtStart = pollFailures;
     batch = progress.batchVersion();
     // The writers may be walked over several polls. The first one of a
     // walk began before every later page of it.
-    if (rounds && !walk) walk = rounds->begin(ControlRounds::CHANGES);
+    if (rounds && !walk) {
+      walk = rounds->begin(ControlRounds::CHANGES);
+      walkCounts = counted;
+    }
     KJ_DEFER({
       if (rounds && reader.reach().missed) rounds->missedChange();
       if (reader.reach().ended) walk.reset();
     });
     try {
       co_await reader.poll(maxEntries, discover, recheck);
-      if (running() && !markerFailed && failuresAtStart == pollFailures) {
+      if (running()) {
         watchLastError.clear();
         availability.pollFinished(PollOutcome::OK);
-        if (walk && reader.reach().complete) rounds->applied(*walk);
+        if (walk && reader.reach().complete) {
+          rounds->applied(*walk);
+          readCounts = walkCounts;
+        }
       }
     } catch (...) {
       if (running()) {
-        if (failuresAtStart == pollFailures && !markerFailed) watchLastError = "change poll failed";
+        watchLastError = "change poll failed";
         ++pollFailures;
         availability.pollFinished(PollOutcome::FAILED);
+        if (recheck) verifyResidents = true;
       }
       throw;
     }
@@ -355,7 +362,6 @@ public:
   // however many pages they take.
   kj::Promise<void> renewRounds() {
     const auto asked = rounds->begin(ControlRounds::CHANGES);
-    co_await checkMarker();
     while (!rounds->since(asked)) {
       if (polling) {
         co_await polled.addBranch();
@@ -367,8 +373,29 @@ public:
     }
   }
 
+  // The control planes count the notices they publish in their registrations,
+  // which every node lists with the members. While the counts are those that
+  // the last complete walk began with, there is nothing to read, and the
+  // listing says as much as a poll that began with it. A control plane can
+  // also end between a change and its notice, or give up that notice. So the
+  // tenants in memory are verified once when one has come, gone or said so.
+  void announced(ControlRounds::Start listed, const ControlRounds::Counts& counts) {
+    if (counts) {
+      std::map<std::string, uint64_t> abandoned;
+      for (auto& [id, count]: *counts) abandoned.emplace(id, count.abandoned);
+      if (abandoned != planes) verifyResidents = true;
+      planes = std::move(abandoned);
+    }
+    counted = counts;
+    if (!unread()) rounds->applied(listed);
+    if ((unread() || verifyResidents) && wake) (*wake)->fulfill();
+  }
+  bool unread() const {
+    return !counted || counted != readCounts || walk || !watchLastError.empty() || rounds->missing() ||
+        reader.pending().has_value();
+  }
+
   kj::Promise<void> recheckDue() {
-    co_await checkMarker();
     co_await catalog.recheckDue();
   }
 
@@ -383,7 +410,7 @@ public:
     driverStop = kj::mv(stop.fulfiller);
     KJ_DEFER(assets.forget(DEFAULT_TENANT); ready = false; driverStop = nullptr);
     // A leaving node polls until its shards are handed over: their release
-    // relies on fresh rounds. Keep the registration and marker checks for
+    // relies on fresh rounds. Keep the registration for
     // admitted work and partner RPCs until shutdown cancels run(). An
     // incompatible bucket still stops us.
     auto updates = drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(released));
@@ -618,9 +645,14 @@ private:
   uint64_t pollFailures = 0;
   std::string watchLastError;
   bool starting = false, ready = false, polling = false;
-  bool driving = false, checkingResidents = false, markerFailed = false;
+  bool driving = false, checkingResidents = false;
   std::shared_ptr<ControlRounds> rounds;
   std::optional<ControlRounds::Start> walk;
+  // Of the newest listing, of the one before the current walk, and of the one before the last complete walk.
+  ControlRounds::Counts counted, walkCounts, readCounts;
+  std::map<std::string, uint64_t> planes;  // what each has abandoned
+  bool verifyResidents = false;  // not more often than by the clock
+  std::shared_ptr<kj::Own<kj::PromiseFulfiller<void>>> wake;
   kj::ForkedPromise<void> polled = kj::Promise<void>(kj::READY_NOW).fork();
   kj::Own<kj::PromiseFulfiller<void>> driverStop;
   kj::TaskSet tasks{*this};
@@ -630,20 +662,15 @@ private:
     kj::TaskSet background(*this);
     auto last = source.monotonicMs();
     while (running()) {
-      co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
-      try {
-        co_await checkMarker();
-        markerFailed = false;
-      } catch (const kj::Exception& error) {
-        if (!running() || !isStorageFailure(error)) throw;
-        markerFailed = true;
-        ++pollFailures;
-        watchLastError = "bucket marker read failed";
-        availability.pollFinished(PollOutcome::FAILED);
-        continue;
-      }
+      auto news = kj::newPromiseAndFulfiller<void>();
+      wake = std::make_shared<kj::Own<kj::PromiseFulfiller<void>>>(kj::mv(news.fulfiller));
+      co_await timer.afterDelay(intervalMs * kj::MILLISECONDS).exclusiveJoin(kj::mv(news.promise));
+      if (!running()) break;
       auto now = source.monotonicMs();
-      bool due = now - last >= limits.recheckMs;
+      // By the clock only as long as a control plane does not count.
+      bool due = now - last >= limits.recheckMs && (verifyResidents || !counted || catalog.unavailable());
+      if (due) verifyResidents = false;
+      if (!unread() && !due) continue;
       if (!polling) {
         if (due) last = now;
         background.add(poll(maxEntries, true, due));
