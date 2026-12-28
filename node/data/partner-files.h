@@ -25,6 +25,9 @@ inline void selectPartnerWork(const PartnerIO& io, const std::optional<PartnerSc
   }
 }
 
+// By namespace and number of a shard, the latest term that is refused.
+using PartnerFences = std::map<std::pair<std::string, uint32_t>, Term>;
+
 // Private to one serialized file worker. No bucket requests or clocks
 // run here. Pass the first receipt time from the partner's own loop.
 // After an interrupted mutation reload on the same worker before using
@@ -44,6 +47,8 @@ public:
   RecoveryPage recover(const std::optional<PartnerScope>&, std::string cursor, uint32_t limit) const;
   PartnerPage uploadedFor(Shard, Term, std::string cursor, uint32_t limit) const;
 
+  // Refuses this term and every earlier one of the shard. A term is fenced
+  // only once a later one is to follow, and the earlier ones ended before it.
   void fence(const Shard&, Term);
   bool fenced(const Shard&, Term) const;
   void closeAdmission();
@@ -67,7 +72,8 @@ private:
   const kj::Directory& directory;
   LateDisk late;
   std::map<std::string, Stream> streams;
-  std::set<std::string> roster, pending, deleted, fences, superseded;
+  std::set<std::string> roster, pending, deleted, superseded;
+  PartnerFences fences;
   bool closed = false, ready = false;
 
   Stream previous(const PartnerPosition&) const;

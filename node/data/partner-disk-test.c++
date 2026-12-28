@@ -135,7 +135,7 @@ struct Peer final: Disk {
 void overlap(kj::WaitScope& wait, Peer& peer) {
   PartnerLog log("receiver", peer, 30000, limit, ltx::codec());
   auto entry = record(1, 6);
-  entry.term = 12;
+  entry.term = 2;  // before the terms of the cases that follow
   auto& bytes = entry.payload.frames;
   bytes.replace(0, 24, 24, '\0');
   bytes[3] = bytes[7] = 1;
@@ -154,12 +154,12 @@ void overlap(kj::WaitScope& wait, Peer& peer) {
   entry.preChecksum = entry.postChecksum;
   peer.appendAndFlush(entry, true, 2).wait(wait);
   peer.store.permanent = path;
-  auto answer = log.finish(shard, entry.term, 14, "", 1).wait(wait);
+  auto answer = log.finish(shard, entry.term, 4, "", 1).wait(wait);
   KJ_REQUIRE(answer.databases == std::vector{entry.database} && peer.store.reads.size() >= 4 &&
       peer.store.reads.back() == path && peer.lookup({entry.database, shard.number, entry.term, 0})->settledThrough == 2);
   gate.fulfiller->fulfill();
   reject([&] { stale.wait(wait); });
-  PartnerPosition before{entry.database, shard.number, 12, 1};
+  PartnerPosition before{entry.database, shard.number, 2, 1};
   KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->firstRetained == 1);
   log.tick(90002).wait(wait);
   KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->settledThrough == 1);

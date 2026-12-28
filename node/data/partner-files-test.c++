@@ -567,6 +567,45 @@ void finish(const kj::Directory& dir) {
   reject([&] { files.uploadedFor(shard, epoch, first.next, 1); });
 }
 
+void latestFence(const kj::Directory& dir) {
+  // Each change of partners fences the term before. One file for each shard
+  // says it for all earlier terms, also after a start with many of them.
+  const Term later{term + 1}, last{term + 5};
+  const Shard other{shard.namespaceId, shard.number + 1};
+  auto count = [&] {
+    unsigned n = 0;
+    for (auto& name: dir.listNames()) n += name.endsWith(".fence");
+    return n;
+  };
+  PartnerFiles files(dir);
+  files.append(record(1), true, 1);
+  files.append(record(1, db, later), true, 2);
+  files.trim(at(1, db, later), false, 3);
+  files.fence(shard, later);
+  // The earlier term takes nothing more. What it still owes stays.
+  KJ_REQUIRE(files.fenced(shard, term) && files.fenced(shard, later) && !files.fenced(shard, last));
+  reject([&] { files.append(record(2), false, 4); });
+  reject([&] { files.uploadedFor(shard, term, "", 8); });
+  KJ_REQUIRE(files.read(at(1)).number == 1 && files.recover(PartnerScope{shard, term}, "", 8).positions.front().lastRetained == 1);
+  files.fence(shard, term);
+  KJ_REQUIRE(count() == 1);
+  auto kept = get(dir, find(dir, ".fence"));
+  auto name = find(dir, ".fence");
+  files.fence(other, term);
+  files.fence(shard, last);
+  KJ_REQUIRE(count() == 2 && !dir.exists(name) && files.fenced(shard, last) && !files.fenced(other, later));
+  // An older version kept them all.
+  put(dir, name, kept);
+  KJ_REQUIRE(count() == 3);
+  files.reload();
+  KJ_REQUIRE(count() == 2 && !dir.exists(name));
+  KJ_REQUIRE(files.fenced(shard, term) && files.fenced(shard, last) && !files.fenced(shard, Term{last + 1}) &&
+      files.fenced(other, term) && !files.fenced(other, later));
+  KJ_REQUIRE(files.read(at(1)).number == 1);
+  files.trim(at(1), false, 5);
+  KJ_REQUIRE(files.uploadedFor(shard, term, "", 8).databases == std::vector{db});
+}
+
 void superseded(const kj::Directory& stack) {
   auto journal = stack.openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
   auto& dir = *journal;
@@ -652,6 +691,7 @@ int main() {
   deletedFacet(*dir->openSubdir(kj::Path({"facet"}), kj::WriteMode::CREATE));
   interrupted(*dir->openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE));
   finish(*dir->openSubdir(kj::Path({"finish"}), kj::WriteMode::CREATE));
+  latestFence(*dir->openSubdir(kj::Path({"fences"}), kj::WriteMode::CREATE));
   superseded(*dir->openSubdir(kj::Path({"superseded"}), kj::WriteMode::CREATE));
   discarded(*dir->openSubdir(kj::Path({"discarded"}), kj::WriteMode::CREATE));
   retries(*dir->openSubdir(kj::Path({"retries"}), kj::WriteMode::CREATE));

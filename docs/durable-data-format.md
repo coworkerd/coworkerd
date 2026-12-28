@@ -1560,7 +1560,7 @@ determines placement. A name alone cannot establish that registration.
 | `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
 | `<stream>.head` | The durable and covered positions of this stream |
 | `<stream>.<commit>.superseded` | Local settlement of the remaining suffix through this exact commit under section 6.3 |
-| `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard and term |
+| `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard in this term and every earlier one. Only the latest is kept: a term begins after the one before it has ended |
 | `closed` | Permanent refusal of all partner appends on the node |
 
 | Record offset | Bytes | Partner field |
