@@ -3,6 +3,8 @@
 #include <openssl/evp.h>
 
 #include <bit>
+#include <fcntl.h>
+#include <ranges>
 
 namespace coworkerd::data::journal {
 
@@ -50,12 +52,12 @@ std::string header(const Commit& entry, std::optional<bool> prefix) {
 
 }  // namespace
 
-void install(const kj::Directory& directory, const kj::Path& name, const Commit& entry,
+bool install(const kj::Directory& directory, const kj::Path& name, const Commit& entry,
     std::optional<bool> prefix, bool create, bool flush) {
   auto bytes = header(entry, prefix);
   auto& frames = entry.payload.frames;
   auto hash = digest(bytes, frames);
-  bool saved = false;
+  bool saved = false, fresh = false;
   if (auto prior = read(directory, name, entry.database, entry.shard, entry.term, entry.number,
                         prefix ? &saved : nullptr)) {
     KJ_REQUIRE(header(*prior, prefix ? std::optional(saved) : std::nullopt) == bytes && prior->payload.frames == frames,
@@ -69,8 +71,10 @@ void install(const kj::Directory& directory, const kj::Path& name, const Commit&
     file->write(OWNER_HEADER, kj::arrayPtr(frames.data(), frames.size()).asBytes());
     file->write(OWNER_HEADER + frames.size(), kj::arrayPtr(hash.data(), hash.size()));
     if (flush) file->sync();
+    fresh = true;
   }
   if (flush) directory.sync();
+  return fresh;
 }
 
 std::optional<Commit> read(const kj::Directory& directory, const kj::Path& name, const Database& db,
@@ -113,3 +117,43 @@ std::optional<Commit> read(const kj::Directory& directory, const kj::Path& name,
 }
 
 }  // namespace coworkerd::data::journal
+
+namespace coworkerd::data {
+
+void RecordGroup::written(const kj::Directory& parent, kj::Path name, bool fresh) {
+  KJ_ON_SCOPE_FAILURE(if (fresh) parent.tryRemove(name));
+  auto file = parent.openFile(name);
+  if (directory == kj::none) directory = parent.clone();
+  records.push_back({kj::mv(name), kj::mv(file), fresh});
+}
+
+void RecordGroup::settle() {
+  auto error = kj::runCatchingExceptions([&] {
+#if __linux__
+    // Start all of them first. The flush of the first one then takes the
+    // names and sizes of the others with it. An error shows in their own.
+    if (records.size() > 1) for (auto& record: records) {
+      KJ_IF_SOME(fd, record.file->getFd()) (void)::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+    }
+#endif
+    for (auto& record: records) flush(*record.file);
+    KJ_IF_SOME(parent, directory) flush(*parent);
+  });
+  if (error != kj::none) {
+    // From the last to the first, so that a stop in between leaves no gap.
+    // A disk that takes no change any more keeps them. Nobody was told that
+    // they are there.
+    for (auto& record: std::views::reverse(records)) {
+      if (record.fresh) (void)kj::runCatchingExceptions([&] {
+        KJ_ASSERT_NONNULL(directory)->tryRemove(record.name);
+      });
+    }
+  }
+  records.clear();
+  directory = kj::none;
+  for (auto& answer: std::exchange(answers, {})) {
+    answer(error.map([](const kj::Exception& e) { return e.clone(); }));
+  }
+}
+
+}  // namespace coworkerd::data
