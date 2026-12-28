@@ -197,7 +197,8 @@ private:
 }  // namespace
 
 std::vector<OwnerReceipt> readDepartureRosters(const kj::Directory& directory, uint64_t format) {
-  return readOwnerReceipts(directory, format);
+  OwnerReceiptNames names;
+  return readOwnerReceipts(directory, format, {}, names);
 }
 
 std::unique_ptr<VoluntaryDepartureStore> makeDepartureStore(kj::AutoCloseFd directory,
