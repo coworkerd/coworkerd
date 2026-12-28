@@ -442,9 +442,61 @@ void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HAN
       state.outcome.has_value() && state.outcome->first == (accept ? 101 : 403));
 }
 
-void webSocketBindingRefill() {
+void enqueueAccounting() {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1024 * 1024);
+  for (unsigned order = 0; order < 3; ++order) {
+    std::array<unsigned, 3> completion{0, 1, 2};
+    do {
+      auto reports = WebSocketPolicyReports::reserve(memory);
+      InvocationBudget budget(1, 1), other(1, 1);
+      reports->bindAccount(budget, "tree", 42, true);
+      KJ_REQUIRE(!reports->enqueue("other-tree", 42, false, false));
+      KJ_REQUIRE(!reports->enqueue("tree", 41, false, false));
+      KJ_REQUIRE(budget.balance().subrequests == 1);
+      std::array<std::unique_ptr<EnqueuedDebit>, 3> tickets;
+      auto submit = [&](unsigned index) {
+        tickets[index] = reports->enqueue("tree", 42, true, false);
+        KJ_REQUIRE(tickets[index] != nullptr);
+      };
+      KJ_REQUIRE(reports->publish({1}));
+      submit(0);  // A
+      if (order == 0) submit(1);  // B before M2
+      KJ_REQUIRE(reports->publish({2}));
+      if (order == 1) submit(1);  // B after M2, before C
+      submit(2);  // C
+      if (order == 2) submit(1);  // late continuation B
+      KJ_REQUIRE(!reports->publish({2}));
+      KJ_REQUIRE(reports->close({kj::origin<kj::TimePoint>(), false}) && !reports->enqueue("tree", 42, true, false));
+      for (auto index: completion) {
+        budget.refill();  // delayed progress on CONTROL cannot grant another unit
+        auto& ticket = *tickets[index];
+        KJ_REQUIRE(!ticket.take(other.share().get(), false).has_value());
+        KJ_REQUIRE(!ticket.take(budget.account.get(), true).has_value());
+        auto result = ticket.take(budget.account.get(), false);
+        const bool allowed = index == 0 || (index == 1 ? order == 1 : order != 1);
+        KJ_REQUIRE(result.has_value() && result->remaining == 0 &&
+            result->result == (allowed ? BudgetDebit::charged : BudgetDebit::subrequestsExhausted));
+        KJ_REQUIRE(!ticket.take(budget.account.get(), false).has_value());
+        KJ_REQUIRE(budget.balance().subrequests == 0 && other.balance().subrequests == 1);
+      }
+    } while (std::next_permutation(completion.begin(), completion.end()));
+  }
+  // One egress and a D1 competing with a Binding consume the same account.
+  InvocationBudget budget(3, 1);
+  auto reports = WebSocketPolicyReports::reserve(memory);
+  reports->bindAccount(budget, "tree", 42, true);
+  KJ_REQUIRE(budget.debit(false) == BudgetDebit::charged);
+  auto d1 = reports->enqueue("tree", 42, true, true);
+  auto duplicate = reports->enqueue("tree", 42, true, true);
+  KJ_REQUIRE(d1->take(budget.account.get(), true)->remaining == 1);
+  KJ_REQUIRE(duplicate->take(budget.account.get(), true)->result == BudgetDebit::d1Exhausted);
+  KJ_REQUIRE(budget.balance().subrequests == 1 && budget.balance().d1 == 0);
+  KJ_REQUIRE(reports->publish({1}) && budget.balance().subrequests == 3 && budget.balance().d1 == 1);
+}
+
+void webSocketBindingRefill(unsigned order) {
   constexpr auto invocation = "socket-call";
-  constexpr auto envelope = R"({"parentInvocationId":"socket-call"})";
+  constexpr auto envelope = R"({"parentInvocationId":"socket-call","treeId":"socket-tree","expiresAtMonotonicMs":100})";
   class Gateway final: public v1::rpc::SelectedIngress::Server {
   public:
     Gateway(SelectedIngressMailbox& mailbox, kj::ForkedPromise<void>& gate, InvocationLeases& leases,
@@ -463,16 +515,18 @@ void webSocketBindingRefill() {
       const auto accepted = leases.receiveSocketProgress("socket-call", generation, observation.through.sequence,
           100 + observation.through.sequence, [&] { ++logEvents; });
       using Progress = InvocationLeases::SocketMessage;
-      if (seen.size() <= 2) {
-        KJ_REQUIRE(accepted == Progress::RENEWED && lease->budget.debit(false) == BudgetDebit::charged);
-      } else {
-        KJ_REQUIRE(accepted == Progress::STALE && lease->budget.remaining == 0);
-      }
+      KJ_REQUIRE(selected->bindingDebit != nullptr && !selected->binding->empty());
+      const auto decision = selected->bindingDebit->take(lease->budget.account.get(), false);
+      KJ_REQUIRE(decision.has_value() && decision->remaining == 0);
+      KJ_REQUIRE(accepted == Progress::RENEWED || accepted == Progress::STALE);
+      KJ_REQUIRE(lease->budget.balance().subrequests == 0);
+      results.push_back(decision->result);
     }
 
     uint64_t queued = 0;
     uint64_t logEvents = 0;
     std::vector<uint64_t> seen;
+    std::vector<BudgetDebit> results;
 
   private:
     SelectedIngressMailbox& mailbox;
@@ -503,6 +557,7 @@ void webSocketBindingRefill() {
   auto reports = WebSocketPolicyReports::reserve(memory);
   KJ_REQUIRE(reports != nullptr);
   AcceptingWebSocketReports socketReports;
+  reports->bindAccount(lease->budget, "socket-tree", 100, true);
   socketReports.open(invocation, reports);
   {
     auto release = kj::newPromiseAndFulfiller<void>();
@@ -524,14 +579,18 @@ void webSocketBindingRefill() {
     auto waitForQueued = [&](uint64_t count) {
       auto deadline = timer.now() + 2 * kj::SECONDS;
       while (observed.queued < count && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
-      KJ_REQUIRE(observed.queued == count && observed.seen.empty() && lease->budget.remaining == 0);
+      KJ_REQUIRE(observed.queued == count && observed.seen.empty() && lease->budget.balance().subrequests == 0);
     };
     KJ_REQUIRE(reports->publish({1, timer.now()}));
     auto first = enqueue();
     waitForQueued(1);
-    for (uint64_t sequence = 2; sequence <= 128; ++sequence) KJ_REQUIRE(reports->publish({sequence, timer.now()}));
+    auto advance = [&] {
+      for (uint64_t sequence = 2; sequence <= 128; ++sequence) KJ_REQUIRE(reports->publish({sequence, timer.now()}));
+    };
+    if (order != 0) advance();
     auto second = enqueue();
     waitForQueued(2);
+    if (order == 0) advance();
     auto duplicate = enqueue();
     waitForQueued(3);
 
@@ -539,9 +598,13 @@ void webSocketBindingRefill() {
     first.wait(io.waitScope);
     second.wait(io.waitScope);
     duplicate.wait(io.waitScope);
-    const std::vector<uint64_t> expected{1, 128, 128};
+    const std::vector<uint64_t> expected{1, order == 0 ? 1u : 128u, 128};
     KJ_REQUIRE(observed.seen == expected && observed.logEvents == 2 && lease->socketMessageSequence == 128 &&
-        lease->budget.remaining == 0 && errors.count == 0);
+        lease->budget.balance().subrequests == 0 && errors.count == 0);
+    if (order == 2) std::swap(observed.results[1], observed.results[2]);  // C arrived before B.
+    KJ_REQUIRE(observed.results[0] == BudgetDebit::charged);
+    KJ_REQUIRE(observed.results[1] == (order == 1 ? BudgetDebit::charged : BudgetDebit::subrequestsExhausted));
+    KJ_REQUIRE(observed.results[2] == (order == 1 ? BudgetDebit::subrequestsExhausted : BudgetDebit::charged));
   }
   // Destroy both ends of the RPC channel before checking the transport
   // capability's last reference and its associated Binding reservation.
@@ -927,7 +990,9 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc > 1 && kj::StringPtr(argv[1]) == "websocket-binding-refill") {
-    webSocketBindingRefill(); return 0;
+    enqueueAccounting();
+    for (unsigned order = 0; order < 3; ++order) webSocketBindingRefill(order);
+    return 0;
   }
   if (argc > 1 && kj::StringPtr(argv[1]) == "binding-memory") {
     bindingMemoryRefusals(); fallbackPropsMemoryRefusals(); return 0;

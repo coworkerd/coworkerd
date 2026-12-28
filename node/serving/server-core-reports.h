@@ -472,12 +472,13 @@ kj::Promise<std::string> ServerCore::stateJson(std::string peerConnectionsJson, 
     coworkerd::eventLoopTrace::Span span(coworkerd::eventLoopTrace::STATE_SLICE);
     for (size_t index = begin; index < std::min(stateLeases.size(), begin + RECORD_SLICE); ++index) {
       const auto& [invocationId, lease] = stateLeases[index];
+      const auto remaining = lease.budget.balance();
       if (index > 0) output << ',';
       output << "{\"treeId\":\"" << jsonEscape(lease.treeId)
            << "\",\"invocationId\":\"" << jsonEscape(invocationId)
            << "\",\"subrequestLimit\":" << lease.budget.subrequestLimit
-           << ",\"remainingSubrequests\":" << lease.budget.remaining
-           << ",\"remainingD1Queries\":" << lease.budget.d1Remaining
+           << ",\"remainingSubrequests\":" << remaining.subrequests
+           << ",\"remainingD1Queries\":" << remaining.d1
            << ",\"depth\":" << lease.depth
            << ",\"expiresAtMonotonicMs\":" << lease.expiresAtMonotonicMs << "}";
     }

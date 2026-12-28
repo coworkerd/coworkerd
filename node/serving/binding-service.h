@@ -636,7 +636,7 @@ public:
     auto descriptor = message.initRoot<rpc::BindingDescriptor>();
     capnp::JsonCodec json; json.setRejectUnknownFields(true);
     json.decode(kj::StringPtr(selected->binding->c_str()), descriptor);
-    if (selected->bindingSocketObservation) {
+    if (selected->bindingSocketObservation && selected->bindingSocketObservation->through.sequence) {
       server.applySocketBindingObservation(descriptor.getParentInvocationId().cStr(), *selected->bindingSocketObservation);
     }
     const auto target = std::string(descriptor.getWorkerId().cStr()) + "@" + descriptor.getVersionId().cStr();
@@ -724,10 +724,10 @@ public:
     if (server.perCallForTest()) {
       auto props = co_await fallbackProps();
       co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc,
-          std::move(props), {}, {}, {}, {}, assetHandoff, nativeOpened);
+          std::move(props), {}, {}, {}, {}, assetHandoff, nativeOpened, selected->bindingDebit.get());
     } else {
       co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc, {}, std::move(localOpen),
-          std::move(fallbackProps), std::move(remoteOpen), std::move(remoteObjectOpen), assetHandoff, nativeOpened);
+          std::move(fallbackProps), std::move(remoteOpen), std::move(remoteObjectOpen), assetHandoff, nativeOpened, selected->bindingDebit.get());
     }
     if (selected->bindingRpc) {
       if (*nativeOpened) {
@@ -759,7 +759,8 @@ public:
       BindingDispatch::Dispatched& out, bool awaitReady, NativeProps nativeProps = {},
       BindingDispatch::LocalOpen localOpen = {}, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps = {},
       PeerForwarder::RemoteOpen remoteOpen = {}, DurableDispatch::RemoteOpen remoteObjectOpen = {},
-      std::shared_ptr<coworkerd::BindingAssetHandoff> assetHandoff = {}, std::shared_ptr<bool> nativeOpened = {}) {
+      std::shared_ptr<coworkerd::BindingAssetHandoff> assetHandoff = {}, std::shared_ptr<bool> nativeOpened = {},
+      const coworkerd::EnqueuedDebit* queued = nullptr) {
     // `context` below is this one, not the RPC call's: the body is what `startEvent` has always been, and it names
     // the dispatcher it chose in the one way it always has, so that the `fetch` path's behaviour is unchanged while a
     // method call opens its event through the very same code.
@@ -845,7 +846,7 @@ public:
           expiresAtMonotonicMs = request.allocation ? request.allocation->expiresAtMonotonicMs : server.rootDeadline();
         } else {
           auto allocation = server.allocateChild(treeId, parentInvocationId, callSequence, orderSequence,
-              expiresAtMonotonicMs, request.target.isDatabase() ? SubrequestKind::d1 : SubrequestKind::object);
+              expiresAtMonotonicMs, request.target.isDatabase() ? SubrequestKind::d1 : SubrequestKind::object, queued);
           expiresAtMonotonicMs = allocation.expiresAtMonotonicMs;
           allocation.timing = timing;
           request.allocation = std::move(allocation);
@@ -962,7 +963,7 @@ public:
           parentInvocationId,
           callSequence,
           orderSequence,
-          expiresAtMonotonicMs);
+          expiresAtMonotonicMs, SubrequestKind::worker, queued);
       // From here on the lease's own deadline: a WebSocket connection's is renewed past the one its runtime presents.
       expiresAtMonotonicMs = allocation.expiresAtMonotonicMs;
       allocation.timing = timing;

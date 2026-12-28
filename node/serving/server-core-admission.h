@@ -900,7 +900,7 @@ ChildAllocation ServerCore::allocateChild(
     std::string parentInvocationId,
     uint64_t callSequence,
     uint64_t orderSequence,
-    double presentedExpiresAtMonotonicMs, SubrequestKind kind) {
+    double presentedExpiresAtMonotonicMs, SubrequestKind kind, const coworkerd::EnqueuedDebit* queued) {
   const auto nowMonotonicMs = monotonicTimeMs();
   expireLeases(nowMonotonicMs);
   // Coworkerd Servers are assumed to share one trust domain. The trusted runtime
@@ -928,7 +928,7 @@ ChildAllocation ServerCore::allocateChild(
     KJ_FAIL_REQUIRE("Binding call depth exceeds the hop limit");
   }
   auto& budget = parent->budget;
-  const auto parentRemainingBefore = budget.remaining;
+  uint32_t after;
   uint64_t* nextOrder = nullptr;
   if (leaseConfig.naive()) {
     auto orderKey = treeId + "#" + std::to_string(depth);
@@ -945,7 +945,7 @@ ChildAllocation ServerCore::allocateChild(
     }
     nextOrder = &expected;
   }
-  debitBinding(budget, kind == SubrequestKind::d1, treeId, parentInvocationId);
+  debitBinding(budget, kind == SubrequestKind::d1, treeId, parentInvocationId, queued, &after);
   if (nextOrder) ++*nextOrder;
 
   ChildAllocation allocation{
@@ -953,8 +953,8 @@ ChildAllocation ServerCore::allocateChild(
     std::move(parentInvocationId),
     callSequence,
     orderSequence,
-    parentRemainingBefore - budget.remaining,
-    budget.remaining,
+    leaseConfig.naive() ? 0u : 1u,
+    after,
     depth,
     parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs),
     parent->pins,
@@ -997,7 +997,7 @@ std::optional<ChildAllocation> ServerCore::allocateActorChild(const std::string&
     }
     return std::nullopt;
   }
-  ChildAllocation allocation{parent.treeId, invocationId, 0, 0, 0, parent.budget.remaining,
+  ChildAllocation allocation{parent.treeId, invocationId, 0, 0, 0, parent.budget.balance().subrequests,
       static_cast<uint16_t>(parent.depth + 1), parent.childDeadline(now, leaseConfig.ttlMs), nullptr, false,
       parent.ingressServerId};
   allocation.requestLease = parent.requestLease;
@@ -1064,8 +1064,22 @@ void ServerCore::recordTrial(const std::string& category, bool dispatched, bool 
 }
 
 void ServerCore::debitBinding(coworkerd::InvocationBudget& budget, bool database,
-    const std::string& treeId, const std::string& invocationId) {
-  const auto debit = budget.debit(database, !leaseConfig.naive());
+    const std::string& treeId, const std::string& invocationId,
+    const coworkerd::EnqueuedDebit* queued, uint32_t* after) {
+  coworkerd::BudgetDebit debit;
+  if (queued) {
+    auto decision = queued->take(budget.account.get(), database);
+    KJ_REQUIRE(decision.has_value(), "lease expired before execution: stale or reused Binding debit");
+    debit = decision->result;
+    if (after) *after = decision->remaining;
+  } else if (budget.account) {
+    auto decision = budget.account->debit(database, !leaseConfig.naive());
+    debit = decision.result;
+    if (after) *after = decision.remaining;
+  } else {
+    debit = budget.debit(database, !leaseConfig.naive());
+    if (after) *after = budget.remaining;
+  }
   if (debit == coworkerd::BudgetDebit::d1Exhausted) {
     lastRejection = "D1 query budget exhausted before execution (limit " + std::to_string(budget.d1Limit) + ")";
     KJ_FAIL_REQUIRE(lastRejection.c_str());

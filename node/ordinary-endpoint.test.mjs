@@ -1,0 +1,413 @@
+// Real local Worker and Durable Object. The platform-test binary supplies
+// a bounded pause of the CONTROL loop. The two sockets and their callbacks
+// must remain independent of that loop and of the completed handshakes.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const binary = resolve(process.argv[2]);
+const threaded = resolve(process.argv[3]);
+const strict = process.argv.includes('--require-pins');
+const hash = (data) => createHash('sha256').update(data).digest('hex');
+assert.equal(process.platform, 'linux');
+assert.equal(typeof WebSocket, 'function');
+
+const source = /* js */ `
+import {DurableObject} from 'cloudflare:workers';
+export class Echo extends DurableObject {
+  constructor(ctx,env) {super(ctx,env);this.instance=crypto.randomUUID()}
+  ping() {return 'ok'}
+  setup() {
+    const db=this.ctx.storage.sql;
+    db.exec('CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, s TEXT)');
+    db.exec("INSERT OR REPLACE INTO t VALUES(1,'ok')");
+    return this.instance;
+  }
+  get(){return this.ctx.storage.sql.exec('SELECT s FROM t WHERE id=1').one().s}
+  fetch(req){return new Response(new URL(req.url).pathname.endsWith('/read')?this.get():this.ping())}
+}
+export default {async fetch(req,env) {
+  const [,op,name]=new URL(req.url).pathname.split('/').slice(-3);
+  if(op==='ws'){
+    const [client,ws]=Object.values(new WebSocketPair());
+    const original=crypto.randomUUID();
+    let sequence=0;
+    ws.accept();
+    ws.addEventListener('message',async ({data})=>{
+      const n=++sequence;
+      if(data==='request'){
+        ws.send(JSON.stringify([original,n,req.headers.get('sec-websocket-version'),
+            new URL(req.url).pathname.includes('/ws/'),
+            req.signal.aborted]));
+        return;
+      }
+      if(data==='echo'){ws.send(JSON.stringify([original,n,'echo']));return}
+      const invoke=async()=>{
+        try {
+          const r=await (data==='service'?env.SERVICE:env.OBJ.getByName(name)).fetch('https://echo.test/read');
+          return r.ok?await r.text():(await r.json()).code;
+        }catch(e){return String(e.message).slice(0,100)}
+      };
+      if (data==='burst' || data==='service') {
+        const attempts=[invoke(),invoke()];
+        ws.send(JSON.stringify([original,n,'started']));
+        const results=await Promise.all(attempts);
+        ws.send(JSON.stringify([original,n,'done',...results]));
+        return;
+      }
+      const first=await invoke(),second=await invoke();
+      ws.send(JSON.stringify([original,n,first,second]));
+    });
+    ws.addEventListener('close',({code,reason})=>ws.close(code,reason));
+    ws.send(JSON.stringify([original,sequence,'welcome']));
+    return new Response(null,{status:101,webSocket:client});
+  }
+
+  const o=env.OBJ.getByName(name);
+  if(op==='init')return new Response(await o.setup());
+  if(op==='read')return o.fetch('https://echo.test/read');
+  if(op==='sql')return new Response(await o.get());
+  return o.fetch('https://echo.test/');
+}};
+`;
+
+async function portNumber() {
+  const listener = createServer();
+  return new Promise((resolve, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', () => {
+      const { port } = listener.address();
+      listener.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
+}
+
+async function run(name) {
+  const start = performance.now();
+  const port = await portNumber();
+  const addr = '127.0.0.1:' + port;
+  const base = 'http://' + addr;
+  const root = await mkdtemp('/tmp/hs-');
+  const dir = join(root, 'fixture');
+  const workers = [];
+  const token = randomBytes(24).toString('hex');
+  const config = {
+    nodeId: 'fixture',
+    processPool: { count: 1, inFlightLimit: 16, threadedExecutable: threaded },
+    quarantineProcesses: 0,
+    durableObjects: { processes: 1, threadedTestStorage: true },
+    hostCheck: { intervalMs: 0 },
+    peerListenAddress: '127.0.0.1:0',
+    management: { token },
+    sandbox: { mode: 'off', syscalls: { mode: 'off' } },
+  };
+  const compatibilityDate = '2026-10-01';
+  const signal = AbortSignal.timeout(140_000);
+  let proc,
+    stopped,
+    tail = '',
+    last;
+  async function state() {
+    const r = await fetch(base + '/__coworkerd/state', {
+      headers: { Authorization: 'Bearer ' + token },
+      signal: AbortSignal.timeout(2000),
+    });
+    assert.equal(r.status, 200);
+    const v = await r.json();
+    assert.equal(v.server.pid, proc.pid);
+    last = {
+      leases: v.leaseCount,
+      admissions: v.processes.entries.map((e) => e.admissionInFlight),
+      inFlight: v.placement?.inFlight,
+      open: v.webSockets?.inUse,
+    };
+    return v;
+  }
+  async function startNode() {
+    const manifest = { compatibilityDate, routes: [{ host: '*', pathPrefix: '/', workerId: 'caller' }], workers };
+    const configPath = join(dir, 'node.json'),
+      manifestPath = join(dir, 'workers', 'manifest.json');
+    await writeFile(configPath, JSON.stringify(config));
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(COWORKERD_|WORKERD_)/.test(k)));
+    proc = spawn(binary, [manifestPath, threaded, addr, '127.0.0.1:0', '127.0.0.1:0', configPath], {
+      env: { ...env, TMPDIR: root, COWORKERD_TEST_CONTROL_GATE: root },
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+    for (const stream of [proc.stdout, proc.stderr])
+      stream.on('data', (bytes) => {
+        tail = (tail + bytes.toString()).slice(-7000);
+      });
+    stopped = new Promise((resolve) => {
+      proc.once('error', (e) => {
+        tail += String(e);
+      });
+      proc.once('close', (code, signal) => resolve({ code, signal }));
+    });
+    let lastError;
+    const until = performance.now() + 16000;
+    while (proc.pid && proc.exitCode === null && proc.signalCode === null && performance.now() < until) {
+      try {
+        const v = await state();
+        const entries = v.processes.entries;
+        assert.deepEqual(entries.map((e) => e.processClass).sort(), ['durable', 'ordinary']);
+        assert.ok(entries.every((e) => e.state === 'ready'));
+        assert.equal(entries.find((e) => e.processClass === 'durable').sandbox.durableServer, 'threaded-test');
+        console.log(name, 'ready', addr, 'pid', proc.pid);
+        return;
+      } catch (error) {
+        lastError = error;
+      }
+      await delay(70);
+    }
+    throw new Error('fixture not ready: ' + lastError);
+  }
+  async function deploy(id, source, { wrangler = {} } = {}) {
+    assert.equal(id, workers.length ? 'caller' : 'service');
+    const dirV = join(dir, 'workers', id, 'v1');
+    await mkdir(dirV, { recursive: true });
+    // The file catalog checks the hash of the canonical package, including key order.
+    const pkg = JSON.stringify({
+      modules: [{ bytes: Buffer.byteLength(source), name: 'index.js', sha256: hash(source), type: 'esm' }],
+    });
+    await writeFile(join(dirV, 'index.js'), source);
+    await writeFile(join(dirV, 'package.json'), pkg);
+    const v = {
+      format: 'v2',
+      versionId: 'v1',
+      mainModule: 'index.js',
+      compatibilityDate,
+      contentHash: hash(pkg),
+      bindings: (wrangler.services || []).map((b) => ({ name: b.binding, workerId: b.service })),
+    };
+    if (id === 'caller') {
+      v.limits = { subrequests: 1 };
+      v.durableObjects = wrangler.durable_objects.bindings.map((b) => ({
+        binding: b.name,
+        className: b.class_name,
+      }));
+      v.classes = { declared: wrangler.migrations.flatMap((m) => m.new_sqlite_classes) };
+    }
+    workers.push({ workerId: id, activeVersion: 'v1', versions: [v] });
+    if (id === 'caller') await startNode();
+  }
+  const path = '/lab/hot/',
+    object = 'same-endpoint',
+    sockets = new Set();
+  async function snapshot(stage, count) {
+    const until = performance.now() + 8000;
+    let problem;
+    do {
+      try {
+        const v = await state();
+        const p = v.processes.entries.find((e) => e.processClass === 'ordinary');
+        const owners = p.lifecycle.copyOwners;
+        assert.ok(Array.isArray(owners));
+        const views = owners.map((c) => ({
+          instance: c.instance,
+          inFlight: c.inFlight,
+          pins: c.retainedEndpoints ?? null,
+        }));
+        const observed = owners.every(
+          (c) => Number.isSafeInteger(c.retainedEndpoints) && c.retainedEndpoints >= 0
+        );
+        const pins =
+          observed ? owners.reduce((n, c) => n + c.retainedEndpoints, 0) : null;
+        assert.equal(v.leaseCount, count);
+        assert.equal(v.webSockets.inUse, count);
+        assert.equal(v.webSockets.ingress.open, count);
+        assert.equal(v.webSockets.execution.open, count);
+        assert.equal(v.webSockets.parked, 0);
+        assert.ok(count === 0 || owners.length > 0);
+        if (strict || observed) {
+          assert.ok(observed, 'retainedEndpoints absent on this kernel');
+          assert.equal(pins, count, 'pin mismatch ' + JSON.stringify(views));
+          assert.ok(
+            owners.every((c) => c.inFlight === 0),
+            'active owner: ' + JSON.stringify(views)
+          );
+        }
+        if (!count) {
+          assert.ok(last.admissions.every((x) => x === 0));
+          assert.equal(last.inFlight.total, 0);
+          assert.ok(owners.every((c) => c.inFlight === 0));
+          if (observed) assert.equal(pins ?? 0, 0);
+        }
+        console.log(
+          stage,
+          JSON.stringify({ count, leases: v.leaseCount, pins, owners: views, inFlight: last.inFlight })
+        );
+        return;
+      } catch (e) {
+        problem = e;
+      }
+      await delay(80, undefined, { signal });
+    } while (performance.now() < until);
+    throw new Error(stage + ': ' + problem.message);
+  }
+  async function request(op) {
+    const r = await fetch(base + path + op + '/' + object, { signal: AbortSignal.timeout(10000) });
+    const text = await r.text();
+    assert.equal(r.status, 200, op + ' returned ' + r.status + ' ' + text.slice(0, 180));
+    return text;
+  }
+  async function open(label) {
+    const ws = new WebSocket('ws://' + addr + path + 'ws/' + object);
+    sockets.add(ws);
+    const next = async () =>
+      JSON.parse((await once(ws, 'message', { signal: AbortSignal.timeout(11000) }))[0].data);
+    const welcome = await next();
+    const id = welcome[0];
+    assert.match(id, /^[0-9a-f-]{36}$/i);
+    assert.deepEqual(welcome, [id, 0, 'welcome']);
+    let seq = 0;
+    console.log(label, JSON.stringify(welcome));
+    return {
+      id,
+      async burst(op) {
+        const events = [];
+        const collect = (e) => events.push(JSON.parse(e.data));
+        ws.addEventListener('message', collect);
+        const until = async (completed, n) => {
+          for (let tries = 0; tries < 500; tries++) {
+            if (events.filter((x) => x[2] === completed).length === n) return;
+            await delay(10);
+          }
+          throw Error('missing ' + completed + JSON.stringify(events));
+        };
+        const first = seq + 1;
+        for (let i = 1; i <= 2; i++) {
+          ws.send(op);
+          await until('started', i);
+          assert.deepEqual(events[i - 1], [id, ++seq, 'started']);
+          await delay(80);
+        }
+        return async () => {
+          await until('done', 2);
+          ws.removeEventListener('message', collect);
+          console.log('burst', JSON.stringify(events));
+          const replies = events.slice(2).sort((a, b) => a[1] - b[1]);
+          for (let i = 0; i < 2; i++) {
+            assert.deepEqual(replies[i].slice(0, 3), [id, first + i, 'done']);
+            assert.deepEqual(replies[i].slice(3).sort(), ['SUBREQUEST_BUDGET_EXHAUSTED', 'ok']);
+          }
+        };
+      },
+      async check(op) {
+        const result = next();
+        ws.send(op);
+        const expected =
+          op === 'echo'
+            ? ['echo']
+            : op === 'request'
+              ? ['13', true, false]
+              : ['ok', 'SUBREQUEST_BUDGET_EXHAUSTED'];
+        const event = await result;
+        assert.deepEqual(event, [id, ++seq, ...expected]);
+        console.log(label, JSON.stringify(event));
+      },
+      async close() {
+        const closed = once(ws, 'close', { signal: AbortSignal.timeout(8000) });
+        ws.close(1000, 'finish');
+        const [e] = await closed;
+        assert.equal(e.code, 1000);
+        assert.equal(e.reason, 'finish');
+        sockets.delete(ws);
+      },
+    };
+  }
+  try {
+    await deploy('service', "export default {fetch(){return new Response('ok')}}");
+    await deploy('caller', source, {
+      wrangler: {
+        services: [{ binding: 'SERVICE', service: 'service' }],
+        durable_objects: { bindings: [{ name: 'OBJ', class_name: 'Echo' }] },
+        migrations: [{ new_sqlite_classes: ['Echo'] }],
+      },
+    });
+    assert.match(await request('init'), /^[0-9a-f-]{36}$/i);
+    assert.equal(await request('read'), 'ok');
+    const a = await open('a'),
+      b = await open('b');
+    assert.notEqual(a.id, b.id);
+    await snapshot('opened', 2);
+    await Promise.all([a.check('charge'), b.check('charge')]);
+    // Each message submits two concurrent calls before the next message
+    // arrives. Each must get one successful debit while CONTROL is paused.
+    // Completion and arrival order of the two calls may differ.
+    const paused = fetch(base + '/__coworkerd/test-control-pause', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token },
+      signal: AbortSignal.timeout(17000),
+    });
+    paused.catch(() => {});
+    let checkObject, checkService;
+    try {
+      const gate = () => readFile(join(root, 'state'), 'utf8').catch(() => '');
+      for (let i = 0; i < 500 && (await gate()).trim() !== 'paused'; i++) await delay(10);
+      assert.equal((await gate()).trim(), 'paused');
+      checkObject = await a.burst('burst');
+      checkService = await b.burst('service');
+      await b.check('echo');
+      assert.equal((await gate()).trim(), 'paused');
+      console.log('independent echo while CONTROL is paused');
+    } finally {
+      await writeFile(join(root, 'release'), 'go');
+    }
+    assert.equal((await paused).status, 200);
+    await Promise.all([checkObject(), checkService()]);
+    await Promise.all([a.check('charge'), b.check('charge')]);
+    await a.close();
+    await snapshot('one closed', 1);
+    const c = await open('c');
+    assert.notEqual(c.id, a.id);
+    assert.notEqual(c.id, b.id);
+    await c.check('charge');
+    await snapshot('replacement', 2);
+    // Cross the post-response drain deadline. The original request remains
+    // valid when the application explicitly saved it in a message listener.
+    await delay(40_500, undefined, { signal });
+    await b.check('request');
+    await Promise.all([b.check('charge'), c.check('charge')]);
+    await snapshot('resumed', 2);
+    await Promise.all([b.close(), c.close()]);
+    await snapshot('drained', 0);
+    assert.equal(await request('sql'), 'ok');
+    await snapshot('post-SQL', 0);
+  } catch (error) {
+    console.error('FAIL', name, last, tail.replaceAll(token, '[redacted]').slice(-1500));
+    throw error;
+  } finally {
+    for (const ws of sockets)
+      try {
+        ws.close();
+      } catch {}
+    if (proc) {
+      if (proc.pid && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGTERM');
+      const timer = setTimeout(() => {
+        if (proc.pid)
+          try {
+            process.kill(-proc.pid, 'SIGKILL');
+          } catch {}
+      }, 7000);
+      const status = await stopped;
+      clearTimeout(timer);
+      if (status.code !== 0) console.error('child exit', status);
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+  console.log(
+    'PASS',
+    name,
+    strict ? 'pin verification required' : 'verified all available counters',
+    Math.floor(performance.now() - start)
+  );
+}
+await run('ordinary endpoint');

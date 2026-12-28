@@ -2573,8 +2573,17 @@ private:
         capnp::MallocMessageBuilder message;
         auto descriptor = message.initRoot<v1::rpc::BindingDescriptor>();
         capnp::JsonCodec json;
+        json.setRejectUnknownFields(true);
         json.decode(kj::StringPtr(selected->binding->c_str()), descriptor);
         selected->bindingSocketObservation = socketReports->capture(descriptor.getParentInvocationId().cStr());
+        if (selected->bindingSocketObservation && !descriptor.getAssets()) {
+          const bool object = descriptor.hasDurableObject();
+          if (!object || descriptor.getDurableObject().getCallerObjectId().size() == 0) {
+            const bool database = object && descriptor.getDurableObject().getDatabase().size() != 0;
+            selected->bindingDebit = selected->bindingSocketObservation->source->enqueue(
+                descriptor.getTreeId().cStr(), descriptor.getExpiresAtMonotonicMs(), object, database);
+          }
+        }
       } catch (const kj::Exception&) {
         // CONTROL still validates and reports descriptor errors.
       }

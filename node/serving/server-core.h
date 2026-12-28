@@ -496,7 +496,13 @@ public:
     return lease != nullptr && lease->generation == generation && lease->held;
   }
   void registerSocketReports(const std::string& id,
-      const coworkerd::WebSocketPolicyReports& source, InvocationLeaseGeneration generation) {
+      coworkerd::WebSocketPolicyReports& source, InvocationLeaseGeneration generation) {
+    auto* lease = leases.find(id);
+    KJ_REQUIRE(lease && lease->generation == generation && lease->held);
+    if (!leaseConfig.naive()) {
+      source.bindAccount(lease->budget, lease->treeId, lease->presentedExpiresAtMonotonicMs,
+          lease->depth < MAX_BINDING_DEPTH);
+    }
     KJ_REQUIRE(socketReports.emplace(id, SocketReportSource{&source, generation}).second,
         "duplicate accepting WebSocket reports");
   }
@@ -939,7 +945,8 @@ public:
       std::string parentInvocationId,
       uint64_t callSequence,
       uint64_t orderSequence,
-      double presentedExpiresAtMonotonicMs, SubrequestKind kind = SubrequestKind::worker);
+      double presentedExpiresAtMonotonicMs, SubrequestKind kind = SubrequestKind::worker,
+      const coworkerd::EnqueuedDebit* queued = nullptr);
 
   std::optional<ChildAllocation> allocateActorChild(const std::string& treeId, const std::string& invocationId,
       double presentedDeadline, bool database, const VersionPin& caller, const std::string& callerNamespace,
@@ -1253,7 +1260,8 @@ private:
       const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr) const;
 
   void debitBinding(coworkerd::InvocationBudget& budget, bool database,
-      const std::string& treeId, const std::string& invocationId);
+      const std::string& treeId, const std::string& invocationId,
+      const coworkerd::EnqueuedDebit* queued = nullptr, uint32_t* after = nullptr);
 
   void releaseExecutionBudget(const std::string& invocation, InvocationLeaseGeneration generation, double now) {
     if (leases.releaseBudget(invocation, generation, now)) ++expiredLeases;

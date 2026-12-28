@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native-resource-plan.h"
+#include "invocation-contract.h"
 #include <kj/timer.h>
 #include <array>
 #include <atomic>
@@ -41,10 +42,27 @@ public:
     return std::shared_ptr<WebSocketPolicyReports>(new WebSocketPolicyReports(std::move(credit)));
   }
 
+  // Installed by CONTROL before the open acknowledgement. Ownership of
+  // publication then moves to the accepting loop, including message zero
+  // (welcome callbacks share whatever remained of the handshake budget).
+  void bindAccount(InvocationBudget& budget, std::string tree, double presented, bool workerAllowed) {
+    KJ_REQUIRE(!identity && !progress.closed && !progress.latest.sequence);
+    identity.emplace(Identity{budget.share(), std::move(tree), presented, workerAllowed});
+    accountReady.store(true, std::memory_order_release);
+  }
+
+  std::unique_ptr<EnqueuedDebit> enqueue(std::string_view tree, double presented, bool object, bool database) const {
+    if (!accountReady.load(std::memory_order_acquire) || progress.closed ||
+        identity->tree != tree || identity->presented != presented ||
+        (!object && !identity->workerAllowed)) return {};
+    return std::make_unique<EnqueuedDebit>(identity->account, database);
+  }
+
   bool publish(WebSocketFrameObservation frame) {
     if (progress.closed || frame.sequence <= progress.latest.sequence) return false;
     // Transport publishes each frame. Only the RPC notifications coalesce.
     KJ_REQUIRE(frame.sequence == progress.latest.sequence + 1);
+    if (accountReady.load(std::memory_order_acquire)) identity->account->onMessage();
     progress.latest = frame;
     publishedAt[frame.sequence & 1].store((frame.observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS,
         std::memory_order_release);
@@ -102,6 +120,14 @@ public:
 private:
   explicit WebSocketPolicyReports(std::unique_ptr<NativeExecutionByteCredit> credit): credit(std::move(credit)) {}
   std::unique_ptr<NativeExecutionByteCredit> credit;
+  struct Identity {
+    std::shared_ptr<ExecutionAccount> account;
+    std::string tree;
+    double presented;
+    bool workerAllowed;
+  };
+  std::optional<Identity> identity;
+  std::atomic<bool> accountReady{false};
   Progress progress;
   std::atomic<WorkerEnd> worker{WorkerEnd::PENDING};
   std::atomic<uint64_t> published{0};
@@ -133,7 +159,7 @@ public:
     auto found = sockets.find(invocation);
     if (found == sockets.end()) return {};
     const auto progress = found->second->acceptingSnapshot();
-    if (progress.closed || progress.latest.sequence == 0) return {};
+    if (progress.closed) return {};
     return WebSocketBindingObservation{found->second, progress.latest};
   }
 

@@ -162,6 +162,8 @@ struct SelectedIngressRequest {
   std::shared_ptr<IngressAttemptMailbox> attempts = std::make_shared<IngressAttemptMailbox>();
   // Binding descriptors are owned metadata; native props stay on their loop.
   std::optional<std::string> binding;
+  // No Cap'n Proto reader or builder crosses loops with the debit.
+  std::unique_ptr<EnqueuedDebit> bindingDebit;
   bool bindingRpc = false;
   std::optional<WebSocketBindingObservation> bindingSocketObservation;
   bool bindingHasProps = false;
