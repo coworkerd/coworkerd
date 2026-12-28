@@ -49,6 +49,9 @@ public:
         responseStarted(responseStarted) {}
 
   bool allowsUpgrade() const { return receiver != nullptr; }
+  WebSocketCall* webSocketCall() override {
+    return receiver ? receiver->webSocketCall() : nullptr;
+  }
   kj::Own<kj::AsyncOutputStream> send(uint code, kj::StringPtr text, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> size) override {
     KJ_REQUIRE(code >= 100 && code <= 599, "invalid execution response status");
@@ -129,6 +132,22 @@ public:
     // retains the CONTROL classification/response policy and observes failures.
     co_await kj::mv(request);
     answered = true;
+    if (reported.status == 101) {
+      if (auto* handoff = reported.webSocketCall()) {
+        KJ_IF_SOME(result, handoff->terminal) {
+          KJ_REQUIRE(!events.durable && !sqlCanceled);
+          // Publish the outcome on actual resolution only. Cancellation must
+          // still release the request, even if the terminal task never ran.
+          auto finish = kj::defer([done = std::exchange(events.requestFinished, {})] {
+            if (done) done();
+          });
+          result = kj::mv(result).then([outcome = std::move(events.outcome)] {
+            if (outcome) outcome(101, "");
+          }).attach(kj::mv(finish));
+          co_return;
+        }
+      }
+    }
     if (reported.status != 0 && events.outcome) events.outcome(reported.status, "");
   }
 private:

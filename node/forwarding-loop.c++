@@ -741,7 +741,7 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
     const std::shared_ptr<WebSocketPolicyReports>& reports, const kj::HttpHeaders& requestHeaders,
     kj::HttpService::Response& response, kj::Timer& timer, kj::TaskSet& background,
     const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports,
-    CreateManagedOwner createOwner = {});
+    CreateManagedOwner createOwner = {}, kj::TaskSet* connections = nullptr);
 
 class LoopPeerWebSocketService final: public kj::HttpService {
 public:
@@ -1956,7 +1956,8 @@ public:
     lease.reset();
   }
   kj::Promise<void> forward(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& body, kj::HttpService::Response& response, CreateManagedOwner createOwner = {}) {
+      kj::AsyncInputStream& body, kj::HttpService::Response& response, CreateManagedOwner createOwner = {},
+      kj::TaskSet* connections = nullptr) {
     KJ_REQUIRE(accepted && !consumed, "no accepted ingress execution or already consumed"); consumed = true;
     std::shared_ptr<NativeExecutionByteCredit> bindingMetadata;
     std::optional<BindingMemoryRefused> memoryFailure;
@@ -2036,7 +2037,7 @@ public:
     if (bindingUpgrade) {
       hooks.webSocket = [this, &response, outcome = opened.httpEvents.outcome,
                             finish = opened.httpEvents.requestFinished](
-                            kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker) -> kj::Promise<void> {
+                            kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker, HttpRelayUpgrade&) -> kj::Promise<void> {
         auto caller = response.acceptWebSocket(headers);
         OrdinaryWebSocketTransport relay(timer, *caller, *worker, false, false,
             {.propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true});
@@ -2046,7 +2047,7 @@ public:
       };
     } else {
       hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, response, timer, background,
-          memory, socketReports, std::move(createOwner));
+          memory, socketReports, std::move(createOwner), connections);
     }
     auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease)
         .attach(std::move(bindingMetadata));
@@ -2834,7 +2835,7 @@ public:
   }
 
   kj::Promise<void> run(kj::HttpService::Response& response, kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker,
-      const std::function<void(int64_t)>& completed) {
+      const std::function<void(int64_t)>& completed, HttpRelayUpgrade& upgrade, kj::TaskSet* connections) {
     auto publicHeaders = headers.cloneShallow();
     publicHeaders.clear();
     auto open = control.openWebSocketRequest();
@@ -2862,10 +2863,33 @@ public:
     kj::Own<kj::WebSocket> client;
     kj::Maybe<kj::Promise<void>> released;
     KJ_DEFER(if (adopted) { adopted->detach(); adopted.reset(); });
-    KJ_DEFER(if (!settledOrdinary) settle(); retiring.reset());
+    KJ_DEFER(if (!upgrade.owner && !settledOrdinary) settle(); retiring.reset());
     bool observing = opened.getExecution() && socketReports != nullptr;
     if (observing) socketReports->open(invocation, reports);
-    KJ_DEFER(if (observing) socketReports->close(invocation));
+    KJ_DEFER(if (observing && !upgrade.owner) socketReports->close(invocation));
+    // Only a public, locally executing ordinary socket can leave this HTTP
+    // request. A managed handoff may still need the original delivery path.
+    if (connections && observing && !handoffNonce && !opened.getHandoffAllowed()) {
+      KJ_IF_SOME(transfer, response.tryDetachWebSocket(publicHeaders)) {
+        // CONTROL can start draining even before the client reads its 101.
+        // A stalled HTTP write must not hold the accepting loop indefinitely.
+        auto closing = kj::newPromiseAndFulfiller<void>();
+        closingHandshake = kj::mv(closing.fulfiller);
+        KJ_DEFER(closingHandshake = nullptr);
+        if (closeCause) closingHandshake->fulfill();
+        auto cutoff = closing.promise.then([this]() -> kj::Promise<kj::Own<kj::WebSocket>> {
+          co_await timer.atTime(KJ_ASSERT_NONNULL(closeDeadline));
+          KJ_FAIL_REQUIRE("WebSocket upgrade timed out during shutdown");
+        });
+        client = co_await kj::mv(transfer).exclusiveJoin(kj::mv(cutoff));
+        if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
+        createOwner = {};
+        upgrade.lifetime = ownConnection(kj::mv(client), kj::mv(worker), invocation)
+            .attach(shared_from_this());
+        upgrade.owner = connections;
+        co_return;
+      }
+    }
     client = response.acceptWebSocket(publicHeaders);
     if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
     const bool execution = opened.getExecution();
@@ -2884,37 +2908,9 @@ public:
       adopted->released = kj::mv(lifetime.fulfiller);
       released = kj::mv(lifetime.promise);
     }
-    transport = std::make_unique<OrdinaryWebSocketTransport>(timer, gateway, *worker, execution, !execution,
-        OrdinaryWebSocketTransport::Hooks{.message = [this](WebSocketFrameObservation event) { publish(event); },
-          .lookupLimit = [this]() -> kj::Promise<std::string> {
-            const auto reply = co_await control.webSocketLimitRequest().send();
-            co_return reply.getCode().cStr();
-          },
-          .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true,
-          .preserveHandoffReads = adopted != nullptr});
-    startup.notify();
-    if (workerSettled) transport->innerSettled(workerFailed);
-    if (closeCause) transport->goAway(*closeCause);
-    co_await transport->run();
-    if (!retiring) {
-      const auto& state = transport->state();
-      if (state.innerClosed && state.outerClosed && !state.closeGraceExpired && !workerSettled) {
-        // Publish the actual close before waiting. Completing socketWork
-        // cancels the backend HTTP request. On ingress that also cancels
-        // the peer relay while it is settling the native close handler.
-        // Bound the wait on both legs, even if the peer never returns.
-        settle();
-        auto done = kj::newPromiseAndFulfiller<void>();
-        settlement = kj::mv(done.fulfiller);
-        co_await kj::mv(done.promise).exclusiveJoin(
-            timer.afterDelay(OrdinaryWebSocketTransport::CLOSE_GRACE_MS * kj::MILLISECONDS));
-        if (!workerSettled) {
-          reports->workerEnded(Reports::WorkerEnd::TIMED_OUT);
-          notify();
-        }
-      }
-      co_return;
-    }
+    startTransport(gateway, *worker, execution);
+    co_await runTransport();
+    if (!retiring) co_return;
     // The client commits before the peer Binding. Sending the private close
     // proof here too early can close that Binding while it is still paused.
     // Pump startup proves both commits, owner loss also releases this wait.
@@ -2962,24 +2958,74 @@ public:
   }
 
   void settled(const kj::Exception* error) {
-    const bool failed = error != nullptr;
-    if (transport || adopted || settledOrdinary) {
-      using End = Reports::WorkerEnd;
-      reports->workerEnded(!error ? End::COMPLETED :
-          error->getType() == kj::Exception::Type::DISCONNECTED ? End::DISCONNECTED : End::FAILED);
-      notify();
-    }
-    workerSettled = true;
-    workerFailed = failed;
-    if (transport) transport->innerSettled(failed);
+    using End = Reports::WorkerEnd;
+    workerEnd = !error ? End::COMPLETED :
+        error->getType() == kj::Exception::Type::DISCONNECTED ? End::DISCONNECTED : End::FAILED;
+    if (transport || adopted || settledOrdinary) publishWorkerEnd();
+    if (transport) transport->innerSettled(error != nullptr);
     if (settlement.get() && settlement->isWaiting()) settlement->fulfill();
   }
 
 private:
+  // Keep only owned streams across this wait. In particular this coroutine
+  // takes no header reader, RPC reply, HTTP response or caller stack reference.
+  kj::Promise<void> ownConnection(kj::Own<kj::WebSocket> client, kj::Own<kj::WebSocket> worker,
+      std::string invocation) {
+    // Cancel the transport and any pending close writer before either stream
+    // parameter is released, including when the loop cancels this task.
+    KJ_DEFER(if (!settledOrdinary) settle());
+    KJ_DEFER(socketReports->close(invocation));
+    startTransport(*client, *worker, true);
+    KJ_IF_SOME(deadline, closeDeadline) {
+      co_return co_await runTransport().exclusiveJoin(timer.atTime(deadline));
+    }
+    co_await runTransport();
+  }
+  void startTransport(kj::WebSocket& gateway, kj::WebSocket& worker, bool execution) {
+    transport = std::make_unique<OrdinaryWebSocketTransport>(timer, gateway, worker, execution, !execution,
+        OrdinaryWebSocketTransport::Hooks{.message = [this](WebSocketFrameObservation event) { publish(event); },
+          .lookupLimit = [this]() -> kj::Promise<std::string> {
+            const auto reply = co_await control.webSocketLimitRequest().send();
+            co_return reply.getCode().cStr();
+          },
+          .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true,
+          .preserveHandoffReads = adopted != nullptr});
+    startup.notify();
+    if (workerEnd != Reports::WorkerEnd::PENDING) {
+      publishWorkerEnd();
+      transport->innerSettled(workerEnd != Reports::WorkerEnd::COMPLETED);
+    }
+    if (closeCause) transport->goAway(*closeCause);
+  }
+  kj::Promise<void> runTransport() {
+    co_await transport->run();
+    if (retiring) co_return;
+    const auto& state = transport->state();
+    if (state.innerClosed && state.outerClosed && !state.closeGraceExpired && workerEnd == Reports::WorkerEnd::PENDING) {
+      // Publish the actual close before waiting. Completing socketWork
+      // cancels the backend HTTP request. On ingress that also cancels
+      // the peer relay while it is settling the native close handler.
+      // Bound the wait on both legs, even if the peer never returns.
+      settle();
+      auto done = kj::newPromiseAndFulfiller<void>();
+      settlement = kj::mv(done.fulfiller);
+      co_await kj::mv(done.promise).exclusiveJoin(
+          timer.afterDelay(OrdinaryWebSocketTransport::CLOSE_GRACE_MS * kj::MILLISECONDS));
+      if (workerEnd == Reports::WorkerEnd::PENDING) {
+        reports->workerEnded(Reports::WorkerEnd::TIMED_OUT);
+        notify();
+      }
+    }
+  }
   void goAway(std::string cause) {
     if (closeCause) return;
     closeCause = std::move(cause);
-    if (transport) transport->goAway(*closeCause);
+    if (transport) {
+      transport->goAway(*closeCause);
+    } else {
+      closeDeadline = timer.now() + OrdinaryWebSocketTransport::CLOSE_GRACE_MS * kj::MILLISECONDS;
+      if (closingHandshake.get() && closingHandshake->isWaiting()) closingHandshake->fulfill();
+    }
   }
   void publish(WebSocketFrameObservation frame) {
     if (!reportFailed && reports->publish(frame)) notify();
@@ -3014,8 +3060,15 @@ private:
   static void copyField(std::array<char, N>& into, const std::string& value) {
     std::copy_n(value.begin(), std::min(value.size(), N - 1), into.begin());
   }
+  void publishWorkerEnd() {
+    // The worker may finish while openWebSocket or the 101 write is pending.
+    if (workerEnd == Reports::WorkerEnd::PENDING || reports->workerEnd() == workerEnd) return;
+    reports->workerEnded(workerEnd);
+    notify();
+  }
   void settle() {
     settledOrdinary = true;
+    publishWorkerEnd();
     startup.notify();
     Reports::Terminal terminal{timer.now(), true};
     if (transport) {
@@ -3051,23 +3104,27 @@ private:
   kj::Own<kj::PromiseFulfiller<void>> settlement;
   bool settledOrdinary = false;
   std::optional<std::string> closeCause;
-  bool sending = false, reportFailed = false, workerSettled = false, workerFailed = false;
+  kj::Maybe<kj::TimePoint> closeDeadline;
+  kj::Own<kj::PromiseFulfiller<void>> closingHandshake;
+  bool sending = false, reportFailed = false;
+  Reports::WorkerEnd workerEnd = Reports::WorkerEnd::PENDING;
 };
 
 HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEvent& opened,
     const std::shared_ptr<WebSocketPolicyReports>& reports, const kj::HttpHeaders& requestHeaders,
     kj::HttpService::Response& response, kj::Timer& timer, kj::TaskSet& background,
     const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports,
-    CreateManagedOwner createOwner) {
+    CreateManagedOwner createOwner, kj::TaskSet* connections) {
   auto hooks = policy.hooks();
   if (requestHeaders.isWebSocket()) {
     KJ_REQUIRE(reports != nullptr, "native preparation has no WebSocket observation window");
     auto socket = std::make_shared<AcceptingIngressWebSocket>(policy.socketControl(), reports, timer, background,
         memory, socketReports, std::move(createOwner));
+    hooks.transferCall = connections != nullptr;
     hooks.headers = [socket](unsigned int) { socket->decline(); };
-    hooks.webSocket = [socket, &response, completed = opened.responseCompleted](kj::HttpHeaders headers,
-        kj::Own<kj::WebSocket> worker) {
-      return socket->run(response, kj::mv(headers), kj::mv(worker), completed);
+    hooks.webSocket = [socket, &response, connections, completed = opened.responseCompleted](kj::HttpHeaders headers,
+        kj::Own<kj::WebSocket> worker, HttpRelayUpgrade& upgrade) {
+      return socket->run(response, kj::mv(headers), kj::mv(worker), completed, upgrade, connections);
     };
     hooks.webSocketSettled = [socket](const kj::Exception* error) { socket->settled(error); };
   }
@@ -3083,7 +3140,7 @@ public:
       bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background,
       const kj::HttpHeaderTable& errorHeaders, PeerSessionPool* peerSessions,
       std::atomic<uint64_t>* peerSent, std::atomic<uint64_t>* peerReceived,
-      AcceptingWebSocketReports& socketReports, AssetLayer* assets, kj::ForkedPromise<void> assetCutoff,
+      AcceptingWebSocketReports& socketReports, kj::TaskSet& connections, AssetLayer* assets, kj::ForkedPromise<void> assetCutoff,
       const catalog::ResidentAssets* residentAssets)
       : gateway(kj::mv(gateway)), factory(factory), mailbox(std::move(mailbox)),
         sockets(std::move(sockets)), memory(std::move(memory)),
@@ -3091,7 +3148,7 @@ public:
         draining(draining), refusals(refusals), loopHeader(loopHeader), loopId(kj::str(loop)),
         preparesNative(preparesNative), native(native), timer(timer), background(background),
         errorHeaders(errorHeaders), peerSessions(peerSessions), peerSent(peerSent), peerReceived(peerReceived),
-        socketReports(socketReports), assets(assets), assetCutoff(kj::mv(assetCutoff)), residentAssets(residentAssets) {
+        socketReports(socketReports), connections(connections), assets(assets), assetCutoff(kj::mv(assetCutoff)), residentAssets(residentAssets) {
     if (routing) reader.emplace(*routing);
   }
 
@@ -3201,7 +3258,7 @@ public:
       if (reply.getResult() == Result::OPENED_NATIVE) {
         KJ_REQUIRE(attempt->hasAccepted() && !reply.hasHttp() && !reply.hasControl() && !receiver->take());
         receiver.reset();
-        co_return co_await attempt->forward(method, url, headers, body, traced, socketOwnerFor(*selected));
+        co_return co_await attempt->forward(method, url, headers, body, traced, socketOwnerFor(*selected), &connections);
       }
       KJ_REQUIRE(!attempt->hasAccepted(), "prepared result discarded an accepted execution");
       if (reply.getResult() == Result::COMPATIBILITY || reply.getResult() == Result::PREPARED_HTTP) {
@@ -3257,7 +3314,7 @@ public:
       auto http = opened.dispatcher.getHttpServiceRequest().send();
       auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
       auto hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, traced, timer, background,
-          memory, &socketReports, socketOwnerFor(*selected));
+          memory, &socketReports, socketOwnerFor(*selected), &connections);
       // The enclosing scope releases the request at response completion or
       // cancellation; backend lease/budget exports can outlive that response.
       co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
@@ -3313,6 +3370,19 @@ private:
       return downstream.acceptWebSocket(tagged);
     }
 
+    kj::Maybe<kj::Promise<kj::Own<kj::WebSocket>>> tryDetachWebSocket(
+        const kj::HttpHeaders& headers) override {
+      // Bad upgrade headers may have committed a 400 before the synchronous throw.
+      started = true;
+      auto result = [&]() {
+        if (!header) return downstream.tryDetachWebSocket(headers);
+        auto tagged = headers.cloneShallow();
+        tagged.setPtr(*header, loop);
+        return downstream.tryDetachWebSocket(tagged);
+      }();
+      if (result == kj::none) started = false;
+      return result;
+    }
     bool hasStarted() const { return started; }
 
   private:
@@ -3368,6 +3438,7 @@ private:
   std::atomic<uint64_t>* peerSent = nullptr;
   std::atomic<uint64_t>* peerReceived = nullptr;
   AcceptingWebSocketReports& socketReports;
+  kj::TaskSet& connections;
   AssetLayer* assets;
   kj::ForkedPromise<void> assetCutoff;
   const catalog::ResidentAssets* residentAssets;
@@ -3755,10 +3826,11 @@ public:
         if (assetConfig) assets.emplace(assetConfig->reader, assetConfig->stats, timer, assetConfig->ttlMs, *headers);
         auto* assetLayer = assets ? &*assets : nullptr;
         auto assetCutoff = kj::newPromiseAndCrossThreadFulfiller<void>();
+        kj::TaskSet connections(errors);
         ForwardingService service(kj::mv(selectedGateway), factory,
             routing, mailbox, sockets, memory, draining, refusals, loopHeader, id,
             preparesNative, native, timer, background, *headers,
-            peerSessions.get(), &peerSent, &peerReceived, socketReports, assetLayer, assetCutoff.promise.fork(),
+            peerSessions.get(), &peerSent, &peerReceived, socketReports, connections, assetLayer, assetCutoff.promise.fork(),
             assetConfig ? assetConfig->resident : nullptr);
         kj::HttpServer server(timer, *headers, service,
             {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
@@ -3789,6 +3861,9 @@ public:
         });
         auto drainingConnections = drain.promise.then([&accepting] { return accepting.addBranch(); })
             .then([&server] { return server.drain(); })
+            // Wait until the last HTTP handler has either returned or handed
+            // its stream to connections before observing the empty set.
+            .then([&connections] { return connections.onEmpty(); })
             .then([&]() -> kj::Promise<void> { handoff->drained->fulfill(); return kj::NEVER_DONE; });
         handoff->started.set_value({kj::mv(close.fulfiller), kj::mv(drain.fulfiller), kj::mv(stop.fulfiller),
             kj::mv(assetCutoff.fulfiller)});

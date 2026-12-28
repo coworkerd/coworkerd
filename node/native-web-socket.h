@@ -565,6 +565,9 @@ public:
         metadata.getMethod() == capnp::HttpMethod::HEAD, reply));
     auto size = metadata.getBodySize();
     const bool hasBody = !size.isFixed() || size.getFixed() != 0;
+    // The outgoing request owns the metadata and the independent callback
+    // capability. A long-lived socket only needs the original call's result.
+    context.releaseParams();
     auto opened = req.send();
     if (hasBody) {
       auto body = crossBody(opened.getRequestBody(), transport, side == HttpSide::DIALER);

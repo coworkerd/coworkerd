@@ -190,6 +190,13 @@ private:
       kj::Maybe<kj::Exception> failure;
       try {
         co_await inner->request(method, url, headers, body, tracked).exclusiveJoin(owner->exit.addBranch());
+        if (tracked.status == 101) {
+          if (auto* handoff = tracked.webSocketCall()) {
+            KJ_IF_SOME(result, handoff->terminal) {
+              result = kj::mv(result).exclusiveJoin(owner->exit.addBranch());
+            }
+          }
+        }
         co_return;
       } catch (const kj::Exception& error) { failure = error.clone(); }
       auto& error = KJ_ASSERT_NONNULL(failure);

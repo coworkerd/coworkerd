@@ -31,10 +31,14 @@ find_package(Git REQUIRED)
 # latest patch first when reusing an already configured dependency tree.
 set(capnp_http_patches capnp-http-upload.diff capnp-http-response-end.diff capnp-http-retain-websocket.diff)
 execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
+  "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-websocket-call.diff"
+  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_call_patch
+  OUTPUT_QUIET ERROR_QUIET)
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
   "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-retain-websocket.diff"
   WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_websocket_patch
   OUTPUT_QUIET ERROR_QUIET)
-if(capnp_websocket_patch EQUAL 0)
+if(capnp_call_patch EQUAL 0 OR capnp_websocket_patch EQUAL 0)
   set(capnp_http_patches)
 else()
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
@@ -46,7 +50,8 @@ else()
   endif()
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
-    capnp-rpc-result-lifetime.diff kj-websocket-receive-allocation.diff ${capnp_http_patches})
+    capnp-rpc-result-lifetime.diff kj-websocket-receive-allocation.diff kj-http-websocket-detach.diff
+    ${capnp_http_patches} capnp-http-websocket-call.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
@@ -184,12 +189,23 @@ add_executable(coworkerd-platform-definition-test EXCLUDE_FROM_ALL
   node/platform-definition-test.c++ node/platform-definition.c++ node/platform-fixture.c++)
 target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
+add_executable(coworkerd-kj-http-websocket-detach-test EXCLUDE_FROM_ALL node/kj-http-websocket-detach-test.c++)
+target_link_libraries(coworkerd-kj-http-websocket-detach-test PRIVATE kj-http)
+target_compile_features(coworkerd-kj-http-websocket-detach-test PRIVATE cxx_std_23)
+add_test(NAME node-kj-http-websocket-detach COMMAND coworkerd-kj-http-websocket-detach-test)
+set_tests_properties(node-kj-http-websocket-detach PROPERTIES TIMEOUT 15)
 add_executable(coworkerd-websocket-transport-test EXCLUDE_FROM_ALL node/websocket-transport-test.c++)
 target_link_libraries(coworkerd-websocket-transport-test PRIVATE common)
 foreach(case writer peer-transfer handoff-read managed-handoff-read detach relay-duplex relay-close relay-handoff-terminal relay-handoff-pause relay-coalesced-observation relay-receive-budget relay-native-pipe-budget relay-failure relay-remote-limit)
   add_test(NAME node-websocket-transport-${case} COMMAND coworkerd-websocket-transport-test ${case})
   set_tests_properties(node-websocket-transport-${case} PROPERTIES TIMEOUT 10)
 endforeach()
+add_executable(coworkerd-websocket-call-test EXCLUDE_FROM_ALL node/websocket-call-test.c++)
+target_link_libraries(coworkerd-websocket-call-test PRIVATE common)
+target_compile_features(coworkerd-websocket-call-test PRIVATE cxx_std_23)
+add_test(NAME node-websocket-call COMMAND coworkerd-websocket-call-test)
+set_tests_properties(node-websocket-call PROPERTIES TIMEOUT 15)
+
 add_executable(coworkerd-http-relay-test EXCLUDE_FROM_ALL node/http-relay-test.c++)
 target_link_libraries(coworkerd-http-relay-test PRIVATE common)
 foreach(case known unknown duplex-cancel duplex-unknown-length early-response
@@ -558,7 +574,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-egress-records-test coworkerd-egress-tcp-test coworkerd-egress-roots-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-worker-history-test coworkerd-config-test
-    coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
+    coworkerd-kj-http-websocket-detach-test coworkerd-websocket-call-test coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test coworkerd-durable-parent-control-test
   USES_TERMINAL)
 

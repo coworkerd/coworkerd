@@ -302,7 +302,7 @@ void retireUpgradeDispatcher(kj::WaitScope& wait) {
     bool declined = false;
     coworkerd::OpenEvent rejected{kj::heap<Dispatcher>(declined), kj::READY_NOW};
     coworkerd::HttpRelayHooks upgrade;
-    upgrade.webSocket = [](kj::HttpHeaders, kj::Own<kj::WebSocket>) -> kj::Promise<void> {
+    upgrade.webSocket = [](kj::HttpHeaders, kj::Own<kj::WebSocket>, coworkerd::HttpRelayUpgrade&) -> kj::Promise<void> {
       KJ_FAIL_REQUIRE("ordinary response unexpectedly upgraded");
     };
     coworkerd::relayExecutionHttp(tasks, kj::heap<Backend>(state, Backend::KNOWN), std::move(rejected), nullptr,
@@ -317,7 +317,7 @@ void retireUpgradeDispatcher(kj::WaitScope& wait) {
   auto adopted = kj::newPromiseAndFulfiller<void>();
   coworkerd::OpenEvent opened{kj::heap<Dispatcher>(retired), kj::READY_NOW};
   coworkerd::HttpRelayHooks hooks;
-  hooks.webSocket = [&](kj::HttpHeaders, kj::Own<kj::WebSocket> socket) {
+  hooks.webSocket = [&](kj::HttpHeaders, kj::Own<kj::WebSocket> socket, coworkerd::HttpRelayUpgrade&) {
     return adopted.promise.attach(kj::mv(socket));
   };
   hooks.webSocketSettled = [&](const kj::Exception* error) { KJ_REQUIRE(!error); settled = true; };
@@ -329,8 +329,72 @@ void retireUpgradeDispatcher(kj::WaitScope& wait) {
   exchange.wait(wait);
 }
 
+void detachedUpgrade(kj::WaitScope& wait) {
+  class PendingUpgrade final: public kj::HttpService {
+  public:
+    PendingUpgrade(bool& destroyed, kj::Promise<void> end): destroyed(destroyed), end(kj::mv(end)) {}
+    ~PendingUpgrade() noexcept(false) { destroyed = true; }
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream&, Response& response) override {
+      auto& receiver = KJ_ASSERT_NONNULL(kj::dynamicDowncastIfAvailable<
+          capnp::HttpOverCapnpFactory::WebSocketReceiver>(response));
+      auto pipe = kj::newWebSocketPipe();
+      receiver.takeWebSocket(headers, kj::mv(pipe.ends[0]));
+      return end.attach(kj::mv(pipe.ends[1]));
+    }
+  private:
+    bool& destroyed;
+    kj::Promise<void> end;
+  };
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    State state;
+    Errors errors;
+    bool destroyed = false, socketEnded = false, workerEnded = false;
+    kj::TaskSet background(errors), live(errors);
+    kj::HttpHeaderTable table;
+    auto flush = kj::newPromiseAndFulfiller<void>();
+    auto worker = kj::newPromiseAndFulfiller<void>();
+    auto endpoint = kj::newPromiseAndFulfiller<void>();
+    {
+      Input input;
+      Response client(state);
+      coworkerd::HttpRelayHooks hooks;
+      hooks.webSocket = [&](kj::HttpHeaders, kj::Own<kj::WebSocket> socket,
+                            coworkerd::HttpRelayUpgrade& transfer) -> kj::Promise<void> {
+        co_await flush.promise;
+        transfer.lifetime = endpoint.promise.attach(kj::mv(socket), kj::defer([&] { socketEnded = true; }));
+        transfer.owner = &live;
+      };
+      hooks.webSocketSettled = [&](const kj::Exception* error) { KJ_REQUIRE(!error); workerEnded = true; };
+      auto pending = coworkerd::relayHttp(background, kj::heap<PendingUpgrade>(destroyed, kj::mv(worker.promise)),
+          kj::HttpMethod::GET, kj::str("http://test/"), kj::HttpHeaders(table), input, client, std::move(hooks));
+      KJ_REQUIRE(!pending.poll(wait) && !destroyed && live.isEmpty());
+      if (scenario == 3) {
+        flush.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "partial 101"));
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
+        KJ_REQUIRE(live.isEmpty() && destroyed && !workerEnded);
+        continue;
+      }
+      flush.fulfiller->fulfill();
+      pending.wait(wait);
+      KJ_REQUIRE(!live.isEmpty() && !destroyed && !socketEnded && !workerEnded);
+    }
+    // The Response and the request have gone away. Keep the caller alive only
+    // until its own terminal receipt, or until the socket is canceled.
+    if (scenario == 0) {
+      worker.fulfiller->fulfill();
+      KJ_REQUIRE(!live.onEmpty().poll(wait) && workerEnded && destroyed && !socketEnded);
+    }
+    if (scenario == 2) live.clear();
+    else endpoint.fulfiller->fulfill();
+    live.onEmpty().wait(wait);
+    KJ_REQUIRE(socketEnded && destroyed && workerEnded == (scenario == 0));
+  }
+}
+
 void executionLifecycle(kj::WaitScope& wait) {
   retireUpgradeDispatcher(wait);
+  detachedUpgrade(wait);
   for (uint status: {200u, 503u}) for (int scenario = 0; scenario < 6; ++scenario) {
     State state;
     state.status = status;

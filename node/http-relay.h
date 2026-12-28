@@ -10,14 +10,22 @@ namespace coworkerd {
 
 // An ordinary HTTP exchange owned entirely by the calling event loop. The
 // hooks are owner-local observers, not control-plane objects sent across loops.
+// A committed socket can outlive the HTTP response. Its task owns the streams,
+// never the borrowed Response, and the accepting loop drains these separately.
+struct HttpRelayUpgrade {
+  kj::TaskSet* owner = nullptr;
+  kj::Promise<void> lifetime = nullptr;
+};
+
 struct HttpRelayHooks {
   // optional: only the accepting policy tracks status, completion and late failures.
   std::function<void(unsigned int)> headers;
   std::function<uint64_t()> complete;
   std::function<void(const kj::Exception&, uint64_t)> lateFailure;
   // optional: only an upgrade owner handles the socket and its settlement.
-  std::function<kj::Promise<void>(kj::HttpHeaders, kj::Own<kj::WebSocket>)> webSocket;
+  std::function<kj::Promise<void>(kj::HttpHeaders, kj::Own<kj::WebSocket>, HttpRelayUpgrade&)> webSocket;
   std::function<void(const kj::Exception*)> webSocketSettled;
+  bool transferCall = false;
 };
 
 class HttpRelayExchange final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
@@ -28,6 +36,16 @@ public:
     auto signal = kj::newPromiseAndFulfiller<void>();
     done = kj::mv(signal.promise);
     doneFulfiller = kj::mv(signal.fulfiller);
+    if (this->hooks.transferCall) {
+      auto handoff = kj::newPromiseAndFulfiller<void>();
+      call = WebSocketCall{kj::mv(handoff.promise), kj::none};
+      committed = kj::mv(handoff.fulfiller);
+    }
+  }
+
+  WebSocketCall* webSocketCall() override {
+    KJ_IF_SOME(value, call) { return &value; }
+    return nullptr;
   }
 
   void track(kj::Promise<void> request) {
@@ -37,6 +55,37 @@ public:
   kj::Promise<void> whenDone() { return kj::mv(done); }
   bool backendSettled() const { return isSettled; }
   bool upgraded() const { return socketTaken; }
+  HttpRelayUpgrade takeUpgrade() {
+    KJ_REQUIRE(socketTaken);
+    // The setup callback borrows the public Response. No user of it may
+    // survive the end of the HTTP handler, including the backend observer.
+    socketWork = nullptr;
+    hooks.webSocket = {};
+    hooks.headers = {};
+    hooks.complete = {};
+    hooks.lateFailure = {};
+    doneFulfiller = nullptr;
+    if (upgrade.owner && committed.get() != nullptr && committed->isWaiting()) committed->fulfill();
+    return kj::mv(upgrade);
+  }
+  static kj::Promise<void> waitForWorker(kj::Own<HttpRelayExchange> exchange) {
+    co_await kj::mv(exchange->backend);
+    if (exchange->isSettled) co_return;
+    // The HTTP adapter handed off just the outstanding RPC. Retire all HTTP
+    // inputs and decorators now. Dispatcher retention ends with the real call.
+    auto terminal = kj::mv(KJ_ASSERT_NONNULL(KJ_ASSERT_NONNULL(exchange->call).terminal));
+    auto finish = std::move(exchange->hooks.webSocketSettled);
+    auto dispatcher = kj::mv(exchange->upgradeDispatcher);
+    exchange = nullptr;
+    kj::Maybe<kj::Exception> failure;
+    try { co_await kj::mv(terminal); }
+    catch (const kj::Exception& error) { failure = error.clone(); }
+    dispatcher = nullptr;
+    if (finish) {
+      KJ_IF_SOME(error, failure) { finish(&error); }
+      else { finish(nullptr); }
+    }
+  }
   bool supportsWebSocket() const { return bool(hooks.webSocket); }
   kj::Promise<void> releaseBackend() {
     // A declined upgrade must not pin the dispatcher during waitUntil.
@@ -50,7 +99,7 @@ public:
     if (hooks.headers) hooks.headers(status);
     started = true;
     expected = expectedBodySize;
-    clientBody = client.send(status, text, headers, expectedBodySize);
+    clientBody = KJ_REQUIRE_NONNULL(client).send(status, text, headers, expectedBodySize);
     bool empty = method == kj::HttpMethod::HEAD;
     KJ_IF_SOME(size, expected) { empty = empty || size == 0; }
     if (empty) {
@@ -66,7 +115,8 @@ public:
   void takeWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> socket) override {
     KJ_REQUIRE(!started && hooks.webSocket, "no accepting WebSocket owner");
     started = socketTaken = true;
-    socketWork = hooks.webSocket(headers.clone(), kj::mv(socket)).then([this] {
+    client = kj::none;
+    socketWork = hooks.webSocket(headers.clone(), kj::mv(socket), upgrade).then([this] {
       if (doneFulfiller->isWaiting()) doneFulfiller->fulfill();
     }, [this](kj::Exception&& error) {
       if (doneFulfiller->isWaiting()) doneFulfiller->reject(kj::mv(error));
@@ -111,6 +161,10 @@ private:
     if (doneFulfiller->isWaiting()) doneFulfiller->fulfill();
   }
   void settled(kj::Maybe<kj::Exception> failure) {
+    // Adapter completion may only mean the HTTP inputs have been released.
+    if (socketTaken && failure == kj::none) {
+      KJ_IF_SOME(value, call) { if (value.terminal != kj::none) return; }
+    }
     isSettled = true;
     if (socketTaken) {
       upgradeDispatcher = nullptr;  // A handed-off socket can outlive the backend.
@@ -142,7 +196,7 @@ private:
     complete();
   }
 
-  kj::HttpService::Response& client;
+  kj::Maybe<kj::HttpService::Response&> client;
   kj::HttpMethod method;
   HttpRelayHooks hooks;
   kj::Own<void> upgradeDispatcher;
@@ -152,6 +206,9 @@ private:
   kj::Maybe<uint64_t> expected;
   uint64_t written = 0, completedAt = 0;
   bool started = false, completed = false, isSettled = false, socketTaken = false;
+  kj::Maybe<WebSocketCall> call;
+  kj::Own<kj::PromiseFulfiller<void>> committed;
+  HttpRelayUpgrade upgrade;
   kj::Promise<void> socketWork = nullptr;
   // Destroy the backend first: its callbacks and body writer refer to us.
   kj::Promise<void> backend = nullptr;
@@ -199,7 +256,22 @@ inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpServ
   co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
   // Known-length/HEAD responses can finish before backend waitUntil work. Keep
   // the backend and all its inputs alive without retaining the client writer.
-  if (!ref.upgraded() && !ref.backendSettled()) background.add(ref.releaseBackend().attach(kj::mv(exchange)));
+  if (ref.upgraded()) {
+    auto upgrade = ref.takeUpgrade();
+    if (upgrade.owner) {
+      if (!ref.backendSettled()) {
+        // The current native protocol still reports the terminal outcome on
+        // the worker call. Release its inputs as soon as that outcome arrives.
+        // If the socket ends first, cancel the unfinished call as before.
+        auto watch = HttpRelayExchange::waitForWorker(kj::mv(exchange))
+            .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; });
+        upgrade.lifetime = kj::mv(upgrade.lifetime).exclusiveJoin(kj::mv(watch));
+      }
+      upgrade.owner->add(kj::mv(upgrade.lifetime));
+    }
+  } else if (!ref.backendSettled()) {
+    background.add(ref.releaseBackend().attach(kj::mv(exchange)));
+  }
 }
 
 }  // namespace coworkerd
