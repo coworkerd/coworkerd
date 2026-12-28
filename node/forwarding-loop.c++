@@ -3168,7 +3168,10 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
     auto socket = std::make_shared<AcceptingIngressWebSocket>(policy.socketControl(), reports, timer, background,
         memory, socketReports, std::move(createOwner));
     if (connections) {
-      if (auto attempt = opened.ordinary.lock()) attempt->socket = socket;
+      if (auto attempt = opened.ordinary.lock()) {
+        attempt->socket = socket;
+        hooks.nativeSocket = true;
+      }
     }
     hooks.transferCall = connections != nullptr;
     hooks.headers = [socket](unsigned int) { socket->decline(); };

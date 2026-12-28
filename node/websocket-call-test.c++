@@ -114,11 +114,12 @@ void drain(kj::WaitScope& wait) {
   KJ_REQUIRE(!idle.poll(wait));
 }
 
-coworkerd::HttpRelayHooks makeHooks(State& state, kj::TaskSet& live, End end) {
+coworkerd::HttpRelayHooks makeHooks(State& state, kj::TaskSet& live, End end, bool native) {
   coworkerd::HttpRelayHooks hooks;
   auto pin = std::make_shared<int>(0);
   state.relay = pin;
   hooks.transferCall = true;
+  hooks.nativeSocket = native;
   hooks.headers = [pin](uint status) { KJ_REQUIRE(status == 503); };
   hooks.complete = [pin] { return uint64_t(0); };
   hooks.lateFailure = [pin](const kj::Exception&, uint64_t) { KJ_FAIL_REQUIRE("late HTTP failure"); };
@@ -148,7 +149,7 @@ coworkerd::HttpRelayHooks makeHooks(State& state, kj::TaskSet& live, End end) {
   return hooks;
 }
 
-void run(kj::WaitScope& wait, End end) {
+void run(kj::WaitScope& wait, End end, bool native) {
   capnp::ByteStreamFactory bytes;
   kj::HttpHeaderTable::Builder builder;
   capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
@@ -181,7 +182,7 @@ void run(kj::WaitScope& wait, End end) {
     state.lease = lease;
     auto pending = coworkerd::relayExecutionHttp(background, kj::mv(service), std::move(opened),
         std::move(lease), timer, kj::HttpMethod::GET, kj::str("http://test/"), kj::mv(headers),
-        body, response, makeHooks(state, live, end));
+        body, response, makeHooks(state, live, end, native));
     if (refuse) {
       pending.wait(wait);
       KJ_REQUIRE(state.refused == 1 && state.started == 1 && state.released == 1 && state.completed == 1);
@@ -247,6 +248,91 @@ void run(kj::WaitScope& wait, End end) {
   KJ_REQUIRE(state.finished == 1 && state.released == 1 && !state.worker.fulfiller->isWaiting());
   KJ_REQUIRE(state.outcomes == (end == End::SUCCESS) && state.settled == (end == End::SUCCESS || end == End::FAILURE));
 }
+
+// Expose the actual returned capability, as the wire bridge would. A native endpoint resolves
+// immediately. The generic adapter stays unresolved until it can shorten or report an abort.
+class WireProbe final: public capnp::HttpService::Server {
+public:
+  explicit WireProbe(capnp::WebSocket::Client& down): down(down) {}
+  kj::Promise<void> request(RequestContext context) override {
+    class Up final: public capnp::WebSocket::Server {};
+    auto start = context.getParams().getContext().startWebSocketRequest();
+    start.setUpSocket(kj::heap<Up>());
+    {
+      auto result = co_await start.send();
+      down = result.getDownSocket();
+    }
+    co_await kj::Promise<void>(kj::NEVER_DONE);
+  }
+private:
+  capnp::WebSocket::Client& down;
+};
+
+enum class Path { GENERIC, NO_TRANSFER, RETRY, NATIVE, DROP_NATIVE };
+
+void retainedPath(kj::WaitScope& wait, Path path) {
+  capnp::ByteStreamFactory bytes;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto table = builder.build();
+  State state;
+  Client response(state);
+  Body body;
+  kj::HttpHeaders headers(*table);
+  headers.setPtr(kj::HttpHeaderId::UPGRADE, "websocket");
+  capnp::WebSocket::Client down = nullptr;
+  auto service = factory.capnpToKj(kj::heap<WireProbe>(down));
+  kj::Own<kj::WebSocket> endpoint;
+  coworkerd::HttpRelayHooks hooks;
+  hooks.transferCall = path != Path::NO_TRANSFER;
+  hooks.nativeSocket = path != Path::GENERIC;
+  hooks.webSocket = [&](kj::HttpHeaders, kj::Own<kj::WebSocket> socket, coworkerd::HttpRelayUpgrade&) {
+    endpoint = kj::mv(socket);
+    return kj::Promise<void>(kj::READY_NOW);
+  };
+  coworkerd::HttpRelayExchange exchange(response, kj::HttpMethod::GET, std::move(hooks));
+  if (path == Path::RETRY) exchange.webSocketCall()->committed = kj::none;
+  auto pending = service->request(kj::HttpMethod::GET, "http://test/", headers, body, exchange);
+  KJ_REQUIRE(!pending.poll(wait) && endpoint.get() != nullptr);
+  auto resolved = down.whenResolved();
+  if (path == Path::NATIVE || path == Path::DROP_NATIVE) {
+    KJ_REQUIRE(resolved.poll(wait), "the native bridge cannot shorten the socket path");
+    resolved.wait(wait);
+    if (path == Path::DROP_NATIVE) {
+      // A wire capability release still ends the read even without a shortening observer.
+      auto read = endpoint->receive();
+      KJ_REQUIRE(!read.poll(wait));
+      down = nullptr;
+      auto error = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { read.wait(wait); }));
+      KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+      return;
+    }
+    size_t charged = 0;
+    KJ_REQUIRE(endpoint->setReceiveAllocator([&](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
+      charged += size;
+      return kj::heapArray<kj::byte>(size);
+    }));
+    auto text = down.sendTextRequest();
+    text.setText("hello");
+    auto writing = text.send();
+    auto first = endpoint->receive().wait(wait);
+    writing.wait(wait);
+    KJ_REQUIRE(first.get<kj::String>() == "hello" && charged >= 5);
+    auto close = down.closeRequest();
+    close.setCode(1000);
+    close.setReason("finished");
+    auto closing = close.send();
+    auto last = endpoint->receive().wait(wait);
+    closing.wait(wait);
+    KJ_REQUIRE(last.get<kj::WebSocket::Close>().code == 1000 &&
+        last.get<kj::WebSocket::Close>().reason == "finished");
+  } else {
+    KJ_REQUIRE(!resolved.poll(wait), "generic WebSockets must retain their abort notification");
+    endpoint->abort();
+    auto error = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { resolved.wait(wait); }));
+    KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+  }
+}
 }  // namespace
 
 int main() {
@@ -254,6 +340,10 @@ int main() {
   kj::WaitScope wait(loop);
   for (auto end: {End::SUCCESS, End::FAILURE, End::SOCKET_FIRST, End::CANCEL_OWNER,
                  End::FLUSH_FAILURE, End::CANCEL_HTTP, End::REFUSE, End::RETRY}) {
-    run(wait, end);
+    run(wait, end, false);
+    run(wait, end, true);
+  }
+  for (auto path: {Path::GENERIC, Path::NO_TRANSFER, Path::RETRY, Path::NATIVE, Path::DROP_NATIVE}) {
+    retainedPath(wait, path);
   }
 }

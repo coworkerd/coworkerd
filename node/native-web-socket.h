@@ -529,7 +529,17 @@ public:
     req.setHeaders(params.getHeaders());
     req.setUpSocket(cross(params.getUpSocket(), side == HttpSide::DIALER));
     auto upgrade = req.send();
-    auto down = cross(upgrade.getDownSocket(), side == HttpSide::EXECUTOR);
+    if (side == HttpSide::DIALER) {
+      // The owner-local receiver returns immediately after taking the socket.
+      // Export its actual endpoint, so no queued HTTP pipeline needs to live
+      // as long as a connection. The caller can still pipeline on this RPC.
+      context.releaseParams();
+      return upgrade.then([context = kj::mv(context), transport = transport](auto result) mutable {
+        context.getResults().setDownSocket(kj::heap<SocketReceiver>(
+            result.getDownSocket(), std::move(transport)));
+      });
+    }
+    auto down = cross(upgrade.getDownSocket(), true);
     capnp::PipelineBuilder<capnp::HttpService::ClientRequestContext::StartWebSocketResults> pipeline;
     pipeline.setDownSocket(kj::cp(down));
     context.setPipeline(pipeline.build());

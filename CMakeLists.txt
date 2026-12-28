@@ -31,6 +31,10 @@ find_package(Git REQUIRED)
 # latest patch first when reusing an already configured dependency tree.
 set(capnp_http_patches capnp-http-upload.diff capnp-http-response-end.diff capnp-http-retain-websocket.diff)
 execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
+  "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-native-websocket.diff"
+  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_native_socket_patch
+  OUTPUT_QUIET ERROR_QUIET)
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
   "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-websocket-call.diff"
   WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_call_patch
   OUTPUT_QUIET ERROR_QUIET)
@@ -38,7 +42,7 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
   "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-retain-websocket.diff"
   WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_websocket_patch
   OUTPUT_QUIET ERROR_QUIET)
-if(capnp_call_patch EQUAL 0 OR capnp_websocket_patch EQUAL 0)
+if(capnp_native_socket_patch EQUAL 0 OR capnp_call_patch EQUAL 0 OR capnp_websocket_patch EQUAL 0)
   set(capnp_http_patches)
 else()
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
@@ -48,6 +52,11 @@ else()
   if(capnp_response_patch EQUAL 0)
     set(capnp_http_patches capnp-http-retain-websocket.diff)
   endif()
+endif()
+# The native endpoint also extends the receive allocator's pumpTo() guard.
+if(NOT capnp_native_socket_patch EQUAL 0)
+  set(kj_receive_patch kj-websocket-receive-allocation.diff)
+  list(APPEND capnp_http_patches capnp-http-websocket-call.diff capnp-http-native-websocket.diff)
 endif()
 # The on-demand reader replaces part of the original HTTP upgrade patch.
 set(kj_upgrade_patches kj-http-websocket-detach.diff kj-websocket-read-on-demand.diff)
@@ -59,8 +68,8 @@ if(kj_read_patch EQUAL 0)
   set(kj_upgrade_patches)
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
-    capnp-rpc-result-lifetime.diff kj-websocket-receive-allocation.diff ${kj_upgrade_patches}
-    ${capnp_http_patches} capnp-http-websocket-call.diff)
+    capnp-rpc-result-lifetime.diff ${kj_receive_patch} ${kj_upgrade_patches}
+    ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
