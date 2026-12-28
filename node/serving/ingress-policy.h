@@ -250,21 +250,39 @@ public:
     }
     return {invocation, false};
   }
+  // Called only after open() returned successfully. A public local connection with no
+  // handoff offer has finished all admission work. Its registration, socket reservation,
+  // generation and process (including client state and limit diagnostics) stay live.
+  bool releaseOrdinaryAdmission(std::string_view nonce) {
+    if (!registered || !alsoIngress || !life || !life->socket || life->socket->forwarded ||
+        !slot || !slot->root || slot->durable || slot->peerIngressUpgrade.has_value() ||
+        !slot->decided || slot->notExecuted || !nonce.empty() || handoff != kj::none) return false;
+    ordinaryProcess = slot->process;
+    // decide(true) removed this generation's pending dispatch decision. The refusal callback
+    // can no longer act, but its weak_ptr would retain the make_shared slot allocation.
+    ordinaryProcess->onNativeRefused = {};
+    slot.reset();
+    return true;
+  }
+  const std::shared_ptr<coworkerd::ProcessCall>& executionCall() const {
+    return slot ? slot->process : ordinaryProcess;
+  }
   void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
-    if (slot && !settlementObserved) {
+    const auto& process = executionCall();
+    if (process && !settlementObserved) {
       using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
       auto result = reports->workerEnd();
       if (result == End::TIMED_OUT) {
-        phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
+        phaseTiming("websocket-workerd-grace-expired", startedAt, process);
         settlementObserved = true;
       } else if (result == End::COMPLETED || ((committed || loopCommitted || peerCommitted.get()) && result == End::DISCONNECTED)) {
         phaseTiming(result == End::COMPLETED ? "websocket-workerd-complete" :
-            "websocket-workerd-handoff-disconnected", startedAt, slot->process);
+            "websocket-workerd-handoff-disconnected", startedAt, process);
         settlementObserved = true;
       }
     }
     if (!registered) return;
-    if (slot) server.receiveSocketMessage(invocation, leaseGeneration, progress.latest, true);
+    if (process) server.receiveSocketMessage(invocation, leaseGeneration, progress.latest, true);
     if (progress.closed) {
       if (auto terminal = reports->takeTerminal()) close(*terminal);
     }
@@ -627,12 +645,13 @@ private:
   }
   void close(const coworkerd::WebSocketPolicyReports::Terminal& terminal) {
     registered = false;
+    const auto& process = executionCall();
     WebSocketRegistry::Ended ended{terminal.code, terminal.direction.data(), terminal.cause.data(),
         terminal.toWorker, terminal.toClient};
     if (ended.direction.empty()) ended.direction = "node";
-    if (ended.cause.empty() && terminal.abandoned) ended.cause = slot ? "ingress-lost" : "client-lost";
+    if (ended.cause.empty() && terminal.abandoned) ended.cause = process ? "ingress-lost" : "client-lost";
     const auto duration = monotonicTimeMs() - startedAt;
-    if (!slot) {
+    if (!process) {
       server.webSockets().closed(*this, ended);
       WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
       life->socket.reset();
@@ -641,7 +660,7 @@ private:
       return;
     }
     if (!settlementObserved && ended.cause == "grace") {
-      phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
+      phaseTiming("websocket-workerd-grace-expired", startedAt, process);
       settlementObserved = true;
     }
     // Destruction can take the terminal before consume() runs.
@@ -676,6 +695,7 @@ private:
   }
   ServerCore& server;
   std::shared_ptr<AdmissionSlot> slot;
+  std::shared_ptr<coworkerd::ProcessCall> ordinaryProcess;
   std::shared_ptr<PreparedIngressLifetime> life;
   std::shared_ptr<coworkerd::WebSocketPolicyReports> reports;
   std::string invocation;
@@ -726,7 +746,8 @@ public:
       : server(server), headers(headers), slot(std::move(slot)), life(std::move(life)), target(std::move(target)),
         socketReports(std::move(socketReports)), peerOutput(std::move(peerOutput)) {}
   kj::Promise<void> watchExit() override {
-    auto exit = slot->process->onExit().exclusiveJoin(server.ingressCutoff());
+    auto exit = executionCall()->onExit().exclusiveJoin(server.ingressCutoff());
+    if (!slot) return exit;  // A late watch after the 101 no longer follows the HTTP lease.
     const auto& lease = life ? life->lease : slot->requestLease;
     if (lease) exit = kj::mv(exit).exclusiveJoin(lease->whenClosed().then([this]() -> kj::Promise<void> {
       if (socket) return kj::NEVER_DONE;
@@ -742,9 +763,15 @@ public:
     auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports, preparedAt);
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce, std::move(peerOutput));
     socket = std::move(registration);
+    if (opened.execution && !opened.handoffAllowed && socket->releaseOrdinaryAdmission(handoffNonce)) {
+      // Native HTTP callbacks retain their own references until requestFinished. Let the
+      // last slot owner return the metadata credit in the normal destructor.
+      slot.reset();
+    }
     return opened;
   }
   void declineWebSocket() override {
+    KJ_REQUIRE(slot != nullptr, "cannot decline a committed WebSocket");
     slot->pendingUpgrade = nullptr;
     // Only the public ingress owns a place. Peer execution has no place.
     if (life) life->socket.reset();
@@ -755,10 +782,11 @@ public:
   }
   std::string webSocketLimit() override {
     KJ_REQUIRE(socket != nullptr);
-    slot->process->snapshotAfterFailure();
+    executionCall()->snapshotAfterFailure();
     return limitCode();
   }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
+    KJ_REQUIRE(slot != nullptr, "cannot classify an HTTP failure after a WebSocket commit");
     server.drainExecutionReports();
     auto error = coworkerd::tagRpcError(
         kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
@@ -800,6 +828,7 @@ public:
     }
   }
   void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
+    KJ_REQUIRE(slot != nullptr, "cannot report a late HTTP failure after a WebSocket commit");
     server.drainExecutionReports();
     if (value.responseStatus != 0) slot->report(value.responseStatus, limitCode());
     auto error = coworkerd::tagRpcError(
@@ -807,10 +836,16 @@ public:
     server.lateBackendFailure(target, error, completedAt);
   }
 private:
+  const std::shared_ptr<coworkerd::ProcessCall>& executionCall() const {
+    if (slot) return slot->process;
+    KJ_REQUIRE(socket != nullptr && socket->executionCall() != nullptr, "missing local WebSocket execution");
+    return socket->executionCall();
+  }
   std::string limitCode() const {
-    if (slot->process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
-    if (slot->process->memoryLimitExceeded()) return "MEMORY_LIMIT_EXCEEDED";
-    if (slot->process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
+    const auto& process = executionCall();
+    if (process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
+    if (process->memoryLimitExceeded()) return "MEMORY_LIMIT_EXCEEDED";
+    if (process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
     return {};
   }
   coworkerd::IngressFailureResolution refusal(uint status, const std::string& code, const std::string& reason) {

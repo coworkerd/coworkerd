@@ -91,10 +91,12 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
   std::shared_ptr<ExecutionBudgetReturns::Token> transferred;
   if (threadedDurable) transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
   else budget = newExecutionBudgetToken(std::move(*grant.budgetReturn));
+  auto ordinary = threadedDurable ? nullptr : operation->lifetime;
   auto sqlLifetime = grant.threadedSql ? operation->lifetime : nullptr;
   auto result = open(std::move(grant.descriptor), std::move(localProps),
       kj::mv(budget), std::move(submitted), std::move(refused),
       grant.threadedSql, localLease, std::move(operation), {}, std::move(transferred));
+  result.ordinary = ordinary;
   if (sqlLifetime) result.sqlClientDisconnected = [sqlLifetime] { sqlLifetime->sqlClientDisconnected(); };
   result.httpEvents.responseStarted = [source, flush] { source->httpResponseStarted(); flush(); };
   result.httpEvents.requestFinished = [source, flush] { source->httpRequestFinished(); flush(); };
@@ -138,16 +140,50 @@ public:
   NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionLifetime> lifetime,
       kj::Own<kj::PromiseFulfiller<void>> released, NativeRpcSession::Use session)
       : session(std::move(session)), lease(std::move(lease)), lifetime(std::move(lifetime)), released(kj::mv(released)) {}
+  using Wire = v1::rpc::NativeLeaseControl;
   ~NativeLeaseControl() noexcept(false) {
-    if (released->isWaiting()) released->fulfill();
+    // A process exit or lost RPC link may prevent the explicit end message.
+    if (adopted && !finished) {
+      if (auto endpoint = lifetime->socket.lock()) endpoint->endSocket(Wire::SocketEnd::DISCONNECTED);
+    }
+    stopWatchingRequest();
+  }
+  kj::Promise<void> adoptWebSocket(AdoptWebSocketContext context) override {
+    KJ_REQUIRE(!offered && context.getParams().hasOwner(), "invalid WebSocket adoption");
+    offered = true;
+    if (auto endpoint = lifetime->socket.lock()) {
+      auto ready = endpoint->adoptSocket(context.getParams().getOwner());
+      context.releaseParams();
+      endpoint.reset();
+      adopted = co_await kj::mv(ready);
+    }
+    if (adopted) {
+      // Only the endpoint can now cancel a connected socket. End the
+      // pre-receipt watcher and drop the HTTP lease, not the budget token.
+      stopWatchingRequest();
+      lease.reset();
+    }
+    context.getResults().setAccepted(adopted);
+  }
+  kj::Promise<void> finishWebSocket(FinishWebSocketContext context) override {
+    KJ_REQUIRE(adopted && !finished, "unexpected WebSocket terminal result");
+    finished = true;
+    if (auto endpoint = lifetime->socket.lock()) endpoint->endSocket(context.getParams().getEnd());
+    return kj::READY_NOW;
   }
   kj::Promise<void> whenEnded(WhenEndedContext) override {
+    if (adopted) return kj::NEVER_DONE;
     return lease->whenClosed().then([lifetime = lifetime]() -> kj::Promise<void> {
       if (lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
       return kj::READY_NOW;
     });
   }
 private:
+  void stopWatchingRequest() {
+    if (released.get() && released->isWaiting()) released->fulfill();
+    released = nullptr;
+  }
+  bool offered = false, adopted = false, finished = false;
   NativeRpcSession::Use session;
   std::shared_ptr<RequestLease> lease;
   std::shared_ptr<NativeExecutionLifetime> lifetime;
@@ -765,8 +801,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         auto ends = threadedDurable ? lease->whenPendingCallInterrupted() : lease->whenClosed();
         auto shouldCancel = kj::mv(ends).then([] { return true; })
             .exclusiveJoin(connection->onDisconnect().then([] { return false; }));
-        // A live owner holds the lease capability through attempt settlement.
-        // Its release only stops cancellation and carries no execution proof.
+        // The first of acknowledged socket adoption and lease release
+        // retires the HTTP watch. Neither proves execution completed.
         if (!threadedDurable) {
           shouldCancel = kj::mv(shouldCancel).exclusiveJoin(
               kj::mv(ordinaryLeaseReleased).then([] { return false; }));

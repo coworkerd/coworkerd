@@ -49,8 +49,17 @@ else()
     set(capnp_http_patches capnp-http-retain-websocket.diff)
   endif()
 endif()
+# The on-demand reader replaces part of the original HTTP upgrade patch.
+set(kj_upgrade_patches kj-http-websocket-detach.diff kj-websocket-read-on-demand.diff)
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
+  "${CMAKE_CURRENT_SOURCE_DIR}/patches/kj-websocket-read-on-demand.diff"
+  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE kj_read_patch
+  OUTPUT_QUIET ERROR_QUIET)
+if(kj_read_patch EQUAL 0)
+  set(kj_upgrade_patches)
+endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
-    capnp-rpc-result-lifetime.diff kj-websocket-receive-allocation.diff kj-http-websocket-detach.diff
+    capnp-rpc-result-lifetime.diff kj-websocket-receive-allocation.diff ${kj_upgrade_patches}
     ${capnp_http_patches} capnp-http-websocket-call.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"

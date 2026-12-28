@@ -11,6 +11,7 @@
 #include "ingress-execution-control.h"
 #include "ingress-execution-http.h"
 #include "native-execution-owner.h"
+#include "native-execution-state.h"
 #include "ordinary-websocket-transport.h"
 #include "peer-liveness.h"
 #include "peer-session-pool.h"
@@ -2816,7 +2817,8 @@ private:
   std::function<v1::rpc::PeerControl::Client()> createPeerControl;
 };
 
-class AcceptingIngressWebSocket final: public std::enable_shared_from_this<AcceptingIngressWebSocket> {
+class AcceptingIngressWebSocket final: public std::enable_shared_from_this<AcceptingIngressWebSocket>,
+    public NativeSocketEndpoint {
   using Control = v1::rpc::IngressExecutionControl;
   using Reports = WebSocketPolicyReports;
   friend class SocketCommands<AcceptingIngressWebSocket>;
@@ -2837,6 +2839,29 @@ public:
       : control(kj::mv(control)), reports(std::move(reports)), timer(timer), background(background),
         memory(std::move(memory)), socketReports(socketReports), createOwner(std::move(createOwner)) {}
 
+  // A Worker can finish its fetch handler before CONTROL and the public 101
+  // have completed. Never acknowledge the transfer until both have committed.
+  kj::Promise<bool> adoptSocket(Lease::SocketOwner::Client owner) override {
+    if (decision == Decision::DECLINED) return false;
+    endpointOwner = kj::mv(owner);
+    if (decision == Decision::COMMITTED) return true;
+    auto ready = kj::newPromiseAndFulfiller<bool>();
+    adoption = kj::mv(ready.fulfiller);
+    return kj::mv(ready.promise);
+  }
+  void endSocket(Lease::SocketEnd end) override {
+    if (workerEnd != Reports::WorkerEnd::PENDING) return;
+    if (end == Lease::SocketEnd::COMPLETED) return settled(nullptr);
+    auto error = end == Lease::SocketEnd::DISCONNECTED
+        ? KJ_EXCEPTION(DISCONNECTED, "WebSocket endpoint disconnected")
+        : KJ_EXCEPTION(FAILED, "WebSocket endpoint failed");
+    settled(&error);
+  }
+  void httpSettled(const kj::Exception* error) {
+    if (workerEnd != Reports::WorkerEnd::PENDING) return;
+    if (!error && endpointOwner != kj::none && decision == Decision::COMMITTED) return;
+    settled(error);
+  }
   void decline() {
     // The reservation belongs to CONTROL. Do not wait for the HTTP body or
     // end the request lease when only the upgrade decision is final.
@@ -2845,6 +2870,7 @@ public:
 
   kj::Promise<void> run(kj::HttpService::Response& response, kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker,
       const std::function<void(int64_t)>& completed, HttpRelayUpgrade& upgrade, kj::TaskSet* connections) {
+    KJ_DEFER(if (decision == Decision::PENDING) decide(false));
     auto publicHeaders = headers.cloneShallow();
     publicHeaders.clear();
     auto open = control.openWebSocketRequest();
@@ -2896,9 +2922,11 @@ public:
         upgrade.lifetime = ownConnection(kj::mv(client), kj::mv(worker), invocation)
             .attach(shared_from_this());
         upgrade.owner = connections;
+        decide(true);
         co_return;
       }
     }
+    decide(false);
     client = response.acceptWebSocket(publicHeaders);
     if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
     const bool execution = opened.getExecution();
@@ -2976,6 +3004,16 @@ public:
   }
 
 private:
+  enum class Decision { PENDING, COMMITTED, DECLINED };
+  Decision decision = Decision::PENDING;
+  kj::Own<kj::PromiseFulfiller<bool>> adoption;
+  kj::Maybe<Lease::SocketOwner::Client> endpointOwner;
+  void decide(bool accepted) {
+    decision = accepted ? Decision::COMMITTED : Decision::DECLINED;
+    if (!accepted) endpointOwner = kj::none;
+    if (adoption.get() && adoption->isWaiting()) adoption->fulfill(kj::mv(accepted));
+    adoption = nullptr;
+  }
   // Keep only owned streams across this wait. In particular this coroutine
   // takes no header reader, RPC reply, HTTP response or caller stack reference.
   kj::Promise<void> ownConnection(kj::Own<kj::WebSocket> client, kj::Own<kj::WebSocket> worker,
@@ -3129,13 +3167,16 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
     KJ_REQUIRE(reports != nullptr, "native preparation has no WebSocket observation window");
     auto socket = std::make_shared<AcceptingIngressWebSocket>(policy.socketControl(), reports, timer, background,
         memory, socketReports, std::move(createOwner));
+    if (connections) {
+      if (auto attempt = opened.ordinary.lock()) attempt->socket = socket;
+    }
     hooks.transferCall = connections != nullptr;
     hooks.headers = [socket](unsigned int) { socket->decline(); };
     hooks.webSocket = [socket, &response, connections, completed = opened.responseCompleted](kj::HttpHeaders headers,
         kj::Own<kj::WebSocket> worker, HttpRelayUpgrade& upgrade) {
       return socket->run(response, kj::mv(headers), kj::mv(worker), completed, upgrade, connections);
     };
-    hooks.webSocketSettled = [socket](const kj::Exception* error) { socket->settled(error); };
+    hooks.webSocketSettled = [socket](const kj::Exception* error) { socket->httpSettled(error); };
   }
   return hooks;
 }

@@ -5,8 +5,11 @@
 #include "execution-http-events.h"
 #include <kj/async.h>
 #include <functional>
+#include <memory>
 
 namespace coworkerd {
+
+struct NativeExecutionLifetime;
 
 struct OpenEvent {
   v1::rpc::EventDispatcher::Client dispatcher;
@@ -21,6 +24,9 @@ struct OpenEvent {
   // Owner-local SQL cancellation. The HTTP service consumes this and calls it
   // only when its request fails/cancels, preserving the existing upload rule.
   std::function<void()> sqlClientDisconnected;
+  // Local to the transport loop. Only a public ordinary upgrade installs
+  // an endpoint before invoking the prepared HTTP service.
+  std::weak_ptr<NativeExecutionLifetime> ordinary;
 };
 
 }  // namespace coworkerd

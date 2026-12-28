@@ -160,6 +160,18 @@ interface ThreadedBootstrap @0xa0c731b2df279451 extends(WorkerdBootstrap) {
 
 interface NativeLeaseControl @0xbbb54ed58665162a $Cxx.allowCancellation {
   whenEnded @0 () -> ();
+
+  # Optional on the private ordinary execution link. The HTTP call can end
+  # after a positive receipt. Dropping the owner cancels the endpoint. An
+  # accepted handshake alone never reports the Worker result.
+  adoptWebSocket @1 (owner :SocketOwner) -> (accepted :Bool);
+  finishWebSocket @2 (end :SocketEnd) -> ();
+  interface SocketOwner @0xc2d4e975dc4a1275 {}
+  enum SocketEnd @0xebaf83cf566073ac {
+    completed @0;
+    disconnected @1;
+    failed @2;
+  }
 }
 
 # Private RPC between a node loop and a registered execution owner. An
