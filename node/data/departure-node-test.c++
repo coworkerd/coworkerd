@@ -70,8 +70,9 @@ struct Bucket final: kj::HttpService {
     };
     if (path.find("list-type=2") != path.npos) {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
+      auto at = path.find("shards%2F");
       auto prefix = path.find("members%2F") != path.npos ? std::string(MEMBERS_PREFIX)
-          : termsPrefix({shard.namespaceId, path.find("shards%2F1%2F") != path.npos ? 1u : 0u});
+          : termsPrefix({shard.namespaceId, uint32_t(at == path.npos ? 0 : atoi(path.data() + at + 9))});
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (const auto& [name, bytes]: files) {
         if (!name.starts_with(prefix)) continue;
@@ -740,7 +741,9 @@ void settledTerm() {
 
 // Marks that do not depend on each other go side by side, the shards used
 // last in front. One that fails is that shard's own trouble.
-void settledTerms() {
+// `taken`: another node opened the next term of one of them in between, so
+// the pass is repeated. The others are not touched again.
+void settledTerms(bool taken) {
   Fixture f;
   f.informed = true;
   auto disk = f.scratch.load();
@@ -756,7 +759,22 @@ void settledTerms() {
   }
   auto mark = [&](uint32_t n) { return key(TermKey{terms[n].shard, terms[n].number, TermKey::END}); };
   auto work = f.work(false);
-  unsigned released = 0, waiting = 0;
+  unsigned released = 0, waiting = 0, passes = 0;
+  if (taken) {
+    auto next = terms[5];
+    ++next.number;
+    next.owner = {"successor", 1};
+    next.instance = "successor";
+    next.nonce = std::string(32, 'b');
+    for (auto first: terms) {
+      first.number = 1;
+      f.bucket.files[key(TermKey{first.shard, 1, TermKey::TERM})] = encodeTerm(first, FORMAT);
+      f.bucket.files[key(TermKey{first.shard, 1, TermKey::END})] =
+          encodeEnd({first.shard, 1, self, EndMark::CONTINUED}, FORMAT);
+    }
+    f.bucket.files[mark(5)] = encodeEnd({terms[5].shard, 2, self, EndMark::CONTINUED}, FORMAT);
+    f.bucket.files[key(TermKey{next.shard, next.number, TermKey::TERM})] = encodeTerm(next, FORMAT);
+  }
   auto all = kj::newPromiseAndFulfiller<void>();
   auto together = all.promise.fork();
   work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
@@ -772,7 +790,7 @@ void settledTerms() {
         inventory.rosters.push_back({earlier, false});
       }
     }
-    f.bucket.requests = 0;
+    if (!passes++) f.bucket.requests = 0;
     co_return inventory;
   };
   work.stopConfirming = [&](const TermRecord&) { KJ_REQUIRE(f.ownersStopped); };
@@ -782,13 +800,27 @@ void settledTerms() {
     co_await together.addBranch();
     co_return true;
   };
-  work.handover = [](TermRecord) -> kj::Promise<Handover> { KJ_FAIL_REQUIRE("read the journals again"); };
+  work.handover = [&](TermRecord term) -> kj::Promise<Handover> {
+    KJ_REQUIRE(taken && passes == 2 && term == terms[5], "read the journals again");
+    return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+      return std::optional{Handover::Page{0, {}}};
+    }, {}, {}};
+  };
+  work.hints = {};
+  work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+    return kj::Promise<void>(kj::READY_NOW);
+  };
   work.lastUsed = [](const Shard& shard) -> uint64_t { return shard.number == 7 ? 100 : shard.number == 3 ? 90 : 1; };
   work.released = [&](const TermRecord&) { ++released; };
-  NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
-  f.wait(io.run({self, StopReason::MAINTENANCE, {}, {}}));
+  DepartureSession session(local, *f.retirement);
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, std::move(work)));
   const auto requests = f.bucket.requests;
-  KJ_REQUIRE(released == 40 && requests == 40, "more than one request a shard", released, requests);
+  for (uint32_t n = 0; n < 40; ++n) KJ_REQUIRE(std::ranges::count(f.bucket.puts, mark(n)) == 1, "wrote a mark again", n);
+  if (taken) {
+    KJ_REQUIRE(released == 39 && passes == 2 && requests < 39 + 40, released, passes, requests);
+    return;
+  }
+  KJ_REQUIRE(released == 40 && passes == 1 && requests == 40, "more than one request a shard", released, requests);
   // Of the first group, in whatever order the store saw it.
   for (uint32_t n: {7, 3}) {
     auto at = std::ranges::find(f.bucket.puts, mark(n)) - f.bucket.puts.begin();
@@ -915,7 +947,8 @@ int main(int argc, char** argv) try {
   else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
   else if (selected == "settled") settledTerm();
-  else if (selected == "side-by-side") settledTerms();
+  else if (selected == "side-by-side") settledTerms(false);
+  else if (selected == "taken-meanwhile") settledTerms(true);
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
   else if (selected == "selected-suffix") selectedDeparture();
