@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <variant>
@@ -751,6 +752,76 @@ void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) 
   }
 }
 
+// Records of two databases that this disk alone has reach it with one flush.
+void recordsTogether(const kj::Directory& stack) {
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  std::vector<bool> flushed;  // true: the directory
+  size_t broken = SIZE_MAX;
+  RecordGroup group([&](const kj::FsNode& node) {
+    flushed.push_back(node.stat().type == kj::FsNode::Type::DIRECTORY);
+    KJ_REQUIRE(flushed.size() - 1 != broken, "broken disk");
+  });
+  LateDisk late;
+  late.written = [] { KJ_FAIL_REQUIRE("left the only copy to the write-back"); };
+  late.together = &group;
+  Term epoch{term + 20};
+  std::vector<std::pair<bool, size_t>> answers;  // on the disk, after how many flushes
+  auto append = [&](const Database& db, uint64_t n, std::string body = std::string(536, 'a')) {
+    OwnerFiles(*dir, db, epoch, shard, late).append({db, shard, epoch, n, n - 1, n, {0, 512, std::move(body)}});
+    group.answer([&](kj::Maybe<kj::Exception> error) { answers.emplace_back(error == kj::none, flushed.size()); });
+  };
+  auto settle = [&](std::vector<bool> flushes, bool good) {
+    auto count = answers.size();
+    expect(!count, "answered before the flush");
+    group.settle();
+    expect(flushed == flushes, "different flushes");
+    expect(!answers.empty() && std::ranges::all_of(answers, [&](auto& answer) {
+      return answer == std::pair(good, flushes.size());
+    }), "answered before the last flush, or not alike");
+    flushed.clear();
+    answers.clear();
+  };
+  auto there = [&](const Database& db, uint64_t n) { return bool(OwnerFiles(*dir, db, epoch, shard).read(n)); };
+  for (auto& db: {root, facet}) RecoveryJournal(*dir, db, epoch).registered(space);
+  append(root, 1);
+  settle({false, true}, true);  // A single one: its file, then the directory.
+  append(root, 2);
+  append(facet, 1);
+  append(root, 3);
+  settle({false, false, false, true}, true);
+  expect(there(root, 3) && there(facet, 1), "missing records");
+  // One that cannot be flushed fails all of them, and none is left behind.
+  for (size_t at: {1, 3}) {
+    broken = at;
+    append(root, 4);
+    append(facet, 2);
+    append(root, 5);
+    settle(at == 1 ? std::vector{false, false} : std::vector{false, false, false, true}, false);
+    expect(!there(root, 4) && !there(root, 5) && !there(facet, 2) && there(root, 3), "kept an unflushed record");
+    reject([&] { append(root, 5); });  // The gap stays closed.
+  }
+  // The disk takes no change any more, not even the removal. The answer is no.
+  auto fd = KJ_ASSERT_NONNULL(dir->getFd());
+  broken = 0;
+  append(root, 4);
+  KJ_SYSCALL(fchmod(fd, 0500));
+  settle({false}, false);
+  KJ_SYSCALL(fchmod(fd, 0700));
+  dir->tryRemove(kj::Path::parse(kj::str(ownerStem(root, epoch).c_str(), "-4.commit")));
+  // A repeated record was there before. It stays when its flush fails.
+  broken = 0;
+  append(root, 3);
+  settle({false}, false);
+  expect(there(root, 3), "lost an earlier record");
+  broken = SIZE_MAX;
+  append(root, 4);
+  settle({false, true}, true);
+  group.settle();
+  expect(flushed.empty(), "flushed nothing");
+}
+
 void publishedFacet(const kj::Directory& stack, const std::filesystem::path& path) {
   auto space = Reader{}.record;
   auto ticket = std::make_shared<const Member>(Member{"owner", 1});
@@ -1460,6 +1531,7 @@ int main() {
       std::filesystem::path(temp) / "unwritten");
   stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "trim");
+  recordsTogether(*dir->openSubdir(kj::Path({"together"}), kj::WriteMode::CREATE));
   publishedFacet(*dir->openSubdir(kj::Path({"deleted"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "deleted");
   settledInstall(*dir->openSubdir(kj::Path({"installed"}), kj::WriteMode::CREATE),

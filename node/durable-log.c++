@@ -203,12 +203,36 @@ public:
     behind.join();
   }
 
-  void enqueue(kj::Function<void()> work) {
+  // `record`: writes a new record that this disk alone will have.
+  void enqueue(kj::Function<void()> work, bool record = false) {
     {
       std::lock_guard lock(mutex);
-      jobs.push_back(kj::mv(work));
+      jobs.push_back({kj::mv(work), record});
     }
     ready.notify_one();
+  }
+
+  // Answered once the record is on the disk, together with those that wait
+  // right behind it. Every other job finds all earlier records there.
+  template <typename Function>
+  auto submitRecord(Function work) {
+    using Result = std::invoke_result_t<Function, data::RecordGroup&>;
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<Result>();
+    enqueue([this, work = std::move(work), fulfiller = kj::mv(pair.fulfiller)]() mutable {
+      try {
+        auto result = work(group);
+        group.answer([result = std::move(result), fulfiller = kj::mv(fulfiller)](
+            kj::Maybe<kj::Exception> error) mutable {
+          KJ_IF_SOME(e, error) fulfiller->reject(kj::mv(e));
+          else fulfiller->fulfill(std::move(result));
+        });
+      } catch (kj::Exception& error) {
+        fulfiller->reject(kj::mv(error));
+      } catch (...) {
+        fulfiller->reject(KJ_EXCEPTION(FAILED, "durable file I/O job failed"));
+      }
+    }, true);
+    return kj::mv(pair.promise);
   }
 
   template <typename Function>
@@ -354,24 +378,35 @@ private:
     }
   }
 
+  struct Job {
+    kj::Function<void()> work;
+    bool record;
+  };
+  data::RecordGroup group;  // only between the jobs of one turn
+  static constexpr size_t RECORDS_AT_ONCE = 64;  // each holds an open file
+
   void run() {
+    std::vector<Job> turn;
     for (;;) {
-      kj::Function<void()> job;
+      turn.clear();
       {
         std::unique_lock lock(mutex);
         ready.wait(lock, [this] { return stopping || !jobs.empty(); });
         if (jobs.empty()) break;
-        job = std::move(jobs.front());
-        jobs.pop_front();
+        do {
+          turn.push_back(std::move(jobs.front()));
+          jobs.pop_front();
+        } while (turn.back().record && !jobs.empty() && jobs.front().record && turn.size() < RECORDS_AT_ONCE);
       }
-      job();
+      for (auto& job: turn) job.work();
+      if (turn.front().record) group.settle();
     }
     partners.reset();
   }
 
   std::mutex mutex;
   std::condition_variable ready;
-  std::deque<kj::Function<void()>> jobs;
+  std::deque<Job> jobs;
   bool stopping = false;
   std::condition_variable dirty;
   std::vector<kj::String> covered;
@@ -996,13 +1031,18 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
   KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner file job");
-  auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory,
-      late = logWorker->late("owner-records")]() mutable {
+  auto run = [job, lease = lease, root = settings.stackDirectory,
+      late = logWorker->late("owner-records")](data::RecordGroup* together) mutable {
+    late.together = together;
     // The refusal of a record stands for a broken disk (OwnerLog::append). A lease in doubt must not cause that.
     KJ_REQUIRE(job->appends() ? lease->mine(job->owner.nodeEpoch) :
         lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD, "lost owner before disk dispatch");
     return std::make_shared<const data::OwnerFileReply>(job->run(root, std::move(late)));
-  });
+  };
+  if (job->appends() && job->onlyCopy) {
+    return logWorker->submitRecord([run = std::move(run)](data::RecordGroup& group) mutable { return run(&group); });
+  }
+  auto result = logWorker->submit([run = std::move(run)]() mutable { return run(nullptr); });
   auto cut = std::get_if<data::SelectedOwnerCut>(&job->action);
   if (!cut) return result;
   const auto& saved = cut->receipt();
